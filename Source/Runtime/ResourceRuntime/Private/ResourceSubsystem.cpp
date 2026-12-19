@@ -113,6 +113,7 @@ namespace
 
         m_updateThreadId = std::this_thread::get_id();
         m_renderShuttingDown = false;
+        m_renderBackendDrained = false;
         m_lastShutdownDiagnostics = {};
         ResourceManager& manager = m_manager;
         if (!m_dependencies.has_value())
@@ -296,6 +297,19 @@ namespace
         }
         result.code = RenderResourceResolveCode::Resolved;
         return result;
+    }
+
+    RenderResourceHandle ResourceSubsystem::ResolveAvailableRenderHandle(
+        AssetId assetId, RenderResourceKind kind) const noexcept
+    {
+        if (!m_gateway || !assetId.IsValid())
+            return {};
+        const auto tracked = m_trackedResources.find(assetId);
+        if (tracked == m_trackedResources.end() || tracked->second.kind != kind)
+            return {};
+        const RenderResourceHandle handle = tracked->second.handle;
+        return handle.IsValid() && m_gateway->IsAvailableForRendering(handle)
+            ? handle : RenderResourceHandle{};
     }
 
     ResourcePublicationQueryResult
@@ -490,6 +504,17 @@ namespace
         }
     }
 
+    bool ResourceSubsystem::ConfirmRenderBackendDrained() noexcept
+    {
+        if (!m_initialized || !IsOnUpdateThread() || !m_renderShuttingDown ||
+            !m_retainedRequests.empty() || !m_trackedResources.empty())
+        {
+            return false;
+        }
+        m_renderBackendDrained = true;
+        return true;
+    }
+
     ResourceClosureRetirementSubmitResult
     ResourceSubsystem::SubmitClosureRetirement(
         const ResourceClosureRetirementOutcome& outcome)
@@ -505,7 +530,7 @@ namespace
             result.code = ResourceClosureRetirementSubmitCode::WrongThread;
             return result;
         }
-        if (m_renderShuttingDown)
+        if (m_renderShuttingDown && !m_renderBackendDrained)
         {
             result.code =
                 ResourceClosureRetirementSubmitCode::RenderShuttingDown;

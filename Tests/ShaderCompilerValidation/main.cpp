@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -349,6 +350,32 @@ namespace
                 << shaderCase.label << " did not produce reflection";
             ASSERT_FALSE(result.bytecode.empty())
                 << shaderCase.label << " did not produce bytecode";
+            if (std::string_view(shaderCase.entryPoint) == "PSForwardSurfaceData")
+            {
+                // The reflection guide is a sixth, independent MRT. It must
+                // never overwrite the canonical normal/roughness attachment.
+                ASSERT_EQ(result.reflection.outputs.size(), 6u);
+                const auto guide = std::find_if(
+                    result.reflection.outputs.begin(), result.reflection.outputs.end(),
+                    [backend](const RVX::ShaderReflection::InputAttribute& output)
+                    {
+                        // HLSL semantics are case-insensitive; FXC preserves
+                        // SV_Target while DXC reports SV_TARGET.
+                        std::string semantic = output.semantic;
+                        std::transform(semantic.begin(), semantic.end(), semantic.begin(),
+                            [](unsigned char value) { return static_cast<char>(std::toupper(value)); });
+                        return backend == RVX::RHIBackendType::DX12 ||
+                               backend == RVX::RHIBackendType::DX11
+                            ? semantic == "SV_TARGET" && output.semanticIndex == 5u
+                            : output.location == 5u;
+                    });
+                ASSERT_NE(guide, result.reflection.outputs.end());
+                EXPECT_EQ(guide->format, RVX::RHIFormat::RGBA32_FLOAT);
+                if (backend != RVX::RHIBackendType::DX11)
+                {
+                    EXPECT_TRUE(HasTrackedInclude(result, "LayeredIndirectSpecular.hlsli"));
+                }
+            }
             // FXC's standard include handler does not expose an include
             // dependency transcript. DX11 still verifies a real DXBC artifact;
             // compilers that can report dependencies must prove that the shared
@@ -1341,6 +1368,34 @@ void RayGen()
     EXPECT_EQ(output->binding, 0u);
     EXPECT_EQ(output->count, 1u);
     EXPECT_EQ(output->type, RVX::RHIBindingType::StorageTexture);
+}
+
+TEST_F(ShaderCompilerValidationFixture, DiffuseGIRayLibraryCompilesStrictMaterialTransport)
+{
+    auto compiler = RVX::CreateShaderCompiler();
+    ASSERT_NE(compiler, nullptr);
+    const fs::path path = fs::path(RVX_SOURCE_DIR) /
+        "Source/Runtime/Render/Shaders/RayTracing/RayTracedDiffuseGI.hlsl";
+    const auto source = ReadTextFile(path);
+    const auto pathText = path.string();
+    ASSERT_FALSE(source.empty());
+    const std::array<std::pair<RVX::RHIShaderStage,const char*>,4> stages{{
+        {RVX::RHIShaderStage::RayGeneration,"DiffuseGIRayGen"},
+        {RVX::RHIShaderStage::Miss,"DiffuseGIMiss"},
+        {RVX::RHIShaderStage::AnyHit,"DiffuseGIAnyHit"},
+        {RVX::RHIShaderStage::ClosestHit,"DiffuseGIClosestHit"}}};
+    for (const auto& [stage,entry] : stages)
+    {
+        SCOPED_TRACE(entry);
+        RVX::ShaderCompileOptions options;
+        options.stage=stage; options.entryPoint=entry;
+        options.sourceCode=source.c_str(); options.sourcePath=pathText.c_str();
+        options.targetBackend=RVX::RHIBackendType::DX12;
+        options.targetProfile="lib_6_3";
+        const auto result=compiler->Compile(options);
+        ASSERT_TRUE(result.success) << result.errorMessage;
+        EXPECT_TRUE(result.reflection.valid);
+    }
 }
 #endif
 
@@ -2380,6 +2435,61 @@ TEST_F(ShaderCompilerValidationFixture,
 #endif
 
 #if RVX_ENABLE_DX12
+TEST_F(ShaderCompilerValidationFixture, DiffuseGIExportsRemainSeparateFromDefaultSurfaceABI)
+{
+    auto compiler = RVX::CreateShaderCompiler();
+    ASSERT_NE(compiler, nullptr);
+    std::vector<RVX::RHIBackendType> backends{RVX::RHIBackendType::DX12};
+#if RVX_ENABLE_VULKAN
+    backends.push_back(RVX::RHIBackendType::Vulkan);
+#endif
+    for (auto backend : backends)
+    {
+        for (bool deferred : {false, true})
+        {
+            const fs::path path = fs::path(RVX_SOURCE_DIR) / "Source/Runtime/Render/Shaders" /
+                (deferred ? "DeferredLighting.hlsl" : "DefaultLit.hlsl");
+            const std::string source = ReadTextFile(path);
+            const std::string pathText = path.string();
+            ASSERT_FALSE(source.empty());
+            for (bool enabled : {false, true})
+            {
+                SCOPED_TRACE(static_cast<int>(backend));
+                SCOPED_TRACE(deferred);
+                SCOPED_TRACE(enabled);
+                RVX::ShaderCompileOptions options;
+                options.targetBackend = backend;
+                options.stage = deferred ? RVX::RHIShaderStage::Compute : RVX::RHIShaderStage::Pixel;
+                options.entryPoint = deferred ? "CSMain" : "PSForwardSurfaceData";
+                options.sourceCode = source.c_str();
+                options.sourcePath = pathText.c_str();
+                if (enabled) options.defines.push_back({"RVX_DIFFUSE_GI_SURFACE_EXPORTS", "1"});
+                const auto result = compiler->Compile(options);
+                ASSERT_TRUE(result.success) << result.errorMessage;
+                ASSERT_TRUE(result.reflection.valid);
+                if (!deferred)
+                {
+                    EXPECT_EQ(result.reflection.outputs.size(), enabled ? 8u : 6u);
+                }
+                else
+                {
+                    for (const auto& name : {"BaseIndirectDiffuse", "DiffuseResponse"})
+                    {
+                        const auto binding = std::find_if(result.reflection.resources.begin(),
+                            result.reflection.resources.end(), [name](const auto& item) { return item.name == name; });
+                        EXPECT_EQ(binding != result.reflection.resources.end(), enabled);
+                        if (enabled && binding != result.reflection.resources.end())
+                        {
+                            EXPECT_EQ(binding->type, RVX::RHIBindingType::StorageTexture);
+                            EXPECT_EQ(binding->binding, std::string_view(name) == "BaseIndirectDiffuse" ? 27u : 28u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_F(ShaderCompilerValidationFixture,
        DeferredLightingCompilesExactReflectionReplacementUAVsAsDXIL)
 {
@@ -2423,6 +2533,8 @@ TEST_F(ShaderCompilerValidationFixture,
     };
     expectUAV("BaseIndirectSpecular", 24u);
     expectUAV("SpecularResponse", 25u);
+    expectUAV("ReflectionGuide", 26u);
+    EXPECT_TRUE(HasTrackedInclude(result, "LayeredIndirectSpecular.hlsli"));
 }
 
 TEST_F(ShaderCompilerValidationFixture,

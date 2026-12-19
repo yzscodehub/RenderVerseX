@@ -17,6 +17,7 @@
 
 namespace RVX
 {
+    inline constexpr float32 RVX_NATURE_MAX_WIND_OFFSET_METERS = 0.12f;
     class Camera;
     struct RenderFrameExecutionPlan;
     struct RenderFrameExecutionReport;
@@ -158,6 +159,10 @@ namespace RVX
         /// Receiver normal offset in world units before projecting into the directional shadow map
         float directionalShadowNormalBias = 0.02f;
 
+        /** Zero keeps fixed-radius PCF. Positive values enable PCSS. */
+        float directionalShadowLightAngularRadius = 0.0f;
+        bool specularAntialiasing = false;
+
         /// Enables directional shadow sampling when the frame descriptor has a valid map
         uint8 directionalShadowEnabled = 0;
 
@@ -283,6 +288,21 @@ namespace RVX
         /// Delta time (seconds)
         float deltaTime = 0.0f;
 
+        /** Owner-channel flags, packed separately from the per-frame movement bit. */
+        static constexpr uint32 RVX_LANDSCAPE_ATTRIBUTES = 2u;
+        static constexpr uint32 RVX_FOLIAGE_ATTRIBUTES = 4u;
+        uint32 natureAttributeFlags = 0;
+        /** Horizontal displacement in metres, effect-clock phase, and enable flag. */
+        Vec4 currentVegetationWind{0.0f};
+        Vec4 previousVegetationWind{0.0f};
+        /** Last forward distance integrated by the froxel field. Zero selects identity. */
+        float32 froxelFarDepthMeters = 0.0f;
+
+        [[nodiscard]] bool HasVegetationWind() const noexcept
+        {
+            return currentVegetationWind.w > 0.0f || previousVegetationWind.w > 0.0f;
+        }
+
         // =====================================================================
         // Methods
         // =====================================================================
@@ -361,6 +381,9 @@ namespace RVX
             };
         }
 
+        /** Optional read-only atlas of local diffuse irradiance and visibility moments. */
+        RGTextureHandle localIrradianceTexture{};
+        bool deferredDirectInstancing = false;
     };
 
 } // namespace RVX

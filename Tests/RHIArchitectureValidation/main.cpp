@@ -107,28 +107,31 @@ namespace RVX::Tests
         EXPECT_NE(poolHeader.find("TransientTextureLease"), std::string::npos);
         EXPECT_NE(poolHeader.find("RHITextureAccessSnapshot accessSnapshot"), std::string::npos);
         EXPECT_NE(poolSource.find("pooled.accessSnapshot = finalAccess"), std::string::npos);
-        const size_t addCullingPassPos = sceneRenderer.find("void SceneRenderer::AddGPUDrivenCullingPass(");
+        const std::string gpuOwner = ReadSource(
+            "Source/Runtime/Render/Private/Renderer/GPUDrivenFrameOwner.cpp");
+        EXPECT_NE(sceneRenderer.find("m_gpuDrivenFrameOwner->CommitGPUDrivenAccessSnapshots("), std::string::npos);
+        const size_t addCullingPassPos = gpuOwner.find("void GPUDrivenFrameOwner::AddGPUDrivenCullingPass(");
         const size_t commitSnapshotsPos =
-            sceneRenderer.find("void SceneRenderer::CommitGPUDrivenAccessSnapshots()");
-        const size_t buildRenderGraphPos =
-            sceneRenderer.find("void SceneRenderer::BuildRenderGraph()");
+            gpuOwner.find("void GPUDrivenFrameOwner::CommitGPUDrivenAccessSnapshots(");
+        const size_t commitEnd =
+            gpuOwner.find("void GPUDrivenFrameOwner::MarkGPUDrivenFrameFailure(");
         ASSERT_NE(addCullingPassPos, std::string::npos);
         ASSERT_NE(commitSnapshotsPos, std::string::npos);
-        ASSERT_NE(buildRenderGraphPos, std::string::npos);
+        ASSERT_NE(commitEnd, std::string::npos);
         ASSERT_LT(addCullingPassPos, commitSnapshotsPos);
-        ASSERT_LT(commitSnapshotsPos, buildRenderGraphPos);
-        EXPECT_NE(sceneRenderer.find("recordedState->GetAccessSnapshots()"), std::string::npos);
-        EXPECT_NE(sceneRenderer.find("recordedState->CommitAccessSnapshots("), std::string::npos);
-        EXPECT_NE(sceneRenderer.find("m_depthGPUCullingGraphHandles"), std::string::npos);
-        EXPECT_NE(sceneRenderer.find("m_opaqueGPUCullingGraphHandles"), std::string::npos);
-        EXPECT_NE(sceneRenderer.find("CommitGPUDrivenAccessSnapshots()"), std::string::npos);
+        ASSERT_LT(commitSnapshotsPos, commitEnd);
+        EXPECT_NE(gpuOwner.find("recordedState->GetAccessSnapshots()"), std::string::npos);
+        EXPECT_NE(gpuOwner.find("recordedState->CommitAccessSnapshots("), std::string::npos);
+        EXPECT_NE(gpuOwner.find("m_depthGPUCullingGraphHandles"), std::string::npos);
+        EXPECT_NE(gpuOwner.find("m_opaqueGPUCullingGraphHandles"), std::string::npos);
+        EXPECT_NE(gpuOwner.find("CommitGPUDrivenAccessSnapshots("), std::string::npos);
 
         const std::string addPassBlock =
-            sceneRenderer.substr(addCullingPassPos,
+            gpuOwner.substr(addCullingPassPos,
                                  commitSnapshotsPos - addCullingPassPos);
         const std::string commitBlock =
-            sceneRenderer.substr(commitSnapshotsPos,
-                                 buildRenderGraphPos - commitSnapshotsPos);
+            gpuOwner.substr(commitSnapshotsPos,
+                                 commitEnd - commitSnapshotsPos);
         EXPECT_EQ(addPassBlock.find("owner->GetAccessSnapshots()"),
                   std::string::npos);
         EXPECT_EQ(addPassBlock.find("owner->CommitAccessSnapshots("),
@@ -137,7 +140,7 @@ namespace RVX::Tests
                   std::string::npos);
         EXPECT_EQ(commitBlock.find("owner->CommitAccessSnapshots("),
                   std::string::npos);
-        EXPECT_EQ(sceneRenderer.find(
+        EXPECT_EQ(gpuOwner.find(
                       "ImportBuffer(visibilityBuffer, RHIResourceState::Common)"),
                   std::string::npos);
         EXPECT_NE(uploadTypes.find("RHIAccessSnapshot finalAccess"), std::string::npos);

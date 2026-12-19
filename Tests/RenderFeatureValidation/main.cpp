@@ -20,6 +20,7 @@
 #include "Render/Renderer/SceneRenderer.h"
 #include "RHI/RHICommandContext.h"
 
+#include "Features/AmbientOcclusionFeatureAdapter.h"
 #include "Features/DefaultRenderComposition.h"
 #include "Features/DefaultRenderPassBundle.h"
 #include "Features/DeferredRecipeFeatureAdapter.h"
@@ -29,6 +30,7 @@
 #include "Features/SceneDepthSnapshotBuilder.h"
 #include "Features/TranslucencyFeatureAdapter.h"
 #include "Features/VolumetricLightingFeatureAdapter.h"
+#include "Renderer/SceneDrawPreparation.h"
 #include "../Common/RenderGraphValidationAccess.h"
 
 #include <algorithm>
@@ -356,7 +358,7 @@ namespace
         uint32 onRemoveCount = 0;
     };
 
-    class TestLegacyPass final : public IRenderPass
+    class TestLegacyPass : public IRenderPass
     {
     public:
         TestLegacyPass(std::string name,
@@ -1272,6 +1274,9 @@ namespace
         outputs.specularResponse = MakeTextureHandle(provenance, 4);
         outputs.specularResponseMetadata = MakeSceneTextureMetadata(
             SceneTextures::SpecularResponseContract);
+        outputs.reflectionGuide = MakeTextureHandle(provenance, 6);
+        outputs.reflectionGuideMetadata = MakeSceneTextureMetadata(
+            SceneTextures::ReflectionGuideContract);
         outputs.exposureState = MakeBufferHandle(provenance, 5);
         outputs.exposureStateMetadata = {
             SceneTextures::ExposureStateSchemaVersion,
@@ -1879,13 +1884,13 @@ namespace
     }
 
     TEST(RenderFeatureValidation,
-         LightingOutputsV5RejectsPartialReplacementBundleAndPreservesFrameViewPlanIdentity)
+         LightingOutputsV7RejectsPartialReplacementBundleAndPreservesFrameViewPlanIdentity)
     {
         const std::shared_ptr<const LightingFramePlan> plan =
             MakeValidLightingPlan();
         ASSERT_NE(nullptr, plan);
         ASSERT_NE(0U, plan->GetIdentityHash());
-        EXPECT_EQ(5U, LightingOutputs::SchemaVersion);
+        EXPECT_EQ(7U, LightingOutputs::SchemaVersion);
 
         DeferredLightingFeatureAdapter producer(nullptr, nullptr);
         ReflectionFeatureAdapter consumer;
@@ -1930,6 +1935,84 @@ namespace
         EXPECT_EQ(outputs->hdrSceneColorMetadata,
                   MakeSceneTextureMetadata(
                       SceneTextures::HDRSceneColorContract));
+    }
+
+    TEST(RenderFeatureValidation,
+         LightingOutputsRejectsMissingStaleAliasedAndInvalidReflectionGuides)
+    {
+        const auto plan = MakeValidLightingPlan();
+        ASSERT_NE(nullptr, plan);
+        DeferredLightingFeatureAdapter producer(nullptr, nullptr);
+        const RenderGraphBlackboardProvenance provenance = MakeProvenance();
+        for (uint32 invalidCase = 0; invalidCase < 8; ++invalidCase)
+        {
+            SCOPED_TRACE(invalidCase);
+            LightingOutputs outputs = MakeLightingOutputs(
+                provenance, plan->GetIdentityHash());
+            auto expected = RenderGraphBlackboardCode::InvalidSemanticContract;
+            switch (invalidCase)
+            {
+                case 0: outputs.reflectionGuide = {}; break;
+                case 1:
+                    ++outputs.reflectionGuide.recordingGeneration;
+                    expected = RenderGraphBlackboardCode::StaleGraphResource;
+                    break;
+                case 2:
+                    outputs.reflectionGuide = outputs.baseIndirectSpecular;
+                    break;
+                case 3:
+                    outputs.reflectionGuide = outputs.specularResponse;
+                    break;
+                case 4:
+                    outputs.reflectionGuide = outputs.hdrSceneColor;
+                    break;
+                case 5:
+                    ++outputs.reflectionGuideMetadata.extent.width;
+                    break;
+                case 6:
+                    outputs.reflectionGuideMetadata.format = RHIFormat::RGBA8_UNORM;
+                    break;
+                case 7:
+                    outputs.reflectionGuideMetadata.sampleCount = RHISampleCount::Count2;
+                    break;
+            }
+            RenderGraphBlackboard blackboard(provenance);
+            EXPECT_EQ(blackboard.Publish(
+                          BuiltinRenderFeatureIds::DeferredLighting,
+                          producer.Describe(), std::move(outputs)), expected);
+        }
+    }
+
+    TEST(RenderFeatureValidation, LightingOutputsRejectInvalidDiffuseReplacementPairs)
+    {
+        const auto plan = MakeValidLightingPlan();
+        ASSERT_NE(plan, nullptr);
+        const auto provenance = MakeProvenance();
+        DeferredLightingFeatureAdapter producer(nullptr, nullptr);
+        for (uint32 scenario = 0; scenario < 7; ++scenario)
+        {
+            SCOPED_TRACE(scenario);
+            auto outputs = MakeLightingOutputs(provenance, plan->GetIdentityHash());
+            outputs.baseIndirectDiffuse = MakeTextureHandle(provenance, 100);
+            outputs.diffuseResponse = MakeTextureHandle(provenance, 101);
+            outputs.baseIndirectDiffuseMetadata = outputs.baseIndirectSpecularMetadata;
+            outputs.diffuseResponseMetadata = outputs.specularResponseMetadata;
+            auto expected = scenario == 0 ? RenderGraphBlackboardCode::Success :
+                RenderGraphBlackboardCode::InvalidSemanticContract;
+            if (scenario == 1) outputs.diffuseResponse = {};
+            if (scenario == 2) outputs.diffuseResponse = outputs.baseIndirectDiffuse;
+            if (scenario == 3) outputs.baseIndirectDiffuse = outputs.hdrSceneColor;
+            if (scenario == 4) ++outputs.diffuseResponseMetadata.extent.width;
+            if (scenario == 5) outputs.baseIndirectDiffuseMetadata.format = RHIFormat::RGBA8_UNORM;
+            if (scenario == 6)
+            {
+                ++outputs.diffuseResponse.recordingGeneration;
+                expected = RenderGraphBlackboardCode::StaleGraphResource;
+            }
+            RenderGraphBlackboard blackboard(provenance);
+            EXPECT_EQ(blackboard.Publish(BuiltinRenderFeatureIds::DeferredLighting,
+                producer.Describe(), std::move(outputs)), expected);
+        }
     }
 
     TEST(RenderFeatureValidation,
@@ -2134,7 +2217,7 @@ namespace
         adapter.AddPasses(builder, blackboard);
         EXPECT_FALSE(adapter.ResolveReadiness().inputsReady);
         EXPECT_EQ(adapter.ResolveReadiness().diagnostic,
-                  "Reflection identity resolve requires the exact typed LightingOutputs v5");
+                  "Reflection identity resolve requires the exact typed LightingOutputs v6");
         EXPECT_FALSE(blackboard.WasPublishedBy(
             ReflectionOutputsContract,
             BuiltinRenderFeatureIds::ReflectionResolve));
@@ -6586,6 +6669,78 @@ namespace
         EXPECT_EQ(adapter.CollectReceipt().graphPassCount, 0U);
     }
 
+    TEST(RenderFeatureValidation, PassLookupReusesHitsAndMissesUntilRegistryChanges)
+    {
+        struct Marker { virtual ~Marker() = default; };
+        struct MarkedPass final : TestLegacyPass, Marker
+        {
+            using TestLegacyPass::TestLegacyPass;
+        };
+
+        DefaultRenderPassBundle bundle;
+        auto& registry = bundle.GetRegistry();
+        const auto& readOnly = std::as_const(bundle);
+        EXPECT_EQ(bundle.FindPass<Marker>(), nullptr);
+        EXPECT_EQ(readOnly.FindPass<Marker>(), nullptr);
+        EXPECT_EQ(bundle.FindPass<DeferredLightingPass>(), nullptr);
+        EXPECT_EQ(registry.GetLookupScanCount(), 1U);
+
+        auto later = std::make_unique<TestLegacyPass>("Later", 20, true, true, true);
+        auto* const laterIdentity = later.get();
+        bundle.AddPass(std::move(later), nullptr);
+        EXPECT_EQ(bundle.FindPass<TestLegacyPass>(), laterIdentity);
+        EXPECT_EQ(bundle.FindPass<Marker>(), nullptr);
+        auto earlier = std::make_unique<MarkedPass>("First", 10, true, true, true);
+        auto* const first = earlier.get();
+        registry.AddPass(std::move(earlier), nullptr);
+        registry.AddPass(std::make_unique<TestLegacyPass>("Tie", 10, true, true, true), nullptr);
+
+        const size_t before = registry.GetLookupScanCount();
+        for (int frame = 0; frame < 100; ++frame)
+        {
+            ASSERT_EQ(readOnly.GetRegistry().GetPasses().size(), 3U);
+            EXPECT_EQ(bundle.FindPass<TestLegacyPass>(), first);
+            EXPECT_EQ(readOnly.FindPass<TestLegacyPass>(), first);
+            EXPECT_EQ(readOnly.FindPass<Marker>(), static_cast<Marker*>(first));
+            EXPECT_EQ(bundle.FindPass<OpaquePass>(), nullptr);
+        }
+        EXPECT_EQ(registry.GetLookupScanCount(), before + 3U);
+
+        ASSERT_TRUE(registry.RemovePass("First"));
+        EXPECT_EQ(bundle.FindPass<Marker>(), nullptr);
+        ASSERT_NE(bundle.FindPass<TestLegacyPass>(), nullptr);
+        EXPECT_STREQ(bundle.FindPass<TestLegacyPass>()->GetName(), "Tie");
+        ASSERT_TRUE(bundle.RemovePass("Tie"));
+        EXPECT_EQ(bundle.FindPass<TestLegacyPass>(), laterIdentity);
+        bundle.Clear();
+        EXPECT_EQ(bundle.FindPass<TestLegacyPass>(), nullptr);
+        bundle.AddPass(std::make_unique<TestLegacyPass>("Replacement", 20, true, true, true),
+                       nullptr);
+        ASSERT_NE(bundle.FindPass<TestLegacyPass>(), nullptr);
+        EXPECT_STREQ(bundle.FindPass<TestLegacyPass>()->GetName(), "Replacement");
+    }
+
+    TEST(RenderFeatureValidation, PassLookupTracksRetainedMutableStorageAcrossClearAndMove)
+    {
+        DefaultRenderPassBundle bundle;
+        bundle.AddPass(std::make_unique<TestLegacyPass>("Original", 10, true, true, true),
+                       nullptr);
+        ASSERT_NE(bundle.FindPass<TestLegacyPass>(), nullptr);
+        auto& storage = bundle.GetRegistry().GetPasses();
+        ASSERT_NE(bundle.FindPass<TestLegacyPass>(), nullptr);
+        storage.front().reset();
+        EXPECT_EQ(bundle.FindPass<TestLegacyPass>(), nullptr);
+        bundle.Clear();
+        DefaultRenderPassBundle moved(std::move(bundle));
+        EXPECT_EQ(moved.FindPass<TestLegacyPass>(), nullptr);
+        storage.push_back(std::make_unique<TestLegacyPass>("Inserted", 10, true, true, true));
+        EXPECT_EQ(moved.FindPass<TestLegacyPass>(), storage.front().get());
+        storage.front() = std::make_unique<TestLegacyPass>("Replaced", 10, true, true, true);
+        EXPECT_EQ(moved.FindPass<TestLegacyPass>(), storage.front().get());
+        storage.clear();
+        EXPECT_EQ(moved.FindPass<TestLegacyPass>(), nullptr);
+    }
+
     TEST(RenderFeatureValidation,
          DefaultCompositionPreservesPreInitializePassesDuringInstallation)
     {
@@ -6600,11 +6755,18 @@ namespace
             "DefaultOwned", PassPriority::Opaque, true, true, true);
         IRenderPass* const defaultIdentity = defaultPass.get();
         defaultBundle->AddPass(std::move(defaultPass), nullptr);
+        EXPECT_EQ(defaultBundle->FindPass<TestLegacyPass>(), defaultIdentity);
+        EXPECT_EQ(composition.GetPassBundle().FindPass<TestLegacyPass>(), customIdentity);
 
         composition.InstallDefaultPassBundle(std::move(defaultBundle));
 
+        auto& bundle = composition.GetPassBundle();
+        const size_t before = bundle.GetRegistry().GetLookupScanCount();
+        EXPECT_EQ(bundle.FindPass<TestLegacyPass>(), customIdentity);
+        EXPECT_EQ(bundle.FindPass<TestLegacyPass>(), customIdentity);
+        EXPECT_EQ(bundle.GetRegistry().GetLookupScanCount(), before + 1U);
         const auto& installed =
-            composition.GetPassBundle().GetRegistry().GetPasses();
+            std::as_const(bundle).GetRegistry().GetPasses();
         ASSERT_EQ(installed.size(), 2U);
         EXPECT_EQ(installed[0].get(), customIdentity);
         EXPECT_STREQ(installed[0]->GetName(), "PreInitializeCustom");
@@ -6622,6 +6784,343 @@ namespace
         EXPECT_EQ(composition.GetPassBundle().GetPassCount(), 2U);
         EXPECT_EQ(composition.GetPassBundle().GetRegistry().GetPasses()[0].get(),
                   customIdentity);
+    }
+
+    TEST(RenderFeatureValidation,
+         DefaultCompositionKeepsForwardRegistryStableAcrossRepeatedEnsure)
+    {
+        ScopedTestLog log;
+        DefaultRenderComposition composition;
+        EXPECT_FALSE(composition.HasFeatureRegistry());
+        EXPECT_FALSE(composition.HasRecipeComposition(
+            RenderPipelineRecipe::ForwardStandard));
+
+        ASSERT_TRUE(composition.EnsureDefaultFeatures(nullptr));
+        const RenderFeatureRegistry* const registry =
+            composition.GetFeatureRegistry();
+        ASSERT_NE(registry, nullptr);
+        EXPECT_TRUE(registry->IsSealed());
+        EXPECT_EQ(composition.GetFeatureCount(), 8U);
+        EXPECT_TRUE(composition.HasRecipeComposition(
+            RenderPipelineRecipe::ForwardStandard));
+        EXPECT_FALSE(composition.HasRecipeComposition(
+            RenderPipelineRecipe::DeferredQuality));
+        EXPECT_FALSE(composition.HasRecipeComposition(
+            RenderPipelineRecipe::HybridRayTracing));
+
+        ASSERT_TRUE(composition.EnsureDefaultFeatures(nullptr));
+        EXPECT_EQ(composition.GetFeatureRegistry(), registry);
+        EXPECT_EQ(composition.GetFeatureCount(), 8U);
+    }
+
+    TEST(RenderFeatureValidation,
+         DefaultCompositionRejectsPartialRegistryWithoutDiscardingOwnedFeatures)
+    {
+        ScopedTestLog log;
+        DefaultRenderComposition composition;
+        composition.BeginFeatureRegistration();
+        auto feature = MakeFeature(MakeDescriptor(90001, "UserOwnedFeature"));
+        const FakeRenderFeature* const borrowed = feature.get();
+        ASSERT_EQ(composition.RegisterFeature(std::move(feature)),
+                  RenderFeatureRegistryCode::Success);
+        const RenderFeatureRegistry* const registry =
+            composition.GetFeatureRegistry();
+
+        EXPECT_FALSE(composition.EnsureDefaultFeatures(nullptr));
+        EXPECT_EQ(composition.GetFeatureRegistry(), registry);
+        EXPECT_EQ(composition.GetFeatureCount(), 1U);
+        EXPECT_EQ(composition.FindFeature<FakeRenderFeature>(), borrowed);
+        EXPECT_FALSE(composition.HasRecipeComposition(
+            RenderPipelineRecipe::ForwardStandard));
+    }
+
+    TEST(RenderFeatureValidation,
+         DefaultCompositionPreservesRecipeSpecificPassInventory)
+    {
+        ScopedTestLog log;
+        DefaultRenderComposition composition;
+        composition.BeginFeatureRegistration();
+        DefaultRenderPassBundle& passes = composition.GetPassBundle();
+        const auto add = [&composition](std::unique_ptr<IRenderFeature> feature)
+        {
+            EXPECT_EQ(composition.RegisterFeature(std::move(feature)),
+                      RenderFeatureRegistryCode::Success);
+        };
+        add(std::make_unique<LegacyForwardFeatureAdapter>(&passes));
+        add(std::make_unique<AmbientOcclusionFeatureAdapter>(nullptr));
+        add(std::make_unique<ForwardLightingFeatureAdapter>(&passes));
+        add(std::make_unique<ReflectionFeatureAdapter>(&passes, nullptr));
+        add(std::make_unique<VolumetricLightingFeatureAdapter>(nullptr));
+        add(std::make_unique<ForwardSpecialFeatureAdapter>(&passes, nullptr));
+        add(std::make_unique<TranslucencyFeatureAdapter>(&passes, nullptr));
+        add(std::make_unique<PostProcessPipelineFeatureAdapter>(nullptr));
+        add(std::make_unique<DeferredGeometryFeatureAdapter>(&passes, nullptr));
+        add(std::make_unique<DeferredLightingFeatureAdapter>(&passes, nullptr));
+        add(std::make_unique<DeferredForwardSpecialFeatureAdapter>(&passes, nullptr));
+        ASSERT_TRUE(composition.HasRecipeComposition(
+            RenderPipelineRecipe::ForwardStandard));
+        ASSERT_TRUE(composition.HasRecipeComposition(
+            RenderPipelineRecipe::DeferredQuality));
+
+        passes.AddPass(std::make_unique<TestLegacyPass>(
+            "Later", 200, true, true, true), nullptr);
+        passes.AddPass(std::make_unique<TestLegacyPass>(
+            "Unsupported", 75, true, false, false), nullptr);
+        passes.AddPass(std::make_unique<TestLegacyPass>(
+            "Disabled", 50, false, true, false), nullptr);
+        passes.AddPass(std::make_unique<TestLegacyPass>(
+            "First", 100, true, true, true), nullptr);
+
+        RenderGraph graph;
+        RenderCompositionFrameInputs inputs;
+        inputs.pass = MakeValidRecordContext(graph);
+        composition.SetFrameRecordInputs(inputs);
+        auto* const surface =
+            composition.FindFeature<LegacyForwardFeatureAdapter>();
+        surface->Prepare(MakeValidContext());
+        ASSERT_TRUE(surface->ResolveReadiness().IsReadyToExecute());
+        const auto& identity = inputs.pass.identity;
+        const RenderGraphBlackboardProvenance provenance{
+            identity.graphIdentity, identity.graphRecordingGeneration,
+            identity.frameSequence, identity.viewOrdinal, identity.recordEpoch};
+        RenderFeatureGraphBuilder builder(graph, provenance);
+        RenderGraphBlackboard blackboard(provenance);
+        surface->AddPasses(builder, blackboard);
+        ASSERT_TRUE(surface->ResolveReadiness().IsReadyToExecute());
+
+        const auto forward = composition.CollectPassChainSnapshot(
+            RenderPipelineRecipe::ForwardStandard);
+        EXPECT_EQ(forward.registeredPassCount, 4U);
+        EXPECT_EQ(forward.graphPassCount, 2U);
+        EXPECT_EQ(forward.skippedDisabledPassCount, 1U);
+        EXPECT_EQ(forward.skippedUnsupportedPassCount, 1U);
+        EXPECT_EQ(forward.graphPassNames,
+                  (std::vector<std::string>{"First", "Later"}));
+        EXPECT_EQ(forward.unsupportedPassNames,
+                  (std::vector<std::string>{"Unsupported"}));
+        EXPECT_EQ(forward.passStatuses.size(), 4U);
+
+        // Deferred keeps its own geometry inventory. Its declared lighting
+        // node is accounting only; this test has recorded no Deferred work.
+        const auto deferred = composition.CollectPassChainSnapshot(
+            RenderPipelineRecipe::DeferredQuality);
+        EXPECT_EQ(deferred.registeredPassCount, 0U);
+        EXPECT_EQ(deferred.graphPassCount, 1U);
+        EXPECT_EQ(deferred.graphPassNames,
+                  (std::vector<std::string>{"DeferredLightingPass"}));
+        EXPECT_TRUE(deferred.passStatuses.empty());
+        EXPECT_TRUE(deferred.unsupportedPassNames.empty());
+    }
+
+    TEST(RenderFeatureValidation, ShadowClassificationUsesOriginalFirstMatchingIdentity)
+    {
+        RenderDrawPacket query;
+        query.objectId = 101;
+        query.primitiveData = 3;
+        query.submeshIndex = 2;
+        query.pass = RenderPassKind::Shadow;
+        query.geometryKey = {{11, 2}, 2, MeshUploadIndexType::UInt32};
+        query.materialKey = {{21, 4}, RenderMaterialMode::Opaque};
+
+        RenderSceneDrawClassification classification;
+        classification.stats.sceneObjectCount = 5;
+        const auto add = [&classification](const RenderDrawPacket& packet, uint32 index)
+        {
+            RenderSceneDrawClassificationEntry entry;
+            entry.classificationIndex = index;
+            entry.draw.packet = packet;
+            // Shadow lookup does not project the classification through the camera.
+            entry.sceneVisible = false;
+            classification.entries.push_back(entry);
+        };
+
+        RenderDrawPacket variant = query;
+        variant.primitiveData = 1;
+        add(variant, 1);
+        variant = query;
+        variant.objectId = 202;
+        add(variant, 2);
+        variant = query;
+        variant.submeshIndex = 1;
+        add(variant, 3);
+        variant = query;
+        variant.geometryKey.mesh.generation = 3;
+        add(variant, 4);
+        variant = query;
+        variant.materialKey.material.generation = 5;
+        add(variant, 5);
+        variant = query;
+        variant.materialKey.materialMode = RenderMaterialMode::Masked;
+        add(variant, 6);
+
+        variant = query;
+        variant.pass = RenderPassKind::Opaque;
+        variant.geometryKey.indexType = MeshUploadIndexType::UInt16;
+        add(variant, 77);
+        variant.primitiveData = 0;
+        add(variant, 7);
+        add(query, 8);
+
+        const Detail::ShadowClassificationIndex index(classification);
+        const auto first = index.Find(query);
+        EXPECT_EQ(first.classificationIndex, 77u);
+        EXPECT_EQ(first.comparisonCount, 6u);
+
+        variant = query;
+        variant.materialKey.material = {22, 4};
+        const auto missingMaterial = index.Find(variant);
+        EXPECT_EQ(missingMaterial.classificationIndex, RVX_INVALID_INDEX);
+        EXPECT_EQ(missingMaterial.comparisonCount, 7u);
+
+        variant.primitiveData = 2;
+        const auto emptyObject = index.Find(variant);
+        EXPECT_EQ(emptyObject.classificationIndex, RVX_INVALID_INDEX);
+        EXPECT_EQ(emptyObject.comparisonCount, 0u);
+        variant.primitiveData = RVX_INVALID_PRIMITIVE_DATA_INDEX;
+        const auto invalidObject = index.Find(variant);
+        EXPECT_EQ(invalidObject.classificationIndex, RVX_INVALID_INDEX);
+        EXPECT_EQ(invalidObject.comparisonCount, 0u);
+
+        RenderSceneDrawClassification nextFrame;
+        nextFrame.stats.sceneObjectCount = classification.stats.sceneObjectCount;
+        const Detail::ShadowClassificationIndex nextIndex(nextFrame);
+        EXPECT_EQ(nextIndex.Find(query).classificationIndex, RVX_INVALID_INDEX);
+        EXPECT_EQ(index.Find(query).classificationIndex, 77u);
+    }
+
+    TEST(RenderFeatureValidation, ShadowClassificationLimitsComparisonsToCurrentObject)
+    {
+        constexpr uint32 objectCount = 2909;
+        constexpr uint32 submeshCount = 2;
+        constexpr uint64 packetCount = objectCount * submeshCount;
+        RenderSceneDrawClassification classification;
+        classification.stats.sceneObjectCount = objectCount;
+        classification.entries.reserve(packetCount);
+
+        // Separate the two surfaces for each object in the classification.
+        for (uint32 submesh = 0; submesh < submeshCount; ++submesh)
+        {
+            for (uint32 remaining = objectCount; remaining > 0; --remaining)
+            {
+                const uint32 primitive = remaining - 1;
+                RenderSceneDrawClassificationEntry entry;
+                entry.classificationIndex = static_cast<uint32>(classification.entries.size());
+                RenderDrawPacket& packet = entry.draw.packet;
+                packet.objectId = 100 + primitive;
+                packet.primitiveData = primitive;
+                packet.submeshIndex = submesh;
+                packet.geometryKey.mesh = {primitive + 1, 1};
+                packet.materialKey.material = {submesh + 1, 1};
+                classification.entries.push_back(entry);
+            }
+        }
+
+        const Detail::ShadowClassificationIndex index(classification);
+        uint64 indexedComparisons = 0;
+        uint64 fullScanComparisons = 0;
+        for (const RenderSceneDrawClassificationEntry& entry : classification.entries)
+        {
+            const auto result = index.Find(entry.draw.packet);
+            ASSERT_EQ(result.classificationIndex, entry.classificationIndex);
+            indexedComparisons += result.comparisonCount;
+            // Each key is unique, so a scan from the head stops at this entry.
+            fullScanComparisons += static_cast<uint64>(entry.classificationIndex) + 1;
+        }
+        EXPECT_EQ(indexedComparisons, 3u * objectCount);
+        EXPECT_EQ(fullScanComparisons, packetCount * (packetCount + 1) / 2);
+    }
+
+    TEST(RenderFeatureValidation,
+         PreparedSceneDrawsRemainImmutableAcrossLaneUpdatesAndClear)
+    {
+        SceneDrawPreparation owner;
+        const auto first = owner.SetDeferredVisibilityCandidateCount(7);
+        const auto next = owner.SetDeferredVisibilityCandidateCount(9);
+        ASSERT_NE(first.get(), next.get());
+        EXPECT_EQ(first->visibility.diagnostics.gpuDeferredCandidateCount, 7U);
+        EXPECT_EQ(next->visibility.diagnostics.gpuDeferredCandidateCount, 9U);
+        const auto empty = owner.Clear();
+        EXPECT_EQ(empty->visibility.diagnostics.gpuDeferredCandidateCount, 0U);
+        EXPECT_EQ(first->visibility.diagnostics.gpuDeferredCandidateCount, 7U);
+        EXPECT_EQ(next->visibility.diagnostics.gpuDeferredCandidateCount, 9U);
+    }
+
+    TEST(RenderFeatureValidation,
+         FrameSnapshotRetainsPreparedOwnerAfterRendererPreparationIsCleared)
+    {
+        SceneDrawPreparation owner;
+        auto prepared = owner.SetDeferredVisibilityCandidateCount(11);
+        std::weak_ptr<const PreparedSceneDraws> retained = prepared;
+        RenderGraph graph;
+        auto context = MakeValidRecordContext(graph);
+        context.preparedDraws = prepared;
+        RenderPassRecordResults results;
+        auto recording = MakeRenderPassFrameSnapshot(context, results);
+        context.preparedDraws.reset();
+        prepared.reset();
+        static_cast<void>(owner.Clear());
+        ASSERT_FALSE(retained.expired());
+        ASSERT_TRUE(recording->preparedDraws);
+        EXPECT_EQ(recording->preparedDraws->visibility.diagnostics
+                      .gpuDeferredCandidateCount, 11U);
+        recording.reset();
+        EXPECT_TRUE(retained.expired());
+    }
+
+    TEST(RenderFeatureValidation,
+         DefaultCompositionFreezesRecordInputsAndRejectsStaleRecordEpoch)
+    {
+        ScopedTestLog log;
+        DefaultRenderComposition composition;
+        ASSERT_TRUE(composition.EnsureDefaultFeatures(nullptr));
+        auto* const surface =
+            composition.FindFeature<LegacyForwardFeatureAdapter>();
+        ASSERT_NE(surface, nullptr);
+        RenderGraph graph;
+        RenderCompositionFrameInputs inputs;
+        inputs.pass = MakeValidRecordContext(graph);
+        composition.SetFrameRecordInputs(inputs);
+
+        ++inputs.pass.identity.recordEpoch;
+        const RenderFeatureContext context = MakeValidContext();
+        surface->Prepare(context);
+        EXPECT_TRUE(surface->ResolveReadiness().inputsReady);
+
+        composition.SetFrameRecordInputs(inputs);
+        surface->Prepare(context);
+        EXPECT_FALSE(surface->ResolveReadiness().inputsReady);
+    }
+
+    TEST(RenderFeatureValidation,
+         DefaultCompositionDispatchesRegisteredFeatureAndOwnsFrameContext)
+    {
+        DefaultRenderComposition composition;
+        composition.BeginFeatureRegistration();
+        ASSERT_EQ(composition.DeclareImplementedRecipe(
+                      RenderPipelineRecipe::ForwardStandard),
+                  RenderFeatureRegistryCode::Success);
+        auto feature = MakeFeature(MakeDescriptor(90002, "IndependentFeature"));
+        const FakeRenderFeature* const borrowed = feature.get();
+        ASSERT_EQ(composition.RegisterFeature(std::move(feature)),
+                  RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(composition.SealFeatures(), RenderFeatureRegistryCode::Success);
+
+        RenderFeatureContext context = MakeValidContext();
+        const RenderFrameIdentity originalIdentity = context.frameIdentity;
+        ASSERT_TRUE(composition.PrepareFrame(context).Succeeded());
+        ++context.frameIdentity.sceneRevision;
+        EXPECT_EQ(borrowed->GetPrepareCount(), 1U);
+        EXPECT_EQ(borrowed->GetLastContext().frameIdentity, originalIdentity);
+        const RenderExecutionReceipt receipt =
+            composition.CollectExecutionReceipt({});
+        ASSERT_EQ(receipt.features.size(), 1U);
+        EXPECT_EQ(receipt.features.front().featureId, RenderFeatureId{90002});
+        EXPECT_FALSE(receipt.features.front().readiness.executed);
+
+        composition.ResetFeatures();
+        EXPECT_FALSE(composition.HasFeatureRegistry());
+        EXPECT_EQ(composition.PrepareFrame(context).code,
+                  RenderFeatureRegistryCode::RegistryNotSealed);
     }
 
     TEST(RenderFeatureValidation,

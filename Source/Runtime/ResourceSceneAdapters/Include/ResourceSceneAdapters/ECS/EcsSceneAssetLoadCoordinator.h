@@ -248,6 +248,8 @@ namespace RVX::ResourceSceneAdapters
         NeverPublished,
         Failed,
         DeviceLost,
+        /** @brief Render normally stopped with no remaining GPU ownership. */
+        BackendDrained,
     };
 
     struct EcsSceneAssetRetirementToken
@@ -379,6 +381,33 @@ namespace RVX::ResourceSceneAdapters
             std::string_view sourceName) const;
     };
 
+    /** @brief Owner-thread state without the model inventory, mappings or receipts. */
+    struct EcsSceneAssetLoadStateSnapshot
+    {
+        EcsSceneAssetLoadState state = EcsSceneAssetLoadState::Requested;
+        Resource::ResourceLoadRequestId resourceRequestId;
+        uint32 subscriberCount = 0;
+        bool canReuseResidentStatus = false;
+
+        /** Only for owners whose resident inventory and receipts stay immutable until retirement. */
+        [[nodiscard]] static EcsSceneAssetLoadStateSnapshot FromStatus(
+            const EcsSceneAssetLoadStatus& status) noexcept
+        {
+            const auto& request = status.request;
+            return {
+                .state = status.state,
+                .resourceRequestId = request.requestId,
+                .subscriberCount = request.subscriberCount,
+                .canReuseResidentStatus =
+                    status.state == EcsSceneAssetLoadState::FullyResident &&
+                    request.state == Resource::ResourceLoadState::Ready &&
+                    request.requestId.IsValid() && !request.cancellationRequested &&
+                    !request.error.HasError() && request.error.message.empty() &&
+                    status.diagnostic.empty(),
+            };
+        }
+    };
+
     /**
      * @brief Coordinates prepared Model loading and pure ECS adoption on one owner thread.
      *
@@ -409,6 +438,8 @@ namespace RVX::ResourceSceneAdapters
         [[nodiscard]] bool PrepareForHostShutdown() noexcept;
 
         [[nodiscard]] bool IsValid(EcsSceneAssetLoadHandle handle) const;
+        [[nodiscard]] std::optional<EcsSceneAssetLoadStateSnapshot> GetState(
+            EcsSceneAssetLoadHandle handle) const;
         [[nodiscard]] std::optional<EcsSceneAssetLoadStatus> GetStatus(
             EcsSceneAssetLoadHandle handle) const;
         [[nodiscard]] Resource::ResourceLoadRequestId GetResourceRequestId(

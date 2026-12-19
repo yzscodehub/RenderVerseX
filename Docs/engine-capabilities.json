@@ -98,6 +98,7 @@
     "currentContracts": [
       "README.md",
       "Docs/README.md",
+      "Docs/agent-harness.md",
       "Docs/build-truth.md",
       "Docs/engine-capabilities.json",
       "Docs/module-boundaries.json",

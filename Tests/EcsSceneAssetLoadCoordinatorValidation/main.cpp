@@ -574,29 +574,41 @@ TEST(EcsSceneAssetLoadCoordinatorValidation, WorkerCannotMutateAndCancellationBe
     std::string error;
     const auto handle = coordinator.RequestModel({.path = "worker.ecsmodel"}, error);
     ASSERT_TRUE(handle.IsValid()) << error;
+    const auto initial = coordinator.GetState(handle);
+    ASSERT_TRUE(initial.has_value());
+    EXPECT_EQ(initial->state, RVX::ResourceSceneAdapters::EcsSceneAssetLoadState::Requested);
+    EXPECT_EQ(initial->resourceRequestId, coordinator.GetResourceRequestId(handle));
+    EXPECT_FALSE(initial->canReuseResidentStatus);
     bool workerUpdate = true;
     bool workerIsValid = true;
     bool workerHasStatus = true;
+    bool workerHasState = true;
     bool workerHasRequestId = true;
     std::thread worker([&]()
     {
         workerUpdate = coordinator.Update();
         workerIsValid = coordinator.IsValid(handle);
         workerHasStatus = coordinator.GetStatus(handle).has_value();
+        workerHasState = coordinator.GetState(handle).has_value();
         workerHasRequestId = coordinator.GetResourceRequestId(handle).IsValid();
     });
     worker.join();
     EXPECT_FALSE(workerUpdate);
     EXPECT_FALSE(workerIsValid);
     EXPECT_FALSE(workerHasStatus);
+    EXPECT_FALSE(workerHasState);
     EXPECT_FALSE(workerHasRequestId);
     EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
 
     EXPECT_TRUE(coordinator.Cancel(handle));
     EXPECT_TRUE(coordinator.Cancel(handle));
+    ASSERT_TRUE(coordinator.GetState(handle));
+    EXPECT_EQ(coordinator.GetState(handle)->state,
+              RVX::ResourceSceneAdapters::EcsSceneAssetLoadState::Cancelled);
     EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
     EXPECT_TRUE(coordinator.Update());
     EXPECT_FALSE(coordinator.IsValid(handle));
+    EXPECT_FALSE(coordinator.GetState(handle));
 }
 
 TEST(EcsSceneAssetLoadCoordinatorValidation,
@@ -864,6 +876,12 @@ TEST(EcsSceneAssetLoadCoordinatorValidation,
     ASSERT_EQ(fullyResident->state,
               RVX::ResourceSceneAdapters::EcsSceneAssetLoadState::FullyResident);
     ASSERT_TRUE(fullyResident->fullyResidentTextureReceipt.has_value());
+    const auto residentState = coordinator.GetState(handle);
+    ASSERT_TRUE(residentState);
+    EXPECT_EQ(residentState->state, fullyResident->state);
+    EXPECT_EQ(residentState->subscriberCount, fullyResident->request.subscriberCount);
+    EXPECT_EQ(residentState->resourceRequestId, fullyResident->request.requestId);
+    EXPECT_TRUE(residentState->canReuseResidentStatus);
     const auto& receipt = *fullyResident->fullyResidentTextureReceipt;
     EXPECT_EQ(receipt.sourceModelAssetId,
               fullyResident->modelMetadata.sourceModelAssetId);
@@ -881,6 +899,9 @@ TEST(EcsSceneAssetLoadCoordinatorValidation,
     }
 
     ASSERT_TRUE(coordinator.Cancel(handle));
+    const auto retiring = coordinator.GetState(handle);
+    ASSERT_TRUE(retiring);
+    EXPECT_FALSE(retiring->canReuseResidentStatus);
     ASSERT_TRUE(coordinator.Update());
     resources.m_resources.Tick(0.0f);
     ASSERT_TRUE(coordinator.Update());

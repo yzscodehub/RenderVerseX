@@ -183,6 +183,13 @@ namespace RVX::ECS
                 return;
             }
 
+            // Repeated writes to the same row must retain the last other row's
+            // version, even when that row or its fragment is disabled.
+            if (entity != m_lastWriter)
+            {
+                m_lastDifferentWriterVersion = m_writeVersion;
+                m_lastWriter = entity;
+            }
             m_writeVersion = version;
             m_entityWriteVersions[m_sparse[entity.GetIndex()]] = version;
         }
@@ -201,8 +208,7 @@ namespace RVX::ECS
                 return false;
             }
             m_enabled[denseIndex] = next;
-            m_writeVersion = version;
-            m_entityWriteVersions[denseIndex] = version;
+            MarkWritten(entity, version);
             return true;
         }
 
@@ -212,5 +218,7 @@ namespace RVX::ECS
         std::vector<uint64> m_entityWriteVersions;
         std::vector<uint8> m_enabled;
         uint64 m_writeVersion = 0;
+        uint64 m_lastDifferentWriterVersion = 0;
+        EntityHandle m_lastWriter = EntityHandle::Invalid();
     };
 } // namespace RVX::ECS

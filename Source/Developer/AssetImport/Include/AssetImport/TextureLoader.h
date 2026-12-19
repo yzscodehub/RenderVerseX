@@ -73,6 +73,17 @@ namespace RVX::Resource
                                             const Diagnostics::TraceContext& traceContext = {},
                                             const std::string& resourceIdentityBase = {});
 
+        /**
+         * @brief Rebuild sRGB RGBA8 mips with coverage matching the base MASK image.
+         *
+         * Models opt in at cook time. The caller must keep the resulting alpha
+         * bytes uncompressed to retain the selected coverage across mips.
+         */
+        [[nodiscard]] static bool BakeAlphaCoverageMipChain(TextureResource& texture,
+                                                            float alphaCutoff,
+                                                            float baseColorAlpha,
+                                                            std::string& outError);
+
         /** @brief Create one stable logical texture initialized from engine fallback bytes. */
         TextureResource* CreateStreamingPlaceholder(
             TextureReference& ref,

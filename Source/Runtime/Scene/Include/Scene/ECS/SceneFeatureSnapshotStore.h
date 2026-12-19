@@ -43,6 +43,9 @@ namespace RVX::SceneECS
         uint32 particleCount = 0;
         uint32 waterCount = 0;
         uint32 terrainCount = 0;
+        uint32 landscapeCount = 0;
+        uint32 vegetationCount = 0;
+        uint32 riversCount = 0;
     };
 
     /**
@@ -92,6 +95,15 @@ namespace RVX::SceneECS
         [[nodiscard]] bool PublishTerrain(const ECS::EntityRef& source,
                                           TerrainRenderSnapshotItem state,
                                           uint64 payloadRevision = 0);
+        [[nodiscard]] bool PublishLandscape(const ECS::EntityRef& source,
+                                          LandscapeRenderSnapshotItem state,
+                                          uint64 payloadRevision = 0);
+        [[nodiscard]] bool PublishVegetation(const ECS::EntityRef& source,
+                                          VegetationRenderSnapshotItem state,
+                                          uint64 payloadRevision = 0);
+        [[nodiscard]] bool PublishRiver(const ECS::EntityRef& source,
+                                          RiverRenderSnapshotItem state,
+                                          uint64 payloadRevision = 0);
 
         /** @brief Publish an already-versioned value; invalid or stale headers fail closed. */
         [[nodiscard]] bool PublishParticleChannel(
@@ -114,6 +126,8 @@ namespace RVX::SceneECS
         [[nodiscard]] bool RemoveParticle(const SceneFeatureSnapshotSource& source);
         [[nodiscard]] bool RemoveWater(const SceneFeatureSnapshotSource& source);
         [[nodiscard]] bool RemoveTerrain(const SceneFeatureSnapshotSource& source);
+        [[nodiscard]] bool RemoveNature(const SceneFeatureSnapshotSource& source);
+        [[nodiscard]] bool ContainsNature(ECS::EntityHandle entity) const;
         [[nodiscard]] bool Remove(const SceneFeatureSnapshotSource& source);
         void Clear();
 
@@ -141,5 +155,11 @@ namespace RVX::SceneECS
             m_water;
         std::unordered_map<ECS::EntityHandle, TerrainRenderSnapshotItem>
             m_terrain;
+        std::unordered_map<ECS::EntityHandle, LandscapeRenderSnapshotItem>
+            m_landscape;
+        std::unordered_map<ECS::EntityHandle, VegetationRenderSnapshotItem>
+            m_vegetation;
+        std::unordered_map<ECS::EntityHandle, RiverRenderSnapshotItem>
+            m_rivers;
     };
 } // namespace RVX::SceneECS

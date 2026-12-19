@@ -3,6 +3,81 @@
   "schemaVersion": 1,
   "samples": [
     {
+      "id":"bistro-showcase", "domain":"rendering", "intent":"demonstration",
+      "defaultRecipe":"deferred", "defaultQualityProfile":"high",
+      "requiredCapabilities":[], "optionalCapabilities":[], "allowedFallbacks":[],
+      "cookedAssetIds":["bistro-v1","courtyard-environment-v1"],
+      "fixedTime":{"numerator":1,"denominator":60,"deterministicSeed":2612},
+      "cameraBookmarks":[
+        {"id":"hero","position":[-21.4,2.14,17.30],"target":[-7.8,1.95,9.15],
+          "verticalFieldOfViewDegrees":39.4,"nearPlane":0.05,"farPlane":220,"exposure":1},
+        {"id":"street","position":[-12.63,1.71,21.66],"target":[-12.63,1.71,20.66],
+          "verticalFieldOfViewDegrees":40.10704566,"nearPlane":0.01,"farPlane":220,"exposure":1},
+        {"id":"overview","position":[-20,2.8,16],"target":[-8,2,9],
+          "verticalFieldOfViewDegrees":45,"nearPlane":0.05,"farPlane":220,"exposure":1},
+        {"id":"interior","position":[-11,1.92,8.91],"target":[-2.26,1.59,11.11],
+          "verticalFieldOfViewDegrees":50,"nearPlane":0.05,"farPlane":220,"exposure":1}
+      ],
+      "captureTicks":[24,120,420,620], "visualContractVersion":2,
+      "roiMetricPolicy":{"regionsOfInterest":[],"metrics":[]}, "deterministicQualification":false
+    },
+    {
+      "id":"authored-living-room", "domain":"rendering", "intent":"demonstration",
+      "defaultRecipe":"deferred", "defaultQualityProfile":"high",
+      "requiredCapabilities":[], "optionalCapabilities":[], "allowedFallbacks":[],
+      "cookedAssetIds":["grey-white-room-v1","grey-white-room-environment-v1"],
+      "fixedTime":{"numerator":1,"denominator":60,"deterministicSeed":2603},
+      "cameraBookmarks":[{"id":"hero",
+        "position":[5.105184435355126,0.7310657523726809,-2.317890597614662],
+        "target":[4.1433924878234265,0.8054727679047771,-2.0544141362318897],
+        "verticalFieldOfViewDegrees":58.715508,"nearPlane":0.01,"farPlane":100,"exposure":1}],
+      "captureTicks":[120,360],"visualContractVersion":1,
+      "roiMetricPolicy":{"regionsOfInterest":[],"metrics":[]},"deterministicQualification":false
+    },
+    {
+      "id":"roadside-station", "domain":"rendering", "intent":"demonstration",
+      "defaultRecipe":"deferred", "defaultQualityProfile":"high",
+      "requiredCapabilities":[], "optionalCapabilities":[], "allowedFallbacks":[],
+      "cookedAssetIds":["courtyard-porsche-v1","courtyard-environment-v1","roadside-station-v1",
+        "workshop-tool-cart-cooked-v1","workshop-metal-tool-chest-cooked-v1","workshop-old-tyre-cooked-v1",
+        "workshop-industrial-wall-lamp-cooked-v1","workshop-shelf-01-cooked-v1","workshop-metal-toolbox-cooked-v1",
+        "service-bay-bench-v1"],
+      "fixedTime":{"numerator":1,"denominator":60,"deterministicSeed":2611},
+      "cameraBookmarks":[
+        {"id":"hero","position":[-3.40,1.06,4.42],"target":[0,0.70,0.05],"verticalFieldOfViewDegrees":31,"nearPlane":0.05,"farPlane":100,"exposure":1},
+        {"id":"bay","position":[-2.40,1.43,4.32],"target":[-0.10,0.73,-0.12],"verticalFieldOfViewDegrees":32,"nearPlane":0.05,"farPlane":100,"exposure":1},
+        {"id":"detail","position":[2.06,1.03,2.95],"target":[0.08,0.63,1.15],"verticalFieldOfViewDegrees":29,"nearPlane":0.05,"farPlane":100,"exposure":1},
+        {"id":"play","position":[6,1.65,11],"target":[6,1.65,0],"verticalFieldOfViewDegrees":64,"nearPlane":0.05,"farPlane":100,"exposure":1},
+        {"id":"walkthrough","position":[6,1.65,11],"target":[6,1.65,0],"verticalFieldOfViewDegrees":64,"nearPlane":0.05,"farPlane":100,"exposure":1}
+      ],
+      "captureTicks":[120,360,480,900],"visualContractVersion":2,
+      "roiMetricPolicy":{"regionsOfInterest":[],"metrics":[]},"deterministicQualification":false
+    },
+    {
+      "id": "rainfall-gorge",
+      "domain": "rendering",
+      "intent": "demonstration",
+      "defaultRecipe": "deferred",
+      "defaultQualityProfile": "high",
+      "requiredCapabilities": [],
+      "optionalCapabilities": [],
+      "allowedFallbacks": [],
+      "cookedAssetIds": ["rainfall-gorge-v1","rainfall-gorge-environment-v1"],
+      "fixedTime": {"numerator":1,"denominator":60,"deterministicSeed":2713},
+      "cameraBookmarks": [
+        {"id":"hero","position":[-6.72,2.79,14.5],"target":[9.8,1.72,-9.8],"verticalFieldOfViewDegrees":46,"nearPlane":0.07,"farPlane":400,"exposure":1},
+        {"id":"shore","position":[-2.8,1.89,10.2],"target":[5,1.13,2.5],"verticalFieldOfViewDegrees":44,"nearPlane":0.05,"farPlane":400,"exposure":1},
+        {"id":"forest","position":[-17,3.65,1],"target":[-6.6,2.8,-14],"verticalFieldOfViewDegrees":54,"nearPlane":0.07,"farPlane":400,"exposure":1},
+        {"id":"cascade","position":[4.65,2.65,-11.55],"target":[10,1.97,-20.91],"verticalFieldOfViewDegrees":42,"nearPlane":0.05,"farPlane":400,"exposure":1},
+        {"id":"vista","position":[-18.7,21.5,12.8],"target":[7.5,4,-23],"verticalFieldOfViewDegrees":53,"nearPlane":0.1,"farPlane":450,"exposure":1},
+        {"id":"walkthrough","position":[-12.2,4.15,18],"target":[7,1.85,-12],"verticalFieldOfViewDegrees":50,"nearPlane":0.07,"farPlane":400,"exposure":1}
+      ],
+      "captureTicks": [24,120,360,480,600,900,1800,3600],
+      "visualContractVersion": 1,
+      "roiMetricPolicy": {"regionsOfInterest":[],"metrics":[]},
+      "deterministicQualification": false
+    },
+    {
       "id": "animation-character",
       "domain": "animation",
       "intent": "regression",
@@ -138,6 +213,15 @@
           "id": "hero",
           "position": [0.0, 2.0, 6.0],
           "target": [0.0, 0.0, 0.0],
+          "verticalFieldOfViewDegrees": 45.0,
+          "nearPlane": 0.05,
+          "farPlane": 10000.0,
+          "exposure": 1.0
+        },
+        {
+          "id": "benchmark",
+          "position": [10.0, 9.0, 15.0],
+          "target": [0.0, 0.45, 0.0],
           "verticalFieldOfViewDegrees": 45.0,
           "nearPlane": 0.05,
           "farPlane": 10000.0,
@@ -1186,7 +1270,11 @@
       "intent": "stress",
       "defaultRecipe": "forward-plus",
       "defaultQualityProfile": "low",
-      "requiredCapabilities": [],
+      "requiredCapabilities": [
+        "RENDER.CAPABILITY.RETAINED_SCENE_WORK",
+        "RENDER.CAPABILITY.GPU_SCENE_DELTA",
+        "RENDER.CAPABILITY.INCREMENTAL_EXTRACTION"
+      ],
       "optionalCapabilities": [],
       "allowedFallbacks": [],
       "cookedAssetIds": [
@@ -1205,6 +1293,33 @@
           "verticalFieldOfViewDegrees": 45.0,
           "nearPlane": 0.05,
           "farPlane": 100000.0,
+          "exposure": 1.0
+        },
+        {
+          "id": "benchmark-pr",
+          "position": [41.0, 58.0, 67.0],
+          "target": [0.0, 0.0, 0.0],
+          "verticalFieldOfViewDegrees": 50.0,
+          "nearPlane": 0.05,
+          "farPlane": 5000.0,
+          "exposure": 1.0
+        },
+        {
+          "id": "benchmark-nightly",
+          "position": [128.0, 181.0, 208.0],
+          "target": [0.0, 0.0, 0.0],
+          "verticalFieldOfViewDegrees": 50.0,
+          "nearPlane": 0.05,
+          "farPlane": 5000.0,
+          "exposure": 1.0
+        },
+        {
+          "id": "benchmark-qualification",
+          "position": [403.0, 571.0, 657.0],
+          "target": [0.0, 0.0, 0.0],
+          "verticalFieldOfViewDegrees": 50.0,
+          "nearPlane": 0.05,
+          "farPlane": 5000.0,
           "exposure": 1.0
         }
       ],

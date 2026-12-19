@@ -75,6 +75,14 @@ RVXTransmissionFootprintVSOutput VSMain(uint vertexId : SV_VertexID)
 float4 PSMain(RVXTransmissionFootprintVSOutput input) : SV_Target0
 {
     const uint2 pixel = uint2(input.position.xy);
+    if (pixel.x == 10u)
+    {
+        return float4(
+            RVXTransmissionMissAlpha(1.0, 1.0, 0.04, 0.0),
+            RVXTransmissionMissAlpha(0.5, 0.75, 0.05, 0.0),
+            RVXTransmissionMissAlpha(0.5, 1.0, 0.04, 0.001),
+            RVXTransmissionMissAlpha(0.75, 0.1, 0.7, 0.0));
+    }
     if (pixel.x >= 2u)
     {
         const float2 clearUV = float2(0.8f, 0.2f);
@@ -206,7 +214,7 @@ float4 PSMain(RVXTransmissionFootprintVSOutput input) : SV_Target0
         constexpr float32 tailMipSentinelDepth = 0.07f;
         constexpr uint32 rowAlignment = 256u;
         constexpr uint64 placementAlignment = 512u;
-        constexpr uint32 outputWidth = 10u;
+        constexpr uint32 outputWidth = 11u;
         constexpr uint32 outputHeight = 1u;
         constexpr uint32 outputRowPitch = 256u;
         constexpr RHIClearColor outputClear{0.0f, 0.0f, 0.0f, 0.0f};
@@ -577,7 +585,7 @@ float4 PSMain(RVXTransmissionFootprintVSOutput input) : SV_Target0
         EXPECT_NEAR(primary[3], expectedTrilinear, 1.0e-6f);
         EXPECT_NEAR(skinny[0], expectedSkinnyOnly, 1.0e-6f);
         EXPECT_NEAR(skinny[1], expectedSkinnyTail, 1.0e-6f);
-        for (uint32 pixel = 2; pixel < outputWidth; ++pixel)
+        for (uint32 pixel = 2; pixel < 10; ++pixel)
         {
             SCOPED_TRACE("guarded pixel case " + std::to_string(pixel));
             const bool accepted = pixel != 4 && pixel != 6 && pixel != 8;
@@ -586,6 +594,10 @@ float4 PSMain(RVXTransmissionFootprintVSOutput input) : SV_Target0
             EXPECT_NEAR(pixels[pixel * 4 + 2], accepted ? 0.2f : 0.0f, 1.0e-6f);
             EXPECT_FLOAT_EQ(pixels[pixel * 4 + 3], 1.0f);
         }
+        EXPECT_NEAR(pixels[40], 0.04f, 1.e-6f);
+        EXPECT_NEAR(pixels[41], 0.15f, 1.e-6f);
+        EXPECT_FLOAT_EQ(pixels[42], 0.5f);
+        EXPECT_FLOAT_EQ(pixels[43], 0.75f);
         readback->Unmap();
 
         const RHINativeValidationDiagnostics validation = device->GetNativeValidationDiagnostics();

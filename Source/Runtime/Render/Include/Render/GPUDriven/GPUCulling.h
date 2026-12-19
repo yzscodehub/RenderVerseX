@@ -321,6 +321,7 @@ namespace RVX
     private:
         friend class GPUCulling;
         friend class PipelineCache;
+        friend struct GPUSceneRasterSnapshotTestAccess;
 
         RHIBufferRef m_candidates;
         RHIBufferRef m_primitives;
@@ -849,6 +850,7 @@ namespace RVX
                 uint32 firstIndex = 0;
                 int32 vertexOffset = 0;
                 bool materialParameterSlotConsumed = false;
+                uint32 rasterOrdinal = RVX_INVALID_INDEX;
             };
 
             GPUCullingRecordingIdentity identity{};
@@ -879,6 +881,10 @@ namespace RVX
             std::vector<uint32> expectedDrawCounts;
             std::vector<IndirectDrawIndexedCommand> expectedIndirectCommands;
             std::vector<DrawGroupTopology> drawGroups;
+            /** Explicit Tier1 only. Submission ordinal to physical group index. */
+            std::vector<uint32> rasterSubmissionOrder;
+            uint32 recordedRasterGroups = 0;
+            bool rasterOrderRejected = false;
             GPUCullingQualificationInputPlan inputPlan{};
             /**
              * Identity at each frozen active-row index. When collection
@@ -983,6 +989,11 @@ namespace RVX
             std::span<const uint64> fixedRasterMaterialKeysByGroup,
             std::span<const uint64> parameterTableRasterMaterialKeysBySlot,
             const RenderResourceRegistry& resourceRegistry);
+        [[nodiscard]] bool RecordTierOneRasterGroup(
+            const GPUCullingRecordingIdentity& identity, uint32 groupIndex,
+            const RHIIndexedIndirectExecutionDesc& execution, uint64 fixedMaterialKey,
+            std::span<const uint64> tableKeys, const RenderResourceRegistry& registry,
+            RenderPassKind pass);
         [[nodiscard]] bool BuildGPUSceneQualificationReference(
             const Mat4& viewMatrix,
             const Mat4& projectionMatrix);
@@ -1091,7 +1102,9 @@ namespace RVX
         std::vector<GPUCullingActiveRow> m_canonicalActiveRows;
         std::vector<GPUCullingStableInstanceKey> m_canonicalKeys;
         std::vector<uint64> m_canonicalSourceRevisions;
-        std::vector<uint64> m_canonicalLastSeenEpoch;
+        // Collection scratch indexed by a verified canonical row. Never
+        // used as evidence of committed payloads, versions or GPU residency.
+        std::vector<uint64> m_collectedRowEpoch;
         std::vector<uint32> m_liveCanonicalRows;
         std::vector<uint32> m_liveRowPositions;
         // Position of each canonical row in m_rowsByObjectId[objectId].  This
@@ -1105,9 +1118,7 @@ namespace RVX
         std::priority_queue<uint32,
                             std::vector<uint32>,
                             std::greater<uint32>> m_freeCanonicalRows;
-        std::unordered_map<GPUCullingStableInstanceKey,
-                           uint32,
-                           StableKeyHasher> m_collectedInputByKey;
+        std::unordered_set<GPUCullingStableInstanceKey, StableKeyHasher> m_collectedNewKeys;
         std::unordered_set<uint64> m_changedObjectIds;
         std::unordered_set<uint64> m_removedObjectIds;
         std::vector<GPUCullingStableInstanceKey> m_collectedKeys;
@@ -1126,7 +1137,7 @@ namespace RVX
         std::vector<uint32> m_candidateDirtyRowsScratch;
         std::vector<uint32> m_activeRowDirtyRowsScratch;
         std::vector<DirtyRange> m_dirtyRangeScratch;
-        uint64 m_collectionEpoch = 0;
+        uint64 m_collectionEpoch = 1; // Zero is the unoccupied row marker.
         uint64 m_collectedSceneRevision = 0;
         bool m_fullCanonicalMutation = true;
         int32 m_stableRowPreparationFailureCountdown = -1;
@@ -1232,10 +1243,33 @@ namespace RVX
         }
         [[nodiscard]] const GPUCulling& GetCulling() const noexcept { return m_culling; }
         [[nodiscard]] GPUCulling& GetCulling() noexcept { return m_culling; }
+        [[nodiscard]] bool HasTierOneRasterCapture() const noexcept
+        {
+            const auto& capture = m_culling.m_gpuSceneQualificationCapture;
+            return capture.referencePrepared && capture.capturedTier == GPUDrivenTier::IndirectGrouped;
+        }
+        /** Append a successfully recorded count-buffer call from this graph seal. */
+        [[nodiscard]] bool RecordTierOneRasterGroup(
+            const GPUCullingRecordingIdentity& identity, uint32 groupIndex,
+            const RHIIndexedIndirectExecutionDesc& execution, uint64 fixedMaterialKey,
+            std::span<const uint64> tableKeys, const RenderResourceRegistry& registry)
+        {
+            return m_culling.RecordTierOneRasterGroup(
+                identity, groupIndex, execution, fixedMaterialKey, tableKeys, registry,
+                RenderPassKind::Opaque);
+        }
+        /** Depth has no material table. Its sealed geometry determines the semantic identity. */
+        [[nodiscard]] bool RecordTierOneDepthRasterGroup(
+            const GPUCullingRecordingIdentity& identity, uint32 groupIndex,
+            const RHIIndexedIndirectExecutionDesc& execution, const RenderResourceRegistry& registry)
+        {
+            return m_culling.RecordTierOneRasterGroup(
+                identity, groupIndex, execution, 0, {}, registry, RenderPassKind::Depth);
+        }
         /**
-         * @brief Finalize post-resolution Tier1 transcript evidence without
-         * touching canonical/GPU culling state. A non-armed recording is a
-         * successful no-op.
+         * @brief Resolve only material semantics. This does not establish any
+         * raster submission or draw ordering, which must be recorded separately.
+         * A non-armed recording is a successful no-op.
          */
         [[nodiscard]] bool FinalizeTierOneRasterSemanticEvidence(
             std::span<const uint64> fixedRasterMaterialKeysByGroup,
@@ -1255,7 +1289,12 @@ namespace RVX
          */
         [[nodiscard]] uint64 GetCopiedCpuPayloadBytes() const noexcept
         {
-            return static_cast<uint64>(m_culling.m_instances.size()) *
+            const auto& plan = m_culling.m_gpuSceneQualificationInputPlan;
+            return static_cast<uint64>(plan.expectedGPUInputIdentityHashes.size() +
+                                       plan.expectedDirectVisibleIdentityHashes.size() +
+                                       m_culling.m_gpuSceneQualificationObservedInputIdentityHashes.size()) *
+                       sizeof(uint64) +
+                static_cast<uint64>(m_culling.m_instances.size()) *
                        sizeof(GPUInstanceData) +
                 static_cast<uint64>(m_culling.m_gpuSceneCandidates.size()) *
                        sizeof(GPUSceneCullingCandidate) +
@@ -1271,7 +1310,7 @@ namespace RVX
                        sizeof(GPUCullingStableInstanceKey) +
                 static_cast<uint64>(m_culling.m_canonicalSourceRevisions.size()) *
                        sizeof(uint64) +
-                static_cast<uint64>(m_culling.m_canonicalLastSeenEpoch.size()) *
+                static_cast<uint64>(m_culling.m_collectedRowEpoch.size()) *
                        sizeof(uint64) +
                 static_cast<uint64>(m_culling.m_liveCanonicalRows.size()) *
                        sizeof(uint32) +

@@ -138,6 +138,8 @@ namespace
             hash, stats.frameInputs.previousViewProjectionValid ? 1u : 0u);
         Diagnostics::MixContentHashValue(
             hash, stats.frameInputs.resetTemporalHistory ? 1u : 0u);
+        if (stats.frameInputs.stationaryRasterCoverage)
+            Diagnostics::MixContentHashValue(hash, 0x5354415449434141ULL);
         MixTextureHandleFingerprint(hash, stats.frameInputs.sceneColor);
         MixTextureMetadataFingerprint(
             hash, stats.frameInputs.sceneColorMetadata);

@@ -57,10 +57,10 @@ namespace RVX
         void MarkAllLost() noexcept;
 
         /**
-         * @brief Move every completed source-bound sample into @p outSamples.
+         * @brief Move every source-bound sample and readback failure into @p outSamples.
          *
          * The operation is all-or-nothing and never waits. `false` means no
-         * complete sample is available; callers must not infer timing from a
+         * outcome is available; callers must not infer timing from a
          * latest diagnostic snapshot in that case.
          */
         bool ConsumeCompletedSamples(
@@ -109,9 +109,6 @@ namespace RVX
         uint32 m_timestampValidBits = 0;
         bool m_enabled = false;
         RenderGpuFrameTimingDiagnostics m_diagnostics;
-        std::array<RenderGpuFrameTimingSample,
-                   RVX_RENDER_GPU_FRAME_TIMING_SAMPLE_QUEUE_CAPACITY>
-            m_completedSamples{};
-        uint32 m_completedSampleCount = 0;
+        RenderGpuFrameTimingSampleBatch m_completed{};
     };
 } // namespace RVX

@@ -37,7 +37,7 @@ namespace RVX
         void Resize(uint32_t width, uint32_t height);
 
         /// Present the current frame
-        void Present();
+        RHIPresentResult Present();
 
         /// Get the underlying swap chain
         RHISwapChain* GetSwapChain() const { return m_swapChain; }

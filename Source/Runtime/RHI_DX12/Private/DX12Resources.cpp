@@ -2,7 +2,13 @@
 #include "DX12Device.h"
 #include "RHI/RHITexture.h"
 
+#ifdef RVX_USE_D3D12MA
+#define D3D12MA_D3D12_HEADERS_ALREADY_INCLUDED
+#include <D3D12MemAlloc.h>
+#endif
+
 #include <limits>
+#include <utility>
 
 namespace RVX
 {
@@ -14,6 +20,39 @@ namespace RVX
         {
             return (size + 255ull) & ~255ull;
         }
+
+#ifdef RVX_USE_D3D12MA
+        HRESULT CreateManagedResource(
+            D3D12MA::Allocator& allocator,
+            D3D12_HEAP_TYPE heapType,
+            const D3D12_RESOURCE_DESC& resourceDesc,
+            D3D12_RESOURCE_STATES initialState,
+            const D3D12_CLEAR_VALUE* clearValue,
+            ComPtr<IUnknown>& allocatorOwner,
+            ComPtr<IUnknown>& allocationOwner,
+            ComPtr<ID3D12Resource>& resource)
+        {
+            D3D12MA::ALLOCATION_DESC desc = {};
+            desc.HeapType = heapType;
+            ComPtr<D3D12MA::Allocation> allocation;
+            ComPtr<ID3D12Resource> nativeResource;
+            const HRESULT result = allocator.CreateResource(
+                &desc, &resourceDesc, initialState, clearValue,
+                allocation.GetAddressOf(), IID_PPV_ARGS(nativeResource.GetAddressOf()));
+            if (FAILED(result))
+            {
+                return result;
+            }
+            if (!allocation || !nativeResource)
+            {
+                return E_FAIL;
+            }
+            allocatorOwner = static_cast<IUnknown*>(&allocator);
+            allocationOwner.Attach(allocation.Detach());
+            resource = std::move(nativeResource);
+            return result;
+        }
+#endif
 
         bool IsTexture2DArrayViewRequired(const RHITexture& texture)
         {
@@ -109,19 +148,12 @@ namespace RVX
             initialState = D3D12_RESOURCE_STATE_COPY_DEST;
         }
 
+        HRESULT result;
         #ifdef RVX_USE_D3D12MA
-        if (device->GetMemoryAllocator())
+        if (auto* allocator = static_cast<D3D12MA::Allocator*>(device->GetMemoryAllocator()))
         {
-            D3D12MA::ALLOCATION_DESC allocDesc = {};
-            allocDesc.HeapType = heapType;
-
-            DX12_CHECK(device->GetMemoryAllocator()->CreateResource(
-                &allocDesc,
-                &resourceDesc,
-                initialState,
-                nullptr,
-                &m_allocation,
-                IID_PPV_ARGS(&m_resource)));
+            result = CreateManagedResource(*allocator, heapType, resourceDesc,
+                initialState, nullptr, m_allocatorOwner, m_allocationOwner, m_resource);
         }
         else
         #endif
@@ -131,13 +163,21 @@ namespace RVX
             heapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
             heapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
 
-            DX12_CHECK(d3dDevice->CreateCommittedResource(
+            result = d3dDevice->CreateCommittedResource(
                 &heapProps,
                 D3D12_HEAP_FLAG_NONE,
                 &resourceDesc,
                 initialState,
                 nullptr,
-                IID_PPV_ARGS(&m_resource)));
+                IID_PPV_ARGS(&m_resource));
+        }
+        if (FAILED(result) || !m_resource)
+        {
+            RVX_RHI_ERROR("DX12 buffer creation failed ({} bytes): HRESULT = 0x{:08X}",
+                          desc.size, static_cast<uint32>(result));
+            m_resource.Reset();
+            static_cast<void>(m_device->QueryRuntimeStatus());
+            return;
         }
 
         if (desc.debugName)
@@ -722,19 +762,13 @@ namespace RVX
         const D3D12_CLEAR_VALUE* pClearValue =
             BuildDX12OptimizedClearValue(desc, m_dxgiFormat, clearValue);
 
+        HRESULT result;
         #ifdef RVX_USE_D3D12MA
-        if (device->GetMemoryAllocator())
+        if (auto* allocator = static_cast<D3D12MA::Allocator*>(device->GetMemoryAllocator()))
         {
-            D3D12MA::ALLOCATION_DESC allocDesc = {};
-            allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-
-            DX12_CHECK(device->GetMemoryAllocator()->CreateResource(
-                &allocDesc,
-                &resourceDesc,
-                initialState,
-                pClearValue,
-                &m_allocation,
-                IID_PPV_ARGS(&m_resource)));
+            result = CreateManagedResource(*allocator, D3D12_HEAP_TYPE_DEFAULT,
+                resourceDesc, initialState, pClearValue,
+                m_allocatorOwner, m_allocationOwner, m_resource);
         }
         else
         #endif
@@ -742,13 +776,21 @@ namespace RVX
             D3D12_HEAP_PROPERTIES heapProps = {};
             heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-            DX12_CHECK(d3dDevice->CreateCommittedResource(
+            result = d3dDevice->CreateCommittedResource(
                 &heapProps,
                 D3D12_HEAP_FLAG_NONE,
                 &resourceDesc,
                 initialState,
                 pClearValue,
-                IID_PPV_ARGS(&m_resource)));
+                IID_PPV_ARGS(&m_resource));
+        }
+        if (FAILED(result) || !m_resource)
+        {
+            RVX_RHI_ERROR("DX12 texture creation failed ({}x{}): HRESULT = 0x{:08X}",
+                          desc.width, desc.height, static_cast<uint32>(result));
+            m_resource.Reset();
+            static_cast<void>(device->QueryRuntimeStatus());
+            return;
         }
 
         if (desc.debugName)
@@ -1079,7 +1121,7 @@ namespace RVX
             }
         };
 
-        D3D12_SAMPLER_DESC samplerDesc = {};
+        D3D12_SAMPLER_DESC& samplerDesc = m_nativeDesc;
         samplerDesc.Filter = toD3D12Filter(desc.minFilter, desc.magFilter, desc.mipFilter, desc.anisotropyEnable);
         samplerDesc.AddressU = toD3D12AddressMode(desc.addressU);
         samplerDesc.AddressV = toD3D12AddressMode(desc.addressV);
@@ -1201,6 +1243,10 @@ namespace RVX
     RHIBufferRef CreateDX12Buffer(DX12Device* device, const RHIBufferDesc& desc)
     {
         auto buffer = Ref<DX12Buffer>(new DX12Buffer(device, desc));
+        if (!buffer->GetResource())
+        {
+            return nullptr;
+        }
         if (!buffer->AreRequiredViewsValid())
         {
             RVX_RHI_ERROR("DX12: Failed to create required buffer descriptors");
@@ -1211,13 +1257,24 @@ namespace RVX
 
     RHITextureRef CreateDX12Texture(DX12Device* device, const RHITextureDesc& desc)
     {
+        if (IsCompressedFormat(desc.format) && (desc.width % 4 != 0 || desc.height % 4 != 0))
+        {
+            RVX_RHI_ERROR("DX12: rejected unaligned BC base extent {}x{} for texture '{}' before native allocation",
+                          desc.width, desc.height, desc.debugName ? desc.debugName : "<unnamed>");
+            return nullptr;
+        }
         if (!IsRHIOptimizedClearValueCompatible(desc))
         {
             RVX_RHI_ERROR("DX12: texture '{}' has an incompatible optimized clear value",
                           desc.debugName ? desc.debugName : "<unnamed>");
             return nullptr;
         }
-        return Ref<DX12Texture>(new DX12Texture(device, desc));
+        auto texture = Ref<DX12Texture>(new DX12Texture(device, desc));
+        if (!texture->GetResource())
+        {
+            return nullptr;
+        }
+        return texture;
     }
 
     RHITextureRef CreateDX12TextureFromResource(DX12Device* device, ComPtr<ID3D12Resource> resource, const RHITextureDesc& desc)

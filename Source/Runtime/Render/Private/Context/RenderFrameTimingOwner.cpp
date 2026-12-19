@@ -149,8 +149,14 @@ namespace RVX
         }
 
         const uint32 firstQuery = frameIndex * 2u;
-        graphicsContext.ResetQueries(m_queryPool.Get(), firstQuery, 2u);
-        graphicsContext.WriteTimestamp(m_queryPool.Get(), firstQuery);
+        if (!graphicsContext.TryResetQueries(m_queryPool.Get(), firstQuery, 2u) ||
+            !graphicsContext.TryWriteTimestamp(m_queryPool.Get(), firstQuery))
+        {
+            ++m_diagnostics.droppedSampleCount;
+            SetUnavailable("Graphics prelude rejected a timestamp command.");
+            ClearSlot(slot);
+            return;
+        }
         slot.state = SlotState::Recording;
     }
 
@@ -171,9 +177,15 @@ namespace RVX
         }
 
         const uint32 firstQuery = frameIndex * 2u;
-        graphicsContext.WriteTimestamp(m_queryPool.Get(), firstQuery + 1u);
-        graphicsContext.ResolveQueries(m_queryPool.Get(), firstQuery, 2u,
-                                      slot.readbackBuffer.Get(), 0u);
+        if (!graphicsContext.TryWriteTimestamp(m_queryPool.Get(), firstQuery + 1u) ||
+            !graphicsContext.TryResolveQueries(m_queryPool.Get(), firstQuery, 2u,
+                                               slot.readbackBuffer.Get(), 0u))
+        {
+            ++m_diagnostics.droppedSampleCount;
+            SetUnavailable("Graphics terminal gateway rejected a timestamp command.");
+            ClearSlot(slot);
+            return;
+        }
         slot.state = SlotState::AwaitingSubmission;
     }
 
@@ -261,19 +273,19 @@ namespace RVX
             return;
         }
 
-        if (!slot.readbackBuffer)
-        {
-            ++m_diagnostics.droppedSampleCount;
-            SetUnavailable("The completed Graphics frame-timing sample lost its readback buffer.");
-            ClearSlot(slot);
-            return;
-        }
-
-        const auto* timestamps = static_cast<const uint64*>(slot.readbackBuffer->Map());
+        const auto* timestamps = slot.readbackBuffer
+            ? static_cast<const uint64*>(slot.readbackBuffer->Map()) : nullptr;
         if (timestamps == nullptr)
         {
             ++m_diagnostics.droppedSampleCount;
-            SetUnavailable("Mapping the completed Graphics frame-timing readback buffer failed.");
+            SetUnavailable(slot.readbackBuffer
+                ? "Mapping the completed Graphics frame-timing readback buffer failed."
+                : "The completed Graphics frame-timing sample lost its readback buffer.");
+            if (slot.sourceBound)
+            {
+                m_completed.failures[m_completed.failureCount++] =
+                    {slot.sourceFrameSequence, slot.submittedPoint.value};
+            }
             ClearSlot(slot);
             return;
         }
@@ -346,19 +358,9 @@ namespace RVX
     bool RenderFrameTimingOwner::ConsumeCompletedSamples(
         RenderGpuFrameTimingSampleBatch& outSamples) noexcept
     {
-        outSamples = {};
-        if (m_completedSampleCount == 0)
-        {
-            return false;
-        }
-
-        outSamples.count = m_completedSampleCount;
-        for (uint32 index = 0; index < m_completedSampleCount; ++index)
-        {
-            outSamples.samples[index] = m_completedSamples[index];
-        }
+        outSamples = m_completed;
         ClearCompletedSamples();
-        return true;
+        return outSamples.count != 0 || outSamples.failureCount != 0;
     }
 
     void RenderFrameTimingOwner::SetUnavailable(const char* reason) noexcept
@@ -432,7 +434,7 @@ namespace RVX
 
     bool RenderFrameTimingOwner::HasCompletedSampleQueueCapacity() const noexcept
     {
-        return m_completedSampleCount < m_completedSamples.size();
+        return m_completed.count + m_completed.failureCount < m_completed.samples.size();
     }
 
     void RenderFrameTimingOwner::EnqueueCompletedSample(
@@ -445,22 +447,21 @@ namespace RVX
         // Completion values are monotonic per Graphics timeline. Preserve that
         // order even when a polling pass discovers several frame slots out of
         // ring-index order.
-        uint32 insertionIndex = m_completedSampleCount;
+        uint32 insertionIndex = m_completed.count;
         while (insertionIndex > 0 &&
                sample.completionValue <
-                   m_completedSamples[insertionIndex - 1u].completionValue)
+                   m_completed.samples[insertionIndex - 1u].completionValue)
         {
-            m_completedSamples[insertionIndex] =
-                m_completedSamples[insertionIndex - 1u];
+            m_completed.samples[insertionIndex] =
+                m_completed.samples[insertionIndex - 1u];
             --insertionIndex;
         }
-        m_completedSamples[insertionIndex] = sample;
-        ++m_completedSampleCount;
+        m_completed.samples[insertionIndex] = sample;
+        ++m_completed.count;
     }
 
     void RenderFrameTimingOwner::ClearCompletedSamples() noexcept
     {
-        m_completedSamples = {};
-        m_completedSampleCount = 0;
+        m_completed = {};
     }
 } // namespace RVX

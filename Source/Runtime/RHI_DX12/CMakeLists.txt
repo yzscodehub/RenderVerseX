@@ -37,14 +37,25 @@ target_link_libraries(RVX_RHI_DX12 PRIVATE
     dxguid
 )
 
-# D3D12 Memory Allocator
-if(TARGET unofficial::D3D12MemoryAllocator)
-    target_link_libraries(RVX_RHI_DX12 PRIVATE unofficial::D3D12MemoryAllocator)
-    target_compile_definitions(RVX_RHI_DX12 PRIVATE RVX_USE_D3D12MA=1)
-elseif(TARGET D3D12MemoryAllocator)
-    # Compatibility with environments that export a non-namespaced target.
-    target_link_libraries(RVX_RHI_DX12 PRIVATE D3D12MemoryAllocator)
-    target_compile_definitions(RVX_RHI_DX12 PRIVATE RVX_USE_D3D12MA=1)
+if(RVX_DX12_USE_D3D12MA)
+    set(rvx_d3d12ma_target "")
+    if(TARGET GPUOpen::D3D12MemoryAllocator)
+        set(rvx_d3d12ma_target GPUOpen::D3D12MemoryAllocator)
+    elseif(TARGET unofficial::D3D12MemoryAllocator)
+        set(rvx_d3d12ma_target unofficial::D3D12MemoryAllocator)
+    elseif(TARGET D3D12MemoryAllocator)
+        set(rvx_d3d12ma_target D3D12MemoryAllocator)
+    endif()
+    if(rvx_d3d12ma_target)
+        target_link_libraries(RVX_RHI_DX12 PRIVATE ${rvx_d3d12ma_target})
+        set_property(TARGET RVX_RHI_DX12 PROPERTY RVX_DX12_ALLOCATOR_TARGET "${rvx_d3d12ma_target}")
+        target_compile_definitions(RVX_RHI_DX12 PRIVATE RVX_USE_D3D12MA=1)
+        message(STATUS "DX12 resource allocator: ${rvx_d3d12ma_target}")
+    else()
+        message(STATUS "DX12 resource allocator: committed (D3D12MA package unavailable)")
+    endif()
+else()
+    message(STATUS "DX12 resource allocator: committed (RVX_DX12_USE_D3D12MA=OFF)")
 endif()
 
 add_library(RVX::RHI_DX12 ALIAS RVX_RHI_DX12)

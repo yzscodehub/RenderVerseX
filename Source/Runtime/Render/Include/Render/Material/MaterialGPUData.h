@@ -8,8 +8,9 @@
  * matching the HLSL cbuffer in DefaultLit.hlsl.
  */
 
-#include "Core/Types.h"
 #include "Core/MathTypes.h"
+#include "Core/Types.h"
+#include "RHI/RHIDefinitions.h"
 
 #include <array>
 #include <cstddef>
@@ -101,12 +102,34 @@ namespace RVX
      */
     inline constexpr uint32 RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT = 13;
 
+    /** Matches the sample decoding in NormalMapEncoding.hlsli. */
+    enum class MaterialNormalMapEncoding : uint32
+    {
+        RGBUnorm = 0,
+        XYUnorm = 1,
+        XYSnorm = 2,
+    };
+
+    [[nodiscard]] inline constexpr MaterialNormalMapEncoding
+    GetMaterialNormalMapEncoding(RHIFormat format) noexcept
+    {
+        switch (format)
+        {
+            case RHIFormat::BC5_UNORM:
+                return MaterialNormalMapEncoding::XYUnorm;
+            case RHIFormat::BC5_SNORM:
+                return MaterialNormalMapEncoding::XYSnorm;
+            default:
+                return MaterialNormalMapEncoding::RGBUnorm;
+        }
+    }
+
     /** @brief Packed affine UV transform for one fixed material texture slot. */
     struct MaterialGPUUVTransform
     {
         /** xy = scale, zw = offset. */
         Vec4 scaleOffset = {1.0f, 1.0f, 0.0f, 0.0f};
-        /** xy = cos/sin(rotation), z = UV set (0 or 1), w reserved. */
+        /** xy = cos/sin(rotation), z = UV set. Normal slots use w for encoding. */
         Vec4 rotationUVSet = {1.0f, 0.0f, 0.0f, 0.0f};
     };
 

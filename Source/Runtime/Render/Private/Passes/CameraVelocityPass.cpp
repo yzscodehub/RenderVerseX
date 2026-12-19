@@ -8,7 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <span>
 
 namespace RVX
 {
@@ -161,23 +161,12 @@ namespace RVX
         }
 
         [[nodiscard]] bool CreateAndUploadRecordConstants(GraphPassData& data,
+                                                            PipelineCache& pipelines,
                                                             uint32 width,
                                                             uint32 height)
         {
             if (data.device == nullptr || !data.results ||
                 data.results->identity != data.identity)
-            {
-                return false;
-            }
-
-            RHIBufferDesc bufferDesc;
-            bufferDesc.size = AlignCameraVelocityConstantBufferSize(
-                sizeof(CameraVelocityGPUConstants));
-            bufferDesc.usage = RHIBufferUsage::Constant;
-            bufferDesc.memoryType = RHIMemoryType::Upload;
-            bufferDesc.debugName = "CameraVelocityRecordConstants";
-            data.constantBuffer = data.device->CreateBuffer(bufferDesc);
-            if (!data.constantBuffer)
             {
                 return false;
             }
@@ -202,13 +191,9 @@ namespace RVX
                 data.depthClearValue,
                 1.0e-6f);
 
-            void* const mapped = data.constantBuffer->Map();
-            if (mapped == nullptr)
-            {
-                return false;
-            }
-            std::memcpy(mapped, &constants, sizeof(constants));
-            if (!data.constantBuffer->CommitMappedWrite())
+            data.constantBuffer = pipelines.CreateRecordingConstants(
+                "CameraVelocityRecordConstants", std::as_bytes(std::span{&constants, 1}));
+            if (!data.constantBuffer)
             {
                 return false;
             }
@@ -217,7 +202,8 @@ namespace RVX
         }
 
         [[nodiscard]] bool PrepareRecording(GraphPassData& data,
-                                            RenderGraphBuilder& builder)
+                                            RenderGraphBuilder& builder,
+                                            PipelineCache* pipelines)
         {
             ResetStatsForIdentity(data);
             if (!data.contextValid || !data.results ||
@@ -253,8 +239,8 @@ namespace RVX
             RHISamplerDesc samplerDesc = RHISamplerDesc::PointClamp();
             samplerDesc.debugName = "CameraVelocityRecordPointClampSampler";
             data.sampler = data.device->CreateSampler(samplerDesc);
-            if (!data.sampler || !CreateAndUploadRecordConstants(
-                                    data, velocityDesc->width, velocityDesc->height) ||
+            if (!data.sampler || !pipelines || !CreateAndUploadRecordConstants(
+                                    data, *pipelines, velocityDesc->width, velocityDesc->height) ||
                 !RetainRecordingResources(builder, data))
             {
                 return false;
@@ -565,6 +551,7 @@ namespace RVX
              requestedEnabled,
              supported,
              device,
+             pipelineCache,
              pipeline,
              descriptorSetLayout,
              depthClearValue,
@@ -582,7 +569,7 @@ namespace RVX
                 data.depthClearValue = depthClearValue;
                 data.results = resultOwnershipValid ? results : nullptr;
                 ResetStatsForIdentity(data);
-                if (!PrepareRecording(data, builder) && data.results &&
+                if (!PrepareRecording(data, builder, pipelineCache) && data.results &&
                     data.results->identity == data.identity)
                 {
                     data.depthHandle = {};

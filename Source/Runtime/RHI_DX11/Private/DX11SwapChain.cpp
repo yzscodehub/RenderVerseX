@@ -284,8 +284,13 @@ namespace RVX
         return nullptr;
     }
 
-    void DX11SwapChain::Present()
+    RHIPresentResult DX11SwapChain::Present()
     {
+        if (!m_swapChain)
+        {
+            return RHIPresentResult::Failed;
+        }
+
         UINT syncInterval = m_vsyncEnabled ? 1 : 0;
         UINT presentFlags = 0;
 
@@ -296,7 +301,11 @@ namespace RVX
             presentFlags = DXGI_PRESENT_ALLOW_TEARING;
         }
 
-        HRESULT hr = m_swapChain->Present(syncInterval, presentFlags);
+        const HRESULT hr = m_swapChain->Present(syncInterval, presentFlags);
+        if (hr == DXGI_STATUS_OCCLUDED)
+        {
+            return RHIPresentResult::NotPresented;
+        }
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         {
@@ -305,22 +314,23 @@ namespace RVX
                 hr,
                 RHIDeviceFaultOperation::Present,
                 "DX11 present reported a removed or reset device");
-            return;
+            return RHIPresentResult::Failed;
         }
 
-        if (FAILED(hr))
+        if (hr != S_OK)
         {
             RVX_RHI_ERROR("SwapChain present failed: {}", HRESULTToString(hr));
             m_device->ReportRuntimeFailure(
                 hr,
                 RHIDeviceFaultOperation::Present,
                 "DX11 present failed terminally");
-            return;
+            return RHIPresentResult::Failed;
         }
 
         // Note: For DX11 FLIP model, we always access buffer 0 via GetBuffer(0).
         // The buffer rotation is handled internally by DXGI.
         // m_currentBackBuffer is not used externally (GetCurrentBackBufferIndex always returns 0).
+        return RHIPresentResult::Presented;
     }
 
 } // namespace RVX

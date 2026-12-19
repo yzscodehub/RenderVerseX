@@ -5,6 +5,7 @@
 #include "Render/GPUDriven/GPUCulling.h"
 #include "Render/GPUDriven/GPUDrivenDiagnostics.h"
 #include "Render/GPUDriven/GPUDrivenPolicy.h"
+#include "Render/Policy/RenderFramePlanCompiler.h"
 #include "Render/Renderer/RenderDrawPacket.h"
 #include "Render/Renderer/RenderDrawItem.h"
 #include "Render/Renderer/RenderScene.h"
@@ -12,6 +13,7 @@
 #include "Render/Submission/RenderSubmissionStrategy.h"
 #include "Render/Visibility/RenderVisibility.h"
 #include "RenderContracts/RenderFrameTypes.h"
+#include "Renderer/FramePolicyCompiler.h"
 #include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderSubmissionResourceBatch.h"
@@ -41,6 +43,36 @@ namespace RVX
 {
     struct GPUCullingQualificationTestAccess
     {
+        static size_t NewKeyCount(const GPUCulling& culling)
+        {
+            return culling.m_collectedNewKeys.size();
+        }
+
+        static uint32 ResidentRow(const GPUCulling& culling, GPUCullingStableInstanceKey key)
+        {
+            const auto found = culling.m_canonicalRowByKey.find(key);
+            return found == culling.m_canonicalRowByKey.end() ? RVX_INVALID_INDEX : found->second;
+        }
+
+        static uint32 Collect(GPUCulling& culling, GPUCullingStableInstanceKey key,
+                              const GPUInstanceData& instance, uint64 revision = 1u)
+        {
+            return culling.AddInstanceWithStableKey(instance, key, revision);
+        }
+
+        static void SwapCanonicalKeys(GPUCulling& culling, uint32 a, uint32 b)
+        {
+            std::swap(culling.m_canonicalKeys.at(a), culling.m_canonicalKeys.at(b));
+        }
+
+        static void ForceNextCollectionWrap(GPUCulling& culling)
+        {
+            culling.m_collectionEpoch = std::numeric_limits<uint64>::max();
+            // A row last seen at epoch one in the preceding cycle must not
+            // look admitted in the first collection of the new cycle.
+            std::fill(culling.m_collectedRowEpoch.begin(), culling.m_collectedRowEpoch.end(), 1u);
+        }
+
         static bool ConfigureInputCoverage(
             GPUCulling& culling,
             std::span<const uint64> expectedIdentities,
@@ -96,13 +128,6 @@ namespace RVX
             }
             return true;
         }
-
-        /**
-         * @brief Supplies test readback with the same post-binding production
-         * semantic finalizer used by OpaquePass.
-         */
-        static bool FinalizeTierOneEvidenceForExpectedReadback(
-            GPUCulling& culling);
 
         static std::vector<uint64> GetCapturedRasterSemanticIdentities(
             const GPUCulling& culling)
@@ -182,18 +207,6 @@ namespace RVX
             {
                 return false;
             }
-            // Synthetic readback still uses the production finalizer. It
-            // cannot bless an unfinalized capture by flipping diagnostic
-            // state directly.
-            if (capture.capturedTier == GPUDrivenTier::IndirectGrouped &&
-                !capture.rasterSemanticEvidenceFinalized)
-            {
-                if (!FinalizeTierOneEvidenceForExpectedReadback(culling))
-                {
-                    return false;
-                }
-            }
-
             void* visibility = capture.visibilityReadback->Map();
             void* visibleRows = capture.visibleRowsReadback->Map();
             void* drawCounts = capture.drawCountsReadback->Map();
@@ -319,6 +332,13 @@ namespace RVX
             return true;
         }
 
+        static void InvalidateFirstSubmissionOrdinal(GPUCulling& culling)
+        {
+            auto& groups = culling.m_gpuSceneQualificationCapture.drawGroups;
+            ASSERT_FALSE(groups.empty());
+            groups.front().rasterOrdinal = RVX_INVALID_INDEX;
+        }
+
         static bool CorruptFirstIndirectArgument(GPUCulling& culling,
                                                  uint32 fieldIndex)
         {
@@ -407,6 +427,7 @@ namespace
     struct BufferLifetimeState
     {
         uint32 destroyedCount = 0;
+        uint32 destroyedRasterReadbacks = 0;
     };
 
     class FakeBuffer final : public RHIBuffer
@@ -426,6 +447,8 @@ namespace
             if (m_lifetimeState)
             {
                 ++m_lifetimeState->destroyedCount;
+                if (m_debugName == "GPUCulling.GPUSceneQualificationRasterInstanceReadback")
+                    ++m_lifetimeState->destroyedRasterReadbacks;
             }
         }
 
@@ -1408,58 +1431,35 @@ namespace
     }
 } // namespace
 
-bool RVX::GPUCullingQualificationTestAccess::
-    FinalizeTierOneEvidenceForExpectedReadback(GPUCulling& culling)
+namespace
 {
-    GPUCulling::GPUSceneQualificationCapture& capture =
-        culling.m_gpuSceneQualificationCapture;
-    if (capture.capturedTier != GPUDrivenTier::IndirectGrouped ||
-        capture.rasterSemanticEvidenceFinalized)
+    constexpr RenderResourceHandle kTierOneTestMesh{801u, 1u};
+
+    void BeginTierOneTestGroup(GPUCulling& culling)
     {
-        return capture.capturedTier != GPUDrivenTier::IndirectGrouped ||
-            capture.rasterSemanticEvidenceFinalized;
-    }
-    if (!capture.referencePrepared || capture.drawGroups.empty() ||
-        capture.drawGroups.size() != capture.drawGroupCount ||
-        capture.cpuActiveInstances.size() != capture.activeRowCount ||
-        capture.cpuActiveRasterSemanticIdentities.size() !=
-            capture.activeRowCount)
-    {
-        return false;
+        RenderDrawGroupKey key;
+        key.pass = RenderPassKind::Opaque;
+        key.geometry.mesh = kTierOneTestMesh;
+        key.indexCount = 36;
+        key.firstIndex = 7;
+        key.vertexOffset = -2;
+        EXPECT_EQ(0u, culling.BeginDrawGroup(801, 0, MaterialPipelineVariant::Opaque,
+                                            kTierOneTestMesh, {}, key));
     }
 
-    // Generic Tier1 unit fixtures do not own an Opaque material binding. Give
-    // their frozen topology a real, ready mesh and use a nonzero resolved-key
-    // surrogate so the production combiner remains the only code that can
-    // finalize diagnostic evidence.
-    RasterSemanticRegistry registry;
-    const RenderResourceHandle mesh{801u, 1u};
-    if (!registry.AddReadyMesh(mesh, AssetId{0xE001u}))
+    bool SubmitTierOneTestGroup(GPUCullingRecordedState& recorded,
+                                FakeCommandContext& context,
+                                const GPUCullingRecordingIdentity& identity,
+                                uint64 materialKey)
     {
-        return false;
+        RasterSemanticRegistry registry;
+        if (!registry.AddReadyMesh(kTierOneTestMesh, AssetId{0xE001u}))
+            return false;
+        const auto submission = recorded.GetCulling().BuildIndexedIndirectGroupSubmission(0);
+        return RecordIndexedIndirectSubmission(context, submission).recorded &&
+            recorded.RecordTierOneRasterGroup(identity, 0, submission.execution,
+                                               materialKey, {}, registry.GetRegistry());
     }
-    std::vector<uint64> fixedKeys(capture.drawGroupCount, 0);
-    for (uint32 groupIndex = 0; groupIndex < capture.drawGroupCount;
-         ++groupIndex)
-    {
-        capture.drawGroups[groupIndex].mesh = mesh;
-        capture.drawGroups[groupIndex].materialParameterSlotConsumed = false;
-        fixedKeys[groupIndex] = 0xE1000000ull + groupIndex;
-        for (uint32 activeIndex = 0; activeIndex < capture.activeRowCount;
-             ++activeIndex)
-        {
-            if (capture.cpuActiveInstances[activeIndex].drawGroupIndex ==
-                    groupIndex &&
-                capture.cpuActiveRasterSemanticIdentities[activeIndex] != 0)
-            {
-                fixedKeys[groupIndex] =
-                    capture.cpuActiveRasterSemanticIdentities[activeIndex];
-                break;
-            }
-        }
-    }
-    return culling.FinalizeTierOneRasterSemanticEvidence(
-        fixedKeys, {}, registry.GetRegistry());
 }
 
 class GPUDrivenValidationFixture : public ::testing::Test
@@ -3078,6 +3078,7 @@ TEST_F(GPUDrivenValidationFixture,
     const std::array<uint64, 1> firstSemantic{{0xA001u}};
     culling.BeginFrame();
     ASSERT_EQ(0u, culling.AddInstance(instance));
+    EXPECT_EQ(1u, RVX::GPUCullingQualificationTestAccess::NewKeyCount(culling));
     culling.EndFrame();
     ASSERT_TRUE(RVX::GPUCullingQualificationTestAccess::
         SetCollectedRasterSemanticIdentities(culling, firstSemantic));
@@ -3094,6 +3095,7 @@ TEST_F(GPUDrivenValidationFixture,
     const std::array<uint64, 1> secondSemantic{{0xA002u}};
     culling.BeginFrame();
     ASSERT_EQ(0u, culling.AddInstance(instance));
+    EXPECT_EQ(0u, RVX::GPUCullingQualificationTestAccess::NewKeyCount(culling));
     culling.EndFrame();
     ASSERT_TRUE(RVX::GPUCullingQualificationTestAccess::
         SetCollectedRasterSemanticIdentities(culling, secondSemantic));
@@ -3120,8 +3122,10 @@ TEST_F(GPUDrivenValidationFixture,
         GPUCulling captureCulling(&Tests::GetDeterministicShaderProgramProvider());
         captureCulling.Initialize(&captureDevice, config);
         captureCulling.BeginFrame();
+        BeginTierOneTestGroup(captureCulling);
         EXPECT_EQ(0u, captureCulling.AddInstance(
             MakeInstance(Vec3(0.0f, 0.0f, -5.0f), 1.0f, 36u)));
+        captureCulling.EndDrawGroup();
         captureCulling.EndFrame();
         const std::array<uint64, 1> semantic{{semanticIdentity}};
         EXPECT_TRUE(RVX::GPUCullingQualificationTestAccess::
@@ -3141,6 +3145,8 @@ TEST_F(GPUDrivenValidationFixture,
         }
         FakeCommandContext context;
         recorded->Cull(context, TestView(), TestProjection());
+        EXPECT_TRUE(SubmitTierOneTestGroup(*recorded, context,
+            GPUCullingRecordingIdentity{902u, semanticIdentity, 3u, 0u, 3u}, semanticIdentity));
         EXPECT_TRUE(RVX::GPUCullingQualificationTestAccess::WriteExpectedReadback(
             recorded->GetCulling()));
         GPUCompletionToken completion;
@@ -5129,8 +5135,17 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererWiresMeshDrawPacketsBeforeTypedP
     const std::filesystem::path root = FindWorkspaceRoot();
     ASSERT_FALSE(root.empty());
 
+    const std::string ownerHeader = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" /
+        "GPUDrivenFrameOwner.h");
+    const std::string ownerSource = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" /
+        "GPUDrivenFrameOwner.cpp");
     const std::string header =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "Renderer" / "SceneRenderer.h");
+    const std::string typesHeader = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "Renderer" /
+        "SceneRendererTypes.h");
     const std::string source =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" / "SceneRenderer.cpp");
     const std::string featureCompositionSource =
@@ -5173,15 +5188,15 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererWiresMeshDrawPacketsBeforeTypedP
     ASSERT_FALSE(transparentSource.empty());
 
     EXPECT_NE(header.find("SceneGPUDrivenCullingStats"), std::string::npos);
-    EXPECT_NE(header.find("graphPassAdded"), std::string::npos);
-    EXPECT_NE(header.find("graphPassRecorded"), std::string::npos);
-    EXPECT_NE(header.find("gpuExecutionRecorded"), std::string::npos);
-    EXPECT_NE(header.find("graphInputDrawItemCount"), std::string::npos);
-    EXPECT_NE(header.find("opaqueIndirectRequested"), std::string::npos);
-    EXPECT_NE(header.find("opaqueGpuDrivenIndirectDrawCount"), std::string::npos);
-    EXPECT_NE(header.find("opaqueGpuDrivenIndirectSubmittedDrawUpperBound"),
+    EXPECT_NE(typesHeader.find("graphPassAdded"), std::string::npos);
+    EXPECT_NE(typesHeader.find("graphPassRecorded"), std::string::npos);
+    EXPECT_NE(typesHeader.find("gpuExecutionRecorded"), std::string::npos);
+    EXPECT_NE(typesHeader.find("graphInputDrawItemCount"), std::string::npos);
+    EXPECT_NE(typesHeader.find("opaqueIndirectRequested"), std::string::npos);
+    EXPECT_NE(typesHeader.find("opaqueGpuDrivenIndirectDrawCount"), std::string::npos);
+    EXPECT_NE(typesHeader.find("opaqueGpuDrivenIndirectSubmittedDrawUpperBound"),
               std::string::npos);
-    EXPECT_NE(header.find("opaqueGpuDrivenExecutedDrawCountAvailable"),
+    EXPECT_NE(typesHeader.find("opaqueGpuDrivenExecutedDrawCountAvailable"),
               std::string::npos);
     EXPECT_NE(header.find("SetGPUDrivenCullingMode"), std::string::npos);
     EXPECT_NE(header.find("const SceneGPUDrivenCullingStats& GetGPUDrivenCullingStats() const"),
@@ -5189,7 +5204,8 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererWiresMeshDrawPacketsBeforeTypedP
     EXPECT_NE(header.find("void AddGPUDrivenCullingPass("), std::string::npos);
     EXPECT_NE(header.find("void PrepareGPUDrivenGraphCullInputs()"), std::string::npos);
     EXPECT_NE(header.find("void BuildGPUDrivenVisibilityInputs()"), std::string::npos);
-    EXPECT_NE(header.find("void PrepareMeshPassPackets()"), std::string::npos);
+    const std::string preparationHeader = ReadTextFile(root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" / "SceneDrawPreparation.h");
+    EXPECT_NE(preparationHeader.find("static void PrepareMeshPassPackets("), std::string::npos);
     EXPECT_NE(header.find("void CompileRenderFramePlan()"), std::string::npos);
     EXPECT_NE(header.find("RenderPolicyDiagnostics m_renderPolicyDiagnostics"),
               std::string::npos);
@@ -5198,14 +5214,27 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererWiresMeshDrawPacketsBeforeTypedP
 
     const size_t buildDrawLists = source.find("void SceneRenderer::BuildMaterialDrawLists()");
     ASSERT_NE(buildDrawLists, std::string::npos);
-    const size_t prepareMeshDefinition =
-        source.find("void SceneRenderer::PrepareMeshPassPackets()", buildDrawLists);
-    ASSERT_NE(prepareMeshDefinition, std::string::npos);
+    const size_t clearPreparedDefinition =
+        source.find("void SceneRenderer::ClearPreparedDrawState()", buildDrawLists);
+    ASSERT_NE(clearPreparedDefinition, std::string::npos);
     const std::string buildMaterialSegment =
-        source.substr(buildDrawLists, prepareMeshDefinition - buildDrawLists);
-    const size_t prepareMeshPasses = buildMaterialSegment.find("PrepareMeshPassPackets();");
+        source.substr(buildDrawLists, clearPreparedDefinition - buildDrawLists);
+    EXPECT_NE(buildMaterialSegment.find("m_sceneDrawPreparation->Prepare(input)"),
+              std::string::npos);
+    const std::string preparationSource = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" /
+        "SceneDrawPreparation.cpp");
+    const size_t prepareMeshDefinition = preparationSource.find(
+        "void SceneDrawPreparation::PrepareMeshPassPackets(");
+    ASSERT_NE(prepareMeshDefinition, std::string::npos);
+    const size_t buildPreparationDefinition = preparationSource.find(
+        "void SceneDrawPreparation::Build(");
+    ASSERT_NE(buildPreparationDefinition, std::string::npos);
+    const size_t prepareMeshPasses = preparationSource.find(
+        "PrepareMeshPassPackets(input, state);", buildPreparationDefinition);
     ASSERT_NE(prepareMeshPasses, std::string::npos);
-    EXPECT_LT(prepareMeshPasses, prepareMeshDefinition - buildDrawLists);
+    EXPECT_LT(buildPreparationDefinition, prepareMeshPasses);
+    EXPECT_LT(prepareMeshPasses, prepareMeshDefinition);
     EXPECT_EQ(buildMaterialSegment.find("BuildGPUDrivenVisibilityInputs();"), std::string::npos);
     EXPECT_EQ(buildMaterialSegment.find("FindCompositionPass<ObjectVelocityPass>()->SetRenderScene"), std::string::npos);
     EXPECT_EQ(buildMaterialSegment.find("FindCompositionPass<ObjectVelocityPass>()->SetRenderTargets"), std::string::npos);
@@ -5294,41 +5323,54 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererWiresMeshDrawPacketsBeforeTypedP
     EXPECT_EQ(source.find("ApplyGPUDrivenCullingToDrawList"), std::string::npos);
     EXPECT_EQ(source.find("m_gpuCulling->CullCpuFallback"), std::string::npos);
     EXPECT_EQ(source.find("getSourceDrawItem"), std::string::npos);
-    EXPECT_NE(source.find("reference.sourcePacketIndex"), std::string::npos);
-    EXPECT_NE(source.find("m_renderCandidates.Find(pass, sourcePacketIndex)"),
+    EXPECT_NE(ownerSource.find("reference.sourcePacketIndex"), std::string::npos);
+    EXPECT_NE(ownerSource.find("prepared.candidates.Find(pass, sourcePacketIndex)"),
               std::string::npos);
-    EXPECT_NE(header.find("m_depthGPUCulling"), std::string::npos);
-    EXPECT_NE(header.find("m_opaqueGPUCulling"), std::string::npos);
-    EXPECT_NE(source.find("gpuCullingFrameSlotCount"), std::string::npos);
-    EXPECT_NE(source.find("frameSynchronizer->GetFrameCount()"),
-              std::string::npos);
-    const size_t depthSlotSelection = source.find(
+    EXPECT_NE(ownerHeader.find("m_depthGPUCulling"), std::string::npos);
+    EXPECT_NE(ownerHeader.find("m_opaqueGPUCulling"), std::string::npos);
+    EXPECT_NE(source.find("m_gpuDrivenFrameOwner->InitializeLanes("), std::string::npos);
+    EXPECT_NE(source.find("m_gpuDrivenFrameOwner->ShutdownLanes()"), std::string::npos);
+    EXPECT_EQ(source.find("m_gpuDrivenFrameOwner->m_confirmedGPUDrivenTier = "), std::string::npos);
+    EXPECT_NE(source.find("frameSynchronizer->GetFrameCount()"), std::string::npos);
+    EXPECT_NE(source.find("m_shaderProgramProvider.get(), frameSlotCount)"), std::string::npos);
+    const auto depthSlots = ownerSource.find("frameSlotCount);", ownerSource.find("m_depthGPUCulling->Initialize("));
+    const auto opaqueInit = ownerSource.find("m_opaqueGPUCulling->Initialize(");
+    ASSERT_NE(std::string::npos, opaqueInit);
+    EXPECT_LT(depthSlots, opaqueInit);
+    EXPECT_NE(ownerSource.find("frameSlotCount);", opaqueInit), std::string::npos);
+    const size_t depthSlotSelection = ownerSource.find(
         "m_depthGPUCulling->SetFrameSlot(frameSlot)");
-    const size_t opaqueSlotSelection = source.find(
+    const size_t opaqueSlotSelection = ownerSource.find(
         "m_opaqueGPUCulling->SetFrameSlot(frameSlot)");
     ASSERT_NE(std::string::npos, depthSlotSelection);
     ASSERT_NE(std::string::npos, opaqueSlotSelection);
-    const size_t firstGpuBeginFrame = source.find("owner->BeginFrame(");
+    const size_t firstGpuBeginFrame = ownerSource.find("owner->BeginFrame(");
     ASSERT_NE(std::string::npos, firstGpuBeginFrame);
     EXPECT_LT(depthSlotSelection, firstGpuBeginFrame);
     EXPECT_LT(opaqueSlotSelection, firstGpuBeginFrame);
     EXPECT_EQ(std::string::npos,
-              source.find("owner->BeginFrame(", firstGpuBeginFrame + 1));
-    const size_t planValidation = source.find(
+              ownerSource.find("owner->BeginFrame(", firstGpuBeginFrame + 1));
+    const size_t planValidation = ownerSource.find(
         "ValidatePlannedGPUDrivenPacketRange(*framePlan");
     ASSERT_NE(std::string::npos, planValidation);
     EXPECT_LT(planValidation, firstGpuBeginFrame);
     EXPECT_NE(source.find("PrepareGPUDrivenGraphCullInputs();"), std::string::npos);
-    EXPECT_NE(source.find("m_meshPassPreparation.depth"), std::string::npos);
-    EXPECT_NE(source.find("m_meshPassPreparation.opaque"), std::string::npos);
-    EXPECT_NE(source.find("for (const RenderDrawGroupRange& group : stream.groups)"),
+    EXPECT_NE(source.find("m_preparedSceneDraws->GetMeshPassPreparation().depth"), std::string::npos);
+    EXPECT_NE(source.find("m_preparedSceneDraws->GetMeshPassPreparation().opaque"), std::string::npos);
+    EXPECT_NE(ownerSource.find("for (const RenderDrawGroupRange& group : stream.groups)"),
               std::string::npos);
-    EXPECT_EQ(source.find("std::find_if(drawGroups.begin(), drawGroups.end()"),
+    EXPECT_EQ(ownerSource.find("std::find_if(drawGroups.begin(), drawGroups.end()"),
               std::string::npos);
-    EXPECT_NE(source.find("owner->BeginDrawGroup("), std::string::npos);
-    EXPECT_NE(source.find("key.geometry.mesh"), std::string::npos);
-    EXPECT_NE(source.find("leaderPacket.materialKey.material"), std::string::npos);
-    EXPECT_NE(source.find("key.pipeline.materialVariant"), std::string::npos);
+    EXPECT_NE(ownerSource.find("owner->BeginDrawGroup("), std::string::npos);
+    EXPECT_NE(ownerSource.find("key.geometry.mesh"), std::string::npos);
+    EXPECT_NE(ownerSource.find("leaderPacket.materialKey.material"), std::string::npos);
+    const auto policyHeader = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" / "FramePolicyCompiler.h");
+    EXPECT_NE(source.find("FramePolicyCompiler::ProbeOpaquePipelines("), std::string::npos);
+    EXPECT_NE(source.find("GetGPUDrivenPipelineForVariant("), std::string::npos);
+    EXPECT_NE(policyHeader.find("const auto& pipeline = group.key.pipeline"), std::string::npos);
+    EXPECT_NE(policyHeader.find("pipeline.materialVariant, pipeline.cullMode, pipeline.reverseWinding"),
+              std::string::npos);
 
     const std::string opaqueHeader =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "Passes" / "OpaquePass.h");
@@ -5342,14 +5384,22 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererWiresMeshDrawPacketsBeforeTypedP
 
     const size_t buildGraph = source.find("void SceneRenderer::BuildRenderGraph()");
     ASSERT_NE(buildGraph, std::string::npos);
+    const size_t attachPreparedDraws = source.find(
+        "passRecordContext.preparedDraws = m_preparedSceneDraws;", buildGraph);
+    const size_t freezeFrameSnapshot = source.find(
+        "passRecordContext.frameSnapshot = MakeRenderPassFrameSnapshot(", buildGraph);
+    ASSERT_NE(attachPreparedDraws, std::string::npos);
+    ASSERT_NE(freezeFrameSnapshot, std::string::npos);
+    EXPECT_LT(attachPreparedDraws, freezeFrameSnapshot);
+
     const size_t cullGraphCall = source.find(
         "AddGPUDrivenCullingPass(passRecordContext.identity);", buildGraph);
     const size_t setFeatureRecordContext = source.find(
-        "FindCompositionFeature<LegacyForwardFeatureAdapter>()->SetRecordContext(passRecordContext);", buildGraph);
+        "m_defaultRenderComposition->SetFrameRecordInputs(std::move(compositionInputs));", buildGraph);
     const size_t featureAddPasses = source.find(
-        "GetRenderFeatureRegistry()->AddPasses(featureGraphBuilder, blackboard);", buildGraph);
+        "m_defaultRenderComposition->AddPasses(featureGraphBuilder, blackboard);", buildGraph);
     const size_t passRegistryLoop = featureAdapterSource.find(
-        "m_passBundle->GetRegistry().GetPasses()");
+        "std::as_const(*m_passBundle).GetRegistry().GetPasses()");
     ASSERT_NE(cullGraphCall, std::string::npos);
     ASSERT_NE(setFeatureRecordContext, std::string::npos);
     ASSERT_NE(featureAddPasses, std::string::npos);
@@ -5360,7 +5410,7 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererWiresMeshDrawPacketsBeforeTypedP
         "builder.AddLegacyPass(*pass, passContext)", passRegistryLoop);
     ASSERT_NE(typedPassRecord, std::string::npos);
     EXPECT_LT(passRegistryLoop, typedPassRecord);
-    EXPECT_NE(defaultCompositionSource.find("SetupDefaultRenderFeatures"),
+    EXPECT_NE(defaultCompositionSource.find("DefaultRenderComposition::InitializeDefaultFeatures"),
               std::string::npos);
     EXPECT_NE(featureCompositionSource.find("m_featureRegistry = std::make_unique<RenderFeatureRegistry>()"),
               std::string::npos);
@@ -5373,28 +5423,28 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererWiresMeshDrawPacketsBeforeTypedP
     EXPECT_EQ(source.find("pass->AddToGraph(*m_renderGraph, m_viewData)"),
               std::string::npos);
 
-    EXPECT_NE(source.find("\"GPUDrivenDepthCull\""), std::string::npos);
-    EXPECT_NE(source.find("\"GPUDrivenOpaqueCull\""), std::string::npos);
-    EXPECT_NE(source.find("RenderGraphPassType::Compute"), std::string::npos);
-    EXPECT_NE(source.find("MakeRHIAccessSnapshot(RHIResourceState::ConstantBuffer"), std::string::npos);
+    EXPECT_NE(ownerSource.find("\"GPUDrivenDepthCull\""), std::string::npos);
+    EXPECT_NE(ownerSource.find("\"GPUDrivenOpaqueCull\""), std::string::npos);
+    EXPECT_NE(ownerSource.find("RenderGraphPassType::Compute"), std::string::npos);
+    EXPECT_NE(ownerSource.find("MakeRHIAccessSnapshot(RHIResourceState::ConstantBuffer"), std::string::npos);
     EXPECT_NE(source.find("MakeRHIAccessSnapshot(RHIResourceState::ShaderResource"), std::string::npos);
-    EXPECT_NE(source.find("RHIResourceState::UnorderedAccess,"), std::string::npos);
-    EXPECT_NE(source.find("data.indirectDraws = builder.Write(data.indirectDraws, unorderedAccess)"),
+    EXPECT_NE(ownerSource.find("RHIResourceState::UnorderedAccess,"), std::string::npos);
+    EXPECT_NE(ownerSource.find("data.indirectDraws = builder.Write(data.indirectDraws, unorderedAccess)"),
               std::string::npos);
     EXPECT_EQ(source.find("FindCompositionPass<DepthPrepass>()->SetGPUDriven" "RenderGraphResources"),
               std::string::npos);
     EXPECT_EQ(source.find("FindCompositionPass<OpaquePass>()->SetGPUDriven" "RenderGraphResources"),
               std::string::npos);
     EXPECT_NE(source.find("RenderPassRecordContext passRecordContext"), std::string::npos);
-    EXPECT_NE(source.find("passRecordContext.depthGPUDriven"), std::string::npos);
-    EXPECT_NE(source.find("passRecordContext.opaqueGPUDriven"), std::string::npos);
-    EXPECT_NE(source.find("SealForGraph"), std::string::npos);
-    EXPECT_NE(source.find("recordedState->Cull"), std::string::npos);
-    EXPECT_EQ(source.find("owner->Cull(ctx, m_viewData.viewMatrix, m_viewData.projectionMatrix)"),
+    EXPECT_NE(ownerSource.find("passRecordContext.depthGPUDriven"), std::string::npos);
+    EXPECT_NE(ownerSource.find("passRecordContext.opaqueGPUDriven"), std::string::npos);
+    EXPECT_NE(ownerSource.find("SealForGraph"), std::string::npos);
+    EXPECT_NE(ownerSource.find("recordedState->Cull"), std::string::npos);
+    EXPECT_EQ(ownerSource.find("owner->Cull(ctx, m_viewData.viewMatrix, m_viewData.projectionMatrix)"),
               std::string::npos);
-    EXPECT_EQ(source.find("owner->Cull(ctx, cullViewMatrix, cullProjectionMatrix)"),
+    EXPECT_EQ(ownerSource.find("owner->Cull(ctx, cullViewMatrix, cullProjectionMatrix)"),
               std::string::npos);
-    EXPECT_NE(source.find("cullingStatsSink->gpuExecutionRecorded"), std::string::npos);
+    EXPECT_NE(ownerSource.find("cullingStatsSink->gpuExecutionRecorded"), std::string::npos);
     EXPECT_NE(source.find("FindCompositionPass<OpaquePass>()->GetDrawStats()"), std::string::npos);
     EXPECT_NE(source.find("m_gpuDrivenCullingStats.opaqueIndirectRequested"), std::string::npos);
     EXPECT_NE(source.find("m_gpuDrivenCullingStats.opaqueGpuDrivenIndirectDrawCount"), std::string::npos);
@@ -5418,7 +5468,11 @@ TEST_F(GPUDrivenValidationFixture,
     ASSERT_FALSE(root.empty());
     const std::string source = ReadTextFile(
         root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" / "SceneRenderer.cpp");
+    const std::string ownerSource = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" /
+        "GPUDrivenFrameOwner.cpp");
     ASSERT_FALSE(source.empty());
+    ASSERT_FALSE(ownerSource.empty());
 
     const size_t buildInputs = source.find(
         "void SceneRenderer::BuildGPUDrivenVisibilityInputs()");
@@ -5428,20 +5482,185 @@ TEST_F(GPUDrivenValidationFixture,
     ASSERT_NE(std::string::npos, prepareInputs);
     const std::string body = source.substr(buildInputs, prepareInputs - buildInputs);
 
-    const size_t depthReset = body.find(
-        "m_depthGPUCulling->ResetFrameUploadDiagnostics();");
-    const size_t opaqueReset = body.find(
-        "m_opaqueGPUCulling->ResetFrameUploadDiagnostics();");
-    const size_t gpuPreparation = body.find(
-        "if (m_gpuDrivenCullingEnabled &&");
+    const size_t beginPreparation = body.find("m_gpuDrivenFrameOwner->BeginVisibilityPreparation(");
+    const size_t gpuPreparation = body.find("if (m_gpuDrivenCullingEnabled &&");
+    ASSERT_NE(std::string::npos, beginPreparation);
+    ASSERT_NE(std::string::npos, gpuPreparation);
+    EXPECT_LT(beginPreparation, gpuPreparation);
+
+    const size_t ownerBegin = ownerSource.find("void GPUDrivenFrameOwner::BeginVisibilityPreparation(");
+    const size_t ownerEnd = ownerSource.find("void GPUDrivenFrameOwner::CompleteVisibilityMeasurement(", ownerBegin);
+    ASSERT_NE(std::string::npos, ownerBegin);
+    ASSERT_NE(std::string::npos, ownerEnd);
+    const std::string preparationBody = ownerSource.substr(ownerBegin, ownerEnd - ownerBegin);
+    const size_t depthReset = preparationBody.find("m_depthGPUCulling->ResetFrameUploadDiagnostics();");
+    const size_t opaqueReset = preparationBody.find("m_opaqueGPUCulling->ResetFrameUploadDiagnostics();");
+    const size_t firstLaneCheck = preparationBody.find("const bool depthQualificationPending");
     ASSERT_NE(std::string::npos, depthReset);
     ASSERT_NE(std::string::npos, opaqueReset);
-    ASSERT_NE(std::string::npos, gpuPreparation);
+    ASSERT_NE(std::string::npos, firstLaneCheck);
     // This position covers GPU-to-Direct, dual-lane-to-single-lane, and
     // empty-lane transitions: none can reach a lane-specific early return
     // before both owners advertise current-attempt byte counts.
-    EXPECT_LT(depthReset, gpuPreparation);
-    EXPECT_LT(opaqueReset, gpuPreparation);
+    EXPECT_LT(depthReset, firstLaneCheck);
+    EXPECT_LT(opaqueReset, firstLaneCheck);
+}
+
+TEST_F(GPUDrivenValidationFixture, FramePolicyCompilerReevaluatesLanesAndEvidenceForEachFrame)
+{
+    RenderScene scene;
+    RenderObject object = MakeRenderObject(Vec3(0.0f, 0.0f, 1.0f), 0.5f, 11);
+    object.entityId = 101;
+    object.layerMask = 1;
+    object.castsShadow = true;
+    object.receivesShadow = true;
+    object.meshBatchesAuthoritative = true;
+    MeshBatch batch;
+    batch.objectId = object.entityId;
+    batch.mesh = object.mesh;
+    batch.material = object.material;
+    batch.primitiveData = 0;
+    batch.submeshIndex = 0;
+    batch.indexType = MeshUploadIndexType::UInt32;
+    batch.geometry = {0, 3, 0, MeshUploadPrimitiveTopology::Triangles};
+    batch.materialMode = RenderMaterialMode::Opaque;
+    batch.flags = RenderBatchFlags::CastsShadow | RenderBatchFlags::ReceivesShadow;
+    object.meshBatches.push_back(batch);
+    scene.AddObject(object);
+
+    RenderSceneDrawClassification classification;
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    ASSERT_EQ(1u, classification.entries.size());
+    const auto& entry = classification.entries.front();
+    MeshPassProcessorInput packet;
+    packet.packet = entry.draw.packet;
+    packet.classificationIndex = entry.classificationIndex;
+    packet.sourceOrdinal = 0;
+    packet.viewDepth = entry.draw.viewSpaceDepth;
+    SceneMeshPassPreparation preparation;
+    preparation.depth.Record(DepthMeshPassProcessor{}.Process(packet));
+    preparation.opaque.Record(OpaqueMeshPassProcessor{}.Process(packet));
+    preparation.shadow.Record(ShadowMeshPassProcessor{}.Process(packet));
+    preparation.depth.FinalizeGroups();
+    preparation.opaque.FinalizeGroups();
+    preparation.shadow.FinalizeGroups();
+    preparation.transparent.FinalizeGroups();
+    ASSERT_EQ(1u, preparation.depth.stats.gpuCandidatePacketCount);
+    ASSERT_EQ(1u, preparation.opaque.stats.gpuCandidatePacketCount);
+
+    RenderVisibilityResult visibility;
+    visibility.structurallyValid = true;
+    visibility.evaluatedCullingMask = ~0U;
+    visibility.coarseVisibleObjectMask = {1};
+    visibility.cpuVisibleObjectMask = {1};
+    for (RenderPassKind pass : {RenderPassKind::Depth, RenderPassKind::Opaque})
+    {
+        auto& lane = visibility.passes[static_cast<size_t>(pass)];
+        lane.pass = pass;
+        lane.sourcePacketKnown = {1};
+        lane.cpuVisibleBySourcePacket = {1};
+    }
+
+    FramePolicyInput frame;
+    frame.capabilities.backend = RHIBackendType::DX12;
+    frame.capabilities.supportsComputeVisibility = true;
+    frame.capabilities.supportsDescriptorResourceBindings = true;
+    frame.capabilities.maxDescriptorSets = 3;
+    frame.capabilities.indexedIndirectExecution.supportsFixedCount = true;
+    frame.capabilities.indexedIndirectExecution.supportsCountBuffer = true;
+    frame.capabilities.indexedIndirectExecution.supportsFirstInstance = true;
+    frame.qualification.backend = RHIBackendType::DX12;
+    frame.qualification.revision = 1;
+    frame.qualification.passedGateMask = frame.qualification.requiredGateMask;
+    const FramePolicyLane ready{{true, true},
+        {GPUCullingExecutionMode::GpuCompute, GPUCullingFallbackReason::None, true, true},
+        true, true, true};
+    frame.depth = ready;
+    frame.opaque = ready;
+    frame.shadow = {true, true};
+    frame.transparent = {true, true};
+    frame.gpuSceneAvailable = true;
+    frame.gpuSceneRasterReady = true;
+    frame.requiredResidentVersion = 17;
+    frame.residentReadiness = RenderPolicyReadiness::Ready;
+
+    const auto check = [&](uint64 sequence, RenderGPUDrivenMode mode,
+                           GPUDrivenTier expectedTier, uint32 depthGPU, uint32 opaqueGPU)
+    {
+        SCOPED_TRACE(sequence);
+        frame.request = {sequence, mode};
+        const auto draw = BuildRenderViewDrawPlan(sequence, 0, classification, preparation, visibility);
+        ASSERT_TRUE(draw.IsSuccess());
+        const auto compiled = FramePolicyCompiler::Compile(frame, preparation, draw.plan, visibility);
+        const auto& diagnostics = compiled.diagnostics;
+        ASSERT_TRUE(diagnostics.requestAvailable);
+        EXPECT_EQ(frame.request, diagnostics.request);
+        ASSERT_TRUE(diagnostics.planAvailable);
+        EXPECT_FALSE(diagnostics.reportAvailable);
+        EXPECT_EQ(0u, diagnostics.gpuSceneResidentVersion);
+        EXPECT_EQ(0u, diagnostics.gpuSceneLeaseVersion);
+        EXPECT_TRUE(diagnostics.measurement.planCpuTimingAvailable);
+        EXPECT_TRUE(diagnostics.measurement.nonGating);
+        EXPECT_FALSE(diagnostics.measurement.usedForAutoDecision);
+        EXPECT_EQ(draw.plan.semanticHash, diagnostics.measurement.drawPlanHash);
+        EXPECT_EQ(sequence, diagnostics.measurement.frameSequence);
+        const auto& plan = diagnostics.selectedPlan;
+        ASSERT_TRUE(ValidateRenderFrameExecutionPlanDrawParity(plan, draw.plan));
+        EXPECT_EQ(expectedTier, plan.viewPolicy.selectedTier);
+        if (expectedTier == GPUDrivenTier::GPUResidentScene)
+        {
+            EXPECT_EQ(frame.requiredResidentVersion, plan.viewPolicy.requiredResidentVersion);
+        }
+        ASSERT_EQ(4u, plan.passes.size());
+        EXPECT_EQ(depthGPU, plan.passes[0].gpuEligiblePackets.count);
+        EXPECT_EQ(opaqueGPU, plan.passes[1].gpuEligiblePackets.count);
+        EXPECT_EQ(1u - depthGPU, plan.passes[0].directPackets.count);
+        EXPECT_EQ(1u - opaqueGPU, plan.passes[1].directPackets.count);
+        EXPECT_EQ(expectedTier != GPUDrivenTier::Direct,
+                  FramePolicyCompiler::Project(diagnostics).enabled);
+        const auto& report = diagnostics.executionReport;
+        EXPECT_EQ(sequence, report.frameSequence);
+        EXPECT_EQ(expectedTier, report.executedTier);
+        ASSERT_EQ(plan.passes.size(), report.passes.size());
+        for (size_t i = 0; i < plan.passes.size(); ++i)
+        {
+            const auto& pass = plan.passes[i];
+            EXPECT_TRUE(pass.identityAccounting.IsExactlyOnce());
+            EXPECT_EQ(pass.gpuEligiblePackets, report.passes[i].gpuDrivenLane.packetRange);
+            EXPECT_EQ(pass.directPackets, report.passes[i].directLane.packetRange);
+            EXPECT_EQ(pass.reason, report.passes[i].reason);
+            EXPECT_EQ(RenderExecutionStatus::NotAttempted, report.passes[i].status);
+        }
+    };
+
+    check(1, RenderGPUDrivenMode::ForceDisabled, GPUDrivenTier::Direct, 0, 0);
+    check(2, RenderGPUDrivenMode::ForceEnabled, GPUDrivenTier::GPUResidentScene, 1, 1);
+    frame.residentReadiness = RenderPolicyReadiness::Pending;
+    frame.depth = {};
+    frame.depth.pass = {true, true};
+    check(3, RenderGPUDrivenMode::Auto, GPUDrivenTier::IndirectGrouped, 0, 1);
+    frame.qualification.passedGateMask = 0;
+    check(4, RenderGPUDrivenMode::Auto, GPUDrivenTier::Direct, 0, 0);
+
+    const auto stale = BuildRenderViewDrawPlan(3, 0, classification, preparation, visibility);
+    ASSERT_TRUE(stale.IsSuccess());
+    const auto rejected = FramePolicyCompiler::Compile(frame, preparation, stale.plan, visibility);
+    EXPECT_TRUE(rejected.diagnostics.requestAvailable);
+    EXPECT_FALSE(rejected.diagnostics.planAvailable);
+    EXPECT_FALSE(rejected.diagnostics.reportAvailable);
+    EXPECT_TRUE(rejected.diagnostics.selectedPlan.packetReferences.empty());
+    EXPECT_TRUE(rejected.diagnostics.executionReport.passes.empty());
+    EXPECT_FALSE(rejected.instanceBatches.structurallyValid);
+    EXPECT_FALSE(FramePolicyCompiler::Project(rejected.diagnostics).enabled);
+
+    frame.qualification.passedGateMask = frame.qualification.requiredGateMask;
+    frame.depth = ready;
+    frame.opaque.gpuSceneReady = false;
+    frame.requiredResidentVersion = 18;
+    frame.residentReadiness = RenderPolicyReadiness::Ready;
+    check(5, RenderGPUDrivenMode::Auto, GPUDrivenTier::IndirectGrouped, 1, 1);
+    frame.opaque.gpuSceneReady = true;
+    check(6, RenderGPUDrivenMode::Auto, GPUDrivenTier::GPUResidentScene, 1, 1);
 }
 
 TEST_F(GPUDrivenValidationFixture, SceneRendererFrameDiagnosticsExposeGPUDrivenExecutionDecision)
@@ -5449,46 +5668,61 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererFrameDiagnosticsExposeGPUDrivenE
     const std::filesystem::path root = FindWorkspaceRoot();
     ASSERT_FALSE(root.empty());
 
-    const std::string header =
-        ReadTextFile(root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "Renderer" / "SceneRenderer.h");
+    const std::string typesHeader = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "Renderer" /
+        "SceneRendererTypes.h");
     const std::string source =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" / "SceneRenderer.cpp");
+    const std::string ownerSource = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" /
+        "GPUDrivenFrameOwner.cpp");
     const std::string diagnosticsHeader =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "RenderDiagnostics.h");
     const std::string subsystemSource =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Private" / "RenderSubsystem.cpp");
     const std::string artifactSource =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Private" / "Diagnostics" / "RenderToolArtifacts.cpp");
-    ASSERT_FALSE(header.empty());
+    ASSERT_FALSE(typesHeader.empty());
     ASSERT_FALSE(source.empty());
     ASSERT_FALSE(diagnosticsHeader.empty());
     ASSERT_FALSE(subsystemSource.empty());
     ASSERT_FALSE(artifactSource.empty());
 
-    EXPECT_NE(header.find("bool executionDecisionAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("GPUCullingExecutionDecision executionDecision;"), std::string::npos);
-    EXPECT_NE(header.find("bool opaqueCullingReady = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool opaquePipelineReady = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool opaqueIndirectSubmitted = false;"), std::string::npos);
-    EXPECT_NE(header.find("GPUDrivenDrawFallbackReason opaqueFallbackReason"),
+    EXPECT_NE(typesHeader.find("bool executionDecisionAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("GPUCullingExecutionDecision executionDecision;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool opaqueCullingReady = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool opaquePipelineReady = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool opaqueIndirectSubmitted = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("GPUDrivenDrawFallbackReason opaqueFallbackReason"),
               std::string::npos);
-    EXPECT_NE(header.find("SceneGPUDrivenCullingStats gpuDrivenCullingStats;"), std::string::npos);
-    EXPECT_NE(source.find("diagnostics.gpuDrivenCullingStats = m_gpuDrivenCullingStats;"),
+    EXPECT_NE(typesHeader.find("SceneGPUDrivenCullingStats gpuDrivenCullingStats;"), std::string::npos);
+    EXPECT_NE(source.find("diagnostics.gpuDrivenCullingStats = m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats;"),
               std::string::npos);
-    EXPECT_NE(source.find("m_gpuDrivenCullingStats.executionDecisionAvailable = true;"),
+    EXPECT_NE(ownerSource.find("m_gpuDrivenCullingStats.executionDecisionAvailable = true;"),
               std::string::npos);
-    EXPECT_NE(source.find("diagnosticGPUCulling->GetExecutionDecision()"),
+    EXPECT_NE(ownerSource.find("diagnosticGPUCulling->GetExecutionDecision()"),
               std::string::npos);
     EXPECT_NE(source.find("const GPUCullingExecutionDecision depthGPUExecution"),
               std::string::npos);
     EXPECT_NE(source.find("const GPUCullingExecutionDecision opaqueGPUExecution"),
               std::string::npos);
-    EXPECT_NE(source.find("m_meshPassPreparation.depth,\n                                  depthGPUExecution"),
+    const std::string compiler = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" /
+        "FramePolicyCompiler.cpp");
+    EXPECT_NE(source.find("m_depthGPUCulling.get(), depthGPUExecution,\n"
+                          "        depthGPUPipelineReady, m_preparedSceneDraws->GetMeshPassPreparation().depth)"),
               std::string::npos);
-    EXPECT_NE(source.find("m_meshPassPreparation.opaque,\n                                  opaqueGPUExecution"),
+    EXPECT_NE(source.find("m_opaqueGPUCulling.get(), opaqueGPUExecution,\n"
+                          "        opaqueGPUPipelineReady, m_preparedSceneDraws->GetMeshPassPreparation().opaque)"),
               std::string::npos);
+    EXPECT_NE(source.find("FramePolicyCompiler::Compile(input,"), std::string::npos);
+    EXPECT_NE(compiler.find("preparation.depth, frame.depth.execution, frame.depth.rasterPipelineReady"),
+              std::string::npos);
+    EXPECT_NE(compiler.find("preparation.opaque, frame.opaque.execution, frame.opaque.rasterPipelineReady"),
+              std::string::npos);
+    EXPECT_EQ(compiler.find("primaryGPUCulling"), std::string::npos);
     EXPECT_EQ(source.find("primaryGPUCulling"), std::string::npos);
-    EXPECT_NE(source.find("m_gpuDrivenCullingStats.outputOpaqueDrawItemCount"),
+    EXPECT_NE(ownerSource.find("m_gpuDrivenCullingStats.outputOpaqueDrawItemCount"),
               std::string::npos);
     EXPECT_NE(source.find("m_opaqueGPUCulling->GetStatistics()"),
               std::string::npos);
@@ -5514,7 +5748,7 @@ TEST_F(GPUDrivenValidationFixture, SceneRendererFrameDiagnosticsExposeGPUDrivenE
                               "capacityFullMaterializationCount",
                               "directOpaqueRasterTranscript"})
     {
-        EXPECT_NE(header.find(field), std::string::npos);
+        EXPECT_NE(typesHeader.find(field), std::string::npos);
         EXPECT_NE(diagnosticsHeader.find(field), std::string::npos);
         EXPECT_NE(subsystemSource.find(std::string("RVX_COPY_GPU_CULLING_FIELD(") + field + ")"),
                   std::string::npos);
@@ -5668,20 +5902,20 @@ TEST_F(GPUDrivenValidationFixture,
     const std::filesystem::path root = FindWorkspaceRoot();
     ASSERT_FALSE(root.empty());
 
-    const std::string rendererHeader = ReadTextFile(
+    const std::string typesHeader = ReadTextFile(
         root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "Renderer" /
-        "SceneRenderer.h");
+        "SceneRendererTypes.h");
     const std::string rendererSource = ReadTextFile(
         root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" / "SceneRenderer.cpp");
     const std::string diagnosticsHeader = ReadTextFile(
         root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "RenderDiagnostics.h");
     const std::string subsystemSource = ReadTextFile(
         root / "Source" / "Runtime" / "Render" / "Private" / "RenderSubsystem.cpp");
-    EXPECT_NE(rendererHeader.find("bool hzbRequested = false;"),
+    EXPECT_NE(typesHeader.find("bool hzbRequested = false;"),
               std::string::npos);
-    EXPECT_NE(rendererHeader.find("bool hzbSupported = false;"),
+    EXPECT_NE(typesHeader.find("bool hzbSupported = false;"),
               std::string::npos);
-    EXPECT_NE(rendererHeader.find("bool hzbEnabled = false;"),
+    EXPECT_NE(typesHeader.find("bool hzbEnabled = false;"),
               std::string::npos);
     EXPECT_NE(rendererSource.find("diagnostics.hzbSupported = false;"),
               std::string::npos);
@@ -6298,6 +6532,91 @@ TEST_F(GPUDrivenValidationFixture,
 }
 
 TEST_F(GPUDrivenValidationFixture,
+       StableCollectionSkipsAllTemporaryKeyInsertionsForRepeatedCandidates)
+{
+    using Access = RVX::GPUCullingQualificationTestAccess;
+    FakeDevice device;
+    GPUCullingConfig config;
+    constexpr uint32 count = 2567;
+    config.maxInstances = count + 1;
+    GPUCulling culling(&Tests::GetDeterministicShaderProgramProvider());
+    culling.Initialize(&device, config);
+    const auto instance = MakeInstance(Vec3(0, 0, -5), 1.0f, 36);
+    for (uint32 frame = 1; frame <= 3; ++frame)
+    {
+        culling.BeginFrame(frame, {}, {}, frame == 1);
+        for (uint32 i = 0; i < count; ++i)
+        {
+            const uint32 ordinal = frame == 3 ? count - i - 1 : i;
+            ASSERT_EQ(i, Access::Collect(culling, {100u + ordinal, 0u}, instance));
+        }
+        EXPECT_EQ(frame == 1 ? count : 0u, Access::NewKeyCount(culling));
+        EXPECT_EQ(RVX_INVALID_INDEX, Access::Collect(culling, {100u, 0u}, instance));
+        EXPECT_EQ(count, culling.GetInstanceCount());
+        culling.EndFrame();
+        ASSERT_NE(nullptr, culling.SealForGraph(GPUCullingRecordingIdentity{91, 1, frame, 0, frame}));
+        EXPECT_EQ(count, culling.GetIncrementalDiagnostics().activeRowCount);
+        EXPECT_EQ(0u, Access::ResidentRow(culling, {100u, 0u}));
+        if (frame > 1)
+            EXPECT_EQ(0u, culling.GetLastInstanceUploadBytes());
+        if (frame == 2)
+            EXPECT_EQ(0u, culling.GetLastActiveRowUploadBytes());
+    }
+}
+
+TEST_F(GPUDrivenValidationFixture,
+       StableCollectionChecksReverseKeysAndReusesRemovedRowsAcrossEpochWrap)
+{
+    using Access = RVX::GPUCullingQualificationTestAccess;
+    FakeDevice device;
+    GPUCullingConfig config;
+    config.maxInstances = 4;
+    GPUCulling culling(&Tests::GetDeterministicShaderProgramProvider());
+    culling.Initialize(&device, config);
+    const GPUCullingStableInstanceKey a{41u, 0u}, b{41u, 1u}, c{42u, 0u};
+    const auto instance = MakeInstance(Vec3(0, 0, -5), 1.0f, 36);
+    culling.BeginFrame();
+    ASSERT_EQ(0u, Access::Collect(culling, a, instance));
+    ASSERT_EQ(1u, Access::Collect(culling, b, instance));
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::Collect(culling, a, instance));
+    EXPECT_EQ(2u, Access::NewKeyCount(culling));
+    culling.EndFrame();
+    const uint32 rowA = Access::ResidentRow(culling, a);
+    const uint32 rowB = Access::ResidentRow(culling, b);
+    ASSERT_NE(RVX_INVALID_INDEX, rowA);
+    ASSERT_NE(RVX_INVALID_INDEX, rowB);
+    ASSERT_NE(rowA, rowB);
+
+    const std::array<uint64, 2> changed{41u, 42u};
+    culling.BeginFrame(2, changed, {}, false);
+    Access::SwapCanonicalKeys(culling, rowA, rowB);
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::Collect(culling, b, instance));
+    EXPECT_TRUE(culling.GetDrawGroups().empty());
+    Access::SwapCanonicalKeys(culling, rowA, rowB);
+    ASSERT_EQ(0u, Access::Collect(culling, b, instance, 2));
+    auto differentGeometry = instance;
+    ++differentGeometry.firstIndex;
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::Collect(culling, b, differentGeometry, 2));
+    EXPECT_EQ(1u, culling.GetDrawGroups().size());
+    ASSERT_EQ(1u, Access::Collect(culling, c, instance));
+    EXPECT_EQ(1u, Access::NewKeyCount(culling));
+    culling.EndFrame();
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::ResidentRow(culling, a));
+    EXPECT_EQ(rowB, Access::ResidentRow(culling, b));
+    EXPECT_EQ(rowA, Access::ResidentRow(culling, c));
+
+    Access::ForceNextCollectionWrap(culling);
+    culling.BeginFrame(3, {}, {}, false);
+    ASSERT_EQ(0u, Access::Collect(culling, c, instance));
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::Collect(culling, c, instance));
+    EXPECT_EQ(0u, Access::NewKeyCount(culling));
+    culling.EndFrame();
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::ResidentRow(culling, b));
+    EXPECT_EQ(rowA, Access::ResidentRow(culling, c));
+    ASSERT_NE(nullptr, culling.SealForGraph(GPUCullingRecordingIdentity{91, 1, 3, 0, 3}));
+}
+
+TEST_F(GPUDrivenValidationFixture,
        StableRowPreparationFailureRollsBackFreeRowsAndRetriesTheSameCanonicalSlot)
 {
     FakeDevice device;
@@ -6345,6 +6664,12 @@ TEST_F(GPUDrivenValidationFixture,
     collect(drawB, 1u);
     culling.SetStableRowPreparationFailureCountdownForTesting(0);
     culling.EndFrame();
+    EXPECT_EQ(1u, RVX::GPUCullingQualificationTestAccess::NewKeyCount(culling));
+    EXPECT_EQ(RVX_INVALID_INDEX, culling.AddDrawItemInstance(
+        scene, drawA, GPUIndexedDrawDesc{36u, 0u, 0}, 0u));
+    EXPECT_EQ(RVX_INVALID_INDEX, culling.AddDrawItemInstance(
+        scene, drawB, GPUIndexedDrawDesc{36u, 0u, 0}, 1u));
+    EXPECT_EQ(2u, culling.GetInstanceCount());
     EXPECT_EQ(nullptr, culling.SealForGraph(
         GPUCullingRecordingIdentity{92u, 1u, 2u, 0u, 2u}));
     EXPECT_EQ(culling.GetMutationTotals().instancePatchedRowCount,
@@ -6369,6 +6694,95 @@ TEST_F(GPUDrivenValidationFixture,
     const GPUInstanceData rowOne = ReadBufferValue<GPUInstanceData>(*instances, 1u);
     EXPECT_EQ(77u, rowOne.meshId);
     EXPECT_EQ(88u, rowOne.materialId);
+}
+
+TEST_F(GPUDrivenValidationFixture,
+       GrowingDuringCollectionRebuildsStableRowsAndKeepsDenseCandidateOrder)
+{
+    using Access = RVX::GPUCullingQualificationTestAccess;
+    FakeDevice device;
+    device.EnableGPUScenePipelineObjects();
+    GPUCullingConfig config;
+    config.maxInstances = 2;
+    GPUCulling culling(&Tests::GetDeterministicShaderProgramProvider());
+    culling.Initialize(&device, config);
+    const GPUCullingStableInstanceKey a{200u, 0u}, b{100u, 0u};
+    const auto instance = MakeInstance(Vec3(0, 0, -5), 1.0f, 36);
+    GPUSceneCullingCandidate first{};
+    first.primitiveSlot = 1;
+    first.primitiveGeneration = 1;
+    first.drawSlot = 1;
+    first.drawGeneration = 1;
+    first.objectIdLow = 200;
+    first.requiredPassMask = 2;
+    first.drawGroupIndex = 0;
+    first.rasterInstanceIndex = 0;
+    first.materialParameterSlot = 3;
+    auto second = first;
+    second.primitiveSlot = second.drawSlot = 2;
+    second.objectIdLow = 100;
+    second.rasterInstanceIndex = 1;
+    const std::array<uint32, GPU_SCENE_RESIDENT_TABLE_COUNT> capacities{8, 9, 10, 11, 12, 13};
+    const auto lease = MakeGPUSceneLease(device, 79u, capacities);
+    ASSERT_TRUE(lease.IsValid());
+    culling.BeginFrame();
+    ASSERT_EQ(0u, Access::Collect(culling, a, instance));
+    ASSERT_TRUE(culling.AddGPUSceneCandidate(first, 79u));
+    culling.EndFrame();
+    const auto prior = culling.SealForGPUSceneGraph({97, 1, 1, 0, 1}, lease);
+    ASSERT_TRUE(prior);
+    ASSERT_EQ(0u, Access::ResidentRow(culling, a));
+
+    culling.BeginFrame(2, {}, {}, false);
+    ASSERT_EQ(0u, Access::Collect(culling, a, instance));
+    ASSERT_TRUE(culling.AddGPUSceneCandidate(first, 79u));
+    ASSERT_EQ(0u, Access::NewKeyCount(culling));
+    const auto versions = Access::GetCanonicalVersions(culling);
+    auto grown = config;
+    grown.maxInstances = 4;
+    culling.SetStableRowPreparationFailureCountdownForTesting(0);
+    culling.SetConfig(grown);
+    EXPECT_EQ(2u, culling.GetConfig().maxInstances);
+    EXPECT_EQ(versions, Access::GetCanonicalVersions(culling));
+    EXPECT_EQ(0u, Access::ResidentRow(culling, a));
+    EXPECT_EQ(0u, Access::NewKeyCount(culling));
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::Collect(culling, a, instance));
+
+    culling.SetStableRowPreparationFailureCountdownForTesting(-1);
+    culling.SetConfig(grown);
+    ASSERT_EQ(4u, culling.GetConfig().maxInstances);
+    EXPECT_EQ(1u, Access::NewKeyCount(culling));
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::Collect(culling, a, instance));
+    ASSERT_EQ(1u, Access::Collect(culling, b, instance));
+    ASSERT_TRUE(culling.AddGPUSceneCandidate(second, 79u));
+    ASSERT_TRUE(culling.HasCompleteGPUSceneCandidates(79u));
+    culling.SetStableRowPreparationFailureCountdownForTesting(0);
+    culling.EndFrame();
+    EXPECT_EQ(nullptr, culling.SealForGraph({97, 2, 2, 0, 2}));
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::ResidentRow(culling, a));
+    EXPECT_EQ(RVX_INVALID_INDEX, Access::ResidentRow(culling, b));
+    culling.SetStableRowPreparationFailureCountdownForTesting(-1);
+    culling.EndFrame();
+    ASSERT_NE(nullptr, culling.SealForGraph({97, 3, 2, 0, 3}));
+    ASSERT_NE(nullptr, culling.SealForGPUSceneGraph({97, 4, 2, 0, 4}, lease));
+    // B sorts before A physically. Active order stays A, B.
+    EXPECT_EQ(1u, Access::ResidentRow(culling, a));
+    EXPECT_EQ(0u, Access::ResidentRow(culling, b));
+    const auto* rows = static_cast<const FakeBuffer*>(culling.GetInstanceIndexBuffer());
+    const auto* candidates = static_cast<const FakeBuffer*>(culling.GetGPUSceneCandidateBuffer());
+    ASSERT_NE(nullptr, rows);
+    ASSERT_NE(nullptr, candidates);
+    EXPECT_EQ(1u, ReadBufferValue<GPUCullingActiveRow>(*rows, 0).residentRow);
+    EXPECT_EQ(0u, ReadBufferValue<GPUCullingActiveRow>(*rows, 1).residentRow);
+    EXPECT_EQ(MakeCanonicalGPUSceneCandidate(first, 1), ReadBufferValue<GPUSceneCullingCandidate>(*candidates, 1));
+    EXPECT_EQ(MakeCanonicalGPUSceneCandidate(second, 0), ReadBufferValue<GPUSceneCullingCandidate>(*candidates, 0));
+
+    auto shrunken = config;
+    shrunken.maxInstances = 1;
+    culling.SetConfig(shrunken);
+    culling.EndFrame();
+    EXPECT_EQ(nullptr, culling.SealForGraph({97, 5, 2, 0, 5}));
+    EXPECT_EQ(nullptr, culling.SealForGPUSceneGraph({97, 5, 2, 0, 5}, lease));
 }
 
 TEST_F(GPUDrivenValidationFixture,
@@ -6607,6 +7021,9 @@ TEST_F(GPUDrivenValidationFixture, OpaquePassDeclaresGPUDrivenDefaultLitIndirect
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "PipelineCache.h");
     const std::string pipelineSource =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Private" / "PipelineCache.cpp");
+    const std::string rasterPipelineSource = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Pipelines" /
+        "RasterPipelines.cpp");
     const std::string opaqueHeader =
         ReadTextFile(root / "Source" / "Runtime" / "Render" / "Include" / "Render" / "Passes" / "OpaquePass.h");
     const std::string opaqueSource =
@@ -6672,11 +7089,18 @@ TEST_F(GPUDrivenValidationFixture, OpaquePassDeclaresGPUDrivenDefaultLitIndirect
               std::string::npos);
     EXPECT_NE(pipelineHeader.find("GetGPUDrivenPipelineForVariant"), std::string::npos);
     EXPECT_NE(pipelineSource.find("GPUDrivenOpaquePipeline"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("RVX_PIPELINE_PURPOSE_GPU_DRIVEN_DEFAULT"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("AddElement(\"INSTANCE_INDEX\", RHIFormat::R32_UINT, 6)"),
+    EXPECT_NE(rasterPipelineSource.find("RVX_PIPELINE_PURPOSE_GPU_DRIVEN_DEFAULT"), std::string::npos);
+    const auto descriptorBegin = rasterPipelineSource.find(
+        "RasterPipelines::BuildGPUDrivenDefaultLitPipelineDesc(");
+    ASSERT_NE(descriptorBegin, std::string::npos);
+    const auto descriptorEnd = rasterPipelineSource.find("return pipelineDesc;", descriptorBegin);
+    ASSERT_NE(descriptorEnd, std::string::npos);
+    const auto descriptorBody =
+        rasterPipelineSource.substr(descriptorBegin, descriptorEnd - descriptorBegin);
+    EXPECT_NE(descriptorBody.find("AddElement(\"INSTANCE_INDEX\", RHIFormat::R32_UINT, 6)"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("instanceIndexElement.perInstance = true"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("instanceIndexElement.instanceDataStepRate = 1"), std::string::npos);
+    EXPECT_NE(descriptorBody.find("instanceIndexElement.perInstance = true"), std::string::npos);
+    EXPECT_NE(descriptorBody.find("instanceIndexElement.instanceDataStepRate = 1"), std::string::npos);
     EXPECT_EQ(opaqueHeader.find("SetGPUDriven" "CullingSource"),
               std::string::npos);
     EXPECT_EQ(opaqueHeader.find("SetGPUDriven" "RenderGraphResources"),
@@ -6686,7 +7110,12 @@ TEST_F(GPUDrivenValidationFixture, OpaquePassDeclaresGPUDrivenDefaultLitIndirect
     EXPECT_NE(opaqueSource.find("IndexedIndirectRenderSubmissionStrategy"), std::string::npos);
     EXPECT_NE(opaqueSource.find("ctx.SetVertexBuffer(6, m_gpuCulling->GetVisibleInstanceBuffer())"),
               std::string::npos);
-    EXPECT_NE(opaqueSource.find("DeclareMaterialTextureGraphReads"),
+    EXPECT_NE(opaqueSource.find("DeclareOpaqueTextureReads(builder, resourceRegistry, *results, surfaceRoute"),
+              std::string::npos);
+    EXPECT_NE(opaqueSource.find("OpaqueMaterialPixelReads reads"), std::string::npos);
+    EXPECT_NE(opaqueSource.find("handle = builder.Read(handle, MakeRGAccessDesc("),
+              std::string::npos);
+    EXPECT_NE(opaqueSource.find("RHIResourceState::ShaderResource, RHIShaderStage::Pixel"),
               std::string::npos);
     EXPECT_NE(opaqueSource.find("gpuCulling->GetDrawGroups()"),
               std::string::npos);
@@ -7557,6 +7986,292 @@ TEST_F(GPUDrivenValidationFixture,
 }
 
 TEST_F(GPUDrivenValidationFixture,
+       TierOneMaterialResolutionAndReadbackCannotReplaceDrawsOrReleaseInFlightStorage)
+{
+    using Access = RVX::GPUCullingQualificationTestAccess;
+    for (bool record : {false, true})
+    {
+        SCOPED_TRACE(record);
+        FakeDevice device;
+        device.EnableTimelineRetirement();
+        device.EnableGPUScenePipelineObjects();
+        device.bufferLifetimeState = std::make_shared<BufferLifetimeState>();
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue retirement;
+        ASSERT_TRUE(retirement.Initialize(&tracker));
+        RasterSemanticRegistry registry;
+        ASSERT_TRUE(registry.AddReadyMesh(kTierOneTestMesh, AssetId{0xE001u}));
+        GPUCullingConfig config;
+        config.maxInstances = 4;
+        GPUCulling culling(&Tests::GetDeterministicShaderProgramProvider());
+        culling.Initialize(&device, config);
+        culling.BeginFrame();
+        BeginTierOneTestGroup(culling);
+        ASSERT_EQ(0u, culling.AddInstance(MakeInstance(Vec3(0, 0, -5), 1.0f, 36)));
+        culling.EndDrawGroup();
+        culling.EndFrame();
+        const std::array<uint64, 1> ids{0x9191u};
+        ASSERT_TRUE(culling.ArmGPUSceneQualificationCapture());
+        ASSERT_TRUE(Access::ConfigureInputCoverage(culling, ids, ids));
+        culling.PublishGPUSceneQualificationRequiredLane(GPUDrivenTier::IndirectGrouped);
+        const GPUCullingRecordingIdentity identity{919u, 1u, 1u, 0u, 1u};
+        auto sealed = culling.SealForGraph(identity);
+        ASSERT_TRUE(sealed);
+        ASSERT_TRUE(sealed->FinalizeTierOneRasterSemanticEvidence(ids, {}, registry.GetRegistry()));
+        FakeCommandContext commands;
+        sealed->Cull(commands, TestView(), TestProjection());
+        if (record)
+            ASSERT_TRUE(SubmitTierOneTestGroup(*sealed, commands, identity, ids[0]));
+        ASSERT_TRUE(Access::WriteExpectedReadback(sealed->GetCulling()));
+        RenderSubmissionResourceBatch batch;
+        ASSERT_TRUE(sealed->RetainSubmissionResources(batch));
+        GPUCompletionToken completion;
+        const auto point = tracker.Submit(&commands);
+        ASSERT_TRUE(InsertGPUCompletionPoint(completion, point));
+        batch.SealAndTransfer(completion, retirement);
+        EXPECT_EQ(record, sealed->NotifyGPUSceneQualificationSubmission(culling, completion, tracker));
+        sealed.reset();
+        EXPECT_EQ(record, culling.HasPendingGPUSceneQualificationCapture());
+        EXPECT_EQ(GPUCompletionStatus::Pending, retirement.Poll());
+        EXPECT_EQ(0u, device.bufferLifetimeState->destroyedRasterReadbacks);
+        device.GetFence(0)->Complete(point.value);
+        EXPECT_EQ(GPUCompletionStatus::Completed, retirement.Poll());
+        if (record)
+        {
+            EXPECT_EQ(0u, device.bufferLifetimeState->destroyedRasterReadbacks);
+            EXPECT_TRUE(culling.PollGPUSceneQualificationCapture(tracker));
+            EXPECT_TRUE(culling.GetGPUSceneQualificationDiagnostics().matched);
+        }
+        else
+        {
+            EXPECT_EQ(GPUSceneCullingQualificationMismatch::ReferenceUnavailable,
+                      culling.GetGPUSceneQualificationDiagnostics().mismatch);
+        }
+        EXPECT_EQ(1u, device.bufferLifetimeState->destroyedRasterReadbacks);
+    }
+}
+
+TEST_F(GPUDrivenValidationFixture,
+       TierOneDepthAndOpaqueUseIndependentGeometryAndMaterialProofs)
+{
+    using Access = RVX::GPUCullingQualificationTestAccess;
+    FakeDevice device;
+    device.EnableTimelineRetirement();
+    device.EnableGPUScenePipelineObjects();
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    RasterSemanticRegistry registry;
+    const RenderResourceHandle mesh = kTierOneTestMesh;
+    ASSERT_TRUE(registry.AddReadyMesh(mesh, AssetId{0xE001u}));
+    const auto geometry = registry.GetRegistry().ResolveDepthRasterSemanticIdentity(mesh, 0, 36, 7, -2);
+    ASSERT_TRUE(geometry.has_value());
+    EXPECT_NE(geometry, registry.GetRegistry().ResolveDepthRasterSemanticIdentity(mesh, 0, 39, 7, -2));
+    EXPECT_FALSE(registry.GetRegistry().ResolveDepthRasterSemanticIdentity(
+        RenderResourceHandle{mesh.slot, mesh.generation + 1u}, 0, 36, 7, -2));
+    const std::array<uint64, 1> ids{0x871u};
+    const GPUCullingRecordingIdentity identity{871, 1, 71, 0, 1};
+    for (bool wrongPass : {false, true})
+    {
+        SCOPED_TRACE(wrongPass);
+        GPUCulling depth(&Tests::GetDeterministicShaderProgramProvider());
+        GPUCulling opaque(&Tests::GetDeterministicShaderProgramProvider());
+        const auto prepare = [&](GPUCulling& owner, RenderPassKind pass)
+        {
+            GPUCullingConfig config;
+            config.maxInstances = 4;
+            owner.Initialize(&device, config);
+            owner.BeginFrame();
+            RenderDrawGroupKey key;
+            key.pass = pass;
+            key.geometry.mesh = mesh;
+            key.indexCount = 36;
+            key.firstIndex = 7;
+            key.vertexOffset = -2;
+            key.usesMaterialParameterTable = pass == RenderPassKind::Depth;
+            ASSERT_EQ(0u, owner.BeginDrawGroup(801, 0, MaterialPipelineVariant::Opaque, mesh, {}, key));
+            ASSERT_EQ(0u, owner.AddInstance(MakeInstance(Vec3(0, 0, -5), 1.0f, 36)));
+            owner.EndDrawGroup();
+            owner.EndFrame();
+            ASSERT_TRUE(owner.ArmGPUSceneQualificationCapture());
+            ASSERT_TRUE(Access::ConfigureInputCoverage(owner, ids, ids));
+            owner.PublishGPUSceneQualificationRequiredLane(GPUDrivenTier::IndirectGrouped);
+        };
+        prepare(depth, RenderPassKind::Depth);
+        prepare(opaque, RenderPassKind::Opaque);
+        auto depthState = depth.SealForGraph(identity);
+        auto opaqueState = opaque.SealForGraph(identity);
+        ASSERT_TRUE(depthState && opaqueState);
+        FakeCommandContext context;
+        depthState->Cull(context, TestView(), TestProjection());
+        opaqueState->Cull(context, TestView(), TestProjection());
+        const auto draw = depthState->GetCulling().BuildIndexedIndirectGroupSubmission(0);
+        ASSERT_TRUE(RecordIndexedIndirectSubmission(context, draw).recorded);
+        if (wrongPass)
+        {
+            EXPECT_FALSE(depthState->RecordTierOneRasterGroup(
+                identity, 0, draw.execution, ids[0], {}, registry.GetRegistry()));
+        }
+        else
+        {
+            ASSERT_TRUE(depthState->RecordTierOneDepthRasterGroup(
+                identity, 0, draw.execution, registry.GetRegistry()));
+            EXPECT_EQ((std::vector<uint64>{*geometry}),
+                      Access::GetCapturedRasterSemanticIdentities(depthState->GetCulling()));
+        }
+        ASSERT_TRUE(SubmitTierOneTestGroup(*opaqueState, context, identity, ids[0]));
+        EXPECT_NE((std::vector<uint64>{*geometry}),
+                  Access::GetCapturedRasterSemanticIdentities(opaqueState->GetCulling()));
+        ASSERT_TRUE(Access::WriteExpectedReadback(depthState->GetCulling()));
+        ASSERT_TRUE(Access::WriteExpectedReadback(opaqueState->GetCulling()));
+        GPUCompletionToken completion;
+        const auto point = tracker.Submit(&context);
+        ASSERT_TRUE(InsertGPUCompletionPoint(completion, point));
+        EXPECT_EQ(!wrongPass, depthState->NotifyGPUSceneQualificationSubmission(depth, completion, tracker));
+        EXPECT_TRUE(opaqueState->NotifyGPUSceneQualificationSubmission(opaque, completion, tracker));
+        device.GetFence(0)->Complete(point.value);
+        EXPECT_TRUE(opaque.PollGPUSceneQualificationCapture(tracker));
+        EXPECT_TRUE(opaque.GetGPUSceneQualificationDiagnostics().tierOneRasterTranscriptMatched);
+        if (!wrongPass)
+        {
+            EXPECT_TRUE(depth.PollGPUSceneQualificationCapture(tracker));
+            EXPECT_TRUE(depth.GetGPUSceneQualificationDiagnostics().tierOneRasterTranscriptMatched);
+        }
+        EXPECT_EQ(!wrongPass, depth.GetGPUSceneQualificationDiagnostics().matched);
+    }
+}
+
+TEST_F(GPUDrivenValidationFixture,
+       TierOneRasterTranscriptUsesRecordedGroupOrderAndRejectsIncompleteEvidence)
+{
+    enum class Case : uint8
+    {
+        Canonical, Reversed, CorruptPhysicalFirst, WrongSeal, ArgumentOffset,
+        CountOffset, Duplicate, Missing, FixedCount, OutOfRange
+    };
+    using Access = RVX::GPUCullingQualificationTestAccess;
+    const auto run = [](Case test, GPUSceneCullingQualificationDiagnostics& diagnostics)
+    {
+        FakeDevice device;
+        device.EnableTimelineRetirement();
+        device.EnableGPUScenePipelineObjects();
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RasterSemanticRegistry registry;
+        const RenderResourceHandle mesh{811u, 1u};
+        ASSERT_TRUE(registry.AddReadyMesh(mesh, AssetId{0x8111u}));
+        GPUCullingConfig config;
+        config.maxInstances = 4;
+        GPUCulling culling(&Tests::GetDeterministicShaderProgramProvider());
+        culling.Initialize(&device, config);
+        culling.BeginFrame();
+        for (uint32 i = 0; i < 2; ++i)
+        {
+            ASSERT_EQ(i, culling.BeginDrawGroup(811u, 0u, MaterialPipelineVariant::Opaque, mesh));
+            ASSERT_EQ(i, culling.AddInstance(MakeInstance(Vec3(0.0f, 0.0f, -5.0f), 1.0f, 36u + i * 3u)));
+            culling.EndDrawGroup();
+        }
+        culling.EndFrame();
+        const std::array<uint64, 2> identities{0xE101u, 0xE102u};
+        const std::array<uint64, 2> materials{0x1001u, 0x1002u};
+        ASSERT_TRUE(Access::SetCollectedRasterSemanticIdentities(culling, identities));
+        ASSERT_TRUE(culling.ArmGPUSceneQualificationCapture());
+        ASSERT_TRUE(Access::ConfigureInputCoverage(culling, identities, identities));
+        culling.PublishGPUSceneQualificationRequiredLane(GPUDrivenTier::IndirectGrouped);
+        const GPUCullingRecordingIdentity seal{907, 21, 507, 0, 1};
+        const auto recorded = culling.SealForGraph(seal);
+        ASSERT_TRUE(recorded);
+        ASSERT_TRUE(recorded->HasTierOneRasterCapture());
+        FakeCommandContext context;
+        recorded->Cull(context, TestView(), TestProjection());
+        const auto report = [&](uint32 group)
+        {
+            const auto submission = recorded->GetCulling().BuildIndexedIndirectGroupSubmission(group);
+            EXPECT_EQ(RHIIndirectExecutionMode::CountBuffer, submission.execution.mode);
+            EXPECT_TRUE(RecordIndexedIndirectSubmission(context, submission).recorded);
+            auto execution = submission.execution;
+            auto identity = seal;
+            if (group == 0)
+            {
+                if (test == Case::WrongSeal) ++identity.recordEpoch;
+                if (test == Case::ArgumentOffset) execution.argumentOffset += sizeof(IndirectDrawIndexedCommand);
+                if (test == Case::CountOffset) execution.countOffset += sizeof(uint32);
+                if (test == Case::FixedCount) execution.mode = RHIIndirectExecutionMode::FixedCount;
+            }
+            return recorded->RecordTierOneRasterGroup(
+                identity, test == Case::OutOfRange && group == 0 ? 2u : group,
+                execution, materials[group], {}, registry.GetRegistry());
+        };
+        const bool valid = test == Case::Canonical || test == Case::Reversed ||
+                           test == Case::CorruptPhysicalFirst;
+        if (test == Case::Canonical)
+        {
+            ASSERT_TRUE(recorded->FinalizeTierOneRasterSemanticEvidence(
+                materials, {}, registry.GetRegistry()));
+            ASSERT_TRUE(report(0));
+            ASSERT_TRUE(report(1));
+        }
+        else
+        {
+            // A route may finish before another route starts. Partial
+            // evidence must remain unusable across that boundary.
+            ASSERT_TRUE(report(1));
+            EXPECT_FALSE(Access::IsRasterSemanticEvidenceFinalized(recorded->GetCulling()));
+            if (test != Case::Missing)
+                EXPECT_EQ(valid, report(test == Case::Duplicate ? 1u : 0u));
+            if (!valid)
+            {
+                EXPECT_FALSE(recorded->FinalizeTierOneRasterSemanticEvidence(
+                    materials, {}, registry.GetRegistry()));
+                EXPECT_FALSE(Access::IsRasterSemanticEvidenceFinalized(recorded->GetCulling()));
+            }
+        }
+        if (valid)
+        {
+            ASSERT_TRUE(Access::WriteExpectedReadback(recorded->GetCulling()));
+            if (test == Case::CorruptPhysicalFirst)
+                ASSERT_TRUE(Access::CorruptFirstIndirectArgument(recorded->GetCulling(), 0));
+        }
+        GPUCompletionToken completion;
+        const auto point = tracker.Submit(&context);
+        ASSERT_TRUE(InsertGPUCompletionPoint(completion, point));
+        EXPECT_EQ(valid, recorded->NotifyGPUSceneQualificationSubmission(culling, completion, tracker));
+        ASSERT_NE(nullptr, device.GetFence(0));
+        device.GetFence(0)->Complete(point.value);
+        if (valid)
+            static_cast<void>(culling.PollGPUSceneQualificationCapture(tracker));
+        diagnostics = culling.GetGPUSceneQualificationDiagnostics();
+    };
+
+    GPUSceneCullingQualificationDiagnostics canonical, reversed, corrupt;
+    run(Case::Canonical, canonical);
+    run(Case::Reversed, reversed);
+    ASSERT_TRUE(canonical.tierOneRasterTranscriptMatched);
+    ASSERT_TRUE(reversed.tierOneRasterTranscriptMatched);
+    EXPECT_EQ(2u, reversed.tierOneRasterTranscript.entryCount);
+    EXPECT_NE(canonical.tierOneRasterTranscript.orderedIdentityHash,
+              reversed.tierOneRasterTranscript.orderedIdentityHash);
+    EXPECT_EQ(canonical.tierOneRasterTranscript.unorderedIdentityHash,
+              reversed.tierOneRasterTranscript.unorderedIdentityHash);
+    EXPECT_EQ(reversed.tierOneRasterTranscriptReference.orderedIdentityHash,
+              reversed.tierOneRasterTranscript.orderedIdentityHash);
+    run(Case::CorruptPhysicalFirst, corrupt);
+    EXPECT_FALSE(corrupt.tierOneRasterTranscriptMatched);
+    EXPECT_EQ(1u, corrupt.firstRasterTranscriptMismatchEntry);
+    EXPECT_EQ(GPUSceneCullingQualificationMismatch::IndirectArguments, corrupt.mismatch);
+    for (Case test : {Case::WrongSeal, Case::ArgumentOffset, Case::CountOffset,
+                      Case::Duplicate, Case::Missing, Case::FixedCount, Case::OutOfRange})
+    {
+        SCOPED_TRACE(static_cast<uint32>(test));
+        GPUSceneCullingQualificationDiagnostics rejected;
+        run(test, rejected);
+        EXPECT_FALSE(rejected.submissionAccepted);
+        EXPECT_FALSE(rejected.tierOneRasterTranscriptCompared);
+        EXPECT_EQ(GPUSceneCullingQualificationMismatch::ReferenceUnavailable, rejected.mismatch);
+    }
+}
+
+TEST_F(GPUDrivenValidationFixture,
        TierOneQualificationIsOptInAndCompletesAfterTheIndirectFinalizer)
 {
     FakeDevice device;
@@ -7570,8 +8285,10 @@ TEST_F(GPUDrivenValidationFixture,
     GPUCulling culling(&Tests::GetDeterministicShaderProgramProvider());
     culling.Initialize(&device, config);
     culling.BeginFrame();
+    BeginTierOneTestGroup(culling);
     ASSERT_EQ(0u, culling.AddInstance(
         MakeInstance(Vec3(0.0f, 0.0f, -5.0f), 1.0f, 36)));
+    culling.EndDrawGroup();
     culling.EndFrame();
     const GPUCullingRecordingIdentity identity{804u, 26u, 604u, 0u, 20u};
 
@@ -7599,6 +8316,7 @@ TEST_F(GPUDrivenValidationFixture,
     FakeCommandContext context;
     recorded->Cull(context, TestView(), TestProjection());
     EXPECT_EQ(ordinaryContext.copyBufferCalls + 5u, context.copyBufferCalls);
+    ASSERT_TRUE(SubmitTierOneTestGroup(*recorded, context, identity, qualificationIdentities[0]));
     ASSERT_TRUE(RVX::GPUCullingQualificationTestAccess::WriteExpectedReadback(
         recorded->GetCulling()));
     GPUCompletionToken completion;
@@ -7626,6 +8344,15 @@ TEST_F(GPUDrivenValidationFixture,
     EXPECT_EQ(1u, diagnostics.tierOneRasterTranscript.entryCount);
     EXPECT_TRUE(diagnostics.matched);
     EXPECT_GT(diagnostics.cpuPayloadBytes, 0u);
+    // The owner keeps the completed result, but the next ordinary seal
+    // must not inherit dense plan or observation arrays from this capture.
+    EXPECT_GT(recorded->GetCopiedCpuPayloadBytes(), 0u);
+    const auto next = culling.SealForGraph({804u, 27u, 605u, 0u, 21u});
+    ASSERT_TRUE(next);
+    EXPECT_FALSE(next->HasTierOneRasterCapture());
+    EXPECT_EQ(0u, next->GetCopiedCpuPayloadBytes());
+    EXPECT_TRUE(culling.GetGPUSceneQualificationDiagnostics().matched);
+    EXPECT_EQ(diagnostics.cpuPayloadBytes, culling.GetGPUSceneQualificationDiagnostics().cpuPayloadBytes);
 }
 
 TEST_F(GPUDrivenValidationFixture,
@@ -7648,8 +8375,10 @@ TEST_F(GPUDrivenValidationFixture,
         GPUCulling culling(&Tests::GetDeterministicShaderProgramProvider());
         culling.Initialize(&device, config);
         culling.BeginFrame();
+        BeginTierOneTestGroup(culling);
         EXPECT_EQ(0u, culling.AddInstance(
             MakeInstance(Vec3(0.0f, 0.0f, -5.0f), 1.0f, 36)));
+        culling.EndDrawGroup();
         culling.EndFrame();
         EXPECT_TRUE(RVX::GPUCullingQualificationTestAccess::
             SetCollectedRasterSemanticIdentities(culling, identities));
@@ -7668,6 +8397,7 @@ TEST_F(GPUDrivenValidationFixture,
         }
         FakeCommandContext context;
         recorded->Cull(context, TestView(), TestProjection());
+        EXPECT_TRUE(SubmitTierOneTestGroup(*recorded, context, identity, identities[0]));
         EXPECT_TRUE(RVX::GPUCullingQualificationTestAccess::WriteExpectedReadback(
             recorded->GetCulling()));
         corrupt(recorded->GetCulling());
@@ -7685,6 +8415,17 @@ TEST_F(GPUDrivenValidationFixture,
         static_cast<void>(culling.PollGPUSceneQualificationCapture(tracker));
         return culling.GetGPUSceneQualificationDiagnostics();
     };
+
+    const auto orderMismatch = runCapture({}, [](GPUCulling& culling)
+    {
+        RVX::GPUCullingQualificationTestAccess::InvalidateFirstSubmissionOrdinal(culling);
+    });
+    EXPECT_TRUE(orderMismatch.rasterPayloadMatched);
+    EXPECT_TRUE(orderMismatch.tierOneRasterTranscriptCompared);
+    EXPECT_FALSE(orderMismatch.tierOneRasterTranscriptMatched);
+    EXPECT_TRUE(orderMismatch.compared);
+    EXPECT_FALSE(orderMismatch.matched);
+    EXPECT_EQ(GPUSceneCullingQualificationMismatch::RasterPayload, orderMismatch.mismatch);
 
     const GPUSceneCullingQualificationDiagnostics payloadMismatch = runCapture(
         {}, [](GPUCulling& culling)
@@ -7760,10 +8501,12 @@ TEST_F(GPUDrivenValidationFixture,
 
     // Establish the stable resident row and upload its old canonical bytes.
     culling.BeginFrame();
+    BeginTierOneTestGroup(culling);
     GPUInstanceData staleInstance =
         MakeInstance(Vec3(0.0f, 0.0f, -5.0f), 1.0f, 36u);
     staleInstance.worldMatrix[3] = Vec4(0.0f, 0.0f, -5.0f, 1.0f);
     ASSERT_EQ(0u, culling.AddInstance(staleInstance));
+    culling.EndDrawGroup();
     culling.EndFrame();
     ASSERT_NE(nullptr, culling.SealForGraph(
         GPUCullingRecordingIdentity{806u, 28u, 606u, 0u, 22u}));
@@ -7775,7 +8518,9 @@ TEST_F(GPUDrivenValidationFixture,
     culling.BeginFrame();
     GPUInstanceData freshInstance = staleInstance;
     freshInstance.worldMatrix[3] = Vec4(5.0f, 0.0f, -5.0f, 1.0f);
+    BeginTierOneTestGroup(culling);
     ASSERT_EQ(0u, culling.AddInstance(freshInstance));
+    culling.EndDrawGroup();
     culling.EndFrame();
     ASSERT_TRUE(RVX::GPUCullingQualificationTestAccess::
         OverwriteFirstCanonicalInstance(culling, staleInstance));
@@ -7796,6 +8541,7 @@ TEST_F(GPUDrivenValidationFixture,
 
     FakeCommandContext context;
     recorded->Cull(context, TestView(), TestProjection());
+    ASSERT_TRUE(SubmitTierOneTestGroup(*recorded, context, identity, identities[0]));
     // Cull has copied the actual resident GPU instance buffer to its
     // readback. Fill only the simulated cull outputs, preserving the stale
     // resident payload exactly as raster would consume it.
@@ -7834,10 +8580,12 @@ TEST_F(GPUDrivenValidationFixture,
     GPUCulling culling(&Tests::GetDeterministicShaderProgramProvider());
     culling.Initialize(&device, config);
     culling.BeginFrame();
+    BeginTierOneTestGroup(culling);
     ASSERT_EQ(0u, culling.AddInstance(
         MakeInstance(Vec3(0.0f, 0.0f, -5.0f), 1.0f, 36u)));
     ASSERT_EQ(1u, culling.AddInstance(
         MakeInstance(Vec3(1000.0f, 0.0f, -5.0f), 1.0f, 36u)));
+    culling.EndDrawGroup();
     culling.EndFrame();
 
     const std::array<uint64, 2> identities{0x8071u, 0x8072u};
@@ -7861,6 +8609,7 @@ TEST_F(GPUDrivenValidationFixture,
         recorded->GetCulling(), swapped));
     FakeCommandContext context;
     recorded->Cull(context, TestView(), TestProjection());
+    ASSERT_TRUE(SubmitTierOneTestGroup(*recorded, context, identity, identities[0]));
     ASSERT_TRUE(RVX::GPUCullingQualificationTestAccess::WriteExpectedReadback(
         recorded->GetCulling()));
     GPUCompletionToken completion;
@@ -7962,6 +8711,9 @@ TEST_F(GPUDrivenValidationFixture,
 {
     const std::filesystem::path root = FindWorkspaceRoot();
     ASSERT_FALSE(root.empty());
+    const std::string ownerSource = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" /
+        "GPUDrivenFrameOwner.cpp");
     const std::string source = ReadTextFile(
         root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" / "SceneRenderer.cpp");
     const std::string uploaderHeader = ReadTextFile(
@@ -7980,22 +8732,22 @@ TEST_F(GPUDrivenValidationFixture,
     ASSERT_FALSE(sampleRunnerSource.empty());
 
     size_t acquireCount = 0;
-    size_t acquireOffset = source.find("AcquireCurrentGraphLease(");
+    size_t acquireOffset = ownerSource.find("AcquireCurrentGraphLease(");
     while (acquireOffset != std::string::npos)
     {
         ++acquireCount;
-        acquireOffset = source.find("AcquireCurrentGraphLease(", acquireOffset + 1);
+        acquireOffset = ownerSource.find("AcquireCurrentGraphLease(", acquireOffset + 1);
     }
     EXPECT_EQ(1u, acquireCount);
     EXPECT_NE(source.find("m_gpuSceneUploader->BuildRenderGraph("),
               std::string::npos);
-    EXPECT_NE(source.find("requestedGPUSceneTier"), std::string::npos);
-    EXPECT_NE(source.find("useGPUSceneTier"), std::string::npos);
-    EXPECT_NE(source.find("preflightGPUScenePass"), std::string::npos);
-    EXPECT_NE(source.find("owner->SealForGPUSceneGraph("), std::string::npos);
-    EXPECT_NE(source.find("HasCompleteGPUSceneCandidates(requiredResidentVersion)"),
+    EXPECT_NE(ownerSource.find("requestedGPUSceneTier"), std::string::npos);
+    EXPECT_NE(ownerSource.find("useGPUSceneTier"), std::string::npos);
+    EXPECT_NE(ownerSource.find("preflightGPUScenePass"), std::string::npos);
+    EXPECT_NE(ownerSource.find("owner->SealForGPUSceneGraph("), std::string::npos);
+    EXPECT_NE(ownerSource.find("HasCompleteGPUSceneCandidates(requiredResidentVersion)"),
               std::string::npos);
-    EXPECT_NE(source.find("owner->SealForGraph(cullingIdentity)"),
+    EXPECT_NE(ownerSource.find("owner->SealForGraph(cullingIdentity)"),
               std::string::npos);
     EXPECT_NE(source.find("PollGPUSceneCullingQualificationCompletion"),
               std::string::npos);
@@ -8034,45 +8786,56 @@ TEST_F(GPUDrivenValidationFixture,
     // Qualification input accounting is diagnostic-only.  Keep an explicit
     // source-contract guard against returning from pass collection or marking
     // the renderer frame failed when its evidence record is malformed.
-    const size_t coverageBegin = source.find(
+    const size_t coverageBegin = ownerSource.find(
         "if (owner->IsGPUSceneQualificationCaptureArmed())");
-    const size_t coverageEnd = source.find(
+    const size_t coverageEnd = ownerSource.find(
         "// Complete structural preflight occurs", coverageBegin);
     ASSERT_NE(std::string::npos, coverageBegin);
     ASSERT_NE(std::string::npos, coverageEnd);
-    const std::string coverageBlock = source.substr(
+    const std::string coverageBlock = ownerSource.substr(
         coverageBegin, coverageEnd - coverageBegin);
     EXPECT_EQ(std::string::npos,
               coverageBlock.find("MarkGPUDrivenFrameFailure("));
     EXPECT_EQ(std::string::npos, coverageBlock.find("return;"));
 
-    const size_t observeBegin = source.find(
+    const size_t observeBegin = ownerSource.find(
         "if (owner->IsGPUSceneQualificationCaptureArmed() &&\n"
         "                    ownerCandidateMapped)", coverageEnd);
-    const size_t observeEnd = source.find("++plannedOffset;", observeBegin);
+    const size_t observeEnd = ownerSource.find("++plannedOffset;", observeBegin);
     ASSERT_NE(std::string::npos, observeBegin);
     ASSERT_NE(std::string::npos, observeEnd);
-    const std::string observeBlock = source.substr(
+    const std::string observeBlock = ownerSource.substr(
         observeBegin, observeEnd - observeBegin);
+    // Coverage and observation hash exactly the same frozen references,
+    // but an unarmed collection must still validate the input range without
+    // calculating the diagnostic-only identity for every packet.
+    EXPECT_NE(coverageBlock.find("HashGPUCullingQualificationPacketReference("),
+              std::string::npos);
+    EXPECT_NE(observeBlock.find("HashGPUCullingQualificationPacketReference("),
+              std::string::npos);
+    const auto admission = ownerSource.substr(coverageEnd, observeBegin - coverageEnd);
+    EXPECT_EQ(std::string::npos, admission.find("HashGPUCullingQualificationPacketReference("));
+    EXPECT_NE(std::string::npos, admission.find("reference.sourcePacketIndex != sourcePacketIndex"));
+    EXPECT_NE(std::string::npos, admission.find("qualificationReferenceIndex >="));
     EXPECT_EQ(std::string::npos,
               observeBlock.find("MarkGPUDrivenFrameFailure("));
     EXPECT_EQ(std::string::npos, observeBlock.find("return;"));
-    EXPECT_NE(source.find("m_gpuSceneUploader->CancelCurrentGraphLease()"),
+    EXPECT_NE(ownerSource.find("uploader->CancelCurrentGraphLease()"),
               std::string::npos);
-    EXPECT_NE(source.find("data.gpuSceneCandidates = builder.Read("),
+    EXPECT_NE(ownerSource.find("data.gpuSceneCandidates = builder.Read("),
               std::string::npos);
-    EXPECT_NE(source.find("data.gpuSceneTables[tableIndex] = builder.Read("),
+    EXPECT_NE(ownerSource.find("data.gpuSceneTables[tableIndex] = builder.Read("),
               std::string::npos);
-    EXPECT_NE(source.find("recordedState->CullGPUScene("), std::string::npos);
-    EXPECT_NE(source.find("if (!recordedState->CullGPUScene("),
+    EXPECT_NE(ownerSource.find("recordedState->CullGPUScene("), std::string::npos);
+    EXPECT_NE(ownerSource.find("if (!recordedState->CullGPUScene("),
               std::string::npos);
     EXPECT_NE(source.find("m_gpuSceneCullingCommandRecordingFailed"),
               std::string::npos);
     EXPECT_NE(source.find("GPU-scene culling command recording failed"),
               std::string::npos);
-    EXPECT_NE(source.find("m_gpuSceneUpdate->ResolveAcceptedDraw("),
+    EXPECT_NE(ownerSource.find("sceneUpdate->ResolveAcceptedDraw("),
               std::string::npos);
-    EXPECT_NE(source.find("owner->InvalidateGPUSceneCandidates()"),
+    EXPECT_NE(ownerSource.find("owner->InvalidateGPUSceneCandidates()"),
               std::string::npos);
     EXPECT_NE(uploaderHeader.find("CancelCurrentGraphLease"),
               std::string::npos);
@@ -8083,7 +8846,7 @@ TEST_F(GPUDrivenValidationFixture,
     const size_t graphAdopt = source.find(
         "m_renderContext->AdoptRenderGraphExecution(", graphPrepare);
     const size_t failedFrameGate = source.find(
-        "graphExecuted = !m_gpuSceneCullingCommandRecordingFailed &&", graphPrepare);
+        "graphExecuted = !m_gpuDrivenFrameOwner->m_gpuSceneCullingCommandRecordingFailed &&", graphPrepare);
     const size_t uploaderCommit = source.find(
         "m_gpuSceneUploader->CommitRealizedAccess(*m_renderGraph);", graphPrepare);
     const size_t cullingCommit = source.find(
@@ -8110,7 +8873,17 @@ TEST_F(GPUDrivenValidationFixture,
     const size_t rendererFailureReturn = source.find(
         "if (HasSubmissionFailure())", rendererRenderCall);
     const size_t cullingRetain = source.find(
-        "m_depthGPUCulling->RetainSubmissionResources", rendererRenderCall);
+        "if (!m_gpuDrivenFrameOwner->RetainSubmissionResources(*m_submissionBatch))", rendererRenderCall);
+    const size_t retainDefinition = ownerSource.find("bool GPUDrivenFrameOwner::RetainSubmissionResources(");
+    const size_t depthLive = ownerSource.find("m_depthGPUCulling->RetainSubmissionResources(batch)", retainDefinition);
+    const size_t opaqueLive = ownerSource.find("m_opaqueGPUCulling->RetainSubmissionResources(batch)", depthLive);
+    const size_t depthRecorded = ownerSource.find("m_depthGPUCullingRecordedState->RetainSubmissionResources(batch)", opaqueLive);
+    const size_t opaqueRecorded = ownerSource.find("m_opaqueGPUCullingRecordedState->RetainSubmissionResources(batch)", depthRecorded);
+    ASSERT_NE(std::string::npos, retainDefinition);
+    ASSERT_NE(std::string::npos, opaqueRecorded);
+    EXPECT_LT(depthLive, opaqueLive);
+    EXPECT_LT(opaqueLive, depthRecorded);
+    EXPECT_LT(depthRecorded, opaqueRecorded);
     ASSERT_NE(std::string::npos, acceptedRendererFrame);
     ASSERT_NE(std::string::npos, rendererRenderCall);
     ASSERT_NE(std::string::npos, rendererFailureReturn);
@@ -8164,6 +8937,9 @@ TEST_F(GPUDrivenValidationFixture,
 {
     const std::filesystem::path root = FindWorkspaceRoot();
     ASSERT_FALSE(root.empty());
+    const std::string ownerSource = ReadTextFile(
+        root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" /
+        "GPUDrivenFrameOwner.cpp");
     const std::string renderer = ReadTextFile(
         root / "Source" / "Runtime" / "Render" / "Private" / "Renderer" / "SceneRenderer.cpp");
     const std::string recordContext = ReadTextFile(
@@ -8178,17 +8954,17 @@ TEST_F(GPUDrivenValidationFixture,
     ASSERT_FALSE(depthPass.empty());
     ASSERT_FALSE(opaquePass.empty());
 
-    const size_t gpuSceneSeal = renderer.find("owner->SealForGPUSceneGraph(");
-    const size_t bindingCreate = renderer.find(
+    const size_t gpuSceneSeal = ownerSource.find("owner->SealForGPUSceneGraph(");
+    const size_t bindingCreate = ownerSource.find(
         "CreateGPUSceneRasterBindingSnapshot(", gpuSceneSeal);
-    const size_t graphImport = renderer.find("m_renderGraph->ImportBuffer(", gpuSceneSeal);
+    const size_t graphImport = ownerSource.find("graph->ImportBuffer(", gpuSceneSeal);
     ASSERT_NE(std::string::npos, gpuSceneSeal);
     ASSERT_NE(std::string::npos, bindingCreate);
     ASSERT_NE(std::string::npos, graphImport);
     EXPECT_LT(gpuSceneSeal, bindingCreate);
     EXPECT_LT(bindingCreate, graphImport);
     EXPECT_NE(std::string::npos,
-              renderer.find("retainedBinding->RetainSubmissionResources"));
+              ownerSource.find("retainedBinding->RetainSubmissionResources"));
     EXPECT_NE(std::string::npos,
               renderer.find("m_gpuSceneRasterCommandRecordingFailed"));
 

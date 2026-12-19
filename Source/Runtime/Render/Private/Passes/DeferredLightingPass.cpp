@@ -6,17 +6,55 @@
 #include "Render/Lighting/LightManager.h"
 #include "Render/Material/MaterialSystem.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/DeferredLightingPipelines.h"
 #include "Render/Renderer/ViewData.h"
 
 #include <algorithm>
-#include <cstring>
+#include <array>
+#include <atomic>
 
 namespace RVX
 {
+    struct DeferredLightingDispatchRecord
+    {
+        uint64 graphIdentity = 0;
+        uint64 graphRecordingGeneration = 0;
+        std::atomic<bool> dispatched{false};
+    };
+
     namespace
     {
         constexpr uint64 RVX_DEFERRED_LIGHTING_CONSTANT_BUFFER_ALIGNMENT = 256;
         constexpr uint32 RVX_DEFERRED_LIGHTING_THREAD_GROUP_SIZE = 8;
+
+        [[nodiscard]] bool IsLocalIrradianceExtent(uint32 width, uint32 height) noexcept
+        {
+            // Eight texels per X probe, with a header row above the Y-Z slices.
+            return width >= 16 && width <= 8 * 64 && width % 8 == 0 &&
+                   height >= 5 && height <= 1 + 64 * 64;
+        }
+
+        [[nodiscard]] bool IsLocalIrradianceView(
+            const RHITexture* texture, const RHITextureView* view) noexcept
+        {
+            if (!texture || !view || view->GetTexture() != texture ||
+                view->GetFormat() != RHIFormat::RGBA16_FLOAT ||
+                texture->GetFormat() != RHIFormat::RGBA16_FLOAT ||
+                texture->GetDimension() != RHITextureDimension::Texture2D ||
+                texture->GetDepth() != 1 || texture->GetArraySize() != 1 ||
+                texture->GetMipLevels() != 1 ||
+                texture->GetSampleCount() != RHISampleCount::Count1 ||
+                !HasFlag(texture->GetUsage(), RHITextureUsage::ShaderResource) ||
+                !IsLocalIrradianceExtent(texture->GetWidth(), texture->GetHeight()))
+            {
+                return false;
+            }
+            const auto& range = view->GetSubresourceRange();
+            return range.aspect == RHITextureAspect::Color &&
+                   range.baseMipLevel == 0 && range.baseArrayLayer == 0 &&
+                   (range.mipLevelCount == 1 || range.mipLevelCount == RVX_ALL_MIPS) &&
+                   (range.arrayLayerCount == 1 || range.arrayLayerCount == RVX_ALL_LAYERS);
+        }
 
         [[nodiscard]] bool IsCanonicalDeferredMaterialTableDesc(
             const RHIBufferDesc& desc,
@@ -93,7 +131,7 @@ namespace RVX
         {
             Mat4 inverseViewProjection{1.0f};
             float outputSizeInvSize[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-            // x = clear depth, y = comparison epsilon, z = reverse-Z flag.
+            // x = clear depth, y = comparison epsilon, z = reverse-Z, w = local irradiance.
             float depthBackgroundRule[4] = {1.0f, 0.000001f, 0.0f, 0.0f};
         };
 
@@ -117,15 +155,15 @@ namespace RVX
          * The graph callback must not return to DeferredLightingPass once
          * recording starts: another frame may otherwise replace the pass's
          * cache/device pointers or diagnostic while this graph is executing.
-         * Pipeline and layout are held strongly here; the engine owns the
-         * device and PipelineCache for the complete graph submission lifetime.
+         * The sealed binding holds every pipeline dependency until submission
+         * takes its own references. The engine owns the device and cache.
          */
         struct DeferredLightingExecutionResources
         {
             PipelineCache* pipelineCache = nullptr;
             IRHIDevice* device = nullptr;
-            RHIPipelineRef pipeline;
-            RHIDescriptorSetLayoutRef descriptorSetLayout;
+            DeferredLightingPipelineBinding pipelineBinding;
+            std::shared_ptr<DeferredLightingDispatchRecord> localDispatch;
             float depthClearValue = 1.0f;
             bool reverseZ = false;
             ViewData view{};
@@ -133,7 +171,7 @@ namespace RVX
             [[nodiscard]] bool IsComplete() const noexcept
             {
                 return pipelineCache != nullptr && device != nullptr &&
-                       pipeline && descriptorSetLayout;
+                       pipelineBinding.IsComplete();
             }
         };
 
@@ -147,6 +185,11 @@ namespace RVX
             RGTextureHandle hdrSceneColor{};
             RGTextureHandle baseIndirectSpecular{};
             RGTextureHandle specularResponse{};
+            RGTextureHandle reflectionGuide{};
+            RGTextureHandle baseIndirectDiffuse{};
+            RGTextureHandle diffuseResponse{};
+            RGTextureViewHandle baseIndirectDiffuseView{};
+            RGTextureViewHandle diffuseResponseView{};
             RGBufferHandle materialTable{};
             PostProcessMaterialTableMetadata materialTableMetadata{};
             RGBufferHandle exposureState{};
@@ -160,12 +203,14 @@ namespace RVX
             RGTextureViewHandle hdrSceneColorView{};
             RGTextureViewHandle baseIndirectSpecularView{};
             RGTextureViewHandle specularResponseView{};
+            RGTextureViewHandle reflectionGuideView{};
             RGTextureViewHandle ambientOcclusionView{};
             RGTextureViewHandle directionalShadowView{};
             RGTextureViewHandle localShadowAtlasView{};
             RGTextureViewHandle irradianceView{};
             RGTextureViewHandle prefilteredEnvironmentView{};
             RGTextureViewHandle brdfLUTView{};
+            RGTextureViewHandle localIrradianceView{};
             DeferredLightingExecutionResources execution{};
             // Execution receives const pass data. Keeping these mutable makes
             // diagnostics and evidence belong to this graph pass instance,
@@ -176,15 +221,14 @@ namespace RVX
             bool inputsValid = false;
         };
 
-        bool CreateAndUploadDeferredLightingConstants(
-            IRHIDevice& device,
+        RGConstantRange UploadDeferredLightingConstants(
+            const RenderGraphPassContext& recording, IRHIDevice& device,
             const ViewData& view,
             float depthClearValue,
             bool reverseZ,
+            bool localIrradianceBound,
             uint32 width,
-            uint32 height,
-            RHIBufferRef& outConstantBuffer,
-            std::string& outError)
+            uint32 height)
         {
             const float outputWidth = static_cast<float>(std::max(1u, width));
             const float outputHeight = static_cast<float>(std::max(1u, height));
@@ -198,32 +242,10 @@ namespace RVX
             constants.depthBackgroundRule[0] = depthClearValue;
             constants.depthBackgroundRule[1] = 0.000001f;
             constants.depthBackgroundRule[2] = reverseZ ? 1.0f : 0.0f;
+            constants.depthBackgroundRule[3] = localIrradianceBound ? 1.0f : 0.0f;
 
-            RHIBufferDesc bufferDesc;
-            bufferDesc.size = AlignDeferredLightingConstantBufferSize(
-                sizeof(DeferredLightingGPUConstants));
-            bufferDesc.usage = RHIBufferUsage::Constant;
-            bufferDesc.memoryType = RHIMemoryType::Upload;
-            bufferDesc.debugName = "DeferredLightingFrameConstants";
-            outConstantBuffer = device.CreateBuffer(bufferDesc);
-            if (!outConstantBuffer)
-            {
-                outError =
-                    "Deferred lighting could not allocate its frame constant buffer";
-                return false;
-            }
-
-            void* mapped = outConstantBuffer->Map();
-            if (mapped == nullptr)
-            {
-                outError =
-                    "Deferred lighting could not map its frame constant buffer";
-                outConstantBuffer.Reset();
-                return false;
-            }
-            std::memcpy(mapped, &constants, sizeof(constants));
-            outConstantBuffer->Unmap();
-            return true;
+            return recording.UploadConstants(
+                device, &constants, sizeof(constants), "DeferredLightingFrameConstants");
         }
 
         bool MatchesExtentAndSamples(const RHITextureDesc& candidate,
@@ -320,6 +342,16 @@ namespace RVX
         }
     } // namespace
 
+    DeferredLightingPassStats DeferredLightingPass::GetStats() const noexcept
+    {
+        if (!m_dispatchRecord || !m_dispatchRecord->dispatched.load(std::memory_order_acquire))
+        {
+            return {};
+        }
+        return {true, m_dispatchRecord->graphIdentity,
+                m_dispatchRecord->graphRecordingGeneration};
+    }
+
     void DeferredLightingPass::SetPipelineCache(PipelineCache* pipelineCache)
     {
         IRHIDevice* device = pipelineCache ? pipelineCache->GetDevice() : nullptr;
@@ -361,8 +393,10 @@ namespace RVX
             return false;
         }
 
-        if (m_pipelineCache->GetDeferredLightingPipeline() == nullptr ||
-            m_pipelineCache->GetDeferredLightingSetLayout() == nullptr)
+        IDeferredLightingPipelineProvider* const pipelines =
+            m_pipelineCache->GetDeferredLightingPipelines();
+        if (pipelines == nullptr ||
+            !pipelines->Acquire(DeferredLightingVariant::Base).IsComplete())
         {
             m_unsupportedReason = m_pipelineCache->GetLastError();
             if (m_unsupportedReason.empty())
@@ -379,9 +413,10 @@ namespace RVX
 
     bool DeferredLightingPass::IsSupported() const
     {
-        return m_pipelineCache != nullptr &&
-               m_pipelineCache->IsDeferredLightingPipelineReady() &&
-               m_unsupportedReason.empty();
+        const IDeferredLightingPipelineProvider* const pipelines = m_pipelineCache
+            ? m_pipelineCache->GetDeferredLightingPipelines() : nullptr;
+        return pipelines != nullptr && pipelines->IsBaseReady() &&
+            m_unsupportedReason.empty();
     }
 
     bool DeferredLightingPass::AddToGraph(
@@ -389,6 +424,7 @@ namespace RVX
         const ViewData& view,
         const DeferredLightingInputs& inputs)
     {
+        m_dispatchRecord.reset();
         if (!featureBuilder.IsValid() || !inputs.IsComplete())
         {
             m_unsupportedReason =
@@ -397,6 +433,72 @@ namespace RVX
         }
         const RenderGraphBlackboardProvenance& graphProvenance =
             featureBuilder.GetProvenance();
+        const RGTextureHandle localTable = view.localIrradianceTexture;
+        if (localTable.IsValid())
+        {
+            const auto* desc = featureBuilder.GetGraph().GetTextureDesc(localTable);
+            if (!inputs.lighting.textureIBLEnabled || !view.textureIBLEnabled ||
+                localTable.graphIdentity != featureBuilder.GetGraphIdentity() ||
+                localTable.recordingGeneration != featureBuilder.GetRecordingGeneration() ||
+                localTable.graphIdentity != graphProvenance.graphIdentity ||
+                localTable.recordingGeneration != graphProvenance.recordingGeneration ||
+                localTable.hasSubresourceRange || !desc ||
+                desc->dimension != RHITextureDimension::Texture2D ||
+                desc->format != RHIFormat::RGBA16_FLOAT || desc->depth != 1 ||
+                desc->arraySize != 1 || desc->mipLevels != 1 ||
+                desc->sampleCount != RHISampleCount::Count1 ||
+                !HasFlag(desc->usage, RHITextureUsage::ShaderResource) ||
+                !IsLocalIrradianceExtent(desc->width, desc->height) ||
+                localTable.index == inputs.lighting.brdfLUT.index ||
+                localTable.index == inputs.gBuffer2.index ||
+                localTable.index == inputs.hdrSceneColor.index ||
+                localTable.index == inputs.baseIndirectSpecular.index ||
+                localTable.index == inputs.specularResponse.index ||
+                localTable.index == inputs.reflectionGuide.index ||
+                localTable.index == inputs.baseIndirectDiffuse.index ||
+                localTable.index == inputs.diffuseResponse.index)
+            {
+                m_unsupportedReason =
+                    "Local irradiance requires texture IBL and a distinct current RGBA16F 2D probe table";
+                return false;
+            }
+        }
+        // Validate the indivisible replacement bundle before registering work.
+        // A stale or aliased guide must never reach the native descriptor set.
+        const std::array<RGTextureHandle, 3> reflectionSurfaces{
+            inputs.baseIndirectSpecular, inputs.specularResponse,
+            inputs.reflectionGuide};
+        const RHITextureDesc* const sceneColorDesc =
+            featureBuilder.GetGraph().GetTextureDesc(inputs.hdrSceneColor);
+        for (size_t index = 0; index < reflectionSurfaces.size(); ++index)
+        {
+            const RGTextureHandle handle = reflectionSurfaces[index];
+            const RHITextureDesc* const desc =
+                featureBuilder.GetGraph().GetTextureDesc(handle);
+            bool aliasesAnotherSurface = handle.index == inputs.hdrSceneColor.index ||
+                handle.index == inputs.gBuffer1.index;
+            for (size_t prior = 0; prior < index; ++prior)
+            {
+                aliasesAnotherSurface = aliasesAnotherSurface ||
+                    handle.index == reflectionSurfaces[prior].index;
+            }
+            if (desc == nullptr || sceneColorDesc == nullptr ||
+                handle.hasSubresourceRange ||
+                aliasesAnotherSurface ||
+                desc->format != RHIFormat::RGBA16_FLOAT ||
+                desc->dimension != RHITextureDimension::Texture2D ||
+                desc->depth != 1 || desc->arraySize != 1 || desc->mipLevels != 1 ||
+                desc->sampleCount != RHISampleCount::Count1 ||
+                desc->width != sceneColorDesc->width ||
+                desc->height != sceneColorDesc->height ||
+                !HasFlag(desc->usage, RHITextureUsage::UnorderedAccess) ||
+                !HasFlag(desc->usage, RHITextureUsage::ShaderResource))
+            {
+                m_unsupportedReason =
+                    "Deferred lighting requires distinct current full-resolution RGBA16F selected-lobe surfaces";
+                return false;
+            }
+        }
         if (!inputs.ambientOcclusion.IsCompatibleWith(
                 inputs.ambientOcclusion.identity) ||
             inputs.ambientOcclusion.identity.graphIdentity !=
@@ -413,6 +515,34 @@ namespace RVX
             m_unsupportedReason =
                 "Deferred lighting requires the exact current R8 GTAO visibility field";
             return false;
+        }
+        if (inputs.baseIndirectDiffuse.IsValid())
+        {
+            const std::array<RGTextureHandle, 2> diffuseSurfaces{
+                inputs.baseIndirectDiffuse, inputs.diffuseResponse};
+            for (const auto handle : diffuseSurfaces)
+            {
+                const auto* desc = featureBuilder.GetGraph().GetTextureDesc(handle);
+                if (!desc || !sceneColorDesc || handle.hasSubresourceRange ||
+                    desc->format != RHIFormat::RGBA16_FLOAT ||
+                    desc->dimension != RHITextureDimension::Texture2D ||
+                    desc->width != sceneColorDesc->width || desc->height != sceneColorDesc->height ||
+                    desc->depth != 1 || desc->mipLevels != 1 || desc->arraySize != 1 ||
+                    desc->sampleCount != RHISampleCount::Count1 ||
+                    !HasFlag(desc->usage, RHITextureUsage::ShaderResource) ||
+                    !HasFlag(desc->usage, RHITextureUsage::UnorderedAccess) ||
+                    handle.index == inputs.hdrSceneColor.index ||
+                    handle.index == inputs.gBuffer0.index || handle.index == inputs.gBuffer1.index ||
+                    handle.index == inputs.gBuffer2.index || handle.index == inputs.gBuffer3.index ||
+                    handle.index == inputs.deviceDepth.index ||
+                    handle.index == inputs.baseIndirectSpecular.index ||
+                    handle.index == inputs.specularResponse.index || handle.index == inputs.reflectionGuide.index ||
+                    inputs.baseIndirectDiffuse.index == inputs.diffuseResponse.index)
+                {
+                    m_unsupportedReason = "Diffuse replacement requires distinct current full-resolution RGBA16F surfaces";
+                    return false;
+                }
+            }
         }
         if (!EnsurePipelineReady())
         {
@@ -441,10 +571,11 @@ namespace RVX
         DeferredLightingExecutionResources execution;
         execution.pipelineCache = m_pipelineCache;
         execution.device = m_device;
-        execution.pipeline = RHIPipelineRef(
-            m_pipelineCache->GetDeferredLightingPipeline());
-        execution.descriptorSetLayout = RHIDescriptorSetLayoutRef(
-            m_pipelineCache->GetDeferredLightingSetLayout());
+        const DeferredLightingVariant variant = inputs.baseIndirectDiffuse.IsValid()
+            ? DeferredLightingVariant::DiffuseSurface
+            : DeferredLightingVariant::Base;
+        execution.pipelineBinding =
+            m_pipelineCache->GetDeferredLightingPipelines()->Acquire(variant);
         execution.depthClearValue = m_pipelineCache->GetDepthClearValue();
         execution.reverseZ = m_pipelineCache->IsReverseZ();
         execution.view = view;
@@ -453,6 +584,13 @@ namespace RVX
             m_unsupportedReason =
                 "Deferred lighting could not seal its native recording dependencies";
             return false;
+        }
+
+        if (localTable.IsValid())
+        {
+            execution.localDispatch = std::make_shared<DeferredLightingDispatchRecord>();
+            execution.localDispatch->graphIdentity = featureBuilder.GetGraphIdentity();
+            execution.localDispatch->graphRecordingGeneration = featureBuilder.GetRecordingGeneration();
         }
 
         const bool registered = featureBuilder.AddPass<DeferredLightingGraphPassData>(
@@ -469,6 +607,9 @@ namespace RVX
                 data.hdrSceneColor = inputs.hdrSceneColor;
                 data.baseIndirectSpecular = inputs.baseIndirectSpecular;
                 data.specularResponse = inputs.specularResponse;
+                data.reflectionGuide = inputs.reflectionGuide;
+                data.baseIndirectDiffuse = inputs.baseIndirectDiffuse;
+                data.diffuseResponse = inputs.diffuseResponse;
                 data.materialTable = inputs.materialTable;
                 data.materialTableMetadata = inputs.materialTableMetadata;
                 data.exposureState = inputs.exposureState;
@@ -492,6 +633,8 @@ namespace RVX
                     builder.GetTextureDesc(data.baseIndirectSpecular);
                 const RHITextureDesc* specularResponseDesc =
                     builder.GetTextureDesc(data.specularResponse);
+                const RHITextureDesc* reflectionGuideDesc =
+                    builder.GetTextureDesc(data.reflectionGuide);
                 const RHIBufferDesc* materialTableDesc =
                     builder.GetBufferDesc(data.materialTable);
                 const RHIBufferDesc* exposureStateDesc =
@@ -508,6 +651,7 @@ namespace RVX
                     depthDesc == nullptr || hdrDesc == nullptr ||
                     baseIndirectSpecularDesc == nullptr ||
                     specularResponseDesc == nullptr ||
+                    reflectionGuideDesc == nullptr ||
                     ambientOcclusionDesc == nullptr ||
                     exposureStateDesc == nullptr ||
                     gBuffer0Desc->format != RHIFormat::RGBA8_UNORM_SRGB ||
@@ -518,12 +662,24 @@ namespace RVX
                     hdrDesc->format != RHIFormat::RGBA16_FLOAT ||
                     baseIndirectSpecularDesc->format != RHIFormat::RGBA16_FLOAT ||
                     specularResponseDesc->format != RHIFormat::RGBA16_FLOAT ||
+                    reflectionGuideDesc->format != RHIFormat::RGBA16_FLOAT ||
                     ambientOcclusionDesc->format != RHIFormat::R8_UNORM ||
                     !HasFlag(hdrDesc->usage, RHITextureUsage::UnorderedAccess) ||
                     !HasFlag(baseIndirectSpecularDesc->usage,
                              RHITextureUsage::UnorderedAccess) ||
                     !HasFlag(specularResponseDesc->usage,
                              RHITextureUsage::UnorderedAccess) ||
+                    !HasFlag(reflectionGuideDesc->usage,
+                             RHITextureUsage::UnorderedAccess) ||
+                    !HasFlag(reflectionGuideDesc->usage,
+                             RHITextureUsage::ShaderResource) ||
+                    data.reflectionGuide.index == data.baseIndirectSpecular.index ||
+                    data.reflectionGuide.index == data.specularResponse.index ||
+                    data.reflectionGuide.index == data.hdrSceneColor.index ||
+                    data.reflectionGuide.index == data.gBuffer1.index ||
+                    data.baseIndirectSpecular.index == data.specularResponse.index ||
+                    data.baseIndirectSpecular.index == data.hdrSceneColor.index ||
+                    data.specularResponse.index == data.hdrSceneColor.index ||
                     !HasFlag(ambientOcclusionDesc->usage,
                              RHITextureUsage::ShaderResource) ||
                     !MatchesExtentAndSamples(*gBuffer1Desc, *gBuffer0Desc) ||
@@ -535,6 +691,13 @@ namespace RVX
                         *baseIndirectSpecularDesc, *gBuffer0Desc) ||
                     !MatchesExtentAndSamples(
                         *specularResponseDesc, *gBuffer0Desc) ||
+                    !MatchesExtentAndSamples(
+                        *reflectionGuideDesc, *gBuffer0Desc) ||
+                    reflectionGuideDesc->dimension !=
+                        RHITextureDimension::Texture2D ||
+                    reflectionGuideDesc->depth != 1 ||
+                    reflectionGuideDesc->mipLevels != 1 ||
+                    reflectionGuideDesc->arraySize != 1 ||
                     !MatchesExtentAndSamples(
                         *ambientOcclusionDesc, *gBuffer0Desc) ||
                     ambientOcclusionDesc->dimension !=
@@ -595,6 +758,21 @@ namespace RVX
                 data.specularResponseView = DeclareComputeUAV(
                     builder, data.specularResponse,
                     "DeferredLightingSpecularResponseUAV");
+                data.reflectionGuideView = DeclareComputeUAV(
+                    builder, data.reflectionGuide,
+                    "DeferredLightingReflectionGuideUAV");
+                if (data.baseIndirectDiffuse.IsValid())
+                {
+                    data.baseIndirectDiffuseView = DeclareComputeUAV(builder,
+                        data.baseIndirectDiffuse, "DeferredIndirectDiffuseUAV");
+                    data.diffuseResponseView = DeclareComputeUAV(builder,
+                        data.diffuseResponse, "DeferredDiffuseResponseUAV");
+                    if (!data.baseIndirectDiffuseView.IsValid() || !data.diffuseResponseView.IsValid())
+                    {
+                        data.executionDiagnostic = "Diffuse replacement views could not be declared";
+                        return;
+                    }
+                }
                 data.ambientOcclusionView = DeclareComputeSRV(
                     builder, data.ambientOcclusion.filteredOcclusion,
                     RHITextureAspect::Color,
@@ -663,6 +841,12 @@ namespace RVX
                         data.lighting.expectedBRDFLUTView,
                         "DeferredLightingBRDFLUTSRV");
                 }
+                if (data.execution.view.localIrradianceTexture.IsValid())
+                {
+                    data.localIrradianceView = DeclareComputeSRV(
+                        builder, data.execution.view.localIrradianceTexture,
+                        RHITextureAspect::Color, "DeferredLightingLocalIrradianceSRV");
+                }
                 if (materialTableDesc != nullptr &&
                     IsCanonicalDeferredMaterialTableDesc(
                         *materialTableDesc, data.materialTableMetadata))
@@ -679,6 +863,7 @@ namespace RVX
                     data.hdrSceneColorView.IsValid() &&
                     data.baseIndirectSpecularView.IsValid() &&
                     data.specularResponseView.IsValid() &&
+                    data.reflectionGuideView.IsValid() &&
                     data.ambientOcclusionView.IsValid() &&
                     data.materialTable.IsValid() &&
                     data.exposureState.IsValid() &&
@@ -692,6 +877,8 @@ namespace RVX
                      data.directionalShadowView.IsValid()) &&
                     (!data.lighting.localShadowEnabled ||
                      data.localShadowAtlasView.IsValid()) &&
+                    (!data.execution.view.localIrradianceTexture.IsValid() ||
+                     data.localIrradianceView.IsValid()) &&
                     (!data.lighting.textureIBLEnabled ||
                      (data.irradianceView.IsValid() &&
                       data.prefilteredEnvironmentView.IsValid() &&
@@ -703,6 +890,10 @@ namespace RVX
             [](const DeferredLightingGraphPassData& data,
                RenderGraphPassContext& context)
             {
+                if (data.execution.localDispatch)
+                {
+                    data.execution.localDispatch->dispatched.store(false, std::memory_order_release);
+                }
                 RequiredPassExecutionGuard executionGuard(
                     context,
                     data.executionDiagnostic,
@@ -714,6 +905,7 @@ namespace RVX
                     data.hdrSceneColorView.IsValid() &&
                     data.baseIndirectSpecularView.IsValid() &&
                     data.specularResponseView.IsValid() &&
+                    data.reflectionGuideView.IsValid() &&
                     data.ambientOcclusionView.IsValid() &&
                     data.materialTable.IsValid() &&
                     data.exposureState.IsValid() &&
@@ -727,6 +919,8 @@ namespace RVX
                      data.directionalShadowView.IsValid()) &&
                     (!data.lighting.localShadowEnabled ||
                      data.localShadowAtlasView.IsValid()) &&
+                    (!data.execution.view.localIrradianceTexture.IsValid() ||
+                     data.localIrradianceView.IsValid()) &&
                     (!data.lighting.textureIBLEnabled ||
                      (data.irradianceView.IsValid() &&
                       data.prefilteredEnvironmentView.IsValid() &&
@@ -749,6 +943,8 @@ namespace RVX
                     data.baseIndirectSpecular);
                 RHITexture* specularResponse = context.GetTexture(
                     data.specularResponse);
+                RHITexture* reflectionGuide = context.GetTexture(
+                    data.reflectionGuide);
                 RHITexture* ambientOcclusion = context.GetTexture(
                     data.ambientOcclusion.filteredOcclusion);
                 RHITexture* localShadowAtlas =
@@ -771,6 +967,7 @@ namespace RVX
                     depth == nullptr || hdrSceneColor == nullptr ||
                     baseIndirectSpecular == nullptr ||
                     specularResponse == nullptr ||
+                    reflectionGuide == nullptr ||
                     ambientOcclusion == nullptr ||
                     exposureState == nullptr ||
                     lightConstants == nullptr || pointLights == nullptr ||
@@ -820,6 +1017,8 @@ namespace RVX
                     context.GetTextureView(data.baseIndirectSpecularView);
                 RHITextureView* specularResponseView =
                     context.GetTextureView(data.specularResponseView);
+                RHITextureView* reflectionGuideView =
+                    context.GetTextureView(data.reflectionGuideView);
                 RHITextureView* ambientOcclusionView =
                     context.GetTextureView(data.ambientOcclusionView);
                 RHITextureView* directionalShadowView =
@@ -847,13 +1046,24 @@ namespace RVX
                     depthView == nullptr || hdrSceneColorView == nullptr ||
                     baseIndirectSpecularView == nullptr ||
                     specularResponseView == nullptr ||
+                    reflectionGuideView == nullptr ||
                     ambientOcclusionView == nullptr ||
+                    reflectionGuide == baseIndirectSpecular ||
+                    reflectionGuide == specularResponse ||
+                    reflectionGuide == hdrSceneColor ||
+                    reflectionGuide == gBuffer1 ||
+                    baseIndirectSpecular == specularResponse ||
+                    baseIndirectSpecular == hdrSceneColor ||
+                    specularResponse == hdrSceneColor ||
                     baseIndirectSpecularView->GetTexture() !=
                         baseIndirectSpecular ||
                     specularResponseView->GetTexture() != specularResponse ||
+                    reflectionGuideView->GetTexture() != reflectionGuide ||
                     baseIndirectSpecularView->GetFormat() !=
                         RHIFormat::RGBA16_FLOAT ||
                     specularResponseView->GetFormat() !=
+                        RHIFormat::RGBA16_FLOAT ||
+                    reflectionGuideView->GetFormat() !=
                         RHIFormat::RGBA16_FLOAT ||
                     baseIndirectSpecular->GetWidth() !=
                         hdrSceneColor->GetWidth() ||
@@ -861,6 +1071,8 @@ namespace RVX
                         hdrSceneColor->GetHeight() ||
                     specularResponse->GetWidth() != hdrSceneColor->GetWidth() ||
                     specularResponse->GetHeight() != hdrSceneColor->GetHeight() ||
+                    reflectionGuide->GetWidth() != hdrSceneColor->GetWidth() ||
+                    reflectionGuide->GetHeight() != hdrSceneColor->GetHeight() ||
                     ambientOcclusionView->GetTexture() != ambientOcclusion ||
                     ambientOcclusionView->GetFormat() != RHIFormat::R8_UNORM ||
                     ambientOcclusion->GetWidth() != hdrSceneColor->GetWidth() ||
@@ -985,7 +1197,7 @@ namespace RVX
                 LightingBindingSnapshot lightingSnapshot;
                 if (data.execution.view.rayTracedShadowEnabled != 0 ||
                     !data.execution.pipelineCache->CreateLightingBindingSnapshot(
-                        data.execution.view, snapshotRequest, lightingSnapshot) ||
+                        data.execution.view, snapshotRequest, lightingSnapshot, &context) ||
                     !lightingSnapshot.IsValid() ||
                     !lightingSnapshot.MatchesLightingPlan(
                         data.lighting.lightingPlanIdentity))
@@ -995,31 +1207,49 @@ namespace RVX
                     return;
                 }
 
-                if (!data.execution.pipeline || !data.execution.descriptorSetLayout)
+                if (!data.execution.pipelineBinding.IsComplete())
                 {
                     data.executionDiagnostic =
                         "Deferred lighting lost its sealed native pipeline or descriptor layout";
                     return;
                 }
 
-                RHIBufferRef constantBuffer;
-                if (!CreateAndUploadDeferredLightingConstants(
-                        *data.execution.device, data.execution.view,
-                        data.execution.depthClearValue, data.execution.reverseZ,
-                        hdrSceneColor->GetWidth(), hdrSceneColor->GetHeight(),
-                        constantBuffer, data.executionDiagnostic))
+                RHITextureView* localView = nullptr;
+                if (data.execution.view.localIrradianceTexture.IsValid())
                 {
+                    localView = context.GetTextureView(data.localIrradianceView);
+                    RHITexture* const texture =
+                        context.GetTexture(data.execution.view.localIrradianceTexture);
+                    if (!data.execution.localDispatch ||
+                        !IsLocalIrradianceView(texture, localView) ||
+                        lightingSnapshot.environmentIBLIrradianceView.Get() != irradianceView ||
+                        lightingSnapshot.environmentIBLPrefilteredView.Get() != prefilteredEnvironmentView ||
+                        lightingSnapshot.environmentIBLBRDFLUTView.Get() != brdfLUTView ||
+                        texture == brdfLUTView->GetTexture() ||
+                        !context.RetainSubmissionResource(Ref<RefCounted>(localView)))
+                    {
+                        data.executionDiagnostic =
+                            "Deferred lighting could not seal the requested local irradiance table";
+                        return;
+                    }
+                }
+
+                const RGConstantRange frameConstants = UploadDeferredLightingConstants(
+                    context, *data.execution.device, data.execution.view,
+                    data.execution.depthClearValue, data.execution.reverseZ,
+                    localView != nullptr, hdrSceneColor->GetWidth(), hdrSceneColor->GetHeight());
+                if (!frameConstants)
+                {
+                    data.executionDiagnostic = "Deferred lighting could not publish its graph frame constants";
                     return;
                 }
                 data.stats.constantsUploaded = true;
 
                 RHIDescriptorSetDesc descriptorSetDesc;
-                descriptorSetDesc.layout = data.execution.descriptorSetLayout.Get();
+                descriptorSetDesc.layout = data.execution.pipelineBinding.setLayout.Get();
                 descriptorSetDesc.debugName = "DeferredLightingDescriptorSet";
                 descriptorSetDesc.BindBuffer(
-                    0, constantBuffer.Get(), 0,
-                    AlignDeferredLightingConstantBufferSize(
-                        sizeof(DeferredLightingGPUConstants)));
+                    0, frameConstants.buffer, frameConstants.offset, frameConstants.size);
                 descriptorSetDesc.BindTexture(1, gBuffer0View);
                 descriptorSetDesc.BindTexture(2, gBuffer1View);
                 descriptorSetDesc.BindTexture(3, gBuffer2View);
@@ -1055,23 +1285,47 @@ namespace RVX
                 descriptorSetDesc.BindSampler(
                     19, lightingSnapshot.environmentIBLSampler.Get());
                 descriptorSetDesc.BindBuffer(
-                    20, lightingSnapshot.viewConstantBuffer.Get(), 0,
-                    lightingSnapshot.viewConstantBuffer->GetSize());
+                    20, lightingSnapshot.viewConstantBuffer.Get(),
+                    lightingSnapshot.viewConstantOffset, lightingSnapshot.viewConstantSize);
                 descriptorSetDesc.BindBuffer(
-                    PipelineCache::DeferredLightingExposureStateBinding,
+                    RVX_DEFERRED_LIGHTING_EXPOSURE_STATE_BINDING,
                     exposureState);
                 descriptorSetDesc.BindTexture(
-                    PipelineCache::DeferredLightingAmbientOcclusionBinding,
+                    RVX_DEFERRED_LIGHTING_AMBIENT_OCCLUSION_BINDING,
                     ambientOcclusionView);
                 descriptorSetDesc.BindTexture(
-                    PipelineCache::DeferredLightingLocalShadowAtlasBinding,
+                    RVX_DEFERRED_LIGHTING_LOCAL_SHADOW_ATLAS_BINDING,
                     lightingSnapshot.localShadowAtlasView.Get());
                 descriptorSetDesc.BindTexture(
-                    PipelineCache::DeferredLightingBaseIndirectSpecularBinding,
+                    RVX_DEFERRED_LIGHTING_BASE_INDIRECT_SPECULAR_BINDING,
                     baseIndirectSpecularView);
                 descriptorSetDesc.BindTexture(
-                    PipelineCache::DeferredLightingSpecularResponseBinding,
+                    RVX_DEFERRED_LIGHTING_SPECULAR_RESPONSE_BINDING,
                     specularResponseView);
+                descriptorSetDesc.BindTexture(
+                    RVX_DEFERRED_LIGHTING_REFLECTION_GUIDE_BINDING,
+                    reflectionGuideView);
+                if (data.baseIndirectDiffuse.IsValid())
+                {
+                    auto* baseline = context.GetTextureView(data.baseIndirectDiffuseView);
+                    auto* response = context.GetTextureView(data.diffuseResponseView);
+                    if (!baseline || !response ||
+                        baseline->GetTexture() != context.GetTexture(data.baseIndirectDiffuse) ||
+                        response->GetTexture() != context.GetTexture(data.diffuseResponse) ||
+                        baseline->GetTexture() == response->GetTexture() ||
+                        !context.RetainSubmissionResource(Ref<RefCounted>(baseline)) ||
+                        !context.RetainSubmissionResource(Ref<RefCounted>(response)))
+                    {
+                        data.executionDiagnostic = "Diffuse replacement resources could not be sealed";
+                        return;
+                    }
+                    descriptorSetDesc.BindTexture(27, baseline);
+                    descriptorSetDesc.BindTexture(28, response);
+                }
+
+                descriptorSetDesc.BindTexture(
+                    RVX_DEFERRED_LIGHTING_LOCAL_IRRADIANCE_BINDING,
+                    localView ? localView : lightingSnapshot.environmentIBLBRDFLUTView.Get());
 
                 RHIDescriptorSetRef descriptorSet =
                     data.execution.device->CreateDescriptorSet(descriptorSetDesc);
@@ -1084,12 +1338,7 @@ namespace RVX
                 data.stats.descriptorSetCreated = true;
 
                 if (!context.RetainSubmissionResource(descriptorSet) ||
-                    !context.RetainSubmissionResource(
-                        Ref<RefCounted>(constantBuffer)) ||
-                    !context.RetainSubmissionResource(
-                        Ref<RefCounted>(data.execution.pipeline)) ||
-                    !context.RetainSubmissionResource(
-                        Ref<RefCounted>(data.execution.descriptorSetLayout)) ||
+                    !data.execution.pipelineBinding.RetainForSubmission(context) ||
                     !context.RetainSubmissionResource(
                         Ref<RefCounted>(lightingSnapshot.frameDescriptorSet)) ||
                     !context.RetainSubmissionResource(
@@ -1144,7 +1393,7 @@ namespace RVX
                     RVX_DEFERRED_LIGHTING_THREAD_GROUP_SIZE;
 
                 RHICommandContext& commands = context.Commands();
-                commands.SetPipeline(data.execution.pipeline.Get());
+                commands.SetPipeline(data.execution.pipelineBinding.pipeline.Get());
                 commands.SetDescriptorSet(0, descriptorSet.Get());
                 commands.Dispatch(groupsX, groupsY, 1);
 
@@ -1191,12 +1440,20 @@ namespace RVX
                         return;
                     }
                 }
+                if (localView)
+                {
+                    data.execution.localDispatch->dispatched.store(true, std::memory_order_release);
+                }
                 executionGuard.MarkSucceeded();
             });
         if (!registered)
         {
             m_unsupportedReason =
                 "Deferred lighting could not register its feature graph pass";
+        }
+        else
+        {
+            m_dispatchRecord = execution.localDispatch;
         }
         return registered;
     }

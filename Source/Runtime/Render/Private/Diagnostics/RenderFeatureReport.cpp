@@ -4,6 +4,7 @@
  */
 
 #include "Render/Renderer/SceneRenderer.h"
+#include "Renderer/RayTracingFrameOwner.h"
 #include "RHI/RHIDevice.h"
 
 #include <algorithm>
@@ -402,7 +403,8 @@ SceneRenderFeatureReport SceneRenderer::BuildRenderFeatureReport(
         entry.fallbackUsed = requested && !capabilitySupported;
         entry.renderGraphBacked = entry.enabled || diagnostics.rayTracingSceneStats.prepared;
         entry.graphPassCount = entry.renderGraphBacked ? 1u : 0u;
-        entry.estimatedWorkItems = m_rayTracingFrameBudgetStats.estimatedTotalRayCount;
+        entry.estimatedWorkItems =
+            m_rayTracingFrameOwner->GetBudgetStats().estimatedTotalRayCount;
 
         if (!entry.requested)
         {

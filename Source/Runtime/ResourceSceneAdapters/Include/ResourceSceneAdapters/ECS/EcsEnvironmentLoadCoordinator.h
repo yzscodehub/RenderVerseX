@@ -43,6 +43,13 @@ namespace RVX::ResourceSceneAdapters
         auto operator<=>(const EcsEnvironmentLoadRef&) const = default;
     };
 
+    enum class EcsEnvironmentPresentationResult : uint8
+    {
+        Rejected = 0,
+        WaitingForGpu,
+        Confirmed,
+    };
+
     enum class EcsEnvironmentLoadState : uint8
     {
         Requested = 0,
@@ -82,6 +89,7 @@ namespace RVX::ResourceSceneAdapters
         AssetId irradianceAssetId{};
         AssetId prefilteredEnvironmentAssetId{};
         AssetId brdfLutAssetId{};
+        AssetId localIrradianceAssetId{};
     };
 
     static_assert(ECS::Fragment<EnvironmentInstanceFragment>);
@@ -170,6 +178,7 @@ namespace RVX::ResourceSceneAdapters
         uint64 presentedFrameSequence = 0;
         Resource::ResourceSceneClosureReleaseReceipt closureRelease;
         std::string diagnostic;
+        bool hasLocalIrradiance = false;
 
         [[nodiscard]] bool IsTerminal() const noexcept
         {
@@ -203,6 +212,10 @@ namespace RVX::ResourceSceneAdapters
         [[nodiscard]] EcsEnvironmentLoadHandle RequestEnvironment(
             EcsEnvironmentLoadDesc desc, std::string& outError);
         [[nodiscard]] bool Update();
+        /** @brief Only a valid receipt for a temporarily unavailable texture set may wait. */
+        [[nodiscard]] EcsEnvironmentPresentationResult TryConfirmPresentation(
+            EcsEnvironmentLoadHandle handle,
+            const EcsEnvironmentPresentationReceipt& receipt);
         /** @brief Accept only exact accepted-and-presented evidence for this Skybox write. */
         [[nodiscard]] bool ConfirmPresentation(
             EcsEnvironmentLoadHandle handle,

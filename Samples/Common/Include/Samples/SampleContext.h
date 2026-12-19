@@ -230,12 +230,19 @@ namespace RVX
     /** @brief Resolved, immutable scene options prepared by SampleRunner. */
     struct SampleSceneOptions
     {
+        SampleShowcaseProfile showcaseProfile = SampleShowcaseProfile::Legacy;
+        bool showcaseTour = false;
+        bool roomGI = false;
+        RenderDiffuseGIDiagnosticView roomGIView = RenderDiffuseGIDiagnosticView::Beauty;
+        std::optional<float32> roomExposureEV100;
         /** @brief Primary selected model catalog id. */
         std::string assetId;
         /** @brief All selected model catalog ids in deterministic request order. */
         std::vector<std::string> modelAssetIds;
         /** @brief Selected environment catalog id, if the sample uses one. */
         std::string environmentAssetId;
+        /** Manifest-selected camera variant; no backend or private renderer state. */
+        std::string viewBookmarkId;
         /** @brief Required animation catalog ids in deterministic request order. */
         std::vector<std::string> animationAssetIds;
         /** @brief Required cooked effect catalog ids in deterministic request order. */
@@ -250,8 +257,8 @@ namespace RVX
         std::filesystem::path environmentPath;
         /** @brief Exact runner-admitted identity for an explicit environment path. */
         Resource::ResourceContentIdentity environmentContentIdentity;
-        uint32 width = 1280;
-        uint32 height = 720;
+        uint32 width = RVX_SAMPLE_DEFAULT_WIDTH;
+        uint32 height = RVX_SAMPLE_DEFAULT_HEIGHT;
         std::string quality = "default";
         SampleQualityTier qualityTier = SampleQualityTier::Default;
         SamplePipelineRecipe pipelineRecipe =
@@ -265,6 +272,8 @@ namespace RVX
         bool smoke = false;
         bool diagnostics = false;
         bool deterministicCameraOrbit = false;
+        bool roomGISsr = false;
+        bool roomGlobalIBL = false;
     };
 
     /**
@@ -288,7 +297,7 @@ namespace RVX
         /** Handle-and-value camera authoring boundary for this exact World. */
         WorldECS::WorldEcsCameraService& cameras;
         WorldECS::WorldEcsCameraRef camera;
-        /** Setup-owned value copied to Engine after Sample::Setup succeeds. */
+        /** Published after Setup, or after Update when renderSettingsDirty is set. */
         RenderFrameSettings renderSettings;
         InputSubsystem* input = nullptr;
         SampleModelLoader& models;
@@ -301,5 +310,7 @@ namespace RVX
         const SampleSceneOptions& options;
         /** Backend-neutral, bounded channel for semantic assessment events. */
         SampleAssessmentChannel& assessment;
+        /** Explicit configuration transaction; avoids per-frame revision churn. */
+        bool renderSettingsDirty = false;
     };
 } // namespace RVX

@@ -56,6 +56,12 @@ namespace
         bool hasModelOptions = false;
         bool hasToonMaterialParameters = false;
         RVX::Tools::ModelImportOptions modelOptions;
+        bool hasEnvironmentQuality = false;
+        RVX::Tools::EnvironmentImportOptions environmentOptions;
+        bool HasEnvironmentOptions() const
+        {
+            return hasEnvironmentQuality || environmentOptions.localIrradiance.has_value();
+        }
         /** Per-name field masks reject ambiguous duplicate profile assignments. */
         std::unordered_map<std::string, uint32_t> materialOverrideFieldMasks;
     };
@@ -431,6 +437,47 @@ namespace
             const std::string key = Trim(line.substr(0, separator));
             const std::string value = Trim(line.substr(separator + 1));
             const std::string keyLower = ToLower(key);
+
+            if (keyLower == "environment.localirradiance")
+            {
+                if (profile.environmentOptions.localIrradiance)
+                {
+                    outError = "Cook profile line " + std::to_string(lineNumber) +
+                               " duplicates environment.localIrradiance";
+                    return false;
+                }
+                if (value.empty())
+                {
+                    outError = "Cook profile line " + std::to_string(lineNumber) +
+                               " requires a nonempty environment.localIrradiance path";
+                    return false;
+                }
+                profile.environmentOptions.localIrradiance = value;
+                continue;
+            }
+            if (keyLower == "environment.quality")
+            {
+                if (profile.hasEnvironmentQuality)
+                {
+                    outError = "Cook profile line " + std::to_string(lineNumber) +
+                               " duplicates environment.quality";
+                    return false;
+                }
+                const std::string quality = ToLower(value);
+                if (quality == "validation") profile.environmentOptions.quality = 0;
+                else if (quality == "low") profile.environmentOptions.quality = 1;
+                else if (quality == "default") profile.environmentOptions.quality = 2;
+                else if (quality == "high") profile.environmentOptions.quality = 3;
+                else
+                {
+                    outError = "Cook profile line " + std::to_string(lineNumber) +
+                               " has unsupported environment.quality value: " + value +
+                               " (expected validation, low, default, or high)";
+                    return false;
+                }
+                profile.hasEnvironmentQuality = true;
+                continue;
+            }
 
             if (keyLower == "texture.compression" || keyLower == "texture.compression.default")
             {
@@ -1809,17 +1856,28 @@ int main(int argc, char** argv)
         RVX::Tools::TextureImportOptions resolvedTextureOptions = options.textureOptions;
         RVX::Tools::MeshImportOptions resolvedMeshOptions = cookProfile.meshOptions;
         RVX::Tools::ModelImportOptions resolvedModelOptions;
+        RVX::Tools::EnvironmentImportOptions resolvedEnvironmentOptions;
         if (options.hasTextureOptions ||
             !cookProfile.textureCompressionRules.empty() ||
-            cookProfile.hasMeshOptions || cookProfile.hasModelOptions)
+            cookProfile.hasMeshOptions || cookProfile.hasModelOptions ||
+            cookProfile.HasEnvironmentOptions())
         {
             optionsProvider = [&options,
                                &cookProfile,
                                &resolvedTextureOptions,
                                &resolvedMeshOptions,
+                               &resolvedEnvironmentOptions,
                                &resolvedModelOptions](const std::filesystem::path& sourcePath,
                                                      RVX::Tools::AssetType assetType) -> const void*
             {
+                if (assetType == RVX::Tools::AssetType::Environment)
+                {
+                    if (!cookProfile.HasEnvironmentOptions())
+                        return nullptr;
+                    resolvedEnvironmentOptions = cookProfile.environmentOptions;
+                    return &resolvedEnvironmentOptions;
+                }
+
                 if (assetType == RVX::Tools::AssetType::Mesh)
                 {
                     if (!cookProfile.hasMeshOptions)
@@ -1864,12 +1922,21 @@ int main(int argc, char** argv)
         }
 
         RVX::Tools::AssetPipeline::StagingMutator stagingMutator;
-        if (options.rewriteGltfTextureUris)
+        if (options.rewriteGltfTextureUris || cookProfile.environmentOptions.localIrradiance)
         {
-            stagingMutator = [&options](RVX::Tools::CookManifest& stagedManifest,
+            stagingMutator = [&options, &cookProfile](RVX::Tools::CookManifest& stagedManifest,
                                         const std::filesystem::path& stagingOutputRoot,
                                         std::string& outError)
             {
+                if (cookProfile.environmentOptions.localIrradiance &&
+                    std::count_if(stagedManifest.entries.begin(), stagedManifest.entries.end(),
+                        [](const auto& entry) { return entry.type == RVX::Tools::AssetType::Environment; }) != 1)
+                {
+                    outError = "environment.localIrradiance requires exactly one HDR/EXR environment";
+                    return false;
+                }
+                if (!options.rewriteGltfTextureUris)
+                    return true;
                 RewriteRuntimeGltfTextureUris(stagedManifest,
                                               options.sourceRoot,
                                               stagingOutputRoot,

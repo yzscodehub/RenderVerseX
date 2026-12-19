@@ -64,7 +64,14 @@ namespace RenderRuntimeDetail
             const HAL::NativeSurfaceDesc& surface) = 0;
         virtual void ProcessRelease(RenderResourceHandle handle) = 0;
         virtual void ProcessUpload(ResourceUploadRequestRef request) = 0;
-        /** @brief Consume a v5 frame against the already-applied persistent scene. */
+        /**
+         * @brief Consume a v5 frame against the already-applied persistent scene.
+         *
+         * Set submissionNotPresented when a frame was submitted but the swap
+         * chain rejected its presentation. Running still describes the runtime
+         * lifecycle if the rejection is recoverable.
+         * Return SurfaceNotReady if surface acquisition prevented submission.
+         */
         virtual RenderRuntimeResult ConsumeFrameV5(
             const RenderFramePacketV5& packet,
             const RenderSceneDatabase& scene) = 0;
@@ -318,6 +325,11 @@ namespace RenderRuntimeDetail
         RenderResizeResult RequestResize(const HAL::NativeSurfaceDesc& surface);
         [[nodiscard]] RenderDiagnosticsSnapshot
             GetDiagnosticsSnapshot() const;
+        [[nodiscard]] std::shared_ptr<const RenderDiagnosticsSnapshot>
+            AcquireDiagnosticsSnapshot() const noexcept;
+        [[nodiscard]] std::shared_ptr<const RenderDiagnosticsSnapshot>
+        WaitForDiagnosticsChange(uint64 observedPublicationSequence,
+                                 std::chrono::steady_clock::time_point deadline) const;
         [[nodiscard]] RenderRuntimeResult GetLastRuntimeResult() const;
         [[nodiscard]] RenderShutdownResult GetLastShutdownResult() const;
         [[nodiscard]] bool IsReady() const;
@@ -376,6 +388,8 @@ namespace RenderRuntimeDetail
         RenderReleaseResult RequestRelease(
             RenderResourceHandle handle) noexcept override;
         [[nodiscard]] RenderResourceStatus QueryResourceStatus(
+            RenderResourceHandle handle) const noexcept override;
+        [[nodiscard]] bool IsAvailableForRendering(
             RenderResourceHandle handle) const noexcept override;
 
         RenderPumpDecision PumpOnce() noexcept override;

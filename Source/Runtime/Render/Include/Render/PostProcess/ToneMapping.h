@@ -12,7 +12,7 @@
 
 namespace RVX
 {
-    class PipelineCache;
+    class IToneBloomPipelineProvider;
     class ResourceViewCache;
 
     /**
@@ -67,7 +67,8 @@ namespace RVX
         /**
          * @brief Provide GPU resources required by the fullscreen ToneMapping path
          */
-        void SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache);
+        void SetResources(IRHIDevice* device, IToneBloomPipelineProvider* pipelines,
+                          ResourceViewCache* viewCache);
 
         // =========================================================================
         // Configuration
@@ -106,7 +107,7 @@ namespace RVX
         ToneMappingOutputColorSpace m_outputColorSpace = ToneMappingOutputColorSpace::SRGB;
         float m_gamma = 2.2f;
         float m_whitePoint = 11.2f;
-        PipelineCache* m_pipelineCache = nullptr;
+        IToneBloomPipelineProvider* m_pipelines = nullptr;
         ResourceViewCache* m_viewCache = nullptr;
         IRHIDevice* m_resourceDevice = nullptr;
         RHISamplerRef m_sampler;

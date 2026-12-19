@@ -164,6 +164,7 @@ namespace RVX::SceneECS
         float32 blur = 0.0f;
         float32 scatteringIntensity = 1.0f;
         bool contributesToLighting = true;
+        AssetId localIrradianceAssetId{};
     };
 
     /** @brief Source shape for a local reflection probe volume. */

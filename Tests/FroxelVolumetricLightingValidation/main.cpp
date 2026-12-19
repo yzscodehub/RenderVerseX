@@ -9,6 +9,28 @@
 
 namespace RVX
 {
+class FroxelVolumetricLightingTestAccess
+{
+public:
+    static void SetAccess(FroxelVolumetricLighting& lighting,
+                          const RHITextureAccessSnapshot& computeRead,
+                          const RHITextureAccessSnapshot& pixelRead)
+    {
+        lighting.m_historyAccess = {computeRead, pixelRead};
+        lighting.m_neutralShadowAccess = computeRead;
+        lighting.m_historyValid = true;
+    }
+
+    static const auto& GetHistoryAccess(const FroxelVolumetricLighting& lighting)
+    {
+        return lighting.m_historyAccess;
+    }
+
+    static const auto& GetNeutralShadowAccess(const FroxelVolumetricLighting& lighting)
+    {
+        return lighting.m_neutralShadowAccess;
+    }
+};
 namespace
 {
     [[nodiscard]] RenderFrameIdentity MakeFrameIdentity(uint64 sequence = 8)
@@ -201,16 +223,40 @@ namespace
     }
 
     TEST(FroxelVolumetricLightingValidation,
-         ReverseZDeviceDepthUsesTheSameNearToFarFroxelAxis)
+         ReconstructedDepthSamplesLogarithmicSliceBoundaries)
     {
-        // The froxel field is always front-to-back: near maps to 0 and far
-        // maps to 1, independently of whether the RHI uses reverse-Z.
-        EXPECT_FLOAT_EQ(0.0f, CanonicalizeFroxelDeviceDepth(0.0f, false));
-        EXPECT_FLOAT_EQ(1.0f, CanonicalizeFroxelDeviceDepth(1.0f, false));
-        EXPECT_FLOAT_EQ(0.0f, CanonicalizeFroxelDeviceDepth(1.0f, true));
-        EXPECT_FLOAT_EQ(1.0f, CanonicalizeFroxelDeviceDepth(0.0f, true));
-        EXPECT_FLOAT_EQ(0.0f, CanonicalizeFroxelDeviceDepth(-1.0f, false));
-        EXPECT_FLOAT_EQ(0.0f, CanonicalizeFroxelDeviceDepth(2.0f, true));
+        constexpr float nearDepth = 0.05f;
+        constexpr float farDepth = 180.0f;
+        constexpr uint32 slices = 64;
+        EXPECT_FLOAT_EQ(0.0f, ResolveFroxelDepthCoordinate(nearDepth, nearDepth, farDepth, slices));
+        EXPECT_FLOAT_EQ(1.0f - 0.5f / slices,
+                        ResolveFroxelDepthCoordinate(farDepth, nearDepth, farDepth, slices));
+        constexpr float boundary = 0.5f;
+        const float depth = nearDepth * std::pow(farDepth / nearDepth, boundary);
+        EXPECT_NEAR(boundary - 0.5f / slices,
+                    ResolveFroxelDepthCoordinate(depth, nearDepth, farDepth, slices), 1.0e-6f);
+
+        // Direct device-depth sampling would place two-metre geometry almost
+        // at the back of the grid. This configuration lies before halfway.
+        EXPECT_LT(ResolveFroxelDepthCoordinate(2.0f, nearDepth, farDepth, slices), 0.5f);
+    }
+
+    TEST(FroxelVolumetricLightingValidation, HistoryResetRetainsPhysicalTextureAccess)
+    {
+        FroxelVolumetricLighting lighting;
+        const auto computeRead = MakeRHITextureAccessSnapshot(
+            RHIResourceState::ShaderResource, RHIShaderStage::Compute);
+        const auto pixelRead = MakeRHITextureAccessSnapshot(
+            RHIResourceState::ShaderResource, RHIShaderStage::Pixel);
+        ASSERT_NE(computeRead, pixelRead);
+        FroxelVolumetricLightingTestAccess::SetAccess(lighting, computeRead, pixelRead);
+
+        lighting.ResetHistory();
+
+        EXPECT_FALSE(lighting.HasValidHistory());
+        EXPECT_EQ(FroxelVolumetricLightingTestAccess::GetHistoryAccess(lighting)[0], computeRead);
+        EXPECT_EQ(FroxelVolumetricLightingTestAccess::GetHistoryAccess(lighting)[1], pixelRead);
+        EXPECT_EQ(FroxelVolumetricLightingTestAccess::GetNeutralShadowAccess(lighting), computeRead);
     }
 
     TEST(FroxelVolumetricLightingValidation,

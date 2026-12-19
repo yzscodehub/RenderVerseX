@@ -406,11 +406,14 @@ When the ordered pass schema includes `TAAResolve`, a Deferred/High
 of imported history. The checker rejects zero, under-bound, growing, or
 legacy-name history telemetry before evaluating performance thresholds.
 
-The current native performance producer is deliberately limited to the fixed
-DX12 qualification GPU. Vulkan and Metal timestamp recording are not yet
-implemented for this report path, so those backends fail closed rather than
-publishing synthetic or partially timed performance evidence. Their raster
-visual qualification remains a separate required path.
+The approved performance baseline uses the fixed DX12 qualification GPU.
+The separate Windows showcase runner can request graphics timestamps on
+Vulkan devices with a valid queue timestamp width and period. Submit reset,
+both writes and resolve together, either in one command context or ordered
+Graphics contexts of the same submission. Vulkan rejects a resolve that
+depends on a previous submission. Readback requires the matching completion
+fence. Missing clocks or incomplete series fail the measurement. Keep
+qualification reports and gallery studies separate.
 
 ## Integration requirements
 

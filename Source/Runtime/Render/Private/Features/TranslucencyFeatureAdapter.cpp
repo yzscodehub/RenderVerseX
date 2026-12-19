@@ -781,7 +781,7 @@ void TranslucencyFeatureAdapter::AddPasses(
     }
 
     const size_t firstFeatureGraphPass =
-        builder.GetGraph().GetDiagnostics().passes.size();
+        builder.GetGraph().GetRecordedPassCount();
     if (routeSummary.particleBatchCandidateCount != 0)
     {
         std::string particleFailure;
@@ -1156,13 +1156,12 @@ void TranslucencyFeatureAdapter::AddPasses(
     outputs.exposureStateMetadata = inputs->exposureStateMetadata;
     outputs.colorDomain = PostProcessColorDomain::SceneLinearHDR;
     outputs.transfer = PostProcessTransfer::None;
-    const RenderGraph::Diagnostics graphDiagnostics =
-        builder.GetGraph().GetDiagnostics();
+    const size_t endFeatureGraphPass = builder.GetGraph().GetRecordedPassCount();
     for (size_t passIndex = firstFeatureGraphPass;
-         passIndex < graphDiagnostics.passes.size(); ++passIndex)
+         passIndex < endFeatureGraphPass; ++passIndex)
     {
         ++m_lastPassChainStats.graphPassCount;
-        m_lastPassChainStats.graphPassNames.push_back(graphDiagnostics.passes[passIndex].name);
+        m_lastPassChainStats.graphPassNames.push_back(builder.GetGraph().GetRecordedPassName(passIndex));
     }
     if (blackboard.Publish(
             BuiltinRenderFeatureIds::Translucency,

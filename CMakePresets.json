@@ -909,6 +909,58 @@
       "filter": { "include": { "label": "^lane\\.shipping$" } }
     },
     {
+      "name": "win_x64_release_architecture",
+      "configurePreset": "win_x64_release",
+      "vendor": {
+        "renderversex.com/validation/1.0": {
+          "visibility": "internal"
+        }
+      },
+      "configuration": "Release",
+      "execution": { "noTestsAction": "error" },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^lane\\.architecture$" } }
+    },
+    {
+      "name": "win_x64_release_unit",
+      "configurePreset": "win_x64_release",
+      "vendor": {
+        "renderversex.com/validation/1.0": {
+          "visibility": "internal"
+        }
+      },
+      "configuration": "Release",
+      "execution": { "noTestsAction": "error" },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^lane\\.unit$" } }
+    },
+    {
+      "name": "win_x64_release_integration",
+      "configurePreset": "win_x64_release",
+      "vendor": {
+        "renderversex.com/validation/1.0": {
+          "visibility": "internal"
+        }
+      },
+      "configuration": "Release",
+      "execution": { "noTestsAction": "error" },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^lane\\.integration$" } }
+    },
+    {
+      "name": "win_x64_release_native",
+      "configurePreset": "win_x64_release",
+      "vendor": {
+        "renderversex.com/validation/1.0": {
+          "visibility": "internal"
+        }
+      },
+      "configuration": "Release",
+      "execution": { "noTestsAction": "error" },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^suite\\.primary-native$" } }
+    },
+    {
       "name": "win_x64_debug_lane_base",
       "hidden": true,
       "configurePreset": "win_x64_debug",

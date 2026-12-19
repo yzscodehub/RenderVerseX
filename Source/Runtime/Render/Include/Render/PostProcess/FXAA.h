@@ -10,6 +10,7 @@
 
 namespace RVX
 {
+    class IPostProcessPipelineProvider;
     class PipelineCache;
     class ResourceViewCache;
 
@@ -26,7 +27,7 @@ namespace RVX
 
     /**
      * @brief FXAA post-process pass
-     * 
+     *
      * Implements NVIDIA's Fast Approximate Anti-Aliasing algorithm.
      * This is applied after tone mapping (in LDR) for best results.
      */
@@ -53,6 +54,7 @@ namespace RVX
          * @brief Provide GPU resources required by the fullscreen FXAA path
          */
         void SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache);
+        void SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache);
 
         // =========================================================================
         // Configuration
@@ -94,7 +96,9 @@ namespace RVX
         float m_edgeThreshold = 0.166f;
         float m_edgeThresholdMin = 0.0833f;
         float m_subpixelQuality = 0.75f;
-        PipelineCache* m_pipelineCache = nullptr;
+        void SetPipelineResources(IPostProcessPipelineProvider* pipelines, ResourceViewCache* viewCache);
+
+        IPostProcessPipelineProvider* m_pipelines = nullptr;
         ResourceViewCache* m_viewCache = nullptr;
         IRHIDevice* m_resourceDevice = nullptr;
         RHIBufferRef m_constantBuffer;

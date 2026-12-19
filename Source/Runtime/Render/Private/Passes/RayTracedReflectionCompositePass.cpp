@@ -5,6 +5,7 @@
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/RayTracingPipelines.h"
 #include "Render/Renderer/ViewData.h"
 #include "Resources/RenderSubmissionResourceBatch.h"
 #include "RHI/RHIRenderPass.h"
@@ -59,7 +60,7 @@ namespace RVX
     void RayTracedReflectionCompositePass::OnRemove()
     {
         m_device = nullptr;
-        m_pipelineCache = nullptr;
+        m_rtPipelines = nullptr;
         m_viewCache = nullptr;
         m_reflectionPass = nullptr;
         m_denoisePass = nullptr;
@@ -76,7 +77,8 @@ namespace RVX
     void RayTracedReflectionCompositePass::SetResources(PipelineCache* pipelineCache,
                                                         ResourceViewCache* viewCache)
     {
-        IRHIDevice* newDevice = pipelineCache ? pipelineCache->GetDevice() : nullptr;
+        auto* pipelines = pipelineCache ? pipelineCache->GetRayTracingPipelineProvider() : nullptr;
+        IRHIDevice* newDevice = pipelines ? pipelines->GetDevice() : nullptr;
         if (newDevice != m_device)
         {
             m_constantBuffer.Reset();
@@ -84,7 +86,7 @@ namespace RVX
             m_device = newDevice;
         }
 
-        m_pipelineCache = pipelineCache;
+        m_rtPipelines = pipelines;
         m_viewCache = viewCache;
     }
 
@@ -108,7 +110,7 @@ namespace RVX
             return false;
         }
 
-        if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+        if (!m_rtPipelines || !m_rtPipelines->IsReady())
         {
             m_unsupportedReason = "Ray traced reflection composite requires an initialized PipelineCache";
             return false;
@@ -120,8 +122,8 @@ namespace RVX
             return false;
         }
 
-        if (!m_pipelineCache->GetPostProcessSetLayout() ||
-            !m_pipelineCache->GetRayTracedReflectionCompositePipeline())
+        if (!m_rtPipelines->GetRayTracedReflectionCompositeSetLayout() ||
+            !m_rtPipelines->GetRayTracedReflectionCompositePipeline())
         {
             m_unsupportedReason = "Ray traced reflection composite pipeline resources are not available";
             return false;
@@ -297,7 +299,7 @@ namespace RVX
                 "RayTracedReflectionCompositePass did not declare its required graph output");
             return;
         }
-        if (!m_pipelineCache ||
+        if (!m_rtPipelines ||
             !m_reflectionReadHandle.IsValid() ||
             !m_colorTargetHandle.IsValid())
         {
@@ -332,10 +334,10 @@ namespace RVX
         }
 
         RHIPipeline* pipeline =
-            m_pipelineCache->GetRayTracedReflectionCompositePipeline(
+            m_rtPipelines->GetRayTracedReflectionCompositePipeline(
                 m_outputFormat);
-        RHIDescriptorSetLayout* setLayout = m_pipelineCache->GetPostProcessSetLayout();
-        IRHIDevice* device = m_pipelineCache->GetDevice();
+        RHIDescriptorSetLayout* setLayout = m_rtPipelines->GetRayTracedReflectionCompositeSetLayout();
+        IRHIDevice* device = m_rtPipelines->GetDevice();
         if (!pipeline || !setLayout || !device)
         {
             RVX_CORE_WARN("RayTracedReflectionCompositePass: pipeline resources are unavailable");
@@ -376,7 +378,12 @@ namespace RVX
             return;
         }
 
+        const auto pipelineDependencies = m_rtPipelines->GetDependencies(
+            RayTracingPipelineKind::ReflectionComposite);
         if (!context.RetainSubmissionResource(descriptorSet) ||
+            !context.RetainSubmissionResource(Ref<RefCounted>(pipeline)) ||
+            !context.RetainSubmissionResource(Ref<RefCounted>(setLayout)) ||
+            !pipelineDependencies.RetainForSubmission(context) ||
             !context.RetainSubmissionResource(
                 Ref<RefCounted>(m_constantBuffer)) ||
             !context.RetainSubmissionResource(
@@ -417,7 +424,7 @@ namespace RVX
 
     bool RayTracedReflectionCompositePass::EnsureRuntimeResources()
     {
-        IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : m_device;
+        IRHIDevice* device = m_rtPipelines ? m_rtPipelines->GetDevice() : m_device;
         if (!device)
             return false;
 

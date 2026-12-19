@@ -171,6 +171,10 @@ TEST(TranslucencyFramePlanValidation,
               summary.GetItemCount(
                   RVX::TranslucencyRoute::Unsupported));
 
+    for (const auto& entry : result.plan.GetEntries())
+        EXPECT_EQ(&entry, result.plan.FindEntry(entry.sourceKind, entry.sourceOrdinal));
+    EXPECT_EQ(nullptr, result.plan.FindEntry(RVX::TranslucencySourceKind::Mesh, 4));
+    EXPECT_EQ(nullptr, result.plan.FindEntry(RVX::TranslucencySourceKind::Particle, 0xfffffffeu));
     const RVX::TranslucencyPlanEntry* const mesh =
         result.plan.FindEntry(RVX::TranslucencySourceKind::Mesh, 2);
     ASSERT_NE(nullptr, mesh);

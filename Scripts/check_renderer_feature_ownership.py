@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Enforce composition-owned renderer pass wiring.
+"""Enforce composition-owned renderer feature and pass wiring.
 
 The renderer feature layer must exchange immutable plans and graph resources,
-not retain a mutable pass registry or pass pointers.  This deliberately scans
-the small construction boundary rather than attempting to infer C++ ownership
-from the whole renderer.
+not retain a mutable pass registry or pass pointers. Renderer orchestration
+must not depend on concrete feature adapters, including through a split source
+file. Concrete adapter member caches are forbidden throughout Render so moving
+one into a helper cannot bypass the composition ownership boundary.
 """
 
 from __future__ import annotations
@@ -23,8 +24,58 @@ DEFAULT_ADAPTER_ROOTS = (
     "Source/Runtime/Render/Private/Features",
 )
 DEFAULT_SCENE_RENDERER = "Source/Runtime/Render/Include/Render/Renderer/SceneRenderer.h"
+DEFAULT_RENDERER_ROOTS = (
+    "Source/Runtime/Render/Include/Render/Renderer",
+    "Source/Runtime/Render/Private/Renderer",
+)
+RENDER_PRODUCTION_ROOTS = (
+    "Source/Runtime/Render/Include/Render",
+    "Source/Runtime/Render/Private",
+)
 DEFAULT_COMPOSITION = "Source/Runtime/Render/Private/Features/DefaultForwardComposition.cpp"
 DEFAULT_BUNDLE_FACTORY = "CreateDefaultRenderPassBundle"
+COMPOSITION_OWNER = "DefaultRenderComposition"
+RENDERER_STATE_OWNERS = frozenset({
+    "SceneDrawPreparation",
+    "FramePolicyCompiler",
+    "FrameInstanceBatchCache",
+    "GPUDrivenFrameOwner",
+    "LightingFrameOwner",
+    "ReflectionFrameOwner",
+    "RayTracingFrameOwner",
+    "RasterFrameDiagnostics",
+    "SceneRendererEvidence",
+})
+
+# Preserve offsets and line numbers while excluding comments and quoted text
+# from declaration/lookup checks. Includes are checked with strings preserved.
+CPP_COMMENT_OR_LITERAL = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    re.DOTALL,
+)
+ADAPTER_INCLUDE = re.compile(
+    r'^\s*#\s*include\s*[<"][^>"\n]*FeatureAdapter[^>"\n]*[>"]',
+    re.MULTILINE,
+)
+ADAPTER_TYPE = re.compile(r"\b[A-Za-z_]\w*FeatureAdapter\b")
+ADAPTER_FORWARD_DECLARATION = re.compile(
+    r"\b(?:class|struct)\s+(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*FeatureAdapter\s*;"
+)
+ADAPTER_IMPLEMENTATION = re.compile(
+    r"\b[A-Za-z_]\w*FeatureAdapter\s*(?:::|(?:final\s*)?[:{])"
+)
+TYPED_FEATURE_LOOKUP = re.compile(
+    r"\bFindCompositionFeature\b|\bFindFeature\s*<"
+)
+ADAPTER_MEMBER = re.compile(
+    r"\b(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*FeatureAdapter\b"
+    r"[^;{}()]*?\b(?P<member>m_[A-Za-z_]\w*)\b"
+)
+SCENE_RENDERER_INCLUDE = re.compile(
+    r'^\s*#\s*include\s*[<"](?:[^>"\n]*/)?SceneRenderer\.h[>"]',
+    re.MULTILINE,
+)
+SCENE_RENDERER_FORWARD_DECLARATION = re.compile(r"\bclass\s+SceneRenderer\s*;")
 
 # This intentionally matches a type name ending in Pass, not RHIRenderPassDesc
 # or another descriptor containing that word.
@@ -43,13 +94,9 @@ SMART_MEMBER = re.compile(
     rf"std::(?:unique_ptr|shared_ptr)\s*<\s*(?:const\s+)?"
     rf"{FORBIDDEN_PASS_TYPE}\s*>\s*(?P<member>m_[A-Za-z_]\w*)\b"
 )
-SCENE_ADAPTER_MEMBER = re.compile(
-    r"\b[A-Za-z_]\w*FeatureAdapter\s*\*\s*(?:const\s*)?"
-    r"(?P<member>m_[A-Za-z_]\w*)\b"
-)
 SCENE_PASS_MEMBER = re.compile(
-    rf"(?:{FORBIDDEN_PASS_TYPE})\s*\*\s*(?:const\s*)?"
-    r"(?P<member>m_[A-Za-z_]\w*)\b"
+    rf"(?:{FORBIDDEN_PASS_TYPE})[^;={{}}()]*?"
+    r"\b(?P<member>m_[A-Za-z_]\w*)\b"
 )
 DIRECT_PASS_CONSTRUCTION = re.compile(
     rf"(?:std::)?make_(?:unique|shared)\s*<\s*(?:{FORBIDDEN_PASS_TYPE})\s*>",
@@ -68,6 +115,29 @@ def _relative(root: Path, path: Path) -> str:
         return path.as_posix()
 
 
+def _blank(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def _cpp_text(text: str, *, keep_literals: bool = False) -> str:
+    def replace(match: re.Match[str]) -> str:
+        value = match.group()
+        if keep_literals and not value.startswith(("//", "/*")):
+            return value
+        return _blank(value)
+
+    return CPP_COMMENT_OR_LITERAL.sub(replace, text)
+
+
+def _iter_source_files(root: Path, raw_roots: Iterable[str]) -> list[Path]:
+    return sorted({
+        path
+        for raw_root in raw_roots
+        for path in (root / raw_root).rglob("*")
+        if path.is_file() and path.suffix.lower() in SOURCE_SUFFIXES
+    })
+
+
 def _read_required(root: Path, raw_path: str, label: str, failures: list[str]) -> tuple[Path, str] | None:
     path = root / raw_path
     if not path.is_file():
@@ -83,12 +153,11 @@ def _iter_adapter_files(root: Path, adapter_roots: Iterable[str], failures: list
         if not adapter_root.is_dir():
             failures.append(f"required feature adapter directory is missing: {raw_root}")
             continue
-        paths.update(
-            path for path in adapter_root.rglob("*")
-            if path.is_file()
-            and path.suffix.lower() in SOURCE_SUFFIXES
-            and "FeatureAdapter" in path.stem
-        )
+        for path in _iter_source_files(root, (raw_root,)):
+            if "FeatureAdapter" in path.stem or ADAPTER_IMPLEMENTATION.search(
+                _cpp_text(path.read_text(encoding="utf-8", errors="replace"))
+            ):
+                paths.add(path)
     if not paths:
         failures.append("no renderer FeatureAdapter header or implementation was found")
     return sorted(paths)
@@ -103,7 +172,7 @@ def _forbidden_constructor_parameter(parameters: str) -> bool:
 
 def _validate_feature_adapters(root: Path, adapter_roots: Iterable[str], failures: list[str]) -> None:
     for path in _iter_adapter_files(root, adapter_roots, failures):
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _cpp_text(path.read_text(encoding="utf-8", errors="replace"))
         relative = _relative(root, path)
         for match in MEMBER.finditer(text):
             failures.append(
@@ -127,18 +196,86 @@ def _validate_scene_renderer(root: Path, scene_renderer: str, failures: list[str
     required = _read_required(root, scene_renderer, "SceneRenderer header", failures)
     if required is None:
         return
-    path, text = required
-    relative = _relative(root, path)
-    for match in SCENE_ADAPTER_MEMBER.finditer(text):
-        failures.append(
-            f"{relative}:{_line(text, match.start())}: SceneRenderer caches "
-            f"built-in feature adapter {match.group('member')}"
+    for raw_root in DEFAULT_RENDERER_ROOTS:
+        if not (root / raw_root).is_dir():
+            failures.append(f"required renderer directory is missing: {raw_root}")
+    paths = set(_iter_source_files(root, DEFAULT_RENDERER_ROOTS))
+    paths.add(required[0])
+    for path in sorted(paths):
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        text = _cpp_text(raw_text)
+        relative = _relative(root, path)
+        for match in SCENE_PASS_MEMBER.finditer(text):
+            # The registry is the owning container for composition-installed passes.
+            if (relative == "Source/Runtime/Render/Private/Renderer/RenderPassRegistry.h"
+                    and match.group("member") == "m_passes"
+                    and match.group().startswith("IRenderPass>")):
+                continue
+            failures.append(
+                f"{relative}:{_line(text, match.start())}: Renderer implementation "
+                f"caches concrete pass pointer {match.group('member')}"
+            )
+        for match in ADAPTER_INCLUDE.finditer(_cpp_text(raw_text, keep_literals=True)):
+            failures.append(
+                f"{relative}:{_line(text, match.start())}: Renderer implementation "
+                "must not include a concrete FeatureAdapter header"
+            )
+        # A harmless forward declaration alone is not an ownership dependency.
+        declarations = ADAPTER_FORWARD_DECLARATION.sub(
+            lambda match: _blank(match.group()), text
         )
-    for match in SCENE_PASS_MEMBER.finditer(text):
-        failures.append(
-            f"{relative}:{_line(text, match.start())}: SceneRenderer caches "
-            f"concrete pass pointer {match.group('member')}"
-        )
+        for match in ADAPTER_TYPE.finditer(declarations):
+            failures.append(
+                f"{relative}:{_line(text, match.start())}: Renderer implementation "
+                f"must not depend on concrete FeatureAdapter {match.group()}"
+            )
+        for match in TYPED_FEATURE_LOOKUP.finditer(text):
+            failures.append(
+                f"{relative}:{_line(text, match.start())}: Renderer implementation "
+                "must not perform typed feature lookup"
+            )
+        if path.stem in RENDERER_STATE_OWNERS:
+            includes = _cpp_text(raw_text, keep_literals=True)
+            for match in SCENE_RENDERER_INCLUDE.finditer(includes):
+                failures.append(
+                    f"{relative}:{_line(text, match.start())}: Renderer state owner "
+                    "must not include the SceneRenderer facade"
+                )
+            owner_code = SCENE_RENDERER_FORWARD_DECLARATION.sub(
+                lambda match: _blank(match.group()), text
+            )
+            for match in re.finditer(r"\bSceneRenderer\b", owner_code):
+                failures.append(
+                    f"{relative}:{_line(text, match.start())}: Renderer state owner "
+                    "must not depend on the SceneRenderer facade"
+                )
+
+
+def _validate_adapter_caches(root: Path, failures: list[str]) -> None:
+    for path in _iter_source_files(root, RENDER_PRODUCTION_ROOTS):
+        text = _cpp_text(path.read_text(encoding="utf-8", errors="replace"))
+        relative = _relative(root, path)
+        for match in ADAPTER_MEMBER.finditer(text):
+            failures.append(
+                f"{relative}:{_line(text, match.start())}: Render implementation "
+                f"caches built-in feature adapter {match.group('member')}"
+            )
+
+
+def _composition_member_bodies(text: str) -> list[tuple[int, int]]:
+    definitions = re.compile(
+        rf"\b{COMPOSITION_OWNER}::[A-Za-z_]\w*\s*\([^;{{}}]*\)[^;{{}}]*\{{"
+    )
+    bodies: list[tuple[int, int]] = []
+    for match in definitions.finditer(text):
+        depth = 1
+        position = match.end()
+        while position < len(text) and depth:
+            depth += (text[position] == "{") - (text[position] == "}")
+            position += 1
+        if depth == 0:
+            bodies.append((match.end(), position - 1))
+    return bodies
 
 
 def _validate_composition(
@@ -150,7 +287,8 @@ def _validate_composition(
     required = _read_required(root, composition, "DefaultForwardComposition source", failures)
     if required is None:
         return
-    path, text = required
+    path, raw_text = required
+    text = _cpp_text(raw_text)
     relative = _relative(root, path)
     for pattern in (DIRECT_PASS_CONSTRUCTION, DIRECT_PASS_NEW):
         for match in pattern.finditer(text):
@@ -166,6 +304,13 @@ def _validate_composition(
             f"{relative}: DefaultForwardComposition must invoke bundle factory "
             f"{bundle_factory} exactly once, found {len(calls)}"
         )
+    bodies = _composition_member_bodies(text)
+    for call in calls:
+        if not any(begin <= call.start() < end for begin, end in bodies):
+            failures.append(
+                f"{relative}:{_line(text, call.start())}: bundle factory call must "
+                f"be owned by a {COMPOSITION_OWNER} member function"
+            )
 
 
 def validate_renderer_feature_ownership(
@@ -180,6 +325,7 @@ def validate_renderer_feature_ownership(
     failures: list[str] = []
     _validate_feature_adapters(root, adapter_roots, failures)
     _validate_scene_renderer(root, scene_renderer, failures)
+    _validate_adapter_caches(root, failures)
     _validate_composition(root, composition, bundle_factory, failures)
     return sorted(set(failures))
 

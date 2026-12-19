@@ -6,7 +6,7 @@
 #include "Render/PostProcess/ToneMapping.h"
 #include "Core/Log.h"
 #include "Render/Graph/ResourceViewCache.h"
-#include "Render/PipelineCache.h"
+#include "Render/Pipelines/ToneBloomPipelines.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,14 +17,6 @@ namespace RVX
 
 namespace
 {
-    constexpr uint64 RVX_POST_PROCESS_CONSTANT_BUFFER_ALIGNMENT = 256;
-
-    uint64 AlignPostProcessConstantBufferSize(uint64 size)
-    {
-        return (size + RVX_POST_PROCESS_CONSTANT_BUFFER_ALIGNMENT - 1) &
-               ~(RVX_POST_PROCESS_CONSTANT_BUFFER_ALIGNMENT - 1);
-    }
-
     struct ToneMappingGPUConstants
     {
         float gamma = 2.2f;
@@ -39,29 +31,12 @@ namespace
     static_assert(sizeof(ToneMappingGPUConstants) == 48,
                   "ToneMappingGPUConstants must match ToneMapping.hlsl cbuffer packing");
 
-    [[nodiscard]] RHIBufferRef CreateImmutableToneMappingConstants(
+    [[nodiscard]] RGConstantRange CreateImmutableToneMappingConstants(
+        const RenderGraphPassContext& context,
         IRHIDevice& device,
         const ToneMappingGPUConstants& constants)
     {
-        RHIBufferDesc bufferDesc;
-        bufferDesc.size = AlignPostProcessConstantBufferSize(
-            sizeof(ToneMappingGPUConstants));
-        bufferDesc.usage = RHIBufferUsage::Constant;
-        bufferDesc.memoryType = RHIMemoryType::Upload;
-        bufferDesc.debugName = "ToneMappingPassConstants";
-        RHIBufferRef buffer = device.CreateBuffer(bufferDesc);
-        if (!buffer)
-        {
-            return {};
-        }
-        void* const mapped = buffer->Map();
-        if (mapped == nullptr)
-        {
-            return {};
-        }
-        std::memcpy(mapped, &constants, sizeof(constants));
-        buffer->Unmap();
-        return buffer;
+        return context.UploadConstants(device, &constants, sizeof(constants), "ToneMappingPassConstants");
     }
 } // namespace
 
@@ -79,19 +54,20 @@ void ToneMappingPass::Configure(const PostProcessSettings& settings)
     m_outputColorSpace = settings.toneMappingOutputColorSpace;
 }
 
-void ToneMappingPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
+void ToneMappingPass::SetResources(
+    IRHIDevice* device, IToneBloomPipelineProvider* pipelines,
+    ResourceViewCache* viewCache)
 {
-    m_pipelineCache = pipelineCache;
+    m_pipelines = pipelines;
     m_viewCache = viewCache;
 
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
     if (device != m_resourceDevice)
     {
         m_sampler.Reset();
         m_resourceDevice = device;
     }
 
-    if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+    if (!m_pipelines || !m_pipelines->IsReady())
     {
         MarkUnsupported("ToneMapping requires an initialized PipelineCache");
         return;
@@ -103,9 +79,7 @@ void ToneMappingPass::SetResources(PipelineCache* pipelineCache, ResourceViewCac
         return;
     }
 
-    if (!m_pipelineCache->GetToneMappingPipeline() ||
-        !m_pipelineCache->GetExposurePostProcessLayout() ||
-        !m_pipelineCache->GetExposurePostProcessSetLayout())
+    if (!m_pipelines->GetDefault(ToneBloomEffect::ToneMapping).IsComplete())
     {
         MarkUnsupported("ToneMapping fullscreen pipeline resources are not available");
         return;
@@ -268,9 +242,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
         m_pixelProbe.result.code == RenderFramePixelProbeResultCode::None)
     {
         const RHITextureDesc* inputDesc = graph.GetTextureDesc(input);
-        IRHIDevice* const device = m_pipelineCache
-                                       ? m_pipelineCache->GetDevice()
-                                       : nullptr;
+        IRHIDevice* const device = m_pipelines && m_pipelines->IsReady() ? m_resourceDevice : nullptr;
         if (inputDesc == nullptr || inputDesc->format != RHIFormat::RGBA16_FLOAT)
         {
             m_pixelProbe.result.code =
@@ -465,7 +437,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
         },
         [this](const ToneMappingData& data, RenderGraphPassContext& context)
         {
-            if (!m_pipelineCache)
+            if (!m_pipelines)
             {
                 RVX_CORE_WARN("ToneMapping: missing resources during execution");
                 context.MarkExecutionFailed(
@@ -473,11 +445,12 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
                 return;
             }
 
-            RHIPipeline* pipeline = m_pipelineCache->GetToneMappingPipeline(data.outputFormat);
-            RHIDescriptorSetLayout* setLayout =
-                m_pipelineCache->GetExposurePostProcessSetLayout();
-            IRHIDevice* device = m_pipelineCache->GetDevice();
-            if (!pipeline || !setLayout || !device)
+            const ToneBloomPipelineBinding binding =
+                m_pipelines->Acquire(ToneBloomEffect::ToneMapping, data.outputFormat);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* const device = m_pipelines && m_pipelines->IsReady() ? m_resourceDevice : nullptr;
+            if (!binding.IsComplete() || !device)
             {
                 RVX_CORE_WARN("ToneMapping: fullscreen pipeline resources are unavailable");
                 context.MarkExecutionFailed(
@@ -525,9 +498,8 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
                 ? 1.0f / constants.textureSize[0] : 1.0f;
             constants.invTextureSize[1] = constants.textureSize[1] > 0.0f
                 ? 1.0f / constants.textureSize[1] : 1.0f;
-            RHIBufferRef constantBuffer = CreateImmutableToneMappingConstants(*device, constants);
-            if (!constantBuffer ||
-                !context.RetainSubmissionResource(Ref<RefCounted>(constantBuffer)))
+            const RGConstantRange range = CreateImmutableToneMappingConstants(context, *device, constants);
+            if (!range)
             {
                 context.MarkExecutionFailed(
                     "ToneMapping immutable constants are unavailable");
@@ -537,10 +509,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
             RHIDescriptorSetDesc descriptorDesc;
             descriptorDesc.layout = setLayout;
             descriptorDesc.debugName = "ToneMappingDescriptorSet";
-            descriptorDesc.BindBuffer(0,
-                                      constantBuffer.Get(),
-                                      0,
-                                      AlignPostProcessConstantBufferSize(sizeof(ToneMappingGPUConstants)));
+            descriptorDesc.BindBuffer(0, range.buffer, range.offset, range.size);
             descriptorDesc.BindTexture(1, inputView);
             descriptorDesc.BindSampler(2, m_sampler.Get());
             descriptorDesc.BindTexture(3, inputView);
@@ -568,6 +537,11 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
             renderPassDesc.SetRenderArea(0, 0, outputTexture->GetWidth(), outputTexture->GetHeight());
 
             RHICommandContext& ctx = context.Commands();
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("ToneMapping submission ownership rejected pipeline resources");
+                return;
+            }
             ctx.BeginRenderPass(renderPassDesc);
             ctx.SetPipeline(pipeline);
             ctx.SetDescriptorSet(0, descriptorSet.Get());
@@ -592,7 +566,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
 
 bool ToneMappingPass::EnsureRuntimeResources()
 {
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines && m_pipelines->IsReady() ? m_resourceDevice : nullptr;
     if (!device)
     {
         MarkUnsupported("ToneMapping requires an RHI device");

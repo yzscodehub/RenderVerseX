@@ -4,6 +4,7 @@
 #include "VulkanCommandContext.h"
 #include "VulkanPipeline.h"
 #include "VulkanUpload.h"
+#include "RHI/RHICreationTiming.h"
 #include "RHI/RHIPipelineValidation.h"
 #include "RHI/RHITexture.h"
 
@@ -11,7 +12,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <locale>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -31,12 +40,11 @@ namespace RVX
         const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
         void* pUserData)
     {
-        (void)messageType;
         // Filter out harmless loader messages about missing external overlay layers
         // These occur when third-party software (Epic Games, Steam, etc.) registers
         // Vulkan layers but the layer files are missing or moved
-        const char* msg = pCallbackData->pMessage;
-        if (msg)
+        const char* msg = pCallbackData != nullptr ? pCallbackData->pMessage : nullptr;
+        if (msg && messageType == VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT)
         {
             // Skip loader_get_json errors (missing layer JSON files)
             if (strstr(msg, "loader_get_json") != nullptr)
@@ -53,15 +61,15 @@ namespace RVX
 
         if (messageSeverity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
         {
-            RVX_RHI_ERROR("Vulkan Validation: {}", pCallbackData->pMessage);
+            RVX_RHI_ERROR("Vulkan Validation: {}", msg ? msg : "No message text");
         }
         else if (messageSeverity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
         {
-            RVX_RHI_WARN("Vulkan Validation: {}", pCallbackData->pMessage);
+            RVX_RHI_WARN("Vulkan Validation: {}", msg ? msg : "No message text");
         }
         else
         {
-            RVX_RHI_DEBUG("Vulkan Validation: {}", pCallbackData->pMessage);
+            RVX_RHI_DEBUG("Vulkan Validation: {}", msg ? msg : "No message text");
         }
         return VK_FALSE;
     }
@@ -107,6 +115,61 @@ namespace RVX
         VK_KHR_MAINTENANCE1_EXTENSION_NAME,
     };
 
+    // Snapshot the callback counts only after device and instance destruction.
+    // The callback chained into vkCreateInstance covers vkDestroyInstance.
+    static void WriteVulkanValidationExitReport(
+        bool enabled, bool messengerCreated,
+        VulkanValidationMessageCounts counts) noexcept
+    {
+        try
+        {
+#ifdef _WIN32
+            wchar_t* rawReportPath = nullptr;
+            size_t pathLength = 0;
+            if (_wdupenv_s(&rawReportPath, &pathLength,
+                          L"RVX_VULKAN_VALIDATION_REPORT_PATH") != 0)
+            {
+                return;
+            }
+            const std::unique_ptr<wchar_t, decltype(&std::free)>
+                reportPath(rawReportPath, &std::free);
+            const auto* path = reportPath.get();
+#else
+            const auto* path = std::getenv("RVX_VULKAN_VALIDATION_REPORT_PATH");
+#endif
+            if (path == nullptr || *path == 0)
+            {
+                return;
+            }
+            const bool complete = enabled && messengerCreated;
+            const bool passed = complete && counts.errors == 0 && counts.warnings == 0;
+            std::ofstream output{std::filesystem::path(path)};
+            output.imbue(std::locale::classic());
+            output << std::boolalpha
+                   << "{\n  \"schema\": \"RVX.VulkanValidation\",\n"
+                   << "  \"schemaVersion\": 1,\n"
+                   << "  \"validationEnabled\": " << enabled << ",\n"
+                   << "  \"messengerCreated\": " << messengerCreated << ",\n"
+                   << "  \"available\": " << complete << ",\n"
+                   << "  \"readComplete\": " << complete << ",\n"
+                   << "  \"coverage\": \"warning-error-through-instance-destruction\",\n"
+                   << "  \"messageCount\": " << static_cast<uint64>(counts.errors) + counts.warnings << ",\n"
+                   << "  \"warningCount\": " << counts.warnings << ",\n"
+                   << "  \"errorCount\": " << counts.errors << ",\n"
+                   << "  \"corruptionCount\": 0,\n"
+                   << "  \"passed\": " << passed << "\n}\n";
+            output.close();
+            if (!output)
+            {
+                RVX_RHI_ERROR("Could not write Vulkan validation exit report");
+            }
+        }
+        catch (...)
+        {
+            RVX_RHI_ERROR("Could not write Vulkan validation exit report");
+        }
+    }
+
     // =============================================================================
     // Constructor / Destructor
     // =============================================================================
@@ -116,8 +179,6 @@ namespace RVX
                               std::memory_order_release);
         m_faultClaimed.store(false, std::memory_order_release);
         RVX_RHI_INFO("Initializing Vulkan Device...");
-
-        m_validationEnabled = desc.enableDebugLayer;
 
         if (!CreateInstance(desc))
         {
@@ -253,11 +314,15 @@ namespace RVX
         if (m_device)
             vkDestroyDevice(m_device, nullptr);
 
-        if (m_debugMessenger)
+        const bool messengerCreated = m_debugMessenger != VK_NULL_HANDLE;
+        if (messengerCreated)
             DestroyDebugUtilsMessengerEXT(m_instance, m_debugMessenger, nullptr);
 
         if (m_instance)
             vkDestroyInstance(m_instance, nullptr);
+
+        WriteVulkanValidationExitReport(
+            m_validationEnabled, messengerCreated, GetValidationMessageCounts());
 
         RVX_RHI_INFO("Vulkan Device shutdown complete");
     }
@@ -372,9 +437,14 @@ namespace RVX
         if (enableValidation)
         {
             result = CreateDebugUtilsMessengerEXT(m_instance, &debugCreateInfo, nullptr, &m_debugMessenger);
-            if (result == VK_SUCCESS)
+            if (result == VK_SUCCESS && m_debugMessenger != VK_NULL_HANDLE)
             {
                 RVX_RHI_INFO("Vulkan validation layers enabled");
+            }
+            else
+            {
+                m_debugMessenger = VK_NULL_HANDLE;
+                RVX_RHI_WARN("Vulkan debug messenger creation failed: {}", VkResultToString(result));
             }
         }
 
@@ -828,6 +898,9 @@ namespace RVX
         // makes the subsequent member snapshot an exact logical-device record.
         features2.features.samplerAnisotropy =
             supportedFeatures.features.samplerAnisotropy;
+        // Cooked normal, albedo and data textures retain their BC formats.
+        features2.features.textureCompressionBC =
+            supportedFeatures.features.textureCompressionBC;
         features2.features.fillModeNonSolid =
             supportedFeatures.features.fillModeNonSolid;
         features2.features.independentBlend =
@@ -1445,12 +1518,32 @@ namespace RVX
         // Fragment shading rate is not enabled on this logical device.
         m_capabilities.supportsVariableRateShading = false;
 
-        // Query pools are intentionally reported unsupported until the backend
-        // creates VkQueryPool objects and resolves their results.
+        m_capabilities.constantBufferRangeAlignment = props.limits.minUniformBufferOffsetAlignment;
+        m_capabilities.maxConstantBufferRange = props.limits.maxUniformBufferRange;
+        // Timestamp support and width belong to the selected Graphics family.
+        m_graphicsTimestampValidBits = 0;
         m_capabilities.supportsTimestampQueries = false;
         m_capabilities.supportsOcclusionQueries = false;
         m_capabilities.supportsPipelineStatisticsQueries = false;
         m_capabilities.timestampFrequency = 0;
+        uint32 familyCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(m_physicalDevice, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(m_physicalDevice, &familyCount, families.data());
+        if (m_queueFamilies.graphicsFamily &&
+            *m_queueFamilies.graphicsFamily < familyCount &&
+            std::isfinite(props.limits.timestampPeriod) && props.limits.timestampPeriod > 0.0f)
+        {
+            const uint32 bits = families[*m_queueFamilies.graphicsFamily].timestampValidBits;
+            const double frequency = std::round(1000000000.0 / props.limits.timestampPeriod);
+            if (bits > 0 && bits <= 64 && frequency >= 1.0 &&
+                frequency < static_cast<double>(std::numeric_limits<uint64>::max()))
+            {
+                m_graphicsTimestampValidBits = static_cast<uint8>(bits);
+                m_capabilities.timestampFrequency = static_cast<uint64>(frequency);
+                m_capabilities.supportsTimestampQueries = true;
+            }
+        }
         m_capabilities.supportsHostFenceSignal = true;
         m_capabilities.supportsDefaultQueueFenceSignal = true;
         m_capabilities.supportsExplicitQueueFenceSignal = true;
@@ -1971,26 +2064,31 @@ namespace RVX
     // =============================================================================
     RHIBufferRef VulkanDevice::CreateBuffer(const RHIBufferDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Buffer, desc.size);
         return CreateVulkanBuffer(this, desc);
     }
 
     RHITextureRef VulkanDevice::CreateTexture(const RHITextureDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Texture);
         return CreateVulkanTexture(this, desc);
     }
 
     RHITextureViewRef VulkanDevice::CreateTextureView(RHITexture* texture, const RHITextureViewDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::TextureView);
         return CreateVulkanTextureView(this, texture, desc);
     }
 
     RHISamplerRef VulkanDevice::CreateSampler(const RHISamplerDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Sampler);
         return CreateVulkanSampler(this, desc);
     }
 
     RHIShaderRef VulkanDevice::CreateShader(const RHIShaderDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Shader);
         return CreateVulkanShader(this, desc);
     }
 
@@ -2004,11 +2102,13 @@ namespace RVX
 
     RHITextureRef VulkanDevice::CreatePlacedTexture(RHIHeap* heap, uint64 offset, const RHITextureDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Texture);
         return CreateVulkanPlacedTexture(this, heap, offset, desc);
     }
 
     RHIBufferRef VulkanDevice::CreatePlacedBuffer(RHIHeap* heap, uint64 offset, const RHIBufferDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Buffer, desc.size);
         return CreateVulkanPlacedBuffer(this, heap, offset, desc);
     }
 
@@ -2101,16 +2201,19 @@ namespace RVX
 
     RHIDescriptorSetLayoutRef VulkanDevice::CreateDescriptorSetLayout(const RHIDescriptorSetLayoutDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::DescriptorSetLayout);
         return CreateVulkanDescriptorSetLayout(this, desc);
     }
 
     RHIPipelineLayoutRef VulkanDevice::CreatePipelineLayout(const RHIPipelineLayoutDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::PipelineLayout);
         return CreateVulkanPipelineLayout(this, desc);
     }
 
     RHIPipelineRef VulkanDevice::CreateGraphicsPipeline(const RHIGraphicsPipelineDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::GraphicsPipeline);
         if (desc.blendState.independentBlendEnable &&
             !m_enabledIndependentBlend)
         {
@@ -2142,6 +2245,7 @@ namespace RVX
 
     RHIPipelineRef VulkanDevice::CreateComputePipeline(const RHIComputePipelineDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::ComputePipeline);
         return CreateVulkanComputePipeline(this, desc);
     }
 
@@ -2324,17 +2428,31 @@ namespace RVX
 
     RHIDescriptorSetRef VulkanDevice::CreateDescriptorSet(const RHIDescriptorSetDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::DescriptorSet);
         return CreateVulkanDescriptorSet(this, desc);
     }
 
     RHIQueryPoolRef VulkanDevice::CreateQueryPool(const RHIQueryPoolDesc& desc)
     {
-        RVX_RHI_ERROR(
-            "Vulkan query pools are unsupported in this backend revision (type={}, count={}); "
-            "check RHICapabilities before requesting queries",
-            static_cast<uint32>(desc.type),
-            desc.count);
-        return nullptr;
+        const RHIQueryValidationResult validation = ValidateRHIQueryPoolDesc(desc);
+        if (!validation)
+        {
+            RVX_RHI_ERROR("Vulkan query pool descriptor rejected: {}", validation.message);
+            return {};
+        }
+        if (m_device == VK_NULL_HANDLE || desc.type != RHIQueryType::Timestamp ||
+            !m_capabilities.supportsTimestampQueries || m_graphicsTimestampValidBits == 0)
+        {
+            RVX_RHI_ERROR("Vulkan query pool unavailable for type {}", static_cast<uint32>(desc.type));
+            return {};
+        }
+        Ref<VulkanTimestampQueryPool> pool(new VulkanTimestampQueryPool(
+            this, desc, m_capabilities.timestampFrequency, m_graphicsTimestampValidBits));
+        if (pool->GetQueryPool() == VK_NULL_HANDLE)
+        {
+            return {};
+        }
+        return pool;
     }
 
     RHICommandContextRef VulkanDevice::CreateCommandContext(RHICommandQueueType type)

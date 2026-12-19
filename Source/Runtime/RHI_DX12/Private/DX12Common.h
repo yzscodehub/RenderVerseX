@@ -18,10 +18,6 @@
 #include "Core/Assert.h"
 #include "RHI/RHIDefinitions.h"
 
-#ifdef RVX_USE_D3D12MA
-#include <d3d12memalloc.h>
-#endif
-
 namespace RVX
 {
     using Microsoft::WRL::ComPtr;

@@ -8,6 +8,7 @@
 #include "RenderContracts/RenderFrameTypes.h"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -36,6 +37,12 @@ namespace RVX
     {
         SampleCLIOptions common;
         std::string sampleId = "model-rendering";
+        SampleShowcaseProfile showcaseProfile = SampleShowcaseProfile::Legacy;
+        bool showcaseTour = false;
+        bool roomGI = false;
+        std::optional<uint32> roomGISeed;
+        RenderDiffuseGIDiagnosticView roomGIView = RenderDiffuseGIDiagnosticView::Beauty;
+        std::optional<float32> roomExposureEV100;
         std::string assetId;
         std::filesystem::path modelPath;
         std::string environmentId;
@@ -62,6 +69,9 @@ namespace RVX
         std::filesystem::path startupReportPath;
         std::filesystem::path assessmentReportPath;
         std::filesystem::path assessmentBaselinePath;
+        std::filesystem::path benchmarkFrameSeriesPath;
+        /** Independent, single-queue diagnosis for cooked showcase scenes. */
+        std::filesystem::path showcaseGpuPassReportPath;
         /** Completion-owned GFX24 semantic attachment bundle output. */
         std::filesystem::path qualificationBundlePath;
         /** Same-process GFX24 semantic attachment series success manifest. */
@@ -97,6 +107,15 @@ namespace RVX
          */
         bool runtimeOnlyComposition = false;
         bool listSamples = false;
+        bool roomGISsr = false;
+        bool roomGlobalIBL = false;
+        uint32 captureWindow = 1;
+        bool deferredDirectInstancing = false;
+
+        [[nodiscard]] RenderInstancingMode ResolveInstancingMode(const SampleInfo& info) const noexcept
+        {
+            return info.requiresPerObjectBindings ? RenderInstancingMode::Disabled : instancingMode;
+        }
 
         [[nodiscard]] bool HasLifetimeQualification() const noexcept
         {
@@ -108,13 +127,24 @@ namespace RVX
             return !assessmentReportPath.empty();
         }
 
+        [[nodiscard]] bool HasPerformanceSession() const noexcept
+        {
+            return !qualificationPerformancePath.empty() || !showcaseGpuPassReportPath.empty();
+        }
+
+        [[nodiscard]] const std::filesystem::path& GetPerformanceReportPath() const noexcept
+        {
+            return showcaseGpuPassReportPath.empty()
+                ? qualificationPerformancePath : showcaseGpuPassReportPath;
+        }
+
         /** @brief Captures and qualification runs may only finish on Ready. */
         [[nodiscard]] bool RequiresReadinessWait() const noexcept
         {
-            return waitReady || !common.screenshotPath.empty() ||
+            return waitReady || showcaseTour || (roomGISsr && common.frames > 0) || !common.screenshotPath.empty() ||
                    !qualificationBundlePath.empty() ||
                    !qualificationSeriesPath.empty() ||
-                   !qualificationPerformancePath.empty() ||
+                   HasPerformanceSession() ||
                    common.pixelProbeEnabled ||
                    common.gpuSceneCullingQualificationEnabled ||
                    common.directOpaqueRasterReadbackQualificationEnabled ||

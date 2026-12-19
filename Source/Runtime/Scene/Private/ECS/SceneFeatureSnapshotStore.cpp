@@ -1,5 +1,7 @@
 #include "Scene/ECS/SceneFeatureSnapshotStore.h"
 
+#include "RenderContracts/RenderSceneUpdate.h"
+
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -93,6 +95,38 @@ namespace
         };
         return PublishTypedEntry(
             channelRegistry, entries, entity, expectedSource, std::move(state));
+    }
+
+    template<typename State, typename Entries, typename Compare>
+    [[nodiscard]] bool PublishNatureEntry(
+        const RenderFeatureChannelRegistry& channelRegistry,
+        Entries& entries,
+        ECS::EntityHandle entity,
+        const RenderFeatureSourceIdentity& expectedSource,
+        State state,
+        uint64 configurationRevision,
+        Compare equal)
+    {
+        if (configurationRevision == 0 || state.componentId != 0)
+        {
+            return false;
+        }
+        const auto existing = entries.find(entity);
+        if (existing != entries.end())
+        {
+            const auto& previous = existing->second;
+            if (configurationRevision < previous.header.configurationRevision)
+            {
+                return false;
+            }
+            if (configurationRevision == previous.header.configurationRevision)
+            {
+                state.header = previous.header;
+                return equal(previous, state);
+            }
+        }
+        return PublishLegacyEntry(channelRegistry, entries, entity, expectedSource,
+                                  std::move(state), configurationRevision);
     }
 
     template<typename FrozenValue, typename Entries>
@@ -240,6 +274,51 @@ bool SceneFeatureSnapshotStore::PublishTerrain(const ECS::EntityRef& source,
                               payloadRevision);
 }
 
+bool SceneFeatureSnapshotStore::PublishLandscape(const ECS::EntityRef& source,
+                                               LandscapeRenderSnapshotItem state,
+                                               uint64 payloadRevision)
+{
+    const std::optional<SceneFeatureSnapshotSource> identity =
+        MakeSourceIdentity(source);
+    if (!identity.has_value() || !state.IsStructurallyValid())
+    {
+        return false;
+    }
+    return PublishNatureEntry(m_channelRegistry, m_landscape, identity->entity,
+                              identity->ToRenderIdentity(), std::move(state),
+                              payloadRevision, AreLandscapeRenderSnapshotItemsEqual);
+}
+
+bool SceneFeatureSnapshotStore::PublishVegetation(const ECS::EntityRef& source,
+                                               VegetationRenderSnapshotItem state,
+                                               uint64 payloadRevision)
+{
+    const std::optional<SceneFeatureSnapshotSource> identity =
+        MakeSourceIdentity(source);
+    if (!identity.has_value() || !state.IsStructurallyValid())
+    {
+        return false;
+    }
+    return PublishNatureEntry(m_channelRegistry, m_vegetation, identity->entity,
+                              identity->ToRenderIdentity(), std::move(state),
+                              payloadRevision, AreVegetationRenderSnapshotItemsEqual);
+}
+
+bool SceneFeatureSnapshotStore::PublishRiver(const ECS::EntityRef& source,
+                                               RiverRenderSnapshotItem state,
+                                               uint64 payloadRevision)
+{
+    const std::optional<SceneFeatureSnapshotSource> identity =
+        MakeSourceIdentity(source);
+    if (!identity.has_value() || !state.IsStructurallyValid())
+    {
+        return false;
+    }
+    return PublishNatureEntry(m_channelRegistry, m_rivers, identity->entity,
+                              identity->ToRenderIdentity(), std::move(state),
+                              payloadRevision, AreRiverRenderSnapshotItemsEqual);
+}
+
 bool SceneFeatureSnapshotStore::PublishParticleChannel(
     const ECS::EntityRef& source,
     ParticleRenderSnapshotItem state)
@@ -318,6 +397,24 @@ bool SceneFeatureSnapshotStore::RemoveTerrain(
     return true;
 }
 
+bool SceneFeatureSnapshotStore::RemoveNature(const SceneFeatureSnapshotSource& source)
+{
+    if (!IsOwnedSource(source))
+    {
+        return false;
+    }
+    static_cast<void>(m_landscape.erase(source.entity));
+    static_cast<void>(m_vegetation.erase(source.entity));
+    static_cast<void>(m_rivers.erase(source.entity));
+    return true;
+}
+
+bool SceneFeatureSnapshotStore::ContainsNature(ECS::EntityHandle entity) const
+{
+    return m_landscape.contains(entity) || m_vegetation.contains(entity) ||
+           m_rivers.contains(entity);
+}
+
 bool SceneFeatureSnapshotStore::Remove(const SceneFeatureSnapshotSource& source)
 {
     if (!IsOwnedSource(source))
@@ -328,7 +425,7 @@ bool SceneFeatureSnapshotStore::Remove(const SceneFeatureSnapshotSource& source)
     static_cast<void>(m_particles.erase(source.entity));
     static_cast<void>(m_water.erase(source.entity));
     static_cast<void>(m_terrain.erase(source.entity));
-    return true;
+    return RemoveNature(source);
 }
 
 void SceneFeatureSnapshotStore::Clear()
@@ -336,6 +433,9 @@ void SceneFeatureSnapshotStore::Clear()
     m_particles.clear();
     m_water.clear();
     m_terrain.clear();
+    m_landscape.clear();
+    m_vegetation.clear();
+    m_rivers.clear();
 }
 
 bool SceneFeatureSnapshotStore::FreezeInto(FrozenSceneSnapshot& destination) const
@@ -350,6 +450,9 @@ bool SceneFeatureSnapshotStore::FreezeInto(FrozenSceneSnapshot& destination) con
     std::vector<FrozenSceneParticle> particles;
     std::vector<FrozenSceneWater> water;
     std::vector<FrozenSceneTerrain> terrain;
+    std::vector<FrozenSceneLandscape> landscape;
+    std::vector<FrozenSceneVegetation> vegetation;
+    std::vector<FrozenSceneRiver> rivers;
     if (!CopyFrozenEntries<FrozenSceneParticle>(
             m_channelRegistry, m_particles, m_sceneRuntimeId,
             FrozenSceneObjectType::Particle,
@@ -359,7 +462,16 @@ bool SceneFeatureSnapshotStore::FreezeInto(FrozenSceneSnapshot& destination) con
             FrozenSceneObjectType::Water, water) ||
         !CopyFrozenEntries<FrozenSceneTerrain>(
             m_channelRegistry, m_terrain, m_sceneRuntimeId,
-            FrozenSceneObjectType::Terrain, terrain))
+            FrozenSceneObjectType::Terrain, terrain) ||
+        !CopyFrozenEntries<FrozenSceneLandscape>(
+            m_channelRegistry, m_landscape, m_sceneRuntimeId,
+            FrozenSceneObjectType::Landscape, landscape) ||
+        !CopyFrozenEntries<FrozenSceneVegetation>(
+            m_channelRegistry, m_vegetation, m_sceneRuntimeId,
+            FrozenSceneObjectType::Vegetation, vegetation) ||
+        !CopyFrozenEntries<FrozenSceneRiver>(
+            m_channelRegistry, m_rivers, m_sceneRuntimeId,
+            FrozenSceneObjectType::River, rivers))
     {
         return false;
     }
@@ -367,6 +479,9 @@ bool SceneFeatureSnapshotStore::FreezeInto(FrozenSceneSnapshot& destination) con
     destination.particles = std::move(particles);
     destination.water = std::move(water);
     destination.terrain = std::move(terrain);
+    destination.landscape = std::move(landscape);
+    destination.vegetation = std::move(vegetation);
+    destination.rivers = std::move(rivers);
     return true;
 }
 
@@ -382,6 +497,9 @@ SceneFeatureSnapshotStoreCounts SceneFeatureSnapshotStore::GetCounts() const
         .particleCount = countOf(m_particles.size()),
         .waterCount = countOf(m_water.size()),
         .terrainCount = countOf(m_terrain.size()),
+        .landscapeCount = countOf(m_landscape.size()),
+        .vegetationCount = countOf(m_vegetation.size()),
+        .riversCount = countOf(m_rivers.size()),
     };
 }
 

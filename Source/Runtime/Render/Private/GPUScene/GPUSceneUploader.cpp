@@ -5,6 +5,8 @@
 
 #include "GPUScene/GPUSceneUploader.h"
 
+#include "Core/Log.h"
+#include "Diagnostics/RenderMutationCounter.h"
 #include "Render/Graph/RenderGraph.h"
 #include "Resources/RenderSubmissionResourceBatch.h"
 #include "Resources/RenderSubmissionTracker.h"
@@ -37,18 +39,6 @@ namespace
 
     constexpr uint32 GPU_SCENE_UPLOAD_TABLE_COUNT =
         static_cast<uint32>(GPUSceneUploadTable::Count);
-
-    void SaturatingAdd(uint64& total, uint64 value, bool& saturated) noexcept
-    {
-        const uint64 maximum = std::numeric_limits<uint64>::max();
-        if (saturated || value > maximum - total)
-        {
-            total = maximum;
-            saturated = true;
-            return;
-        }
-        total += value;
-    }
 
     static_assert(GPU_SCENE_UPLOAD_TABLE_COUNT ==
                   GPU_SCENE_RESIDENT_TABLE_COUNT);
@@ -904,11 +894,23 @@ void GPUSceneUploader::BuildRenderGraph(
     };
 
     uint32 selectedSet = RVX_INVALID_INDEX;
+    uint32 tooSmall = 0;
+    uint32 unusable = 0;
+    uint32 awaitingCompletion = 0;
     for (uint32 index = 0; index < m_impl->sets.size(); ++index)
     {
         Impl::BufferSet& set = m_impl->sets[index];
-        if (!satisfiesCapacity(set) || !safeForWrite(set))
+        if (!satisfiesCapacity(set))
         {
+            ++tooSmall;
+            continue;
+        }
+        if (!safeForWrite(set))
+        {
+            if (set.unusable)
+                ++unusable;
+            else
+                ++awaitingCompletion;
             continue;
         }
         if (selectedSet == RVX_INVALID_INDEX)
@@ -958,6 +960,14 @@ void GPUSceneUploader::BuildRenderGraph(
             }
             m_impl->sets.push_back(std::move(set));
             selectedSet = static_cast<uint32>(m_impl->sets.size() - 1U);
+            if (Log::GetCoreLogger())
+            {
+                // Count the actual decisions above. Re-querying completion here
+                // could incorrectly report a newly completed set as writable.
+                RVX_CORE_DEBUG("GPUScene: allocated set={} version={} tooSmall={} "
+                               "unusable={} awaitingCompletion={}",
+                               selectedSet, mirror.version, tooSmall, unusable, awaitingCompletion);
+            }
         }
         catch (const std::bad_alloc&)
         {
@@ -1586,18 +1596,18 @@ bool GPUSceneUploader::NotifySubmission(const GPUCompletionToken& completion) no
         // planning path represents a metadata-only pending transaction.
         if (submittedRangeCount != 0)
         {
-            SaturatingAdd(m_impl->mutationTotals.submittedUploadCount,
+            AccumulateRenderCounter(m_impl->mutationTotals.submittedUploadCount,
                           1,
                           m_impl->mutationTotalsSaturated);
-            SaturatingAdd(m_impl->mutationTotals.uploadBytes,
+            AccumulateRenderCounter(m_impl->mutationTotals.uploadBytes,
                           submittedBytes,
                           m_impl->mutationTotalsSaturated);
-            SaturatingAdd(m_impl->mutationTotals.uploadRangeCount,
+            AccumulateRenderCounter(m_impl->mutationTotals.uploadRangeCount,
                           submittedRangeCount,
                           m_impl->mutationTotalsSaturated);
             if (submittedFullUpload)
             {
-                SaturatingAdd(m_impl->mutationTotals.fullUploadCount,
+                AccumulateRenderCounter(m_impl->mutationTotals.fullUploadCount,
                               1,
                               m_impl->mutationTotalsSaturated);
             }
@@ -1613,7 +1623,7 @@ bool GPUSceneUploader::NotifySubmission(const GPUCompletionToken& completion) no
                 }
                 for (const Impl::CopyRange& copy : plan.copies)
                 {
-                    SaturatingAdd(
+                    AccumulateRenderCounter(
                         m_impl->mutationTotals
                             .submittedUploadedRowCount[plan.tableIndex],
                         copy.size / stride,

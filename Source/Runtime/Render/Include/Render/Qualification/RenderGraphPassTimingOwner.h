@@ -111,12 +111,13 @@ namespace RVX
      */
     class RenderGraphPassTimingOwner final
         : public IRenderGraphPassTimestampRecorder,
-          public IRenderGraphExecutionTerminalObserver,
           public std::enable_shared_from_this<RenderGraphPassTimingOwner>
     {
     public:
         [[nodiscard]] bool Initialize(IRHIDevice* device, uint32 maxPassCount);
         void Shutdown(bool deviceLost) noexcept;
+        /** Global device loss also applies to an active, unsealed recording. */
+        void NotifyDeviceLost() noexcept;
 
         [[nodiscard]] bool BeginExactGraphicsExecution(
             RHICommandContext& graphicsContext,
@@ -131,12 +132,6 @@ namespace RVX
         [[nodiscard]] std::shared_ptr<IRenderGraphExecutionTerminalObserver>
         SealExecutionTerminalObserver() noexcept override;
         void AbortExactGraphicsExecution(const char* reason) noexcept override;
-
-        void OnRenderGraphSubmitted(
-            const GPUCompletionToken& completion) noexcept override;
-        void OnRenderGraphAborted() noexcept override;
-        void OnRenderGraphDeviceLost() noexcept override;
-        void OnRenderGraphRetired() noexcept override;
 
         /** @brief Non-blocking completion poll; maps only an already-completed readback. */
         [[nodiscard]] bool PollCompletion(
@@ -159,6 +154,11 @@ namespace RVX
 
     private:
         friend struct RenderQualityPerformanceSessionTestAccess;
+        class RecordingObserver;
+
+        void OnRenderGraphSubmitted(const GPUCompletionToken& completion) noexcept;
+        void OnRenderGraphAborted() noexcept;
+        void OnRenderGraphRetired() noexcept;
 
         [[nodiscard]] bool Reject(RenderGraphPassTimingFailure failure) noexcept;
         [[nodiscard]] bool CompleteReadback() noexcept;
@@ -176,6 +176,9 @@ namespace RVX
         uint64 m_completionValue = 0;
         uint64 m_timestampFrequency = 0;
         uint8 m_timestampValidBits = 0;
+        // Lifetime serial. Reset/shutdown can occur while an older execution
+        // still holds its observer. Never recycle a serial on this owner.
+        uint64 m_recordingSerial = 0;
         bool m_terminalObserverSealed = false;
         bool m_enabled = false;
         RenderGraphPassTimingDiagnostics m_diagnostics;

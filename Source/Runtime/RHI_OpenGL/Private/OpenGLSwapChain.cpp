@@ -107,14 +107,14 @@ namespace RVX
         return nullptr;
     }
 
-    void OpenGLSwapChain::Present()
+    RHIPresentResult OpenGLSwapChain::Present()
     {
         GL_DEBUG_SCOPE("Present");
 
         if (!m_window)
         {
             RVX_RHI_ERROR("SwapChain::Present: No window");
-            return;
+            return RHIPresentResult::Failed;
         }
 
         // Swap buffers (this is where the actual present happens).
@@ -131,7 +131,7 @@ namespace RVX
                 glfwDescription != nullptr
                     ? glfwDescription
                     : "GLFW buffer swap failed");
-            return;
+            return RHIPresentResult::Failed;
         }
 
         const GLenum glError = glGetError();
@@ -143,7 +143,7 @@ namespace RVX
                 RHIDeviceRuntimeStatus::DeviceLost,
                 RHIDeviceFaultOperation::Context,
                 "OpenGL context was lost during present");
-            return;
+            return RHIPresentResult::Failed;
         }
 #else
         static_cast<void>(glError);
@@ -151,6 +151,7 @@ namespace RVX
 
         // Advance to next buffer (for tracking purposes)
         m_currentBufferIndex = (m_currentBufferIndex + 1) % m_bufferCount;
+        return RHIPresentResult::Presented;
     }
 
     void OpenGLSwapChain::Resize(uint32 width, uint32 height)

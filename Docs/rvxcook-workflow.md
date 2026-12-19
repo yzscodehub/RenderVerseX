@@ -61,6 +61,7 @@ mesh.optimizeMesh=false
 mesh.generateLODs=true
 mesh.lodCount=2
 mesh.lodReductionFactor=0.5
+environment.quality=high
 ```
 
 Rules:
@@ -73,6 +74,15 @@ Rules:
 - Supported modes are `auto`, `none`, `bc1`, `bc3`, `bc5`, and `bc7`.
 - `mesh.generateTangents`, `mesh.optimizeMesh`, `mesh.generateLODs`, `mesh.lodCount`, and `mesh.lodReductionFactor` set global options for the canonical model cook tail; an importer may reject an option it cannot honor.
 - `mesh.lodCount` must be between 1 and 16; `mesh.lodReductionFactor` must be greater than 0 and less than 1.
+- `environment.quality` accepts exactly one of `validation`, `low`, `default`,
+  or `high`. Duplicate assignments, numeric values and unknown names fail.
+  It affects only environment imports and participates in the canonical cook
+  settings/hash. Omitting it retains the existing Low bake; runtime render
+  quality cannot recover detail discarded by the bake.
+- High currently bakes 128x128 environment/prefiltered cubemap faces,
+  32x32 irradiance faces, seven prefiltered mip levels, a 128x128 BRDF LUT,
+  and 256 convolution samples. It is an explicit bake profile, not a claim
+  of scene visibility, global illumination or path-traced equivalence.
 
 Current automatic texture selection keeps existing behavior: normal maps use BC5, alpha color textures use BC3, opaque RGBA color/data textures use BC1, and unsupported texture layouts fall back to uncompressed payloads with a manifest warning. BC7 is explicit opt-in through the CLI or profile.
 

@@ -18,27 +18,29 @@
 #include "Render/PipelineCache.h"
 #include "Render/Renderer/ViewData.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <memory>
 #include <string>
 
 namespace RVX
 {
     /**
-     * @brief Maps device depth to the froxel field's near=0, far=1 axis.
-     *
-     * The volume is constructed front-to-back, independently of the active
-     * raster depth convention.  Every raster and compute consumer therefore
-     * uses this conversion before addressing its Texture3D Z coordinate.
+     * @brief Maps reconstructed forward distance to the integrated volume.
+     * Each slice stores values through its far boundary at its texel center.
      */
-    [[nodiscard]] constexpr float32 CanonicalizeFroxelDeviceDepth(
-        float32 deviceDepth,
-        bool reverseZ) noexcept
+    [[nodiscard]] inline float32 ResolveFroxelDepthCoordinate(
+        float32 forwardDepth, float32 nearDepth, float32 farDepth, uint32 slices) noexcept
     {
-        const float32 saturatedDepth = deviceDepth < 0.0f
-            ? 0.0f
-            : (deviceDepth > 1.0f ? 1.0f : deviceDepth);
-        return reverseZ ? 1.0f - saturatedDepth : saturatedDepth;
+        if (!std::isfinite(forwardDepth) || !std::isfinite(nearDepth) ||
+            !std::isfinite(farDepth) || nearDepth <= 0.0f ||
+            farDepth <= nearDepth || slices == 0)
+            return 0.0f;
+
+        const float32 depth = std::clamp(forwardDepth, nearDepth, farDepth);
+        return std::clamp(std::log(depth / nearDepth) / std::log(farDepth / nearDepth) -
+                          0.5f / static_cast<float32>(slices), 0.0f, 1.0f);
     }
 
     /** Exact graph resources consumed by one sealed froxel-plan execution. */
@@ -163,6 +165,10 @@ namespace RVX
         [[nodiscard]] bool NotifyHistorySubmission(
             const RenderViewHistoryIdentity& candidateIdentity,
             uint64 volumetricPlanIdentity) noexcept;
+        [[nodiscard]] bool HasPendingResourceSubmission() const noexcept
+        {
+            return m_pendingImports.graph != nullptr;
+        }
         [[nodiscard]] bool CommitHistoryAfterPresent(
             const RenderViewHistoryIdentity& candidateIdentity,
             uint64 volumetricPlanIdentity) noexcept;
@@ -197,6 +203,7 @@ namespace RVX
         }
 
     private:
+        friend class FroxelVolumetricLightingTestAccess;
         [[nodiscard]] bool EnsurePipelineResources();
         [[nodiscard]] bool EnsureHistoryResources(const FroxelGridMetadata& grid);
         [[nodiscard]] bool IsCandidateIdentityCompatible(
@@ -210,8 +217,19 @@ namespace RVX
         PipelineCache* m_pipelineCache = nullptr;
         IRHIDevice* m_device = nullptr;
         RHITextureRef m_historyTextures[2];
+        std::array<RHITextureAccessSnapshot, 2> m_historyAccess{};
         /** Array-shaped neutral shadow source for disabled shadow branches. */
         RHITextureRef m_neutralShadowTexture;
+        RHITextureAccessSnapshot m_neutralShadowAccess{};
+        struct PendingImports
+        {
+            const RenderGraph* graph = nullptr;
+            RenderViewHistoryIdentity identity{};
+            uint64 planIdentity = 0;
+            std::array<RGTextureHandle, 2> history{};
+            RGTextureHandle neutralShadow{};
+        };
+        PendingImports m_pendingImports{};
         RHISamplerRef m_linearClampSampler;
         uint32 m_historyWidth = 0;
         uint32 m_historyHeight = 0;
@@ -219,7 +237,6 @@ namespace RVX
         uint32 m_committedHistoryIndex = 0;
         uint32 m_pendingHistoryIndex = 0;
         bool m_historyValid = false;
-        bool m_historyResourceStatesInitialized = false;
         bool m_hasPendingHistory = false;
         bool m_pendingHistorySubmissionAccepted = false;
         RenderViewHistoryIdentity m_committedHistoryIdentity{};

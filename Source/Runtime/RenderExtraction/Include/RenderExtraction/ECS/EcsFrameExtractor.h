@@ -191,9 +191,14 @@ namespace RVX
             std::unordered_map<uint64, ParticleRenderSnapshotItem> particles;
             std::unordered_map<uint64, WaterRenderSnapshotItem> water;
             std::unordered_map<uint64, TerrainRenderSnapshotItem> terrain;
+            std::unordered_map<uint64, LandscapeRenderSnapshotItem> landscape;
+            std::unordered_map<uint64, VegetationRenderSnapshotItem> vegetation;
+            std::unordered_map<uint64, RiverRenderSnapshotItem> rivers;
             std::optional<RenderSkySnapshot> sky;
             std::optional<RenderEnvironmentSnapshot> environment;
             uint64 skySourceId = 0;
+            // Candidate only. The accepted map stays intact until reliable publication.
+            bool reuseAcceptedPrimitives = false;
         };
 
         struct PendingRetirementIdentity

@@ -1,0 +1,192 @@
+{
+  "schema": "RVX.GorgeGeology",
+  "version": 1,
+  "license": "CC0-1.0",
+  "source": "https://polyhaven.com/license",
+  "assets": [
+    {
+      "id": "mountainside",
+      "page": "https://polyhaven.com/a/mountainside",
+      "files": [
+        {
+          "name": "mountainside_2k.gltf",
+          "byteCount": 2776,
+          "md5": "f9e86e343ba6cc47caed1ba69d1c3e8d",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/gltf/2k/mountainside/mountainside_2k.gltf",
+          "sha256": "ccdbbb75744b764b19c8868e5f47b6a85e62961fa2f7fe3dc9b73b219c89834d"
+        },
+        {
+          "name": "mountainside.bin",
+          "byteCount": 4409280,
+          "md5": "a4ac37444e3313bd9f9ff459eb71418d",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/gltf/8k/mountainside/mountainside.bin",
+          "sha256": "08e4ca60e050045de8224d12d23af84f9406bc558943038114d81e184158d953"
+        },
+        {
+          "name": "mountainside_arm_2k.jpg",
+          "byteCount": 2829509,
+          "md5": "8e30dcef790c72c1334d4a5b5f88e5a0",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/2k/mountainside/mountainside_arm_2k.jpg",
+          "sha256": "a494e404df96eb43df11ae7b4c14901461d129af0ae6b3ecc8f75390c3b41c35"
+        },
+        {
+          "name": "mountainside_diff_2k.jpg",
+          "byteCount": 3557566,
+          "md5": "b17b6412ee4b662bea39625add48952f",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/2k/mountainside/mountainside_diff_2k.jpg",
+          "sha256": "3fe1a61dc38423b07a757fc74e1dce5d02a5ea0b4fbab52b5bcddece052df811"
+        },
+        {
+          "name": "mountainside_nor_gl_2k.jpg",
+          "byteCount": 4568125,
+          "md5": "7a83e68eb3f05eeb3e09da657019d9ad",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/2k/mountainside/mountainside_nor_gl_2k.jpg",
+          "sha256": "dbfd022b4dad44a2d6fb30b7bd68d44a7349a22c06a9701bcfbedc8e73400a87"
+        }
+      ]
+    },
+    {
+      "id": "rock_face_01",
+      "page": "https://polyhaven.com/a/rock_face_01",
+      "files": [
+        {
+          "name": "rock_face_01_2k.gltf",
+          "byteCount": 2793,
+          "md5": "fdf18bc1f9c06a8d6448b3e50934d15f",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/gltf/2k/rock_face_01/rock_face_01_2k.gltf",
+          "sha256": "5ab7fa969b57de507db72627d41f1b901e11ae406e52024b1c267c7c1caad40a"
+        },
+        {
+          "name": "rock_face_01.bin",
+          "byteCount": 476436,
+          "md5": "06caed23e725af568b64f8cbee210c1c",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/gltf/8k/rock_face_01/rock_face_01.bin",
+          "sha256": "873eac0319333e92bc96ddeedf8ebf69dc3c68ff1dfe32d8c14ddc165cdb20ac"
+        },
+        {
+          "name": "rock_face_01_arm_2k.jpg",
+          "byteCount": 2592972,
+          "md5": "d0d379e42040bebf05dff3490143c67c",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/2k/rock_face_01/rock_face_01_arm_2k.jpg",
+          "sha256": "4738d73c0cd757971dcb32e52ba644b9e520173127108a342a3478a8586a805d"
+        },
+        {
+          "name": "rock_face_01_diff_2k.jpg",
+          "byteCount": 3167302,
+          "md5": "40424b085d788e1a6c0abf274e3501d3",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/2k/rock_face_01/rock_face_01_diff_2k.jpg",
+          "sha256": "447525a84e88138bdaecd90d6a3dd957bd81031a8652fa1809c7a3af0033f465"
+        },
+        {
+          "name": "rock_face_01_nor_gl_2k.jpg",
+          "byteCount": 3970196,
+          "md5": "94fcd3c45f5dbc5b62d9782f7f6f09ff",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/2k/rock_face_01/rock_face_01_nor_gl_2k.jpg",
+          "sha256": "751749444a78cedbb0e1fcde38eb5cbb8ac30095fafec823c64f67fb7a04d8c6"
+        }
+      ]
+    },
+    {
+      "id": "rock_face",
+      "page": "https://polyhaven.com/a/rock_face",
+      "files": [
+        {
+          "name": "rock_face_arm_2k.jpg",
+          "byteCount": 1596456,
+          "md5": "169daa0110fe6ca7eda61f7d4be9e88e",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_face/rock_face_arm_2k.jpg",
+          "sha256": "7cb37a227ba58b0048289a9032e386656d10190cdf89d90e57625b3ef75a8c7a"
+        },
+        {
+          "name": "rock_face_diff_2k.jpg",
+          "byteCount": 2971109,
+          "md5": "e3964bcefad9a2a758263b077b47ed64",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_face/rock_face_diff_2k.jpg",
+          "sha256": "b989c832327538a9e546cca359417acb9a657d041f300407e8398daaf743f5bc"
+        },
+        {
+          "name": "rock_face_disp_2k.jpg",
+          "byteCount": 879369,
+          "md5": "f14c4adb840d4ff2c13ca5a5bd5f26bb",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_face/rock_face_disp_2k.jpg",
+          "sha256": "2b057d933924f800f0aa008b9d5a0011dbf2a91d7819fc412db12e02c6553814"
+        },
+        {
+          "name": "rock_face_nor_gl_2k.jpg",
+          "byteCount": 4158538,
+          "md5": "75d644e0c6a9d2534cafe783602d6c41",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_face/rock_face_nor_gl_2k.jpg",
+          "sha256": "352b87db2502d54487b0ed8abdfb621fae2abf7d360a281b419f567346178cf0"
+        }
+      ]
+    },
+    {
+      "id": "rock_ground",
+      "page": "https://polyhaven.com/a/rock_ground",
+      "files": [
+        {
+          "name": "rock_ground_arm_2k.jpg",
+          "byteCount": 1344719,
+          "md5": "686b106443acea9d307a366946c33c16",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_ground/rock_ground_arm_2k.jpg",
+          "sha256": "6e34d537bf3987183a6d2134676ec30b5d141cdf8275b3cf420813e4b036add4"
+        },
+        {
+          "name": "rock_ground_diff_2k.jpg",
+          "byteCount": 3133031,
+          "md5": "755dba4b148e8a9ceb6a0abd50d3f0e3",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_ground/rock_ground_diff_2k.jpg",
+          "sha256": "258eb28b52706570d721e0b0f5e08ebcc9d4e3829c11abc54a8ca103fd552f06"
+        },
+        {
+          "name": "rock_ground_disp_2k.jpg",
+          "byteCount": 797268,
+          "md5": "6afdbbf09045da33f6d1c4880b706282",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_ground/rock_ground_disp_2k.jpg",
+          "sha256": "c21309a994b01f73b1b992ce4bdb4ef60b5848243fe5bafd10feac242524d5c4"
+        },
+        {
+          "name": "rock_ground_nor_gl_2k.jpg",
+          "byteCount": 5493497,
+          "md5": "585ebc43db21b612c342e1b26d289be3",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/rock_ground/rock_ground_nor_gl_2k.jpg",
+          "sha256": "08b5280aad66563d642398d3bb018568e54df8aa3140c077adabe39598c7449d"
+        }
+      ]
+    },
+    {
+      "id": "forest_leaves_02",
+      "page": "https://polyhaven.com/a/forest_leaves_02",
+      "files": [
+        {
+          "name": "forest_leaves_02_diffuse_2k.jpg",
+          "byteCount": 1668009,
+          "md5": "b7837ba1c51fb0e11af36d6b4e225c20",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/forest_leaves_02/forest_leaves_02_diffuse_2k.jpg",
+          "sha256": "9c38b2b151a0415457a6914966422cfca5a546c94674442e5395e0b1e908a196"
+        },
+        {
+          "name": "forest_leaves_02_nor_gl_2k.jpg",
+          "byteCount": 2323898,
+          "md5": "f974000a2ddc7dcd22bc84c37aa5d7ce",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/forest_leaves_02/forest_leaves_02_nor_gl_2k.jpg",
+          "sha256": "af0346114834c347a8d6a138f6ea16a97b0bec8d6e4db32c24f1c7e482163235"
+        },
+        {
+          "name": "forest_leaves_02_arm_2k.jpg",
+          "byteCount": 1066850,
+          "md5": "4b476f0e4b633b2aef621afda5209baf",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/forest_leaves_02/forest_leaves_02_arm_2k.jpg",
+          "sha256": "d8423b522d86285e26036d27fc51f4db7b8c6716b1558deb4575b288e14c28b7"
+        },
+        {
+          "name": "forest_leaves_02_disp_2k.jpg",
+          "byteCount": 332158,
+          "md5": "13830bbe7693f4cf7f0e3c0958d3f211",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/forest_leaves_02/forest_leaves_02_disp_2k.jpg",
+          "sha256": "0e3e244b3e3cfd4910762515e7d723b50abe1c7b72b456b3e39e9029eeb5defe"
+        }
+      ]
+    }
+  ]
+}

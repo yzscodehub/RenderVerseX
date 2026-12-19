@@ -134,19 +134,27 @@ namespace RVX
         RVX_RHI_INFO("Resized Metal SwapChain to {}x{}", width, height);
     }
 
-    void MetalSwapChain::Present()
+    RHIPresentResult MetalSwapChain::Present()
     {
-        // Presentation remains command-buffer owned and follows queued render work.
-        if (m_currentDrawable)
+        if (!m_currentDrawable)
         {
-            MetalCommandContext presentationContext(
-                m_device, RHICommandQueueType::Graphics);
-            presentationContext.Begin();
-            presentationContext.SetPresentationDrawable(m_currentDrawable);
-            presentationContext.Submit(nullptr);
+            return RHIPresentResult::NotPresented;
         }
 
+        // Presentation remains command-buffer owned and follows queued render work.
+        MetalCommandContext presentationContext(
+            m_device, RHICommandQueueType::Graphics);
+        presentationContext.Begin();
+        if (presentationContext.GetCommandBuffer() == nil)
+        {
+            m_device->ObserveCommandBuffer(nil, RHIDeviceFaultOperation::Present);
+            AdvanceFrame();
+            return RHIPresentResult::Failed;
+        }
+        presentationContext.SetPresentationDrawable(m_currentDrawable);
+        presentationContext.Submit(nullptr);
         AdvanceFrame();
+        return RHIPresentResult::Presented;
     }
 
     bool MetalSwapChain::RecordAbortPresentationImageRetirement(

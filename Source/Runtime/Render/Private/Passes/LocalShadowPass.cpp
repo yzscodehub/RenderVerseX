@@ -210,7 +210,8 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
             "LocalShadowAtlasPage",
             RenderGraphPassType::Graphics,
             [atlas, page, pageResolution = textureContract.pageResolution,
-             recordCasters = request.recordCasters, executionState](
+             recordCasters = request.recordCasters,
+             declareCasterReads = request.declareCasterReads, executionState](
                 RenderGraphBuilder& builder,
                 LocalShadowPagePassData& data)
             {
@@ -219,6 +220,12 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
                 data.pageResolution = pageResolution;
                 data.recordCasters = recordCasters;
                 data.executionState = executionState;
+                if (declareCasterReads && !declareCasterReads(builder, page))
+                {
+                    data.executionState->Fail(
+                        "Local shadow page caster texture reads could not be declared");
+                    return;
+                }
                 AddPageDepthView(builder, data);
             },
             [](const LocalShadowPagePassData& data,
@@ -298,6 +305,11 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
             });
     }
 
+    if (executionState->failed.load(std::memory_order_relaxed))
+    {
+        output.code = LocalShadowPassCode::GraphResourceCreationFailed;
+        output.diagnostic = executionState->GetDiagnostic();
+    }
     return output;
 }
 

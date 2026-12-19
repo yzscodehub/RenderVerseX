@@ -44,6 +44,11 @@ namespace RVX
     public:
         explicit RenderResourceStatusTable(uint32 capacity);
         RenderResourceStatus Query(RenderResourceHandle handle) const noexcept;
+        /**
+         * Generation and availability only. Does not attest a content revision,
+         * replacement progress or GPU completion. Use Query for those fields.
+         */
+        [[nodiscard]] bool CanUseCommitted(RenderResourceHandle handle) const noexcept;
         bool CompareExchange(RenderResourceHandle handle,
                              PackedRenderResourceStatus expected,
                              PackedRenderResourceStatus desired,

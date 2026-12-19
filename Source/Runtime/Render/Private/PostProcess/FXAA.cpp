@@ -7,6 +7,7 @@
 #include "Core/Log.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 
 #include <cstring>
 
@@ -49,10 +50,26 @@ void FXAAPass::Configure(const PostProcessSettings& settings)
 
 void FXAAPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
 {
-    m_pipelineCache = pipelineCache;
+    if (auto* pipelines = pipelineCache ? pipelineCache->GetPostProcessPipelines() : nullptr)
+    {
+        SetResources(*pipelines, viewCache);
+        return;
+    }
+    SetPipelineResources(nullptr, viewCache);
+}
+
+void FXAAPass::SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache)
+{
+    SetPipelineResources(&pipelines, viewCache);
+}
+
+void FXAAPass::SetPipelineResources(IPostProcessPipelineProvider* pipelines,
+    ResourceViewCache* viewCache)
+{
+    m_pipelines = pipelines;
     m_viewCache = viewCache;
 
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
     if (device != m_resourceDevice)
     {
         m_constantBuffer.Reset();
@@ -60,7 +77,7 @@ void FXAAPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* vie
         m_resourceDevice = device;
     }
 
-    if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+    if (!m_pipelines || m_pipelines->GetDevice() == nullptr)
     {
         MarkUnsupported("FXAA requires an initialized PipelineCache");
         return;
@@ -72,9 +89,7 @@ void FXAAPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* vie
         return;
     }
 
-    if (!m_pipelineCache->GetFXAAPipeline() ||
-        !m_pipelineCache->GetPostProcessLayout() ||
-        !m_pipelineCache->GetPostProcessSetLayout())
+    if (!m_pipelines->GetDefault(PostProcessEffect::FXAA).IsComplete())
     {
         MarkUnsupported("FXAA fullscreen pipeline resources are not available");
         return;
@@ -159,16 +174,17 @@ void FXAAPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGTextureHa
         },
         [this](const FXAAData& data, RenderGraphPassContext& context)
         {
-            if (!m_pipelineCache)
+            if (!m_pipelines)
             {
                 RVX_CORE_WARN("FXAA: missing resources during execution");
                 context.MarkExecutionFailed("FXAA requires an initialized PipelineCache");
                 return;
             }
 
-            RHIPipeline* pipeline = m_pipelineCache->GetFXAAPipeline(data.outputFormat);
-            RHIDescriptorSetLayout* setLayout = m_pipelineCache->GetPostProcessSetLayout();
-            IRHIDevice* device = m_pipelineCache->GetDevice();
+            const auto binding = m_pipelines->Acquire(PostProcessEffect::FXAA, data.outputFormat);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* device = m_pipelines->GetDevice();
             if (!pipeline || !setLayout || !device)
             {
                 RVX_CORE_WARN("FXAA: fullscreen pipeline resources are unavailable");
@@ -238,6 +254,12 @@ void FXAAPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGTextureHa
             renderPassDesc.AddColorAttachment(outputView, RHILoadOp::DontCare, RHIStoreOp::Store);
             renderPassDesc.SetRenderArea(0, 0, outputTexture->GetWidth(), outputTexture->GetHeight());
 
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("FXAA submission ownership rejected pipeline resources");
+                return;
+            }
+
             RHICommandContext& ctx = context.Commands();
             ctx.BeginRenderPass(renderPassDesc);
             ctx.SetPipeline(pipeline);
@@ -262,7 +284,7 @@ void FXAAPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGTextureHa
 
 bool FXAAPass::EnsureRuntimeResources()
 {
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
     if (!device)
     {
         MarkUnsupported("FXAA requires an RHI device");

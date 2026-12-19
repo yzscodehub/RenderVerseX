@@ -1,6 +1,12 @@
 #ifndef RVX_SURFACE_MATERIAL_HLSLI
 #define RVX_SURFACE_MATERIAL_HLSLI
 
+// FXC resolves relative names at the entry point. Raster shaders load
+// the codec there. Keep the sibling include for standalone DXC consumers.
+#ifndef RVX_NORMAL_MAP_ENCODING_HLSLI
+#include "NormalMapEncoding.hlsli"
+#endif
+
 #define MATERIAL_TEXTURE_BASE_COLOR 0x01
 #define MATERIAL_TEXTURE_NORMAL 0x02
 #define MATERIAL_TEXTURE_METALLIC_ROUGHNESS 0x04
@@ -318,12 +324,13 @@ float3 RVXSampleNormalMap(
     float3 worldPosition,
     float3 worldNormal,
     float4 worldTangent,
+    uint encoding,
     float normalScale)
 {
-    float3 tangentNormal =
-        normalTexture.Sample(normalSampler, transformedNormalUV).xyz * 2.0f -
-        1.0f;
-    tangentNormal.xy *= normalScale;
+    const float3 tangentNormal = RVXDecodeTangentNormal(
+        normalTexture.Sample(normalSampler, transformedNormalUV).xyz,
+        encoding,
+        normalScale);
 
     const float3 normal = RVXSafeNormalize(
         worldNormal, float3(0.0f, 0.0f, 1.0f));

@@ -229,6 +229,16 @@ namespace RVX
         TransientTextureLease AcquireTextureLease(const RHITextureDesc& desc);
 
         /**
+         * @brief Acquire a fresh texture or one returned in Graphics/Common.
+         *
+         * A first-use discard compiled without a queue release requires this
+         * boundary before non-Graphics work. Other free textures remain
+         * available for uses that can honor their previous access state.
+         */
+        TransientTextureLease AcquireTextureLeaseFromGraphicsBoundary(
+            const RHITextureDesc& desc);
+
+        /**
          * @brief Acquire a buffer from the pool
          * @param desc The buffer description
          * @return A buffer matching the description, or nullptr on failure
@@ -309,6 +319,9 @@ namespace RVX
         void ResetFrameStats();
 
     private:
+        TransientTextureLease AcquireTextureLease(
+            const RHITextureDesc& desc, bool requireGraphicsBoundary);
+
         // Short-lived source compatibility for the legacy raw-pointer API.
         // The adapter owns the real generation-safe lease until Release*().
         std::unordered_map<RHITexture*, TransientTextureLease>

@@ -13,6 +13,67 @@
 
 namespace RVX
 {
+    SampleDiffuseGIEvidence ProjectSampleDiffuseGIEvidence(const SampleRenderDiagnostics& diagnostics) noexcept
+    {
+        return {diagnostics.diffuseGIRequested,diagnostics.diffuseGICompleted,
+            diagnostics.diffuseGIFrameSequence,diagnostics.diffuseGIRays,diagnostics.diffuseGIInvalidSamples,
+            diagnostics.litReflectionRays};
+    }
+
+    bool HasSampleRoomGISsrWarmupEvidence(const SampleRenderDiagnostics& diagnostics) noexcept
+    {
+        const uint64 presented = diagnostics.lastPresentedFrameSequence.GetValue().value_or(0);
+        return diagnostics.presentedSSRTrace.ExecutedFor(presented) &&
+               diagnostics.diffuseGIRequested && diagnostics.diffuseGICompleted &&
+               diagnostics.diffuseGIFrameSequence != 0 && diagnostics.diffuseGIFrameSequence <= presented &&
+               diagnostics.diffuseGIRays != 0 && diagnostics.diffuseGIInvalidSamples == 0 &&
+               diagnostics.litReflectionRays == 0;
+    }
+
+    bool HasSampleRoomGISsrCaptureEvidence(const SampleRenderDiagnostics& diagnostics, uint64 targetFrame) noexcept
+    {
+        return HasSampleRoomGISsrWarmupEvidence(diagnostics) &&
+               diagnostics.diffuseGIFrameSequence == targetFrame &&
+               diagnostics.presentedSSRTrace.frameSequence == targetFrame &&
+               diagnostics.diffuseGIHistoryFrameSequence == targetFrame &&
+               diagnostics.diffuseGIHistorySampled && diagnostics.diffuseGIHistoryCommitted;
+    }
+
+    bool HasSamplePresentedRiver(const SampleRenderDiagnostics& diagnostics) noexcept
+    {
+        return diagnostics.presentedRiverSurface;
+    }
+
+    bool HasSamplePresentedLocalIrradiance(const SampleRenderDiagnostics& diagnostics) noexcept
+    {
+        const uint64 presented = diagnostics.lastPresentedFrameSequence.GetValue().value_or(0);
+        return presented != 0 && diagnostics.localIrradianceRequested &&
+               diagnostics.localIrradianceReady && diagnostics.textureIBLEnabled &&
+               diagnostics.localIrradianceExecutedFrame == presented &&
+               diagnostics.localIrradiancePresentedFrame == presented;
+    }
+
+    bool HasSamplePresentedRiver(
+        const RenderExecutionReceipt& receipt, uint64 expectedPresentedFrame) noexcept
+    {
+        if (!receipt.available || !receipt.graphComposed || !receipt.executionSucceeded ||
+            !receipt.presented || !receipt.succeeded || expectedPresentedFrame == 0 ||
+            receipt.frameIdentity.frameSequence != expectedPresentedFrame ||
+            receipt.viewIdentity.role != ViewRole::Main || receipt.viewIdentity.subViewIndex != 0)
+        {
+            return false;
+        }
+        return std::any_of(receipt.features.begin(), receipt.features.end(), [](const auto& feature)
+        {
+            return feature.selected && feature.readiness.IsReadyToExecute() &&
+                   feature.readiness.executed && !feature.fallbackUsed &&
+                   feature.graphPassCount != 0 &&
+                   feature.executedGraphPassCount == feature.graphPassCount &&
+                   feature.graphPassNames.size() == feature.graphPassCount &&
+                   std::count(feature.graphPassNames.begin(), feature.graphPassNames.end(), "RiverSurface") == 1;
+        });
+    }
+
     bool IsSampleRenderQualityFrameAvailable(
         const SampleRenderDiagnostics& diagnostics) noexcept
     {

@@ -156,6 +156,7 @@ using namespace RVX::SceneECS;
     skybox.source.prefilteredEnvironmentAssetId = {.value = 302};
     skybox.source.irradianceAssetId = {.value = 303};
     skybox.source.brdfLutAssetId = {.value = 304};
+    skybox.source.localIrradianceAssetId = {.value = 305};
     skybox.source.solidColor = {0.4f, 0.5f, 0.6f};
     skybox.source.rotationRadians = 0.7f;
     skybox.source.blur = 0.8f;
@@ -409,6 +410,7 @@ TEST(EcsFrozenSceneBridgeValidation, MapsFrozenValuesToOneCommonRenderPayload)
     EXPECT_EQ(skybox.prefilteredEnvironmentAssetId.value, 302u);
     EXPECT_EQ(skybox.irradianceAssetId.value, 303u);
     EXPECT_EQ(skybox.brdfLutAssetId.value, 304u);
+    EXPECT_EQ(skybox.localIrradianceAssetId.value, 305u);
     EXPECT_EQ(skybox.skyboxWriteVersion, 53U);
     EXPECT_FLOAT_EQ(skybox.rotationRadians, 0.7f);
     EXPECT_FALSE(skybox.contributesToLighting);
@@ -720,6 +722,77 @@ TEST(EcsFrozenSceneBridgeValidation, DetectsInjectedIdentityCollisionAndFailsClo
     EXPECT_TRUE(output.skyboxes.empty());
     EXPECT_FALSE(output.selectedCameraId.has_value());
     EXPECT_FALSE(output.sceneRuntimeId.IsValid());
+}
+
+TEST(EcsFrozenSceneBridgeValidation, ReturnedSlotStorageCarriesOnlyCurrentVisibleMeshValues)
+{
+    EcsFrozenSceneBridge bridge;
+    auto snapshot = MakeCompleteSnapshot();
+    EcsFrozenSceneBridgeOutput output;
+    ASSERT_TRUE(bridge.Build(snapshot, output));
+    ASSERT_EQ(output.renderProxies.primitives.size(), 1u);
+    auto& old = output.renderProxies.primitives.front();
+    const auto* ids = old.materialAssetIds.data();
+    const auto* modes = old.materialModes.data();
+    old.materialAssetIds.front() = {999};
+    old.materialModes.front() = RenderMaterialMode::Transparent;
+    old.hasSkinningPaletteProvider = true;
+    old.skinningMatrices.push_back(Mat4{1.0f});
+    old.ownerId = 0;
+
+    ++snapshot.revision;
+    snapshot.meshes.front().visibility.visible = false;
+    auto next = MakeMesh(snapshot.sceneRuntimeId, ECS::EntityHandle::Create(14, 9), 111);
+    next.materialSlots.resize(1);
+    next.materialSlotsSource.count = next.source.submeshCount = 1;
+    next.materialSlots.front().source.materialAssetId = {303};
+    next.materialSlots.front().source.materialMode = RenderMaterialMode::Opaque;
+    next.materialSlotsSource.values[0] = next.materialSlots.front().source;
+    snapshot.meshes.push_back(next);
+    ASSERT_TRUE(bridge.Build(snapshot, output));
+    ASSERT_EQ(output.renderProxies.primitives.size(), 1u);
+    const auto& current = output.renderProxies.primitives.front();
+    ASSERT_EQ(current.materialAssetIds.size(), 1u);
+    ASSERT_EQ(current.materialModes.size(), 1u);
+    EXPECT_EQ(current.materialAssetIds.data(), ids);
+    EXPECT_EQ(current.materialModes.data(), modes);
+    EXPECT_EQ(current.materialAssetIds.front().value, 303u);
+    EXPECT_EQ(current.materialModes.front(), RenderMaterialMode::Opaque);
+    EXPECT_EQ(current.sortKey, 303u);
+    EXPECT_EQ(current.meshAssetId.value, 111u);
+    EXPECT_EQ(current.ownerId, EcsFrozenSceneBridge::DeriveRenderId(next.id));
+    EXPECT_FALSE(current.hasSkinningPaletteProvider);
+    EXPECT_TRUE(current.skinningMatrices.empty());
+    ASSERT_EQ(output.materialBindings.size(), 1u);
+    EXPECT_EQ(output.materialBindings.front().primitiveId.value, current.id.value);
+    ASSERT_EQ(output.primitiveTemporalValues.size(), 1u);
+    EXPECT_EQ(output.primitiveTemporalValues.front().sourceEntity, next.sourceEntity);
+
+    // An arbitrary caller's oversized buffers must not become sticky.
+    auto& oversized = output.renderProxies.primitives.front();
+    oversized.materialAssetIds.reserve(8 * MaterialSlots::MaxSlotCount);
+    oversized.materialModes.reserve(8 * MaterialSlots::MaxSlotCount);
+    ASSERT_TRUE(bridge.Build(snapshot, output));
+    ASSERT_EQ(output.renderProxies.primitives.size(), 1u);
+    EXPECT_LE(output.renderProxies.primitives.front().materialAssetIds.capacity(),
+              MaterialSlots::MaxSlotCount);
+    EXPECT_LE(output.renderProxies.primitives.front().materialModes.capacity(),
+              MaterialSlots::MaxSlotCount);
+
+    // Reject after the recycled proxy has been filled, then retry from empty output.
+    snapshot.selectedCamera = MakeId(snapshot.sceneRuntimeId, ECS::EntityHandle::Create(99, 1),
+                                     FrozenSceneObjectType::Camera);
+    EcsFrozenSceneBridgeResult result;
+    EXPECT_FALSE(bridge.Build(snapshot, output, &result));
+    EXPECT_EQ(result.code, EcsFrozenSceneBridgeCode::SelectedCameraMissing);
+    EXPECT_FALSE(output.renderProxies.metadata.complete);
+    EXPECT_TRUE(output.renderProxies.primitives.empty());
+    EXPECT_TRUE(output.materialBindings.empty());
+    EXPECT_TRUE(output.primitiveTemporalValues.empty());
+    EXPECT_TRUE(output.cameras.empty());
+    EXPECT_TRUE(output.water.empty());
+    snapshot.selectedCamera = snapshot.cameras.front().id;
+    EXPECT_TRUE(bridge.Build(snapshot, output));
 }
 
 TEST(EcsFrozenSceneBridgeValidation, RejectsSubmeshMaterialSlotMismatch)

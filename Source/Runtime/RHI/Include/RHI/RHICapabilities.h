@@ -235,6 +235,11 @@ namespace RVX
             // Compute shader limits
             uint32 maxComputeSharedMemorySize = 32768;
         } opengl;
+
+        // Offset alignment and maximum binding length for non-dynamic constant
+        // descriptors. A zero alignment selects an independent buffer per bind.
+        uint64 constantBufferRangeAlignment = 0;
+        uint64 maxConstantBufferRange = 65536;
     };
 
     enum class RHICapabilityFeature : uint8

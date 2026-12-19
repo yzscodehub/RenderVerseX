@@ -6,6 +6,7 @@
  */
 
 #include "ECS/Registry.h"
+#include "RenderContracts/NatureRenderSnapshot.h"
 #include "RenderContracts/ParticleRenderSnapshot.h"
 #include "RenderContracts/TerrainRenderSnapshot.h"
 #include "RenderContracts/WaterRenderSnapshot.h"
@@ -13,6 +14,8 @@
 #include "Scene/ECS/Fragments.h"
 #include "Scene/ECS/RenderFragments.h"
 
+#include <array>
+#include <cstddef>
 #include <optional>
 #include <vector>
 
@@ -34,6 +37,9 @@ namespace RVX::SceneECS
         Probe,
         /** @brief Palette provider identity derived from its mesh source identity. */
         SkinningPalette,
+        Landscape,
+        Vegetation,
+        River,
     };
 
     /**
@@ -201,6 +207,54 @@ namespace RVX::SceneECS
         }
     };
 
+    /** @brief Immutable value contribution from one landscape feature source. */
+    struct FrozenSceneLandscape
+    {
+        FrozenSceneObjectId id;
+        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
+        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
+        LandscapeRenderSnapshotItem state;
+        /** @brief Compatibility mirror of state.header.configurationRevision. */
+        uint64 payloadRevision = 0;
+
+        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
+        {
+            return state.header;
+        }
+    };
+
+    /** @brief Immutable value contribution from one vegetation feature source. */
+    struct FrozenSceneVegetation
+    {
+        FrozenSceneObjectId id;
+        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
+        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
+        VegetationRenderSnapshotItem state;
+        /** @brief Compatibility mirror of state.header.configurationRevision. */
+        uint64 payloadRevision = 0;
+
+        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
+        {
+            return state.header;
+        }
+    };
+
+    /** @brief Immutable value contribution from one rivers feature source. */
+    struct FrozenSceneRiver
+    {
+        FrozenSceneObjectId id;
+        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
+        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
+        RiverRenderSnapshotItem state;
+        /** @brief Compatibility mirror of state.header.configurationRevision. */
+        uint64 payloadRevision = 0;
+
+        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
+        {
+            return state.header;
+        }
+    };
+
     /**
      * @brief Complete immutable extraction input for one ECS scene boundary.
      *
@@ -221,6 +275,9 @@ namespace RVX::SceneECS
         std::vector<FrozenSceneParticle> particles;
         std::vector<FrozenSceneWater> water;
         std::vector<FrozenSceneTerrain> terrain;
+        std::vector<FrozenSceneLandscape> landscape;
+        std::vector<FrozenSceneVegetation> vegetation;
+        std::vector<FrozenSceneRiver> rivers;
         std::optional<FrozenSceneObjectId> selectedCamera;
     };
 
@@ -235,12 +292,44 @@ namespace RVX::SceneECS
     class SceneSnapshotBuilder
     {
     public:
+        struct ProjectionStats
+        {
+            uint32 rebuiltCategories = 0;
+            uint32 reusedCategories = 0;
+        };
+
         SceneSnapshotBuilder() = default;
 
         [[nodiscard]] FrozenSceneSnapshot Build(ECS::Registry& registry);
         [[nodiscard]] uint64 GetLastRevision() const { return m_lastRevision; }
+        [[nodiscard]] ProjectionStats GetLastProjectionStats() const
+        {
+            return m_lastProjectionStats;
+        }
 
     private:
+        template<typename Value, std::size_t VersionCount>
+        struct ProjectionCache
+        {
+            std::optional<std::array<uint64, VersionCount>> lastVersions;
+            std::optional<std::vector<Value>> stableValues;
+        };
+
+        template<typename Value, std::size_t VersionCount, typename Project>
+        void BuildCategory(ProjectionCache<Value, VersionCount>& cache,
+                           const std::array<uint64, VersionCount>& versions,
+                           std::vector<Value>& out,
+                           Project&& project);
+
+        // Keys include Registry identity, structure, lifecycle and every
+        // fragment read by the category. Feature and skinning publication
+        // remain outside this Registry projection.
+        ProjectionCache<FrozenSceneCamera, 5> m_cameras;
+        ProjectionCache<FrozenSceneMesh, 10> m_meshes;
+        ProjectionCache<FrozenSceneLight, 6> m_lights;
+        ProjectionCache<FrozenSceneSkybox, 4> m_skyboxes;
+        ProjectionCache<FrozenSceneReflectionProbe, 6> m_reflectionProbes;
+        ProjectionStats m_lastProjectionStats{};
         uint64 m_lastRevision = 0;
     };
 } // namespace RVX::SceneECS

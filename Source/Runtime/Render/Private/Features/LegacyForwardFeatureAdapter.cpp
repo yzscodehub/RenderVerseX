@@ -3,6 +3,8 @@
 #include "Features/DefaultRenderPassBundle.h"
 #include "Features/OpaqueSceneColorPyramidBuilder.h"
 #include "Features/SceneDepthSnapshotBuilder.h"
+#include "Nature/RiverRenderer.h"
+#include "RenderContracts/FeatureRenderSnapshot.h"
 
 #include "Render/Material/MaterialSystem.h"
 #include "Render/Passes/CameraVelocityPass.h"
@@ -451,7 +453,7 @@ void LegacyForwardFeatureAdapter::AddPasses(
         ? opaquePass->GetPriority()
         : PassPriority::Opaque;
     for (const std::unique_ptr<IRenderPass>& pass :
-         m_passBundle->GetRegistry().GetPasses())
+         std::as_const(*m_passBundle).GetRegistry().GetPasses())
     {
         if (!pass || pass.get() == opaquePass ||
             pass.get() == m_passBundle->FindPass<CameraVelocityPass>() ||
@@ -844,6 +846,7 @@ void ForwardLightingFeatureAdapter::AddPasses(
     RGTextureHandle outlineMaterialIdentity{};
     RGTextureHandle baseIndirectSpecular{};
     RGTextureHandle specularResponse{};
+    RGTextureHandle reflectionGuide{};
     RGBufferHandle outlineMaterialTable{};
     PostProcessMaterialTableMetadata outlineMaterialTableMetadata{};
     const bool toonOutlineRequested =
@@ -932,7 +935,17 @@ void ForwardLightingFeatureAdapter::AddPasses(
             RHIClearColor{0.0f, 0.0f, 0.0f, 0.0f});
         specularResponseDesc.debugName = "ForwardSpecularResponse";
         specularResponse = builder.CreateTexture(specularResponseDesc);
-        if (!baseIndirectSpecular.IsValid() || !specularResponse.IsValid())
+        RHITextureDesc reflectionGuideDesc = RHITextureDesc::RenderTarget(
+            extent.width, extent.height,
+            SceneTextures::ReflectionGuideContract.format);
+        reflectionGuideDesc.sampleCount =
+            SceneTextures::ReflectionGuideContract.sampleCount;
+        reflectionGuideDesc.SetOptimizedClearColor(
+            RHIClearColor{0.5f, 0.5f, 1.0f, 0.0f});
+        reflectionGuideDesc.debugName = "ForwardReflectionGuide";
+        reflectionGuide = builder.CreateTexture(reflectionGuideDesc);
+        if (!baseIndirectSpecular.IsValid() || !specularResponse.IsValid() ||
+            !reflectionGuide.IsValid())
         {
             SetCompositionFailure(
                 "Forward surface-data could not create its reflection-replacement targets");
@@ -945,6 +958,7 @@ void ForwardLightingFeatureAdapter::AddPasses(
             outlineMaterialIdentity,
             baseIndirectSpecular,
             specularResponse,
+            reflectionGuide,
             opaqueContext.view.depthTarget};
         opaqueRegistered = builder.AddGraphCallback(
             "ForwardSurfaceData",
@@ -1010,6 +1024,10 @@ void ForwardLightingFeatureAdapter::AddPasses(
         outputs.specularResponseMetadata = MakeMetadata(
             m_preparedContext.outputExtent,
             SceneTextures::SpecularResponseContract);
+        outputs.reflectionGuide = reflectionGuide;
+        outputs.reflectionGuideMetadata = MakeMetadata(
+            m_preparedContext.outputExtent,
+            SceneTextures::ReflectionGuideContract);
         outputs.exposureState = opaqueContext.view.exposureState;
         outputs.exposureStateMetadata = MakeExposureStateMetadata(
             opaqueContext.view);
@@ -1021,7 +1039,7 @@ void ForwardLightingFeatureAdapter::AddPasses(
         RenderGraphBlackboardCode::Success)
     {
         SetCompositionFailure(
-            "Forward lighting could not publish LightingOutputs v5");
+            "Forward lighting could not publish LightingOutputs v6");
     }
 }
 
@@ -1330,7 +1348,9 @@ void ForwardSpecialFeatureAdapter::AddPasses(
     const auto* transmissionPass = m_passBundle->FindPass<TransparentPass>();
     const RenderPassStatus transmissionStatus = transmissionPass != nullptr
         ? transmissionPass->GetStatus() : RenderPassStatus{};
-    const SceneDepthSnapshotDemand depthDemand =
+    const auto* featureSnapshot = m_preparedContext.snapshotInputs.GetSnapshot();
+    const bool riverRequested = featureSnapshot && !featureSnapshot->rivers.empty();
+    SceneDepthSnapshotDemand depthDemand =
         ResolveSceneDepthSnapshotDemand(
             waterRequirements.depthSnapshotRequired,
             waterExecutable,
@@ -1341,6 +1361,10 @@ void ForwardSpecialFeatureAdapter::AddPasses(
             HasThinTransmissionDraws(m_recordContext),
             transmissionStatus.requestedEnabled && transmissionStatus.supported &&
                 transmissionStatus.enabled);
+    if (riverRequested)
+    {
+        depthDemand.requested = depthDemand.required = true;
+    }
     if (!depthDemand.valid)
     {
         SetCompositionFailure(depthDemand.failureReason);
@@ -1359,7 +1383,7 @@ void ForwardSpecialFeatureAdapter::AddPasses(
 
     const int32 firstLightingConsumerPriority = opaquePass->GetPriority();
     for (const std::unique_ptr<IRenderPass>& pass :
-         m_passBundle->GetRegistry().GetPasses())
+         std::as_const(*m_passBundle).GetRegistry().GetPasses())
     {
         if (!pass || pass.get() == opaquePass ||
             pass.get() == m_passBundle->FindPass<CameraVelocityPass>() ||
@@ -1593,6 +1617,22 @@ void ForwardSpecialFeatureAdapter::AddPasses(
         }
     }
 
+    if (riverRequested)
+    {
+        auto* river = m_passBundle->GetRiverRenderer();
+        auto riverContext = postLightingContext;
+        riverContext.view.colorTarget = activeSceneColor;
+        riverContext.opaqueSceneColorPyramid = opaqueSceneColorPyramidInput;
+        riverContext.sceneDepthSnapshot = sceneDepthSnapshotInput;
+        std::string riverFailure;
+        if (!river || !river->Record(builder, riverContext, featureSnapshot->rivers, riverFailure))
+        {
+            SetCompositionFailure(river ? riverFailure : "Missing river renderer");
+            return;
+        }
+        ++m_lastPassChainStats.graphPassCount;
+        m_lastPassChainStats.graphPassNames.emplace_back("RiverSurface");
+    }
     PreTranslucencyOutputs outputs;
     outputs.provenance = builder.GetProvenance();
     outputs.frameIdentity = m_preparedContext.frameIdentity;

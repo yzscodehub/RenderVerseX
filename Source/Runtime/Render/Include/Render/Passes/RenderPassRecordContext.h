@@ -12,6 +12,7 @@
 #include "Render/Lighting/LightingFramePlan.h"
 #include "Render/Lighting/LocalShadowAtlas.h"
 #include "Render/Lighting/VolumetricLightingFramePlan.h"
+#include "Render/Passes/DirectDrawPacketBatch.h"
 #include "Render/Passes/MeshPassProcessor.h"
 #include "Render/PipelineCache.h"
 #include "Render/PostProcess/TransparentTemporalResolve.h"
@@ -30,8 +31,10 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace RVX
@@ -41,6 +44,7 @@ namespace RVX
     class DirectRasterReadbackQualification;
     class LocalShadowPass;
     class RenderGraph;
+    struct PreparedSceneDraws;
     struct RenderPassRecordIdentity;
     enum class RayTracedReflectionCompositeSource : uint8;
 
@@ -158,6 +162,7 @@ namespace RVX
         uint64 velocityTargetGraphIdentity = 0;
         uint64 velocityTargetRecordingGeneration = 0;
         RHIFormat outputFormat = RHIFormat::Unknown;
+        uint32 vegetationVelocityDraws = 0;
 
         [[nodiscard]] bool MatchesVelocityTarget(
             const RGTextureHandle& handle,
@@ -411,6 +416,22 @@ namespace RVX
         uint32 executedPacketCount = 0;
         RenderPolicyReason failureReason =
             RenderPolicyReason::ConservativeDefault;
+        /** Ordered object/submesh selections observed on non-instanced Direct draws. */
+        uint64 directObjectSequenceHash = 0;
+
+        /** Count-buffer submissions are real recorded commands. Their GPU
+         * draw count remains unavailable until a matching readback exists. */
+        [[nodiscard]] uint32 GetUncountedIndirectBatches() const noexcept
+        {
+            return gpuDrivenRequested && gpuDrivenCullingReady && gpuDrivenPipelineReady &&
+                   gpuDrivenEligible && gpuDrivenSubmitted &&
+                   gpuDrivenFallbackReason == GPUDrivenDrawFallbackReason::None &&
+                   failureReason == RenderPolicyReason::None &&
+                   !gpuDrivenIndirectExecutedDrawCountAvailable && gpuDrivenIndirectDrawCount == 0 &&
+                   gpuDrivenSubmittedSourcePacketCount >= gpuDrivenIndirectBatchCount &&
+                   gpuDrivenIndirectSubmittedDrawUpperBound >= gpuDrivenIndirectBatchCount
+                ? gpuDrivenIndirectBatchCount : 0;
+        }
     };
 
     /**
@@ -970,6 +991,7 @@ namespace RVX
                    view.environmentPrefilteredTexture, identity) &&
                HasCurrentGraphProvenance(
                    view.environmentBRDFLUTTexture, identity) &&
+               HasCurrentGraphProvenance(view.localIrradianceTexture, identity) &&
                HasCurrentGraphProvenance(view.exposureState, identity);
     }
 
@@ -1244,10 +1266,42 @@ namespace RVX
             identity.recordEpoch};
     }
 
-    /** @brief Value-owned scene state used by typed main-scene pass recording. */
-    struct RenderPassFrameSnapshot
+    struct RenderPassRecordContext;
+    struct RenderPassRecordResults;
+    struct RenderPassFrameSnapshot;
+
+    /**
+     * A successful plan validation belongs only to the immutable recording
+     * that performed it. Copying a snapshot produces an editable compatibility
+     * value, so the copy must validate its own plan at every use.
+     */
+    class RenderPassDrawPlanValidation final
+    {
+    public:
+        RenderPassDrawPlanValidation() = default;
+        RenderPassDrawPlanValidation(const RenderPassDrawPlanValidation&) noexcept {}
+        RenderPassDrawPlanValidation& operator=(const RenderPassDrawPlanValidation&) noexcept
+        {
+            m_frozen = nullptr;
+            return *this;
+        }
+
+        [[nodiscard]] bool IsFrozen(const RenderViewDrawPlan& plan) const noexcept
+        {
+            return m_frozen == &plan;
+        }
+
+    private:
+        friend struct RenderPassFrameSnapshot;
+        const RenderViewDrawPlan* m_frozen = nullptr;
+    };
+
+    /** @brief Value members of a frame recording, copied together before rebinding its view. */
+    struct RenderPassFrameValues
     {
         RenderPassRecordIdentity identity{};
+        /** Keeps the exact prepared scene owner alive through graph recording. */
+        std::shared_ptr<const PreparedSceneDraws> preparedDraws;
         /** Exact immutable lighting selection shared by every surface path. */
         std::shared_ptr<const LightingFramePlan> lightingPlan;
         /** Strong RHI realization of that exact lighting plan. */
@@ -1260,7 +1314,6 @@ namespace RVX
         ViewData view{};
         RenderFrameExecutionPlan executionPlan{};
         RenderViewDrawPlan drawPlan{};
-        SceneMeshPassPreparation meshPassPreparation{};
         SceneRenderInstanceBatchPlans instanceBatchPlans{};
         RenderVisibilityResult visibility{};
         RenderScene scene{};
@@ -1273,6 +1326,164 @@ namespace RVX
         // The value copy keeps a later frame's sort/rebuild from changing a
         // graph that is still waiting to execute.
         std::vector<RenderDrawItem> transparentDrawItems{};
+        RenderPassDrawPlanValidation drawPlanValidation{};
+
+        [[nodiscard]] const SceneMeshPassPreparation& GetMeshPassPreparation() const noexcept
+        {
+            static const SceneMeshPassPreparation empty;
+            return m_meshPasses ? *m_meshPasses : empty;
+        }
+
+    protected:
+        // A view is only safe to copy through the rebinding snapshot below.
+        RenderPassFrameValues() = default;
+        RenderPassFrameValues(const RenderPassFrameValues&) = default;
+        RenderPassFrameValues(RenderPassFrameValues&&) = default;
+        RenderPassFrameValues& operator=(const RenderPassFrameValues&) = default;
+        RenderPassFrameValues& operator=(RenderPassFrameValues&&) = default;
+        std::shared_ptr<const SceneMeshPassPreparation> m_meshPasses;
+    };
+
+    /** @brief Frozen scene state used by typed main-scene pass recording. */
+    struct RenderPassFrameSnapshot final : RenderPassFrameValues
+    {
+        RenderPassFrameSnapshot() = default;
+        explicit RenderPassFrameSnapshot(const RenderPassRecordContext& context);
+        RenderPassFrameSnapshot(const RenderPassFrameSnapshot& source)
+            : RenderPassFrameValues(source)
+        {
+            RebindView(source);
+        }
+        RenderPassFrameSnapshot(RenderPassFrameSnapshot&& source)
+            : RenderPassFrameValues(std::move(source))
+        {
+            RebindView(source);
+            source.view = {};
+        }
+        RenderPassFrameSnapshot& operator=(const RenderPassFrameSnapshot& source)
+        {
+            if (this != &source)
+            {
+                m_directBatches.reset();
+                RenderPassFrameValues::operator=(source);
+                RebindView(source);
+            }
+            return *this;
+        }
+        RenderPassFrameSnapshot& operator=(RenderPassFrameSnapshot&& source)
+        {
+            if (this != &source)
+            {
+                m_directBatches.reset();
+                RenderPassFrameValues::operator=(std::move(source));
+                RebindView(source);
+                source.view = {};
+            }
+            return *this;
+        }
+
+        /** Only the factory's immutable recording owns these validated CPU packets.
+         * Resource, pipeline and per-route checks still run in each recorder. */
+        [[nodiscard]] const DirectDrawPacketBatchBuildResult* GetFrozenDirectBatch(
+            RenderPassKind pass, const ViewData& source) const
+        {
+            if (!m_directBatches ||
+                (pass != RenderPassKind::Depth && pass != RenderPassKind::Opaque) ||
+                source.renderFrameExecutionPlan != &executionPlan ||
+                source.meshPassPreparation != &GetMeshPassPreparation() ||
+                source.renderVisibility != &visibility ||
+                executionPlan.frameSequence != identity.frameSequence ||
+                executionPlan.viewOrdinal != identity.viewOrdinal)
+            {
+                return nullptr;
+            }
+            auto& lane = pass == RenderPassKind::Depth
+                ? m_directBatches->depth : m_directBatches->opaque;
+            std::call_once(lane.once, [&]
+            {
+                const auto& streams = GetMeshPassPreparation();
+                lane.result = BuildDirectDrawPacketBatch(
+                    executionPlan, pass,
+                    pass == RenderPassKind::Depth ? streams.depth : streams.opaque,
+                    &visibility);
+            });
+            return &lane.result;
+        }
+
+        // Light-space casters are not a camera-filtered Direct lane. Keep
+        // their proof separate and never give the CPU camera mask to Shadow.
+        [[nodiscard]] const DirectDrawPacketBatchBuildResult* GetFrozenShadowBatch(
+            const ViewData& source) const
+        {
+            if (!m_directBatches || source.renderFrameExecutionPlan != &executionPlan ||
+                source.meshPassPreparation != &GetMeshPassPreparation() ||
+                source.renderVisibility != &visibility ||
+                executionPlan.frameSequence != identity.frameSequence ||
+                executionPlan.viewOrdinal != identity.viewOrdinal)
+                return nullptr;
+            auto& lane = m_directBatches->shadow;
+            std::call_once(lane.once, [&]
+            {
+                lane.result = BuildDirectDrawPacketBatch(
+                    executionPlan, RenderPassKind::Shadow,
+                    GetMeshPassPreparation().shadow, nullptr);
+            });
+            return &lane.result;
+        }
+
+    private:
+        friend std::shared_ptr<const RenderPassFrameSnapshot> MakeRenderPassFrameSnapshot(
+            const RenderPassRecordContext&, RenderPassRecordResults&);
+        friend class FrameRasterCopyCache;
+        // Only the renderer can stage these value copies during graph setup.
+        // No command, graph-local handle, result, scene or RHI owner is copied
+        // by the worker. The normal factory still owns its snapshot outright.
+        struct RasterCopies
+        {
+            RenderFrameExecutionPlan execution;
+            RenderViewDrawPlan plan;
+            SceneRenderInstanceBatchPlans batches;
+            RenderVisibilityResult visibility;
+            std::vector<RenderDrawItem> opaque;
+            std::vector<RenderDrawItem> masked;
+            std::vector<RenderDrawItem> transparent;
+            bool validPlan = false;
+        };
+
+        RenderPassFrameSnapshot(const RenderPassRecordContext&, RenderPassRecordResults&,
+                                RasterCopies* staged = nullptr);
+
+        struct DirectLane
+        {
+            std::once_flag once;
+            DirectDrawPacketBatchBuildResult result{};
+        };
+        struct DirectBatches
+        {
+            DirectLane depth;
+            DirectLane opaque;
+            DirectLane shadow;
+        };
+        // Deliberately absent from editable copies, including move construction.
+        std::unique_ptr<DirectBatches> m_directBatches;
+
+        void RebindView(const RenderPassFrameSnapshot& source) noexcept
+        {
+            // Only remap actual self-references. A copied compatibility value
+            // must never upgrade an absent or foreign plan to a valid one.
+            view.renderFrameExecutionPlan = view.renderFrameExecutionPlan == &source.executionPlan
+                ? &executionPlan : nullptr;
+            view.renderDrawPlan = view.renderDrawPlan == &source.drawPlan ? &drawPlan : nullptr;
+            view.instanceBatchPlans = view.instanceBatchPlans == &source.instanceBatchPlans
+                ? &instanceBatchPlans : nullptr;
+            view.renderVisibility = view.renderVisibility == &source.visibility ? &visibility : nullptr;
+            // The immutable mesh block is shared. The execution report still
+            // belongs to the separate record results, never to the source.
+            if (view.meshPassPreparation != &GetMeshPassPreparation())
+            {
+                view.meshPassPreparation = nullptr;
+            }
+        }
     };
 
     /** @brief Graph-owned directional-shadow output produced for Opaque. */
@@ -1633,6 +1844,18 @@ namespace RVX
         uint64 ambientOcclusionFieldContentHash = 0;
         uint64 workCount = 0;
         bool executed = false;
+        /** Recorded Forward+ commands with unknown draw counts, kept
+         * separate from known draw/packet and deferred dispatch counts. */
+        uint32 recordedIndirectBatchCount = 0;
+
+        void SetOpaqueWork(const OpaquePassDrawStats& stats) noexcept
+        {
+            workCount = static_cast<uint64>(stats.executedPacketCount) +
+                (stats.gpuDrivenIndirectExecutedDrawCountAvailable
+                     ? static_cast<uint64>(stats.gpuDrivenIndirectDrawCount) : 0);
+            recordedIndirectBatchCount = route == RenderLightingSurfaceRoute::ForwardOpaque
+                ? stats.GetUncountedIndirectBatches() : 0;
+        }
 
         [[nodiscard]] bool IsValid() const noexcept
         {
@@ -1650,7 +1873,9 @@ namespace RVX
                     localShadowPageCount == 0;
             return lightingPlanIdentity != 0 &&
                 route < RenderLightingSurfaceRoute::Count &&
-                frozenBufferMask == 0x3fu && workCount != 0 && executed &&
+                frozenBufferMask == 0x3fu && executed &&
+                (workCount != 0 || recordedIndirectBatchCount != 0) &&
+                (recordedIndirectBatchCount == 0 || route == RenderLightingSurfaceRoute::ForwardOpaque) &&
                 localShadowEvidenceValid &&
                 (!textureIBLBound || exactIBLViews) &&
                 (requiresAmbientOcclusion
@@ -1694,6 +1919,31 @@ namespace RVX
         std::vector<RenderGraphExternalTextureAccess>
             externalTextureAccesses{};
 
+        /** The opaque aggregate is published after pass recording. Check the
+         * exact submitted lane before publishing any indirect lighting proof. */
+        [[nodiscard]] bool HasLightingSurfaceExecution(
+            const RenderLightingSurfaceExecutionEvidence& evidence) const noexcept
+        {
+            if (!evidence.IsValid())
+                return false;
+            if (evidence.route != RenderLightingSurfaceRoute::ForwardOpaque)
+                return true;
+            if (!opaqueStats.gpuDrivenSubmitted)
+                return evidence.recordedIndirectBatchCount == 0;
+            if (!identity.IsValid() || deferredOpaqueRoute.available || forwardSpecialOpaqueRoute.available ||
+                opaqueStats.failureReason != RenderPolicyReason::None ||
+                opaqueStats.gpuDrivenFallbackReason != GPUDrivenDrawFallbackReason::None ||
+                !opaqueStats.gpuDrivenIndirectBatchCount ||
+                (!opaqueStats.gpuDrivenIndirectExecutedDrawCountAvailable &&
+                 !opaqueStats.GetUncountedIndirectBatches()))
+                return false;
+            RenderLightingSurfaceExecutionEvidence expected;
+            expected.route = evidence.route;
+            expected.SetOpaqueWork(opaqueStats);
+            return evidence.recordedIndirectBatchCount == expected.recordedIndirectBatchCount &&
+                   evidence.workCount == expected.workCount;
+        }
+
         [[nodiscard]] bool RecordLightingSurfaceExecution(
             const RenderLightingSurfaceExecutionEvidence& evidence) noexcept
         {
@@ -1728,7 +1978,6 @@ namespace RVX
             receipt.contentRevision = binding.contentRevision;
             receipt.descriptorContentKey = binding.descriptorContentKey;
             receipt.descriptorRevision = binding.descriptorRevision;
-            receipt.textureEntries = binding.textureEntries;
             receipt.fallbackUsed = binding.usedFallback;
             receipt.parameterLayoutHash = binding.parameterLayoutHash;
             receipt.featureMask = binding.featureMask;
@@ -1739,7 +1988,7 @@ namespace RVX
             {
                 return false;
             }
-            return RecordSuccessfulMaterialBindingReceipt(std::move(receipt));
+            return StoreMaterialReceipt(std::move(receipt), &binding.textureEntries);
         }
 
         /** Record a material actually indexed by a successful table draw. */
@@ -1755,20 +2004,31 @@ namespace RVX
             receipt.contentRevision = evidence.contentRevision;
             receipt.descriptorContentKey = evidence.descriptorContentKey;
             receipt.descriptorRevision = evidence.descriptorRevision;
-            receipt.textureEntries = evidence.textureEntries;
             receipt.fallbackUsed = evidence.fallbackUsed;
             receipt.parameterLayoutHash = evidence.parameterLayoutHash;
             receipt.featureMask = evidence.featureMask;
             receipt.shadingModel = evidence.shadingModel;
             receipt.blendMode = evidence.blendMode;
             receipt.surfacePathEligibility = evidence.surfacePathEligibility;
-            return RecordSuccessfulMaterialBindingReceipt(std::move(receipt));
+            return StoreMaterialReceipt(std::move(receipt), &evidence.textureEntries);
         }
 
         [[nodiscard]] bool RecordSuccessfulMaterialBindingReceipt(
             RenderRecordedMaterialBindingReceipt receipt)
         {
-            if (!receipt.IsValid())
+            return StoreMaterialReceipt(std::move(receipt), nullptr);
+        }
+
+    private:
+        // Validate even a duplicate. Borrow the draw's texture list only until
+        // this call returns and copy it only when the receipt wins its slot.
+        [[nodiscard]] bool StoreMaterialReceipt(
+            RenderRecordedMaterialBindingReceipt receipt,
+            const std::vector<MaterialBindingTextureEntry>* textures)
+        {
+            if (!receipt.IsValid() ||
+                (textures && !std::all_of(textures->begin(), textures->end(),
+                    [](const auto& entry) { return entry.IsValid(); })))
             {
                 return false;
             }
@@ -1789,6 +2049,8 @@ namespace RVX
                      receipt.descriptorContentKey >
                          position->descriptorContentKey))
                 {
+                    if (textures)
+                        receipt.textureEntries = *textures;
                     *position = std::move(receipt);
                 }
                 return true;
@@ -1799,11 +2061,14 @@ namespace RVX
                 successfulMaterialBindingsOverflow = true;
                 return false;
             }
+            if (textures)
+                receipt.textureEntries = *textures;
             successfulMaterialBindings.insert(
                 position, std::move(receipt));
             return true;
         }
 
+    public:
         /** Record a palette only after its exact Direct draw was recorded. */
         [[nodiscard]] bool RecordSuccessfulSkinningPalette(
             const RenderSkinningPaletteMetadata& metadata,
@@ -1887,6 +2152,8 @@ namespace RVX
     struct RenderPassRecordContext
     {
         ViewData view{};
+        /** Owns every prepared array referenced by this recording. */
+        std::shared_ptr<const PreparedSceneDraws> preparedDraws;
         /** Optional producer export; absence keeps opaque velocity and existing reactive. */
         std::optional<TransparentTemporalSurfaceInputs> transparentTemporalSurface;
         PrimaryDirectionalLightRecordInput primaryDirectionalLight{};
@@ -1946,6 +2213,10 @@ namespace RVX
         OpaqueMaterialTableExecutionIdentity opaqueMaterialTable{};
         /** Sealed reflection plan requires materialized receiver MRT outputs. */
         bool requiresReflectionSurfaceData = false;
+        bool requiresDiffuseSurfaceData = false;
+        bool litReflections = false;
+        uint32 diffuseGISamplesPerPixel = 1;
+        RenderDiffuseGIDiagnosticView diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::Beauty;
         /**
          * A complete visual qualification bundle requires the Forward+
          * normal attachment even when no reflection or Toon consumer is
@@ -2145,11 +2416,13 @@ namespace RVX
         }
         [[nodiscard]] const SceneMeshPassPreparation* GetMeshPassPreparation() const
         {
-            return frameSnapshot ? &frameSnapshot->meshPassPreparation : nullptr;
+            return frameSnapshot ? &frameSnapshot->GetMeshPassPreparation() : nullptr;
         }
         [[nodiscard]] const RenderViewDrawPlan* GetDrawPlan() const
         {
-            return frameSnapshot && frameSnapshot->drawPlan.IsValid()
+            return frameSnapshot &&
+                       (frameSnapshot->drawPlanValidation.IsFrozen(frameSnapshot->drawPlan) ||
+                        frameSnapshot->drawPlan.IsValid())
                        ? &frameSnapshot->drawPlan
                        : nullptr;
         }
@@ -2200,7 +2473,7 @@ namespace RVX
                 frameSnapshot->deformationResources != deformationResources ||
                 view.renderFrameExecutionPlan != &frameSnapshot->executionPlan ||
                 view.renderDrawPlan != GetDrawPlan() ||
-                view.meshPassPreparation != &frameSnapshot->meshPassPreparation ||
+                view.meshPassPreparation != &frameSnapshot->GetMeshPassPreparation() ||
                 view.instanceBatchPlans != &frameSnapshot->instanceBatchPlans ||
                 view.renderVisibility != &frameSnapshot->visibility ||
                 view.renderFrameExecutionReport != &results->executionReport)
@@ -2264,12 +2537,14 @@ namespace RVX
         }
     };
 
-    [[nodiscard]] inline std::shared_ptr<const RenderPassFrameSnapshot>
-    MakeRenderPassFrameSnapshot(const RenderPassRecordContext& context,
-                                RenderPassRecordResults& results)
+    inline RenderPassFrameSnapshot::RenderPassFrameSnapshot(
+        const RenderPassRecordContext& context, RenderPassRecordResults& results,
+        RasterCopies* staged)
+        : RenderPassFrameSnapshot(context)
     {
-        auto snapshot = std::make_shared<RenderPassFrameSnapshot>();
+        auto* const snapshot = this;
         snapshot->identity = context.identity;
+        snapshot->preparedDraws = context.preparedDraws;
         snapshot->lightingPlan = context.lightingPlan;
         snapshot->lightingResources = context.lightingResources;
         snapshot->deformationResources = context.deformationResources;
@@ -2281,53 +2556,59 @@ namespace RVX
             snapshot->primaryDirectionalLight.color;
         snapshot->view.directionalLightIntensity =
             snapshot->primaryDirectionalLight.intensity;
-        if (context.executionPlan != nullptr)
+        if (staged)
         {
-            snapshot->executionPlan = *context.executionPlan;
+            snapshot->executionPlan = std::move(staged->execution);
+            snapshot->drawPlan = std::move(staged->plan);
+            snapshot->instanceBatchPlans = std::move(staged->batches);
+            snapshot->visibility = std::move(staged->visibility);
+            snapshot->opaqueDrawItems = std::move(staged->opaque);
+            snapshot->maskedDrawItems = std::move(staged->masked);
+            snapshot->transparentDrawItems = std::move(staged->transparent);
         }
         else
         {
-            // The legacy adapter has no renderer-issued plan, but its
-            // value-owned execution snapshot must still carry the same
-            // recording identity as the graph that owns it.
-            snapshot->executionPlan.frameSequence = context.identity.frameSequence;
-            snapshot->executionPlan.viewOrdinal = context.identity.viewOrdinal;
-        }
-        if (context.drawPlan != nullptr)
-        {
-            snapshot->drawPlan = *context.drawPlan;
-        }
-        if (context.meshPassPreparation != nullptr)
-        {
-            snapshot->meshPassPreparation = *context.meshPassPreparation;
-        }
-        if (context.instanceBatchPlans != nullptr)
-        {
-            snapshot->instanceBatchPlans = *context.instanceBatchPlans;
-        }
-        if (context.visibility != nullptr)
-        {
-            snapshot->visibility = *context.visibility;
-        }
-        if (context.opaqueDrawItems != nullptr)
-        {
-            snapshot->opaqueDrawItems = *context.opaqueDrawItems;
-        }
-        if (context.maskedDrawItems != nullptr)
-        {
-            snapshot->maskedDrawItems = *context.maskedDrawItems;
-        }
-        if (context.transparentDrawItems != nullptr)
-        {
-            snapshot->transparentDrawItems = *context.transparentDrawItems;
+            if (context.executionPlan != nullptr)
+            {
+                snapshot->executionPlan = *context.executionPlan;
+            }
+            else
+            {
+                // The legacy adapter has no renderer-issued plan, but its
+                // value-owned execution snapshot must still carry the same
+                // recording identity as the graph that owns it.
+                snapshot->executionPlan.frameSequence = context.identity.frameSequence;
+                snapshot->executionPlan.viewOrdinal = context.identity.viewOrdinal;
+            }
+            if (context.drawPlan != nullptr)
+            {
+                snapshot->drawPlan = *context.drawPlan;
+            }
+            if (context.instanceBatchPlans != nullptr)
+            {
+                snapshot->instanceBatchPlans = *context.instanceBatchPlans;
+            }
+            if (context.visibility != nullptr)
+            {
+                snapshot->visibility = *context.visibility;
+            }
+            if (context.opaqueDrawItems != nullptr)
+            {
+                snapshot->opaqueDrawItems = *context.opaqueDrawItems;
+            }
+            if (context.maskedDrawItems != nullptr)
+            {
+                snapshot->maskedDrawItems = *context.maskedDrawItems;
+            }
+            if (context.transparentDrawItems != nullptr)
+            {
+                snapshot->transparentDrawItems = *context.transparentDrawItems;
+            }
         }
         if (context.renderScene != nullptr)
         {
             snapshot->sky = context.renderScene->GetSky();
-            for (const RenderObject& object : context.renderScene->GetObjects())
-            {
-                snapshot->scene.AddObject(object);
-            }
+            snapshot->scene = context.renderScene->CaptureDrawObjects();
         }
 
         results.identity = context.identity;
@@ -2356,14 +2637,26 @@ namespace RVX
             results.executionReport.frameSequence = context.identity.frameSequence;
         }
         snapshot->view.renderFrameExecutionPlan = &snapshot->executionPlan;
-        snapshot->view.renderDrawPlan = snapshot->drawPlan.IsValid()
-                                            ? &snapshot->drawPlan
-                                            : nullptr;
-        snapshot->view.meshPassPreparation = &snapshot->meshPassPreparation;
+        const bool planValid = staged ? staged->validPlan : snapshot->drawPlan.IsValid();
+        snapshot->view.renderDrawPlan = planValid ? &snapshot->drawPlan : nullptr;
+        snapshot->drawPlanValidation.m_frozen = snapshot->view.renderDrawPlan;
+        snapshot->view.meshPassPreparation = &snapshot->GetMeshPassPreparation();
         snapshot->view.instanceBatchPlans = &snapshot->instanceBatchPlans;
         snapshot->view.renderVisibility = &snapshot->visibility;
         snapshot->view.renderFrameExecutionReport = &results.executionReport;
-        return snapshot;
+        if (context.executionPlan && context.meshPassPreparation && context.visibility)
+        {
+            m_directBatches = std::make_unique<DirectBatches>();
+        }
+    }
+
+    [[nodiscard]] inline std::shared_ptr<const RenderPassFrameSnapshot>
+    MakeRenderPassFrameSnapshot(const RenderPassRecordContext& context,
+                                RenderPassRecordResults& results)
+    {
+        // Construct a const object from the outset. No writable owner escapes.
+        return std::shared_ptr<const RenderPassFrameSnapshot>(
+            new const RenderPassFrameSnapshot(context, results));
     }
 
     [[nodiscard]] inline RenderPassExecutionData MakeRenderPassExecutionData(

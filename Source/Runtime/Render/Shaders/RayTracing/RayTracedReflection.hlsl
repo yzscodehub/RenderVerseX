@@ -6,6 +6,7 @@
 #include "RayTracingResourceBindings.hlsli"
 #include "RayTracingSceneMetadata.hlsli"
 #include "../Include/Exposure.hlsli"
+#include "../Include/NormalMapEncoding.hlsli"
 
 RaytracingAccelerationStructure gScene : register(RVX_RT_REFLECTION_TLAS_REGISTER, space0);
 [[vk::image_format("rgba16f")]]
@@ -612,21 +613,22 @@ bool TryApplyNormalMap(const RayTracingInstanceMaterialMetadata material,
         material.NormalTextureSampling,
         hitUVValid,
         hitUV).xyz;
-    float3 tangentNormal = sampledNormal * 2.0f - 1.0f;
-    tangentNormal.xy *= max(material.MaterialFactors.w, 0.0f);
-    tangentNormal = normalize(tangentNormal);
+    const float3 tangentNormal = normalize(RVXDecodeTangentNormal(
+        sampledNormal, material.NormalMapEncoding, max(material.MaterialFactors.w, 0.0f)));
     if (!all(isfinite(tangentNormal)) || dot(tangentNormal, tangentNormal) <= 0.5f)
     {
         return false;
     }
 
-    float3 tangent = normalize(hitTangent.xyz - hitNormal * dot(hitNormal, hitTangent.xyz));
+    const float3x3 objectToWorld = (float3x3)ObjectToWorld3x4();
+    const float3 worldTangent = mul(objectToWorld, hitTangent.xyz);
+    float3 tangent = normalize(worldTangent - hitNormal * dot(hitNormal, worldTangent));
     if (!all(isfinite(tangent)) || dot(tangent, tangent) <= 0.5f)
     {
         return false;
     }
 
-    const float tangentSign = hitTangent.w < 0.0f ? -1.0f : 1.0f;
+    const float tangentSign = hitTangent.w * (determinant(objectToWorld) < 0.0f ? -1.0f : 1.0f);
     const float3 bitangent = normalize(cross(hitNormal, tangent)) * tangentSign;
     const float3 mappedNormal = normalize(
         tangent * tangentNormal.x +
@@ -1009,8 +1011,9 @@ void ReflectionClosestHit(inout ReflectionPayload payload, BuiltInTriangleInters
     float nDotV = 1.0f;
     if (TryLoadHitNormal(geometry, attributes, hitNormal))
     {
+        hitNormal = normalize(mul(hitNormal, (float3x3)WorldToObject3x4()));
         TryApplyNormalMap(material, geometry, attributes, hitUVValid, hitUV, hitNormal);
-        const float3 hitViewDirection = normalize(-ObjectRayDirection());
+        const float3 hitViewDirection = normalize(-WorldRayDirection());
         hitNormal = dot(hitNormal, hitViewDirection) < 0.0f ? -hitNormal : hitNormal;
         nDotV = max(dot(hitNormal, hitViewDirection), 0.001f);
     }

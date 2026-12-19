@@ -204,3 +204,46 @@ TEST(LocalShadowPassValidation,
     EXPECT_FALSE(evidence.gpuExecuted);
     EXPECT_EQ(0U, evidence.casterDrawCount);
 }
+
+TEST(LocalShadowPassValidation,
+     EveryPageDeclaresCasterTextureReadDuringGraphSetup)
+{
+    const Plans plans = MakePlans();
+    RVX::RenderGraph graph;
+    RVX::LocalShadowPass pass;
+    RVX::LocalShadowPassRequest request;
+    request.atlasPlan = plans.atlas;
+    const auto casterTexture = graph.CreateTexture(RVX::RHITextureDesc::Texture2D(
+        16, 16, RVX::RHIFormat::RGBA8_UNORM, RVX::RHITextureUsage::ShaderResource));
+    ASSERT_TRUE(casterTexture.IsValid());
+
+    std::vector<RVX::uint32> declaredPages;
+    request.declareCasterReads = [&](RVX::RenderGraphBuilder& builder,
+                                     const RVX::LocalShadowAtlasPage& page)
+    {
+        declaredPages.push_back(page.pageIndex);
+        return builder.Read(
+            casterTexture, RVX::MakeRGAccessDesc(
+                RVX::RHIResourceState::ShaderResource, RVX::RHIShaderStage::Pixel)).IsValid();
+    };
+
+    ASSERT_TRUE(pass.AddToGraph(graph, request).IsValid());
+    ASSERT_EQ(plans.atlas->GetPages().size(), declaredPages.size());
+    for (size_t i = 0; i < declaredPages.size(); ++i)
+        EXPECT_EQ(plans.atlas->GetPages()[i].pageIndex, declaredPages[i]);
+}
+
+TEST(LocalShadowPassValidation, RejectsFailedCasterTextureDeclaration)
+{
+    const Plans plans = MakePlans();
+    RVX::RenderGraph graph;
+    RVX::LocalShadowPass pass;
+    RVX::LocalShadowPassRequest request;
+    request.atlasPlan = plans.atlas;
+    request.declareCasterReads =
+        [](RVX::RenderGraphBuilder&, const RVX::LocalShadowAtlasPage&) { return false; };
+    const RVX::LocalShadowPassOutput output = pass.AddToGraph(graph, request);
+    EXPECT_EQ(RVX::LocalShadowPassCode::GraphResourceCreationFailed, output.code);
+    EXPECT_FALSE(output.IsValid());
+    EXPECT_FALSE(output.diagnostic.empty());
+}

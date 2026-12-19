@@ -11,6 +11,7 @@
 #include "HAL/Window/NativeSurface.h"
 #include "ShaderContracts/ShaderProgramProvider.h"
 
+#include <chrono>
 #include <memory>
 
 namespace RVX
@@ -46,6 +47,20 @@ namespace RVX
         RenderResizeResult RequestResize(const HAL::NativeSurfaceDesc& surface);
         [[nodiscard]] RenderDiagnosticsSnapshot
             GetDiagnosticsSnapshot() const;
+        /** Obtain the latest immutable publication without copying its receipts.
+         * Returns null before configuration. Retention never pins a live device. */
+        [[nodiscard]] std::shared_ptr<const RenderDiagnosticsSnapshot>
+            AcquireDiagnosticsSnapshot() const noexcept;
+        /**
+         * @brief Observe a different diagnostics publication or return empty at the deadline.
+         *
+         * Pass the sequence from a previously observed snapshot of this runtime.
+         * The caller keeps the subsystem and its configured runtime alive for
+         * the wait. A retained result is independent of the runtime lifetime.
+         */
+        [[nodiscard]] std::shared_ptr<const RenderDiagnosticsSnapshot>
+        WaitForDiagnosticsChange(uint64 observedPublicationSequence,
+                                 std::chrono::steady_clock::time_point deadline) const;
         [[nodiscard]] RenderRuntimeResult GetLastRuntimeResult() const;
         [[nodiscard]] RenderShutdownResult GetLastShutdownResult() const;
         /** @brief Seal publication and enter the terminal GPU-completion drain. */
@@ -101,6 +116,8 @@ namespace RVX
         RenderReleaseResult RequestRelease(
             RenderResourceHandle handle) noexcept override;
         [[nodiscard]] RenderResourceStatus QueryResourceStatus(
+            RenderResourceHandle handle) const noexcept override;
+        [[nodiscard]] bool IsAvailableForRendering(
             RenderResourceHandle handle) const noexcept override;
 
         [[nodiscard]] bool IsReady() const;

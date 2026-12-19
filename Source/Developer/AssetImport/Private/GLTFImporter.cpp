@@ -878,7 +878,8 @@ namespace RVX::Resource
                                        const char* slotName,
                                        GLTFImportResult& result,
                                        std::vector<bool>& assigned,
-                                       std::string& error)
+                                       std::string& error,
+                                       std::optional<GLTFAlphaCoveragePolicy> alphaCoverage = std::nullopt)
         {
             const int imageIndex = ResolveTextureImageIndex(gltf, textureIndex);
             if (imageIndex < 0 || imageIndex >= static_cast<int>(result.textures.size()))
@@ -892,13 +893,22 @@ namespace RVX::Resource
                 ref.usage = usage;
                 ref.isSRGB = isSRGB;
                 ref.fallbackSemantic = GetFallbackSemantic(usage, slotName);
-                assigned[static_cast<size_t>(imageIndex)] = true;
+                const size_t image = static_cast<size_t>(imageIndex);
+                result.textureAlphaCoverage[image] = alphaCoverage;
+                assigned[image] = true;
                 return true;
             }
 
             if (ref.usage == usage && ref.isSRGB == isSRGB)
             {
-                return true;
+                if (result.textureAlphaCoverage[static_cast<size_t>(imageIndex)] == alphaCoverage)
+                {
+                    return true;
+                }
+                error = "glTF image " + std::to_string(imageIndex) +
+                    " is reused with incompatible rvxPreserveAlphaCoverage settings. "
+                    "Use separate glTF images for different slots, thresholds or base-color alpha factors.";
+                return false;
             }
 
             error =
@@ -917,7 +927,8 @@ namespace RVX::Resource
                                        const tinygltf::Material& material,
                                        GLTFImportResult& result,
                                        std::vector<bool>& assigned,
-                                       std::string& error)
+                                       std::string& error,
+                                       std::optional<GLTFAlphaCoveragePolicy> alphaCoverage)
         {
             const auto extensionTextureIndex =
                 [&material](std::string_view extensionName,
@@ -954,7 +965,8 @@ namespace RVX::Resource
                                              "baseColor",
                                              result,
                                              assigned,
-                                             error) &&
+                                             error,
+                                             alphaCoverage) &&
                    MarkTextureReferenceUsage(
                        gltf,
                        pbr.metallicRoughnessTexture.index,
@@ -1754,6 +1766,7 @@ namespace RVX::Resource
                                       std::string& error)
     {
         result.materials.reserve(gltf.materials.size());
+        result.textureAlphaCoverage.resize(result.textures.size());
         std::vector<bool> textureUsageAssigned(result.textures.size(), false);
 
         for (size_t i = 0; i < gltf.materials.size(); ++i)
@@ -1767,9 +1780,47 @@ namespace RVX::Resource
                 result.materials.clear();
                 return false;
             }
+            std::optional<GLTFAlphaCoveragePolicy> alphaCoverage;
+            if (material.extras.IsObject() && material.extras.Has("rvxPreserveAlphaCoverage"))
+            {
+                const tinygltf::Value& optIn = material.extras.Get("rvxPreserveAlphaCoverage");
+                if (!optIn.IsBool())
+                {
+                    error = "glTF material " + std::to_string(i) +
+                        ": rvxPreserveAlphaCoverage must be a boolean.";
+                    result.materials.clear();
+                    return false;
+                }
+                if (optIn.Get<bool>())
+                {
+                    const int image = ResolveTextureImageIndex(
+                        gltf, material.pbrMetallicRoughness.baseColorTexture.index);
+                    if (material.alphaMode != "MASK" || image < 0 ||
+                        image >= static_cast<int>(result.textures.size()) ||
+                        converted->GetTransmissionFactor() > 0.0f)
+                    {
+                        error = "glTF material " + std::to_string(i) +
+                            ": rvxPreserveAlphaCoverage requires a MASK base-color image without transmission.";
+                        result.materials.clear();
+                        return false;
+                    }
+                    const double sourceCutoff = material.alphaCutoff;
+                    const double sourceAlpha = material.pbrMetallicRoughness.baseColorFactor[3];
+                    if (!std::isfinite(sourceCutoff) || sourceCutoff < 0.0 || sourceCutoff > 1.0 ||
+                        !std::isfinite(sourceAlpha) || sourceAlpha < 0.0 || sourceAlpha > 1.0)
+                    {
+                        error = "glTF material " + std::to_string(i) +
+                            ": rvxPreserveAlphaCoverage requires alphaCutoff and baseColorFactor alpha in [0,1].";
+                        result.materials.clear();
+                        return false;
+                    }
+                    alphaCoverage = GLTFAlphaCoveragePolicy{static_cast<float>(sourceCutoff),
+                                                           static_cast<float>(sourceAlpha)};
+                }
+            }
             result.materials.push_back(std::move(converted));
             if (!MarkMaterialTextureUsages(
-                    gltf, material, result, textureUsageAssigned, error))
+                    gltf, material, result, textureUsageAssigned, error, alphaCoverage))
             {
                 error = "glTF material " + std::to_string(i) + ": " + error;
                 result.materials.clear();

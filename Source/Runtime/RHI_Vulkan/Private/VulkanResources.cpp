@@ -2,6 +2,7 @@
 #include "VulkanDevice.h"
 #include "VulkanRayTracing.h"
 #include <cmath>
+#include <cstdio>
 #include <mutex>
 #include <utility>
 
@@ -369,6 +370,43 @@ namespace RVX
     // =============================================================================
     // Vulkan Acceleration Structure Compacted-Size Query Implementation
     // =============================================================================
+    VulkanTimestampQueryPool::VulkanTimestampQueryPool(
+        VulkanDevice* device, const RHIQueryPoolDesc& desc,
+        uint64 frequency, uint8 validBits)
+        : RHIQueryPool(desc.queueType, validBits)
+        , m_device(device)
+        , m_count(desc.count)
+        , m_frequency(frequency)
+    {
+        VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = desc.count;
+        const VkResult result = vkCreateQueryPool(
+            m_device->GetDevice(), &info, nullptr, &m_queryPool);
+        if (result != VK_SUCCESS)
+        {
+            m_queryPool = VK_NULL_HANDLE;
+            RVX_RHI_ERROR("Vulkan timestamp query pool creation failed: {}",
+                static_cast<int32>(result));
+            return;
+        }
+        if (desc.debugName)
+        {
+            SetDebugName(desc.debugName);
+            m_device->SetObjectName(VK_OBJECT_TYPE_QUERY_POOL,
+                reinterpret_cast<uint64>(m_queryPool), desc.debugName);
+        }
+    }
+
+    VulkanTimestampQueryPool::~VulkanTimestampQueryPool()
+    {
+        if (m_queryPool != VK_NULL_HANDLE && m_device &&
+            m_device->GetDevice() != VK_NULL_HANDLE)
+        {
+            vkDestroyQueryPool(m_device->GetDevice(), m_queryPool, nullptr);
+        }
+    }
+
     VulkanAccelerationStructureCompactedSizeQuery::
     VulkanAccelerationStructureCompactedSizeQuery(
         VulkanDevice* device,
@@ -1130,6 +1168,17 @@ namespace RVX
         if (desc.debugName)
         {
             m_device->SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64>(m_image), desc.debugName);
+        }
+        else if (m_device->HasDebugUtils())
+        {
+            char name[112];
+            std::snprintf(name, sizeof(name),
+                "Texture %ux%ux%u, %u mips, %u layers, format %u, usage 0x%x",
+                desc.width, desc.height, desc.depth, desc.mipLevels,
+                imageInfo.arrayLayers, static_cast<uint32>(desc.format),
+                static_cast<uint32>(imageInfo.usage));
+            m_device->SetObjectName(
+                VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64>(m_image), name);
         }
     }
 

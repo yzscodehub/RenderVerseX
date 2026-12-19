@@ -69,6 +69,8 @@ namespace RVX
             RenderResourceHandle handle) noexcept override;
         [[nodiscard]] RenderResourceStatus QueryResourceStatus(
             RenderResourceHandle handle) const noexcept override;
+        [[nodiscard]] bool IsAvailableForRendering(
+            RenderResourceHandle handle) const noexcept override;
 
         void BeginShutdown() noexcept;
         /** @brief Drop queued request ownership, then publish terminal cancellation. */

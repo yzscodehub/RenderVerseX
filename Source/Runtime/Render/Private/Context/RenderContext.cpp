@@ -7,10 +7,12 @@
 #include "Context/RenderFrameTimingOwner.h"
 #include "Core/Assert.h"
 #include "Core/Log.h"
+#include "Graph/RenderSetupRecorder.h"
 #include "RHI_BackendFactory/RHIBackendFactory.h"
 #include "Resources/RenderSubmissionTracker.h"
 
 #include <algorithm>
+#include <optional>
 
 namespace RVX
 {
@@ -108,20 +110,11 @@ void RenderContext::Shutdown(bool waitForIdle)
         m_pendingGraphExecution.reset();
     }
 
-    if (waitForIdle)
-    {
-        WaitIdle();
-    }
+    const bool drained = waitForIdle && WaitIdle();
 
     if (m_frameTiming)
     {
-        const bool deviceLost = !waitForIdle || !m_device ||
-            m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready;
-        if (!deviceLost)
-        {
-            PollFrameTiming();
-        }
-        m_frameTiming->Shutdown(deviceLost);
+        m_frameTiming->Shutdown(!drained);
         m_frameTiming.reset();
     }
 
@@ -130,7 +123,7 @@ void RenderContext::Shutdown(bool waitForIdle)
     {
         if (!execution)
             continue;
-        if (waitForIdle)
+        if (drained)
             static_cast<void>(execution->Retire());
         else
             static_cast<void>(execution->MarkDeviceLost());
@@ -250,23 +243,26 @@ bool RenderContext::ResizeSwapChain(const HAL::NativeSurfaceDesc& surface)
         return false;
     }
 
-    ResizeSwapChain(surface.width, surface.height);
+    if (!ResizeSwapChain(surface.width, surface.height))
+    {
+        return false;
+    }
     m_surface = surface;
     return true;
 }
 
-void RenderContext::ResizeSwapChain(uint32_t width, uint32_t height)
+bool RenderContext::ResizeSwapChain(uint32_t width, uint32_t height)
 {
     if (!m_swapChain)
     {
         RVX_CORE_WARN("RenderContext: No swap chain to resize");
-        return;
+        return false;
     }
 
     if (width == 0 || height == 0)
     {
         RVX_CORE_WARN("RenderContext: Invalid resize dimensions {}x{}", width, height);
-        return;
+        return false;
     }
 
     RVX_CORE_INFO("RenderContext: Resizing swap chain to {}x{}", width, height);
@@ -275,12 +271,18 @@ void RenderContext::ResizeSwapChain(uint32_t width, uint32_t height)
     if (!WaitForSurfaceGeneration())
     {
         RVX_CORE_ERROR("RenderContext: Swap-chain resize completion was lost");
-        return;
+        return false;
     }
 
     m_swapChain->Resize(width, height);
+    if (!m_device ||
+        m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+    {
+        return false;
+    }
     m_surface.width = width;
     m_surface.height = height;
+    return true;
 }
 
 bool RenderContext::BeginFrame()
@@ -305,6 +307,8 @@ bool RenderContext::BeginFrame()
 
     m_frameReadyToPresent = false;
 
+    std::optional<ScopedRenderSetupMeasurement> timing;
+    timing.emplace("Frame.WaitForSlot");
     // Wait for this frame slot to be available
     if (!m_frameSynchronizer.WaitForFrame(m_frameIndex))
     {
@@ -315,7 +319,9 @@ bool RenderContext::BeginFrame()
         RVX_CORE_ERROR("RenderContext: Frame slot {} completion was lost", m_frameIndex);
         return false;
     }
+    timing.emplace("Frame.PollTiming");
     PollFrameTiming();
+    timing.emplace("Frame.RetireGraph");
     if (m_inFlightGraphExecutions[m_frameIndex])
     {
         static_cast<void>(
@@ -325,8 +331,10 @@ bool RenderContext::BeginFrame()
     m_inFlightQueueContexts[m_frameIndex].clear();
 
     // Begin device frame
+    timing.emplace("Frame.DeviceBegin");
     m_device->BeginFrame();
 
+    timing.emplace("Frame.ResetContext");
     // Reset and begin the command context for this frame
     RHICommandContext* ctx = GetGraphicsContext();
     if (!ctx)
@@ -696,8 +704,9 @@ bool RenderContext::AbortFrame()
                 m_inFlightQueueContexts[m_frameIndex] =
                     std::move(m_pendingQueueContexts);
             }
-            m_swapChain->Present();
-            presentationImageRetired =
+            const RHIPresentResult presentResult = m_swapChain->Present();
+            presentationImageRetired = presentResult != RHIPresentResult::Failed &&
+                !HasAcquiredPresentationImage() &&
                 m_device->QueryRuntimeStatus() ==
                 RHIDeviceRuntimeStatus::Ready;
             if (presentationImageRetired)
@@ -739,43 +748,62 @@ bool RenderContext::HasAcquiredPresentationImage() const noexcept
     return m_swapChain && m_swapChain->HasAcquiredPresentationImage();
 }
 
-void RenderContext::Present()
+RHIPresentResult RenderContext::Present()
 {
     if (!m_frameReadyToPresent)
     {
         RVX_CORE_WARN("RenderContext: Present called without a completed frame submission");
-        return;
+        return RHIPresentResult::Failed;
     }
 
-    if (m_swapChain)
-    {
-        m_swapChain->Present();
-    }
+    const RHIPresentResult result =
+        m_swapChain ? m_swapChain->Present() : RHIPresentResult::NotPresented;
 
     // Advance frame index
     m_frameIndex = (m_frameIndex + 1) % m_frameSynchronizer.GetFrameCount();
     m_frameNumber++;
     m_frameReadyToPresent = false;
+    return result;
 }
 
-void RenderContext::WaitIdle()
+bool RenderContext::NeedsSwapChainRecreation() const noexcept
 {
-    if (!m_frameSynchronizer.WaitForAllFrames())
+    return m_swapChain && m_swapChain->NeedsSurfaceRebuild();
+}
+
+bool RenderContext::WaitIdle()
+{
+    bool completionVerified = false;
+    if (m_device &&
+        m_device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
+    {
+        completionVerified = m_frameSynchronizer.WaitForAllFrames();
+        if (m_device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
+        {
+            // Native idle protects resource destruction even if the frame
+            // tracker cannot prove a particular submission completed.
+            m_device->WaitIdle();
+        }
+        completionVerified = completionVerified &&
+            m_device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready;
+    }
+    if (!completionVerified)
     {
         if (m_frameTiming)
         {
             m_frameTiming->MarkAllLost();
         }
-        return;
-    }
-
-    if (m_device &&
-        m_device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
-    {
-        m_device->WaitIdle();
+        return false;
     }
 
     PollFrameTiming();
+    return true;
+}
+
+bool RenderContext::DrainForShutdown()
+{
+    return WaitIdle() && !m_frameActive && !HasAcquiredPresentationImage() &&
+           RetireCompletedFrameGraphExecutions();
 }
 
 bool RenderContext::BindSubmittedFrameTiming(
@@ -946,12 +974,13 @@ bool RenderContext::WaitForSurfaceGeneration()
         }
     }
 
-    // Waiting establishes GPU completion, but it does not release the
-    // completion-owned graph executions. Imported swap-chain textures and
-    // their explicit views are deliberately retained by those executions.
-    // Retire every frame slot before the backend releases its back buffers;
-    // otherwise DXGI ResizeBuffers observes outstanding references and Vulkan
-    // can destroy a surface while graph-owned views still exist.
+    return RetireCompletedFrameGraphExecutions();
+}
+
+bool RenderContext::RetireCompletedFrameGraphExecutions()
+{
+    // Imported swap-chain textures and views remain owned by the graph until
+    // the frame retires. Release them before destroying the native surface.
     for (uint32 slot = 0; slot < RVX_MAX_FRAME_COUNT; ++slot)
     {
         if (m_inFlightGraphExecutions[slot])
@@ -959,7 +988,7 @@ bool RenderContext::WaitForSurfaceGeneration()
             if (!m_inFlightGraphExecutions[slot]->Retire())
             {
                 RVX_CORE_ERROR(
-                    "RenderContext: Frame slot {} rejected completed surface retirement",
+                    "RenderContext: Frame slot {} rejected completed graph retirement",
                     slot);
                 return false;
             }
@@ -968,10 +997,6 @@ bool RenderContext::WaitForSurfaceGeneration()
         m_inFlightQueueContexts[slot].clear();
     }
 
-    // Compatibility trackers perform at most one bounded WaitIdle while
-    // resolving the first pending Graphics point. Native timelines use the
-    // explicit presentation drain above because their frame point precedes
-    // Present.
     return true;
 }
 

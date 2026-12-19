@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <memory>
 #include <type_traits>
-#include <vector>
 
 namespace RVX
 {
@@ -20,6 +19,7 @@ namespace RVX
     class MaterialSystem;
     class PipelineCache;
     class RayTracingSceneManager;
+    class RiverRenderer;
     class RenderResourceRegistry;
     class RenderSubmissionTracker;
     class ResourceViewCache;
@@ -80,14 +80,7 @@ namespace RVX
             }
             else
             {
-                for (const std::unique_ptr<IRenderPass>& pass : GetPassStorage())
-                {
-                    if (T* const typed = dynamic_cast<T*>(pass.get()))
-                    {
-                        return typed;
-                    }
-                }
-                return nullptr;
+                return m_registry ? m_registry->FindFirst<std::remove_cv_t<T>>() : nullptr;
             }
         }
 
@@ -100,15 +93,7 @@ namespace RVX
             }
             else
             {
-                for (const std::unique_ptr<IRenderPass>& pass : GetPassStorage())
-                {
-                    if (const T* const typed =
-                            dynamic_cast<const T*>(pass.get()))
-                    {
-                        return typed;
-                    }
-                }
-                return nullptr;
+                return m_registry ? m_registry->FindFirst<std::remove_cv_t<T>>() : nullptr;
             }
         }
 
@@ -116,6 +101,7 @@ namespace RVX
         [[nodiscard]] bool RemovePass(const char* name);
         void Clear() noexcept;
         [[nodiscard]] size_t GetPassCount() const noexcept;
+        [[nodiscard]] RiverRenderer* GetRiverRenderer() noexcept { return m_river.get(); }
 
     private:
         friend class DefaultRenderComposition;
@@ -130,13 +116,9 @@ namespace RVX
          */
         void PrependOwnedPassesFrom(DefaultRenderPassBundle& source);
 
-        [[nodiscard]] std::vector<std::unique_ptr<IRenderPass>>&
-            GetPassStorage() noexcept;
-        [[nodiscard]] const std::vector<std::unique_ptr<IRenderPass>>&
-            GetPassStorage() const noexcept;
-
         std::unique_ptr<RenderPassRegistry> m_registry;
         std::unique_ptr<DeferredLightingPass> m_deferredLighting;
+        std::unique_ptr<RiverRenderer> m_river;
     };
 
     /** Construct the complete built-in pass set in its sole ownership site. */

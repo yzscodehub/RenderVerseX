@@ -6,6 +6,7 @@
 #include "Render/Passes/TransparentPass.h"
 #include "Render/Animation/RenderDeformationFrameResources.h"
 
+#include "Material/TransparentMaterialBindingSnapshot.h"
 #include "Passes/MaterialTextureGraphBindings.h"
 
 #include "Core/Log.h"
@@ -25,9 +26,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace RVX
@@ -114,12 +118,24 @@ namespace RVX
                     static_cast<uint32>(flag)) != 0;
         }
 
+        struct LastPreparedMaterial
+        {
+            RHIBuffer* parameterTable = nullptr;
+            bool allowNormalMap = true;
+            std::shared_ptr<const TransparentMaterialBindingSnapshot> snapshot;
+        };
+
+        // Revisions advance per material in draw order. An intervening variant
+        // must reissue evidence even when its immutable GPU objects are reused.
+        using PreparedMaterialSnapshots = std::unordered_map<RenderResourceHandle,
+            LastPreparedMaterial, RenderResourceHandleHash>;
+
         struct DrawRecord
         {
             MeshGPUBuffers buffers{};
             SubmeshGPUInfo submesh{};
             std::array<uint32, 1> objectDynamicOffsets{0};
-            MaterialBindingSnapshot material{};
+            std::shared_ptr<const TransparentMaterialBindingSnapshot> material;
             RHIPipelineRef pipeline;
             RenderResourceHandle materialHandle{};
             MaterialBlendMode blendMode = MaterialBlendMode::Opaque;
@@ -132,17 +148,16 @@ namespace RVX
             bool skinned = false;
             bool requiresUV1 = false;
             bool reverseWinding = false;
-            TransparentTemporalDrawIdentity temporalIdentity;
-            bool temporalHistoryQualified = false;
-            Mat4 worldMatrix = Mat4Identity();
-            Mat4 normalMatrix = Mat4Identity();
-            Mat4 previousWorldMatrix = Mat4Identity();
-            SkinningPaletteSliceBinding skinningSlice{};
-            bool previousTransformValid = false;
-            bool receivesShadow = false;
         };
 
-        struct GraphPassData
+        struct StagedHistoryInput
+        {
+            const TransparentTemporalHistory& history;
+            const RenderPassRecordContext& context;
+            std::vector<TransparentTemporalDrawIdentity>& identities;
+        };
+
+        struct GraphPassMetadata
         {
             RenderPassExecutionData execution{};
             RenderPassRecordIdentity identity{};
@@ -152,7 +167,6 @@ namespace RVX
             PipelineCache* pipelineCache = nullptr;
             MaterialSystem* materialSystem = nullptr;
             RasterObjectBindingSnapshot bindings{};
-            std::vector<DrawRecord> draws;
             RGTextureHandle colorHandle{};
             RGTextureHandle depthHandle{};
             RGTextureHandle opaqueSceneColorPyramidReadHandle{};
@@ -197,6 +211,11 @@ namespace RVX
             // execution lookup non-owning so the prepared recording cannot
             // form a self-cycle that retains per-frame material descriptors.
             std::weak_ptr<TransparentStagedRecordingState> stagedState;
+        };
+
+        struct GraphPassData : GraphPassMetadata
+        {
+            std::vector<DrawRecord> draws;
         };
 
         enum class DrawPreparationResult : uint8
@@ -436,9 +455,11 @@ namespace RVX
                     return false;
                 }
             }
+            std::unordered_set<const TransparentMaterialBindingSnapshot*> retainedMaterials;
             for (const DrawRecord& draw : data.draws)
             {
-                if (!RetainResource(builder, draw.buffers.positionBuffer) ||
+                if (!draw.material ||
+                    !RetainResource(builder, draw.buffers.positionBuffer) ||
                     !RetainResource(builder, draw.buffers.normalBuffer) ||
                     !RetainResource(builder, draw.buffers.uvBuffer) ||
                     !RetainResource(builder, draw.buffers.uv1Buffer) ||
@@ -446,28 +467,37 @@ namespace RVX
                     !RetainResource(builder, draw.buffers.boneIndicesBuffer) ||
                     !RetainResource(builder, draw.buffers.boneWeightsBuffer) ||
                     !RetainResource(builder, draw.buffers.indexBuffer) ||
-                    !RetainResource(builder, draw.pipeline.Get()) ||
-                    !RetainResource(builder, draw.material.constantBuffer.Get()) ||
-                    !RetainResource(builder, draw.material.descriptorSet.Get()) ||
-                    !RetainResource(builder, draw.material.layout.Get()))
+                    !RetainResource(builder, draw.pipeline.Get()))
                 {
                     return false;
                 }
-                for (const RHISamplerRef& sampler : draw.material.samplers)
+                // Every pass retains its own dependencies. Repeated draws of
+                // the same frozen owner share all set-2 objects in this pass.
+                if (!retainedMaterials.insert(draw.material.get()).second)
+                    continue;
+                if (!draw.material->parameterTable ||
+                    !RetainResource(builder, draw.material->parameterTable.Get()) ||
+                    !RetainResource(builder, draw.material->constantBuffer.Get()) ||
+                    !RetainResource(builder, draw.material->descriptorSet.Get()) ||
+                    !RetainResource(builder, draw.material->layout.Get()))
+                {
+                    return false;
+                }
+                for (const RHISamplerRef& sampler : draw.material->samplers)
                 {
                     if (!RetainResource(builder, sampler.Get()))
                     {
                         return false;
                     }
                 }
-                for (const RHITextureViewRef& view : draw.material.textureViews)
+                for (const RHITextureViewRef& view : draw.material->textureViews)
                 {
                     if (!RetainResource(builder, view.Get()))
                     {
                         return false;
                     }
                 }
-                for (const RHITextureRef& texture : draw.material.textures)
+                for (const RHITextureRef& texture : draw.material->textures)
                 {
                     if (!RetainResource(builder, texture.Get()))
                     {
@@ -480,10 +510,12 @@ namespace RVX
 
         [[nodiscard]] DrawPreparationResult PrepareDrawRecord(
             GraphPassData& data,
+            PreparedMaterialSnapshots& materialSnapshots,
             const RenderDrawItem& item,
             TranslucencyRoute translucencyRoute =
                 TranslucencyRoute::Unsupported,
-            uint32 sourceOrdinal = RVX_INVALID_INDEX)
+            uint32 sourceOrdinal = RVX_INVALID_INDEX,
+            const StagedHistoryInput* staged = nullptr)
         {
             const RenderScene& scene = data.frameSnapshot->scene;
             if (item.objectIndex >= scene.GetObjectCount())
@@ -492,14 +524,14 @@ namespace RVX
             }
 
             const RenderObject& object = scene.GetObject(item.objectIndex);
-            MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
-                data.resourceRegistry, object.mesh);
+            SubmeshGPUInfo submesh;
+            MeshGPUBuffers buffers = ResolveRenderSubmeshBuffers(
+                data.resourceRegistry, object.mesh, item.submeshIndex, submesh);
             if (!buffers.IsValid() || !buffers.normalBuffer ||
                 !buffers.uvBuffer || !buffers.tangentBuffer ||
                 !item.packet.pipelineKey.materialPolicyValid ||
                 (item.packet.pipelineKey.requiresUV1 &&
-                 !buffers.HasTextureCoordinateSet(1)) ||
-                item.submeshIndex >= buffers.submeshes.size())
+                 !buffers.HasTextureCoordinateSet(1)))
             {
                 return DrawPreparationResult::SkippedResource;
             }
@@ -510,8 +542,7 @@ namespace RVX
             }
 
             DrawRecord record;
-            record.buffers = buffers;
-            record.submesh = buffers.submeshes[item.submeshIndex];
+            record.submesh = submesh;
             record.skinned = skinned;
             record.requiresUV1 = item.packet.pipelineKey.requiresUV1;
             record.reverseWinding = item.packet.pipelineKey.reverseWinding;
@@ -547,22 +578,79 @@ namespace RVX
             }
             MaterialBindingOptions materialOptions;
             materialOptions.allowNormalMap = buffers.HasNormalMapTangentBasis();
-            if (!data.materialSystem->CreateMaterialBindingSnapshot(
-                    item.material, nullptr, materialOptions, record.material) ||
-                !record.material.IsDrawable())
+            const auto existing = materialSnapshots.find(item.material);
+            if (existing != materialSnapshots.end() &&
+                existing->second.parameterTable == materialOptions.materialParameterTable &&
+                existing->second.allowNormalMap == materialOptions.allowNormalMap)
             {
-                return DrawPreparationResult::SkippedMaterial;
+                record.material = existing->second.snapshot;
             }
+            else
+            {
+                if (existing != materialSnapshots.end())
+                    materialSnapshots.erase(existing);
+                auto snapshot = std::make_shared<TransparentMaterialBindingSnapshot>();
+                if (!snapshot->Prepare(*data.materialSystem, item.material, materialOptions) ||
+                    !snapshot->IsDrawable())
+                {
+                    return DrawPreparationResult::SkippedMaterial;
+                }
+                record.material = std::move(snapshot);
+            }
+            const MaterialBindingResult& material = record.material->binding;
             TransparentPassDrawStats& stats = data.results->transparentStats;
             ++stats.materialBindingCount;
-            if (record.material.binding.usedFallback)
+            if (material.usedFallback)
             {
                 ++stats.materialFallbackBindingCount;
                 ++stats.translucencyFallbackCount;
             }
-            stats.materialTextureFlags |= record.material.binding.textureFlags;
+            stats.materialTextureFlags |= material.textureFlags;
             stats.materialFallbackTextureFlags |=
-                record.material.binding.fallbackTextureFlags;
+                material.fallbackTextureFlags;
+
+            // Only the temporal shader consumes ObjectVelocityParams.w. Freeze
+            // it with the ordinary constants so every stage reads the same slot.
+            bool historyQualified = false;
+            if (staged)
+            {
+                auto& proof = staged->identities.emplace_back();
+                proof.objectId = object.entityId;
+                proof.mesh = object.mesh;
+                proof.meshRevision = object.meshContentRevision;
+                proof.submeshIndex = item.submeshIndex;
+                proof.indexOffset = record.submesh.indexOffset;
+                proof.indexCount = record.submesh.indexCount;
+                proof.baseVertex = record.submesh.baseVertex;
+                proof.material = material.material;
+                proof.materialRevision = material.contentRevision;
+                proof.descriptorKey = material.descriptorContentKey;
+                proof.descriptorRevision = material.descriptorRevision;
+                proof.layoutHash = material.parameterLayoutHash;
+                proof.textureFlags = material.textureFlags;
+                proof.policy = static_cast<uint32>(record.blendMode) |
+                    (static_cast<uint32>(record.shadingModel) << 8u) |
+                    (static_cast<uint32>(record.cullMode) << 16u) |
+                    (record.reverseWinding ? 1u << 24u : 0u) |
+                    (record.skinned ? 1u << 25u : 0u);
+                proof.valid = proof.objectId != 0 && proof.mesh.IsValid() && proof.meshRevision != 0 &&
+                    proof.material.IsValid() && proof.materialRevision != 0 && proof.descriptorKey != 0 &&
+                    proof.descriptorRevision != 0 && proof.layoutHash != 0 && !material.usedFallback;
+                proof.textureIdentityWords.reserve(material.textureEntries.size() * 8);
+                for (const auto& texture : material.textureEntries)
+                {
+                    proof.valid = proof.valid && texture.IsValid() && !texture.fallbackUsed;
+                    proof.textureIdentityWords.insert(proof.textureIdentityWords.end(), {
+                        static_cast<uint64>(texture.slot), texture.texture.slot, texture.texture.generation,
+                        texture.contentRevision, static_cast<uint64>(texture.sampler.wrapS),
+                        static_cast<uint64>(texture.sampler.wrapT), static_cast<uint64>(texture.sampler.minFilter),
+                        static_cast<uint64>(texture.sampler.magFilter)});
+                }
+                const auto& source = staged->context;
+                historyQualified = staged->history.CanReuse(
+                    source.identity.frameSequence, source.featureViewIdentity, proof,
+                    !source.view.resetTemporalHistory && source.view.previousViewProjectionValid != 0);
+            }
 
             const ViewData& view = data.execution.view;
             const bool previousWorldViewProjectionValid =
@@ -586,49 +674,19 @@ namespace RVX
                     HasDrawFlag(
                         item.packet.flags,
                         RenderDrawFlags::ReceivesShadow),
-                    skinningSlice))
+                    skinningSlice, historyQualified))
             {
+                materialSnapshots.erase(item.material);
                 return DrawPreparationResult::SkippedResource;
             }
             record.objectDynamicOffsets = PipelineCache::BuildSingleDynamicOffset(
                 static_cast<uint64>(objectSlot) * data.bindings.objectConstantStride);
-            record.worldMatrix = object.worldMatrix;
-            record.normalMatrix = object.normalMatrix;
-            record.previousWorldMatrix = object.previousWorldMatrix;
-            record.skinningSlice = skinningSlice;
-            record.previousTransformValid = previousWorldViewProjectionValid;
-            record.receivesShadow = HasDrawFlag(item.packet.flags, RenderDrawFlags::ReceivesShadow);
-            auto& proof = record.temporalIdentity;
-            const auto& material = record.material.binding;
-            proof.objectId = object.entityId;
-            proof.mesh = object.mesh;
-            proof.meshRevision = object.meshContentRevision;
-            proof.submeshIndex = item.submeshIndex;
-            proof.indexOffset = record.submesh.indexOffset;
-            proof.indexCount = record.submesh.indexCount;
-            proof.baseVertex = record.submesh.baseVertex;
-            proof.material = material.material;
-            proof.materialRevision = material.contentRevision;
-            proof.descriptorKey = material.descriptorContentKey;
-            proof.descriptorRevision = material.descriptorRevision;
-            proof.layoutHash = material.parameterLayoutHash;
-            proof.textureFlags = material.textureFlags;
-            proof.policy = static_cast<uint32>(record.blendMode) |
-                (static_cast<uint32>(record.shadingModel) << 8u) |
-                (static_cast<uint32>(record.cullMode) << 16u) |
-                (record.reverseWinding ? 1u << 24u : 0u) |
-                (record.skinned ? 1u << 25u : 0u);
-            proof.valid = proof.objectId != 0 && proof.mesh.IsValid() && proof.meshRevision != 0 &&
-                proof.material.IsValid() && proof.materialRevision != 0 && proof.descriptorKey != 0 &&
-                proof.descriptorRevision != 0 && proof.layoutHash != 0 && !material.usedFallback;
-            for (const auto& texture : material.textureEntries)
+            record.buffers = std::move(buffers);
+            if (material.status == MaterialBindingStatus::Ready && !material.usedFallback)
             {
-                proof.valid = proof.valid && texture.IsValid() && !texture.fallbackUsed;
-                proof.textureIdentityWords.insert(proof.textureIdentityWords.end(), {
-                    static_cast<uint64>(texture.slot), texture.texture.slot, texture.texture.generation,
-                    texture.contentRevision, static_cast<uint64>(texture.sampler.wrapS),
-                    static_cast<uint64>(texture.sampler.wrapT), static_cast<uint64>(texture.sampler.minFilter),
-                    static_cast<uint64>(texture.sampler.magFilter)});
+                materialSnapshots.try_emplace(item.material, LastPreparedMaterial{
+                    materialOptions.materialParameterTable, materialOptions.allowNormalMap,
+                    record.material});
             }
             data.draws.push_back(std::move(record));
             return DrawPreparationResult::Prepared;
@@ -1155,10 +1213,12 @@ namespace RVX
                 // The frame snapshot is already sorted back-to-front by scene
                 // extraction. Do not regroup or sort here: valid entries retain
                 // their relative blend order while invalid entries are skipped.
+                PreparedMaterialSnapshots materialSnapshots;
                 for (const RenderDrawItem& item :
                      data.frameSnapshot->transparentDrawItems)
                 {
-                    const DrawPreparationResult result = PrepareDrawRecord(data, item);
+                    const DrawPreparationResult result = PrepareDrawRecord(
+                        data, materialSnapshots, item);
                     if (result == DrawPreparationResult::SkippedMaterial)
                     {
                         ++data.results->transparentStats.skippedMaterialBindingCount;
@@ -1822,7 +1882,7 @@ namespace RVX
                       lightingPlanIdentity,
                       lightingBindings)
                 : (data.pipelineCache->CreateLightingBindingSnapshot(
-                       drawView, lightingRequest, lightingBindings) &&
+                       drawView, lightingRequest, lightingBindings, &context) &&
                    lightingBindings.MatchesLightingPlan(lightingPlanIdentity) &&
                    RetainLightingBindingSnapshot(context, lightingBindings));
             if (!lightingBindingsReady)
@@ -1879,7 +1939,8 @@ namespace RVX
             for (const DrawRecord& draw : data.draws)
             {
                 if (!draw.buffers.IsValid() || !draw.buffers.positionBuffer ||
-                    !draw.buffers.indexBuffer || !draw.material.IsDrawable())
+                    !draw.buffers.indexBuffer || !draw.material ||
+                    !draw.material->IsDrawable())
                 {
                     ++stats.skippedExecutionDrawCount;
                     executionFailed = true;
@@ -1898,8 +1959,8 @@ namespace RVX
                 ctx.SetDescriptorSet(
                     1, data.bindings.objectDescriptorSet.Get(), draw.objectDynamicOffsets);
                 ctx.SetDescriptorSet(2,
-                                     draw.material.descriptorSet.Get(),
-                                     draw.material.binding.dynamicOffsets);
+                                     draw.material->descriptorSet.Get(),
+                                     draw.material->binding.dynamicOffsets);
                 ctx.SetVertexBuffer(0, draw.buffers.positionBuffer);
                 if (draw.buffers.normalBuffer)
                     ctx.SetVertexBuffer(1, draw.buffers.normalBuffer);
@@ -1926,7 +1987,7 @@ namespace RVX
                                 draw.submesh.baseVertex,
                                 0);
                 static_cast<void>(data.results->RecordSuccessfulMaterialBinding(
-                    draw.material.binding));
+                    draw.material->binding));
                 ++stats.executedPacketCount;
                 ++stats.executedDrawCount;
                 ++executedStageDrawCount;
@@ -1991,9 +2052,10 @@ namespace RVX
     {
         mutable std::mutex mutex;
         GraphPassData prepared{};
+        std::vector<TransparentTemporalDrawIdentity> temporalIdentities;
         TransparentStagedRecordingStats stats{};
         LightingBindingSnapshot lightingBindings{};
-        bool lightingBindingsPrepared = false;
+        bool lightingBindingsAttempted = false;
         bool weightedBlendedEnabled = false;
         bool weightedBlendedRecorded = false;
         bool directRecorded = false;
@@ -2057,18 +2119,19 @@ namespace RVX
             }
 
             std::lock_guard lock(state->mutex);
-            if (!state->lightingBindingsPrepared)
+            if (!state->lightingBindingsAttempted)
             {
+                // Both stages use this recording's first result, including a failed upload.
+                state->lightingBindingsAttempted = true;
                 if (!data.pipelineCache->CreateLightingBindingSnapshot(
                         view,
                         request,
-                        state->lightingBindings) ||
+                        state->lightingBindings, &context) ||
                     !state->lightingBindings.MatchesLightingPlan(
                         lightingPlanIdentity))
                 {
                     return false;
                 }
-                state->lightingBindingsPrepared = true;
             }
             if (!state->lightingBindings.MatchesLightingPlan(
                     lightingPlanIdentity) ||
@@ -2307,6 +2370,9 @@ namespace RVX
 
         prepared.draws.reserve(
             context.frameSnapshot->transparentDrawItems.size());
+        state->temporalIdentities.reserve(context.frameSnapshot->transparentDrawItems.size());
+        const StagedHistoryInput staged{m_temporalHistory, context, state->temporalIdentities};
+        PreparedMaterialSnapshots materialSnapshots;
         for (uint32 sourceOrdinal = 0;
              sourceOrdinal < static_cast<uint32>(
                  context.frameSnapshot->transparentDrawItems.size());
@@ -2318,17 +2384,13 @@ namespace RVX
                 TranslucencySourceKind::Mesh, sourceOrdinal);
             if (entry == nullptr ||
                 PrepareDrawRecord(
-                    prepared, item, entry->route, sourceOrdinal) !=
+                    prepared, materialSnapshots, item, entry->route, sourceOrdinal, &staged) !=
                     DrawPreparationResult::Prepared)
             {
                 FailStagedPreparation(state);
                 return PreparedTranslucencyRecording(std::move(state));
             }
 
-            auto& currentDraw = prepared.draws.back();
-            currentDraw.temporalHistoryQualified = m_temporalHistory.CanReuse(
-                context.identity.frameSequence, context.featureViewIdentity, currentDraw.temporalIdentity,
-                !context.view.resetTemporalHistory && context.view.previousViewProjectionValid != 0);
             ++state->stats.plannedMeshDrawCount;
             switch (entry->route)
             {
@@ -2378,7 +2440,7 @@ namespace RVX
             }
             state->weightedBlendedRecorded = true;
             state->stats.weightedBlendedPassRecorded = true;
-            passData = state->prepared;
+            static_cast<GraphPassMetadata&>(passData) = state->prepared;
             passData.draws = SelectStagedDraws(state->prepared, true);
             passData.publishLightingEvidence =
                 state->stats.sortedRefractionDrawCount == 0 &&
@@ -2390,13 +2452,15 @@ namespace RVX
             return true;
         }
 
+        // AddPass runs setup synchronously. Only graph-owned data and the
+        // shared stage owner survive into execution, never this stack reference.
         graph.AddPass<GraphPassData>(
             "TransparentWeightedBlendedOIT",
             RenderGraphPassType::Graphics,
-            [passData, accumulation, revealage](RenderGraphBuilder& builder,
+            [&passData, accumulation, revealage](RenderGraphBuilder& builder,
                                                  GraphPassData& data) mutable
             {
-                data = passData;
+                data = std::move(passData);
                 data.weightedBlendedStage = true;
                 data.execution.view.colorTarget = accumulation;
                 data.execution.view.reactiveMaskTarget = revealage;
@@ -2447,7 +2511,7 @@ namespace RVX
             }
             state->directRecorded = true;
             state->stats.directPassRecorded = true;
-            passData = state->prepared;
+            static_cast<GraphPassMetadata&>(passData) = state->prepared;
             passData.draws = SelectStagedDraws(state->prepared, false);
             passData.publishLightingEvidence = true;
             drawCount = static_cast<uint32>(passData.draws.size());
@@ -2460,10 +2524,10 @@ namespace RVX
         graph.AddPass<GraphPassData>(
             "TransparentSortedAndAdditive",
             RenderGraphPassType::Graphics,
-            [passData, sceneHDR, reactiveMask](RenderGraphBuilder& builder,
+            [&passData, sceneHDR, reactiveMask](RenderGraphBuilder& builder,
                                                 GraphPassData& data) mutable
             {
-                data = passData;
+                data = std::move(passData);
                 data.weightedBlendedStage = false;
                 data.execution.view.colorTarget = sceneHDR;
                 data.execution.view.reactiveMaskTarget = reactiveMask;
@@ -2513,26 +2577,14 @@ namespace RVX
         RasterDrawBindingSnapshot frame;
         if (!frozen.pipelineCache->CreateRasterDrawBindingSnapshot(
                 frozen.execution.view, 1, frame)) return false;
-        RasterObjectBindingSnapshot temporalObjects;
-        if (!frozen.pipelineCache->CreateRasterObjectBindingSnapshot(
-                static_cast<uint32>(frozen.draws.size()), frozen.bindings.skinningPalettes,
-                temporalObjects)) return false;
         for (auto& draw : frozen.draws)
         {
-            const auto slot = temporalObjects.objectCursor;
-            if (!frozen.pipelineCache->UpdateRasterObjectBindingSnapshotObject(
-                    temporalObjects, draw.worldMatrix, draw.normalMatrix, draw.previousWorldMatrix,
-                    frozen.execution.view.previousViewProjectionMatrix, draw.previousTransformValid,
-                    draw.receivesShadow, draw.skinningSlice, draw.temporalHistoryQualified)) return false;
-            draw.objectDynamicOffsets = PipelineCache::BuildSingleDynamicOffset(
-                static_cast<uint64>(slot) * temporalObjects.objectConstantStride);
             draw.pipeline = RHIPipelineRef(frozen.pipelineCache->GetTransparentTemporalRasterPipeline(
                 draw.skinned ? DefaultLitDirectVertexInputMode::Skinned : DefaultLitDirectVertexInputMode::Rigid,
                 draw.cullMode, draw.reverseWinding,
                 draw.translucencyRoute == TranslucencyRoute::WeightedBlended));
             if (!draw.pipeline) return false;
         }
-        frozen.bindings = std::move(temporalObjects);
         const bool skinned = std::any_of(frozen.draws.begin(), frozen.draws.end(),
             [](const DrawRecord& draw) { return draw.skinned; });
         const auto deformation = frozen.execution.deformationResources;
@@ -2566,14 +2618,24 @@ namespace RVX
             bool valid = false;
         };
         graph.AddPass<TemporalData>("TransparentTemporalCandidates", RenderGraphPassType::Graphics,
-            [=](RenderGraphBuilder& builder, TemporalData& data)
+            [=, &frozen, &frame](RenderGraphBuilder& builder, TemporalData& data)
             {
-                data.frozen = frozen;
-                data.frame = frame;
+                data.frozen = std::move(frozen);
+                data.frame = std::move(frame);
                 data.extent = extent;
                 data.receipt = receipt;
-                if (!RetainDrawResources(builder, data.frozen)) return;
-                for (const auto& resource : frame.retainedResources)
+                if (data.frozen.results == nullptr ||
+                    !RetainDrawResources(builder, data.frozen)) return;
+                for (const DrawRecord& draw : data.frozen.draws)
+                {
+                    if (!DeclareMaterialTextureGraphReads(
+                            builder, data.frozen.resourceRegistry, draw.materialHandle,
+                            *data.frozen.results))
+                    {
+                        return;
+                    }
+                }
+                for (const auto& resource : data.frame.retainedResources)
                     if (!builder.RetainSubmissionResource(resource)) return;
                 for (size_t i = 0; i < targets.size(); ++i)
                 {
@@ -2633,7 +2695,7 @@ namespace RVX
                     commands.SetPipeline(draw.pipeline.Get());
                     commands.SetDescriptorSet(0, data.frame.frameDescriptorSet.Get());
                     commands.SetDescriptorSet(1, data.frozen.bindings.objectDescriptorSet.Get(), draw.objectDynamicOffsets);
-                    commands.SetDescriptorSet(2, draw.material.descriptorSet.Get(), draw.material.binding.dynamicOffsets);
+                    commands.SetDescriptorSet(2, draw.material->descriptorSet.Get(), draw.material->binding.dynamicOffsets);
                     commands.SetVertexBuffer(0, draw.buffers.positionBuffer);
                     commands.SetVertexBuffer(1, draw.buffers.normalBuffer);
                     commands.SetVertexBuffer(2, draw.buffers.uvBuffer);
@@ -2657,9 +2719,8 @@ namespace RVX
         output.layerCount = targets[2];
         output.extent = extent;
         output.receipt = receipt;
-        m_pendingTemporalDraws.clear();
-        for (const auto& draw : frozen.draws) m_pendingTemporalDraws.push_back(draw.temporalIdentity);
-        m_pendingTemporalFrame = frozen.identity.frameSequence;
+        m_pendingTemporalDraws = std::move(state->temporalIdentities);
+        m_pendingTemporalFrame = state->prepared.identity.frameSequence;
         m_pendingTemporalView = state->viewIdentity;
         m_pendingTemporalReceipt = receipt;
         return true;

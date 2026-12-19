@@ -5,7 +5,11 @@
 
 #include "Render/Passes/ShadowPass.h"
 #include "Render/Animation/RenderDeformationFrameResources.h"
+#include "Graph/RenderSetupRecorder.h"
 #include "Passes/MaterialTextureGraphBindings.h"
+#include "Passes/RigidObjectBatch.h"
+#include "Passes/ShadowCasterVisibility.h"
+#include "Passes/ShadowPipelineBatch.h"
 #include "Core/Log.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Material/MaterialSystem.h"
@@ -15,6 +19,7 @@
 #include "Render/Renderer/ViewData.h"
 #include "Resources/RenderResourceResolver.h"
 #include "RHI/RHIRenderPass.h"
+#include "Submission/ResidentShadowStream.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace RVX
 {
@@ -206,6 +212,16 @@ namespace
         return biasState;
     }
 
+    auto MakeShadowPipelineBatch(PipelineCache& cache, const ShadowPassConfig& config,
+                                 RenderGraphBuilder& builder)
+    {
+        return ShadowPipelineBatch(cache, MakeShadowDepthBiasState(config),
+            [&builder](RHIPipeline* pipeline)
+            {
+                return builder.RetainSubmissionResource(Ref<RefCounted>(pipeline));
+            });
+    }
+
     struct FrustumSlice
     {
         std::array<Vec3, 8> corners{};
@@ -382,8 +398,128 @@ namespace
 
 } // namespace
 
+// Borrowed only during setup. All members are validated even when only a
+// group leader needs an owning draw and the corresponding GPU bindings.
+struct ShadowPass::ValidatedCaster
+{
+    const DirectDrawPacket& packet;
+    AABB casterBounds;
+    bool masked;
+    bool skinned;
+};
+
+// Only world-space facts. Never retain a graph, a submission binding, a
+// light-space visibility decision, or an earlier recording's packet ID.
+struct ShadowPass::CasterPreflight
+{
+    struct Row
+    {
+        RenderDrawPacket packet;
+        RenderSubmissionLayout layout;
+        AssetId geometryAssetId;
+        AssetId materialAssetId;
+        uint32 sourcePacketIndex;
+        uint32 sourceOrdinal;
+        AABB bounds;
+    };
+
+    RenderScene frozen;
+    const RenderResourceRegistry* registry = nullptr;
+    uint64 revision = 0;
+    uint32 natureFlags = 0;
+    Vec4 currentWind{};
+    Vec4 previousWind{};
+    std::vector<Row> rows;
+
+    bool Matches(const RenderScene& scene, const RenderResourceRegistry& resources,
+                 const ViewData& view, const DirectDrawPacketBatch& batch) const
+    {
+        if (&scene.GetObjects() != &frozen.GetObjects() || &resources != registry ||
+            resources.GetContentRevision() != revision || rows.size() != batch.packets.size() ||
+            natureFlags != view.natureAttributeFlags || currentWind != view.currentVegetationWind ||
+            previousWind != view.previousVegetationWind)
+            return false;
+
+        for (size_t i = 0; i < rows.size(); ++i)
+        {
+            const auto& row = rows[i];
+            const auto& draw = batch.packets[i];
+            // Eviction can make a mesh unavailable before its revision changes.
+            if (row.packet != draw.packet || row.layout != draw.layout ||
+                row.geometryAssetId != draw.geometryAssetId || row.materialAssetId != draw.materialAssetId ||
+                row.sourcePacketIndex != draw.sourcePacketIndex || row.sourceOrdinal != draw.sourceOrdinal ||
+                !resources.ResolveMesh(draw.packet.geometryKey.mesh))
+                return false;
+        }
+        return true;
+    }
+};
+
 struct ShadowPass::PlannedShadowDraw
 {
+    explicit PlannedShadowDraw(const ValidatedCaster& caster)
+        : packet(caster.packet), casterBounds(caster.casterBounds),
+          masked(caster.masked), skinned(caster.skinned)
+    {
+    }
+
+    // Scoped to one cascade or atlas page. Only submitted casters update the state.
+    struct BindingState
+    {
+        RHIPipeline* pipeline = nullptr;
+        const MaterialBindingResult* material = nullptr;
+        std::array<RHIBuffer*, 8> vertices{};
+        RHIBuffer* indices = nullptr;
+    };
+
+    void Bind(RHICommandContext& ctx, RHIPipeline* selectedPipeline,
+              RHIDescriptorSet* frameSet, BindingState& bound) const
+    {
+        if (bound.pipeline != selectedPipeline)
+        {
+            bound = {};
+            bound.pipeline = selectedPipeline;
+            ctx.SetPipeline(selectedPipeline);
+            ctx.SetDescriptorSet(0, frameSet);
+        }
+
+        // Object offsets and skinning slices belong to the individual draw.
+        ctx.SetDescriptorSet(1, objectBinding.descriptorSet.Get(), objectBinding.dynamicOffsets);
+        if (masked && (!bound.material ||
+                       bound.material->descriptorSet != materialBinding.descriptorSet ||
+                       bound.material->dynamicOffsets != materialBinding.dynamicOffsets))
+        {
+            ctx.SetDescriptorSet(2, materialBinding.descriptorSet, materialBinding.dynamicOffsets);
+            bound.material = &materialBinding;
+        }
+
+        const auto bindVertex = [&](uint32 slot, RHIBuffer* buffer)
+        {
+            if (bound.vertices[slot] != buffer)
+            {
+                ctx.SetVertexBuffer(slot, buffer);
+                bound.vertices[slot] = buffer;
+            }
+        };
+        bindVertex(0, buffers.positionBuffer);
+        if (masked)
+        {
+            bindVertex(2, buffers.uvBuffer);
+            bindVertex(7, packet.packet.pipelineKey.requiresUV1 ? buffers.uv1Buffer : buffers.uvBuffer);
+        }
+        if (buffers.boneIndicesBuffer)
+            bindVertex(4, buffers.boneIndicesBuffer);
+        if (buffers.boneWeightsBuffer)
+            bindVertex(5, buffers.boneWeightsBuffer);
+        if (instanced)
+            bindVertex(6, instanceIndexBuffer.Get());
+        if (bound.indices != buffers.indexBuffer)
+        {
+            ctx.SetIndexBuffer(buffers.indexBuffer, RHIFormat::R32_UINT);
+            bound.indices = buffers.indexBuffer;
+        }
+    }
+
     DirectDrawPacket packet;
     MeshGPUBuffers buffers;
     SubmeshGPUInfo submesh;
@@ -392,6 +528,7 @@ struct ShadowPass::PlannedShadowDraw
     ObjectConstantBinding objectBinding;
     MaterialBindingResult materialBinding;
     RHIBufferRef instanceIndexBuffer;
+    AABB casterBounds;
     uint32 representedPacketCount = 1;
     bool instanced = false;
     bool masked = false;
@@ -404,6 +541,20 @@ ShadowPass::ShadowPass()
 }
 
 ShadowPass::~ShadowPass() = default;
+
+void ShadowPass::SetResourceRegistry(const RenderResourceRegistry* registry)
+{
+    if (m_resourceRegistry != registry)
+        m_casterPreflight.reset();
+    m_resourceRegistry = registry;
+}
+
+void ShadowPass::SetEnabled(bool enabled)
+{
+    if (m_enabled && !enabled)
+        m_casterPreflight.reset();
+    m_enabled = enabled;
+}
 
 void ShadowPass::SetResources(PipelineCache* pipelineCache,
                               MaterialSystem* materialSystem)
@@ -453,6 +604,7 @@ void ShadowPass::AddToGraph(
         std::unique_ptr<ShadowPass> recorder;
         std::shared_ptr<const LocalShadowAtlasPlan> localShadowAtlasPlan;
         std::shared_ptr<LocalShadowPass> localShadowPass;
+        std::vector<RenderResourceHandle> maskedCasterMaterials;
         std::mutex recordingMutex;
         bool contextValid = false;
     };
@@ -475,7 +627,7 @@ void ShadowPass::AddToGraph(
         context.frameSnapshot->view.renderFrameExecutionPlan ==
             &context.frameSnapshot->executionPlan &&
         context.frameSnapshot->view.meshPassPreparation ==
-            &context.frameSnapshot->meshPassPreparation &&
+            &context.frameSnapshot->GetMeshPassPreparation() &&
         context.frameSnapshot->view.renderVisibility ==
             &context.frameSnapshot->visibility &&
         context.frameSnapshot->view.renderFrameExecutionReport ==
@@ -535,6 +687,7 @@ void ShadowPass::AddToGraph(
     if (results != nullptr && !primaryLight.IsShadowEligible() &&
         !localShadowWorkRequested)
     {
+        m_casterPreflight.reset();
         // There is no shadow workload to schedule. Publish the current-frame
         // disabled output directly instead of registering an empty graph node;
         // a culled node must never be confused with a completed feature.
@@ -575,6 +728,7 @@ void ShadowPass::AddToGraph(
          resourceRegistry,
          renderScene,
          directInstanceStreamCache,
+         &casterPreflight = m_casterPreflight,
          results](RenderGraphBuilder& builder,
                   std::shared_ptr<GraphPassData>& data)
         {
@@ -626,27 +780,37 @@ void ShadowPass::AddToGraph(
                 data->execution.deformationResources, data->execution.identity);
             data->recorder->SetConfig(config);
             data->recorder->SetEnabled(requestedEnabled);
-            if (data->execution.frameSnapshot != nullptr)
-            {
-                for (const RenderDrawItem& item :
-                     data->execution.frameSnapshot->maskedDrawItems)
-                {
-                    if (!DeclareMaterialTextureGraphReads(
-                            builder,
-                            resourceRegistry,
-                            item.material,
-                            *results))
-                    {
-                        return;
-                    }
-                }
-            }
+            // Setup runs synchronously. The registered pass owns the cache
+            // between calls, while each graph gets independent planned draws.
+            data->recorder->m_casterPreflight = std::move(casterPreflight);
             data->recorder->Setup(
                 builder,
                 data->execution.view,
                 primaryLight,
-                data->localShadowAtlasPlan.get());
+                data->localShadowAtlasPlan.get(),
+                data->execution.frameSnapshot.get());
+            casterPreflight = std::move(data->recorder->m_casterPreflight);
 
+            // The light frustum includes casters outside the camera. Both
+            // shadow paths bind the planned packet's material, so first use
+            // must follow that same set, including off-screen alpha masks.
+            auto& materials = data->maskedCasterMaterials;
+            for (const PlannedShadowDraw& draw : data->recorder->m_plannedShadowDraws)
+            {
+                const auto material = draw.packet.packet.materialKey.material;
+                if (!draw.masked ||
+                    std::find(materials.begin(), materials.end(), material) != materials.end())
+                {
+                    continue;
+                }
+                materials.push_back(material);
+                if (primaryLight.IsShadowEligible() &&
+                    !DeclareMaterialTextureGraphReads(builder, resourceRegistry, material, *results))
+                {
+                    data->contextValid = false;
+                    return;
+                }
+            }
             results->shadowStats = data->recorder->GetStats();
             results->directionalShadowOutput =
                 MakeDirectionalShadowRecordOutput(
@@ -687,7 +851,7 @@ void ShadowPass::AddToGraph(
         return;
     }
 
-    if (sharedState->recorder == nullptr ||
+    if (!sharedState->contextValid || sharedState->recorder == nullptr ||
         !sharedState->recorder->HasPreparedLocalShadowCasterState())
     {
         results->localShadowOutput = {};
@@ -707,6 +871,17 @@ void ShadowPass::AddToGraph(
         execution.localShadowAtlasPlan->GetIdentityHash();
     localRequest.expectedAtlasGeneration =
         execution.localShadowAtlasPlan->GetAtlasGeneration();
+    localRequest.declareCasterReads =
+        [materials = std::move(sharedState->maskedCasterMaterials), resourceRegistry, results](
+            RenderGraphBuilder& builder, const LocalShadowAtlasPage&)
+    {
+        return std::all_of(materials.begin(), materials.end(),
+            [&](RenderResourceHandle material)
+            {
+                return DeclareMaterialTextureGraphReads(
+                    builder, resourceRegistry, material, *results);
+            });
+    };
     localRequest.recordCasters = [sharedState](
         RHICommandContext& commands,
         const LocalShadowAtlasPage& page,
@@ -880,7 +1055,8 @@ void ShadowPass::Setup(
     RenderGraphBuilder& builder,
     const ViewData& view,
     const PrimaryDirectionalLightRecordInput& primaryLight,
-    const LocalShadowAtlasPlan* localShadowAtlasPlan)
+    const LocalShadowAtlasPlan* localShadowAtlasPlan,
+    const RenderPassFrameSnapshot* snapshot)
 {
     m_stats = {};
     m_shadowMapTextureHandle = {};
@@ -896,7 +1072,6 @@ void ShadowPass::Setup(
     m_directInstanceIndexHandle = {};
     m_currentPaletteReadHandle = {};
     m_previousPaletteReadHandle = {};
-    m_directInstancePlan = {};
     m_directInstanceStream.instanceUploadBytes = 0;
     m_directInstanceStream.indexUploadBytes = 0;
     m_directInstanceStream.instancePatchedRowCount = 0;
@@ -920,7 +1095,7 @@ void ShadowPass::Setup(
     }
 
     if (!PrepareSharedCasterState(
-            builder, view, localShadowRequested))
+            builder, view, localShadowRequested, snapshot))
     {
         RVX_RENDER_ERROR(
             "ShadowPass: shared caster preflight failed; no local or directional shadow attachment will be recorded");
@@ -1014,7 +1189,8 @@ void ShadowPass::Setup(
 bool ShadowPass::PrepareSharedCasterState(
     RenderGraphBuilder& builder,
     const ViewData& view,
-    bool localShadowPipelinesRequired)
+    bool localShadowPipelinesRequired,
+    const RenderPassFrameSnapshot* snapshot)
 {
     const bool sceneHasSkinning = m_renderScene != nullptr &&
         std::any_of(m_renderScene->GetObjects().begin(),
@@ -1053,7 +1229,22 @@ bool ShadowPass::PrepareSharedCasterState(
         }
     }
 
-    if (!PrepareDirectInstanceStream(builder, view))
+    // Both consumers use this recording's exact shadow stream. Camera
+    // visibility must not remove off-screen casters from either path.
+    std::optional<ScopedRenderSetupMeasurement> measurement;
+    measurement.emplace("Shadow.Direct.PacketPreflight");
+    const auto* cached = snapshot ? snapshot->GetFrozenShadowBatch(view) : nullptr;
+    const DirectDrawPacketBatchBuildResult fallback =
+        !cached && view.renderFrameExecutionPlan && view.meshPassPreparation
+            ? BuildDirectDrawPacketBatch(*view.renderFrameExecutionPlan,
+                                         RenderPassKind::Shadow,
+                                         view.meshPassPreparation->shadow,
+                                         nullptr)
+            : DirectDrawPacketBatchBuildResult{};
+
+    const auto& direct = cached ? *cached : fallback;
+    measurement.emplace("Shadow.Direct.InstanceStream");
+    if (!PrepareDirectInstanceStream(builder, view, direct))
     {
         m_directInstancingPreflightFailed = true;
     }
@@ -1061,8 +1252,9 @@ bool ShadowPass::PrepareSharedCasterState(
     // This is the sole caster preflight for both directional and local pages.
     // All pipelines, object constants, material descriptors, and mesh bindings
     // are fixed before either graph pass can execute.
+    measurement.emplace("Shadow.Direct.CasterBindings");
     m_shadowDrawPreflightValid = BuildPlannedShadowDraws(
-        builder, view, localShadowPipelinesRequired);
+        builder, view, direct, localShadowPipelinesRequired);
     return m_shadowDrawPreflightValid;
 }
 
@@ -1211,59 +1403,21 @@ bool ShadowPass::BuildLocalShadowFrameBindings(
     return true;
 }
 
-bool ShadowPass::BuildPlannedShadowDraws(
-    RenderGraphBuilder& builder,
-    const ViewData& view,
-    bool localShadowPipelinesRequired)
+bool ShadowPass::ValidateCasters(const ViewData& view, const DirectDrawPacketBatch& batch,
+                                 std::vector<ValidatedCaster>& casters)
 {
-    m_plannedShadowDraws.clear();
-    m_localShadowPipelinePreflightValid = false;
-    const ShadowDepthBiasState biasState = MakeShadowDepthBiasState(m_config);
-    if (!m_pipelineCache || !m_renderScene || m_resourceRegistry == nullptr)
+    if (m_casterPreflight && m_casterPreflight->Matches(*m_renderScene, *m_resourceRegistry, view, batch))
     {
-        RVX_RENDER_ERROR("ShadowPass: planned draw preflight is missing renderer resources");
-        return false;
-    }
-
-    if (view.renderFrameExecutionPlan == nullptr ||
-        view.meshPassPreparation == nullptr)
-    {
-        RVX_RENDER_ERROR("ShadowPass: planned draw preflight is missing the frame plan or mesh-pass preparation");
-        return false;
-    }
-    const DirectDrawPacketBatchBuildResult direct = BuildDirectDrawPacketBatch(
-        *view.renderFrameExecutionPlan,
-        RenderPassKind::Shadow,
-        view.meshPassPreparation->shadow,
-        nullptr);
-    if (!direct.succeeded)
-    {
-        const MeshPassPacketStream& stream = view.meshPassPreparation->shadow;
-        const RenderPassExecutionPlan* shadowPlan = nullptr;
-        for (const RenderPassExecutionPlan& passPlan :
-             view.renderFrameExecutionPlan->passes)
+        const ScopedRenderSetupMeasurement hit("Shadow.Direct.ReuseCasterPreflight");
+        for (size_t i = 0; i < batch.packets.size(); ++i)
         {
-            if (passPlan.pass == RenderPassKind::Shadow)
-            {
-                shadowPlan = &passPlan;
-                break;
-            }
+            const auto& draw = batch.packets[i];
+            casters.push_back({draw, m_casterPreflight->rows[i].bounds,
+                draw.packet.pipelineKey.materialVariant == MaterialPipelineVariant::Masked, false});
         }
-        RVX_RENDER_ERROR(
-            "ShadowPass: direct shadow packet batch failed validation "
-            "(stream input={}, relevant={}, candidates={}, direct={}, skipped={}, "
-            "plan direct={}, gpu={}, skipped={})",
-            stream.stats.inputPacketCount,
-            stream.stats.relevantPacketCount,
-            stream.stats.gpuCandidatePacketCount,
-            stream.stats.directPacketCount,
-            stream.stats.skippedPacketCount,
-            shadowPlan != nullptr ? shadowPlan->partition.directPacketCount : 0u,
-            shadowPlan != nullptr ? shadowPlan->partition.gpuDrivenPacketCount : 0u,
-            shadowPlan != nullptr ? shadowPlan->partition.skippedPacketCount : 0u);
-        return false;
+        return true;
     }
-
+    m_casterPreflight.reset();
     if (!ValidateRetainedObjectIdentityIndex(*m_renderScene))
     {
         RVX_RENDER_ERROR(
@@ -1271,8 +1425,7 @@ bool ShadowPass::BuildPlannedShadowDraws(
         return false;
     }
 
-    m_plannedShadowDraws.reserve(direct.batch.packets.size());
-    for (const DirectDrawPacket& draw : direct.batch.packets)
+    for (const DirectDrawPacket& draw : batch.packets)
     {
         const RenderDrawPacket& packet = draw.packet;
         const bool masked = packet.pipelineKey.materialVariant ==
@@ -1314,10 +1467,10 @@ bool ShadowPass::BuildPlannedShadowDraws(
             *mesh, RenderMeshBufferSemantic::Position);
         const bool hasIndex = mesh != nullptr && HasMeshBufferSemantic(
             *mesh, RenderMeshBufferSemantic::Index);
-        const bool hasUV = mesh != nullptr && HasMeshBufferSemantic(
-            *mesh, RenderMeshBufferSemantic::UV);
-        const bool hasUV1 = mesh != nullptr && HasMeshBufferSemantic(
-            *mesh, RenderMeshBufferSemantic::UV1);
+        const bool hasUV = masked && mesh != nullptr &&
+            HasMeshBufferSemantic(*mesh, RenderMeshBufferSemantic::UV);
+        const bool hasUV1 = masked && packet.pipelineKey.requiresUV1 && mesh != nullptr &&
+            HasMeshBufferSemantic(*mesh, RenderMeshBufferSemantic::UV1);
         MeshUploadSubmesh syntheticSubmesh;
         const MeshUploadSubmesh* const submesh = mesh != nullptr
             ? ResolveMeshSubmesh(*mesh, packet.geometryKey.submeshIndex,
@@ -1349,17 +1502,128 @@ bool ShadowPass::BuildPlannedShadowDraws(
             return false;
         }
 
-        PlannedShadowDraw planned;
-        planned.packet = draw;
-        planned.masked = masked;
-        planned.skinned = IsSkinnedPacket(packet);
-        m_plannedShadowDraws.emplace_back(std::move(planned));
+        ValidatedCaster caster{draw, {}, masked, IsSkinnedPacket(packet)};
+        if (!caster.skinned && object->meshContentRevision != 0 &&
+            object->meshContentRevision == m_resourceRegistry->GetContentRevision(object->mesh))
+        {
+            // Adjacent rigid submeshes use the same whole-mesh bounds and
+            // current view wind. This local shortcut never crosses objects.
+            if (!casters.empty() && !casters.back().skinned &&
+                casters.back().packet.packet.primitiveData == packet.primitiveData)
+            {
+                caster.casterBounds = casters.back().casterBounds;
+            }
+            else
+            {
+                caster.casterBounds = ShadowCasterVisibility::BuildBounds(
+                    object->bounds, mesh->uploadedPositionBounds, object->worldMatrix, view);
+            }
+        }
+        casters.push_back(caster);
     }
-    ApplyDirectInstancePlan(
-        builder, view, localShadowPipelinesRequired);
 
-    // Materialize the copying mesh view only after the transactional instance
+    // Keep mixed/deforming streams on the full path. Exposed mutable tables
+    // freeze by copying and therefore cannot prove identity on a later frame.
+    if (!casters.empty() && std::none_of(casters.begin(), casters.end(),
+            [](const ValidatedCaster& caster) { return caster.skinned; }))
+    {
+        try
+        {
+            auto cache = std::make_unique<CasterPreflight>();
+            cache->frozen = m_renderScene->CaptureDrawObjects();
+            if (&cache->frozen.GetObjects() != &m_renderScene->GetObjects())
+                return true;
+            cache->registry = m_resourceRegistry;
+            cache->revision = m_resourceRegistry->GetContentRevision();
+            cache->natureFlags = view.natureAttributeFlags;
+            cache->currentWind = view.currentVegetationWind;
+            cache->previousWind = view.previousVegetationWind;
+            cache->rows.reserve(casters.size());
+            for (const auto& caster : casters)
+            {
+                const auto& draw = caster.packet;
+                cache->rows.push_back({draw.packet, draw.layout, draw.geometryAssetId,
+                    draw.materialAssetId, draw.sourcePacketIndex, draw.sourceOrdinal, caster.casterBounds});
+            }
+            m_casterPreflight = std::move(cache);
+        }
+        catch (const std::bad_alloc&)
+        {
+            // A cache allocation failure does not invalidate the current preflight.
+        }
+    }
+    return true;
+}
+
+bool ShadowPass::BuildPlannedShadowDraws(
+    RenderGraphBuilder& builder,
+    const ViewData& view,
+    const DirectDrawPacketBatchBuildResult& direct,
+    bool localShadowPipelinesRequired)
+{
+    m_plannedShadowDraws.clear();
+    m_localShadowPipelinePreflightValid = false;
+    if (!m_pipelineCache || !m_renderScene || m_resourceRegistry == nullptr)
+    {
+        RVX_RENDER_ERROR("ShadowPass: planned draw preflight is missing renderer resources");
+        return false;
+    }
+
+    if (view.renderFrameExecutionPlan == nullptr ||
+        view.meshPassPreparation == nullptr)
+    {
+        RVX_RENDER_ERROR("ShadowPass: planned draw preflight is missing the frame plan or mesh-pass preparation");
+        return false;
+    }
+    if (!direct.succeeded)
+    {
+        const MeshPassPacketStream& stream = view.meshPassPreparation->shadow;
+        const RenderPassExecutionPlan* shadowPlan = nullptr;
+        for (const RenderPassExecutionPlan& passPlan :
+             view.renderFrameExecutionPlan->passes)
+        {
+            if (passPlan.pass == RenderPassKind::Shadow)
+            {
+                shadowPlan = &passPlan;
+                break;
+            }
+        }
+        RVX_RENDER_ERROR(
+            "ShadowPass: direct shadow packet batch failed validation "
+            "(stream input={}, relevant={}, candidates={}, direct={}, skipped={}, "
+            "plan direct={}, gpu={}, skipped={})",
+            stream.stats.inputPacketCount,
+            stream.stats.relevantPacketCount,
+            stream.stats.gpuCandidatePacketCount,
+            stream.stats.directPacketCount,
+            stream.stats.skippedPacketCount,
+            shadowPlan != nullptr ? shadowPlan->partition.directPacketCount : 0u,
+            shadowPlan != nullptr ? shadowPlan->partition.gpuDrivenPacketCount : 0u,
+            shadowPlan != nullptr ? shadowPlan->partition.skippedPacketCount : 0u);
+        return false;
+    }
+
+    std::optional<ScopedRenderSetupMeasurement> phase;
+    phase.emplace("Shadow.Direct.ValidateCasters");
+    std::vector<ValidatedCaster> casters;
+    casters.reserve(direct.batch.packets.size());
+    if (!ValidateCasters(view, direct.batch, casters))
+        return false;
+    phase.emplace("Shadow.Direct.PlanDraws");
+    if (!TryPlanInstancedDraws(builder, view, localShadowPipelinesRequired, casters))
+    {
+        // No group has been committed. Preserve the original packet order
+        // and individual bounds, including on late descriptor failure.
+        m_plannedShadowDraws.reserve(casters.size());
+        for (const auto& caster : casters)
+            m_plannedShadowDraws.emplace_back(caster);
+    }
+    phase.emplace("Shadow.Direct.GeometryAndPipelines");
+    RigidObjectBatch rigidBatch(m_plannedShadowDraws);
+
+    // Resolve the streams and selected submesh only after the transactional instance
     // plan has either compacted the stream or retained every source packet.
+    auto pipelines = MakeShadowPipelineBatch(*m_pipelineCache, m_config, builder);
     for (PlannedShadowDraw& planned : m_plannedShadowDraws)
     {
         const RenderDrawPacket& packet = planned.packet.packet;
@@ -1368,8 +1632,9 @@ bool ShadowPass::BuildPlannedShadowDraws(
         const bool expectedCastsShadow = object != nullptr &&
             packet.pipelineKey.materialPolicyValid && object->castsShadow &&
             MaterialShadowPolicyCasts(packet.pipelineKey.shadowPolicy);
-        MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
-            m_resourceRegistry, packet.geometryKey.mesh);
+        SubmeshGPUInfo submesh;
+        MeshGPUBuffers buffers = ResolveRenderSubmeshBuffers(
+            m_resourceRegistry, packet.geometryKey.mesh, packet.geometryKey.submeshIndex, submesh);
         if (object == nullptr || !expectedCastsShadow ||
             object->mesh != packet.geometryKey.mesh ||
             HasDrawFlag(packet.flags, RenderDrawFlags::CastsShadow) !=
@@ -1381,16 +1646,13 @@ bool ShadowPass::BuildPlannedShadowDraws(
             (planned.masked &&
              (!buffers.uvBuffer || !buffers.hasUVs ||
               (packet.pipelineKey.requiresUV1 &&
-               !buffers.HasTextureCoordinateSet(1)))) ||
-            packet.geometryKey.submeshIndex >= buffers.submeshes.size())
+               !buffers.HasTextureCoordinateSet(1)))))
         {
             RVX_RENDER_ERROR("ShadowPass: direct shadow packet failed final geometry/object materialization");
             m_plannedShadowDraws.clear();
             return false;
         }
 
-        const SubmeshGPUInfo submesh =
-            buffers.submeshes[packet.geometryKey.submeshIndex];
         if (packet.arguments.indexCount != submesh.indexCount ||
             packet.submeshIndex != packet.geometryKey.submeshIndex ||
             packet.arguments.firstIndex != submesh.indexOffset ||
@@ -1404,6 +1666,12 @@ bool ShadowPass::BuildPlannedShadowDraws(
 
         planned.submesh = submesh;
         planned.buffers = std::move(buffers);
+        if (rigidBatch.Includes(planned) && !rigidBatch.Append(*object, view))
+        {
+            RVX_RENDER_ERROR("ShadowPass: failed to stage rigid caster constants");
+            m_plannedShadowDraws.clear();
+            return false;
+        }
         if (planned.instanced)
         {
             if (planned.pipeline == nullptr)
@@ -1415,24 +1683,11 @@ bool ShadowPass::BuildPlannedShadowDraws(
             continue;
         }
 
-        const DefaultLitDirectVertexInputMode inputMode =
-            packet.pipelineKey.skinned
-                ? DefaultLitDirectVertexInputMode::Skinned
-                : DefaultLitDirectVertexInputMode::Rigid;
-        planned.pipeline = planned.masked
-            ? m_pipelineCache->GetMaskedShadowDepthPipeline(
-                  biasState,
-                  inputMode,
-                  packet.pipelineKey.cullMode,
-                  packet.pipelineKey.reverseWinding)
-            : m_pipelineCache->GetShadowDepthPipeline(
-                  biasState,
-                  inputMode,
-                  packet.pipelineKey.cullMode,
-                  packet.pipelineKey.reverseWinding);
-        if (planned.pipeline == nullptr ||
-            !builder.RetainSubmissionResource(
-                Ref<RefCounted>(planned.pipeline)))
+        const auto path = packet.pipelineKey.skinned
+            ? ShadowVertexPath::Skinned : ShadowVertexPath::Rigid;
+        planned.pipeline = pipelines.Resolve(ShadowDepthPipelineUsage::Directional, path,
+            planned.masked, packet.pipelineKey.cullMode, packet.pipelineKey.reverseWinding);
+        if (planned.pipeline == nullptr)
         {
             RVX_RENDER_ERROR("ShadowPass: direct shadow packet has no compatible rigid/skinned pipeline");
             m_plannedShadowDraws.clear();
@@ -1440,26 +1695,13 @@ bool ShadowPass::BuildPlannedShadowDraws(
         }
         if (localShadowPipelinesRequired)
         {
-            planned.localShadowPipeline = planned.masked
-                ? m_pipelineCache->GetMaskedLocalShadowDepthPipeline(
-                      biasState,
-                      inputMode,
-                      packet.pipelineKey.cullMode,
-                      packet.pipelineKey.reverseWinding)
-                : m_pipelineCache->GetLocalShadowDepthPipeline(
-                      biasState,
-                      inputMode,
-                      packet.pipelineKey.cullMode,
-                      packet.pipelineKey.reverseWinding);
-            if (planned.localShadowPipeline != nullptr &&
-                !builder.RetainSubmissionResource(
-                    Ref<RefCounted>(planned.localShadowPipeline)))
-            {
-                planned.localShadowPipeline = nullptr;
-            }
+            planned.localShadowPipeline = pipelines.Resolve(ShadowDepthPipelineUsage::LocalForwardZ,
+                path, planned.masked, packet.pipelineKey.cullMode, packet.pipelineKey.reverseWinding);
         }
     }
 
+    phase.emplace("Shadow.Direct.MaterialAndObjects");
+    std::optional<MaterialSystem::BindingBatch> materialBindings;
     for (PlannedShadowDraw& planned : m_plannedShadowDraws)
     {
         if (planned.instanced)
@@ -1477,10 +1719,13 @@ bool ShadowPass::BuildPlannedShadowDraws(
                 m_plannedShadowDraws.clear();
                 return false;
             }
+            if (!materialBindings)
+            {
+                materialBindings.emplace(*m_materialSystem);
+            }
             MaterialBindingOptions options;
             options.allowNormalMap = false;
-            planned.materialBinding = m_materialSystem->PrepareMaterialBinding(
-                packet.materialKey.material, nullptr, options);
+            planned.materialBinding = materialBindings->Prepare(packet.materialKey.material, options);
             if (!planned.materialBinding.IsDrawable() ||
                 !builder.RetainSubmissionResource(
                     Ref<RefCounted>(planned.materialBinding.constantBuffer)) ||
@@ -1493,6 +1738,8 @@ bool ShadowPass::BuildPlannedShadowDraws(
                 return false;
             }
         }
+        if (rigidBatch.Includes(planned))
+            continue;
         const RenderObject* const object = ResolveUniqueObject(
             *m_renderScene, packet.objectId, packet.primitiveData);
         SkinningPaletteBufferBinding skinningBuffers;
@@ -1527,6 +1774,13 @@ bool ShadowPass::BuildPlannedShadowDraws(
             return false;
         }
     }
+    if (!rigidBatch.Publish(*m_pipelineCache, view.previousJitteredViewProjectionMatrix,
+                            builder, m_plannedShadowDraws))
+    {
+        RVX_RENDER_ERROR("ShadowPass: rigid caster upload or retention failed preflight");
+        m_plannedShadowDraws.clear();
+        return false;
+    }
     if (localShadowPipelinesRequired)
     {
         m_localShadowPipelinePreflightValid = std::all_of(
@@ -1546,7 +1800,8 @@ bool ShadowPass::BuildPlannedShadowDraws(
 }
 
 bool ShadowPass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
-                                             const ViewData& view)
+                                             const ViewData& view,
+                                             const DirectDrawPacketBatchBuildResult& direct)
 {
     if (view.instancingMode == RenderInstancingMode::Disabled)
     {
@@ -1560,40 +1815,31 @@ bool ShadowPass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
     {
         return false;
     }
-    m_directInstancePlan = view.instanceBatchPlans->shadow;
-    if (m_directInstancePlan.instancedBatchCount == 0)
+    const auto& plan = view.instanceBatchPlans->shadow;
+    if (plan.instancedBatchCount == 0)
     {
         return true;
     }
-    const DirectDrawPacketBatchBuildResult direct = BuildDirectDrawPacketBatch(
-        *view.renderFrameExecutionPlan,
-        RenderPassKind::Shadow,
-        view.meshPassPreparation->shadow,
-        nullptr);
-    std::vector<GPUInstanceData> instances;
-    std::vector<RasterInstanceStreamKey> instanceKeys;
-    std::vector<RasterInstanceStreamBatch> instanceBatches;
-    if (!direct.succeeded ||
-        !BuildRasterInstanceData(m_directInstancePlan,
-                                 direct.batch,
-                                 *m_renderScene,
-                                 instances,
-                                 instanceKeys,
-                                 instanceBatches))
-    {
-        return false;
-    }
     IRHIDevice* device = m_pipelineCache->GetDevice();
-    if (device == nullptr ||
-        m_directInstanceStreamCache == nullptr ||
-        !CreateRasterInstanceStream(*device,
-                                    instances,
-                                    instanceKeys,
-                                    instanceBatches,
-                                    "ShadowDirectInstancing",
-                                    *m_directInstanceStreamCache,
-                                    m_directInstanceStream) ||
-        !builder.RetainSubmissionResource(
+    if (!direct.succeeded || device == nullptr || m_directInstanceStreamCache == nullptr)
+        return false;
+
+    if (!TryReuseResidentShadowStream(*device, plan, direct.batch, *m_renderScene,
+                                      *m_directInstanceStreamCache, m_directInstanceStream))
+    {
+        std::vector<GPUInstanceData> instances;
+        std::vector<RasterInstanceStreamKey> instanceKeys;
+        std::vector<RasterInstanceStreamBatch> instanceBatches;
+        if (!BuildRasterInstanceData(plan, direct.batch, *m_renderScene,
+                                     instances, instanceKeys, instanceBatches) ||
+            !CreateRasterInstanceStream(*device, instances, instanceKeys, instanceBatches,
+                                        "ShadowDirectInstancing", *m_directInstanceStreamCache,
+                                        m_directInstanceStream))
+        {
+            return false;
+        }
+    }
+    if (!builder.RetainSubmissionResource(
             Ref<RefCounted>(m_directInstanceStream.instances)) ||
         !builder.RetainSubmissionResource(
             Ref<RefCounted>(m_directInstanceStream.instanceIndices)))
@@ -1640,41 +1886,40 @@ bool ShadowPass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
     return true;
 }
 
-void ShadowPass::ApplyDirectInstancePlan(
-    RenderGraphBuilder& builder,
-    const ViewData& view,
-    bool localShadowPipelinesRequired)
+bool ShadowPass::TryPlanInstancedDraws(
+    RenderGraphBuilder& builder, const ViewData& view,
+    bool localShadowPipelinesRequired, std::span<const ValidatedCaster> casters)
 {
     if (view.instancingMode == RenderInstancingMode::Disabled ||
-        m_directInstancePlan.instancedBatchCount == 0)
+        !view.instanceBatchPlans || !view.instanceBatchPlans->shadowValid)
+        return false;
+    const auto& plan = view.instanceBatchPlans->shadow;
+    if (plan.instancedBatchCount == 0)
+        return false;
+    const auto fallback = [this, &plan]()
     {
-        return;
-    }
-    const auto fallback = [this]()
-    {
-        m_stats.instancingFallbackBatchCount +=
-            m_directInstancePlan.instancedBatchCount;
+        m_stats.instancingFallbackBatchCount += plan.instancedBatchCount;
+        return false;
     };
     if (m_directInstancingPreflightFailed ||
         !m_directInstanceStream.IsValid() ||
-        m_directInstancePlan.pass != RenderPassKind::Shadow ||
-        m_directInstancePlan.executedPacketCount !=
-            m_plannedShadowDraws.size() ||
-        m_directInstancePlan.submittedInstanceCount !=
-            m_plannedShadowDraws.size() ||
-        m_directInstancePlan.submittedDrawCount !=
-            m_directInstancePlan.batches.size() ||
+        plan.pass != RenderPassKind::Shadow ||
+        plan.executedPacketCount !=
+            casters.size() ||
+        plan.submittedInstanceCount !=
+            casters.size() ||
+        plan.submittedDrawCount !=
+            plan.batches.size() ||
         m_directInstanceStream.batchBindings.size() !=
-            m_directInstancePlan.instancedBatchCount)
+            plan.instancedBatchCount)
     {
-        fallback();
-        return;
+        return fallback();
     }
 
-    std::vector<bool> consumed(m_plannedShadowDraws.size(), false);
+    std::vector<bool> consumed(casters.size(), false);
     uint32 instancedBatchCount = 0;
     size_t batchBindingIndex = 0;
-    for (const RenderInstanceBatch& batch : m_directInstancePlan.batches)
+    for (const RenderInstanceBatch& batch : plan.batches)
     {
         if (batch.members.empty() ||
             batch.members.size() > std::numeric_limits<uint32>::max() ||
@@ -1683,28 +1928,25 @@ void ShadowPass::ApplyDirectInstancePlan(
               batch.reason != RenderInstanceBatchReason::None)) ||
             (!batch.instanced && batch.members.size() != 1))
         {
-            fallback();
-            return;
+            return fallback();
         }
 
         for (const RenderInstanceBatchMember& member : batch.members)
         {
-            if (member.directPacketIndex >= m_plannedShadowDraws.size() ||
+            if (member.directPacketIndex >= casters.size() ||
                 consumed[member.directPacketIndex])
             {
-                fallback();
-                return;
+                return fallback();
             }
 
-            const PlannedShadowDraw& planned =
-                m_plannedShadowDraws[member.directPacketIndex];
+            const ValidatedCaster& planned =
+                casters[member.directPacketIndex];
             if (member.packetId != planned.packet.packetId ||
                 (batch.instanced && planned.masked) ||
                 MakeRenderInstanceBatchKey(planned.packet.packet,
                                            planned.packet.layout) != batch.key)
             {
-                fallback();
-                return;
+                return fallback();
             }
             consumed[member.directPacketIndex] = true;
         }
@@ -1715,8 +1957,7 @@ void ShadowPass::ApplyDirectInstancePlan(
         }
         if (batchBindingIndex >= m_directInstanceStream.batchBindings.size())
         {
-            fallback();
-            return;
+            return fallback();
         }
         const RasterInstanceStreamBatchBinding& streamBinding =
             m_directInstanceStream.batchBindings[batchBindingIndex++];
@@ -1724,30 +1965,27 @@ void ShadowPass::ApplyDirectInstancePlan(
             streamBinding.firstInstance != batch.firstInstance ||
             streamBinding.instanceCount != batch.members.size())
         {
-            fallback();
-            return;
+            return fallback();
         }
         ++instancedBatchCount;
     }
     if (!std::all_of(consumed.begin(), consumed.end(),
                      [](bool value) { return value; }) ||
-        instancedBatchCount != m_directInstancePlan.instancedBatchCount ||
+        instancedBatchCount != plan.instancedBatchCount ||
         batchBindingIndex != m_directInstanceStream.batchBindings.size())
     {
-        fallback();
-        return;
+        return fallback();
     }
 
     struct InstancedBinding
     {
-        uint32 leaderIndex = 0;
         RHIPipeline* pipeline = nullptr;
         RHIPipeline* localShadowPipeline = nullptr;
-        ObjectConstantBinding objectBinding;
     };
     std::vector<InstancedBinding> bindings;
     bindings.reserve(instancedBatchCount);
-    for (const RenderInstanceBatch& batch : m_directInstancePlan.batches)
+    auto pipelines = MakeShadowPipelineBatch(*m_pipelineCache, m_config, builder);
+    for (const RenderInstanceBatch& batch : plan.batches)
     {
         if (!batch.instanced)
         {
@@ -1755,83 +1993,66 @@ void ShadowPass::ApplyDirectInstancePlan(
         }
 
         const uint32 leaderIndex = batch.members.front().directPacketIndex;
-        const PlannedShadowDraw& leader = m_plannedShadowDraws[leaderIndex];
-        RHIPipeline* const instancedPipeline =
-            m_pipelineCache->GetInstancedShadowDepthPipeline(
-                MakeShadowDepthBiasState(m_config),
-                leader.packet.packet.pipelineKey.cullMode,
-                leader.packet.packet.pipelineKey.reverseWinding);
-        RHIPipeline* localShadowPipeline = localShadowPipelinesRequired
-            ? m_pipelineCache->GetInstancedLocalShadowDepthPipeline(
-                  MakeShadowDepthBiasState(m_config),
-                  leader.packet.packet.pipelineKey.cullMode,
-                  leader.packet.packet.pipelineKey.reverseWinding)
+        const ValidatedCaster& leader = casters[leaderIndex];
+        const auto& key = leader.packet.packet.pipelineKey;
+        if (leader.masked || key.skinned)
+        {
+            return fallback();
+        }
+        RHIPipeline* const instancedPipeline = pipelines.Resolve(
+            ShadowDepthPipelineUsage::Directional, ShadowVertexPath::Instanced,
+            false, key.cullMode, key.reverseWinding);
+        if (!instancedPipeline)
+        {
+            return fallback();
+        }
+        RHIPipeline* const localShadowPipeline = localShadowPipelinesRequired
+            ? pipelines.Resolve(ShadowDepthPipelineUsage::LocalForwardZ,
+                ShadowVertexPath::Instanced, false, key.cullMode, key.reverseWinding)
             : nullptr;
-        ObjectConstantBinding binding;
-        if (instancedPipeline == nullptr ||
-            leader.masked ||
-            leader.packet.packet.pipelineKey.skinned ||
-            !m_pipelineCache->CreateObjectConstantBinding(
-                Mat4Identity(),
-                Mat4Identity(),
-                Mat4Identity(),
-                view.previousJitteredViewProjectionMatrix,
-                false,
-                true,
-                {},
-                {},
-                m_directInstanceStream.instances.Get(),
-                binding) ||
-            !builder.RetainSubmissionResource(
-                Ref<RefCounted>(binding.constantBuffer)) ||
-            !builder.RetainSubmissionResource(
-                Ref<RefCounted>(binding.instanceBuffer)) ||
-            !builder.RetainSubmissionResource(
-                Ref<RefCounted>(binding.descriptorSet)))
-        {
-            fallback();
-            return;
-        }
-        if (!builder.RetainSubmissionResource(
-                Ref<RefCounted>(instancedPipeline)))
-        {
-            fallback();
-            return;
-        }
-        if (localShadowPipeline != nullptr &&
-            !builder.RetainSubmissionResource(
-                Ref<RefCounted>(localShadowPipeline)))
-        {
-            localShadowPipeline = nullptr;
-        }
-        bindings.push_back(
-            {leaderIndex,
-             instancedPipeline,
-             localShadowPipeline,
-             std::move(binding)});
+        bindings.push_back({instancedPipeline, localShadowPipeline});
+    }
+
+    // The light view is in set 0. All rigid groups in this recording use
+    // the same set 1 and select their physical rows through vertex slot 6.
+    ObjectConstantBinding sharedObject;
+    if (!m_pipelineCache->CreateObjectConstantBinding(
+            Mat4Identity(), Mat4Identity(), Mat4Identity(),
+            view.previousJitteredViewProjectionMatrix, false, true, {}, {},
+            m_directInstanceStream.instances.Get(), sharedObject) ||
+        !builder.RetainSubmissionResource(Ref<RefCounted>(sharedObject.constantBuffer)) ||
+        !builder.RetainSubmissionResource(Ref<RefCounted>(sharedObject.instanceBuffer)) ||
+        !builder.RetainSubmissionResource(Ref<RefCounted>(sharedObject.descriptorSet)))
+    {
+        return fallback();
     }
 
     std::vector<PlannedShadowDraw> batched;
-    batched.reserve(m_directInstancePlan.batches.size());
+    batched.reserve(plan.batches.size());
     size_t bindingIndex = 0;
     size_t committedBatchBindingIndex = 0;
-    for (const RenderInstanceBatch& batch : m_directInstancePlan.batches)
+    for (const RenderInstanceBatch& batch : plan.batches)
     {
         const uint32 leaderIndex = batch.members.front().directPacketIndex;
         if (!batch.instanced)
         {
-            batched.push_back(std::move(m_plannedShadowDraws[leaderIndex]));
+            batched.emplace_back(casters[leaderIndex]);
             continue;
         }
 
-        PlannedShadowDraw leader =
-            std::move(m_plannedShadowDraws[leaderIndex]);
+        auto& leader = batched.emplace_back(casters[leaderIndex]);
+        for (size_t index = 1; index < batch.members.size(); ++index)
+        {
+            const auto memberIndex = batch.members[index].directPacketIndex;
+            ShadowCasterVisibility::IncludeMember(
+                leader.casterBounds, casters[memberIndex].casterBounds);
+        }
         const RasterInstanceStreamBatchBinding& streamBinding =
             m_directInstanceStream.batchBindings[committedBatchBindingIndex++];
         leader.pipeline = bindings[bindingIndex].pipeline;
         leader.localShadowPipeline =
             bindings[bindingIndex].localShadowPipeline;
-        leader.objectBinding = std::move(bindings[bindingIndex].objectBinding);
+        leader.objectBinding = sharedObject;
         leader.instanceIndexBuffer = m_directInstanceStream.instanceIndices;
         leader.packet.packet.arguments.instanceCount =
             static_cast<uint32>(batch.members.size());
@@ -1839,10 +2060,10 @@ void ShadowPass::ApplyDirectInstancePlan(
         leader.representedPacketCount =
             static_cast<uint32>(batch.members.size());
         leader.instanced = true;
-        batched.push_back(std::move(leader));
         ++bindingIndex;
     }
     m_plannedShadowDraws = std::move(batched);
+    return true;
 }
 
 void ShadowPass::Execute(
@@ -1969,50 +2190,14 @@ void ShadowPass::RenderCascade(
         m_cascadeFrameBindings->frameDescriptorSets[cascadeIndex].Get();
 
     // All page constants/descriptors were preflighted during graph setup.
+    const ShadowCasterVisibility::SidePlanes sides(m_cascades[cascadeIndex].viewProjection);
+    PlannedShadowDraw::BindingState bound;
     for (const PlannedShadowDraw& planned : m_plannedShadowDraws)
     {
+        if (sides.Excludes(planned.casterBounds))
+            continue;
         m_stats.shadowCasterCount += planned.representedPacketCount;
-        ctx.SetPipeline(planned.pipeline);
-        if (frameSet)
-        {
-            ctx.SetDescriptorSet(0, frameSet);
-        }
-        ctx.SetDescriptorSet(1,
-                             planned.objectBinding.descriptorSet.Get(),
-                             planned.objectBinding.dynamicOffsets);
-        if (planned.masked)
-        {
-            ctx.SetDescriptorSet(
-                2,
-                planned.materialBinding.descriptorSet,
-                planned.materialBinding.dynamicOffsets);
-        }
-
-        // Bind vertex buffers
-        ctx.SetVertexBuffer(0, planned.buffers.positionBuffer);
-        if (planned.masked)
-        {
-            ctx.SetVertexBuffer(2, planned.buffers.uvBuffer);
-            ctx.SetVertexBuffer(
-                7,
-                planned.packet.packet.pipelineKey.requiresUV1
-                    ? planned.buffers.uv1Buffer
-                    : planned.buffers.uvBuffer);
-        }
-        if (planned.buffers.boneIndicesBuffer)
-        {
-            ctx.SetVertexBuffer(4, planned.buffers.boneIndicesBuffer);
-        }
-        if (planned.buffers.boneWeightsBuffer)
-        {
-            ctx.SetVertexBuffer(5, planned.buffers.boneWeightsBuffer);
-        }
-        if (planned.instanced)
-        {
-            ctx.SetVertexBuffer(6, planned.instanceIndexBuffer.Get());
-        }
-        ctx.SetIndexBuffer(planned.buffers.indexBuffer, RHIFormat::R32_UINT);
-
+        planned.Bind(ctx, planned.pipeline, frameSet, bound);
         const RenderDrawArguments& arguments = planned.packet.packet.arguments;
         ctx.DrawIndexed(arguments.indexCount,
                         arguments.instanceCount,
@@ -2093,6 +2278,8 @@ bool ShadowPass::RecordLocalShadowPage(
 
     RHIDescriptorSet* const frameSet =
         m_localShadowFrameBindings->frameDescriptorSets[bindingIndex].Get();
+    const ShadowCasterVisibility::SidePlanes sides(page.viewProjection);
+    PlannedShadowDraw::BindingState bound;
     for (const PlannedShadowDraw& planned : m_plannedShadowDraws)
     {
         if (planned.localShadowPipeline == nullptr ||
@@ -2108,46 +2295,15 @@ bool ShadowPass::RecordLocalShadowPage(
             return false;
         }
 
-        ctx.SetPipeline(planned.localShadowPipeline);
-        ctx.SetDescriptorSet(0, frameSet);
-        ctx.SetDescriptorSet(1,
-                             planned.objectBinding.descriptorSet.Get(),
-                             planned.objectBinding.dynamicOffsets);
-        if (planned.masked)
+        if (sides.Excludes(planned.casterBounds))
+            continue;
+        if (planned.instanced && !planned.instanceIndexBuffer)
         {
-            ctx.SetDescriptorSet(2,
-                                 planned.materialBinding.descriptorSet,
-                                 planned.materialBinding.dynamicOffsets);
+            outDiagnostic =
+                "Local shadow page has no immutable instancing index stream";
+            return false;
         }
-        ctx.SetVertexBuffer(0, planned.buffers.positionBuffer);
-        if (planned.masked)
-        {
-            ctx.SetVertexBuffer(2, planned.buffers.uvBuffer);
-            ctx.SetVertexBuffer(
-                7,
-                planned.packet.packet.pipelineKey.requiresUV1
-                    ? planned.buffers.uv1Buffer
-                    : planned.buffers.uvBuffer);
-        }
-        if (planned.buffers.boneIndicesBuffer)
-        {
-            ctx.SetVertexBuffer(4, planned.buffers.boneIndicesBuffer);
-        }
-        if (planned.buffers.boneWeightsBuffer)
-        {
-            ctx.SetVertexBuffer(5, planned.buffers.boneWeightsBuffer);
-        }
-        if (planned.instanced)
-        {
-            if (!planned.instanceIndexBuffer)
-            {
-                outDiagnostic =
-                    "Local shadow page has no immutable instancing index stream";
-                return false;
-            }
-            ctx.SetVertexBuffer(6, planned.instanceIndexBuffer.Get());
-        }
-        ctx.SetIndexBuffer(planned.buffers.indexBuffer, RHIFormat::R32_UINT);
+        planned.Bind(ctx, planned.localShadowPipeline, frameSet, bound);
         const RenderDrawArguments& arguments = planned.packet.packet.arguments;
         ctx.DrawIndexed(arguments.indexCount,
                         arguments.instanceCount,

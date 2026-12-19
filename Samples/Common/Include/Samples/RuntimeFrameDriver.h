@@ -9,13 +9,19 @@
 #include "Render/RenderDiagnostics.h"
 
 #include <chrono>
+#include <optional>
 
 namespace RVX
 {
     class Engine;
+    class IFramePublicationGate;
     class RenderSubsystem;
     struct EngineRenderRuntimeDiagnostics;
     struct RuntimeFrameDriverTestAccess;
+    namespace HAL
+    {
+        struct NativeSurfaceDesc;
+    }
 
     enum class RuntimeFrameWaitCode : uint8
     {
@@ -24,7 +30,10 @@ namespace RVX
         RuntimeFailed = 2,
         TickBudgetExceeded = 3,
         TimedOut = 4,
-        CaptureFailed = 5
+        CaptureFailed = 5,
+        TargetPresentationSkipped = 6,
+        TargetPresentationSuperseded = 7,
+        SurfaceSuspended = 8
     };
 
     struct RuntimeFrameWaitRequest
@@ -44,6 +53,17 @@ namespace RVX
          * ledger can converge without replacement frames.
          */
         bool pumpRenderProgressOnly = false;
+        /** Bind presentation and capture to minimumPresentedSequence. */
+        bool requireExactPresentation = false;
+        /** A loader may wait for a native surface before the fixed sequence
+         * starts. The existing deadline still bounds this wait. */
+        bool allowSurfaceWaitDuringLoading = false;
+
+        [[nodiscard]] bool CanAwaitLoadingSurface() const noexcept
+        {
+            return allowSurfaceWaitDuringLoading && requireExactPresentation &&
+                   advanceEngine && !pumpRenderProgressOnly && captureRequestId == 0;
+        }
     };
 
     struct RuntimeFrameWaitResult
@@ -66,6 +86,7 @@ namespace RVX
         RuntimeFrameDriver(Engine& engine, RenderSubsystem& render) noexcept;
 
         [[nodiscard]] RenderDiagnosticsSnapshot TickOnce(float32 deltaTime);
+        [[nodiscard]] RenderDiagnosticsSnapshot TickOnce(float32 deltaTime, IFramePublicationGate* gate);
         /** @brief Restart the deterministic sample effect clock at zero. */
         void ResetFixedTime() noexcept;
         /** @brief Current deterministic sample effect time in seconds. */
@@ -73,6 +94,7 @@ namespace RVX
         {
             return m_fixedElapsedTimeSeconds;
         }
+        /** @brief Wake Render and wait briefly for an owner diagnostics update. */
         [[nodiscard]] RenderDiagnosticsSnapshot PumpRenderProgressOnce();
         [[nodiscard]] RuntimeFrameWaitResult WaitFor(
             const RuntimeFrameWaitRequest& request);
@@ -93,6 +115,15 @@ namespace RVX
         [[nodiscard]] static bool HasReached(
             const RuntimeFrameWaitRequest& request,
             const RenderDiagnosticsSnapshot& diagnostics) noexcept;
+        [[nodiscard]] static std::optional<RuntimeFrameWaitCode>
+        ResolveWaitOutcome(
+            const RuntimeFrameWaitRequest& request,
+            const RenderDiagnosticsSnapshot& diagnostics) noexcept;
+        [[nodiscard]] static bool IsPublicationBlockedBySuspendedSurface(
+            const RuntimeFrameWaitRequest& request,
+            const RenderDiagnosticsSnapshot& diagnostics,
+            const EngineRenderRuntimeDiagnostics& engineDiagnostics,
+            const HAL::NativeSurfaceDesc& observedSurface) noexcept;
 
         friend struct RuntimeFrameDriverTestAccess;
 

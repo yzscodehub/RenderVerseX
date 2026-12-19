@@ -26,12 +26,18 @@
 #include "Include/Exposure.hlsli"
 #include "Include/GPUInstanceData.hlsli"
 #include "Include/Lighting.hlsli"
+#include "Include/LayeredIndirectSpecular.hlsli"
+#include "Include/NormalMapEncoding.hlsli"
 #include "Include/SurfaceMaterial.hlsli"
 #include "Include/ToonLighting.hlsli"
 #include "GPUDriven/GPUSceneRaster.hlsli"
 #include "Translucency/WeightedBlendedOIT.hlsli"
 #include "Translucency/TransmissionProjection.hlsli"
 #include "Translucency/TransmissionFootprint.hlsli"
+#include "Include/SpecularAntialiasing.hlsli"
+#include "Include/NatureWind.hlsli"
+#include "Include/LeafLighting.hlsli"
+#include "Include/FroxelDepth.hlsli"
 
 // =============================================================================
 // Constant Buffers
@@ -49,11 +55,15 @@ cbuffer ViewConstants : register(b0, space0)
     float4 CameraForwardAndShadowCascadeCount; // xyz: camera forward, w: active cascade count
     float4x4 DirectionalShadowViewProjections[4];
     float4 DirectionalShadowParams; // x: enabled, y: depth bias, z: strength, w: UV-space PCF filter step
-    float4 DirectionalShadowReceiverParams; // x: receiver normal bias in world units
+    float4 DirectionalShadowReceiverParams; // x: world normal bias, y: PCSS angle, z: specular AA, w: shadow texel size
     float4 DirectionalShadowCascadeSplits; // absolute camera-forward split distances
     float4 DirectionalShadowCascadeFadeDistances; // absolute fade widths before split boundaries
     float4 RayTracedShadowParams; // x: enabled, y: screen-space filter radius in pixels, z: composition mode
     float4 OpaqueSceneColorUVTransform; // xy: raster-to-stable color UV; depth remains raster aligned
+    float4 CurrentVegetationWind;
+    float4 PreviousUnusedVegetationWind;
+    float4x4 PreviousUnusedVegetationViewProjection;
+    float4 FroxelDepthRange;
 };
 
 #if !defined(RVX_GPU_SCENE_RASTER)
@@ -258,8 +268,10 @@ PSInput VSMainRigid(RigidDirectVSInput input)
 {
     PSInput output;
 
-    const float4 worldPos = RVXTransformRigidAffinePosition(
+    float4 worldPos = RVXTransformRigidAffinePosition(
         World[0], World[1], World[2], input.Position);
+    worldPos.xyz += RVXVegetationWindOffset(
+        input.Position, input.TexCoord1, CurrentVegetationWind);
     output.WorldPos = worldPos.xyz;
     output.Position = mul(ViewProjection, worldPos);
     output.WorldNormal = normalize(mul((float3x3)NormalMatrix, input.Normal));
@@ -843,8 +855,12 @@ struct GBufferOutput
 
 float3 RVXApplyVolumetricSurfaceExtinction(
     float4 pixelPosition,
+    float3 worldPosition,
     float3 surfaceRadiance)
 {
+    if (FroxelDepthRange.y <= FroxelDepthRange.x)
+        return surfaceRadiance;
+
     uint froxelWidth = 0u;
     uint froxelHeight = 0u;
     uint froxelDepth = 0u;
@@ -857,12 +873,12 @@ float3 RVXApplyVolumetricSurfaceExtinction(
 
     const float2 viewportExtent = max(ClusterScreenParams.xy, 1.0f.xx);
     const float2 screenUV = saturate(pixelPosition.xy / viewportExtent);
-    const float canonicalDepth = ReverseZ > 0.5f
-        ? 1.0f - saturate(pixelPosition.z)
-        : saturate(pixelPosition.z);
+    const float viewDepth = dot(worldPosition - CameraPosition,
+                                CameraForwardAndShadowCascadeCount.xyz);
+    const float slice = RVXFroxelLogSlice(viewDepth, FroxelDepthRange.xy, froxelDepth);
     const float4 integrated = FroxelVolumetricLightingTexture.SampleLevel(
         IBLLinearClampSampler,
-        float3(screenUV, canonicalDepth),
+        float3(screenUV, slice),
         0.0f);
     // The opaque scene below a late surface already contains the volume's
     // in-scattering. Only attenuate this surface's own radiance here; adding
@@ -883,6 +899,8 @@ float2 EncodeGBufferOctNormal(float3 normal)
     return encoded * 0.5f + 0.5f;
 }
 
+#include "Include/LandscapeMaterial.hlsli"
+
 // Texture/material evaluation is deliberately shared by every opaque export
 // path. This keeps Forward+ surface-data, Deferred GBuffer and ordinary
 // Forward HDR shading on the same UV, alpha, normal-map and double-sided ABI.
@@ -900,6 +918,8 @@ struct ResolvedForwardSurfaceData
     float clearcoatFactor;
     float clearcoatRoughness;
     float3 clearcoatNormal;
+    float clearcoatNormalVariance;
+    bool thinLeaf;
 };
 
 ResolvedForwardSurfaceData ResolveForwardSurfaceData(
@@ -908,6 +928,8 @@ ResolvedForwardSurfaceData ResolveForwardSurfaceData(
 {
     ResolvedForwardSurfaceData surface;
     surface.material = ResolveMaterialParameters(input.MaterialParameterSlot);
+    surface.thinLeaf = RVXHasFoliageSurface(input.TexCoord1, CurrentVegetationWind) &&
+        surface.material.AlphaMode == MATERIAL_ALPHA_MASK && surface.material.DoubleSided != 0;
     const float2 baseColorUV = RVXResolveMaterialUV(
         surface.material,
         MATERIAL_TEXTURE_SLOT_BASE_COLOR,
@@ -1031,6 +1053,7 @@ ResolvedForwardSurfaceData ResolveForwardSurfaceData(
             input.WorldPos,
             surface.normal,
             doubleSidedTangent,
+            (uint)surface.material.NormalUVRotationSet.w,
             surface.material.NormalScale);
     }
     // KHR_materials_clearcoat owns an independent normal layer. Start both
@@ -1050,7 +1073,32 @@ ResolvedForwardSurfaceData ResolveForwardSurfaceData(
             input.WorldPos,
             doubleSidedGeometricNormal,
             doubleSidedTangent,
+            (uint)surface.material.ClearcoatNormalUVRotationSet.w,
             surface.material.ClearcoatParams.z);
+    }
+
+    const uint terrainMaps = MATERIAL_TEXTURE_BASE_COLOR | MATERIAL_TEXTURE_NORMAL |
+                             MATERIAL_TEXTURE_METALLIC_ROUGHNESS;
+    [branch] if (RVXHasLandscapeSurface(input.TexCoord1, CurrentVegetationWind) &&
+                 (surface.material.TextureFlags & terrainMaps) == terrainMaps &&
+                 surface.material.AlphaMode == MATERIAL_ALPHA_OPAQUE)
+    {
+        RVXResolveLandscape(input.WorldPos, doubleSidedGeometricNormal, input.TexCoord1.y,
+            (uint)surface.material.NormalUVRotationSet.w, surface.baseColor.rgb, surface.normal,
+            surface.roughness, surface.occlusion);
+        surface.metallic = 0.0;
+    }
+    surface.clearcoatNormalVariance = 0.0f;
+    [branch]
+    if (DirectionalShadowReceiverParams.z > 0.5f)
+    {
+        const float normalVariance = EstimateNormalVariance(
+            ddx(surface.normal), ddy(surface.normal));
+        surface.roughness = FilterSpecularRoughness(surface.roughness, normalVariance);
+        surface.clearcoatNormalVariance = EstimateNormalVariance(
+            ddx(surface.clearcoatNormal), ddy(surface.clearcoatNormal));
+        surface.clearcoatRoughness = FilterSpecularRoughness(
+            surface.clearcoatRoughness, surface.clearcoatNormalVariance);
     }
     return surface;
 }
@@ -1094,12 +1142,13 @@ GBufferOutput PSGBuffer(PSInput input, bool isFrontFace : SV_IsFrontFace)
             surface.normal, float3(0.0f, 0.0f, 1.0f))),
         clamp(surface.roughness, 0.04f, 1.0f),
         saturate(surface.metallic));
-    // GBuffer2.w is the reserved per-surface flag lane. Preserve the frozen
-    // object-level shadow receiver policy so Deferred and Forward+ consume
-    // the same semantic input without changing the stable material identity.
+    // Keep the per-object receiver bit and the clearcoat variance in the
+    // existing FP16 lane. Deferred keeps its per-material clearcoat roughness.
+    const float shadowReceiverBit = input.ReceivesShadowValue > 0.5f ? 1.0f : 0.0f;
     output.emissiveReserved = float4(
         surface.emissive,
-        input.ReceivesShadowValue > 0.5f ? 1.0f : 0.0f);
+        PackDeferredShadowReceiver(shadowReceiverBit, surface.clearcoatNormalVariance) +
+        (surface.thinLeaf ? RVX_LEAF_RECEIVER_TAG : 0.0));
     // MaterialSystem publishes descriptor-only rows by stable handle slot.
     // Preserve that slot exactly so Deferred and screen-space consumers cannot
     // infer a shading model from legacy workflow parameters.
@@ -1107,10 +1156,68 @@ GBufferOutput PSGBuffer(PSInput input, bool isFrontFace : SV_IsFrontFace)
     return output;
 }
 
-float4 ShadeForwardSurface(
+RVXLayeredIndirectSpecular EvaluateForwardIndirectSpecular(
     PSInput input,
     ResolvedForwardSurfaceData surface)
 {
+    if ((surface.material.ShadingModel != MATERIAL_SHADING_MODEL_STANDARD_LIT &&
+         surface.material.ShadingModel != MATERIAL_SHADING_MODEL_TOON_LIT &&
+         surface.material.ShadingModel != MATERIAL_SHADING_MODEL_THIN_TRANSMISSION) ||
+        surface.material.Workflow != MATERIAL_WORKFLOW_METALLIC_ROUGHNESS)
+    {
+        return (RVXLayeredIndirectSpecular)0;
+    }
+    const float3 viewDir = SafeNormalize(
+        CameraPosition - input.WorldPos, float3(0.0, 0.0, 1.0));
+    const float3 normal = surface.normal;
+    const float3 coatNormal = SafeNormalize(surface.clearcoatNormal, normal);
+    const float roughness = clamp(surface.roughness, 0.04, 1.0);
+    const float coatRoughness = clamp(surface.clearcoatRoughness, 0.04, 1.0);
+    const float3 f0 = ComputeF0WithSpecular(
+        surface.baseColor.rgb, surface.metallic,
+        max(surface.material.ThinTransmissionParams.y, 1.0),
+        surface.specularFactor, surface.specularColor);
+    const bool textureIBL = IBLTextureParams.x > 0.5;
+    float3 baseRadiance = IBLSpecularAmbient.rgb * IBLSpecularAmbient.a;
+    float3 coatRadiance = baseRadiance;
+    float2 baseBrdf = 0.0;
+    float2 coatBrdf = 0.0;
+    if (textureIBL)
+    {
+        const float maximumMip = max(IBLTextureParams.y - 1.0, 0.0);
+        baseRadiance = PrefilteredEnvironmentTexture.SampleLevel(
+            IBLLinearClampSampler, reflect(-viewDir, normal),
+            roughness * maximumMip).rgb * IBLTextureParams.z;
+        baseBrdf = BRDFLUTTexture.SampleLevel(
+            IBLLinearClampSampler,
+            float2(max(dot(normal, viewDir), 0.001), roughness), 0.0).rg;
+        if (surface.clearcoatFactor > 0.0)
+        {
+            coatRadiance = PrefilteredEnvironmentTexture.SampleLevel(
+                IBLLinearClampSampler, reflect(-viewDir, coatNormal),
+                coatRoughness * maximumMip).rgb * IBLTextureParams.z;
+            coatBrdf = BRDFLUTTexture.SampleLevel(
+                IBLLinearClampSampler,
+                float2(max(dot(coatNormal, viewDir), 0.001), coatRoughness), 0.0).rg;
+        }
+    }
+    return RVX_EvaluateLayeredIndirectSpecular(
+        normal, coatNormal, viewDir, f0,
+        ComputeSpecularF90(surface.metallic, surface.specularFactor),
+        roughness, surface.clearcoatFactor, coatRoughness, surface.occlusion,
+        SampleScreenSpaceAmbientOcclusion(input.Position), textureIBL,
+        baseBrdf, coatBrdf, baseRadiance, coatRadiance);
+}
+
+float4 ShadeForwardSurface(
+    PSInput input,
+    ResolvedForwardSurfaceData surface,
+    RVXLayeredIndirectSpecular indirectSpecular,
+    out float3 diffuseBaseline,
+    out float3 diffuseResponse)
+{
+    diffuseBaseline = 0.0;
+    diffuseResponse = 0.0;
     const MaterialParameterData material = surface.material;
     const float4 baseColor = surface.baseColor;
     const float metallic = surface.metallic;
@@ -1138,7 +1245,7 @@ float4 ShadeForwardSurface(
         }
         const float3 unlit = (baseColor.rgb + emissive) * preExposure;
         return float4(
-            RVXApplyVolumetricSurfaceExtinction(input.Position, unlit),
+            RVXApplyVolumetricSurfaceExtinction(input.Position, input.WorldPos, unlit),
             baseColor.a);
     }
 
@@ -1216,6 +1323,11 @@ float4 ShadeForwardSurface(
             clearcoatNormal,
             DirectionalLightColor * DirectionalLightIntensity,
             shadowVisibility);
+        if (surface.thinLeaf)
+        {
+            directLight += RVXLeafTransmittance(baseColor.rgb, normal, viewDir, toLight,
+                DirectionalLightColor * DirectionalLightIntensity, shadowVisibility);
+        }
         directLight += EvaluateClusteredLocalLights(
             input.Position,
             normal,
@@ -1243,83 +1355,68 @@ float4 ShadeForwardSurface(
         clearcoatNormal, viewDir, clearcoatFactor);
     const float3 clearcoatTransmission = 1.0 - clearcoatFresnel;
     float3 ambientDiffuse;
-    float3 ambientSpecular;
+    const float3 ambientSpecular = indirectSpecular.total;
     if (IBLTextureParams.x > 0.5)
     {
         float3 irradiance = IrradianceTexture.SampleLevel(
             IBLLinearClampSampler,
             normal,
             0.0f).rgb * IBLTextureParams.z;
-        float prefilteredMip = clampedRoughness * max(IBLTextureParams.y - 1.0, 0.0);
-        float3 reflectionDir = reflect(-viewDir, normal);
-        float3 prefilteredColor = PrefilteredEnvironmentTexture.SampleLevel(
-            IBLLinearClampSampler,
-            reflectionDir,
-            prefilteredMip).rgb * IBLTextureParams.z;
-        float2 brdf = BRDFLUTTexture.SampleLevel(
-            IBLLinearClampSampler,
-            float2(nDotV, clampedRoughness),
-            0.0f).rg;
-
         const float diffuseWeight =
             (1.0 - max(fresnel.x, max(fresnel.y, fresnel.z))) *
             (1.0 - metallic);
         float3 diffuseEnergy = baseColor.rgb * diffuseWeight *
             clearcoatTransmission;
         ambientDiffuse = RVX_ApplyIndirectDiffuseAmbientOcclusion(
-            diffuseEnergy * irradiance * occlusion,
+            EvaluateLambertianIrradiance(irradiance, diffuseEnergy) * occlusion,
             screenAmbientOcclusion);
-        const float3 baseSpecular = prefilteredColor *
-            (fresnel * brdf.x + specularF90 * brdf.y) * occlusion *
-                clearcoatTransmission;
-        const float clearcoatNdotV = max(dot(clearcoatNormal, viewDir), 0.001);
-        const float clearcoatMip = clearcoatRoughness *
-            max(IBLTextureParams.y - 1.0, 0.0);
-        const float3 clearcoatPrefiltered = PrefilteredEnvironmentTexture.SampleLevel(
-            IBLLinearClampSampler,
-            reflect(-viewDir, clearcoatNormal),
-            clearcoatMip).rgb * IBLTextureParams.z;
-        const float2 clearcoatBrdf = BRDFLUTTexture.SampleLevel(
-            IBLLinearClampSampler,
-            float2(clearcoatNdotV, clearcoatRoughness),
-            0.0f).rg;
-        const float3 clearcoatSpecular = clearcoatPrefiltered *
-            (clearcoatFresnel * clearcoatBrdf.x +
-             clearcoatFactor * clearcoatBrdf.y) * occlusion;
-        ambientSpecular = RVX_ApplyIndirectSpecularAmbientOcclusion(
-            baseSpecular + clearcoatSpecular,
-            screenAmbientOcclusion,
-            clampedRoughness,
-            nDotV);
     }
     else
     {
         float3 iblDiffuse = IBLDiffuseAmbient.rgb * IBLDiffuseAmbient.a;
-        float3 iblSpecular = IBLSpecularAmbient.rgb * IBLSpecularAmbient.a;
         ambientDiffuse = RVX_ApplyIndirectDiffuseAmbientOcclusion(
             baseColor.rgb *
                 ((1.0 - max(fresnel.x, max(fresnel.y, fresnel.z))) *
                  (1.0 - metallic)) * clearcoatTransmission *
                 occlusion * iblDiffuse,
             screenAmbientOcclusion);
-        ambientSpecular = RVX_ApplyIndirectSpecularAmbientOcclusion(
-            (f0 * clearcoatTransmission * (1.0 - clampedRoughness) +
-             clearcoatFresnel * (1.0 - clearcoatRoughness)) *
-                occlusion * iblSpecular,
-            screenAmbientOcclusion,
-            clampedRoughness,
-            nDotV);
     }
     float3 ambientFloor = RVX_ApplyIndirectDiffuseAmbientOcclusion(
         baseColor.rgb * clearcoatTransmission * max(IBLTextureParams.w, 0.0),
         screenAmbientOcclusion);
     float3 finalColor = ambientDiffuse + ambientSpecular + directLight +
         emissive * clearcoatTransmission + ambientFloor;
+    if (material.ShadingModel == MATERIAL_SHADING_MODEL_STANDARD_LIT)
+    {
+        diffuseBaseline = RVXApplyVolumetricSurfaceExtinction(input.Position, input.WorldPos,
+            (ambientDiffuse + ambientFloor) * preExposure);
+        diffuseResponse = RVXApplyVolumetricSurfaceExtinction(input.Position, input.WorldPos,
+            baseColor.rgb * ((1.0 - max(fresnel.x, max(fresnel.y, fresnel.z))) *
+                (1.0 - metallic)) * clearcoatTransmission);
+    }
 
     return float4(
         RVXApplyVolumetricSurfaceExtinction(
-            input.Position, finalColor * preExposure),
+            input.Position, input.WorldPos, finalColor * preExposure),
         baseColor.a);
+}
+
+float4 ShadeForwardSurface(
+    PSInput input,
+    ResolvedForwardSurfaceData surface,
+    RVXLayeredIndirectSpecular indirectSpecular)
+{
+    float3 unusedBaseline, unusedResponse;
+    return ShadeForwardSurface(input, surface, indirectSpecular,
+        unusedBaseline, unusedResponse);
+}
+
+float4 ShadeForwardSurface(
+    PSInput input,
+    ResolvedForwardSurfaceData surface)
+{
+    return ShadeForwardSurface(
+        input, surface, EvaluateForwardIndirectSpecular(input, surface));
 }
 
 float4 PSMain(PSInput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
@@ -1337,8 +1434,10 @@ struct ForwardTranslucencyOutput
 float3 RVXApplyThinTransmission(
     PSInput input,
     ResolvedForwardSurfaceData surface,
-    float3 litColor)
+    float3 litColor,
+    out float blendAlpha)
 {
+    blendAlpha = surface.baseColor.a;
     float transmission = saturate(surface.material.ThinTransmissionParams.x);
     if ((surface.material.TextureFlags & MATERIAL_TEXTURE_TRANSMISSION) != 0u)
     {
@@ -1390,6 +1489,9 @@ float3 RVXApplyThinTransmission(
     const float fresnel = max(
         dielectricFresnel.x,
         max(dielectricFresnel.y, dielectricFresnel.z));
+    // Use the same surface share for every rejected screen projection.
+    // Only an admitted background sample restores the original blend alpha.
+    blendAlpha = RVXTransmissionMissAlpha(surface.baseColor.a, transmission, fresnel, thickness);
     const float2 baseUV = input.Position.xy / sourceExtent;
     float3 displacement;
     float pathLength;
@@ -1409,10 +1511,11 @@ float3 RVXApplyThinTransmission(
         return litColor;
     const float canonicalExit = RVXCanonicalTransmissionDepth(exitDepth, ReverseZ > 0.5f);
     float2 sampleUV;
-    // Neither safe: retain surface lighting, never sample rejected scene color.
+    // Neither footprint is safe. Do not fetch from the rejected pyramid.
     if (!RVXResolveTransmissionSampleUV(TransmissionDepthPyramidTexture,
         candidateUV, candidateValid, baseUV, refractionLod, canonicalExit, sampleUV))
         return litColor;
+    blendAlpha = surface.baseColor.a;
     const float3 refracted = OpaqueSceneColorPyramidTexture.SampleLevel(
         IBLLinearClampSampler, sampleUV + OpaqueSceneColorUVTransform.xy, refractionLod).rgb;
     // attenuationDistance==0 is the canonical infinite-distance/no-absorption case.
@@ -1431,12 +1534,13 @@ ForwardTranslucencyOutput PSForwardTranslucencyGuarded(
     const ResolvedForwardSurfaceData surface = ResolveForwardSurfaceData(input, isFrontFace);
     ForwardTranslucencyOutput output;
     const float3 litColor = ShadeForwardSurface(input, surface).rgb;
-    float3 outputColor = RVXApplyThinTransmission(input, surface, litColor);
+    float blendAlpha;
+    float3 outputColor = RVXApplyThinTransmission(input, surface, litColor, blendAlpha);
     if (surface.material.BlendMode == MATERIAL_BLEND_PREMULTIPLIED)
     {
-        outputColor *= surface.baseColor.a;
+        outputColor *= blendAlpha;
     }
-    output.hdrSceneColor = float4(outputColor, surface.baseColor.a);
+    output.hdrSceneColor = float4(outputColor, blendAlpha);
     // The MRT is intentionally an overwrite R8 target, so any executed
     // transparent fragment suppresses stale temporal history at that pixel.
     output.reactiveMask = 1.0f;
@@ -1472,91 +1576,6 @@ RVXWeightedBlendedOITTargets PSWeightedBlendedOIT(
             input.Position.z, ReverseZ > 0.5f));
 }
 
-/**
- * Exact materialization data for reflection replacement. The first term is
- * the pre-exposed indirect-specular contribution already present in scene
- * HDR. The second is dimensionless and can materialize a screen-space or
- * local-probe radiance source without reapplying Fresnel, BRDF, material AO,
- * or specular AO.
- */
-struct IndirectSpecularSurfaceData
-{
-    float3 baseIndirectSpecular;
-    float3 specularResponse;
-};
-
-IndirectSpecularSurfaceData EvaluateForwardIndirectSpecular(
-    PSInput input,
-    ResolvedForwardSurfaceData surface)
-{
-    IndirectSpecularSurfaceData output;
-    output.baseIndirectSpecular = 0.0f;
-    output.specularResponse = 0.0f;
-
-    const MaterialParameterData material = surface.material;
-    if ((material.ShadingModel != MATERIAL_SHADING_MODEL_STANDARD_LIT &&
-         material.ShadingModel != MATERIAL_SHADING_MODEL_TOON_LIT) ||
-        material.Workflow != MATERIAL_WORKFLOW_METALLIC_ROUGHNESS)
-    {
-        return output;
-    }
-
-    const RVXExposureState exposureState = ExposureStateBuffer[0];
-    if (!RVXExposureStateIsValid(exposureState))
-    {
-        return output;
-    }
-
-    const float3 viewDir = SafeNormalize(
-        CameraPosition - input.WorldPos, float3(0.0f, 0.0f, 1.0f));
-    const float3 normal = surface.normal;
-    const float roughness = clamp(surface.roughness, 0.04f, 1.0f);
-    const float specularFactor = saturate(surface.specularFactor);
-    const float indexOfRefraction = max(
-        surface.material.ThinTransmissionParams.y, 1.0f);
-    const float3 f0 = ComputeF0WithSpecular(
-        surface.baseColor.rgb,
-        surface.metallic,
-        indexOfRefraction,
-        specularFactor,
-        surface.specularColor);
-    const float nDotV = max(dot(normal, viewDir), 0.001f);
-    const float screenAmbientOcclusion =
-        SampleScreenSpaceAmbientOcclusion(input.Position);
-    const float specularAO = RVX_IndirectSpecularOcclusion(
-        screenAmbientOcclusion, roughness, nDotV);
-
-    float3 sourceRadiance;
-    if (IBLTextureParams.x > 0.5f)
-    {
-        const float3 reflectionDir = reflect(-viewDir, normal);
-        const float prefilteredMip = roughness *
-            max(IBLTextureParams.y - 1.0f, 0.0f);
-        sourceRadiance = PrefilteredEnvironmentTexture.SampleLevel(
-            IBLLinearClampSampler, reflectionDir, prefilteredMip).rgb *
-            IBLTextureParams.z;
-        const float2 brdf = BRDFLUTTexture.SampleLevel(
-            IBLLinearClampSampler, float2(nDotV, roughness), 0.0f).rg;
-        output.specularResponse =
-            (F_SchlickRoughnessWithF90(
-                 nDotV,
-                 f0,
-                 ComputeSpecularF90(surface.metallic, specularFactor),
-                 roughness) * brdf.x +
-             ComputeSpecularF90(surface.metallic, specularFactor) * brdf.y) *
-            surface.occlusion * specularAO;
-    }
-    else
-    {
-        sourceRadiance = IBLSpecularAmbient.rgb * IBLSpecularAmbient.a;
-        output.specularResponse = f0 * surface.occlusion *
-            (1.0f - roughness) * specularAO;
-    }
-
-    output.baseIndirectSpecular = sourceRadiance *
-        output.specularResponse * RVXExposureProducerScale(exposureState);
-    return output;
-}
 
 /**
  * Forward+ opaque/masked export for exact reflection replacement. The HDR
@@ -1571,6 +1590,11 @@ struct ForwardSurfaceDataOutput
     uint materialTableIndex : SV_Target2;
     float4 baseIndirectSpecular : SV_Target3;
     float4 specularResponse : SV_Target4;
+    float4 reflectionGuide : SV_Target5;
+#if defined(RVX_DIFFUSE_GI_SURFACE_EXPORTS)
+    float4 baseIndirectDiffuse : SV_Target6;
+    float4 diffuseResponse : SV_Target7;
+#endif
 };
 
 ForwardSurfaceDataOutput PSForwardSurfaceData(
@@ -1580,18 +1604,34 @@ ForwardSurfaceDataOutput PSForwardSurfaceData(
     const ResolvedForwardSurfaceData surface = ResolveForwardSurfaceData(
         input, isFrontFace);
     ForwardSurfaceDataOutput output;
-    output.hdrSceneColor = ShadeForwardSurface(input, surface);
+    const RVXLayeredIndirectSpecular indirectSpecular =
+        EvaluateForwardIndirectSpecular(input, surface);
+#if defined(RVX_DIFFUSE_GI_SURFACE_EXPORTS)
+    float3 diffuseBaseline, diffuseResponse;
+    output.hdrSceneColor = ShadeForwardSurface(input, surface, indirectSpecular,
+        diffuseBaseline, diffuseResponse);
+    const float receivesGI = surface.material.ShadingModel == MATERIAL_SHADING_MODEL_STANDARD_LIT ? 1.0 : 0.0;
+    output.baseIndirectDiffuse = float4(diffuseBaseline, receivesGI);
+    output.diffuseResponse = float4(diffuseResponse, receivesGI);
+#else
+    output.hdrSceneColor = ShadeForwardSurface(input, surface, indirectSpecular);
+#endif
     output.normalRoughnessMetallic = float4(
         EncodeGBufferOctNormal(SafeNormalize(
             surface.normal, float3(0.0f, 0.0f, 1.0f))),
         clamp(surface.roughness, 0.04f, 1.0f),
         saturate(surface.metallic));
     output.materialTableIndex = surface.material.MaterialTableIndex;
-    const IndirectSpecularSurfaceData indirectSpecular =
-        EvaluateForwardIndirectSpecular(input, surface);
     output.baseIndirectSpecular = float4(
-        indirectSpecular.baseIndirectSpecular, 1.0f);
+        RVXApplyVolumetricSurfaceExtinction(input.Position, input.WorldPos,
+            indirectSpecular.selectedBaseline *
+                RVXExposureProducerScale(ExposureStateBuffer[0])), 1.0f);
     output.specularResponse = float4(
-        indirectSpecular.specularResponse, 1.0f);
+        RVXApplyVolumetricSurfaceExtinction(
+            input.Position, input.WorldPos, indirectSpecular.selectedResponse), 1.0f);
+    output.reflectionGuide = indirectSpecular.selectedLobe == 0u
+        ? float4(0.5f, 0.5f, 1.0f, 0.0f) :
+        float4(EncodeGBufferOctNormal(indirectSpecular.selectedNormal),
+            indirectSpecular.selectedRoughness, float(indirectSpecular.selectedLobe));
     return output;
 }

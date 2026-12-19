@@ -7,6 +7,7 @@
 
 #include "Core/Log.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 
 #include <algorithm>
 #include <bit>
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <span>
 
 namespace RVX
 {
@@ -349,28 +351,12 @@ RHIBufferRef ExposureController::CreateImmutableConstants(
     const char* debugName) const
 {
     static_assert(sizeof(GPUConstants) == 80u);
-    if (m_device == nullptr)
+    if (m_device == nullptr || m_pipelineCache == nullptr)
     {
         return {};
     }
-    RHIBufferDesc desc;
-    desc.size = AlignConstantBufferSize(sizeof(GPUConstants));
-    desc.usage = RHIBufferUsage::Constant;
-    desc.memoryType = RHIMemoryType::Upload;
-    desc.debugName = debugName;
-    RHIBufferRef buffer = m_device->CreateBuffer(desc);
-    if (!buffer)
-    {
-        return {};
-    }
-    void* mapped = buffer->Map();
-    if (!mapped)
-    {
-        return {};
-    }
-    std::memcpy(mapped, &constants, sizeof(constants));
-    buffer->Unmap();
-    return buffer;
+    return m_pipelineCache->CreateRecordingConstants(
+        debugName, std::as_bytes(std::span{&constants, 1}));
 }
 
 bool ExposureController::EnsureQualificationReadback()
@@ -433,9 +419,11 @@ ExposureGraphOutputs ExposureController::AddToGraph(
     // Trigger lazy cooked-program creation before claiming readiness. There is
     // no shader-compiler route here: a missing cooked program is an explicit
     // capability failure.
-    if (m_pipelineCache == nullptr ||
-        m_pipelineCache->GetExposureAdaptationPipeline() == nullptr ||
-        !HasPipelineResources())
+    auto* const pipelines = m_pipelineCache ? m_pipelineCache->GetPostProcessPipelines() : nullptr;
+    const auto adaptation = pipelines ? pipelines->AcquireExposure(ExposureComputeStage::Adaptation)
+                                      : ExposureComputeBinding{};
+    IRHIDevice* const computeDevice = pipelines ? pipelines->GetDevice() : nullptr;
+    if (!adaptation.IsComplete() || computeDevice == nullptr)
     {
         m_lastStats.fallbackReason = "Exposure cooked compute pipelines are unavailable";
         return {};
@@ -542,13 +530,15 @@ ExposureGraphOutputs ExposureController::AddToGraph(
         RGBufferHandle candidateState{};
         RGTextureViewHandle sceneColorView{};
         RHIBufferRef constants;
+        ExposureComputeBinding binding;
+        IRHIDevice* device = nullptr;
         std::shared_ptr<FrameRecord> record;
     };
 
     const auto addComputePass = [this, &graph, sceneColor, committedState,
-                                 histogram, candidateState, constants, record](
+                                 histogram, candidateState, constants, record, computeDevice](
                                     const char* passName,
-                                    RHIPipeline* pipeline,
+                                    const ExposureComputeBinding& binding,
                                     bool histogramWrite,
                                     bool histogramReadWrite,
                                     uint32 dispatchX,
@@ -561,7 +551,7 @@ ExposureGraphOutputs ExposureController::AddToGraph(
             RenderGraphPassType::Compute,
             RenderGraphQueueAffinity::Graphics,
             [this, sceneColor, committedState, histogram, candidateState, constants,
-             record, histogramWrite, histogramReadWrite](
+             binding, computeDevice, record, histogramWrite, histogramReadWrite](
                 RenderGraphBuilder& builder, ComputePassData& data)
             {
                 data.sceneColor = builder.Read(
@@ -585,20 +575,20 @@ ExposureGraphOutputs ExposureController::AddToGraph(
                     builder, data.sceneColor, "ExposureSceneColorSRV");
                 data.constants = CreateImmutableConstants(
                     constants, "ExposurePassConstants");
+                data.binding = binding;
+                data.device = computeDevice;
                 data.record = record;
             },
-            [this, pipeline, dispatchX, dispatchY, dispatchZ, onExecuted](
+            [dispatchX, dispatchY, dispatchZ, onExecuted](
                 const ComputePassData& data, RenderGraphPassContext& context)
             {
-                if (pipeline == nullptr || data.record == nullptr || !data.constants ||
-                    m_pipelineCache == nullptr)
+                if (!data.binding.IsComplete() || data.record == nullptr || !data.constants)
                 {
                     context.MarkExecutionFailed("Exposure compute pipeline or constants are unavailable");
                     return;
                 }
-                RHIDescriptorSetLayout* const setLayout =
-                    m_pipelineCache->GetExposureComputeSetLayout();
-                IRHIDevice* const device = m_pipelineCache->GetDevice();
+                RHIDescriptorSetLayout* const setLayout = data.binding.setLayout.Get();
+                IRHIDevice* const device = data.device;
                 RHIBuffer* const committed = context.GetBuffer(data.committedState);
                 RHIBuffer* const histogramBuffer = context.GetBuffer(data.histogram);
                 RHIBuffer* const candidate = context.GetBuffer(data.candidateState);
@@ -621,7 +611,7 @@ ExposureGraphOutputs ExposureController::AddToGraph(
                 descriptorDesc.BindBuffer(3, histogramBuffer);
                 descriptorDesc.BindBuffer(4, candidate);
                 RHIDescriptorSetRef descriptorSet = device->CreateDescriptorSet(descriptorDesc);
-                if (!descriptorSet ||
+                if (!descriptorSet || !data.binding.RetainForSubmission(context) ||
                     !context.RetainSubmissionResource(Ref<RefCounted>(data.constants)) ||
                     !context.RetainSubmissionResource(Ref<RefCounted>(descriptorSet)) ||
                     !context.RetainSubmissionResource(Ref<RefCounted>(data.record->expectedCommittedState)) ||
@@ -633,7 +623,7 @@ ExposureGraphOutputs ExposureController::AddToGraph(
                 }
 
                 RHICommandContext& commands = context.Commands();
-                commands.SetPipeline(pipeline);
+                commands.SetPipeline(data.binding.pipeline.Get());
                 commands.SetDescriptorSet(0, descriptorSet.Get());
                 commands.Dispatch(dispatchX, dispatchY, dispatchZ);
                 onExecuted(*data.record);
@@ -644,7 +634,7 @@ ExposureGraphOutputs ExposureController::AddToGraph(
     {
         addComputePass(
             "ExposureHistogramClear",
-            m_pipelineCache->GetExposureHistogramClearPipeline(),
+            pipelines->AcquireExposure(ExposureComputeStage::HistogramClear),
             true, false,
             (RVX_EXPOSURE_HISTOGRAM_BIN_COUNT + 63u) / 64u, 1u, 1u,
             [](FrameRecord& state)
@@ -654,7 +644,7 @@ ExposureGraphOutputs ExposureController::AddToGraph(
             });
         addComputePass(
             "ExposureHistogramBuild",
-            m_pipelineCache->GetExposureHistogramBuildPipeline(),
+            pipelines->AcquireExposure(ExposureComputeStage::HistogramBuild),
             false, true,
             (constants.renderExtent[0] + 15u) / 16u,
             (constants.renderExtent[1] + 15u) / 16u, 1u,
@@ -667,7 +657,7 @@ ExposureGraphOutputs ExposureController::AddToGraph(
 
     addComputePass(
         "ExposureAdaptation",
-        m_pipelineCache->GetExposureAdaptationPipeline(),
+        adaptation,
         false, false, 1u, 1u, 1u,
         [this, configurationHash, historyIdentity, candidateIndex](
             FrameRecord& state)

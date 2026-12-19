@@ -354,6 +354,32 @@ TEST(RenderQualityPerformanceSessionValidation,
 }
 
 TEST(RenderQualityPerformanceSessionValidation,
+     PassQueriesMustBelongToTheMatchingGraphicsCommandInterval)
+{
+    const auto terminal = MakeGraphicsTerminalCommandSpan(1, 100);
+    for (const auto offset : {-1000, -1, 0, 50, 51})
+    {
+        RVX::RenderQualityPerformanceSession session;
+        ASSERT_TRUE(RVX::RenderQualityPerformanceSessionTestAccess::ArmSynthetic(session));
+        const auto timings = MakePassTimings(11'000 + offset);
+        const bool accepted = RVX::RenderQualityPerformanceSessionTestAccess::
+            CommitCompletedSampleWithGraphicsTerminal(session, 0, MakeBinding(1),
+                MakeCpuTiming(), MakeTelemetry(1, 1024), 1, 1, 100, 1'000'000, terminal, timings);
+        EXPECT_EQ(accepted, offset == 0 || offset == 50) << offset;
+        if (!accepted)
+            EXPECT_EQ(session.GetDiagnostics().failure, RVX::RenderQualityPerformanceFailure::QueryReadbackFailed);
+    }
+
+    RVX::RenderQualityPerformanceSession overlap;
+    ASSERT_TRUE(RVX::RenderQualityPerformanceSessionTestAccess::ArmSynthetic(overlap));
+    auto timings = MakePassTimings();
+    timings[1].startTimestamp -= 51;
+    timings[1].endTimestamp -= 51;
+    EXPECT_FALSE(Commit(overlap, 0, MakeBinding(1), MakeCpuTiming(), timings));
+    EXPECT_EQ(overlap.GetDiagnostics().failure, RVX::RenderQualityPerformanceFailure::QueryReadbackFailed);
+}
+
+TEST(RenderQualityPerformanceSessionValidation,
      WrongGraphicsTerminalSourceFrameRejectsCompletedSample)
 {
     RVX::RenderQualityPerformanceSession session;
@@ -377,6 +403,38 @@ TEST(RenderQualityPerformanceSessionValidation,
             MakePassTimings()));
     EXPECT_EQ(session.GetDiagnostics().failure,
               RVX::RenderQualityPerformanceFailure::SampleCountMismatch);
+}
+
+TEST(RenderQualityPerformanceSessionValidation, ExactReadbackFailuresTerminateOnlyTheirOwnSample)
+{
+    for (const RVX::uint64 signal : {900u, 901u})
+    {
+        RVX::RenderQualityPerformanceSession session;
+        ASSERT_TRUE(RVX::RenderQualityPerformanceSessionTestAccess::ArmSynthetic(session));
+        RVX::RenderQualityPerformanceSessionTestAccess::StageSyntheticCompletedPassTimingSlot(session, 77, 900);
+        RVX::RenderGpuFrameTimingSampleBatch batch;
+        batch.failureCount = 1;
+        batch.failures.front() = {76, 899};
+        EXPECT_TRUE(session.BindGraphicsTerminalCommandSpans(batch));
+        batch.failures.front() = {77, signal};
+        EXPECT_FALSE(session.BindGraphicsTerminalCommandSpans(batch));
+        EXPECT_EQ(session.GetDiagnostics().state, RVX::RenderQualityPerformanceSessionState::Rejected);
+        EXPECT_EQ(session.GetDiagnostics().failure, signal == 900
+            ? RVX::RenderQualityPerformanceFailure::QueryReadbackFailed
+            : RVX::RenderQualityPerformanceFailure::ReceiptMismatch);
+    }
+}
+
+TEST(RenderQualityPerformanceSessionValidation, RejectsClockWidthsBeforeNarrowing)
+{
+    RVX::RenderQualityPerformanceSession session;
+    ASSERT_TRUE(RVX::RenderQualityPerformanceSessionTestAccess::ArmSynthetic(session));
+    auto terminal = MakeGraphicsTerminalCommandSpan(1, 100);
+    terminal.timestampValidBits = 320;
+    EXPECT_FALSE(RVX::RenderQualityPerformanceSessionTestAccess::CommitCompletedSampleWithGraphicsTerminal(
+        session, 0, MakeBinding(1), MakeCpuTiming(), MakeTelemetry(1), 1, 1, 100,
+        1'000'000, terminal, MakePassTimings(11'000)));
+    EXPECT_EQ(session.GetDiagnostics().failure, RVX::RenderQualityPerformanceFailure::SampleCountMismatch);
 }
 
 TEST(RenderQualityPerformanceSessionValidation,

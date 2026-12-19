@@ -5,6 +5,7 @@
 
 #include "Render/GPUDriven/GPUCulling.h"
 #include "Core/Log.h"
+#include "Diagnostics/RenderMutationCounter.h"
 #include "GPUScene/GPUSceneUploader.h"
 #include "Render/Renderer/RenderDrawItem.h"
 #include "Render/Renderer/RenderScene.h"
@@ -74,18 +75,6 @@ namespace
         return signedDistance <
             -projectedRadius - GetConservativeFrustumRejectTolerance(
                 signedDistance, projectedRadius);
-    }
-
-    void SaturatingAdd(uint64& total, uint64 value, bool& saturated) noexcept
-    {
-        const uint64 maximum = std::numeric_limits<uint64>::max();
-        if (saturated || value > maximum - total)
-        {
-            total = maximum;
-            saturated = true;
-            return;
-        }
-        total += value;
     }
 
     [[nodiscard]] uint64 MixQualificationIdentity(
@@ -355,7 +344,6 @@ bool GPUCulling::ReserveCpuCapacity(uint32 capacity)
         m_rasterVisibleInstanceIndices.reserve(capacity);
         m_visibleSourceIndices.reserve(capacity);
         m_indirectCommands.reserve(capacity);
-        m_collectedInputByKey.reserve(capacity);
         m_changedObjectIds.reserve(capacity);
         m_removedObjectIds.reserve(capacity);
         m_canonicalRowByKey.reserve(capacity);
@@ -436,13 +424,13 @@ void GPUCulling::Shutdown()
     m_canonicalActiveRows.clear();
     m_canonicalKeys.clear();
     m_canonicalSourceRevisions.clear();
-    m_canonicalLastSeenEpoch.clear();
+    m_collectedRowEpoch.clear();
     m_liveCanonicalRows.clear();
     m_liveRowPositions.clear();
     m_rowObjectListPositions.clear();
     m_canonicalRowByKey.clear();
     m_rowsByObjectId.clear();
-    m_collectedInputByKey.clear();
+    m_collectedNewKeys.clear();
     m_changedObjectIds.clear();
     m_removedObjectIds.clear();
     m_collectedKeys.clear();
@@ -576,7 +564,8 @@ bool GPUCulling::RetainSealedSubmissionResources(
     if (!retainBuffer(qualification.visibilityReadback) ||
         !retainBuffer(qualification.visibleRowsReadback) ||
         !retainBuffer(qualification.drawCountsReadback) ||
-        !retainBuffer(qualification.indirectCommandsReadback))
+        !retainBuffer(qualification.indirectCommandsReadback) ||
+        !retainBuffer(qualification.rasterInstanceReadback))
     {
         return false;
     }
@@ -616,7 +605,7 @@ void GPUCulling::SetConfig(const GPUCullingConfig& config)
     if (needsResize)
     {
         ++m_incrementalDiagnostics.capacityFullMaterializationCount;
-        SaturatingAdd(m_mutationTotals.capacityFullMaterializationCount,
+        AccumulateRenderCounter(m_mutationTotals.capacityFullMaterializationCount,
                       1,
                       m_mutationTotalsSaturated);
         CreateResources();
@@ -842,7 +831,12 @@ bool GPUCulling::ResetCanonicalRows(uint32 capacity)
         }
         std::vector<GPUCullingStableInstanceKey> keys(capacity);
         std::vector<uint64> sourceRevisions(capacity, 0);
-        std::vector<uint64> lastSeenEpoch(capacity, 0);
+        std::vector<uint64> collectedRowEpoch(capacity, 0);
+        // A resize can invalidate the canonical map during collection. Keep
+        // duplicate rejection for already admitted inputs until BeginFrame.
+        decltype(m_collectedNewKeys) collectedNewKeys;
+        collectedNewKeys.reserve(capacity);
+        collectedNewKeys.insert(m_collectedKeys.begin(), m_collectedKeys.end());
         std::vector<uint32> liveRows;
         liveRows.reserve(capacity);
         std::vector<uint32> livePositions(capacity, RVX_INVALID_INDEX);
@@ -865,19 +859,27 @@ bool GPUCulling::ResetCanonicalRows(uint32 capacity)
                             std::greater<uint32>> freeRowHeap(
             std::greater<uint32>{}, std::move(freeRows));
 
+        FailStableRowPreparationCheckpoint();
         m_canonicalInstances.swap(instances);
         m_canonicalGPUSceneCandidates.swap(candidates);
         m_canonicalGPUSceneCandidateValid.swap(candidateValid);
         m_canonicalActiveRows.swap(activeRows);
         m_canonicalKeys.swap(keys);
         m_canonicalSourceRevisions.swap(sourceRevisions);
-        m_canonicalLastSeenEpoch.swap(lastSeenEpoch);
+        m_collectedRowEpoch.swap(collectedRowEpoch);
+        m_collectedNewKeys.swap(collectedNewKeys);
         m_liveCanonicalRows.swap(liveRows);
         m_liveRowPositions.swap(livePositions);
         m_rowObjectListPositions.swap(objectListPositions);
         m_canonicalRowByKey.swap(rowByKey);
         m_rowsByObjectId.swap(rowsByObjectId);
         m_freeCanonicalRows.swap(freeRowHeap);
+        // The dense collection (including candidate ordinals, source
+        // revisions and qualification identities) survives a resize. Only
+        // its old physical row assignments are invalid. Re-resolve them in
+        // EndFrame after the replacement store is committed.
+        std::fill(m_collectedCanonicalRows.begin(), m_collectedCanonicalRows.end(), RVX_INVALID_INDEX);
+        std::fill(m_collectedRequiresComparison.begin(), m_collectedRequiresComparison.end(), 1u);
     }
     catch (...)
     {
@@ -1026,7 +1028,7 @@ bool GPUCulling::FinalizeCpuSnapshotVersions()
     {
         if (row >= m_canonicalKeys.size() ||
             !IsLiveCanonicalKey(m_canonicalKeys[row]) ||
-            m_collectedInputByKey.contains(m_canonicalKeys[row]))
+            m_collectedRowEpoch[row] == m_collectionEpoch)
         {
             return;
         }
@@ -1278,7 +1280,7 @@ bool GPUCulling::FinalizeCpuSnapshotVersions()
         }
         m_canonicalKeys[row] = {};
         m_canonicalSourceRevisions[row] = 0;
-        m_canonicalLastSeenEpoch[row] = 0;
+        m_collectedRowEpoch[row] = 0;
         m_canonicalGPUSceneCandidateValid[row] = 0;
         if (!reused)
         {
@@ -1307,6 +1309,7 @@ bool GPUCulling::FinalizeCpuSnapshotVersions()
         if (newRow)
         {
             m_canonicalKeys[row] = m_collectedKeys[inputIndex];
+            m_collectedRowEpoch[row] = m_collectionEpoch;
             m_liveRowPositions[row] =
                 static_cast<uint32>(m_liveCanonicalRows.size());
             m_liveCanonicalRows.push_back(row);
@@ -1319,7 +1322,6 @@ bool GPUCulling::FinalizeCpuSnapshotVersions()
             objectRows->second.push_back(row);
         }
         m_canonicalSourceRevisions[row] = m_collectedSourceRevisions[inputIndex];
-        m_canonicalLastSeenEpoch[row] = m_collectionEpoch;
 
         // The active indirection is a dense current-frame dispatch stream,
         // not a second sparse resident table. Packet/draw-group collection is
@@ -1453,7 +1455,7 @@ bool GPUCulling::FinalizeCpuSnapshotVersions()
         // later seals explicitly re-materialize all three streams.
         ForceFullInputMaterialization();
         ++m_incrementalDiagnostics.continuityFullMaterializationCount;
-        SaturatingAdd(m_mutationTotals.continuityFullMaterializationCount,
+        AccumulateRenderCounter(m_mutationTotals.continuityFullMaterializationCount,
                       1,
                       m_mutationTotalsSaturated);
         journalDiscontinuity = true;
@@ -1505,15 +1507,15 @@ bool GPUCulling::FinalizeCpuSnapshotVersions()
         m_finalizedActiveRowVersion != 0;
     if (finalized)
     {
-        SaturatingAdd(m_mutationTotals.instancePatchedRowCount,
+        AccumulateRenderCounter(m_mutationTotals.instancePatchedRowCount,
                       static_cast<uint64>(
                           m_incrementalDiagnostics.instancePatchedRowCount),
                       m_mutationTotalsSaturated);
-        SaturatingAdd(m_mutationTotals.candidatePatchedRowCount,
+        AccumulateRenderCounter(m_mutationTotals.candidatePatchedRowCount,
                       static_cast<uint64>(
                           m_incrementalDiagnostics.candidatePatchedRowCount),
                       m_mutationTotalsSaturated);
-        SaturatingAdd(m_mutationTotals.activeRowPatchedRowCount,
+        AccumulateRenderCounter(m_mutationTotals.activeRowPatchedRowCount,
                       static_cast<uint64>(
                           m_incrementalDiagnostics.activeRowPatchedRowCount),
                       m_mutationTotalsSaturated);
@@ -2446,7 +2448,8 @@ bool GPUCulling::PrepareGPUSceneQualificationCapture(
          ++groupIndex)
     {
         const GPUCullingDrawGroup& group = m_drawGroups[groupIndex];
-        if (group.commandOffset >= m_drawGroups.size() ||
+        if (group.commandOffset != groupIndex ||
+            group.countBufferOffset != (static_cast<uint64>(groupIndex) + 1u) * sizeof(uint32) ||
             group.visibleInstanceOffset != coveredActiveRows ||
             group.maxDrawCount == 0 ||
             group.maxDrawCount > activeInstances.size() - coveredActiveRows)
@@ -2526,6 +2529,8 @@ bool GPUCulling::PrepareGPUSceneQualificationCapture(
         capture.expectedDrawCounts.resize(capture.drawGroupCount);
         capture.expectedIndirectCommands.resize(capture.drawGroupCount);
         capture.drawGroups.resize(capture.drawGroupCount);
+        if (capturesTierOneRaster)
+            capture.rasterSubmissionOrder.resize(capture.drawGroupCount, RVX_INVALID_INDEX);
         for (uint32 groupIndex = 0; groupIndex < capture.drawGroupCount;
              ++groupIndex)
         {
@@ -2540,7 +2545,7 @@ bool GPUCulling::PrepareGPUSceneQualificationCapture(
                 group.indexCount,
                 group.firstIndex,
                 group.vertexOffset,
-                group.batchKey.usesMaterialParameterTable};
+                group.batchKey.pass != RenderPassKind::Depth && group.batchKey.usesMaterialParameterTable};
         }
         capture.inputPlan = m_gpuSceneQualificationInputPlan;
         capture.activeRowIdentityHashes =
@@ -2601,49 +2606,52 @@ bool GPUCulling::PrepareGPUSceneQualificationCapture(
 
     capture.referencePrepared = true;
     bool payloadSaturated = false;
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.cpuActiveInstances.size()) *
                       sizeof(GPUInstanceData),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.cpuActiveResidentRows.size()) *
                       sizeof(uint32),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.cpuActiveKeys.size()) *
                       sizeof(RasterInstanceStreamKey),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(
                       capture.cpuActiveRasterSemanticIdentities.size()) *
                       sizeof(uint64),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.expectedRasterInstances.size()) *
                       sizeof(GPUInstanceData),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.expectedVisibility.size()) *
                       sizeof(uint32),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.expectedVisibleResidentRows.size()) *
                       sizeof(uint32),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.expectedInstanceCounts.size() +
                                        capture.expectedDrawCounts.size()) *
                       sizeof(uint32),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.expectedIndirectCommands.size()) *
                       sizeof(IndirectDrawIndexedCommand),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(capture.drawGroups.size()) *
                       sizeof(GPUSceneQualificationCapture::DrawGroupTopology),
                   payloadSaturated);
-    SaturatingAdd(capture.cpuPayloadBytes,
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
+                  static_cast<uint64>(capture.rasterSubmissionOrder.size()) * sizeof(uint32),
+                  payloadSaturated);
+    AccumulateRenderCounter(capture.cpuPayloadBytes,
                   static_cast<uint64>(
                       capture.inputPlan.expectedGPUInputIdentityHashes.size() +
                       capture.inputPlan.expectedDirectVisibleIdentityHashes.size() +
@@ -2656,6 +2664,84 @@ bool GPUCulling::PrepareGPUSceneQualificationCapture(
         m_gpuSceneQualificationCapture.cpuPayloadBytes;
     m_gpuSceneQualificationDiagnostics.mismatch =
         GPUSceneCullingQualificationMismatch::CopyNotRecorded;
+    return true;
+}
+
+bool GPUCulling::RecordTierOneRasterGroup(
+    const GPUCullingRecordingIdentity& identity, uint32 groupIndex,
+    const RHIIndexedIndirectExecutionDesc& execution, uint64 fixedMaterialKey,
+    std::span<const uint64> tableKeys, const RenderResourceRegistry& registry,
+    RenderPassKind pass)
+{
+    auto& capture = m_gpuSceneQualificationCapture;
+    if (!capture.referencePrepared || capture.capturedTier != GPUDrivenTier::IndirectGrouped)
+        return true;
+    const auto reject = [&]()
+    {
+        capture.rasterOrderRejected = true;
+        capture.rasterSemanticEvidenceFinalized = false;
+        SetGPUSceneQualificationFailure(GPUSceneCullingQualificationMismatch::ReferenceUnavailable);
+        return false;
+    };
+    if (capture.rasterOrderRejected || !capture.copyRecorded || capture.identity != identity ||
+        !identity.IsValid() || capture.recordedRasterGroups >= capture.drawGroupCount ||
+        groupIndex >= capture.drawGroupCount || capture.drawGroups.size() != capture.drawGroupCount ||
+        m_drawGroups.size() != capture.drawGroupCount ||
+        capture.rasterSubmissionOrder.size() != capture.drawGroupCount ||
+        capture.cpuActiveInstances.size() != capture.activeRowCount ||
+        capture.cpuActiveRasterSemanticIdentities.size() != capture.activeRowCount ||
+        execution.mode != RHIIndirectExecutionMode::CountBuffer ||
+        execution != BuildIndexedIndirectGroupSubmission(groupIndex).execution)
+        return reject();
+
+    auto& group = capture.drawGroups[groupIndex];
+    const auto& key = m_drawGroups[groupIndex].batchKey;
+    const bool depth = pass == RenderPassKind::Depth;
+    if ((key.pass != pass && !(key.pass == RenderPassKind::None && !depth)) ||
+        GetStableHash(key) != group.stableKeyHash ||
+        group.rasterOrdinal != RVX_INVALID_INDEX ||
+        execution.argumentOffset != static_cast<uint64>(group.commandOffset) * sizeof(IndirectDrawIndexedCommand) ||
+        execution.countOffset != (static_cast<uint64>(groupIndex) + 1u) * sizeof(uint32) ||
+        group.visibleInstanceOffset > capture.activeRowCount ||
+        group.maxDrawCount > capture.activeRowCount - group.visibleInstanceOffset)
+        return reject();
+
+    std::optional<uint64> geometry;
+    if (depth)
+    {
+        if (key.geometry.mesh != group.mesh || key.indexCount != group.indexCount ||
+            key.firstIndex != group.firstIndex || key.vertexOffset != group.vertexOffset ||
+            key.pipeline.materialVariant != MaterialPipelineVariant::Opaque || key.pipeline.skinned)
+            return reject();
+        geometry = registry.ResolveDepthRasterSemanticIdentity(
+            group.mesh, key.geometry.submeshIndex, group.indexCount, group.firstIndex, group.vertexOffset);
+        if (!geometry)
+            return reject();
+    }
+
+    // Resolve only the rows actually owned by this physical group. The two
+    // surface routes may have different material tables and arrive separately.
+    for (uint32 offset = 0; offset < group.maxDrawCount; ++offset)
+    {
+        const uint32 row = group.visibleInstanceOffset + offset;
+        const auto& instance = capture.cpuActiveInstances[row];
+        if (instance.drawGroupIndex != groupIndex ||
+            (group.materialParameterSlotConsumed && instance.materialId >= tableKeys.size()))
+            return reject();
+        const uint64 material = group.materialParameterSlotConsumed
+            ? tableKeys[instance.materialId] : fixedMaterialKey;
+        const auto semantic = depth ? geometry :
+            registry.CombineRasterMeshAndMaterialSemanticIdentity(group.mesh, material);
+        if (!semantic || (capture.rasterSemanticEvidenceFinalized &&
+                          capture.cpuActiveRasterSemanticIdentities[row] != *semantic))
+            return reject();
+        if (!capture.rasterSemanticEvidenceFinalized)
+            capture.cpuActiveRasterSemanticIdentities[row] = *semantic;
+    }
+    group.rasterOrdinal = capture.recordedRasterGroups;
+    capture.rasterSubmissionOrder[capture.recordedRasterGroups++] = groupIndex;
+    if (capture.recordedRasterGroups == capture.drawGroupCount)
+        capture.rasterSemanticEvidenceFinalized = true;
     return true;
 }
 
@@ -2672,7 +2758,10 @@ bool GPUCulling::FinalizeTierOneRasterSemanticEvidence(
     {
         return true;
     }
-    if (capture.rasterSemanticEvidenceFinalized ||
+    if (capture.rasterSemanticEvidenceFinalized || capture.rasterOrderRejected ||
+        capture.recordedRasterGroups != 0 ||
+        std::any_of(m_drawGroups.begin(), m_drawGroups.end(), [](const auto& group)
+                    { return group.batchKey.pass == RenderPassKind::Depth; }) ||
         fixedRasterMaterialKeysByGroup.size() != capture.drawGroupCount ||
         capture.cpuActiveInstances.size() != capture.activeRowCount ||
         capture.cpuActiveRasterSemanticIdentities.size() !=
@@ -3015,7 +3104,9 @@ bool GPUCulling::AcceptGPUSceneQualificationSubmission(
     }
 
     if (capture.capturedTier == GPUDrivenTier::IndirectGrouped &&
-        !capture.rasterSemanticEvidenceFinalized)
+        (!capture.rasterSemanticEvidenceFinalized || capture.rasterOrderRejected ||
+         capture.recordedRasterGroups != capture.drawGroupCount ||
+         capture.rasterSubmissionOrder.size() != capture.drawGroupCount))
     {
         SetGPUSceneQualificationFailure(
             GPUSceneCullingQualificationMismatch::ReferenceUnavailable);
@@ -3578,15 +3669,15 @@ bool GPUCulling::CompareGPUSceneQualificationReadback()
 
     if (rasterPayloadRequired)
     {
-        // Reconstruct the submitted raster order from the *observed* final
-        // indirect commands and visible-row buffer.  Unlike the earlier
-        // integrity check, this is deliberately group/firstInstance ordered
-        // and resolves every row through the frozen object/submesh key.
+        // Walk the actual call sequence for both digests. The earlier
+        // physical-order integrity checks still validate every command slot.
         RasterTranscriptDigest expectedTranscript;
         RasterTranscriptDigest observedTranscript;
         BeginRasterTranscript(expectedTranscript);
         BeginRasterTranscript(observedTranscript);
-        bool transcriptValid = true;
+        bool transcriptValid = !capture.rasterOrderRejected &&
+            capture.recordedRasterGroups == capture.drawGroupCount &&
+            capture.rasterSubmissionOrder.size() == capture.drawGroupCount;
         bool transcriptMatched = true;
         uint32 transcriptEntry = 0;
         std::unordered_map<uint32, uint32> activeIndexByResidentRow;
@@ -3666,10 +3757,15 @@ bool GPUCulling::CompareGPUSceneQualificationReadback()
             transcriptMatched = false;
         };
 
-        for (uint32 groupIndex = 0;
-             groupIndex < capture.drawGroupCount && transcriptValid;
-             ++groupIndex)
+        for (uint32 ordinal = 0; ordinal < capture.drawGroupCount && transcriptValid; ++ordinal)
         {
+            const uint32 groupIndex = capture.rasterSubmissionOrder[ordinal];
+            if (groupIndex >= capture.drawGroupCount || capture.drawGroups[groupIndex].rasterOrdinal != ordinal)
+            {
+                transcriptValid = false;
+                noteTranscriptMismatch(transcriptEntry, nullptr, nullptr);
+                break;
+            }
             const GPUSceneQualificationCapture::DrawGroupTopology& group =
                 capture.drawGroups[groupIndex];
             const IndirectDrawIndexedCommand& expectedCommand =
@@ -3791,15 +3887,24 @@ bool GPUCulling::CompareGPUSceneQualificationReadback()
         m_gpuSceneQualificationDiagnostics.cullOutputsCompared &&
         m_gpuSceneQualificationDiagnostics.indirectArgumentsCompared &&
         (!rasterPayloadRequired ||
-         m_gpuSceneQualificationDiagnostics.rasterPayloadCompared);
+         (m_gpuSceneQualificationDiagnostics.rasterPayloadCompared &&
+          m_gpuSceneQualificationDiagnostics.tierOneRasterTranscriptCompared));
     m_gpuSceneQualificationDiagnostics.matched = inputCoverageMatched &&
         directVisibilityCoverageMatched && cullOutputsMatched &&
         indirectArgumentsMatched &&
-        (!rasterPayloadRequired || rasterPayloadMatched);
+        (!rasterPayloadRequired ||
+         (rasterPayloadMatched && m_gpuSceneQualificationDiagnostics.tierOneRasterTranscriptCompared &&
+          m_gpuSceneQualificationDiagnostics.tierOneRasterTranscriptMatched));
     if (m_gpuSceneQualificationDiagnostics.matched)
     {
         m_gpuSceneQualificationDiagnostics.mismatch =
             GPUSceneCullingQualificationMismatch::None;
+    }
+    else if (rasterPayloadRequired &&
+             (m_gpuSceneQualificationDiagnostics.mismatch == GPUSceneCullingQualificationMismatch::None ||
+              m_gpuSceneQualificationDiagnostics.mismatch == GPUSceneCullingQualificationMismatch::CompletionPending))
+    {
+        m_gpuSceneQualificationDiagnostics.mismatch = GPUSceneCullingQualificationMismatch::RasterPayload;
     }
     return m_gpuSceneQualificationDiagnostics.matched;
 }
@@ -3952,13 +4057,6 @@ std::shared_ptr<GPUCullingRecordedState> GPUCulling::CreateRecordedState(
     sealed.m_finalizedGPUSceneCandidateVersion =
         m_finalizedGPUSceneCandidateVersion;
     sealed.m_finalizedActiveRowVersion = m_finalizedActiveRowVersion;
-    // This explicit capture-only payload is copied into the immutable graph
-    // recording. Normal seals retain neither plan identities nor dense CPU
-    // collections.
-    sealed.m_gpuSceneQualificationInputPlan =
-        m_gpuSceneQualificationInputPlan;
-    sealed.m_gpuSceneQualificationObservedInputIdentityHashes =
-        m_gpuSceneQualificationObservedInputIdentityHashes;
     sealed.m_gpuSceneQualificationDiagnostics =
         m_gpuSceneQualificationDiagnostics;
     sealed.m_drawGroups = m_drawGroups;
@@ -3968,6 +4066,9 @@ std::shared_ptr<GPUCullingRecordedState> GPUCulling::CreateRecordedState(
     // recording; normal graph seals remain GPU-only.
     if (m_gpuSceneQualificationArmed)
     {
+        sealed.m_gpuSceneQualificationInputPlan = m_gpuSceneQualificationInputPlan;
+        sealed.m_gpuSceneQualificationObservedInputIdentityHashes =
+            m_gpuSceneQualificationObservedInputIdentityHashes;
         sealed.m_collectedKeys = m_collectedKeys;
         if (includeTierOneInstances)
         {
@@ -4110,7 +4211,8 @@ void GPUCulling::BeginFrame(uint64 sceneRevision,
     m_collectedSourceRevisions.clear();
     m_collectedCanonicalRows.clear();
     m_collectedRequiresComparison.clear();
-    m_collectedInputByKey.clear();
+    if (!m_collectedNewKeys.empty())
+        m_collectedNewKeys.clear();
     m_changedObjectIds.clear();
     m_removedObjectIds.clear();
     try
@@ -4133,8 +4235,7 @@ void GPUCulling::BeginFrame(uint64 sceneRevision,
     {
         // Epoch wrap is intentionally a full discontinuity, not a stale-row
         // alias. Clear seen marks before using epoch one again.
-        std::fill(m_canonicalLastSeenEpoch.begin(),
-                  m_canonicalLastSeenEpoch.end(), 0);
+        std::fill(m_collectedRowEpoch.begin(), m_collectedRowEpoch.end(), 0);
         ++m_collectionEpoch;
         fullMutation = true;
     }
@@ -4360,22 +4461,38 @@ uint32 GPUCulling::AddInstanceWithStableKey(
         return admitted;
     }
 
-    try
+    uint32 residentRow = RVX_INVALID_INDEX;
+    const auto existing = m_canonicalRowByKey.find(key);
+    if (existing != m_canonicalRowByKey.end())
     {
-        if (!m_collectedInputByKey.emplace(key, index).second)
+        residentRow = existing->second;
+        if (residentRow >= m_canonicalKeys.size() ||
+            !(m_canonicalKeys[residentRow] == key) ||
+            m_collectedRowEpoch[residentRow] == m_collectionEpoch)
         {
             rollbackNewImplicitGroup();
             return RVX_INVALID_INDEX;
         }
     }
-    catch (...)
+    else
     {
-        rollbackNewImplicitGroup();
-        RVX_RENDER_ERROR("GPUCulling: failed to admit stable instance key");
-        return RVX_INVALID_INDEX;
+        try
+        {
+            if (!m_collectedNewKeys.emplace(key).second)
+            {
+                rollbackNewImplicitGroup();
+                return RVX_INVALID_INDEX;
+            }
+        }
+        catch (...)
+        {
+            rollbackNewImplicitGroup();
+            RVX_RENDER_ERROR("GPUCulling: failed to admit stable instance key");
+            return RVX_INVALID_INDEX;
+        }
     }
     // All frame-local vectors were reserved to maxInstances during
-    // Initialize. After the hash admission succeeds, publication has no
+    // Initialize. After key admission succeeds, publication has no
     // allocating step and therefore cannot leave a half-collected packet.
     if (initializeGroup)
     {
@@ -4387,21 +4504,9 @@ uint32 GPUCulling::AddInstanceWithStableKey(
     m_collectedKeys.push_back(key);
     m_collectedRasterSemanticIdentities.push_back(rasterSemanticIdentity);
     m_collectedSourceRevisions.push_back(sourceRevision);
-    const auto existing = m_canonicalRowByKey.find(key);
-    if (existing != m_canonicalRowByKey.end())
+    if (residentRow != RVX_INVALID_INDEX)
     {
-        const uint32 residentRow = existing->second;
-        if (residentRow >= m_canonicalKeys.size() ||
-            !(m_canonicalKeys[residentRow] == key))
-        {
-            m_instances.pop_back();
-            m_collectedKeys.pop_back();
-            m_collectedRasterSemanticIdentities.pop_back();
-            m_collectedSourceRevisions.pop_back();
-            m_collectedInputByKey.erase(key);
-            rollbackNewImplicitGroup();
-            return RVX_INVALID_INDEX;
-        }
+        m_collectedRowEpoch[residentRow] = m_collectionEpoch;
         const bool sourceChanged = m_fullCanonicalMutation ||
             m_changedObjectIds.contains(key.objectId) ||
             m_removedObjectIds.contains(key.objectId) ||
@@ -4696,21 +4801,21 @@ bool GPUCulling::UploadInstances()
     if (fullMaterialization)
     {
         ++m_incrementalDiagnostics.instanceFullMaterializationCount;
-        SaturatingAdd(m_mutationTotals.instanceFullMaterializationCount,
+        AccumulateRenderCounter(m_mutationTotals.instanceFullMaterializationCount,
                       1,
                       m_mutationTotalsSaturated);
         if (continuityBroken)
         {
             ++m_incrementalDiagnostics.continuityFullMaterializationCount;
-            SaturatingAdd(m_mutationTotals.continuityFullMaterializationCount,
+            AccumulateRenderCounter(m_mutationTotals.continuityFullMaterializationCount,
                           1,
                           m_mutationTotalsSaturated);
         }
     }
-    SaturatingAdd(m_mutationTotals.instanceUploadBytes,
+    AccumulateRenderCounter(m_mutationTotals.instanceUploadBytes,
                   m_lastInstanceUploadBytes,
                   m_mutationTotalsSaturated);
-    SaturatingAdd(m_mutationTotals.instanceUploadedRowCount,
+    AccumulateRenderCounter(m_mutationTotals.instanceUploadedRowCount,
                   m_lastInstanceUploadBytes / sizeof(GPUInstanceData),
                   m_mutationTotalsSaturated);
     const GPUQueueDomain lastGpuDomain =
@@ -4914,21 +5019,21 @@ bool GPUCulling::UploadActiveRows()
     if (fullMaterialization)
     {
         ++m_incrementalDiagnostics.activeRowFullMaterializationCount;
-        SaturatingAdd(m_mutationTotals.activeRowFullMaterializationCount,
+        AccumulateRenderCounter(m_mutationTotals.activeRowFullMaterializationCount,
                       1,
                       m_mutationTotalsSaturated);
         if (continuityBroken)
         {
             ++m_incrementalDiagnostics.continuityFullMaterializationCount;
-            SaturatingAdd(m_mutationTotals.continuityFullMaterializationCount,
+            AccumulateRenderCounter(m_mutationTotals.continuityFullMaterializationCount,
                           1,
                           m_mutationTotalsSaturated);
         }
     }
-    SaturatingAdd(m_mutationTotals.activeRowUploadBytes,
+    AccumulateRenderCounter(m_mutationTotals.activeRowUploadBytes,
                   m_incrementalDiagnostics.activeRowUploadBytes,
                   m_mutationTotalsSaturated);
-    SaturatingAdd(m_mutationTotals.activeRowUploadedRowCount,
+    AccumulateRenderCounter(m_mutationTotals.activeRowUploadedRowCount,
                   m_incrementalDiagnostics.activeRowUploadBytes /
                       sizeof(GPUCullingActiveRow),
                   m_mutationTotalsSaturated);
@@ -5561,21 +5666,21 @@ bool GPUCulling::UploadGPUSceneCandidates()
     if (fullMaterialization)
     {
         ++m_incrementalDiagnostics.candidateFullMaterializationCount;
-        SaturatingAdd(m_mutationTotals.candidateFullMaterializationCount,
+        AccumulateRenderCounter(m_mutationTotals.candidateFullMaterializationCount,
                       1,
                       m_mutationTotalsSaturated);
         if (continuityBroken)
         {
             ++m_incrementalDiagnostics.continuityFullMaterializationCount;
-            SaturatingAdd(m_mutationTotals.continuityFullMaterializationCount,
+            AccumulateRenderCounter(m_mutationTotals.continuityFullMaterializationCount,
                           1,
                           m_mutationTotalsSaturated);
         }
     }
-    SaturatingAdd(m_mutationTotals.candidateUploadBytes,
+    AccumulateRenderCounter(m_mutationTotals.candidateUploadBytes,
                   m_lastGPUSceneCandidateUploadBytes,
                   m_mutationTotalsSaturated);
-    SaturatingAdd(m_mutationTotals.candidateUploadedRowCount,
+    AccumulateRenderCounter(m_mutationTotals.candidateUploadedRowCount,
                   m_lastGPUSceneCandidateUploadBytes /
                       sizeof(GPUSceneCullingCandidate),
                   m_mutationTotalsSaturated);

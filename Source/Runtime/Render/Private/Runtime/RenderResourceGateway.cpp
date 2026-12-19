@@ -185,6 +185,14 @@ namespace RVX
         return ProjectPublicStatusLocked(handle, m_statusTable.Query(handle));
     }
 
+    bool RenderResourceGateway::IsAvailableForRendering(
+        RenderResourceHandle handle) const noexcept
+    {
+        // The replacement ledger supplies diagnostics only. The status word
+        // already describes whether this generation retains usable content.
+        return m_statusTable.CanUseCommitted(handle);
+    }
+
     RenderResourceStatus RenderResourceGateway::ProjectPublicStatusLocked(
         RenderResourceHandle handle,
         RenderResourceStatus status) const noexcept

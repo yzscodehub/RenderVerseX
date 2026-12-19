@@ -1,5 +1,6 @@
 #include "Render/Features/RenderFeatureRegistry.h"
 
+#include "Graph/RenderSetupRecorder.h"
 #include "RenderContracts/RenderFrameValidation.h"
 
 #include <algorithm>
@@ -251,6 +252,33 @@ namespace
         return {true, {}};
     }
 
+    template<typename Item>
+    [[nodiscard]] RenderFeatureSnapshotBindingValidation ValidateNatureSnapshotChannel(
+        const std::vector<Item>& items, const RenderFeatureDescriptor& descriptor) noexcept
+    {
+        if (descriptor.snapshotChannelSchemaVersion != Item::SchemaVersion)
+        {
+            return {false, "Nature channel schema mismatches its descriptor"};
+        }
+        for (size_t index = 0; index < items.size(); ++index)
+        {
+            const Item& item = items[index];
+            if (item.ValidateChannel() != RenderFeatureChannelValidationCode::Valid ||
+                !item.IsStructurallyValid())
+            {
+                return {false, "Nature channel item is invalid"};
+            }
+            for (size_t previous = 0; previous < index; ++previous)
+            {
+                if (item.header.source == items[previous].header.source)
+                {
+                    return {false, "Nature channel contains duplicate producer source"};
+                }
+            }
+        }
+        return {true, {}};
+    }
+
     [[nodiscard]] RenderFeatureSnapshotBindingValidation
     ValidateSnapshotBinding(const RenderFeatureDescriptor& descriptor,
                             const RenderFeatureContext& context) noexcept
@@ -276,7 +304,13 @@ namespace
         {
             return {false, "Render feature snapshot is incomplete"};
         }
-        if (snapshot->metadata.sequence != context.frameIdentity.frameSequence)
+        const bool natureChannel =
+            descriptor.snapshotChannel == RenderFeatureChannelId::Landscape ||
+            descriptor.snapshotChannel == RenderFeatureChannelId::Vegetation ||
+            descriptor.snapshotChannel == RenderFeatureChannelId::River;
+        const uint64 frameSequence = natureChannel ? snapshot->metadata.natureFrameSequence
+                                                   : snapshot->metadata.sequence;
+        if (frameSequence != context.frameIdentity.frameSequence)
         {
             return {false, "Render feature snapshot generation is stale"};
         }
@@ -312,6 +346,12 @@ namespace
             case RenderFeatureChannelId::Terrain:
                 return ValidateSnapshotChannel(
                     snapshot->terrain, descriptor, context.frameIdentity);
+            case RenderFeatureChannelId::Landscape:
+                return ValidateNatureSnapshotChannel(snapshot->landscape, descriptor);
+            case RenderFeatureChannelId::Vegetation:
+                return ValidateNatureSnapshotChannel(snapshot->vegetation, descriptor);
+            case RenderFeatureChannelId::River:
+                return ValidateNatureSnapshotChannel(snapshot->rivers, descriptor);
             case RenderFeatureChannelId::Invalid:
             default:
                 return {false, "Render feature snapshot channel is invalid"};
@@ -819,23 +859,24 @@ RenderFeatureRegistryCode RenderFeatureRegistry::AddPasses(
             return RenderFeatureRegistryCode::InvalidFeature;
         }
 
-        const RenderGraph::Diagnostics beforeRegistration =
-            builder.GetGraph().GetDiagnostics();
-        const size_t firstPassIndex = beforeRegistration.passes.size();
-        entry->feature->AddPasses(builder, blackboard);
-        const RenderGraph::Diagnostics afterRegistration =
-            builder.GetGraph().GetDiagnostics();
+        const ScopedRenderSetupMeasurement featureTiming(entry->descriptor.name, RenderSetupScope::Feature);
+        const size_t firstPassIndex = builder.GetGraph().GetRecordedPassCount();
+        {
+            const ScopedRenderSetupMeasurement setup("RegisterFeaturePasses");
+            entry->feature->AddPasses(builder, blackboard);
+        }
+        const size_t endPassIndex = builder.GetGraph().GetRecordedPassCount();
 
         FeatureGraphRegistration graphRegistration;
         graphRegistration.featureId = featureId;
         for (size_t passIndex = firstPassIndex;
-             passIndex < afterRegistration.passes.size();
+             passIndex < endPassIndex;
              ++passIndex)
         {
             graphRegistration.passIndices.push_back(
                 static_cast<uint32>(passIndex));
             graphRegistration.passNames.push_back(
-                afterRegistration.passes[passIndex].name);
+                builder.GetGraph().GetRecordedPassName(passIndex));
         }
         m_featureGraphRegistrations.push_back(std::move(graphRegistration));
         if (blackboard.GetFailureCode() !=
@@ -901,7 +942,7 @@ RenderFeatureRegistryCode RenderFeatureRegistry::FinalizeGraphExecution(
         return RenderFeatureRegistryCode::GraphCompositionFailed;
     }
 
-    const RenderGraph::Diagnostics diagnostics = graph.GetDiagnostics();
+    const auto outcomes = graph.GetPassOutcomes();
     for (FeatureGraphRegistration& registration :
          m_featureGraphRegistrations)
     {
@@ -916,14 +957,14 @@ RenderFeatureRegistryCode RenderFeatureRegistry::FinalizeGraphExecution(
         {
             const uint32 diagnosticIndex = registration.passIndices[offset];
             if (diagnosticIndex == RVX_INVALID_INDEX ||
-                diagnosticIndex >= diagnostics.passes.size())
+                diagnosticIndex >= outcomes.size())
             {
                 m_activeDiagnostic =
                     "Render feature graph execution evidence is incomplete";
                 return RenderFeatureRegistryCode::GraphCompositionFailed;
             }
 
-            const RenderGraph::PassDiagnostic& pass = diagnostics.passes[
+            const RenderGraph::PassOutcome& pass = outcomes[
                 static_cast<size_t>(diagnosticIndex)];
             if (pass.name != registration.passNames[offset])
             {

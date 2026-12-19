@@ -53,9 +53,10 @@ namespace RVX
             Vec4 cameraUp{};
             Vec4 inverseExtentAndReverseZ{};
             Vec4 viewportOriginAndTargetExtent{};
+            Vec4 froxelDepthRange{};
         };
-        static_assert(sizeof(ParticleBillboardFrameConstants) == 192u,
-                      "Particle billboard C++ constants must match the 12-register HLSL cbuffer");
+        static_assert(sizeof(ParticleBillboardFrameConstants) == 208u,
+                      "Particle billboard C++ constants must match the 13-register HLSL cbuffer");
         static_assert(sizeof(ParticleBillboardFrameConstants) <=
                       RVX_PARTICLE_CONSTANT_BUFFER_SIZE);
 
@@ -545,6 +546,8 @@ namespace RVX
                 0.0f);
             constants.viewportOriginAndTargetExtent = Vec4(
                 viewport.x, viewport.y, viewport.width, viewport.height);
+            constants.froxelDepthRange = Vec4(std::max(view.nearPlane, 0.001f),
+                                              view.froxelFarDepthMeters, 0.0f, 0.0f);
             if (!Upload(slot.constantsBuffer.Get(), &constants, sizeof(constants)))
             {
                 submission.diagnostic =
@@ -646,6 +649,7 @@ namespace RVX
         {
             m_vertexShader.Reset();
             m_pixelShader.Reset();
+            m_distortionVertexShader.Reset();
             m_distortionPixelShader.Reset();
             m_compositeVertexShader.Reset();
             m_compositePixelShader.Reset();
@@ -679,7 +683,8 @@ namespace RVX
         [[nodiscard]] bool EnsurePipelineResources()
         {
             if (m_descriptorSetLayout && m_pipelineLayout && m_vertexShader &&
-                m_pixelShader && m_distortionPixelShader && m_compositeVertexShader &&
+                m_pixelShader && m_distortionVertexShader && m_distortionPixelShader &&
+                m_compositeVertexShader &&
                 m_compositePixelShader && m_linearClampSampler && m_fallbackTexture &&
                 m_fallbackTextureView && m_distortionPipeline && m_compositePipeline &&
                 std::all_of(m_pipelines.begin(), m_pipelines.end(),
@@ -761,6 +766,8 @@ namespace RVX
             };
             ShaderProgramResult vertex = loadProgram(RHIShaderStage::Vertex, "VSMain");
             ShaderProgramResult pixel = loadProgram(RHIShaderStage::Pixel, "PSMain");
+            ShaderProgramResult distortionVertex = loadProgram(
+                RHIShaderStage::Vertex, "DistortionVS");
             ShaderProgramResult distortionPixel = loadProgram(
                 RHIShaderStage::Pixel, "PSDistortionMain");
             ShaderProgramResult compositeVertex = loadProgram(
@@ -768,12 +775,14 @@ namespace RVX
             ShaderProgramResult compositePixel = loadProgram(
                 RHIShaderStage::Pixel, "DistortionCompositePS");
             if (!vertex.Succeeded() || !pixel.Succeeded() ||
+                !distortionVertex.Succeeded() ||
                 !distortionPixel.Succeeded() || !compositeVertex.Succeeded() ||
                 !compositePixel.Succeeded())
             {
                 m_unavailableReason = "Particle billboard cooked shader program load failed: " +
                     (!vertex.Succeeded() ? vertex.diagnostic :
                      !pixel.Succeeded() ? pixel.diagnostic :
+                     !distortionVertex.Succeeded() ? distortionVertex.diagnostic :
                      !distortionPixel.Succeeded() ? distortionPixel.diagnostic :
                      !compositeVertex.Succeeded() ? compositeVertex.diagnostic :
                      compositePixel.diagnostic);
@@ -781,6 +790,7 @@ namespace RVX
             }
             m_vertexShader = vertex.shader;
             m_pixelShader = pixel.shader;
+            m_distortionVertexShader = distortionVertex.shader;
             m_distortionPixelShader = distortionPixel.shader;
             m_compositeVertexShader = compositeVertex.shader;
             m_compositePixelShader = compositePixel.shader;
@@ -875,7 +885,7 @@ namespace RVX
             }
 
             RHIGraphicsPipelineDesc distortionPipelineDesc;
-            distortionPipelineDesc.vertexShader = m_vertexShader.Get();
+            distortionPipelineDesc.vertexShader = m_distortionVertexShader.Get();
             distortionPipelineDesc.pixelShader = m_distortionPixelShader.Get();
             distortionPipelineDesc.rasterizerState = RHIRasterizerState::NoCull();
             distortionPipelineDesc.depthStencilState = RHIDepthStencilState::ReadOnly();
@@ -1075,6 +1085,7 @@ namespace RVX
         RHIPipelineLayoutRef m_pipelineLayout;
         RHIShaderRef m_vertexShader;
         RHIShaderRef m_pixelShader;
+        RHIShaderRef m_distortionVertexShader;
         RHIShaderRef m_distortionPixelShader;
         RHIShaderRef m_compositeVertexShader;
         RHIShaderRef m_compositePixelShader;

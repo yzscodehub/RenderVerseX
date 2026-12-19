@@ -106,6 +106,20 @@ rvx_add_validation_test(
 )
 
 set(RVX_SHIPPING_DYNAMIC_ALLOW_ARGS "")
+set(RVX_SHIPPING_ALLOCATOR_FILES "")
+if(WIN32 AND TARGET RVX_RHI_DX12)
+    get_target_property(_allocator RVX_RHI_DX12 RVX_DX12_ALLOCATOR_TARGET)
+    if(_allocator AND TARGET "${_allocator}")
+        get_target_property(_allocator_type "${_allocator}" TYPE)
+        if(_allocator_type STREQUAL "SHARED_LIBRARY")
+            # Admit only the imported DLL that was actually selected and
+            # require its app-local copy. Leave system library policy intact.
+            list(APPEND RVX_SHIPPING_DYNAMIC_ALLOW_ARGS --allow "$<TARGET_FILE_NAME:${_allocator}>")
+            list(APPEND RVX_SHIPPING_ALLOCATOR_FILES
+                "$<TARGET_FILE_DIR:RVXShippingConsumer>/$<TARGET_FILE_NAME:${_allocator}>")
+        endif()
+    endif()
+endif()
 foreach(RVX_SHIPPING_DEPENDENCY_TARGET fmt::fmt spdlog::spdlog glfw)
     if(TARGET ${RVX_SHIPPING_DEPENDENCY_TARGET})
         list(APPEND RVX_SHIPPING_DYNAMIC_ALLOW_ARGS
@@ -129,6 +143,7 @@ rvx_add_validation_test(
     REQUIRED_FILES
         "$<TARGET_FILE:RVXShippingConsumer>"
         "${CMAKE_SOURCE_DIR}/Scripts/shipping-dynamic-dependency-policy.json"
+        ${RVX_SHIPPING_ALLOCATOR_FILES}
     FIXTURES_REQUIRED ShippingSmokeEvidence
     TIMEOUT 60
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

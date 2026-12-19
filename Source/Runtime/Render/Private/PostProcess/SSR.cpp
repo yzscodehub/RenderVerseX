@@ -6,6 +6,7 @@
 #include "Render/PostProcess/SSR.h"
 
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 #include "Render/Renderer/ViewData.h"
 #include "Resources/RenderSubmissionTracker.h"
 
@@ -13,7 +14,6 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -37,7 +37,6 @@ namespace
 {
     constexpr uint64 RVX_SSR_FNV1A_OFFSET = 14695981039346656037ULL;
     constexpr uint64 RVX_SSR_FNV1A_PRIME = 1099511628211ULL;
-    constexpr uint64 RVX_SSR_CONSTANT_BUFFER_ALIGNMENT = 256;
     constexpr uint32 RVX_SSR_FLAG_REVERSE_Z = 1U << 0U;
     constexpr uint32 RVX_SSR_FLAG_NORMAL_SOURCE = 1U << 1U;
     constexpr uint32 RVX_SSR_FLAG_FIRST_PROBE_READY = 1U << 2U;
@@ -148,12 +147,6 @@ namespace
         std::shared_ptr<SSRExecutionState> executionState;
     };
 
-    [[nodiscard]] uint64 AlignConstantBufferSize(uint64 size) noexcept
-    {
-        return (size + RVX_SSR_CONSTANT_BUFFER_ALIGNMENT - 1U) &
-               ~(RVX_SSR_CONSTANT_BUFFER_ALIGNMENT - 1U);
-    }
-
     [[nodiscard]] uint32 AlignReadbackRowPitch(
         RHIBackendType backend,
         uint32 width) noexcept
@@ -256,31 +249,6 @@ namespace
         return true;
     }
 
-    [[nodiscard]] RHIBufferRef CreateImmutableConstants(
-        IRHIDevice& device,
-        const SSRGPUConstants& constants,
-        const char* debugName)
-    {
-        RHIBufferDesc desc;
-        desc.size = AlignConstantBufferSize(sizeof(SSRGPUConstants));
-        desc.usage = RHIBufferUsage::Constant;
-        desc.memoryType = RHIMemoryType::Upload;
-        desc.debugName = debugName;
-        RHIBufferRef buffer = device.CreateBuffer(desc);
-        if (!buffer)
-        {
-            return {};
-        }
-        void* const mapped = buffer->Map();
-        if (mapped == nullptr)
-        {
-            return {};
-        }
-        std::memcpy(mapped, &constants, sizeof(constants));
-        buffer->Unmap();
-        return buffer;
-    }
-
     [[nodiscard]] RGTextureViewHandle AddTextureSRV(
         RenderGraphBuilder& builder,
         RGTextureHandle texture,
@@ -332,18 +300,21 @@ namespace
                              RHIDiscardIntent::Discard));
     }
 
-    [[nodiscard]] RHIPipeline* ResolvePipeline(
-        PipelineCache& cache,
-        SSRStage stage) noexcept
+    [[nodiscard]] PostProcessPipelineBinding ResolvePipeline(
+        const IPostProcessPipelineProvider& pipelines, SSRStage stage)
     {
         switch (stage)
         {
-            case SSRStage::HiZBase: return cache.GetSSRHiZBasePipeline();
-            case SSRStage::HiZReduce: return cache.GetSSRHiZReducePipeline();
-            case SSRStage::Trace: return cache.GetSSRTracePipeline();
-            case SSRStage::Resolve: return cache.GetSSRResolvePipeline();
+            case SSRStage::HiZBase:
+                return pipelines.GetDefault(PostProcessEffect::SSRHiZBase);
+            case SSRStage::HiZReduce:
+                return pipelines.GetDefault(PostProcessEffect::SSRHiZReduce);
+            case SSRStage::Trace:
+                return pipelines.GetDefault(PostProcessEffect::SSRTrace);
+            case SSRStage::Resolve:
+                return pipelines.GetDefault(PostProcessEffect::SSRResolve);
         }
-        return nullptr;
+        return {};
     }
 
     [[nodiscard]] const char* GetPassConstantsName(SSRStage stage) noexcept
@@ -399,23 +370,28 @@ namespace
     [[nodiscard]] uint64 ComputeReflectionSurfaceIdentity(
         RGTextureHandle baseIndirectSpecular,
         RGTextureHandle specularResponse,
+        RGTextureHandle reflectionGuide,
         RGBufferHandle exposureState,
         uint64 exposureStateContentHash) noexcept
     {
         if (!baseIndirectSpecular.IsValid() || !specularResponse.IsValid() ||
+            !reflectionGuide.IsValid() ||
             !exposureState.IsValid() || exposureStateContentHash == 0)
         {
             return 0;
         }
         uint64 hash = RVX_SSR_FNV1A_OFFSET;
-        MixIdentity(hash, 2U);
-        for (const uint64 value : std::array<uint64, 10>{
+        MixIdentity(hash, 3U);
+        for (const uint64 value : std::array<uint64, 13>{
                  baseIndirectSpecular.index,
                  baseIndirectSpecular.graphIdentity,
                  baseIndirectSpecular.recordingGeneration,
                  specularResponse.index,
                  specularResponse.graphIdentity,
                  specularResponse.recordingGeneration,
+                 reflectionGuide.index,
+                 reflectionGuide.graphIdentity,
+                 reflectionGuide.recordingGeneration,
                  exposureState.index,
                  exposureState.graphIdentity,
                  exposureState.recordingGeneration,
@@ -642,14 +618,12 @@ bool SSR::ValidateConfig() const noexcept
 
 bool SSR::HasPipelineResources() const noexcept
 {
-    return m_pipelineCache != nullptr && m_pipelineCache->IsInitialized() &&
-           m_pipelineCache->GetDevice() != nullptr && m_sampler &&
-           m_pipelineCache->GetSSRHiZBasePipeline() != nullptr &&
-           m_pipelineCache->GetSSRHiZReducePipeline() != nullptr &&
-           m_pipelineCache->GetSSRTracePipeline() != nullptr &&
-           m_pipelineCache->GetSSRResolvePipeline() != nullptr &&
-           m_pipelineCache->GetSSRLayout() != nullptr &&
-           m_pipelineCache->GetSSRSetLayout() != nullptr;
+    const auto* pipelines = m_pipelineCache ? m_pipelineCache->GetPostProcessPipelines() : nullptr;
+    return pipelines && pipelines->GetDevice() && m_sampler &&
+           pipelines->GetDefault(PostProcessEffect::SSRHiZBase).IsComplete() &&
+           pipelines->GetDefault(PostProcessEffect::SSRHiZReduce).IsComplete() &&
+           pipelines->GetDefault(PostProcessEffect::SSRTrace).IsComplete() &&
+           pipelines->GetDefault(PostProcessEffect::SSRResolve).IsComplete();
 }
 
 bool SSR::IsSupported() const noexcept
@@ -718,6 +692,7 @@ SSROutput SSR::AddToGraph(
         screenSpaceTraceScheduled && m_config.temporalFilter;
     m_lastComputeStats.globalIBLReady =
         inputs.baseIndirectSpecular.IsValid() &&
+        inputs.normalRoughness.IsValid() &&
         inputs.specularResponse.IsValid() && inputs.exposureState.IsValid() &&
         inputs.exposureStateContentHash != 0;
     m_lastComputeStats.reflectionPlanIdentity = inputs.reflectionPlanIdentity;
@@ -731,6 +706,7 @@ SSROutput SSR::AddToGraph(
     m_lastComputeStats.reflectionSurfaceIdentity =
         ComputeReflectionSurfaceIdentity(
             inputs.baseIndirectSpecular, inputs.specularResponse,
+            inputs.normalRoughness,
             inputs.exposureState, inputs.exposureStateContentHash);
     m_lastComputeStats.exposureStateContentHash =
         inputs.exposureStateContentHash;
@@ -804,19 +780,23 @@ SSROutput SSR::AddToGraph(
     {
         const RHITextureDesc* const normalDesc = graph.GetTextureDesc(normalRoughness);
         if (normalDesc == nullptr ||
+            normalRoughness.hasSubresourceRange ||
+            normalDesc->depth != 1 || normalDesc->mipLevels != 1 ||
+            normalDesc->arraySize != 1 ||
             !IsFullResolution2D(*normalDesc, width, height,
-                                RHIFormat::RGBA8_UNORM) ||
+                                RHIFormat::RGBA16_FLOAT) ||
             !HasFlag(normalDesc->usage, RHITextureUsage::ShaderResource))
         {
             m_lastComputeStats.missingInputReason =
-                "SSR normal/roughness input must be full-resolution RGBA8_UNORM GBuffer1";
+                "SSR selected-lobe reflection guide must be full-resolution RGBA16_FLOAT";
             RecordUnsupported(m_lastComputeStats.missingInputReason);
             return {};
         }
     }
     else
     {
-        normalRoughness = inputs.sceneColor;
+        RecordUnsupported("SSR requires the selected-lobe reflection guide");
+        return {};
     }
 
     const RHITextureDesc* const baseIndirectSpecularDesc =
@@ -828,6 +808,12 @@ SSROutput SSR::AddToGraph(
     if (baseIndirectSpecularDesc == nullptr ||
         specularResponseDesc == nullptr || exposureStateDesc == nullptr ||
         inputs.exposureStateContentHash == 0 ||
+        inputs.baseIndirectSpecular.index == inputs.specularResponse.index ||
+        inputs.normalRoughness.index == inputs.baseIndirectSpecular.index ||
+        inputs.normalRoughness.index == inputs.specularResponse.index ||
+        inputs.normalRoughness.index == inputs.sceneColor.index ||
+        inputs.baseIndirectSpecular.index == inputs.sceneColor.index ||
+        inputs.specularResponse.index == inputs.sceneColor.index ||
         !IsFullResolution2D(*baseIndirectSpecularDesc, width, height,
                             RHIFormat::RGBA16_FLOAT) ||
         !IsFullResolution2D(*specularResponseDesc, width, height,
@@ -1130,17 +1116,15 @@ SSROutput SSR::AddToGraph(
         (qualificationRequested ? 1U : 0U);
     executionState->qualificationCopyExpected = qualificationRequested;
     m_pendingExecutionState = executionState;
-    IRHIDevice* const device = m_pipelineCache->GetDevice();
-    const RHIPipelineLayoutRef pipelineLayout(m_pipelineCache->GetSSRLayout());
-    const RHIDescriptorSetLayoutRef setLayout(
-        m_pipelineCache->GetSSRSetLayout());
+    const auto* pipelines = m_pipelineCache->GetPostProcessPipelines();
+    IRHIDevice* const device = pipelines->GetDevice();
     const RHISamplerRef sampler = m_sampler;
 
-    const auto addStage = [this, &graph, inputs, normalRoughness, hiZ,
+    const auto addStage = [&graph, inputs, normalRoughness, hiZ,
                            rawReflection, confidence, probes,
                            resolvedSceneColor, routeMask,
                            baseConstants, executionState, device,
-                           pipelineLayout, setLayout, sampler](
+                           pipelines, sampler](
                               const char* passName,
                               SSRStage stage,
                               uint32 sourceMip,
@@ -1160,14 +1144,16 @@ SSROutput SSR::AddToGraph(
             constants.sourceSize[2] = 1.0f / constants.sourceSize[0];
             constants.sourceSize[3] = 1.0f / constants.sourceSize[1];
         }
-        const RHIPipelineRef pipeline(
-            ResolvePipeline(*m_pipelineCache, stage));
+        const auto binding = ResolvePipeline(*pipelines, stage);
+        const auto& pipeline = binding.pipeline;
+        const auto& pipelineLayout = binding.layout;
+        const auto& setLayout = binding.setLayout;
         graph.AddPass<SSRPassData>(
             passName,
             RenderGraphPassType::Graphics,
             [inputs, normalRoughness, hiZ, rawReflection, confidence,
              probes, resolvedSceneColor, routeMask,
-             constants, executionState, device, pipeline, pipelineLayout,
+             constants, executionState, device, binding, pipeline, pipelineLayout,
              setLayout, sampler, stage, sourceMip, stageSource, output0,
              output1](RenderGraphBuilder& builder, SSRPassData& data)
             {
@@ -1252,6 +1238,10 @@ SSROutput SSR::AddToGraph(
                 data.resourcesRetained = data.device != nullptr && data.pipeline &&
                     data.pipelineLayout && data.setLayout && data.sampler &&
                     builder.RetainSubmissionResource(
+                        Ref<RefCounted>(binding.vertexShader)) &&
+                    builder.RetainSubmissionResource(
+                        Ref<RefCounted>(binding.pixelShader)) &&
+                    builder.RetainSubmissionResource(
                         Ref<RefCounted>(data.pipeline)) &&
                     builder.RetainSubmissionResource(
                         Ref<RefCounted>(data.pipelineLayout)) &&
@@ -1329,6 +1319,13 @@ SSROutput SSR::AddToGraph(
                     confidenceView == nullptr || !probesRealized ||
                     baseIndirectSpecularView == nullptr ||
                     specularResponseView == nullptr || exposureState == nullptr ||
+                    normalView->GetTexture() == baseIndirectSpecularView->GetTexture() ||
+                    normalView->GetTexture() == specularResponseView->GetTexture() ||
+                    normalView->GetTexture() == sceneColorView->GetTexture() ||
+                    baseIndirectSpecularView->GetTexture() ==
+                        specularResponseView->GetTexture() ||
+                    baseIndirectSpecularView->GetTexture() == sceneColorView->GetTexture() ||
+                    specularResponseView->GetTexture() == sceneColorView->GetTexture() ||
                     data.exposureStateContentHash == 0)
                 {
                     data.executionState->failed = true;
@@ -1337,11 +1334,10 @@ SSROutput SSR::AddToGraph(
                     return;
                 }
 
-                RHIBufferRef constants = CreateImmutableConstants(
-                    *data.device, data.constants,
+                const RGConstantRange constants = context.UploadConstants(
+                    *data.device, &data.constants, sizeof(data.constants),
                     GetPassConstantsName(data.stage));
-                if (!constants || !context.RetainSubmissionResource(
-                        Ref<RefCounted>(constants)))
+                if (!constants)
                 {
                     data.executionState->failed = true;
                     context.MarkExecutionFailed(
@@ -1353,8 +1349,7 @@ SSROutput SSR::AddToGraph(
                 descriptorDesc.layout = data.setLayout.Get();
                 descriptorDesc.debugName = GetDescriptorName(data.stage);
                 descriptorDesc.BindBuffer(
-                    0, constants.Get(), 0,
-                    AlignConstantBufferSize(sizeof(SSRGPUConstants)));
+                    0, constants.buffer, constants.offset, constants.size);
                 descriptorDesc.BindTexture(1, sceneColorView);
                 descriptorDesc.BindTexture(2, stageSourceView);
                 descriptorDesc.BindTexture(3, normalView);

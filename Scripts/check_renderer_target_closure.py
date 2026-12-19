@@ -5,9 +5,16 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from pathlib import Path
 
 from architecture_gate_common import resolve_repo_root, run_gate
-from module_policy import Policy, add_policy_arguments, load_policy, unwrap_cmake_value
+from module_policy import (
+    Policy,
+    add_policy_arguments,
+    load_policy,
+    resolve_target_source,
+    unwrap_cmake_value,
+)
 
 
 RENDER_TARGETS = {
@@ -20,6 +27,7 @@ RENDER_TARGETS = {
     "RVX_RenderPostProcess": "RVX::RenderPostProcess",
     "RVX_RenderParticles": "RVX::RenderParticles",
     "RVX_RenderWater": "RVX::RenderWater",
+    "RVX_RenderNature": "RVX::RenderNature",
     "RVX_RenderRayTracing": "RVX::RenderRayTracing",
     "RVX_RenderComposition": "RVX::RenderComposition",
     "RVX_Render": "RVX::Render",
@@ -32,6 +40,7 @@ FEATURE_TARGETS = (
     "RVX_RenderPostProcess",
     "RVX_RenderParticles",
     "RVX_RenderWater",
+    "RVX_RenderNature",
     "RVX_RenderRayTracing",
 )
 
@@ -39,6 +48,43 @@ FEATURE_ALLOWED_PROJECT_DEPENDENCIES = frozenset({
     "RVX_RenderGraph",
     "RVX_RenderFoundation",
 })
+
+FOUNDATION_TARGETS = (
+    "RVX_RenderRuntimeCore",
+    "RVX_RenderGraph",
+    "RVX_RenderFoundation",
+)
+
+# These are explicit responsibility assignments, not dependency inference from
+# directory names. The configured CMake inventory must register each concrete
+# implementation exactly once in the assigned production target. Add an owner
+# here in the same change that introduces its implementation and registers it
+# in CMake.
+RENDERER_OWNER_SOURCES = {
+    "Private/Nature/RiverRenderer.cpp": "RVX_RenderNature",
+    "Private/Features/DiffuseGIFrameRecorder.cpp": "RVX_RenderComposition",
+    "Private/Renderer/SceneDrawPreparation.cpp": "RVX_RenderFoundation",
+    "Private/Renderer/GPUDrivenFrameOwner.cpp": "RVX_RenderComposition",
+    "Private/Renderer/LightingFrameOwner.cpp": "RVX_RenderComposition",
+    "Private/Renderer/RayTracingFrameOwner.cpp": "RVX_RenderComposition",
+    "Private/Renderer/ReflectionFrameOwner.cpp": "RVX_RenderComposition",
+    "Private/Renderer/SceneRendererEvidence.cpp": "RVX_RenderComposition",
+    "Private/Renderer/RasterFrameDiagnostics.cpp": "RVX_RenderComposition",
+    "Private/Pipelines/RenderShaderProgramLoader.cpp": "RVX_RenderFoundation",
+    "Private/Pipelines/PipelineStateStore.cpp": "RVX_RenderFoundation",
+    "Private/Pipelines/ObjectConstantBindings.cpp": "RVX_RenderFoundation",
+    "Private/Pipelines/GraphicsPipelineStateHash.cpp": "RVX_RenderFoundation",
+    "Private/Pipelines/MaterialPipelineLayout.cpp": "RVX_RenderFoundation",
+    "Private/Pipelines/FrameBindingResources.cpp": "RVX_RenderFoundation",
+    "Private/Pipelines/PipelineManifest.cpp": "RVX_RenderFoundation",
+    "Private/Pipelines/PipelineCacheCompatibility.cpp": "RVX_RenderComposition",
+    "Private/Pipelines/ToneBloomPipelines.cpp": "RVX_RenderPostProcess",
+    "Private/Pipelines/PostProcessPipelines.cpp": "RVX_RenderPostProcess",
+    "Private/Pipelines/DeferredLightingPipelines.cpp": "RVX_RenderLighting",
+    "Private/Pipelines/LightingEffectPipelines.cpp": "RVX_RenderLighting",
+    "Private/Pipelines/RasterPipelines.cpp": "RVX_RenderSurface",
+    "Private/Pipelines/RayTracingPipelines.cpp": "RVX_RenderRayTracing",
+}
 
 
 def _target_maps(policy: Policy):
@@ -59,6 +105,61 @@ def _direct_project_dependencies(target, references: dict[str, str]) -> set[str]
             if canonical is not None:
                 dependencies.add(canonical)
     return dependencies
+
+
+def _source_identity(policy: Policy, target, source: str) -> Path | None:
+    path = resolve_target_source(policy, target, source)
+    if path is None:
+        return None
+    if not path.is_absolute():
+        path = policy.root / path
+    return path.resolve()
+
+
+def _validate_foundation_closure(
+    direct: dict[str, set[str]], findings: list[str]
+) -> None:
+    forbidden = {*FEATURE_TARGETS, "RVX_RenderComposition", "RVX_Render"}
+    for root in FOUNDATION_TARGETS:
+        queue = deque([(root, (root,))])
+        visited = {root}
+        while queue:
+            current, path = queue.popleft()
+            for destination in sorted(direct.get(current, ())):
+                next_path = (*path, destination)
+                if destination in forbidden:
+                    findings.append(
+                        f"{root}: foundation closure reaches higher renderer target "
+                        f"{destination} via {' -> '.join(next_path)}"
+                    )
+                    continue
+                if destination not in visited:
+                    visited.add(destination)
+                    queue.append((destination, next_path))
+
+
+def _validate_owner_sources(policy: Policy, findings: list[str]) -> None:
+    owners: dict[Path, set[str]] = {}
+    for target in policy.targets:
+        if target.module != "Render" or target.infrastructure:
+            continue
+        for source in target.sources:
+            identity = _source_identity(policy, target, source)
+            if identity is not None:
+                owners.setdefault(identity, set()).add(target.name)
+
+    render_root = policy.root / policy.modules["Render"].path
+    for source, required_target in RENDERER_OWNER_SOURCES.items():
+        registered = sorted(owners.get((render_root / source).resolve(), ()))
+        if not registered:
+            findings.append(
+                f"required renderer owner source {source} is missing from the inventory"
+            )
+        elif registered != [required_target]:
+            findings.append(
+                f"renderer owner source {source}: expected only {required_target}, "
+                f"registered to {', '.join(registered)}"
+            )
 
 
 def validate_renderer_target_closure(policy: Policy) -> list[str]:
@@ -90,6 +191,9 @@ def validate_renderer_target_closure(policy: Policy) -> list[str]:
         name: _direct_project_dependencies(by_name[name], references)
         for name in by_name
     }
+
+    _validate_foundation_closure(direct, findings)
+    _validate_owner_sources(policy, findings)
 
     for name in FEATURE_TARGETS:
         illegal = sorted(direct[name] - FEATURE_ALLOWED_PROJECT_DEPENDENCIES)
@@ -152,16 +256,20 @@ def validate_renderer_target_closure(policy: Policy) -> list[str]:
                     f"RVX_Engine: missing direct renderer dependency {dependency}"
                 )
 
-    renderer_source_owner: dict[str, str] = {}
+    renderer_source_owner: dict[Path, str] = {}
     for name in RENDER_TARGETS:
         for source in by_name[name].sources:
-            owner = renderer_source_owner.get(source)
+            identity = _source_identity(policy, by_name[name], source)
+            if identity is None:
+                findings.append(f"{name}: renderer source cannot be resolved: {source}")
+                continue
+            owner = renderer_source_owner.get(identity)
             if owner is not None:
                 findings.append(
                     f"renderer source {source} is owned by both {owner} and {name}"
                 )
             else:
-                renderer_source_owner[source] = name
+                renderer_source_owner[identity] = name
 
     graph = {
         name: _direct_project_dependencies(target, references)

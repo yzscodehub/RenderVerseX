@@ -1,6 +1,8 @@
 #include "DX12DescriptorHeap.h"
+#include "DX12Resources.h"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 
 namespace RVX
@@ -615,6 +617,92 @@ namespace RVX
         m_dsvHeap.Shutdown();
         m_device = nullptr;
         RVX_RHI_INFO("DX12 Descriptor Heap Manager shutdown");
+    }
+
+    DX12DescriptorHandle DX12DescriptorHeapManager::AcquireGpuSamplerTable(
+        std::span<const DX12Sampler* const> samplers)
+    {
+        if (samplers.empty() || samplers.size() > SHADER_VISIBLE_SAMPLER_DESCRIPTORS)
+        {
+            return {};
+        }
+
+        SamplerTableKey key;
+        key.reserve(samplers.size());
+        for (const DX12Sampler* sampler : samplers)
+        {
+            if (!sampler || !sampler->IsValid())
+            {
+                return {};
+            }
+            const D3D12_SAMPLER_DESC& desc = sampler->GetNativeDesc();
+            key.push_back({
+                static_cast<uint32>(desc.Filter),
+                static_cast<uint32>(desc.AddressU),
+                static_cast<uint32>(desc.AddressV),
+                static_cast<uint32>(desc.AddressW),
+                std::bit_cast<uint32>(desc.MipLODBias),
+                desc.MaxAnisotropy,
+                static_cast<uint32>(desc.ComparisonFunc),
+                std::bit_cast<uint32>(desc.BorderColor[0]),
+                std::bit_cast<uint32>(desc.BorderColor[1]),
+                std::bit_cast<uint32>(desc.BorderColor[2]),
+                std::bit_cast<uint32>(desc.BorderColor[3]),
+                std::bit_cast<uint32>(desc.MinLOD),
+                std::bit_cast<uint32>(desc.MaxLOD)});
+        }
+
+        std::lock_guard<std::mutex> lock(m_samplerTableMutex);
+        auto [entry, inserted] = m_samplerTables.try_emplace(std::move(key));
+        if (inserted)
+        {
+            auto handle = m_samplerHeap.AllocateRange(static_cast<uint32>(samplers.size()));
+            if (!handle.IsValid())
+            {
+                m_samplerTables.erase(entry);
+                return {};
+            }
+
+            auto destination = handle.cpuHandle;
+            for (const DX12Sampler* sampler : samplers)
+            {
+                m_device->CopyDescriptorsSimple(
+                    1, destination, sampler->GetHandle().cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+                destination.ptr += m_samplerHeap.GetDescriptorSize();
+            }
+            entry->second.handle = handle;
+            m_samplerTablesBySlot[handle.slotIndex] = entry;
+        }
+        ++entry->second.referenceCount;
+        return entry->second.handle;
+    }
+
+    void DX12DescriptorHeapManager::ReleaseGpuSamplerTable(DX12DescriptorHandle handle)
+    {
+        std::lock_guard<std::mutex> lock(m_samplerTableMutex);
+        if (handle.slotIndex >= m_samplerTablesBySlot.size() ||
+            !m_samplerTablesBySlot[handle.slotIndex])
+        {
+            RVX_RHI_ERROR("Rejected untracked DX12 sampler table release");
+            return;
+        }
+
+        auto& slot = m_samplerTablesBySlot[handle.slotIndex];
+        const auto entry = *slot;
+        auto& table = entry->second;
+        if (handle.allocatorIdentity != table.handle.allocatorIdentity ||
+            handle.generation != table.handle.generation)
+        {
+            RVX_RHI_ERROR("Rejected stale or foreign DX12 sampler table release");
+            return;
+        }
+
+        if (--table.referenceCount == 0)
+        {
+            m_samplerHeap.FreeRange(table.handle, static_cast<uint32>(entry->first.size()));
+            slot.reset();
+            m_samplerTables.erase(entry);
+        }
     }
 
     DX12DescriptorHandle DX12DescriptorHeapManager::AllocateTransientCbvSrvUav(uint32 count)

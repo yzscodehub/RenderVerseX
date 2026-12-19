@@ -58,6 +58,7 @@ void EditorFrameSubmissionService::SubmitViewportTargetsStandalone()
     m_desc.renderContext->EndFrame();
     if (!m_desc.hasMainWindowSwapChain)
     {
+        // Retire the offscreen submission slot.
         m_desc.renderContext->Present();
     }
 }

@@ -7,6 +7,7 @@
 
 #include "Core/MathTypes.h"
 #include "Render/RayTracing/RayTracingScene.h"
+#include "RenderContracts/RenderPipelineProfile.h"
 #include "RHI/RHIBuffer.h"
 #include "RHI/RHIDevice.h"
 
@@ -21,6 +22,14 @@ namespace RVX
     class RenderRetirementQueue;
     class RenderSubmissionTracker;
     struct GPUCompletionToken;
+
+    [[nodiscard]] constexpr bool ShouldPrepareRayTracingScene(
+        RenderPipelineRecipe recipe, bool diffuseGI,
+        bool rayTracedShadows, bool rayTracedReflections) noexcept
+    {
+        return recipe == RenderPipelineRecipe::HybridRayTracing ||
+            diffuseGI || rayTracedShadows || rayTracedReflections;
+    }
 
     enum class RayTracingSceneRecordingFlags : uint8
     {
@@ -201,9 +210,17 @@ namespace RVX
         RayTracingInstanceTextureSamplingMetadata metallicRoughnessTextureSampling;
         RayTracingInstanceTextureSamplingMetadata normalTextureSampling;
         RayTracingInstanceTextureSamplingMetadata emissiveTextureSampling;
+        Vec4 specularColorAndFactor{1.0f, 1.0f, 1.0f, 1.0f};
+        Vec4 clearcoatAndTransmission{0.0f, 0.0f, 1.0f, 0.0f};
+        Vec4 volumeParameters{1.5f, 0.0f, 0.0f, 0.0f};
+        Vec4 attenuationColor{1.0f, 1.0f, 1.0f, 0.0f};
+        uint32 sourceTextureFlags = 0;
+        uint32 sourceMaterialValid = 0;
+        uint32 shadingModel = 0;
+        MaterialNormalMapEncoding normalMapEncoding = MaterialNormalMapEncoding::RGBUnorm;
     };
 
-    static_assert(sizeof(RayTracingInstanceMaterialMetadata) == 208,
+    static_assert(sizeof(RayTracingInstanceMaterialMetadata) == 288,
                   "RayTracingInstanceMaterialMetadata must match the ray tracing shader layout");
 
     enum class RayTracingSceneFallbackCode : uint8
@@ -245,6 +262,13 @@ namespace RVX
         RayTracingTLASStructuralSignature structuralSignature;
         bool usedTLASUpdate = false;
         bool submitted = false;
+        RHIResourceInstanceId topLevelStorageId{};
+
+        [[nodiscard]] bool HasSubmittedTopLevelStorage(
+            RHIResourceInstanceId storageId) const noexcept
+        {
+            return submitted && storageId.IsValid() && storageId == topLevelStorageId;
+        }
     };
 
     struct RayTracingSceneManagerStats
@@ -377,9 +401,15 @@ namespace RVX
         // =====================================================================
 
         RHIAccelerationStructure* GetTopLevelAS() const { return m_topLevelAS.Get(); }
+        /** Whether this exact prepared TLAS has a previously accepted build. */
+        [[nodiscard]] bool HasSubmittedCurrentTopLevelAS() const;
         RHIBuffer* GetInstanceBuffer() const { return m_instanceBuffer.Get(); }
         RHIBuffer* GetInstanceMaterialMetadataBuffer() const { return m_instanceMaterialMetadataBuffer.Get(); }
         RHIBuffer* GetInstanceAlphaMetadataBuffer() const { return m_instanceAlphaMetadataBuffer.Get(); }
+        const std::vector<RayTracingInstanceMaterialMetadata>& GetMaterialRecords() const
+        { return m_instanceMaterialMetadataRecords; }
+        const std::vector<RayTracingInstanceAlphaMetadata>& GetGeometryRecords() const
+        { return m_instanceAlphaMetadataRecords; }
         RHIBuffer* GetTopLevelScratchBuffer() const { return m_topLevelScratchBuffer.Get(); }
         void GatherPendingBuildScratchBuffers(std::vector<RHIBuffer*>& outScratchBuffers) const;
         const RHITopLevelASDesc& GetTopLevelBuildDesc() const { return m_topLevelBuildDesc; }

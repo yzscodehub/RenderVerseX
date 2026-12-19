@@ -475,13 +475,39 @@ bool SampleModelLoader::RequestResolved(std::string resourcePath,
 ResourceSceneAdapters::EcsSceneAssetLoadStatus SampleModelLoader::UpdateReadiness(
     LoadedSampleModel& model) const
 {
+    RefreshReadiness(model);
+    return model.status;
+}
+
+void SampleModelLoader::PollReadiness(LoadedSampleModel& model) const
+{
+    using StateSnapshot = ResourceSceneAdapters::EcsSceneAssetLoadStateSnapshot;
+    if (model.IsFullyResident() && model.request == model.lastReadinessRequest &&
+        model.request.sceneRuntimeId == m_scene.GetSceneRuntimeId())
+    {
+        const auto cached = StateSnapshot::FromStatus(model.status);
+        const auto current = m_runtimeServices.GetModelState(model.request);
+        if (current && current->canReuseResidentStatus && cached.canReuseResidentStatus &&
+            current->state == cached.state && current->subscriberCount == cached.subscriberCount &&
+            current->resourceRequestId == cached.resourceRequestId &&
+            model.resourceRequestId == cached.resourceRequestId)
+        {
+            return;
+        }
+    }
+    RefreshReadiness(model);
+}
+
+void SampleModelLoader::RefreshReadiness(LoadedSampleModel& model) const
+{
     const ECS::SceneRuntimeId expectedRuntimeId = m_scene.GetSceneRuntimeId();
-    const std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStatus> current =
+    std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStatus> current =
         model.request.IsValid() && model.request.sceneRuntimeId == expectedRuntimeId
             ? m_runtimeServices.GetModelStatus(model.request)
             : std::nullopt;
     if (!current.has_value() || current->sceneRuntimeId != expectedRuntimeId)
     {
+        model.lastReadinessRequest = {};
         model.status = {};
         model.status.state = ResourceSceneAdapters::EcsSceneAssetLoadState::Failed;
         model.status.sceneRuntimeId = expectedRuntimeId;
@@ -490,19 +516,19 @@ ResourceSceneAdapters::EcsSceneAssetLoadStatus SampleModelLoader::UpdateReadines
             "Model load handle is stale or belongs to a foreign ECS Scene.",
         };
         model.status.diagnostic = model.status.request.error.message;
-        return model.status;
+        return;
     }
 
-    model.status = *current;
-    model.resourceRequestId = current->request.requestId;
+    model.status = std::move(*current);
+    model.lastReadinessRequest = model.request;
+    model.resourceRequestId = model.status.request.requestId;
     const Resource::ResourceContentVerificationReceipt& receipt =
-        current->modelMetadata.contentVerificationReceipt;
-    if (current->modelMetadata.HasPublishedSource())
+        model.status.modelMetadata.contentVerificationReceipt;
+    if (model.status.modelMetadata.HasPublishedSource())
     {
         m_contentVerificationReceipts.try_emplace(
             MakeLogicalPathKey(model.sourcePath), receipt);
     }
-    return model.status;
 }
 
 bool SampleModelLoader::Cancel(LoadedSampleModel& model) const

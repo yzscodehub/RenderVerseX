@@ -172,6 +172,25 @@ namespace
             slot <= MaterialUploadTextureSlot::ClearcoatNormal;
     }
 
+    void EncodeNormalMapFormats(MaterialGPUConstants& constants,
+                                const RHITextureView* normal,
+                                const RHITextureView* clearcoatNormal) noexcept
+    {
+        const auto setEncoding = [&constants](MaterialUploadTextureSlot slot,
+                                              MaterialTextureFlags flag,
+                                              const RHITextureView* view)
+        {
+            if (view && (constants.textureFlags & static_cast<uint32>(flag)) != 0u)
+            {
+                constants.uvTransforms[static_cast<size_t>(slot)].rotationUVSet.w =
+                    static_cast<float>(GetMaterialNormalMapEncoding(view->GetFormat()));
+            }
+        };
+        setEncoding(MaterialUploadTextureSlot::Normal, MaterialTextureFlags::HasNormal, normal);
+        setEncoding(MaterialUploadTextureSlot::ClearcoatNormal,
+                    MaterialTextureFlags::HasClearcoatNormal, clearcoatNormal);
+    }
+
     void HashRasterMaterialConstants(uint64& hash,
                                     MaterialGPUConstants constants) noexcept
     {
@@ -374,6 +393,47 @@ uint64 GetMaterialProgramFamilyValueIdentity(
     return hash == 0 ? 1 : hash;
 }
 
+struct MaterialSystem::TransparentSnapshotCache
+{
+    struct Entry
+    {
+        MaterialDescriptorKey descriptor;
+        MaterialGPUConstants constants{};
+        uint64 stride = 0;
+        uint64 registryRevision = 0;
+        MaterialBindingSnapshot snapshot;
+        bool used = false;
+    };
+
+    using Entries = std::unordered_map<RenderResourceHandle, Entry, RenderResourceHandleHash>;
+    std::array<Entries, 2> variants;
+    bool submitted = false;
+
+    void BeginFrame()
+    {
+        for (auto& entries : variants)
+        {
+            std::erase_if(entries, [this](const auto& item)
+            {
+                return !submitted || !item.second.used;
+            });
+            for (auto& item : entries)
+                item.second.used = false;
+        }
+        submitted = false;
+    }
+};
+
+struct MaterialSystem::ClassificationRows
+{
+    uint64 registryRevision = 0;
+    std::vector<RenderResourceHandle> slots;
+    std::vector<MaterialGPUConstants> constants;
+    std::vector<uint64> semanticKeys;
+    std::vector<MaterialParameterTableRowEvidence> evidence;
+    uint64 contentHash = 0;
+};
+
 MaterialSystem::MaterialSystem() = default;
 
 MaterialSystem::~MaterialSystem()
@@ -463,8 +523,15 @@ void MaterialSystem::Shutdown()
     if (!m_initialized)
         return;
 
+    ++m_bindingBatchEpoch;
+    m_transparentSnapshots.reset();
+    m_transparentRecordingActive = false;
     m_materialDescriptorCache.clear();
+    m_pageDescriptorState = PageDescriptorState::Standalone;
+    m_hasMaterialTracker = false;
+    m_pageRecording = 0;
     m_semanticDescriptorStates.clear();
+    m_classificationRows.reset();
     m_pendingOwnerRetirements.clear();
     m_defaultMaterialSet.Reset();
     m_defaultSampler.Reset();
@@ -492,48 +559,53 @@ void MaterialSystem::Shutdown()
 
 void MaterialSystem::BeginFrame()
 {
+    ++m_bindingBatchEpoch;
+    m_transparentRecordingActive = true;
+    if (m_transparentSnapshots)
+        m_transparentSnapshots->BeginFrame();
     m_materialConstantCursor = 0;
     m_currentMaterialConstantOffset = 0;
+    m_lastSharedBinding.reset();
     m_lastBindingResult = {};
 
-    // Recording-owned material pages are rebuilt from the current immutable
-    // frame plan. They must not remain in the persistent descriptor cache even
-    // when they reference the stable default parameter table: pageIdentity is
-    // part of the descriptor key and a later upload allocation may reuse the
-    // same C++ address for different GPU contents. Retire every page-scoped
-    // descriptor once per frame and keep only custom table owners alive until
-    // the next completion token.
+    if (m_materialConstantUploadArena)
+        m_materialConstantUploadArena->PollCompletions();
+    ++m_pageRecording;
+    const bool tracked = m_hasMaterialTracker && m_device &&
+        m_device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready;
+    PrunePageDescriptors(tracked && m_pageDescriptorState == PageDescriptorState::Submitted);
+    m_pageDescriptorState = tracked ? PageDescriptorState::Recording : PageDescriptorState::Standalone;
+}
+
+void MaterialSystem::RetireDescriptorEntry(MaterialDescriptorCacheEntry& entry)
+{
+    QueueRenderOwnerRetirement(entry.descriptorSet, m_pendingOwnerRetirements);
+    for (auto& sampler : entry.samplers)
+        QueueRenderOwnerRetirement(sampler, m_pendingOwnerRetirements);
+    QueueRenderOwnerRetirement(entry.materialParameterTable, m_pendingOwnerRetirements);
+    QueueRenderOwnerRetirement(entry.pageOwners, m_pendingOwnerRetirements);
+}
+
+void MaterialSystem::PrunePageDescriptors(bool keepSubmitted)
+{
+    // Age limits retained memory only. The upload arena independently checks
+    // the exact GPU completion token before it can allocate this page again.
+    constexpr uint64 MaxIdleRecordings = 4;
     for (auto it = m_materialDescriptorCache.begin();
          it != m_materialDescriptorCache.end();)
     {
         MaterialDescriptorCacheEntry& entry = it->second;
-        const bool recordingOwnedPage = it->first.pageIdentity != 0;
-        const bool customParameterTable =
-            entry.materialParameterTable &&
-            entry.materialParameterTable.Get() !=
-                m_defaultMaterialParameterTable.Get();
-        if (!recordingOwnedPage && !customParameterTable)
+        if (keepSubmitted && entry.pageOwners &&
+            m_pageRecording - entry.pageOwners->lastRecording <= MaxIdleRecordings &&
+            entry.pageOwners->registryRevision == m_resourceRegistry->GetContentRevision() &&
+            m_resourceViewCache && m_resourceViewCache->IsInitialized() &&
+            it->first.viewGeneration == m_resourceViewCache->GetGeneration())
         {
             ++it;
             continue;
         }
-        QueueRenderOwnerRetirement(
-            entry.descriptorSet, m_pendingOwnerRetirements);
-        for (RHISamplerRef& sampler : entry.samplers)
-        {
-            QueueRenderOwnerRetirement(
-                sampler, m_pendingOwnerRetirements);
-        }
-        if (customParameterTable)
-        {
-            QueueRenderOwnerRetirement(
-                entry.materialParameterTable, m_pendingOwnerRetirements);
-        }
+        RetireDescriptorEntry(entry);
         it = m_materialDescriptorCache.erase(it);
-    }
-    if (m_materialConstantUploadArena)
-    {
-        m_materialConstantUploadArena->PollCompletions();
     }
 }
 
@@ -548,6 +620,11 @@ void MaterialSystem::RetireOwnerSnapshots(
 void MaterialSystem::SetMaterialConstantSubmissionTracker(
     RenderSubmissionTracker* tracker) noexcept
 {
+    ++m_bindingBatchEpoch;
+    m_hasMaterialTracker = tracker != nullptr;
+    m_pageDescriptorState = PageDescriptorState::Invalidated;
+    m_transparentRecordingActive = false;
+    m_transparentSnapshots.reset();
     if (m_materialConstantUploadArena)
     {
         m_materialConstantUploadArena->SetSubmissionTracker(tracker);
@@ -557,12 +634,27 @@ void MaterialSystem::SetMaterialConstantSubmissionTracker(
 bool MaterialSystem::NotifyMaterialConstantSubmission(
     const GPUCompletionToken& completion) noexcept
 {
-    return !m_materialConstantUploadArena ||
-           m_materialConstantUploadArena->NotifySubmission(completion);
+    ++m_bindingBatchEpoch;
+    m_transparentRecordingActive = false;
+    const bool accepted = !m_materialConstantUploadArena ||
+        m_materialConstantUploadArena->NotifySubmission(completion);
+    m_pageDescriptorState = accepted && m_pageDescriptorState == PageDescriptorState::Recording
+        ? PageDescriptorState::Submitted : PageDescriptorState::Invalidated;
+    if (m_pageDescriptorState == PageDescriptorState::Submitted)
+        m_lastSubmittedBatchEpoch = m_bindingBatchEpoch - 1;
+    if (!accepted)
+        m_transparentSnapshots.reset();
+    else if (m_transparentSnapshots)
+        m_transparentSnapshots->submitted = true;
+    return accepted;
 }
 
 void MaterialSystem::ReleaseUnsubmittedMaterialConstants() noexcept
 {
+    ++m_bindingBatchEpoch;
+    m_pageDescriptorState = PageDescriptorState::Invalidated;
+    m_transparentRecordingActive = false;
+    m_transparentSnapshots.reset();
     if (m_materialConstantUploadArena)
     {
         m_materialConstantUploadArena->ReleaseUnsubmittedFrame();
@@ -571,18 +663,11 @@ void MaterialSystem::ReleaseUnsubmittedMaterialConstants() noexcept
 
 void MaterialSystem::QueueMaterialDescriptorCacheRetirement()
 {
+    m_transparentSnapshots.reset();
     for (auto& [key, entry] : m_materialDescriptorCache)
     {
         static_cast<void>(key);
-        QueueRenderOwnerRetirement(
-            entry.descriptorSet, m_pendingOwnerRetirements);
-        for (RHISamplerRef& sampler : entry.samplers)
-        {
-            QueueRenderOwnerRetirement(
-                sampler, m_pendingOwnerRetirements);
-        }
-        QueueRenderOwnerRetirement(
-            entry.materialParameterTable, m_pendingOwnerRetirements);
+        RetireDescriptorEntry(entry);
     }
     m_materialDescriptorCache.clear();
 }
@@ -906,11 +991,12 @@ bool MaterialSystem::CreateMaterialParameterTableSnapshot(
         }
         MaterialSourceData source = materialData->sourceData;
         source.textureFlags = textures.textureFlags;
-        const MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
+        MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
             materialData->staticDescriptor,
             source,
             textures.textureBindings,
             request.material.slot);
+        EncodeNormalMapFormats(constants, textures.normal, textures.clearcoatNormal);
         const uint64 semanticKey = BuildSemanticDescriptorContentKey(
             request.material, constants, textures.textureEntries);
         const uint64 contentRevision =
@@ -1005,77 +1091,86 @@ bool MaterialSystem::CreateMaterialClassificationTableSnapshot(
         return false;
     }
 
-    std::unordered_map<uint32, RenderResourceHandle> unique;
+    // Classifications are independent of draw order and multiplicity. Slot zero
+    // is reserved for the empty-scene sentinel; every other hole stays default.
     uint32 maxSlot = 0;
-    for (const RenderResourceHandle material : materials)
+    for (const auto material : materials)
     {
-        if (!material.IsValid() ||
-            material.slot >= RVX_MAX_MATERIAL_CONSTANTS_PER_FRAME)
-        {
+        if (!material.IsValid() || material.slot >= RVX_MAX_MATERIAL_CONSTANTS_PER_FRAME)
             return false;
-        }
-        const auto [it, inserted] = unique.emplace(material.slot, material);
-        if (!inserted && it->second.generation != material.generation)
-        {
-            return false;
-        }
         maxSlot = std::max(maxSlot, material.slot);
     }
-
+    std::vector<RenderResourceHandle> slots(static_cast<size_t>(maxSlot) + 1u);
+    uint32 uniqueCount = 0;
+    for (const auto material : materials)
+    {
+        auto& slot = slots[material.slot];
+        if (slot.IsValid() && slot != material)
+            return false;
+        if (!slot.IsValid())
+        {
+            slot = material;
+            ++uniqueCount;
+        }
+    }
     const bool usesDefaultClassificationSentinel = materials.empty();
-    std::vector<MaterialGPUConstants> table(
-        usesDefaultClassificationSentinel ? 1U
-                                          : static_cast<size_t>(maxSlot) + 1U);
-    std::vector<uint64> semanticKeys(table.size(), 0);
-    std::vector<MaterialParameterTableRowEvidence> rowEvidence;
-    rowEvidence.reserve(table.size());
-    for (uint32 slot = 0; slot < table.size(); ++slot)
+    // The registry increments its owner-wide revision on commit, release and
+    // reinitialization. Even unchanged slots may now refer to new material data.
+    const uint64 revision = m_resourceRegistry->GetContentRevision();
+    if (!m_classificationRows || m_classificationRows->registryRevision != revision ||
+        m_classificationRows->slots != slots)
     {
-        table[slot] = MaterialBinder::ConvertToGPU(
-            MaterialStaticDescriptor{}, MaterialSourceData{}, {}, slot);
-        rowEvidence.emplace_back(MakeDefaultMaterialTableRowEvidence(slot));
-    }
-
-    if (usesDefaultClassificationSentinel)
-    {
-        // Empty Deferred scenes still bind t7. Publish an explicit default
-        // StandardLit row rather than pretending a registered material exists.
-        semanticKeys[0] = RASTER_CLASSIFICATION_SENTINEL_TOKEN;
-    }
-
-    for (const auto& [slot, material] : unique)
-    {
-        const RenderMaterialResourceData* materialData =
-            m_resourceRegistry->ResolveMaterial(material);
-        if (materialData == nullptr || !materialData->metadataValid)
+        auto rows = std::make_unique<ClassificationRows>();
+        rows->registryRevision = revision;
+        rows->slots = std::move(slots);
+        rows->constants.resize(rows->slots.size());
+        rows->semanticKeys.resize(rows->slots.size());
+        rows->evidence.reserve(rows->slots.size());
+        for (uint32 slot = 0; slot < rows->slots.size(); ++slot)
         {
-            return false;
+            const auto material = rows->slots[slot];
+            if (!material.IsValid())
+            {
+                rows->constants[slot] = MaterialBinder::ConvertToGPU(
+                    MaterialStaticDescriptor{}, MaterialSourceData{}, {}, slot);
+                rows->evidence.emplace_back(MakeDefaultMaterialTableRowEvidence(slot));
+                continue;
+            }
+            const auto* data = m_resourceRegistry->ResolveMaterial(material);
+            if (!data || !data->metadataValid)
+                return false;
+            rows->constants[slot] = MaterialBinder::ConvertToGPU(
+                data->staticDescriptor, data->sourceData, {}, slot);
+            rows->semanticKeys[slot] = BuildMaterialClassificationSemanticKey(
+                material, rows->constants[slot]);
+            if (rows->semanticKeys[slot] == 0)
+                return false;
+            rows->evidence.emplace_back(MakeMaterialTableRowEvidence(
+                slot, data->staticDescriptor, data->sourceData));
         }
-
-        const MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
-            materialData->staticDescriptor,
-            materialData->sourceData,
-            {},
-            slot);
-        const uint64 semanticKey = BuildMaterialClassificationSemanticKey(
-            material, constants);
-        if (semanticKey == 0)
-        {
+        if (usesDefaultClassificationSentinel)
+            rows->semanticKeys[0] = RASTER_CLASSIFICATION_SENTINEL_TOKEN;
+        rows->contentHash = CalculateMaterialTableContentHash(
+            rows->constants, rows->semanticKeys, rows->evidence);
+        if (!rows->contentHash)
             return false;
-        }
-        table[slot] = constants;
-        semanticKeys[slot] = semanticKey;
-        rowEvidence[slot] = MakeMaterialTableRowEvidence(
-            slot, materialData->staticDescriptor, materialData->sourceData);
+        m_classificationRows = std::move(rows);
     }
-
-    const uint64 contentHash = CalculateMaterialTableContentHash(
-        table, semanticKeys, rowEvidence);
-    if (contentHash == 0)
+    else
     {
-        return false;
+        // A release request can mark a handle Evicting before the render owner
+        // retires its storage and advances the content revision.
+        for (const auto material : slots)
+        {
+            if (material.IsValid() && !m_resourceRegistry->ResolveMaterial(material))
+                return false;
+        }
     }
 
+    // Cache only the CPU transcript. Each recording must still create, commit
+    // and retain its own upload. Failure must never publish a previous buffer.
+    const auto& rows = *m_classificationRows;
+    const auto& table = rows.constants;
     RHIBufferDesc desc;
     desc.size = static_cast<uint64>(table.size()) *
                 sizeof(MaterialGPUConstants);
@@ -1099,14 +1194,11 @@ bool MaterialSystem::CreateMaterialClassificationTableSnapshot(
     outSnapshot.schemaVersion = RVX_MATERIAL_PARAMETER_TABLE_SCHEMA_VERSION;
     outSnapshot.stride = sizeof(MaterialGPUConstants);
     outSnapshot.slotCount = static_cast<uint32>(table.size());
-    outSnapshot.materialCount = usesDefaultClassificationSentinel
-        ? 1U
-        : static_cast<uint32>(unique.size());
-    outSnapshot.usesDefaultClassificationSentinel =
-        usesDefaultClassificationSentinel;
-    outSnapshot.contentHash = contentHash;
-    outSnapshot.valueOnlyRowEvidence = std::move(rowEvidence);
-    outSnapshot.rasterMaterialSemanticKeysBySlot = std::move(semanticKeys);
+    outSnapshot.materialCount = usesDefaultClassificationSentinel ? 1U : uniqueCount;
+    outSnapshot.usesDefaultClassificationSentinel = usesDefaultClassificationSentinel;
+    outSnapshot.contentHash = rows.contentHash;
+    outSnapshot.valueOnlyRowEvidence = rows.evidence;
+    outSnapshot.rasterMaterialSemanticKeysBySlot = rows.semanticKeys;
     return outSnapshot.IsValid();
 }
 
@@ -1128,6 +1220,15 @@ MaterialBindingResult MaterialSystem::PrepareMaterialBinding(
         MaterialBindingResult result;
         result.status = MaterialBindingStatus::Unavailable;
         result.message = "Material constant buffer is unavailable";
+        return SetLastBindingResult(std::move(result));
+    }
+    if (m_hasMaterialTracker && m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+    {
+        ++m_bindingBatchEpoch;
+        m_pageDescriptorState = PageDescriptorState::Invalidated;
+        MaterialBindingResult result;
+        result.status = MaterialBindingStatus::Unavailable;
+        result.message = "Material binding requires a ready device";
         return SetLastBindingResult(std::move(result));
     }
 
@@ -1161,68 +1262,347 @@ MaterialBindingResult MaterialSystem::PrepareMaterialBinding(
                                           materialName);
 }
 
+struct MaterialSystem::BindingBatch::Cache
+{
+    struct Key
+    {
+        RenderResourceHandle material;
+        RHIResourceInstanceId parameterTable;
+        bool allowNormalMap;
+
+        bool operator==(const Key&) const noexcept = default;
+    };
+
+    struct KeyHash
+    {
+        size_t operator()(const Key& key) const noexcept
+        {
+            size_t hash = RenderResourceHandleHash{}(key.material);
+            HashCombine(hash, std::hash<uint64>{}(key.parameterTable.value));
+            HashCombine(hash, static_cast<size_t>(key.allowNormalMap));
+            return hash;
+        }
+    };
+
+    struct Entry
+    {
+        std::shared_ptr<const MaterialBindingResult> binding;
+        std::array<RHIResourceInstanceId, RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT> views{};
+        uint64 submissionSerial = 0;
+    };
+
+    // Graph ownership is independent of the next mutable batch and of the
+    // descriptor cache's age-based retirement.
+    struct Owners final : RefCounted
+    {
+        std::vector<MaterialDescriptorCacheEntry> descriptors;
+        std::vector<std::pair<RHIBuffer*, std::shared_ptr<const void>>> pages;
+    };
+    Ref<Owners> owners;
+    std::unordered_map<Key, Entry, KeyHash> entries;
+    // Material-sorted packets often name the same variant consecutively.
+    // Node pointers survive rehash. Always invalidate before erasing a node.
+    decltype(entries)::value_type* last = nullptr;
+    uint64 registryRevision = 0;
+    uint64 viewGeneration = 0;
+};
+
+MaterialSystem::BindingBatch::BindingBatch(MaterialSystem& system, ResourceViewCache* viewCache)
+    : m_system(system), m_viewCache(viewCache), m_epoch(system.m_bindingBatchEpoch)
+{
+}
+
+MaterialSystem::BindingBatch::~BindingBatch() = default;
+
+Ref<RefCounted> MaterialSystem::BindingBatch::PinForReplay()
+{
+    if (!m_replayEligible || !m_cache || m_cache->entries.empty() || m_viewCache ||
+        !m_system.m_initialized || !m_system.m_hasMaterialTracker ||
+        m_epoch != m_system.m_bindingBatchEpoch ||
+        m_system.m_pageDescriptorState != PageDescriptorState::Recording ||
+        !m_system.m_materialConstantUploadArena || !m_system.m_resourceRegistry ||
+        m_cache->registryRevision != m_system.m_resourceRegistry->GetContentRevision() ||
+        !m_system.m_resourceViewCache || !m_system.m_resourceViewCache->IsInitialized() ||
+        m_cache->viewGeneration != m_system.m_resourceViewCache->GetGeneration() ||
+        m_system.m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        return {};
+    if (m_cache->owners)
+        return Ref<RefCounted>(m_cache->owners);
+
+    std::unordered_map<RHIDescriptorSet*, const MaterialDescriptorCacheEntry*> descriptors;
+    for (const auto& [key, descriptor] : m_system.m_materialDescriptorCache)
+    {
+        if (descriptor.pageOwners && key.viewGeneration == m_cache->viewGeneration &&
+            descriptor.pageOwners->registryRevision == m_cache->registryRevision &&
+            descriptor.pageOwners->layout.Get() == m_system.m_materialSetLayout &&
+            descriptor.materialParameterTable.Get() == m_system.m_defaultMaterialParameterTable.Get())
+            descriptors.emplace(descriptor.descriptorSet.Get(), &descriptor);
+    }
+
+    Ref<Cache::Owners> owners(new Cache::Owners());
+    owners->descriptors.reserve(m_cache->entries.size());
+    for (const auto& item : m_cache->entries)
+    {
+        const auto& binding = *item.second.binding;
+        const auto found = descriptors.find(binding.descriptorSet);
+        if (binding.usedFallback || found == descriptors.end() ||
+            found->second->pageOwners->constantBuffer.Get() != binding.constantBuffer.Get() ||
+            !binding.descriptorSet->IsReadyForBinding(m_system.m_materialSetLayout))
+            return {};
+        auto* buffer = binding.constantBuffer.Get();
+        if (std::none_of(owners->pages.begin(), owners->pages.end(),
+                         [buffer](const auto& page) { return page.first == buffer; }))
+        {
+            auto pin = m_system.m_materialConstantUploadArena->PinRecordedPage(buffer);
+            if (!pin)
+                return {};
+            owners->pages.emplace_back(buffer, std::move(pin));
+        }
+        owners->descriptors.push_back(*found->second);
+    }
+    m_cache->owners = std::move(owners);
+    return Ref<RefCounted>(m_cache->owners);
+}
+
+Ref<RefCounted> MaterialSystem::BindingBatch::ResumeForReplay(MaterialSystem& system)
+{
+    // Exactly one accepted submission and BeginFrame must separate recordings.
+    // Abort, tracker rebinding, page failures and shutdown all break the chain.
+    if (&system != &m_system || !m_replayEligible || !m_cache || !m_cache->owners ||
+        !system.m_initialized || !system.m_hasMaterialTracker ||
+        system.m_lastSubmittedBatchEpoch != m_epoch || system.m_bindingBatchEpoch != m_epoch + 2 ||
+        system.m_pageDescriptorState != PageDescriptorState::Recording ||
+        !system.m_materialConstantUploadArena || !system.m_resourceRegistry ||
+        m_cache->registryRevision != system.m_resourceRegistry->GetContentRevision() ||
+        !system.m_resourceViewCache || !system.m_resourceViewCache->IsInitialized() ||
+        m_cache->viewGeneration != system.m_resourceViewCache->GetGeneration() ||
+        system.m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        return {};
+    for (const auto& [buffer, pin] : m_cache->owners->pages)
+        if (!system.m_materialConstantUploadArena->IsRecordedPageReusable(buffer, pin))
+            return {};
+    for (const auto& descriptor : m_cache->owners->descriptors)
+        if (!descriptor.descriptorSet->IsReadyForBinding(system.m_materialSetLayout))
+            return {};
+    m_epoch = system.m_bindingBatchEpoch;
+    return Ref<RefCounted>(m_cache->owners);
+}
+
+bool MaterialSystem::BindingBatch::UsesReplayOwner() const noexcept
+{
+    return m_replayEligible && m_cache && m_cache->owners &&
+           m_epoch == m_system.m_bindingBatchEpoch;
+}
+
+MaterialBindingResult MaterialSystem::BindingBatch::Prepare(
+    RenderResourceHandle material, MaterialBindingOptions options)
+{
+    return *PrepareShared(material, options);
+}
+
+std::shared_ptr<const MaterialBindingResult> MaterialSystem::BindingBatch::PrepareShared(
+    RenderResourceHandle material, MaterialBindingOptions options)
+{
+    const auto prepare = [&]
+    {
+        auto binding = std::make_shared<const MaterialBindingResult>(
+            m_system.PrepareMaterialBinding(material, m_viewCache, options));
+        if ((m_cache && m_cache->owners) || options.materialParameterTable ||
+            binding->usedFallback || !binding->IsDrawable())
+            m_replayEligible = false;
+        return binding;
+    };
+    RenderResourceRegistry* const registry = m_system.m_resourceRegistry;
+    ResourceViewCache* const viewCache = m_viewCache ? m_viewCache : m_system.m_resourceViewCache;
+    if (m_epoch != m_system.m_bindingBatchEpoch || !m_system.m_initialized ||
+        registry == nullptr || viewCache == nullptr || !viewCache->IsInitialized() ||
+        !material.IsValid())
+    {
+        return prepare();
+    }
+
+    if (!m_cache)
+    {
+        m_cache = std::make_unique<Cache>();
+    }
+    const uint64 registryRevision = registry->GetContentRevision();
+    const uint64 viewGeneration = viewCache->GetGeneration();
+    if (registryRevision != m_cache->registryRevision || viewGeneration != m_cache->viewGeneration)
+    {
+        m_cache->last = nullptr;
+        m_cache->entries.clear();
+        m_cache->registryRevision = registryRevision;
+        m_cache->viewGeneration = viewGeneration;
+    }
+
+    const Cache::Key key{
+        material,
+        options.materialParameterTable != nullptr ?
+            options.materialParameterTable->GetResourceInstanceId() : RHIResourceInstanceId{},
+        options.allowNormalMap};
+    if (!m_cache->last || m_cache->last->first != key)
+    {
+        const auto existing = m_cache->entries.find(key);
+        m_cache->last = existing == m_cache->entries.end() ? nullptr : &*existing;
+    }
+    if (m_cache->last)
+    {
+        Cache::Entry& entry = m_cache->last->second;
+        const uint64 serial = viewCache->GetSubmissionSerial();
+        const auto stillMatches = [&](const MaterialBindingTextureEntry& dependency)
+        {
+            if (registry->GetContentRevision(dependency.texture) != dependency.contentRevision)
+            {
+                return false;
+            }
+            if (dependency.fallbackUsed)
+            {
+                // The only memoized fallback is the explicit normal-map policy.
+                return true;
+            }
+            RHITexture* const texture = registry->ResolveTextureObject(dependency.texture);
+            if (!texture)
+                return false;
+            // Readiness changes independently of content revision. Once the
+            // resource is known live, only touch its view again after a submit.
+            if (entry.submissionSerial == serial)
+                return true;
+            RHITextureView* const view = viewCache->GetDefaultSRV(texture);
+            return view != nullptr &&
+                view->GetResourceInstanceId() == entry.views[static_cast<size_t>(dependency.slot)];
+        };
+        if (registry->GetContentRevision(material) == entry.binding->contentRevision &&
+            registry->ResolveMaterial(material) != nullptr &&
+            m_system.m_device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready &&
+            std::all_of(entry.binding->textureEntries.begin(), entry.binding->textureEntries.end(), stillMatches))
+        {
+            entry.submissionSerial = serial;
+            // Other batches and non-batched callers can replace the last
+            // result. Only an exact immutable hit can omit its deep copy.
+            auto& binding = m_system.m_lastBindingResult;
+            const bool sameResult = m_system.m_lastSharedBinding.lock() == entry.binding;
+            if (!sameResult)
+                binding = *entry.binding;
+            binding.descriptorRevision = m_system.ResolveSemanticDescriptorRevision(
+                binding.material, binding.descriptorContentKey);
+            // An intervening variant can advance the semantic revision while
+            // reusing this GPU slot. Earlier draws keep their original receipt.
+            if (binding.descriptorRevision != entry.binding->descriptorRevision)
+            {
+                entry.binding = std::make_shared<const MaterialBindingResult>(binding);
+                m_system.m_lastSharedBinding = entry.binding;
+            }
+            else if (!sameResult)
+            {
+                m_system.m_lastSharedBinding = entry.binding;
+            }
+            return entry.binding;
+        }
+        m_cache->last = nullptr;
+        m_cache->entries.erase(key);
+    }
+
+    const auto binding = prepare();
+    if (!binding->IsDrawable() || !binding->descriptorSetRef || !binding->constantBuffer ||
+        binding->material != material || binding->contentRevision == 0 ||
+        binding->descriptorContentKey == 0 || m_epoch != m_system.m_bindingBatchEpoch)
+    {
+        return binding;
+    }
+
+    Cache::Entry entry;
+    bool normalMapSuppressed = false;
+    const auto& descriptor = binding->descriptorSetRef->GetDescriptorSnapshot();
+    for (const MaterialBindingTextureEntry& dependency : binding->textureEntries)
+    {
+        if (dependency.fallbackUsed)
+        {
+            if (!options.allowNormalMap && dependency.slot == MaterialUploadTextureSlot::Normal)
+            {
+                normalMapSuppressed = true;
+                continue;
+            }
+            return binding;
+        }
+        const uint32 bindingIndex = GetMaterialTextureDescriptorBinding(dependency.slot);
+        const auto bound = std::find_if(descriptor.begin(), descriptor.end(), [bindingIndex](const auto& item)
+        {
+            return item.binding == bindingIndex && item.arrayElement == 0;
+        });
+        const auto slot = static_cast<size_t>(dependency.slot);
+        if (slot >= entry.views.size() || bound == descriptor.end() || bound->textureView == nullptr)
+        {
+            return binding;
+        }
+        entry.views[slot] = bound->textureView->GetResourceInstanceId();
+    }
+    if (binding->usedFallback && !normalMapSuppressed)
+    {
+        return binding;
+    }
+    entry.submissionSerial = viewCache->GetSubmissionSerial();
+    entry.binding = binding;
+    m_cache->last = &*m_cache->entries.emplace(key, std::move(entry)).first;
+    m_system.m_lastSharedBinding = binding;
+    return binding;
+}
+
 bool MaterialSystem::CreateMaterialBindingSnapshot(
     RenderResourceHandle material,
     ResourceViewCache* viewCache,
     MaterialBindingOptions options,
     MaterialBindingSnapshot& outSnapshot)
 {
-    outSnapshot = {};
-    if (!m_initialized || !m_device || !m_materialSetLayout || !m_defaultSampler)
-    {
-        return false;
-    }
+    return BuildMaterialBindingSnapshot(material, viewCache, options, outSnapshot, false);
+}
 
-    const RenderMaterialResourceData* materialData =
-        m_resourceRegistry ? m_resourceRegistry->ResolveMaterial(material) : nullptr;
-    MaterialStaticDescriptor staticDescriptor;
-    MaterialSourceData source;
-    if (materialData && materialData->metadataValid)
-    {
-        staticDescriptor = materialData->staticDescriptor;
-        source = materialData->sourceData;
-    }
-    ResourceViewCache* const resolvedViewCache = viewCache
-        ? viewCache : m_resourceViewCache;
-    const ResolvedMaterialTextures textures =
-        ResolveMaterialTextures(material, resolvedViewCache, options);
-    if (textures.compactSamplerPolicyUnsupported)
-    {
-        MaterialBindingResult result;
-        result.status = MaterialBindingStatus::Error;
-        result.material = material;
-        result.message = textures.compactSamplerPolicyMessage;
-        SetLastBindingResult(std::move(result));
-        return false;
-    }
-    if (!textures.baseColor || !textures.normal || !textures.metallicRoughness ||
-        !textures.occlusion || !textures.emissive ||
-        !textures.toonRamp || !textures.transmission || !textures.thickness ||
-        !textures.specular || !textures.specularColor || !textures.clearcoat ||
-        !textures.clearcoatRoughness || !textures.clearcoatNormal ||
-        !textures.baseColorSampler || !textures.normalSampler ||
-        !textures.metallicRoughnessSampler || !textures.occlusionSampler ||
-        !textures.emissiveSampler || !textures.toonRampSampler ||
-        !textures.transmissionSampler || !textures.thicknessSampler ||
-        !textures.specularSampler || !textures.specularColorSampler ||
-        !textures.clearcoatSampler || !textures.clearcoatRoughnessSampler ||
-        !textures.clearcoatNormalSampler ||
-        !textures.materialParameterTable)
-    {
-        return false;
-    }
+MaterialSystem::MaterialDescriptorKey MaterialSystem::MakeDescriptorKey(
+    const ResolvedMaterialTextures& textures)
+{
+    MaterialDescriptorKey key;
+    key.baseColor = textures.baseColor;
+    key.normal = textures.normal;
+    key.metallicRoughness = textures.metallicRoughness;
+    key.occlusion = textures.occlusion;
+    key.emissive = textures.emissive;
+    key.toonRamp = textures.toonRamp;
+    key.transmission = textures.transmission;
+    key.thickness = textures.thickness;
+    key.specular = textures.specular;
+    key.specularColor = textures.specularColor;
+    key.clearcoat = textures.clearcoat;
+    key.clearcoatRoughness = textures.clearcoatRoughness;
+    key.clearcoatNormal = textures.clearcoatNormal;
+    key.baseColorSampler = textures.baseColorSampler;
+    key.normalSampler = textures.normalSampler;
+    key.metallicRoughnessSampler = textures.metallicRoughnessSampler;
+    key.occlusionSampler = textures.occlusionSampler;
+    key.emissiveSampler = textures.emissiveSampler;
+    key.toonRampSampler = textures.toonRampSampler;
+    key.transmissionSampler = textures.transmissionSampler;
+    key.thicknessSampler = textures.thicknessSampler;
+    key.specularSampler = textures.specularSampler;
+    key.specularColorSampler = textures.specularColorSampler;
+    key.clearcoatSampler = textures.clearcoatSampler;
+    key.clearcoatRoughnessSampler = textures.clearcoatRoughnessSampler;
+    key.clearcoatNormalSampler = textures.clearcoatNormalSampler;
+    key.materialParameterTable = textures.materialParameterTable;
+    key.viewGeneration = textures.viewGeneration;
+    key.pageIdentity = textures.pageIdentity;
 
-    source.textureFlags = textures.textureFlags;
-    const MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
-        staticDescriptor, source, textures.textureBindings, material.slot);
-    const uint64 stride = m_materialConstantStride != 0
-        ? m_materialConstantStride : AlignConstantBufferSize(sizeof(MaterialGPUConstants));
+    return key;
+}
+
+bool MaterialSystem::CreateSnapshotResources(
+    const ResolvedMaterialTextures& textures, const MaterialGPUConstants& constants,
+    uint64 stride, RHIBufferRef& constantBuffer, RHIDescriptorSetRef& descriptorSet)
+{
     RHIBufferDesc bufferDesc;
     bufferDesc.size = stride;
     bufferDesc.usage = RHIBufferUsage::Constant;
     bufferDesc.memoryType = RHIMemoryType::Upload;
     bufferDesc.debugName = "ObjectVelocityRecordMaterialConstants";
-    RHIBufferRef constantBuffer = m_device->CreateBuffer(bufferDesc);
+    constantBuffer = m_device->CreateBuffer(bufferDesc);
     if (!constantBuffer)
     {
         return false;
@@ -1326,11 +1706,136 @@ bool MaterialSystem::CreateMaterialBindingSnapshot(
     }
     descriptorDesc.BindBuffer(RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING,
                               textures.materialParameterTable);
-    RHIDescriptorSetRef descriptorSet = m_device->CreateDescriptorSet(descriptorDesc);
+    descriptorSet = m_device->CreateDescriptorSet(descriptorDesc);
     if (!descriptorSet)
     {
         return false;
     }
+
+    return true;
+}
+
+bool MaterialSystem::BuildMaterialBindingSnapshot(
+    RenderResourceHandle material, ResourceViewCache* viewCache,
+    MaterialBindingOptions options, MaterialBindingSnapshot& outSnapshot,
+    bool transparentRecording)
+{
+    outSnapshot = {};
+    if (!m_initialized || !m_device || !m_materialSetLayout || !m_defaultSampler)
+    {
+        return false;
+    }
+    if (transparentRecording && m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+    {
+        m_pageDescriptorState = PageDescriptorState::Invalidated;
+        m_transparentSnapshots.reset();
+        return false;
+    }
+
+    const RenderMaterialResourceData* materialData =
+        m_resourceRegistry ? m_resourceRegistry->ResolveMaterial(material) : nullptr;
+    MaterialStaticDescriptor staticDescriptor;
+    MaterialSourceData source;
+    if (materialData && materialData->metadataValid)
+    {
+        staticDescriptor = materialData->staticDescriptor;
+        source = materialData->sourceData;
+    }
+    ResourceViewCache* const resolvedViewCache = viewCache
+        ? viewCache : m_resourceViewCache;
+    const ResolvedMaterialTextures textures =
+        ResolveMaterialTextures(material, resolvedViewCache, options);
+    if (textures.compactSamplerPolicyUnsupported)
+    {
+        MaterialBindingResult result;
+        result.status = MaterialBindingStatus::Error;
+        result.material = material;
+        result.message = textures.compactSamplerPolicyMessage;
+        SetLastBindingResult(std::move(result));
+        return false;
+    }
+    if (!textures.baseColor || !textures.normal || !textures.metallicRoughness ||
+        !textures.occlusion || !textures.emissive ||
+        !textures.toonRamp || !textures.transmission || !textures.thickness ||
+        !textures.specular || !textures.specularColor || !textures.clearcoat ||
+        !textures.clearcoatRoughness || !textures.clearcoatNormal ||
+        !textures.baseColorSampler || !textures.normalSampler ||
+        !textures.metallicRoughnessSampler || !textures.occlusionSampler ||
+        !textures.emissiveSampler || !textures.toonRampSampler ||
+        !textures.transmissionSampler || !textures.thicknessSampler ||
+        !textures.specularSampler || !textures.specularColorSampler ||
+        !textures.clearcoatSampler || !textures.clearcoatRoughnessSampler ||
+        !textures.clearcoatNormalSampler ||
+        !textures.materialParameterTable)
+    {
+        return false;
+    }
+
+    source.textureFlags = textures.textureFlags;
+    MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
+        staticDescriptor, source, textures.textureBindings, material.slot);
+    EncodeNormalMapFormats(constants, textures.normal, textures.clearcoatNormal);
+    const uint64 stride = m_materialConstantStride != 0
+        ? m_materialConstantStride : AlignConstantBufferSize(sizeof(MaterialGPUConstants));
+    const uint64 materialRevision = materialData && m_resourceRegistry
+        ? m_resourceRegistry->GetContentRevision(material) : 0;
+    // Standalone prepared recordings have no submission/abort callback.
+    // Their token must remain the sole owner beyond the preparation call.
+    const bool cacheable = transparentRecording && m_transparentRecordingActive && !textures.usedFallback &&
+        !options.materialParameterTable && textures.pageIdentity == 0 &&
+        material.IsValid() && materialRevision != 0 && resolvedViewCache &&
+        resolvedViewCache->IsInitialized();
+    const size_t variant = options.allowNormalMap ? 1U : 0U;
+    if (transparentRecording && m_transparentRecordingActive && !cacheable && m_transparentSnapshots)
+        m_transparentSnapshots->variants[variant].erase(material);
+
+    // Keep descriptor inputs alive with the cached snapshot. Pointer equality
+    // is exact here because views, their source textures, layout, samplers and
+    // the default parameter table all have strong owners in the entry.
+    TransparentSnapshotCache::Entries* entries = nullptr;
+    MaterialDescriptorKey key{};
+    const uint64 registryRevision = cacheable ? m_resourceRegistry->GetContentRevision() : 0;
+    if (cacheable)
+    {
+        if (!m_transparentSnapshots)
+            m_transparentSnapshots = std::make_unique<TransparentSnapshotCache>();
+        entries = &m_transparentSnapshots->variants[variant];
+        key = MakeDescriptorKey(textures);
+        const auto found = entries->find(material);
+        if (found != entries->end())
+        {
+            auto& cached = found->second;
+            const auto& previous = cached.snapshot.binding;
+            const auto sameDependency = [](const MaterialBindingTextureEntry& a,
+                                           const MaterialBindingTextureEntry& b)
+            {
+                return a.slot == b.slot && a.texture == b.texture &&
+                       a.contentRevision == b.contentRevision &&
+                       a.fallbackUsed == b.fallbackUsed && a.sampler == b.sampler;
+            };
+            if (cached.registryRevision == registryRevision &&
+                cached.snapshot.layout.Get() == m_materialSetLayout &&
+                cached.snapshot.descriptorSet->IsReadyForBinding(m_materialSetLayout) &&
+                cached.descriptor == key && cached.stride == stride &&
+                previous.material == material && previous.contentRevision == materialRevision &&
+                std::memcmp(&cached.constants, &constants, sizeof(constants)) == 0 &&
+                std::equal(previous.textureEntries.begin(), previous.textureEntries.end(),
+                           textures.textureEntries.begin(), textures.textureEntries.end(), sameDependency))
+            {
+                outSnapshot = cached.snapshot;
+                // Reissue semantic evidence even for A/B/A binding sequences.
+                FinalizeSemanticDescriptorEvidence(outSnapshot.binding, material, constants, textures);
+                cached.used = true;
+                return outSnapshot.IsDrawable();
+            }
+            entries->erase(found);
+        }
+    }
+
+    RHIBufferRef constantBuffer;
+    RHIDescriptorSetRef descriptorSet;
+    if (!CreateSnapshotResources(textures, constants, stride, constantBuffer, descriptorSet))
+        return false;
 
     MaterialBindingResult binding;
     binding.status = textures.usedFallback ? MaterialBindingStatus::Fallback
@@ -1407,6 +1912,13 @@ bool MaterialSystem::CreateMaterialBindingSnapshot(
         RHISamplerRef(textures.clearcoatNormalSampler)};
     outSnapshot.binding = std::move(binding);
     outSnapshot.binding.descriptorSet = outSnapshot.descriptorSet.Get();
+    outSnapshot.parameterTable = RHIBufferRef(textures.materialParameterTable);
+    if (entries && outSnapshot.IsDrawable() && outSnapshot.binding.descriptorRevision != 0 &&
+        outSnapshot.descriptorSet->IsReadyForBinding(m_materialSetLayout))
+    {
+        entries->emplace(material, TransparentSnapshotCache::Entry{
+            key, constants, stride, registryRevision, outSnapshot, true});
+    }
     return outSnapshot.IsDrawable();
 }
 
@@ -1427,14 +1939,19 @@ MaterialBindingResult MaterialSystem::PrepareResolvedMaterialBinding(
         return SetLastBindingResult(std::move(result));
     }
     source.textureFlags = textures.textureFlags;
-    const MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
+    MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
         staticDescriptor, source, textures.textureBindings, material.slot);
+    EncodeNormalMapFormats(constants, textures.normal, textures.clearcoatNormal);
 
     FrameConstantUploadAllocation allocation;
     if (!m_materialConstantUploadArena ||
         !m_materialConstantUploadArena->Allocate(
             &constants, sizeof(constants), allocation))
     {
+        // Allocate may have marked an upload page unusable. Outstanding
+        // memoized bindings must stop supplying its previously written slots.
+        ++m_bindingBatchEpoch;
+        m_pageDescriptorState = PageDescriptorState::Invalidated;
         MaterialBindingResult result;
         result.status = MaterialBindingStatus::Error;
         result.textureFlags = constants.textureFlags;
@@ -1971,6 +2488,8 @@ MaterialSystem::ResolvedMaterialTextures MaterialSystem::ResolveMaterialTextures
         ? options.materialParameterTable
         : m_defaultMaterialParameterTable.Get();
     textures.viewGeneration = viewCache ? viewCache->GetGeneration() : 0;
+    textures.usesDefaultViewCache = viewCache && viewCache == m_resourceViewCache &&
+        viewCache->IsInitialized();
 
     const RenderMaterialResourceData* materialData =
         m_resourceRegistry ? m_resourceRegistry->ResolveMaterial(material)
@@ -2139,6 +2658,30 @@ MaterialSystem::ResolvedMaterialTextures MaterialSystem::ResolveMaterialTextures
     return textures;
 }
 
+void MaterialSystem::CapturePageOwners(
+    MaterialDescriptorCacheEntry& entry, const RHIBufferRef& buffer)
+{
+    Ref<PageDescriptorOwners> owners(new PageDescriptorOwners());
+    owners->constantBuffer = buffer;
+    owners->layout = RHIDescriptorSetLayoutRef(m_materialSetLayout);
+    owners->registryRevision = m_resourceRegistry->GetContentRevision();
+    owners->lastRecording = m_pageRecording;
+    size_t count = 0;
+    for (const auto& binding : entry.descriptorSet->GetDescriptorSnapshot())
+    {
+        if (!binding.textureView)
+            continue;
+        RHITexture* const texture = binding.textureView->GetTexture();
+        if (!texture || count >= owners->views.size())
+            return;
+        owners->views[count] = RHITextureViewRef(binding.textureView);
+        owners->textures[count] = RHITextureRef(texture);
+        ++count;
+    }
+    if (count == owners->views.size())
+        entry.pageOwners = std::move(owners);
+}
+
 MaterialSystem::MaterialSetResolveResult MaterialSystem::GetOrCreateMaterialSetForResolved(
     const ResolvedMaterialTextures& textures,
     const RHIBufferRef& constantBuffer)
@@ -2152,44 +2695,46 @@ MaterialSystem::MaterialSetResolveResult MaterialSystem::GetOrCreateMaterialSetF
         return result;
     }
 
-    MaterialDescriptorKey key;
-    key.baseColor = textures.baseColor;
-    key.normal = textures.normal;
-    key.metallicRoughness = textures.metallicRoughness;
-    key.occlusion = textures.occlusion;
-    key.emissive = textures.emissive;
-    key.toonRamp = textures.toonRamp;
-    key.transmission = textures.transmission;
-    key.thickness = textures.thickness;
-    key.specular = textures.specular;
-    key.specularColor = textures.specularColor;
-    key.clearcoat = textures.clearcoat;
-    key.clearcoatRoughness = textures.clearcoatRoughness;
-    key.clearcoatNormal = textures.clearcoatNormal;
-    key.baseColorSampler = textures.baseColorSampler;
-    key.normalSampler = textures.normalSampler;
-    key.metallicRoughnessSampler = textures.metallicRoughnessSampler;
-    key.occlusionSampler = textures.occlusionSampler;
-    key.emissiveSampler = textures.emissiveSampler;
-    key.toonRampSampler = textures.toonRampSampler;
-    key.transmissionSampler = textures.transmissionSampler;
-    key.thicknessSampler = textures.thicknessSampler;
-    key.specularSampler = textures.specularSampler;
-    key.specularColorSampler = textures.specularColorSampler;
-    key.clearcoatSampler = textures.clearcoatSampler;
-    key.clearcoatRoughnessSampler = textures.clearcoatRoughnessSampler;
-    key.clearcoatNormalSampler = textures.clearcoatNormalSampler;
-    key.materialParameterTable = textures.materialParameterTable;
-    key.viewGeneration = textures.viewGeneration;
-    key.pageIdentity = textures.pageIdentity;
+    const MaterialDescriptorKey key = MakeDescriptorKey(textures);
 
+    // An abort/tracker change is noexcept. Defer the allocating retirement
+    // transfer to BeginFrame or the next standalone descriptor lookup.
+    if (m_pageDescriptorState == PageDescriptorState::Invalidated ||
+        m_pageDescriptorState == PageDescriptorState::Submitted)
+    {
+        PrunePageDescriptors(false);
+        m_pageDescriptorState = PageDescriptorState::Standalone;
+    }
     if (m_materialDescriptorCacheGeneration != textures.viewGeneration)
     {
         m_materialDescriptorCacheGeneration = textures.viewGeneration;
         QueueMaterialDescriptorCacheRetirement();
     }
 
+    // Only descriptors can survive a submission. The caller has already
+    // resolved the current views and uploaded fresh constants to this page.
+    const bool reusable = m_pageDescriptorState == PageDescriptorState::Recording &&
+        textures.pageIdentity != 0 && constantBuffer && !textures.usedFallback &&
+        textures.materialParameterTable == m_defaultMaterialParameterTable.Get() &&
+        textures.usesDefaultViewCache;
     auto it = m_materialDescriptorCache.find(key);
+    if (it != m_materialDescriptorCache.end() && it->second.pageOwners)
+    {
+        auto& owners = *it->second.pageOwners;
+        if (!reusable || owners.constantBuffer.Get() != constantBuffer.Get() ||
+            owners.layout.Get() != m_materialSetLayout ||
+            owners.registryRevision != m_resourceRegistry->GetContentRevision() ||
+            !it->second.descriptorSet->IsReadyForBinding(m_materialSetLayout))
+        {
+            RetireDescriptorEntry(it->second);
+            m_materialDescriptorCache.erase(it);
+            it = m_materialDescriptorCache.end();
+        }
+        else
+        {
+            owners.lastRecording = m_pageRecording;
+        }
+    }
     if (it != m_materialDescriptorCache.end())
     {
         result.descriptorSet = it->second.descriptorSet.Get();
@@ -2239,6 +2784,10 @@ MaterialSystem::MaterialSetResolveResult MaterialSystem::GetOrCreateMaterialSetF
         RHISamplerRef(textures.clearcoatNormalSampler)};
     cacheEntry.materialParameterTable =
         RHIBufferRef(textures.materialParameterTable);
+    // Beyond the cap use the original recording-only lifetime.
+    constexpr size_t MaxRetainedPageDescriptors = 1024;
+    if (reusable && m_materialDescriptorCache.size() < MaxRetainedPageDescriptors)
+        CapturePageOwners(cacheEntry, constantBuffer);
     m_materialDescriptorCache.emplace(key, std::move(cacheEntry));
     return result;
 }
@@ -2359,6 +2908,7 @@ RHIDescriptorSetRef MaterialSystem::CreateMaterialDescriptorSet(
 
 const MaterialBindingResult& MaterialSystem::SetLastBindingResult(MaterialBindingResult result)
 {
+    m_lastSharedBinding.reset();
     m_lastBindingResult = std::move(result);
     return m_lastBindingResult;
 }

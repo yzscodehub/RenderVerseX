@@ -66,6 +66,7 @@ namespace
         std::array<Vec4, RVX_WATER_MAX_GERSTNER_WAVES> waveDirectionAmplitude{};
         std::array<Vec4, RVX_WATER_MAX_GERSTNER_WAVES> waveSteepnessTemporalPhase{};
         Vec4 opaqueSceneColorUVTransform{};
+        Vec4 froxelDepthRange{};
     };
     static_assert(sizeof(WaterSurfaceGPUConstants) <= RVX_WATER_CONSTANT_BUFFER_SIZE);
 
@@ -308,6 +309,8 @@ public:
             }
             WaterSurfaceGPUConstants constants;
             constants.opaqueSceneColorUVTransform = Vec4(rasterToColorUV, 0.0f, 0.0f);
+            constants.froxelDepthRange = Vec4(std::max(view.nearPlane, 0.001f),
+                                              view.froxelFarDepthMeters, 0.0f, 0.0f);
             // ViewData is semantic clip space. Apply the same one-time
             // backend conversion as PipelineCache before this feature-owned
             // vertex shader consumes it.

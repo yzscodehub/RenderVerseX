@@ -7,6 +7,7 @@
 #include "Core/Log.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 
 #include <cstring>
 
@@ -55,10 +56,26 @@ void VignettePass::Configure(const PostProcessSettings& settings)
 
 void VignettePass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
 {
-    m_pipelineCache = pipelineCache;
+    if (auto* pipelines = pipelineCache ? pipelineCache->GetPostProcessPipelines() : nullptr)
+    {
+        SetResources(*pipelines, viewCache);
+        return;
+    }
+    SetPipelineResources(nullptr, viewCache);
+}
+
+void VignettePass::SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache)
+{
+    SetPipelineResources(&pipelines, viewCache);
+}
+
+void VignettePass::SetPipelineResources(IPostProcessPipelineProvider* pipelines,
+    ResourceViewCache* viewCache)
+{
+    m_pipelines = pipelines;
     m_viewCache = viewCache;
 
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
     if (device != m_resourceDevice)
     {
         m_constantBuffer.Reset();
@@ -66,7 +83,7 @@ void VignettePass::SetResources(PipelineCache* pipelineCache, ResourceViewCache*
         m_resourceDevice = device;
     }
 
-    if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+    if (!m_pipelines || m_pipelines->GetDevice() == nullptr)
     {
         MarkUnsupported("Vignette requires an initialized PipelineCache");
         return;
@@ -78,9 +95,7 @@ void VignettePass::SetResources(PipelineCache* pipelineCache, ResourceViewCache*
         return;
     }
 
-    if (!m_pipelineCache->GetVignettePipeline() ||
-        !m_pipelineCache->GetPostProcessLayout() ||
-        !m_pipelineCache->GetPostProcessSetLayout())
+    if (!m_pipelines->GetDefault(PostProcessEffect::Vignette).IsComplete())
     {
         MarkUnsupported("Vignette fullscreen pipeline resources are not available");
         return;
@@ -171,15 +186,16 @@ void VignettePass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGTextu
         },
         [this](const VignetteData& data, RenderGraphPassContext& context)
         {
-            if (!m_pipelineCache)
+            if (!m_pipelines)
             {
                 RVX_CORE_WARN("Vignette: missing resources during execution");
                 return;
             }
 
-            RHIPipeline* pipeline = m_pipelineCache->GetVignettePipeline(data.outputFormat);
-            RHIDescriptorSetLayout* setLayout = m_pipelineCache->GetPostProcessSetLayout();
-            IRHIDevice* device = m_pipelineCache->GetDevice();
+            const auto binding = m_pipelines->Acquire(PostProcessEffect::Vignette, data.outputFormat);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* device = m_pipelines->GetDevice();
             if (!pipeline || !setLayout || !device)
             {
                 RVX_CORE_WARN("Vignette: fullscreen pipeline resources are unavailable");
@@ -243,6 +259,12 @@ void VignettePass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGTextu
             renderPassDesc.AddColorAttachment(outputView, RHILoadOp::DontCare, RHIStoreOp::Store);
             renderPassDesc.SetRenderArea(0, 0, outputTexture->GetWidth(), outputTexture->GetHeight());
 
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("Vignette submission ownership rejected pipeline resources");
+                return;
+            }
+
             RHICommandContext& ctx = context.Commands();
             ctx.BeginRenderPass(renderPassDesc);
             ctx.SetPipeline(pipeline);
@@ -267,7 +289,7 @@ void VignettePass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGTextu
 
 bool VignettePass::EnsureRuntimeResources()
 {
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
     if (!device)
     {
         MarkUnsupported("Vignette requires an RHI device");

@@ -101,21 +101,21 @@ float FroxelPhaseHenyeyGreenstein(float cosineTheta, float anisotropy)
         max(12.56637061436f * denominator * sqrt(denominator), 1.0e-4f);
 }
 
-float FroxelSliceViewDepth(uint slice)
+#include "../Include/FroxelDepth.hlsli"
+
+float FroxelSliceViewDepth(float slice)
 {
     const float nearPlane = max(FroxelCameraPosition_NearPlane.w,
                                 RVX_FROXEL_MIN_DISTANCE);
     const float farPlane = max(FroxelCameraForward_FarPlane.w,
                                nearPlane + RVX_FROXEL_MIN_DISTANCE);
     const float normalizedSlice =
-        (float(slice) + 0.5f) / max(FroxelGridSize_TilePixels.z, 1.0f);
+        slice / max(FroxelGridSize_TilePixels.z, 1.0f);
     return nearPlane * pow(farPlane / nearPlane, saturate(normalizedSlice));
 }
 
-float3 FroxelWorldPosition(uint3 coordinate)
+float3 FroxelViewRay(float2 uv)
 {
-    const float2 froxelExtent = max(FroxelGridSize_TilePixels.xy, 1.0f.xx);
-    const float2 uv = (float2(coordinate.xy) + 0.5f) / froxelExtent;
     const float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
     const float4 farWorldH = mul(
         FroxelInverseViewProjection,
@@ -125,8 +125,15 @@ float3 FroxelWorldPosition(uint3 coordinate)
     const float3 rayDirection = FroxelSafeNormalize(
         farWorld - FroxelCameraPosition_NearPlane.xyz,
         FroxelCameraForward_FarPlane.xyz);
+    return rayDirection / max(dot(rayDirection, FroxelCameraForward_FarPlane.xyz),
+                              RVX_FROXEL_MIN_DISTANCE);
+}
+
+float3 FroxelWorldPosition(uint3 coordinate)
+{
+    const float2 uv = (float2(coordinate.xy) + 0.5f) / max(FroxelGridSize_TilePixels.xy, 1.0f.xx);
     return FroxelCameraPosition_NearPlane.xyz +
-        rayDirection * FroxelSliceViewDepth(coordinate.z);
+        FroxelViewRay(uv) * FroxelSliceViewDepth(float(coordinate.z) + 0.5f);
 }
 
 float FroxelDirectionalShadow(float3 worldPosition)
@@ -292,13 +299,12 @@ void CSInjectFroxels(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float3 localRadiance = FroxelEvaluateLocalLighting(
         dispatchThreadId, worldPosition) *
         FroxelPhaseHenyeyGreenstein(0.0f, FroxelScattering.y);
-    const float sliceLength = max(
-        FroxelSliceViewDepth(min(dispatchThreadId.z + 1u, extent.z - 1u)) -
-        FroxelSliceViewDepth(dispatchThreadId.z),
-        RVX_FROXEL_MIN_DISTANCE);
+    const float2 uv = (float2(dispatchThreadId.xy) + 0.5f) / float2(extent.xy);
+    const float sliceLength = length(FroxelViewRay(uv)) *
+        (FroxelSliceViewDepth(dispatchThreadId.z + 1u) - FroxelSliceViewDepth(dispatchThreadId.z));
     const float transmittance = exp(-density * sliceLength);
     FroxelOutput[dispatchThreadId] = float4(
-        (directionalRadiance + localRadiance) * density * sliceLength,
+        (directionalRadiance + localRadiance) * (1.0f - transmittance),
         transmittance);
 }
 
@@ -367,16 +373,17 @@ void CSCompositeFroxels(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const float2 uv = (float2(dispatchThreadId.xy) + 0.5f) *
         FroxelOutputSize_InvOutputSize.zw;
-    // The volume stores slices in canonical near-to-far depth: 0 is the near
-    // slice and 1 is the far slice. This is the same contract consumed by
-    // DefaultLit, Water and Particle. Reverse-Z is only the device-depth
-    // representation, so invert it before sampling the integrated volume.
     const float deviceDepth = FroxelDeviceDepth.Load(int3(dispatchThreadId.xy, 0));
-    const float canonicalDepth = FroxelShadowFlags.z > 0.5f
-        ? 1.0f - saturate(deviceDepth)
-        : saturate(deviceDepth);
+    const float2 nearFar = float2(FroxelCameraPosition_NearPlane.w, FroxelCameraForward_FarPlane.w);
+    const float4 worldPosition = mul(FroxelInverseViewProjection,
+        float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, deviceDepth, 1.0f));
+    const float depth = abs(worldPosition.w) > 1.0e-8f
+        ? dot(worldPosition.xyz / worldPosition.w - FroxelCameraPosition_NearPlane.xyz,
+              FroxelCameraForward_FarPlane.xyz)
+        : nearFar.y;
+    const float slice = RVXFroxelLogSlice(depth, nearFar, uint(FroxelGridSize_TilePixels.z));
     const float4 volume = FroxelInput.SampleLevel(
-        FroxelLinearClampSampler, float3(uv, canonicalDepth), 0.0f);
+        FroxelLinearClampSampler, float3(uv, slice), 0.0f);
     const float4 scene = FroxelHDRSceneInput.Load(int3(dispatchThreadId.xy, 0));
     FroxelHDRSceneOutput[dispatchThreadId.xy] = float4(
         max(scene.rgb, 0.0f.xxx) * saturate(volume.a) + max(volume.rgb, 0.0f.xxx),

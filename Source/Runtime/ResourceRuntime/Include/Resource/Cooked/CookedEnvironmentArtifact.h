@@ -6,6 +6,7 @@
 #include "Core/Types.h"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -17,6 +18,9 @@ namespace RVX::Resource
     inline constexpr char RVX_ENVIRONMENT_ARTIFACT_MAGIC[] =
         "RVX_ENVIRONMENT_ARTIFACT_V2";
     inline constexpr uint32 RVX_ENVIRONMENT_ARTIFACT_SCHEMA_VERSION = 2;
+    inline constexpr char RVX_ENVIRONMENT_ARTIFACT_V3_MAGIC[] =
+        "RVX_ENVIRONMENT_ARTIFACT_V3";
+    inline constexpr uint32 RVX_ENVIRONMENT_ARTIFACT_V3_SCHEMA_VERSION = 3;
 
     enum class CookedEnvironmentTextureRole : uint8
     {
@@ -24,6 +28,7 @@ namespace RVX::Resource
         Irradiance,
         Prefiltered,
         BrdfLut,
+        LocalIrradiance = 4,
     };
 
     struct CookedEnvironmentTexture
@@ -48,9 +53,16 @@ namespace RVX::Resource
         float32 intensity = 1.0f;
         std::array<CookedEnvironmentTexture, 4> textures;
         Hash::SHA256Digest payloadHash{};
+        std::optional<CookedEnvironmentTexture> localIrradiance;
 
         [[nodiscard]] bool IsValid(std::string& outError) const;
     };
+
+    /** @brief Decode a little-endian RVXIPV01 probe atlas without color conversion. */
+    [[nodiscard]] bool DeserializeLocalIrradianceVolume(
+        std::span<const uint8> bytes,
+        CookedEnvironmentTexture& outTexture,
+        std::string& outError);
 
     /** @brief Convert one generated RGBA32F/RGBA16F texture to canonical half. */
     [[nodiscard]] bool BuildCookedEnvironmentTexture(

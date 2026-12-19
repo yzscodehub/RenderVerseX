@@ -1,10 +1,12 @@
 #include "RenderGraphInternal.h"
+#include "Graph/RenderSetupRecorder.h"
 #include "Core/Assert.h"
 #include "Core/Diagnostics/JsonWriter.h"
 #include "Core/Log.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 
@@ -1147,6 +1149,75 @@ namespace RVX
                m_graph->RetainExecutionResource(std::move(resource));
     }
 
+    RGConstantRange RenderGraphPassContext::UploadConstants(
+        IRHIDevice& device, const void* data, uint64 byteCount, const char* debugName) const
+    {
+        constexpr uint64 PageSize = 64u * 1024u;
+        if (!m_graph || !data || byteCount == 0 || byteCount > PageSize)
+        {
+            return {};
+        }
+        RenderGraphImpl& graph = *m_graph->m_impl;
+        const auto& limits = device.GetCapabilities();
+        const uint64 requiredAlignment = limits.constantBufferRangeAlignment;
+        if (graph.device != &device || graph.runtimeState != RenderGraphRuntimeState::ResourcesRealized ||
+            requiredAlignment > PageSize || (requiredAlignment & (requiredAlignment - 1u)) != 0u)
+        {
+            return {};
+        }
+        const uint64 alignment = std::max<uint64>(256, requiredAlignment);
+        const uint64 size = (byteCount + alignment - 1u) & ~(alignment - 1u);
+        if (size > limits.maxConstantBufferRange)
+        {
+            return {};
+        }
+        const bool pack = requiredAlignment != 0;
+        std::lock_guard lock(graph.executionResourceMutex);
+        RHIBuffer* buffer = nullptr;
+        if (pack && graph.constantPageIndex < graph.executionResources.size() &&
+            graph.constantCursor <= PageSize - size)
+        {
+            buffer = static_cast<RHIBuffer*>(graph.executionResources[graph.constantPageIndex].Get());
+        }
+        if (!buffer)
+        {
+            RHIBufferDesc desc;
+            desc.size = pack ? PageSize : size;
+            desc.usage = RHIBufferUsage::Constant;
+            desc.memoryType = RHIMemoryType::Upload;
+            desc.debugName = pack ? "Graph.RecordConstants" : debugName;
+            RHIBufferRef page = device.CreateBuffer(desc);
+            if (!page || page->GetSize() < desc.size)
+            {
+                return {};
+            }
+            buffer = page.Get();
+            graph.executionResources.emplace_back(std::move(page));
+            graph.constantPageIndex = graph.executionResources.size() - 1;
+            graph.constantCursor = 0;
+        }
+
+        const uint64 offset = graph.constantCursor;
+        auto range = buffer->MapWriteRange(offset, size);
+        if (!range.IsValid())
+        {
+            graph.ForgetConstantPage();
+            return {};
+        }
+        std::memcpy(range.GetData(), data, static_cast<size_t>(byteCount));
+        std::memset(static_cast<uint8*>(range.GetData()) + byteCount, 0,
+                    static_cast<size_t>(size - byteCount));
+        if (!buffer->CommitMappedWriteRange(std::move(range)).IsPublished())
+        {
+            // Retain all earlier slices even when this page cannot be used
+            // further. The caller reports a semantic recording failure.
+            graph.ForgetConstantPage();
+            return {};
+        }
+        graph.constantCursor += size;
+        return {buffer, offset, size};
+    }
+
     RenderGraph::RenderGraph() : m_impl(std::make_unique<Impl>())
     {
         m_impl->owner = this;
@@ -1216,6 +1287,24 @@ namespace RVX
     size_t RenderGraph::GetRecordedPassCount() const noexcept
     {
         return m_impl->passes.size();
+    }
+
+    std::string RenderGraph::GetRecordedPassName(size_t index) const
+    {
+        return index < m_impl->passes.size() ? m_impl->passes[index].name : std::string{};
+    }
+
+    std::vector<RenderGraph::PassOutcome> RenderGraph::GetPassOutcomes() const
+    {
+        std::vector<PassOutcome> outcomes;
+        outcomes.reserve(m_impl->passes.size());
+        for (const Pass& pass : m_impl->passes)
+        {
+            outcomes.push_back({pass.name, pass.culled, pass.executedLastRun,
+                                pass.semanticExecutionSucceededLastRun,
+                                pass.semanticExecutionDiagnostic});
+        }
+        return outcomes;
     }
 
     RGTextureHandle RenderGraph::CreateTexture(const RHITextureDesc& desc)
@@ -1551,9 +1640,11 @@ namespace RVX
         if (m_impl->runtimeState != RenderGraphRuntimeState::Recorded &&
             m_impl->runtimeState != RenderGraphRuntimeState::Transferred)
             return resource.initialAccessSnapshot;
+        if (!resource.subresourceAccesses)
+            return resource.currentAccessSnapshot;
         RHITextureAccessSnapshot result = resource.currentAccessSnapshot;
         result.subresourceOverrides.clear();
-        for (const auto& [key, access] : resource.subresourceAccesses)
+        for (const auto& [key, access] : *resource.subresourceAccesses)
         {
             const uint32 mipLevels = std::max(1u, resource.desc.mipLevels);
             result.subresourceOverrides.push_back({
@@ -1674,6 +1765,7 @@ namespace RVX
         if (!resource ||
             m_impl->runtimeState == RenderGraphRuntimeState::Transferred)
             return false;
+        std::lock_guard lock(m_impl->executionResourceMutex);
         m_impl->executionResources.push_back(std::move(resource));
         return true;
     }
@@ -1720,6 +1812,7 @@ namespace RVX
         builder.m_impl = &builderImpl;
         if (setup)
         {
+            const ScopedRenderSetupMeasurement measure(pass.name, RenderSetupScope::Pass);
             setup(builder);
         }
 
@@ -2738,6 +2831,7 @@ namespace RVX
                 execution.RetainResource(std::move(resource));
         }
         m_impl->executionResources.clear();
+        m_impl->ForgetConstantPage();
         if (!execution.MarkRecorded())
             return {};
         m_impl->runtimeState = RenderGraphRuntimeState::Transferred;
@@ -2804,10 +2898,10 @@ namespace RVX
         diagnostics.executionOrder = m_impl->executionOrder;
 
         diagnostics.passes = BuildRenderGraphPassDiagnostics(*m_impl);
-        SubmissionPlan submissionPlan =
-            BuildRenderGraphSubmissionPlan(*m_impl);
-        diagnostics.plannedQueueBatches = submissionPlan.queueBatches;
-        diagnostics.plannedQueueSyncs = submissionPlan.queueSyncs;
+        SubmissionPlan submissionPlan = AddInitialQueueReleaseBatches(
+            *m_impl, BuildRenderGraphSubmissionPlan(diagnostics.passes, diagnostics.executionOrder));
+        diagnostics.plannedQueueBatches = std::move(submissionPlan.queueBatches);
+        diagnostics.plannedQueueSyncs = std::move(submissionPlan.queueSyncs);
         diagnostics.plannedQueueBatchCount = submissionPlan.queueBatchCount;
         diagnostics.plannedDependencyLevelCount = submissionPlan.dependencyLevelCount;
         diagnostics.plannedAsyncOverlapCandidateLevelCount = submissionPlan.asyncOverlapCandidateLevelCount;
@@ -3789,6 +3883,7 @@ namespace RVX
         // reference when an unsubmitted graph is discarded.
         m_impl->textureViews.clear();
         m_impl->executionResources.clear();
+        m_impl->ForgetConstantPage();
         for (auto& texture : m_impl->textures)
         {
             if (texture.pooledLease)

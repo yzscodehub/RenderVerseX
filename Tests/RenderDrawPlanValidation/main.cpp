@@ -1,18 +1,66 @@
+#include "Graph/RenderSetupRecorder.h"
+#include "Render/Passes/DirectDrawPacketBatch.h"
 #include "Render/Passes/MeshPassProcessor.h"
+#include "Render/Passes/RenderPassRecordContext.h"
 #include "Render/Policy/RenderFramePlanCompiler.h"
 #include "Render/Policy/RenderPolicyResolver.h"
 #include "Render/Renderer/RenderDrawPlan.h"
 #include "Render/Renderer/RenderScene.h"
+#include "Render/Submission/RenderInstanceBatchPlan.h"
+#include "Renderer/FrameInstanceBatchCache.h"
+#include "Renderer/FramePolicyCompiler.h"
+#include "Renderer/SceneDrawPreparation.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <future>
+#include <limits>
+#include <memory>
 #include <set>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 using namespace RVX;
+
+namespace RVX
+{
+    class SceneRendererTestAccess final
+    {
+    public:
+        static void SetStreams(PreparedSceneDraws& draws, const SceneMeshPassPreparation& streams,
+                               bool cameraOnly = false)
+        {
+            draws.m_meshPasses = std::make_shared<const SceneMeshPassPreparation>(streams);
+            if (!cameraOnly)
+                draws.m_immutablePacketSource = draws.m_meshPasses;
+        }
+
+        static void CheckDirectIds(const FrameInstanceBatchCache& cache, uint64 sequence, uint32 view)
+        {
+            for (const auto* lane : {&cache.m_depth, &cache.m_opaque, &cache.m_shadow})
+                for (const auto& packet : lane->direct.packets)
+                {
+                    EXPECT_EQ(sequence, packet.packetId.frameSequence);
+                    EXPECT_EQ(view, packet.packetId.viewOrdinal);
+                    EXPECT_EQ(packet.sourcePacketIndex, packet.packetId.sourcePacketIndex);
+                    EXPECT_EQ(packet.packet.objectId, packet.packetId.objectId);
+                }
+        }
+
+        static RenderPolicyDiagnostics Compile(
+            const FramePolicyInput& input, const PreparedSceneDraws& draws,
+            FrameInstanceBatchCache& cache, std::shared_ptr<const PreparedSceneDraws> previous,
+            RenderFrameExecutionPlan plan)
+        {
+            cache.m_priorDirect = {std::move(previous), std::move(plan)};
+            return FramePolicyCompiler::Compile(input, draws, cache);
+        }
+    };
+}
 
 namespace
 {
@@ -456,6 +504,89 @@ TEST(RenderDrawPlanValidation,
     EXPECT_TRUE(transparent.empty());
 }
 
+TEST(RenderDrawPlanValidation, VisibleGroupsUseCanonicalFullKeysAcrossVisibilityChanges)
+{
+    RenderScene scene;
+    constexpr std::array<uint32, 4> meshes{19, 11, 19, 15};
+    for (uint32 i = 0; i < meshes.size(); ++i)
+    {
+        scene.AddObject(MakeObject(101 + i, i, 1, Vec3{0.0f},
+                                   RenderMaterialMode::Opaque, meshes[i], 21));
+    }
+    RenderSceneDrawClassification classification;
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    const auto streams = MakePreparation(classification);
+    auto visibility = MakeVisibility();
+    SetVisibility(visibility, RenderPassKind::Transparent, {});
+    constexpr std::array<uint8, 4> all{1, 1, 1, 1};
+    constexpr std::array<uint8, 4> filtered{0, 1, 1, 0};
+    uint64 candidateHash = 0;
+    for (const auto& mask : {all, filtered})
+    {
+        SetVisibility(visibility, RenderPassKind::Depth, mask);
+        SetVisibility(visibility, RenderPassKind::Opaque, mask);
+        auto result = Detail::BuildRecordingDrawPlan(42, 0, classification, streams,
+                                                      visibility, true);
+        ASSERT_EQ(result.code, RenderDrawPlanBuildCode::Built);
+        ASSERT_TRUE(result.plan.IsValid());
+        auto& pass = result.plan.passes[1];
+        ASSERT_EQ(pass.pass, RenderPassKind::Opaque);
+        ASSERT_EQ(pass.entries.size(), mask.size());
+        std::set<RenderDrawGroupKey, RenderDrawGroupKeyLess> groups;
+        for (size_t i = 0; i < mask.size(); ++i)
+        {
+            if (mask[i])
+                groups.insert(pass.entries[i].semanticGroup);
+        }
+        ASSERT_EQ(groups.size(), mask == all ? 3U : 2U);
+        EXPECT_EQ(pass.stats.semanticDrawGroupCount, groups.size());
+        uint64 expected = 14695981039346656037ULL;
+        for (const auto& group : groups)
+        {
+            const uint64 value = GetStableHash(group);
+            for (uint32 shift = 0; shift < 64; shift += 8)
+                expected = (expected ^ static_cast<uint8>(value >> shift)) * 1099511628211ULL;
+        }
+        EXPECT_EQ(pass.stats.semanticGroupHash, expected);
+        if (mask == all)
+            candidateHash = pass.stats.candidateIdentityHash;
+        else
+            EXPECT_EQ(candidateHash, pass.stats.candidateIdentityHash);
+        ++pass.entries.front().semanticGroup.indexCount;
+        EXPECT_FALSE(pass.IsValid());
+    }
+}
+
+TEST(RenderDrawPlanValidation, ParallelRecordingMatchesAllPassValuesAndCanonicalFailureOrder)
+{
+    const auto scene = MakeScene();
+    RenderSceneDrawClassification classification;
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    auto streams = MakePreparation(classification);
+    auto visibility = MakeVisibility();
+    const auto compare = [&]
+    {
+        const auto serial = BuildRenderViewDrawPlan(42, 0, classification, streams, visibility);
+        const auto concurrent = Detail::BuildRecordingDrawPlan(
+            42, 0, classification, streams, visibility, true);
+        EXPECT_EQ(serial.code, concurrent.code);
+        EXPECT_EQ(serial.plan.semanticHash, concurrent.plan.semanticHash);
+        EXPECT_EQ(serial.plan.IsValid(), concurrent.plan.IsValid());
+        for (size_t i = 0; i < serial.plan.passes.size(); ++i)
+        {
+            EXPECT_EQ(serial.plan.passes[i].entries, concurrent.plan.passes[i].entries);
+            EXPECT_EQ(serial.plan.passes[i].stats, concurrent.plan.passes[i].stats);
+        }
+        return concurrent.code;
+    };
+    ASSERT_EQ(compare(), RenderDrawPlanBuildCode::Built);
+    ASSERT_FALSE(streams.depth.packets.empty());
+    visibility.passes[static_cast<size_t>(RenderPassKind::Depth)].sourcePacketKnown[0] = 0;
+    ++streams.shadow.stats.inputPacketCount;
+    // Depth must win even if Shadow reports InvalidPreparation first.
+    EXPECT_EQ(compare(), RenderDrawPlanBuildCode::MissingVisibility);
+}
+
 TEST(RenderDrawPlanValidation,
      PerPassPlanCountsAndHashesAreDeterministicAndStrategyNeutral)
 {
@@ -470,6 +601,8 @@ TEST(RenderDrawPlanValidation,
     const RenderViewDrawPlan repeated =
         MakeDrawPlan(classification, preparation, visibility);
     ASSERT_TRUE(first.IsValid());
+    static_assert(std::is_aggregate_v<RenderViewDrawPlan>);
+    EXPECT_FALSE(first.passWitness.Matches(first.passes));
     EXPECT_EQ(first.semanticHash, repeated.semanticHash);
     EXPECT_EQ(first.sceneClassificationHash, classification.stats.semanticHash);
 
@@ -543,6 +676,17 @@ TEST(RenderDrawPlanValidation,
     ++tamperedInstanceArguments.passes[0]
           .entries.front().packet.arguments.instanceCount;
     EXPECT_FALSE(tamperedInstanceArguments.IsValid());
+    auto changedOrder = first;
+    auto* transparentPlan = &changedOrder.passes[transparent - first.passes.data()];
+    ASSERT_FALSE(transparentPlan->entries.empty());
+    transparentPlan->entries.front().packet.translucencySortPriority ^= 1;
+    EXPECT_FALSE(transparentPlan->IsValid());
+    EXPECT_FALSE(changedOrder.IsValid());
+    EXPECT_FALSE(CompileRenderFrameExecutionPlan(directResolution, preparation, changedOrder).succeeded);
+    auto staleClassification = classification;
+    ASSERT_FALSE(staleClassification.entries.empty());
+    staleClassification.entries.front().draw.packet.translucencySortPriority ^= 1;
+    EXPECT_FALSE(staleClassification.IsValid());
 
     SceneMeshPassPreparation directPreparation = preparation;
     for (MeshPassPacketStream* stream : {
@@ -815,6 +959,502 @@ TEST(RenderDrawPlanValidation,
         orphanReference.packetReferences.front());
     EXPECT_FALSE(ValidateRenderFrameExecutionPlanDrawParity(orphanReference,
                                                              drawPlan));
+}
+
+TEST(RenderDrawPlanValidation, CompilationOverloadsAgreeAndRejectMismatchedDrawPlans)
+{
+    const RenderScene scene = MakeScene();
+    RenderSceneDrawClassification classification;
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    const auto preparation = MakePreparation(classification);
+    const auto visibility = MakeVisibility();
+    const auto drawPlan = MakeDrawPlan(classification, preparation, visibility);
+    const auto otherView = BuildRenderViewDrawPlan(
+        kFrameSequence, kViewOrdinal + 1, classification, preparation, visibility);
+    ASSERT_TRUE(otherView.IsSuccess());
+    for (const auto mode : {RenderGPUDrivenMode::ForceDisabled, RenderGPUDrivenMode::ForceEnabled})
+    {
+        const auto resolution = ResolvePolicy(preparation, mode);
+        const auto standalone = CompileRenderFrameExecutionPlan(resolution, preparation);
+        ASSERT_TRUE(standalone.succeeded);
+        EXPECT_EQ(standalone, CompileRenderFrameExecutionPlan(resolution, preparation, drawPlan));
+        EXPECT_EQ(RenderFramePlanCompileResult{},
+                  CompileRenderFrameExecutionPlan(resolution, preparation, otherView.plan));
+
+        auto damaged = preparation;
+        ++damaged.transparent.stats.inputPacketCount;
+        const auto failed = CompileRenderFrameExecutionPlan(resolution, damaged);
+        EXPECT_FALSE(failed.succeeded);
+        EXPECT_EQ(RenderPolicyReason::InconsistentFacts, failed.reason);
+        EXPECT_EQ(RenderFramePlanCompileResult{},
+                  CompileRenderFrameExecutionPlan(resolution, damaged, drawPlan));
+
+        // A corrupt late stream must not drive a giant allocation or erase the
+        // standalone compiler's already validated prefix. Draw parity remains atomic.
+        damaged.transparent.stats.inputPacketCount = std::numeric_limits<uint32>::max();
+        const auto inflated = CompileRenderFrameExecutionPlan(resolution, damaged);
+        EXPECT_EQ(failed, inflated);
+        ASSERT_EQ(3u, inflated.plan.passes.size());
+        ASSERT_EQ(preparation.depth.packets.size() + preparation.opaque.packets.size() +
+                      preparation.shadow.packets.size(),
+                  inflated.plan.packetReferences.size());
+        EXPECT_EQ(RenderFramePlanCompileResult{},
+                  CompileRenderFrameExecutionPlan(resolution, damaged, drawPlan));
+    }
+}
+
+TEST(RenderDrawPlanValidation, SceneInstanceBatchesMatchIndependentValidationForEachStream)
+{
+    const RenderScene scene = MakeScene();
+    RenderSceneDrawClassification classification;
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    const auto preparation = MakePreparation(classification);
+    const auto visibility = MakeVisibility();
+    const auto resolution = ResolvePolicy(preparation, RenderGPUDrivenMode::ForceDisabled);
+    const auto compiled = CompileRenderFrameExecutionPlan(resolution, preparation);
+    ASSERT_TRUE(compiled.succeeded);
+    constexpr auto mode = RenderInstancingMode::Auto;
+    const auto check = [&](const RenderFrameExecutionPlan& plan,
+                           const SceneMeshPassPreparation& streams,
+                           const RenderVisibilityResult& camera,
+                           bool depth, bool opaque, bool shadow)
+    {
+        const auto scenePlans = BuildSceneRenderInstanceBatchPlans(plan, streams, camera, mode);
+        EXPECT_EQ(depth && opaque && shadow, scenePlans.structurallyValid);
+        const auto compare = [&](RenderPassKind pass, const RenderInstanceBatchPlan& actual,
+                                 bool valid, bool expected)
+        {
+            const auto single = BuildDirectDrawPacketBatch(
+                plan, pass, GetStream(streams, pass),
+                pass == RenderPassKind::Shadow ? nullptr : &camera);
+            EXPECT_EQ(expected, single.succeeded);
+            EXPECT_EQ(expected, valid);
+            EXPECT_EQ(expected ? RenderPolicyReason::None : RenderPolicyReason::InconsistentFacts,
+                      single.reason);
+            EXPECT_EQ(single.succeeded ? BuildRenderInstanceBatchPlan(single.batch, mode)
+                                       : RenderInstanceBatchPlan{}, actual);
+        };
+        compare(RenderPassKind::Depth, scenePlans.depth, scenePlans.depthValid, depth);
+        compare(RenderPassKind::Opaque, scenePlans.opaque, scenePlans.opaqueValid, opaque);
+        compare(RenderPassKind::Shadow, scenePlans.shadow, scenePlans.shadowValid, shadow);
+    };
+
+    check(compiled.plan, preparation, visibility, true, true, true);
+    auto damagedPlan = compiled.plan;
+    ASSERT_EQ(RenderPassKind::Transparent, damagedPlan.passes.back().pass);
+    ++damagedPlan.passes.back().partition.inputPacketCount;
+    check(damagedPlan, preparation, visibility, false, false, false);
+
+    auto damaged = preparation;
+    ++damaged.depth.stats.inputPacketCount;
+    check(compiled.plan, damaged, visibility, false, true, true);
+    damaged = preparation;
+    ++damaged.opaque.packets.front().classificationIndex;
+    check(compiled.plan, damaged, visibility, true, false, true);
+    damaged = preparation;
+    ++damaged.shadow.packets.front().classificationIndex;
+    check(compiled.plan, damaged, visibility, true, true, false);
+
+    auto camera = visibility;
+    camera.passes[static_cast<size_t>(RenderPassKind::Opaque)].sourcePacketKnown[0] = 0;
+    check(compiled.plan, preparation, camera, true, false, true);
+    camera.structurallyValid = false;
+    check(compiled.plan, preparation, camera, false, false, true);
+}
+
+TEST(RenderDrawPlanValidation, DirectBatchesBelongOnlyToTheExactFrozenRecording)
+{
+    const RenderScene scene = MakeScene();
+    RenderSceneDrawClassification classification;
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    auto preparation = MakePreparation(classification);
+    auto visibility = MakeVisibility();
+    auto compiled = CompileRenderFrameExecutionPlan(
+        ResolvePolicy(preparation, RenderGPUDrivenMode::ForceDisabled), preparation);
+    ASSERT_TRUE(compiled.succeeded);
+    RenderPassRecordContext context;
+    context.identity.frameSequence = compiled.plan.frameSequence;
+    context.identity.viewOrdinal = compiled.plan.viewOrdinal;
+    context.executionPlan = &compiled.plan;
+    context.meshPassPreparation = &preparation;
+    context.visibility = &visibility;
+    RenderPassRecordResults results;
+    const auto frozen = MakeRenderPassFrameSnapshot(context, results);
+    const auto fetch = [&] {
+        return frozen->GetFrozenDirectBatch(RenderPassKind::Opaque, frozen->view);
+    };
+    auto other = std::async(std::launch::async, fetch);
+    const auto* opaque = fetch();
+    ASSERT_NE(opaque, nullptr);
+    EXPECT_EQ(opaque, other.get());
+    EXPECT_TRUE(opaque->succeeded);
+    EXPECT_EQ(*opaque, BuildDirectDrawPacketBatch(
+        compiled.plan, RenderPassKind::Opaque, preparation.opaque, &visibility));
+    const auto* depth = frozen->GetFrozenDirectBatch(RenderPassKind::Depth, frozen->view);
+    ASSERT_NE(depth, nullptr);
+    EXPECT_EQ(*depth, BuildDirectDrawPacketBatch(
+        compiled.plan, RenderPassKind::Depth, preparation.depth, &visibility));
+    EXPECT_EQ(nullptr, frozen->GetFrozenDirectBatch(RenderPassKind::Shadow, frozen->view));
+    auto shadowWorker = std::async(std::launch::async, [&]
+        { return frozen->GetFrozenShadowBatch(frozen->view); });
+    const auto* shadow = frozen->GetFrozenShadowBatch(frozen->view);
+    ASSERT_NE(shadow, nullptr);
+    EXPECT_EQ(shadowWorker.get(), shadow);
+    EXPECT_EQ(*shadow, BuildDirectDrawPacketBatch(
+        compiled.plan, RenderPassKind::Shadow, preparation.shadow, nullptr));
+
+    auto foreign = frozen->view;
+    foreign.meshPassPreparation = &preparation;
+    EXPECT_EQ(nullptr, frozen->GetFrozenDirectBatch(RenderPassKind::Opaque, foreign));
+    foreign = frozen->view;
+    foreign.renderVisibility = &visibility;
+    EXPECT_EQ(nullptr, frozen->GetFrozenShadowBatch(foreign));
+    EXPECT_EQ(nullptr, frozen->GetFrozenDirectBatch(RenderPassKind::Opaque, foreign));
+    foreign = frozen->view;
+    foreign.renderFrameExecutionPlan = &compiled.plan;
+    EXPECT_EQ(nullptr, frozen->GetFrozenDirectBatch(RenderPassKind::Opaque, foreign));
+
+    auto copy = std::make_unique<RenderPassFrameSnapshot>(*frozen);
+    EXPECT_EQ(nullptr, copy->GetFrozenShadowBatch(copy->view));
+    EXPECT_EQ(nullptr, copy->GetFrozenDirectBatch(RenderPassKind::Opaque, copy->view));
+    auto assigned = std::make_unique<RenderPassFrameSnapshot>();
+    *assigned = *frozen;
+    EXPECT_EQ(nullptr, assigned->GetFrozenDirectBatch(RenderPassKind::Opaque, assigned->view));
+    *copy = std::move(*assigned);
+    ++copy->executionPlan.passes.back().partition.inputPacketCount;
+    EXPECT_EQ(nullptr, copy->GetFrozenDirectBatch(RenderPassKind::Opaque, copy->view));
+    EXPECT_FALSE(BuildDirectDrawPacketBatch(copy->executionPlan, RenderPassKind::Opaque,
+        copy->GetMeshPassPreparation().opaque, &copy->visibility).succeeded);
+
+    // The same identity and unchanged streams do not authorize another recording.
+    ++compiled.plan.passes.back().partition.inputPacketCount;
+    RenderPassRecordResults damagedResults;
+    const auto damaged = MakeRenderPassFrameSnapshot(context, damagedResults);
+    const auto* badShadow = damaged->GetFrozenShadowBatch(damaged->view);
+    ASSERT_NE(badShadow, nullptr);
+    EXPECT_FALSE(badShadow->succeeded);
+    const auto* rejected = damaged->GetFrozenDirectBatch(RenderPassKind::Opaque, damaged->view);
+    ASSERT_NE(rejected, nullptr);
+    EXPECT_FALSE(rejected->succeeded);
+    EXPECT_EQ(opaque, fetch());
+    EXPECT_TRUE(opaque->succeeded);
+}
+
+TEST(RenderDrawPlanValidation, CachedFramePolicyReissuesCurrentMembersAndPreservesPriorViews)
+{
+    const RenderScene scene = MakeScene();
+    RenderSceneDrawClassification classification;
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    auto preparation = MakePreparation(classification);
+    auto visibility = MakeVisibility();
+    FrameInstanceBatchCache cache;
+    FramePolicyInput input;
+    input.request.gpuDrivenMode = RenderGPUDrivenMode::ForceDisabled;
+    input.viewOrdinal = kViewOrdinal;
+    input.instancingMode = RenderInstancingMode::Auto;
+    input.capabilities.backend = RHIBackendType::DX12;
+    input.capabilities.supportsComputeVisibility = true;
+    input.capabilities.supportsDescriptorResourceBindings = true;
+    input.capabilities.indexedIndirectExecution.supportsCountBuffer = true;
+    input.qualification.backend = input.capabilities.backend;
+    input.qualification.revision = 1;
+    input.qualification.passedGateMask = input.qualification.requiredGateMask;
+    input.depth = {{true, true},
+        {GPUCullingExecutionMode::GpuCompute, GPUCullingFallbackReason::None, true, true},
+        true, true, false};
+    input.opaque = input.depth;
+    input.shadow = {true, true};
+    input.transparent = {true, true};
+
+    const auto check = [&](uint64 sequence, bool depthHit, bool opaqueHit, bool shadowHit)
+    {
+        SCOPED_TRACE(sequence);
+        input.request.frameSequence = sequence;
+        const auto draw = BuildRenderViewDrawPlan(
+            sequence, input.viewOrdinal, classification, preparation, visibility);
+        ASSERT_TRUE(draw.IsSuccess());
+        const auto cold = FramePolicyCompiler::Compile(input, preparation, draw.plan, visibility);
+        ASSERT_TRUE(cold.diagnostics.planAvailable);
+        ASSERT_TRUE(cold.instanceBatches.structurallyValid);
+        RenderSetupTiming timing;
+        RenderSetupRecorder recorder(timing);
+        const auto actual = FramePolicyCompiler::Compile(input, preparation, draw.plan, visibility, cache);
+        EXPECT_EQ(cold.diagnostics.selectedPlan, actual.selectedPlan);
+        EXPECT_EQ(cold.diagnostics.executionReport, actual.executionReport);
+        const auto& plans = cache.GetPlans();
+        EXPECT_EQ(cold.instanceBatches.structurallyValid, plans.structurallyValid);
+        EXPECT_EQ(cold.instanceBatches.depth, plans.depth);
+        EXPECT_EQ(cold.instanceBatches.opaque, plans.opaque);
+        EXPECT_EQ(cold.instanceBatches.shadow, plans.shadow);
+        const auto seen = [&](const char* name)
+        {
+            for (const auto& sample : timing.measurements)
+                if (sample.name == name)
+                    return true;
+            return false;
+        };
+        EXPECT_EQ(depthHit, seen("Policy.ReuseDepthBatches"));
+        EXPECT_EQ(opaqueHit, seen("Policy.ReuseOpaqueBatches"));
+        EXPECT_EQ(shadowHit, seen("Policy.ReuseShadowBatches"));
+        for (const auto* plan : {&plans.depth, &plans.opaque, &plans.shadow})
+            for (const auto& batch : plan->batches)
+                for (const auto& member : batch.members)
+                {
+                    EXPECT_EQ(sequence, member.packetId.frameSequence);
+                    EXPECT_EQ(input.viewOrdinal, member.packetId.viewOrdinal);
+                }
+    };
+
+    check(10, false, false, false);
+    const SceneRenderInstanceBatchPlans previous = cache.GetPlans();
+    ASSERT_FALSE(previous.opaque.batches.empty());
+    ASSERT_FALSE(previous.opaque.batches.front().members.empty());
+    check(11, true, true, true);
+    // A new camera mask changes the selected object, but not the packet count.
+    visibility.passes[static_cast<size_t>(RenderPassKind::Opaque)].cpuVisibleBySourcePacket = {0, 1};
+    check(12, true, false, true);
+    check(13, true, true, true);
+    ++input.viewOrdinal;
+    check(14, false, false, false);
+    EXPECT_EQ(10u, previous.opaque.batches.front().members.front().packetId.frameSequence);
+    EXPECT_EQ(kViewOrdinal, previous.opaque.batches.front().members.front().packetId.viewOrdinal);
+    input.instancingMode = RenderInstancingMode::Disabled;
+    check(15, false, false, false);
+    check(16, true, true, true);
+
+    // Rejection clears the cached plans, including the previously successful Shadow lane.
+    const auto stale = BuildRenderViewDrawPlan(16, input.viewOrdinal, classification, preparation, visibility);
+    ASSERT_TRUE(stale.IsSuccess());
+    input.request.frameSequence = 17;
+    const auto rejected = FramePolicyCompiler::Compile(input, preparation, stale.plan, visibility, cache);
+    EXPECT_FALSE(rejected.planAvailable);
+    EXPECT_FALSE(cache.GetPlans().structurallyValid);
+    EXPECT_TRUE(cache.GetPlans().shadow.batches.empty());
+    check(18, false, false, false);
+
+    input.request.gpuDrivenMode = RenderGPUDrivenMode::ForceEnabled;
+    check(19, false, false, false);
+    check(20, false, false, true);
+    EXPECT_TRUE(cache.GetPlans().depth.batches.empty());
+    EXPECT_TRUE(cache.GetPlans().opaque.batches.empty());
+}
+
+TEST(RenderDrawPlanValidation, StaticDirectReissueMatchesColdCompilationAndRejectsStaleInputs)
+{
+    RenderSceneDrawClassification classification;
+    const auto scene = MakeScene();
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    auto streams = MakePreparation(classification);
+    // Exercise both a disabled pass and a mixed pass whose first source is
+    // skipped. Lane order must be derived from the streams in either case.
+    ASSERT_GE(streams.shadow.packets.size(), 2u);
+    streams.shadow.packets.front().disposition = MeshPassDisposition::Skip;
+    streams.shadow.packets.front().reason = MeshPassEligibilityReason::PassIrrelevant;
+    streams.shadow.stats = {};
+    for (const auto& packet : streams.shadow.packets)
+        streams.shadow.stats.Record(packet);
+    streams.shadow.FinalizeGroups();
+    FramePolicyInput input;
+    input.request.gpuDrivenMode = RenderGPUDrivenMode::ForceDisabled;
+    input.instancingMode = RenderInstancingMode::Auto;
+    input.viewOrdinal = kViewOrdinal;
+    input.capabilities.backend = RHIBackendType::DX12;
+    input.qualification.backend = input.capabilities.backend;
+    input.qualification.revision = 1;
+    input.depth.pass = input.opaque.pass = input.transparent = {true, true};
+    input.shadow = {false, true}; // Include a complete skipped lane in every reissue.
+
+    FrameInstanceBatchCache cache;
+    std::shared_ptr<const PreparedSceneDraws> previous;
+    RenderFrameExecutionPlan plan;
+    auto visibility = MakeVisibility();
+    bool cameraOnly = false;
+    const auto check = [&](uint64 sequence, bool reused, bool replaceStreams,
+                           bool expectAttempt, bool expectHit, bool allowBatchHit = true)
+    {
+        SCOPED_TRACE(sequence);
+        input.request.frameSequence = sequence;
+        auto current = previous ? std::make_shared<PreparedSceneDraws>(*previous)
+                                : std::make_shared<PreparedSceneDraws>();
+        if (!previous || replaceStreams || cameraOnly)
+            SceneRendererTestAccess::SetStreams(*current, streams, cameraOnly);
+        current->reusedCameraIndependentPackets = cameraOnly;
+        current->hasPreparedVisibility = true;
+        current->reusedStaticPreparation = reused;
+        current->visibility = visibility;
+        auto draw = BuildRenderViewDrawPlan(sequence, input.viewOrdinal,
+            classification, current->GetMeshPassPreparation(), current->visibility);
+        ASSERT_TRUE(draw.IsSuccess());
+        current->drawPlanBuildCode = draw.code;
+        current->drawPlan = std::move(draw.plan);
+        const auto cold = FramePolicyCompiler::Compile(input, streams,
+            current->drawPlan, current->visibility);
+        ASSERT_TRUE(cold.diagnostics.planAvailable);
+        ASSERT_TRUE(cold.instanceBatches.structurallyValid);
+        const auto* storage = plan.packetReferences.data();
+        const auto priorSnapshot = plan;
+        RenderSetupTiming timing;
+        RenderSetupRecorder recorder(timing);
+        auto actual = SceneRendererTestAccess::Compile(input, *current, cache, previous, std::move(plan));
+        const auto seen = [&](const char* name)
+        {
+            return std::any_of(timing.measurements.begin(), timing.measurements.end(),
+                [name](const auto& sample) { return sample.name == name; });
+        };
+        EXPECT_EQ(expectAttempt, seen("Policy.TryReissueDirectPlan"));
+        EXPECT_EQ(expectAttempt && !expectHit, seen("Policy.ReissueMissCompile"));
+        EXPECT_EQ(!expectAttempt, seen("Policy.CompileFreshPlan"));
+        EXPECT_EQ(expectHit && allowBatchHit, seen("Policy.ReissueInstanceBatches"));
+        EXPECT_EQ(!(expectHit && allowBatchHit), seen("Policy.RebuildInstanceBatches"));
+        EXPECT_EQ(cameraOnly && expectHit && !allowBatchHit, seen("Policy.ProjectCameraBatches"));
+        ASSERT_TRUE(actual.planAvailable);
+        EXPECT_EQ(cold.diagnostics.selectedPlan, actual.selectedPlan);
+        EXPECT_EQ(cold.diagnostics.executionReport, actual.executionReport);
+        EXPECT_EQ(sequence, actual.measurement.frameSequence);
+        EXPECT_EQ(current->drawPlan.semanticHash, actual.measurement.drawPlanHash);
+        EXPECT_EQ(cold.instanceBatches.opaque, cache.GetPlans().opaque);
+        EXPECT_EQ(cold.instanceBatches.depth, cache.GetPlans().depth);
+        EXPECT_EQ(cold.instanceBatches.shadow, cache.GetPlans().shadow);
+        SceneRendererTestAccess::CheckDirectIds(cache, sequence, input.viewOrdinal);
+        if (expectHit)
+        {
+            EXPECT_EQ(storage, actual.selectedPlan.packetReferences.data());
+            for (const auto& ref : priorSnapshot.packetReferences)
+                EXPECT_EQ(sequence - 1, ref.packetId.frameSequence);
+        }
+        for (const auto& ref : actual.selectedPlan.packetReferences)
+        {
+            EXPECT_EQ(sequence, ref.packetId.frameSequence);
+            EXPECT_EQ(input.viewOrdinal, ref.packetId.viewOrdinal);
+        }
+        previous = std::move(current);
+        plan = std::move(actual.selectedPlan);
+    };
+    check(10, false, false, false, false);
+    check(11, true, false, true, true);
+    check(12, true, true, false, false);
+    check(13, false, false, false, false);
+    check(15, true, false, true, false);
+    ++input.viewOrdinal;
+    check(16, true, false, true, false);
+    input.shadow.requested = true;
+    check(17, true, false, true, false);
+    input.instancingMode = RenderInstancingMode::Disabled;
+    check(18, true, false, false, false);
+    check(19, true, false, true, true);
+    ASSERT_FALSE(plan.packetReferences.empty());
+    ++plan.packetReferences.back().sourceSignature.packet.objectId;
+    check(20, true, false, true, false);
+    ++input.capabilities.maxDescriptorSets;
+    check(21, true, false, true, false);
+    cache.Clear();
+    check(22, true, false, false, false);
+    ++input.qualification.revision;
+    check(23, true, false, true, false);
+    input.request.gpuDrivenMode = RenderGPUDrivenMode::Auto;
+    check(24, true, false, true, false);
+    input.request.gpuDrivenMode = RenderGPUDrivenMode::ForceDisabled;
+    check(25, true, false, true, false);
+    ASSERT_EQ(plan.passes.size(), 4u);
+    ASSERT_EQ(plan.passes.back().pass, RenderPassKind::Transparent);
+    ASSERT_GE(plan.passes.back().directPackets.count, 2u);
+    const auto transparent = plan.passes.back().directPackets.first;
+    std::swap(plan.packetReferences[transparent], plan.packetReferences[transparent + 1]);
+    check(26, true, false, true, false);
+    ++plan.packetReferences[transparent].sourceSignature.groupKey.firstIndex;
+    check(27, true, false, true, false);
+    auto& layout = plan.packetReferences[transparent].sourceSignature.directLayout;
+    layout.primitiveDataBinding = layout.primitiveDataBinding == PrimitiveDataBinding::InstanceBuffer
+        ? PrimitiveDataBinding::PerDrawConstants : PrimitiveDataBinding::InstanceBuffer;
+    check(28, true, false, true, false);
+    plan.packetReferences[transparent].sourceSignature.reason = MeshPassEligibilityReason::None;
+    check(29, true, false, true, false);
+    ASSERT_GT(plan.passes[2].directPackets.count, 0u);
+    ASSERT_GT(plan.passes[2].skippedPackets.count, 0u);
+    std::swap(plan.packetReferences[plan.passes[2].directPackets.first],
+              plan.packetReferences[plan.passes[2].skippedPackets.first]);
+    check(30, true, false, true, false);
+    input.shadow.requested = false;
+    check(31, true, false, true, false);
+    ASSERT_GE(plan.passes[2].skippedPackets.count, 2u);
+    const auto skipped = plan.passes[2].skippedPackets.first;
+    std::swap(plan.packetReferences[skipped], plan.packetReferences[skipped + 1]);
+    check(32, true, false, true, false);
+    check(33, true, false, true, true);
+
+    // A same-count camera change may keep the execution partition but must
+    // rebuild the visible subsequence. Keep the old graph's member IDs intact.
+    const auto old = cache.GetPlans();
+    auto& opaque = visibility.passes[static_cast<size_t>(RenderPassKind::Opaque)];
+    opaque.cpuVisibleBySourcePacket = {0, 1};
+    check(34, true, false, true, true, false);
+    check(35, true, false, true, true);
+    ASSERT_FALSE(old.opaque.batches.empty());
+    ASSERT_FALSE(old.opaque.batches.front().members.empty());
+    EXPECT_EQ(33u, old.opaque.batches.front().members.front().packetId.frameSequence);
+    ++visibility.diagnostics.invalidBoundsCount;
+    check(36, true, false, true, true, false);
+    visibility.cpuVisibleObjectMask[0] = 0;
+    check(37, true, false, true, true, false);
+    // Even two identical truncated masks are ineligible. The ordinary path
+    // treats missing visibility bits as invisible, so compare to it exactly.
+    opaque.cpuVisibleBySourcePacket.resize(1);
+    check(38, true, false, true, true, false);
+    check(39, true, false, true, true, false);
+    opaque.cpuVisibleBySourcePacket = {0, 0};
+    check(40, true, false, true, true, false);
+    check(41, true, false, true, true);
+    EXPECT_TRUE(cache.GetPlans().opaque.batches.empty());
+    // A public, independently prepared batch cannot seed the private fast path.
+    cache.Prepare(plan, streams, visibility, input.instancingMode);
+    check(42, true, false, true, true, false);
+    check(43, true, false, true, true);
+
+    // Freeze a new source, then vary depths and the visible subset without
+    // changing the source order. Compare every result to cold compilation.
+    input.instancingMode = RenderInstancingMode::Auto;
+    input.shadow.requested = true;
+    visibility.passes[static_cast<size_t>(RenderPassKind::Depth)].coarseCandidateIndices = {4, 5};
+    opaque.coarseCandidateIndices = {6, 7};
+    check(44, false, true, false, false);
+    cameraOnly = true;
+    for (auto* stream : {&streams.depth, &streams.opaque, &streams.transparent})
+    {
+        for (auto& packet : stream->packets)
+            packet.viewDepth += 2.0f;
+        stream->FinalizeGroups();
+    }
+    // The prior forced-Direct view was finalized with zero GPU work. The
+    // projected view counts both coarse streams before policy selection.
+    visibility.diagnostics.gpuDeferredCandidateCount = 4;
+    check(45, false, false, true, true);
+    opaque.cpuVisibleBySourcePacket = {1, 1};
+    check(46, false, false, true, true, false);
+    opaque.cpuVisibleBySourcePacket = {0, 1};
+    check(47, false, false, true, true, false);
+    opaque.cpuVisibleBySourcePacket = {1, 0};
+    check(48, false, false, true, true, false);
+    plan.packetReferences.front().sourceSignature.viewDepth += 1.0f;
+    check(49, false, false, true, false);
+
+    // Freeze a finalized view, then change transparent order without
+    // changing any raster members. Its packet identities must still advance.
+    visibility.diagnostics.gpuDeferredCandidateCount = 0;
+    check(50, false, false, true, true, false);
+    auto& sorted = streams.transparent.packets;
+    ASSERT_EQ(sorted.size(), 2u);
+    std::swap(sorted[0], sorted[1]);
+    sorted[0].sourceOrdinal = 0;
+    sorted[1].sourceOrdinal = 1;
+    sorted[0].viewDepth = 4.0f;
+    sorted[1].viewDepth = 1.0f;
+    streams.transparent.FinalizeGroups();
+    visibility.diagnostics.gpuDeferredCandidateCount = 4;
+    check(51, false, false, true, true);
+    visibility.diagnostics.gpuDeferredCandidateCount = 0;
+    check(52, false, false, true, true, false);
+    visibility.diagnostics.gpuDeferredCandidateCount = 3;
+    check(53, false, false, true, true, false);
 }
 
 TEST(RenderDrawPlanValidation, EmptySceneBuildsAValidZeroWorkPlan)

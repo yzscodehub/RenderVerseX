@@ -2,6 +2,7 @@
 #include "Core/Assert.h"
 #include "Core/Job/JobSystem.h"
 #include "Core/Log.h"
+#include "Graph/RenderSetupRecorder.h"
 #include "Render/Graph/RenderGraphExecutor.h"
 
 #include <algorithm>
@@ -25,8 +26,10 @@ namespace RVX
                 return false;
             }
 
-            TransientTextureLease lease =
-                graph.transientResourcePool->AcquireTextureLease(resource.desc);
+            TransientTextureLease lease = resource.requireGraphicsPoolBoundary
+                ? graph.transientResourcePool->AcquireTextureLeaseFromGraphicsBoundary(
+                      resource.desc)
+                : graph.transientResourcePool->AcquireTextureLease(resource.desc);
             if (!lease)
             {
                 return false;
@@ -74,6 +77,7 @@ namespace RVX
             }
             releasedAny |= !graph.executionResources.empty();
             graph.executionResources.clear();
+            graph.ForgetConstantPage();
             for (TextureResource& texture : graph.textures)
             {
                 if (texture.pooledLease)
@@ -538,6 +542,7 @@ namespace RVX
                     ctx,
                     &pass.semanticExecutionSucceededLastRun,
                     &pass.semanticExecutionDiagnostic);
+                const ScopedRenderSetupMeasurement measure(pass.name, RenderSetupScope::Record);
                 pass.execute(passContext);
             }
             if (!pass.postBufferBarriers.empty() ||
@@ -614,8 +619,9 @@ namespace RVX
                     continue;
 
                 RHIAccessSnapshot desired = *terminalAccess;
-                if (resource.hasSubresourceTracking)
+                if (resource.subresourceAccesses)
                 {
+                    const auto& accesses = *resource.subresourceAccesses;
                     uint32 baseMip = 0;
                     uint32 mipCount = resource.desc.mipLevels;
                     uint32 baseLayer = 0;
@@ -627,9 +633,9 @@ namespace RVX
                         for (uint32 layer = baseLayer; layer < baseLayer + layerCount; ++layer)
                         {
                             const uint32 key = mip + layer * resource.desc.mipLevels;
-                            const auto it = resource.subresourceAccesses.find(key);
+                            const auto it = accesses.find(key);
                             const RHIAccessSnapshot& current =
-                                it != resource.subresourceAccesses.end()
+                                it != accesses.end()
                                     ? it->second
                                     : resource.currentAccessSnapshot.uniformAccess;
                             realizedValidity = hasRealizedValidity
@@ -647,9 +653,9 @@ namespace RVX
                         for (uint32 layer = baseLayer; layer < baseLayer + layerCount; ++layer)
                         {
                             uint32 key = mip + layer * resource.desc.mipLevels;
-                            auto it = resource.subresourceAccesses.find(key);
+                            const auto it = accesses.find(key);
                             const RHIAccessSnapshot current =
-                                it != resource.subresourceAccesses.end()
+                                it != accesses.end()
                                     ? it->second
                                     : resource.currentAccessSnapshot.uniformAccess;
                             if (ClassifyRHIDependency(current, desired) !=
@@ -664,9 +670,7 @@ namespace RVX
                             }
                         }
                     }
-                    resource.subresourceStates.clear();
-                    resource.subresourceAccesses.clear();
-                    resource.hasSubresourceTracking = false;
+                    resource.subresourceAccesses.reset();
                     resource.currentAccessSnapshot.uniformAccess = desired;
                     resource.currentAccessSnapshot.subresourceOverrides.clear();
                     resource.currentState = ProjectRHIResourceState(desired);

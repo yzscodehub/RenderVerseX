@@ -30,6 +30,21 @@ namespace RVX
             ++generation;
             return generation == 0 ? 1 : generation;
         }
+
+        bool IsGraphicsTextureBoundary(const RHITextureAccessSnapshot& snapshot)
+        {
+            const RHIAccessSnapshot& access = snapshot.uniformAccess;
+            if (!snapshot.subresourceOverrides.empty() ||
+                access.domain != GPUQueueDomain::Graphics)
+            {
+                return false;
+            }
+
+            const RHIResourceState state = ProjectRHIResourceState(access);
+            return state == RHIResourceState::Common ||
+                (state == RHIResourceState::Undefined &&
+                 access.contentValidity == RHIContentValidity::Invalid);
+        }
     } // namespace
 
     class TransientResourceLeaseControl
@@ -519,6 +534,37 @@ namespace RVX
             return IsCompletionSatisfied(status);
         }
 
+        [[nodiscard]] bool CanEvict(TransientResourceLeaseState state,
+                                    const GPUCompletionToken& completion) const
+        {
+            if (state == TransientResourceLeaseState::Free)
+                return true;
+            if (state != TransientResourceLeaseState::InFlight)
+                return false;
+
+            // Age only makes the slot a candidate. Without a queue to hold
+            // its references, eviction must observe completion without waiting.
+            return retirementQueue != nullptr ||
+                   (submissionTracker && completion.count != 0 &&
+                    IsCompletionSatisfied(submissionTracker->Query(completion)));
+        }
+
+        [[nodiscard]] GPUCompletionToken ShutdownCompletion(
+            TransientResourceLeaseState state, const GPUCompletionToken& completion)
+        {
+            if (state != TransientResourceLeaseState::InFlight)
+                return {};
+            if (!retirementQueue && submissionTracker)
+            {
+                // At shutdown the pool cannot keep a pending slot for a later
+                // frame. Wait once for the texture and all of its cached views.
+                const auto status = submissionTracker->Wait(completion);
+                RVX_ASSERT_MSG(IsCompletionSatisfied(status) || status == GPUCompletionStatus::Lost,
+                               "Transient pool shutdown still has pending GPU work");
+            }
+            return completion;
+        }
+
         template<typename T>
         void Retire(Ref<T>& resource,
                     const GPUCompletionToken& token,
@@ -866,25 +912,33 @@ namespace RVX
             return;
         }
 
+        if (m_impl->retirementQueue == nullptr && m_impl->submissionTracker == nullptr)
+        {
+            // Standalone pools can receive a completion token from an
+            // external submitter without access to its timeline. Only this
+            // shutdown path needs the coarser device completion boundary.
+            const auto pending = [](const auto& entry)
+            {
+                return entry.second.state == TransientResourceLeaseState::InFlight;
+            };
+            if (std::ranges::any_of(m_impl->texturePool, pending) ||
+                std::ranges::any_of(m_impl->bufferPool, pending))
+                m_impl->device->WaitIdle();
+        }
+
         m_legacyTextureLeases.clear();
         m_legacyBufferLeases.clear();
 
         for (auto& [hash, pooled] : m_impl->texturePool)
         {
             static_cast<void>(hash);
-            const GPUCompletionToken& completion =
-                pooled.state == TransientResourceLeaseState::InFlight
-                    ? pooled.availableAfter
-                    : GPUCompletionToken{};
+            const auto completion = m_impl->ShutdownCompletion(pooled.state, pooled.availableAfter);
             m_impl->RetireTexture(pooled, completion);
         }
         for (auto& [hash, pooled] : m_impl->bufferPool)
         {
             static_cast<void>(hash);
-            const GPUCompletionToken& completion =
-                pooled.state == TransientResourceLeaseState::InFlight
-                    ? pooled.availableAfter
-                    : GPUCompletionToken{};
+            const auto completion = m_impl->ShutdownCompletion(pooled.state, pooled.availableAfter);
             m_impl->Retire(pooled.buffer, completion, pooled.memorySize);
         }
         m_impl->texturePool.clear();
@@ -965,6 +1019,19 @@ namespace RVX
     TransientTextureLease TransientResourcePool::AcquireTextureLease(
         const RHITextureDesc& desc)
     {
+        return AcquireTextureLease(desc, false);
+    }
+
+    TransientTextureLease
+    TransientResourcePool::AcquireTextureLeaseFromGraphicsBoundary(
+        const RHITextureDesc& desc)
+    {
+        return AcquireTextureLease(desc, true);
+    }
+
+    TransientTextureLease TransientResourcePool::AcquireTextureLease(
+        const RHITextureDesc& desc, bool requireGraphicsBoundary)
+    {
         if (!m_impl->device)
         {
             return {};
@@ -976,7 +1043,11 @@ namespace RVX
         const auto range = m_impl->texturePool.equal_range(hash);
         for (auto it = range.first; it != range.second; ++it)
         {
-            if (AreRHITextureDescsEquivalent(it->second.desc, desc))
+            // A descriptor match alone cannot keep an unusable queue
+            // boundary alive. Preserve reserve slots that this acquisition
+            // can actually use after normal completion.
+            if (AreRHITextureDescsEquivalent(it->second.desc, desc) &&
+                (!requireGraphicsBoundary || IsGraphicsTextureBoundary(it->second.accessSnapshot)))
                 it->second.lastUsedFrame = m_impl->currentFrame;
         }
         for (auto it = range.first; it != range.second; ++it)
@@ -996,7 +1067,9 @@ namespace RVX
                     --m_impl->stats.inFlightTextureLeases;
                 ++m_impl->stats.completionRetirementCount;
             }
-            if (it->second.state == TransientResourceLeaseState::Free)
+            if (it->second.state == TransientResourceLeaseState::Free &&
+                (!requireGraphicsBoundary ||
+                 IsGraphicsTextureBoundary(it->second.accessSnapshot)))
             {
                 it->second.state = TransientResourceLeaseState::Recording;
                 it->second.generation =
@@ -1353,9 +1426,8 @@ namespace RVX
              it != m_impl->texturePool.end();)
         {
             auto& pooled = it->second;
-            if ((pooled.state == TransientResourceLeaseState::Free ||
-                 pooled.state == TransientResourceLeaseState::InFlight) &&
-                m_impl->currentFrame - pooled.lastUsedFrame >= frameThreshold)
+            if (m_impl->currentFrame - pooled.lastUsedFrame >= frameThreshold &&
+                m_impl->CanEvict(pooled.state, pooled.availableAfter))
             {
                 freedMemory += pooled.memorySize;
                 m_impl->RetireTexture(pooled, pooled.availableAfter);
@@ -1376,9 +1448,8 @@ namespace RVX
              it != m_impl->bufferPool.end();)
         {
             auto& pooled = it->second;
-            if ((pooled.state == TransientResourceLeaseState::Free ||
-                 pooled.state == TransientResourceLeaseState::InFlight) &&
-                m_impl->currentFrame - pooled.lastUsedFrame >= frameThreshold)
+            if (m_impl->currentFrame - pooled.lastUsedFrame >= frameThreshold &&
+                m_impl->CanEvict(pooled.state, pooled.availableAfter))
             {
                 freedMemory += pooled.memorySize;
                 m_impl->Retire(pooled.buffer,

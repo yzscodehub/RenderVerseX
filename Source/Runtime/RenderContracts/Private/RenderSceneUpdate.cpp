@@ -347,6 +347,7 @@ bool AreRenderEnvironmentSnapshotsEqual(
     return left.irradianceTexture == right.irradianceTexture &&
            left.prefilteredTexture == right.prefilteredTexture &&
            left.brdfLutTexture == right.brdfLutTexture &&
+           left.localIrradianceTexture == right.localIrradianceTexture &&
            left.intensity == right.intensity;
 }
 
@@ -452,6 +453,28 @@ bool AreTerrainRenderSnapshotItemsEqual(
            left.lodDiagnostic == right.lodDiagnostic;
 }
 
+bool AreLandscapeRenderSnapshotItemsEqual(
+    const LandscapeRenderSnapshotItem& left, const LandscapeRenderSnapshotItem& right) noexcept
+{
+    return left.header == right.header && left.componentId == right.componentId &&
+           left.seed == right.seed && EqualBounds(left.worldBounds, right.worldBounds);
+}
+
+bool AreVegetationRenderSnapshotItemsEqual(
+    const VegetationRenderSnapshotItem& left, const VegetationRenderSnapshotItem& right) noexcept
+{
+    return left.header == right.header && left.componentId == right.componentId &&
+           left.seed == right.seed && left.density == right.density && left.wind == right.wind;
+}
+
+bool AreRiverRenderSnapshotItemsEqual(
+    const RiverRenderSnapshotItem& left, const RiverRenderSnapshotItem& right) noexcept
+{
+    return left.header == right.header && left.componentId == right.componentId &&
+           left.centerline == right.centerline && left.speed == right.speed &&
+           left.tint == right.tint && left.cinematic == right.cinematic;
+}
+
 bool RenderSceneUpdateBatch::IsStructurallyValid() const noexcept
 {
     if (schemaId != RVX_RENDER_SCENE_UPDATE_SCHEMA_ID ||
@@ -483,8 +506,18 @@ bool RenderSceneUpdateBatch::IsStructurallyValid() const noexcept
     const bool uniqueTerrain = ValidateMutations(terrain, [](const auto& item) {
         return item.componentId;
     });
+    const bool uniqueLandscape = ValidateMutations(landscape, [](const auto& item) {
+        return item.componentId;
+    });
+    const bool uniqueVegetation = ValidateMutations(vegetation, [](const auto& item) {
+        return item.componentId;
+    });
+    const bool uniqueRiver = ValidateMutations(rivers, [](const auto& item) {
+        return item.componentId;
+    });
     if (!uniquePrimitives || !uniqueLights || !uniqueDecals ||
-        !uniqueProbes || !uniqueParticles || !uniqueWater || !uniqueTerrain)
+        !uniqueProbes || !uniqueParticles || !uniqueWater || !uniqueTerrain ||
+        !uniqueLandscape || !uniqueVegetation || !uniqueRiver)
     {
         return false;
     }
@@ -537,6 +570,39 @@ bool RenderSceneUpdateBatch::IsStructurallyValid() const noexcept
             mutation.state.componentId != mutation.componentId)
             return false;
     }
+    for (const auto& mutation : landscape)
+    {
+        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
+            (mutation.state.componentId != mutation.componentId ||
+             !mutation.state.IsStructurallyValid()))
+            return false;
+    }
+    for (const auto& mutation : vegetation)
+    {
+        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
+            (mutation.state.componentId != mutation.componentId ||
+             !mutation.state.IsStructurallyValid()))
+            return false;
+    }
+    for (const auto& mutation : rivers)
+    {
+        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
+            (mutation.state.componentId != mutation.componentId ||
+             !mutation.state.IsStructurallyValid()))
+            return false;
+    }
+    if (environment && environment->operation == RenderSceneMutationOperation::Upsert)
+    {
+        const auto& state = environment->state;
+        if (state.localIrradianceTexture != RenderResourceHandle{} &&
+            (!state.localIrradianceTexture.IsValid() ||
+             state.localIrradianceTexture == state.irradianceTexture ||
+             state.localIrradianceTexture == state.prefilteredTexture ||
+             state.localIrradianceTexture == state.brdfLutTexture ||
+             !state.irradianceTexture.IsValid() || !state.prefilteredTexture.IsValid() ||
+             !state.brdfLutTexture.IsValid()))
+            return false;
+    }
     return true;
 }
 
@@ -544,7 +610,8 @@ bool RenderSceneUpdateBatch::Empty() const noexcept
 {
     return primitives.empty() && lights.empty() && decals.empty() &&
            probes.empty() && !sky.has_value() && !environment.has_value() &&
-           particles.empty() && water.empty() && terrain.empty();
+           particles.empty() && water.empty() && terrain.empty() &&
+           landscape.empty() && vegetation.empty() && rivers.empty();
 }
 
 void RenderSceneMutationAccumulator::Begin(uint64 baseSceneRevision, bool fullReset)
@@ -565,6 +632,9 @@ void RenderSceneMutationAccumulator::Clear()
     m_particles.clear();
     m_water.clear();
     m_terrain.clear();
+    m_landscape.clear();
+    m_vegetation.clear();
+    m_rivers.clear();
     m_sky.reset();
     m_environment.reset();
 }
@@ -667,6 +737,21 @@ bool RenderSceneMutationAccumulator::UpsertTerrain(TerrainRenderSnapshotItem sta
     return Upsert(m_terrain, state.componentId, std::move(state), created);
 }
 bool RenderSceneMutationAccumulator::RemoveTerrain(uint64 id) { return Remove(m_terrain, id); }
+bool RenderSceneMutationAccumulator::UpsertLandscape(LandscapeRenderSnapshotItem state, bool created)
+{
+    return Upsert(m_landscape, state.componentId, std::move(state), created);
+}
+bool RenderSceneMutationAccumulator::RemoveLandscape(uint64 id) { return Remove(m_landscape, id); }
+bool RenderSceneMutationAccumulator::UpsertVegetation(VegetationRenderSnapshotItem state, bool created)
+{
+    return Upsert(m_vegetation, state.componentId, std::move(state), created);
+}
+bool RenderSceneMutationAccumulator::RemoveVegetation(uint64 id) { return Remove(m_vegetation, id); }
+bool RenderSceneMutationAccumulator::UpsertRiver(RiverRenderSnapshotItem state, bool created)
+{
+    return Upsert(m_rivers, state.componentId, std::move(state), created);
+}
+bool RenderSceneMutationAccumulator::RemoveRiver(uint64 id) { return Remove(m_rivers, id); }
 
 void RenderSceneMutationAccumulator::UpsertSky(RenderSkySnapshot state)
 {
@@ -709,6 +794,12 @@ RenderSceneUpdateBatch RenderSceneMutationAccumulator::Build(uint64 targetSceneR
         m_water, [](auto& item) -> uint64& { return item.componentId; });
     batch.terrain = BuildMutations<RenderTerrainMutation>(
         m_terrain, [](auto& item) -> uint64& { return item.componentId; });
+    batch.landscape = BuildMutations<RenderLandscapeMutation>(
+        m_landscape, [](auto& item) -> uint64& { return item.componentId; });
+    batch.vegetation = BuildMutations<RenderVegetationMutation>(
+        m_vegetation, [](auto& item) -> uint64& { return item.componentId; });
+    batch.rivers = BuildMutations<RenderRiverMutation>(
+        m_rivers, [](auto& item) -> uint64& { return item.componentId; });
     batch.sky = m_sky;
     batch.environment = m_environment;
     return batch;

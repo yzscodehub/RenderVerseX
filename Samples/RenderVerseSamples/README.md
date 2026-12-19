@@ -1,38 +1,53 @@
 # RenderVerseSamples
 
-`RenderVerseSamples` is the product-facing sample host for RenderVerseX. One
-executable owns the common Engine/World/frame/capture/report lifecycle, while
-each sample id maps to an independent scene controller.
+Open `RVXShowcaseLauncher` to explore the four real scenes. The launcher
+starts the cooked host for gallery, lab and benchmark runs. The development
+host `RenderVerseSamples` keeps regression fixtures available to existing
+automation. Both hosts use the same engine, world, capture and reporting
+lifecycle. Each sample ID selects an independent scene controller.
 
 Samples create scene meaning and set backend-neutral engine policy. They do not
 record RHI commands, construct backend objects, schedule private RenderGraph
 passes, or maintain separate Direct and GPU-driven scene paths.
 
-## Commands
+## Real scenes
 
-```text
-RenderVerseSamples --list
-RenderVerseSamples --sample model-viewer --model DamagedHelmet.glb
-RenderVerseSamples --sample pbr-materials
-RenderVerseSamples --sample asset-gallery
-RenderVerseSamples --sample lighting-shadows
-RenderVerseSamples --sample render-pipeline
-RenderVerseSamples --sample gpu-driven
-RenderVerseSamples --sample gpu-driven --render-path direct
-RenderVerseSamples --sample particle-fire --pipeline forward-plus --fixed-delta 0.0166666666666667 --capture-tick 120
-RenderVerseSamples --sample particle-smoke --pipeline deferred --fixed-delta 0.0166666666666667 --capture-tick 180
+Use [the cooked scene guide](REAL_SCENE_SHOWCASES.md) to stage and capture
+the four presentations. Launch `RVXShowcaseLauncher` or start
+`RenderVerseSamplesCooked` with `--showcase-profile realtime` or
+`--showcase-profile cinematic`. Both use the `hero` bookmark by default.
+
+| Sample | Subject | Other views |
+|---|---|---|
+| `bistro-showcase` | Paris cafe at dusk, lit terrace and dining room | `street`, `overview`, `interior` |
+| `authored-living-room` | Grey & White Room, original camera and environment | Optional Deferred `--room-gi` |
+| `roadside-station` | Northline inspection bay, vehicle paint and local shadows | `bay`, `detail`, `play`, `walkthrough` |
+| `rainfall-gorge` | Forest stream, wet banks and a small cascade | `shore`, `forest`, `cascade`, `vista`, `walkthrough` |
+
+## Scene comparisons
+
+Run scene tests, screenshots, and draw-submission comparisons at 2K
+(2560×1440, 16:9) by default. The hosts accept explicit `--width` and
+`--height` for size-specific tests. Use the declared extent when replaying
+an existing fixed-size reference or smoke fixture.
+
+```powershell
+pwsh -NoProfile -File Samples/RenderVerseSamples/Tools/CompareDrawSubmission.ps1 -RunId bistro-geometry-01
+pwsh -NoProfile -File Samples/RenderVerseSamples/Tools/CompareDrawSubmission.ps1 -RunId northline-geometry-01 -Scenes roadside-station
 ```
 
-Graphics API selection is a host/automation concern, not a scene concern:
+The first command compares Direct and GPU-driven submissions using
+the Bistro hero shot in Deferred High. Choose `-Pipeline forward-plus`
+to compare submissions within Forward+. An image mismatch stops the
+timed comparison for that scene. See the [scene guide](REAL_SCENE_SHOWCASES.md)
+for prerequisites and the complete execution checks.
 
-```text
-RenderVerseSamples --sample pbr-materials --backend dx12
-RenderVerseSamples --sample pbr-materials --backend vulkan
-```
+## Internal regression fixtures
 
-No sample controller branches on DX12, Vulkan, Metal, DX11, or OpenGL.
-
-## Current samples
+`RenderVerseSamples --list` enumerates stable development IDs. Automation
+uses these fixtures for controlled workloads and negative cases. For example,
+the parameter grid checks known metallic and roughness combinations, while
+the fixed instance set isolates culling and indirect command generation.
 
 | Id | Purpose | Asset behavior |
 |---|---|---|

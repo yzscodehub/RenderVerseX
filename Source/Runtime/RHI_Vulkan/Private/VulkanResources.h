@@ -6,6 +6,7 @@
 #include "RHI/RHISampler.h"
 #include "RHI/RHIShader.h"
 #include "RHI/RHIRayTracing.h"
+#include "RHI/RHIQuery.h"
 #include "RHI/RHISynchronization.h"
 #include "RHI/RHIHeap.h"
 #include <atomic>
@@ -430,6 +431,27 @@ namespace RVX
         uint32 m_queryCount = 0;
     };
 
+    /** Graphics-queue timestamps with the physical counter width. */
+    class VulkanTimestampQueryPool final : public RHIQueryPool
+    {
+    public:
+        VulkanTimestampQueryPool(VulkanDevice* device, const RHIQueryPoolDesc& desc,
+                                 uint64 frequency, uint8 validBits);
+        ~VulkanTimestampQueryPool() override;
+
+        RHIQueryType GetType() const override { return RHIQueryType::Timestamp; }
+        uint32 GetCount() const override { return m_count; }
+        uint64 GetTimestampFrequency() const override { return m_frequency; }
+        VkQueryPool GetQueryPool() const { return m_queryPool; }
+        const VulkanDevice* GetOwningDevice() const { return m_device; }
+
+    private:
+        VulkanDevice* m_device = nullptr;
+        VkQueryPool m_queryPool = VK_NULL_HANDLE;
+        uint32 m_count = 0;
+        uint64 m_frequency = 0;
+    };
+
     // =============================================================================
     // Vulkan Buffer
     // =============================================================================
@@ -457,6 +479,7 @@ namespace RVX
         bool CommitMappedWrite() override;
 
         VkBuffer GetBuffer() const { return m_buffer; }
+        const VulkanDevice* GetOwningDevice() const { return m_device; }
         VkDeviceAddress GetDeviceAddress() const { return m_deviceAddress; }
 
     private:

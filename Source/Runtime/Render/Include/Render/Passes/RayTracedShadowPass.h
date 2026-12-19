@@ -12,6 +12,7 @@
 
 namespace RVX
 {
+    class IRayTracingPipelineProvider;
     class PipelineCache;
     class RayTracingSceneManager;
     class RenderRetirementQueue;
@@ -86,6 +87,7 @@ namespace RVX
         IRHIDevice* m_device = nullptr;
         const RenderResourceRegistry* m_resourceRegistry = nullptr;
         PipelineCache* m_pipelineCache = nullptr;
+        IRayTracingPipelineProvider* m_rtPipelines = nullptr;
         ResourceViewCache* m_viewCache = nullptr;
         RayTracingSceneManager* m_sceneManager = nullptr;
         RenderSubmissionTracker* m_submissionTracker = nullptr;

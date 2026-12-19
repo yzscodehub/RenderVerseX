@@ -138,6 +138,126 @@ TEST(EcsSceneSnapshotValidation,
               registry.GetFragmentWriteVersion<Skybox>(entity));
 }
 
+TEST(EcsSceneSnapshotValidation, ReusesStaticCategoriesWithoutReusingFrameIdentity)
+{
+    ECS::Registry registry;
+    const ECS::EntityHandle mesh = registry.CreateEntity();
+    AddMeshSource(registry, mesh, 100, 101);
+    const ECS::EntityHandle camera = registry.CreateEntity();
+    AddRenderTransform(registry, camera);
+    AddLifecycle(registry, camera);
+    ASSERT_TRUE(registry.Add<Camera>(camera));
+
+    SceneSnapshotBuilder builder;
+    const FrozenSceneSnapshot initial = builder.Build(registry);
+    EXPECT_EQ(builder.GetLastProjectionStats().rebuiltCategories, 5u);
+    EXPECT_EQ(builder.GetLastProjectionStats().reusedCategories, 0u);
+    static_cast<void>(builder.Build(registry));
+    const FrozenSceneSnapshot reused = builder.Build(registry);
+    EXPECT_EQ(builder.GetLastProjectionStats().rebuiltCategories, 0u);
+    EXPECT_EQ(builder.GetLastProjectionStats().reusedCategories, 5u);
+    EXPECT_EQ(reused.revision, initial.revision + 2u);
+    ASSERT_TRUE(reused.selectedCamera.has_value());
+    EXPECT_EQ(reused.selectedCamera->entity, camera);
+
+    ASSERT_TRUE(registry.Write<Camera>(camera, [](Camera& value) { value.enabled = false; }));
+    const FrozenSceneSnapshot changedCamera = builder.Build(registry);
+    EXPECT_EQ(builder.GetLastProjectionStats().rebuiltCategories, 1u);
+    EXPECT_EQ(builder.GetLastProjectionStats().reusedCategories, 4u);
+    EXPECT_FALSE(changedCamera.selectedCamera.has_value());
+    EXPECT_TRUE(initial.selectedCamera.has_value());
+    ASSERT_EQ(changedCamera.meshes.size(), 1u);
+    EXPECT_EQ(changedCamera.meshes.front().source.meshAssetId.value, 100u);
+}
+
+TEST(EcsSceneSnapshotValidation, NonMeshMotionReusesMeshesWithoutHidingEarlierWrites)
+{
+    ECS::Registry registry;
+    const auto mesh = registry.CreateEntity();
+    AddMeshSource(registry, mesh, 301, 302);
+    const auto camera = registry.CreateEntity();
+    AddRenderTransform(registry, camera);
+    AddLifecycle(registry, camera);
+    ASSERT_TRUE(registry.Add<Camera>(camera));
+    const auto moveCamera = [&]
+    {
+        EXPECT_TRUE(registry.Write<RenderWorldTransform>(camera,
+            [](auto& current) { current.matrix[3].x += 1.0f; }));
+        EXPECT_TRUE(registry.Write<PreviousSimulationWorldTransform>(camera,
+            [](auto& previous) { previous.matrix[3].x += 1.0f; }));
+    };
+    SceneSnapshotBuilder builder;
+    const auto original = builder.Build(registry);
+    moveCamera();
+    static_cast<void>(builder.Build(registry));
+    moveCamera();
+    const auto moving = builder.Build(registry);
+    ASSERT_EQ(moving.meshes.size(), 1u);
+    ASSERT_EQ(moving.cameras.size(), 1u);
+    EXPECT_FLOAT_EQ(moving.cameras[0].worldTransform[3].x, 2.0f);
+    EXPECT_EQ(moving.meshes[0].worldTransform, original.meshes[0].worldTransform);
+    // The mesh and skybox categories are stable, lights and probes also
+    // consume the global render transform version.
+    EXPECT_EQ(builder.GetLastProjectionStats().reusedCategories, 2u);
+
+    ASSERT_TRUE(registry.Write<RenderWorldTransform>(mesh,
+        [](auto& current) { current.matrix[3].x = 37.0f; }));
+    moveCamera();
+    const auto changed = builder.Build(registry);
+    ASSERT_EQ(changed.meshes.size(), 1u);
+    EXPECT_FLOAT_EQ(changed.meshes[0].worldTransform[3].x, 37.0f);
+    static_cast<void>(builder.Build(registry));
+    ASSERT_TRUE(registry.Write<PreviousSimulationWorldTransform>(mesh,
+        [](auto& previous) { previous.matrix[3].y = -3.0f; }));
+    moveCamera();
+    const auto history = builder.Build(registry);
+    ASSERT_EQ(history.meshes.size(), 1u);
+    EXPECT_FLOAT_EQ(history.meshes[0].previousSimulationWorldTransform[3].y, -3.0f);
+    static_cast<void>(builder.Build(registry));
+    ASSERT_TRUE(registry.SetFragmentEnabled<RenderWorldTransform>(mesh, false));
+    moveCamera();
+    EXPECT_TRUE(builder.Build(registry).meshes.empty());
+    ASSERT_TRUE(registry.SetFragmentEnabled<RenderWorldTransform>(mesh, true));
+    moveCamera();
+    const auto restored = builder.Build(registry);
+    ASSERT_EQ(restored.meshes.size(), 1u);
+    EXPECT_FLOAT_EQ(restored.meshes[0].worldTransform[3].x, 37.0f);
+    EXPECT_FLOAT_EQ(restored.meshes[0].previousSimulationWorldTransform[3].y, -3.0f);
+    EXPECT_FLOAT_EQ(original.meshes[0].worldTransform[3].x, 0.0f);
+}
+
+TEST(EcsSceneSnapshotValidation, InvalidatesProjectionOnStructureAndRegistryIdentity)
+{
+    ECS::Registry first;
+    ECS::Registry second;
+    const ECS::EntityHandle firstEntity = first.CreateEntity();
+    const ECS::EntityHandle secondEntity = second.CreateEntity();
+    AddMeshSource(first, firstEntity, 100, 101);
+    AddMeshSource(second, secondEntity, 200, 201);
+
+    SceneSnapshotBuilder builder;
+    static_cast<void>(builder.Build(first));
+    static_cast<void>(builder.Build(first));
+    const FrozenSceneSnapshot cached = builder.Build(first);
+    ASSERT_EQ(cached.meshes.size(), 1u);
+    EXPECT_EQ(builder.GetLastProjectionStats().reusedCategories, 5u);
+
+    const FrozenSceneSnapshot switched = builder.Build(second);
+    EXPECT_EQ(builder.GetLastProjectionStats().rebuiltCategories, 5u);
+    ASSERT_EQ(switched.meshes.size(), 1u);
+    EXPECT_EQ(switched.meshes.front().source.meshAssetId.value, 200u);
+    EXPECT_EQ(switched.meshes.front().id.sceneRuntimeId, second.GetSceneRuntimeId());
+    EXPECT_EQ(cached.meshes.front().source.meshAssetId.value, 100u);
+
+    static_cast<void>(builder.Build(second));
+    EXPECT_EQ(builder.Build(second).meshes.size(), 1u);
+    ASSERT_TRUE(second.SetFragmentEnabled<Mesh>(secondEntity, false));
+    EXPECT_TRUE(builder.Build(second).meshes.empty());
+    EXPECT_EQ(builder.GetLastProjectionStats().rebuiltCategories, 5u);
+    ASSERT_TRUE(second.SetFragmentEnabled<Mesh>(secondEntity, true));
+    EXPECT_EQ(builder.Build(second).meshes.size(), 1u);
+}
+
 TEST(EcsSceneSnapshotValidation, ExcludesRegistryDisabledAndNonAliveLifecycleEntities)
 {
     ECS::Registry registry;

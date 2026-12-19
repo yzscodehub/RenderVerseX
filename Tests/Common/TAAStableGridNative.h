@@ -4,6 +4,7 @@
 #include "EngineDevelopmentComposition/EngineDevelopmentComposition.h"
 #include "Render/PipelineCache.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -29,8 +30,11 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
 
     constexpr uint32 width = 8, height = 4, pitch = 256;
     struct Case { Vec2 current, previous, motion; bool history; bool reactive;
-                  bool opaque = false; bool depthReject = false; };
-    const std::array<Case, 8> cases{{
+                  bool opaque = false; bool depthReject = false; bool gi = false;
+                  float32 giHistoryCount = 31.0f; bool frozenGrid = false;
+                  bool hdrEdge = false; bool staticCoverage = false;
+                  bool invalidCenterDepth = false; };
+    const std::array<Case, 21> cases{{
         // Exact binary fractions isolate resolve arithmetic from the native
         // sampler's 8-bit fractional filtering precision. Production Halton
         // jitter is additionally exercised by the full-resolution series.
@@ -42,6 +46,23 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
         {{0.25f, -0.25f}, {-0.375f, 0.375f}, {0, 0}, true, false, true},
         {{-0.375f, 0.375f}, {0.25f, -0.25f}, {0.5f, -0.25f}, true, false, true},
         {{0.25f, -0.25f}, {-0.375f, 0.375f}, {0, 0}, true, false, true, true},
+        {{0, 0}, {0, 0}, {0, 0}, true, false, false, false, true},
+        {{0, 0}, {0, 0}, {0, 0}, false, false, false, false, true},
+        {{0, 0}, {0, 0}, {0, 0}, true, true, false, false, true},
+        {{0, 0}, {0, 0}, {0, 0}, true, false, false, true, true},
+        {{0, 0}, {0, 0}, {0, 0}, true, false, false, false, true, 1.0f},
+        {{0, 0}, {0, 0}, {0, 0}, true, false, false, false, true, 256.0f},
+        {{0, 0}, {0, 0}, {0.5f, 0}, true, false, false, false, true},
+        {{0, 0}, {0, 0}, {0.5f, 0}, true, false, false, false, true, 31.0f, true},
+        {{0, 0}, {0, 0}, {0, 0}, false, false, false, false, false, 1.0f, false, true},
+        // The prior depth is present one texel away, absent entirely, or
+        // accompanied by actual half-pixel motion at a reactive receiver.
+        {{0, 0}, {0, 0}, {0, 0}, true, true, false, false, false, 1.0f, false, false, true},
+        {{0, 0}, {0, 0}, {0, 0}, true, true, false, true, false, 1.0f, false, false, true},
+        {{0, 0}, {0, 0}, {0.5f, 0}, true, true, false, false, false, 1.0f, false, false, true},
+        // An invalid transparent candidate writes zero depth. A valid
+        // adjacent sample cannot make the center a stationary receiver.
+        {{0, 0}, {0, 0}, {0, 0}, true, true, false, false, false, 1.0f, false, false, true, true},
     }};
     for (uint32 caseIndex = 0; caseIndex < cases.size(); ++caseIndex)
     {
@@ -107,11 +128,30 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
                             for (uint32 c = 0; c < 3; ++c) p[c] *= 0.5f;
                         if (i == 1 && test.depthReject)
                             p[0] += 0.004f;
+                        // A zero current stochastic sample must not erase
+                        // valid bright history. Reset/reactive/depth mismatch
+                        // must still reject that history completely.
+                        if (test.gi) p[0] = p[1] = p[2] = i == 1 ? 2.0f : 0.0f;
+                        if (test.gi && i == 1) p[3] = test.giHistoryCount;
+                        if (test.hdrEdge)
+                        {
+                            p[0] = p[1] = x < 4 ? 0.125f : 8.0f;
+                            p[2] = x < 3 ? 0.125f : (x == 3 ? 0.5f : 0.625f);
+                        }
+                        if (test.staticCoverage)
+                            p[0] = p[1] = p[2] = i == 1 ? 0.625f : (x == 3 ? 0.25f : 0.75f);
                     }
                     else if (i == 4)
                     {
                         p[0] = 2.0f * velocityPixels.x / width;
                         p[1] = -2.0f * velocityPixels.y / height;
+                    }
+                    else if (test.staticCoverage)
+                    {
+                        p[0] = i == 5 ? 1.0f :
+                            (i == 3 || (i == 2 && x == 4 && !test.depthReject) ? 8.0f : 2.0f);
+                        if (i == 2 && x == 3 && test.invalidCenterDepth)
+                            p[0] = 0.0f;
                     }
                     else
                         p[0] = i == 5 ? (test.reactive ? 1.0f : 0.0f) :
@@ -132,9 +172,10 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
         const std::array<float32, 24> constants{
             float32(width), float32(height), 1.0f / width, 1.0f / height,
             0.88f, 0.97f, 1.0f, 1000.0f,
-            0.01f, 1.0f, 0.0f, test.history ? 1.0f : 0.0f,
+            0.01f, 1.0f, test.hdrEdge ? 0.25f : 0.0f, test.history ? 1.0f : 0.0f,
             test.current.x, test.current.y, test.previous.x, test.previous.y,
-            test.opaque ? 1.0f : 0.0f, test.opaque ? 1.0f : 0.0f, 0, 0,
+            test.opaque ? 1.0f : 0.0f, test.opaque ? 1.0f : 0.0f, test.gi ? 1.0f : 0.0f,
+            test.staticCoverage ? 3.0f : (test.frozenGrid ? 1.0f : 0.0f),
             -1.0f, -0.5f, -1.0f, 0.0f};
         RHIBufferDesc cbDesc;
         cbDesc.size = 256; cbDesc.usage = RHIBufferUsage::Constant;
@@ -210,11 +251,16 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
         readDesc.memoryType = RHIMemoryType::Readback;
         auto readback = device->CreateBuffer(readDesc);
         ASSERT_TRUE(readback);
+        auto historyReadback = device->CreateBuffer(readDesc);
+        ASSERT_TRUE(historyReadback);
         commands->TextureBarrier(targets[0].Get(), RHIResourceState::RenderTarget,
                                  RHIResourceState::CopySource);
         RHIBufferTextureCopyDesc copy;
         copy.bufferRowPitch = pitch; copy.textureRegion = {0, 0, width, height};
         commands->CopyTextureToBuffer(targets[0].Get(), readback.Get(), copy);
+        commands->TextureBarrier(targets[1].Get(), RHIResourceState::RenderTarget,
+                                 RHIResourceState::CopySource);
+        commands->CopyTextureToBuffer(targets[1].Get(), historyReadback.Get(), copy);
         commands->End();
         auto fence = device->CreateFence(0);
         ASSERT_TRUE(fence);
@@ -232,12 +278,67 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
             for (uint32 x = 2; x + 2 < width; ++x)
             {
                 const Vec2 gridOffset(0.0f); // Both history domains are stable-grid.
+                if (test.staticCoverage)
+                {
+                    if (x == 3)
+                    {
+                        const float expected = test.depthReject || test.motion.x != 0.0f ||
+                            test.invalidCenterDepth ? 0.25f : 0.578125f;
+                        for (uint32 c = 0; c < 3; ++c)
+                            EXPECT_NEAR(row[x * 4 + c], expected, 0.00002f);
+                    }
+                    continue;
+                }
+                if (test.hdrEdge)
+                {
+                    // High-contrast extrema cannot overshoot. A smaller
+                    // non-extremal detail still receives one sharpening step.
+                    EXPECT_NEAR(row[x * 4], x < 4 ? 0.125f : 8.0f, 0.00002f);
+                    EXPECT_NEAR(row[x * 4 + 1], x < 4 ? 0.125f : 8.0f, 0.00002f);
+                    if (x == 3) EXPECT_NEAR(row[x * 4 + 2], 0.515625f, 0.00002f);
+                    continue;
+                }
+                if (test.gi)
+                {
+                    const bool accepted = test.history && !test.reactive && !test.depthReject &&
+                        (test.frozenGrid || (test.motion.x == 0.0f && test.motion.y == 0.0f));
+                    const float32 expected = accepted ?
+                        2.0f * (1.0f - 1.0f / std::min(test.giHistoryCount + 1.0f,256.0f)) : 0.0f;
+                    for (uint32 c = 0; c < 3; ++c) EXPECT_NEAR(row[x * 4 + c], expected, 0.00002f);
+                    continue;
+                }
                 EXPECT_NEAR(row[x * 4], 0.10f + 0.02f * (x - test.motion.x - gridOffset.x), 0.00002f);
                 EXPECT_NEAR(row[x * 4 + 1], 0.08f + 0.025f * (y - test.motion.y - gridOffset.y), 0.00002f);
                 EXPECT_NEAR(row[x * 4 + 2], 0.20f, 0.00002f);
             }
         }
         readback->Unmap();
+        if (test.hdrEdge)
+        {
+            const auto* historyBytes = static_cast<const uint8*>(historyReadback->Map());
+            ASSERT_TRUE(historyBytes);
+            for (uint32 y = 1; y + 1 < height; ++y)
+            {
+                const auto* row = reinterpret_cast<const uint16*>(historyBytes + y * pitch);
+                EXPECT_EQ(row[3 * 4], 0x3000u);     // 0.125
+                EXPECT_EQ(row[4 * 4], 0x4800u);     // 8.0
+                EXPECT_EQ(row[3 * 4 + 2], 0x3800u); // 0.5 prior to display sharpening
+            }
+            historyReadback->Unmap();
+        }
+        if(test.gi)
+        {
+            const auto* historyBytes=static_cast<const uint8*>(historyReadback->Map());
+            ASSERT_TRUE(historyBytes);
+            const bool accepted=test.history && !test.reactive && !test.depthReject &&
+                (test.frozenGrid || (test.motion.x==0.0f && test.motion.y==0.0f));
+            // Exact fp16 representations for the tested 1/2/32/256 counts.
+            const uint16 expectedCount = !accepted ? 0x3c00u :
+                test.giHistoryCount==1 ? 0x4000u : test.giHistoryCount==256 ? 0x5c00u : 0x5000u;
+            for(uint32 y=1;y+1<height;++y) for(uint32 x=2;x+2<width;++x)
+                EXPECT_EQ(reinterpret_cast<const uint16*>(historyBytes+y*pitch)[x*4+3],expectedCount);
+            historyReadback->Unmap();
+        }
     }
     const auto diagnostics = device->GetNativeValidationDiagnostics();
     EXPECT_TRUE(diagnostics.available && diagnostics.readComplete);

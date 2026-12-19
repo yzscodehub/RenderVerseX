@@ -26,6 +26,8 @@ namespace RVX
         bool resizable = true;
         bool fullscreen = false;
         WindowGraphicsApi graphicsApi = WindowGraphicsApi::None;
+        bool decorated = true;
+        bool focusOnShow = true;
     };
 
     /**

@@ -13,13 +13,29 @@
 namespace RVX
 {
     class IRHIDevice;
+    class IPostProcessPipelineProvider;
     class PipelineCache;
     class ResourceViewCache;
     /** Fixed history grid and exposure domain; never change on a live owner. */
     enum class TemporalResolvePurpose : uint8
     {
         Presentation,
-        OpaqueRefraction
+        OpaqueRefraction,
+        DiffuseGI
+    };
+
+    struct DiffuseGIReprojection
+    {
+        enum class Mode : uint8
+        {
+            Disabled,
+            StaticGrid,
+            CameraMotion,
+        };
+
+        Mode mode = Mode::Disabled;
+        Mat4 currentClipToPreviousClip = Mat4Identity();
+        Vec4 previousDepthProjection = Vec4(0.0f);
     };
     /** @brief Tunable, backend-neutral temporal resolve parameters. */
     struct TAAConfig
@@ -58,6 +74,7 @@ namespace RVX
         RenderHistoryResetReason historyResetReasons =
             RenderHistoryResetReason::HistoryUnavailable;
         std::string fallbackReason;
+        bool stationaryRasterCoverage = false;
     };
 
     /**
@@ -92,6 +109,10 @@ namespace RVX
         void AddToGraph(RenderGraph& graph,
                         const PostProcessFrameInputs& frameInputs,
                         RGTextureHandle output) override;
+        void AddDiffuseGIToGraph(RenderGraph& graph,
+                                 const PostProcessFrameInputs& frameInputs,
+                                 RGTextureHandle output,
+                                 const DiffuseGIReprojection& reprojection);
 
         // =========================================================================
         // Resources and configuration
@@ -103,6 +124,7 @@ namespace RVX
         bool IsInitialized() const { return m_device != nullptr; }
 
         void SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache);
+        void SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache);
         const TAAConfig& GetConfig() const { return m_config; }
         void SetConfig(const TAAConfig& config);
 
@@ -129,6 +151,10 @@ namespace RVX
         void ResetHistory();
 
     private:
+        void RecordResolve(RenderGraph& graph,
+                           const PostProcessFrameInputs& frameInputs,
+                           RGTextureHandle output,
+                           const DiffuseGIReprojection& reprojection);
         bool EnsureRuntimeResources(uint32 width, uint32 height);
         bool HasPipelineResources() const noexcept;
         void ResetRuntimeResources();
@@ -136,7 +162,9 @@ namespace RVX
                                const PostProcessFrameInputs* frameInputs = nullptr);
 
         IRHIDevice* m_device = nullptr;
-        PipelineCache* m_pipelineCache = nullptr;
+        void SetPipelineResources(IPostProcessPipelineProvider* pipelines, ResourceViewCache* viewCache);
+
+        IPostProcessPipelineProvider* m_pipelines = nullptr;
         ResourceViewCache* m_viewCache = nullptr;
         TAAConfig m_config{};
         const TemporalResolvePurpose m_purpose;

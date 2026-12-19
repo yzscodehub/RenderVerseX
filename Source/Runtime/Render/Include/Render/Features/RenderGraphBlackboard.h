@@ -134,6 +134,13 @@ namespace RVX
          */
         inline static constexpr FormatContract SpecularResponseContract{
             RHIFormat::RGBA16_FLOAT, RHISampleCount::Count1};
+        /** Octahedral selected-lobe normal, roughness, and lobe id (0/1/2). */
+        inline static constexpr FormatContract ReflectionGuideContract{
+            RHIFormat::RGBA16_FLOAT, RHISampleCount::Count1};
+        inline static constexpr FormatContract BaseIndirectDiffuseContract{
+            RHIFormat::RGBA16_FLOAT, RHISampleCount::Count1};
+        inline static constexpr FormatContract DiffuseResponseContract{
+            RHIFormat::RGBA16_FLOAT, RHISampleCount::Count1};
 
         RenderGraphBlackboardProvenance provenance{};
         RGTextureHandle hdrSceneColor{};
@@ -441,7 +448,7 @@ namespace RVX
     {
         static constexpr RenderBlackboardResourceId ResourceId =
             RenderBlackboardResourceId::LightingOutputs;
-        static constexpr uint32 SchemaVersion = 5;
+        static constexpr uint32 SchemaVersion = 7;
 
         RenderGraphBlackboardProvenance provenance{};
         /** Exact frozen frame/view that produced the lit HDR surface. */
@@ -453,7 +460,7 @@ namespace RVX
         SceneTextures::Metadata hdrSceneColorMetadata{};
         RGBufferHandle clusteredLights{};
         /**
-         * Exact pre-exposed baseline already contained in hdrSceneColor.
+         * Exact pre-exposed selected-lobe baseline contained in hdrSceneColor.
          * Reflection resolve must subtract this value before adding a routed
          * screen-space/probe source materialized with specularResponse.
          */
@@ -466,7 +473,17 @@ namespace RVX
          */
         RGTextureHandle specularResponse{};
         SceneTextures::Metadata specularResponseMetadata{};
-        /** Exact committed exposure identity shared by all three surfaces. */
+        /** Separate from base-surface guides: xy oct normal, z roughness,
+         *  w selected lobe (0 none, 1 base, 2 clearcoat). */
+        RGTextureHandle reflectionGuide{};
+        SceneTextures::Metadata reflectionGuideMetadata{};
+        /** Exact pre-exposed ambient diffuse (including AO/floor), not specular. */
+        RGTextureHandle baseIndirectDiffuse{};
+        SceneTextures::Metadata baseIndirectDiffuseMetadata{};
+        /** Layered diffuse reflectance without material/screen AO or exposure. */
+        RGTextureHandle diffuseResponse{};
+        SceneTextures::Metadata diffuseResponseMetadata{};
+        /** Exact committed exposure identity shared by the replacement bundle. */
         RGBufferHandle exposureState{};
         SceneTextures::ExposureStateMetadata exposureStateMetadata{};
         uint64 exposureStateContentHash = 0;
@@ -1093,6 +1110,9 @@ namespace RVX
                        HandleMatchesGraph(
                            entry.baseIndirectSpecular, provenance) &&
                        HandleMatchesGraph(entry.specularResponse, provenance) &&
+                       HandleMatchesGraph(entry.reflectionGuide, provenance) &&
+                       HandleMatchesGraph(entry.baseIndirectDiffuse, provenance) &&
+                       HandleMatchesGraph(entry.diffuseResponse, provenance) &&
                        HandleMatchesGraph(entry.exposureState, provenance) &&
                        HandleMatchesGraph(entry.worldNormal, provenance) &&
                        HandleMatchesGraph(entry.materialIdentity, provenance) &&
@@ -1496,17 +1516,47 @@ namespace RVX
             const LightingOutputs& outputs,
             const RenderGraphBlackboardProvenance& provenance) noexcept
         {
+            const bool hasDiffuse = outputs.baseIndirectDiffuse.IsValid() ||
+                outputs.diffuseResponse.IsValid() ||
+                outputs.baseIndirectDiffuseMetadata != SceneTextures::Metadata{} ||
+                outputs.diffuseResponseMetadata != SceneTextures::Metadata{};
+            if (hasDiffuse)
+            {
+                const std::array<RGTextureHandle, 2> diffuse{
+                    outputs.baseIndirectDiffuse, outputs.diffuseResponse};
+                if (!diffuse[0].IsValid() || !diffuse[1].IsValid() ||
+                    diffuse[0].index == diffuse[1].index ||
+                    !MetadataMatches(outputs.baseIndirectDiffuseMetadata, SceneTextures::BaseIndirectDiffuseContract) ||
+                    !MetadataMatches(outputs.diffuseResponseMetadata, SceneTextures::DiffuseResponseContract) ||
+                    outputs.baseIndirectDiffuseMetadata.extent != outputs.hdrSceneColorMetadata.extent ||
+                    outputs.diffuseResponseMetadata.extent != outputs.hdrSceneColorMetadata.extent ||
+                    !outputs.exposureState.IsValid() || !outputs.exposureStateMetadata.IsValid() ||
+                    outputs.exposureStateContentHash == 0) return false;
+                for (const auto handle : diffuse)
+                {
+                    if (handle.hasSubresourceRange || handle.index == outputs.hdrSceneColor.index ||
+                        handle.index == outputs.baseIndirectSpecular.index ||
+                        handle.index == outputs.specularResponse.index ||
+                        handle.index == outputs.reflectionGuide.index ||
+                        handle.index == outputs.worldNormal.index ||
+                        handle.index == outputs.materialIdentity.index) return false;
+                }
+            }
             const bool hasReplacementBundle =
                 outputs.baseIndirectSpecular.IsValid() ||
                 outputs.specularResponse.IsValid() ||
+                outputs.reflectionGuide.IsValid() ||
                 outputs.exposureState.IsValid() ||
                 outputs.baseIndirectSpecularMetadata.extent.IsValid() ||
                 outputs.specularResponseMetadata.extent.IsValid() ||
+                outputs.reflectionGuideMetadata != SceneTextures::Metadata{} ||
                 outputs.exposureStateMetadata.IsValid() ||
                 outputs.exposureStateContentHash != 0;
             const bool hasCompleteReplacementBundle =
                 outputs.baseIndirectSpecular.IsValid() &&
                 outputs.specularResponse.IsValid() &&
+                outputs.reflectionGuide.IsValid() &&
+                !outputs.reflectionGuide.hasSubresourceRange &&
                 outputs.exposureState.IsValid() &&
                 outputs.exposureStateMetadata.IsValid() &&
                 outputs.exposureStateContentHash != 0 &&
@@ -1515,16 +1565,29 @@ namespace RVX
                     SceneTextures::BaseIndirectSpecularContract) &&
                 MetadataMatches(outputs.specularResponseMetadata,
                                 SceneTextures::SpecularResponseContract) &&
+                MetadataMatches(outputs.reflectionGuideMetadata,
+                                SceneTextures::ReflectionGuideContract) &&
                 outputs.baseIndirectSpecularMetadata.extent ==
                     outputs.hdrSceneColorMetadata.extent &&
                 outputs.specularResponseMetadata.extent ==
-                    outputs.hdrSceneColorMetadata.extent;
+                    outputs.hdrSceneColorMetadata.extent &&
+                outputs.reflectionGuideMetadata.extent ==
+                    outputs.hdrSceneColorMetadata.extent &&
+                outputs.baseIndirectSpecular.index != outputs.specularResponse.index &&
+                outputs.reflectionGuide.index != outputs.baseIndirectSpecular.index &&
+                outputs.reflectionGuide.index != outputs.specularResponse.index &&
+                outputs.reflectionGuide.index != outputs.hdrSceneColor.index &&
+                outputs.reflectionGuide.index != outputs.worldNormal.index &&
+                outputs.baseIndirectSpecular.index != outputs.hdrSceneColor.index &&
+                outputs.specularResponse.index != outputs.hdrSceneColor.index;
             const bool hasNoReplacementBundle =
                 !outputs.baseIndirectSpecular.IsValid() &&
                 !outputs.specularResponse.IsValid() &&
+                !outputs.reflectionGuide.IsValid() &&
                 !outputs.exposureState.IsValid() &&
                 !outputs.baseIndirectSpecularMetadata.extent.IsValid() &&
                 !outputs.specularResponseMetadata.extent.IsValid() &&
+                outputs.reflectionGuideMetadata == SceneTextures::Metadata{} &&
                 !outputs.exposureStateMetadata.IsValid() &&
                 outputs.exposureStateContentHash == 0;
             return HasMatchingFrameViewProvenance(

@@ -16,6 +16,7 @@
 namespace RVX
 {
     class PipelineCache;
+    struct DeferredLightingDispatchRecord;
     struct RenderPassRecordResults;
     struct ViewData;
 
@@ -108,6 +109,11 @@ namespace RVX
         RGTextureHandle baseIndirectSpecular{};
         /** Dimensionless material/visibility response for routed reflections. */
         RGTextureHandle specularResponse{};
+        /** Selected-lobe oct normal, roughness, and lobe id; not GBuffer1. */
+        RGTextureHandle reflectionGuide{};
+        /** Optional indivisible GI replacement pair; absence selects the normal ABI. */
+        RGTextureHandle baseIndirectDiffuse{};
+        RGTextureHandle diffuseResponse{};
         RGBufferHandle materialTable{};
         PostProcessMaterialTableMetadata materialTableMetadata{};
         /** Same committed prior-presented state consumed by every HDR producer. */
@@ -123,11 +129,13 @@ namespace RVX
 
         [[nodiscard]] bool IsComplete() const noexcept
         {
-            return gBuffer0.IsValid() && gBuffer1.IsValid() &&
+            return baseIndirectDiffuse.IsValid() == diffuseResponse.IsValid() &&
+                   gBuffer0.IsValid() && gBuffer1.IsValid() &&
                    gBuffer2.IsValid() && gBuffer3.IsValid() &&
                    deviceDepth.IsValid() && hdrSceneColor.IsValid() &&
                    baseIndirectSpecular.IsValid() &&
                    specularResponse.IsValid() &&
+                   reflectionGuide.IsValid() &&
                    materialTable.IsValid() &&
                    materialTableMetadata.IsValid() &&
                    exposureState.IsValid() &&
@@ -137,6 +145,13 @@ namespace RVX
                    expectedLightingPlanIdentity == lighting.lightingPlanIdentity &&
                    lighting.IsComplete();
         }
+    };
+
+    struct DeferredLightingPassStats
+    {
+        bool localIrradianceBound = false;
+        uint64 graphIdentity = 0;
+        uint64 graphRecordingGeneration = 0;
     };
 
     /**
@@ -154,6 +169,8 @@ namespace RVX
         ~DeferredLightingPass() = default;
 
         void SetPipelineCache(PipelineCache* pipelineCache);
+        /** Latest registration only. A late dispatch from an older graph cannot replace it. */
+        [[nodiscard]] DeferredLightingPassStats GetStats() const noexcept;
 
         /** @brief Lazily create the native compute pipeline and its layouts. */
         [[nodiscard]] bool EnsurePipelineReady();
@@ -173,6 +190,7 @@ namespace RVX
             const DeferredLightingInputs& inputs);
 
     private:
+        std::shared_ptr<const DeferredLightingDispatchRecord> m_dispatchRecord;
         PipelineCache* m_pipelineCache = nullptr;
         IRHIDevice* m_device = nullptr;
         mutable std::string m_unsupportedReason{

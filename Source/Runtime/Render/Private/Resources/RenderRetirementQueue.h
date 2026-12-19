@@ -7,6 +7,7 @@
 #include "Resources/RenderSubmissionTracker.h"
 #include "Runtime/RenderThreadGuard.h"
 
+#include <span>
 #include <vector>
 
 namespace RVX
@@ -50,6 +51,7 @@ namespace RVX
         [[nodiscard]] RenderRetirementDiagnostics GetDiagnostics() const;
 
     private:
+        [[nodiscard]] bool AppendEntries(std::span<RenderRetirementEntry> entries);
         [[nodiscard]] bool IsOnRenderThread() const;
 
         RenderSubmissionTracker* m_tracker = nullptr;

@@ -1,6 +1,11 @@
+#include "Common/DiffuseIrradianceNative.h"
 #include "Common/GpuTestUtils.h"
+#include "Common/IndirectRadianceFilterNative.h"
+#include "Common/LayeredSpecularNative.h"
 #include "Common/MaterialCopyProbe.h"
+#include "Common/RenderGraphConstantRangeNative.h"
 #include "Common/RenderGraphValidationAccess.h"
+#include "Common/SSRSpatialResolveNative.h"
 #include "Core/Core.h"
 #include "DX12CommandContext.h"
 #include "DX12DescriptorHeap.h"
@@ -21,6 +26,7 @@
 #include "Render/RayTracing/RayTracingResourceBindings.h"
 #include "Render/Submission/RasterInstanceStream.h"
 #include "RenderContracts/RenderExposure.h"
+#include "RenderContracts/ResourceUploadRequest.h"
 #include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderSubmissionResourceBatch.h"
 #include "Resources/RenderSubmissionTracker.h"
@@ -230,9 +236,17 @@ namespace
         RayTracingTestTextureSamplingMetadata metallicRoughnessTextureSampling;
         RayTracingTestTextureSamplingMetadata normalTextureSampling;
         RayTracingTestTextureSamplingMetadata emissiveTextureSampling;
+        Vec4 specularColorAndFactor{1.0f, 1.0f, 1.0f, 1.0f};
+        Vec4 clearcoatAndTransmission{0.0f, 0.0f, 1.0f, 0.0f};
+        Vec4 volumeParameters{1.5f, 0.0f, 0.0f, 0.0f};
+        Vec4 attenuationColor{1.0f, 1.0f, 1.0f, 0.0f};
+        uint32 sourceTextureFlags = 0;
+        uint32 sourceMaterialValid = 1;
+        uint32 shadingModel = 0;
+        MaterialNormalMapEncoding normalMapEncoding = MaterialNormalMapEncoding::RGBUnorm;
     };
 
-    static_assert(sizeof(RayTracingTestMaterialMetadata) == 208,
+    static_assert(sizeof(RayTracingTestMaterialMetadata) == 288,
                   "RayTracingTestMaterialMetadata must match RayTracedShadow.hlsl material metadata layout");
 
     struct alignas(16) NativeSurfaceExposureState
@@ -1124,6 +1138,14 @@ namespace
         bool completed = false;
     };
 
+    struct NativeNormalMapReadbackCase
+    {
+        std::array<uint8, 3> texel;
+        RHIFormat format;
+        bool clearcoat = false;
+        float normalScale = 1.0f;
+    };
+
     RHIShaderRef CompileDX12SurfaceMaterialValidationShader(
         IRHIDevice& device,
         RHIShaderStage stage,
@@ -1173,7 +1195,8 @@ namespace
         const char* debugName,
         bool normalMapProbe = false,
         Vec4 authoredTangent = {1.0f, 0.0f, 0.0f, 1.0f},
-        bool thinTransmissionProbe = false)
+        bool thinTransmissionProbe = false,
+        const NativeNormalMapReadbackCase* normalReadback = nullptr)
     {
         NativeSurfaceAlphaMaskReadback result;
 
@@ -1307,6 +1330,43 @@ namespace
         if (RVX::Test::IsMaterialCopyProbe(pixelEntry))
         {
             RVX::Test::AppendMaterialCopyProbe(productionPixelSource, shaderDirectory);
+        }
+        if (normalReadback)
+        {
+            productionPixelSource += R"(
+                float4 PSReadSurfaceNormal(PSInput input, bool front : SV_IsFrontFace) : SV_Target0
+                {
+                    const ResolvedForwardSurfaceData surface = ResolveForwardSurfaceData(input, front);
+                    const float3 normal = (surface.material.TextureFlags & MATERIAL_TEXTURE_CLEARCOAT_NORMAL)
+                        ? surface.clearcoatNormal : surface.normal;
+                    return float4(normal * 0.5f + 0.5f, 1.0f);
+                }
+            )";
+        }
+        if (std::string_view(pixelEntry) == "PSReadShadowQualityMath")
+        {
+            productionPixelSource += R"(
+                float4 PSReadShadowQualityMath(PSInput input) : SV_Target0
+                {
+                    const float4x4 cascade = float4x4(
+                        1.0, 0.0, 0.0, 0.0,
+                        0.0, 1.0, 0.0, 0.0,
+                        0.0, 0.0, 0.01, 0.0,
+                        0.0, 0.0, 0.0, 1.0);
+                    const float2 scale = GetDirectionalPenumbraScale(cascade, 0.01);
+                    const float nearPenumbra = GetDirectionalPenumbraRadius(
+                        scale, 0.501, 0.5, 0.001).x;
+                    const float farPenumbra = GetDirectionalPenumbraRadius(
+                        scale, 0.51, 0.5, 0.001).x;
+                    const float variance = EstimateNormalVariance(
+                        float3(0.2, 0.0, 0.0), float3(0.0, 0.0, 0.0));
+                    const float packed = PackDeferredShadowReceiver(1.0, variance);
+                    const float roughness = FilterSpecularRoughness(
+                        0.2, DecodeDeferredCoatVariance(packed));
+                    return float4(nearPenumbra / 0.012, farPenumbra / 0.012,
+                                  roughness, packed > 0.5 ? 1.0 : 0.0);
+                }
+            )";
         }
         const bool isDepthOnly = std::string_view(sourceFile) == "DepthOnly.hlsl";
         const bool isVelocity = std::string_view(sourceFile) == "ObjectVelocity.hlsl";
@@ -1477,6 +1537,23 @@ namespace
         }
         material.uvTransforms[0].scaleOffset = {1.37f, 0.71f, 0.18f, -0.22f};
         material.uvTransforms[0].rotationUVSet = {0.6f, 0.8f, useUV1 ? 1.0f : 0.0f, 0.0f};
+        if (normalReadback)
+        {
+            const auto slot = normalReadback->clearcoat
+                ? MaterialUploadTextureSlot::ClearcoatNormal : MaterialUploadTextureSlot::Normal;
+            material.textureFlags = static_cast<uint32>(normalReadback->clearcoat
+                ? MaterialTextureFlags::HasClearcoatNormal : MaterialTextureFlags::HasNormal);
+            if (normalReadback->clearcoat)
+            {
+                material.clearcoatParams.z = normalReadback->normalScale;
+            }
+            else
+            {
+                material.normalScale = normalReadback->normalScale;
+            }
+            material.uvTransforms[static_cast<size_t>(slot)].rotationUVSet.w =
+                static_cast<float>(GetMaterialNormalMapEncoding(normalReadback->format));
+        }
         if (RVX::Test::IsMaterialCopyProbe(pixelEntry))
         {
             RVX::Test::FillMaterialCopySentinels(material);
@@ -1490,7 +1567,7 @@ namespace
             *device, kMaterialConstantBufferSize, RHIBufferUsage::Constant,
             0, &material, sizeof(material), "NativeSurfaceAlphaMaterialConstants");
 
-        const std::array<uint8, 16> alphaTexels = normalMapProbe
+        std::array<uint8, 16> alphaTexels = normalMapProbe
             ? std::array<uint8, 16>{{
                   // Tangent-space (+X, 0, +Z), deliberately non-flat.
                   255u, 128u, 160u, 255u,
@@ -1504,18 +1581,44 @@ namespace
                   255u, 255u, 255u, 255u,
                   255u, 255u, 255u,   0u,
               }};
+        const bool bc5 = normalReadback && normalReadback->format == RHIFormat::BC5_UNORM;
+        if (normalReadback)
+        {
+            const auto& texel = normalReadback->texel;
+            if (bc5)
+            {
+                // One BC5 block holds two BC4 blocks. Selector zero
+                // replicates the first endpoint across each channel.
+                alphaTexels.fill(0u);
+                alphaTexels[0] = texel[0];
+                alphaTexels[8] = texel[1];
+            }
+            else
+            {
+                for (size_t i = 0; i < alphaTexels.size(); i += 4)
+                {
+                    alphaTexels[i] = texel[0];
+                    alphaTexels[i + 1] = texel[1];
+                    alphaTexels[i + 2] = texel[2];
+                    alphaTexels[i + 3] = 255u;
+                }
+            }
+        }
+        const uint32 textureExtent = bc5 ? 4u : 2u;
+        const RHIFormat textureFormat = bc5 ? RHIFormat::BC5_UNORM : RHIFormat::RGBA8_UNORM;
         constexpr uint32 kRowPitch = 256u;
         RHIBufferRef textureUpload = CreateTextureUploadBuffer2D(
-            *device, alphaTexels.data(), 2u, 2u, 4u, kRowPitch,
+            *device, alphaTexels.data(), bc5 ? 1u : 2u, bc5 ? 1u : 2u,
+            bc5 ? 16u : 4u, kRowPitch,
             "NativeSurfaceAlphaTextureUpload");
         RHITextureDesc sourceTextureDesc = RHITextureDesc::Texture2D(
-            2u, 2u, RHIFormat::RGBA8_UNORM,
+            textureExtent, textureExtent, textureFormat,
             RHITextureUsage::ShaderResource | RHITextureUsage::CopyDst);
         sourceTextureDesc.debugName = "NativeSurfaceAlphaTexture";
         RHITextureRef sourceTexture = device->CreateTexture(sourceTextureDesc);
         RHITextureViewRef sourceTextureView = CreateTestTextureView(
             *device, sourceTexture.Get(), RHITextureViewType::ShaderResource,
-            RHIFormat::RGBA8_UNORM, "NativeSurfaceAlphaTextureSRV");
+            textureFormat, "NativeSurfaceAlphaTextureSRV");
         RHITextureDesc environmentCubeDesc = RHITextureDesc::Texture2D(
             1u, 1u, RHIFormat::RGBA8_UNORM, RHITextureUsage::ShaderResource);
         environmentCubeDesc.dimension = RHITextureDimension::TextureCube;
@@ -1800,7 +1903,7 @@ namespace
                                 RHIResourceState::CopyDest);
         RHIBufferTextureCopyDesc uploadCopy;
         uploadCopy.bufferRowPitch = kRowPitch;
-        uploadCopy.textureRegion = {0, 0, 2, 2};
+        uploadCopy.textureRegion = {0, 0, textureExtent, textureExtent};
         context->CopyBufferToTexture(textureUpload.Get(), sourceTexture.Get(), uploadCopy);
         context->TextureBarrier(sourceTexture.Get(), RHIResourceState::CopyDest,
                                 RHIResourceState::ShaderResource);
@@ -2036,6 +2139,25 @@ TEST(DX12Validation, SwapChainTearingFlagsAreCreationAndPresentCoherent)
         DX12SwapChain::ResolvePresentFlags(false, true);
     EXPECT_NE(tearingCreation & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, 0U);
     EXPECT_NE(tearingPresent & DXGI_PRESENT_ALLOW_TEARING, 0U);
+}
+
+TEST(DX12Validation, PresentResultRejectsOcclusionDespiteSuccessfulHRESULT)
+{
+    EXPECT_EQ(DX12SwapChain::ClassifyPresentResult(S_OK),
+              RHIPresentResult::Presented);
+
+    ASSERT_TRUE(SUCCEEDED(DXGI_STATUS_OCCLUDED));
+    const RHIPresentResult occluded =
+        DX12SwapChain::ClassifyPresentResult(DXGI_STATUS_OCCLUDED);
+    EXPECT_EQ(occluded, RHIPresentResult::NotPresented);
+    EXPECT_FALSE(IsRHIPresentAccepted(occluded));
+
+    EXPECT_EQ(DX12SwapChain::ClassifyPresentResult(E_FAIL),
+              RHIPresentResult::Failed);
+    EXPECT_EQ(DX12SwapChain::ClassifyPresentResult(DXGI_ERROR_DEVICE_REMOVED),
+              RHIPresentResult::Failed);
+    EXPECT_EQ(DX12SwapChain::ClassifyPresentResult(DXGI_ERROR_DEVICE_RESET),
+              RHIPresentResult::Failed);
 }
 
 TEST(DX12Validation, DriverIdentityMatchesSelectedAdapter)
@@ -2767,6 +2889,186 @@ TEST(DX12Validation, Sampler)
     ASSERT_NE(nullptr, sampler.Get());
 }
 
+TEST(DX12Validation, EquivalentSamplerTablesShareShaderVisibleDescriptors)
+{
+    RHIDeviceDesc deviceDesc;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, deviceDesc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX12);
+
+    RHIDescriptorSetLayoutDesc layoutDesc;
+    layoutDesc.AddBinding(3, RHIBindingType::Sampler, RHIShaderStage::Pixel, 2);
+    auto layout = device->CreateDescriptorSetLayout(layoutDesc);
+    ASSERT_TRUE(layout);
+
+    RHISamplerDesc linearDesc = RHISamplerDesc::LinearClamp();
+    linearDesc.debugName = "SamplerTableLinear";
+    auto linear = device->CreateSampler(linearDesc);
+    linearDesc.debugName = "SamplerTableEquivalentLinear";
+    auto equivalentLinear = device->CreateSampler(linearDesc);
+    auto point = device->CreateSampler(RHISamplerDesc::PointClamp());
+    ASSERT_TRUE(linear);
+    ASSERT_TRUE(equivalentLinear);
+    ASSERT_TRUE(point);
+    ASSERT_NE(linear.Get(), equivalentLinear.Get());
+
+    const auto createSet = [&](RHISampler* first, RHISampler* second)
+    {
+        RHIDescriptorSetDesc desc;
+        desc.SetLayout(layout.Get()).BindSampler(3, second, 1).BindSampler(3, first, 0);
+        return device->CreateDescriptorSet(desc);
+    };
+    const auto samplerTable = [](const RHIDescriptorSetRef& set)
+    {
+        return static_cast<DX12DescriptorSet*>(set.Get())->GetSamplerGpuHandle().ptr;
+    };
+
+    // Keep enough snapshots live to exceed the native heap if every set
+    // allocates its own immutable range.
+    std::vector<RHIDescriptorSetRef> sets;
+    const uint32 snapshotCount = DX12DescriptorHeapManager::SHADER_VISIBLE_SAMPLER_DESCRIPTORS / 2 + 1;
+    sets.reserve(snapshotCount);
+    for (uint32 index = 0; index < snapshotCount; ++index)
+    {
+        auto set = createSet(index % 2 ? linear.Get() : equivalentLinear.Get(), point.Get());
+        ASSERT_TRUE(set) << "Failed to create snapshot " << index;
+        sets.push_back(std::move(set));
+    }
+
+    const auto sharedTable = samplerTable(sets.front());
+    ASSERT_NE(0u, sharedTable);
+    for (const auto& set : sets)
+    {
+        EXPECT_EQ(sharedTable, samplerTable(set));
+    }
+
+    auto reversed = createSet(point.Get(), linear.Get());
+    ASSERT_TRUE(reversed);
+    EXPECT_NE(sharedTable, samplerTable(reversed));
+    sets.resize(1);
+    auto replacement = createSet(equivalentLinear.Get(), point.Get());
+    ASSERT_TRUE(replacement);
+    EXPECT_EQ(sharedTable, samplerTable(replacement));
+    sets.clear();
+    replacement.Reset();
+
+    // The released two-entry range can be allocated immediately for a
+    // different table, while the reversed table still pins its own range.
+    auto different = createSet(point.Get(), point.Get());
+    ASSERT_TRUE(different);
+    EXPECT_EQ(sharedTable, samplerTable(different));
+    EXPECT_NE(samplerTable(reversed), samplerTable(different));
+}
+
+TEST(DX12Validation, DynamicRootCBVsFollowPipelineLayoutAndBindingOrder)
+{
+    RHIDeviceDesc deviceDesc;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, deviceDesc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX12);
+
+    constexpr const char* source = R"(
+        cbuffer Sparse : register(b31, space1) { uint payload; };
+        cbuffer Dense : register(b0, space1) { uint destination; };
+        RWStructuredBuffer<uint> results : register(u1, space1);
+        [numthreads(1, 1, 1)]
+        void CSMain() { results[destination & 1u] = payload + 100u * destination; }
+    )";
+    auto shader = CompileInlineDX12GraphicsShader(*device, RHIShaderStage::Compute,
+        "CSMain", source, "cs_6_0", "DynamicRootCBVs.hlsl");
+    ASSERT_TRUE(shader);
+
+    // Offsets follow layout declaration order, not register or descriptor order.
+    RHIDescriptorSetLayoutDesc sharedDesc;
+    sharedDesc.AddDynamicBinding(31, RHIBindingType::UniformBuffer);
+    sharedDesc.AddBinding(1, RHIBindingType::StorageBuffer);
+    sharedDesc.AddDynamicBinding(0, RHIBindingType::UniformBuffer);
+    auto sharedLayout = device->CreateDescriptorSetLayout(sharedDesc);
+    auto empty = device->CreateDescriptorSetLayout({});
+    RHIDescriptorSetLayoutDesc prefixDesc;
+    prefixDesc.AddBinding(0, RHIBindingType::UniformBuffer);
+    auto prefix = device->CreateDescriptorSetLayout(prefixDesc);
+    ASSERT_TRUE(sharedLayout && empty && prefix);
+
+    std::array<RHIPipelineLayoutRef, 2> layouts;
+    std::array<RHIPipelineRef, 2> pipelines;
+    for (uint32 i = 0; i < layouts.size(); ++i)
+    {
+        RHIPipelineLayoutDesc desc;
+        desc.setLayouts = {i == 0 ? empty.Get() : prefix.Get(), sharedLayout.Get()};
+        layouts[i] = device->CreatePipelineLayout(desc);
+        ASSERT_TRUE(layouts[i]);
+        const auto* layout = static_cast<const DX12PipelineLayout*>(layouts[i].Get());
+        EXPECT_EQ(layout->GetRootCBVIndex(1, 31), i);
+        EXPECT_EQ(layout->GetRootCBVIndex(1, 0), i + 1);
+        EXPECT_EQ(layout->GetSrvUavTableIndex(1), i + 2);
+        EXPECT_EQ(layout->GetSamplerTableIndex(1), UINT32_MAX);
+        EXPECT_EQ(layout->GetRootCBVIndex(1, 1), UINT32_MAX);
+        EXPECT_EQ(layout->GetRootCBVIndex(1, 32), UINT32_MAX);
+        EXPECT_EQ(layout->GetRootCBVIndex(2, 0), UINT32_MAX);
+        pipelines[i] = device->CreateComputePipeline({shader.Get(), layouts[i].Get()});
+        ASSERT_TRUE(pipelines[i]);
+    }
+
+    constexpr uint32 stride = 256;
+    std::array<uint32, 5 * stride / sizeof(uint32)> rows{};
+    rows[2 * stride / sizeof(uint32)] = 1;
+    rows[3 * stride / sizeof(uint32)] = 17;
+    rows[4 * stride / sizeof(uint32)] = 29;
+    auto constants = device->CreateBuffer({sizeof(rows), RHIBufferUsage::Constant, RHIMemoryType::Upload});
+    ASSERT_TRUE(constants);
+    auto write = constants->MapWriteRange(0, sizeof(rows));
+    ASSERT_TRUE(write.IsValid());
+    std::memcpy(write.GetData(), rows.data(), sizeof(rows));
+    ASSERT_TRUE(constants->CommitMappedWriteRange(std::move(write)).IsPublished());
+
+    constexpr uint64 bytes = 2 * sizeof(uint32);
+    auto output = device->CreateBuffer({bytes, RHIBufferUsage::Structured |
+        RHIBufferUsage::UnorderedAccess | RHIBufferUsage::CopySrc, RHIMemoryType::Default, sizeof(uint32)});
+    auto readback = device->CreateBuffer({bytes, RHIBufferUsage::CopyDst, RHIMemoryType::Readback});
+    ASSERT_TRUE(output && readback);
+    RHIDescriptorSetDesc setDesc;
+    setDesc.layout = sharedLayout.Get();
+    setDesc.BindBuffer(0, constants.Get(), stride, stride);
+    setDesc.BindBuffer(1, output.Get());
+    setDesc.BindBuffer(31, constants.Get(), 0, stride);
+    auto set = device->CreateDescriptorSet(setDesc);
+    RHIDescriptorSetDesc prefixSetDesc;
+    prefixSetDesc.layout = prefix.Get();
+    prefixSetDesc.BindBuffer(0, constants.Get(), 0, stride);
+    auto prefixSet = device->CreateDescriptorSet(prefixSetDesc);
+    ASSERT_TRUE(set && prefixSet);
+
+    auto commands = device->CreateCommandContext(RHICommandQueueType::Graphics);
+    auto fence = device->CreateFence(0);
+    ASSERT_TRUE(commands && fence);
+    commands->Begin();
+    commands->BufferBarrier(output.Get(), RHIResourceState::Common, RHIResourceState::UnorderedAccess);
+    for (uint32 i = 0; i < pipelines.size(); ++i)
+    {
+        commands->SetPipeline(pipelines[i].Get());
+        if (i != 0)
+            commands->SetDescriptorSet(0, prefixSet.Get());
+        const std::array<uint32, 2> offsets{(3 + i) * stride, i * stride};
+        commands->SetDescriptorSet(1, set.Get(), offsets);
+        commands->Dispatch(1, 1, 1);
+    }
+    commands->BufferBarrier(output.Get(), RHIResourceState::UnorderedAccess, RHIResourceState::CopySource);
+    commands->CopyBuffer(output.Get(), readback.Get(), 0, 0, bytes);
+    commands->End();
+    const auto value = device->SubmitCommandContext(commands.Get(), fence.Get());
+    ASSERT_GT(value, 0u);
+    device->WaitForFence(fence.Get(), value);
+    const auto* values = static_cast<const uint32*>(readback->Map());
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(values[0], 17u);
+    EXPECT_EQ(values[1], 129u);
+    readback->Unmap();
+}
+
+TEST(DX12Validation, RenderGraphConstantRangesUseDistinctNonDynamicBindings)
+{
+    RVX::Test::RunRenderGraphConstantRangesNative(RHIBackendType::DX12);
+}
+
 TEST(DX12Validation, CommandContext)
 {
     RHIDeviceDesc deviceDesc;
@@ -3186,6 +3488,13 @@ TEST(DX12Validation, BlockCompressedSmallMipsUseLegalCopyFootprints)
     auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, deviceDesc);
     RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX12);
     auto* dx12Device = static_cast<DX12Device*>(device.get());
+    // Invalid top-level BC extents are rejected without triggering a native
+    // assertion. Small mip tails of an aligned base remain legal below.
+    for (const auto extent : {std::pair{2048u, 910u}, std::pair{1280u, 853u}, std::pair{365u, 271u}})
+    {
+        auto invalid = RHITextureDesc::Texture2D(extent.first, extent.second, RHIFormat::BC7_UNORM);
+        EXPECT_FALSE(device->CreateTexture(invalid));
+    }
 
     // BC7 stores one 16-byte block for every 4x4 texel region. The final 2x2
     // and 1x1 logical mips still require a 4x4-aligned D3D12 footprint.
@@ -3797,6 +4106,125 @@ TEST(DX12Validation,
     EXPECT_GT(tangentX.centerPixel[0], tangentY.centerPixel[0] + 24u);
     EXPECT_GT(tangentX.centerPixel[1], tangentY.centerPixel[1] + 24u);
     EXPECT_GT(tangentX.centerPixel[2], tangentY.centerPixel[2] + 24u);
+}
+
+TEST(DX12Validation, NativeDefaultLitDecodesBC5NormalsAndPreservesRGB)
+{
+    const NativeNormalMapReadbackCase cases[] = {
+        {{128u, 128u, 0u}, RHIFormat::BC5_UNORM},
+        {{204u, 128u, 0u}, RHIFormat::BC5_UNORM},
+        {{204u, 128u, 0u}, RHIFormat::BC5_UNORM, true},
+        {{255u, 128u, 0u}, RHIFormat::BC5_UNORM, false, 0.0f},
+        {{204u, 128u, 160u}, RHIFormat::RGBA8_UNORM},
+    };
+    for (const auto& sample : cases)
+    {
+        SCOPED_TRACE(::testing::Message() << "sample X="
+                     << static_cast<unsigned>(sample.texel[0])
+                     << ", clearcoat=" << sample.clearcoat
+                     << ", strength=" << sample.normalScale
+                     << ", format=" << static_cast<unsigned>(sample.format));
+        const auto result = ExecuteNativeSurfaceAlphaMaskScenario(
+            "DefaultLit.hlsl", "PSReadSurfaceNormal", false,
+            "DX12DefaultLitNormalReadback", true, {1.0f, 0.0f, 0.0f, 1.0f}, false, &sample);
+        ASSERT_TRUE(result.completed);
+        if (sample.normalScale == 0.0f)
+        {
+            EXPECT_NEAR(result.centerPixel[0], 128.0f, 2.0f);
+            EXPECT_NEAR(result.centerPixel[1], 128.0f, 2.0f);
+            EXPECT_NEAR(result.centerPixel[2], 255.0f, 2.0f);
+            EXPECT_EQ(result.centerPixel[3], 255u);
+            continue;
+        }
+        const float x = static_cast<float>(sample.texel[0]) / 127.5f - 1.0f;
+        const float y = static_cast<float>(sample.texel[1]) / 127.5f - 1.0f;
+        const float z = sample.format == RHIFormat::BC5_UNORM
+            ? std::sqrt(1.0f - x * x - y * y)
+            : static_cast<float>(sample.texel[2]) / 127.5f - 1.0f;
+        const float length = std::sqrt(x * x + y * y + z * z);
+        EXPECT_NEAR(result.centerPixel[0], 127.5f * (1.0f + x / length), 2.0f);
+        EXPECT_NEAR(result.centerPixel[1], 127.5f * (1.0f + y / length), 2.0f);
+        EXPECT_NEAR(result.centerPixel[2], 127.5f * (1.0f + z / length), 2.0f);
+        EXPECT_EQ(result.centerPixel[3], 255u);
+    }
+}
+
+TEST(DX12Validation, NativeShadowQualitySoftensPenumbraAndFiltersSpecular)
+{
+    const auto result = ExecuteNativeSurfaceAlphaMaskScenario(
+        "DefaultLit.hlsl", "PSReadShadowQualityMath", false, "DX12ShadowQualityMath");
+    ASSERT_TRUE(result.completed);
+    EXPECT_NEAR(result.centerPixel[0], 255.0f * 0.0005f / 0.012f, 2.0f);
+    EXPECT_NEAR(result.centerPixel[1], 255.0f * 0.005f / 0.012f, 2.0f);
+    EXPECT_NEAR(result.centerPixel[2],
+                255.0f * std::sqrt(std::sqrt(0.0016f + 0.02f)), 2.0f);
+    EXPECT_EQ(result.centerPixel[3], 255u);
+}
+
+TEST(DX12Validation, NativeDiffuseIBLIrradianceMatchesLambertReference)
+{
+    constexpr const char* gateName = "NativeDiffuseIBLIrradianceMatchesLambertReference";
+    RHIDeviceDesc deviceDesc;
+    deviceDesc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, deviceDesc);
+    ASSERT_TRUE(device) << "Diffuse IBL native validation requires a DX12 device";
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+        RVX::Test::IsHardwareGpuDevice(device));
+    auto* dx12Device = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(dx12Device, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*dx12Device, gateName));
+    const auto shaderDirectory = FindRenderShaderDirectory();
+    ASSERT_FALSE(shaderDirectory.empty());
+
+    RVX::Test::ValidateDiffuseIrradianceNative(*device, shaderDirectory);
+
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*dx12Device, gateName));
+}
+
+TEST(DX12Validation, NativeIndirectRadianceFilterPreservesMaterialEdges)
+{
+    constexpr const char* gateName="NativeIndirectRadianceFilterPreservesMaterialEdges";
+    RHIDeviceDesc desc;desc.enableDebugLayer=true;
+    auto device=RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12,desc);
+    ASSERT_TRUE(device);
+    auto* dx12=dynamic_cast<DX12Device*>(device.get());ASSERT_NE(dx12,nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*dx12,gateName));
+    RVX::Test::ValidateIndirectRadianceFilterNative(*device,FindRenderShaderDirectory());
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*dx12,gateName));
+}
+
+TEST(DX12Validation, NativeRoughSSRSpatialResolvePreservesEdgesAndMisses)
+{
+    constexpr const char* gateName = "NativeRoughSSRSpatialResolvePreservesEdgesAndMisses";
+    RHIDeviceDesc desc; desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() || RVX::Test::IsHardwareGpuDevice(device));
+    auto* dx12 = dynamic_cast<DX12Device*>(device.get()); ASSERT_NE(dx12, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*dx12, gateName));
+    const auto root = FindRenderShaderDirectory(); ASSERT_FALSE(root.empty());
+    RVX::Test::ValidateSSRSpatialResolveNative(*device, root);
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*dx12, gateName));
+}
+
+TEST(DX12Validation, NativeLayeredIndirectSpecularPreservesIndependentLobes)
+{
+    constexpr const char* gateName = "NativeLayeredIndirectSpecularPreservesIndependentLobes";
+    RHIDeviceDesc deviceDesc;
+    deviceDesc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, deviceDesc);
+    ASSERT_TRUE(device) << "Layered specular validation requires a DX12 device";
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+        RVX::Test::IsHardwareGpuDevice(device));
+    auto* dx12Device = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(dx12Device, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*dx12Device, gateName));
+    const auto shaderDirectory = FindRenderShaderDirectory();
+    ASSERT_FALSE(shaderDirectory.empty());
+
+    RVX::Test::ValidateLayeredSpecularNative(*device, shaderDirectory);
+
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*dx12Device, gateName));
 }
 
 TEST(DX12Validation,
@@ -6383,6 +6811,7 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
     constexpr uint32 kPBRNormalTextureIndex = 2u;
     constexpr uint32 kPBREmissiveTextureIndex = 3u;
     constexpr uint32 kAlphaCutoutTextureIndex = 4u;
+    constexpr uint32 kBC5NormalTextureIndex = 5u;
     constexpr float kBaseColorR = 0.8f;
     constexpr float kBaseColorG = 0.4f;
     constexpr float kBaseColorB = 0.2f;
@@ -6751,6 +7180,11 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
         RHIFormat::RGBA32_FLOAT,
         RHITextureUsage::ShaderResource | RHITextureUsage::CopyDst,
         "ProductionReflectionPBRNormalTexture");
+    RHITextureRef bc5NormalTexture = createTexture(
+        4, 4, RHIFormat::BC5_UNORM,
+        RHITextureUsage::ShaderResource | RHITextureUsage::CopyDst,
+        "ProductionReflectionBC5NormalTexture");
+    ASSERT_NE(bc5NormalTexture.Get(), nullptr);
     RHITextureRef pbrEmissiveTexture = createTexture(
         1,
         1,
@@ -6863,6 +7297,10 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
         RHITextureViewType::ShaderResource,
         RHIFormat::RGBA32_FLOAT,
         "ProductionReflectionPBREmissiveTextureSRV");
+    RHITextureViewRef bc5NormalTextureSRV = CreateTestTextureView(
+        *device, bc5NormalTexture.Get(), RHITextureViewType::ShaderResource,
+        RHIFormat::BC5_UNORM, "ProductionReflectionBC5NormalTextureSRV");
+    ASSERT_NE(bc5NormalTextureSRV.Get(), nullptr);
     RHITextureViewRef alphaBaseColorTextureSRV = CreateTestTextureView(
         *device,
         alphaBaseColorTexture.Get(),
@@ -6912,6 +7350,10 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
     const float pbrBaseColorTexel[4] = {0.5f, 0.25f, 0.75f, 1.0f};
     const float pbrMetallicRoughnessTexel[4] = {1.0f, 0.5f, 0.5f, 1.0f};
     const float pbrNormalTexel[4] = {1.0f, 0.5f, 0.5f, 1.0f};
+    // Closest BC5 UNORM encoding to the RGB sample (+X, 0, 0).
+    const std::array<uint8, 16> bc5NormalBlock{
+        255, 0, 0, 0, 0, 0, 0, 0,
+        128, 0, 0, 0, 0, 0, 0, 0};
     const float pbrEmissiveTexel[4] = {0.5f, 0.25f, 0.1f, 1.0f};
     const float alphaCutoutTexel[4] = {1.0f, 1.0f, 1.0f, 0.0f};
 
@@ -6995,6 +7437,10 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
         sizeof(float) * 4u,
         kUploadRowPitch,
         "ProductionReflectionPBRNormalTextureUpload");
+    RHIBufferRef bc5NormalTextureUpload = CreateTextureUploadBuffer2D(
+        *device, bc5NormalBlock.data(), 1, 1, 16, kUploadRowPitch,
+        "ProductionReflectionBC5NormalTextureUpload");
+    ASSERT_NE(bc5NormalTextureUpload.Get(), nullptr);
     RHIBufferRef pbrEmissiveTextureUpload = CreateTextureUploadBuffer2D(
         *device,
         pbrEmissiveTexel,
@@ -7046,6 +7492,8 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
                 return pbrMetallicRoughnessTextureSRV.Get();
             case kPBRNormalTextureIndex:
                 return pbrNormalTextureSRV.Get();
+            case kBC5NormalTextureIndex:
+                return bc5NormalTextureSRV.Get();
             case kPBREmissiveTextureIndex:
                 return pbrEmissiveTextureSRV.Get();
             case kAlphaCutoutTextureIndex:
@@ -7166,6 +7614,8 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
         {
             updatedMaterialMetadata.normalTextureTableIndex = normalTextureTableIndex;
             updatedMaterialMetadata.normalTextureSampling.samplerFlags = kAlphaMagNearestFlag;
+            updatedMaterialMetadata.normalMapEncoding = normalTextureTableIndex == kBC5NormalTextureIndex
+                ? MaterialNormalMapEncoding::XYUnorm : MaterialNormalMapEncoding::RGBUnorm;
         }
         if ((textureFlags & kMaterialEmissiveTextureFlag) != 0u)
         {
@@ -7235,6 +7685,7 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
             copyUploadToTexture(pbrBaseColorTextureUpload.Get(), pbrBaseColorTexture.Get(), 1, 1);
             copyUploadToTexture(pbrMetallicRoughnessTextureUpload.Get(), pbrMetallicRoughnessTexture.Get(), 1, 1);
             copyUploadToTexture(pbrNormalTextureUpload.Get(), pbrNormalTexture.Get(), 1, 1);
+            copyUploadToTexture(bc5NormalTextureUpload.Get(), bc5NormalTexture.Get(), 4, 4);
             copyUploadToTexture(pbrEmissiveTextureUpload.Get(), pbrEmissiveTexture.Get(), 1, 1);
             copyUploadToTexture(alphaBaseColorTextureUpload.Get(), alphaBaseColorTexture.Get(), 1, 1);
             ctx->TextureBarrier(reflectionTexture.Get(), reflectionState, RHIResourceState::UnorderedAccess);
@@ -7377,6 +7828,19 @@ TEST(DX12Validation, RayTracedReflectionProductionShaderTracesTriangleAndWritesM
                 0.889481f * kCurrentProducerPreExposure,
                 3.0e-3f);
     EXPECT_NEAR(observedNormalMap[3], 1.0f, 1.0e-4f);
+
+    float observedBC5Normal[4] = {};
+    ASSERT_TRUE(writeMaterialMetadataDetailed(
+        1.0f, kMaterialNormalTextureFlag, RVX_INVALID_INDEX, RVX_INVALID_INDEX,
+        kBC5NormalTextureIndex, RVX_INVALID_INDEX, 0.0f, kRoughness, 1.0f,
+        Vec4(0.0f, 0.0f, 0.0f, 1.0f), "bc5-normal-map"));
+    ASSERT_TRUE(dispatchAndReadReflection("bc5-normal-map", observedBC5Normal));
+    for (size_t channel = 0; channel < 3; ++channel)
+    {
+        EXPECT_NEAR(observedBC5Normal[channel], observedNormalMap[channel],
+                    0.02f * kCurrentProducerPreExposure);
+    }
+    EXPECT_NEAR(observedBC5Normal[3], 1.0f, 1.0e-4f);
 
     // Exercise the production shader's temporal exposure-domain conversion.
     // The stored history is authored at y and contains twice the physical hit

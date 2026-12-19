@@ -1,9 +1,11 @@
 #include "Core/Core.h"
+#include "Graph/RenderSetupRecorder.h"
 #include "Render/Graph/RenderGraph.h"
 #include "Render/Graph/RenderGraphCompiler.h"
 #include "Render/Graph/RenderGraphExecutor.h"
 #include "Render/Graph/TransientResourcePool.h"
 #include "../Common/RenderGraphValidationAccess.h"
+#include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderSubmissionTracker.h"
 #include <gtest/gtest.h>
 
@@ -12,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -106,8 +109,17 @@ namespace
         RHIBufferUsage GetUsage() const override { return m_desc.usage; }
         RHIMemoryType GetMemoryType() const override { return m_desc.memoryType; }
         uint32 GetStride() const override { return m_desc.stride; }
-        void* Map() override { return nullptr; }
+        void* Map() override
+        {
+            if (m_desc.memoryType != RHIMemoryType::Upload || m_desc.size > 65536)
+                return nullptr;
+            storage.resize(static_cast<size_t>(m_desc.size), 0xDD);
+            return storage.data();
+        }
         void Unmap() override {}
+        bool CommitMappedWrite() override { return !failCommit; }
+        std::vector<uint8> storage;
+        bool failCommit = false;
 
     private:
         RHIBufferDesc m_desc;
@@ -330,20 +342,29 @@ namespace
             if (!m_timelineSubmissionEnabled || !signalFence)
                 return 0;
             const uint64 value = ++m_lastTimelineSubmissionValue;
-            signalFence->Signal(value);
+            if (deferTimelineSignals)
+                deferredFence = RHIFenceRef(signalFence);
+            else
+                signalFence->Signal(value);
             return value;
         }
         uint64 SubmitCommandContexts(std::span<RHICommandContext* const>, RHIFence*) override { return 0; }
         uint64 SubmitQueuePlan(const RHIQueueSubmissionPlan& plan,
-                               RHIFence*) override
+                               RHIFence* signalFence) override
         {
             lastSubmittedQueuePlan = plan;
+            queuePlanFence = RHIFenceRef(signalFence);
             return ++lastQueuePlanFenceValue;
         }
         RHISwapChainRef CreateSwapChain(const RHISwapChainDesc&) override { return {}; }
         RHIFenceRef CreateFence(uint64 initialValue = 0) override { return RHIFenceRef(new FakeFence(initialValue)); }
         void WaitForFence(RHIFence*, uint64) override {}
-        void WaitIdle() override {}
+        void WaitIdle() override
+        {
+            ++waitIdleCount;
+            if (textureObservedAtIdle)
+                textureReferencesAtIdle = textureObservedAtIdle->GetRefCount();
+        }
         void BeginFrame() override {}
         void EndFrame() override {}
         uint32 GetCurrentFrameIndex() const override { return 0; }
@@ -387,6 +408,9 @@ namespace
         }
 
         uint32 createTextureCount = 0;
+        uint32 waitIdleCount = 0;
+        RHITexture* textureObservedAtIdle = nullptr;
+        uint32 textureReferencesAtIdle = 0;
         uint32 createBufferCount = 0;
         uint32 createPlacedTextureCount = 0;
         uint32 createPlacedBufferCount = 0;
@@ -401,7 +425,10 @@ namespace
         uint32 bufferMemoryRequirementQueryCount = 0;
         mutable uint32 capabilityQueryCount = 0;
         RHIQueueSubmissionPlan lastSubmittedQueuePlan;
+        RHIFenceRef queuePlanFence;
         uint64 lastQueuePlanFenceValue = 0;
+        bool deferTimelineSignals = false;
+        RHIFenceRef deferredFence;
 
     private:
         RHICapabilities m_capabilities;
@@ -460,6 +487,55 @@ TEST(RenderGraphValidation, GraphCreation)
 {
     RenderGraph graph;
     // Just test construction/destruction
+}
+
+TEST(RenderGraphValidation, SetupTimingSeparatesPassCallsFromInclusiveFeatureCosts)
+{
+    struct Values {};
+    RenderGraph graph;
+    RenderSetupTiming profile;
+    profile.sourceFrameSequence = 42;
+    const auto add = [&]
+    {
+        graph.AddPass<Values>("SetupProbe", RenderGraphPassType::Graphics,
+            [](RenderGraphBuilder&, Values&)
+            {
+                const ScopedRHICreationTimer timer(RHICreationKind::Buffer, 1024);
+            },
+            [](const Values&, RenderGraphPassContext&) {});
+    };
+    add();
+    EXPECT_EQ(GetActiveRHICreationCounters(), nullptr);
+    {
+        RenderSetupRecorder recorder(profile);
+        const ScopedRenderSetupMeasurement feature("Opaque", RenderSetupScope::Feature);
+        for (int i = 0; i < 2; ++i)
+        {
+            add();
+        }
+        const ScopedRHICreationTimer texture(RHICreationKind::Texture);
+    }
+    add();
+    EXPECT_EQ(GetActiveRHICreationCounters(), nullptr);
+    ASSERT_TRUE(profile.complete);
+    ASSERT_EQ(profile.measurements.size(), 3u);
+    EXPECT_EQ(profile.sourceFrameSequence, 42u);
+    const auto buffer = static_cast<size_t>(RHICreationKind::Buffer);
+    const auto texture = static_cast<size_t>(RHICreationKind::Texture);
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const auto& event = profile.measurements[i];
+        EXPECT_EQ(event.name, "SetupProbe");
+        EXPECT_EQ(event.scope, RenderSetupScope::Pass);
+        EXPECT_EQ(event.creations.byKind[buffer].calls, 1u);
+        EXPECT_EQ(event.creations.byKind[buffer].requestedBytes, 1024u);
+        EXPECT_EQ(event.creations.byKind[texture].calls, 0u);
+    }
+    const auto& outer = profile.measurements.back();
+    EXPECT_EQ(outer.scope, RenderSetupScope::Feature);
+    EXPECT_EQ(outer.creations.byKind[buffer].calls, 2u);
+    EXPECT_EQ(outer.creations.byKind[texture].calls, 1u);
+    EXPECT_GE(outer.nanoseconds, profile.measurements[0].nanoseconds + profile.measurements[1].nanoseconds);
 }
 
 TEST(RenderGraphValidation, TextureResourceCreation)
@@ -853,6 +929,100 @@ TEST(RenderGraphValidation, PublicPlanIsOneShotAndFreezesDefinition)
     pool.Shutdown();
 }
 
+TEST(RenderGraphValidation, ConstantRangesHonorAlignmentAndRecordingLifetime)
+{
+    for (uint64 alignment : {0u, 64u, 256u, 512u})
+    {
+        SCOPED_TRACE(alignment);
+        FakeDevice device;
+        device.MutableCapabilities().constantBufferRangeAlignment = alignment;
+        constexpr uint64 NarrowRange = 16u * 1024u;
+        const bool narrowDevice = alignment == 64u;
+        device.MutableCapabilities().maxConstantBufferRange = narrowDevice ? NarrowRange : 65536u;
+        FakeCommandContext commands;
+        RHIBufferDesc desc;
+        desc.size = 1024;
+        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess;
+        FakeBuffer output(desc);
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        const auto imported = RenderGraphValidationAccess::ImportBuffer(graph, &output, RHIResourceState::Common);
+        struct Data { RGBufferHandle output; };
+        RGConstantRange first;
+        RGConstantRange second;
+        constexpr uint32 a = 0xF01D7832, b = 0x1212ABCD;
+        graph.AddPass<Data>("PackConstants", RenderGraphPassType::Graphics,
+            [&](RenderGraphBuilder& builder, Data& data)
+            {
+                data.output = builder.Write(imported, RHIResourceState::UnorderedAccess);
+            },
+            [&](const Data&, RenderGraphPassContext& context)
+            {
+                EXPECT_FALSE(context.UploadConstants(device, nullptr, sizeof(a), "Null"));
+                EXPECT_FALSE(context.UploadConstants(device, &a, 0, "Empty"));
+                EXPECT_FALSE(context.UploadConstants(device, &a, 65537, "TooLarge"));
+                first = context.UploadConstants(device, &a, sizeof(a), "First");
+                second = context.UploadConstants(device, &b, sizeof(b), "Second");
+                ASSERT_TRUE(first);
+                ASSERT_TRUE(second);
+                EXPECT_EQ(first.size, std::max<uint64>(alignment, 256u));
+                EXPECT_EQ(first.offset, 0u);
+                EXPECT_EQ(second.offset, alignment == 0 ? 0 : first.size);
+                EXPECT_EQ(first.buffer == second.buffer, alignment != 0);
+                EXPECT_EQ(device.createBufferCount, alignment == 0 ? 2u : 1u);
+                if (alignment)
+                {
+                    static_cast<FakeBuffer*>(first.buffer)->failCommit = true;
+                    EXPECT_FALSE(context.UploadConstants(device, &a, sizeof(a), "Failed"));
+                    const auto replacement = context.UploadConstants(device, &a, sizeof(a), "Replacement");
+                    ASSERT_TRUE(replacement);
+                    EXPECT_NE(first.buffer, replacement.buffer);
+                    EXPECT_EQ(replacement.offset, 0u);
+                    std::array<uint8, 65536> large{};
+                    if (narrowDevice)
+                    {
+                        EXPECT_FALSE(context.UploadConstants(device, large.data(), NarrowRange + 1u, "AboveLimit"));
+                        const auto exact = context.UploadConstants(device, large.data(), NarrowRange, "AtLimit");
+                        ASSERT_TRUE(exact);
+                        EXPECT_EQ(exact.buffer, replacement.buffer);
+                        EXPECT_EQ(exact.offset, replacement.size);
+                        EXPECT_EQ(exact.size, NarrowRange);
+                        return;
+                    }
+                    const auto overflow = context.UploadConstants(device, large.data(), large.size(), "NextPage");
+                    ASSERT_TRUE(overflow);
+                    EXPECT_NE(replacement.buffer, overflow.buffer);
+                    EXPECT_EQ(overflow.size, large.size());
+                }
+            });
+        ASSERT_EQ(graph.GetRecordedPassCount(), 1u);
+        EXPECT_EQ(graph.GetRecordedPassName(0), "PackConstants");
+        EXPECT_TRUE(graph.GetRecordedPassName(1).empty());
+        EXPECT_EQ(graph.GetRecordedPassName(0), graph.GetDiagnostics().passes.at(0).name);
+        graph.SetExportState(imported, RHIResourceState::ShaderResource);
+        RenderGraphValidationAccess::Compile(graph);
+        ASSERT_TRUE(graph.GetCompileStats().compileValid);
+        RenderGraphValidationAccess::Execute(graph, commands);
+        RenderGraphExecution execution = RenderGraphValidationAccess::TakeExecution(graph);
+        ASSERT_TRUE(execution);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(second);
+        RenderGraphValidationAccess::Reset(graph);
+        // The execution now owns the pages even after a graph reset.
+        const auto verify = [](const RGConstantRange& range, uint32 expected)
+        {
+            const auto& data = static_cast<const FakeBuffer*>(range.buffer)->storage;
+            ASSERT_GE(data.size(), range.offset + range.size);
+            EXPECT_EQ(std::memcmp(data.data() + range.offset, &expected, sizeof(expected)), 0);
+            EXPECT_TRUE(std::all_of(data.begin() + range.offset + sizeof(expected),
+                                    data.begin() + range.offset + range.size, [](uint8 value) { return value == 0; }));
+        };
+        verify(first, a);
+        verify(second, b);
+        EXPECT_TRUE(execution.AbortUnsubmitted());
+    }
+}
+
 TEST(RenderGraphValidation, ExecuteDiagnosticsRecordsGraphicsQueueTimeline)
 {
     RenderGraph graph;
@@ -893,6 +1063,11 @@ TEST(RenderGraphValidation, ExecuteDiagnosticsRecordsGraphicsQueueTimeline)
     EXPECT_TRUE(diagnostics.passes[0].executedLastRun);
     EXPECT_TRUE(diagnostics.passes[0].semanticExecutionSucceededLastRun);
     EXPECT_TRUE(diagnostics.passes[0].semanticExecutionDiagnostic.empty());
+    const auto outcomes = graph.GetPassOutcomes();
+    ASSERT_EQ(outcomes.size(), 1u);
+    EXPECT_TRUE(outcomes[0].executedLastRun);
+    EXPECT_TRUE(outcomes[0].semanticExecutionSucceededLastRun);
+    EXPECT_TRUE(outcomes[0].semanticExecutionDiagnostic.empty());
     EXPECT_EQ(diagnostics.passes[0].executionQueue, RenderGraph::DiagnosticExecutionQueue::Graphics);
     EXPECT_EQ(diagnostics.passes[0].executionSerial, 0u);
 
@@ -943,6 +1118,13 @@ TEST(RenderGraphValidation,
     EXPECT_FALSE(diagnostics.passes[0].semanticExecutionSucceededLastRun);
     EXPECT_EQ(diagnostics.passes[0].semanticExecutionDiagnostic,
               "required draw was not recorded");
+    const auto outcomes = graph.GetPassOutcomes();
+    ASSERT_EQ(outcomes.size(), diagnostics.passes.size());
+    EXPECT_EQ(outcomes.front().name, diagnostics.passes.front().name);
+    EXPECT_EQ(outcomes.front().culled, diagnostics.passes.front().culled);
+    EXPECT_TRUE(outcomes.front().executedLastRun);
+    EXPECT_FALSE(outcomes.front().semanticExecutionSucceededLastRun);
+    EXPECT_EQ(outcomes.front().semanticExecutionDiagnostic, "required draw was not recorded");
 
     const std::string json = graph.ExportDiagnosticsJson();
     EXPECT_NE(json.find("\"semanticExecutionSucceededLastRun\": false"),
@@ -1187,6 +1369,137 @@ TEST(RenderGraphValidation, DeviceLostLeaseNeverReturnsToFreePool)
     pool.Shutdown();
 }
 
+TEST(RenderGraphValidation, AgedTransientSlotsKeepExactCompletionOwnershipWithAndWithoutRetirementQueue)
+{
+    for (const bool useQueue : {false, true})
+    {
+        SCOPED_TRACE(useQueue);
+        FakeDevice device;
+        device.EnableTimelineRetirement();
+        device.deferTimelineSignals = true;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue queue;
+        if (useQueue)
+            ASSERT_TRUE(queue.Initialize(&tracker));
+        TransientResourcePool pool;
+        pool.Initialize(&device, &tracker, useQueue ? &queue : nullptr);
+        pool.BeginFrame();
+        const auto desc = RHITextureDesc::RenderTarget(64, 64, RHIFormat::RGBA16_FLOAT);
+        auto texture = pool.AcquireTextureLease(desc);
+        ASSERT_TRUE(texture);
+        RHITextureViewDesc viewDesc;
+        viewDesc.type = RHITextureViewType::ShaderResource;
+        viewDesc.format = desc.format;
+        viewDesc.subresourceRange = RHISubresourceRange::All();
+        RHITextureViewRef view = texture.GetOrCreateView(viewDesc);
+        ASSERT_TRUE(view);
+        RHIBufferDesc bufferDesc;
+        bufferDesc.size = 512;
+        bufferDesc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess;
+        auto buffer = pool.AcquireBufferLease(bufferDesc);
+        ASSERT_TRUE(buffer);
+        RHITextureRef observedTexture(texture.texture);
+        RHIBufferRef observedBuffer(buffer.buffer);
+        FakeCommandContext context;
+        const auto texturePoint = tracker.Submit(&context);
+        const auto bufferPoint = tracker.Submit(&context);
+        ASSERT_TRUE(device.deferredFence);
+        ASSERT_LT(texturePoint.value, bufferPoint.value);
+        GPUCompletionToken textureCompletion;
+        GPUCompletionToken bufferCompletion;
+        ASSERT_TRUE(InsertGPUCompletionPoint(textureCompletion, texturePoint));
+        ASSERT_TRUE(InsertGPUCompletionPoint(bufferCompletion, bufferPoint));
+        ASSERT_TRUE(texture.Commit(textureCompletion, MakeRHITextureAccessSnapshot(
+            RHIResourceState::ShaderResource, RHIShaderStage::Pixel,
+            GPUQueueDomain::Graphics, RHIContentValidity::Valid)));
+        ASSERT_TRUE(buffer.Commit(bufferCompletion, MakeRHIBufferAccessSnapshot(
+            RHIResourceState::ShaderResource, RHIShaderStage::Pixel,
+            GPUQueueDomain::Graphics, RHIContentValidity::Valid)));
+        pool.EndFrame();
+
+        const auto evict = [&pool]()
+        {
+            pool.BeginFrame();
+            pool.EvictUnused(3U);
+            pool.EndFrame();
+        };
+        for (uint32 frame = 0; frame < 5; ++frame)
+            evict();
+        EXPECT_EQ(tracker.Query(texturePoint), GPUCompletionStatus::Pending);
+        EXPECT_EQ(tracker.Query(bufferPoint), GPUCompletionStatus::Pending);
+        const uint32 retainedSlots = useQueue ? 0U : 1U;
+        EXPECT_EQ(pool.GetStats().texturePoolSize, retainedSlots);
+        EXPECT_EQ(pool.GetStats().textureViewCount, retainedSlots);
+        EXPECT_EQ(pool.GetStats().bufferPoolSize, retainedSlots);
+        EXPECT_EQ(pool.GetStats().inFlightTextureLeases, retainedSlots);
+        EXPECT_EQ(pool.GetStats().inFlightBufferLeases, retainedSlots);
+        if (useQueue)
+        {
+            EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Pending);
+            EXPECT_EQ(queue.GetDiagnostics().entryCount, 3U);
+        }
+        EXPECT_EQ(view->GetRefCount(), 2U);
+        EXPECT_EQ(observedTexture->GetRefCount(), 3U);
+        EXPECT_EQ(observedBuffer->GetRefCount(), 2U);
+
+        device.deferredFence->Signal(texturePoint.value);
+        evict();
+        if (useQueue)
+        {
+            EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Pending);
+            EXPECT_EQ(queue.GetDiagnostics().entryCount, 1U);
+        }
+        EXPECT_EQ(pool.GetStats().texturePoolSize, 0U);
+        EXPECT_EQ(pool.GetStats().textureViewCount, 0U);
+        EXPECT_EQ(pool.GetStats().inFlightTextureLeases, 0U);
+        EXPECT_EQ(view->GetRefCount(), 1U);
+        view.Reset();
+        EXPECT_EQ(observedTexture->GetRefCount(), 1U);
+        EXPECT_EQ(tracker.Query(bufferPoint), GPUCompletionStatus::Pending);
+        EXPECT_EQ(pool.GetStats().bufferPoolSize, retainedSlots);
+        EXPECT_EQ(observedBuffer->GetRefCount(), 2U);
+
+        device.deferredFence->Signal(bufferPoint.value);
+        evict();
+        if (useQueue)
+        {
+            EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
+            EXPECT_EQ(queue.GetDiagnostics().entryCount, 0U);
+        }
+        EXPECT_EQ(pool.GetStats().bufferPoolSize, 0U);
+        EXPECT_EQ(pool.GetStats().inFlightBufferLeases, 0U);
+        EXPECT_EQ(observedBuffer->GetRefCount(), 1U);
+        pool.Shutdown();
+        tracker.Shutdown();
+    }
+}
+
+TEST(RenderGraphValidation, TransientPoolShutdownWithoutQueueWaitsForPendingSubmission)
+{
+    FakeDevice device;
+    device.EnableTimelineRetirement();
+    device.deferTimelineSignals = true;
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    TransientResourcePool pool;
+    pool.Initialize(&device, &tracker);
+    pool.BeginFrame();
+    auto lease = pool.AcquireTextureLease(
+        RHITextureDesc::RenderTarget(64, 64, RHIFormat::RGBA16_FLOAT));
+    ASSERT_TRUE(lease);
+    FakeCommandContext context;
+    const auto point = tracker.Submit(&context);
+    GPUCompletionToken token;
+    ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
+    ASSERT_TRUE(lease.Commit(token, lease.accessSnapshot));
+    pool.EndFrame();
+    ASSERT_EQ(tracker.Query(point), GPUCompletionStatus::Pending);
+    pool.Shutdown();
+    EXPECT_EQ(tracker.Query(point), GPUCompletionStatus::Completed);
+    tracker.Shutdown();
+}
+
 TEST(RenderGraphValidation, TransientLeaseRequiresExactCompletionBeforeReuse)
 {
     FakeDevice device;
@@ -1208,6 +1521,7 @@ TEST(RenderGraphValidation, TransientLeaseRequiresExactCompletionBeforeReuse)
     ASSERT_TRUE(InsertGPUCompletionPoint(
         completion, {GPUQueueDomain::Graphics, 7u}));
     ASSERT_TRUE(first.CanCommit(completion));
+    RHITextureRef observed(first.texture);
     const RHITextureAccessSnapshot finalAccess =
         MakeRHITextureAccessSnapshot(
             RHIResourceState::ShaderResource,
@@ -1227,7 +1541,16 @@ TEST(RenderGraphValidation, TransientLeaseRequiresExactCompletionBeforeReuse)
     EXPECT_EQ(device.createTextureCount, 2u);
     EXPECT_TRUE(second.AbortUnsubmitted());
     pool.EndFrame();
+    EXPECT_EQ(device.waitIdleCount, 0u);
+    device.textureObservedAtIdle = observed.Get();
     pool.Shutdown();
+    EXPECT_EQ(device.waitIdleCount, 1u);
+    EXPECT_EQ(device.textureReferencesAtIdle, 2u);
+    EXPECT_EQ(observed->GetRefCount(), 1u);
+    device.textureObservedAtIdle = nullptr;
+    pool.Initialize(&device);
+    pool.Shutdown();
+    EXPECT_EQ(device.waitIdleCount, 1u);
 }
 
 TEST(RenderGraphValidation, RenderGraphExecutionAbortReturnsEveryLease)
@@ -1554,6 +1877,138 @@ TEST(RenderGraphValidation, FullExportAggregatesSubresourceContentValidity)
     RenderGraphValidationAccess::Execute(graph, ctx);
     EXPECT_EQ(graph.GetRealizedAccess(texture).uniformAccess.contentValidity,
               RHIContentValidity::Valid);
+}
+
+TEST(RenderGraphValidation, UnusedAndExportOnlyImportsRespectInitialSubresourceOverrides)
+{
+    FakeDevice device;
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+    auto desc = RHITextureDesc::RenderTarget(32, 32, RHIFormat::RGBA8_UNORM);
+    desc.mipLevels = 2;
+    auto initial = MakeRHITextureAccessSnapshot(RHIResourceState::ShaderResource, RHIShaderStage::Pixel);
+    const auto attachment = MakeRHIAccessSnapshot(
+        RHIResourceState::RenderTarget, RHIShaderStage::None,
+        GPUQueueDomain::Graphics, RHIContentValidity::Valid);
+    initial.subresourceOverrides.push_back({
+        RHISubresourceRange{1, 1, 0, 1, RHITextureAspect::Color}, attachment});
+    const auto unused = graph.ImportTexture(RHITextureRef(new FakeTexture(desc)), initial);
+    RHITextureRef backing(new FakeTexture(desc));
+    const auto exported = graph.ImportTexture(backing, initial);
+    graph.SetExportAccess(exported, initial.uniformAccess);
+    RenderGraphValidationAccess::Compile(graph);
+    ASSERT_TRUE(graph.GetCompileStats().compileValid);
+    FakeCommandContext commands;
+    RenderGraphValidationAccess::Execute(graph, commands);
+    EXPECT_EQ(initial, graph.GetRealizedAccess(unused));
+    const auto finalAccess = graph.GetRealizedAccess(exported);
+    EXPECT_EQ(initial.uniformAccess, finalAccess.uniformAccess);
+    EXPECT_TRUE(finalAccess.subresourceOverrides.empty());
+    ASSERT_EQ(1u, commands.textureBarriers.size());
+    const auto& barrier = commands.textureBarriers.front();
+    EXPECT_EQ(backing.Get(), barrier.texture);
+    EXPECT_EQ(1u, barrier.subresourceRange.baseMipLevel);
+    EXPECT_EQ(1u, barrier.subresourceRange.mipLevelCount);
+    EXPECT_EQ(attachment, barrier.accessBefore);
+    EXPECT_EQ(initial.uniformAccess, barrier.accessAfter);
+}
+
+TEST(RenderGraphValidation, SparseTextureOverridesSurviveRecompileAndMergeOnExport)
+{
+    FakeDevice device;
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+    auto desc = RHITextureDesc::RenderTarget(32, 32, RHIFormat::RGBA8_UNORM);
+    desc.mipLevels = 3;
+    const auto read = MakeRHIAccessSnapshot(
+        RHIResourceState::ShaderResource, RHIShaderStage::Pixel,
+        GPUQueueDomain::Graphics, RHIContentValidity::Valid);
+    const auto write = MakeRHIAccessSnapshot(
+        RHIResourceState::RenderTarget, RHIShaderStage::None,
+        GPUQueueDomain::Graphics, RHIContentValidity::Valid);
+    auto untouched = write;
+    untouched.contentValidity = RHIContentValidity::Invalid;
+    RHITextureAccessSnapshot initial;
+    initial.uniformAccess = read;
+    initial.subresourceOverrides.push_back({
+        RHISubresourceRange{2, 1, 0, 1, RHITextureAspect::Color}, untouched});
+    struct Data { RGTextureHandle output; };
+
+    for (bool exportAll : {false, true})
+    {
+        SCOPED_TRACE(exportAll);
+        const auto texture = graph.ImportTexture(RHITextureRef(new FakeTexture(desc)), initial);
+        ASSERT_TRUE(texture.IsValid());
+        graph.AddPass<Data>(
+            "WriteFirstMip", RenderGraphPassType::Graphics,
+            [texture, write](RenderGraphBuilder& builder, Data& data)
+            {
+                data.output = builder.Write(texture.Subresource(0), write);
+            },
+            [](const Data&, RHICommandContext&) {});
+        if (exportAll)
+            graph.SetExportAccess(texture, read);
+
+        // Compile twice from the original handoff. A stale mip 0 write would
+        // replace the required shader-read to attachment transition.
+        for (int i = 0; i < 2; ++i)
+        {
+            RenderGraphValidationAccess::Compile(graph);
+            ASSERT_TRUE(graph.GetCompileStats().compileValid);
+            EXPECT_EQ(initial, graph.GetRealizedAccess(texture));
+        }
+        FakeCommandContext commands;
+        RenderGraphValidationAccess::Execute(graph, commands);
+        ASSERT_FALSE(commands.textureBarriers.empty());
+        const auto& first = commands.textureBarriers.front();
+        EXPECT_EQ(0u, first.subresourceRange.baseMipLevel);
+        EXPECT_EQ(1u, first.subresourceRange.mipLevelCount);
+        EXPECT_EQ(read, first.accessBefore);
+        EXPECT_EQ(write, first.accessAfter);
+        const auto realized = graph.GetRealizedAccess(texture);
+        if (!exportAll)
+        {
+            EXPECT_EQ(read, realized.uniformAccess);
+            ASSERT_EQ(2u, realized.subresourceOverrides.size());
+            EXPECT_EQ(0u, realized.subresourceOverrides[0].range.baseMipLevel);
+            EXPECT_EQ(write, realized.subresourceOverrides[0].access);
+            EXPECT_EQ(2u, realized.subresourceOverrides[1].range.baseMipLevel);
+            EXPECT_EQ(untouched, realized.subresourceOverrides[1].access);
+        }
+        else
+        {
+            EXPECT_TRUE(realized.subresourceOverrides.empty());
+            EXPECT_EQ(read.layout, realized.uniformAccess.layout);
+            EXPECT_EQ(RHIContentValidity::Unknown, realized.uniformAccess.contentValidity);
+            EXPECT_TRUE(std::any_of(commands.textureBarriers.begin(), commands.textureBarriers.end(),
+                [&](const RHITextureBarrier& barrier)
+                {
+                    return barrier.subresourceRange.baseMipLevel == 2 &&
+                           barrier.accessBefore == untouched && barrier.accessAfter.layout == read.layout;
+                }));
+        }
+        RenderGraphValidationAccess::Reset(graph);
+    }
+
+    // A fresh definition using only whole-texture accesses must stay uniform.
+    const auto texture = graph.ImportTexture(RHITextureRef(new FakeTexture(desc)),
+        MakeRHITextureAccessSnapshot(RHIResourceState::ShaderResource, RHIShaderStage::Pixel));
+    graph.AddPass<Data>(
+        "WriteAllMips", RenderGraphPassType::Graphics,
+        [texture, write](RenderGraphBuilder& builder, Data& data)
+        {
+            data.output = builder.Write(texture, write);
+        },
+        [](const Data&, RHICommandContext&) {});
+    RenderGraphValidationAccess::Compile(graph);
+    ASSERT_TRUE(graph.GetCompileStats().compileValid);
+    FakeCommandContext commands;
+    RenderGraphValidationAccess::Execute(graph, commands);
+    ASSERT_EQ(1u, commands.textureBarriers.size());
+    EXPECT_EQ(RVX_ALL_MIPS, commands.textureBarriers.front().subresourceRange.mipLevelCount);
+    const auto realized = graph.GetRealizedAccess(texture);
+    EXPECT_EQ(write, realized.uniformAccess);
+    EXPECT_TRUE(realized.subresourceOverrides.empty());
 }
 
 TEST(RenderGraphValidation, BufferResourceCreation)
@@ -5615,6 +6070,88 @@ TEST(RenderGraphValidation,
 }
 
 TEST(RenderGraphValidation,
+     PooledComputeDiscardRejectsSameDescriptorFromGraphicsShaderRead)
+{
+    FakeDevice device;
+    device.EnableTimelineRetirement();
+    auto& capabilities = device.MutableCapabilities();
+    capabilities.supportsQueueSubmissionPlan = true;
+
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    TransientResourcePool pool;
+    pool.Initialize(&device, &tracker);
+    pool.BeginFrame();
+    RHITextureDesc desc = RHITextureDesc::RenderTarget(96, 64, RHIFormat::RGBA16_FLOAT);
+    desc.usage = desc.usage | RHITextureUsage::UnorderedAccess;
+    desc.debugName = "FroxelVolumetricOpaqueComposite";
+    TransientTextureLease priorComposite = pool.AcquireTextureLease(desc);
+    ASSERT_TRUE(priorComposite);
+    RHITexture* const exported = priorComposite.texture;
+    FakeCommandContext priorContext;
+    const GPUCompletionPoint point = tracker.Submit(&priorContext);
+    GPUCompletionToken completion;
+    ASSERT_TRUE(InsertGPUCompletionPoint(completion, point));
+    ASSERT_TRUE(priorComposite.Commit(completion, MakeRHITextureAccessSnapshot(
+        RHIResourceState::ShaderResource,
+        RHIShaderStage::Pixel,
+        GPUQueueDomain::Graphics,
+        RHIContentValidity::Valid)));
+    ASSERT_EQ(GPUCompletionStatus::Completed, tracker.Query(completion));
+
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+    RenderGraphValidationAccess::SetTransientResourcePool(graph, &pool);
+    desc.debugName = "DeferredReflectionGuide";
+    const RGTextureHandle guide = graph.CreateTexture(desc);
+    graph.AddPass<RGTextureHandle>(
+        "DeferredLightingWritesGuide",
+        RenderGraphPassType::Compute,
+        [guide](RenderGraphBuilder& builder, RGTextureHandle& output)
+        {
+            output = builder.Write(
+                guide, MakeRGAccessDesc(RHIResourceState::UnorderedAccess,
+                                        RHIShaderStage::Compute,
+                                        RHIDiscardIntent::Discard));
+        },
+        [](const RGTextureHandle&, RHICommandContext&) {});
+    graph.SetExportState(guide, RHIResourceState::Common);
+
+    RenderGraphCompileOptions options;
+    options.queuePolicy = RGQueuePolicy::PreferMultiQueue;
+    options.capabilities = capabilities;
+    options.hasCapabilitySnapshot = true;
+    options.canonicalizeTransientPoolAccess = true;
+    RenderGraphCompiler compiler;
+    ASSERT_TRUE(compiler.Compile(graph, options));
+    EXPECT_EQ(RenderGraph::QueueExecutionMode::MultiQueue, graph.GetQueueExecutionMode());
+
+    RenderGraph::RecordedQueueSubmission recorded;
+    ASSERT_TRUE(RenderGraphValidationAccess::RecordQueueSubmission(graph, recorded));
+    RHITexture* const realizedGuide = RenderGraphValidationAccess::GetTexture(graph, guide);
+    ASSERT_NE(nullptr, realizedGuide);
+    EXPECT_NE(exported, realizedGuide);
+    EXPECT_EQ(0u, pool.GetStats().textureHits);
+
+    // Rejecting the shader-readable texture on the Compute route leaves it
+    // available to a consumer whose first barrier honors its current state.
+    TransientTextureLease readable = pool.AcquireTextureLease(desc);
+    ASSERT_TRUE(readable);
+    EXPECT_EQ(exported, readable.texture);
+    EXPECT_EQ(RHIResourceState::ShaderResource,
+              ProjectRHIResourceState(readable.accessSnapshot.uniformAccess));
+    EXPECT_TRUE(readable.AbortUnsubmitted());
+
+    RenderGraphExecution execution =
+        RenderGraphValidationAccess::TakeExecution(graph, std::move(recorded));
+    ASSERT_TRUE(execution);
+    EXPECT_TRUE(execution.AbortUnsubmitted());
+    RenderGraphValidationAccess::Reset(graph);
+    pool.EndFrame();
+    pool.Shutdown();
+}
+
+TEST(RenderGraphValidation,
      CanonicalTransientPoolAccessReturnsCrossQueueGraphOwnedTextureAndBufferToGraphicsCommon)
 {
     FakeDevice device;
@@ -5851,6 +6388,130 @@ TEST(RenderGraphValidation,
     ASSERT_TRUE(reusedTexture.AbortUnsubmitted());
     ASSERT_TRUE(reusedBuffer.AbortUnsubmitted());
     pool.EndFrame();
+    pool.Shutdown();
+    tracker.Shutdown();
+}
+
+TEST(RenderGraphValidation,
+     ComputeDiscardHdrCompositeReusesCompletedCommonSlotsAndEvictsOldSrvExports)
+{
+    FakeDevice device;
+    device.EnableTimelineRetirement();
+    device.MutableCapabilities().supportsQueueSubmissionPlan = true;
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    TransientResourcePool pool;
+    pool.Initialize(&device, &tracker, nullptr, 2U);
+
+    RenderGraphCompileOptions options;
+    options.queuePolicy = RGQueuePolicy::PreferMultiQueue;
+    options.capabilities = device.MutableCapabilities();
+    options.hasCapabilitySnapshot = true;
+    options.canonicalizeTransientPoolAccess = true;
+    RenderGraphCompiler compiler;
+    const RHITextureDesc desc = RHITextureDesc::Texture2D(
+        2560, 1440, RHIFormat::RGBA16_FLOAT,
+        RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource |
+            RHITextureUsage::UnorderedAccess);
+    RHIBufferDesc sinkDesc;
+    sinkDesc.size = 256;
+    sinkDesc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess;
+    std::array<RHIBufferRef, 2> sinks{
+        device.CreateBuffer(sinkDesc), device.CreateBuffer(sinkDesc)};
+    std::array<RenderGraphExecution, 2> executions;
+    std::array<GPUCompletionPoint, 2> points{};
+    std::array<RHITexture*, 2> slots{};
+    struct Data
+    {
+        RGTextureHandle hdr;
+        RGBufferHandle sink;
+    };
+
+    // The first pair models old explicit SRV exports. Subsequent frames
+    // consume the HDR result in Graphics and return it to Graphics/Common.
+    for (uint32 frame = 0; frame < 10; ++frame)
+    {
+        SCOPED_TRACE(frame);
+        const uint32 slot = frame % 2;
+        if (frame >= 2)
+        {
+            ASSERT_TRUE(device.queuePlanFence);
+            device.queuePlanFence->Signal(points[slot].value);
+            ASSERT_EQ(tracker.Query(points[slot]), GPUCompletionStatus::Completed);
+            ASSERT_TRUE(executions[slot].Retire());
+        }
+        if (frame != 0)
+            ASSERT_EQ(tracker.Query(points[1 - slot]), GPUCompletionStatus::Pending);
+
+        pool.BeginFrame();
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        RenderGraphValidationAccess::SetTransientResourcePool(graph, &pool);
+        const RGTextureHandle hdr = graph.CreateTexture(desc);
+        const RGBufferHandle sink = RenderGraphValidationAccess::ImportBuffer(
+            graph, sinks[slot].Get(), RHIResourceState::Common);
+        graph.AddPass<Data>(
+            "ComputeDiscardHdr", RenderGraphPassType::Compute,
+            [hdr](RenderGraphBuilder& builder, Data& data)
+            {
+                data.hdr = builder.Write(hdr, MakeRGAccessDesc(
+                    RHIResourceState::UnorderedAccess, RHIShaderStage::Compute,
+                    RHIDiscardIntent::Discard));
+            },
+            [](const Data&, RHICommandContext&) {});
+        graph.AddPass<Data>(
+            "ConsumeHdr", RenderGraphPassType::Graphics,
+            [hdr, sink](RenderGraphBuilder& builder, Data& data)
+            {
+                data.hdr = builder.Read(hdr, RHIResourceState::ShaderResource,
+                                        RHIShaderStage::Pixel);
+                data.sink = builder.Write(sink, RHIResourceState::UnorderedAccess);
+            },
+            [](const Data&, RHICommandContext&) {});
+        const auto terminal = frame < 2 ? RHIResourceState::ShaderResource
+                                        : RHIResourceState::Common;
+        graph.SetExportState(hdr, terminal);
+        graph.SetExportState(sink, RHIResourceState::Common);
+        ASSERT_TRUE(compiler.Compile(graph, options));
+        ASSERT_EQ(graph.GetQueueExecutionMode(), RenderGraph::QueueExecutionMode::MultiQueue);
+        RenderGraph::RecordedQueueSubmission recorded;
+        ASSERT_TRUE(RenderGraphValidationAccess::RecordQueueSubmission(graph, recorded));
+        ASSERT_TRUE(ValidateRHIQueueSubmissionPlan(recorded.plan));
+        RHITexture* const physical = RenderGraphValidationAccess::GetTexture(graph, hdr);
+        ASSERT_NE(physical, nullptr);
+        const auto access = graph.GetRealizedAccess(hdr);
+        EXPECT_TRUE(access.subresourceOverrides.empty());
+        EXPECT_EQ(access.uniformAccess.domain, GPUQueueDomain::Graphics);
+        EXPECT_EQ(ProjectRHIResourceState(access.uniformAccess), terminal);
+        if (frame != 0)
+            EXPECT_NE(physical, slots[1 - slot]);
+        if (frame == 2 || frame == 3)
+            EXPECT_NE(physical, slots[slot]);
+        if (frame >= 4)
+            EXPECT_EQ(physical, slots[slot]);
+        slots[slot] = physical;
+
+        points[slot] = tracker.Submit(recorded.plan);
+        ASSERT_NE(points[slot].value, 0U);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, points[slot]));
+        executions[slot] = RenderGraphValidationAccess::TakeExecution(graph, std::move(recorded));
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::MarkAdopted(executions[slot]));
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::Commit(executions[slot], token));
+        pool.EvictUnused(3U);
+        pool.EndFrame();
+        EXPECT_EQ(device.createTextureCount, frame < 2 ? 2U : 4U);
+        EXPECT_EQ(pool.GetStats().textureMisses, frame == 0 || frame == 2 ? 1U : 0U);
+        if (frame >= 4)
+            EXPECT_EQ(pool.GetStats().texturePoolSize, 2U);
+    }
+
+    device.queuePlanFence->Signal(device.lastQueuePlanFenceValue);
+    for (uint32 slot = 0; slot < 2; ++slot)
+    {
+        ASSERT_EQ(tracker.Query(points[slot]), GPUCompletionStatus::Completed);
+        ASSERT_TRUE(executions[slot].Retire());
+    }
     pool.Shutdown();
     tracker.Shutdown();
 }

@@ -3,6 +3,7 @@
 #include "RHI/RHIRayTracing.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/RayTracingPipelines.h"
 #include "Render/RayTracing/RayTracingResourceBindings.h"
 #include "Render/RayTracing/RayTracingSceneManager.h"
 #include "Render/Renderer/ViewData.h"
@@ -231,6 +232,7 @@ namespace RVX
         RHIPipelineRef pipeline;
         RHIShaderTableRef shaderTable;
         RHIDescriptorSetLayoutRef setLayout;
+        RayTracingPipelineDependencies pipelineDependencies;
         RHIDescriptorSetRef descriptorSet;
         ResourceViewCache* viewCache = nullptr;
         IRHIDevice* descriptorDevice = nullptr;
@@ -488,7 +490,8 @@ namespace RVX
                 !retain(state.historyNormalWriteTexture) || !retain(state.shadowMaskTexture) ||
                 !retain(state.constantBuffer) || !retain(state.timingQueryPool) ||
                 !retain(state.timingReadbackBuffer) || !retain(state.pipeline) ||
-                !retain(state.shaderTable) || !retain(state.setLayout))
+                !retain(state.shaderTable) || !retain(state.setLayout) ||
+                !state.pipelineDependencies.RetainForSubmission(builder))
             {
                 return false;
             }
@@ -542,6 +545,7 @@ namespace RVX
         }
         m_device = nullptr;
         m_pipelineCache = nullptr;
+        m_rtPipelines = nullptr;
         m_viewCache = nullptr;
         m_resourceRegistry = nullptr;
         m_sceneManager = nullptr;
@@ -585,7 +589,7 @@ namespace RVX
         PollCompletedTimingSamples();
         state->historyOwner = m_historyOwner;
         state->viewCache = m_viewCache;
-        state->descriptorDevice = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+        state->descriptorDevice = m_rtPipelines ? m_rtPipelines->GetDevice() : nullptr;
         state->reverseZ = m_pipelineCache && m_pipelineCache->GetConfig().reverseZ;
         state->contextValid = context.MatchesTargetGraph(graph) &&
             execution.MatchesTargetGraph(graph) && execution.IsFrameIdentityValid() &&
@@ -642,7 +646,7 @@ namespace RVX
 
         if (!state->contextValid || !state->execution.view.depthTarget.IsValid() ||
             state->execution.view.viewportWidth == 0 || state->execution.view.viewportHeight == 0 ||
-            !m_device || !m_sceneManager || !m_pipelineCache || !m_viewCache)
+            !m_device || !m_sceneManager || !m_rtPipelines || !m_viewCache)
         {
             PublishFrameResults(state);
             return;
@@ -1011,9 +1015,10 @@ namespace RVX
                 data->shadowMaskTexture = owner.slots[write].mask;
                 data->historyDepthWriteTexture = owner.slots[write].depth;
                 data->historyNormalWriteTexture = owner.slots[write].normal;
-                data->pipeline = RHIPipelineRef(m_pipelineCache->GetRayTracedShadowPipeline());
-                data->shaderTable = RHIShaderTableRef(m_pipelineCache->GetRayTracedShadowShaderTable());
-                data->setLayout = RHIDescriptorSetLayoutRef(m_pipelineCache->GetRayTracedShadowSetLayout());
+                data->pipeline = RHIPipelineRef(m_rtPipelines->GetRayTracedShadowPipeline());
+                data->shaderTable = RHIShaderTableRef(m_rtPipelines->GetRayTracedShadowShaderTable());
+                data->setLayout = RHIDescriptorSetLayoutRef(m_rtPipelines->GetRayTracedShadowSetLayout());
+                data->pipelineDependencies = m_rtPipelines->GetDependencies(RayTracingPipelineKind::Shadow);
                 data->stats.gpuTimingSupported = data->timingQueryPool != nullptr;
                 data->stats.gpuTimingReadbackBufferAvailable = data->timingReadbackBuffer != nullptr;
                 data->stats.gpuTimingReadbackBufferCount =
@@ -1191,25 +1196,29 @@ namespace RVX
                 RHICommandContext& ctx = context.Commands();
                 ctx.SetPipeline(data->pipeline.Get());
                 ctx.SetDescriptorSet(0, data->descriptorSet.Get());
-                if (data->timingQueryPool)
-                {
-                    ctx.WriteTimestamp(data->timingQueryPool.Get(), data->stats.gpuTimingStartQueryIndex);
-                }
+                const bool timingStarted = data->timingQueryPool &&
+                    ctx.GetQueueType() == RHICommandQueueType::Graphics &&
+                    ctx.TryResetQueries(data->timingQueryPool.Get(),
+                        data->stats.gpuTimingStartQueryIndex,
+                        RVX_RAY_TRACED_SHADOW_TIMING_QUERY_COUNT_PER_FRAME) &&
+                    ctx.TryWriteTimestamp(data->timingQueryPool.Get(),
+                        data->stats.gpuTimingStartQueryIndex);
                 RHIDispatchRaysDesc dispatchDesc;
                 dispatchDesc.shaderTable = data->shaderTable.Get();
                 dispatchDesc.width = data->shadowMaskTexture->GetWidth();
                 dispatchDesc.height = data->shadowMaskTexture->GetHeight();
                 dispatchDesc.depth = 1;
                 ctx.DispatchRays(dispatchDesc);
-                if (data->timingQueryPool)
+                if (timingStarted &&
+                    ctx.TryWriteTimestamp(data->timingQueryPool.Get(), data->stats.gpuTimingEndQueryIndex))
                 {
-                    ctx.WriteTimestamp(data->timingQueryPool.Get(), data->stats.gpuTimingEndQueryIndex);
                     data->stats.gpuTimingQueriesRecorded = true;
-                    if (data->timingReadbackBuffer)
+                    if (data->timingReadbackBuffer &&
+                        ctx.TryResolveQueries(data->timingQueryPool.Get(),
+                            data->stats.gpuTimingStartQueryIndex,
+                            RVX_RAY_TRACED_SHADOW_TIMING_QUERY_COUNT_PER_FRAME,
+                            data->timingReadbackBuffer.Get(), 0))
                     {
-                        ctx.ResolveQueries(data->timingQueryPool.Get(), data->stats.gpuTimingStartQueryIndex,
-                                           RVX_RAY_TRACED_SHADOW_TIMING_QUERY_COUNT_PER_FRAME,
-                                           data->timingReadbackBuffer.Get(), 0);
                         data->stats.gpuTimingResolveRecorded = true;
                         data->reservation->timingResolveRecorded = true;
                         data->reservation->timingQueryPool = data->timingQueryPool;
@@ -1432,20 +1441,22 @@ namespace RVX
                 status == GPUCompletionStatus::CompatibilityWaitIdle;
             if (completionSatisfied &&
                 it->identity == owner.lastSubmittedIdentity &&
-                it->readbackBuffer && it->timestampFrequency != 0)
+                it->readbackBuffer && it->queryPool &&
+                it->queryPool->GetTimestampValidBits() > 0 && it->timestampFrequency != 0)
             {
                 if (void* mapped = it->readbackBuffer->Map())
                 {
                     uint64 timestamps[2]{};
                     std::memcpy(timestamps, mapped, sizeof(timestamps));
                     it->readbackBuffer->Unmap();
-                    if (timestamps[1] >= timestamps[0])
+                    const uint8 validBits = it->queryPool->GetTimestampValidBits();
+                    if (validBits < 64 || timestamps[1] >= timestamps[0])
                     {
                         m_lastSubmittedStats.gpuTimingResultAvailable = true;
                         m_lastSubmittedStats.gpuTimingStartTimestamp = timestamps[0];
                         m_lastSubmittedStats.gpuTimingEndTimestamp = timestamps[1];
                         m_lastSubmittedStats.gpuTimingElapsedTicks =
-                            timestamps[1] - timestamps[0];
+                            CalculateRHITimestampElapsedDelta(timestamps[0], timestamps[1], validBits);
                         m_lastSubmittedStats.gpuTimingElapsedMs = static_cast<float32>(
                             (static_cast<double>(m_lastSubmittedStats.gpuTimingElapsedTicks) * 1000.0) /
                             static_cast<double>(it->timestampFrequency));
@@ -1479,6 +1490,7 @@ namespace RVX
     void RayTracedShadowPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
     {
         m_pipelineCache = pipelineCache;
+        m_rtPipelines = pipelineCache ? pipelineCache->GetRayTracingPipelineProvider() : nullptr;
         m_viewCache = viewCache;
     }
 
@@ -1530,11 +1542,11 @@ namespace RVX
                 "Ray tracing alpha geometry buffer table exceeds the supported descriptor count";
             return false;
         }
-        if (!m_pipelineCache || !m_pipelineCache->IsInitialized() ||
+        if (!m_rtPipelines || !m_rtPipelines->IsReady() ||
             !m_viewCache || !m_viewCache->IsInitialized() ||
-            !m_pipelineCache->GetRayTracedShadowPipeline() ||
-            !m_pipelineCache->GetRayTracedShadowShaderTable() ||
-            !m_pipelineCache->GetRayTracedShadowSetLayout())
+            !m_rtPipelines->GetRayTracedShadowPipeline() ||
+            !m_rtPipelines->GetRayTracedShadowShaderTable() ||
+            !m_rtPipelines->GetRayTracedShadowSetLayout())
         {
             m_unsupportedReason = "Ray traced shadow pipeline resources are not available";
             return false;

@@ -7,13 +7,20 @@
 
 #include "Engine/Engine.h"
 #include "Render/RenderSubsystem.h"
+#include "Runtime/Window/WindowSubsystem.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <thread>
 
 namespace RVX
 {
+    namespace
+    {
+        constexpr std::chrono::milliseconds RVX_RENDER_PROGRESS_WINDOW{1};
+    }
+
     RuntimeFrameDriver::RuntimeFrameDriver(
         Engine& engine,
         RenderSubsystem& render) noexcept
@@ -23,6 +30,12 @@ namespace RVX
 
     RenderDiagnosticsSnapshot RuntimeFrameDriver::TickOnce(
         float32 deltaTime)
+    {
+        return TickOnce(deltaTime, nullptr);
+    }
+
+    RenderDiagnosticsSnapshot RuntimeFrameDriver::TickOnce(
+        float32 deltaTime, IFramePublicationGate* gate)
     {
         if (!std::isfinite(deltaTime) || deltaTime < 0.0f)
         {
@@ -38,7 +51,10 @@ namespace RVX
             return m_render.GetDiagnosticsSnapshot();
         }
 
-        m_engine.TickFixed(deltaTime, nextFixedElapsedTimeSeconds);
+        if (gate)
+            m_engine.TickFixed(deltaTime, nextFixedElapsedTimeSeconds, *gate);
+        else
+            m_engine.TickFixed(deltaTime, nextFixedElapsedTimeSeconds);
         m_fixedElapsedTimeSeconds = nextFixedElapsedTimeSeconds;
         std::this_thread::yield();
         return m_render.GetDiagnosticsSnapshot();
@@ -51,12 +67,30 @@ namespace RVX
 
     RenderDiagnosticsSnapshot RuntimeFrameDriver::PumpRenderProgressOnce()
     {
+        auto diagnostics = m_render.GetDiagnosticsSnapshot();
+        const uint64 pumpIteration = diagnostics.pumpIterationCount;
+        const RenderLifecycleState lifecycle = diagnostics.lifecycle;
         static_cast<void>(m_render.RequestCompletionPoll());
-        // Completion belongs to the dedicated Render owner. Sleeping for one
-        // bounded scheduling quantum preserves the value-only boundary and
-        // leaves publication open for later ECS removal snapshots.
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return m_render.GetDiagnosticsSnapshot();
+        const auto deadline = std::chrono::steady_clock::now() +
+                              RVX_RENDER_PROGRESS_WINDOW;
+        do
+        {
+            const auto publication = m_render.WaitForDiagnosticsChange(
+                diagnostics.publicationSequence, deadline);
+            if (publication == nullptr)
+            {
+                break;
+            }
+            diagnostics = *publication;
+            // An idle counter publication can arrive before the requested
+            // completion poll. Keep waiting for an owner iteration.
+            if (diagnostics.pumpIterationCount != pumpIteration ||
+                diagnostics.lifecycle != lifecycle)
+            {
+                break;
+            }
+        } while (std::chrono::steady_clock::now() < deadline);
+        return diagnostics;
     }
 
     RuntimeFrameWaitResult RuntimeFrameDriver::WaitFor(
@@ -64,14 +98,18 @@ namespace RVX
     {
         RuntimeFrameWaitResult result;
         result.diagnostics = m_render.GetDiagnosticsSnapshot();
-        if (HasReached(request, result.diagnostics))
+        if (const auto outcome =
+                ResolveWaitOutcome(request, result.diagnostics))
         {
-            result.code = RuntimeFrameWaitCode::Reached;
+            result.code = *outcome;
             return result;
         }
 
         const auto deadline =
             std::chrono::steady_clock::now() + request.timeout;
+        const WindowSubsystem* const window = request.requireExactPresentation
+            ? m_engine.GetSubsystem<WindowSubsystem>()
+            : nullptr;
         while (result.ticks < request.maxTicks)
         {
             if (m_engine.ShouldShutdown())
@@ -87,6 +125,43 @@ namespace RVX
 
             const EngineRenderRuntimeDiagnostics engineDiagnostics =
                 m_engine.GetRenderRuntimeDiagnostics();
+            if (window != nullptr &&
+                result.diagnostics.lastPublishedFrameSequence <
+                    request.minimumPublishedSequence &&
+                IsPublicationBlockedBySuspendedSurface(
+                    request, result.diagnostics, engineDiagnostics,
+                    window->CaptureRenderSurface()))
+            {
+                if (request.CanAwaitLoadingSurface() && window->GetWindow() != nullptr)
+                {
+                    // Poll native messages without advancing simulation, the
+                    // target sequence, or the fixed effect clock. A restored
+                    // drawable still has to publish and present the exact target.
+                    auto* native = window->GetWindow();
+                    native->PollEvents();
+                    if (native->ShouldClose())
+                    {
+                        result.code = RuntimeFrameWaitCode::EngineStopped;
+                        return result;
+                    }
+                    const auto retry = std::min(
+                        deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(16));
+                    const auto publication = m_render.WaitForDiagnosticsChange(
+                        result.diagnostics.publicationSequence, retry);
+                    if (publication)
+                    {
+                        result.diagnostics = *publication;
+                        if (const auto outcome = ResolveWaitOutcome(request, result.diagnostics))
+                        {
+                            result.code = *outcome;
+                            return result;
+                        }
+                    }
+                    continue;
+                }
+                result.code = RuntimeFrameWaitCode::SurfaceSuspended;
+                return result;
+            }
             switch (SelectTickAction(
                 request, result.diagnostics, engineDiagnostics))
             {
@@ -94,42 +169,39 @@ namespace RVX
                     result.diagnostics = TickOnce(request.deltaTime);
                     break;
                 case TickAction::Observe:
-                    result.diagnostics = m_render.GetDiagnosticsSnapshot();
                     break;
                 case TickAction::ProgressPoll:
-                    result.diagnostics = PumpRenderProgressOnce();
+                    static_cast<void>(m_render.RequestCompletionPoll());
                     break;
             }
             ++result.ticks;
-            if (HasReached(request, result.diagnostics))
+            if (const auto outcome =
+                    ResolveWaitOutcome(request, result.diagnostics))
             {
-                result.code = RuntimeFrameWaitCode::Reached;
-                return result;
-            }
-            if (request.captureRequestId != 0 &&
-                result.diagnostics.lastCapture.requestId ==
-                    request.captureRequestId &&
-                result.diagnostics.lastCapture.code !=
-                    RenderFrameCaptureResultCode::None &&
-                result.diagnostics.lastCapture.code !=
-                    RenderFrameCaptureResultCode::Completed)
-            {
-                result.code = RuntimeFrameWaitCode::CaptureFailed;
-                return result;
-            }
-            if (result.diagnostics.lifecycle ==
-                    RenderLifecycleState::Failed ||
-                (result.diagnostics.lastFailure.available &&
-                 result.diagnostics.lastFailure.runtime.resultClass >=
-                     RenderResultClass::FrameFatal))
-            {
-                result.code = RuntimeFrameWaitCode::RuntimeFailed;
+                result.code = *outcome;
                 return result;
             }
 
-            // Give the dedicated Render executor a bounded scheduling
-            // opportunity before the next wait iteration.
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // Spend one bounded scheduling window per tick. A publication
+            // can resolve this wait immediately, while idle diagnostics do
+            // not consume another tick or trigger another completion poll.
+            const auto progressDeadline = std::min(
+                deadline, std::chrono::steady_clock::now() + RVX_RENDER_PROGRESS_WINDOW);
+            do
+            {
+                const auto publication = m_render.WaitForDiagnosticsChange(
+                    result.diagnostics.publicationSequence, progressDeadline);
+                if (publication == nullptr)
+                {
+                    break;
+                }
+                result.diagnostics = *publication;
+                if (const auto outcome = ResolveWaitOutcome(request, result.diagnostics))
+                {
+                    result.code = *outcome;
+                    return result;
+                }
+            } while (std::chrono::steady_clock::now() < progressDeadline);
         }
 
         result.code = RuntimeFrameWaitCode::TickBudgetExceeded;
@@ -179,14 +251,77 @@ namespace RVX
             request.minimumSubmittedSequence == 0 ||
             diagnostics.lastSubmittedFrameSequence >=
                 request.minimumSubmittedSequence;
+        const uint64 target = request.minimumPresentedSequence;
+        const bool exactPresentation =
+            request.requireExactPresentation && target != 0;
         const bool presented =
-            request.minimumPresentedSequence == 0 ||
-            diagnostics.lastPresentedFrameSequence >=
-                request.minimumPresentedSequence;
+            target == 0 ||
+            (exactPresentation
+                 ? diagnostics.lastPresentedFrameSequence == target &&
+                       diagnostics.lastUnpresentedFrameSequence != target
+                 : diagnostics.lastPresentedFrameSequence >= target);
         const bool captured =
             request.captureRequestId == 0 ||
             (diagnostics.lastCapture.requestId == request.captureRequestId &&
-             diagnostics.lastCapture.IsComplete());
+             diagnostics.lastCapture.IsComplete() &&
+             (!exactPresentation ||
+              diagnostics.lastCapture.frameSequence == target));
         return published && submitted && presented && captured;
+    }
+
+    std::optional<RuntimeFrameWaitCode> RuntimeFrameDriver::ResolveWaitOutcome(
+        const RuntimeFrameWaitRequest& request,
+        const RenderDiagnosticsSnapshot& diagnostics) noexcept
+    {
+        if (HasReached(request, diagnostics))
+        {
+            return RuntimeFrameWaitCode::Reached;
+        }
+        const uint64 target = request.minimumPresentedSequence;
+        const bool exactPresentation =
+            request.requireExactPresentation && target != 0;
+        if (request.captureRequestId != 0 &&
+            diagnostics.lastCapture.requestId == request.captureRequestId &&
+            diagnostics.lastCapture.code != RenderFrameCaptureResultCode::None &&
+            (!diagnostics.lastCapture.IsComplete() ||
+             (exactPresentation &&
+              diagnostics.lastCapture.frameSequence != target)))
+        {
+            return RuntimeFrameWaitCode::CaptureFailed;
+        }
+        if (diagnostics.lifecycle == RenderLifecycleState::Failed ||
+            (diagnostics.lastFailure.available &&
+             diagnostics.lastFailure.runtime.resultClass >=
+                 RenderResultClass::FrameFatal))
+        {
+            return RuntimeFrameWaitCode::RuntimeFailed;
+        }
+        if (exactPresentation &&
+            diagnostics.lastUnpresentedFrameSequence == target)
+        {
+            return RuntimeFrameWaitCode::TargetPresentationSkipped;
+        }
+        if (exactPresentation && diagnostics.lastPresentedFrameSequence > target)
+        {
+            return RuntimeFrameWaitCode::TargetPresentationSuperseded;
+        }
+        return std::nullopt;
+    }
+
+    bool RuntimeFrameDriver::IsPublicationBlockedBySuspendedSurface(
+        const RuntimeFrameWaitRequest& request,
+        const RenderDiagnosticsSnapshot& diagnostics,
+        const EngineRenderRuntimeDiagnostics& engineDiagnostics,
+        const HAL::NativeSurfaceDesc& observedSurface) noexcept
+    {
+        const uint64 target = request.minimumPublishedSequence;
+        return request.requireExactPresentation && target != 0 &&
+               diagnostics.lastPublishedFrameSequence < target &&
+               (!engineDiagnostics.available ||
+                engineDiagnostics.requiredSceneFrameSequence < target) &&
+               diagnostics.surfaceGeneration != 0 &&
+               observedSurface.generation >= diagnostics.surfaceGeneration &&
+               observedSurface.platform != HAL::NativeSurfacePlatform::None &&
+               (observedSurface.width == 0 || observedSurface.height == 0);
     }
 } // namespace RVX

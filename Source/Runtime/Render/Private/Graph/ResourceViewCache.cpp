@@ -106,6 +106,7 @@ namespace RVX
         RenderRetirementQueue* retirementQueue = nullptr;
         uint32 currentFrame = 0;
         uint64 generation = 0;
+        uint64 submissionSerial = 0;
         std::unordered_map<TextureViewKey,
                            CachedTextureView,
                            TextureViewKeyHash> textureViews;
@@ -136,7 +137,8 @@ namespace RVX
         m_impl->submissionTracker = submissionTracker;
         m_impl->retirementQueue = retirementQueue;
         m_impl->currentFrame = 0;
-        m_impl->generation = 0;
+        // Never recycle a generation on a shutdown / initialize cycle.
+        ++m_impl->submissionSerial;
         m_impl->stats = {};
         RVX_CORE_DEBUG("ResourceViewCache: Initialized");
     }
@@ -164,12 +166,18 @@ namespace RVX
         return m_impl->generation;
     }
 
+    uint64 ResourceViewCache::GetSubmissionSerial() const noexcept
+    {
+        return m_impl->submissionSerial;
+    }
+
     void ResourceViewCache::NotifySubmission(
         const GPUCompletionToken& completion)
     {
         GPUCompletionToken normalized;
         RVX_ASSERT_MSG(MergeGPUCompletionToken(normalized, completion),
                        "Resource view cache received invalid completion token");
+        ++m_impl->submissionSerial;
         for (auto& [key, cached] : m_impl->textureViews)
         {
             static_cast<void>(key);

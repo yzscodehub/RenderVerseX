@@ -80,7 +80,7 @@ void SwapChainManager::Resize(uint32_t width, uint32_t height)
     m_lastDiagnostics.reason.clear();
 }
 
-void SwapChainManager::Present()
+RHIPresentResult SwapChainManager::Present()
 {
     m_lastDiagnostics.presentRequested = true;
     m_lastDiagnostics.hasDevice = m_device != nullptr;
@@ -91,12 +91,13 @@ void SwapChainManager::Present()
     {
         m_lastDiagnostics.initialized = false;
         m_lastDiagnostics.reason = "Swap chain present skipped because no swap chain is available";
-        return;
+        return RHIPresentResult::NotPresented;
     }
 
-    m_swapChain->Present();
+    const RHIPresentResult result = m_swapChain->Present();
     m_lastDiagnostics.initialized = true;
     m_lastDiagnostics.reason.clear();
+    return result;
 }
 
 } // namespace RVX

@@ -147,6 +147,23 @@ namespace
         }
     }
 
+    bool RenderResourceStatusTable::CanUseCommitted(RenderResourceHandle handle) const noexcept
+    {
+        if (!handle.IsValid() || handle.slot >= m_capacity)
+            return false;
+
+        // Generation, state and validity bits share one atomic word. Its load
+        // is the linearization point for this predicate. Never combine it with
+        // a separately loaded revision. Query retains the two-word lock.
+        PackedRenderResourceStatus status;
+        if (!Decode(m_words[handle.slot].load(std::memory_order_acquire), status) ||
+            status.generation != handle.generation)
+            return false;
+        return status.state == RenderResourcePublicState::GPUReady ||
+               status.state == RenderResourcePublicState::ReplacementQueued ||
+               status.state == RenderResourcePublicState::Replacing;
+    }
+
     RenderResourceStatus RenderResourceStatusTable::Query(
         RenderResourceHandle handle) const noexcept
     {

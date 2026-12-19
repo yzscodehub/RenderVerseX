@@ -1,11 +1,13 @@
 /** @file SampleRunner.cpp @brief Shared sample executable host. */
 
 #include "Samples/SampleRunner.h"
+#include "SampleTemporalCapture.h"
 
 #include "Core/Core.h"
 #include "Core/Diagnostics/Trace.h"
 #include "Core/Hash/SHA256.h"
 #include "Engine/Engine.h"
+#include "Engine/FramePublicationGate.h"
 #include "HAL/Input/KeyCodes.h"
 #include "Render/RenderSubsystem.h"
 #include "RenderContracts/RenderPipelineProfile.h"
@@ -27,7 +29,9 @@
 #include "Samples/SampleRegistry.h"
 #include "Samples/SampleRenderQualityDiagnostics.h"
 #include "Samples/SampleScreenshotWriter.h"
+#include "Samples/SampleShowcase.h"
 #include "Samples/SampleSurfaceQualification.h"
+#include "Samples/ShowcaseGpuPassReport.h"
 #include "World/World.h"
 
 #include <nlohmann/json.hpp>
@@ -38,6 +42,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -414,7 +419,7 @@ namespace
                  lane.directVisibilityCoverageCompared &&
                  lane.cullOutputsCompared && lane.indirectArgumentsCompared &&
                  (lane.capturedTier != "IndirectGrouped" ||
-                  lane.rasterPayloadCompared));
+                  (lane.rasterPayloadCompared && lane.tierOneRasterTranscriptCompared)));
         };
         const bool hasRequiredLane =
             diagnostics.gpuSceneDepthQualification.required ||
@@ -439,7 +444,8 @@ namespace
                  lane.indirectArgumentsCompared &&
                  lane.indirectArgumentsMatched &&
                  (lane.capturedTier != "IndirectGrouped" ||
-                  (lane.rasterPayloadCompared && lane.rasterPayloadMatched)));
+                  (lane.rasterPayloadCompared && lane.rasterPayloadMatched &&
+                   lane.tierOneRasterTranscriptCompared && lane.tierOneRasterTranscriptMatched)));
         };
         const bool hasRequiredLane =
             diagnostics.gpuSceneDepthQualification.required ||
@@ -573,6 +579,301 @@ namespace
                 return "unavailable";
             }
             return std::string(resolved);
+        }
+
+        constexpr uint64 BenchmarkWarmupFrames = 60;
+
+        // Advance simulation once, but hold its immutable candidate outside
+        // transport until the exact previous Present has been observed.
+        class PreviousPresentation final : public IFramePublicationGate
+        {
+        public:
+            PreviousPresentation(RuntimeFrameDriver& driver, const RuntimeFrameWaitRequest& request,
+                                 std::chrono::steady_clock::time_point deadline)
+                : m_driver(driver), m_request(request), m_deadline(deadline) {}
+
+            bool BeforePublish(uint64 candidate) noexcept override
+            {
+                if (called || m_request.advanceEngine || !m_request.pumpRenderProgressOnly ||
+                    !m_request.requireExactPresentation || m_request.captureRequestId ||
+                    !m_request.minimumPresentedSequence ||
+                    candidate - 1 != m_request.minimumPresentedSequence)
+                    return false;
+                called = true;
+                const auto start = std::chrono::steady_clock::now();
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(m_deadline - start);
+                if (remaining.count() <= 0)
+                    return false;
+                m_request.timeout = std::min(m_request.timeout, remaining);
+                try
+                {
+                    result = m_driver.WaitFor(m_request);
+                }
+                catch (...)
+                {
+                    return false;
+                }
+                waitNs = static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count());
+                return result.Reached() &&
+                    result.diagnostics.lastPublishedFrameSequence == m_request.minimumPresentedSequence &&
+                    result.diagnostics.lastSubmittedFrameSequence == m_request.minimumPresentedSequence;
+            }
+
+            RuntimeFrameWaitResult result;
+            uint64 waitNs = 0;
+            bool called = false;
+
+        private:
+            RuntimeFrameDriver& m_driver;
+            RuntimeFrameWaitRequest m_request;
+            std::chrono::steady_clock::time_point m_deadline;
+        };
+
+        struct PreparedTourTick
+        {
+            uint64 sequence = 0;
+            uint64 updateNs = 0;
+            uint64 activeTickNs = 0;
+            std::chrono::steady_clock::time_point begin{};
+        };
+
+        struct SampleBenchmarkFrame
+        {
+            bool preparedAhead = false;
+            uint64 tick = 0;
+            uint64 sequence = 0;
+            RenderCpuFramePhaseDurations cpu;
+            std::optional<RenderGpuFrameTimingSample> gpu;
+            bool gpuReadbackFailed = false;
+            uint64 presentIntervalNs = 0;
+            std::shared_ptr<const RenderSetupTiming> graphSetup;
+            uint32 visibleObjects = 0;
+            uint64 packetReferenceCount = 0;
+            std::optional<uint32> opaqueDraws;
+            std::string executedTier;
+            std::string selectedTier;
+            std::string tierFallbackReason;
+            uint32 directOpaqueDraws = 0;
+            uint32 indirectOpaqueBatches = 0;
+            uint32 indirectSourcePackets = 0;
+            DeferredDirectInstancingDiagnostics deferredInstancing{};
+            uint32 directionalShadowDraws = 0;
+            uint32 localShadowDraws = 0;
+            uint64 gpuSceneAllocationBytes = 0;
+            uint64 gpuSceneUploadBytes = 0;
+            uint64 deviceLocalBudgetBytes = 0;
+            uint64 deviceLocalUsageBytes = 0;
+            uint64 memoryQueryNanoseconds = 0;
+            bool memoryQuerySupported = false;
+            uint64 sampleUpdateNs = 0;
+            uint64 engineTickNs = 0;
+            uint64 frameWaitNs = 0;
+            uint64 extractionNs = 0;
+            uint64 hostToSampleNs = 0;
+        };
+
+        [[nodiscard]] nlohmann::json SerializeGraphSetup(const RenderSetupTiming& profile)
+        {
+            static constexpr std::array names{
+                "buffer", "texture", "textureView", "sampler", "descriptorSet",
+                "descriptorSetLayout", "pipelineLayout", "graphicsPipeline", "computePipeline", "shader"};
+            static_assert(names.size() == static_cast<size_t>(RHICreationKind::Count));
+            nlohmann::json events = nlohmann::json::array();
+            for (const RenderSetupMeasurement& event : profile.measurements)
+            {
+                auto creations = nlohmann::json::object();
+                for (size_t i = 0; i < names.size(); ++i)
+                {
+                    const auto& value = event.creations.byKind[i];
+                    if (value.calls != 0)
+                    {
+                        creations[names[i]] = {{"calls", value.calls}, {"ns", value.nanoseconds},
+                                               {"requestedBytes", value.requestedBytes}};
+                    }
+                }
+                const char* type = event.scope == RenderSetupScope::Phase ? "phase" :
+                    event.scope == RenderSetupScope::Feature ? "feature" :
+                    event.scope == RenderSetupScope::Record ? "record" : "pass";
+                events.push_back({{"scope", type}, {"name", event.name}, {"ns", event.nanoseconds},
+                                  {"create", std::move(creations)}});
+            }
+            nlohmann::json result{{"sequence", profile.sourceFrameSequence}, {"events", std::move(events)}};
+            if (profile.worker.front().available)
+            {
+                static constexpr std::array points{"apply", "prepare", "policy", "build", "record", "end"};
+                static_assert(points.size() == static_cast<size_t>(RenderSetupWorkerPoint::Count));
+                auto& worker = result["worker"];
+                worker["requested"] = profile.performanceClassSelected ? "performance" :
+                    profile.normalPriorityRequested ? "normal" : "default";
+                for (size_t i = 0; i < points.size(); ++i)
+                {
+                    const auto& position = profile.worker[i];
+                    worker["points"][points[i]] = {
+                        {"available", position.available}, {"threadCycles", position.threadCycles},
+                        {"group", position.processorGroup}, {"processor", position.processorNumber},
+                        {"priority", position.nativePriority}, {"efficiencyClass", position.efficiencyClass}};
+                }
+            }
+            return result;
+        }
+
+        void RecordBenchmarkGpuTiming(
+            std::vector<SampleBenchmarkFrame>& frames,
+            const std::shared_ptr<const RenderGpuFrameTimingSampleBatch>& recent)
+        {
+            if (!recent)
+            {
+                return;
+            }
+
+            for (uint32 index = 0; index < recent->failureCount; ++index)
+            {
+                const uint64 source = recent->failures[index].sourceFrameSequence;
+                const auto found = std::lower_bound(frames.begin(), frames.end(), source,
+                    [](const SampleBenchmarkFrame& value, uint64 sequence)
+                    { return value.sequence < sequence; });
+                if (found != frames.end() && found->sequence == source)
+                {
+                    found->gpuReadbackFailed = true;
+                    found->gpu.reset();
+                }
+            }
+            for (uint32 index = 0; index < recent->count; ++index)
+            {
+                const RenderGpuFrameTimingSample& sample = recent->samples[index];
+                const auto frame = std::lower_bound(
+                    frames.begin(), frames.end(), sample.sourceFrameSequence,
+                    [](const SampleBenchmarkFrame& value, uint64 sequence)
+                    {
+                        return value.sequence < sequence;
+                    });
+                if (frame != frames.end() &&
+                    frame->sequence == sample.sourceFrameSequence && !frame->gpu && !frame->gpuReadbackFailed)
+                {
+                    frame->gpu = sample;
+                }
+            }
+        }
+
+        [[nodiscard]] bool WriteBenchmarkFrameSeries(
+            const SampleRunnerCLIOptions& options,
+            uint64 surfaceGeneration,
+            const std::vector<SampleBenchmarkFrame>& frames)
+        {
+            nlohmann::json rows = nlohmann::json::array();
+            size_t gpuSampleCount = 0;
+            for (const SampleBenchmarkFrame& frame : frames)
+            {
+                const RenderCpuFramePhaseDurations& cpu = frame.cpu;
+                nlohmann::json gpuRow = nullptr;
+                if (frame.gpu)
+                {
+                    const RenderGpuFrameTimingSample& gpu = *frame.gpu;
+                    gpuRow = {
+                        {"terminalCriticalPathMs", gpu.terminalCriticalPathMilliseconds},
+                        {"completionValue", gpu.completionValue},
+                        {"startTimestamp", gpu.startTimestamp},
+                        {"endTimestamp", gpu.endTimestamp},
+                        {"elapsedTimestampTicks", gpu.elapsedTimestampTicks},
+                        {"timestampFrequency", gpu.timestampFrequency},
+                        {"timestampValidBits", gpu.timestampValidBits},
+                    };
+                    ++gpuSampleCount;
+                }
+                rows.push_back({
+                    {"tick", frame.tick},
+                    {"sourceFrameSequence", frame.sequence},
+                    {"cpuNs", {
+                        {"accepted", cpu.acceptedFrameTotal},
+                        {"visibility", cpu.visibilityAndDrawPlanning},
+                        {"prepare", cpu.renderPrepare},
+                        {"policy", cpu.policy},
+                        {"graphBuild", cpu.graphBuild},
+                        {"graphCompile", cpu.graphCompile},
+                        {"graphRecord", cpu.graphRealizeRecord},
+                        {"submit", cpu.frameEndSubmit},
+                        {"present", cpu.present},
+                    }},
+                    {"gpu", std::move(gpuRow)},
+                });
+                if (frame.preparedAhead)
+                    rows.back()["preparedAhead"] = true;
+                if (options.showcaseProfile != SampleShowcaseProfile::Legacy)
+                {
+                    rows.back()["presentIntervalNs"] = frame.presentIntervalNs;
+                    rows.back()["cpuNs"]["frameApply"] = cpu.frameApply;
+                    rows.back()["cpuNs"]["frameBeginAcquire"] = cpu.frameBeginAcquire;
+                    rows.back()["work"] = {
+                        {"visibleObjects", frame.visibleObjects},
+                        {"packetReferenceCount", frame.packetReferenceCount},
+                        {"packetReferenceBytes", frame.packetReferenceCount * sizeof(RenderDrawPacketReference)},
+                        {"opaqueDraws", frame.opaqueDraws ? nlohmann::json(*frame.opaqueDraws) : nlohmann::json(nullptr)},
+                        {"directionalShadowDraws", frame.directionalShadowDraws},
+                        {"localShadowDraws", frame.localShadowDraws},
+                        {"gpuSceneAllocationBytes", frame.gpuSceneAllocationBytes},
+                        {"gpuSceneUploadBytes", frame.gpuSceneUploadBytes},
+                    };
+                    rows.back()["submission"] = {
+                        {"selectedTier", frame.selectedTier},
+                        {"executedTier", frame.executedTier},
+                        {"tierFallbackReason", frame.tierFallbackReason},
+                        {"directOpaqueDraws", frame.directOpaqueDraws},
+                        {"indirectOpaqueBatches", frame.indirectOpaqueBatches},
+                        {"indirectSourcePackets", frame.indirectSourcePackets},
+                    };
+                    if (options.deferredDirectInstancing)
+                    {
+                        rows.back()["deferredInstancing"] = SerializeDeferredDirectWork(frame.deferredInstancing);
+                    }
+                    rows.back()["memoryQuerySupported"] = frame.memoryQuerySupported;
+                    if (frame.memoryQuerySupported && frame.sequence % 30u == 0u)
+                    {
+                        rows.back()["deviceLocalMemory"] = {
+                            {"budgetBytes", frame.deviceLocalBudgetBytes},
+                            {"usageBytes", frame.deviceLocalUsageBytes},
+                            {"queryNs", frame.memoryQueryNanoseconds},
+                        };
+                    }
+                    if (frame.graphSetup)
+                    {
+                        rows.back()["graphSetup"] = SerializeGraphSetup(*frame.graphSetup);
+                        rows.back()["hostNs"] = {
+                            {"sampleUpdate", frame.sampleUpdateNs}, {"engineTick", frame.engineTickNs},
+                            {"frameWait", frame.frameWaitNs}, {"toMeasurement", frame.hostToSampleNs},
+                            {"extractionWithinTick", frame.extractionNs},
+                        };
+                    }
+                }
+            }
+            nlohmann::json report{
+                {"schema", "RVX.SampleBenchmarkFrameSeries"},
+                {"schemaVersion", 1},
+                {"runId", ReadEnvironmentString("RVX_VALIDATION_RUN_ID")},
+                {"sample", options.sampleId},
+                {"view", options.viewBookmarkId},
+                {"renderPath", GetSampleRenderPathName(options.renderPath)},
+                {"surfaceGeneration", surfaceGeneration},
+                {"warmupFrames", BenchmarkWarmupFrames},
+                {"requestedMeasuredFrames", options.common.frames},
+                {"cpuSampleCount", frames.size()},
+                {"gpuSampleCount", gpuSampleCount},
+                {"rows", std::move(rows)},
+            };
+            if (options.showcaseProfile != SampleShowcaseProfile::Legacy)
+            {
+                report["showcaseProfile"] = GetSampleShowcaseProfileName(options.showcaseProfile);
+                report["presentIntervalClock"] = "render-steady-clock-present-return";
+            }
+            std::error_code fileError;
+            if (std::filesystem::exists(options.benchmarkFrameSeriesPath, fileError) || fileError)
+            {
+                return false;
+            }
+            std::ofstream output(options.benchmarkFrameSeriesPath, std::ios::binary);
+            output << report.dump(2) << '\n';
+            output.close();
+            return output.good();
         }
 
         [[nodiscard]] bool HasGPUSceneCullingQualificationComparison(
@@ -1272,6 +1573,7 @@ namespace
 
         bool RecordRuntimeAssessmentSnapshot(
             FrameworkAssessmentSession& session,
+            bool physicsRequested,
             const AssessmentCheckpoint& checkpoint,
             const SceneECS::SceneEcsRuntime* scene,
             const Resource::IResourceDiagnosticsView* resourceDiagnostics,
@@ -1382,7 +1684,29 @@ namespace
                     "Resource subsystem diagnostics view is unavailable.");
             }
 
-            if (runtimeServices != nullptr)
+            if (!physicsRequested)
+            {
+                // Omitted physics must be observed in a live World. A
+                // missing diagnostics service cannot satisfy the contract.
+                const auto observed = runtimeServices != nullptr
+                    ? runtimeServices->GetRuntimeDiagnostics()
+                    : WorldEcsRuntimeServicesDiagnostics{};
+                constexpr const char* Description =
+                    "The initialized World has no physics runtime or bodies.";
+                if (observed.available && observed.initialized && !observed.physicsInitialized &&
+                    observed.activePhysicsBodyCount == 0 && observed.physicsFixedStepSequence == 0)
+                {
+                    snapshot.metrics.push_back(MakeAssessmentMetric(
+                        "WORLD.PHYSICS_DISABLED", "boolean", Description, true));
+                }
+                else
+                {
+                    snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
+                        "WORLD.PHYSICS_DISABLED", "boolean", Description,
+                        "No live World diagnostic confirms the requested physics-free configuration."));
+                }
+            }
+            else if (runtimeServices != nullptr)
             {
                 const WorldEcsRuntimeServicesDiagnostics diagnostics =
                     runtimeServices->GetRuntimeDiagnostics();
@@ -1899,6 +2223,8 @@ namespace
                    << result.diagnostics.lastSubmittedFrameSequence
                    << ", presented="
                    << result.diagnostics.lastPresentedFrameSequence
+                   << ", lastUnpresented="
+                   << result.diagnostics.lastUnpresentedFrameSequence
                    << ", frameTransportUsage="
                    << result.diagnostics.frameTransport.currentUsage
                    << ", frameTransportHighWater="
@@ -1912,6 +2238,18 @@ namespace
                    << result.diagnostics.lastCapture.frameSequence
                    << ", captureBytes="
                    << result.diagnostics.lastCapture.bytes.size();
+            if (result.code == RuntimeFrameWaitCode::TargetPresentationSkipped)
+            {
+                stream << ", reason=target frame did not reach swap-chain presentation";
+            }
+            else if (result.code == RuntimeFrameWaitCode::TargetPresentationSuperseded)
+            {
+                stream << ", reason=a newer frame was presented before the exact wait completed";
+            }
+            else if (result.code == RuntimeFrameWaitCode::SurfaceSuspended)
+            {
+                stream << ", reason=native window framebuffer has zero extent before target publication";
+            }
             if (result.diagnostics.lastFailure.available)
             {
                 stream << ", failureCode="
@@ -1937,9 +2275,14 @@ namespace
                    argument == "--environment" ||
                    argument == "--environment-file" ||
                    argument == "--pipeline" ||
+                   argument == "--showcase-profile" ||
+                   argument == "--room-exposure-ev100" ||
+                   argument == "--room-gi-seed" ||
+                   argument == "--room-gi-view" ||
                    argument == "--view" ||
                    argument == "--fixed-delta" ||
                    argument == "--capture-tick" ||
+                   argument == "--capture-window" ||
                    argument == "--render-path" ||
                    argument == "--workload-scale" ||
                    argument == "--instancing" ||
@@ -1950,6 +2293,8 @@ namespace
                    argument == "--assessment-report" ||
                    argument == "--assessment-profile" ||
                    argument == "--assessment-baseline" ||
+                   argument == "--benchmark-frame-series" ||
+                   argument == "--showcase-gpu-pass-report" ||
                    argument == "--qualification-bundle" ||
                    argument == "--qualification-series" ||
                    argument == "--qualification-performance" ||
@@ -2479,9 +2824,17 @@ namespace
             sceneOptions.quality = options.common.quality;
             sceneOptions.qualityTier = options.qualityTier;
             sceneOptions.pipelineRecipe = options.pipelineRecipe;
+            sceneOptions.viewBookmarkId = options.viewBookmarkId;
+            sceneOptions.showcaseProfile = options.showcaseProfile;
+            sceneOptions.showcaseTour = options.showcaseTour;
             sceneOptions.fixedTimeNumerator = options.fixedTimeNumerator;
             sceneOptions.fixedTimeDenominator = options.fixedTimeDenominator;
             sceneOptions.deterministicSeed = options.deterministicSeed;
+            sceneOptions.roomGlobalIBL = options.roomGlobalIBL;
+            sceneOptions.roomGI = options.roomGI;
+            sceneOptions.roomGISsr = options.roomGISsr;
+            sceneOptions.roomGIView = options.roomGIView;
+            sceneOptions.roomExposureEV100 = options.roomExposureEV100;
             RenderPipelineRecipe validatedRecipe{};
             RenderQualityTier validatedQuality{};
             if (!TryMapSamplePipelineRecipe(
@@ -3461,14 +3814,50 @@ namespace
 
         SampleRenderDiagnostics MakeSampleRenderDiagnostics(
             const RenderDiagnosticsSnapshot& renderDiagnostics,
-            const Engine& engine)
+            const Engine& engine,
+            const EngineRenderRuntimeDiagnostics* presentedEngine = nullptr)
         {
             SampleRenderDiagnostics result;
-            const EngineRenderRuntimeDiagnostics engineDiagnostics =
-                engine.GetRenderRuntimeDiagnostics();
+            const EngineRenderRuntimeDiagnostics engineDiagnostics = presentedEngine
+                ? *presentedEngine : engine.GetRenderRuntimeDiagnostics();
             const RenderFrameFeatureDiagnostics& diagnostics =
                 renderDiagnostics.frameFeatures;
             result.available = diagnostics.available;
+            result.diffuseGIRequested = diagnostics.diffuseGIRequested;
+            result.diffuseGICompleted = diagnostics.diffuseGI.completed;
+            result.diffuseGIFrameSequence = diagnostics.diffuseGI.frameSequence;
+            result.diffuseGIRays = diagnostics.diffuseGI.rays;
+            result.diffuseGIInvalidSamples = diagnostics.diffuseGI.invalidSamples;
+            result.litReflectionRays = diagnostics.diffuseGI.reflectedRays;
+            const auto& reflection = diagnostics.reflection;
+            const auto& receipt = diagnostics.executionReceipt;
+            result.presentedRiverSurface =
+                HasSamplePresentedRiver(receipt, renderDiagnostics.lastPresentedFrameSequence);
+            if (diagnostics.available && receipt.presented && receipt.executionSucceeded && receipt.succeeded &&
+                diagnostics.frameSequence == receipt.frameIdentity.frameSequence &&
+                diagnostics.frameSequence == renderDiagnostics.lastPresentedFrameSequence &&
+                receipt.viewIdentity.role == ViewRole::Main && receipt.viewIdentity.subViewIndex == 0)
+            {
+                result.vegetationVelocityDraws = diagnostics.vegetationVelocityDraws;
+            }
+            result.presentedSSRTrace.frameSequence = reflection.frameSequence;
+            result.presentedSSRTrace.presented = reflection.available && receipt.presented &&
+                receipt.succeeded && receipt.executionSucceeded &&
+                receipt.viewIdentity.role == ViewRole::Main && receipt.viewIdentity.subViewIndex == 0 &&
+                receipt.frameIdentity.frameSequence == reflection.frameSequence &&
+                renderDiagnostics.lastPresentedFrameSequence == reflection.frameSequence;
+            result.presentedSSRTrace.graphExecutionFinalized = reflection.graphExecutionFinalized;
+            result.presentedSSRTrace.executed = reflection.executed;
+            result.presentedSSRTrace.hiZBuilt = reflection.hiZBuilt;
+            result.presentedSSRTrace.traceScheduled = reflection.screenSpaceTraceScheduled;
+            result.presentedSSRTrace.hiZMipCount = reflection.hiZMipCount;
+            result.presentedSSRTrace.hiZPassCount = reflection.hiZGraphPassCount;
+            result.presentedSSRTrace.tracePassCount = reflection.traceGraphPassCount;
+            result.presentedSSRTrace.resolvePassCount = reflection.resolveGraphPassCount;
+            result.diffuseGIHits = diagnostics.diffuseGI.hits;
+            result.diffuseGIHistoryFrameSequence = diagnostics.diffuseGI.historyFrameSequence;
+            result.diffuseGIHistorySampled = diagnostics.diffuseGI.historySampled;
+            result.diffuseGIHistoryCommitted = diagnostics.diffuseGI.historyCommitted;
             result.renderAttempted = diagnostics.renderAttempted;
             result.rendered = diagnostics.rendered;
             result.graphBuilt = diagnostics.graphBuilt;
@@ -3748,6 +4137,18 @@ namespace
             result.clusteredLightingActiveClusters =
                 diagnostics.clusteredLightingActiveClusters;
             result.textureIBLEnabled = diagnostics.textureIBLEnabled;
+            const auto& ibl = diagnostics.environmentIBL;
+            result.localIrradianceRequested = ibl.localIrradianceRequested;
+            result.localIrradianceReady = ibl.localIrradianceReady;
+            result.localIrradianceExecutedFrame = ibl.localIrradianceExecutedFrame;
+            if (diagnostics.available && receipt.presented && receipt.executionSucceeded &&
+                receipt.succeeded && receipt.lighting.iblExecutionReady &&
+                receipt.frameIdentity.frameSequence == diagnostics.frameSequence &&
+                diagnostics.frameSequence == renderDiagnostics.lastPresentedFrameSequence &&
+                receipt.viewIdentity.role == ViewRole::Main && receipt.viewIdentity.subViewIndex == 0)
+            {
+                result.localIrradiancePresentedFrame = ibl.localIrradiancePresentedFrame;
+            }
             result.directionalShadowAvailable =
                 diagnostics.directionalShadow.available;
             result.directionalShadowRequested =
@@ -3898,6 +4299,7 @@ namespace
                 diagnostics.instancing;
             result.instancingRequestedMode = GetRenderInstancingModeName(
                 instancing.requestedMode);
+            result.deferredInstancing = instancing.deferred;
             result.opaqueInstancingPlanAvailable =
                 instancing.opaquePlanAvailable;
             result.opaqueInstancingPreflightSucceeded =
@@ -4280,7 +4682,7 @@ namespace
                         gpuScene.tables[tableIndex].uploadWork);
             }
 
-            const RenderPolicyDiagnostics& policy = diagnostics.policy;
+            const RenderPolicyFrameSummary& policy = diagnostics.policy;
             result.renderPolicyRequestAvailable = policy.requestAvailable;
             result.renderPolicyPlanAvailable = policy.planAvailable;
             result.renderPolicyReportAvailable = policy.reportAvailable;
@@ -4323,20 +4725,9 @@ namespace
                     pass.materialTextureFlags;
                 result.opaqueMaterialFallbackTextureFlags =
                     pass.materialFallbackTextureFlags;
-                const RenderPassLaneExecutionReport* lanes[] = {
-                    &pass.gpuDrivenLane,
-                    &pass.directLane,
-                };
-                for (const RenderPassLaneExecutionReport* lane : lanes)
-                {
-                    if (lane->status == RenderExecutionStatus::Completed &&
-                        lane->executedCountsAvailable)
-                    {
-                        result.opaqueExecutedDrawCountAvailable = true;
-                        result.opaqueExecutedDrawCount +=
-                            lane->executedDrawCount;
-                    }
-                }
+                const auto count = pass.GetCompleteDrawCount();
+                result.opaqueExecutedDrawCountAvailable = count.has_value();
+                result.opaqueExecutedDrawCount = count.value_or(0);
                 break;
             }
             return result;
@@ -4485,6 +4876,10 @@ namespace
                               SampleRunnerCLIOptions& options,
                               std::string* outError)
     {
+        bool roomGIViewExplicit = false;
+        bool framesExplicit = false;
+        bool qualificationArgument = false;
+        bool roomOverride = false;
         std::vector<const char*> commonArguments;
         commonArguments.reserve(static_cast<size_t>(std::max(argc, 1)));
         commonArguments.push_back(argc > 0 && argv[0] ? argv[0]
@@ -4498,6 +4893,10 @@ namespace
                 options.listSamples = true;
                 continue;
             }
+            framesExplicit |= argument == "--frames";
+            roomOverride |= argument.starts_with("--room-");
+            qualificationArgument |= argument.starts_with("--lifetime-") ||
+                argument.starts_with("--qualification-");
             if (argument == "--wait-ready")
             {
                 options.waitReady = true;
@@ -4516,6 +4915,41 @@ namespace
             if (argument == "--quality")
             {
                 options.qualityExplicit = true;
+            }
+            if (argument == "--deferred-instancing")
+            {
+                if (options.deferredDirectInstancing)
+                {
+                    SetError(outError, "Select --deferred-instancing only once");
+                    return false;
+                }
+                options.deferredDirectInstancing = true;
+                continue;
+            }
+            if (argument == "--room-global-ibl")
+            {
+                if (options.roomGlobalIBL)
+                {
+                    SetError(outError, "Select --room-global-ibl only once");
+                    return false;
+                }
+                options.roomGlobalIBL = true;
+                continue;
+            }
+            if (argument == "--room-gi-ssr")
+            {
+                options.roomGISsr = true;
+                continue;
+            }
+            if (argument == "--room-gi")
+            {
+                options.roomGI = true;
+                continue;
+            }
+            if (argument == "--showcase-tour")
+            {
+                options.showcaseTour = true;
+                continue;
             }
             if (RequiresRunnerValue(argument))
             {
@@ -4572,6 +5006,64 @@ namespace
                     }
                     options.viewBookmarkExplicit = true;
                 }
+                else if (argument == "--showcase-profile")
+                {
+                    if (options.showcaseProfile != SampleShowcaseProfile::Legacy)
+                    {
+                        SetError(outError, "Select only one --showcase-profile");
+                        return false;
+                    }
+                    if (std::string_view(value) == "realtime")
+                    {
+                        options.showcaseProfile = SampleShowcaseProfile::Realtime;
+                    }
+                    else if (std::string_view(value) == "cinematic")
+                    {
+                        options.showcaseProfile = SampleShowcaseProfile::Cinematic;
+                    }
+                    else
+                    {
+                        SetError(outError, "--showcase-profile requires realtime or cinematic");
+                        return false;
+                    }
+                }
+                else if (argument == "--room-exposure-ev100")
+                {
+                    const std::string_view text(value);
+                    float32 exposure = 0.0f;
+                    const auto parsed = std::from_chars(text.data(), text.data()+text.size(), exposure);
+                    if (options.roomExposureEV100.has_value() || parsed.ec != std::errc{} ||
+                        parsed.ptr != text.data()+text.size() || !std::isfinite(exposure) ||
+                        exposure < -16.0f || exposure > 16.0f)
+                    {
+                        SetError(outError, "--room-exposure-ev100 requires one finite value in [-16,16]");
+                        return false;
+                    }
+                    options.roomExposureEV100 = exposure;
+                }
+                else if (argument == "--room-gi-seed")
+                {
+                    uint32 seed = 0;
+                    if (options.roomGISeed.has_value() ||
+                        !ParsePositiveRunnerUInt(value, seed))
+                    {
+                        SetError(outError, "--room-gi-seed requires one integer in [1,4294967295]");
+                        return false;
+                    }
+                    options.roomGISeed = seed;
+                }
+                else if (argument == "--room-gi-view")
+                {
+                    roomGIViewExplicit = true;
+                    const std::array<std::string_view,7> views{"beauty","raw","spatial","history","raster-diffuse","specular","residual"};
+                    const auto it=std::find(views.begin(),views.end(),std::string_view(value));
+                    if(it==views.end())
+                    {
+                        SetError(outError,"Unknown --room-gi-view");
+                        return false;
+                    }
+                    options.roomGIView=static_cast<RenderDiffuseGIDiagnosticView>(it-views.begin());
+                }
                 else if (argument == "--fixed-delta")
                 {
                     if (!ParsePositiveRunnerFloat64(
@@ -4583,6 +5075,16 @@ namespace
                         return false;
                     }
                     options.fixedDeltaExplicit = true;
+                }
+                else if (argument == "--capture-window")
+                {
+                    if (options.captureWindow != 1 ||
+                        !ParsePositiveRunnerUInt(value, options.captureWindow) ||
+                        options.captureWindow < 2 || options.captureWindow > 32)
+                    {
+                        SetError(outError, "--capture-window requires one integer in [2,32]");
+                        return false;
+                    }
                 }
                 else if (argument == "--capture-tick")
                 {
@@ -4596,6 +5098,24 @@ namespace
                         return false;
                     }
                     options.captureTickExplicit = true;
+                }
+                else if (argument == "--showcase-gpu-pass-report")
+                {
+                    if (!options.showcaseGpuPassReportPath.empty() || *value == '\0')
+                    {
+                        SetError(outError, "--showcase-gpu-pass-report requires a single output path");
+                        return false;
+                    }
+                    options.showcaseGpuPassReportPath = value;
+                }
+                else if (argument == "--benchmark-frame-series")
+                {
+                    options.benchmarkFrameSeriesPath = value;
+                    if (options.benchmarkFrameSeriesPath.empty())
+                    {
+                        SetError(outError, "--benchmark-frame-series requires an output path");
+                        return false;
+                    }
                 }
                 else if (argument == "--qualification-bundle")
                 {
@@ -4829,6 +5349,147 @@ namespace
             SetError(outError, "--sample must not be empty");
             return false;
         }
+        if (options.showcaseProfile != SampleShowcaseProfile::Legacy)
+        {
+            const bool livingRoom = options.sampleId == "authored-living-room";
+            if (!livingRoom && options.sampleId != "bistro-showcase" &&
+                options.sampleId != "roadside-station" && options.sampleId != "rainfall-gorge")
+            {
+                SetError(outError, "--showcase-profile is only available for the four showcase scenes");
+                return false;
+            }
+            if (!options.pipelineExplicit)
+            {
+                options.pipelineRecipe = SamplePipelineRecipe::DeferredQuality;
+            }
+            if (options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality &&
+                (options.showcaseProfile != SampleShowcaseProfile::Realtime ||
+                 options.pipelineRecipe != SamplePipelineRecipe::ForwardStandard))
+            {
+                SetError(outError, "Showcases use Deferred. Realtime also accepts Forward+");
+                return false;
+            }
+            if (livingRoom && options.showcaseProfile == SampleShowcaseProfile::Cinematic)
+            {
+                const RHIBackendType backend = options.common.backend;
+                if (backend != RHIBackendType::Auto && backend != RHIBackendType::DX12 &&
+                    backend != RHIBackendType::Vulkan)
+                {
+                    SetError(outError, "The Cinematic authored room requires DX12 or Vulkan ray tracing");
+                    return false;
+                }
+                options.roomGI = true;
+                if (options.showcaseTour)
+                {
+                    if (options.roomGIView != RenderDiffuseGIDiagnosticView::Beauty)
+                    {
+                        SetError(outError, "The Cinematic room tour requires the beauty view for GI and SSR");
+                        return false;
+                    }
+                    options.roomGISsr = true;
+                }
+                if (!options.roomExposureEV100.has_value())
+                {
+                    options.roomExposureEV100 = 1.0f;
+                }
+                if (!options.roomGISeed.has_value())
+                {
+                    options.roomGISeed = 2603u;
+                }
+            }
+            else if (livingRoom && options.roomGI)
+            {
+                SetError(outError, "The Realtime authored room uses raster lighting. Select Cinematic for RTGI");
+                return false;
+            }
+        }
+        if (options.deferredDirectInstancing &&
+            (options.showcaseProfile == SampleShowcaseProfile::Legacy ||
+             options.sampleId == "rainfall-gorge" ||
+             options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality ||
+             !options.renderPathExplicit || options.renderPath != SampleRenderPath::Direct ||
+             options.instancingMode != RenderInstancingMode::Auto || qualificationArgument))
+        {
+            SetError(outError, "--deferred-instancing requires a non-Nature showcase with a Deferred Direct path and auto instancing");
+            return false;
+        }
+        if (options.captureWindow > 1)
+        {
+            const auto& common = options.common;
+            if (options.showcaseProfile == SampleShowcaseProfile::Legacy ||
+                !common.smoke || !options.waitReady || !framesExplicit ||
+                !options.captureTickExplicit || common.frames != options.captureTick ||
+                options.captureWindow > options.captureTick || common.screenshotPath.empty() ||
+                common.width != 2560 || common.height != 1440)
+            {
+                SetError(outError, "--capture-window requires a 2560x1440 showcase profile with --smoke, "
+                                   "--wait-ready, --screenshot and matching --frames and --capture-tick "
+                                   "at least as large as the window");
+                return false;
+            }
+            if (qualificationArgument || options.HasLifetimeQualification() ||
+                options.assessmentProfile != SampleAssessmentProfile::Smoke ||
+                !options.benchmarkFrameSeriesPath.empty() || common.pixelProbeEnabled ||
+                common.gpuSceneCullingQualificationEnabled || common.directOpaqueRasterReadbackQualificationEnabled ||
+                common.exposureQualificationProbeEnabled || common.ambientOcclusionQualificationProbeEnabled ||
+                common.hiZReflectionQualificationProbeEnabled || common.toonOutlineQualificationProbeEnabled ||
+                common.translucencyQualificationProbeEnabled || options.roomGI ||
+                options.roomGISsr || options.roomGISeed.has_value() || roomGIViewExplicit)
+            {
+                SetError(outError, "--capture-window cannot run with qualification, benchmarks, probes or room GI");
+                return false;
+            }
+        }
+        if (options.roomGlobalIBL &&
+            (options.sampleId != "authored-living-room" ||
+             options.showcaseProfile != SampleShowcaseProfile::Realtime ||
+             options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality ||
+             (options.viewBookmarkExplicit && options.viewBookmarkId != "hero") ||
+             options.showcaseTour || options.deterministicCameraOrbit ||
+             options.common.ambientOcclusionQualificationProbeEnabled ||
+             options.roomGI || options.roomGISsr || options.roomGISeed.has_value() ||
+             roomGIViewExplicit))
+        {
+            SetError(outError, "--room-global-ibl requires the fixed authored-living-room hero view "
+                               "with --showcase-profile realtime, deferred lighting and no GI experiments");
+            return false;
+        }
+        if (options.showcaseTour &&
+            (options.showcaseProfile == SampleShowcaseProfile::Legacy ||
+             options.sampleId == "rainfall-gorge" ||
+             options.viewBookmarkId == "play" || options.viewBookmarkId == "walkthrough" ||
+             options.common.ambientOcclusionQualificationProbeEnabled))
+        {
+            SetError(outError, "--showcase-tour requires a static Bistro, Living Room or Northline bookmark and a showcase profile");
+            return false;
+        }
+        if (options.roomGI && (options.sampleId != "authored-living-room" ||
+            options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality))
+        {
+            SetError(outError,"--room-gi requires --sample authored-living-room --pipeline deferred");
+            return false;
+        }
+        if (options.roomExposureEV100.has_value() && options.sampleId != "authored-living-room")
+        {
+            SetError(outError,"--room-exposure-ev100 is only supported by authored-living-room");
+            return false;
+        }
+        if (options.roomGISsr &&
+            (!options.roomGI || options.roomGIView != RenderDiffuseGIDiagnosticView::Beauty))
+        {
+            SetError(outError, "--room-gi-ssr requires --room-gi and the beauty view");
+            return false;
+        }
+        if (options.roomGISeed.has_value() && !options.roomGI)
+        {
+            SetError(outError, "--room-gi-seed requires --room-gi");
+            return false;
+        }
+        if(options.roomGIView!=RenderDiffuseGIDiagnosticView::Beauty && !options.roomGI)
+        {
+            SetError(outError,"--room-gi-view requires --room-gi");
+            return false;
+        }
         if (!options.assetId.empty() && !options.modelPath.empty())
         {
             SetError(outError, "--asset and --model are mutually exclusive");
@@ -4886,6 +5547,26 @@ namespace
                 : 600u;
             }
         }
+        if (!options.benchmarkFrameSeriesPath.empty() &&
+            (options.assessmentProfile != SampleAssessmentProfile::Benchmark ||
+             !options.common.smoke || !options.viewBookmarkExplicit ||
+             !options.renderPathExplicit || options.renderPath == SampleRenderPath::Auto ||
+             options.common.frames > 10000u || options.HasLifetimeQualification() ||
+             !options.common.screenshotPath.empty() || options.common.pixelProbeEnabled ||
+             options.common.gpuSceneCullingQualificationEnabled ||
+             options.common.directOpaqueRasterReadbackQualificationEnabled ||
+             options.common.exposureQualificationProbeEnabled ||
+             options.common.ambientOcclusionQualificationProbeEnabled ||
+             options.common.hiZReflectionQualificationProbeEnabled ||
+             options.common.toonOutlineQualificationProbeEnabled ||
+             !options.qualificationBundlePath.empty() ||
+             !options.qualificationSeriesPath.empty() ||
+             !options.qualificationPerformancePath.empty()))
+        {
+            SetError(outError,
+                     "--benchmark-frame-series requires benchmark assessment, --smoke, an explicit --view and Direct or GPU-Driven, at most 10000 measured frames, and no capture or lifetime qualification");
+            return false;
+        }
         if (!options.qualificationBundlePath.empty())
         {
             if (options.sampleId != "render-quality-lab")
@@ -4917,6 +5598,76 @@ namespace
             SetError(outError,
                      "--qualification-bundle and --qualification-series are mutually exclusive");
             return false;
+        }
+        if (!options.showcaseGpuPassReportPath.empty())
+        {
+            const auto& common = options.common;
+            if (options.showcaseGpuPassReportPath.filename() != "gpu-passes.json" ||
+                options.showcaseProfile == SampleShowcaseProfile::Legacy ||
+                options.showcaseTour || options.deterministicCameraOrbit ||
+                options.viewBookmarkId == "play" || options.viewBookmarkId == "walkthrough" ||
+                options.deferredDirectInstancing || options.instancingMode != RenderInstancingMode::Auto ||
+                options.roomGlobalIBL || !options.viewBookmarkExplicit ||
+                !options.captureTickExplicit || !options.renderPathExplicit ||
+                options.renderPath == SampleRenderPath::Auto ||
+                (options.sampleId == "rainfall-gorge" && options.renderPath != SampleRenderPath::Direct) ||
+                (common.backend != RHIBackendType::DX12 && common.backend != RHIBackendType::Vulkan) ||
+                !common.smoke || common.width != 2560 || common.height != 1440 ||
+                (framesExplicit && common.frames != options.captureTick) ||
+                (options.readyMaxFramesExplicit && options.readyMaxFrames < 512U))
+            {
+                SetError(outError, "--showcase-gpu-pass-report requires gpu-passes.json, an explicit showcase "
+                    "profile, DX12 or Vulkan, fixed view, capture tick, Direct or GPU Driven, 2560x1440 "
+                    "and --smoke. Rainfall Gorge requires Direct.");
+                return false;
+            }
+            const auto overlapsTimingReport = [&](const std::filesystem::path& other)
+            {
+                if (other.empty())
+                    return false;
+                std::error_code ec;
+                const auto canonical = [&](const std::filesystem::path& path)
+                {
+                    const auto fullPath = std::filesystem::absolute(path, ec);
+                    return ec ? fullPath : std::filesystem::weakly_canonical(fullPath, ec);
+                };
+                const auto requested = canonical(options.showcaseGpuPassReportPath);
+                if (ec)
+                    return true;
+                const auto candidate = canonical(other);
+                if (ec)
+                    return true;
+#if defined(_WIN32)
+                return _wcsicmp(requested.c_str(), candidate.c_str()) == 0;
+#else
+                return requested == candidate;
+#endif
+            };
+            if (qualificationArgument || roomOverride || options.roomGISsr ||
+                options.roomGIView != RenderDiffuseGIDiagnosticView::Beauty ||
+                !options.assetId.empty() || !options.modelPath.empty() ||
+                !options.environmentId.empty() || !options.environmentPath.empty() ||
+                options.HasLifetimeQualification() || options.HasFrameworkAssessment() || !options.benchmarkFrameSeriesPath.empty() ||
+                options.assessmentProfile != SampleAssessmentProfile::Smoke ||
+                !common.screenshotPath.empty() || common.pixelProbeEnabled ||
+                common.gpuSceneCullingQualificationEnabled || common.directOpaqueRasterReadbackQualificationEnabled ||
+                common.exposureQualificationProbeEnabled || common.ambientOcclusionQualificationProbeEnabled ||
+                common.hiZReflectionQualificationProbeEnabled || common.toonOutlineQualificationProbeEnabled ||
+                common.translucencyQualificationProbeEnabled ||
+                overlapsTimingReport(common.reportPath) || overlapsTimingReport(options.startupReportPath))
+            {
+                SetError(outError, "Showcase GPU pass diagnostics require a dedicated run without captures, "
+                    "qualification, benchmarks or shared report files");
+                return false;
+            }
+            options.qualificationPerformanceOsBuild = ResolveHostOperatingSystemBuild();
+            if (options.qualificationPerformanceOsBuild.empty())
+            {
+                SetError(outError, "Showcase GPU pass diagnostics require a trusted OS build identity");
+                return false;
+            }
+            options.waitReady = true;
+            options.readyMaxFrames = std::max<uint32>(options.readyMaxFrames, 512U);
         }
         if (!options.qualificationPerformanceBaselineIdentity.empty() &&
             options.qualificationPerformancePath.empty())
@@ -5040,11 +5791,11 @@ namespace
         }
         if (options.captureTickExplicit &&
             options.common.screenshotPath.empty() &&
-            options.qualificationPerformancePath.empty() &&
+            !options.HasPerformanceSession() &&
             options.qualificationSeriesPath.empty())
         {
             SetError(outError,
-                     "--capture-tick requires --screenshot or --qualification-performance");
+                     "--capture-tick requires --screenshot or a performance report");
             return false;
         }
         if (options.captureTickExplicit)
@@ -5097,12 +5848,22 @@ namespace
             << "  --runtime-only-composition\n"
             << "  --cooked-shader-root <directory>\n"
             << "  --pipeline <forward-plus|deferred|hybrid-rt>\n"
+            << "  --showcase-profile <realtime|cinematic> (optional scene presentation settings)\n"
+            << "  --showcase-tour (fixed-time camera movement from the chosen static bookmark)\n"
+            << "  --room-global-ibl (fixed authored-living-room hero, realtime deferred, global IBL only)\n"
+            << "  --room-gi (required ray-traced diffuse GI for the deferred authored room)\n"
+            << "  --room-gi-ssr (use screen-space reflections for the deferred room GI beauty view)\n"
+            << "  --room-gi-seed <1..4294967295> (override the authored-room experiment seed)\n"
+            << "  --room-exposure-ev100 <-16..16> (authored-room photographic exposure)\n"
+            << "  --room-gi-view <beauty|raw|spatial|history|raster-diffuse|specular|residual>\n"
             << "  --view <bookmark-id>\n"
             << "  --fixed-delta <seconds>\n"
             << "  --capture-tick <positive-tick>\n"
+            << "  --capture-window <2..32> (consecutive QHD showcase screenshots ending at --capture-tick)\n"
             << "  --render-path <auto|direct|gpu-driven>\n"
             << "  --workload-scale <pr|nightly|qualification>\n"
             << "  --instancing <disabled|auto>\n"
+            << "  --deferred-instancing  Test rigid Direct instancing in Deferred geometry\n"
             << "  --wait-ready\n"
             << "  --ready-timeout-ms <milliseconds>\n"
             << "  --ready-max-frames <count>\n"
@@ -5112,8 +5873,10 @@ namespace
             << "  --assessment-report <path.json>\n"
             << "  --assessment-profile <smoke|qualification|benchmark>\n"
             << "  --assessment-baseline <path.json>\n"
+            << "  --benchmark-frame-series <path.json> (60 warmup frames, then --frames measured frames)\n"
             << "  --qualification-bundle <path.json>\n"
             << "  --qualification-series <path/series.json>\n"
+            << "  --showcase-gpu-pass-report <path/gpu-passes.json> (diagnostic Graphics-only pass timings)\n"
             << "  --qualification-performance <path/performance.json>\n"
             << "  --qualification-performance-baseline <opaque-id>\n"
             << "  --lifetime-warmup-frames <count>\n"
@@ -5256,6 +6019,15 @@ namespace
                 return false;
             }
         }
+        if (!options.showcaseGpuPassReportPath.empty() &&
+            (options.showcaseProfile == SampleShowcaseProfile::Legacy ||
+             options.sampleId != manifest.id ||
+             (options.qualityTier != SampleQualityTier::Default &&
+              options.qualityTier != SampleQualityTier::High)))
+        {
+            SetError(&outError, "GPU pass diagnostics require the selected High showcase manifest");
+            return false;
+        }
         if (!options.qualificationPerformancePath.empty() &&
             options.sampleId != "render-quality-lab")
         {
@@ -5272,7 +6044,7 @@ namespace
             return false;
         }
 
-        if (!options.pipelineExplicit)
+        if (!options.pipelineExplicit && options.showcaseProfile == SampleShowcaseProfile::Legacy)
         {
             options.pipelineRecipe = manifest.defaultRecipe;
         }
@@ -5300,7 +6072,8 @@ namespace
 
         options.fixedTimeNumerator = manifest.fixedTime.numerator;
         options.fixedTimeDenominator = manifest.fixedTime.denominator;
-        options.deterministicSeed = manifest.fixedTime.deterministicSeed;
+        options.deterministicSeed =
+            options.roomGISeed.value_or(manifest.fixedTime.deterministicSeed);
         const float64 manifestDelta =
             static_cast<float64>(manifest.fixedTime.numerator) /
             static_cast<float64>(manifest.fixedTime.denominator);
@@ -5324,11 +6097,11 @@ namespace
             options.common.pixelProbeEnabled ||
             !options.qualificationBundlePath.empty() ||
             !options.qualificationSeriesPath.empty() ||
-            !options.qualificationPerformancePath.empty();
+            options.HasPerformanceSession();
         options.deterministicContractActive =
             manifest.deterministicQualification || captureEvidenceRequested ||
             options.fixedDeltaExplicit || options.viewBookmarkExplicit ||
-            options.captureTickExplicit;
+            options.captureTickExplicit || options.showcaseTour || options.roomGlobalIBL;
 
         const auto findBookmark = [&manifest](std::string_view id)
         {
@@ -5360,7 +6133,12 @@ namespace
                     "The deterministic Sample contract has no camera bookmark";
                 return false;
             }
-            options.viewBookmarkId = manifest.cameraBookmarks.front().id;
+            if (options.roomGlobalIBL && findBookmark("hero") == manifest.cameraBookmarks.end())
+            {
+                outError = "The global IBL comparison requires the authored hero camera";
+                return false;
+            }
+            options.viewBookmarkId = options.roomGlobalIBL ? "hero" : manifest.cameraBookmarks.front().id;
             options.viewBookmarkResolved = true;
         }
 
@@ -5616,6 +6394,12 @@ namespace
             }
             return 0;
         }
+        SampleTemporalCapture temporalCapture;
+        if (!temporalCapture.Prepare(options, error))
+        {
+            std::cerr << error << "\n";
+            return 2;
+        }
         if (m_composition == nullptr)
         {
             std::cerr << "Sample host composition was not injected\n";
@@ -5649,6 +6433,9 @@ namespace
                 "sampleId='" + options.sampleId + "'"));
             return 2;
         }
+        // Resolve before fingerprinting the configuration and before Setup.
+        // Auto must not overwrite a sample's required deformation bindings.
+        options.instancingMode = options.ResolveInstancingMode(*registeredInfo);
         if (!ResolveManifestContract(*manifest, options, error))
         {
             std::cerr << error << "\n";
@@ -5680,6 +6467,16 @@ namespace
                 return 2;
             }
             selectedBookmark = &*bookmark;
+        }
+        const SampleShowcaseDefinition* showcaseTour = nullptr;
+        if (options.showcaseTour)
+        {
+            showcaseTour = FindSampleShowcaseDefinition(options.sampleId, error);
+            if (showcaseTour == nullptr)
+            {
+                std::cerr << error << "\n";
+                return 2;
+            }
         }
         const float32 sampleDeltaTime =
             static_cast<float32>(options.fixedDeltaSeconds);
@@ -5853,6 +6650,64 @@ namespace
         engineConfig.windowHeight = options.common.height;
         engineConfig.enableJobSystem = false;
         engineConfig.startupTraceContext = startupTraceContext;
+        const bool benchmarkSeriesEnabled =
+            !options.benchmarkFrameSeriesPath.empty();
+        engineConfig.renderRuntime.retainGpuFrameTimingSamples =
+            benchmarkSeriesEnabled;
+        // Interactive tours use the same bounded preparation as an explicit
+        // throughput run. Ordinary captures and serial benchmarks stay exact.
+        const auto resolvedBackend = options.common.backend == RHIBackendType::Auto
+            ? SelectBestBackend() : options.common.backend;
+        const bool realtimeBistroDX12 = options.sampleId == "bistro-showcase" &&
+            options.showcaseProfile == SampleShowcaseProfile::Realtime &&
+            resolvedBackend == RHIBackendType::DX12;
+        const bool continuousTour = options.showcaseTour && realtimeBistroDX12 &&
+            options.renderPath == SampleRenderPath::Direct &&
+            !options.HasLifetimeQualification() && !options.HasPerformanceSession();
+        const bool playback = continuousTour && !options.common.frames &&
+            !options.captureTickResolved && !options.common.smoke;
+        const bool prepareTourAhead = continuousTour &&
+            ReadEnvironmentString("RVX_SHOWCASE_PREPARE_AHEAD") == "1" &&
+            (benchmarkSeriesEnabled || (options.captureWindow > 1 && options.captureTickResolved));
+        const bool captureGraphSetup = benchmarkSeriesEnabled &&
+            options.showcaseProfile != SampleShowcaseProfile::Legacy &&
+            ReadEnvironmentString("RVX_SHOWCASE_SETUP_TIMING") == "1";
+        engineConfig.renderRuntime.captureGraphSetupTiming = captureGraphSetup;
+#if defined(_WIN32)
+        // The Realtime DX12 showcase waits on the dedicated renderer every
+        // frame. Use the same normal scheduling class for captures and play.
+        engineConfig.renderRuntime.preferNormalWorkerPriority = realtimeBistroDX12 ||
+            (options.showcaseProfile == SampleShowcaseProfile::Realtime &&
+             options.common.backend == RHIBackendType::DX12);
+        // Preserve normal OS placement unless the dedicated renderer repeatedly
+        // misses the Realtime CPU budget while sampled on lower-class cores.
+        if (realtimeBistroDX12)
+            engineConfig.renderRuntime.performanceCoreBudgetNanoseconds = 16'670'000;
+#endif
+        if (captureGraphSetup)
+        {
+            const auto mode = ReadEnvironmentString("RVX_SHOWCASE_WORKER_OBSERVATION");
+            if (mode == "performance" && engineConfig.renderRuntime.performanceCoreBudgetNanoseconds != 0)
+            {
+                engineConfig.renderRuntime.workerObservation = RenderWorkerObservation::PerformanceClass;
+            }
+            else if (mode == "normal" || mode == "default")
+            {
+                engineConfig.renderRuntime.workerObservation = mode == "normal"
+                    ? RenderWorkerObservation::NormalPriority : RenderWorkerObservation::DefaultPriority;
+            }
+            else if (!mode.empty())
+            {
+                RVX_CORE_ERROR("Unknown or unavailable render-worker observation mode");
+                static_cast<void>(startupTimeline.Finalize());
+                Log::Shutdown();
+                return 1;
+            }
+        }
+        engineConfig.renderRuntime.graphicsOnlyForPassDiagnostics =
+            !options.showcaseGpuPassReportPath.empty();
+        engineConfig.renderRuntime.sampleFrameMemory =
+            benchmarkSeriesEnabled && options.showcaseProfile != SampleShowcaseProfile::Legacy;
         engineConfig.renderRuntime.backendType = options.common.backend;
         engineConfig.renderRuntime.swapChain.vsync = options.common.frames == 0;
         engineConfig.renderRuntime.enableValidation =
@@ -5882,6 +6737,10 @@ namespace
         windowConfig.title = applicationName.c_str();
         windowConfig.width = options.common.width;
         windowConfig.height = options.common.height;
+        windowConfig.decorated = !options.common.borderlessWindow;
+        // Automated runs still present to a native visible surface.
+        // Leave keyboard focus with the application the user is working in.
+        windowConfig.focusOnShow = !(options.common.smoke && options.common.frames > 0);
         windowConfig.resizable = options.common.frames == 0 &&
                                  !options.HasLifetimeQualification();
         windowConfig.graphicsApi =
@@ -5961,9 +6820,11 @@ namespace
         bool readinessTimedOut = false;
         bool sampleValidationFailed = false;
         bool deterministicEpochActive = false;
+        bool liveBistro = false;
         bool deterministicCameraApplied = false;
         uint64 deterministicTick = 0;
         uint64 captureCarryingFrameSequence = 0;
+        std::unique_ptr<RenderDiagnosticsSnapshot> completedRoomGISsrFrame;
         uint64 captureSceneRuntimeId = 0;
         uint64 captureCameraEntityPacked = 0;
         uint64 captureSceneRevision = 0;
@@ -5993,6 +6854,13 @@ namespace
         std::string renderQualityAttachmentSeriesPreset{};
         std::string renderQualityBundleRenderPath{};
         std::string renderQualityBundleInstancingMode{};
+        bool showcaseGpuReportPublished = false;
+        std::vector<ShowcaseGpuPassObservation> showcasePassObservations;
+        if (!options.showcaseGpuPassReportPath.empty())
+        {
+            showcasePassObservations.reserve(RVX_RENDER_QUALITY_PERFORMANCE_WARMUP_SAMPLE_COUNT +
+                                             RVX_RENDER_QUALITY_PERFORMANCE_MEASURED_SAMPLE_COUNT);
+        }
         bool renderQualityPerformanceRequestAccepted = false;
         uint32 renderQualityPerformanceHostFrames = 0;
         std::optional<std::chrono::steady_clock::time_point>
@@ -6000,6 +6868,10 @@ namespace
         FrozenRenderQualityPerformanceHostProvenance
             renderQualityPerformanceHostProvenance{};
         uint32 executedFrames = 0;
+        std::vector<SampleBenchmarkFrame> benchmarkFrames;
+        if (benchmarkSeriesEnabled)
+            benchmarkFrames.reserve(options.common.frames);
+        uint64 benchmarkSurfaceGeneration = 0;
         const auto hasCompletedRequestedTicks = [&]() noexcept
         {
             if (options.captureTickResolved)
@@ -6096,6 +6968,8 @@ namespace
             std::to_string(static_cast<uint32>(options.instancingMode)) +
             "|validation=" +
             (options.common.enableValidation ? "on" : "off");
+        if (options.deferredDirectInstancing)
+            assessmentMetadata.fingerprint.renderConfiguration += "|deferred-instancing=on";
         assessmentMetadata.fingerprint.renderConfiguration +=
             "|fixed-time=" +
             std::to_string(options.fixedTimeNumerator) + "/" +
@@ -6256,10 +7130,132 @@ namespace
                 assessmentSession.GetChannel(),
             };
 
+            // Only a root camera at a fixed showcase bookmark can stay put.
+            // Track its exact generation and per-entity writes so a sample edit
+            // or a new parent still goes through scene authority on this tick.
+            struct BookmarkStamp
+            {
+                WorldECS::WorldEcsCameraRef camera;
+                uint64 localVersion = 0;
+                uint64 cameraVersion = 0;
+                bool operator==(const BookmarkStamp&) const = default;
+            };
+            std::optional<BookmarkStamp> fixedBookmark;
+            const auto readBookmarkStamp = [&]() -> std::optional<BookmarkStamp>
+            {
+                if (options.showcaseProfile == SampleShowcaseProfile::Legacy ||
+                    showcaseTour != nullptr || sample->ControlsCameraPose() ||
+                    options.common.ambientOcclusionQualificationProbeEnabled ||
+                    !cameras->GetCamera(camera) ||
+                    scene->GetTransformHierarchy().GetParent(camera.entity).IsValid())
+                {
+                    return std::nullopt;
+                }
+                const auto& registry = scene->GetRegistry();
+                const uint64 local = registry.GetFragmentWriteVersion<SceneECS::LocalTransform>(camera.entity);
+                const uint64 lens = registry.GetFragmentWriteVersion<SceneECS::Camera>(camera.entity);
+                if (!local || !lens || local == std::numeric_limits<uint64>::max() ||
+                    lens == std::numeric_limits<uint64>::max())
+                {
+                    return std::nullopt;
+                }
+                return BookmarkStamp{camera, local, lens};
+            };
+            // Only unbounded, live Bistro views may diverge from the manifest.
+            // Keep the original bookmark immutable for exact resets and capture.
+            liveBistro = options.sampleId == "bistro-showcase" &&
+                selectedBookmark && input && !sample->ControlsCameraPose() &&
+                options.common.frames == 0 && !options.common.smoke &&
+                !options.showcaseTour && !options.fixedDeltaExplicit &&
+                !options.captureTickResolved && !options.RequiresReadinessWait();
+            // A render loop with an unbounded host must not flood the latest-frame
+            // mailbox. Keep one frame of overlap and let resize/close progress
+            // after a bounded wait even when the surface cannot present.
+            const auto liveTiming = (liveBistro || playback) && selectedBookmark
+                ? ReadEnvironmentString("RVX_SHOWCASE_LIVE_TIMING") : std::string{};
+            const bool traceLive = liveTiming == "paced" || (liveBistro && liveTiming == "unpaced");
+            // The publication and diagnostics mailboxes can advance separately.
+            // Link an applied camera to a presented frame only by its exact sequence.
+            struct LiveCameraStamp
+            {
+                uint64 sequence = 0;
+                uint64 tick = 0;
+                Vec3 eye{};
+            };
+            LiveCameraStamp liveCamera;
+            std::array<LiveCameraStamp, 8> observedCameras{};
+            uint64 priorLivePublication = 0;
+            uint64 observedLiveSequence = 0;
+            uint64 liveSamples = 0;
+            std::optional<SampleCameraBookmark> livePose;
+            auto lastInput = std::chrono::steady_clock::now();
+            const auto updateLivePose = [&]()
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const float dt = std::min(0.05f, std::chrono::duration<float>(now - lastInput).count());
+                lastInput = now;
+                if (input->IsKeyPressed(HAL::Key::R))
+                {
+                    livePose.reset();
+                    fixedBookmark.reset();
+                    return true;
+                }
+
+                float dx = 0.0f, dy = 0.0f, horizontal = 0.0f, scroll = 0.0f;
+                const bool pan = input->IsMouseButtonDown(HAL::MouseButton::Middle);
+                const bool look = input->IsMouseButtonDown(HAL::MouseButton::Right) ||
+                                  input->IsMouseButtonDown(HAL::MouseButton::Left);
+                if (pan || look)
+                    input->GetMouseDelta(dx, dy);
+                input->GetScrollDelta(horizontal, scroll);
+                const auto axis = [input](int positive, int negative)
+                {
+                    return float(input->IsKeyDown(positive)) - float(input->IsKeyDown(negative));
+                };
+                const Vec3 move{axis(HAL::Key::D, HAL::Key::A), axis(HAL::Key::E, HAL::Key::Q),
+                                axis(HAL::Key::W, HAL::Key::S)};
+                if (dx == 0.0f && dy == 0.0f && scroll == 0.0f && glm::dot(move, move) == 0.0f)
+                    return false;
+
+                if (!livePose)
+                    livePose = *selectedBookmark;
+                auto& origin = livePose->position;
+                auto& aim = livePose->target;
+                Vec3 eye{origin[0], origin[1], origin[2]};
+                const Vec3 direction = Vec3{aim[0], aim[1], aim[2]} - eye;
+                const float distance = glm::length(direction);
+                if (distance < 1e-5f)
+                    return false;
+                const float yaw = std::atan2(direction.x, -direction.z) + (pan ? 0.0f : dx * 0.003f);
+                const float pitch = std::clamp(
+                    std::asin(std::clamp(direction.y / distance, -1.0f, 1.0f)) -
+                        (pan ? 0.0f : dy * 0.003f), -1.54f, 1.54f);
+                const Vec3 forward{std::sin(yaw) * std::cos(pitch), std::sin(pitch),
+                                   -std::cos(yaw) * std::cos(pitch)};
+                const Vec3 right{std::cos(yaw), 0.0f, std::sin(yaw)};
+                const Vec3 up{0.0f, 1.0f, 0.0f};
+                const float speed = input->IsKeyDown(HAL::Key::LeftShift) ? 9.0f : 3.0f;
+                eye += (right * move.x + up * move.y + forward * move.z) *
+                       (speed * dt / std::max(1.0f, glm::length(move)));
+                eye += forward * (scroll * 0.5f);
+                if (pan)
+                    eye += (glm::cross(right, forward) * dy - right * dx) * 0.006f;
+                const Vec3 target = eye + forward * distance;
+                origin = {eye.x, eye.y, eye.z};
+                aim = {target.x, target.y, target.z};
+                fixedBookmark.reset();
+                return false;
+            };
             const auto applyContractCamera =
                 [&](bool markCut, std::string& outError)
             {
                 if (selectedBookmark == nullptr)
+                {
+                    return true;
+                }
+                if (liveBistro && !markCut)
+                    markCut = updateLivePose();
+                if (!markCut && fixedBookmark && readBookmarkStamp() == fixedBookmark)
                 {
                     return true;
                 }
@@ -6269,14 +7265,16 @@ namespace
                     static_cast<float32>(options.common.width) /
                     static_cast<float32>(
                         std::max(options.common.height, 1u));
-                Vec3 position(
-                    selectedBookmark->position[0],
-                    selectedBookmark->position[1],
-                    selectedBookmark->position[2]);
-                const Vec3 target(
-                    selectedBookmark->target[0],
-                    selectedBookmark->target[1],
-                    selectedBookmark->target[2]);
+                const auto& pose = livePose ? *livePose : *selectedBookmark;
+                Vec3 position(pose.position[0], pose.position[1], pose.position[2]);
+                Vec3 target(pose.target[0], pose.target[1], pose.target[2]);
+                if (showcaseTour != nullptr)
+                {
+                    const SampleShowcaseTourKey key = EvaluateSampleShowcaseTour(
+                        showcaseTour->tour, deterministicEpochActive ? deterministicTick + 1u : 0u);
+                    position += key.cameraOffset;
+                    target += key.targetOffset;
+                }
                 if (deterministicEpochActive &&
                     options.common
                         .ambientOcclusionQualificationProbeEnabled)
@@ -6300,10 +7298,9 @@ namespace
                         aspect,
                         selectedBookmark->nearPlane,
                         selectedBookmark->farPlane) ||
-                    !cameras->SetPose(
-                        camera,
-                        {.position = position}) ||
-                    !cameras->LookAt(camera, target) ||
+                    (!sample->ControlsCameraPose() &&
+                     (!cameras->SetPose(camera, {.position = position}) ||
+                      !cameras->LookAt(camera, target))) ||
                     !cameras->SetExposure(
                         camera, selectedBookmark->exposure) ||
                     (markCut && !cameras->MarkCut(camera)))
@@ -6312,13 +7309,19 @@ namespace
                                selectedBookmark->id + "'";
                     return false;
                 }
+                fixedBookmark = readBookmarkStamp();
+                if (traceLive)
+                {
+                    liveCamera.tick = deterministicEpochActive ? deterministicTick + 1u : 0u;
+                    liveCamera.eye = position;
+                }
                 return true;
             };
 
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::EngineBaseline));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession,
+                assessmentSession, worldRequirements.world.features.physics,
                 AssessmentCheckpoints::EngineBaseline,
                 scene,
                 &resourceDiagnosticsView,
@@ -6335,6 +7338,12 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::ActionRequested));
             setupSucceeded = sample->Setup(context, error);
+            // The first live frame already needs a valid view. A presentation
+            // receipt can arrive much later, or be delayed while minimized.
+            if (setupSucceeded && (liveBistro || playback))
+                setupSucceeded = applyContractCamera(true, error);
+            if (traceLive)
+                RVX_CORE_INFO("LiveBistro initial view={} pacing={}", selectedBookmark->id, liveTiming);
             setupSpan.SetAttribute("result",
                                    setupSucceeded ? "completed" : "failed");
             setupSpan.End();
@@ -6343,6 +7352,7 @@ namespace
                 "SetupReturned",
                 {{"success", setupSucceeded}});
             context.renderSettings.instancingMode = options.instancingMode;
+            context.renderSettings.deferredDirectInstancing = options.deferredDirectInstancing;
             if (setupSucceeded &&
                 !engine.SetRenderFrameSettings(context.renderSettings))
             {
@@ -6361,7 +7371,7 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::ScenarioSetup));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession,
+                assessmentSession, worldRequirements.world.features.physics,
                 AssessmentCheckpoints::ScenarioSetup,
                 scene,
                 &resourceDiagnosticsView,
@@ -6606,18 +7616,86 @@ namespace
                             options.lifetimeConfig,
                             std::move(metadata));
                 }
-                const auto readinessDeadline =
+                auto readinessDeadline =
                     std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(readinessWaitBudget.timeoutMs);
+                std::optional<PreparedTourTick> prepared;
+                bool drainingPlayback = false;
+                bool retriedPreReadyPresentation = false;
                 while (!engine.ShouldShutdown())
                 {
+                    using HostClock = std::chrono::steady_clock;
+                    const auto hostNow = [captureGraphSetup]()
+                    {
+                        return captureGraphSetup ? HostClock::now() : HostClock::time_point{};
+                    };
+                    const auto hostElapsed = [&](HostClock::time_point start) -> uint64
+                    {
+                        return static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            hostNow() - start).count());
+                    };
+                    if ((liveBistro || playback) && window->GetWindow())
+                    {
+                        const auto surface = window->CaptureRenderSurface();
+                        if (!surface.width || !surface.height)
+                        {
+                            window->GetWindow()->PollEvents();
+                            if (window->GetWindow()->ShouldClose())
+                                engine.RequestShutdown();
+                            priorLivePublication = 0;
+                            drainingPlayback = false;
+                            lastInput = HostClock::now();
+                            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                            continue;
+                        }
+                    }
+                    if (drainingPlayback)
+                    {
+                        // A slow Present is not evidence that the previous
+                        // publication can be replaced. Pump events and observe
+                        // its exact outcome without advancing the tour again.
+                        auto* native = window->GetWindow();
+                        if (native)
+                            native->PollEvents();
+                        if (!native || native->ShouldClose())
+                        {
+                            engine.RequestShutdown();
+                            break;
+                        }
+                        RuntimeFrameWaitRequest drain;
+                        drain.minimumPublishedSequence = priorLivePublication;
+                        drain.minimumSubmittedSequence = priorLivePublication;
+                        drain.minimumPresentedSequence = priorLivePublication;
+                        drain.requireExactPresentation = true;
+                        drain.timeout = std::chrono::milliseconds(16);
+                        ConfigureFrameWaitPolicy(true, sampleDeltaTime, drain);
+                        const auto outcome = frameDriver.WaitFor(drain);
+                        if (outcome.code == RuntimeFrameWaitCode::TimedOut ||
+                            outcome.code == RuntimeFrameWaitCode::TickBudgetExceeded)
+                            continue;
+                        if (!outcome.Reached() &&
+                            outcome.code != RuntimeFrameWaitCode::TargetPresentationSkipped &&
+                            outcome.code != RuntimeFrameWaitCode::SurfaceSuspended)
+                        {
+                            error = "Tour could not drain its prior presentation";
+                            engine.RequestShutdown();
+                            break;
+                        }
+                        diagnostics = outcome.diagnostics;
+                        priorLivePublication = 0;
+                        drainingPlayback = false;
+                    }
+                    const auto ahead = std::exchange(prepared, std::nullopt);
+                    const auto hostBegin = ahead ? ahead->begin : hostNow();
+                    std::optional<EngineRenderRuntimeDiagnostics> presentedEngine;
+                    uint64 hostWaitNs = 0;
                     if (input->IsKeyPressed(HAL::Key::Escape))
                     {
                         engine.RequestShutdown();
                         break;
                     }
 
-                    if (!options.qualificationPerformancePath.empty() &&
+                    if (options.HasPerformanceSession() &&
                         renderQualityPerformanceRequestAccepted)
                     {
                         const RenderQualityPerformanceDiagnostics& performance =
@@ -6644,6 +7722,43 @@ namespace
                                     "GFX24 performance session completed without immutable evidence";
                                 engine.RequestShutdown();
                                 break;
+                            }
+
+                            if (!options.showcaseGpuPassReportPath.empty())
+                            {
+                                const auto& host = renderQualityPerformanceHostProvenance;
+                                const ShowcaseGpuPassIdentity identity{
+                                    .outputPath = options.showcaseGpuPassReportPath,
+                                    .runId = host.runId,
+                                    .sample = options.sampleId,
+                                    .view = options.viewBookmarkId,
+                                    .backend = GetSampleBackendName(diagnostics.backend),
+                                    .adapterName = host.adapterName,
+                                    .driverVersion = host.driverVersion,
+                                    .osBuild = host.osBuild,
+                                    .capabilityHash = host.capabilityHash,
+                                    .manifestSha256 = std::string(m_registry.GetManifestContentSha256()),
+                                    .pipeline = GetSamplePipelineRecipeName(sceneOptions.pipelineRecipe),
+                                    .showcaseProfile = GetSampleShowcaseProfileName(options.showcaseProfile),
+                                    .renderPath = GetSampleRenderPathName(sceneOptions.renderPath),
+                                    .width = options.common.width,
+                                    .height = options.common.height,
+                                    .seed = options.deterministicSeed,
+                                    .fixedNumerator = options.fixedTimeNumerator,
+                                    .fixedDenominator = options.fixedTimeDenominator,
+                                    .startTick = options.captureTick,
+                                };
+                                if (!WriteShowcaseGpuPassReport(identity, *performance.completedEvidence,
+                                                                showcasePassObservations, error))
+                                {
+                                    if (error.empty())
+                                        error = "Failed to write showcase GPU pass diagnostics";
+                                    engine.RequestShutdown();
+                                    break;
+                                }
+                                showcaseGpuReportPublished = true;
+                                engine.RequestShutdown();
+                                continue;
                             }
 
                             RenderQualityPerformanceWriteRequest writeRequest;
@@ -7007,6 +8122,7 @@ namespace
                                 finalPresentationSequence;
                             presentationRequest.minimumPresentedSequence =
                                 finalPresentationSequence;
+                            presentationRequest.requireExactPresentation = true;
                             presentationRequest.captureRequestId =
                                 finalRenderDrainCaptureQueued
                                     ? FinalDrainCaptureRequestId
@@ -7196,7 +8312,7 @@ namespace
                             static_cast<void>(assessmentSession.RecordCheckpoint(
                                 AssessmentCheckpoints::ScenarioStable));
                             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                                assessmentSession,
+                                assessmentSession, worldRequirements.world.features.physics,
                                 AssessmentCheckpoints::ScenarioStable,
                                 scene,
                                 &resourceDiagnosticsView,
@@ -7283,12 +8399,28 @@ namespace
                         notifiedViewportHeight = diagnostics.surfaceHeight;
                     }
 
-                    if (!deterministicEpochActive)
+                    if (!deterministicEpochActive ||
+                        (sample->ControlsCameraPose() && options.common.frames == 0 &&
+                         !options.captureTickResolved && !options.fixedDeltaExplicit))
                     {
                         sample->OnInput(context);
                     }
-                    sample->Update(context, sampleDeltaTime);
-                    if (deterministicEpochActive &&
+                    const auto sampleStart = hostNow();
+                    if (!ahead)
+                        sample->Update(context, sampleDeltaTime);
+                    const auto sampleUpdateNs = ahead ? ahead->updateNs : hostElapsed(sampleStart);
+                    if (context.renderSettingsDirty)
+                    {
+                        if (!engine.SetRenderFrameSettings(context.renderSettings))
+                        {
+                            error = "Engine rejected the sample render-settings update";
+                            engine.RequestShutdown();
+                            break;
+                        }
+                        context.renderSettingsDirty = false;
+                        context.renderSettings.temporal.resetHistory = false;
+                    }
+                    if (!ahead && (liveBistro || deterministicEpochActive) &&
                         !applyContractCamera(false, error))
                     {
                         engine.RequestShutdown();
@@ -7338,10 +8470,17 @@ namespace
                         toonOutlineQualificationProbeEnabled &&
                         toonOutlineQualificationProbeTargetFrameSequence == 0 &&
                         (fixedCaptureFrame || readyCaptureFrame);
-                    const bool captureFrame =
-                        (!options.common.screenshotPath.empty() ||
-                         options.common.pixelProbeEnabled) &&
-                        (fixedCaptureFrame || readyCaptureFrame);
+                    const bool windowFrame = deterministicEpochActive &&
+                        temporalCapture.Contains(nextLogicalTick);
+                    if (windowFrame && !sampleReady)
+                    {
+                        error = "Sample lost readiness during the capture window";
+                        engine.RequestShutdown();
+                        break;
+                    }
+                    const bool captureFrame = windowFrame ||
+                        ((!options.common.screenshotPath.empty() || options.common.pixelProbeEnabled) &&
+                         (fixedCaptureFrame || readyCaptureFrame));
                     const bool renderQualityAttachmentSeriesTargetFrame =
                         renderQualityAttachmentSeriesRequested && sampleReady &&
                         deterministicEpochActive &&
@@ -7354,12 +8493,13 @@ namespace
                             ? renderQualityAttachmentSeriesTargetFrame
                             : (!options.qualificationBundlePath.empty() &&
                                (fixedCaptureFrame || readyCaptureFrame));
-                    constexpr uint64 CaptureRequestId = 1;
+                    const uint64 captureRequestId = temporalCapture.RequestId(nextLogicalTick);
+                    bool windowFrameWritten = false;
                     bool captureQueued = false;
                     if (captureFrame)
                     {
                         RenderFrameCaptureRequest request;
-                        request.requestId = CaptureRequestId;
+                        request.requestId = captureRequestId;
                         request.kind = RenderFrameCaptureKind::Color;
                         request.width = options.common.width;
                         request.height = options.common.height;
@@ -7521,8 +8661,97 @@ namespace
 
                     const uint64 publishedBeforeOuterTick =
                         diagnostics.lastPublishedFrameSequence;
-                    diagnostics = frameDriver.TickOnce(sampleDeltaTime);
+                    const auto tickStart = hostNow();
+                    // Unbounded playback can lose its surface. Pace at the
+                    // publication boundary, dropping a refused candidate and
+                    // re-priming after recovery instead of inventing a Present.
+                    if (playback && deterministicEpochActive && priorLivePublication)
+                    {
+                        RuntimeFrameWaitRequest previous;
+                        previous.minimumPublishedSequence = priorLivePublication;
+                        previous.minimumSubmittedSequence = priorLivePublication;
+                        previous.minimumPresentedSequence = priorLivePublication;
+                        previous.requireExactPresentation = true;
+                        previous.timeout = std::chrono::milliseconds(100);
+                        ConfigureFrameWaitPolicy(true, sampleDeltaTime, previous);
+                        PreviousPresentation gate(frameDriver, previous, HostClock::now() + previous.timeout);
+                        diagnostics = frameDriver.TickOnce(sampleDeltaTime, &gate);
+                        const auto next = engine.GetRenderRuntimeDiagnostics();
+                        if (!next.available || next.requiredSceneFrameSequence <= priorLivePublication)
+                        {
+                            // The candidate was not published. Its simulation
+                            // tick is consumed, but retry the same camera key.
+                            drainingPlayback = true;
+                            ++executedFrames;
+                            continue;
+                        }
+                    }
+                    else if (!ahead)
+                        diagnostics = frameDriver.TickOnce(sampleDeltaTime);
+                    const auto engineTickNs = ahead ? ahead->activeTickNs : hostElapsed(tickStart);
+                    if (liveBistro || playback)
+                    {
+                        const auto accepted = engine.GetRenderRuntimeDiagnostics();
+                        const uint64 current = accepted.requiredSceneFrameSequence;
+                        const uint64 target = deterministicEpochActive ? priorLivePublication : current;
+                        if ((!deterministicEpochActive || (liveBistro && liveTiming != "unpaced")) && accepted.available &&
+                            current > priorLivePublication && target != 0)
+                        {
+                            // The publication counter in the render snapshot may
+                            // lag the update thread. Use the accepted sequence and
+                            // observe acquisition without advancing simulation.
+                            const auto deadline = HostClock::now() + std::chrono::milliseconds(40);
+                            while (diagnostics.lastAcquiredFrameSequence < target &&
+                                   diagnostics.surfaceWidth && diagnostics.surfaceHeight &&
+                                   HostClock::now() < deadline)
+                            {
+                                const auto next = render->WaitForDiagnosticsChange(
+                                    diagnostics.publicationSequence, deadline);
+                                if (!next)
+                                    break;
+                                diagnostics = *next;
+                            }
+                        }
+                        if (traceLive && accepted.available && current > liveCamera.sequence)
+                        {
+                            liveCamera.sequence = current;
+                            observedCameras[current % observedCameras.size()] = liveCamera;
+                        }
+                        priorLivePublication = accepted.available &&
+                            (!playback || current > priorLivePublication) ? current : 0;
+                        if (traceLive && deterministicEpochActive && liveSamples < 1200 &&
+                            diagnostics.lastPresentedFrameSequence > observedLiveSequence)
+                        {
+                            const auto& timing = diagnostics.cpuFrameTiming;
+                            const auto& phases = timing.phases.GetValue();
+                            if (phases && timing.sourceFrameSequence == diagnostics.lastPresentedFrameSequence)
+                            {
+                                observedLiveSequence = timing.sourceFrameSequence;
+                                const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    HostClock::now().time_since_epoch()).count();
+                                const auto& stamp = observedCameras[observedLiveSequence % observedCameras.size()];
+                                const bool matched = stamp.sequence == observedLiveSequence;
+                                RVX_CORE_INFO("LiveBistro sample={} observedNs={} presented={} accepted={} "
+                                              "replacements={} intervalNs={} renderNs={} presentNs={} "
+                                              "applyNs={} buildNs={} recordNs={} width={} height={} "
+                                              "surface={} cameraMatched={} cameraTick={} eyeX={} eyeY={} eyeZ={}",
+                                    ++liveSamples, timestamp, observedLiveSequence, current,
+                                    diagnostics.frameTransport.replacements, timing.presentIntervalNanoseconds,
+                                    phases->acceptedFrameTotal, phases->present, phases->frameApply,
+                                    phases->graphBuild, phases->graphRealizeRecord,
+                                    diagnostics.surfaceWidth, diagnostics.surfaceHeight,
+                                    diagnostics.surfaceGeneration, matched ? 1 : 0,
+                                    matched ? stamp.tick : 0, matched ? stamp.eye.x : 0.0f,
+                                    matched ? stamp.eye.y : 0.0f, matched ? stamp.eye.z : 0.0f);
+                            }
+                        }
+                    }
                     ++executedFrames;
+                    if (benchmarkSeriesEnabled)
+                    {
+                        RecordBenchmarkGpuTiming(benchmarkFrames,
+                                                 diagnostics.recentGpuFrameTimingSamples);
+                    }
                     if (renderQualityPerformanceRequestAccepted)
                     {
                         ++renderQualityPerformanceHostFrames;
@@ -7535,15 +8764,18 @@ namespace
                     if (options.common.frames > 0)
                     {
                         RuntimeFrameWaitRequest request;
-                        const uint64 targetSequence =
+                        const uint64 targetSequence = ahead ? ahead->sequence :
                             ResolveFrameWaitTargetSequence(
                                 publishedBeforeOuterTick,
                                 diagnostics.lastPublishedFrameSequence);
                         request.minimumPublishedSequence = targetSequence;
                         request.minimumSubmittedSequence = targetSequence;
                         request.minimumPresentedSequence = targetSequence;
+                        request.requireExactPresentation = true;
                         request.captureRequestId =
-                            captureFrame && captureQueued ? CaptureRequestId : 0;
+                            captureFrame && captureQueued ? captureRequestId : 0;
+                        request.allowSurfaceWaitDuringLoading = effectiveReadyWait && !sampleReady &&
+                            !deterministicEpochActive && !options.HasLifetimeQualification();
                         if (effectiveReadyWait)
                         {
                             const auto waitStart =
@@ -7603,9 +8835,87 @@ namespace
                             deterministicEpochActive,
                             sampleDeltaTime,
                             request);
-                        const RuntimeFrameWaitResult waitResult =
-                            frameDriver.WaitFor(request);
+                        const auto waitStart = hostNow();
+                        const uint64 finalTick = benchmarkSeriesEnabled
+                            ? BenchmarkWarmupFrames + options.common.frames
+                            : options.captureTickResolved ? options.captureTick - options.captureWindow + 1u
+                                                          : std::numeric_limits<uint64>::max();
+                        // First settle the cut and temporal epoch. Drain before
+                        // any capture window and after the final measured Tick.
+                        const bool prepareNext = prepareTourAhead && deterministicEpochActive &&
+                            deterministicTick >= 4 && (benchmarkSeriesEnabled
+                                ? deterministicTick < finalTick : deterministicTick + 1 < finalTick) &&
+                            !captureFrame && !captureQueued && sampleReady;
+                        RuntimeFrameWaitResult waitResult;
+                        if (prepareNext)
+                        {
+                            presentedEngine = engine.GetRenderRuntimeDiagnostics();
+                            if (!presentedEngine->available ||
+                                presentedEngine->requiredSceneFrameSequence != targetSequence)
+                            {
+                                error = "Tour preparation lost the accepted frame identity";
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            PreparedTourTick next;
+                            next.begin = hostNow();
+                            sample->Update(context, sampleDeltaTime);
+                            next.updateNs = hostElapsed(next.begin);
+                            if (context.renderSettingsDirty || !applyContractCamera(false, error))
+                            {
+                                if (error.empty())
+                                    error = "Tour settings changed during frame preparation";
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            PreviousPresentation gate(frameDriver, request, readinessDeadline);
+                            const auto nextTickStart = hostNow();
+                            static_cast<void>(frameDriver.TickOnce(sampleDeltaTime, &gate));
+                            const auto elapsed = hostElapsed(nextTickStart);
+                            next.activeTickNs = elapsed > gate.waitNs ? elapsed - gate.waitNs : 0;
+                            hostWaitNs = gate.waitNs;
+                            waitResult = std::move(gate.result);
+                            const auto accepted = engine.GetRenderRuntimeDiagnostics();
+                            if (!gate.called || !waitResult.Reached() || !accepted.available ||
+                                accepted.requiredSceneFrameSequence != targetSequence + 1 ||
+                                accepted.temporalEpoch != presentedEngine->temporalEpoch ||
+                                accepted.cameraCutRevision != presentedEngine->cameraCutRevision)
+                            {
+                                error = "Tour preparation lost exact presentation or continuity at " +
+                                    std::to_string(targetSequence);
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            next.sequence = accepted.requiredSceneFrameSequence;
+                            prepared = next;
+                        }
+                        else
+                        {
+                            waitResult = frameDriver.WaitFor(request);
+                            hostWaitNs = hostElapsed(waitStart);
+                        }
                         diagnostics = waitResult.diagnostics;
+                        if (waitResult.Reached())
+                        {
+                            retriedPreReadyPresentation = false;
+                        }
+                        else if ((waitResult.code ==
+                                      RuntimeFrameWaitCode::TargetPresentationSkipped ||
+                                  waitResult.code ==
+                                      RuntimeFrameWaitCode::SurfaceSuspended) &&
+                                 effectiveReadyWait && !sampleReady &&
+                                 !deterministicEpochActive &&
+                                 request.captureRequestId == 0 &&
+                                 !retriedPreReadyPresentation &&
+                                 executedFrames < readinessWaitBudget.maximumFrames &&
+                                 std::chrono::steady_clock::now() < readinessDeadline)
+                        {
+                            // Give a transiently unavailable surface one new
+                            // frame before starting the deterministic epoch.
+                            retriedPreReadyPresentation = true;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                            continue;
+                        }
                         if (qualificationTargetFrame && waitResult.Reached())
                         {
                             gpuSceneCullingQualificationTargetFrameSequence =
@@ -7727,7 +9037,21 @@ namespace
                                 engine.RequestShutdown();
                             }
                         }
-                        if (captureFrame && captureQueued && waitResult.Reached())
+                        if (windowFrame && captureQueued && waitResult.Reached())
+                        {
+                            windowFrameWritten = temporalCapture.Append(
+                                deterministicTick, targetSequence, diagnostics,
+                                engine.GetRenderRuntimeDiagnostics(),
+                                scene->GetDiagnosticsSnapshot().sceneRuntimeId.GetValue(),
+                                requestedRecipe, requestedQuality, validationBuildIdentity, error);
+                            if (!windowFrameWritten)
+                            {
+                                engine.RequestShutdown();
+                                break;
+                            }
+                        }
+                        if (captureFrame && captureQueued && waitResult.Reached() &&
+                            (!windowFrame || explicitCaptureTick))
                         {
                             captureCarryingFrameSequence =
                                 diagnostics.lastCapture.frameSequence;
@@ -7757,7 +9081,11 @@ namespace
                                 diagnostics.sceneValues.requiredSceneRevision;
                             captureSurfaceGeneration =
                                 diagnostics.surfaceGeneration;
-                            if (!options.common.screenshotPath.empty())
+                            if (windowFrame)
+                            {
+                                screenshotWritten = windowFrameWritten;
+                            }
+                            else if (!options.common.screenshotPath.empty())
                             {
                                 screenshotWritten = WriteSampleScreenshotPPM(
                                     diagnostics.lastCapture,
@@ -8201,7 +9529,7 @@ namespace
                         if (!waitResult.Reached() ||
                             (!options.common.screenshotPath.empty() &&
                              captureFrame && captureQueued &&
-                             !screenshotWritten) ||
+                             !(windowFrame ? windowFrameWritten : screenshotWritten)) ||
                             (options.common.pixelProbeEnabled && captureFrame &&
                              captureQueued && !pixelProbeCaptured))
                         {
@@ -8219,10 +9547,71 @@ namespace
                         }
                     }
 
-                    const SampleRenderDiagnostics frameReadinessDiagnostics =
-                        MakeSampleRenderDiagnostics(
-                            diagnostics,
-                            engine);
+                    if (benchmarkSeriesEnabled && !error.empty())
+                    {
+                        // Keep the original exact-wait failure (including a
+                        // suspended window). No stale frame may enter the series.
+                        break;
+                    }
+                    SampleRenderDiagnostics frameReadinessDiagnostics =
+                        MakeSampleRenderDiagnostics(diagnostics, engine,
+                            presentedEngine ? &*presentedEngine : nullptr);
+                    const bool roomGISsrCapture = options.roomGISsr && captureQueued &&
+                        (screenshotWritten || pixelProbeCaptured);
+                    const bool roomGISsrFinalPresentation = options.roomGISsr && options.common.frames > 0 &&
+                        options.common.screenshotPath.empty() && !options.common.pixelProbeEnabled &&
+                        hasCompletedRequestedTicks() && HasSampleRoomGISsrWarmupEvidence(frameReadinessDiagnostics);
+                    if (error.empty() && (roomGISsrCapture || roomGISsrFinalPresentation))
+                    {
+                        const uint64 target = roomGISsrCapture
+                            ? captureCarryingFrameSequence : diagnostics.lastPresentedFrameSequence;
+                        // A delayed GI readback belongs to its submitting frame. Keep this
+                        // presentation fixed while the Render owner observes its GPU fence.
+                        while (!HasSampleRoomGISsrCaptureEvidence(frameReadinessDiagnostics, target))
+                        {
+                            const auto& failure = diagnostics.lastFailure;
+                            if (diagnostics.lifecycle == RenderLifecycleState::Failed ||
+                                (failure.available && failure.runtime.resultClass >= RenderResultClass::FrameFatal))
+                            {
+                                error = "Render runtime failed while waiting for room GI/SSR";
+                                if (failure.available)
+                                {
+                                    error += " (code=" + std::to_string(static_cast<uint32>(failure.runtime.code)) +
+                                        ", nativeError=" + std::to_string(failure.runtime.nativeError) +
+                                        ", context=" + failure.context + ", message=" + failure.runtime.message + ")";
+                                }
+                            }
+                            else if (target == 0)
+                                error = "Room GI/SSR capture has no target frame";
+                            else if (diagnostics.lastPresentedFrameSequence > target)
+                                error = "A newer presentation superseded the room GI/SSR capture target";
+                            else if (diagnostics.lastPresentedFrameSequence < target)
+                                error = "Room GI/SSR capture target has no matching presentation";
+                            else if (engine.ShouldShutdown())
+                                error = "Engine shutdown interrupted the room GI/SSR capture wait";
+                            else if (std::chrono::steady_clock::now() >= readinessDeadline)
+                            {
+                                readinessTimedOut = true;
+                                error = "Room GI/SSR capture exceeded the readiness deadline";
+                            }
+                            if (!error.empty())
+                            {
+                                error += " (target=" + std::to_string(target) +
+                                    ", presented=" + std::to_string(diagnostics.lastPresentedFrameSequence) +
+                                    ", GI=" + std::to_string(frameReadinessDiagnostics.diffuseGIFrameSequence) +
+                                    ", SSR=" + std::to_string(frameReadinessDiagnostics.presentedSSRTrace.frameSequence) + ")";
+                                break;
+                            }
+                            diagnostics = frameDriver.PumpRenderProgressOnce();
+                            frameReadinessDiagnostics = MakeSampleRenderDiagnostics(diagnostics, engine);
+                        }
+                        if (!error.empty())
+                        {
+                            engine.RequestShutdown();
+                            break;
+                        }
+                        completedRoomGISsrFrame = std::make_unique<RenderDiagnosticsSnapshot>(diagnostics);
+                    }
                     sample->ObserveDiagnostics(
                         frameReadinessDiagnostics,
                         context.assessment);
@@ -8264,7 +9653,7 @@ namespace
                         static_cast<void>(assessmentSession.RecordCheckpoint(
                             AssessmentCheckpoints::ScenarioStable));
                         static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                            assessmentSession,
+                            assessmentSession, worldRequirements.world.features.physics,
                             AssessmentCheckpoints::ScenarioStable,
                             scene,
                             &resourceDiagnosticsView,
@@ -8274,6 +9663,166 @@ namespace
                             1,
                             requireGpuTiming));
                         assessmentStableRecorded = true;
+                    }
+
+                    if (renderQualityPerformanceRequestAccepted && !options.showcaseGpuPassReportPath.empty())
+                    {
+                        const uint64 source = diagnostics.lastPresentedFrameSequence;
+                        const auto& observed = frameReadinessDiagnostics;
+                        if (!sampleReady || !deterministicEpochActive || source == 0 ||
+                            diagnostics.lastPublishedFrameSequence != source ||
+                            diagnostics.lastSubmittedFrameSequence != source ||
+                            diagnostics.surfaceWidth != options.common.width ||
+                            diagnostics.surfaceHeight != options.common.height ||
+                            !observed.opaqueExecutionCompleted ||
+                            (!showcasePassObservations.empty() &&
+                             source != showcasePassObservations.back().sourceFrameSequence + 1))
+                        {
+                            error = "Showcase GPU profiling lost scene readiness, extent or exact presentation";
+                            engine.RequestShutdown();
+                            break;
+                        }
+                        showcasePassObservations.push_back({
+                            .sourceFrameSequence = source,
+                            .selectedTier = observed.renderPolicySelectedTier,
+                            .executedTier = observed.renderPolicyExecutedTier,
+                            .tierFallbackReason = observed.renderPolicyTierFallbackReason,
+                            .directOpaqueDraws = observed.gpuDrivenOpaqueDirectDrawCount,
+                            .indirectOpaqueBatches = observed.gpuDrivenOpaqueIndirectBatchCount,
+                            .indirectSourcePackets = observed.gpuDrivenOpaqueSubmittedSourcePacketCount,
+                            .visibleObjects = observed.visibleObjectCount,
+                            .directionalShadowDraws = observed.directionalShadowDrawCount,
+                            .localShadowDraws = observed.localShadowCasterDrawCount,
+                        });
+                    }
+
+                    if (benchmarkSeriesEnabled)
+                    {
+                        if (!deterministicEpochActive)
+                        {
+                            if (!sampleReady && executedFrames >= readinessWaitBudget.maximumFrames)
+                            {
+                                error = "Benchmark readiness exceeded its frame budget: " + readinessReason;
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            continue;
+                        }
+
+                        const uint64 sequence = diagnostics.lastPresentedFrameSequence;
+                        if (benchmarkSurfaceGeneration == 0)
+                        {
+                            benchmarkSurfaceGeneration = diagnostics.surfaceGeneration;
+                        }
+                        const RenderCpuFrameTimingDiagnostics& cpu = diagnostics.cpuFrameTiming;
+                        if (!sampleReady || sequence == 0 ||
+                            diagnostics.surfaceGeneration != benchmarkSurfaceGeneration ||
+                            diagnostics.surfaceWidth != options.common.width ||
+                            diagnostics.surfaceHeight != options.common.height ||
+                            cpu.sourceFrameSequence != sequence || !cpu.phases.IsAvailable() ||
+                            ResolveActualRenderPath(options.renderPath, frameReadinessDiagnostics) !=
+                                GetSampleRenderPathName(options.renderPath))
+                        {
+                            error = "Benchmark tick " + std::to_string(deterministicTick) +
+                                    " lost its presented frame, surface, timing or executed path: " +
+                                    readinessReason;
+                            engine.RequestShutdown();
+                            break;
+                        }
+
+                        if (deterministicTick > BenchmarkWarmupFrames)
+                        {
+                            const uint64 presentIntervalNs = cpu.presentIntervalNanoseconds;
+                            if (options.showcaseProfile != SampleShowcaseProfile::Legacy &&
+                                presentIntervalNs == 0)
+                            {
+                                error = "Showcase benchmark is missing the native presentation interval";
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            if (!benchmarkFrames.empty() && sequence != benchmarkFrames.back().sequence + 1u)
+                            {
+                                error = "Benchmark frame sequence is discontinuous at tick " +
+                                    std::to_string(deterministicTick) + ", previous=" +
+                                    std::to_string(benchmarkFrames.back().sequence) + ", presented=" +
+                                    std::to_string(sequence) + ", published=" +
+                                    std::to_string(diagnostics.lastPublishedFrameSequence);
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            if (captureGraphSetup &&
+                                (!cpu.graphSetup || !cpu.graphSetup->complete ||
+                                 cpu.graphSetup->sourceFrameSequence != sequence ||
+                                 cpu.graphSetup->measurements.empty()))
+                            {
+                                error = "The detailed render setup sample is unavailable or belongs to another frame";
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            SampleBenchmarkFrame& frame = benchmarkFrames.emplace_back();
+                            frame.preparedAhead = ahead.has_value();
+                            frame.tick = deterministicTick;
+                            frame.sequence = sequence;
+                            frame.cpu = *cpu.phases.GetValue();
+                            frame.presentIntervalNs = presentIntervalNs;
+                            frame.graphSetup = cpu.graphSetup;
+                            frame.visibleObjects = frameReadinessDiagnostics.visibleObjectCount;
+                            frame.packetReferenceCount =
+                                diagnostics.frameFeatures.policy.selectedPlan.packetReferenceCount;
+                            frame.executedTier = frameReadinessDiagnostics.renderPolicyExecutedTier;
+                            frame.selectedTier = frameReadinessDiagnostics.renderPolicySelectedTier;
+                            frame.tierFallbackReason = frameReadinessDiagnostics.renderPolicyTierFallbackReason;
+                            frame.directOpaqueDraws = frameReadinessDiagnostics.gpuDrivenOpaqueDirectDrawCount;
+                            frame.indirectOpaqueBatches = frameReadinessDiagnostics.gpuDrivenOpaqueIndirectBatchCount;
+                            frame.indirectSourcePackets = frameReadinessDiagnostics.gpuDrivenOpaqueSubmittedSourcePacketCount;
+                            frame.deferredInstancing = frameReadinessDiagnostics.deferredInstancing;
+                            if (frameReadinessDiagnostics.opaqueExecutedDrawCountAvailable)
+                            {
+                                frame.opaqueDraws = frameReadinessDiagnostics.opaqueExecutedDrawCount;
+                            }
+                            frame.directionalShadowDraws = frameReadinessDiagnostics.directionalShadowDrawCount;
+                            frame.localShadowDraws = frameReadinessDiagnostics.localShadowCasterDrawCount;
+                            frame.gpuSceneAllocationBytes = frameReadinessDiagnostics.gpuSceneAllocationBytes;
+                            frame.gpuSceneUploadBytes = frameReadinessDiagnostics.gpuSceneFrameUploadBytes;
+                            frame.deviceLocalBudgetBytes = cpu.deviceLocalBudgetBytes;
+                            frame.deviceLocalUsageBytes = cpu.deviceLocalUsageBytes;
+                            frame.memoryQuerySupported = cpu.memoryQuerySupported;
+                            frame.memoryQueryNanoseconds = cpu.memoryQueryNanoseconds;
+                            frame.sampleUpdateNs = sampleUpdateNs;
+                            frame.engineTickNs = engineTickNs;
+                            frame.frameWaitNs = hostWaitNs;
+                            frame.extractionNs = diagnostics.frameFeatures.extraction.extractionDurationNanoseconds;
+                            frame.hostToSampleNs = hostElapsed(hostBegin);
+                        }
+                        RecordBenchmarkGpuTiming(benchmarkFrames,
+                                                 diagnostics.recentGpuFrameTimingSamples);
+                        if (benchmarkFrames.size() < options.common.frames)
+                            continue;
+
+                        // Keep the scene alive and issue no replacement frames when
+                        // waiting for the last measured Graphics completion.
+                        while (!benchmarkFrames.back().gpu &&
+                               std::none_of(benchmarkFrames.begin(), benchmarkFrames.end(),
+                                   [](const SampleBenchmarkFrame& frame) { return frame.gpuReadbackFailed; }) &&
+                               !engine.ShouldShutdown() &&
+                               std::chrono::steady_clock::now() < readinessDeadline)
+                        {
+                            diagnostics = frameDriver.PumpRenderProgressOnce();
+                            RecordBenchmarkGpuTiming(benchmarkFrames,
+                                                 diagnostics.recentGpuFrameTimingSamples);
+                            std::this_thread::yield();
+                        }
+                        const size_t gpuSampleCount = static_cast<size_t>(std::count_if(
+                            benchmarkFrames.begin(), benchmarkFrames.end(),
+                            [](const SampleBenchmarkFrame& frame) { return frame.gpu.has_value(); }));
+                        if (gpuSampleCount != benchmarkFrames.size())
+                        {
+                            error = "Benchmark Graphics timing coverage was insufficient: " +
+                                    std::to_string(gpuSampleCount) + "/" +
+                                    std::to_string(benchmarkFrames.size());
+                        }
+                        engine.RequestShutdown();
+                        break;
                     }
 
                     if (sampleReady && lifetimeQualification)
@@ -8421,7 +9970,7 @@ namespace
                         }
                     }
 
-                    if (!options.qualificationPerformancePath.empty() &&
+                    if (options.HasPerformanceSession() &&
                         !renderQualityPerformanceRequestAccepted &&
                         HasMissedRenderQualityPerformanceSessionStart(
                             sampleReady,
@@ -8436,7 +9985,7 @@ namespace
                         break;
                     }
 
-                    if (!options.qualificationPerformancePath.empty() &&
+                    if (options.HasPerformanceSession() &&
                         !renderQualityPerformanceRequestAccepted &&
                         ShouldArmRenderQualityPerformanceSession(
                             sampleReady,
@@ -8446,7 +9995,7 @@ namespace
                     {
                         std::error_code outputExistsError;
                         if (std::filesystem::exists(
-                                options.qualificationPerformancePath,
+                                options.GetPerformanceReportPath(),
                                 outputExistsError) ||
                             outputExistsError)
                         {
@@ -8495,6 +10044,8 @@ namespace
                             std::chrono::steady_clock::now() +
                             std::chrono::milliseconds(
                                 readinessWaitBudget.timeoutMs);
+                        // Per-presentation waits must use the same session deadline.
+                        readinessDeadline = *renderQualityPerformanceDeadline;
                         // The request is consumed by the Render owner. Begin
                         // regular exact Graphics submissions on the next host
                         // iteration so no pre-session frame is counted.
@@ -8524,7 +10075,15 @@ namespace
                             executedFrames,
                             options.common.frames,
                             readinessWaitBudget.maximumFrames);
-                    if (effectiveReadyWait && !sampleReady &&
+                    if (temporalCapture.Enabled() && deterministicEpochActive &&
+                        (!sampleReady || (windowFrame && !windowFrameWritten)))
+                    {
+                        if (error.empty())
+                            error = "Temporal capture lost a frame or sample readiness in the deterministic epoch";
+                        engine.RequestShutdown();
+                        break;
+                    }
+                    if (!temporalCapture.Enabled() && effectiveReadyWait && !sampleReady &&
                         finalDrainQualificationReady &&
                         std::chrono::steady_clock::now() < readinessDeadline &&
                         sample->ShouldBeginFinalRenderDrain(
@@ -8613,7 +10172,8 @@ namespace
             // Capture the completed scenario while Render is still live.
             // Teardown below publishes the empty-scene revision before the
             // completion-owned render runtime is drained.
-            diagnostics = render->GetDiagnosticsSnapshot();
+            diagnostics = completedRoomGISsrFrame
+                ? std::move(*completedRoomGISsrFrame) : render->GetDiagnosticsSnapshot();
 
             SampleRenderDiagnostics sampleRenderDiagnostics =
                 MakeSampleRenderDiagnostics(
@@ -8674,10 +10234,18 @@ namespace
                             : readinessReason;
             }
             std::string validationError;
-            const bool sampleResultValid =
+            bool sampleResultValid =
                 setupSucceeded && sampleReady &&
                 sample->ValidateResult(sampleRenderDiagnostics,
                                        validationError);
+            if (sampleResultValid && options.roomGlobalIBL &&
+                (!HasSamplePresentedRoomGlobalIBL(sampleRenderDiagnostics, diagnostics.lastPresentedFrameSequence) ||
+                 !features.executionReceipt.lighting.iblExecutionReady ||
+                 features.executionReceipt.frameIdentity.frameSequence != diagnostics.lastPresentedFrameSequence))
+            {
+                sampleResultValid = false;
+                validationError = "Global IBL control requires a current texture IBL presentation without local probes or GI";
+            }
             sampleValidationFailed =
                 setupSucceeded && sampleReady && !sampleResultValid;
             if (!sampleResultValid && error.empty())
@@ -8685,6 +10253,10 @@ namespace
                 error = validationError.empty()
                             ? "Sample-specific completion contract failed"
                             : validationError;
+            }
+            if (!options.showcaseGpuPassReportPath.empty() && !showcaseGpuReportPublished && error.empty())
+            {
+                error = "Showcase GPU pass diagnostics ended before completion";
             }
             bool succeeded = error.empty() && sampleResultValid &&
                               diagnostics.backend != RHIBackendType::None &&
@@ -8999,6 +10571,9 @@ namespace
             report.scenario.phase = "not-applicable";
             report.sampleName = registeredInfo->id;
             report.category = "visual";
+            report.showcaseProfile = options.showcaseProfile;
+            report.roomGlobalIBL = options.roomGlobalIBL;
+            report.showcaseTour = options.showcaseTour;
             report.requestedBackend = options.common.backend;
             report.backend = diagnostics.backend;
             startupTimeline.SetMetadata(
@@ -9067,8 +10642,9 @@ namespace
             // backend, and every completion-owned execution-receipt digest.
             // Do not require a visual capture receipt after that report has
             // already published successfully.
-            if (options.deterministicContractActive &&
-                options.qualificationPerformancePath.empty())
+            // An unbounded interactive bookmark is not a visual capture.
+            if (options.deterministicContractActive && !liveBistro && !playback && !benchmarkSeriesEnabled &&
+                !options.HasPerformanceSession())
             {
                 SampleVisualContractReceipt receipt;
                 receipt.manifestSchema =
@@ -9286,6 +10862,7 @@ namespace
                     GetEffectContentVerificationReceipt(particleEffects, effect)));
             }
             report.renderDiagnostics = sampleRenderDiagnostics;
+            report.includeRoomGISsrDiagnostics = options.roomGISsr;
             if (options.common.pixelProbeEnabled)
             {
                 report.pixelProbe =
@@ -9295,6 +10872,10 @@ namespace
 
             SampleFeatureReporter reporter(report);
             sample->AppendReport(reporter);
+            if (options.roomGlobalIBL)
+            {
+                reporter.ResourceDiagnostic("Explicit --room-global-ibl control uses the authored environment without local probes");
+            }
             AppendRuntimeReport(diagnostics, reporter);
             reporter.ResourceDiagnostic(
                 "requested backend=" +
@@ -9310,7 +10891,7 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownBefore));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession,
+                assessmentSession, worldRequirements.world.features.physics,
                 AssessmentCheckpoints::TeardownBefore,
                 scene,
                 &resourceDiagnosticsView,
@@ -9323,22 +10904,71 @@ namespace
             // Samples release their exact request refs before the Engine starts
             // the World-owned shutdown protocol.  The presentation camera stays
             // live until the composition has published every removal snapshot.
+            // The final presentation and its report are already frozen. Removal frames
+            // have no environment atlas once the sample cancels its requests.
+            if (engine.GetRenderFrameSettings().enableLocalIrradiance)
+            {
+                RenderFrameSettings teardownSettings = engine.GetRenderFrameSettings();
+                teardownSettings.enableLocalIrradiance = false;
+                if (!engine.SetRenderFrameSettings(teardownSettings))
+                {
+                    constexpr const char* failure =
+                        "Engine rejected disabling local irradiance before sample environment teardown";
+                    succeeded = false;
+                    report.pass = false;
+                    if (error.empty())
+                    {
+                        error = failure;
+                    }
+                    reporter.ResourceDiagnostic(failure);
+                    RVX_CORE_ERROR("{}", failure);
+                }
+            }
             sample->Shutdown(context);
             const bool baselineCameraRestored = cameras->Activate(engineBaselineCamera);
             static_cast<void>(sceneLifetime.RequestDestroyAll());
             sample.reset();
 
+            const auto rejectedDiagnosticGraph = [&]()
+            {
+                if (options.showcaseGpuPassReportPath.empty() || !diagnostics.HasUnsubmittedGraphFailure())
+                    return false;
+                succeeded = false;
+                if (error.empty())
+                    error = "The diagnostic graph was rejected during resource retirement";
+                return true;
+            };
             const uint32 teardownPumpFrameLimit =
                 std::max<uint32>(120u, readinessWaitBudget.maximumFrames);
             const auto teardownDeadline = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(std::max<uint32>(
                     5000u, readinessWaitBudget.timeoutMs));
+            // A fast update thread can exhaust the entire teardown budget
+            // while a single owner iteration is processing the removal batch.
+            // Give Render up to one simulation step to poll its completions.
+            // Only the original ECS and Resource checks below declare success.
+            const auto tickRetirement = [&]()
+            {
+                const auto iteration = diagnostics.pumpIterationCount;
+                diagnostics = frameDriver.TickOnce(sampleDeltaTime);
+                const auto waitUntil = std::min(teardownDeadline,
+                    std::chrono::steady_clock::now() +
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<float32>(sampleDeltaTime)));
+                while (diagnostics.lifecycle == RenderLifecycleState::Running &&
+                       diagnostics.pumpIterationCount == iteration &&
+                       std::chrono::steady_clock::now() < waitUntil)
+                {
+                    diagnostics = frameDriver.PumpRenderProgressOnce();
+                }
+            };
             uint32 teardownPumpFrames = 0;
             // Activate writes the next ECS snapshot. Publish one removal-capable
             // frame before observing the selected camera or lifetime receipts.
-            diagnostics = frameDriver.TickOnce(sampleDeltaTime);
+            tickRetirement();
             ++teardownPumpFrames;
-            while (teardownPumpFrames < teardownPumpFrameLimit &&
+            while (!rejectedDiagnosticGraph() &&
+                   teardownPumpFrames < teardownPumpFrameLimit &&
                    std::chrono::steady_clock::now() < teardownDeadline)
             {
                 sceneLifetime.Collect();
@@ -9353,7 +10983,7 @@ namespace
                 {
                     break;
                 }
-                diagnostics = frameDriver.TickOnce(sampleDeltaTime);
+                tickRetirement();
                 ++teardownPumpFrames;
             }
 
@@ -9374,7 +11004,7 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownSceneComplete));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession,
+                assessmentSession, worldRequirements.world.features.physics,
                 AssessmentCheckpoints::TeardownSceneComplete,
                 scene,
                 &resourceDiagnosticsView,
@@ -9456,10 +11086,11 @@ namespace
             engine.DestroyWorld(worldRequirements.world.name);
             uint32 worldShutdownPumpFrames = 0;
             while (engine.GetWorld(worldRequirements.world.name) != nullptr &&
+                   !rejectedDiagnosticGraph() &&
                    worldShutdownPumpFrames < teardownPumpFrameLimit &&
                    std::chrono::steady_clock::now() < teardownDeadline)
             {
-                diagnostics = frameDriver.TickOnce(sampleDeltaTime);
+                tickRetirement();
                 ++worldShutdownPumpFrames;
             }
             const bool worldDestroyed =
@@ -9485,7 +11116,7 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownRenderDrained));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession,
+                assessmentSession, worldRequirements.world.features.physics,
                 AssessmentCheckpoints::TeardownRenderDrained,
                 nullptr,
                 &resourceDiagnosticsView,
@@ -9761,6 +11392,12 @@ namespace
             }
             if (!shutdownDiagnostics.available || !shutdownDiagnostics.clean)
             {
+                if (!options.showcaseGpuPassReportPath.empty())
+                {
+                    succeeded = false;
+                    if (error.empty())
+                        error = "The GPU pass diagnostic run did not finish a clean engine shutdown";
+                }
                 static_cast<void>(assessmentSession.RecordFinding(
                     MakeHostFinding(
                         "ENGINE.TEARDOWN.NOT_CLEAN",
@@ -9880,16 +11517,25 @@ namespace
                     error = "Framework assessment reported a blocking finding";
                 }
             }
+            if (benchmarkSeriesEnabled && succeeded &&
+                (benchmarkFrames.size() != options.common.frames ||
+                 !WriteBenchmarkFrameSeries(options, benchmarkSurfaceGeneration, benchmarkFrames)))
+            {
+                succeeded = false;
+                error = "Could not publish the complete benchmark frame series";
+            }
             report.pass = report.pass && succeeded;
 
             bool reportWritten = true;
             if (!options.common.reportPath.empty())
             {
                 std::string reportError;
-                reportWritten = WriteSampleReportJson(
-                    report,
-                    options.common.reportPath,
-                    &reportError);
+                reportWritten = (temporalCapture.Enabled() || !options.showcaseGpuPassReportPath.empty())
+                    ? SampleTemporalCapture::WriteNew(options.common.reportPath, [&](const auto& temporary)
+                      {
+                          return WriteSampleReportJson(report, temporary, &reportError);
+                      }, reportError)
+                    : WriteSampleReportJson(report, options.common.reportPath, &reportError);
                 if (!reportWritten)
                 {
                     RVX_CORE_ERROR("{}", reportError);
@@ -9918,6 +11564,12 @@ namespace
             if (!startupReportWritten)
             {
                 RVX_CORE_ERROR("Failed to write startup timeline report");
+            }
+            if (temporalCapture.Enabled() && succeeded && report.pass &&
+                reportWritten && lifetimeReportWritten && startupReportWritten && assessmentReportWritten &&
+                !temporalCapture.Publish(error))
+            {
+                succeeded = false;
             }
 
             if (!succeeded)

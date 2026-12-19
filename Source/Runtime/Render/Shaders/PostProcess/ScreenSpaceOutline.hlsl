@@ -9,6 +9,7 @@
 // =============================================================================
 
 #include "../Include/FullscreenTriangle.hlsli"
+#include "../Include/NormalMapEncoding.hlsli"
 #include "../Include/SurfaceMaterial.hlsli"
 
 #ifndef MATERIAL_SHADING_MODEL_TOON_LIT

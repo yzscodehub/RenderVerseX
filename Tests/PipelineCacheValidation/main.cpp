@@ -8,11 +8,20 @@
 #include "Render/Lighting/LocalShadowAtlas.h"
 #include "Render/Material/MaterialGPUData.h"
 #include "Render/Passes/DeferredLightingPass.h"
+#include "Render/Passes/RenderPassRecordContext.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/DeferredLightingPipelines.h"
+#include "Render/Pipelines/PipelineStateStore.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
+#include "Render/Pipelines/RasterPipelines.h"
+#include "Render/Pipelines/RayTracingPipelines.h"
+#include "Render/Pipelines/ToneBloomPipelines.h"
 #include "Render/PostProcess/Exposure.h"
 #include "Render/Renderer/RenderScene.h"
+#include "Render/Renderer/SceneRendererTypes.h"
 #include "Render/Renderer/ViewData.h"
 #include "RenderContracts/RenderMaterial.h"
+#include "Renderer/LightingFrameOwner.h"
 #include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderSubmissionTracker.h"
 #include "RHI/RHI.h"
@@ -29,13 +38,31 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
+#include <memory>
 #include <set>
 #include <sstream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+namespace RVX
+{
+    class SceneRendererTestAccess final
+    {
+    public:
+        static void SetLightingPlan(LightingFrameOwner& owner, LightingFramePlan plan)
+        {
+            owner.ClearLightingPlan();
+            owner.m_lightingFramePlan =
+                std::make_shared<const LightingFramePlan>(std::move(plan));
+        }
+    };
+}
 
 namespace
 {
@@ -154,6 +181,12 @@ namespace
         RVX::uint32 GetStride() const override { return m_desc.stride; }
         void* Map() override { return m_storage.data(); }
         void Unmap() override {}
+        bool CommitMappedWrite() override
+        {
+            Unmap();
+            return !rejectCommit;
+        }
+        bool rejectCommit = false;
         const std::vector<RVX::uint8>& GetStorage() const { return m_storage; }
 
     private:
@@ -459,6 +492,7 @@ namespace
                 destructionCount = &deferredLightingConstantDestructionCount;
             }
             auto buffer = RVX::MakeRef<FakeBuffer>(desc, destructionCount);
+            buffer->rejectCommit = desc.debugName && rejectCommitName == desc.debugName;
             capturedBufferDescs.push_back(desc);
             capturedBuffers.push_back(buffer.Get());
             return buffer;
@@ -561,7 +595,13 @@ namespace
         }
         RVX::RHIQueryPoolRef CreateQueryPool(const RVX::RHIQueryPoolDesc&) override { return {}; }
         RVX::RHICommandContextRef CreateCommandContext(RVX::RHICommandQueueType) override;
-        RVX::uint64 SubmitCommandContext(RVX::RHICommandContext*, RVX::RHIFence*) override { return 0; }
+        RVX::uint64 SubmitCommandContext(RVX::RHICommandContext*, RVX::RHIFence* fence) override
+        {
+            if (!fence || !submissionValue)
+                return 0;
+            fence->Signal(submissionValue);
+            return submissionValue;
+        }
         RVX::uint64 SubmitCommandContexts(std::span<RVX::RHICommandContext* const>, RVX::RHIFence*) override { return 0; }
         RVX::RHISwapChainRef CreateSwapChain(const RVX::RHISwapChainDesc&) override { return {}; }
         RVX::RHIFenceRef CreateFence(RVX::uint64 initialValue) override
@@ -607,6 +647,11 @@ namespace
             m_capabilities.queueTopology.activeDomainCount = 3;
         }
 
+        void SetConstantRangeAlignment(RVX::uint64 alignment)
+        {
+            m_capabilities.constantBufferRangeAlignment = alignment;
+        }
+
         void SetSupportsExplicitResourceBarriers(bool enabled)
         {
             m_capabilities.supportsExplicitResourceBarriers = enabled;
@@ -621,6 +666,8 @@ namespace
         }
 
         bool failBufferCreation = false;
+        RVX::uint64 submissionValue = 0;
+        std::string rejectCommitName;
         bool failShaderCreation = false;
         RVX::uint32 failShaderCreationAtIndex = std::numeric_limits<RVX::uint32>::max();
         bool failPipelineLayoutCreation = false;
@@ -659,6 +706,9 @@ namespace
         : public RVX::RHICommandContext
     {
     public:
+        RVX::RHICommandQueueType GetQueueType() const override { return queueType; }
+        RVX::RHICommandQueueType queueType = RVX::RHICommandContext::GetQueueType();
+
         struct DispatchRecord
         {
             RVX::uint32 groupCountX = 0;
@@ -952,6 +1002,11 @@ namespace
                 RVX::RHITextureUsage::ShaderResource |
                     RVX::RHITextureUsage::UnorderedAccess,
                 "DeferredLightingValidationSpecularResponse");
+            reflectionGuide = createTexture(
+                RVX::RHIFormat::RGBA16_FLOAT,
+                RVX::RHITextureUsage::ShaderResource |
+                    RVX::RHITextureUsage::UnorderedAccess,
+                "DeferredLightingValidationReflectionGuide");
             ambientOcclusion = createTexture(
                 RVX::RHIFormat::R8_UNORM,
                 RVX::RHITextureUsage::ShaderResource |
@@ -974,6 +1029,8 @@ namespace
                 baseIndirectSpecular, RVX::RHIResourceState::Common);
             inputs.specularResponse = graph.ImportTexture(
                 specularResponse, RVX::RHIResourceState::Common);
+            inputs.reflectionGuide = graph.ImportTexture(
+                reflectionGuide, RVX::RHIResourceState::Common);
             inputs.ambientOcclusion.identity = {
                 .graph = &graph,
                 .graphIdentity = graph.GetGraphIdentity(),
@@ -1326,6 +1383,7 @@ namespace
         RVX::RHITextureRef hdrSceneColor;
         RVX::RHITextureRef baseIndirectSpecular;
         RVX::RHITextureRef specularResponse;
+        RVX::RHITextureRef reflectionGuide;
         RVX::RHITextureRef ambientOcclusion;
         RVX::RHITextureRef directionalShadow;
         RVX::RHITextureViewRef directionalShadowView;
@@ -1351,6 +1409,23 @@ namespace
         std::ostringstream contents;
         contents << file.rdbuf();
         return contents.str();
+    }
+
+    ::testing::AssertionResult SourceContainsInOrder(
+        std::string_view source, std::initializer_list<std::string_view> fragments)
+    {
+        size_t next = 0;
+        for (const std::string_view fragment : fragments)
+        {
+            const size_t found = source.find(fragment, next);
+            if (found == std::string_view::npos)
+            {
+                return ::testing::AssertionFailure()
+                    << "Expected source fragment after offset " << next << ": " << fragment;
+            }
+            next = found + fragment.size();
+        }
+        return ::testing::AssertionSuccess();
     }
 
     bool TryParseDecimalToken(std::string token, uint32_t& outValue)
@@ -1956,11 +2031,82 @@ namespace
     }
 }
 
+TEST_F(PipelineCacheValidationFixture, PipelineStateStoreInvalidatesOnlySelectedStates)
+{
+    RVX::PipelineStateStore store;
+    const RVX::RHIPipelineRef graphics = RVX::MakeRef<FakePipeline>();
+    const RVX::RHIPipelineRef compute = RVX::MakeRef<FakePipeline>(true);
+    EXPECT_EQ(store.Find(101), nullptr);
+    store.Store(101, graphics);
+    store.Store(202, compute);
+    ASSERT_NE(store.Find(101), nullptr);
+    EXPECT_EQ(store.Find(101)->Get(), graphics.Get());
+
+    store.RemoveMatching([](const RVX::RHIPipelineRef& pipeline)
+    {
+        return pipeline && pipeline->IsCompute();
+    });
+    EXPECT_EQ(store.Find(202), nullptr);
+    ASSERT_NE(store.Find(101), nullptr);
+    EXPECT_EQ(store.Find(101)->Get(), graphics.Get());
+}
+
+TEST_F(PipelineCacheValidationFixture, PipelineStateStoreReplacementPreservesCapturedState)
+{
+    RVX::PipelineStateStore store;
+    RVX::RHIPipelineRef original = RVX::MakeRef<FakePipeline>();
+    store.Store(303, original);
+    const RVX::RHIPipelineRef recorded = *store.Find(303);
+    original.Reset();
+    store.Store(303, RVX::MakeRef<FakePipeline>(true));
+    ASSERT_NE(store.Find(303), nullptr);
+    EXPECT_TRUE((*store.Find(303))->IsCompute());
+    store.Clear();
+    EXPECT_EQ(store.Find(303), nullptr);
+    ASSERT_TRUE(recorded);
+    EXPECT_FALSE(recorded->IsCompute());
+}
+
 TEST_F(PipelineCacheValidationFixture, NullDeviceFailsWithVisibleError)
 {
     PipelineCacheForValidation cache;
     EXPECT_FALSE(cache.Initialize(nullptr, ""));
     EXPECT_NE(cache.GetLastError().find("Invalid device"), std::string::npos);
+}
+
+TEST_F(PipelineCacheValidationFixture, MissingRasterOwnerFailsWithoutExposingPipelines)
+{
+    FakeDevice device;
+    RVX::PipelineCache cache(
+        RVX::Tests::GetDeterministicShaderProgramProvider(),
+        RVX::CreateToneBloomPipelines(),
+        RVX::CreateDeferredLightingPipelines(),
+        RVX::CreateRayTracingPipelines(),
+        nullptr,
+        RVX::CreatePostProcessPipelines());
+
+    constexpr auto opaque = RVX::MaterialPipelineVariant::Opaque;
+    constexpr auto target = RVX::RHIFormat::BGRA8_UNORM;
+    constexpr auto rigid = RVX::DefaultLitDirectVertexInputMode::Rigid;
+    const auto expectNoPipeline = [&]
+    {
+        EXPECT_FALSE(cache.IsInitialized());
+        EXPECT_EQ(cache.GetPipelineForVariant(opaque), nullptr);
+        EXPECT_EQ(cache.GetPipelineForVariant(opaque, target, rigid), nullptr);
+        EXPECT_EQ(cache.GetDepthOnlyPipeline(), nullptr);
+        EXPECT_EQ(cache.GetDepthOnlyPipeline(rigid), nullptr);
+        EXPECT_EQ(cache.GetForwardSurfaceDataPipelineForVariant(opaque, target, rigid), nullptr);
+        EXPECT_EQ(cache.GetGBufferPipelineForVariant(opaque, rigid), nullptr);
+        EXPECT_EQ(cache.GetTransparentTemporalRasterPipeline(rigid, RVX::MaterialCullMode::Back, false, false), nullptr);
+    };
+
+    expectNoPipeline();
+    ASSERT_FALSE(cache.Initialize(&device, ""));
+    EXPECT_NE(cache.GetLastError().find("Raster pipeline family was not injected"),
+              std::string::npos);
+    expectNoPipeline();
+    cache.Shutdown();
+    expectNoPipeline();
 }
 
 TEST_F(PipelineCacheValidationFixture, MissingInjectedProviderFailsWithVisibleError)
@@ -2507,21 +2653,24 @@ TEST_F(PipelineCacheValidationFixture, FullscreenTrianglePassesPreserveUpperLeft
         ReadTextFile(shaderDirectory / "Include" / "FullscreenTriangle.hlsli");
     const std::string pipelineCacheSource =
         ReadTextFile(shaderDirectory.parent_path() / "Private" / "PipelineCache.cpp");
+    const std::string rayTracingPipelineSource = ReadTextFile(
+        shaderDirectory.parent_path() / "Private" / "Pipelines" / "RayTracingPipelines.cpp");
 
     struct FullscreenVertexShaderExpectation
     {
         const char* fileName = nullptr;
         const char* vertexIdName = nullptr;
         const char* descriptorName = nullptr;
+        const std::string* compilerSource = nullptr;
     };
     const std::array<FullscreenVertexShaderExpectation, 7> postProcessShaders = {{
-        {"RayTracedReflectionComposite.hlsl", "vertexID", "reflectionCompositeVsDesc"},
-        {"RayTracedReflectionDenoise.hlsl", "vertexID", "reflectionDenoiseVsDesc"},
-        {"ColorGrading.hlsl", "vertexId", "colorGradingVsDesc"},
-        {"ChromaticAberration.hlsl", "vertexID", "chromaticAberrationVsDesc"},
-        {"FilmGrain.hlsl", "vertexID", "filmGrainVsDesc"},
-        {"FXAA.hlsl", "vertexID", "fxaaVsDesc"},
-        {"Vignette.hlsl", "vertexID", "vignetteVsDesc"},
+        {"RayTracedReflectionComposite.hlsl", "vertexID", "reflectionCompositeVsDesc", &rayTracingPipelineSource},
+        {"RayTracedReflectionDenoise.hlsl", "vertexID", "reflectionDenoiseVsDesc", &rayTracingPipelineSource},
+        {"ColorGrading.hlsl", "vertexId", "colorGradingVsDesc", &pipelineCacheSource},
+        {"ChromaticAberration.hlsl", "vertexID", "chromaticAberrationVsDesc", &pipelineCacheSource},
+        {"FilmGrain.hlsl", "vertexID", "filmGrainVsDesc", &pipelineCacheSource},
+        {"FXAA.hlsl", "vertexID", "fxaaVsDesc", &pipelineCacheSource},
+        {"Vignette.hlsl", "vertexID", "vignetteVsDesc", &pipelineCacheSource},
     }};
 
     EXPECT_NE(
@@ -2576,8 +2725,8 @@ TEST_F(PipelineCacheValidationFixture, FullscreenTrianglePassesPreserveUpperLeft
                   std::string::npos)
             << expectation.fileName;
         EXPECT_NE(
-            pipelineCacheSource.find(std::string(expectation.descriptorName) +
-                                     ".defines.push_back(fullscreenUVYMappingDefine)"),
+            expectation.compilerSource->find(
+                std::string(expectation.descriptorName) + ".defines.push_back(fullscreenUVYMappingDefine)"),
             std::string::npos)
             << expectation.descriptorName;
     }
@@ -3011,15 +3160,17 @@ TEST_F(PipelineCacheValidationFixture,
         GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
     }
 
-    const std::string pipelineCacheSource = ReadTextFile(
-        FindShaderDirectory().parent_path() / "Private" / "PipelineCache.cpp");
-    const size_t functionBegin = pipelineCacheSource.find(
-        "bool PipelineCache::EnsureFrameAmbientOcclusionFallbackResources()");
-    const size_t functionEnd = pipelineCacheSource.find(
-        "bool PipelineCache::UpdateDefaultFrameDescriptorSet()", functionBegin);
+    const std::string frameBindingSource = ReadTextFile(
+        FindShaderDirectory().parent_path() / "Private" / "Pipelines" /
+        "FrameBindingResources.cpp");
+    const size_t functionBegin = frameBindingSource.find(
+        "bool FrameBindingResources::EnsureFrameAmbientOcclusionFallbackResources()");
+    const size_t functionEnd = frameBindingSource.find(
+        "bool FrameBindingResources::EnsureFrameFroxelVolumetricLightingFallbackResources()",
+        functionBegin);
     ASSERT_NE(functionBegin, std::string::npos);
     ASSERT_NE(functionEnd, std::string::npos);
-    const std::string fallbackUpload = pipelineCacheSource.substr(
+    const std::string fallbackUpload = frameBindingSource.substr(
         functionBegin, functionEnd - functionBegin);
 
     EXPECT_NE(fallbackUpload.find("NeutralVisibilityRowPitch = 256"),
@@ -3112,7 +3263,7 @@ TEST_F(PipelineCacheValidationFixture,
                   "!state->probeExpected || state->probeRecorded"),
               std::string::npos);
     EXPECT_NE(primitiveSource.find(
-                  "IsReadyForBinding(data.setLayout.Get())"),
+                  "IsReadyForBinding(data.pipelineBinding.setLayout.Get())"),
               std::string::npos);
     EXPECT_NE(adapterSource.find(
                   "m_gtao.FinalizeGraphExecution(executionAccepted)"),
@@ -4135,7 +4286,30 @@ TEST_F(PipelineCacheValidationFixture, ViewConstantsLayoutMatchesDefaultLitCBuff
     EXPECT_EQ(offsetof(RVX::ViewConstants, directionalShadowCascadeFadeDistances), 480u);
     EXPECT_EQ(offsetof(RVX::ViewConstants, rayTracedShadowParams), 496u);
     EXPECT_EQ(offsetof(RVX::ViewConstants, opaqueSceneColorUVTransform), 512u);
-    EXPECT_EQ(sizeof(RVX::ViewConstants), 528u);
+    EXPECT_EQ(offsetof(RVX::ViewConstants, currentVegetationWind), 528u);
+    EXPECT_EQ(offsetof(RVX::ViewConstants, previousVegetationWind), 544u);
+    EXPECT_EQ(offsetof(RVX::ViewConstants, previousVegetationViewProjection), 560u);
+    EXPECT_EQ(offsetof(RVX::ViewConstants, froxelDepthRange), 624u);
+    EXPECT_EQ(sizeof(RVX::ViewConstants), 640u);
+
+    if (!HasShaderFixtures())
+    {
+        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
+    }
+    const std::string shader = ReadTextFile(FindShaderDirectory() / "DefaultLit.hlsl");
+    const auto cbufferStart = shader.find("cbuffer ViewConstants : register(b0, space0)");
+    ASSERT_NE(cbufferStart, std::string::npos);
+    const auto cbufferEnd = shader.find("};", cbufferStart);
+    ASSERT_NE(cbufferEnd, std::string::npos);
+    const std::string_view cbuffer = std::string_view(shader).substr(
+        cbufferStart, cbufferEnd - cbufferStart);
+    EXPECT_TRUE(SourceContainsInOrder(cbuffer, {
+        "float4 OpaqueSceneColorUVTransform;",
+        "float4 CurrentVegetationWind;",
+        "float4 PreviousUnusedVegetationWind;",
+        "float4x4 PreviousUnusedVegetationViewProjection;",
+        "float4 FroxelDepthRange;",
+    }));
 }
 
 TEST_F(PipelineCacheValidationFixture,
@@ -4346,6 +4520,13 @@ TEST_F(PipelineCacheValidationFixture,
     const RVX::RHIBuffer* const bufferBeforeMutation =
         snapshot.objectConstantBuffer.Get();
 
+    auto* upload = static_cast<FakeBuffer*>(snapshot.objectConstantBuffer.Get());
+    upload->rejectCommit = true;
+    EXPECT_FALSE(cache.UpdateRasterObjectBindingSnapshotObject(
+        snapshot, RVX::Mat4Identity(), RVX::Mat4Identity(), RVX::Mat4Identity(),
+        RVX::Mat4Identity(), false, true));
+    EXPECT_EQ(0u, snapshot.objectCursor);
+    upload->rejectCommit = false;
     ASSERT_TRUE(cache.UpdateRasterObjectBindingSnapshotObject(
         snapshot,
         RVX::Mat4Identity(),
@@ -4479,6 +4660,81 @@ TEST_F(PipelineCacheValidationFixture,
     EXPECT_FALSE(snapshot.IsValid());
     EXPECT_EQ(descriptorCountBefore,
               device.capturedDescriptorSetDescs.size());
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       RecordingConstantsRequireCompletionAndExclusiveOwnershipBeforeReuse)
+{
+    if (!HasShaderFixtures())
+        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
+
+    FakeDevice device;
+    device.EnableNativeTimelineCompletion();
+    RVX::RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+
+    constexpr const char* name = "CameraVelocityRecordConstants";
+    std::array<std::byte, 80> data;
+    data.fill(std::byte{0x3a});
+    EXPECT_FALSE(cache.CreateRecordingConstants(name, {}));
+    auto standalone = cache.CreateRecordingConstants(name, data);
+    ASSERT_TRUE(standalone);
+    device.failBufferCreation = true;
+    EXPECT_FALSE(cache.CreateRecordingConstants(name, data));
+    device.failBufferCreation = false;
+    device.rejectCommitName = name;
+    EXPECT_FALSE(cache.CreateRecordingConstants(name, data));
+    device.rejectCommitName.clear();
+
+    cache.SetObjectConstantSubmissionTracker(&tracker);
+    auto frozen = cache.CreateRecordingConstants(name, data);
+    ASSERT_TRUE(frozen);
+    ASSERT_EQ(256u, frozen->GetSize());
+    EXPECT_EQ(RVX::RHIBufferUsage::Constant, frozen->GetUsage());
+    EXPECT_EQ(RVX::RHIMemoryType::Upload, frozen->GetMemoryType());
+    auto* const original = static_cast<FakeBuffer*>(frozen.Get());
+    EXPECT_EQ(0x3a, original->GetStorage().at(79));
+    DeferredLightingRecordingCommandContext commands;
+    commands.queueType = RVX::RHICommandQueueType::Graphics;
+    device.submissionValue = 1;
+    RVX::GPUCompletionToken completion;
+    ASSERT_TRUE(RVX::InsertGPUCompletionPoint(completion, tracker.Submit(&commands)));
+    ASSERT_TRUE(cache.NotifyObjectConstantSubmission(completion));
+
+    // No spare allocation is permitted. A completed page is still immutable
+    // while another graph owns the frozen snapshot.
+    device.failBufferCreation = true;
+    device.CompleteTrackedFences(1);
+    cache.BeginFrame();
+    EXPECT_FALSE(cache.CreateRecordingConstants(name, data));
+    frozen.Reset();
+    EXPECT_FALSE(cache.CreateRecordingConstants("SkyboxRecordConstants", data));
+    data.fill(std::byte{0x1c});
+    auto reused = cache.CreateRecordingConstants(name, std::span(data).first(16));
+    ASSERT_EQ(original, reused.Get());
+    const auto& bytes = original->GetStorage();
+    EXPECT_TRUE(std::all_of(bytes.begin(), bytes.begin() + 16, [](auto b) { return b == 0x1c; }));
+    EXPECT_TRUE(std::all_of(bytes.begin() + 16, bytes.end(), [](auto b) { return b == 0; }));
+
+    reused.Reset();
+    device.submissionValue = 2;
+    completion = {};
+    ASSERT_TRUE(RVX::InsertGPUCompletionPoint(completion, tracker.Submit(&commands)));
+    ASSERT_TRUE(cache.NotifyObjectConstantSubmission(completion));
+    cache.BeginFrame();
+    EXPECT_FALSE(cache.CreateRecordingConstants(name, data));
+    device.CompleteTrackedFences(2);
+    cache.BeginFrame();
+    original->rejectCommit = true;
+    EXPECT_FALSE(cache.CreateRecordingConstants(name, data));
+    // A failed commit quarantines this page even if the frame continues.
+    device.failBufferCreation = false;
+    auto replacement = cache.CreateRecordingConstants(name, data);
+    ASSERT_TRUE(replacement);
+    EXPECT_NE(original, replacement.Get());
+    cache.ReleaseUnsubmittedObjectConstants();
 }
 
 TEST_F(PipelineCacheValidationFixture,
@@ -5107,6 +5363,8 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDirectionalShad
     EXPECT_FLOAT_EQ(uploaded.directionalShadowParams.w, 2.0f / 512.0f);
     EXPECT_FLOAT_EQ(uploaded.directionalShadowReceiverParams.x, 0.03125f);
     EXPECT_FLOAT_EQ(uploaded.directionalShadowReceiverParams.y, 0.0f);
+    EXPECT_FLOAT_EQ(uploaded.directionalShadowReceiverParams.z, 0.0f);
+    EXPECT_FLOAT_EQ(uploaded.directionalShadowReceiverParams.w, 0.0f);
     EXPECT_FLOAT_EQ(uploaded.directionalShadowCascadeSplits.x, 8.0f);
     EXPECT_FLOAT_EQ(uploaded.directionalShadowCascadeSplits.y, 42.0f);
     EXPECT_FLOAT_EQ(uploaded.directionalShadowCascadeSplits.z, 100.0f);
@@ -5116,6 +5374,17 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDirectionalShad
     EXPECT_FLOAT_EQ(uploaded.rayTracedShadowParams.x, 1.0f);
     EXPECT_FLOAT_EQ(uploaded.rayTracedShadowParams.y, 2.5f);
     EXPECT_FLOAT_EQ(uploaded.rayTracedShadowParams.z, 1.0f);
+
+    RVX::ViewData cinematic = view;
+    cinematic.directionalShadowLightAngularRadius = 0.009f;
+    cinematic.specularAntialiasing = true;
+    dxCache.UpdateViewConstants(cinematic);
+    RVX::ViewConstants uploadedCinematic{};
+    std::memcpy(&uploadedCinematic, dxViewBuffer->GetStorage().data(), sizeof(uploadedCinematic));
+    EXPECT_FLOAT_EQ(uploadedCinematic.directionalShadowReceiverParams.x, 0.03125f);
+    EXPECT_FLOAT_EQ(uploadedCinematic.directionalShadowReceiverParams.y, 0.009f);
+    EXPECT_FLOAT_EQ(uploadedCinematic.directionalShadowReceiverParams.z, 1.0f);
+    EXPECT_FLOAT_EQ(uploadedCinematic.directionalShadowReceiverParams.w, 1.0f / 512.0f);
 
     FakeDevice vkDevice(RVX::RHIBackendType::Vulkan);
     PipelineCacheForValidation vkCache;
@@ -5459,6 +5728,13 @@ TEST_F(PipelineCacheValidationFixture,
     ASSERT_NE(descriptorSet, nullptr);
     const RVX::RHIDescriptorSetDesc descriptorSetDesc{
         nullptr, descriptorSet->GetBindings(), nullptr};
+    const auto* viewBinding = FindDescriptorBinding(descriptorSetDesc, 0);
+    ASSERT_NE(nullptr, viewBinding);
+    EXPECT_EQ(snapshot.viewConstantBuffer.Get(), viewBinding->buffer);
+    EXPECT_EQ(0u, snapshot.viewConstantOffset);
+    EXPECT_EQ(snapshot.viewConstantOffset, viewBinding->offset);
+    EXPECT_EQ(snapshot.viewConstantSize, viewBinding->range);
+    EXPECT_EQ(snapshot.viewConstantBuffer->GetSize(), snapshot.viewConstantSize);
     ASSERT_EQ(FindDescriptorBinding(descriptorSetDesc, 3)->buffer,
               request.frozenLightResources.lightConstantsBuffer.Get());
     ASSERT_EQ(FindDescriptorBinding(descriptorSetDesc, 4)->buffer,
@@ -5963,6 +6239,243 @@ TEST_F(PipelineCacheValidationFixture,
 }
 
 TEST_F(PipelineCacheValidationFixture,
+       LightingFrameOwnerRejectsFailedUploadAndRecoversWithFreshGraphResources)
+{
+    using namespace RVX;
+    FakeDevice device;
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    cache.SetReverseZ(false);
+    LightManager lights;
+    ClusteredLighting clusters;
+    ClusteringConfig config;
+    config.clusterCountX = config.clusterCountY = config.clusterCountZ = 2;
+    ASSERT_TRUE(clusters.Initialize(&device, config)) << clusters.GetLastError();
+    LightingFrameOwner owner;
+    const LightingFrameRuntime runtime{&lights, &clusters, &cache};
+    SceneLocalLightingStats local;
+    SceneClusteredLightingStats clustered;
+    ViewData view{};
+    view.viewMatrix = Mat4(1.0f);
+    view.nearPlane = 0.1f;
+    view.farPlane = 20.0f;
+    view.viewportWidth = 640;
+    view.viewportHeight = 480;
+    view.projectionMatrix = perspective(radians(60.0f), 4.0f / 3.0f, view.nearPlane, view.farPlane);
+    view.inverseProjectionMatrix = inverse(view.projectionMatrix);
+    view.textureIBLEnabled = 0;
+    const RHITextureViewRef unused;
+    const LightingEnvironmentViews environment{unused, unused, unused};
+    std::string diagnostic;
+    RenderGraph graph;
+    for (uint64 sequence = 1; sequence <= 2; ++sequence)
+    {
+        LightingFramePlanRequest request;
+        request.frameIdentity = {sequence, sequence + 10, 1, 1};
+        request.viewIdentity = {1, sequence + 100};
+        request.sceneLightStateHash = sequence + 1000;
+        request.lightingConfigurationRevision = 1;
+        request.qualityRevision = 1;
+        request.pointLightCapacity = LightManager::MaxPointLights;
+        request.spotLightCapacity = LightManager::MaxSpotLights;
+        request.lightCandidates.push_back({
+            .lightId = 3,
+            .type = RenderLightType::Point,
+            .position = {1.0f, 0.0f, -3.0f},
+            .normalizedIntensity = 2.0f,
+            .range = 5.0f,
+        });
+        auto result = LightingFramePlanBuilder{}.Build(request);
+        ASSERT_TRUE(result.Succeeded()) << result.diagnostic;
+        SceneRendererTestAccess::SetLightingPlan(owner, std::move(result.plan));
+        ASSERT_TRUE(owner.PrepareLocalShadows(diagnostic)) << diagnostic;
+        // The first attempt has no device. The next frame must upload everything.
+        if (sequence == 2)
+        {
+            lights.Initialize(&device);
+        }
+        owner.UploadLighting(runtime, view, local, clustered, diagnostic);
+        EXPECT_EQ(local.frameCount, sequence);
+        EXPECT_EQ(clustered.frameCount, sequence);
+        if (sequence == 1)
+        {
+            EXPECT_NE(diagnostic.find("LightManager GPU light upload failed"), std::string::npos);
+            EXPECT_EQ(clustered.fallbackReason, diagnostic);
+            EXPECT_FALSE(owner.GetLightingPlan());
+            EXPECT_FALSE(clustered.frameBegun);
+            EXPECT_FALSE(clustered.lightsAssigned);
+            EXPECT_FALSE(clustered.gpuBuffersUploaded);
+            EXPECT_FALSE(owner.FreezeLighting(runtime, graph, view, environment, diagnostic));
+            EXPECT_FALSE(diagnostic.empty());
+        }
+    }
+    ASSERT_TRUE(diagnostic.empty()) << diagnostic;
+    ASSERT_TRUE(owner.GetLightingPlan());
+    EXPECT_EQ(local.pointLightCount, 1u);
+    EXPECT_TRUE(clustered.frameBegun);
+    EXPECT_TRUE(clustered.lightsAssigned);
+    ASSERT_TRUE(clustered.gpuBuffersUploaded);
+    device.rejectCommitName = "FrozenFrameSpotLights";
+    EXPECT_FALSE(owner.FreezeLighting(runtime, graph, view, environment, diagnostic));
+    EXPECT_NE(diagnostic.find("LightingFramePlan freeze failed"), std::string::npos);
+    device.rejectCommitName.clear();
+    const auto snapshot = owner.FreezeLighting(runtime, graph, view, environment, diagnostic);
+    ASSERT_TRUE(snapshot) << diagnostic;
+    EXPECT_TRUE(diagnostic.empty());
+    EXPECT_TRUE(snapshot->IsComplete());
+    EXPECT_EQ(snapshot->lightingPlanIdentity, owner.GetLightingPlan()->GetIdentityHash());
+    EXPECT_TRUE(snapshot->HasCurrentGraphResources(
+        {&graph, graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 2, 0, 1}));
+    RenderGraph nextGraph;
+    EXPECT_FALSE(snapshot->HasCurrentGraphResources(
+        {&nextGraph, nextGraph.GetGraphIdentity(), nextGraph.GetRecordingGeneration(), 2, 0, 2}));
+    const auto issued = clusters.GetCurrentUploadIdentity();
+    ASSERT_NE(issued, 0u);
+    ClusteredLighting other;
+    ASSERT_TRUE(other.Initialize(&device, config));
+    ClusteredLightingView alternate;
+    alternate.viewMatrix = view.viewMatrix;
+    alternate.projectionMatrix = view.projectionMatrix;
+    alternate.inverseProjectionMatrix = view.inverseProjectionMatrix;
+    alternate.nearPlane = view.nearPlane;
+    alternate.farPlane = view.farPlane;
+    alternate.screenWidth = view.viewportWidth;
+    alternate.screenHeight = view.viewportHeight;
+    ASSERT_TRUE(other.BeginFrame(alternate));
+    ASSERT_TRUE(other.AssignLights(lights));
+    ASSERT_TRUE(other.UploadFrameData());
+    ASSERT_NE(other.GetCurrentUploadIdentity(), issued);
+    const LightingFrameRuntime foreign{&lights, &other, &cache};
+    EXPECT_FALSE(owner.FreezeLighting(foreign, nextGraph, view, environment, diagnostic));
+    ASSERT_TRUE(clusters.UploadFrameData());
+    EXPECT_NE(clusters.GetCurrentUploadIdentity(), issued);
+    EXPECT_FALSE(owner.FreezeLighting(runtime, nextGraph, view, environment, diagnostic));
+    owner.UploadLighting(runtime, view, local, clustered, diagnostic);
+    ASSERT_TRUE(owner.FreezeLighting(runtime, nextGraph, view, environment, diagnostic)) << diagnostic;
+    ASSERT_TRUE(owner.PrepareLocalShadows(diagnostic));
+    EXPECT_FALSE(owner.FreezeLighting(runtime, nextGraph, view, environment, diagnostic));
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       FrozenClusterUploadUsesOnlyAssignedIndicesAndOwnsIndependentBytes)
+{
+    using namespace RVX;
+    FakeDevice device;
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    LightingBindingTestResources resources;
+    ASSERT_TRUE(resources.Create(device, "ClusterFreeze"));
+    ClusteringConfig config;
+    config.clusterCountX = config.clusterCountY = config.clusterCountZ = 2;
+    ClusteredLighting clusters;
+    ASSERT_TRUE(clusters.Initialize(&device, config)) << clusters.GetLastError();
+    auto source = resources.GetSourceResources();
+    source.clusterBuffer = clusters.GetClusterBuffer();
+    source.clusterConstantsBuffer = clusters.GetClusterConstantsBuffer();
+    source.clusterLightIndexBuffer = clusters.GetLightIndexBuffer();
+    FrozenFrameLightResources frozen;
+    EXPECT_FALSE(cache.FreezeFrameLightResources(source, frozen, &clusters));
+
+    ClusteredLightingView view;
+    view.viewMatrix = Mat4(1.0f);
+    view.nearPlane = 0.1f;
+    view.farPlane = 20.0f;
+    view.screenWidth = 640;
+    view.screenHeight = 480;
+    view.projectionMatrix = perspective(radians(60.0f), 4.0f / 3.0f, view.nearPlane, view.farPlane);
+    view.inverseProjectionMatrix = inverse(view.projectionMatrix);
+    LightManager lights;
+    lights.AddPointLight(Vec3(0.0f, 0.0f, -2.0f), Vec3(1.0f), 1.0f, 100.0f);
+    ASSERT_TRUE(clusters.BeginFrame(view));
+    ASSERT_TRUE(clusters.AssignLights(lights));
+    ASSERT_TRUE(clusters.UploadFrameData());
+    ClusteredLighting::UploadedData uploaded;
+    ASSERT_TRUE(clusters.TryGetUploadedData(uploaded));
+    ASSERT_FALSE(uploaded.indices.empty());
+    ASSERT_TRUE(cache.FreezeFrameLightResources(source, frozen, &clusters)) << cache.GetLastError();
+    ASSERT_NE(frozen.clusterLightIndexBuffer.Get(), source.clusterLightIndexBuffer);
+    ASSERT_EQ(frozen.clusterLightIndexBuffer->GetSize(), uploaded.indices.size_bytes());
+    EXPECT_LT(frozen.clusterLightIndexBuffer->GetSize(), source.clusterLightIndexBuffer->GetSize());
+    const auto& frozenIndices = static_cast<const FakeBuffer*>(frozen.clusterLightIndexBuffer.Get())->GetStorage();
+    EXPECT_EQ(std::memcmp(frozenIndices.data(), uploaded.indices.data(), frozenIndices.size()), 0);
+    const auto frozenClusters = frozen.clusterBuffer;
+    const auto& content = static_cast<const FakeBuffer*>(frozenClusters.Get())->GetStorage();
+    ASSERT_EQ(content.size(), uploaded.clusters.size_bytes());
+    EXPECT_EQ(std::memcmp(content.data(), uploaded.clusters.data(), content.size()), 0);
+    const auto original = content;
+
+    ASSERT_TRUE(clusters.BeginFrame(view));
+    EXPECT_FALSE(clusters.TryGetUploadedData(uploaded));
+    EXPECT_FALSE(cache.FreezeFrameLightResources(source, frozen, &clusters));
+    EXPECT_EQ(frozen.clusterBuffer.Get(), frozenClusters.Get());
+    LightManager empty;
+    ASSERT_TRUE(clusters.AssignLights(empty));
+    ASSERT_TRUE(clusters.UploadFrameData());
+    auto wrong = source;
+    wrong.clusterBuffer = resources.GetSourceResources().clusterBuffer;
+    EXPECT_FALSE(cache.FreezeFrameLightResources(wrong, frozen, &clusters));
+    for (const char* name : {"FrozenFrameSpotLights", "FrozenFrameClusterLightIndices"})
+    {
+        device.rejectCommitName = name;
+        EXPECT_FALSE(cache.FreezeFrameLightResources(source, frozen, &clusters));
+        EXPECT_EQ(frozen.clusterBuffer.Get(), frozenClusters.Get());
+    }
+    device.rejectCommitName.clear();
+    ASSERT_TRUE(cache.FreezeFrameLightResources(source, frozen, &clusters)) << cache.GetLastError();
+    EXPECT_EQ(content, original);
+    EXPECT_EQ(frozen.clusterLightIndexBuffer->GetSize(), sizeof(LightIndex));
+    const auto& sentinel = static_cast<const FakeBuffer*>(frozen.clusterLightIndexBuffer.Get())->GetStorage();
+    EXPECT_TRUE(std::all_of(sentinel.begin(), sentinel.end(), [](uint8 byte) { return byte == 0; }));
+}
+
+TEST_F(PipelineCacheValidationFixture, FrozenClusterPagesPreserveIndicesAndClearPadding)
+{
+    using namespace RVX;
+    FakeDevice device;
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    LightingBindingTestResources resources;
+    ASSERT_TRUE(resources.Create(device, "ClusterPage"));
+    ClusteringConfig config;
+    config.clusterCountX = 16;
+    config.clusterCountY = 9;
+    config.clusterCountZ = 13;
+    ClusteredLighting clusters;
+    ASSERT_TRUE(clusters.Initialize(&device, config));
+    ClusteredLightingView view;
+    view.viewMatrix = Mat4(1.0f);
+    view.nearPlane = 0.1f;
+    view.farPlane = 20.0f;
+    view.screenWidth = 640;
+    view.screenHeight = 480;
+    view.projectionMatrix = perspective(radians(60.0f), 4.0f / 3.0f, view.nearPlane, view.farPlane);
+    view.inverseProjectionMatrix = inverse(view.projectionMatrix);
+    LightManager lights;
+    for (uint32 i = 0; i < 2; ++i)
+        lights.AddPointLight(Vec3(0.0f, 0.0f, -2.0f), Vec3(1.0f), 1.0f, 100.0f);
+    ASSERT_TRUE(clusters.BeginFrame(view));
+    ASSERT_TRUE(clusters.AssignLights(lights));
+    ASSERT_TRUE(clusters.UploadFrameData());
+    ClusteredLighting::UploadedData uploaded;
+    ASSERT_TRUE(clusters.TryGetUploadedData(uploaded));
+    auto source = resources.GetSourceResources();
+    source.clusterBuffer = clusters.GetClusterBuffer();
+    source.clusterConstantsBuffer = clusters.GetClusterConstantsBuffer();
+    source.clusterLightIndexBuffer = clusters.GetLightIndexBuffer();
+    FrozenFrameLightResources frozen;
+    ASSERT_TRUE(cache.FreezeFrameLightResources(source, frozen, &clusters));
+    const auto& bytes = static_cast<const FakeBuffer*>(frozen.clusterLightIndexBuffer.Get())->GetStorage();
+    const auto assigned = uploaded.indices.size_bytes();
+    ASSERT_GT(assigned, 4096u);
+    ASSERT_GT(bytes.size(), assigned);
+    ASSERT_LT(bytes.size() - assigned, 4096u);
+    EXPECT_EQ(bytes.size() % 4096u, 0u);
+    EXPECT_LE(bytes.size(), source.clusterLightIndexBuffer->GetSize());
+    EXPECT_EQ(std::memcmp(bytes.data(), uploaded.indices.data(), assigned), 0);
+    EXPECT_TRUE(std::all_of(bytes.begin() + assigned, bytes.end(), [](uint8 value) { return value == 0; }));
+}
+
+TEST_F(PipelineCacheValidationFixture,
        FrozenFrameLightResourcesRejectNonUploadSourceWithoutPublishingPartialOutput)
 {
     if (!HasShaderFixtures())
@@ -6222,12 +6735,15 @@ TEST_F(PipelineCacheValidationFixture, DefaultLitUsesIBLAmbientViewConstants)
     EXPECT_EQ(shader.find("BRDFLUTTexture.Sample("), std::string::npos);
     EXPECT_NE(shader.find("BRDFLUTTexture.SampleLevel(\n"
                           "            IBLLinearClampSampler,\n"
-                          "            float2(nDotV, clampedRoughness),\n"
-                          "            0.0f)"),
+                          "            float2(max(dot(normal, viewDir), 0.001), roughness), 0.0)"),
               std::string::npos);
     EXPECT_NE(shader.find("BRDFLUTTexture.SampleLevel(\n"
-                          "            IBLLinearClampSampler, "
-                          "float2(nDotV, roughness), 0.0f)"),
+                          "                IBLLinearClampSampler,\n"
+                          "                float2(max(dot(coatNormal, viewDir), 0.001), coatRoughness), 0.0)"),
+              std::string::npos);
+    EXPECT_NE(shader.find("return RVX_EvaluateLayeredIndirectSpecular("),
+              std::string::npos);
+    EXPECT_NE(shader.find("baseBrdf, coatBrdf, baseRadiance, coatRadiance"),
               std::string::npos);
     EXPECT_NE(shader.find("Texture2DArray<float> DirectionalShadowMapTexture : register(t1, space0);"),
               std::string::npos);
@@ -6355,13 +6871,73 @@ TEST_F(PipelineCacheValidationFixture, DefaultLitUsesOneGGXAlphaRoughnessContrac
     EXPECT_EQ(
         brdf.find("G_SmithGGXCorrelated(NdotV, NdotL, roughness)"),
         std::string::npos);
-    EXPECT_NE(
-        defaultLit.find(
-            "float prefilteredMip = clampedRoughness * max(IBLTextureParams.y - 1.0, 0.0);"),
-        std::string::npos);
-    EXPECT_NE(
-        defaultLit.find("float2(nDotV, clampedRoughness)"),
-        std::string::npos);
+    EXPECT_NE(defaultLit.find("const float roughness = clamp(surface.roughness, 0.04, 1.0);"),
+              std::string::npos);
+    EXPECT_NE(defaultLit.find("const float coatRoughness = clamp(surface.clearcoatRoughness, 0.04, 1.0);"),
+              std::string::npos);
+    for (const char* shaderName : {"DefaultLit.hlsl", "DeferredLighting.hlsl"})
+    {
+        SCOPED_TRACE(shaderName);
+        const std::string shader = ReadTextFile(FindShaderDirectory() / shaderName);
+        EXPECT_NE(shader.find("const float maximumMip = max(IBLTextureParams.y - 1.0, 0.0);"),
+                  std::string::npos);
+        EXPECT_NE(shader.find("roughness * maximumMip"), std::string::npos);
+        EXPECT_NE(shader.find(shaderName == std::string_view("DefaultLit.hlsl")
+                                ? "coatRoughness * maximumMip"
+                                : "clearcoatRoughness * maximumMip"), std::string::npos);
+        EXPECT_NE(shader.find("RVX_EvaluateLayeredIndirectSpecular("), std::string::npos);
+        EXPECT_EQ(shader.find("PerceptualRoughnessToAlpha(roughness) * maximumMip"),
+                  std::string::npos);
+    }
+    const std::string layered = ReadTextFile(
+        FindShaderDirectory() / "Include" / "LayeredIndirectSpecular.hlsli");
+    EXPECT_NE(layered.find("roughness = clamp(roughness, 0.04, 1.0);"),
+              std::string::npos);
+    EXPECT_NE(layered.find("clearcoatRoughness = clamp(clearcoatRoughness, 0.04, 1.0);"),
+              std::string::npos);
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       ForwardAndDeferredApplyLambertNormalizationOnlyToCookedIrradiance)
+{
+    ASSERT_TRUE(HasShaderFixtures())
+        << "Source/Runtime/Render/Shaders directory not found";
+
+    const fs::path shaderDirectory = FindShaderDirectory();
+    const std::string brdf = ReadTextFile(
+        shaderDirectory / "Include" / "BRDF.hlsli");
+    EXPECT_NE(std::string::npos, brdf.find(
+        "float3 EvaluateLambertianIrradiance(float3 irradiance, float3 diffuseReflectance)"));
+    EXPECT_NE(std::string::npos, brdf.find(
+        "return irradiance * LambertianDiffuse(diffuseReflectance);"));
+    EXPECT_NE(std::string::npos, brdf.find("return albedo * INV_PI;"));
+
+    for (const char* shaderName : {"DefaultLit.hlsl", "DeferredLighting.hlsl"})
+    {
+        SCOPED_TRACE(shaderName);
+        const std::string shader = ReadTextFile(shaderDirectory / shaderName);
+        EXPECT_NE(std::string::npos, shader.find("#include \"Include/BRDF.hlsli\""));
+        constexpr std::string_view call =
+            "EvaluateLambertianIrradiance(irradiance, diffuseEnergy)";
+        const size_t normalization = shader.find(call);
+        ASSERT_NE(std::string::npos, normalization);
+        size_t textureBranch = shader.rfind("if (IBLTextureParams.x > 0.5)", normalization);
+        if (textureBranch == std::string::npos)
+        {
+            EXPECT_NE(shader.find("const bool textureIBL = IBLTextureParams.x > 0.5;"),
+                      std::string::npos);
+            textureBranch = shader.rfind("if (textureIBL)", normalization);
+        }
+        ASSERT_NE(std::string::npos, textureBranch);
+        const size_t fallbackBranch = shader.find("\n    else\n", normalization);
+        ASSERT_NE(std::string::npos, fallbackBranch);
+        EXPECT_GT(normalization, textureBranch);
+        EXPECT_LT(normalization, fallbackBranch);
+        EXPECT_EQ(std::string::npos, shader.find(call, normalization + call.size()))
+            << "Constant ambient, specular radiance and transmission must not be normalized as irradiance";
+        EXPECT_NE(std::string::npos, shader.find(
+            "IBLDiffuseAmbient.rgb * IBLDiffuseAmbient.a", fallbackBranch));
+    }
 }
 
 TEST_F(PipelineCacheValidationFixture, DefaultLitConsumesMaterialWorkflowAndDoubleSidedFlags)
@@ -6389,7 +6965,7 @@ TEST_F(PipelineCacheValidationFixture, DefaultLitConsumesMaterialWorkflowAndDoub
                   "const float3 unlit = (baseColor.rgb + emissive) * preExposure;"),
               std::string::npos);
     EXPECT_NE(shader.find(
-                  "RVXApplyVolumetricSurfaceExtinction(input.Position, unlit)"),
+                  "RVXApplyVolumetricSurfaceExtinction(input.Position, input.WorldPos, unlit)"),
               std::string::npos);
     EXPECT_NE(shader.find(
                   "material.ShadingModel != MATERIAL_SHADING_MODEL_STANDARD_LIT"),
@@ -6466,20 +7042,24 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresLightManagerIntoDefault
     EXPECT_NE(rendererSource.find("#include \"Render/Lighting/LightManager.h\""), std::string::npos);
     EXPECT_NE(rendererSource.find("m_lightManager = std::make_unique<LightManager>();"), std::string::npos);
     EXPECT_NE(rendererSource.find("m_lightManager->Initialize(renderContext->GetDevice());"), std::string::npos);
-    EXPECT_NE(rendererSource.find("m_lightManager->CollectLights(*m_lightingFramePlan)"),
+    const std::string owner =
+        ReadTextFile(renderRoot / "Private" / "Renderer" / "LightingFrameOwner.cpp");
+    EXPECT_EQ(rendererSource.find("m_lightManager->CollectLights("), std::string::npos);
+    EXPECT_EQ(owner.find("lights->CollectLights(scene"), std::string::npos);
+    EXPECT_NE(owner.find("lights->CollectLights(*GetLightingPlan())"),
               std::string::npos);
     EXPECT_EQ(rendererSource.find("m_lightManager->CollectLights(m_renderScene, m_viewData.cullingMask);"),
               std::string::npos);
-    EXPECT_NE(rendererSource.find("m_lightManager->UpdateGPUBuffers();"), std::string::npos);
-    EXPECT_NE(rendererSource.find("m_localLightingStats.pointLightCount = m_lightManager->GetPointLightCount();"),
+    EXPECT_NE(owner.find("lights->UpdateGPUBuffers();"), std::string::npos);
+    EXPECT_NE(owner.find("local.pointLightCount = lights->GetPointLightCount();"),
               std::string::npos);
-    EXPECT_NE(rendererSource.find("m_localLightingStats.spotLightCount = m_lightManager->GetSpotLightCount();"),
+    EXPECT_NE(owner.find("local.spotLightCount = lights->GetSpotLightCount();"),
               std::string::npos);
-    EXPECT_NE(rendererSource.find("m_localLightingStats.pointShadowRequestCount = m_lightManager->GetPointShadowRequestCount();"),
+    EXPECT_NE(owner.find("local.pointShadowRequestCount = lights->GetPointShadowRequestCount();"),
               std::string::npos);
-    EXPECT_NE(rendererSource.find("m_localLightingStats.spotShadowRequestCount = m_lightManager->GetSpotShadowRequestCount();"),
+    EXPECT_NE(owner.find("local.spotShadowRequestCount = lights->GetSpotShadowRequestCount();"),
               std::string::npos);
-    EXPECT_NE(rendererSource.find("m_localLightingStats.localShadowRequestCount = m_lightManager->GetLocalShadowRequestCount();"),
+    EXPECT_NE(owner.find("local.localShadowRequestCount = lights->GetLocalShadowRequestCount();"),
               std::string::npos);
     EXPECT_NE(rendererSource.find("diagnostics.localShadowRequestCount = m_localLightingStats.localShadowRequestCount;"),
               std::string::npos);
@@ -6578,21 +7158,47 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererBuildsClusteredLightingFrame
               std::string::npos);
     EXPECT_NE(source.find("m_clusteredLighting = std::make_unique<ClusteredLighting>();"), std::string::npos);
     EXPECT_NE(source.find("m_clusteredLighting->Initialize(renderContext->GetDevice())"), std::string::npos);
-    EXPECT_NE(source.find("ClusteredLightingView clusteredView;"), std::string::npos);
-    EXPECT_NE(source.find("clusteredView.inverseProjectionMatrix ="), std::string::npos);
-    EXPECT_NE(source.find("clusteredView.nearPlane = m_viewData.nearPlane;"),
+    const std::string owner =
+        ReadTextFile(renderRoot / "Private" / "Renderer" / "LightingFrameOwner.cpp");
+    const auto prepare = source.find("void SceneRenderer::PreparePassesForFrame()");
+    const auto plan = source.find("PrepareLightingFramePlan(", prepare);
+    const auto shadows = source.find("PrepareLocalShadowPlans(", plan);
+    const auto uploadCall = source.find("m_lightingFrameOwner->UploadLighting(", shadows);
+    const auto endPrepare = source.find("void SceneRenderer::EnsureDepthBuffer(", prepare);
+    ASSERT_NE(endPrepare, std::string::npos);
+    EXPECT_LT(uploadCall, endPrepare);
+    const auto render = source.find("void SceneRenderer::Render()");
+    const auto prepareCall = source.find("PreparePassesForFrame();", render);
+    const auto updateView = source.find("m_pipelineCache->UpdateViewConstants(m_viewData);", prepareCall);
+    const auto build = source.find("BuildRenderGraph();", updateView);
+    ASSERT_NE(build, std::string::npos);
+    const auto graph = source.find("void SceneRenderer::BuildRenderGraph()");
+    const auto freeze = source.find("m_lightingFrameOwner->FreezeLighting(", graph);
+    const auto publish = source.find("passRecordContext.lightingResources = std::move(lightingResources);", freeze);
+    ASSERT_NE(publish, std::string::npos);
+    EXPECT_EQ(source.find("m_pipelineCache->FreezeFrameLightResources("), std::string::npos);
+    EXPECT_NE(owner.find("runtime.pipelines->FreezeFrameLightResources("), std::string::npos);
+    EXPECT_NE(owner.find("ClusteredLightingView clusteredView;"), std::string::npos);
+    EXPECT_NE(owner.find("clusteredView.inverseProjectionMatrix ="), std::string::npos);
+    EXPECT_NE(owner.find("clusteredView.nearPlane = view.nearPlane;"),
               std::string::npos);
-    EXPECT_NE(source.find("clusteredView.farPlane = m_viewData.farPlane;"),
+    EXPECT_NE(owner.find("clusteredView.farPlane = view.farPlane;"),
               std::string::npos);
-    EXPECT_NE(source.find("clusteredView.reverseZ = m_pipelineCache &&"),
+    EXPECT_NE(owner.find("clusteredView.reverseZ = runtime.pipelines &&"),
               std::string::npos);
-    EXPECT_NE(source.find("m_clusteredLighting->BeginFrame(clusteredView)"),
+    EXPECT_NE(owner.find("clusters->BeginFrame(clusteredView)"),
               std::string::npos);
-    EXPECT_NE(source.find("m_clusteredLighting->AssignLights(*m_lightManager)"), std::string::npos);
-    EXPECT_NE(source.find("m_clusteredLighting->UploadFrameData()"), std::string::npos);
-    EXPECT_NE(source.find("const LightingGpuUploadResult uploadResult ="),
-              std::string::npos);
-    EXPECT_NE(source.find("m_lightingFramePlan.reset();"), std::string::npos);
+    EXPECT_NE(owner.find("clusters->AssignLights(*lights)"), std::string::npos);
+    EXPECT_NE(owner.find("clusters->UploadFrameData()"), std::string::npos);
+    const auto upload = owner.find("const LightingGpuUploadResult uploadResult =");
+    ASSERT_NE(upload, std::string::npos);
+    const auto uploadFailed = owner.find("if (!uploadResult.Succeeded())", upload);
+    ASSERT_NE(uploadFailed, std::string::npos);
+    const auto clearPlan = owner.find("ClearLightingPlan();", uploadFailed);
+    ASSERT_NE(clearPlan, std::string::npos);
+    const auto nextFrameStat = owner.find("local.frameCount++", uploadFailed);
+    ASSERT_NE(nextFrameStat, std::string::npos);
+    EXPECT_LT(clearPlan, nextFrameStat);
     EXPECT_NE(source.find("diagnostics.clusteredLightingGpuBuffersUploaded = m_clusteredLightingStats.gpuBuffersUploaded;"),
               std::string::npos);
     EXPECT_NE(source.find("diagnostics.clusteredLightingActiveClusters = m_clusteredLightingStats.activeClusters;"),
@@ -6731,7 +7337,8 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererUsesSamePrimaryDirectionalLi
     EXPECT_NE(contextHeader.find("SelectPrimaryDirectionalLightRecordInput("),
               std::string::npos);
     EXPECT_NE(contextHeader.find("later casters"), std::string::npos);
-    EXPECT_NE(source.find("m_lightManager->CollectLights(*m_lightingFramePlan)"),
+    const std::string owner = ReadTextFile(sceneRendererPath.parent_path() / "LightingFrameOwner.cpp");
+    EXPECT_NE(owner.find("lights->CollectLights(*GetLightingPlan())"),
               std::string::npos);
     EXPECT_EQ(source.find("m_renderScene, m_viewData.cullingMask);"),
               std::string::npos);
@@ -6808,6 +7415,8 @@ TEST_F(PipelineCacheValidationFixture,
         renderRoot / "Include" / "Render" / "RenderDiagnostics.h");
     const std::string rendererHeader = ReadTextFile(
         renderRoot / "Include" / "Render" / "Renderer" / "SceneRenderer.h");
+    const std::string typesHeader = ReadTextFile(
+        renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
     const std::string rendererSource = ReadTextFile(
         renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
     const std::string subsystemSource = ReadTextFile(
@@ -6817,7 +7426,9 @@ TEST_F(PipelineCacheValidationFixture,
                               "producedCascadeCount", "resolvedCascadeCount",
                               "shadowMapSize", "shadowCasterCount", "drawCount"})
     {
-        EXPECT_NE(diagnostics.find(field), std::string::npos);
+        EXPECT_NE(rendererHeader.find("#include \"Render/Renderer/SceneRendererTypes.h\""),
+              std::string::npos);
+    EXPECT_NE(diagnostics.find(field), std::string::npos);
     }
     for (const char* field : {"pointLightRequested", "pointLightAdmitted",
                               "pointLightCapacity", "pointLightOverflow",
@@ -6827,7 +7438,7 @@ TEST_F(PipelineCacheValidationFixture,
     {
         EXPECT_NE(diagnostics.find(field), std::string::npos);
     }
-    EXPECT_NE(rendererHeader.find("bool directionalShadowAvailable = false;"),
+    EXPECT_NE(typesHeader.find("bool directionalShadowAvailable = false;"),
               std::string::npos);
     EXPECT_NE(rendererSource.find("m_activeRenderPassResults->shadowStats"),
               std::string::npos);
@@ -6857,6 +7468,10 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracingSceneBuildBef
     }
 
     const fs::path renderRoot = FindShaderDirectory().parent_path();
+    const std::string ownerHeader = ReadTextFile(
+        renderRoot / "Private" / "Renderer" / "RayTracingFrameOwner.h");
+    const std::string ownerSource = ReadTextFile(
+        renderRoot / "Private" / "Renderer" / "RayTracingFrameOwner.cpp");
     const std::string header = ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRenderer.h");
     const std::string source = ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
     const std::string compositionSource =
@@ -6868,20 +7483,20 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracingSceneBuildBef
     EXPECT_NE(header.find("void PrepareRayTracingScene();"), std::string::npos);
     EXPECT_NE(header.find("[[nodiscard]] RayTracingSceneRecordInput AddRayTracingSceneBuildPass();"),
               std::string::npos);
-    EXPECT_NE(header.find("std::unique_ptr<RayTracingSceneManager> m_rayTracingSceneManager;"), std::string::npos);
+    EXPECT_NE(ownerHeader.find("std::unique_ptr<RayTracingSceneManager> m_rayTracingSceneManager;"), std::string::npos);
 
-    EXPECT_NE(source.find("m_rayTracingSceneManager = std::make_unique<RayTracingSceneManager>();"), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingSceneManager->Initialize(m_renderContext->GetDevice());"), std::string::npos);
-    EXPECT_NE(source.find("RayTracingSceneBuildPlan plan = BuildRayTracingSceneBuildPlan("),
+    EXPECT_NE(ownerSource.find("m_rayTracingSceneManager = std::make_unique<RayTracingSceneManager>();"), std::string::npos);
+    EXPECT_NE(source.find("m_rayTracingFrameOwner->Initialize(m_renderContext->GetDevice());"), std::string::npos);
+    EXPECT_NE(ownerSource.find("RayTracingSceneBuildPlan plan = BuildRayTracingSceneBuildPlan("),
               std::string::npos);
-    EXPECT_NE(source.find("*m_renderResourceRegistry"), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingSceneManager->SetBLASCacheEvictionFrameThreshold("),
+    EXPECT_NE(ownerSource.find("*resources,\n        options);"), std::string::npos);
+    EXPECT_NE(ownerSource.find("m_rayTracingSceneManager->SetBLASCacheEvictionFrameThreshold("),
               std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingSceneManager->SetTrackedResourceBudget("), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingSceneManager->Prepare(plan);"), std::string::npos);
-    EXPECT_NE(source.find("\"RayTracingSceneBuild\""), std::string::npos);
-    EXPECT_NE(source.find("RenderGraphPassType::RayTracing"), std::string::npos);
-    EXPECT_NE(source.find("data.manager->RecordBuildCommands(\n"
+    EXPECT_NE(ownerSource.find("m_rayTracingSceneManager->SetTrackedResourceBudget("), std::string::npos);
+    EXPECT_NE(ownerSource.find("m_rayTracingSceneManager->Prepare(plan);"), std::string::npos);
+    EXPECT_NE(ownerSource.find("\"RayTracingSceneBuild\""), std::string::npos);
+    EXPECT_NE(ownerSource.find("RenderGraphPassType::RayTracing"), std::string::npos);
+    EXPECT_NE(ownerSource.find("data.manager->RecordBuildCommands(\n"
                           "                    context.Commands(),\n"
                           "                    *data.recordingToken,\n"
                           "                    RayTracingSceneRecordingFlags::EnableBLASCompaction)"),
@@ -6903,7 +7518,7 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracingSceneBuildBef
         "        AddRayTracingSceneBuildPass();",
         buildGraphStart);
     const auto featurePassRegistration = source.find(
-        "GetRenderFeatureRegistry()->AddPasses(featureGraphBuilder, blackboard);",
+        "m_defaultRenderComposition->AddPasses(featureGraphBuilder, blackboard);",
         buildGraphStart);
     ASSERT_NE(rtBuildPassCall, std::string::npos);
     ASSERT_NE(featurePassRegistration, std::string::npos);
@@ -6937,35 +7552,35 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracingSceneBuildBef
     EXPECT_LT(rayTracedReflectionConstruction, rayTracedReflectionSceneInjection);
     EXPECT_LT(rayTracedReflectionSceneInjection, rayTracedReflectionRegistration);
 
-    EXPECT_NE(source.find("RHIBuffer* const topLevelASStorage ="),
+    EXPECT_NE(ownerSource.find("RHIBuffer* const topLevelASStorage ="),
               std::string::npos);
-    EXPECT_NE(source.find("topLevelAS ? topLevelAS->GetStorageBuffer() : nullptr;"),
+    EXPECT_NE(ownerSource.find("topLevelAS ? topLevelAS->GetStorageBuffer() : nullptr;"),
               std::string::npos);
-    EXPECT_NE(source.find(
+    EXPECT_NE(ownerSource.find(
                   "const RHIBufferAccessSnapshot topLevelASStorageAccess =\n"
                   "        MakeRHIBufferAccessSnapshot(\n"
                   "            RHIResourceState::AccelerationStructureRead,\n"
                   "            RHIShaderStage::AllRayTracing);"),
               std::string::npos);
-    EXPECT_NE(source.find(
-                  "m_renderGraph->ImportBuffer(\n"
+    EXPECT_NE(ownerSource.find(
+                  "graph->ImportBuffer(\n"
                   "        RHIBufferRef(topLevelASStorage),\n"
                   "        topLevelASStorageAccess);"),
               std::string::npos);
-    EXPECT_NE(source.find(
-                  "m_renderGraph->SetExportAccess(\n"
+    EXPECT_NE(ownerSource.find(
+                  "graph->SetExportAccess(\n"
                   "        topLevelASStorageHandle,\n"
                   "        topLevelASStorageAccess.uniformAccess);"),
               std::string::npos);
-    EXPECT_NE(source.find(
+    EXPECT_NE(ownerSource.find(
                   "data.topLevelASStorage = builder.Write(\n"
                   "                topLevelASStorageHandle,\n"
                   "                RHIResourceState::AccelerationStructureBuildWrite);"),
               std::string::npos);
-    EXPECT_NE(source.find(
+    EXPECT_NE(ownerSource.find(
                   "result.topLevelASStorage = topLevelASStorageHandle;"),
               std::string::npos);
-    EXPECT_NE(source.find(
+    EXPECT_NE(ownerSource.find(
                   "result.storageResourceId = topLevelASStorage->GetResourceInstanceId();"),
               std::string::npos);
     EXPECT_NE(source.find(
@@ -7406,30 +8021,30 @@ TEST_F(PipelineCacheValidationFixture, RayTracingSceneBuildPassTransitionsScratc
         ReadTextFile(renderRoot / "Include" / "Render" / "RayTracing" / "RayTracingSceneManager.h");
     const std::string managerSource =
         ReadTextFile(renderRoot / "Private" / "RayTracing" / "RayTracingSceneManager.cpp");
-    const std::string sceneRendererSource =
-        ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
+    const std::string ownerSource =
+        ReadTextFile(renderRoot / "Private" / "Renderer" / "RayTracingFrameOwner.cpp");
 
     EXPECT_NE(managerHeader.find("void GatherPendingBuildScratchBuffers(std::vector<RHIBuffer*>& outScratchBuffers) const;"),
               std::string::npos);
     EXPECT_NE(managerSource.find("void RayTracingSceneManager::GatherPendingBuildScratchBuffers"),
               std::string::npos);
     EXPECT_NE(managerSource.find("outScratchBuffers.push_back(scratchBuffer);"), std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("GatherPendingBuildScratchBuffers(blasScratchBuffers);"),
+    EXPECT_NE(ownerSource.find("GatherPendingBuildScratchBuffers(blasScratchBuffers);"),
               std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("SetExportState(scratchBufferHandle, RHIResourceState::Common)"),
+    EXPECT_NE(ownerSource.find("SetExportState(scratchBufferHandle, RHIResourceState::Common)"),
               std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
+    EXPECT_NE(ownerSource.find(
                   "ImportBuffer(RHIBufferRef(instanceBuffer), RHIResourceState::ShaderResource)"),
               std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("SetExportState(instanceHandle, RHIResourceState::ShaderResource)"),
+    EXPECT_NE(ownerSource.find("SetExportState(instanceHandle, RHIResourceState::ShaderResource)"),
               std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("SetExportState(scratchHandle, RHIResourceState::Common)"),
+    EXPECT_NE(ownerSource.find("SetExportState(scratchHandle, RHIResourceState::Common)"),
               std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("builder.Write(handle, RHIResourceState::UnorderedAccess)"),
+    EXPECT_NE(ownerSource.find("builder.Write(handle, RHIResourceState::UnorderedAccess)"),
               std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("builder.Write(scratchHandle, RHIResourceState::UnorderedAccess)"),
+    EXPECT_NE(ownerSource.find("builder.Write(scratchHandle, RHIResourceState::UnorderedAccess)"),
               std::string::npos);
-    EXPECT_EQ(sceneRendererSource.find("builder.Write(scratchHandle, RHIResourceState::AccelerationStructureBuildWrite)"),
+    EXPECT_EQ(ownerSource.find("builder.Write(scratchHandle, RHIResourceState::AccelerationStructureBuildWrite)"),
               std::string::npos);
 }
 
@@ -7442,6 +8057,12 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracedShadowPassAfte
 
     const fs::path renderRoot = FindShaderDirectory().parent_path();
     const std::string header = ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRenderer.h");
+    const std::string rayTracingOwnerHeader = ReadTextFile(
+        renderRoot / "Private" / "Renderer" / "RayTracingFrameOwner.h");
+    const std::string rayTracingOwnerSource = ReadTextFile(
+        renderRoot / "Private" / "Renderer" / "RayTracingFrameOwner.cpp");
+    const std::string typesHeader = ReadTextFile(
+        renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
     const std::string sceneRendererSource =
         ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
     const std::string defaultForwardCompositionSource =
@@ -7473,137 +8094,137 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracedShadowPassAfte
               std::string::npos);
     EXPECT_NE(header.find("const RayTracedReflectionCompositePassStats& GetRayTracedReflectionCompositeStats() const;"),
               std::string::npos);
-    EXPECT_NE(header.find("struct SceneRayTracingBudgetSettings"), std::string::npos);
-    EXPECT_NE(header.find("struct SceneRayTracingFrameStats"), std::string::npos);
+    EXPECT_NE(typesHeader.find("struct SceneRayTracingBudgetSettings"), std::string::npos);
+    EXPECT_NE(typesHeader.find("struct SceneRayTracingFrameStats"), std::string::npos);
     EXPECT_NE(header.find("SceneRayTracingFrameStats GetRayTracingFrameStats() const;"), std::string::npos);
     EXPECT_NE(header.find("void ApplyRayTracingBudgetSettings(const SceneRayTracingBudgetSettings& settings);"),
               std::string::npos);
     EXPECT_NE(header.find("const SceneRayTracingBudgetSettings& GetRayTracingBudgetSettings() const"),
               std::string::npos);
-    EXPECT_NE(header.find("bool shadowGpuTimingSupported = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowGpuTimingQueriesRecorded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowGpuTimingResolveRecorded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowGpuTimingReadbackBufferAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowGpuTimingResultAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionGpuTimingSupported = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionGpuTimingQueriesRecorded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionGpuTimingResolveRecorded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionGpuTimingReadbackBufferAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionGpuTimingResultAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 shadowGpuTimestampFrequency = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 reflectionGpuTimestampFrequency = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 shadowGpuTimingReadbackBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 reflectionGpuTimingReadbackBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 shadowGpuTimingElapsedTicks = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 reflectionGpuTimingElapsedTicks = 0;"), std::string::npos);
-    EXPECT_NE(header.find("float shadowGpuTimingElapsedMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float reflectionGpuTimingElapsedMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float totalMeasuredRayTracingGpuMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float gpuTimeBudget = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float shadowGpuTimeBudget = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float reflectionGpuTimeBudget = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float measuredGpuTimeForBudgetMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float measuredShadowGpuTimeForBudgetMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float measuredReflectionGpuTimeForBudgetMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float gpuTimeBudgetQualityScale = 1.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float shadowGpuTimeBudgetQualityScale = 1.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float reflectionGpuTimeBudgetQualityScale = 1.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float gpuTimingRecoveryRate = 0.05f;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 gpuTimeBudgetOverBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 gpuTimeBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 shadowGpuTimeBudgetOverBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 shadowGpuTimeBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 reflectionGpuTimeBudgetOverBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 reflectionGpuTimeBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 gpuTimeBudgetAdjustmentFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 shadowGpuTimingReadbackBufferCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 reflectionGpuTimingReadbackFrameIndex = RVX_INVALID_INDEX;"), std::string::npos);
-    EXPECT_NE(header.find("bool budgetEnabled = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool budgetApplied = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool rayBudgetExceeded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool denoiseTapBudgetExceeded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool resourceBudgetExceeded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool resourceBudgetEvictionAttempted = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool resourceByteAccountingOverflowed = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool gpuTimeBudgetExceeded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool gpuTimeBudgetApplied = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool gpuTimeBudgetQualityScaleAdjusted = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowGpuTimeBudgetExceeded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowGpuTimeBudgetApplied = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowGpuTimeBudgetQualityScaleAdjusted = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionGpuTimeBudgetExceeded = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionGpuTimeBudgetApplied = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionGpuTimeBudgetQualityScaleAdjusted = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowHistoryAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowDepthHistoryAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowNormalHistoryAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowHistoryReset = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowHistoryRecreated = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowHistoryResolutionChanged = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowHistoryConfigChanged = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowTemporalAccumulated = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionHistoryAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionDepthHistoryAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionNormalHistoryAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionHistoryReset = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionHistoryRecreated = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionHistoryResolutionChanged = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionHistoryConfigChanged = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionTemporalAccumulated = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool measuredGpuTimeAvailable = false;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 trackedResourceBudget = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 estimatedRayCountBeforeBudget = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 estimatedDenoiseTapCountBeforeBudget = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 maxTrackedResourceBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("float maxMeasuredGpuMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float maxShadowMeasuredGpuMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float maxReflectionMeasuredGpuMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float gpuTimingHysteresis = 0.15f;"), std::string::npos);
-    EXPECT_NE(header.find("float gpuTimingRecoveryRate = 0.05f;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 gpuTimingAdjustmentFrameCount = 2;"), std::string::npos);
-    EXPECT_NE(header.find("float minReflectionResolutionScale = 0.25f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowGpuTimingSupported = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowGpuTimingQueriesRecorded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowGpuTimingResolveRecorded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowGpuTimingReadbackBufferAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowGpuTimingResultAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionGpuTimingSupported = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionGpuTimingQueriesRecorded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionGpuTimingResolveRecorded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionGpuTimingReadbackBufferAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionGpuTimingResultAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 shadowGpuTimestampFrequency = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 reflectionGpuTimestampFrequency = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 shadowGpuTimingReadbackBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 reflectionGpuTimingReadbackBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 shadowGpuTimingElapsedTicks = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 reflectionGpuTimingElapsedTicks = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float shadowGpuTimingElapsedMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float reflectionGpuTimingElapsedMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float totalMeasuredRayTracingGpuMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float gpuTimeBudget = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float shadowGpuTimeBudget = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float reflectionGpuTimeBudget = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float measuredGpuTimeForBudgetMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float measuredShadowGpuTimeForBudgetMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float measuredReflectionGpuTimeForBudgetMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float gpuTimeBudgetQualityScale = 1.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float shadowGpuTimeBudgetQualityScale = 1.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float reflectionGpuTimeBudgetQualityScale = 1.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float gpuTimingRecoveryRate = 0.05f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 gpuTimeBudgetOverBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 gpuTimeBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 shadowGpuTimeBudgetOverBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 shadowGpuTimeBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 reflectionGpuTimeBudgetOverBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 reflectionGpuTimeBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 gpuTimeBudgetAdjustmentFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 shadowGpuTimingReadbackBufferCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 reflectionGpuTimingReadbackFrameIndex = RVX_INVALID_INDEX;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool budgetEnabled = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool budgetApplied = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool rayBudgetExceeded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool denoiseTapBudgetExceeded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool resourceBudgetExceeded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool resourceBudgetEvictionAttempted = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool resourceByteAccountingOverflowed = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool gpuTimeBudgetExceeded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool gpuTimeBudgetApplied = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool gpuTimeBudgetQualityScaleAdjusted = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowGpuTimeBudgetExceeded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowGpuTimeBudgetApplied = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowGpuTimeBudgetQualityScaleAdjusted = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionGpuTimeBudgetExceeded = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionGpuTimeBudgetApplied = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionGpuTimeBudgetQualityScaleAdjusted = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowHistoryAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowDepthHistoryAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowNormalHistoryAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowHistoryReset = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowHistoryRecreated = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowHistoryResolutionChanged = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowHistoryConfigChanged = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowTemporalAccumulated = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionHistoryAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionDepthHistoryAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionNormalHistoryAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionHistoryReset = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionHistoryRecreated = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionHistoryResolutionChanged = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionHistoryConfigChanged = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionTemporalAccumulated = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool measuredGpuTimeAvailable = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 trackedResourceBudget = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 estimatedRayCountBeforeBudget = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 estimatedDenoiseTapCountBeforeBudget = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 maxTrackedResourceBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float maxMeasuredGpuMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float maxShadowMeasuredGpuMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float maxReflectionMeasuredGpuMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float gpuTimingHysteresis = 0.15f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float gpuTimingRecoveryRate = 0.05f;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 gpuTimingAdjustmentFrameCount = 2;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("float minReflectionResolutionScale = 0.25f;"), std::string::npos);
     EXPECT_NE(header.find("void ApplyRayTracingBudget(ShadowPassConfig& shadowConfig,"), std::string::npos);
-    EXPECT_NE(header.find("SceneRayTracingBudgetSettings m_rayTracingBudgetSettings;"), std::string::npos);
-    EXPECT_NE(header.find("SceneRayTracingFrameStats m_rayTracingFrameBudgetStats;"), std::string::npos);
-    EXPECT_NE(header.find("float m_rayTracingGpuBudgetQualityScale = 1.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float m_rayTracingShadowGpuBudgetQualityScale = 1.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float m_rayTracingReflectionGpuBudgetQualityScale = 1.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float m_rayTracingLastShadowMeasuredGpuMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("float m_rayTracingLastReflectionMeasuredGpuMs = 0.0f;"), std::string::npos);
-    EXPECT_NE(header.find("bool m_rayTracingLastMeasuredGpuMsValid = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool m_rayTracingLastShadowMeasuredGpuMsValid = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool m_rayTracingLastReflectionMeasuredGpuMsValid = false;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 m_rayTracingGpuBudgetLastShadowEndTimestamp = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 m_rayTracingGpuBudgetOverBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 m_rayTracingGpuBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 m_rayTracingShadowGpuBudgetOverBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 m_rayTracingShadowGpuBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 m_rayTracingReflectionGpuBudgetOverBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 m_rayTracingReflectionGpuBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("bool sceneSupported = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool shadowSupported = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionSupported = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionDenoiseSupported = false;"), std::string::npos);
-    EXPECT_NE(header.find("bool reflectionCompositeSupported = false;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 estimatedShadowRayCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 estimatedReflectionRayCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 estimatedTotalRayCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 estimatedReflectionDenoiseTapCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("size_t cachedBLASCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("size_t evictedBLASCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("size_t resourceBudgetEvictedBLASCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("size_t releasedBLASScratchCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("size_t pendingBLASScratchReleaseCount = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 cachedBLASAccelerationStructureBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 cachedBLASScratchBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 releasedBLASScratchBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 topLevelAccelerationStructureBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 topLevelScratchBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 instanceBufferBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 materialMetadataBufferBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 alphaMetadataBufferBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint64 totalTrackedResourceBytes = 0;"), std::string::npos);
-    EXPECT_NE(header.find("uint32 reflectionDenoiseKernelTapCount = 0;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("SceneRayTracingBudgetSettings m_rayTracingBudgetSettings;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("SceneRayTracingFrameStats m_rayTracingFrameBudgetStats;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("float m_rayTracingGpuBudgetQualityScale = 1.0f;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("float m_rayTracingShadowGpuBudgetQualityScale = 1.0f;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("float m_rayTracingReflectionGpuBudgetQualityScale = 1.0f;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("float m_rayTracingLastShadowMeasuredGpuMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("float m_rayTracingLastReflectionMeasuredGpuMs = 0.0f;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("bool m_rayTracingLastMeasuredGpuMsValid = false;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("bool m_rayTracingLastShadowMeasuredGpuMsValid = false;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("bool m_rayTracingLastReflectionMeasuredGpuMsValid = false;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("uint64 m_rayTracingGpuBudgetLastShadowEndTimestamp = 0;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("uint32 m_rayTracingGpuBudgetOverBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("uint32 m_rayTracingGpuBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("uint32 m_rayTracingShadowGpuBudgetOverBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("uint32 m_rayTracingShadowGpuBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("uint32 m_rayTracingReflectionGpuBudgetOverBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerHeader.find("uint32 m_rayTracingReflectionGpuBudgetUnderBudgetFrameCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool sceneSupported = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool shadowSupported = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionSupported = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionDenoiseSupported = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("bool reflectionCompositeSupported = false;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 estimatedShadowRayCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 estimatedReflectionRayCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 estimatedTotalRayCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 estimatedReflectionDenoiseTapCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("size_t cachedBLASCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("size_t evictedBLASCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("size_t resourceBudgetEvictedBLASCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("size_t releasedBLASScratchCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("size_t pendingBLASScratchReleaseCount = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 cachedBLASAccelerationStructureBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 cachedBLASScratchBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 releasedBLASScratchBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 topLevelAccelerationStructureBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 topLevelScratchBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 instanceBufferBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 materialMetadataBufferBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 alphaMetadataBufferBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint64 totalTrackedResourceBytes = 0;"), std::string::npos);
+    EXPECT_NE(typesHeader.find("uint32 reflectionDenoiseKernelTapCount = 0;"), std::string::npos);
     EXPECT_NE(header.find("std::unique_ptr<DefaultRenderComposition> m_defaultRenderComposition;"),
               std::string::npos);
     EXPECT_NE(renderCompositionHeader.find(
@@ -7651,95 +8272,95 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracedShadowPassAfte
               std::string::npos);
     EXPECT_NE(source.find(": GetRayTracedReflectionCompositeStats();"),
               std::string::npos);
-    EXPECT_NE(source.find("SceneRayTracingFrameStats stats = m_rayTracingFrameBudgetStats;"), std::string::npos);
+    EXPECT_NE(source.find("SceneRayTracingFrameStats stats = m_rayTracingFrameOwner->GetBudgetStats();"), std::string::npos);
     EXPECT_NE(source.find("void SceneRenderer::ApplyRayTracingBudgetSettings(const SceneRayTracingBudgetSettings& settings)"),
               std::string::npos);
     EXPECT_NE(source.find("void SceneRenderer::ApplyRayTracingBudget(ShadowPassConfig& shadowConfig,"),
               std::string::npos);
     EXPECT_NE(source.find("ApplyRayTracingBudget(effectiveShadowConfig,"), std::string::npos);
     EXPECT_NE(source.find("FindCompositionPass<RayTracedShadowPass>()->SetConfig(effectiveShadowConfig);"), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.estimatedRayCountBeforeBudget"), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.estimatedDenoiseTapCountBeforeBudget"), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.trackedResourceBudget = m_rayTracingBudgetSettings.maxTrackedResourceBytes;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.estimatedRayCountBeforeBudget"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.estimatedDenoiseTapCountBeforeBudget"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.trackedResourceBudget = m_rayTracingBudgetSettings.maxTrackedResourceBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.resourceBudgetExceeded ="), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.resourceByteAccountingOverflowed = m_rayTracingSceneStats.resourceByteAccountingOverflowed;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.resourceBudgetExceeded ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.resourceByteAccountingOverflowed = m_rayTracingSceneStats.resourceByteAccountingOverflowed;"),
               std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingSceneStats.resourceBudgetExceeded;"), std::string::npos);
-    EXPECT_EQ(source.find("budgetStats.resourceByteAccountingOverflowed ||"), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.resourceBudgetEvictedBLASCount = m_rayTracingSceneStats.resourceBudgetEvictedBLASCount;"),
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingSceneStats.resourceBudgetExceeded;"), std::string::npos);
+    EXPECT_EQ(rayTracingOwnerSource.find("budgetStats.resourceByteAccountingOverflowed ||"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.resourceBudgetEvictedBLASCount = m_rayTracingSceneStats.resourceBudgetEvictedBLASCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.releasedBLASScratchCount = m_rayTracingSceneStats.releasedBLASScratchCount;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.releasedBLASScratchCount = m_rayTracingSceneStats.releasedBLASScratchCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.pendingBLASScratchReleaseCount = m_rayTracingSceneStats.pendingBLASScratchReleaseCount;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.pendingBLASScratchReleaseCount = m_rayTracingSceneStats.pendingBLASScratchReleaseCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.releasedBLASScratchBytes = m_rayTracingSceneStats.releasedBLASScratchBytes;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.releasedBLASScratchBytes = m_rayTracingSceneStats.releasedBLASScratchBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.resourceBudgetEvictionAttempted = m_rayTracingSceneStats.resourceBudgetEvictionAttempted;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.resourceBudgetEvictionAttempted = m_rayTracingSceneStats.resourceBudgetEvictionAttempted;"),
               std::string::npos);
-    EXPECT_NE(source.find("uint32 ApplyRayTracingGpuBudgetScale"), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingBudgetSettings.maxMeasuredGpuMs ="), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs ="), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs ="), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingBudgetSettings.maxTrackedResourceBytes = settings.maxTrackedResourceBytes;"),
+    EXPECT_NE(rayTracingOwnerSource.find("uint32 ApplyRayTracingGpuBudgetScale"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingBudgetSettings.maxMeasuredGpuMs ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingBudgetSettings.maxTrackedResourceBytes = settings.maxTrackedResourceBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingBudgetSettings.gpuTimingRecoveryRate ="), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingBudgetSettings.gpuTimingAdjustmentFrameCount ="), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingBudgetSettings.blasCacheEvictionFrameThreshold ="), std::string::npos);
-    EXPECT_NE(source.find("const bool hasNewGpuTimingSample ="), std::string::npos);
-    EXPECT_NE(source.find("const bool hasNewShadowGpuTimingSample ="), std::string::npos);
-    EXPECT_NE(source.find("const bool hasNewReflectionGpuTimingSample ="), std::string::npos);
-    EXPECT_NE(source.find("const auto updateGpuBudgetFeedback ="), std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingGpuBudgetLastShadowEndTimestamp"), std::string::npos);
-    EXPECT_NE(source.find("overBudgetFrameCount >= adjustmentFrameCount"), std::string::npos);
-    EXPECT_NE(source.find("underBudgetFrameCount >= adjustmentFrameCount"), std::string::npos);
-    EXPECT_NE(source.find("qualityScale = std::clamp("), std::string::npos);
-    EXPECT_NE(source.find("qualityScale * (1.0f + m_rayTracingBudgetSettings.gpuTimingRecoveryRate)"),
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingBudgetSettings.gpuTimingRecoveryRate ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingBudgetSettings.gpuTimingAdjustmentFrameCount ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingBudgetSettings.blasCacheEvictionFrameThreshold ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("const bool hasNewGpuTimingSample ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("const bool hasNewShadowGpuTimingSample ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("const bool hasNewReflectionGpuTimingSample ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("const auto updateGpuBudgetFeedback ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("m_rayTracingGpuBudgetLastShadowEndTimestamp"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("overBudgetFrameCount >= adjustmentFrameCount"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("underBudgetFrameCount >= adjustmentFrameCount"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("qualityScale = std::clamp("), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("qualityScale * (1.0f + m_rayTracingBudgetSettings.gpuTimingRecoveryRate)"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.gpuTimeBudgetQualityScaleAdjusted"), std::string::npos);
-    EXPECT_NE(source.find("updateGpuBudgetFeedback(m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs,"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.gpuTimeBudgetQualityScaleAdjusted"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("updateGpuBudgetFeedback(m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs,"),
               std::string::npos);
-    EXPECT_NE(source.find("updateGpuBudgetFeedback(m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs,"),
+    EXPECT_NE(rayTracingOwnerSource.find("updateGpuBudgetFeedback(m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs,"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.gpuTimeBudgetOverBudgetFrameCount = m_rayTracingGpuBudgetOverBudgetFrameCount;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.gpuTimeBudgetOverBudgetFrameCount = m_rayTracingGpuBudgetOverBudgetFrameCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.shadowGpuTimeBudgetOverBudgetFrameCount = m_rayTracingShadowGpuBudgetOverBudgetFrameCount;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.shadowGpuTimeBudgetOverBudgetFrameCount = m_rayTracingShadowGpuBudgetOverBudgetFrameCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.reflectionGpuTimeBudgetUnderBudgetFrameCount = m_rayTracingReflectionGpuBudgetUnderBudgetFrameCount;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.reflectionGpuTimeBudgetUnderBudgetFrameCount = m_rayTracingReflectionGpuBudgetUnderBudgetFrameCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.gpuTimeBudgetApplied ="), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.gpuTimeBudgetQualityScale = m_rayTracingGpuBudgetQualityScale;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.gpuTimeBudgetApplied ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.gpuTimeBudgetQualityScale = m_rayTracingGpuBudgetQualityScale;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.shadowGpuTimeBudgetApplied = true;"), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.reflectionGpuTimeBudgetApplied = true;"), std::string::npos);
-    EXPECT_NE(source.find("std::min(m_rayTracingGpuBudgetQualityScale, m_rayTracingShadowGpuBudgetQualityScale)"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.shadowGpuTimeBudgetApplied = true;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.reflectionGpuTimeBudgetApplied = true;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("std::min(m_rayTracingGpuBudgetQualityScale, m_rayTracingShadowGpuBudgetQualityScale)"),
               std::string::npos);
-    EXPECT_NE(source.find("std::min(m_rayTracingGpuBudgetQualityScale, m_rayTracingReflectionGpuBudgetQualityScale)"),
+    EXPECT_NE(rayTracingOwnerSource.find("std::min(m_rayTracingGpuBudgetQualityScale, m_rayTracingReflectionGpuBudgetQualityScale)"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.shadowGpuTimeBudgetQualityScale = m_rayTracingShadowGpuBudgetQualityScale;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.shadowGpuTimeBudgetQualityScale = m_rayTracingShadowGpuBudgetQualityScale;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.reflectionGpuTimeBudgetQualityScale = m_rayTracingReflectionGpuBudgetQualityScale;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.reflectionGpuTimeBudgetQualityScale = m_rayTracingReflectionGpuBudgetQualityScale;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.budgetApplied = true;"), std::string::npos);
-    EXPECT_NE(source.find("float ReduceReflectionResolutionScaleToFitRayBudget(uint32 width,"), std::string::npos);
-    EXPECT_NE(source.find("std::nextafter(static_cast<float>(scaledWidth - 1u) / static_cast<float>(width), 0.0f)"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.budgetApplied = true;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("float ReduceReflectionResolutionScaleToFitRayBudget(uint32 width,"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("std::nextafter(static_cast<float>(scaledWidth - 1u) / static_cast<float>(width), 0.0f)"),
               std::string::npos);
-    EXPECT_NE(source.find("appliedReflectionScale = ReduceReflectionResolutionScaleToFitRayBudget("),
+    EXPECT_NE(rayTracingOwnerSource.find("appliedReflectionScale = ReduceReflectionResolutionScaleToFitRayBudget("),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.rayBudgetExceeded = estimatedRays > m_rayTracingBudgetSettings.maxRayCount;"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.rayBudgetExceeded = estimatedRays > m_rayTracingBudgetSettings.maxRayCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("budgetStats.denoiseTapBudgetExceeded ="), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.gpuTimeBudgetExceeded ="), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.shadowGpuTimeBudgetExceeded ="), std::string::npos);
-    EXPECT_NE(source.find("budgetStats.reflectionGpuTimeBudgetExceeded ="), std::string::npos);
-    EXPECT_NE(source.find("appliedReflectionScale = std::max(m_rayTracingBudgetSettings.minReflectionResolutionScale,"),
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.denoiseTapBudgetExceeded ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.gpuTimeBudgetExceeded ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.shadowGpuTimeBudgetExceeded ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("budgetStats.reflectionGpuTimeBudgetExceeded ="), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("appliedReflectionScale = std::max(m_rayTracingBudgetSettings.minReflectionResolutionScale,"),
               std::string::npos);
-    EXPECT_NE(source.find("reflectionConfig.resolutionScale = appliedReflectionScale;"), std::string::npos);
-    EXPECT_NE(source.find("denoiseConfig.radius = appliedDenoiseRadius;"), std::string::npos);
-    EXPECT_NE(source.find("SceneRayTracingFrameStats stats = m_rayTracingFrameBudgetStats;"), std::string::npos);
-    EXPECT_NE(source.find("stats.sceneSupported = m_rayTracingSceneStats.supported;"), std::string::npos);
-    EXPECT_NE(source.find("stats.scenePrepared = m_rayTracingSceneStats.prepared;"), std::string::npos);
-    EXPECT_NE(source.find("stats.tlasAvailable = m_rayTracingSceneStats.hasTopLevelAS || GetRayTracingTopLevelAS() != nullptr;"),
+    EXPECT_NE(rayTracingOwnerSource.find("reflectionConfig.resolutionScale = appliedReflectionScale;"), std::string::npos);
+    EXPECT_NE(rayTracingOwnerSource.find("denoiseConfig.radius = appliedDenoiseRadius;"), std::string::npos);
+    EXPECT_NE(source.find("SceneRayTracingFrameStats stats = m_rayTracingFrameOwner->GetBudgetStats();"), std::string::npos);
+    EXPECT_NE(source.find("stats.sceneSupported = m_rayTracingFrameOwner->GetStats().supported;"), std::string::npos);
+    EXPECT_NE(source.find("stats.scenePrepared = m_rayTracingFrameOwner->GetStats().prepared;"), std::string::npos);
+    EXPECT_NE(source.find("stats.tlasAvailable = m_rayTracingFrameOwner->GetStats().hasTopLevelAS || GetRayTracingTopLevelAS() != nullptr;"),
               std::string::npos);
     EXPECT_NE(source.find("stats.shadowSupported = shadowStats.supported;"), std::string::npos);
     EXPECT_NE(source.find("stats.reflectionSupported = reflectionStats.supported;"), std::string::npos);
@@ -7808,44 +8429,44 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracedShadowPassAfte
               std::string::npos);
     EXPECT_NE(source.find("stats.estimatedReflectionDenoiseTapCount = denoiseStats.estimatedTapCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.trackedResourceBudget = m_rayTracingBudgetSettings.maxTrackedResourceBytes;"),
+    EXPECT_NE(source.find("stats.trackedResourceBudget = m_rayTracingFrameOwner->GetBudgetSettings().maxTrackedResourceBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.blasCacheEvictionFrameThreshold = m_rayTracingBudgetSettings.blasCacheEvictionFrameThreshold;"),
+    EXPECT_NE(source.find("stats.blasCacheEvictionFrameThreshold = m_rayTracingFrameOwner->GetBudgetSettings().blasCacheEvictionFrameThreshold;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.cachedBLASCount = m_rayTracingSceneStats.cachedBLASCount;"),
+    EXPECT_NE(source.find("stats.cachedBLASCount = m_rayTracingFrameOwner->GetStats().cachedBLASCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.evictedBLASCount = m_rayTracingSceneStats.evictedBLASCount;"),
+    EXPECT_NE(source.find("stats.evictedBLASCount = m_rayTracingFrameOwner->GetStats().evictedBLASCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.resourceBudgetEvictedBLASCount = m_rayTracingSceneStats.resourceBudgetEvictedBLASCount;"),
+    EXPECT_NE(source.find("stats.resourceBudgetEvictedBLASCount = m_rayTracingFrameOwner->GetStats().resourceBudgetEvictedBLASCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.releasedBLASScratchCount = m_rayTracingSceneStats.releasedBLASScratchCount;"),
+    EXPECT_NE(source.find("stats.releasedBLASScratchCount = m_rayTracingFrameOwner->GetStats().releasedBLASScratchCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.pendingBLASScratchReleaseCount = m_rayTracingSceneStats.pendingBLASScratchReleaseCount;"),
+    EXPECT_NE(source.find("stats.pendingBLASScratchReleaseCount = m_rayTracingFrameOwner->GetStats().pendingBLASScratchReleaseCount;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.cachedBLASAccelerationStructureBytes = m_rayTracingSceneStats.cachedBLASAccelerationStructureBytes;"),
+    EXPECT_NE(source.find("stats.cachedBLASAccelerationStructureBytes = m_rayTracingFrameOwner->GetStats().cachedBLASAccelerationStructureBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.cachedBLASScratchBytes = m_rayTracingSceneStats.cachedBLASScratchBytes;"),
+    EXPECT_NE(source.find("stats.cachedBLASScratchBytes = m_rayTracingFrameOwner->GetStats().cachedBLASScratchBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.releasedBLASScratchBytes = m_rayTracingSceneStats.releasedBLASScratchBytes;"),
+    EXPECT_NE(source.find("stats.releasedBLASScratchBytes = m_rayTracingFrameOwner->GetStats().releasedBLASScratchBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.topLevelAccelerationStructureBytes = m_rayTracingSceneStats.topLevelAccelerationStructureBytes;"),
+    EXPECT_NE(source.find("stats.topLevelAccelerationStructureBytes = m_rayTracingFrameOwner->GetStats().topLevelAccelerationStructureBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.topLevelScratchBytes = m_rayTracingSceneStats.topLevelScratchBytes;"),
+    EXPECT_NE(source.find("stats.topLevelScratchBytes = m_rayTracingFrameOwner->GetStats().topLevelScratchBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.instanceBufferBytes = m_rayTracingSceneStats.instanceBufferBytes;"),
+    EXPECT_NE(source.find("stats.instanceBufferBytes = m_rayTracingFrameOwner->GetStats().instanceBufferBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.materialMetadataBufferBytes = m_rayTracingSceneStats.materialMetadataBufferBytes;"),
+    EXPECT_NE(source.find("stats.materialMetadataBufferBytes = m_rayTracingFrameOwner->GetStats().materialMetadataBufferBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.alphaMetadataBufferBytes = m_rayTracingSceneStats.alphaMetadataBufferBytes;"),
+    EXPECT_NE(source.find("stats.alphaMetadataBufferBytes = m_rayTracingFrameOwner->GetStats().alphaMetadataBufferBytes;"),
               std::string::npos);
-    EXPECT_NE(source.find("stats.totalTrackedResourceBytes = m_rayTracingSceneStats.totalTrackedResourceBytes;"),
+    EXPECT_NE(source.find("stats.totalTrackedResourceBytes = m_rayTracingFrameOwner->GetStats().totalTrackedResourceBytes;"),
               std::string::npos);
     EXPECT_NE(source.find("stats.resourceBudgetExceeded ="), std::string::npos);
-    EXPECT_NE(source.find("stats.resourceByteAccountingOverflowed = m_rayTracingSceneStats.resourceByteAccountingOverflowed;"),
+    EXPECT_NE(source.find("stats.resourceByteAccountingOverflowed = m_rayTracingFrameOwner->GetStats().resourceByteAccountingOverflowed;"),
               std::string::npos);
-    EXPECT_NE(source.find("m_rayTracingSceneStats.resourceBudgetExceeded;"), std::string::npos);
+    EXPECT_NE(source.find("m_rayTracingFrameOwner->GetStats().resourceBudgetExceeded;"), std::string::npos);
     EXPECT_EQ(source.find("stats.resourceByteAccountingOverflowed ||"), std::string::npos);
-    EXPECT_NE(source.find("stats.resourceBudgetEvictionAttempted = m_rayTracingSceneStats.resourceBudgetEvictionAttempted;"),
+    EXPECT_NE(source.find("stats.resourceBudgetEvictionAttempted = m_rayTracingFrameOwner->GetStats().resourceBudgetEvictionAttempted;"),
               std::string::npos);
     EXPECT_NE(source.find("stats.shadowSamplesPerPixel = shadowStats.requested ? shadowStats.samplesPerPixel : stats.shadowSamplesPerPixel;"),
               std::string::npos);
@@ -7876,9 +8497,9 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracedShadowPassAfte
     EXPECT_NE(passBundleSource.find("rayTracedShadowPass->SetRayTracingScene(dependencies.rayTracingScene);"), std::string::npos);
     EXPECT_NE(passBundleSource.find("rayTracedReflectionPass->SetRayTracingScene(dependencies.rayTracingScene);"),
               std::string::npos);
-    EXPECT_NE(source.find("FindCompositionPass<RayTracedShadowPass>()->SetRayTracingScene(m_rayTracingSceneManager.get());"),
+    EXPECT_NE(source.find("FindCompositionPass<RayTracedShadowPass>()->SetRayTracingScene(m_rayTracingFrameOwner->GetManager());"),
               std::string::npos);
-    EXPECT_NE(source.find("FindCompositionPass<RayTracedReflectionPass>()->SetRayTracingScene(m_rayTracingSceneManager.get());"),
+    EXPECT_NE(source.find("FindCompositionPass<RayTracedReflectionPass>()->SetRayTracingScene(m_rayTracingFrameOwner->GetManager());"),
               std::string::npos);
     EXPECT_NE(passBundleSource.find("rayTracedReflectionCompositePass->SetReflectionSource(reflectionSource);"),
               std::string::npos);
@@ -7991,7 +8612,7 @@ TEST_F(PipelineCacheValidationFixture, SceneRendererWiresRayTracedShadowPassAfte
     EXPECT_NE(source.find("m_postProcessSettings.enableRayTracedReflections"), std::string::npos);
 
     const auto setupStart =
-        defaultForwardCompositionSource.find("bool SceneRenderer::SetupDefaultRenderFeatures()");
+        defaultForwardCompositionSource.find("bool DefaultRenderComposition::InitializeDefaultFeatures(");
     ASSERT_NE(setupStart, std::string::npos);
     const auto shadowCreate = passBundleSource.find("std::make_unique<ShadowPass>()");
     const auto rayShadowCreate = passBundleSource.find("std::make_unique<RayTracedShadowPass>()");
@@ -8238,7 +8859,8 @@ TEST_F(PipelineCacheValidationFixture, RayTracedShadowPassCreatesDescriptorSetAn
     const std::string passSource = ReadTextFile(renderRoot / "Private" / "Passes" / "RayTracedShadowPass.cpp");
     const std::string viewDataHeader = ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "ViewData.h");
     const std::string pipelineHeader = ReadTextFile(renderRoot / "Include" / "Render" / "PipelineCache.h");
-    const std::string pipelineSource = ReadTextFile(renderRoot / "Private" / "PipelineCache.cpp");
+    const std::string rayTracingPipelineSource = ReadTextFile(
+        renderRoot / "Private" / "Pipelines" / "RayTracingPipelines.cpp");
     const std::string sceneRendererSource =
         ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
     const std::string shaderSource = ReadTextFile(FindShaderDirectory() / "RayTracing" / "RayTracedShadow.hlsl");
@@ -8343,14 +8965,17 @@ TEST_F(PipelineCacheValidationFixture, RayTracedShadowPassCreatesDescriptorSetAn
     const auto applyRayTracingBudget = sceneRendererSource.find(
         "void SceneRenderer::ApplyRayTracingBudget(ShadowPassConfig& shadowConfig,");
     const auto refreshShadowDiagnostics = sceneRendererSource.find(
-        "FindCompositionPass<RayTracedShadowPass>()->RefreshCompletionDiagnostics();", applyRayTracingBudget);
+        "shadow->RefreshCompletionDiagnostics();", applyRayTracingBudget);
+    const auto dispatchBudget = sceneRendererSource.find(
+        "m_rayTracingFrameOwner->ApplyBudget(", applyRayTracingBudget);
     const auto readPreviousShadowStats = sceneRendererSource.find(
-        "const RayTracedShadowPassStats& previousShadowStats = GetRayTracedShadowStats();",
-        applyRayTracingBudget);
+        "GetRayTracedShadowStats(), GetRayTracedReflectionStats(),", dispatchBudget);
     ASSERT_NE(applyRayTracingBudget, std::string::npos);
     ASSERT_NE(refreshShadowDiagnostics, std::string::npos);
+    ASSERT_NE(dispatchBudget, std::string::npos);
     ASSERT_NE(readPreviousShadowStats, std::string::npos);
-    EXPECT_LT(refreshShadowDiagnostics, readPreviousShadowStats);
+    EXPECT_LT(refreshShadowDiagnostics, dispatchBudget);
+    EXPECT_LT(dispatchBudget, readPreviousShadowStats);
     EXPECT_NE(passHeader.find("uint32 samplesPerPixel = 1;"), std::string::npos);
     EXPECT_NE(passHeader.find("uint64 dispatchPixelCount = 0;"), std::string::npos);
     EXPECT_NE(passHeader.find("uint64 estimatedRayCount = 0;"), std::string::npos);
@@ -8430,13 +9055,26 @@ TEST_F(PipelineCacheValidationFixture, RayTracedShadowPassCreatesDescriptorSetAn
               std::string::npos);
     EXPECT_NE(passSource.find("data->stats.gpuTimingReadbackFrameIndex = RVX_INVALID_INDEX;"),
               std::string::npos);
-    EXPECT_NE(passSource.find("ctx.WriteTimestamp(data->timingQueryPool.Get(), data->stats.gpuTimingStartQueryIndex);"),
-              std::string::npos);
-    EXPECT_NE(passSource.find("ctx.WriteTimestamp(data->timingQueryPool.Get(), data->stats.gpuTimingEndQueryIndex);"),
-              std::string::npos);
-    EXPECT_NE(passSource.find("data->stats.gpuTimingQueriesRecorded = true;"), std::string::npos);
-    EXPECT_NE(passSource.find("ctx.ResolveQueries(data->timingQueryPool.Get(),"), std::string::npos);
-    EXPECT_NE(passSource.find("data->reservation->timingResolveRecorded = true;"), std::string::npos);
+    EXPECT_TRUE(SourceContainsInOrder(passSource, {
+        "const bool timingStarted = data->timingQueryPool &&",
+        "ctx.GetQueueType() == RHICommandQueueType::Graphics &&",
+        "ctx.TryResetQueries(data->timingQueryPool.Get(),\n"
+        "                        data->stats.gpuTimingStartQueryIndex,\n"
+        "                        RVX_RAY_TRACED_SHADOW_TIMING_QUERY_COUNT_PER_FRAME) &&",
+        "ctx.TryWriteTimestamp(data->timingQueryPool.Get(),\n"
+        "                        data->stats.gpuTimingStartQueryIndex);",
+        "ctx.DispatchRays(dispatchDesc);",
+        "if (timingStarted &&\n"
+        "                    ctx.TryWriteTimestamp(data->timingQueryPool.Get(), data->stats.gpuTimingEndQueryIndex))",
+        "data->stats.gpuTimingQueriesRecorded = true;",
+        "if (data->timingReadbackBuffer &&\n"
+        "                        ctx.TryResolveQueries(data->timingQueryPool.Get(),\n"
+        "                            data->stats.gpuTimingStartQueryIndex,\n"
+        "                            RVX_RAY_TRACED_SHADOW_TIMING_QUERY_COUNT_PER_FRAME,\n"
+        "                            data->timingReadbackBuffer.Get(), 0))",
+        "data->stats.gpuTimingResolveRecorded = true;",
+        "data->reservation->timingResolveRecorded = true;",
+    }));
     EXPECT_NE(passSource.find("PollCompletedTimingSamples();"), std::string::npos);
     EXPECT_NE(passSource.find("m_lastSubmittedStats.gpuTimingElapsedMs = static_cast<float32>("), std::string::npos);
     EXPECT_NE(passSource.find("const RGTextureHandle velocityHandle = view.velocityTarget.IsValid()"),
@@ -8531,51 +9169,51 @@ TEST_F(PipelineCacheValidationFixture, RayTracedShadowPassCreatesDescriptorSetAn
     EXPECT_NE(pipelineHeader.find("GetRayTracedShadowPipeline()"), std::string::npos);
     EXPECT_NE(pipelineHeader.find("GetRayTracedShadowShaderTable()"), std::string::npos);
     EXPECT_NE(pipelineHeader.find("GetRayTracedShadowSetLayout()"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedShadowAnyHitShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedShadowAnyHitCompileResult"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("RayTracing/RayTracedShadow.hlsl"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("CreateRayTracedShadowPipelineLayout()"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("anyHitDesc.entryPoint = \"ShadowAnyHit\""), std::string::npos);
-    EXPECT_NE(pipelineSource.find("anyHitDesc.stage = RHIShaderStage::AnyHit"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("RHIBindingType::AccelerationStructure"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("RHIBindingType::StorageTexture"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_SCENE_DEPTH_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedShadowAnyHitShader"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedShadowAnyHitCompileResult"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("RayTracing/RayTracedShadow.hlsl"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("CreateRayTracedShadowPipelineLayout()"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("anyHitDesc.entryPoint = \"ShadowAnyHit\""), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("anyHitDesc.stage = RHIShaderStage::AnyHit"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("RHIBindingType::AccelerationStructure"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("RHIBindingType::StorageTexture"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_SCENE_DEPTH_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_CONSTANTS_BINDING, RHIBindingType::UniformBuffer"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_CONSTANTS_BINDING, RHIBindingType::UniformBuffer"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_PREVIOUS_MASK_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_PREVIOUS_MASK_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_PREVIOUS_DEPTH_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_PREVIOUS_DEPTH_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_OUTPUT_DEPTH_BINDING, RHIBindingType::StorageTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_OUTPUT_DEPTH_BINDING, RHIBindingType::StorageTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_PREVIOUS_NORMAL_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_PREVIOUS_NORMAL_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_OUTPUT_NORMAL_BINDING, RHIBindingType::StorageTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_OUTPUT_NORMAL_BINDING, RHIBindingType::StorageTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_ALPHA_METADATA_BINDING, RHIBindingType::ShaderResourceBuffer"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_ALPHA_METADATA_BINDING, RHIBindingType::ShaderResourceBuffer"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_ALPHA_TEXTURES_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_ALPHA_TEXTURES_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_ALPHA_INDEX_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_ALPHA_INDEX_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_ALPHA_UV_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_ALPHA_UV_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_MATERIAL_METADATA_BINDING, RHIBindingType::ShaderResourceBuffer"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_MATERIAL_METADATA_BINDING, RHIBindingType::ShaderResourceBuffer"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_MATERIAL_TEXTURES_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_MATERIAL_TEXTURES_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_SCENE_VELOCITY_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTShadowBindings::RVX_RT_SHADOW_SCENE_VELOCITY_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("CreateRayTracedShadowPipeline()"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("shaderTableDesc.rayTracingPipelineOwner = m_rayTracedShadowPipeline;"),
+    EXPECT_NE(rayTracingPipelineSource.find("CreateRayTracedShadowPipeline()"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("shaderTableDesc.rayTracingPipelineOwner = m_rayTracedShadowPipeline;"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("RHIRayTracingShaderGroupType::TrianglesHitGroup"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("hitGroup.anyHitShader = m_rayTracedShadowAnyHitShader.Get();"),
+    EXPECT_NE(rayTracingPipelineSource.find("RHIRayTracingShaderGroupType::TrianglesHitGroup"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("hitGroup.anyHitShader = m_rayTracedShadowAnyHitShader.Get();"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("shaderTableDesc.rayGenerationRecords.push_back({0});"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("shaderTableDesc.missRecords.push_back({1});"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("shaderTableDesc.hitGroupRecords.push_back({2});"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("shaderTableDesc.rayGenerationRecords.push_back({0});"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("shaderTableDesc.missRecords.push_back({1});"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("shaderTableDesc.hitGroupRecords.push_back({2});"), std::string::npos);
 
     EXPECT_NE(shaderSource.find("#include \"RayTracingResourceBindings.hlsli\""), std::string::npos);
     EXPECT_NE(shaderSource.find("#include \"RayTracingSceneMetadata.hlsli\""), std::string::npos);
@@ -8732,6 +9370,12 @@ TEST_F(PipelineCacheValidationFixture, RayTracedReflectionPipelineCacheResources
     const fs::path renderRoot = FindShaderDirectory().parent_path();
     const std::string pipelineHeader = ReadTextFile(renderRoot / "Include" / "Render" / "PipelineCache.h");
     const std::string pipelineSource = ReadTextFile(renderRoot / "Private" / "PipelineCache.cpp");
+    const std::string rayTracingPipelineSource = ReadTextFile(
+        renderRoot / "Private" / "Pipelines" / "RayTracingPipelines.cpp");
+    const std::string rayTracingPipelineHeader = ReadTextFile(
+        renderRoot / "Include" / "Render" / "Pipelines" / "RayTracingPipelines.h");
+    const std::string postProcessPipelineSource = ReadTextFile(
+        renderRoot / "Private" / "Pipelines" / "PostProcessPipelines.cpp");
     const std::string passHeader =
         ReadTextFile(renderRoot / "Include" / "Render" / "Passes" / "RayTracedReflectionPass.h");
     const std::string passSource =
@@ -8774,104 +9418,108 @@ TEST_F(PipelineCacheValidationFixture, RayTracedReflectionPipelineCacheResources
     EXPECT_NE(pipelineHeader.find("GetCameraVelocityPipeline()"), std::string::npos);
     EXPECT_NE(pipelineHeader.find("GetCameraVelocityPipeline(RHIFormat outputFormat)"), std::string::npos);
     EXPECT_NE(pipelineHeader.find("GetRayTracedReflectionDenoiseSetLayout()"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("CreateRayTracedReflectionPipelineLayout()"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("CreateRayTracedReflectionDenoisePipelineLayout()"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("CreateRayTracedReflectionPipeline()"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionRayGenShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionClosestHitShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionAnyHitShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionAnyHitCompileResult"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionShaderTable"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionCompositeVertexShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionCompositePixelShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionCompositePipeline"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionDenoiseVertexShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionDenoisePixelShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_rayTracedReflectionDenoisePipeline"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineHeader.find("CreateRayTracedReflectionPipelineLayout()"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineHeader.find("CreateRayTracedReflectionDenoisePipelineLayout()"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineHeader.find("CreateRayTracedReflectionPipeline()"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionRayGenShader"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionClosestHitShader"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionAnyHitShader"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionAnyHitCompileResult"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionShaderTable"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionCompositeVertexShader"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionCompositePixelShader"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionCompositePipeline"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionDenoiseVertexShader"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionDenoisePixelShader"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("m_rayTracedReflectionDenoisePipeline"), std::string::npos);
     EXPECT_NE(pipelineHeader.find("m_cameraVelocityPixelShader"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("m_cameraVelocityPipeline"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("GetOrCreateCameraVelocityPipeline"), std::string::npos);
-    EXPECT_NE(pipelineHeader.find("BuildCameraVelocityPipelineDesc"), std::string::npos);
 
-    EXPECT_NE(pipelineSource.find("RayTracing/RayTracedReflection.hlsl"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("PostProcess/RayTracedReflectionComposite.hlsl"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("PostProcess/RayTracedReflectionDenoise.hlsl"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("RayTracing/RayTracedReflection.hlsl"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("PostProcess/RayTracedReflectionComposite.hlsl"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("PostProcess/RayTracedReflectionDenoise.hlsl"), std::string::npos);
     EXPECT_NE(pipelineSource.find("PostProcess/CameraVelocity.hlsl"), std::string::npos);
     EXPECT_EQ(
         pipelineSource.find("std::filesystem::exists(cameraVelocityShaderPath)"),
         std::string::npos);
     EXPECT_NE(pipelineSource.find("Failed to compile CameraVelocity pixel shader"), std::string::npos);
     EXPECT_NE(pipelineSource.find("GetCameraVelocityPipeline(RHIFormat outputFormat)"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("GetOrCreateCameraVelocityPipeline"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("BuildCameraVelocityPipelineDesc"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.debugName = \"CameraVelocityPipeline\""), std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.pixelShader = m_cameraVelocityPixelShader.Get();"),
+    EXPECT_NE(pipelineSource.find(
+                  "ConfigureProgram(PostProcessEffect::CameraVelocity, m_toneMappingVertexShader,\n"
+                  "        m_cameraVelocityPixelShader"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.renderTargetFormats[0] = outputFormat;"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("ReflectionRayGen"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("ReflectionMiss"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("ReflectionClosestHit"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("reflectionAnyHitDesc.entryPoint = \"ReflectionAnyHit\""), std::string::npos);
-    EXPECT_NE(pipelineSource.find("reflectionAnyHitDesc.stage = RHIShaderStage::AnyHit"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("CreateRayTracedReflectionPipelineLayout()"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("shaderTableDesc.rayTracingPipelineOwner = m_rayTracedReflectionPipeline;"),
+    EXPECT_NE(pipelineSource.find("Prewarm(PostProcessEffect::CameraVelocity, format)"), std::string::npos);
+    EXPECT_NE(pipelineSource.find("Acquire(PostProcessEffect::CameraVelocity, format)"), std::string::npos);
+    EXPECT_NE(postProcessPipelineSource.find(
+                  "{PostProcessLayout::Fullscreen, \"CameraVelocityPipeline\", \"CameraVelocity\"}"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.debugName = \"RayTracedReflectionSetLayout\""),
+    EXPECT_NE(postProcessPipelineSource.find("desc.pixelShader = program.pixel.Get();"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_TLAS_BINDING, RHIBindingType::AccelerationStructure"),
+    EXPECT_NE(postProcessPipelineSource.find("desc.renderTargetFormats[0] = outputFormat;"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_OUTPUT_BINDING, RHIBindingType::StorageTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("ReflectionRayGen"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("ReflectionMiss"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("ReflectionClosestHit"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("reflectionAnyHitDesc.entryPoint = \"ReflectionAnyHit\""), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("reflectionAnyHitDesc.stage = RHIShaderStage::AnyHit"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("CreateRayTracedReflectionPipelineLayout()"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("shaderTableDesc.rayTracingPipelineOwner = m_rayTracedReflectionPipeline;"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_MATERIAL_METADATA_BINDING, RHIBindingType::ShaderResourceBuffer"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.debugName = \"RayTracedReflectionSetLayout\""),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_MATERIAL_TEXTURES_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_TLAS_BINDING, RHIBindingType::AccelerationStructure"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_PREVIOUS_HISTORY_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_OUTPUT_BINDING, RHIBindingType::StorageTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_OUTPUT_DEPTH_BINDING, RHIBindingType::StorageTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_MATERIAL_METADATA_BINDING, RHIBindingType::ShaderResourceBuffer"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_OUTPUT_NORMAL_BINDING, RHIBindingType::StorageTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_MATERIAL_TEXTURES_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_GEOMETRY_METADATA_BINDING, RHIBindingType::ShaderResourceBuffer"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_PREVIOUS_HISTORY_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_INDEX_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::AllRayTracing, RTReflectionBindings::RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS)"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_OUTPUT_DEPTH_BINDING, RHIBindingType::StorageTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_UV_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::AllRayTracing, RTReflectionBindings::RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS)"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_OUTPUT_NORMAL_BINDING, RHIBindingType::StorageTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_NORMAL_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::AllRayTracing, RTReflectionBindings::RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS)"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_GEOMETRY_METADATA_BINDING, RHIBindingType::ShaderResourceBuffer"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_TANGENT_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::AllRayTracing, RTReflectionBindings::RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS)"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_INDEX_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::AllRayTracing, RTReflectionBindings::RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS)"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_SCENE_VELOCITY_BINDING, RHIBindingType::SampledTexture"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_UV_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::AllRayTracing, RTReflectionBindings::RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS)"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_EXPOSURE_STATE_BINDING, RHIBindingType::ShaderResourceBuffer"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_NORMAL_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::AllRayTracing, RTReflectionBindings::RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS)"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.debugName = \"RayTracedReflectionPipeline\""),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_TANGENT_BUFFERS_BINDING, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::AllRayTracing, RTReflectionBindings::RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS)"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.maxPayloadSize = sizeof(Vec4) + sizeof(float);"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_SCENE_VELOCITY_BINDING, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("hitGroup.exportName = \"ReflectionHitGroup\""), std::string::npos);
-    EXPECT_NE(pipelineSource.find("hitGroup.anyHitShader = m_rayTracedReflectionAnyHitShader.Get();"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(RTReflectionBindings::RVX_RT_REFLECTION_EXPOSURE_STATE_BINDING, RHIBindingType::ShaderResourceBuffer"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("shaderTableDesc.debugName = \"RayTracedReflectionShaderTable\""),
+    EXPECT_NE(rayTracingPipelineSource.find("pipelineDesc.debugName = \"RayTracedReflectionPipeline\""),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("BuildRayTracedReflectionCompositePipelineDesc"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.debugName = \"RayTracedReflectionCompositePipeline\""),
+    EXPECT_NE(rayTracingPipelineSource.find("pipelineDesc.maxPayloadSize = sizeof(Vec4) + sizeof(float);"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("BuildRayTracedReflectionDenoisePipelineDesc"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.debugName = \"RayTracedReflectionDenoiseSetLayout\""),
+    EXPECT_NE(rayTracingPipelineSource.find("hitGroup.exportName = \"ReflectionHitGroup\""), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("hitGroup.anyHitShader = m_rayTracedReflectionAnyHitShader.Get();"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(2, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);"),
+    EXPECT_NE(rayTracingPipelineSource.find("shaderTableDesc.debugName = \"RayTracedReflectionShaderTable\""),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("setLayoutDesc.AddBinding(3, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);"),
+    EXPECT_NE(rayTracingPipelineSource.find("BuildRayTracedReflectionCompositePipelineDesc"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("pipelineDesc.debugName = \"RayTracedReflectionCompositePipeline\""),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.debugName = \"RayTracedReflectionDenoisePipeline\""),
+    EXPECT_NE(rayTracingPipelineSource.find("BuildRayTracedReflectionDenoisePipelineDesc"), std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.debugName = \"RayTracedReflectionDenoiseSetLayout\""),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.pipelineLayout = m_rayTracedReflectionDenoisePipelineLayout.Get();"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(2, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.blendState.renderTargets[0].srcColorBlend = RHIBlendFactor::SrcAlpha"),
+    EXPECT_NE(rayTracingPipelineSource.find("setLayoutDesc.AddBinding(3, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.blendState.renderTargets[0].dstColorBlend = RHIBlendFactor::InvSrcAlpha"),
+    EXPECT_NE(rayTracingPipelineSource.find("pipelineDesc.debugName = \"RayTracedReflectionDenoisePipeline\""),
+              std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("pipelineDesc.pipelineLayout = m_rayTracedReflectionDenoisePipelineLayout.Get();"),
+              std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("pipelineDesc.blendState.renderTargets[0].srcColorBlend = RHIBlendFactor::SrcAlpha"),
+              std::string::npos);
+    EXPECT_NE(rayTracingPipelineSource.find("pipelineDesc.blendState.renderTargets[0].dstColorBlend = RHIBlendFactor::InvSrcAlpha"),
               std::string::npos);
 
     EXPECT_NE(passHeader.find("class RayTracedReflectionPass : public IRenderPass"), std::string::npos);
@@ -9062,14 +9710,22 @@ TEST_F(PipelineCacheValidationFixture, RayTracedReflectionPipelineCacheResources
               std::string::npos);
     EXPECT_NE(passSource.find("m_stats.gpuTimestampFrequency = m_timingQueryPool ? m_timingQueryPool->GetTimestampFrequency() : 0;"),
               std::string::npos);
-    EXPECT_NE(passSource.find("ctx.WriteTimestamp(m_timingQueryPool.Get(), timingStartQuery);"),
-              std::string::npos);
-    EXPECT_NE(passSource.find("ctx.WriteTimestamp(m_timingQueryPool.Get(), timingEndQuery);"),
-              std::string::npos);
-    EXPECT_NE(passSource.find("m_stats.gpuTimingQueriesRecorded = true;"), std::string::npos);
-    EXPECT_NE(passSource.find("ctx.ResolveQueries(m_timingQueryPool.Get(),"), std::string::npos);
-    EXPECT_NE(passSource.find("m_timingReadbackValid[timingFrameIndex] = true;"), std::string::npos);
-    EXPECT_NE(passSource.find("m_stats.gpuTimingResolveRecorded = true;"), std::string::npos);
+    EXPECT_TRUE(SourceContainsInOrder(passSource, {
+        "const bool timingStarted = m_timingQueryPool &&",
+        "ctx.GetQueueType() == RHICommandQueueType::Graphics &&",
+        "ctx.TryResetQueries(m_timingQueryPool.Get(), timingStartQuery,\n"
+        "                RVX_RAY_TRACED_REFLECTION_TIMING_QUERY_COUNT_PER_FRAME) &&",
+        "ctx.TryWriteTimestamp(m_timingQueryPool.Get(), timingStartQuery);",
+        "ctx.DispatchRays(dispatchDesc);",
+        "if (timingStarted && ctx.TryWriteTimestamp(m_timingQueryPool.Get(), timingEndQuery))",
+        "m_stats.gpuTimingQueriesRecorded = true;",
+        "if (timingReadbackBuffer &&\n"
+        "                ctx.TryResolveQueries(m_timingQueryPool.Get(), timingStartQuery,\n"
+        "                    RVX_RAY_TRACED_REFLECTION_TIMING_QUERY_COUNT_PER_FRAME,\n"
+        "                    timingReadbackBuffer, 0))",
+        "m_timingReadbackValid[timingFrameIndex] = true;",
+        "m_stats.gpuTimingResolveRecorded = true;",
+    }));
     EXPECT_NE(passSource.find("TryReadbackTimingResult(timingFrameIndex);"), std::string::npos);
     EXPECT_NE(passSource.find("m_stats.gpuTimingElapsedMs = static_cast<float>("), std::string::npos);
     EXPECT_NE(passSource.find("m_stats.velocityAvailable = view.velocityTarget.IsValid();"), std::string::npos);
@@ -9347,7 +10003,21 @@ TEST_F(PipelineCacheValidationFixture, RayTracedReflectionPipelineCacheResources
     EXPECT_NE(shaderSource.find("material.NormalTextureTableIndex"), std::string::npos);
     EXPECT_NE(shaderSource.find("material.NormalTextureSampling"), std::string::npos);
     EXPECT_NE(shaderSource.find("material.MaterialFactors.w"), std::string::npos);
-    EXPECT_NE(shaderSource.find("ObjectRayDirection()"), std::string::npos);
+    EXPECT_EQ(shaderSource.find("ObjectRayDirection()"), std::string::npos);
+    EXPECT_TRUE(SourceContainsInOrder(shaderSource, {
+        "const float3x3 objectToWorld = (float3x3)ObjectToWorld3x4();",
+        "const float3 worldTangent = mul(objectToWorld, hitTangent.xyz);",
+        "normalize(worldTangent - hitNormal * dot(hitNormal, worldTangent))",
+        "hitTangent.w * (determinant(objectToWorld) < 0.0f ? -1.0f : 1.0f)",
+        "const float3 bitangent = normalize(cross(hitNormal, tangent)) * tangentSign;",
+        "void ReflectionClosestHit(",
+        "if (TryLoadHitNormal(geometry, attributes, hitNormal))",
+        "hitNormal = normalize(mul(hitNormal, (float3x3)WorldToObject3x4()));",
+        "TryApplyNormalMap(material, geometry, attributes, hitUVValid, hitUV, hitNormal);",
+        "const float3 hitViewDirection = normalize(-WorldRayDirection());",
+        "hitNormal = dot(hitNormal, hitViewDirection) < 0.0f ? -hitNormal : hitNormal;",
+        "nDotV = max(dot(hitNormal, hitViewDirection), 0.001f);",
+    }));
     EXPECT_NE(shaderSource.find("SampleMaterialTextureAtUV"), std::string::npos);
     EXPECT_NE(shaderSource.find("SampleMaterialTextureAtUV(textureTableIndex, sampling, hitUV)"),
               std::string::npos);
@@ -9630,13 +10300,17 @@ TEST_F(PipelineCacheValidationFixture, OpaquePassConsumesRayTracedShadowMask)
 
     EXPECT_NE(pipelineHeader.find("RayTracedShadowFrameResources"), std::string::npos);
     EXPECT_NE(pipelineHeader.find("UpdateRayTracedShadowFrameResources"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("frameLayout.AddBinding(6, RHIBindingType::SampledTexture"),
+    const std::string materialLayoutSource =
+        ReadTextFile(renderRoot / "Private" / "Pipelines" / "MaterialPipelineLayout.cpp");
+    EXPECT_NE(materialLayoutSource.find("frameLayout.AddBinding(6, RHIBindingType::SampledTexture"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("frameSetDesc.BindTexture(6, m_fallbackRayTracedShadowMaskView.Get());"),
+    EXPECT_NE(pipelineSource.find("frameSetDesc.BindTexture(6, m_frameBindings->GetFallbackRayTracedShadowMaskView().Get());"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("bindings.push_back({6, nullptr, 0, 0, owners.rayTracedShadowMaskView.Get(), nullptr});"),
+    const std::string frameBindingSource = ReadTextFile(
+        renderRoot / "Private" / "Pipelines" / "FrameBindingResources.cpp");
+    EXPECT_NE(frameBindingSource.find("bindings.push_back({6, nullptr, 0, 0, owners.rayTracedShadowMaskView.Get(), nullptr});"),
               std::string::npos);
-    EXPECT_NE(pipelineSource.find("view.rayTracedShadowMode == RayTracedShadowMode::ReplaceRaster ? 1.0f : 0.0f"),
+    EXPECT_NE(frameBindingSource.find("view.rayTracedShadowMode == RayTracedShadowMode::ReplaceRaster ? 1.0f : 0.0f"),
               std::string::npos);
 
     EXPECT_NE(defaultLitSource.find("Texture2D<float> RayTracedShadowMaskTexture : register(t6, space0);"),
@@ -9693,8 +10367,8 @@ TEST_F(PipelineCacheValidationFixture, DX12BackendImplementsRayTracingPipelineSh
     EXPECT_NE(pipelineHeader.find("uint32 GetSetLayoutCount() const"), std::string::npos);
     EXPECT_NE(pipelineHeader.find("DX12DescriptorSetLayout* GetSetLayout(uint32 setIndex) const;"),
               std::string::npos);
-    EXPECT_NE(pipelineHeader.find("std::vector<DX12DescriptorSetLayout*> m_setLayouts;"),
-              std::string::npos);
+    EXPECT_NE(pipelineHeader.find("std::vector<SetLayout> m_setLayouts;"), std::string::npos);
+    EXPECT_NE(pipelineHeader.find("DX12DescriptorSetLayout* layout = nullptr;"), std::string::npos);
     EXPECT_NE(commandHeader.find("class DX12DescriptorSetLayout;"), std::string::npos);
     EXPECT_NE(commandHeader.find("std::vector<DX12DescriptorSetLayout*> m_boundRayTracingDescriptorSetLayouts;"),
               std::string::npos);
@@ -9776,7 +10450,9 @@ TEST_F(PipelineCacheValidationFixture, DX12BackendImplementsRayTracingPipelineSh
     EXPECT_NE(pipelineSource.find("DX12DescriptorSetLayout* DX12PipelineLayout::GetSetLayout"),
               std::string::npos);
     EXPECT_NE(pipelineSource.find("m_setLayouts.reserve(desc.setLayouts.size())"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("m_setLayouts.push_back(setLayout);"), std::string::npos);
+    EXPECT_NE(pipelineSource.find("auto& roots = m_setLayouts.emplace_back();"), std::string::npos);
+    EXPECT_NE(pipelineSource.find("roots.layout = setLayout;"), std::string::npos);
+    EXPECT_NE(pipelineSource.find("m_setLayouts[setIndex].layout : nullptr"), std::string::npos);
     EXPECT_NE(resourcesHeader.find("const char* GetEntryPoint() const"), std::string::npos);
     EXPECT_NE(resourcesHeader.find("std::string m_entryPoint"), std::string::npos);
     EXPECT_NE(resourcesSource.find("m_entryPoint(desc.entryPoint ? desc.entryPoint : \"main\")"), std::string::npos);
@@ -10249,7 +10925,7 @@ TEST_F(PipelineCacheValidationFixture, ToneMappingOperatorUsesSharedRuntimeSetti
     EXPECT_NE(settingsHeader.find("float rayTracedReflectionDenoiseCenterWeight = 1.0f;"), std::string::npos);
     EXPECT_NE(settingsHeader.find("float rayTracedReflectionDenoiseLowConfidenceDepthScale = 4.0f;"), std::string::npos);
     EXPECT_NE(toneMappingSource.find("AddToGraphWithExposure"), std::string::npos);
-    EXPECT_NE(toneMappingSource.find("GetExposurePostProcessSetLayout"),
+    EXPECT_NE(toneMappingSource.find("Acquire(ToneBloomEffect::ToneMapping, data.outputFormat)"),
               std::string::npos);
     EXPECT_NE(toneMappingSource.find("descriptorDesc.BindBuffer(4, exposureState);"),
               std::string::npos);
@@ -11072,8 +11748,9 @@ TEST_F(PipelineCacheValidationFixture, MaskedObjectVelocityAlphaTestContracts)
     EXPECT_NE(pipelineSource.find("GetMaskedObjectVelocityPipeline(RHIFormat outputFormat)"), std::string::npos);
     EXPECT_NE(pipelineSource.find("GetOrCreateMaskedObjectVelocityPipeline"), std::string::npos);
     EXPECT_NE(pipelineSource.find("BuildMaskedObjectVelocityPipelineDesc"), std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.debugName = \"MaskedObjectVelocityPipeline\""), std::string::npos);
-    EXPECT_NE(pipelineSource.find("pipelineDesc.inputLayout.AddElementAtLocation("),
+    const auto rasterSource = ReadTextFile(renderRoot / "Private" / "Pipelines" / "RasterPipelines.cpp");
+    EXPECT_NE(rasterSource.find("pipelineDesc.debugName = \"MaskedObjectVelocityPipeline\""), std::string::npos);
+    EXPECT_NE(rasterSource.find("pipelineDesc.inputLayout.AddElementAtLocation("),
               std::string::npos);
 
     EXPECT_NE(passHeader.find("MaterialSystem* materialSystem"), std::string::npos);
@@ -11096,8 +11773,14 @@ TEST_F(PipelineCacheValidationFixture, MaskedObjectVelocityAlphaTestContracts)
     EXPECT_NE(passSource.find("++stats.skippedMaterialBindingCount"), std::string::npos);
     EXPECT_NE(passSource.find("builder.ReadWrite"), std::string::npos);
     EXPECT_NE(passSource.find("RHIResourceState::DepthRead"), std::string::npos);
-    EXPECT_NE(passSource.find("draw.material.descriptorSet.Get()"), std::string::npos);
-    EXPECT_NE(passSource.find("draw.material.textures"), std::string::npos);
+    EXPECT_NE(passSource.find("std::shared_ptr<const MaterialBindingSnapshot> material;"),
+              std::string::npos);
+    EXPECT_NE(passSource.find("RetainResource(builder, draw.material->descriptorSet.Get())"),
+              std::string::npos);
+    EXPECT_NE(passSource.find("RetainResource(builder, draw.material->parameterTable.Get())"),
+              std::string::npos);
+    EXPECT_NE(passSource.find("const RHITextureRef& texture : draw.material->textures"),
+              std::string::npos);
     EXPECT_NE(passSource.find("context.GetTextureView(data.velocityViewHandle)"), std::string::npos);
     EXPECT_NE(passSource.find("context.GetTextureView(data.depthViewHandle)"), std::string::npos);
     EXPECT_NE(passSource.find("draw.buffers.uvBuffer"), std::string::npos);
@@ -11446,6 +12129,28 @@ TEST_F(PipelineCacheValidationFixture,
               RVX::RHIBindingType::Sampler);
 }
 
+TEST_F(PipelineCacheValidationFixture, OpaqueSceneColorPyramidRejectsExplicitUnknownFormat)
+{
+    if (!HasShaderFixtures())
+    {
+        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
+    }
+
+    FakeDevice device;
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+
+    RVX::RHIPipeline* const original = cache.GetOpaqueSceneColorPyramidPipeline();
+    ASSERT_NE(original, nullptr);
+    const size_t pipelineCount = device.capturedGraphicsPipelines.size();
+
+    EXPECT_EQ(cache.GetOpaqueSceneColorPyramidPipeline(RVX::RHIFormat::Unknown), nullptr);
+    EXPECT_NE(cache.GetLastError().find("Opaque scene-color pyramid requires RGBA16_FLOAT output"),
+              std::string::npos);
+    EXPECT_EQ(cache.GetOpaqueSceneColorPyramidPipeline(), original);
+    EXPECT_EQ(device.capturedGraphicsPipelines.size(), pipelineCount);
+}
+
 TEST_F(PipelineCacheValidationFixture, RuntimeOutputFormatRequestsCreateMatchingPipelines)
 {
     if (!HasShaderFixtures())
@@ -11649,7 +12354,7 @@ TEST_F(PipelineCacheValidationFixture, DefaultDepthFormatIsD32AndForwardZ)
     EXPECT_EQ(skyboxDesc.numRenderTargets, 1u);
     EXPECT_EQ(skyboxDesc.renderTargetFormats[0], RVX::RHIFormat::RGBA8_UNORM);
     EXPECT_EQ(skyboxDesc.depthStencilFormat, RVX::RHIFormat::D32_FLOAT);
-    EXPECT_EQ(skyboxDesc.depthStencilState.depthCompareOp, RVX::RHICompareOp::Less);
+    EXPECT_EQ(skyboxDesc.depthStencilState.depthCompareOp, RVX::RHICompareOp::LessEqual);
     EXPECT_TRUE(skyboxDesc.depthStencilState.depthTestEnable);
     EXPECT_FALSE(skyboxDesc.depthStencilState.depthWriteEnable);
     EXPECT_NE(skyboxDesc.vertexShader, nullptr);
@@ -12267,14 +12972,22 @@ TEST_F(PipelineCacheValidationFixture,
               std::string::npos);
     const std::string shadowPassSource = ReadTextFile(
         renderRoot / "Private" / "Passes" / "ShadowPass.cpp");
-    EXPECT_NE(shadowPassSource.find("GetLocalShadowDepthPipeline("),
+    EXPECT_NE(shadowPassSource.find("pipelines.Resolve(ShadowDepthPipelineUsage::LocalForwardZ"),
               std::string::npos);
-    EXPECT_NE(shadowPassSource.find("GetMaskedLocalShadowDepthPipeline("),
+    const std::string shadowSelections = ReadTextFile(
+        renderRoot / "Private" / "Passes" / "ShadowPipelineBatch.h");
+    EXPECT_NE(shadowSelections.find("GetLocalShadowDepthPipeline("),
               std::string::npos);
-    EXPECT_NE(shadowPassSource.find("GetInstancedLocalShadowDepthPipeline("),
+    EXPECT_NE(shadowSelections.find("GetMaskedLocalShadowDepthPipeline("),
+              std::string::npos);
+    EXPECT_NE(shadowSelections.find("GetInstancedLocalShadowDepthPipeline("),
               std::string::npos);
     EXPECT_NE(shadowPassSource.find(
-                  "ctx.SetPipeline(planned.localShadowPipeline)"),
+                  "planned.Bind(ctx, planned.localShadowPipeline, frameSet, bound)"),
+              std::string::npos);
+    EXPECT_NE(shadowPassSource.find("ctx.SetPipeline(selectedPipeline)"),
+              std::string::npos);
+    EXPECT_NE(shadowPassSource.find("planned.Bind(ctx, planned.pipeline, frameSet, bound)"),
               std::string::npos);
 }
 
@@ -14132,6 +14845,167 @@ TEST_F(PipelineCacheValidationFixture,
 }
 
 TEST_F(PipelineCacheValidationFixture,
+       RigidObjectBatchMatchesIndividualRecordsAndSharesEachPageDescriptor)
+{
+    if (!HasShaderFixtures())
+        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
+
+    for (const auto backend : {RVX::RHIBackendType::DX12, RVX::RHIBackendType::Vulkan})
+    {
+        FakeDevice device(backend);
+        PipelineCacheForValidation cache;
+        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
+            << cache.GetLastError();
+        RVX::Mat4 previousView = RVX::Mat4Identity();
+        previousView[1][1] = 3.0f;
+        previousView[3][0] = 11.0f;
+        std::array<RVX::ObjectConstantBinding, 4> individual;
+        std::vector<RVX::RigidObjectConstantInput> inputs(8192);
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            auto& input = inputs[i];
+            input.worldMatrix[3][0] = static_cast<float>(i + 1);
+            input.normalMatrix[0][1] = -2.5f;
+            input.previousWorldMatrix[3][1] = static_cast<float>(i + 7);
+            input.previousWorldViewProjectionValid = (i & 1u) != 0;
+            input.receivesShadow = (i & 2u) != 0;
+            if (i < individual.size())
+            {
+                ASSERT_TRUE(cache.CreateObjectConstantBinding(
+                    input.worldMatrix, input.normalMatrix, input.previousWorldMatrix, previousView,
+                    input.previousWorldViewProjectionValid, input.receivesShadow,
+                    {}, {}, nullptr, individual[i]));
+            }
+        }
+        const auto descriptorCount = device.capturedDescriptorSetDescs.size();
+        std::vector<RVX::ObjectConstantBinding> batch;
+        ASSERT_TRUE(cache.CreateRigidObjectConstantBindings(inputs, previousView, batch));
+        ASSERT_EQ(batch.size(), inputs.size());
+        EXPECT_EQ(device.capturedDescriptorSetDescs.size(), descriptorCount + 1);
+        const auto bytes = [](const RVX::ObjectConstantBinding& binding)
+        {
+            return static_cast<const FakeBuffer*>(binding.constantBuffer.Get())->GetStorage().data() +
+                   binding.dynamicOffsets[0];
+        };
+        const size_t secondPage = inputs.size() - individual.size();
+        const auto stride = individual[1].dynamicOffsets[0];
+        ASSERT_EQ(stride, 256u);
+        ASSERT_NE(batch[secondPage].pageIdentity, individual.front().pageIdentity);
+        EXPECT_NE(batch[secondPage].constantBuffer.Get(), individual.front().constantBuffer.Get());
+        EXPECT_NE(batch[secondPage].descriptorSet.Get(), individual.front().descriptorSet.Get());
+        for (size_t i = 0; i < batch.size(); ++i)
+        {
+            const auto& binding = batch[i];
+            ASSERT_TRUE(binding.IsValid());
+            const auto& page = i < secondPage ? individual.front() : batch[secondPage];
+            EXPECT_EQ(binding.pageIdentity, page.pageIdentity);
+            EXPECT_EQ(binding.constantBuffer.Get(), page.constantBuffer.Get());
+            EXPECT_EQ(binding.descriptorSet.Get(), page.descriptorSet.Get());
+            EXPECT_EQ(binding.dynamicOffsets[0],
+                      (i < secondPage ? i + individual.size() : i - secondPage) * stride);
+            EXPECT_EQ(binding.instanceBuffer.Get(), individual.front().instanceBuffer.Get());
+            EXPECT_EQ(binding.skinningPalettes.currentPaletteBuffer.Get(),
+                      individual.front().skinningPalettes.currentPaletteBuffer.Get());
+            EXPECT_EQ(binding.skinningPalettes.previousPaletteBuffer.Get(),
+                      individual.front().skinningPalettes.previousPaletteBuffer.Get());
+            if (i < individual.size())
+            {
+                // The batch must match the scalar upload through the zero-filled tail.
+                EXPECT_EQ(std::memcmp(bytes(individual[i]), bytes(binding), stride), 0);
+            }
+        }
+        RVX::ObjectConstants last{};
+        std::memcpy(&last, bytes(batch.back()), sizeof(last));
+        EXPECT_FLOAT_EQ(last.world[3][0], 8192.0f);
+        EXPECT_FLOAT_EQ(last.objectVelocityParams.x, 1.0f);
+        EXPECT_FLOAT_EQ(last.objectVelocityParams.y, 1.0f);
+        EXPECT_FLOAT_EQ(last.objectVelocityParams.z,
+                        backend == RVX::RHIBackendType::Vulkan ? -1.0f : 1.0f);
+        const auto* storage = batch.data();
+        const auto retained = batch.back();
+        previousView[3][0] = -17.0f;
+        ASSERT_TRUE(cache.CreateRigidObjectConstantBindings(
+            std::span(inputs).first(2), previousView, batch));
+        ASSERT_EQ(batch.size(), 2u);
+        EXPECT_EQ(batch.data(), storage);
+        EXPECT_EQ(std::memcmp(&last, bytes(retained), sizeof(last)), 0);
+        RVX::ObjectConstants moved{};
+        std::memcpy(&moved, bytes(batch.back()), sizeof(moved));
+        EXPECT_FLOAT_EQ(moved.previousWorldViewProjection[3][0], -17.0f);
+        EXPECT_FLOAT_EQ(moved.world[3][0], 2.0f);
+
+        cache.ReleaseUnsubmittedObjectConstants();
+        ASSERT_TRUE(cache.CreateRigidObjectConstantBindings(
+            std::span(inputs).first(1), previousView, batch));
+        ASSERT_EQ(batch.size(), 1u);
+        EXPECT_EQ(batch.front().dynamicOffsets[0], 0u);
+        EXPECT_EQ(batch.front().descriptorSet.Get(), individual.front().descriptorSet.Get());
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       RigidObjectBatchRejectsInvalidInputsAndNeverPublishesPartialBindings)
+{
+    if (!HasShaderFixtures())
+        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
+
+    FakeDevice device;
+    PipelineCacheForValidation cache;
+    const auto identity = RVX::Mat4Identity();
+    std::vector<RVX::RigidObjectConstantInput> inputs(2);
+    std::vector<RVX::ObjectConstantBinding> batch(1);
+    EXPECT_FALSE(cache.CreateRigidObjectConstantBindings(inputs, identity, batch));
+    EXPECT_TRUE(batch.empty());
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
+        << cache.GetLastError();
+    batch.resize(1);
+    EXPECT_FALSE(cache.CreateRigidObjectConstantBindings({}, identity, batch));
+    EXPECT_TRUE(batch.empty());
+    inputs.back().normalMatrix[1][1] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(cache.CreateRigidObjectConstantBindings(inputs, identity, batch));
+    EXPECT_TRUE(batch.empty());
+    inputs.back() = {};
+    inputs.back().previousWorldViewProjectionValid = true;
+    inputs.back().previousWorldMatrix[0][0] = std::numeric_limits<float>::max();
+    RVX::Mat4 overflow = identity;
+    overflow[0][0] = 2.0f;
+    EXPECT_FALSE(cache.CreateRigidObjectConstantBindings(inputs, overflow, batch));
+    EXPECT_TRUE(batch.empty());
+    inputs.back() = {};
+
+    device.failBufferCreation = true;
+    EXPECT_FALSE(cache.CreateRigidObjectConstantBindings(inputs, identity, batch));
+    EXPECT_TRUE(batch.empty());
+    device.failBufferCreation = false;
+    device.rejectCommitName = "ObjectConstantUpload";
+    EXPECT_FALSE(cache.CreateRigidObjectConstantBindings(inputs, identity, batch));
+    EXPECT_TRUE(batch.empty());
+    device.rejectCommitName.clear();
+    ASSERT_TRUE(cache.CreateRigidObjectConstantBindings(inputs, identity, batch));
+    ASSERT_EQ(batch.size(), 2u);
+    const auto first = batch.front();
+    ASSERT_EQ(first.dynamicOffsets[0], 0u);
+
+    // The first page already has a cached descriptor. Fail only when the
+    // batch crosses onto a new page, after earlier ranges have committed.
+    device.failDescriptorSetCreation = true;
+    inputs.resize(8192);
+    EXPECT_FALSE(cache.CreateRigidObjectConstantBindings(inputs, identity, batch));
+    EXPECT_TRUE(batch.empty());
+    device.failDescriptorSetCreation = false;
+    inputs.resize(1);
+    ASSERT_TRUE(cache.CreateRigidObjectConstantBindings(inputs, identity, batch));
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_NE(batch.front().pageIdentity, first.pageIdentity);
+    EXPECT_GT(batch.front().dynamicOffsets[0], 0u);
+    cache.ReleaseUnsubmittedObjectConstants();
+    ASSERT_TRUE(cache.CreateRigidObjectConstantBindings(inputs, identity, batch));
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch.front().pageIdentity, first.pageIdentity);
+    EXPECT_EQ(batch.front().dynamicOffsets[0], 0u);
+}
+
+TEST_F(PipelineCacheValidationFixture,
        PagedObjectConstantsPreserveSlot8191AndStartSlot8192AtZero)
 {
     if (!HasShaderFixtures())
@@ -14375,7 +15249,7 @@ TEST_F(PipelineCacheValidationFixture,
 }
 
 TEST_F(PipelineCacheValidationFixture,
-       ForwardSurfaceDataPipelineFamilyUsesFiveTargetReflectionReplacementABI)
+       ForwardSurfaceDataPipelineFamilyUsesSixTargetSelectedLobeReflectionABI)
 {
     if (!HasShaderFixtures())
     {
@@ -14408,11 +15282,12 @@ TEST_F(PipelineCacheValidationFixture,
 
     const RVX::RHIGraphicsPipelineDesc& pipeline =
         device.capturedGraphicsPipelines.back();
-    ASSERT_EQ(5u, pipeline.numRenderTargets);
-    const std::array<RVX::RHIFormat, 5> expectedFormats = {
+    ASSERT_EQ(6u, pipeline.numRenderTargets);
+    const std::array<RVX::RHIFormat, 6> expectedFormats = {
         RVX::RHIFormat::RGBA16_FLOAT,
         RVX::RHIFormat::RGBA8_UNORM,
         RVX::RHIFormat::R32_UINT,
+        RVX::RHIFormat::RGBA16_FLOAT,
         RVX::RHIFormat::RGBA16_FLOAT,
         RVX::RHIFormat::RGBA16_FLOAT};
     for (size_t target = 0; target < expectedFormats.size(); ++target)
@@ -14628,8 +15503,16 @@ TEST_F(PipelineCacheValidationFixture,
         const RVX::RHIDescriptorSetLayoutDesc& setLayout =
             device.capturedSetLayouts.back();
         ASSERT_STREQ("DeferredLightingSetLayout", setLayout.debugName);
-        ASSERT_EQ(26u, setLayout.entries.size());
-        for (RVX::uint32 binding = 0; binding < 26; ++binding)
+        ASSERT_EQ(28u, setLayout.entries.size());
+        EXPECT_EQ(nullptr, FindBinding(setLayout, 27));
+        EXPECT_EQ(nullptr, FindBinding(setLayout, 28));
+        const auto* local = FindBinding(setLayout, 29);
+        ASSERT_NE(nullptr, local);
+        EXPECT_EQ(RVX::RHIBindingType::SampledTexture, local->type);
+        EXPECT_EQ(RVX::RHIShaderStage::Compute, local->visibility);
+        EXPECT_EQ(1u, local->count);
+        EXPECT_FALSE(local->isDynamic);
+        for (RVX::uint32 binding = 0; binding < 27; ++binding)
         {
             const RVX::RHIBindingLayoutEntry* entry =
                 FindBinding(setLayout, binding);
@@ -14640,7 +15523,7 @@ TEST_F(PipelineCacheValidationFixture,
             const RVX::RHIBindingType expectedType =
                 (binding == 0 || binding == 10 || binding == 13 || binding == 20)
                     ? RVX::RHIBindingType::UniformBuffer
-                    : ((binding == 6 || binding == 24 || binding == 25)
+                    : ((binding == 6 || binding == 24 || binding == 25 || binding == 26)
                            ? RVX::RHIBindingType::StorageTexture
                                     : ((binding == 7 || binding == 11 ||
                                         binding == 12 || binding == 14 ||
@@ -14662,6 +15545,32 @@ TEST_F(PipelineCacheValidationFixture,
 
         EXPECT_EQ(pipeline, cache.GetDeferredLightingPipeline());
         EXPECT_EQ(1u, device.capturedComputePipelines.size());
+
+        const auto baseEntries = setLayout.entries;
+        const auto diffuse = cache.GetDeferredLightingPipelines()->Acquire(
+            RVX::DeferredLightingVariant::DiffuseSurface);
+        ASSERT_TRUE(diffuse.IsComplete()) << cache.GetLastError();
+        const auto& diffuseLayout = device.capturedSetLayouts.back();
+        ASSERT_STREQ("DeferredDiffuseSurfaceSetLayout", diffuseLayout.debugName);
+        ASSERT_EQ(30u, diffuseLayout.entries.size());
+        for (const auto& base : baseEntries)
+        {
+            const auto* shared = FindBinding(diffuseLayout, base.binding);
+            ASSERT_NE(nullptr, shared) << base.binding;
+            EXPECT_EQ(base.type, shared->type);
+            EXPECT_EQ(base.visibility, shared->visibility);
+            EXPECT_EQ(base.count, shared->count);
+            EXPECT_EQ(base.isDynamic, shared->isDynamic);
+        }
+        for (RVX::uint32 binding : {27u, 28u})
+        {
+            const auto* output = FindBinding(diffuseLayout, binding);
+            ASSERT_NE(nullptr, output);
+            EXPECT_EQ(RVX::RHIBindingType::StorageTexture, output->type);
+            EXPECT_EQ(RVX::RHIShaderStage::Compute, output->visibility);
+            EXPECT_EQ(1u, output->count);
+            EXPECT_FALSE(output->isDynamic);
+        }
     }
 }
 
@@ -14814,7 +15723,14 @@ TEST_F(PipelineCacheValidationFixture,
             });
         ASSERT_NE(device.capturedDescriptorSetDescs.end(), descriptor);
         ASSERT_EQ(cache.GetDeferredLightingSetLayout(), descriptor->layout);
-        ASSERT_EQ(26u, descriptor->bindings.size());
+        ASSERT_EQ(28u, descriptor->bindings.size());
+        const auto* fallback = FindDescriptorBinding(*descriptor, 29);
+        const auto* lut = FindDescriptorBinding(*descriptor, 18);
+        ASSERT_NE(nullptr, fallback);
+        ASSERT_NE(nullptr, lut);
+        ASSERT_NE(nullptr, lut->textureView);
+        EXPECT_EQ(lut->textureView, fallback->textureView);
+        EXPECT_FALSE(deferredLighting.GetStats().localIrradianceBound);
         const RVX::RHIDescriptorBinding* constants =
             FindDescriptorBinding(*descriptor, 0);
         ASSERT_NE(nullptr, constants);
@@ -14889,7 +15805,8 @@ TEST_F(PipelineCacheValidationFixture,
 
         for (const RVX::uint32 binding : {
                  RVX::PipelineCache::DeferredLightingBaseIndirectSpecularBinding,
-                 RVX::PipelineCache::DeferredLightingSpecularResponseBinding})
+                 RVX::PipelineCache::DeferredLightingSpecularResponseBinding,
+                 RVX::PipelineCache::DeferredLightingReflectionGuideBinding})
         {
             const RVX::RHIDescriptorBinding* const replacementOutput =
                 FindDescriptorBinding(*descriptor, binding);
@@ -14905,6 +15822,117 @@ TEST_F(PipelineCacheValidationFixture,
             << "The graph must own the frame constants until this execution ends";
     }
     EXPECT_EQ(1, device.deferredLightingConstantDestructionCount);
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       DeferredLightingSharesExactNonzeroViewRangeWithoutOverwritingFrameConstants)
+{
+    using namespace RVX;
+    ASSERT_TRUE(HasShaderFixtures());
+    FakeDevice device;
+    device.EnableNativeTimelineCompletion();
+    device.SetConstantRangeAlignment(256);
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    DeferredLightingGraphInputs frame(device, cache, 17, 9);
+    ASSERT_TRUE(frame.materialTableCreated) << frame.materialTableError;
+    frame.view.time = 19.5f;
+
+    // Produce the HDR input before its read/write lighting pass, so this
+    // prefix cannot be culled or reordered after the two lighting uploads.
+    struct Prefix { RGTextureHandle hdr; };
+    RGConstantRange prefix;
+    constexpr uint32 marker = 0x5aaa7733u;
+    frame.graph.AddPass<Prefix>("LightingConstantPrefix", RenderGraphPassType::Compute,
+        [&](RenderGraphBuilder& builder, Prefix& data)
+        {
+            data.hdr = builder.Write(frame.inputs.hdrSceneColor, RHIResourceState::UnorderedAccess);
+        },
+        [&](const Prefix&, RenderGraphPassContext& context)
+        {
+            prefix = context.UploadConstants(device, &marker, sizeof(marker), "Prefix");
+        });
+    auto builder = frame.CreateFeatureBuilder();
+    DeferredLightingPass pass;
+    pass.SetPipelineCache(&cache);
+    ASSERT_TRUE(pass.AddToGraph(builder, frame.view, frame.inputs)) << pass.GetUnsupportedReason();
+    RenderGraphValidationAccess::Compile(frame.graph);
+    ASSERT_TRUE(frame.graph.GetCompileStats().compileValid);
+    DeferredLightingRecordingCommandContext commands;
+    RenderGraphValidationAccess::Execute(frame.graph, commands);
+    ASSERT_TRUE(prefix);
+    ASSERT_EQ(1u, commands.dispatches.size());
+
+    const auto lookup = [&](std::string_view name, uint32 binding) -> const RHIDescriptorBinding*
+    {
+        const auto& sets = device.capturedDescriptorSetDescs;
+        const auto it = std::find_if(sets.rbegin(), sets.rend(), [&](const auto& desc)
+        {
+            return desc.debugName && name == desc.debugName;
+        });
+        return it == sets.rend() ? nullptr : FindDescriptorBinding(*it, binding);
+    };
+    const auto* view = lookup("LightingBindingSnapshotFrameDescriptorSet", 0);
+    const auto* deferredView = lookup("DeferredLightingDescriptorSet", 20);
+    const auto* constants = lookup("DeferredLightingDescriptorSet", 0);
+    ASSERT_NE(nullptr, view);
+    ASSERT_NE(nullptr, deferredView);
+    ASSERT_NE(nullptr, constants);
+    ASSERT_EQ(prefix.buffer, view->buffer);
+    ASSERT_EQ(prefix.buffer, constants->buffer);
+    EXPECT_EQ(view->buffer, deferredView->buffer);
+    EXPECT_EQ(view->offset, deferredView->offset);
+    EXPECT_EQ(view->range, deferredView->range);
+    EXPECT_EQ(0u, prefix.offset);
+    EXPECT_EQ(256u, prefix.size);
+    EXPECT_GE(view->offset, prefix.offset + prefix.size);
+    EXPECT_EQ(0u, view->offset % 256);
+    EXPECT_EQ(768u, view->range);
+    EXPECT_GE(constants->offset, view->offset + view->range);
+    EXPECT_EQ(0u, constants->offset % 256);
+    EXPECT_EQ(256u, constants->range);
+    const auto& bytes = static_cast<const FakeBuffer*>(prefix.buffer)->GetStorage();
+    ASSERT_LE(view->offset + sizeof(ViewConstants), bytes.size());
+    ASSERT_LE(constants->offset + constants->range, bytes.size());
+    EXPECT_EQ(0, std::memcmp(bytes.data() + prefix.offset, &marker, sizeof(marker)));
+    float viewTime = 0.0f;
+    std::memcpy(&viewTime, bytes.data() + view->offset + offsetof(ViewConstants, time), sizeof(viewTime));
+    EXPECT_FLOAT_EQ(frame.view.time, viewTime);
+    std::array<float, 4> extent{};
+    std::memcpy(extent.data(), bytes.data() + constants->offset + sizeof(Mat4), sizeof(extent));
+    EXPECT_FLOAT_EQ(17.0f, extent[0]);
+    EXPECT_FLOAT_EQ(9.0f, extent[1]);
+    EXPECT_FLOAT_EQ(1.0f / 17.0f, extent[2]);
+    EXPECT_FLOAT_EQ(1.0f / 9.0f, extent[3]);
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       DeferredLightingGraphUploadRejectionDoesNotRetryWithStandaloneConstants)
+{
+    using namespace RVX;
+    ASSERT_TRUE(HasShaderFixtures());
+    FakeDevice device;
+    device.EnableNativeTimelineCompletion();
+    device.SetConstantRangeAlignment(256);
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    DeferredLightingGraphInputs frame(device, cache, 8, 8);
+    auto builder = frame.CreateFeatureBuilder();
+    DeferredLightingPass pass;
+    pass.SetPipelineCache(&cache);
+    ASSERT_TRUE(pass.AddToGraph(builder, frame.view, frame.inputs));
+    RenderGraphValidationAccess::Compile(frame.graph);
+    ASSERT_TRUE(frame.graph.GetCompileStats().compileValid);
+    device.rejectCommitName = "Graph.RecordConstants";
+    const auto before = device.capturedBufferDescs.size();
+    DeferredLightingRecordingCommandContext commands;
+    RenderGraphValidationAccess::Execute(frame.graph, commands);
+    EXPECT_TRUE(commands.dispatches.empty());
+    const auto diagnostics = frame.graph.GetDiagnostics();
+    ASSERT_EQ(1u, diagnostics.passes.size());
+    EXPECT_FALSE(diagnostics.passes.front().semanticExecutionSucceededLastRun);
+    ASSERT_EQ(before + 1, device.capturedBufferDescs.size());
+    EXPECT_STREQ("Graph.RecordConstants", device.capturedBufferDescs.back().debugName);
 }
 
 TEST_F(PipelineCacheValidationFixture,
@@ -15037,15 +16065,20 @@ TEST_F(PipelineCacheValidationFixture,
         graphInputs.inputs.baseIndirectSpecular);
     const auto specularResponseUsage = findTextureUsage(
         graphInputs.inputs.specularResponse);
+    const auto reflectionGuideUsage = findTextureUsage(
+        graphInputs.inputs.reflectionGuide);
     ASSERT_NE(lightingPass->usages.end(), hdrUsage);
     ASSERT_NE(lightingPass->usages.end(), baseSpecularUsage);
     ASSERT_NE(lightingPass->usages.end(), specularResponseUsage);
+    ASSERT_NE(lightingPass->usages.end(), reflectionGuideUsage);
     EXPECT_EQ(RVX::RenderGraph::DiagnosticAccessType::ReadWrite,
               hdrUsage->access);
     EXPECT_EQ(RVX::RenderGraph::DiagnosticAccessType::Write,
               baseSpecularUsage->access);
     EXPECT_EQ(RVX::RenderGraph::DiagnosticAccessType::Write,
               specularResponseUsage->access);
+    EXPECT_EQ(RVX::RenderGraph::DiagnosticAccessType::Write,
+              reflectionGuideUsage->access);
     EXPECT_EQ(RVX::RHIResourceState::UnorderedAccess,
               hdrUsage->desiredState);
 
@@ -15090,6 +16123,197 @@ TEST_F(PipelineCacheValidationFixture,
     EXPECT_NE(nullptr, csmSampler->sampler);
     EXPECT_NE(nullptr, iblSampler->sampler);
     EXPECT_NE(nullptr, viewConstants->buffer);
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       DeferredLightingBindsOnlyTheCurrentLocalIrradianceTableInBothVariants)
+{
+    using namespace RVX;
+    ASSERT_TRUE(HasShaderFixtures());
+    FakeDevice device;
+    device.EnableNativeTimelineCompletion();
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    DeferredLightingPass pass;
+    pass.SetPipelineCache(&cache);
+    for (const bool diffuse : {false, true})
+    {
+        for (const bool local : {true, false})
+        {
+            SCOPED_TRACE(diffuse);
+            SCOPED_TRACE(local);
+            DeferredLightingGraphInputs frame(device, cache, 8, 8);
+            ASSERT_TRUE(frame.EnableCSMAndTextureIBL(device));
+            frame.view.directionalShadowEnabled = 1;
+            frame.view.directionalShadowCascadeCount = 1;
+            frame.view.textureIBLEnabled = 1;
+            if (diffuse)
+            {
+                const auto desc = RHITextureDesc::Texture2D(8, 8, RHIFormat::RGBA16_FLOAT,
+                    RHITextureUsage::ShaderResource | RHITextureUsage::UnorderedAccess);
+                frame.inputs.baseIndirectDiffuse = frame.graph.ImportTexture(
+                    device.CreateTexture(desc), RHIResourceState::Common);
+                frame.inputs.diffuseResponse = frame.graph.ImportTexture(
+                    device.CreateTexture(desc), RHIResourceState::Common);
+            }
+            const auto texture = device.CreateTexture(RHITextureDesc::Texture2D(
+                16, 5, RHIFormat::RGBA16_FLOAT, RHITextureUsage::ShaderResource));
+            if (local)
+            {
+                frame.view.localIrradianceTexture =
+                    frame.graph.ImportTexture(texture, RHIResourceState::ShaderResource);
+            }
+            auto builder = frame.CreateFeatureBuilder();
+            ASSERT_TRUE(pass.AddToGraph(builder, frame.view, frame.inputs))
+                << pass.GetUnsupportedReason();
+            EXPECT_FALSE(pass.GetStats().localIrradianceBound);
+            RenderGraphValidationAccess::Compile(frame.graph);
+            ASSERT_TRUE(frame.graph.GetCompileStats().compileValid);
+            const auto diagnostics = frame.graph.GetDiagnostics();
+            ASSERT_EQ(1u, diagnostics.passes.size());
+            if (local)
+            {
+                const auto& usages = diagnostics.passes.front().usages;
+                const auto usage = std::find_if(usages.begin(), usages.end(), [&](const auto& item)
+                {
+                    return item.type == RenderGraph::DiagnosticResourceType::Texture &&
+                           item.resourceIndex == frame.view.localIrradianceTexture.index;
+                });
+                ASSERT_NE(usages.end(), usage);
+                EXPECT_EQ(RenderGraph::DiagnosticAccessType::Read, usage->access);
+                EXPECT_EQ(RHIResourceState::ShaderResource, usage->desiredState);
+                EXPECT_EQ(RHIShaderStage::Compute, usage->stages);
+            }
+            const size_t before = device.capturedDescriptorSetDescs.size();
+            DeferredLightingRecordingCommandContext commands;
+            RenderGraphValidationAccess::Execute(frame.graph, commands);
+            ASSERT_EQ(1u, commands.dispatches.size());
+            const auto stats = pass.GetStats();
+            EXPECT_EQ(local, stats.localIrradianceBound);
+            EXPECT_EQ(local ? frame.graph.GetGraphIdentity() : 0u, stats.graphIdentity);
+            EXPECT_EQ(local ? frame.graph.GetRecordingGeneration() : 0u, stats.graphRecordingGeneration);
+
+            const auto& sets = device.capturedDescriptorSetDescs;
+            const auto descriptor = std::find_if(sets.begin() + before, sets.end(), [](const auto& desc)
+            {
+                return desc.debugName && std::string_view(desc.debugName) == "DeferredLightingDescriptorSet";
+            });
+            ASSERT_NE(sets.end(), descriptor);
+            EXPECT_EQ(diffuse ? 30u : 28u, descriptor->bindings.size());
+            const auto* table = FindDescriptorBinding(*descriptor, 29);
+            const auto* lut = FindDescriptorBinding(*descriptor, 18);
+            ASSERT_NE(nullptr, table);
+            ASSERT_NE(nullptr, lut);
+            ASSERT_NE(nullptr, table->textureView);
+            ASSERT_NE(nullptr, lut->textureView);
+            if (local)
+            {
+                EXPECT_EQ(texture.Get(), table->textureView->GetTexture());
+                EXPECT_NE(lut->textureView, table->textureView);
+            }
+            else
+            {
+                EXPECT_EQ(lut->textureView, table->textureView);
+            }
+            const auto* binding = FindDescriptorBinding(*descriptor, 0);
+            ASSERT_NE(nullptr, binding);
+            ASSERT_NE(nullptr, binding->buffer);
+            const auto& bytes = static_cast<const FakeBuffer*>(binding->buffer)->GetStorage();
+            // inverse VP, output extent, then depthBackgroundRule.w.
+            constexpr size_t flagOffset = 23 * sizeof(float);
+            ASSERT_GE(binding->range, flagOffset + sizeof(float));
+            ASSERT_GE(bytes.size(), binding->offset + binding->range);
+            float flag = -1.0f;
+            std::memcpy(&flag, bytes.data() + binding->offset + flagOffset, sizeof(flag));
+            EXPECT_FLOAT_EQ(local ? 1.0f : 0.0f, flag);
+        }
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       DeferredLightingLateOrFailedDispatchCannotPublishCurrentProbeEvidence)
+{
+    using namespace RVX;
+    ASSERT_TRUE(HasShaderFixtures());
+    FakeDevice device;
+    device.EnableNativeTimelineCompletion();
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    DeferredLightingPass pass;
+    pass.SetPipelineCache(&cache);
+    DeferredLightingGraphInputs previous(device, cache, 8, 8);
+    DeferredLightingGraphInputs current(device, cache, 8, 8);
+    for (auto* frame : {&previous, &current})
+    {
+        ASSERT_TRUE(frame->EnableCSMAndTextureIBL(device));
+        frame->view.directionalShadowEnabled = 1;
+        frame->view.directionalShadowCascadeCount = 1;
+        frame->view.textureIBLEnabled = 1;
+        const auto desc = RHITextureDesc::Texture2D(
+            16, 5, RHIFormat::RGBA16_FLOAT, RHITextureUsage::ShaderResource);
+        frame->view.localIrradianceTexture = frame->graph.ImportTexture(
+            device.CreateTexture(desc), RHIResourceState::ShaderResource);
+        auto builder = frame->CreateFeatureBuilder();
+        ASSERT_TRUE(pass.AddToGraph(builder, frame->view, frame->inputs))
+            << pass.GetUnsupportedReason();
+        RenderGraphValidationAccess::Compile(frame->graph);
+        ASSERT_TRUE(frame->graph.GetCompileStats().compileValid);
+    }
+    DeferredLightingRecordingCommandContext previousCommands;
+    RenderGraphValidationAccess::Execute(previous.graph, previousCommands);
+    ASSERT_EQ(1u, previousCommands.dispatches.size());
+    EXPECT_FALSE(pass.GetStats().localIrradianceBound);
+
+    device.failDescriptorSetCreation = true;
+    DeferredLightingRecordingCommandContext currentCommands;
+    RenderGraphValidationAccess::Execute(current.graph, currentCommands);
+    EXPECT_TRUE(currentCommands.dispatches.empty());
+    EXPECT_FALSE(pass.GetStats().localIrradianceBound);
+    EXPECT_EQ(0u, pass.GetStats().graphIdentity);
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       DeferredLightingRejectsStaleOrMalformedLocalIrradianceWithoutFallback)
+{
+    using namespace RVX;
+    ASSERT_TRUE(HasShaderFixtures());
+    FakeDevice device;
+    device.EnableNativeTimelineCompletion();
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    DeferredLightingPass pass;
+    pass.SetPipelineCache(&cache);
+    for (int scenario = 0; scenario < 10; ++scenario)
+    {
+        SCOPED_TRACE(scenario);
+        DeferredLightingGraphInputs frame(device, cache, 8, 8);
+        if (scenario != 0)
+        {
+            ASSERT_TRUE(frame.EnableCSMAndTextureIBL(device));
+            frame.view.directionalShadowEnabled = 1;
+            frame.view.directionalShadowCascadeCount = 1;
+            frame.view.textureIBLEnabled = 1;
+        }
+        auto desc = RHITextureDesc::Texture2D(
+            16, 5, RHIFormat::RGBA16_FLOAT, RHITextureUsage::ShaderResource);
+        if (scenario == 1) desc.width = 17;
+        if (scenario == 2) desc.height = 4;
+        if (scenario == 3) desc.format = RHIFormat::RGBA8_UNORM;
+        if (scenario == 4) desc.arraySize = 2;
+        if (scenario == 5) desc.mipLevels = 2;
+        if (scenario == 6) desc.sampleCount = RHISampleCount::Count2;
+        auto& table = frame.view.localIrradianceTexture;
+        table = frame.graph.ImportTexture(device.CreateTexture(desc), RHIResourceState::ShaderResource);
+        ASSERT_TRUE(table.IsValid());
+        if (scenario == 7) ++table.graphIdentity;
+        if (scenario == 8) ++table.recordingGeneration;
+        if (scenario == 9) table = table.Subresource(0);
+        auto builder = frame.CreateFeatureBuilder();
+        EXPECT_FALSE(pass.AddToGraph(builder, frame.view, frame.inputs));
+        EXPECT_FALSE(pass.GetUnsupportedReason().empty());
+        EXPECT_EQ(0u, frame.graph.GetRecordedPassCount());
+        EXPECT_FALSE(pass.GetStats().localIrradianceBound);
+    }
 }
 
 TEST_F(PipelineCacheValidationFixture,
@@ -15236,6 +16460,103 @@ TEST_F(PipelineCacheValidationFixture,
 }
 
 TEST_F(PipelineCacheValidationFixture,
+       DeferredLightingRejectsInvalidSelectedLobeBundleBeforeGraphRegistration)
+{
+    ASSERT_TRUE(HasShaderFixtures());
+    FakeDevice device(RVX::RHIBackendType::DX12);
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
+        << cache.GetLastError();
+
+    for (RVX::uint32 invalidCase = 0; invalidCase < 8u; ++invalidCase)
+    {
+        SCOPED_TRACE(invalidCase);
+        DeferredLightingGraphInputs graphInputs(device, cache, 8, 8);
+        ASSERT_TRUE(graphInputs.materialTableCreated);
+        RVX::RHITextureRef invalidGuide;
+        switch (invalidCase)
+        {
+            case 0: graphInputs.inputs.reflectionGuide = {}; break;
+            case 1:
+                ++graphInputs.inputs.reflectionGuide.recordingGeneration;
+                break;
+            case 2:
+                graphInputs.inputs.reflectionGuide = graphInputs.inputs.baseIndirectSpecular;
+                break;
+            case 3:
+                graphInputs.inputs.reflectionGuide = graphInputs.inputs.specularResponse;
+                break;
+            case 4:
+                graphInputs.inputs.reflectionGuide = graphInputs.inputs.hdrSceneColor;
+                break;
+            default:
+            {
+                auto desc = RVX::RHITextureDesc::Texture2D(
+                    invalidCase == 5u ? 9u : 8u, 8u,
+                    invalidCase == 6u ? RVX::RHIFormat::RGBA8_UNORM :
+                                        RVX::RHIFormat::RGBA16_FLOAT,
+                    RVX::RHITextureUsage::ShaderResource |
+                        RVX::RHITextureUsage::UnorderedAccess);
+                if (invalidCase == 7u)
+                    desc.sampleCount = RVX::RHISampleCount::Count2;
+                invalidGuide = device.CreateTexture(desc);
+                ASSERT_TRUE(invalidGuide);
+                graphInputs.inputs.reflectionGuide = graphInputs.graph.ImportTexture(
+                    invalidGuide, RVX::RHIResourceState::Common);
+                break;
+            }
+        }
+        auto featureBuilder = graphInputs.CreateFeatureBuilder();
+        RVX::DeferredLightingPass lighting;
+        lighting.SetPipelineCache(&cache);
+        EXPECT_FALSE(lighting.AddToGraph(
+            featureBuilder, graphInputs.view, graphInputs.inputs));
+        EXPECT_EQ(graphInputs.graph.GetRecordedPassCount(), 0u);
+        EXPECT_FALSE(lighting.GetUnsupportedReason().empty());
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, DeferredDiffuseExportsRequireDistinctCurrentSurfaces)
+{
+    ASSERT_TRUE(HasShaderFixtures());
+    FakeDevice device(RVX::RHIBackendType::DX12);
+    device.EnableNativeTimelineCompletion();
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()));
+    for (int scenario = 0; scenario < 5; ++scenario)
+    {
+        SCOPED_TRACE(scenario);
+        DeferredLightingGraphInputs graphInputs(device, cache, 8, 8);
+        auto desc = RVX::RHITextureDesc::Texture2D(8, 8, RVX::RHIFormat::RGBA16_FLOAT,
+            RVX::RHITextureUsage::ShaderResource | RVX::RHITextureUsage::UnorderedAccess);
+        auto baseline = device.CreateTexture(desc);
+        auto response = device.CreateTexture(desc);
+        ASSERT_TRUE(baseline && response);
+        graphInputs.inputs.baseIndirectDiffuse = graphInputs.graph.ImportTexture(baseline, RVX::RHIResourceState::Common);
+        graphInputs.inputs.diffuseResponse = graphInputs.graph.ImportTexture(response, RVX::RHIResourceState::Common);
+        if (scenario == 1) graphInputs.inputs.diffuseResponse = {};
+        if (scenario == 2) graphInputs.inputs.diffuseResponse = graphInputs.inputs.baseIndirectDiffuse;
+        if (scenario == 3) graphInputs.inputs.baseIndirectDiffuse = graphInputs.inputs.hdrSceneColor;
+        if (scenario == 4) ++graphInputs.inputs.diffuseResponse.recordingGeneration;
+        auto builder = graphInputs.CreateFeatureBuilder();
+        RVX::DeferredLightingPass pass;
+        pass.SetPipelineCache(&cache);
+        const bool added = pass.AddToGraph(builder, graphInputs.view, graphInputs.inputs);
+        EXPECT_EQ(added, scenario == 0) << pass.GetUnsupportedReason();
+        if (!added) { EXPECT_EQ(graphInputs.graph.GetRecordedPassCount(), 0u); continue; }
+        RVX::RenderGraphValidationAccess::Compile(graphInputs.graph);
+        ASSERT_TRUE(graphInputs.graph.GetCompileStats().compileValid);
+        DeferredLightingRecordingCommandContext commands;
+        RVX::RenderGraphValidationAccess::Execute(graphInputs.graph, commands);
+        ASSERT_FALSE(commands.dispatches.empty());
+        const auto diagnostics = graphInputs.graph.GetDiagnostics();
+        ASSERT_EQ(diagnostics.passes.size(), 1u);
+        EXPECT_TRUE(diagnostics.passes.front().semanticExecutionSucceededLastRun)
+            << diagnostics.passes.front().semanticExecutionDiagnostic;
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture,
        DeferredLightingRejectsMismatchedPlanIdentityAndMissingFrameResources)
 {
     if (!HasShaderFixtures())
@@ -15339,12 +16660,16 @@ TEST_F(PipelineCacheValidationFixture,
     EXPECT_NE(std::string::npos,
               source.find("RWTexture2D<float4> SpecularResponse : register(u25, space0)"));
     EXPECT_NE(std::string::npos,
+              source.find("RWTexture2D<float4> ReflectionGuide : register(u26, space0)"));
+    EXPECT_NE(std::string::npos,
+              source.find("ReflectionGuide[pixel] = float4(0.5, 0.5, 1.0, 0.0)"));
+    EXPECT_NE(std::string::npos,
               source.find(
                   "(directional + local + ambient.total + emissive * clearcoatTransmission) *"));
     EXPECT_NE(std::string::npos,
-              source.find("ambient.specular * preExposure"));
+              source.find("ambient.specular.selectedBaseline * preExposure"));
     EXPECT_NE(std::string::npos,
-              source.find("ambient.specularResponse"));
+              source.find("ambient.specular.selectedResponse"));
     EXPECT_NE(std::string::npos,
               defaultLit.find(
                   "input.ReceivesShadowValue > 0.5f ? 1.0f : 0.0f"));
@@ -15377,11 +16702,16 @@ TEST_F(PipelineCacheValidationFixture,
     EXPECT_NE(std::string::npos,
               defaultLit.find(
                   "Texture3D<float4> FroxelVolumetricLightingTexture : register(t18, space0)"));
-    EXPECT_NE(std::string::npos,
-              defaultLit.find("RVXApplyVolumetricSurfaceExtinction("));
-    EXPECT_NE(std::string::npos,
-              defaultLit.find(
-                  "input.Position, finalColor * preExposure"));
+    EXPECT_TRUE(SourceContainsInOrder(defaultLit, {
+        "float3 RVXApplyVolumetricSurfaceExtinction(",
+        "const float viewDepth = dot(worldPosition - CameraPosition,",
+        "CameraForwardAndShadowCascadeCount.xyz);",
+        "RVXFroxelLogSlice(viewDepth, FroxelDepthRange.xy, froxelDepth)",
+        "float3(screenUV, slice)",
+        "return surfaceRadiance * saturate(integrated.a);",
+        "RVXApplyVolumetricSurfaceExtinction(\n"
+        "            input.Position, input.WorldPos, finalColor * preExposure)",
+    }));
     EXPECT_EQ(std::string::npos,
               defaultLit.find("? 0u\n        : input.MaterialParameterSlot"));
 }

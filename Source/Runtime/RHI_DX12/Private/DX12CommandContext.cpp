@@ -2038,21 +2038,12 @@ namespace RVX
                 if (!binding.buffer)
                     continue;
 
-                // Try to get root CBV index - if it exists, bind the buffer as CBV
-                uint32 rootIndex = pipelineLayout->GetRootCBVIndex(slot, binding.binding);
+                const auto [rootIndex, dynamicIndex] = pipelineLayout->GetRootCBVBinding(slot, binding.binding);
                 if (rootIndex == UINT32_MAX)
                     continue;
 
-                // Handle dynamic offset if applicable
-                uint64 dynamicOffset = 0;
-                if (setLayout)
-                {
-                    uint32 dynamicIndex = setLayout->GetDynamicBindingIndex(binding.binding);
-                    if (dynamicIndex != UINT32_MAX && dynamicIndex < dynamicOffsets.size())
-                    {
-                        dynamicOffset = dynamicOffsets[dynamicIndex];
-                    }
-                }
+                const uint64 dynamicOffset = dynamicIndex != UINT32_MAX && dynamicIndex < dynamicOffsets.size()
+                    ? dynamicOffsets[dynamicIndex] : 0;
 
                 auto* dx12Buffer = static_cast<DX12Buffer*>(binding.buffer);
                 D3D12_GPU_VIRTUAL_ADDRESS gpuAddr = dx12Buffer->GetGPUVirtualAddress() + binding.offset + dynamicOffset;

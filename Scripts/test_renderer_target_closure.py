@@ -9,6 +9,8 @@ from pathlib import Path
 
 from check_renderer_target_closure import (
     FEATURE_TARGETS,
+    FOUNDATION_TARGETS,
+    RENDERER_OWNER_SOURCES,
     RENDER_TARGETS,
     validate_renderer_target_closure,
 )
@@ -122,6 +124,20 @@ def make_valid_policy() -> Policy:
             links=("RVX::Render", "RVX::RenderComposition"),
         ),
     ])
+    targets = [
+        replace(
+            target,
+            sources=(
+                *target.sources,
+                *(
+                    f"Render/{source}"
+                    for source, required_target in RENDERER_OWNER_SOURCES.items()
+                    if required_target == target.name
+                ),
+            ),
+        )
+        for target in targets
+    ]
     module_map = {module.id: module for module in modules}
     reference_map: dict[str, str] = {}
     for target in targets:
@@ -197,6 +213,66 @@ class RendererTargetClosureTests(unittest.TestCase):
         findings = validate_renderer_target_closure(policy)
         self.assertTrue(any("illegal direct dependency RVX_RenderLighting" in item for item in findings))
 
+    def test_foundation_cannot_depend_on_even_one_feature(self) -> None:
+        policy = make_valid_policy()
+        foundation = next(t for t in policy.targets if t.name == "RVX_RenderFoundation")
+        policy = replace_target(
+            policy,
+            foundation.name,
+            replace(
+                foundation,
+                link_libraries=(*foundation.link_libraries, "RVX::RenderLighting"),
+            ),
+        )
+        findings = validate_renderer_target_closure(policy)
+        self.assertTrue(any(
+            "RVX_RenderFoundation: foundation closure reaches higher renderer target "
+            "RVX_RenderLighting" in item for item in findings
+        ), findings)
+
+    def test_foundation_cannot_reach_features_through_an_extra_bridge_target(self) -> None:
+        policy = make_valid_policy()
+        bridge = make_target(
+            "RVX_RenderBridge", "Render", links=("RVX::RenderPostProcess",)
+        )
+        policy = replace_target(policy, bridge.name, bridge)
+        foundation = next(t for t in policy.targets if t.name == "RVX_RenderFoundation")
+        policy = replace_target(
+            policy,
+            foundation.name,
+            replace(
+                foundation,
+                link_libraries=(*foundation.link_libraries, bridge.name),
+            ),
+        )
+        findings = validate_renderer_target_closure(policy)
+        self.assertTrue(any(
+            "RVX_RenderFoundation -> RVX_RenderBridge -> RVX_RenderPostProcess" in item
+            for item in findings
+        ), findings)
+
+    def test_lower_targets_cannot_reach_the_composition_or_facade(self) -> None:
+        for source in FOUNDATION_TARGETS:
+            for destination in ("RVX::RenderComposition", "RVX::Render"):
+                with self.subTest(source=source, destination=destination):
+                    policy = make_valid_policy()
+                    target = next(t for t in policy.targets if t.name == source)
+                    policy = replace_target(
+                        policy,
+                        source,
+                        replace(
+                            target,
+                            interface_link_libraries=(
+                                f"__RVX_GENEX_OPEN__LINK_ONLY:{destination}>",
+                            ),
+                        ),
+                    )
+                    findings = validate_renderer_target_closure(policy)
+                    self.assertTrue(any(
+                        f"{source}: foundation closure reaches higher renderer target"
+                        in item for item in findings
+                    ), findings)
+
     def test_rejects_interface_and_link_only_dependency_bypasses(self) -> None:
         policy = make_valid_policy()
         surface = next(t for t in policy.targets if t.name == "RVX_RenderSurface")
@@ -258,6 +334,81 @@ class RendererTargetClosureTests(unittest.TestCase):
         )
         findings = validate_renderer_target_closure(policy)
         self.assertTrue(any("owned by both" in item for item in findings))
+
+    def test_rejects_missing_concrete_owner_implementation(self) -> None:
+        policy = make_valid_policy()
+        source = "Private/Renderer/SceneDrawPreparation.cpp"
+        foundation = next(t for t in policy.targets if t.name == "RVX_RenderFoundation")
+        policy = replace_target(
+            policy,
+            foundation.name,
+            replace(
+                foundation,
+                sources=tuple(value for value in foundation.sources if value != f"Render/{source}"),
+            ),
+        )
+        findings = validate_renderer_target_closure(policy)
+        self.assertIn(
+            f"required renderer owner source {source} is missing from the inventory",
+            findings,
+        )
+
+    def test_rejects_owner_implementation_in_the_wrong_feature_target(self) -> None:
+        policy = make_valid_policy()
+        source = "Private/Pipelines/GraphicsPipelineStateHash.cpp"
+        foundation = next(t for t in policy.targets if t.name == "RVX_RenderFoundation")
+        lighting = next(t for t in policy.targets if t.name == "RVX_RenderLighting")
+        policy = replace_target(
+            policy,
+            foundation.name,
+            replace(
+                foundation,
+                sources=tuple(value for value in foundation.sources if value != f"Render/{source}"),
+            ),
+        )
+        policy = replace_target(
+            policy,
+            lighting.name,
+            replace(lighting, sources=(*lighting.sources, f"Render/{source}")),
+        )
+        findings = validate_renderer_target_closure(policy)
+        self.assertIn(
+            f"renderer owner source {source}: expected only RVX_RenderFoundation, "
+            "registered to RVX_RenderLighting",
+            findings,
+        )
+
+    def test_rejects_duplicate_owner_implementation_in_an_extra_target(self) -> None:
+        policy = make_valid_policy()
+        source = "Private/Renderer/LightingFrameOwner.cpp"
+        duplicate = make_target(
+            "RVX_RenderHiddenOwner", "Render", sources=(f"Render/{source}",)
+        )
+        policy = replace_target(policy, duplicate.name, duplicate)
+        findings = validate_renderer_target_closure(policy)
+        self.assertTrue(any(
+            f"renderer owner source {source}: expected only RVX_RenderComposition, "
+            "registered to RVX_RenderComposition, RVX_RenderHiddenOwner" in item
+            for item in findings
+        ), findings)
+
+    def test_accepts_absolute_and_target_relative_owner_source_spellings(self) -> None:
+        for absolute in (False, True):
+            with self.subTest(absolute=absolute):
+                policy = make_valid_policy()
+                composition = next(t for t in policy.targets if t.name == "RVX_RenderComposition")
+                render_directory = policy.root / policy.modules["Render"].path
+                sources = tuple(
+                    str((policy.root / source).resolve()) if absolute
+                    else source.removeprefix("Render/")
+                    for source in composition.sources
+                )
+                policy = replace_target(
+                    policy,
+                    composition.name,
+                    replace(composition, source_directory=str(render_directory), sources=sources),
+                )
+                self.assertEqual(validate_renderer_target_closure(policy), [])
 
 
 if __name__ == "__main__":

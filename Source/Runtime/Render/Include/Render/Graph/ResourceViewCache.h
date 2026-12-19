@@ -61,6 +61,9 @@ namespace RVX
          */
         uint64 GetGeneration() const;
 
+        /** Changes when pending view uses are stamped or the cache restarts. */
+        [[nodiscard]] uint64 GetSubmissionSerial() const noexcept;
+
         /** @brief Stamp views touched since the previous submission with its actual token. */
         void NotifySubmission(const GPUCompletionToken& completion);
 

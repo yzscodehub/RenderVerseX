@@ -8,6 +8,8 @@
 #include "Features/DefaultRenderPassBundle.h"
 #include "Features/OpaqueSceneColorPyramidBuilder.h"
 #include "Features/SceneDepthSnapshotBuilder.h"
+#include "Nature/RiverRenderer.h"
+#include "RenderContracts/FeatureRenderSnapshot.h"
 
 #include "Render/Material/MaterialSystem.h"
 #include "Render/Passes/CameraVelocityPass.h"
@@ -316,7 +318,7 @@ namespace
         RGTextureHandle* outFinalSceneColor = nullptr)
     {
         stats.frameSequence = context.identity.frameSequence;
-        auto& registry = bundle.GetRegistry();
+        const auto& registry = bundle.GetRegistry();
         stats.passStatuses = registry.GetPassStatuses();
         stats.registeredPassCount = stats.passStatuses.size();
 
@@ -1151,6 +1153,29 @@ void DeferredLightingFeatureAdapter::AddPasses(
         specularResponseDesc.usage | RHITextureUsage::UnorderedAccess;
     specularResponseDesc.debugName = "DeferredSpecularResponse";
     inputs.specularResponse = builder.CreateTexture(specularResponseDesc);
+    RHITextureDesc reflectionGuideDesc = RHITextureDesc::RenderTarget(
+        m_preparedContext.outputExtent.width,
+        m_preparedContext.outputExtent.height,
+        SceneTextures::ReflectionGuideContract.format);
+    reflectionGuideDesc.sampleCount =
+        SceneTextures::ReflectionGuideContract.sampleCount;
+    reflectionGuideDesc.usage =
+        reflectionGuideDesc.usage | RHITextureUsage::UnorderedAccess;
+    reflectionGuideDesc.debugName = "DeferredReflectionGuide";
+    inputs.reflectionGuide = builder.CreateTexture(reflectionGuideDesc);
+    if (m_recordContext.requiresDiffuseSurfaceData)
+    {
+        auto diffuseDesc = reflectionGuideDesc;
+        diffuseDesc.debugName = "DeferredBaseIndirectDiffuse";
+        inputs.baseIndirectDiffuse = builder.CreateTexture(diffuseDesc);
+        diffuseDesc.debugName = "DeferredDiffuseResponse";
+        inputs.diffuseResponse = builder.CreateTexture(diffuseDesc);
+        if (!inputs.baseIndirectDiffuse.IsValid() || !inputs.diffuseResponse.IsValid())
+        {
+            SetCompositionFailure("Required diffuse replacement surfaces could not be allocated");
+            return;
+        }
+    }
     inputs.materialTable = sceneTextures->materialTable;
     inputs.materialTableMetadata = sceneTextures->materialTableMetadata;
     inputs.exposureState = sceneTextures->exposureState;
@@ -1238,6 +1263,19 @@ void DeferredLightingFeatureAdapter::AddPasses(
     lighting.specularResponseMetadata = MakeMetadata(
         m_preparedContext.outputExtent,
         SceneTextures::SpecularResponseContract);
+    lighting.reflectionGuide = inputs.reflectionGuide;
+    lighting.reflectionGuideMetadata = MakeMetadata(
+        m_preparedContext.outputExtent,
+        SceneTextures::ReflectionGuideContract);
+    if (m_recordContext.requiresDiffuseSurfaceData)
+    {
+        lighting.baseIndirectDiffuse = inputs.baseIndirectDiffuse;
+        lighting.baseIndirectDiffuseMetadata = MakeMetadata(m_preparedContext.outputExtent,
+            SceneTextures::BaseIndirectDiffuseContract);
+        lighting.diffuseResponse = inputs.diffuseResponse;
+        lighting.diffuseResponseMetadata = MakeMetadata(m_preparedContext.outputExtent,
+            SceneTextures::DiffuseResponseContract);
+    }
     lighting.exposureState = sceneTextures->exposureState;
     lighting.exposureStateMetadata = sceneTextures->exposureStateMetadata;
     lighting.exposureStateContentHash =
@@ -1252,6 +1290,7 @@ void DeferredLightingFeatureAdapter::AddPasses(
     if (!lighting.clusteredLights.IsValid() ||
         !lighting.baseIndirectSpecular.IsValid() ||
         !lighting.specularResponse.IsValid() ||
+        !lighting.reflectionGuide.IsValid() ||
         !lighting.exposureState.IsValid() ||
         !lighting.exposureStateMetadata.IsValid() ||
         lighting.exposureStateContentHash == 0 ||
@@ -1259,6 +1298,8 @@ void DeferredLightingFeatureAdapter::AddPasses(
             lighting.baseIndirectSpecular, m_recordContext.identity) ||
         !HasCurrentGraphProvenance(
             lighting.specularResponse, m_recordContext.identity) ||
+        !HasCurrentGraphProvenance(
+            lighting.reflectionGuide, m_recordContext.identity) ||
         !HasCurrentGraphProvenance(
             lighting.exposureState, m_recordContext.identity) ||
         !HasCurrentGraphProvenance(
@@ -1635,7 +1676,9 @@ void DeferredForwardSpecialFeatureAdapter::AddPasses(
     const auto* transmissionPass = m_passBundle->FindPass<TransparentPass>();
     const RenderPassStatus transmissionStatus = transmissionPass != nullptr
         ? transmissionPass->GetStatus() : RenderPassStatus{};
-    const SceneDepthSnapshotDemand depthDemand =
+    const auto* featureSnapshot = m_preparedContext.snapshotInputs.GetSnapshot();
+    const bool riverRequested = featureSnapshot && !featureSnapshot->rivers.empty();
+    SceneDepthSnapshotDemand depthDemand =
         ResolveSceneDepthSnapshotDemand(
             waterRequirements.depthSnapshotRequired,
             waterExecutable,
@@ -1646,6 +1689,10 @@ void DeferredForwardSpecialFeatureAdapter::AddPasses(
             HasThinTransmissionDraws(postLightingContext),
             transmissionStatus.requestedEnabled && transmissionStatus.supported &&
                 transmissionStatus.enabled);
+    if (riverRequested)
+    {
+        depthDemand.requested = depthDemand.required = true;
+    }
     if (!depthDemand.valid)
     {
         SetCompositionFailure(depthDemand.failureReason);
@@ -1779,6 +1826,18 @@ void DeferredForwardSpecialFeatureAdapter::AddPasses(
         return;
     }
 
+    if (riverRequested)
+    {
+        auto* river = m_passBundle->GetRiverRenderer();
+        translucencyContext.view.colorTarget = finalSceneColor;
+        if (!river || !river->Record(builder, translucencyContext, featureSnapshot->rivers, failure))
+        {
+            SetCompositionFailure(river ? failure : "Missing river renderer");
+            return;
+        }
+        ++m_lastPassChainStats.graphPassCount;
+        m_lastPassChainStats.graphPassNames.emplace_back("RiverSurface");
+    }
     PreTranslucencyOutputs outputs;
     outputs.provenance = builder.GetProvenance();
     outputs.frameIdentity = m_preparedContext.frameIdentity;

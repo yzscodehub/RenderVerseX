@@ -113,6 +113,67 @@ TEST(RenderSceneRevisionValidation, FullResetCreatesPersistentDatabase)
     ASSERT_NE(database.FindPrimitive(11), nullptr);
 }
 
+TEST(RenderSceneRevisionValidation, NatureMutationsAreValidatedAndRetained)
+{
+    using namespace RVX;
+    RenderSceneDatabase database;
+    RenderSceneMutationAccumulator reset;
+    reset.Begin(0, true);
+    const RenderFeatureSourceIdentity source{.sceneRuntimeId = 23, .entitySlot = 4,
+                                             .entityGeneration = 1};
+    LandscapeRenderSnapshotItem landscape;
+    landscape.componentId = 81;
+    landscape.worldBounds = AABB({-10.0f, 0.0f, -10.0f}, {10.0f, 4.0f, 10.0f});
+    VegetationRenderSnapshotItem vegetation;
+    vegetation.componentId = 82;
+    RiverRenderSnapshotItem river;
+    river.componentId = 83;
+    river.centerline = {{{-5.0f, 0.0f, 0.0f}, 2.0f},
+                        {{5.0f, 0.0f, 0.0f}, 1.0f}};
+    for (auto* header : {&landscape.header, &vegetation.header, &river.header})
+    {
+        header->source = source;
+        header->captureSequence = 1;
+        header->configurationRevision = 1;
+    }
+    ASSERT_TRUE(reset.UpsertLandscape(landscape, true));
+    ASSERT_TRUE(reset.UpsertVegetation(vegetation, true));
+    ASSERT_TRUE(reset.UpsertRiver(river, true));
+    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
+    EXPECT_TRUE(database.GetLandscape().contains(81));
+    EXPECT_TRUE(database.GetVegetation().contains(82));
+    EXPECT_TRUE(database.GetRiver().contains(83));
+
+    RenderSceneMutationAccumulator invalid;
+    invalid.Begin(1);
+    RiverRenderSnapshotItem stale = river;
+    stale.speed = 2.0f;
+    ASSERT_TRUE(invalid.RemoveLandscape(81));
+    ASSERT_TRUE(invalid.UpsertRiver(stale));
+    EXPECT_EQ(database.Apply(invalid.Build(2)).code, RenderSceneUpdateApplyCode::InvalidMutation);
+    EXPECT_TRUE(database.GetLandscape().contains(81));
+    EXPECT_FLOAT_EQ(database.GetRiver().at(83).speed, 1.0f);
+
+    RenderSceneMutationAccumulator update;
+    update.Begin(1);
+    river.header.captureSequence = 2;
+    river.header.configurationRevision = 2;
+    river.speed = 2.0f;
+    ASSERT_TRUE(update.UpsertRiver(river));
+    ASSERT_TRUE(database.Apply(update.Build(2)).IsApplied());
+    EXPECT_FLOAT_EQ(database.GetRiver().at(83).speed, 2.0f);
+
+    RenderSceneMutationAccumulator remove;
+    remove.Begin(2);
+    ASSERT_TRUE(remove.RemoveLandscape(81));
+    ASSERT_TRUE(remove.RemoveVegetation(82));
+    ASSERT_TRUE(remove.RemoveRiver(83));
+    ASSERT_TRUE(database.Apply(remove.Build(3)).IsApplied());
+    EXPECT_TRUE(database.GetLandscape().empty());
+    EXPECT_TRUE(database.GetVegetation().empty());
+    EXPECT_TRUE(database.GetRiver().empty());
+}
+
 TEST(RenderSceneRevisionValidation,
      LightStateHashIsOrderIndependentAndChangesWithRetainedValues)
 {

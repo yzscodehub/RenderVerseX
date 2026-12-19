@@ -38,6 +38,49 @@ namespace
     }
 } // namespace
 
+// PollCompletion may return the query owner to the pool before the physical
+// frame slot retires its graph. A graph holds a lease on just its recording,
+// never an unconditional callback to whichever frame now uses that pool.
+class RenderGraphPassTimingOwner::RecordingObserver final
+    : public IRenderGraphExecutionTerminalObserver
+{
+public:
+    RecordingObserver(std::shared_ptr<RenderGraphPassTimingOwner> owner, uint64 serial)
+        : m_owner(std::move(owner)), m_serial(serial)
+    {
+    }
+
+    void OnRenderGraphSubmitted(const GPUCompletionToken& completion) noexcept override
+    {
+        if (IsCurrent())
+            m_owner->OnRenderGraphSubmitted(completion);
+    }
+    void OnRenderGraphAborted() noexcept override
+    {
+        if (IsCurrent())
+            m_owner->OnRenderGraphAborted();
+    }
+    void OnRenderGraphDeviceLost() noexcept override
+    {
+        if (IsCurrent())
+            m_owner->NotifyDeviceLost();
+    }
+    void OnRenderGraphRetired() noexcept override
+    {
+        if (IsCurrent())
+            m_owner->OnRenderGraphRetired();
+    }
+
+private:
+    [[nodiscard]] bool IsCurrent() const noexcept
+    {
+        return m_owner->m_terminalObserverSealed && m_owner->m_recordingSerial == m_serial;
+    }
+
+    std::shared_ptr<RenderGraphPassTimingOwner> m_owner;
+    uint64 m_serial = 0;
+};
+
 bool RenderGraphPassTimingOwner::Initialize(
     IRHIDevice* device,
     uint32 maxPassCount)
@@ -275,11 +318,17 @@ RenderGraphPassTimingOwner::SealExecutionTerminalObserver() noexcept
     {
         return {};
     }
+    if (m_recordingSerial == std::numeric_limits<uint64>::max())
+    {
+        static_cast<void>(Reject(RenderGraphPassTimingFailure::SubmissionRejected));
+        return {};
+    }
     try
     {
-        std::shared_ptr<RenderGraphPassTimingOwner> self = shared_from_this();
+        auto observer = std::make_shared<RecordingObserver>(shared_from_this(), m_recordingSerial + 1);
+        ++m_recordingSerial;
         m_terminalObserverSealed = true;
-        return self;
+        return observer;
     }
     catch (...)
     {
@@ -327,7 +376,7 @@ void RenderGraphPassTimingOwner::OnRenderGraphAborted() noexcept
     }
 }
 
-void RenderGraphPassTimingOwner::OnRenderGraphDeviceLost() noexcept
+void RenderGraphPassTimingOwner::NotifyDeviceLost() noexcept
 {
     if (m_enabled && m_diagnostics.state != RenderGraphPassTimingState::Completed)
     {

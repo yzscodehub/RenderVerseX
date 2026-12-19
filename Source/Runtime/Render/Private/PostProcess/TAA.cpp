@@ -9,17 +9,16 @@
 #include "Render/Features/RenderGraphBlackboard.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <cstddef>
 
 namespace RVX
 {
 namespace
 {
-    constexpr uint64 RVX_TAA_CONSTANT_BUFFER_ALIGNMENT = 256;
-
     struct TAAGPUConstants
     {
         float renderSize[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -28,48 +27,20 @@ namespace
         float jitterPixels[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float resolvePolicy[4] = {};
         float depthProjection[4] = {};
+        Mat4 currentClipToPreviousClip = Mat4Identity();
+        Vec4 previousDepthProjection = Vec4(0.0f);
     };
+    static_assert(sizeof(TAAGPUConstants) == 176);
+    static_assert(offsetof(TAAGPUConstants, currentClipToPreviousClip) == 96);
 
-    [[nodiscard]] uint64 AlignConstantBufferSize(uint64 size) noexcept
-    {
-        return (size + RVX_TAA_CONSTANT_BUFFER_ALIGNMENT - 1) &
-               ~(RVX_TAA_CONSTANT_BUFFER_ALIGNMENT - 1);
-    }
-
-    /**
-     * @brief Creates immutable upload constants owned by the recorded submission.
-     *
-     * A TAA resolve may overlap with a later frame. The constants therefore
-     * cannot be an owner-level upload buffer that each frame maps again.
-     * Callers retain the returned buffer through the graph submission before
-     * binding it into their descriptor set.
-     */
-    [[nodiscard]] RHIBufferRef CreateImmutablePassConstants(
+    // Each resolve gets a distinct range retained by this graph submission.
+    [[nodiscard]] RGConstantRange CreateImmutablePassConstants(
+        const RenderGraphPassContext& context,
         IRHIDevice& device,
         const TAAGPUConstants& constants,
         const char* debugName)
     {
-        RHIBufferDesc bufferDesc;
-        bufferDesc.size = AlignConstantBufferSize(sizeof(TAAGPUConstants));
-        bufferDesc.usage = RHIBufferUsage::Constant;
-        bufferDesc.memoryType = RHIMemoryType::Upload;
-        bufferDesc.debugName = debugName;
-
-        RHIBufferRef constantBuffer = device.CreateBuffer(bufferDesc);
-        if (!constantBuffer)
-        {
-            return {};
-        }
-
-        void* const mapped = constantBuffer->Map();
-        if (mapped == nullptr)
-        {
-            return {};
-        }
-
-        std::memcpy(mapped, &constants, sizeof(constants));
-        constantBuffer->Unmap();
-        return constantBuffer;
+        return context.UploadConstants(device, &constants, sizeof(constants), debugName);
     }
 
     [[nodiscard]] bool IsFiniteNonNegative(float value) noexcept
@@ -221,7 +192,7 @@ void TAA::Initialize(IRHIDevice* device, uint32 width, uint32 height)
 void TAA::Shutdown()
 {
     ResetRuntimeResources();
-    m_pipelineCache = nullptr;
+    m_pipelines = nullptr;
     m_viewCache = nullptr;
     m_device = nullptr;
     MarkUnsupported("TAA is not initialized");
@@ -240,14 +211,30 @@ void TAA::Resize(uint32 width, uint32 height)
 
 void TAA::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
 {
-    IRHIDevice* const device = pipelineCache ? pipelineCache->GetDevice() : nullptr;
+    if (auto* pipelines = pipelineCache ? pipelineCache->GetPostProcessPipelines() : nullptr)
+    {
+        SetResources(*pipelines, viewCache);
+        return;
+    }
+    SetPipelineResources(nullptr, viewCache);
+}
+
+void TAA::SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache)
+{
+    SetPipelineResources(&pipelines, viewCache);
+}
+
+void TAA::SetPipelineResources(IPostProcessPipelineProvider* pipelines,
+    ResourceViewCache* viewCache)
+{
+    IRHIDevice* const device = pipelines ? pipelines->GetDevice() : nullptr;
     if (device != m_device)
     {
         ResetRuntimeResources();
         m_device = device;
     }
 
-    m_pipelineCache = pipelineCache;
+    m_pipelines = pipelines;
     m_viewCache = viewCache;
     if (!HasPipelineResources())
     {
@@ -302,6 +289,28 @@ void TAA::AddToGraph(RenderGraph& graph,
 void TAA::AddToGraph(RenderGraph& graph,
                      const PostProcessFrameInputs& frameInputs,
                      RGTextureHandle output)
+{
+    RecordResolve(graph, frameInputs, output, {});
+}
+
+void TAA::AddDiffuseGIToGraph(RenderGraph& graph,
+                              const PostProcessFrameInputs& frameInputs,
+                              RGTextureHandle output,
+                              const DiffuseGIReprojection& reprojection)
+{
+    if (m_purpose != TemporalResolvePurpose::DiffuseGI)
+    {
+        RecordUnsupported("Diffuse GI reprojection requires the diffuse GI resolve purpose",
+                          &frameInputs);
+        return;
+    }
+    RecordResolve(graph, frameInputs, output, reprojection);
+}
+
+void TAA::RecordResolve(RenderGraph& graph,
+                        const PostProcessFrameInputs& frameInputs,
+                        RGTextureHandle output,
+                        const DiffuseGIReprojection& reprojection)
 {
     m_lastResolveStats = {};
     m_lastResolveStats.requested = m_enabled;
@@ -398,7 +407,8 @@ void TAA::AddToGraph(RenderGraph& graph,
         return;
     }
     const bool storedLinearDepth = usesLinearDepth ||
-        m_purpose == TemporalResolvePurpose::OpaqueRefraction;
+        m_purpose == TemporalResolvePurpose::OpaqueRefraction ||
+        m_purpose == TemporalResolvePurpose::DiffuseGI;
     const bool depthDomainMatches = storedLinearDepth == m_committedLinearDepth;
     if (m_historyValid && !depthDomainMatches)
         m_lastResolveStats.historyResetReasons |= RenderHistoryResetReason::FormatChanged;
@@ -476,17 +486,20 @@ void TAA::AddToGraph(RenderGraph& graph,
         Vec2 currentJitterPixels = Vec2(0.0f);
         Vec2 previousJitterPixels = Vec2(0.0f);
         Vec4 depthProjection = Vec4(0.0f);
+        DiffuseGIReprojection reprojection{};
         bool convertDeviceDepth = false;
+        bool stationaryRasterCoverage = false;
         RenderViewHistoryIdentity historyIdentity{};
         uint64 exposureStateContentHash = 0;
     };
 
     graph.AddPass<ResolveData>(
         m_purpose == TemporalResolvePurpose::OpaqueRefraction
-            ? "OpaqueSceneTemporalResolve" : "TAAResolve",
+            ? "OpaqueSceneTemporalResolve" :
+            (m_purpose == TemporalResolvePurpose::DiffuseGI ? "DiffuseGITemporalResolve" : "TAAResolve"),
         RenderGraphPassType::Graphics,
         [this, frameInputs, output, historyColorRead, historyDepthRead,
-         historyColorWrite, historyDepthWrite, useHistory](
+         historyColorWrite, historyDepthWrite, useHistory, reprojection](
             RenderGraphBuilder& builder,
             ResolveData& data)
         {
@@ -540,10 +553,16 @@ void TAA::AddToGraph(RenderGraph& graph,
             const RHITextureDesc* const outputTextureDesc = builder.GetTextureDesc(output);
             data.outputFormat = outputTextureDesc ? outputTextureDesc->format : RHIFormat::Unknown;
             data.useHistory = useHistory;
-            data.convertDeviceDepth = m_purpose == TemporalResolvePurpose::OpaqueRefraction &&
+            data.convertDeviceDepth = (m_purpose == TemporalResolvePurpose::OpaqueRefraction ||
+                m_purpose == TemporalResolvePurpose::DiffuseGI) &&
                 !frameInputs.temporalLinearDepth.IsValid();
             data.linearDepth = frameInputs.temporalLinearDepth.IsValid() || data.convertDeviceDepth;
             data.depthProjection = frameInputs.deviceDepthProjection;
+            data.reprojection = reprojection;
+            data.stationaryRasterCoverage = useHistory && data.linearDepth &&
+                m_purpose == TemporalResolvePurpose::Presentation &&
+                frameInputs.currentViewProjectionValid && frameInputs.previousViewProjectionValid &&
+                frameInputs.stationaryRasterCoverage;
             data.currentJitterPixels = frameInputs.jitterOffset;
             data.previousJitterPixels = m_previousJitterPixels;
             data.historyIdentity = frameInputs.historyIdentity;
@@ -552,12 +571,12 @@ void TAA::AddToGraph(RenderGraph& graph,
         [this, writeHistoryIndex](const ResolveData& data,
                                   RenderGraphPassContext& context)
         {
-            RHIPipeline* const pipeline = m_pipelineCache
-                ? m_pipelineCache->GetTAAResolvePipeline(data.outputFormat)
-                : nullptr;
-            RHIDescriptorSetLayout* const setLayout = m_pipelineCache
-                ? m_pipelineCache->GetTAASetLayout() : nullptr;
-            IRHIDevice* const device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+            const auto binding = m_pipelines
+                ? m_pipelines->Acquire(PostProcessEffect::TAA, data.outputFormat)
+                : PostProcessPipelineBinding{};
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* const device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
             if (pipeline == nullptr || setLayout == nullptr || device == nullptr || !m_sampler)
             {
                 m_lastResolveStats.fallbackReason = "TAA resolve pipeline resources disappeared during execution";
@@ -621,16 +640,19 @@ void TAA::AddToGraph(RenderGraph& graph,
             constants.jitterPixels[2] = data.previousJitterPixels.x;
             constants.jitterPixels[3] = data.previousJitterPixels.y;
             constants.resolvePolicy[0] =
-                m_purpose == TemporalResolvePurpose::OpaqueRefraction ? 1.0f : 0.0f;
+                (m_purpose == TemporalResolvePurpose::OpaqueRefraction ||
+                 m_purpose == TemporalResolvePurpose::DiffuseGI) ? 1.0f : 0.0f;
             constants.resolvePolicy[1] = data.convertDeviceDepth ? 1.0f : 0.0f;
+            constants.resolvePolicy[2] = m_purpose == TemporalResolvePurpose::DiffuseGI ? 1.0f : 0.0f;
+            constants.resolvePolicy[3] = data.stationaryRasterCoverage ?
+                3.0f : static_cast<float>(data.reprojection.mode);
             for (uint32 i = 0; i < 4; ++i)
                 constants.depthProjection[i] = data.depthProjection[i];
-            RHIBufferRef constantBuffer = CreateImmutablePassConstants(
-                *device,
-                constants,
-                "TAAResolvePassConstants");
-            if (!constantBuffer ||
-                !context.RetainSubmissionResource(Ref<RefCounted>(constantBuffer)))
+            constants.currentClipToPreviousClip = data.reprojection.currentClipToPreviousClip;
+            constants.previousDepthProjection = data.reprojection.previousDepthProjection;
+            const RGConstantRange range = CreateImmutablePassConstants(
+                context, *device, constants, "TAAResolvePassConstants");
+            if (!range)
             {
                 m_lastResolveStats.fallbackReason =
                     "TAA resolve immutable constants could not be retained";
@@ -641,8 +663,7 @@ void TAA::AddToGraph(RenderGraph& graph,
             RHIDescriptorSetDesc descriptorDesc;
             descriptorDesc.layout = setLayout;
             descriptorDesc.debugName = "TAAResolveDescriptorSet";
-            descriptorDesc.BindBuffer(0, constantBuffer.Get(), 0,
-                                      AlignConstantBufferSize(sizeof(TAAGPUConstants)));
+            descriptorDesc.BindBuffer(0, range.buffer, range.offset, range.size);
             descriptorDesc.BindTexture(1, currentColorView);
             descriptorDesc.BindTexture(2, historyColorView);
             descriptorDesc.BindTexture(3, currentDepthView);
@@ -666,6 +687,12 @@ void TAA::AddToGraph(RenderGraph& graph,
             renderPassDesc.AddColorAttachment(
                 historyDepthWriteView, RHILoadOp::DontCare, RHIStoreOp::Store);
             renderPassDesc.SetRenderArea(0, 0, output->GetWidth(), output->GetHeight());
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("TAA submission ownership rejected pipeline resources");
+                return;
+            }
+
             RHICommandContext& commands = context.Commands();
             commands.BeginRenderPass(renderPassDesc);
             commands.SetPipeline(pipeline);
@@ -689,6 +716,7 @@ void TAA::AddToGraph(RenderGraph& graph,
             m_pendingJitterPixels = data.currentJitterPixels;
             m_hasPendingHistory = true;
             m_lastResolveStats.executed = true;
+            m_lastResolveStats.stationaryRasterCoverage = data.stationaryRasterCoverage;
             m_lastResolveStats.historySampled = data.useHistory;
             m_lastResolveStats.historyConsumed = data.useHistory;
             m_lastResolveStats.historyCandidatePrepared = true;
@@ -807,11 +835,8 @@ bool TAA::EnsureRuntimeResources(uint32 width, uint32 height)
 
 bool TAA::HasPipelineResources() const noexcept
 {
-    return m_pipelineCache != nullptr && m_pipelineCache->IsInitialized() &&
-           m_pipelineCache->GetDevice() != nullptr && m_viewCache != nullptr &&
-           m_viewCache->IsInitialized() && m_pipelineCache->GetTAAResolvePipeline() != nullptr &&
-           m_pipelineCache->GetTAALayout() != nullptr &&
-           m_pipelineCache->GetTAASetLayout() != nullptr;
+    return m_pipelines != nullptr && m_pipelines->GetDevice() != nullptr && m_viewCache != nullptr &&
+           m_viewCache->IsInitialized() && m_pipelines->GetDefault(PostProcessEffect::TAA).IsComplete();
 }
 
 void TAA::ResetRuntimeResources()

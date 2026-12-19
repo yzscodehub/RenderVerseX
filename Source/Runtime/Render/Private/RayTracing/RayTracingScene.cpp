@@ -268,6 +268,15 @@ namespace
         metadata.roughnessFactor = source.roughnessFactor;
         metadata.alphaCutoff = source.alphaCutoff;
         metadata.normalScale = source.normalScale;
+        metadata.specularColorAndFactor = Vec4(source.specularColor, source.specularFactor);
+        metadata.clearcoatAndTransmission = Vec4(source.clearcoatFactor,
+            source.clearcoatRoughness, source.clearcoatNormalScale, source.transmission);
+        metadata.volumeParameters = Vec4(source.indexOfRefraction, source.thickness,
+            source.attenuationDistance, 0.0f);
+        metadata.attenuationColor = Vec4(source.attenuationColor, 0.0f);
+        metadata.sourceTextureFlags = source.textureFlags;
+        metadata.sourceMaterialValid = true;
+        metadata.shadingModel = static_cast<uint32>(material->staticDescriptor.shadingModel);
         metadata.workflow = EncodeMaterialWorkflow(source.workflow);
 
         RayTracingMaterialMetadataFlags flags =
@@ -313,6 +322,14 @@ namespace
                      RayTracingMaterialMetadataFlags::HasNormalTexture,
                      metadata.normalTextureId,
                      metadata.normalTextureSampling);
+        if (const auto* normalBinding = FindMaterialBinding(
+                *material, MaterialUploadTextureSlot::Normal))
+        {
+            if (const auto* texture = registry.ResolveTextureObject(normalBinding->texture))
+            {
+                metadata.normalMapEncoding = GetMaterialNormalMapEncoding(texture->GetFormat());
+            }
+        }
         applyBinding(MaterialUploadTextureSlot::Emissive,
                      RayTracingMaterialMetadataFlags::HasEmissiveTexture,
                      metadata.emissiveTextureId,
@@ -330,12 +347,6 @@ namespace
     {
         RayTracingAlphaTestMetadata metadata;
         metadata.enabled = item.renderMode == MaterialRenderMode::Masked;
-        if (!metadata.enabled)
-        {
-            return metadata;
-        }
-
-        metadata.status = RayTracingMaskedMetadataStatus::MissingMaterial;
         metadata.hasIndexBuffer = buffers.indexBuffer != nullptr;
         metadata.indexBuffer = metadata.hasIndexBuffer ? buffers.indexBuffer : nullptr;
         metadata.hasNormalBuffer = buffers.hasNormals && buffers.normalBuffer != nullptr;
@@ -345,6 +356,33 @@ namespace
         metadata.indexElementOffset = submesh.indexOffset;
         metadata.baseVertex = static_cast<uint32>(submesh.baseVertex);
         metadata.indexFormat = indexFormat;
+
+        if (!metadata.enabled)
+        {
+            // Hit geometry is shared by all ray transport. Only alpha-cutout
+            // texture admission remains mask-specific; opaque materials must
+            // never fall back to a representative texel or invented normal.
+            const auto* material = registry.ResolveMaterial(item.material);
+            const MaterialUploadTextureBinding* binding = nullptr;
+            if (material && material->metadataValid)
+            {
+                for (const auto slot : {MaterialUploadTextureSlot::BaseColor,
+                    MaterialUploadTextureSlot::Normal, MaterialUploadTextureSlot::MetallicRoughness,
+                    MaterialUploadTextureSlot::Emissive})
+                {
+                    binding = FindMaterialBinding(*material, slot);
+                    if (binding) break;
+                }
+            }
+            metadata.baseColorUVSet = binding ? static_cast<uint32>(std::max(binding->uvSet,0)) : 0u;
+            if (metadata.baseColorUVSet <= 1u && buffers.HasTextureCoordinateSet(metadata.baseColorUVSet))
+            {
+                metadata.uvBuffer = SelectTextureCoordinateBuffer(buffers,metadata.baseColorUVSet);
+                metadata.hasUVBuffer = metadata.uvBuffer != nullptr;
+            }
+            return metadata;
+        }
+        metadata.status = RayTracingMaskedMetadataStatus::MissingMaterial;
 
         if (!metadata.hasIndexBuffer)
         {

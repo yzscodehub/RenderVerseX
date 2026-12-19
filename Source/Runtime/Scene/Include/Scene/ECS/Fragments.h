@@ -77,6 +77,8 @@ namespace RVX::SceneECS
     struct WaterRuntimeTag {};
     /** @brief Marks an entity with a Terrain-owned Feature-phase side table. */
     struct TerrainRuntimeTag {};
+    /** @brief Marks an entity publishing Landscape, Vegetation or River. */
+    struct NatureRuntimeTag {};
 
     /** @brief Independent cleanup consumer domains that must acknowledge retirement. */
     enum class CleanupDomain : uint32
@@ -157,5 +159,6 @@ namespace RVX::SceneECS
     static_assert(ECS::Fragment<ParticleRuntimeTag>);
     static_assert(ECS::Fragment<WaterRuntimeTag>);
     static_assert(ECS::Fragment<TerrainRuntimeTag>);
+    static_assert(ECS::Fragment<NatureRuntimeTag>);
     static_assert(ECS::Fragment<EntityLifecycleState>);
 } // namespace RVX::SceneECS

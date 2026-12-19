@@ -569,7 +569,7 @@ bool ValidateMeshPassPacketStream(const MeshPassPacketStream& stream)
     return ValidatePreparedStream(stream);
 }
 
-RenderFramePlanCompileResult CompileRenderFrameExecutionPlan(
+static RenderFramePlanCompileResult CompileFramePlanCandidate(
     const RenderPolicyResolution& resolution,
     const SceneMeshPassPreparation& preparation)
 {
@@ -584,6 +584,13 @@ RenderFramePlanCompileResult CompileRenderFrameExecutionPlan(
     {
         return result;
     }
+    // Each source contributes one owned reference, including Direct and Skip.
+    // Never size an allocation from policy counts or unvalidated stream statistics.
+    std::array<const MeshPassPacketStream*, kCanonicalPassOrder.size()> streams{};
+    const size_t referenceLimit = std::min<size_t>(
+        std::numeric_limits<uint32>::max(), result.plan.packetReferences.max_size());
+    size_t referenceCount = 0;
+    bool canReserve = true;
     for (size_t index = 0; index < kCanonicalPassOrder.size(); ++index)
     {
         if (resolution.canonicalPassDecisions[index].pass !=
@@ -591,6 +598,26 @@ RenderFramePlanCompileResult CompileRenderFrameExecutionPlan(
         {
             return result;
         }
+        streams[index] = GetStream(preparation, kCanonicalPassOrder[index]);
+        if (!streams[index])
+        {
+            return result;
+        }
+        const size_t count = streams[index]->packets.size();
+        if (count > referenceLimit - referenceCount)
+        {
+            // Leave unrepresentable inputs to the existing per-pass failure path.
+            canReserve = false;
+        }
+        else
+        {
+            referenceCount += count;
+        }
+    }
+    if (canReserve)
+    {
+        result.plan.packetReferences.reserve(referenceCount);
+        result.plan.passes.reserve(streams.size());
     }
 
     result.plan.frameSequence = resolution.frameSequence;
@@ -599,29 +626,32 @@ RenderFramePlanCompileResult CompileRenderFrameExecutionPlan(
     result.plan.capabilities = resolution.capabilities;
     result.plan.qualification = resolution.qualification;
 
-    for (const RenderPassPolicyDecision& decision :
-         resolution.canonicalPassDecisions)
+    for (size_t index = 0; index < streams.size(); ++index)
     {
-        const MeshPassPacketStream* stream = GetStream(preparation, decision.pass);
-        if (!stream)
-        {
-            return result;
-        }
+        const auto& decision = resolution.canonicalPassDecisions[index];
         RenderPassExecutionPlan passPlan;
-        if (!CompilePass(decision, *stream, result.plan, passPlan))
+        if (!CompilePass(decision, *streams[index], result.plan, passPlan))
         {
             return result;
         }
         result.plan.passes.push_back(std::move(passPlan));
     }
 
-    if (!ValidateRenderFrameExecutionPlan(result.plan))
-    {
-        result.plan = {};
-        return result;
-    }
     result.succeeded = true;
     result.reason = RenderPolicyReason::None;
+    return result;
+}
+
+RenderFramePlanCompileResult CompileRenderFrameExecutionPlan(
+    const RenderPolicyResolution& resolution,
+    const SceneMeshPassPreparation& preparation)
+{
+    RenderFramePlanCompileResult result =
+        CompileFramePlanCandidate(resolution, preparation);
+    if (result.succeeded && !ValidateRenderFrameExecutionPlan(result.plan))
+    {
+        return {};
+    }
     return result;
 }
 
@@ -631,7 +661,8 @@ RenderFramePlanCompileResult CompileRenderFrameExecutionPlan(
     const RenderViewDrawPlan& drawPlan)
 {
     RenderFramePlanCompileResult result =
-        CompileRenderFrameExecutionPlan(resolution, preparation);
+        CompileFramePlanCandidate(resolution, preparation);
+    // Draw parity validates the entire execution plan before comparing lanes.
     if (!result.succeeded ||
         !ValidateRenderFrameExecutionPlanDrawParity(result.plan, drawPlan))
     {

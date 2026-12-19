@@ -8,6 +8,8 @@
 #include "Render/RenderDiagnostics.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,6 +26,9 @@ namespace RVX
         [[nodiscard]] std::shared_ptr<const RenderDiagnosticsSnapshot>
             AcquireShared() const noexcept;
         [[nodiscard]] RenderDiagnosticsSnapshot GetSnapshot() const;
+        [[nodiscard]] std::shared_ptr<const RenderDiagnosticsSnapshot> WaitForChange(
+            uint64 observedPublicationSequence,
+            std::chrono::steady_clock::time_point deadline) const;
         /** @brief Best-effort owned JSON artifact for fatal-process handoff. */
         [[nodiscard]] static bool SaveArtifact(
             const RenderDiagnosticsSnapshot& snapshot,
@@ -78,5 +83,7 @@ namespace RVX
         };
 
         SnapshotStorage m_snapshot;
+        mutable std::mutex m_waitMutex;
+        mutable std::condition_variable m_publicationChanged;
     };
 } // namespace RVX

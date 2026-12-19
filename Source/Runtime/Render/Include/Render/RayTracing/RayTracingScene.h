@@ -8,6 +8,7 @@
 #include "Core/MathTypes.h"
 #include "Core/Types.h"
 #include "Render/Material/MaterialClassification.h"
+#include "Render/Material/MaterialGPUData.h"
 #include "RenderContracts/RenderIdentity.h"
 #include "RHI/RHIRayTracing.h"
 
@@ -166,6 +167,14 @@ namespace RVX
         float roughnessFactor = 1.0f;
         float alphaCutoff = 0.5f;
         float normalScale = 1.0f;
+        Vec4 specularColorAndFactor{1.0f, 1.0f, 1.0f, 1.0f};
+        Vec4 clearcoatAndTransmission{0.0f, 0.0f, 1.0f, 0.0f};
+        Vec4 volumeParameters{1.5f, 0.0f, 0.0f, 0.0f};
+        Vec4 attenuationColor{1.0f, 1.0f, 1.0f, 0.0f};
+        uint32 sourceTextureFlags = 0;
+        bool sourceMaterialValid = false;
+        uint32 shadingModel = 0;
+        MaterialNormalMapEncoding normalMapEncoding = MaterialNormalMapEncoding::RGBUnorm;
         uint32 flags = 0;
         uint32 workflow = 0;
         uint64 materialId = 0;

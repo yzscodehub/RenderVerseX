@@ -7,6 +7,7 @@
 #include "Core/Log.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 
 #include <cstring>
 
@@ -77,10 +78,26 @@ void ColorGradingPass::Configure(const PostProcessSettings& settings)
 
 void ColorGradingPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
 {
-    m_pipelineCache = pipelineCache;
+    if (auto* pipelines = pipelineCache ? pipelineCache->GetPostProcessPipelines() : nullptr)
+    {
+        SetResources(*pipelines, viewCache);
+        return;
+    }
+    SetPipelineResources(nullptr, viewCache);
+}
+
+void ColorGradingPass::SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache)
+{
+    SetPipelineResources(&pipelines, viewCache);
+}
+
+void ColorGradingPass::SetPipelineResources(IPostProcessPipelineProvider* pipelines,
+    ResourceViewCache* viewCache)
+{
+    m_pipelines = pipelines;
     m_viewCache = viewCache;
 
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
     if (device != m_resourceDevice)
     {
         m_constantBuffer.Reset();
@@ -188,7 +205,7 @@ void ColorGradingPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGT
         },
         [this](const ColorGradingData& data, RenderGraphPassContext& context)
         {
-            if (!m_pipelineCache)
+            if (!m_pipelines)
             {
                 RVX_CORE_WARN("ColorGrading: missing resources during execution");
                 context.MarkExecutionFailed(
@@ -196,9 +213,10 @@ void ColorGradingPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGT
                 return;
             }
 
-            RHIPipeline* pipeline = m_pipelineCache->GetColorGradingPipeline(data.outputFormat);
-            RHIDescriptorSetLayout* setLayout = m_pipelineCache->GetPostProcessSetLayout();
-            IRHIDevice* device = m_pipelineCache->GetDevice();
+            const auto binding = m_pipelines->Acquire(PostProcessEffect::ColorGrading, data.outputFormat);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* device = m_pipelines->GetDevice();
             if (!pipeline || !setLayout || !device)
             {
                 RVX_CORE_WARN("ColorGrading: fullscreen pipeline resources are unavailable");
@@ -266,6 +284,12 @@ void ColorGradingPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGT
             renderPassDesc.AddColorAttachment(outputView, RHILoadOp::DontCare, RHIStoreOp::Store);
             renderPassDesc.SetRenderArea(0, 0, outputTexture->GetWidth(), outputTexture->GetHeight());
 
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("ColorGrading submission ownership rejected pipeline resources");
+                return;
+            }
+
             RHICommandContext& ctx = context.Commands();
             ctx.BeginRenderPass(renderPassDesc);
             ctx.SetPipeline(pipeline);
@@ -290,7 +314,7 @@ void ColorGradingPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGT
 
 bool ColorGradingPass::EnsureRuntimeResources()
 {
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
     if (!device)
     {
         MarkUnsupported("ColorGrading requires an RHI device");
@@ -409,7 +433,7 @@ void ColorGradingPass::RefreshSupportState()
         return;
     }
 
-    if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+    if (!m_pipelines || m_pipelines->GetDevice() == nullptr)
     {
         MarkUnsupported("ColorGrading requires an initialized PipelineCache");
         return;
@@ -421,9 +445,7 @@ void ColorGradingPass::RefreshSupportState()
         return;
     }
 
-    if (!m_pipelineCache->GetColorGradingPipeline() ||
-        !m_pipelineCache->GetPostProcessLayout() ||
-        !m_pipelineCache->GetPostProcessSetLayout())
+    if (!m_pipelines->GetDefault(PostProcessEffect::ColorGrading).IsComplete())
     {
         MarkUnsupported("ColorGrading fullscreen pipeline resources are not available");
         return;

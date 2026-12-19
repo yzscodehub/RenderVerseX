@@ -18,6 +18,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <latch>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -511,7 +513,7 @@ namespace
 
     std::string ReadSourceFile(const std::filesystem::path& path)
     {
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(path);
         return std::string(std::istreambuf_iterator<char>(file),
                            std::istreambuf_iterator<char>());
     }
@@ -922,6 +924,7 @@ namespace
             RenderRuntimeResult result = MakeRunningResult();
             result.code = m_frameCode;
             result.frameSequence = packet.GetHeader().sequence;
+            result.submissionNotPresented = m_submissionNotPresented;
             return result;
         }
 
@@ -1021,9 +1024,11 @@ namespace
             m_publishNativeOnlyAfterShutdown = true;
         }
 
-        void SetFrameCode(RenderRuntimeCode code) noexcept
+        void SetFrameResult(RenderRuntimeCode code,
+                            bool submissionNotPresented = false) noexcept
         {
             m_frameCode = code;
+            m_submissionNotPresented = submissionNotPresented;
         }
 
         void SetMutationEvidence(
@@ -1048,6 +1053,7 @@ namespace
         }
 
         RenderRuntimeCode m_frameCode = RenderRuntimeCode::Running;
+        bool m_submissionNotPresented = false;
         RenderCpuFrameTimingDiagnostics m_cpuTiming{};
         RenderGpuFrameTimingDiagnostics m_gpuTiming{};
         RenderGpuFrameTimingDiagnostics m_shutdownGpuTiming{};
@@ -1506,6 +1512,7 @@ namespace
         firstEvidence.presentedScene.canonicalMutationDigest = 0x1234;
         ASSERT_TRUE(firstEvidence.presentedScene.IsValid());
         consumerProbe->SetMutationEvidence(firstEvidence);
+        consumerProbe->SetCpuTiming(71, 71);
 
         RenderRuntimeConfig config;
         config.backendType = RHIBackendType::DX11;
@@ -1531,7 +1538,7 @@ namespace
         rejectedEvidence.presentedScene.appliedSceneRevision = 72;
         rejectedEvidence.presentedScene.canonicalMutationDigest = 0x5678;
         consumerProbe->SetMutationEvidence(rejectedEvidence);
-        consumerProbe->SetFrameCode(
+        consumerProbe->SetFrameResult(
             RenderRuntimeCode::RenderGraphValidationFailed);
         static_cast<void>(PublishFrame(runtime, MakePacket(72)));
 
@@ -1541,11 +1548,35 @@ namespace
         EXPECT_EQ(71U, retained.completedPresentedFrameSequence);
         EXPECT_EQ(0x1234U, retained.canonicalMutationDigest);
 
+        rejectedEvidence.presentedScene.completedPresentedFrameSequence = 73;
+        rejectedEvidence.presentedScene.requiredSceneRevision = 73;
+        rejectedEvidence.presentedScene.appliedSceneRevision = 73;
+        consumerProbe->SetMutationEvidence(rejectedEvidence);
+        consumerProbe->SetCpuTiming(73, 73);
+        consumerProbe->SetFrameResult(RenderRuntimeCode::Running,
+                                      /*submissionNotPresented=*/true);
+        ASSERT_EQ(RenderFramePublishCode::Accepted,
+                  PublishFrame(runtime, MakePacket(73)).code);
+
+        const RenderDiagnosticsSnapshot skipped =
+            runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(RenderLifecycleState::Running, skipped.lifecycle);
+        EXPECT_EQ(73U, skipped.lastAppliedFrameSequence);
+        EXPECT_EQ(73U, skipped.lastSubmittedFrameSequence);
+        EXPECT_EQ(71U, skipped.lastPresentedFrameSequence);
+        EXPECT_EQ(71U, skipped.sceneValues.frameSequence);
+        ASSERT_TRUE(skipped.cpuFrameTiming.phases.IsAvailable());
+        EXPECT_EQ(71U, skipped.cpuFrameTiming.sourceFrameSequence);
+        EXPECT_EQ(71U, skipped.mutationEvidence.presentedScene
+                           .completedPresentedFrameSequence);
+        EXPECT_EQ(0x1234U, skipped.mutationEvidence.presentedScene
+                               .canonicalMutationDigest);
+
         RenderMutationEvidenceDiagnostics retryEvidence = firstEvidence;
-        retryEvidence.presentedScene.completedPresentedFrameSequence = 73;
-        retryEvidence.presentedScene.requiredSceneRevision = 73;
+        retryEvidence.presentedScene.completedPresentedFrameSequence = 74;
+        retryEvidence.presentedScene.requiredSceneRevision = 74;
         retryEvidence.presentedScene.baseSceneRevision = 71;
-        retryEvidence.presentedScene.appliedSceneRevision = 73;
+        retryEvidence.presentedScene.appliedSceneRevision = 74;
         retryEvidence.presentedScene.databaseTransition =
             RenderSceneDatabaseTransition::Incremental;
         retryEvidence.presentedScene.realizationMode =
@@ -1555,16 +1586,23 @@ namespace
         retryEvidence.presentedScene.canonicalMutationDigest = 0x9ABC;
         ASSERT_TRUE(retryEvidence.presentedScene.IsValid());
         consumerProbe->SetMutationEvidence(retryEvidence);
-        consumerProbe->SetFrameCode(RenderRuntimeCode::Running);
+        consumerProbe->SetCpuTiming(74, 74);
+        consumerProbe->SetFrameResult(RenderRuntimeCode::Running);
         ASSERT_EQ(RenderFramePublishCode::Accepted,
-                  PublishFrame(runtime, MakePacket(73)).code);
+                  PublishFrame(runtime, MakePacket(74)).code);
 
+        const RenderDiagnosticsSnapshot recovered =
+            runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(74U, recovered.lastAppliedFrameSequence);
+        EXPECT_EQ(74U, recovered.lastSubmittedFrameSequence);
+        EXPECT_EQ(74U, recovered.lastPresentedFrameSequence);
+        EXPECT_EQ(74U, recovered.cpuFrameTiming.sourceFrameSequence);
         const RenderPresentedSceneReceipt retried =
-            runtime.GetDiagnosticsSnapshot().mutationEvidence.presentedScene;
+            recovered.mutationEvidence.presentedScene;
         ASSERT_TRUE(retried.IsValid());
-        EXPECT_EQ(73U, retried.completedPresentedFrameSequence);
+        EXPECT_EQ(74U, retried.completedPresentedFrameSequence);
         EXPECT_EQ(71U, retried.baseSceneRevision);
-        EXPECT_EQ(73U, retried.appliedSceneRevision);
+        EXPECT_EQ(74U, retried.appliedSceneRevision);
         EXPECT_EQ(RenderSceneDatabaseTransition::Incremental,
                   retried.databaseTransition);
         EXPECT_EQ(RenderSceneRealizationMode::StaticReuse,
@@ -1627,7 +1665,7 @@ namespace
         EXPECT_EQ(accepted.gpuFrameTiming.completionValue, 42U);
         EXPECT_GT(consumerProbe->GetCompletionDiagnosticsCount(), 0U);
 
-        consumerProbe->SetFrameCode(
+        consumerProbe->SetFrameResult(
             RenderRuntimeCode::RenderGraphValidationFailed);
         ASSERT_EQ(PublishFrame(runtime, MakePacket(8102)).code,
                   RenderFramePublishCode::Accepted);
@@ -1739,7 +1777,7 @@ namespace
         auto consumer = std::make_unique<TimingDiagnosticsFrameConsumer>();
         TimingDiagnosticsFrameConsumer* consumerProbe = consumer.get();
         consumerProbe->SetNativeValidationOnShutdown(4, 2);
-        consumerProbe->SetFrameCode(RenderRuntimeCode::OwnershipViolation);
+        consumerProbe->SetFrameResult(RenderRuntimeCode::OwnershipViolation);
 
         RenderRuntimeConfig config;
         config.backendType = RHIBackendType::Vulkan;
@@ -1768,6 +1806,77 @@ namespace
         EXPECT_EQ(finalNative.messageCount, 6U);
         EXPECT_EQ(finalNative.errorCount, 4U);
         EXPECT_EQ(finalNative.corruptionCount, 2U);
+    }
+
+    TEST(RenderThreadRuntimeValidation,
+         SurfaceNotReadySkipsFrameWithoutPublishingOrSubmitting)
+    {
+        auto consumer = std::make_unique<TimingDiagnosticsFrameConsumer>();
+        TimingDiagnosticsFrameConsumer* consumerProbe = consumer.get();
+        consumerProbe->SetFrameResult(RenderRuntimeCode::SurfaceNotReady);
+
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX12;
+        RenderThreadRuntime runtime(
+            config,
+            MakeSurface(),
+            RenderExecutorKind::InlineTest,
+            CreateInlineRenderExecutor(),
+            std::move(consumer));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(8127)).code,
+                  RenderFramePublishCode::Accepted);
+
+        const RenderDiagnosticsSnapshot skipped =
+            runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(runtime.GetLastRuntimeResult().code, RenderRuntimeCode::Running);
+        EXPECT_FALSE(skipped.lastFailure.available);
+        EXPECT_EQ(skipped.lastAcquiredFrameSequence, 8127U);
+        EXPECT_EQ(skipped.lastUnpresentedFrameSequence, 8127U);
+        EXPECT_EQ(skipped.lastAppliedFrameSequence, 0U);
+        EXPECT_EQ(skipped.lastSubmittedFrameSequence, 0U);
+        EXPECT_EQ(skipped.lastPresentedFrameSequence, 0U);
+
+        consumerProbe->SetFrameResult(RenderRuntimeCode::Running);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(8128)).code,
+                  RenderFramePublishCode::Accepted);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().lastPresentedFrameSequence,
+                  8128U);
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+    }
+
+    TEST(RenderThreadRuntimeValidation,
+         FailedPresentationRetainsSubmittedFrameInTerminalDiagnostics)
+    {
+        auto consumer = std::make_unique<TimingDiagnosticsFrameConsumer>();
+        TimingDiagnosticsFrameConsumer* consumerProbe = consumer.get();
+
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX12;
+        RenderThreadRuntime runtime(
+            config,
+            MakeSurface(),
+            RenderExecutorKind::InlineTest,
+            CreateInlineRenderExecutor(),
+            std::move(consumer));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(8125)).code,
+                  RenderFramePublishCode::Accepted);
+        consumerProbe->SetFrameResult(RenderRuntimeCode::DeviceLost,
+                                      /*submissionNotPresented=*/true);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(8126)).code,
+                  RenderFramePublishCode::Accepted);
+
+        const RenderRuntimeResult terminal = runtime.GetLastRuntimeResult();
+        EXPECT_EQ(terminal.code, RenderRuntimeCode::DeviceLost);
+        EXPECT_TRUE(terminal.submissionNotPresented);
+        const RenderDiagnosticsSnapshot diagnostics =
+            runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(diagnostics.lastAppliedFrameSequence, 8126U);
+        EXPECT_EQ(diagnostics.lastSubmittedFrameSequence, 8126U);
+        EXPECT_EQ(diagnostics.lastUnpresentedFrameSequence, 8126U);
+        EXPECT_EQ(diagnostics.lastPresentedFrameSequence, 8125U);
+        EXPECT_EQ(diagnostics.sceneValues.frameSequence, 8125U);
     }
 
     TEST(RenderThreadRuntimeValidation,
@@ -4434,6 +4543,121 @@ namespace
         EXPECT_EQ(publisher.GetSnapshot().lastTransition.message, "running");
     }
 
+    TEST(RenderThreadRuntimeValidation, DiagnosticsWaitChecksPublicationBeforeBlocking)
+    {
+        RenderDiagnosticsPublisher publisher;
+        RenderDiagnosticsSnapshot update;
+        update.publicationSequence = 1;
+        update.lastPresentedFrameSequence = 31;
+        publisher.Publish(update);
+
+        const auto alreadyExpired = std::chrono::steady_clock::now();
+        const auto publication = publisher.WaitForChange(0, alreadyExpired);
+        ASSERT_NE(publication, nullptr);
+        EXPECT_EQ(publication->publicationSequence, 1U);
+        EXPECT_EQ(publication->lastPresentedFrameSequence, 31U);
+
+        const auto timeout = std::chrono::steady_clock::now() + 5ms;
+        EXPECT_EQ(publisher.WaitForChange(1, timeout), nullptr);
+        EXPECT_EQ(publisher.AcquireShared(), publication);
+    }
+
+    TEST(RenderThreadRuntimeValidation, DiagnosticsWaitNotifiesEveryConcurrentReader)
+    {
+        RenderDiagnosticsPublisher publisher;
+        std::latch entering{2};
+        const auto observe = [&]() {
+            entering.count_down();
+            return publisher.WaitForChange(
+                0, std::chrono::steady_clock::now() + 2 * RVX_TEST_TIMEOUT);
+        };
+        auto first = std::async(std::launch::async, observe);
+        auto second = std::async(std::launch::async, observe);
+        entering.wait();
+
+        EXPECT_EQ(first.wait_for(5ms), std::future_status::timeout);
+        EXPECT_EQ(second.wait_for(5ms), std::future_status::timeout);
+        RenderDiagnosticsSnapshot update;
+        update.publicationSequence = 1;
+        update.lastUnpresentedFrameSequence = 31;
+        publisher.Publish(update);
+
+        EXPECT_EQ(first.wait_for(RVX_TEST_TIMEOUT), std::future_status::ready);
+        EXPECT_EQ(second.wait_for(RVX_TEST_TIMEOUT), std::future_status::ready);
+        const auto firstObserved = first.get();
+        const auto secondObserved = second.get();
+        ASSERT_NE(firstObserved, nullptr);
+        EXPECT_EQ(firstObserved->lastUnpresentedFrameSequence, 31U);
+        EXPECT_EQ(firstObserved, secondObserved);
+    }
+
+    TEST(RenderThreadRuntimeValidation, DiagnosticsWaitObservesCompletionAndShutdown)
+    {
+        auto consumer = std::make_unique<DelayedRetirementFrameConsumer>();
+        auto* const probe = consumer.get();
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        RenderThreadRuntime runtime(
+            config, MakeSurface(), RenderExecutorKind::Dedicated,
+            CreateDedicatedRenderExecutor(), std::move(consumer));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(31)).code, RenderFramePublishCode::Accepted);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 31));
+
+        const auto pinned = runtime.AcquireDiagnosticsSnapshot();
+        ASSERT_NE(pinned, nullptr);
+        ASSERT_EQ(pinned->lastPresentedFrameSequence, 31U);
+        ASSERT_EQ(pinned->retirement.entryCount, 1U);
+        const auto before = runtime.GetDiagnosticsSnapshot();
+        ASSERT_EQ(before.retirement.entryCount, 1U);
+        probe->ArmCompletion();
+        ASSERT_TRUE(runtime.RequestCompletionPoll());
+
+        auto publication = runtime.WaitForDiagnosticsChange(
+            before.publicationSequence, std::chrono::steady_clock::now() + RVX_TEST_TIMEOUT);
+        const auto completionDeadline = std::chrono::steady_clock::now() + RVX_TEST_TIMEOUT;
+        while (publication != nullptr && publication->retirement.entryCount != 0 &&
+               std::chrono::steady_clock::now() < completionDeadline)
+        {
+            publication = runtime.WaitForDiagnosticsChange(
+                publication->publicationSequence, completionDeadline);
+        }
+        ASSERT_NE(publication, nullptr);
+        EXPECT_EQ(publication->retirement.entryCount, 0U);
+        EXPECT_EQ(publication->lastSubmittedFrameSequence, 31U);
+        EXPECT_EQ(publication->lastPresentedFrameSequence, 31U);
+        EXPECT_EQ(probe->GetConsumedFrameCount(), 1U);
+
+        const auto observeStop = [&runtime, sequence = publication->publicationSequence]() mutable {
+            const auto deadline = std::chrono::steady_clock::now() + 2 * RVX_TEST_TIMEOUT;
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                const auto next = runtime.WaitForDiagnosticsChange(sequence, deadline);
+                if (next == nullptr || next->lifecycle == RenderLifecycleState::Stopped)
+                {
+                    return next;
+                }
+                sequence = next->publicationSequence;
+            }
+            return std::shared_ptr<const RenderDiagnosticsSnapshot>{};
+        };
+        auto stopped = std::async(std::launch::async, observeStop);
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+        EXPECT_EQ(stopped.wait_for(RVX_TEST_TIMEOUT), std::future_status::ready);
+        const auto terminal = stopped.get();
+        ASSERT_NE(terminal, nullptr);
+        EXPECT_EQ(terminal->lifecycle, RenderLifecycleState::Stopped);
+        EXPECT_EQ(publication->lifecycle, RenderLifecycleState::Running);
+        EXPECT_EQ(terminal->lastPresentedFrameSequence, 31U);
+        EXPECT_EQ(pinned->retirement.entryCount, 1U);
+        EXPECT_EQ(pinned->lifecycle, RenderLifecycleState::Running);
+        const auto finalPublication = runtime.AcquireDiagnosticsSnapshot();
+        ASSERT_NE(finalPublication, nullptr);
+        EXPECT_EQ(finalPublication->lifecycle, RenderLifecycleState::Stopped);
+        EXPECT_GT(finalPublication->publicationSequence, pinned->publicationSequence);
+        EXPECT_EQ(finalPublication->retirement.entryCount, 0U);
+    }
+
     TEST(RenderThreadRuntimeValidation, FutureDiagnosticsAreExplicitlyUnavailable)
     {
         const RenderDiagnosticsSnapshot snapshot;
@@ -4817,6 +5041,9 @@ namespace
             semanticQualification);
         const size_t present = accepted.find("m_context->Present()");
         const size_t health = accepted.find("RenderRuntimeResult health", present);
+        const size_t acceptance = accepted.find("IsRHIPresentAccepted(", present);
+        const size_t rejected = accepted.find("if (!presentAccepted", acceptance);
+        const size_t discard = accepted.find("DiscardUnpresentedFrame()", rejected);
         const size_t healthFailure = accepted.find(
             "if (health.code != RenderRuntimeCode::Running)", health);
         const size_t healthFailureReturn = accepted.find("return health;", healthFailure);
@@ -4831,6 +5058,9 @@ namespace
         ASSERT_NE(semanticFailureMessage, std::string::npos);
         ASSERT_NE(present, std::string::npos);
         ASSERT_NE(health, std::string::npos);
+        ASSERT_NE(acceptance, std::string::npos);
+        ASSERT_NE(rejected, std::string::npos);
+        ASSERT_NE(discard, std::string::npos);
         ASSERT_NE(healthFailure, std::string::npos);
         ASSERT_NE(healthFailureReturn, std::string::npos);
         ASSERT_NE(bind, std::string::npos);
@@ -4843,6 +5073,10 @@ namespace
         EXPECT_LT(semanticFailureMessage, present);
         EXPECT_LT(completionToken, present);
         EXPECT_LT(present, health);
+        EXPECT_LT(present, acceptance);
+        EXPECT_LT(acceptance, rejected);
+        EXPECT_LT(rejected, discard);
+        EXPECT_LT(discard, capture);
         EXPECT_LT(healthFailure, watermark);
         EXPECT_LT(healthFailureReturn, watermark);
         EXPECT_LT(health, bind);

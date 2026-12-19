@@ -26,6 +26,7 @@
 #include <memory>
 #include <functional>
 #include <map>
+#include <optional>
 
 // Forward declaration for tinygltf
 namespace tinygltf
@@ -43,6 +44,15 @@ namespace tinygltf
 
 namespace RVX::Resource
 {
+    /** @brief Exact material alpha inputs for one opted-in MASK base-color image. */
+    struct GLTFAlphaCoveragePolicy
+    {
+        float alphaCutoff = 0.5f;
+        float baseColorAlpha = 1.0f;
+
+        bool operator==(const GLTFAlphaCoveragePolicy&) const = default;
+    };
+
     /**
      * @brief Result of a glTF import operation
      */
@@ -69,6 +79,9 @@ namespace RVX::Resource
         /// All texture references (indexed by glTF texture index)
         /// These are not loaded yet - the ModelLoader will handle that
         std::vector<TextureReference> textures;
+
+        /// Optional cooked mip policy indexed by image, aligned with textures.
+        std::vector<std::optional<GLTFAlphaCoveragePolicy>> textureAlphaCoverage;
 
         /// Canonical parent-before-child skeleton imported from the single
         /// supported glTF skin.  Multiple skins fail the import explicitly.
@@ -104,6 +117,7 @@ namespace RVX::Resource
             meshes.clear();
             materials.clear();
             textures.clear();
+            textureAlphaCoverage.clear();
             skeleton.reset();
             animationClips.clear();
             hasSkins = false;

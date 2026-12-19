@@ -65,6 +65,8 @@ namespace RVX
     struct WorldEcsRuntimeCompositionOptions
     {
         Physics::PhysicsWorldConfig physicsConfig{};
+        bool enablePhysics = true;
+        bool enableAnimation = true;
         AnimationSceneAdapters::AnimationEcsPoseEvaluator animationEvaluator{};
         /** Optional shared owner whose callback is injected into AnimationEcsBridge. */
         std::shared_ptr<AnimationSceneAdapters::EcsAnimationAssetService>
@@ -134,8 +136,8 @@ namespace RVX
      * @brief Non-owning pure-ECS World assembly which does not alter legacy World composition.
      *
      * The caller owns the Scene runtime, render pipeline, optional Resource subsystem, and
-     * optional Audio/Script gateways. This owner creates bridge state only after the Built-in
-     * PhysicsWorld has initialized, compiles all registrations as one transaction, and leaves
+     * optional Audio/Script gateways. This owner creates enabled bridge state after initializing
+     * any required physics state, compiles all registrations as one transaction, and leaves
      * failed shutdown evidence intact for the host to continue ticking.
      */
     class WorldEcsRuntimeComposition final : public IWorldEcsRuntimeServices
@@ -167,6 +169,8 @@ namespace RVX
         [[nodiscard]] bool CancelModel(
             ResourceSceneAdapters::EcsModelAssetLoadRef request) override;
         [[nodiscard]] std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStatus> GetModelStatus(
+            ResourceSceneAdapters::EcsModelAssetLoadRef request) const override;
+        [[nodiscard]] std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStateSnapshot> GetModelState(
             ResourceSceneAdapters::EcsModelAssetLoadRef request) const override;
 
         [[nodiscard]] ResourceSceneAdapters::EcsEnvironmentLoadRef RequestEnvironment(

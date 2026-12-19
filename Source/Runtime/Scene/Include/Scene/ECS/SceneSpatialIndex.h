@@ -8,6 +8,8 @@
 #include "Core/Math/AABB.h"
 #include "ECS/Entity.h"
 
+#include <array>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -53,8 +55,8 @@ namespace RVX::SceneECS
     /**
      * @brief Derived broad-phase view over ECS Bounds and resolved render transforms.
      *
-     * Registry fragments remain authoritative. Synchronize rebuilds membership from
-     * enabled, active, Alive entities and retains no fragment or object pointers.
+     * Registry fragments remain authoritative. Membership describes enabled,
+     * active, Alive entities, with no retained fragment or object pointers.
      * The initial implementation uses a flat value table; a BVH can replace the
      * internal representation without changing this handle-only API.
      */
@@ -80,6 +82,13 @@ namespace RVX::SceneECS
         }
 
     private:
+        friend class SceneEcsRuntime;
+
+        using SyncVersions = std::array<uint64, 7>;
+
+        [[nodiscard]] SpatialSynchronizeStats SynchronizeForTick(bool allowReuse);
+        [[nodiscard]] SyncVersions ReadVersions() const;
+
         struct Entry
         {
             SpatialQueryResult value;
@@ -98,5 +107,7 @@ namespace RVX::SceneECS
         ECS::Registry* m_registry = nullptr;
         ECS::SceneRuntimeId m_sceneRuntimeId;
         std::unordered_map<ECS::EntityHandle, Entry> m_entries;
+        std::optional<SyncVersions> m_synchronizedVersions;
+        uint64 m_staticSynchronizeReuseCount = 0;
     };
 } // namespace RVX::SceneECS

@@ -205,5 +205,17 @@ namespace RVX
 
         [[nodiscard]] virtual WorldEcsRuntimeServicesDiagnostics
         GetRuntimeDiagnostics() const = 0;
+
+        /** Legacy services need not guarantee immutable fully-resident status. */
+        [[nodiscard]] virtual std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStateSnapshot>
+        GetModelState(ResourceSceneAdapters::EcsModelAssetLoadRef request) const
+        {
+            const auto status = GetModelStatus(request);
+            if (!status || !request.IsValid() || status->sceneRuntimeId != request.sceneRuntimeId)
+                return std::nullopt;
+            auto result = ResourceSceneAdapters::EcsSceneAssetLoadStateSnapshot::FromStatus(*status);
+            result.canReuseResidentStatus = false;
+            return result;
+        }
     };
 } // namespace RVX

@@ -497,6 +497,78 @@ namespace
         EXPECT_FALSE(IsValidRenderFrameSettings(settings));
     }
 
+    TEST(RenderContractsValidation, DeferredDirectInstancingRequiresAnExplicitMatchingLane)
+    {
+        RenderFrameSettings frame;
+        EXPECT_FALSE(frame.deferredDirectInstancing);
+        frame.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        frame.pipelineRequest.quality = RenderQualityTier::High;
+        frame.deferredDirectInstancing = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(frame));
+        frame.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        EXPECT_TRUE(IsValidRenderFrameSettings(frame));
+        frame.instancingMode = RenderInstancingMode::Disabled;
+        EXPECT_FALSE(IsValidRenderFrameSettings(frame));
+        frame.instancingMode = RenderInstancingMode::Auto;
+        frame.pipelineRequest.recipe = RenderPipelineRecipe::ForwardStandard;
+        EXPECT_FALSE(IsValidRenderFrameSettings(frame));
+    }
+
+    TEST(RenderContractsValidation, ContactHardeningRequiresBoundedPositiveEmitterRadius)
+    {
+        RenderFrameSettings settings;
+        EXPECT_FALSE(settings.shadows.softContactHardening);
+        EXPECT_FALSE(settings.shadows.specularAntialiasing);
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+
+        settings.shadows.softContactHardening = true;
+        settings.shadows.specularAntialiasing = true;
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        settings.shadows.lightAngularRadiusRadians = 0.0f;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.shadows.lightAngularRadiusRadians = 0.1f;
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        settings.shadows.lightAngularRadiusRadians = 0.11f;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+    }
+
+    TEST(RenderContractsValidation, DiffuseGIRequiresDeferredTemporalInputsAndExplicitBudgetSupport)
+    {
+        RenderFrameSettings settings;
+        settings.rayTracing.enabled = true;
+        settings.rayTracing.enableDiffuseGI = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        settings.postProcess.enabled = true;
+        settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        settings.postProcess.enableVelocityOutput = true;
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.enableLitReflections=true;
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        settings.postProcess.enableSSR=true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.postProcess.enableSSR=false;
+        settings.rayTracing.enableReflections=true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.enableReflections=false;
+        settings.rayTracing.enableLitReflections=false;
+        settings.rayTracing.diffuseGIDiagnosticView=static_cast<RenderDiffuseGIDiagnosticView>(255);
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.diffuseGIDiagnosticView=RenderDiffuseGIDiagnosticView::RawDiffuse;
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.enableDiffuseGI=false;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.enableDiffuseGI=true;
+        settings.rayTracing.maxRaysPerPixel = 17;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.maxRaysPerPixel = 4;
+        settings.rayTracing.budgetEnabled = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.budgetEnabled = false;
+        settings.postProcess.enableVelocityOutput = false;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+    }
+
     TEST(RenderContractsValidation,
          PostProcessSettingsUseOneFailClosedAntiAliasingMode)
     {
@@ -828,7 +900,7 @@ namespace
     TEST(RenderContractsValidation,
          FeatureChannelCatalogHasStableTypedEntries)
     {
-        static_assert(RVX_RENDER_FEATURE_CHANNEL_COUNT == 3);
+        static_assert(RVX_RENDER_FEATURE_CHANNEL_COUNT == 6);
         static_assert(std::is_same_v<
                       ParticleRenderSnapshotItem::ChannelDescriptor,
                       std::tuple_element_t<0, RenderFeatureChannelCatalog>>);
@@ -838,10 +910,22 @@ namespace
         static_assert(std::is_same_v<
                       TerrainRenderSnapshotItem::ChannelDescriptor,
                       std::tuple_element_t<2, RenderFeatureChannelCatalog>>);
+        static_assert(std::is_same_v<
+                      LandscapeRenderSnapshotItem::ChannelDescriptor,
+                      std::tuple_element_t<3, RenderFeatureChannelCatalog>>);
+        static_assert(std::is_same_v<
+                      VegetationRenderSnapshotItem::ChannelDescriptor,
+                      std::tuple_element_t<4, RenderFeatureChannelCatalog>>);
+        static_assert(std::is_same_v<
+                      RiverRenderSnapshotItem::ChannelDescriptor,
+                      std::tuple_element_t<5, RenderFeatureChannelCatalog>>);
 
         EXPECT_EQ(static_cast<uint32>(RenderFeatureChannelId::Particle), 1U);
         EXPECT_EQ(static_cast<uint32>(RenderFeatureChannelId::Water), 2U);
         EXPECT_EQ(static_cast<uint32>(RenderFeatureChannelId::Terrain), 3U);
+        EXPECT_EQ(static_cast<uint32>(RenderFeatureChannelId::Landscape), 4U);
+        EXPECT_EQ(static_cast<uint32>(RenderFeatureChannelId::Vegetation), 5U);
+        EXPECT_EQ(static_cast<uint32>(RenderFeatureChannelId::River), 6U);
         EXPECT_FALSE(IsKnownRenderFeatureChannel(RenderFeatureChannelId::Invalid));
         EXPECT_EQ(GetRenderFeatureChannelSchemaVersion(
                       static_cast<RenderFeatureChannelId>(999U)),
@@ -1128,6 +1212,9 @@ namespace
             RenderFeatureChannelId::Particle,
             RenderFeatureChannelId::Water,
             RenderFeatureChannelId::Terrain,
+            RenderFeatureChannelId::Landscape,
+            RenderFeatureChannelId::Vegetation,
+            RenderFeatureChannelId::River,
         };
         for (RenderFeatureChannelId channelId : channels)
         {
@@ -1310,6 +1397,11 @@ namespace
         extraneous.declaredPayloadBytes += sizeof(RenderResourceHandle);
         ExpectCreationCode(
             extraneous, ResourceUploadRequestCreateCode::InvalidDependency);
+    }
+
+    TEST(RenderContractsValidation, MaterialLayoutV2MatchesPublishedCookedIdentity)
+    {
+        EXPECT_EQ(GetMaterialParameterLayoutHashV2(), 0xc2bcc477c4ed67b3ull);
     }
 
     TEST(RenderContractsValidation,

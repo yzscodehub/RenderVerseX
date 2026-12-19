@@ -8,6 +8,7 @@
 #include "Core/Diagnostics/DiagnosticValue.h"
 #include "Render/Context/RenderFrameTiming.h"
 #include "Render/Features/RenderFeatureTypes.h"
+#include "Render/Graph/RenderSetupTiming.h"
 #include "Render/Material/MaterialSystem.h"
 #include "Render/RenderRuntimeTypes.h"
 #include "Render/RenderUploadWorkDiagnostics.h"
@@ -171,6 +172,9 @@ namespace RVX
         RenderSceneMutationOperationSummary particles{};
         RenderSceneMutationOperationSummary water{};
         RenderSceneMutationOperationSummary terrain{};
+        RenderSceneMutationOperationSummary landscape{};
+        RenderSceneMutationOperationSummary vegetation{};
+        RenderSceneMutationOperationSummary rivers{};
         RenderSceneMutationOperationSummary sky{};
         RenderSceneMutationOperationSummary environment{};
 
@@ -178,7 +182,8 @@ namespace RVX
         {
             return primitives.Empty() && lights.Empty() && decals.Empty() &&
                    probes.Empty() && particles.Empty() && water.Empty() &&
-                   terrain.Empty() && sky.Empty() && environment.Empty();
+                   terrain.Empty() && landscape.Empty() && vegetation.Empty() &&
+                   rivers.Empty() && sky.Empty() && environment.Empty();
         }
     };
 
@@ -313,6 +318,15 @@ namespace RVX
         uint64 indexFullMaterializationCount = 0;
     };
 
+    /** Read-only counters for one or more persistent stream owners.
+     * A skipped pass still owns its counters. No graph or GPU references escape. */
+    struct DirectRasterMutationSnapshot
+    {
+        DirectRasterMutationTotals totals{};
+        uint32 ownerCount = 0;
+        bool saturated = false;
+    };
+
     /** @brief Completion-qualified immutable boundary for cumulative mutation evidence. */
     struct RenderMutationCompletionWatermark
     {
@@ -443,9 +457,19 @@ namespace RVX
         uint64 sourceFrameSequence = 0;
         uint64 requiredSceneRevision = 0;
         uint64 appliedSceneRevision = 0;
+        /** Interval between native Present returns on consecutive accepted frames.
+         * Zero means the previous frame or surface generation did not match. */
+        uint64 presentIntervalNanoseconds = 0;
         DiagnosticValue<RenderCpuFramePhaseDurations> phases =
             DiagnosticValue<RenderCpuFramePhaseDurations>::Unavailable(
                 "No successfully presented frame CPU timing sample is available.");
+        std::shared_ptr<const RenderSetupTiming> graphSetup;
+        // Zero budget means no observation for this sequence. Never repeat a
+        // previous driver's sample as if it had been measured this frame.
+        uint64 deviceLocalBudgetBytes = 0;
+        uint64 deviceLocalUsageBytes = 0;
+        uint64 memoryQueryNanoseconds = 0;
+        bool memoryQuerySupported = false;
     };
 
     struct RenderQueueTimelineDiagnostics
@@ -553,7 +577,8 @@ namespace RVX
         UnsupportedExtent = 3,
         UnsupportedFormat = 4,
         ResourceCreationFailed = 5,
-        MapFailed = 6
+        MapFailed = 6,
+        NotPresented = 7
     };
 
     /** @brief Completion result for an opt-in ToneMapping input pixel probe. */
@@ -671,6 +696,10 @@ namespace RVX
         uint32 prefilteredMipLevels = 1;
         float32 intensity = 1.0f;
         std::string reason{};
+        bool localIrradianceRequested = false;
+        bool localIrradianceReady = false;
+        uint64 localIrradianceExecutedFrame = 0;
+        uint64 localIrradiancePresentedFrame = 0;
     };
 
     /**
@@ -1308,6 +1337,21 @@ namespace RVX
         std::vector<RenderPresentedSkinningPaletteReceipt> presentedReceipts{};
     };
 
+    /** @brief Only the GBuffer subset, never the subsequent ForwardSpecial draws. */
+    struct DeferredDirectInstancingDiagnostics
+    {
+        bool requested = false;
+        uint64 frameSequence = 0;
+        bool preflightSucceeded = false;
+        uint32 plannedPackets = 0;
+        uint32 plannedBatches = 0;
+        uint32 executedPackets = 0;
+        uint32 draws = 0;
+        uint32 instances = 0;
+        uint32 batches = 0;
+        uint32 fallbackBatches = 0;
+    };
+
     /** @brief Honest execution counts for the backend-neutral Direct instancing path. */
     struct RenderInstancingDiagnostics
     {
@@ -1323,6 +1367,9 @@ namespace RVX
         uint32 opaqueSubmittedInstanceCount = 0;
         uint32 opaqueInstancedBatchCount = 0;
         uint32 opaqueFallbackBatchCount = 0;
+        /** Zero when a complete ordered Direct object sequence is unavailable. */
+        uint64 directOpaqueObjectSequenceHash = 0;
+        DeferredDirectInstancingDiagnostics deferred{};
     };
 
     /** @brief Stable value projection of Render-owned ray tracing state. */
@@ -1490,6 +1537,8 @@ namespace RVX
     /** @brief Stable value summary of Render-owned frame feature execution. */
     struct RenderFrameFeatureDiagnostics
     {
+        bool diffuseGIRequested = false;
+        RenderDiffuseGIStats diffuseGI{};
         bool available = false;
         RenderExecutionReceipt executionReceipt{};
         uint64 frameSequence = 0;
@@ -1529,7 +1578,7 @@ namespace RVX
         RenderSceneWorkDiagnostics sceneWork{};
         GPUSceneDiagnostics gpuScene{};
         RenderMutationEvidenceDiagnostics mutationEvidence{};
-        RenderPolicyDiagnostics policy{};
+        RenderPolicyFrameSummary policy{};
         RenderParticleFeatureDiagnostics particles{};
         RenderWaterFeatureDiagnostics water{};
         RenderMaterialFeatureDiagnostics material{};
@@ -1545,6 +1594,8 @@ namespace RVX
         uint32 failedUploadCount = 0;
         std::vector<std::string> fallbackReasons{};
         std::vector<std::string> unsupportedFeatures{};
+        bool stationaryRasterCoverage = false;
+        uint32 vegetationVelocityDraws = 0;
     };
 
     /**
@@ -1601,6 +1652,7 @@ namespace RVX
         uint64 lastAppliedFrameSequence = 0;
         uint64 lastSubmittedFrameSequence = 0;
         uint64 lastPresentedFrameSequence = 0;
+        uint64 lastUnpresentedFrameSequence = 0;
         RenderFrameTransportDiagnostics frameTransport{};
         RenderUploadTransportDiagnostics uploadTransport{};
         RenderReleaseTransportDiagnostics releaseTransport{};
@@ -1609,6 +1661,9 @@ namespace RVX
         RenderCpuFrameTimingDiagnostics cpuFrameTiming{};
         /** Completion-owned and intentionally independent of frameFeatures. */
         RenderGpuFrameTimingDiagnostics gpuFrameTiming{};
+        /** @brief Retained completion samples when the runtime explicitly opts in. */
+        std::shared_ptr<const RenderGpuFrameTimingSampleBatch>
+            recentGpuFrameTimingSamples{};
         std::array<RenderQueueTimelineDiagnostics, 3> queues{};
         RenderRetirementDiagnostics retirement{};
         RenderGraphLifetimeDiagnostics renderGraphLifetime{};
@@ -1622,5 +1677,16 @@ namespace RVX
 
         uint64 pumpIterationCount = 0;
         uint64 idleWaitCount = 0;
+
+        /** A graph failure before submission has no pending Present to wait for. */
+        [[nodiscard]] bool HasUnsubmittedGraphFailure() const noexcept
+        {
+            return lastFailure.available &&
+                   lastFailure.runtime.code == RenderRuntimeCode::RenderGraphValidationFailed &&
+                   lastFailure.runtime.resultClass != RenderResultClass::RuntimeFatal &&
+                   lastFailure.runtime.frameSequence == lastAcquiredFrameSequence &&
+                   lastAcquiredFrameSequence > lastSubmittedFrameSequence &&
+                   lastPublishedFrameSequence >= lastAcquiredFrameSequence;
+        }
     };
 } // namespace RVX

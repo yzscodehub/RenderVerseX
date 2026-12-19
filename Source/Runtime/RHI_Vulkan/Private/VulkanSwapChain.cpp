@@ -57,6 +57,10 @@ namespace RVX
 
         m_device->SetPrimarySwapChain(this);
         CreateSwapchain();
+        if (m_swapchain == VK_NULL_HANDLE)
+        {
+            return;
+        }
         CreateImageViews();
 
         RVX_RHI_INFO("Vulkan SwapChain created: {}x{}, {} buffers, format: {}", 
@@ -88,8 +92,23 @@ namespace RVX
         VkPhysicalDevice physicalDevice = m_device->GetPhysicalDevice();
 
         // Query swapchain support
-        VkSurfaceCapabilitiesKHR capabilities;
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_surface, &capabilities);
+        VkSurfaceCapabilitiesKHR capabilities{};
+        const VkResult capabilitiesResult = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+            physicalDevice, m_surface, &capabilities);
+        if (capabilitiesResult != VK_SUCCESS)
+        {
+            m_device->ReportRuntimeFailure(
+                capabilitiesResult,
+                RHIDeviceFaultOperation::SurfaceResize,
+                "Vulkan surface capabilities query failed");
+            return;
+        }
+        const VkExtent2D extent = ChooseExtent(capabilities);
+        if (extent.width == 0 || extent.height == 0)
+        {
+            // A minimized surface can report zero even for a nonzero request.
+            return;
+        }
 
         uint32 formatCount;
         vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_surface, &formatCount, nullptr);
@@ -103,11 +122,6 @@ namespace RVX
 
         VkSurfaceFormatKHR surfaceFormat = ChooseSurfaceFormat(formats);
         VkPresentModeKHR presentMode = ChoosePresentMode(presentModes);
-        VkExtent2D extent = ChooseExtent(capabilities);
-
-        m_width = extent.width;
-        m_height = extent.height;
-        m_format = FromVkFormat(surfaceFormat.format);
 
         uint32 imageCount = capabilities.minImageCount + 1;
         if (capabilities.maxImageCount > 0 && imageCount > capabilities.maxImageCount)
@@ -130,7 +144,26 @@ namespace RVX
         createInfo.clipped = VK_TRUE;
         createInfo.oldSwapchain = m_swapchain;
 
-        VK_CHECK(vkCreateSwapchainKHR(m_device->GetDevice(), &createInfo, nullptr, &m_swapchain));
+        VkSwapchainKHR newSwapChain = VK_NULL_HANDLE;
+        const VkResult createResult = vkCreateSwapchainKHR(
+            m_device->GetDevice(), &createInfo, nullptr, &newSwapChain);
+        if (createResult == VK_ERROR_OUT_OF_DATE_KHR)
+        {
+            // The surface changed again between the query and creation.
+            return;
+        }
+        if (createResult != VK_SUCCESS)
+        {
+            m_device->ReportRuntimeFailure(
+                createResult,
+                RHIDeviceFaultOperation::SurfaceResize,
+                "Vulkan swap-chain creation failed");
+            return;
+        }
+        m_swapchain = newSwapChain;
+        m_width = extent.width;
+        m_height = extent.height;
+        m_format = FromVkFormat(surfaceFormat.format);
 
         // If we had an old swapchain, destroy it
         if (createInfo.oldSwapchain != VK_NULL_HANDLE)
@@ -325,12 +358,22 @@ namespace RVX
 
     bool VulkanSwapChain::AcquireNextImage()
     {
+        if (m_hasAcquiredImage)
+        {
+            return true;
+        }
+        if (m_needsSurfaceRebuild || !IsValid() ||
+            m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        {
+            return false;
+        }
+
         VkResult result = vkAcquireNextImageKHR(m_device->GetDevice(), m_swapchain, UINT64_MAX,
             m_device->GetImageAvailableSemaphore(), VK_NULL_HANDLE, &m_currentImageIndex);
 
         if (result == VK_ERROR_OUT_OF_DATE_KHR)
         {
-            Resize(m_width, m_height);
+            m_needsSurfaceRebuild = true;
             return false;
         }
         else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
@@ -368,12 +411,28 @@ namespace RVX
         return true;
     }
 
-    void VulkanSwapChain::Present()
+    RHIPresentResult VulkanSwapChain::ClassifyPresentResult(VkResult result) noexcept
+    {
+        switch (result)
+        {
+        case VK_SUCCESS:
+            return RHIPresentResult::Presented;
+        case VK_SUBOPTIMAL_KHR:
+            return RHIPresentResult::PresentedSuboptimal;
+        case VK_ERROR_OUT_OF_DATE_KHR:
+            return RHIPresentResult::OutOfDate;
+        default:
+            return RHIPresentResult::Failed;
+        }
+    }
+
+    RHIPresentResult VulkanSwapChain::Present()
     {
         if (!m_hasAcquiredImage)
         {
-            if (!AcquireNextImage())
-                return;
+            return m_needsSurfaceRebuild
+                ? RHIPresentResult::OutOfDate
+                : RHIPresentResult::NotPresented;
         }
 
         VkPresentInfoKHR presentInfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -390,11 +449,14 @@ namespace RVX
             result = vkQueuePresentKHR(m_device->GetGraphicsQueue(), &presentInfo);
         }
 
-        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
-        {
-            Resize(m_width, m_height);
-        }
-        else if (result != VK_SUCCESS)
+        m_hasAcquiredImage = false;
+        m_abortAcquireRetirementPending = false;
+
+        // The runtime retires the old surface's frame references before resize.
+        const RHIPresentResult presentResult = ClassifyPresentResult(result);
+        m_needsSurfaceRebuild = presentResult == RHIPresentResult::OutOfDate ||
+                                presentResult == RHIPresentResult::PresentedSuboptimal;
+        if (presentResult == RHIPresentResult::Failed)
         {
             RVX_RHI_ERROR("Failed to present: {}", VkResultToString(result));
             m_device->ReportRuntimeFailure(
@@ -402,9 +464,7 @@ namespace RVX
                 RHIDeviceFaultOperation::Present,
                 "Vulkan queue present failed");
         }
-
-        m_hasAcquiredImage = false;
-        m_abortAcquireRetirementPending = false;
+        return presentResult;
     }
 
     bool VulkanSwapChain::RecordAbortPresentationImageRetirement(
@@ -438,11 +498,7 @@ namespace RVX
 
     uint32 VulkanSwapChain::GetCurrentBackBufferIndex() const
     {
-        if (!m_hasAcquiredImage)
-        {
-            const_cast<VulkanSwapChain*>(this)->AcquireNextImage();
-        }
-        return m_currentImageIndex;
+        return m_hasAcquiredImage ? m_currentImageIndex : GetBufferCount();
     }
 
     VkSemaphore VulkanSwapChain::GetCurrentRenderFinishedSemaphore() const
@@ -466,6 +522,7 @@ namespace RVX
 
         m_width = width;
         m_height = height;
+        m_needsSurfaceRebuild = true;
 
         // RenderContext has already resolved the old surface-generation token.
         if (!CleanupSwapchain())
@@ -474,24 +531,19 @@ namespace RVX
             return;
         }
         CreateSwapchain();
+        if (m_swapchain == VK_NULL_HANDLE)
+        {
+            return;
+        }
         CreateImageViews();
 
         RVX_RHI_INFO("Vulkan SwapChain resized: {}x{}", m_width, m_height);
-        m_hasAcquiredImage = false;
-        m_abortAcquireRetirementPending = false;
+        m_needsSurfaceRebuild = !IsValid();
     }
 
     RHITexture* VulkanSwapChain::GetCurrentBackBuffer()
     {
-        if (!m_hasAcquiredImage)
-        {
-            if (!AcquireNextImage())
-            {
-                // Swapchain not ready (e.g., window minimized)
-                return m_backBuffers.empty() ? nullptr : m_backBuffers[0].Get();
-            }
-        }
-        if (m_currentImageIndex >= m_backBuffers.size())
+        if (!AcquireNextImage() || m_currentImageIndex >= m_backBuffers.size())
         {
             return nullptr;
         }
@@ -500,15 +552,7 @@ namespace RVX
 
     RHITextureView* VulkanSwapChain::GetCurrentBackBufferView()
     {
-        if (!m_hasAcquiredImage)
-        {
-            if (!AcquireNextImage())
-            {
-                // Swapchain not ready (e.g., window minimized)
-                return m_backBufferViews.empty() ? nullptr : m_backBufferViews[0].Get();
-            }
-        }
-        if (m_currentImageIndex >= m_backBufferViews.size())
+        if (!AcquireNextImage() || m_currentImageIndex >= m_backBufferViews.size())
         {
             return nullptr;
         }

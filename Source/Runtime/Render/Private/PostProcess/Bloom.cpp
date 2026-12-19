@@ -6,25 +6,17 @@
 #include "Render/PostProcess/Bloom.h"
 #include "Core/Log.h"
 #include "Render/Graph/ResourceViewCache.h"
-#include "Render/PipelineCache.h"
+#include "Render/Pipelines/ToneBloomPipelines.h"
 
 #include <algorithm>
 #include <array>
-#include <cstring>
 
 namespace RVX
 {
 
 namespace
 {
-    constexpr uint64 RVX_POST_PROCESS_CONSTANT_BUFFER_ALIGNMENT = 256;
     constexpr uint32 RVX_BLOOM_PYRAMID_LEVEL_COUNT = 3;
-
-    uint64 AlignPostProcessConstantBufferSize(uint64 size)
-    {
-        return (size + RVX_POST_PROCESS_CONSTANT_BUFFER_ALIGNMENT - 1) &
-               ~(RVX_POST_PROCESS_CONSTANT_BUFFER_ALIGNMENT - 1);
-    }
 
     struct BloomGPUConstants
     {
@@ -53,19 +45,20 @@ void BloomPass::Configure(const PostProcessSettings& settings)
     m_radius = settings.bloomRadius;
 }
 
-void BloomPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
+void BloomPass::SetResources(
+    IRHIDevice* device, IToneBloomPipelineProvider* pipelines,
+    ResourceViewCache* viewCache)
 {
-    m_pipelineCache = pipelineCache;
+    m_pipelines = pipelines;
     m_viewCache = viewCache;
 
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
     if (device != m_resourceDevice)
     {
         m_sampler.Reset();
         m_resourceDevice = device;
     }
 
-    if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+    if (!m_pipelines || !m_pipelines->IsReady())
     {
         MarkUnsupported("Bloom requires an initialized PipelineCache");
         return;
@@ -77,9 +70,7 @@ void BloomPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* vi
         return;
     }
 
-    if (!m_pipelineCache->GetBloomPipeline() ||
-        !m_pipelineCache->GetBloomLayout() ||
-        !m_pipelineCache->GetBloomSetLayout())
+    if (!m_pipelines->GetDefault(ToneBloomEffect::Bloom).IsComplete())
     {
         MarkUnsupported("Bloom fullscreen pipeline resources are not available");
         return;
@@ -293,19 +284,19 @@ void BloomPass::AddFullscreenPass(RenderGraph& graph,
         },
         [this](const BloomData& data, RenderGraphPassContext& context)
         {
-            if (!m_pipelineCache)
+            if (!m_pipelines)
             {
                 RVX_CORE_WARN("Bloom: missing resources during execution");
                 context.MarkExecutionFailed("Bloom requires an initialized PipelineCache");
                 return;
             }
 
-            RHIPipeline* pipeline =
-                m_pipelineCache->GetBloomPipeline(data.outputFormat);
-            RHIDescriptorSetLayout* setLayout =
-                m_pipelineCache->GetBloomSetLayout();
-            IRHIDevice* device = m_pipelineCache->GetDevice();
-            if (!pipeline || !setLayout || !device)
+            const ToneBloomPipelineBinding binding =
+                m_pipelines->Acquire(ToneBloomEffect::Bloom, data.outputFormat);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* const device = m_pipelines && m_pipelines->IsReady() ? m_resourceDevice : nullptr;
+            if (!binding.IsComplete() || !device)
             {
                 RVX_CORE_WARN("Bloom: fullscreen pipeline resources are unavailable");
                 context.MarkExecutionFailed(
@@ -339,37 +330,19 @@ void BloomPass::AddFullscreenPass(RenderGraph& graph,
                 return;
             }
 
-            // Every recorded draw needs immutable constants until its GPU submission
-            // completes. Reusing one mapped buffer here lets later Bloom passes overwrite
-            // constants that earlier command-list entries still reference.
-            RHIBufferRef passConstants = CreatePassConstants(inputTexture->GetWidth(),
-                                                             inputTexture->GetHeight(),
-                                                             data.threshold,
-                                                             data.intensity,
-                                                             data.radius,
-                                                             data.softKnee,
-                                                             data.mode);
+            // Each pyramid level binds its own immutable range on the graph's page.
+            const RGConstantRange passConstants = CreatePassConstants(
+                context, inputTexture->GetWidth(), inputTexture->GetHeight(),
+                data.threshold, data.intensity, data.radius, data.softKnee, data.mode);
             if (!passConstants)
             {
                 context.MarkExecutionFailed("Bloom failed to allocate immutable pass constants");
                 return;
             }
-            if (!context.RetainSubmissionResource(
-                    Ref<RefCounted>(passConstants)))
-            {
-                RVX_CORE_WARN("Bloom: submission ownership rejected pass constants");
-                context.MarkExecutionFailed(
-                    "Bloom submission ownership rejected pass constants");
-                return;
-            }
-
             RHIDescriptorSetDesc descriptorDesc;
             descriptorDesc.layout = setLayout;
             descriptorDesc.debugName = "BloomDescriptorSet";
-            descriptorDesc.BindBuffer(0,
-                                      passConstants.Get(),
-                                      0,
-                                      AlignPostProcessConstantBufferSize(sizeof(BloomGPUConstants)));
+            descriptorDesc.BindBuffer(0, passConstants.buffer, passConstants.offset, passConstants.size);
             descriptorDesc.BindTexture(1, inputView);
             descriptorDesc.BindSampler(2, m_sampler.Get());
             descriptorDesc.BindTexture(3, inputView);
@@ -399,6 +372,11 @@ void BloomPass::AddFullscreenPass(RenderGraph& graph,
             renderPassDesc.SetRenderArea(0, 0, outputTexture->GetWidth(), outputTexture->GetHeight());
 
             RHICommandContext& ctx = context.Commands();
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("Bloom submission ownership rejected pipeline resources");
+                return;
+            }
             ctx.BeginRenderPass(renderPassDesc);
             ctx.SetPipeline(pipeline);
             ctx.SetDescriptorSet(0, descriptorSet.Get());
@@ -510,19 +488,19 @@ void BloomPass::AddCompositePyramidPass(
         [this](const BloomCompositeData& data,
                RenderGraphPassContext& context)
         {
-            if (m_pipelineCache == nullptr)
+            if (m_pipelines == nullptr)
             {
                 context.MarkExecutionFailed(
                     "Bloom requires an initialized PipelineCache");
                 return;
             }
 
-            RHIPipeline* const pipeline =
-                m_pipelineCache->GetBloomPipeline(data.outputFormat);
-            RHIDescriptorSetLayout* const setLayout =
-                m_pipelineCache->GetBloomSetLayout();
-            IRHIDevice* const device = m_pipelineCache->GetDevice();
-            if (pipeline == nullptr || setLayout == nullptr || device == nullptr)
+            const ToneBloomPipelineBinding binding =
+                m_pipelines->Acquire(ToneBloomEffect::Bloom, data.outputFormat);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* const device = m_pipelines && m_pipelines->IsReady() ? m_resourceDevice : nullptr;
+            if (!binding.IsComplete() || !device)
             {
                 context.MarkExecutionFailed(
                     "Bloom composite fullscreen pipeline resources are unavailable");
@@ -573,7 +551,8 @@ void BloomPass::AddCompositePyramidPass(
                 return;
             }
 
-            RHIBufferRef passConstants = CreatePassConstants(
+            const RGConstantRange passConstants = CreatePassConstants(
+                context,
                 sourceTexture->GetWidth(),
                 sourceTexture->GetHeight(),
                 0.0f,
@@ -581,9 +560,7 @@ void BloomPass::AddCompositePyramidPass(
                 m_radius,
                 m_softKnee,
                 PassMode::CompositePyramid);
-            if (!passConstants ||
-                !context.RetainSubmissionResource(
-                    Ref<RefCounted>(passConstants)))
+            if (!passConstants)
             {
                 context.MarkExecutionFailed(
                     "Bloom composite failed to retain immutable pass constants");
@@ -593,11 +570,7 @@ void BloomPass::AddCompositePyramidPass(
             RHIDescriptorSetDesc descriptorDesc;
             descriptorDesc.layout = setLayout;
             descriptorDesc.debugName = "BloomCompositePyramidDescriptorSet";
-            descriptorDesc.BindBuffer(
-                0,
-                passConstants.Get(),
-                0,
-                AlignPostProcessConstantBufferSize(sizeof(BloomGPUConstants)));
+            descriptorDesc.BindBuffer(0, passConstants.buffer, passConstants.offset, passConstants.size);
             descriptorDesc.BindTexture(1, sourceView);
             descriptorDesc.BindSampler(2, m_sampler.Get());
             descriptorDesc.BindTexture(3, pyramidViews[0]);
@@ -623,6 +596,11 @@ void BloomPass::AddCompositePyramidPass(
                 0, 0, outputTexture->GetWidth(), outputTexture->GetHeight());
 
             RHICommandContext& commandContext = context.Commands();
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("Bloom submission ownership rejected pipeline resources");
+                return;
+            }
             commandContext.BeginRenderPass(renderPassDesc);
             commandContext.SetPipeline(pipeline);
             commandContext.SetDescriptorSet(0, descriptorSet.Get());
@@ -647,7 +625,7 @@ void BloomPass::AddCompositePyramidPass(
 
 bool BloomPass::EnsureRuntimeResources()
 {
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines && m_pipelines->IsReady() ? m_resourceDevice : nullptr;
     if (!device)
     {
         MarkUnsupported("Bloom requires an RHI device");
@@ -669,30 +647,18 @@ bool BloomPass::EnsureRuntimeResources()
     return true;
 }
 
-RHIBufferRef BloomPass::CreatePassConstants(uint32 width,
-                                            uint32 height,
-                                            float threshold,
-                                            float intensity,
-                                            float radius,
-                                            float softKnee,
-                                            PassMode mode) const
+RGConstantRange BloomPass::CreatePassConstants(const RenderGraphPassContext& context,
+                                               uint32 width,
+                                               uint32 height,
+                                               float threshold,
+                                               float intensity,
+                                               float radius,
+                                               float softKnee,
+                                               PassMode mode) const
 {
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines && m_pipelines->IsReady() ? m_resourceDevice : nullptr;
     if (!device)
     {
-        return {};
-    }
-
-    RHIBufferDesc bufferDesc;
-    bufferDesc.size = AlignPostProcessConstantBufferSize(sizeof(BloomGPUConstants));
-    bufferDesc.usage = RHIBufferUsage::Constant;
-    bufferDesc.memoryType = RHIMemoryType::Upload;
-    bufferDesc.debugName = "BloomPassConstants";
-
-    RHIBufferRef constantBuffer = device->CreateBuffer(bufferDesc);
-    if (!constantBuffer)
-    {
-        RVX_CORE_WARN("Bloom: pass constant buffer creation failed");
         return {};
     }
 
@@ -710,16 +676,7 @@ RHIBufferRef BloomPass::CreatePassConstants(uint32 width,
     constants.invTextureSize[1] = 1.0f / safeHeight;
     constants.mode = static_cast<float>(static_cast<uint32>(mode));
 
-    void* mapped = constantBuffer->Map();
-    if (!mapped)
-    {
-        RVX_CORE_WARN("Bloom: failed to map pass constants buffer");
-        return {};
-    }
-
-    std::memcpy(mapped, &constants, sizeof(constants));
-    constantBuffer->Unmap();
-    return constantBuffer;
+    return context.UploadConstants(*device, &constants, sizeof(constants), "BloomPassConstants");
 }
 
 } // namespace RVX

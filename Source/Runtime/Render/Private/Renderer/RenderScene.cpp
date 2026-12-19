@@ -6,6 +6,7 @@
 #include "Render/Renderer/RenderScene.h"
 
 #include "Core/Math/Frustum.h"
+#include "Diagnostics/RenderMutationCounter.h"
 #include "Render/Renderer/RenderSceneDatabase.h"
 #include "Resources/RenderResourceRegistry.h"
 
@@ -22,18 +23,6 @@ namespace
     constexpr uint32 PRIMITIVE_CASTS_SHADOW = 1U << 1U;
     constexpr uint32 PRIMITIVE_RECEIVES_SHADOW = 1U << 2U;
     constexpr uint32 PRIMITIVE_MATERIAL_MODE_SHIFT = 8U;
-
-    void SaturatingAdd(uint64& total, uint64 value, bool& saturated) noexcept
-    {
-        const uint64 maximum = std::numeric_limits<uint64>::max();
-        if (saturated || value > maximum - total)
-        {
-            total = maximum;
-            saturated = true;
-            return;
-        }
-        total += value;
-    }
 
     RenderLight::Type ToRenderLightType(RenderLightType type)
     {
@@ -77,6 +66,55 @@ namespace
             return;
         for (RenderResourceHandle dependency : *dependencies)
             AddWatchedResourceClosure(watched, dependency, registry);
+    }
+
+    bool IsEnvironmentReady(const RenderEnvironmentSnapshot& environment,
+                            const RenderResourceRegistry& registry)
+    {
+        if (!environment.irradianceTexture.IsValid() ||
+            !environment.prefilteredTexture.IsValid() ||
+            !environment.brdfLutTexture.IsValid() ||
+            !registry.IsGPUReadyExact(environment.irradianceTexture) ||
+            !registry.IsGPUReadyExact(environment.prefilteredTexture) ||
+            !registry.IsGPUReadyExact(environment.brdfLutTexture))
+            return false;
+
+        if (!environment.localIrradianceTexture.IsValid())
+            return true;
+
+        const RHITexture* local = registry.ResolveTextureObject(
+            environment.localIrradianceTexture);
+        return local && local->GetDimension() == RHITextureDimension::Texture2D &&
+               local->GetFormat() == RHIFormat::RGBA16_FLOAT &&
+               HasFlag(local->GetUsage(), RHITextureUsage::ShaderResource) &&
+               local->GetMipLevels() == 1 &&
+               local->GetArraySize() == 1 && local->GetDepth() == 1 &&
+               local->GetSampleCount() == RHISampleCount::Count1;
+    }
+
+    void ResolveEnvironment(RenderEnvironmentSnapshot& environment,
+                            const RenderResourceRegistry& registry,
+                            std::unordered_map<RenderResourceHandle,
+                                               uint64,
+                                               RenderResourceHandleHash>& watched,
+                            std::vector<RenderResourceHandle>& references)
+    {
+        AddWatchedResourceClosure(watched, environment.irradianceTexture, registry);
+        AddWatchedResourceClosure(watched, environment.prefilteredTexture, registry);
+        AddWatchedResourceClosure(watched, environment.brdfLutTexture, registry);
+        AddWatchedResourceClosure(watched, environment.localIrradianceTexture, registry);
+        if (!IsEnvironmentReady(environment, registry))
+        {
+            environment.irradianceTexture = {};
+            environment.prefilteredTexture = {};
+            environment.brdfLutTexture = {};
+            environment.localIrradianceTexture = {};
+            return;
+        }
+        AddUniqueHandle(references, environment.irradianceTexture);
+        AddUniqueHandle(references, environment.prefilteredTexture);
+        AddUniqueHandle(references, environment.brdfLutTexture);
+        AddUniqueHandle(references, environment.localIrradianceTexture);
     }
 
     bool AreWatchedResourcesCurrent(
@@ -477,11 +515,70 @@ namespace
     }
 } // namespace
 
+RenderScene::ObjectTableOwner::ObjectTableOwner(const ObjectTableOwner& other)
+    : m_data(other.m_data ? std::make_shared<ObjectTable>(*other.m_data) : nullptr)
+{
+    if (m_data && other.m_exposed)
+    {
+        // A compatibility caller may have edited entity IDs or batch counts.
+        // Recreate the old AddObject projection without rewriting primitiveData.
+        m_data->indices.clear();
+        m_data->drawCount = 0;
+        for (size_t i = 0; i < m_data->objects.size(); ++i)
+        {
+            const auto& object = m_data->objects[i];
+            m_data->indices.insert_or_assign(object.entityId, static_cast<uint32>(i));
+            m_data->drawCount += static_cast<uint32>(object.meshBatches.size());
+        }
+    }
+}
+
+RenderScene::ObjectTableOwner& RenderScene::ObjectTableOwner::operator=(
+    const ObjectTableOwner& other)
+{
+    if (this != &other)
+        *this = ObjectTableOwner(other);
+    return *this;
+}
+
+RenderScene::ObjectTable& RenderScene::ObjectTableOwner::Write()
+{
+    if (!m_data)
+        m_data = std::make_shared<ObjectTable>();
+    else if (m_data.use_count() != 1)
+        m_data = std::make_shared<ObjectTable>(*m_data);
+    return *m_data;
+}
+
+RenderObject& RenderScene::ObjectTableOwner::Expose(size_t index)
+{
+    auto& object = Write().objects[index];
+    // The caller can retain this reference and mutate it after publication.
+    // Never share this backing store again, even if no pass currently owns it.
+    m_exposed = true;
+    return object;
+}
+
+RenderScene::ObjectTableOwner RenderScene::ObjectTableOwner::Freeze() const
+{
+    if (m_exposed)
+        return ObjectTableOwner(*this);
+    ObjectTableOwner frozen;
+    frozen.m_data = m_data;
+    return frozen;
+}
+
+RenderScene RenderScene::CaptureDrawObjects() const
+{
+    RenderScene snapshot;
+    snapshot.m_objectTable = m_objectTable.Freeze();
+    return snapshot;
+}
+
 void RenderScene::Clear()
 {
-    m_objects.clear();
+    m_objectTable = {};
     m_lights.clear();
-    m_objectIndices.clear();
     m_lightIndices.clear();
     m_acceptedHeader = {};
     m_viewFamily = {};
@@ -505,7 +602,6 @@ void RenderScene::Clear()
     m_appliedSceneRevision = 0;
     m_sourceSceneDatabaseId = 0;
     m_observedResourceContentRevision = 0;
-    m_drawCount = 0;
     m_gpuSceneChangedObjectIds.clear();
     m_gpuSceneRemovedObjectIds.clear();
     m_pendingRenderedObjectIds.clear();
@@ -569,6 +665,14 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
             m_watchedResourceRevisions,
             registry,
             contentOnlyTextureRefreshes);
+        // A completed upload or a new texture layout can change whether the
+        // entire environment is usable even when the scene revision is static.
+        const auto& environment = scene.GetEnvironment();
+        if (watchedResourcesCurrent && environment &&
+            environment->localIrradianceTexture.IsValid() &&
+            IsEnvironmentReady(*environment, registry) !=
+                m_environment.localIrradianceTexture.IsValid())
+            watchedResourcesCurrent = false;
     }
     const bool sameSceneDatabase =
         scene.GetInstanceId() == m_sourceSceneDatabaseId;
@@ -595,12 +699,13 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         m_gpuSceneChangedObjectIds.clear();
         m_gpuSceneRemovedObjectIds.clear();
         m_fullGPUSceneMutation = false;
+        auto& table = m_objectTable.Write();
         for (uint64 objectId : m_temporalSettleObjectIds)
         {
-            const auto found = m_objectIndices.find(objectId);
-            if (found == m_objectIndices.end())
+            const auto found = table.indices.find(objectId);
+            if (found == table.indices.end())
                 continue;
-            RenderObject& object = m_objects[found->second];
+            RenderObject& object = table.objects[found->second];
             object.previousWorldMatrix = object.worldMatrix;
             object.previousWorldMatrixValid = 1;
             m_gpuSceneChangedObjectIds.push_back(objectId);
@@ -608,6 +713,7 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         m_temporalSettleObjectIds.clear();
         m_requiresTemporalSettle = false;
         m_acceptedHeader = frameHeader;
+        m_features.AdvanceNatureFrameSequence(frameHeader.sequence);
         m_viewFamily = frame.GetViewFamily();
         m_view = frame.GetView();
         m_settings = frame.GetSettings();
@@ -641,6 +747,7 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         watchedResourcesCurrent)
     {
         m_acceptedHeader = frameHeader;
+        m_features.AdvanceNatureFrameSequence(frameHeader.sequence);
         m_viewFamily = frame.GetViewFamily();
         m_view = frame.GetView();
         m_settings = frame.GetSettings();
@@ -706,9 +813,15 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
     features.particles.items = CopySortedSceneValues(scene.GetParticles());
     features.water.items = CopySortedSceneValues(scene.GetWater());
     features.terrain.items = CopySortedSceneValues(scene.GetTerrain());
+    features.landscape = CopySortedSceneValues(scene.GetLandscape());
+    features.vegetation = CopySortedSceneValues(scene.GetVegetation());
+    features.rivers = CopySortedSceneValues(scene.GetRiver());
     features.metadata.providerCount = features.particles.items.size() +
                                       features.water.items.size() +
-                                      features.terrain.items.size();
+                                      features.terrain.items.size() +
+                                      features.landscape.size() +
+                                      features.vegetation.size() +
+                                      features.rivers.size();
     features.MarkComplete();
 
     return ApplyFrameState(
@@ -1055,37 +1168,10 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     AddUniqueHandle(candidateSkyReferences, sky.skyTexture);
 
     RenderEnvironmentSnapshot environment = inputEnvironment;
-    AddWatchedResourceClosure(candidateWatchedResources,
-                              environment.irradianceTexture,
-                              registry);
-    AddWatchedResourceClosure(candidateWatchedResources,
-                              environment.prefilteredTexture,
-                              registry);
-    AddWatchedResourceClosure(candidateWatchedResources,
-                              environment.brdfLutTexture,
-                              registry);
-    const bool environmentReady =
-        environment.irradianceTexture.IsValid() &&
-        environment.prefilteredTexture.IsValid() &&
-        environment.brdfLutTexture.IsValid() &&
-        registry.IsGPUReadyExact(environment.irradianceTexture) &&
-        registry.IsGPUReadyExact(environment.prefilteredTexture) &&
-        registry.IsGPUReadyExact(environment.brdfLutTexture);
-    if (!environmentReady)
-    {
-        environment.irradianceTexture = {};
-        environment.prefilteredTexture = {};
-        environment.brdfLutTexture = {};
-    }
-    AddUniqueHandle(candidateReferences, environment.irradianceTexture);
-    AddUniqueHandle(candidateReferences, environment.prefilteredTexture);
-    AddUniqueHandle(candidateReferences, environment.brdfLutTexture);
-    AddUniqueHandle(candidateEnvironmentReferences,
-                    environment.irradianceTexture);
-    AddUniqueHandle(candidateEnvironmentReferences,
-                    environment.prefilteredTexture);
-    AddUniqueHandle(candidateEnvironmentReferences,
-                    environment.brdfLutTexture);
+    ResolveEnvironment(environment, registry, candidateWatchedResources,
+                       candidateEnvironmentReferences);
+    for (RenderResourceHandle handle : candidateEnvironmentReferences)
+        AddUniqueHandle(candidateReferences, handle);
 
     // Every validation path above must succeed before the retained cache changes.
     // The cache owns only static packet templates; the draw-list path rebinds
@@ -1106,7 +1192,8 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     }
     m_drawPacketCache.EndAcceptedPublication();
 
-    m_objects.swap(candidateObjects);
+    m_objectTable = {};
+    m_objectTable.Write().objects.swap(candidateObjects);
     m_lights.swap(candidateLights);
     m_referencedResources.swap(candidateReferences);
     m_skyReferences.swap(candidateSkyReferences);
@@ -1124,8 +1211,8 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     m_hasAcceptedFrame = true;
     m_temporalHistoryReset = resetHistory;
     m_requiresTemporalSettle = std::any_of(
-        m_objects.begin(),
-        m_objects.end(),
+        GetObjects().begin(),
+        GetObjects().end(),
         [](const RenderObject& object)
         {
             return object.previousWorldMatrixValid == 0 ||
@@ -1144,13 +1231,13 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     m_sourceSceneDatabaseId = retainedScene.GetInstanceId();
     m_observedResourceContentRevision = registry.GetContentRevision();
     ++m_retainedStats.fullRebuildCount;
-    SaturatingAdd(m_mutationTotals.fullRebuildCount, 1, m_mutationTotalsSaturated);
-    SaturatingAdd(m_mutationTotals.rebuiltObjectCount,
-                  static_cast<uint64>(m_objects.size()),
+    AccumulateRenderCounter(m_mutationTotals.fullRebuildCount, 1, m_mutationTotalsSaturated);
+    AccumulateRenderCounter(m_mutationTotals.rebuiltObjectCount,
+                  static_cast<uint64>(GetObjectCount()),
                   m_mutationTotalsSaturated);
     m_retainedStats.appliedSceneRevision = m_appliedSceneRevision;
     m_retainedStats.lastRebuiltObjectCount =
-        static_cast<uint32>(m_objects.size());
+        static_cast<uint32>(GetObjectCount());
     m_retainedStats.lastRemovedObjectCount = 0;
     StagePresentedSceneReceipt(header,
                                retainedScene,
@@ -1215,8 +1302,9 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
             continue;
         }
         PrimitiveDataIndex primitiveData = 0;
-        const auto existing = m_objectIndices.find(objectId);
-        if (existing != m_objectIndices.end())
+        const auto& indices = m_objectTable.Read().indices;
+        const auto existing = indices.find(objectId);
+        if (existing != indices.end())
             primitiveData = existing->second;
 
         ObjectCandidate candidate;
@@ -1261,7 +1349,8 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
 
     std::optional<RenderFeatureSnapshot> changedFeatures;
     if (!changes.particles.empty() || !changes.water.empty() ||
-        !changes.terrain.empty())
+        !changes.terrain.empty() || !changes.landscape.empty() ||
+        !changes.vegetation.empty() || !changes.rivers.empty())
     {
         RenderFeatureSnapshot features;
         features.BeginBuild(header.sequence);
@@ -1270,9 +1359,15 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
         features.water.items = CopySortedSceneValues(retainedScene.GetWater());
         features.terrain.items =
             CopySortedSceneValues(retainedScene.GetTerrain());
+        features.landscape = CopySortedSceneValues(retainedScene.GetLandscape());
+        features.vegetation = CopySortedSceneValues(retainedScene.GetVegetation());
+        features.rivers = CopySortedSceneValues(retainedScene.GetRiver());
         features.metadata.providerCount = features.particles.items.size() +
                                           features.water.items.size() +
-                                          features.terrain.items.size();
+                                          features.terrain.items.size() +
+                                          features.landscape.size() +
+                                          features.vegetation.size() +
+                                          features.rivers.size();
         features.MarkComplete();
         changedFeatures = std::move(features);
     }
@@ -1301,34 +1396,8 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
     {
         RenderEnvironmentSnapshot environment = retainedScene.GetEnvironment()
             .value_or(RenderEnvironmentSnapshot{});
-        AddWatchedResourceClosure(changedWatchedResources,
-                                  environment.irradianceTexture,
-                                  registry);
-        AddWatchedResourceClosure(changedWatchedResources,
-                                  environment.prefilteredTexture,
-                                  registry);
-        AddWatchedResourceClosure(changedWatchedResources,
-                                  environment.brdfLutTexture,
-                                  registry);
-        const bool environmentReady =
-            environment.irradianceTexture.IsValid() &&
-            environment.prefilteredTexture.IsValid() &&
-            environment.brdfLutTexture.IsValid() &&
-            registry.IsGPUReadyExact(environment.irradianceTexture) &&
-            registry.IsGPUReadyExact(environment.prefilteredTexture) &&
-            registry.IsGPUReadyExact(environment.brdfLutTexture);
-        if (!environmentReady)
-        {
-            environment.irradianceTexture = {};
-            environment.prefilteredTexture = {};
-            environment.brdfLutTexture = {};
-        }
-        AddUniqueHandle(changedEnvironmentReferences,
-                        environment.irradianceTexture);
-        AddUniqueHandle(changedEnvironmentReferences,
-                        environment.prefilteredTexture);
-        AddUniqueHandle(changedEnvironmentReferences,
-                        environment.brdfLutTexture);
+        ResolveEnvironment(environment, registry, changedWatchedResources,
+                           changedEnvironmentReferences);
         changedEnvironment = std::move(environment);
     }
 
@@ -1342,8 +1411,9 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
 
     for (uint64 objectId : removedObjectIds)
     {
-        const auto existing = m_objectIndices.find(objectId);
-        if (existing == m_objectIndices.end())
+        const auto& indices = m_objectTable.Read().indices;
+        const auto existing = indices.find(objectId);
+        if (existing == indices.end())
             continue;
         RemoveObjectAt(existing->second);
         m_lastRenderedObjectTransforms.erase(objectId);
@@ -1354,26 +1424,27 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
 
     for (ObjectCandidate& candidate : objectCandidates)
     {
-        const auto existing = m_objectIndices.find(candidate.objectId);
+        auto& table = m_objectTable.Write();
+        const auto existing = table.indices.find(candidate.objectId);
         uint32 index = 0;
         uint32 previousBatchCount = 0;
-        if (existing != m_objectIndices.end())
+        if (existing != table.indices.end())
         {
             index = existing->second;
             previousBatchCount = static_cast<uint32>(
-                m_objects[index].meshBatches.size());
-            m_drawCount -= previousBatchCount;
-            RemoveReferences(m_objects[index].referencedResources);
-            m_objects[index] = std::move(candidate.object);
+                table.objects[index].meshBatches.size());
+            table.drawCount -= previousBatchCount;
+            RemoveReferences(table.objects[index].referencedResources);
+            table.objects[index] = std::move(candidate.object);
         }
         else
         {
-            index = static_cast<uint32>(m_objects.size());
-            m_objects.push_back(std::move(candidate.object));
-            m_objectIndices.insert_or_assign(candidate.objectId, index);
+            index = static_cast<uint32>(table.objects.size());
+            table.objects.push_back(std::move(candidate.object));
+            table.indices.insert_or_assign(candidate.objectId, index);
         }
-        RenderObject& object = m_objects[index];
-        m_drawCount += static_cast<uint32>(object.meshBatches.size());
+        RenderObject& object = table.objects[index];
+        table.drawCount += static_cast<uint32>(object.meshBatches.size());
         for (MeshBatch& batch : object.meshBatches)
             batch.primitiveData = index;
         AddReferences(object.referencedResources);
@@ -1430,6 +1501,8 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
 
     if (changedFeatures.has_value())
         m_features = std::move(*changedFeatures);
+    else
+        m_features.AdvanceNatureFrameSequence(header.sequence);
     if (changedSky.has_value())
     {
         RemoveReferences(m_skyReferences);
@@ -1459,13 +1532,13 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
     m_sourceSceneDatabaseId = retainedScene.GetInstanceId();
     m_observedResourceContentRevision = registry.GetContentRevision();
     ++m_retainedStats.incrementalUpdateCount;
-    SaturatingAdd(m_mutationTotals.incrementalCommitCount,
+    AccumulateRenderCounter(m_mutationTotals.incrementalCommitCount,
                   1,
                   m_mutationTotalsSaturated);
-    SaturatingAdd(m_mutationTotals.rebuiltObjectCount,
+    AccumulateRenderCounter(m_mutationTotals.rebuiltObjectCount,
                   static_cast<uint64>(objectCandidates.size()),
                   m_mutationTotalsSaturated);
-    SaturatingAdd(m_mutationTotals.removedObjectCount,
+    AccumulateRenderCounter(m_mutationTotals.removedObjectCount,
                   static_cast<uint64>(m_gpuSceneRemovedObjectIds.size()),
                   m_mutationTotalsSaturated);
     m_retainedStats.appliedSceneRevision = m_appliedSceneRevision;
@@ -1584,17 +1657,25 @@ void RenderScene::ResolvePreviousSkinningPalette(
 void RenderScene::CommitAcceptedSkinningPaletteHistory()
 {
     const auto publishObject =
-        [this](RenderObject& object)
+        [this](size_t index)
         {
-            if (!object.HasValidSkinningPalette())
+            const auto& current = GetObject(index);
+            if (!current.HasValidSkinningPalette())
             {
-                m_lastRenderedSkinningPalettes.erase(object.entityId);
+                m_lastRenderedSkinningPalettes.erase(current.entityId);
+                const auto& previous = current.previousSkinningPalette;
+                if (current.previousSkinningMatrices.empty() && !current.previousSkinningPaletteValid &&
+                    !previous.providerComponentId && !previous.sourceModelResourceId &&
+                    !previous.poseSequence && !previous.paletteHash && !previous.paletteCount)
+                    return;
+                auto& object = m_objectTable.Write().objects[index];
                 object.previousSkinningMatrices.clear();
                 object.previousSkinningPalette = {};
                 object.previousSkinningPaletteValid = 0;
                 return;
             }
 
+            auto& object = m_objectTable.Write().objects[index];
             RenderedSkinningPalette palette;
             palette.matrices = object.skinningMatrices;
             palette.metadata = object.skinningPalette;
@@ -1612,9 +1693,9 @@ void RenderScene::CommitAcceptedSkinningPaletteHistory()
     if (m_fullRenderedObjectRefresh)
     {
         m_lastRenderedSkinningPalettes.clear();
-        m_lastRenderedSkinningPalettes.reserve(m_objects.size());
-        for (RenderObject& object : m_objects)
-            publishObject(object);
+        m_lastRenderedSkinningPalettes.reserve(GetObjectCount());
+        for (size_t i = 0; i < GetObjectCount(); ++i)
+            publishObject(i);
         return;
     }
 
@@ -1622,29 +1703,31 @@ void RenderScene::CommitAcceptedSkinningPaletteHistory()
         m_lastRenderedSkinningPalettes.erase(objectId);
     for (uint64 objectId : m_pendingRenderedObjectIds)
     {
-        const auto object = m_objectIndices.find(objectId);
-        if (object != m_objectIndices.end() && object->second < m_objects.size())
-            publishObject(m_objects[object->second]);
+        const auto& indices = m_objectTable.Read().indices;
+        const auto object = indices.find(objectId);
+        if (object != indices.end() && object->second < GetObjectCount())
+            publishObject(object->second);
     }
 }
 
 void RenderScene::RebuildRetainedIndicesAndReferences()
 {
-    m_objectIndices.clear();
+    auto& table = m_objectTable.Write();
+    table.indices.clear();
     m_lightIndices.clear();
     m_referencedResources.clear();
     m_referenceCounts.clear();
     m_referenceIndices.clear();
-    m_drawCount = 0;
+    table.drawCount = 0;
 
-    m_objectIndices.reserve(m_objects.size());
-    for (uint32 index = 0; index < static_cast<uint32>(m_objects.size()); ++index)
+    table.indices.reserve(table.objects.size());
+    for (uint32 index = 0; index < static_cast<uint32>(table.objects.size()); ++index)
     {
-        RenderObject& object = m_objects[index];
-        m_objectIndices.insert_or_assign(object.entityId, index);
+        RenderObject& object = table.objects[index];
+        table.indices.insert_or_assign(object.entityId, index);
         for (MeshBatch& batch : object.meshBatches)
             batch.primitiveData = index;
-        m_drawCount += static_cast<uint32>(object.meshBatches.size());
+        table.drawCount += static_cast<uint32>(object.meshBatches.size());
         AddReferences(object.referencedResources);
     }
 
@@ -1712,26 +1795,27 @@ void RenderScene::RemoveReferences(
 
 void RenderScene::RemoveObjectAt(uint32 index)
 {
-    if (index >= m_objects.size())
+    if (index >= GetObjectCount())
         return;
-    RenderObject& removed = m_objects[index];
+    auto& table = m_objectTable.Write();
+    RenderObject& removed = table.objects[index];
     const uint64 removedId = removed.entityId;
     RemoveReferences(removed.referencedResources);
-    m_drawCount -= static_cast<uint32>(removed.meshBatches.size());
+    table.drawCount -= static_cast<uint32>(removed.meshBatches.size());
     for (const MeshBatch& batch : removed.meshBatches)
         static_cast<void>(m_drawPacketCache.Remove(batch.objectId,
                                                    batch.submeshIndex));
-    m_objectIndices.erase(removedId);
+    table.indices.erase(removedId);
 
-    const uint32 last = static_cast<uint32>(m_objects.size() - 1U);
+    const uint32 last = static_cast<uint32>(table.objects.size() - 1U);
     if (index != last)
     {
-        m_objects[index] = std::move(m_objects[last]);
-        m_objectIndices.insert_or_assign(m_objects[index].entityId, index);
-        for (MeshBatch& batch : m_objects[index].meshBatches)
+        table.objects[index] = std::move(table.objects[last]);
+        table.indices.insert_or_assign(table.objects[index].entityId, index);
+        for (MeshBatch& batch : table.objects[index].meshBatches)
             batch.primitiveData = index;
     }
-    m_objects.pop_back();
+    table.objects.pop_back();
 }
 
 void RenderScene::RemoveLightAt(uint32 index)
@@ -1752,9 +1836,10 @@ void RenderScene::RemoveLightAt(uint32 index)
 
 const RenderObject* RenderScene::FindObject(uint64 objectId) const noexcept
 {
-    const auto found = m_objectIndices.find(objectId);
-    return found != m_objectIndices.end() && found->second < m_objects.size()
-        ? &m_objects[found->second]
+    const auto& table = m_objectTable.Read();
+    const auto found = table.indices.find(objectId);
+    return found != table.indices.end() && found->second < table.objects.size()
+        ? &table.objects[found->second]
         : nullptr;
 }
 
@@ -1776,8 +1861,8 @@ void RenderScene::MarkAcceptedFrameRendered()
     if (m_fullRenderedObjectRefresh)
     {
         m_lastRenderedObjectTransforms.clear();
-        m_lastRenderedObjectTransforms.reserve(m_objects.size());
-        for (const RenderObject& object : m_objects)
+        m_lastRenderedObjectTransforms.reserve(GetObjectCount());
+        for (const RenderObject& object : GetObjects())
         {
             m_lastRenderedObjectTransforms.insert_or_assign(
                 object.entityId, RenderObjectMotionHistory::Capture(object));
@@ -1838,13 +1923,13 @@ void RenderScene::CullAgainstView(
     std::vector<uint32>& outVisibleIndices) const
 {
     outVisibleIndices.clear();
-    outVisibleIndices.reserve(m_objects.size());
+    outVisibleIndices.reserve(GetObjectCount());
     Frustum frustum;
     frustum.ExtractFromMatrix(view.viewProjectionMatrix);
-    for (uint32 index = 0; index < static_cast<uint32>(m_objects.size());
+    for (uint32 index = 0; index < static_cast<uint32>(GetObjectCount());
          ++index)
     {
-        const RenderObject& object = m_objects[index];
+        const RenderObject& object = GetObject(index);
         if (object.visible && object.drawable &&
             IsRenderLayerVisible(object.layerMask, view.cullingMask) &&
             frustum.IsVisible(object.bounds))
@@ -1858,13 +1943,44 @@ void RenderScene::SortVisibleObjects(
     std::vector<uint32>& visibleIndices,
     const Vec3& cameraPosition) const
 {
+    // Bound scratch space by visible count. Sparse or short lists are
+    // cheaper to compare directly than to initialize a scene-sized table.
+    const auto& objects = GetObjects();
+    if (visibleIndices.size() >= 64 && objects.size() <= visibleIndices.size() * 4)
+    {
+        struct SortKey
+        {
+            uint64 key = 0;
+            float32 distanceSquared = 0.0f;
+        };
+        std::vector<SortKey> keys(objects.size());
+        for (const uint32 index : visibleIndices)
+        {
+            const RenderObject& object = objects[index];
+            const Vec3 offset = object.bounds.GetCenter() - cameraPosition;
+            keys[index] = {object.sortKey, dot(offset, offset)};
+        }
+        // Keep sorting the original uint32 values. Sorting decorated rows
+        // can change the library's partitioning of equivalent elements.
+        std::sort(visibleIndices.begin(), visibleIndices.end(),
+                  [&keys](uint32 lhs, uint32 rhs)
+                  {
+                      const auto& left = keys[lhs];
+                      const auto& right = keys[rhs];
+                      if (left.key != right.key)
+                          return left.key < right.key;
+                      return left.distanceSquared < right.distanceSquared;
+                  });
+        return;
+    }
+
     std::sort(
         visibleIndices.begin(),
         visibleIndices.end(),
         [this, &cameraPosition](uint32 lhs, uint32 rhs)
         {
-            const RenderObject& left = m_objects[lhs];
-            const RenderObject& right = m_objects[rhs];
+            const RenderObject& left = GetObject(lhs);
+            const RenderObject& right = GetObject(rhs);
             if (left.sortKey != right.sortKey)
             {
                 return left.sortKey < right.sortKey;

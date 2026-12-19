@@ -56,7 +56,7 @@ namespace RVX
     };
 
     /**
-     * @brief Fixed GFX01 composition registry for Particle, Water, and Terrain.
+     * @brief Composition registry for builtin typed feature channels.
      *
      * This deliberately describes three compile-time payload types backed by
      * fixed Scene/Render storage. It is not a dynamic plug-in payload registry.

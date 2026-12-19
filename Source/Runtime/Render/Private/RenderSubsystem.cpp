@@ -5,9 +5,11 @@
 
 #include "Render/RenderSubsystem.h"
 #include "Context/RenderContextInternal.h"
+#include "Context/RenderFrameTimingHistory.h"
 #include "Core/Diagnostics/Trace.h"
 #include "Core/Hash/SHA256.h"
 #include "Core/Log.h"
+#include "Graph/RenderSetupRecorder.h"
 #include "Render/Context/RenderContext.h"
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/SceneRenderer.h"
@@ -16,10 +18,14 @@
 #include "Resources/RenderUploadProcessor.h"
 #include "Resources/RenderSubmissionTracker.h"
 #include "Runtime/DedicatedRenderExecutor.h"
+#include "Runtime/RenderThreadPlatform.h"
 #include "Runtime/RenderThreadRuntime.h"
 
+#include <algorithm>
 #include <chrono>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -47,7 +53,55 @@ namespace
             RenderResourceStatusTable& statusTable) override
         {
             m_startupTraceContext = config.startupTraceContext;
+            m_retainGpuFrameTimingSamples = config.retainGpuFrameTimingSamples;
+            m_captureGraphSetupTiming = config.captureGraphSetupTiming;
+            m_sampleFrameMemory = config.sampleFrameMemory;
             RenderRuntimeResult result;
+            m_workerObservation = config.workerObservation;
+            if (m_workerObservation != RenderWorkerObservation::Disabled)
+            {
+                const bool supportedMode =
+                    m_workerObservation == RenderWorkerObservation::DefaultPriority ||
+                    m_workerObservation == RenderWorkerObservation::NormalPriority ||
+                    m_workerObservation == RenderWorkerObservation::PerformanceClass;
+                if (!supportedMode || !m_captureGraphSetupTiming || !CaptureRenderWorkerSample().available)
+                {
+                    result.code = RenderRuntimeCode::InvalidConfiguration;
+                    result.message = "The requested render-worker observation is unavailable";
+                    return result;
+                }
+            }
+            // This consumer is created by the dedicated executor. Only this
+            // worker may change its own scheduling preference.
+            if (config.RequestsNormalWorkerPriority())
+            {
+                if (TryUseNormalRenderWorkerPriority())
+                {
+                    RVX_CORE_INFO("Render worker running at normal thread priority");
+                }
+                else if (m_workerObservation != RenderWorkerObservation::Disabled)
+                {
+                    result.code = RenderRuntimeCode::InvalidConfiguration;
+                    result.message = "The requested render-worker priority is unavailable";
+                    return result;
+                }
+                else
+                {
+                    RVX_CORE_WARN("Render worker could not confirm normal thread priority");
+                }
+            }
+            m_workerBudget.Reset(m_workerObservation == RenderWorkerObservation::Disabled
+                ? config.performanceCoreBudgetNanoseconds : 0);
+            if (m_workerObservation == RenderWorkerObservation::PerformanceClass)
+            {
+                if (!TryPreferPerformanceRenderCores())
+                {
+                    result.code = RenderRuntimeCode::InvalidConfiguration;
+                    result.message = "The requested performance-class CPU sets are unavailable";
+                    return result;
+                }
+                RVX_CORE_INFO("Render worker selected performance-class CPU sets");
+            }
             RHIBackendType backend = config.backendType;
             if (backend == RHIBackendType::Auto)
             {
@@ -129,7 +183,8 @@ namespace
                 config.executionBuildIdentity);
             m_sceneRenderer->Initialize(m_context.get(),
                                         &m_resourceRegistry,
-                                        &m_retirementQueue);
+                                        &m_retirementQueue,
+                                        config.graphicsOnlyForPassDiagnostics);
             if (!m_sceneRenderer->IsInitialized())
             {
                 m_sceneRenderer.reset();
@@ -258,7 +313,44 @@ namespace
                 return result;
             }
 
+            if (m_context->NeedsSwapChainRecreation())
+            {
+                if (!RecreateSwapChain())
+                {
+                    result = MakeDeviceRuntimeResult();
+                    if (result.code == RenderRuntimeCode::Running)
+                    {
+                        result.code = RenderRuntimeCode::OwnershipViolation;
+                        result.message =
+                            "Presentation surface recreation failed to retire the previous back buffers";
+                    }
+                    return result;
+                }
+                if (m_context->NeedsSwapChainRecreation())
+                {
+                    result.code = RenderRuntimeCode::SurfaceNotReady;
+                    result.message = "The native presentation surface is unavailable";
+                    return result;
+                }
+            }
+
+            bool lowerClassAtBothEnds = m_workerBudget.Enabled() && IsRenderWorkerOnLowerClass();
             const auto acceptedFrameStart = std::chrono::steady_clock::now();
+            std::shared_ptr<RenderSetupTiming> setup;
+            std::optional<RenderSetupRecorder> recorder;
+            if (m_captureGraphSetupTiming)
+            {
+                setup = std::make_shared<RenderSetupTiming>();
+                setup->sourceFrameSequence = packet.GetHeader().sequence;
+                setup->measurements.reserve(224);
+                setup->performanceClassSelected =
+                    m_workerObservation == RenderWorkerObservation::PerformanceClass;
+                setup->normalPriorityRequested = setup->performanceClassSelected ||
+                    m_workerObservation == RenderWorkerObservation::NormalPriority;
+                recorder.emplace(*setup, m_workerObservation == RenderWorkerObservation::Disabled
+                    ? nullptr : &CaptureRenderWorkerSample);
+                RenderSetupRecorder::ObserveWorker(RenderSetupWorkerPoint::Apply);
+            }
             const auto frameApplyStart = acceptedFrameStart;
             const RenderFrameApplyResult applyResult =
                 m_sceneRenderer->ApplyFrameV5(packet,
@@ -274,12 +366,19 @@ namespace
                     std::to_string(static_cast<uint32>(applyResult.code));
                 return result;
             }
+            std::chrono::steady_clock::time_point presentReturned{};
             result = PresentAcceptedFrame(
                 packet.GetHeader().sequence,
                 m_context->GetSurface().generation,
                 packet.GetCaptureRequest(),
-                phases);
-            if (result.code == RenderRuntimeCode::Running)
+                phases,
+                presentReturned,
+                lowerClassAtBothEnds);
+            if (recorder)
+                RenderSetupRecorder::ObserveWorker(RenderSetupWorkerPoint::End);
+            recorder.reset();
+            if (result.code == RenderRuntimeCode::Running &&
+                !result.submissionNotPresented)
             {
                 phases.acceptedFrameTotal =
                     ElapsedNanoseconds(acceptedFrameStart);
@@ -288,8 +387,48 @@ namespace
                 timing.requiredSceneRevision =
                     packet.GetHeader().requiredSceneRevision;
                 timing.appliedSceneRevision = scene.GetRevision();
+                if (m_lastCpuFrameTiming.sourceFrameSequence != 0 &&
+                    timing.sourceFrameSequence - 1 == m_lastCpuFrameTiming.sourceFrameSequence &&
+                    result.surfaceGeneration == m_previousPresentSurfaceGeneration &&
+                    presentReturned > m_previousPresentReturned)
+                {
+                    timing.presentIntervalNanoseconds = static_cast<uint64>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            presentReturned - m_previousPresentReturned).count());
+                }
+                m_previousPresentReturned = presentReturned;
+                m_previousPresentSurfaceGeneration = result.surfaceGeneration;
+                if (m_workerBudget.Enabled())
+                {
+                    // Visibility is nested inside frameApply. Exclude surface
+                    // acquisition, queue submission, vertical sync and Present.
+                    const uint64 work = phases.frameApply + phases.renderPrepare + phases.policy +
+                        phases.graphBuild + phases.graphCompile + phases.graphRealizeRecord;
+                    if (m_workerBudget.Observe(work, timing.presentIntervalNanoseconds != 0,
+                                               lowerClassAtBothEnds))
+                    {
+                        const bool selected = TryPreferPerformanceRenderCores();
+                        RVX_CORE_INFO("Render worker exceeded its CPU budget on lower-class cores "
+                                      "for three consecutive frames at sequence {}. Performance CPU sets {}",
+                                      timing.sourceFrameSequence, selected ? "selected" : "unavailable");
+                    }
+                }
                 timing.phases = DiagnosticValue<RenderCpuFramePhaseDurations>::Available(
                     phases);
+                timing.graphSetup = std::move(setup);
+                if (m_sampleFrameMemory)
+                {
+                    const auto* device = m_context->GetDevice();
+                    timing.memoryQuerySupported = device && device->GetCapabilities().supportsMemoryBudgetQuery;
+                    if (timing.memoryQuerySupported && timing.sourceFrameSequence % 30u == 0u)
+                    {
+                        const auto memoryQueryBegin = std::chrono::steady_clock::now();
+                        const RHIMemoryStats memory = device->GetMemoryStats();
+                        timing.memoryQueryNanoseconds = ElapsedNanoseconds(memoryQueryBegin);
+                        timing.deviceLocalBudgetBytes = memory.budgetBytes;
+                        timing.deviceLocalUsageBytes = memory.currentUsageBytes;
+                    }
+                }
                 m_lastCpuFrameTiming = std::move(timing);
 
                 RenderQualityPerformanceCpuTiming performanceTiming;
@@ -425,6 +564,7 @@ namespace
                 static_cast<void>(
                     m_context->ConsumeGpuFrameTimingSamples(
                         graphicsTerminalSpans));
+                RetainGpuFrameTimingSamples(graphicsTerminalSpans);
             }
             if (m_sceneRenderer != nullptr && m_context != nullptr)
             {
@@ -505,7 +645,7 @@ namespace
 
             PopulateRenderQualityDiagnostics(outDiagnostics);
 
-            const SceneRendererFrameDiagnostics frame =
+            const SceneRendererFrameDiagnostics& frame =
                 m_sceneRenderer->GetFrameDiagnostics();
             const SceneEnvironmentIBLStats ibl =
                 m_sceneRenderer->GetEnvironmentIBLStats();
@@ -517,13 +657,13 @@ namespace
                 m_sceneRenderer->GetLastPresentedFrameSequence();
             if (const RenderGraph* graph = m_sceneRenderer->GetRenderGraph())
             {
-                const RenderGraph::Diagnostics graphDiagnostics =
-                    graph->GetDiagnostics();
-                lifetime.planHash = graphDiagnostics.compileStats.planHash;
-                lifetime.physicalRealizationCount =
-                    graphDiagnostics.execution.physicalRealizationCount;
+                // The lifetime snapshot only needs counters. Avoid rebuilding
+                // pass descriptions and the submission plan under the owner lock.
+                const auto& stats = graph->GetCompileStats();
+                lifetime.planHash = stats.planHash;
+                lifetime.physicalRealizationCount = stats.physicalRealizationCount;
                 lifetime.partialRealizationRollbackCount =
-                    graphDiagnostics.execution.partialRollbackCount;
+                    stats.partialRealizationRollbackCount;
             }
             if (const TransientResourcePool* pool =
                     m_sceneRenderer->GetTransientResourcePool())
@@ -608,6 +748,8 @@ namespace
 
             RenderFrameFeatureDiagnostics features;
             features.available = true;
+            features.diffuseGIRequested = frame.diffuseGIRequested;
+            features.diffuseGI = frame.diffuseGI;
             features.executionReceipt = frame.presentedExecutionReceipt;
             features.frameSequence =
                 m_sceneRenderer->GetLastPresentedFrameSequence();
@@ -634,12 +776,18 @@ namespace
             features.clusteredLightingActiveClusters =
                 frame.clusteredLightingActiveClusters;
             features.textureIBLEnabled = ibl.textureIBLEnabled;
+            features.stationaryRasterCoverage = frame.stationaryRasterCoverage;
+            features.vegetationVelocityDraws = frame.vegetationVelocityDraws;
             features.environmentIBL.requested = ibl.requested;
             features.environmentIBL.enabled = ibl.textureIBLEnabled;
             features.environmentIBL.prefilteredMipLevels =
                 ibl.prefilteredMipLevels;
             features.environmentIBL.intensity = ibl.intensity;
             features.environmentIBL.reason = ibl.fallbackReason;
+            features.environmentIBL.localIrradianceRequested = ibl.localIrradianceRequested;
+            features.environmentIBL.localIrradianceReady = ibl.localIrradianceReady;
+            features.environmentIBL.localIrradianceExecutedFrame = ibl.localIrradianceExecutedFrame;
+            features.environmentIBL.localIrradiancePresentedFrame = ibl.localIrradiancePresentedFrame;
             features.material.presentedBindingsAvailable =
                 frame.presentedMaterialBindingsAvailable;
             features.material.presentedBindingsOverflow =
@@ -1275,6 +1423,13 @@ namespace
             RenderDiagnosticsSnapshot& outDiagnostics) const override
         {
             PopulateGpuTimingDiagnostics(outDiagnostics);
+            if (m_lastCaptureResult.code ==
+                    RenderFrameCaptureResultCode::NotPresented &&
+                (m_lastCaptureResult.requestId != outDiagnostics.lastCapture.requestId ||
+                 m_lastCaptureResult.code != outDiagnostics.lastCapture.code))
+            {
+                outDiagnostics.lastCapture = m_lastCaptureResult;
+            }
             // Completion polling owns only post-fence qualification results.
             // Do not call the broad frame projection here: it would stamp
             // current-frame values onto this delayed source-frame evidence.
@@ -1285,7 +1440,8 @@ namespace
                 // of leaving the update thread with a permanently stale
                 // Armed/Pending snapshot.
                 PopulateRenderQualityDiagnostics(outDiagnostics);
-                const SceneRendererFrameDiagnostics frame =
+                m_sceneRenderer->PollDiffuseGICompletion();
+                const SceneRendererFrameDiagnostics& frame =
                     m_sceneRenderer->GetFrameDiagnostics();
                 const RenderExecutionReceipt& completedReceipt =
                     frame.presentedExecutionReceipt;
@@ -1309,6 +1465,13 @@ namespace
                 {
                     outDiagnostics.frameFeatures.executionReceipt =
                         completedReceipt;
+                    if(frame.diffuseGI.completed && frame.diffuseGI.historyCommitted &&
+                        frame.diffuseGI.frameSequence==completedReceipt.frameIdentity.frameSequence &&
+                        frame.diffuseGI.historyFrameSequence==frame.diffuseGI.frameSequence)
+                    {
+                        outDiagnostics.frameFeatures.diffuseGIRequested=true;
+                        outDiagnostics.frameFeatures.diffuseGI=frame.diffuseGI;
+                    }
                 }
                 // The SSR route mask resolves asynchronously.  Its source
                 // frame may be older than the ordinary latest-presented
@@ -1374,38 +1537,87 @@ namespace
             RenderTeardownMode mode) noexcept override
         {
             RenderShutdownResult result;
-            result.code = RenderShutdownCode::Completed;
+            switch (mode)
+            {
+            case RenderTeardownMode::NormalDrain:
+                result.code = RenderShutdownCode::Completed;
+                break;
+            case RenderTeardownMode::DeviceLostTeardown:
+                result.code = RenderShutdownCode::DeviceLost;
+                break;
+            case RenderTeardownMode::FatalTimeout:
+                result.code = RenderShutdownCode::TimedOut;
+                break;
+            case RenderTeardownMode::None:
+                result.code = RenderShutdownCode::ExecutorJoinFailed;
+                break;
+            }
             try
             {
                 if (m_context != nullptr)
                 {
-                    if (m_context->GetDevice() != nullptr)
+                    IRHIDevice* const device = m_context->GetDevice();
+                    if (device != nullptr)
                     {
-                        result.backend =
-                            m_context->GetDevice()->GetBackendType();
+                        result.backend = device->GetBackendType();
                     }
                     result.surfaceGeneration =
                         m_context->GetSurface().generation;
-                    const RHIDeviceFault fault =
-                        m_context->GetDevice() != nullptr
-                            ? m_context->GetDevice()->GetLastDeviceFault()
-                            : RHIDeviceFault{};
-                    const bool bypassCompletion =
+                    const auto reportDrainFailure =
+                        [&](const char* diagnostic)
+                    {
+                        const bool deviceLost =
+                            mode == RenderTeardownMode::DeviceLostTeardown ||
+                            (device != nullptr &&
+                             device->QueryRuntimeStatus() !=
+                                 RHIDeviceRuntimeStatus::Ready);
+                        result.code = deviceLost
+                            ? RenderShutdownCode::DeviceLost
+                            : RenderShutdownCode::ExecutorJoinFailed;
+                        result.message = diagnostic;
+                        if (deviceLost && device != nullptr)
+                        {
+                            const RHIDeviceFault fault = device->GetLastDeviceFault();
+                            result.nativeError = fault.nativeError;
+                            if (!fault.message.empty())
+                            {
+                                result.message = fault.message;
+                            }
+                        }
+                    };
+                    bool bypassCompletion =
                         mode != RenderTeardownMode::NormalDrain;
                     RenderSubmissionTracker* submissionTracker =
                         RenderContextInternalAccess::GetSubmissionTracker(
                             *m_context);
+                    if (mode == RenderTeardownMode::DeviceLostTeardown)
+                    {
+                        reportDrainFailure(
+                            "Device-lost teardown completed without waiting for GPU progress");
+                    }
+                    if (!bypassCompletion && !m_context->DrainForShutdown())
+                    {
+                        reportDrainFailure("Render shutdown could not verify GPU frame completion");
+                        bypassCompletion = true;
+                    }
+                    if (!bypassCompletion)
+                    {
+                        const GPUCompletionStatus uploads = m_uploadProcessor.PollCompletion();
+                        if (uploads == GPUCompletionStatus::Lost ||
+                            m_uploadProcessor.HasPendingCompletionWork())
+                        {
+                            reportDrainFailure("Render shutdown could not retire all resource uploads");
+                            bypassCompletion = true;
+                        }
+                    }
                     if (bypassCompletion && submissionTracker != nullptr)
                     {
                         submissionTracker->MarkDeviceLost();
                     }
                     if (!bypassCompletion)
                     {
-                        m_context->WaitIdle();
-                        // WaitIdle makes the terminal Graphics submission
-                        // readable. Poll before tearing the context down so
-                        // the runtime can publish this final delayed sample.
-                        m_context->PollFrameTiming();
+                        // Transfer the terminal Graphics sample before the
+                        // drained context is released.
                         RenderGpuFrameTimingSampleBatch graphicsTerminalSpans;
                         static_cast<void>(
                             m_context->ConsumeGpuFrameTimingSamples(
@@ -1432,23 +1644,27 @@ namespace
                     }
                     else
                     {
-                        static_cast<void>(m_uploadProcessor.PollCompletion());
                         m_uploadProcessor.Shutdown();
                     }
                     m_resourceRegistry.Shutdown();
+                    if (!bypassCompletion)
+                    {
+                        const GPUCompletionStatus retirement = m_retirementQueue.Poll();
+                        if (retirement == GPUCompletionStatus::Lost ||
+                            m_retirementQueue.GetDiagnostics().entryCount != 0)
+                        {
+                            reportDrainFailure("Render shutdown retained resources without GPU completion");
+                            bypassCompletion = true;
+                            if (submissionTracker != nullptr)
+                            {
+                                submissionTracker->MarkDeviceLost();
+                            }
+                        }
+                    }
                     if (bypassCompletion)
                     {
                         static_cast<void>(
                             m_retirementQueue.ForceDeviceLostTeardown());
-                    }
-                    else
-                    {
-                        static_cast<void>(m_retirementQueue.Poll());
-                        if (m_retirementQueue.GetDiagnostics().entryCount != 0)
-                        {
-                            static_cast<void>(
-                                m_retirementQueue.ForceDeviceLostTeardown());
-                        }
                     }
                     // The normal path already waited above; the failure path
                     // must never issue a device-wide wait.
@@ -1470,28 +1686,25 @@ namespace
                     m_shutdownNativeValidation.corruptionCount =
                         finalNative.corruptionCount;
                     m_context.reset();
-
-                    if (mode == RenderTeardownMode::DeviceLostTeardown)
-                    {
-                        result.code = RenderShutdownCode::DeviceLost;
-                        result.nativeError = fault.nativeError;
-                        result.message = fault.message.empty()
-                                             ? "Device-lost teardown completed without waiting for GPU progress"
-                                             : fault.message;
-                    }
                 }
             }
             catch (const std::exception& exception)
             {
-                result.code = RenderShutdownCode::ExecutorJoinFailed;
-                result.message =
-                    std::string("Render consumer cleanup threw: ") +
-                    exception.what();
+                if (result.code == RenderShutdownCode::Completed)
+                {
+                    result.code = RenderShutdownCode::ExecutorJoinFailed;
+                    result.message =
+                        std::string("Render consumer cleanup threw: ") +
+                        exception.what();
+                }
             }
             catch (...)
             {
-                result.code = RenderShutdownCode::ExecutorJoinFailed;
-                result.message = "Render consumer cleanup threw";
+                if (result.code == RenderShutdownCode::Completed)
+                {
+                    result.code = RenderShutdownCode::ExecutorJoinFailed;
+                    result.message = "Render consumer cleanup threw";
+                }
             }
             return result;
         }
@@ -1529,10 +1742,26 @@ namespace
                     .count());
         }
 
+        void RetainGpuFrameTimingSamples(
+            const RenderGpuFrameTimingSampleBatch& completed)
+        {
+            if (!m_retainGpuFrameTimingSamples ||
+                (completed.count == 0 && completed.failureCount == 0))
+            {
+                return;
+            }
+
+            m_recentGpuFrameTimingSamples =
+                std::make_shared<RenderGpuFrameTimingSampleBatch>(
+                    MergeRecentFrameTimings(m_recentGpuFrameTimingSamples.get(), completed));
+        }
+
         void PopulateGpuTimingDiagnostics(
             RenderDiagnosticsSnapshot& outDiagnostics) const
         {
             outDiagnostics.gpuFrameTiming = GetGpuTimingDiagnostics();
+            outDiagnostics.recentGpuFrameTimingSamples =
+                m_recentGpuFrameTimingSamples;
         }
 
         void PopulateRenderQualityDiagnostics(
@@ -1594,7 +1823,9 @@ namespace
             uint64 frameSequence,
             uint64 surfaceGeneration,
             const RenderFrameCaptureRequest& captureRequest,
-            RenderCpuFramePhaseDurations& phases)
+            RenderCpuFramePhaseDurations& phases,
+            std::chrono::steady_clock::time_point& presentReturned,
+            bool& lowerClassAtBothEnds)
         {
             RenderRuntimeResult result;
             result.code = RenderRuntimeCode::Running;
@@ -1612,6 +1843,8 @@ namespace
             }
             const auto frameBeginAcquireStart = std::chrono::steady_clock::now();
             const bool frameBegan = m_context->BeginFrame();
+            const bool backBufferAcquired =
+                frameBegan && m_context->GetCurrentBackBuffer() != nullptr;
             phases.frameBeginAcquire =
                 ElapsedNanoseconds(frameBeginAcquireStart);
             if (!frameBegan)
@@ -1630,8 +1863,36 @@ namespace
                 return result;
             }
 
-            RenderFrameExecutionResult executionResult =
-                m_sceneRenderer->RenderAcceptedFrame();
+            if (!backBufferAcquired)
+            {
+                const bool aborted = m_context->AbortFrame();
+                m_sceneRenderer->ReleaseUnsubmittedFrame();
+                RenderRuntimeResult health = MakeDeviceRuntimeResult();
+                health.frameSequence = frameSequence;
+                health.surfaceGeneration = surfaceGeneration;
+                if (health.code != RenderRuntimeCode::Running)
+                {
+                    return health;
+                }
+                if (!aborted)
+                {
+                    result.code = RenderRuntimeCode::OwnershipViolation;
+                    result.message =
+                        "Accepted frame could not retire its presentation image after acquisition failed";
+                    return result;
+                }
+                result.code = RenderRuntimeCode::SurfaceNotReady;
+                result.message = "The native presentation image could not be acquired";
+                return result;
+            }
+
+            RenderFrameExecutionResult executionResult = [&]
+            {
+                const ScopedRenderSetupMeasurement measure("RenderAcceptedFrame");
+                return m_sceneRenderer->RenderAcceptedFrame();
+            }();
+            // Sample before capture, submission and Present can move the thread.
+            lowerClassAtBothEnds = lowerClassAtBothEnds && IsRenderWorkerOnLowerClass();
             if (executionResult.code != RenderFrameExecutionCode::Rendered)
             {
                 // End the active recording before releasing descriptor sets and
@@ -1745,26 +2006,74 @@ namespace
                     "Submitted frame failed exact semantic qualification";
             }
             const auto presentStart = std::chrono::steady_clock::now();
-            m_context->Present();
-            phases.present = ElapsedNanoseconds(presentStart);
+            const RHIPresentResult presentResult = m_context->Present();
+            presentReturned = std::chrono::steady_clock::now();
+            phases.present = static_cast<uint64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    presentReturned - presentStart).count());
             RenderRuntimeResult health = MakeDeviceRuntimeResult();
             health.frameSequence = frameSequence;
             health.surfaceGeneration = surfaceGeneration;
-            if (health.code != RenderRuntimeCode::Running)
+            const bool presentAccepted = IsRHIPresentAccepted(presentResult);
+            health.submissionNotPresented = !presentAccepted;
+            result.submissionNotPresented = !presentAccepted;
+            if (!presentAccepted || health.code != RenderRuntimeCode::Running)
             {
-                return health;
+                if (capture.recorded &&
+                    (!completionTokenRepresented ||
+                     !m_retirementQueue.Enqueue(
+                         {completion, Ref<RefCounted>(capture.buffer), capture.byteSize})))
+                {
+                    m_context->WaitIdle();
+                }
+                if (!presentAccepted)
+                {
+                    RejectUnpresentedCapture(capture);
+                    m_sceneRenderer->DiscardUnpresentedFrame();
+                }
+                if (health.code != RenderRuntimeCode::Running)
+                {
+                    return health;
+                }
+                if (presentResult == RHIPresentResult::Failed)
+                {
+                    result.code = RenderRuntimeCode::OwnershipViolation;
+                    result.message = "The backend failed to present the submitted frame";
+                }
+                return result;
             }
             // Binding must precede an optional capture's WaitIdle: otherwise
             // the submitted slot may be drained before timing ownership is
             // attached to the exact submitted completion point.
-            static_cast<void>(
-                m_context->BindSubmittedFrameTiming(submittedPoint,
-                                                    frameSequence));
+            const bool terminalTimingBound =
+                m_context->BindSubmittedFrameTiming(submittedPoint, frameSequence);
+            if (!terminalTimingBound && m_retainGpuFrameTimingSamples)
+            {
+                // The frame was presented but no timestamp pair will ever be
+                // delivered. Report only the identity, never a zero duration.
+                RenderGpuFrameTimingSampleBatch unavailable;
+                unavailable.failureCount = 1;
+                unavailable.failures[0] = {frameSequence, submittedPoint.value};
+                RetainGpuFrameTimingSamples(unavailable);
+            }
             CompleteCapture(capture);
             m_sceneRenderer->MarkAcceptedFramePresented(
-                frameQualificationAccepted);
+                frameQualificationAccepted, terminalTimingBound);
             RecordFirstPresent(frameSequence);
             return result;
+        }
+
+        bool RecreateSwapChain()
+        {
+            if (!m_context->WaitForSurfaceGeneration())
+            {
+                return false;
+            }
+
+            m_sceneRenderer->PrepareForSwapChainResize();
+            static_cast<void>(m_retirementQueue.Poll());
+            const HAL::NativeSurfaceDesc& surface = m_context->GetSurface();
+            return m_context->ResizeSwapChain(surface.width, surface.height);
         }
 
         RenderRuntimeResult PresentDeterministicClear(
@@ -1810,6 +2119,11 @@ namespace
                         "Resize redraw failed to retire its acquired presentation image";
                     return result;
                 }
+                RenderRuntimeResult health = MakeDeviceRuntimeResult();
+                if (health.code != RenderRuntimeCode::Running || backBuffer == nullptr)
+                {
+                    return health;
+                }
                 result.code = RenderRuntimeCode::SurfaceCreationFailed;
                 result.message = "Resize redraw has no renderable back buffer";
                 return result;
@@ -1850,15 +2164,24 @@ namespace
                 result.message = "Resize redraw submission failed";
                 return result;
             }
-            m_context->Present();
+            const RHIPresentResult presentResult = m_context->Present();
             RenderRuntimeResult health = MakeDeviceRuntimeResult();
+            health.surfaceGeneration = surfaceGeneration;
             if (health.code == RenderRuntimeCode::Running)
             {
                 // A resize clear only establishes the new swap-chain surface.
                 // It is not an accepted RenderFramePacket and must never
                 // consume the startup milestones used to measure the first
                 // application frame.
-                RecordFirstSurfaceClear(surfaceGeneration, submittedPoint.value);
+                if (IsRHIPresentAccepted(presentResult))
+                {
+                    RecordFirstSurfaceClear(surfaceGeneration, submittedPoint.value);
+                }
+                else if (presentResult == RHIPresentResult::Failed)
+                {
+                    health.code = RenderRuntimeCode::OwnershipViolation;
+                    health.message = "The backend failed to present the resize clear";
+                }
             }
             return health;
         }
@@ -2074,6 +2397,27 @@ namespace
             return readback;
         }
 
+        void RejectUnpresentedCapture(const CaptureReadback& readback)
+        {
+            if (readback.requestId == 0 ||
+                m_lastCaptureResult.requestId != readback.requestId ||
+                m_lastCaptureResult.frameSequence != readback.frameSequence)
+            {
+                return;
+            }
+
+            m_lastCaptureResult.code = RenderFrameCaptureResultCode::NotPresented;
+            m_lastCaptureResult.message = "The swap chain did not accept the captured frame";
+            if (readback.pixelProbeRequested)
+            {
+                RenderFramePixelProbeResult& probe = m_lastCaptureResult.pixelProbe;
+                probe.code = RenderFramePixelProbeResultCode::FinalCaptureUnavailable;
+                probe.requestId = readback.requestId;
+                probe.frameSequence = readback.frameSequence;
+                probe.message = m_lastCaptureResult.message;
+            }
+        }
+
         void CompleteCapture(CaptureReadback& readback)
         {
             if (!readback.recorded || !readback.buffer)
@@ -2081,14 +2425,15 @@ namespace
                 return;
             }
 
-            m_context->WaitIdle();
-            const void* mapped = readback.buffer->Map();
+            const bool readbackReady = m_context->WaitIdle();
+            const void* mapped = readbackReady ? readback.buffer->Map() : nullptr;
             if (mapped == nullptr)
             {
                 m_lastCaptureResult.code =
                     RenderFrameCaptureResultCode::MapFailed;
-                m_lastCaptureResult.message =
-                    "Capture readback mapping failed";
+                m_lastCaptureResult.message = readbackReady
+                    ? "Capture readback mapping failed"
+                    : "Capture readback did not reach verified GPU completion";
                 if (readback.pixelProbeRequested)
                 {
                     RenderFramePixelProbeResult& probe =
@@ -2197,7 +2542,16 @@ namespace
         RenderUploadProcessor m_uploadProcessor;
         RenderFrameCaptureResult m_lastCaptureResult{};
         RenderCpuFrameTimingDiagnostics m_lastCpuFrameTiming{};
+        std::chrono::steady_clock::time_point m_previousPresentReturned{};
+        uint64 m_previousPresentSurfaceGeneration = 0;
         RenderGpuFrameTimingDiagnostics m_shutdownGpuFrameTiming{};
+        std::shared_ptr<const RenderGpuFrameTimingSampleBatch>
+            m_recentGpuFrameTimingSamples{};
+        bool m_retainGpuFrameTimingSamples = false;
+        bool m_captureGraphSetupTiming = false;
+        RenderWorkerObservation m_workerObservation = RenderWorkerObservation::Disabled;
+        RenderWorkerBudget m_workerBudget;
+        bool m_sampleFrameMemory = false;
         RenderNativeValidationDiagnostics m_shutdownNativeValidation{};
         Diagnostics::TraceContext m_startupTraceContext{};
         bool m_firstSubmittedTraceRecorded = false;
@@ -2330,6 +2684,22 @@ RenderDiagnosticsSnapshot RenderSubsystem::GetDiagnosticsSnapshot() const
 {
     return m_runtime != nullptr ? m_runtime->GetDiagnosticsSnapshot()
                                 : RenderDiagnosticsSnapshot{};
+}
+
+std::shared_ptr<const RenderDiagnosticsSnapshot>
+    RenderSubsystem::AcquireDiagnosticsSnapshot() const noexcept
+{
+    return m_runtime ? m_runtime->AcquireDiagnosticsSnapshot() : nullptr;
+}
+
+std::shared_ptr<const RenderDiagnosticsSnapshot>
+    RenderSubsystem::WaitForDiagnosticsChange(
+        uint64 observedPublicationSequence,
+        std::chrono::steady_clock::time_point deadline) const
+{
+    return m_runtime != nullptr
+        ? m_runtime->WaitForDiagnosticsChange(observedPublicationSequence, deadline)
+        : nullptr;
 }
 
 RenderRuntimeResult RenderSubsystem::GetLastRuntimeResult() const
@@ -2473,6 +2843,12 @@ RenderResourceStatus RenderSubsystem::QueryResourceStatus(
 {
     return m_runtime != nullptr ? m_runtime->QueryResourceStatus(handle)
                                 : RenderResourceStatus{};
+}
+
+bool RenderSubsystem::IsAvailableForRendering(
+    RenderResourceHandle handle) const noexcept
+{
+    return m_runtime != nullptr && m_runtime->IsAvailableForRendering(handle);
 }
 
 bool RenderSubsystem::IsReady() const

@@ -8,7 +8,9 @@
 #include "RHI/RHIIndirectExecution.h"
 #include "RHI/RHITexture.h"
 
+#include <algorithm>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 
 namespace RVX
@@ -669,6 +671,8 @@ namespace RVX
         // builds must not become globally visible before queue submission.
         DiscardPendingAccelerationStructureCompactionQueries();
         DiscardPendingAccelerationStructureBuilds();
+        m_timestampCommands.clear();
+        m_timestampResolveBuffers.clear();
         m_pendingImageBarriers.clear();
         m_pendingBufferBarriers.clear();
         VK_CHECK(vkResetCommandBuffer(m_commandBuffer, 0));
@@ -702,6 +706,8 @@ namespace RVX
     {
         DiscardPendingAccelerationStructureCompactionQueries();
         DiscardPendingAccelerationStructureBuilds();
+        m_timestampCommands.clear();
+        m_timestampResolveBuffers.clear();
         m_pendingImageBarriers.clear();
         m_pendingBufferBarriers.clear();
         VK_CHECK(vkResetCommandBuffer(m_commandBuffer, 0));
@@ -2582,7 +2588,7 @@ namespace RVX
     }
 
     // =============================================================================
-    // Query Commands (Vulkan unsupported path)
+    // Graphics-queue timestamps
     // =============================================================================
     void VulkanCommandContext::BeginQuery(RHIQueryPool* /*pool*/, uint32 /*index*/)
     {
@@ -2594,22 +2600,178 @@ namespace RVX
         RVX_RHI_ERROR("VulkanCommandContext::EndQuery called while RHICapabilities reports queries unsupported");
     }
 
-    void VulkanCommandContext::WriteTimestamp(RHIQueryPool* /*pool*/, uint32 /*index*/)
+    VulkanTimestampQueryPool* VulkanCommandContext::ValidateTimestampPool(
+        RHIQueryPool* pool, uint32 firstQuery, uint32 queryCount,
+        const char* operation) const noexcept
     {
-        RVX_RHI_ERROR("VulkanCommandContext::WriteTimestamp called while RHICapabilities reports timestamp queries unsupported");
+        auto* timestampPool = dynamic_cast<VulkanTimestampQueryPool*>(pool);
+        if (!m_isRecording || m_commandBuffer == VK_NULL_HANDLE || timestampPool == nullptr ||
+            timestampPool->GetOwningDevice() != m_device ||
+            timestampPool->GetQueryPool() == VK_NULL_HANDLE)
+        {
+            RVX_RHI_ERROR("{} requires an active recording and a live Vulkan timestamp pool from this device",
+                operation);
+            return nullptr;
+        }
+        const auto metadata = ValidateRHIQueryPoolMetadata(
+            *timestampPool, RHIQueryType::Timestamp, m_queueType);
+        const auto range = ValidateRHIQueryRange(*timestampPool, firstQuery, queryCount);
+        if (!metadata || !range)
+        {
+            RVX_RHI_ERROR("{} rejected: {}", operation, !metadata ? metadata.message : range.message);
+            return nullptr;
+        }
+        return timestampPool;
     }
 
-    void VulkanCommandContext::ResolveQueries(RHIQueryPool* /*pool*/, uint32 /*firstQuery*/,
-                                              uint32 /*queryCount*/, RHIBuffer* /*destBuffer*/,
-                                              uint64 /*destOffset*/)
+    bool VulkanCommandContext::RetainTimestampCommand(
+        RHIQueryPool* pool, TimestampCommandType type,
+        uint32 firstQuery, uint32 queryCount, RHIBuffer* destination) noexcept
     {
-        RVX_RHI_ERROR("VulkanCommandContext::ResolveQueries called while RHICapabilities reports queries unsupported");
+        try
+        {
+            if (destination != nullptr)
+            {
+                m_timestampResolveBuffers.emplace_back(destination);
+            }
+            m_timestampCommands.push_back({RHIQueryPoolRef(pool), type, firstQuery, queryCount});
+            return true;
+        }
+        catch (...)
+        {
+            RVX_RHI_ERROR("Could not retain Vulkan timestamp command resources");
+            return false;
+        }
     }
 
-    void VulkanCommandContext::ResetQueries(RHIQueryPool* /*pool*/, uint32 /*firstQuery*/,
-                                            uint32 /*queryCount*/)
+    bool VulkanCommandContext::ValidateTimestampSubmission(
+        std::span<VulkanCommandContext* const> contexts)
     {
-        RVX_RHI_ERROR("VulkanCommandContext::ResetQueries called while RHICapabilities reports queries unsupported");
+        // Graphics frame timing spans the prelude and terminal gateway when
+        // a render graph submits multiple queues. Validate query availability
+        // in Graphics submission order before issuing a potentially blocking
+        // native query resolve.
+        enum class QueryState : uint8 { Unavailable, Reset, Written };
+        std::unordered_map<RHIQueryPool*, std::vector<QueryState>> pools;
+        for (const VulkanCommandContext* context : contexts)
+        {
+            for (const TimestampCommand& command : context->m_timestampCommands)
+            {
+                auto [pool, inserted] = pools.try_emplace(command.pool.Get());
+                if (inserted)
+                {
+                    pool->second.resize(command.pool->GetCount(), QueryState::Unavailable);
+                }
+                auto begin = pool->second.begin() + command.firstQuery;
+                auto end = begin + command.queryCount;
+                switch (command.type)
+                {
+                    case TimestampCommandType::Reset:
+                        std::fill(begin, end, QueryState::Reset);
+                        break;
+                    case TimestampCommandType::Write:
+                        if (*begin != QueryState::Reset)
+                        {
+                            RVX_RHI_ERROR("Vulkan timestamp submission has a write without an ordered query reset");
+                            return false;
+                        }
+                        *begin = QueryState::Written;
+                        break;
+                    case TimestampCommandType::Resolve:
+                        if (!std::all_of(begin, end,
+                                [](QueryState state) { return state == QueryState::Written; }))
+                        {
+                            RVX_RHI_ERROR("Vulkan timestamp submission has a resolve without ordered writes");
+                            return false;
+                        }
+                        break;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool VulkanCommandContext::TryResetQueries(
+        RHIQueryPool* pool, uint32 firstQuery, uint32 queryCount) noexcept
+    {
+        auto* timestampPool = ValidateTimestampPool(pool, firstQuery, queryCount, "TryResetQueries");
+        if (timestampPool == nullptr) return false;
+        if (m_inRenderPass)
+        {
+            RVX_RHI_ERROR("TryResetQueries requires a recording outside a render pass");
+            return false;
+        }
+        if (!RetainTimestampCommand(pool, TimestampCommandType::Reset, firstQuery, queryCount))
+        {
+            return false;
+        }
+        FlushBarriers();
+        vkCmdResetQueryPool(m_commandBuffer, timestampPool->GetQueryPool(), firstQuery, queryCount);
+        return true;
+    }
+
+    bool VulkanCommandContext::TryWriteTimestamp(RHIQueryPool* pool, uint32 index) noexcept
+    {
+        auto* timestampPool = ValidateTimestampPool(pool, index, 1, "TryWriteTimestamp");
+        if (timestampPool == nullptr) return false;
+        if (!RetainTimestampCommand(pool, TimestampCommandType::Write, index, 1))
+        {
+            return false;
+        }
+        if (!m_inRenderPass) FlushBarriers();
+        vkCmdWriteTimestamp2(m_commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                             timestampPool->GetQueryPool(), index);
+        return true;
+    }
+
+    bool VulkanCommandContext::TryResolveQueries(RHIQueryPool* pool, uint32 firstQuery,
+                                                  uint32 queryCount, RHIBuffer* destBuffer,
+                                                  uint64 destOffset) noexcept
+    {
+        auto* timestampPool = ValidateTimestampPool(pool, firstQuery, queryCount, "TryResolveQueries");
+        if (timestampPool == nullptr) return false;
+        auto* buffer = dynamic_cast<VulkanBuffer*>(destBuffer);
+        if (m_inRenderPass || buffer == nullptr || buffer->GetOwningDevice() != m_device ||
+            buffer->GetBuffer() == VK_NULL_HANDLE)
+        {
+            RVX_RHI_ERROR("TryResolveQueries requires an external-pass recording and a live destination on this device");
+            return false;
+        }
+        const auto destination = ValidateRHIQueryResolveDestination(
+            *timestampPool, firstQuery, queryCount, *buffer, destOffset);
+        if (!destination)
+        {
+            RVX_RHI_ERROR("TryResolveQueries rejected: {}", destination.message);
+            return false;
+        }
+        if (!RetainTimestampCommand(pool, TimestampCommandType::Resolve,
+                                    firstQuery, queryCount, destBuffer))
+        {
+            return false;
+        }
+        FlushBarriers();
+        vkCmdCopyQueryPoolResults(m_commandBuffer, timestampPool->GetQueryPool(),
+            firstQuery, queryCount, buffer->GetBuffer(), destOffset, sizeof(uint64),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        return true;
+    }
+
+    void VulkanCommandContext::WriteTimestamp(RHIQueryPool* pool, uint32 index)
+    {
+        (void)TryWriteTimestamp(pool, index);
+    }
+
+    void VulkanCommandContext::ResolveQueries(RHIQueryPool* pool, uint32 firstQuery,
+                                              uint32 queryCount, RHIBuffer* destBuffer,
+                                              uint64 destOffset)
+    {
+        (void)TryResolveQueries(pool, firstQuery, queryCount, destBuffer, destOffset);
+    }
+
+    void VulkanCommandContext::ResetQueries(RHIQueryPool* pool, uint32 firstQuery,
+                                            uint32 queryCount)
+    {
+        (void)TryResetQueries(pool, firstQuery, queryCount);
     }
 
     // =============================================================================
@@ -2642,6 +2804,13 @@ namespace RVX
 
         std::lock_guard<std::mutex> lock(device->GetGraphicsQueueMutex());
 
+        VulkanCommandContext* const submittedContexts[] = {vkContext};
+        if (!VulkanCommandContext::ValidateTimestampSubmission(submittedContexts))
+        {
+            vkContext->DiscardPendingAccelerationStructureCompactionQueries();
+            vkContext->DiscardPendingAccelerationStructureBuilds();
+            return 0;
+        }
         VkQueue queue = GetQueueForType(device, vkContext->GetQueueType());
         VkCommandBuffer cmdBuffer = vkContext->GetCommandBuffer();
 
@@ -2788,6 +2957,12 @@ namespace RVX
                 vkContext->DiscardPendingAccelerationStructureBuilds();
             }
         };
+
+        if (!VulkanCommandContext::ValidateTimestampSubmission(graphicsContexts))
+        {
+            discardPendingAccelerationStructureState();
+            return 0;
+        }
 
         // Cross-queue synchronization semaphores (created on-demand)
         VkSemaphore copyToComputeSemaphore = VK_NULL_HANDLE;
@@ -3177,6 +3352,7 @@ namespace RVX
         };
 
         std::vector<BatchState> batches(plan.batches.size());
+        std::vector<VulkanCommandContext*> graphicsContexts;
         for (uint32 batchIndex = 0;
              batchIndex < static_cast<uint32>(plan.batches.size());
              ++batchIndex)
@@ -3194,6 +3370,10 @@ namespace RVX
             for (RHICommandContext* context : source.contexts)
             {
                 auto* vkContext = static_cast<VulkanCommandContext*>(context);
+                if (source.queueType == RHICommandQueueType::Graphics)
+                {
+                    graphicsContexts.push_back(vkContext);
+                }
                 VkCommandBufferSubmitInfo commandInfo = {
                     VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
                 commandInfo.commandBuffer = vkContext->GetCommandBuffer();
@@ -3243,6 +3423,12 @@ namespace RVX
                 }
             }
         };
+
+        if (!VulkanCommandContext::ValidateTimestampSubmission(graphicsContexts))
+        {
+            discardPendingAccelerationStructureState();
+            return 0;
+        }
 
         for (uint32 batchIndex = 0;
              batchIndex < static_cast<uint32>(batches.size());

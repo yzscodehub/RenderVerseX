@@ -40,19 +40,22 @@ TemporalOutputs ResolveTemporal(float4 position, bool allowHistory)
     {
         output.Velocity = 0.0f.xx;
         output.Reactive = 1.0f;
+        output.LinearDepth = 0.0f;
         return output;
     }
     output.Reactive = saturate(output.Reactive);
     const uint flags = SurfaceFlags.Load(pixel);
-    if ((flags & SURFACE_PRESENT) == 0u)
+    if (flags == 0u)
         return output;
 
     const float4 surface = Surface.Load(pixel);
-    if ((flags & ~31u) != 0u || !all(isfinite(surface)) ||
+    if ((flags & ~31u) != 0u || (flags & SURFACE_PRESENT) == 0u || !all(isfinite(surface)) ||
         !isfinite(depth) || depth <= 0.0f || surface.w <= 0.0f ||
         surface.z < 0.0f || surface.z > 1.0f)
     {
-        // Malformed GPU inputs never propagate non-finite motion into history.
+        // Zero linear depth also disqualifies static raster history when
+        // the opaque motion happens to be zero.
+        output.LinearDepth = 0.0f;
         output.Reactive = 1.0f;
         return output;
     }
@@ -105,6 +108,7 @@ TemporalOutputs PSRaw(float4 position : SV_Position)
     {
         output.Velocity = 0.0f.xx;
         output.Reactive = 1.0f;
+        output.LinearDepth = 0.0f;
         return output;
     }
     output.Reactive = saturate(output.Reactive);
@@ -117,10 +121,17 @@ TemporalOutputs PSRaw(float4 position : SV_Position)
         return output;
     }
     const float4 surface = Surface.Load(pixel);
-    if ((flags & ~255u) != 0u || (flags & 129u) != 129u ||
-        !isfinite(layers) || layers < 1.0f || !all(isfinite(surface)) ||
+    // The raster writer has independent geometry and material proofs.
+    // HISTORY_QUALIFIED belongs to the resolved ABI only. Layer count
+    // accumulates exactly one per fragment, even on partial coverage.
+    const uint rawFlags = SURFACE_PRESENT | SORTED | OVERLAPPING | REFRACTIVE | 32u | 64u | 128u;
+    if ((flags & ~rawFlags) != 0u || (flags & 129u) != 129u ||
+        !isfinite(layers) || layers < 1.0f || layers != floor(layers) || !all(isfinite(surface)) ||
         surface.z <= 0.0f || surface.z > 1.0f || surface.w <= 0.0f)
     {
+        // Invalid candidates must never become eligible for stationary
+        // coverage accumulation, even when opaque velocity is zero.
+        output.LinearDepth = 0.0f;
         output.Reactive = 1.0f;
         return output;
     }

@@ -2,6 +2,131 @@
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 rvx_add_validation_test(
     LANE unit
+    NAME ShowcaseCatalogSourceValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_showcase_catalog.py -v
+    REQUIRED_FILES
+        ${CMAKE_SOURCE_DIR}/Scripts/stage_showcase_catalog.py
+        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Showcases/ShowcaseCatalog.json
+        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Manifests/renderverse-samples.json
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME BistroManifestRefreshValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_bistro_manifest_refresh.py -v
+    REQUIRED_FILES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/stage_bistro.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+if(TARGET RVXShowcaseLauncher)
+    rvx_add_validation_test(
+        LANE unit
+        NAME ShowcaseLauncherCatalogSelfTest
+        COMMAND $<TARGET_FILE:RVXShowcaseLauncher> --self-test
+        BUILD_TARGETS RVXShowcaseLauncher
+        TAGS product.samples subsystem.render trait.contract
+        TIMEOUT 30
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:RVXShowcaseLauncher>"
+    )
+    rvx_add_validation_test(
+        LANE unit
+        NAME ShowcaseDrawSubmissionContract
+        COMMAND pwsh -NoProfile -ExecutionPolicy Bypass -File
+            ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_draw_submission_contract.ps1
+        REQUIRED_FILES
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/CompareDrawSubmission.ps1
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/ShowcaseSubmissionEvidence.ps1
+        TAGS product.samples subsystem.render trait.contract
+        TIMEOUT 30
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+endif()
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseGpuSummaryValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_showcase_gpu.py
+    REQUIRED_FILES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/summarize_showcase_gpu.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseWorkerObservationValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_compare_render_workers.py
+    REQUIRED_FILES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/compare_render_workers.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseGpuVariantValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_compare_gpu_variants.py
+    REQUIRED_FILES
+        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/compare_gpu_variants.py
+        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/diagnose_showcase.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseDiagnosticPairValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_diagnose_showcase.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseReflectionReferenceValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_ssr_resolve.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseGiReferenceValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_gi_transport.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcasePreviewSourceValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_showcase_previews.py -v
+    REQUIRED_FILES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/stage_showcase_previews.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME WorkshopSourceContractValidation
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_workshop_source_contract.py
+    REQUIRED_FILES ${CMAKE_SOURCE_DIR}/Scripts/Assets/generate_workshop_catalog.py
+    TAGS product.samples subsystem.resource trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
     NAME TransparencyShowcaseReviewSelfTest
     COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_transparency_showcase.py -v
@@ -175,6 +300,15 @@ rvx_add_gtest(
     SOURCES EcsScriptingValidation/main.cpp
     LIBS RVX::Scripting
     TAGS subsystem.scripting subsystem.scene subsystem.ecs
+    TIMEOUT 30
+)
+
+rvx_add_gtest(
+    NAME NatureValidation
+    LANE unit
+    SOURCES NatureValidation/main.cpp
+    LIBS RVX::Nature
+    TAGS subsystem.scene subsystem.ecs
     TIMEOUT 30
 )
 
@@ -419,7 +553,9 @@ rvx_add_gtest(
     LANE unit
     SOURCES RenderPolicyValidation/main.cpp
     LIBS RVX::RenderFoundation
-    INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
+    INCLUDES
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
     TAGS suite.render-policy
     TIMEOUT 30
 )
@@ -483,7 +619,9 @@ rvx_add_gtest(
     LANE unit
     SOURCES RenderDrawPlanValidation/main.cpp
     LIBS RVX::RenderFoundation
-    INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
+    INCLUDES
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
     TAGS subsystem.render suite.draw-plan
     TIMEOUT 30
 )
@@ -553,7 +691,9 @@ rvx_add_gtest(
     LANE unit
     SOURCES RenderInstanceBatchPlanValidation/main.cpp
     LIBS RVX::RenderFoundation
-    INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
+    INCLUDES
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
     TIMEOUT 60
 )
 
@@ -603,6 +743,7 @@ if(TARGET RVX_SampleCommon)
         NAME SampleCLIValidation
         LANE unit
         SOURCES SampleCLIValidation/main.cpp
+                SampleCLIValidation/ShowcaseGpuPassReportTests.cpp
         LIBS RVX::SampleCommon
         TIMEOUT 30
     )
@@ -880,6 +1021,7 @@ rvx_add_gtest(
     LANE unit
     SOURCES PipelineCacheValidation/main.cpp
     LIBS
+        RVX::RenderComposition
         RVX::Core
         RVX::RenderFoundation
         RVX::RenderLighting

@@ -1,4 +1,5 @@
 #include "Features/DefaultRenderPassBundle.h"
+#include "Nature/RiverRenderer.h"
 
 #include "Render/Passes/CameraVelocityPass.h"
 #include "Render/Passes/DeferredLightingPass.h"
@@ -35,6 +36,7 @@ DefaultRenderPassBundle::DefaultRenderPassBundle(
     DefaultRenderPassBundle&& other) noexcept
     : m_registry(std::move(other.m_registry))
     , m_deferredLighting(std::move(other.m_deferredLighting))
+    , m_river(std::move(other.m_river))
 {
 }
 DefaultRenderPassBundle& DefaultRenderPassBundle::operator=(
@@ -45,6 +47,7 @@ DefaultRenderPassBundle& DefaultRenderPassBundle::operator=(
         Clear();
         m_registry = std::move(other.m_registry);
         m_deferredLighting = std::move(other.m_deferredLighting);
+        m_river = std::move(other.m_river);
     }
     return *this;
 }
@@ -59,48 +62,10 @@ const RenderPassRegistry& DefaultRenderPassBundle::GetRegistry() const noexcept
     return *m_registry;
 }
 
-std::vector<std::unique_ptr<IRenderPass>>&
-DefaultRenderPassBundle::GetPassStorage() noexcept
-{
-    return m_registry->GetPasses();
-}
-
-const std::vector<std::unique_ptr<IRenderPass>>&
-DefaultRenderPassBundle::GetPassStorage() const noexcept
-{
-    return m_registry->GetPasses();
-}
-
 void DefaultRenderPassBundle::PrependOwnedPassesFrom(
     DefaultRenderPassBundle& source)
 {
-    if (&source == this || source.GetPassStorage().empty())
-    {
-        return;
-    }
-
-    std::vector<std::unique_ptr<IRenderPass>> merged;
-    merged.reserve(
-        source.GetPassStorage().size() + GetPassStorage().size());
-    for (std::unique_ptr<IRenderPass>& pass : source.GetPassStorage())
-    {
-        merged.push_back(std::move(pass));
-    }
-    for (std::unique_ptr<IRenderPass>& pass : GetPassStorage())
-    {
-        merged.push_back(std::move(pass));
-    }
-    source.GetPassStorage().clear();
-
-    std::stable_sort(
-        merged.begin(),
-        merged.end(),
-        [](const std::unique_ptr<IRenderPass>& left,
-           const std::unique_ptr<IRenderPass>& right)
-        {
-            return left->GetPriority() < right->GetPriority();
-        });
-    GetPassStorage() = std::move(merged);
+    m_registry->PrependOwnedPassesFrom(*source.m_registry);
 }
 
 void DefaultRenderPassBundle::AddPass(
@@ -118,7 +83,7 @@ bool DefaultRenderPassBundle::RemovePass(const char* name)
     }
 
     IRenderPass* removed = nullptr;
-    for (const std::unique_ptr<IRenderPass>& pass : GetPassStorage())
+    for (const std::unique_ptr<IRenderPass>& pass : std::as_const(*m_registry).GetPasses())
     {
         if (pass != nullptr && std::strcmp(pass->GetName(), name) == 0)
         {
@@ -157,6 +122,7 @@ bool DefaultRenderPassBundle::RemovePass(const char* name)
 
 void DefaultRenderPassBundle::Clear() noexcept
 {
+    m_river.reset();
     m_deferredLighting.reset();
     if (m_registry != nullptr)
     {
@@ -174,6 +140,8 @@ std::unique_ptr<DefaultRenderPassBundle> CreateDefaultRenderPassBundle(
     const DefaultRenderPassBundleDependencies& dependencies)
 {
     auto bundle = std::make_unique<DefaultRenderPassBundle>();
+    bundle->m_river = std::make_unique<RiverRenderer>(
+        dependencies.device, dependencies.shaderProgramProvider, dependencies.pipelineCache, dependencies.reverseZ);
 
     auto depthPrepass = std::make_unique<DepthPrepass>();
     depthPrepass->SetResources(dependencies.pipelineCache);

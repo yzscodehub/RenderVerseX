@@ -4,18 +4,20 @@
  */
 
 #include "Render/Renderer/SceneRenderer.h"
+#include "Render/Pipelines/DeferredLightingPipelines.h"
+#include "Render/Pipelines/RayTracingPipelines.h"
+#include "Render/Pipelines/RasterPipelines.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
+#include "Render/Pipelines/ToneBloomPipelines.h"
+#include "Render/RayTracing/DiffuseGI.h"
+#include "Features/DiffuseGIHistory.h"
+#include "Graph/RenderSetupRecorder.h"
 #include "ShaderContracts/ShaderProgramProvider.h"
 #include "Context/RenderContextInternal.h"
+#include "Diagnostics/FrameFeatureUploads.h"
 #include "GPUScene/GPUSceneUpdate.h"
 #include "GPUScene/GPUSceneUploader.h"
 #include "Features/DefaultRenderComposition.h"
-#include "Features/AmbientOcclusionFeatureAdapter.h"
-#include "Features/DeferredRecipeFeatureAdapter.h"
-#include "Features/LegacyForwardFeatureAdapter.h"
-#include "Features/PostProcessPipelineFeatureAdapter.h"
-#include "Features/TranslucencyFeatureAdapter.h"
-#include "Features/ReflectionFeatureAdapter.h"
-#include "Features/VolumetricLightingFeatureAdapter.h"
 #include "Render/Features/RenderFeatureGraphBuilder.h"
 #include "Render/Features/RenderFeatureRegistry.h"
 #include "Render/Features/RenderGraphBlackboard.h"
@@ -60,6 +62,16 @@
 #include "Render/RayTracing/RayTracingScene.h"
 #include "Render/Reflection/ReflectionFramePlan.h"
 #include "Renderer/RenderPassRegistry.h"
+#include "Renderer/SceneDrawPreparation.h"
+#include "Renderer/SceneRendererEvidence.h"
+#include "Renderer/FrameInstanceBatchCache.h"
+#include "Renderer/FramePolicyCompiler.h"
+#include "Renderer/FrameRasterCopyCache.h"
+#include "Renderer/GPUDrivenFrameOwner.h"
+#include "Renderer/LightingFrameOwner.h"
+#include "Renderer/RasterFrameDiagnostics.h"
+#include "Renderer/RayTracingFrameOwner.h"
+#include "Renderer/ReflectionFrameOwner.h"
 #include "Render/Renderer/RenderSceneDatabase.h"
 #include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderResourceResolver.h"
@@ -76,9 +88,11 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <new>
 #include <optional>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -92,12 +106,39 @@ T* SceneRenderer::FindCompositionPass() const noexcept
         : nullptr;
 }
 
-template <typename T>
-T* SceneRenderer::FindCompositionFeature() const noexcept
+bool SceneRenderer::SetupDefaultRenderFeatures()
 {
-    return m_defaultRenderComposition != nullptr
-        ? m_defaultRenderComposition->FindFeature<T>()
+    if (m_defaultRenderComposition == nullptr)
+    {
+        m_defaultRenderComposition = std::make_unique<DefaultRenderComposition>();
+    }
+    DefaultRenderPassBundleDependencies dependencies{};
+    dependencies.device = m_renderContext != nullptr
+        ? m_renderContext->GetDevice()
         : nullptr;
+    dependencies.pipelineCache = m_pipelineCache.get();
+    dependencies.materialSystem = m_materialSystem.get();
+    dependencies.lightManager = m_lightManager.get();
+    dependencies.clusteredLighting = m_clusteredLighting.get();
+    dependencies.resourceViewCache = m_resourceViewCache.get();
+    dependencies.resourceRegistry = m_renderResourceRegistry;
+    dependencies.rayTracingScene = m_rayTracingFrameOwner->GetManager();
+    dependencies.submissionTracker = m_renderContext != nullptr
+        ? RenderContextInternalAccess::GetSubmissionTracker(*m_renderContext)
+        : nullptr;
+    dependencies.shaderProgramProvider = m_shaderProgramProvider.get();
+    dependencies.featureSnapshot = m_featureSnapshot.get();
+    dependencies.shadowConfig = m_shadowPassConfig;
+    dependencies.reverseZ = m_pipelineCache != nullptr &&
+        m_pipelineCache->GetConfig().reverseZ;
+
+    return m_defaultRenderComposition->InitializeDefaultFeatures(dependencies);
+}
+
+bool SceneRenderer::EnsureDefaultRenderComposition()
+{
+    return m_defaultRenderComposition != nullptr &&
+        m_defaultRenderComposition->EnsureDefaultFeatures(m_pipelineCache.get());
 }
 
 PostProcessStack* SceneRenderer::GetPostProcessStack()
@@ -121,14 +162,6 @@ T* SceneRenderer::FindPostProcessEffect() const noexcept
         ? m_defaultRenderComposition->GetPostProcessStack()
         : nullptr;
     return stack != nullptr ? stack->GetEffect<T>() : nullptr;
-}
-
-RenderFeatureRegistry*
-SceneRenderer::GetRenderFeatureRegistry() const noexcept
-{
-    return m_defaultRenderComposition != nullptr
-        ? m_defaultRenderComposition->GetFeatureRegistry()
-        : nullptr;
 }
 
 RenderPassRegistry* SceneRenderer::GetRenderPassRegistry() const noexcept
@@ -324,338 +357,9 @@ namespace
         return registry;
     }
 
-    [[nodiscard]] uint64 MixGPUCullingQualificationIdentity(
-        uint64 seed, uint64 value) noexcept
-    {
-        value += 0x9E3779B97F4A7C15ull;
-        value = (value ^ (value >> 30u)) * 0xBF58476D1CE4E5B9ull;
-        value = (value ^ (value >> 27u)) * 0x94D049BB133111EBull;
-        value ^= value >> 31u;
-        seed ^= value + 0x9E3779B97F4A7C15ull + (seed << 6u) +
-            (seed >> 2u);
-        return seed;
-    }
 
-    struct SSRPipelineIdentityResolution
-    {
-        uint64 identity = 0;
-        bool ready = false;
-    };
 
-    /**
-     * @brief Freeze the exact four-pipeline SSR family used by both
-     * reflection planning and graph recording.
-     */
-    [[nodiscard]] SSRPipelineIdentityResolution
-    ResolveSSRPipelineIdentity(const PipelineCache* pipelineCache) noexcept
-    {
-        if (pipelineCache == nullptr)
-        {
-            return {};
-        }
 
-        const PipelineCacheStats& stats = pipelineCache->GetStats();
-        const bool ready = stats.ssrHiZBasePipelineHash != 0 &&
-            stats.ssrHiZReducePipelineHash != 0 &&
-            stats.ssrTracePipelineHash != 0 &&
-            stats.ssrResolvePipelineHash != 0 &&
-            pipelineCache->GetSSRHiZBasePipeline() != nullptr &&
-            pipelineCache->GetSSRHiZReducePipeline() != nullptr &&
-            pipelineCache->GetSSRTracePipeline() != nullptr &&
-            pipelineCache->GetSSRResolvePipeline() != nullptr;
-        if (!ready)
-        {
-            return {};
-        }
-
-        const uint64 identity = ComputeSSRPipelineIdentity(
-            stats.ssrHiZBasePipelineHash,
-            stats.ssrHiZReducePipelineHash,
-            stats.ssrTracePipelineHash,
-            stats.ssrResolvePipelineHash);
-        return {identity, identity != 0};
-    }
-
-    [[nodiscard]] LocalShadowAtlasConfig ResolveLocalShadowAtlasConfig(
-        RenderQualityTier quality) noexcept
-    {
-        LocalShadowAtlasConfig config;
-        config.overflowPolicy =
-            LocalShadowOverflowPolicy::StableUnshadowedFallback;
-        switch (quality)
-        {
-            case RenderQualityTier::Low:
-                config.pageResolution = 512;
-                config.pageCapacity = 8;
-                config.pointLightCapacity = 1;
-                config.spotLightCapacity = 2;
-                break;
-            case RenderQualityTier::Medium:
-                config.pageResolution = 1024;
-                config.pageCapacity = 16;
-                config.pointLightCapacity = 2;
-                config.spotLightCapacity = 4;
-                break;
-            case RenderQualityTier::High:
-            case RenderQualityTier::Ultra:
-                config.pageResolution = 1024;
-                config.pageCapacity = 32;
-                config.pointLightCapacity = 4;
-                config.spotLightCapacity = 8;
-                break;
-            case RenderQualityTier::Count:
-            default:
-                break;
-        }
-        return config;
-    }
-
-    [[nodiscard]] uint64 HashLocalShadowAtlasConfig(
-        const LocalShadowAtlasConfig& config) noexcept
-    {
-        uint64 hash = 0xCBF29CE484222325ull;
-        hash = MixGPUCullingQualificationIdentity(hash, config.pageResolution);
-        hash = MixGPUCullingQualificationIdentity(hash, config.pageCapacity);
-        hash = MixGPUCullingQualificationIdentity(
-            hash, config.pointLightCapacity);
-        hash = MixGPUCullingQualificationIdentity(
-            hash, config.spotLightCapacity);
-        return MixGPUCullingQualificationIdentity(
-            hash, static_cast<uint64>(config.overflowPolicy));
-    }
-
-    [[nodiscard]] uint64 HashGPUCullingQualificationPacketReference(
-        const RenderDrawPacketReference& reference) noexcept
-    {
-        const RenderDrawPacketId& id = reference.packetId;
-        uint64 hash = 0xCBF29CE484222325ull;
-        hash = MixGPUCullingQualificationIdentity(hash, id.frameSequence);
-        hash = MixGPUCullingQualificationIdentity(hash, id.viewOrdinal);
-        hash = MixGPUCullingQualificationIdentity(
-            hash, static_cast<uint32>(id.pass));
-        hash = MixGPUCullingQualificationIdentity(hash, id.objectId);
-        hash = MixGPUCullingQualificationIdentity(hash, id.primitiveData);
-        hash = MixGPUCullingQualificationIdentity(hash, id.mesh.slot);
-        hash = MixGPUCullingQualificationIdentity(hash, id.mesh.generation);
-        hash = MixGPUCullingQualificationIdentity(
-            hash, id.logicalSubmeshIndex);
-        hash = MixGPUCullingQualificationIdentity(
-            hash, id.geometrySubmeshIndex);
-        hash = MixGPUCullingQualificationIdentity(hash, id.sourcePacketIndex);
-        return MixGPUCullingQualificationIdentity(hash, id.sourceOrdinal);
-    }
-
-    void SaturatingAdd(uint64& total, uint64 value, bool& saturated) noexcept
-    {
-        const uint64 maximum = std::numeric_limits<uint64>::max();
-        if (saturated || value > maximum - total)
-        {
-            total = maximum;
-            saturated = true;
-            return;
-        }
-        total += value;
-    }
-
-    void AccumulateDirectMutationTotals(
-        DirectRasterMutationTotals& target,
-        const DirectRasterMutationTotals& source,
-        bool& saturated) noexcept
-    {
-        SaturatingAdd(target.instancePatchedRowCount,
-                      source.instancePatchedRowCount,
-                      saturated);
-        SaturatingAdd(target.indexPatchedRowCount,
-                      source.indexPatchedRowCount,
-                      saturated);
-        SaturatingAdd(target.instanceUploadBytes,
-                      source.instanceUploadBytes,
-                      saturated);
-        SaturatingAdd(target.indexUploadBytes,
-                      source.indexUploadBytes,
-                      saturated);
-        SaturatingAdd(target.instanceFullMaterializationCount,
-                      source.instanceFullMaterializationCount,
-                      saturated);
-        SaturatingAdd(target.indexFullMaterializationCount,
-                      source.indexFullMaterializationCount,
-                      saturated);
-    }
-
-    void AccumulateGPUCullingMutationTotals(
-        GPUCullingCanonicalMutationTotals& target,
-        const GPUCullingCanonicalMutationTotals& source,
-        bool& saturated) noexcept
-    {
-        SaturatingAdd(target.instancePatchedRowCount, source.instancePatchedRowCount, saturated);
-        SaturatingAdd(target.candidatePatchedRowCount, source.candidatePatchedRowCount, saturated);
-        SaturatingAdd(target.activeRowPatchedRowCount, source.activeRowPatchedRowCount, saturated);
-        SaturatingAdd(target.instanceUploadedRowCount, source.instanceUploadedRowCount, saturated);
-        SaturatingAdd(target.candidateUploadedRowCount, source.candidateUploadedRowCount, saturated);
-        SaturatingAdd(target.activeRowUploadedRowCount, source.activeRowUploadedRowCount, saturated);
-        SaturatingAdd(target.instanceUploadBytes, source.instanceUploadBytes, saturated);
-        SaturatingAdd(target.candidateUploadBytes, source.candidateUploadBytes, saturated);
-        SaturatingAdd(target.activeRowUploadBytes, source.activeRowUploadBytes, saturated);
-        SaturatingAdd(target.instanceFullMaterializationCount, source.instanceFullMaterializationCount, saturated);
-        SaturatingAdd(target.candidateFullMaterializationCount, source.candidateFullMaterializationCount, saturated);
-        SaturatingAdd(target.activeRowFullMaterializationCount, source.activeRowFullMaterializationCount, saturated);
-        SaturatingAdd(target.continuityFullMaterializationCount, source.continuityFullMaterializationCount, saturated);
-        SaturatingAdd(target.capacityFullMaterializationCount, source.capacityFullMaterializationCount, saturated);
-    }
-
-    bool MutationTotalsDecreased(
-        const RenderSceneMutationTotals& current,
-        const RenderSceneMutationTotals& previous) noexcept
-    {
-        return current.fullRebuildCount < previous.fullRebuildCount ||
-               current.incrementalCommitCount < previous.incrementalCommitCount ||
-               current.rebuiltObjectCount < previous.rebuiltObjectCount ||
-               current.removedObjectCount < previous.removedObjectCount;
-    }
-
-    bool MutationTotalsDecreased(
-        const GPUScenePublicationMutationTotals& current,
-        const GPUScenePublicationMutationTotals& previous) noexcept
-    {
-        return current.fullPublicationCount < previous.fullPublicationCount ||
-               current.incrementalPublicationCount < previous.incrementalPublicationCount ||
-               current.identityOnlyPublicationCount < previous.identityOnlyPublicationCount ||
-               current.materializedObjectCount < previous.materializedObjectCount ||
-               current.addCount < previous.addCount ||
-               current.updateCount < previous.updateCount ||
-               current.removeCount < previous.removeCount ||
-               current.noOpCount < previous.noOpCount;
-    }
-
-    bool MutationTotalsDecreased(
-        const GPUSceneUploadMutationTotals& current,
-        const GPUSceneUploadMutationTotals& previous) noexcept
-    {
-        if (current.submittedUploadCount < previous.submittedUploadCount ||
-               current.uploadBytes < previous.uploadBytes ||
-               current.uploadRangeCount < previous.uploadRangeCount ||
-               current.fullUploadCount < previous.fullUploadCount)
-        {
-            return true;
-        }
-        for (uint32 tableIndex = 0;
-             tableIndex < GPU_SCENE_DIAGNOSTICS_TABLE_COUNT;
-             ++tableIndex)
-        {
-            if (current.submittedUploadedRowCount[tableIndex] <
-                previous.submittedUploadedRowCount[tableIndex])
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool MutationTotalsDecreased(
-        const GPUCullingCanonicalMutationTotals& current,
-        const GPUCullingCanonicalMutationTotals& previous) noexcept
-    {
-        return current.instancePatchedRowCount < previous.instancePatchedRowCount ||
-               current.candidatePatchedRowCount < previous.candidatePatchedRowCount ||
-               current.activeRowPatchedRowCount < previous.activeRowPatchedRowCount ||
-               current.instanceUploadedRowCount < previous.instanceUploadedRowCount ||
-               current.candidateUploadedRowCount < previous.candidateUploadedRowCount ||
-               current.activeRowUploadedRowCount < previous.activeRowUploadedRowCount ||
-               current.instanceUploadBytes < previous.instanceUploadBytes ||
-               current.candidateUploadBytes < previous.candidateUploadBytes ||
-               current.activeRowUploadBytes < previous.activeRowUploadBytes ||
-               current.instanceFullMaterializationCount < previous.instanceFullMaterializationCount ||
-               current.candidateFullMaterializationCount < previous.candidateFullMaterializationCount ||
-               current.activeRowFullMaterializationCount < previous.activeRowFullMaterializationCount ||
-               current.continuityFullMaterializationCount < previous.continuityFullMaterializationCount ||
-               current.capacityFullMaterializationCount < previous.capacityFullMaterializationCount;
-    }
-
-    bool MutationTotalsDecreased(
-        const DirectRasterMutationTotals& current,
-        const DirectRasterMutationTotals& previous) noexcept
-    {
-        return current.instancePatchedRowCount < previous.instancePatchedRowCount ||
-               current.indexPatchedRowCount < previous.indexPatchedRowCount ||
-               current.instanceUploadBytes < previous.instanceUploadBytes ||
-               current.indexUploadBytes < previous.indexUploadBytes ||
-               current.instanceFullMaterializationCount < previous.instanceFullMaterializationCount ||
-               current.indexFullMaterializationCount < previous.indexFullMaterializationCount;
-    }
-
-    bool MutationEvidenceDecreased(
-        const RenderMutationEvidenceDiagnostics& current,
-        const RenderMutationEvidenceDiagnostics& previous) noexcept
-    {
-        return current.gpuCullingOwnerCount < previous.gpuCullingOwnerCount ||
-               current.directRasterOwnerCount < previous.directRasterOwnerCount ||
-               MutationTotalsDecreased(current.scene, previous.scene) ||
-               MutationTotalsDecreased(current.gpuScenePublication,
-                                       previous.gpuScenePublication) ||
-               MutationTotalsDecreased(current.gpuSceneUpload,
-                                       previous.gpuSceneUpload) ||
-               MutationTotalsDecreased(current.gpuCulling, previous.gpuCulling) ||
-               MutationTotalsDecreased(current.directRaster, previous.directRaster);
-    }
-    void PopulatePlanMeasurement(RenderPolicyDiagnostics& diagnostics,
-                                 const RenderViewDrawPlan* drawPlan)
-    {
-        RenderPolicyMeasurement& measurement = diagnostics.measurement;
-        measurement.candidatePacketCount = 0;
-        measurement.drawGroupCount = 0;
-        measurement.averageGroupOccupancy = 0.0;
-        measurement.averageGroupOccupancyAvailable = false;
-        measurement.semanticPacketCount = 0;
-        measurement.visiblePacketCount = 0;
-        measurement.semanticPrimitiveCount = 0;
-        measurement.visiblePrimitiveCount = 0;
-        measurement.materialBindingCount = 0;
-        measurement.uniqueMaterialCount = 0;
-        measurement.semanticDrawGroupCount = 0;
-        measurement.drawPlanHash = 0;
-
-        if (!diagnostics.planAvailable)
-        {
-            return;
-        }
-
-        const RenderFrameExecutionPlan& plan = diagnostics.selectedPlan;
-        measurement.frameSequence = plan.frameSequence;
-        for (const RenderPassExecutionPlan& pass : plan.passes)
-        {
-            // These are pass-packet aggregates. Depth/Opaque can intentionally
-            // represent the same source primitive in separate pass lanes.
-            measurement.candidatePacketCount +=
-                pass.partition.candidatePacketCount;
-            measurement.drawGroupCount += pass.partition.drawGroupCount;
-        }
-        if (measurement.drawGroupCount != 0)
-        {
-            measurement.averageGroupOccupancy =
-                static_cast<float64>(measurement.candidatePacketCount) /
-                static_cast<float64>(measurement.drawGroupCount);
-            measurement.averageGroupOccupancyAvailable = true;
-        }
-        if (drawPlan == nullptr || !drawPlan->IsValid())
-        {
-            return;
-        }
-        measurement.drawPlanHash = drawPlan->semanticHash;
-        for (const RenderPassDrawPlan& pass : drawPlan->passes)
-        {
-            measurement.semanticPacketCount += pass.stats.semanticPacketCount;
-            measurement.visiblePacketCount += pass.stats.visiblePacketCount;
-            measurement.semanticPrimitiveCount +=
-                pass.stats.candidatePrimitiveCount;
-            measurement.visiblePrimitiveCount +=
-                pass.stats.visiblePrimitiveCount;
-            measurement.materialBindingCount +=
-                pass.stats.materialBindingCount;
-            measurement.uniqueMaterialCount += pass.stats.uniqueMaterialCount;
-            measurement.semanticDrawGroupCount +=
-                pass.stats.semanticDrawGroupCount;
-        }
-    }
 
     void PopulateSubmissionMeasurement(RenderPolicyDiagnostics& diagnostics)
     {
@@ -684,54 +388,6 @@ namespace
                 measurement.submissionCpuTimingAvailable = true;
             }
         }
-    }
-
-    void AccumulateUploadWork(RenderUploadWorkDiagnostics& target,
-                              const RenderUploadWorkDiagnostics& source)
-    {
-        const bool targetHadCommittedRanges = target.committedRangeCount != 0;
-        const bool sourceHasCommittedRanges = source.committedRangeCount != 0;
-        target.cpuCopiedPayloadBytes += source.cpuCopiedPayloadBytes;
-        target.committedPayloadBytes += source.committedPayloadBytes;
-        target.mappedRangeCount += source.mappedRangeCount;
-        target.committedRangeCount += source.committedRangeCount;
-        target.gpuCopyBytes += source.gpuCopyBytes;
-        target.gpuCopyRangeCount += source.gpuCopyRangeCount;
-        for (uint32 scope = 0;
-             scope < RVX_RENDER_HOST_WRITE_SYNCHRONIZATION_SCOPE_COUNT;
-             ++scope)
-        {
-            target.hostVisibilitySynchronizationScopeRangeCounts[scope] +=
-                source.hostVisibilitySynchronizationScopeRangeCounts[scope];
-            target.hostVisibilitySynchronizationScopeBytes[scope] +=
-                source.hostVisibilitySynchronizationScopeBytes[scope];
-        }
-
-        if (!sourceHasCommittedRanges)
-        {
-            return;
-        }
-        if (!source.hostVisibilitySynchronizedBytes.IsAvailable())
-        {
-            target.hostVisibilitySynchronizedBytes =
-                DiagnosticValue<uint64>::Unavailable(
-                    source.hostVisibilitySynchronizedBytes.GetReason());
-            return;
-        }
-        if (!targetHadCommittedRanges)
-        {
-            target.hostVisibilitySynchronizedBytes =
-                source.hostVisibilitySynchronizedBytes;
-            return;
-        }
-        if (!target.hostVisibilitySynchronizedBytes.IsAvailable())
-        {
-            return;
-        }
-        target.hostVisibilitySynchronizedBytes =
-            DiagnosticValue<uint64>::Available(
-                target.hostVisibilitySynchronizedBytes.GetValue().value_or(0) +
-                source.hostVisibilitySynchronizedBytes.GetValue().value_or(0));
     }
 
     bool IsExactPostRecordingGraphicsSubmission(
@@ -764,382 +420,11 @@ namespace
                graphicsValue > recordingGraphicsBaseline;
     }
 
-    MeshPassResourceAvailability ResolvePassResourceAvailability(
-        const RenderResourceRegistry* registry,
-        RenderResourceHandle handle,
-        bool gpuDataReady)
-    {
-        if (registry == nullptr || !handle.IsValid())
-        {
-            return MeshPassResourceAvailability::Unavailable;
-        }
 
-        const RenderResourceStatus status = registry->QueryStatus(handle);
-        if (status.code != RenderResourceStatusCode::Current)
-        {
-            return MeshPassResourceAvailability::Unavailable;
-        }
-
-        switch (status.state)
-        {
-            case RenderResourcePublicState::Reserved:
-            case RenderResourcePublicState::UploadQueued:
-            case RenderResourcePublicState::Uploading:
-                return MeshPassResourceAvailability::Pending;
-            case RenderResourcePublicState::GPUReady:
-            case RenderResourcePublicState::ReplacementQueued:
-            case RenderResourcePublicState::Replacing:
-                return gpuDataReady
-                           ? MeshPassResourceAvailability::Ready
-                           : MeshPassResourceAvailability::Unavailable;
-            case RenderResourcePublicState::Released:
-            case RenderResourcePublicState::Failed:
-            case RenderResourcePublicState::Evicting:
-            default:
-                return MeshPassResourceAvailability::Unavailable;
-        }
-    }
-
-    RenderDrawFlags SetRenderDrawFlag(RenderDrawFlags flags,
-                                      RenderDrawFlags flag,
-                                      bool enabled)
-    {
-        const uint32 flagBits = static_cast<uint32>(flag);
-        const uint32 resultBits = enabled
-                                      ? static_cast<uint32>(flags) | flagBits
-                                      : static_cast<uint32>(flags) & ~flagBits;
-        return static_cast<RenderDrawFlags>(resultBits);
-    }
-
-    [[nodiscard]] bool HasMirroredWinding(const Mat4& worldMatrix) noexcept
-    {
-        const float32 determinant = glm::determinant(Mat3(worldMatrix));
-        return std::isfinite(determinant) && determinant < 0.0f;
-    }
-
-    void ResolveDrawPacketPreparationBindings(
-        RenderDrawPacket& packet,
-        const RenderResourceRegistry* registry,
-        const MaterialSystem* materialSystem)
-    {
-        const MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
-            registry, packet.geometryKey.mesh);
-        if (buffers.IsValid() &&
-            packet.geometryKey.submeshIndex < buffers.submeshes.size())
-        {
-            const SubmeshGPUInfo& submesh =
-                buffers.submeshes[packet.geometryKey.submeshIndex];
-            packet.arguments.indexCount = submesh.indexCount;
-            packet.arguments.firstIndex = submesh.indexOffset;
-            packet.arguments.vertexOffset = submesh.baseVertex;
-        }
-        packet.materialInstanceKey = materialSystem
-            ? materialSystem->ResolveInstanceBindingKey(
-                  packet.materialKey.material)
-            : MaterialInstanceBindingKey{};
-        if (packet.materialKey.material.IsValid())
-        {
-            packet.pipelineKey.materialPolicyValid = materialSystem != nullptr &&
-                materialSystem->ResolveSurfacePipelinePolicy(
-                    packet.materialKey.material,
-                    packet.pipelineKey.cullMode,
-                    packet.pipelineKey.shadowPolicy,
-                    packet.pipelineKey.requiresUV1,
-                    packet.pipelineKey.surfacePathEligibility,
-                    packet.pipelineKey.blendMode,
-                    packet.pipelineKey.shadingModel,
-                    packet.translucencySortPriority);
-            packet.flags = ApplyMaterialShadowPolicy(
-                packet.flags,
-                packet.pipelineKey.materialPolicyValid,
-                packet.pipelineKey.shadowPolicy);
-            // Preserve object handedness even for no-cull surfaces. The
-            // material shader consumes SV_IsFrontFace to orient the TBN for
-            // double-sided lighting, so front-face selection remains part of
-            // the observable pipeline contract when raster culling is off.
-        }
-        else
-        {
-            packet.pipelineKey.cullMode = MaterialCullMode::Back;
-            packet.pipelineKey.shadowPolicy =
-                MaterialShadowPolicy::CastAndReceive;
-            packet.pipelineKey.materialPolicyValid = true;
-            packet.pipelineKey.requiresUV1 = false;
-            packet.pipelineKey.blendMode = packet.materialKey.materialMode ==
-                    RenderMaterialMode::Transparent
-                ? MaterialBlendMode::AlphaBlend
-                : MaterialBlendMode::Opaque;
-            packet.pipelineKey.shadingModel =
-                MaterialShadingModel::StandardLit;
-            packet.translucencySortPriority = 0;
-            packet.pipelineKey.surfacePathEligibility =
-                packet.materialKey.materialMode == RenderMaterialMode::Transparent
-                    ? SurfacePathEligibility::ForwardTranslucency
-                    : SurfacePathEligibility::ForwardSpecialOpaque;
-        }
-    }
-
-    class RenderDrawClassificationBindingResolver final
-        : public IRenderDrawClassificationBindingResolver
-    {
-    public:
-        RenderDrawClassificationBindingResolver(
-            const RenderResourceRegistry* registry,
-            const MaterialSystem* materialSystem) noexcept
-            : m_registry(registry),
-              m_materialSystem(materialSystem)
-        {
-        }
-
-        void Resolve(RenderDrawPacket& packet) const override
-        {
-            ResolveDrawPacketPreparationBindings(
-                packet, m_registry, m_materialSystem);
-        }
-
-    private:
-        const RenderResourceRegistry* m_registry = nullptr;
-        const MaterialSystem* m_materialSystem = nullptr;
-    };
-
-    MeshPassProcessorInput MakeMeshPassProcessorInput(
-        RenderDrawPacket packet,
-        const RenderResourceRegistry* registry,
-        const MaterialSystem* materialSystem,
-        uint32 sourceOrdinal,
-        float32 viewDepth,
-        uint32 classificationIndex = RVX_INVALID_INDEX)
-    {
-        ResolveDrawPacketPreparationBindings(
-            packet, registry, materialSystem);
-        const MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
-            registry, packet.geometryKey.mesh);
-        const bool geometryReady = buffers.IsValid() &&
-            packet.geometryKey.submeshIndex < buffers.submeshes.size();
-
-        MeshPassProcessorInput input;
-        input.packet = packet;
-        if (registry != nullptr)
-        {
-            input.geometryAssetId =
-                registry->GetExactAssetId(packet.geometryKey.mesh);
-            input.materialAssetId =
-                registry->GetExactAssetId(packet.materialKey.material);
-        }
-        input.availability.pipeline = MeshPassResourceAvailability::Ready;
-        input.availability.geometry = ResolvePassResourceAvailability(
-            registry, packet.geometryKey.mesh, geometryReady);
-        input.availability.material = ResolvePassResourceAvailability(
-            registry,
-            packet.materialKey.material,
-            registry != nullptr &&
-                registry->ResolveMaterial(packet.materialKey.material) != nullptr);
-        input.sourceOrdinal = sourceOrdinal;
-        input.viewDepth = viewDepth;
-        input.classificationIndex = classificationIndex;
-        return input;
-    }
-
-    [[nodiscard]] uint32 GetGPUSceneCullingCandidatePassMask(
-        RenderPassKind pass) noexcept
-    {
-        switch (pass)
-        {
-            case RenderPassKind::Depth:
-                return static_cast<uint32>(GPUScenePassMask::Depth);
-            case RenderPassKind::Opaque:
-                return static_cast<uint32>(GPUScenePassMask::Opaque);
-            case RenderPassKind::None:
-            case RenderPassKind::Shadow:
-            case RenderPassKind::Transparent:
-            default:
-                return 0;
-        }
-    }
-
-    RenderDrawPacket BuildShadowPacket(const RenderScene& scene,
-                                       const RenderObject& object,
-                                       const MeshBatch& batch)
-    {
-        RenderDrawPacket packet;
-        if (scene.FindCachedDrawPacketTemplate(batch, packet))
-        {
-            packet.objectId = batch.objectId;
-            packet.primitiveData = batch.primitiveData;
-            packet.submeshIndex = batch.submeshIndex;
-        }
-        else
-        {
-            packet = BuildLegacyMaterialDrawPacket(batch);
-        }
-        packet.pipelineKey.reverseWinding =
-            HasMirroredWinding(object.worldMatrix);
-        packet.flags = SetRenderDrawFlag(
-            packet.flags,
-            RenderDrawFlags::CastsShadow,
-            packet.pipelineKey.materialPolicyValid && object.castsShadow &&
-                MaterialShadowPolicyCasts(
-                    packet.pipelineKey.shadowPolicy));
-        packet.flags = ApplyMaterialShadowPolicy(
-            packet.flags,
-            packet.pipelineKey.materialPolicyValid,
-            packet.pipelineKey.shadowPolicy);
-        const bool skinned = object.HasSkinningData();
-        packet.flags = SetRenderDrawFlag(
-            packet.flags, RenderDrawFlags::Skinned, skinned);
-        // Shadow packets specialize the pass and shadow flag after reading a
-        // retained template. Keep their pipeline identity synchronized with
-        // the object-level skinning contract as well.
-        packet.pipelineKey.skinned = skinned;
-        return packet;
-    }
-
-    MeshBatch BuildLegacyShadowBatch(const RenderObject& object,
-                                     uint32 objectIndex,
-                                     uint32 submeshIndex,
-                                     const SubmeshGPUInfo* submesh)
-    {
-        RenderBatchFlags flags = RenderBatchFlags::None;
-        if (object.HasSkinningData())
-            flags |= RenderBatchFlags::Skinned;
-        if (object.castsShadow)
-            flags |= RenderBatchFlags::CastsShadow;
-        if (object.receivesShadow)
-            flags |= RenderBatchFlags::ReceivesShadow;
-
-        const RenderMaterialMode materialMode =
-            submeshIndex < object.materialModes.size()
-                ? object.materialModes[submeshIndex]
-                : RenderMaterialMode::Opaque;
-        if (materialMode == RenderMaterialMode::Masked)
-            flags |= RenderBatchFlags::Masked;
-        if (materialMode == RenderMaterialMode::Transparent)
-            flags |= RenderBatchFlags::Transparent;
-        if (!object.material.IsValid())
-            flags |= RenderBatchFlags::MissingMaterial;
-
-        MeshBatch batch;
-        batch.objectId = object.entityId;
-        batch.mesh = object.mesh;
-        batch.material = object.material;
-        batch.submeshIndex = submeshIndex;
-        batch.primitiveData = objectIndex;
-        batch.materialMode = materialMode;
-        batch.flags = flags;
-        if (submesh != nullptr)
-        {
-            batch.geometry.indexOffset = submesh->indexOffset;
-            batch.geometry.indexCount = submesh->indexCount;
-            batch.geometry.baseVertex = submesh->baseVertex;
-        }
-        return batch;
-    }
 
     uint64 GetRenderObjectHistoryKey(const RenderObject& object)
     {
         return object.entityId;
-    }
-
-    float ClampFiniteRange(float value, float fallback, float minValue, float maxValue)
-    {
-        return std::isfinite(value) ? std::clamp(value, minValue, maxValue) : fallback;
-    }
-
-    uint32 ResolveRayTracingBudgetReflectionDimension(uint32 dimension, float scale)
-    {
-        if (dimension == 0)
-            return 0;
-
-        const float scaled = std::ceil(static_cast<float>(dimension) * scale);
-        return std::max(1u, static_cast<uint32>(scaled));
-    }
-
-    uint64 EstimateRayTracingPixelCount(uint32 width, uint32 height)
-    {
-        return static_cast<uint64>(width) * static_cast<uint64>(height);
-    }
-
-    uint64 EstimateReflectionRayCount(uint32 width, uint32 height, float resolutionScale, uint32 samplesPerPixel)
-    {
-        const uint32 scaledWidth = ResolveRayTracingBudgetReflectionDimension(width, resolutionScale);
-        const uint32 scaledHeight = ResolveRayTracingBudgetReflectionDimension(height, resolutionScale);
-        return EstimateRayTracingPixelCount(scaledWidth, scaledHeight) * static_cast<uint64>(samplesPerPixel);
-    }
-
-    float ReduceReflectionResolutionScaleToFitRayBudget(uint32 width,
-                                                        uint32 height,
-                                                        float resolutionScale,
-                                                        float minResolutionScale,
-                                                        uint32 samplesPerPixel,
-                                                        uint64 availableRayBudget)
-    {
-        if (width == 0 || height == 0 || samplesPerPixel == 0 || availableRayBudget == 0)
-        {
-            return minResolutionScale;
-        }
-
-        float scale = std::clamp(resolutionScale, minResolutionScale, 1.0f);
-        uint64 estimatedRayCount = EstimateReflectionRayCount(width, height, scale, samplesPerPixel);
-        while (estimatedRayCount > availableRayBudget && scale > minResolutionScale)
-        {
-            const uint32 scaledWidth = ResolveRayTracingBudgetReflectionDimension(width, scale);
-            const uint32 scaledHeight = ResolveRayTracingBudgetReflectionDimension(height, scale);
-
-            float nextScale = scale;
-            if (scaledWidth > 1)
-            {
-                nextScale = std::min(
-                    nextScale,
-                    std::nextafter(static_cast<float>(scaledWidth - 1u) / static_cast<float>(width), 0.0f));
-            }
-            if (scaledHeight > 1)
-            {
-                nextScale = std::min(
-                    nextScale,
-                    std::nextafter(static_cast<float>(scaledHeight - 1u) / static_cast<float>(height), 0.0f));
-            }
-
-            nextScale = std::max(minResolutionScale, nextScale);
-            if (nextScale >= scale)
-            {
-                break;
-            }
-
-            scale = nextScale;
-            estimatedRayCount = EstimateReflectionRayCount(width, height, scale, samplesPerPixel);
-        }
-
-        return scale;
-    }
-
-    uint32 EstimateReflectionDenoiseKernelTapCount(uint32 radius)
-    {
-        if (radius == 0)
-            return 0;
-
-        const uint32 diameter = radius * 2u + 1u;
-        return diameter * diameter;
-    }
-
-    uint64 EstimateReflectionDenoiseTapCount(uint32 width, uint32 height, float resolutionScale, uint32 radius)
-    {
-        const uint32 scaledWidth = ResolveRayTracingBudgetReflectionDimension(width, resolutionScale);
-        const uint32 scaledHeight = ResolveRayTracingBudgetReflectionDimension(height, resolutionScale);
-        return EstimateRayTracingPixelCount(scaledWidth, scaledHeight) *
-               static_cast<uint64>(EstimateReflectionDenoiseKernelTapCount(radius));
-    }
-
-    uint32 ApplyRayTracingGpuBudgetScale(uint32 value, uint32 minValue, float qualityScale)
-    {
-        if (value == 0 || qualityScale >= 0.999f)
-            return value;
-
-        const uint32 scaledValue = std::max(minValue,
-                                           static_cast<uint32>(std::floor(static_cast<float>(value) * qualityScale)));
-        if (scaledValue == value && value > minValue)
-            return value - 1u;
-
-        return scaledValue;
     }
 
     PostProcessSettings MakeDefaultRuntimePostProcessSettings()
@@ -1175,117 +460,6 @@ namespace
         return settings;
     }
 
-    RenderPolicyReadiness ResolveGPUShaderReadiness(
-        const GPUCullingExecutionDecision& decision)
-    {
-        switch (decision.fallbackReason)
-        {
-            case GPUCullingFallbackReason::ShaderFileMissing:
-            case GPUCullingFallbackReason::ShaderCompilationFailed:
-                return RenderPolicyReadiness::Unavailable;
-            default:
-                return RenderPolicyReadiness::Ready;
-        }
-    }
-
-    RenderPolicyReadiness ResolveGPUBindingReadiness(
-        const GPUCullingExecutionDecision& decision)
-    {
-        switch (decision.fallbackReason)
-        {
-            case GPUCullingFallbackReason::DescriptorSetLayoutCreationFailed:
-            case GPUCullingFallbackReason::PipelineLayoutCreationFailed:
-            case GPUCullingFallbackReason::DescriptorSetCreationFailed:
-                return RenderPolicyReadiness::Unavailable;
-            default:
-                return RenderPolicyReadiness::Ready;
-        }
-    }
-
-    RenderPolicyReadiness ResolveGPUResourceReadiness(
-        const GPUCullingExecutionDecision& decision)
-    {
-        return decision.fallbackReason ==
-                       GPUCullingFallbackReason::PipelineResourcesUnavailable
-            ? RenderPolicyReadiness::Unavailable
-            : RenderPolicyReadiness::Ready;
-    }
-
-    bool IsGPUImplementationAvailable(
-        const GPUCullingExecutionDecision& decision)
-    {
-        return decision.fallbackReason != GPUCullingFallbackReason::DeviceMissing &&
-               decision.fallbackReason !=
-                   GPUCullingFallbackReason::ShaderBackendUnsupported;
-    }
-
-    RenderPassPolicyFacts MakeRenderPassPolicyFacts(
-        RenderPassKind pass,
-        const IRenderPass* renderPass,
-        const MeshPassPacketStream& stream,
-        const GPUCullingExecutionDecision& gpuExecution,
-        bool gpuPassPipelineReady)
-    {
-        RenderPassPolicyFacts facts;
-        facts.pass = pass;
-        facts.requested = renderPass && renderPass->IsRequestedEnabled();
-        facts.supported = renderPass && renderPass->IsSupported();
-        facts.directAllowed = facts.supported;
-        facts.gpuDrivenAllowed = facts.supported &&
-            (pass == RenderPassKind::Depth || pass == RenderPassKind::Opaque);
-        facts.fixedCountIndirectAllowed = false;
-        const RenderPolicyReadiness directReadiness = facts.supported
-            ? RenderPolicyReadiness::Ready
-            : RenderPolicyReadiness::Unavailable;
-        facts.directShaderReadiness = directReadiness;
-        facts.directPipelineReadiness = directReadiness;
-        facts.directResourceReadiness = directReadiness;
-        facts.gpuDrivenShaderReadiness =
-            ResolveGPUShaderReadiness(gpuExecution);
-        facts.gpuDrivenPipelineReadiness =
-            gpuExecution.pipelineReady && gpuPassPipelineReady
-            ? RenderPolicyReadiness::Ready
-            : RenderPolicyReadiness::Unavailable;
-        facts.gpuDrivenResourceReadiness =
-            ResolveGPUResourceReadiness(gpuExecution);
-        facts.inputPacketCount = stream.stats.inputPacketCount;
-        facts.relevantPacketCount = stream.stats.relevantPacketCount;
-        facts.candidatePacketCount = stream.stats.gpuCandidatePacketCount;
-        facts.directPacketCount = stream.stats.directPacketCount;
-        facts.skippedPacketCount = stream.stats.skippedPacketCount;
-        facts.drawGroupCount = static_cast<uint32>(stream.groups.size());
-        facts.workloadBeneficial = facts.candidatePacketCount != 0;
-        return facts;
-    }
-
-    GPUDrivenPolicyReason ProjectLegacyPolicyReason(RenderPolicyReason reason)
-    {
-        switch (reason)
-        {
-            case RenderPolicyReason::None:
-            case RenderPolicyReason::ForcedGPUDriven:
-                return GPUDrivenPolicyReason::None;
-            case RenderPolicyReason::InvalidRequest:
-                return GPUDrivenPolicyReason::InvalidMode;
-            case RenderPolicyReason::ForcedDirect:
-                return GPUDrivenPolicyReason::ForcedDisabled;
-            case RenderPolicyReason::BackendNotQualified:
-                return GPUDrivenPolicyReason::BackendNotQualified;
-            case RenderPolicyReason::QualificationInvalid:
-                return GPUDrivenPolicyReason::QualificationInvalid;
-            case RenderPolicyReason::PipelineUnavailable:
-            case RenderPolicyReason::PipelinePending:
-            case RenderPolicyReason::ShaderUnavailable:
-            case RenderPolicyReason::ShaderPending:
-            case RenderPolicyReason::BindingsUnavailable:
-            case RenderPolicyReason::BindingsPending:
-                return GPUDrivenPolicyReason::PipelineUnavailable;
-            case RenderPolicyReason::CapabilityUnavailable:
-                return GPUDrivenPolicyReason::IndirectDrawCountUnsupported;
-            default:
-                return GPUDrivenPolicyReason::PipelineUnavailable;
-        }
-    }
 
 }
 
@@ -1297,16 +471,32 @@ bool SceneRendererExternalTargetDesc::IsValid() const
 }
 
 SceneRenderer::SceneRenderer()
-    : m_gpuSceneUpdate(std::make_unique<GPUSceneUpdate>()),
-      m_viewHistoryCoordinator(std::make_unique<RenderViewHistoryCoordinator>())
+    : m_gpuDrivenFrameOwner(std::make_unique<GPUDrivenFrameOwner>()),
+      m_gpuSceneUpdate(std::make_unique<GPUSceneUpdate>()),
+      m_lightingFrameOwner(std::make_unique<LightingFrameOwner>()),
+      m_reflectionFrameOwner(std::make_unique<ReflectionFrameOwner>()),
+      m_rayTracingFrameOwner(std::make_unique<RayTracingFrameOwner>()),
+      m_viewHistoryCoordinator(std::make_unique<RenderViewHistoryCoordinator>()),
+      m_evidence(std::make_unique<SceneRendererEvidence>()),
+      m_sceneDrawPreparation(std::make_unique<SceneDrawPreparation>()),
+      m_preparedSceneDraws(m_sceneDrawPreparation->GetSnapshot()),
+      m_instanceBatchCache(std::make_unique<FrameInstanceBatchCache>())
 {
 }
 
 SceneRenderer::SceneRenderer(
     std::unique_ptr<IShaderProgramProvider> shaderProgramProvider)
     : m_shaderProgramProvider(std::move(shaderProgramProvider)),
+      m_gpuDrivenFrameOwner(std::make_unique<GPUDrivenFrameOwner>()),
       m_gpuSceneUpdate(std::make_unique<GPUSceneUpdate>()),
-      m_viewHistoryCoordinator(std::make_unique<RenderViewHistoryCoordinator>())
+      m_lightingFrameOwner(std::make_unique<LightingFrameOwner>()),
+      m_reflectionFrameOwner(std::make_unique<ReflectionFrameOwner>()),
+      m_rayTracingFrameOwner(std::make_unique<RayTracingFrameOwner>()),
+      m_viewHistoryCoordinator(std::make_unique<RenderViewHistoryCoordinator>()),
+      m_evidence(std::make_unique<SceneRendererEvidence>()),
+      m_sceneDrawPreparation(std::make_unique<SceneDrawPreparation>()),
+      m_preparedSceneDraws(m_sceneDrawPreparation->GetSnapshot()),
+      m_instanceBatchCache(std::make_unique<FrameInstanceBatchCache>())
 {
 }
 
@@ -1450,21 +640,21 @@ bool SceneRenderer::ValidateDeferredToneMappingSemanticEvidence(
         return false;
     }
 
-    const RenderGraph::Diagnostics diagnostics = graph.GetDiagnostics();
+    const auto outcomes = graph.GetPassOutcomes();
     const auto toneMappingPass = std::find_if(
-        diagnostics.passes.begin(), diagnostics.passes.end(),
-        [](const RenderGraph::PassDiagnostic& pass)
+        outcomes.begin(), outcomes.end(),
+        [](const RenderGraph::PassOutcome& pass)
         {
             return pass.name == "ToneMapping";
         });
-    if (toneMappingPass == diagnostics.passes.end())
+    if (toneMappingPass == outcomes.end())
     {
         outDiagnostic =
             "DeferredQuality ToneMapping has no RenderGraph execution evidence";
         return false;
     }
-    if (std::count_if(diagnostics.passes.begin(), diagnostics.passes.end(),
-                      [](const RenderGraph::PassDiagnostic& pass)
+    if (std::count_if(outcomes.begin(), outcomes.end(),
+                      [](const RenderGraph::PassOutcome& pass)
                       {
                           return pass.name == "ToneMapping";
                       }) != 1)
@@ -1520,7 +710,8 @@ SceneColorFormatPolicy SceneRenderer::ResolveSceneColorFormatPolicy(RHIFormat ba
 void SceneRenderer::Initialize(
     RenderContext* renderContext,
     RenderResourceRegistry* resourceRegistry,
-    RenderRetirementQueue* retirementQueue)
+    RenderRetirementQueue* retirementQueue,
+    bool graphicsOnlyForPassDiagnostics)
 {
     if (m_initialized)
     {
@@ -1540,6 +731,7 @@ void SceneRenderer::Initialize(
         return;
     }
 
+    m_graphicsOnlyForPassDiagnostics = graphicsOnlyForPassDiagnostics;
     m_renderContext = renderContext;
     m_renderResourceRegistry = resourceRegistry;
     m_retirementQueue = retirementQueue;
@@ -1548,9 +740,7 @@ void SceneRenderer::Initialize(
         m_defaultRenderComposition =
             std::make_unique<DefaultRenderComposition>();
     }
-    m_rayTracingSceneManager = std::make_unique<RayTracingSceneManager>();
-    m_rayTracingSceneManager->Initialize(m_renderContext->GetDevice());
-    m_rayTracingSceneStats = m_rayTracingSceneManager->GetStats();
+    m_rayTracingFrameOwner->Initialize(m_renderContext->GetDevice());
 
     // Create render graph
     m_renderGraph = std::make_unique<RenderGraph>();
@@ -1564,31 +754,15 @@ void SceneRenderer::Initialize(
         RVX_RENDER_WARN("SceneRenderer: GPUSceneUploader unavailable");
     }
 
-    // Candidate extraction is shared, but Depth and Opaque own independent
-    // instance/group/indirect/count streams. This keeps their policy and
-    // failure domains independent until a later GPU-scene compaction stage.
-    GPUCullingConfig gpuCullingConfig;
-    gpuCullingConfig.enableOcclusionCulling = false;
-    gpuCullingConfig.enableDistanceCulling = false;
-    const FrameSynchronizer* frameSynchronizer =
-        m_renderContext->GetFrameSynchronizer();
-    const uint32 gpuCullingFrameSlotCount = frameSynchronizer != nullptr
-        ? frameSynchronizer->GetFrameCount()
-        : 1u;
-    m_depthGPUCulling = std::make_unique<GPUCulling>(
-        m_shaderProgramProvider.get());
-    m_depthGPUCulling->Initialize(
-        m_renderContext->GetDevice(), gpuCullingConfig,
-        gpuCullingFrameSlotCount);
-    m_opaqueGPUCulling = std::make_unique<GPUCulling>(
-        m_shaderProgramProvider.get());
-    m_opaqueGPUCulling->Initialize(
-        m_renderContext->GetDevice(), gpuCullingConfig,
-        gpuCullingFrameSlotCount);
+    const FrameSynchronizer* frameSynchronizer = m_renderContext->GetFrameSynchronizer();
+    const uint32 frameSlotCount = frameSynchronizer ? frameSynchronizer->GetFrameCount() : 1u;
+    m_gpuDrivenFrameOwner->InitializeLanes(*m_renderContext, m_shaderProgramProvider.get(), frameSlotCount);
 
     // Create pipeline cache with shader reflection
     m_pipelineCache = std::make_unique<PipelineCache>(
-        *m_shaderProgramProvider);
+        *m_shaderProgramProvider, CreateToneBloomPipelines(),
+        CreateDeferredLightingPipelines(), CreateRayTracingPipelines(), CreateRasterPipelines(),
+        CreatePostProcessPipelines());
 
     // Create material system after pipeline layouts are available.
     m_materialSystem = std::make_unique<MaterialSystem>();
@@ -1609,7 +783,7 @@ void SceneRenderer::Initialize(
     m_transientResourcePool->Initialize(m_renderContext->GetDevice(),
                                         submissionTracker,
                                         m_retirementQueue,
-                                        gpuCullingFrameSlotCount);
+                                        frameSlotCount);
 
     // Create resource view cache for automatic view management
     m_resourceViewCache = std::make_unique<ResourceViewCache>();
@@ -1698,6 +872,8 @@ void SceneRenderer::Initialize(
 void SceneRenderer::Shutdown(bool deviceLost)
 {
     InvalidateRenderFramePlan();
+    m_instanceBatchCache->Clear();
+    m_rasterCopyCache.reset();
     // Do not release timing query/readback resources while their submission is
     // still completion-owned.  The timing owner is responsible for retaining
     // a terminal sample; a shutdown path must never turn an in-flight sample
@@ -1723,9 +899,9 @@ void SceneRenderer::Shutdown(bool deviceLost)
     m_exposureProbeHistoryIdentity.reset();
     m_exposureProbeSourceExecutionReceipt.reset();
     m_exposureProbePresented = false;
-    if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion())
     {
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->AbandonQualificationProbe();
+        m_defaultRenderComposition->AmbientOcclusionAbandonQualificationProbe();
     }
     m_ambientOcclusionProbeHistoryIdentity.reset();
     m_ambientOcclusionProbeSourceExecutionReceipt.reset();
@@ -1740,9 +916,9 @@ void SceneRenderer::Shutdown(bool deviceLost)
     m_toonOutlineProbeSubmissionAccepted = false;
     m_toonOutlineProbePresented = false;
     m_toonOutlineProbeAbandoned = false;
-    if (FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection())
     {
-        FindCompositionFeature<ReflectionFeatureAdapter>()->AbandonSSRQualificationProbe();
+        m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
     }
     m_reflectionProbeSourceExecutionReceipt.reset();
     m_reflectionProbeSourceDiagnostics.reset();
@@ -1755,7 +931,7 @@ void SceneRenderer::Shutdown(bool deviceLost)
         m_viewHistoryCoordinator->Clear();
     }
     m_environmentIBLRequested = false;
-    m_lightingFramePlan.reset();
+    m_lightingFrameOwner->ClearLightingPlan();
     m_lightingFramePlanFailureReason.clear();
     if (m_gpuSceneUploader)
     {
@@ -1778,19 +954,19 @@ void SceneRenderer::Shutdown(bool deviceLost)
     // The composition owns both the registry adapter and post-process stack,
     // while the adapter still borrows the stack. Sever that internal binding
     // before the composition tears both sides down.
-    if (FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline())
     {
-        FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->SetStack(nullptr);
+        m_defaultRenderComposition->PostProcessSetStack(nullptr);
     }
-    if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion())
     {
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->Shutdown();
+        m_defaultRenderComposition->AmbientOcclusionShutdown();
     }
-    if (FindCompositionFeature<VolumetricLightingFeatureAdapter>() != nullptr)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasVolumetricLighting())
     {
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>()->Shutdown();
+        m_defaultRenderComposition->VolumetricLightingShutdown();
     }
-    m_activeLocalShadowPass.reset();
+    if (m_defaultRenderComposition) m_defaultRenderComposition->ResetLocalShadowRecording();
     if (m_defaultRenderComposition != nullptr)
     {
         m_defaultRenderComposition->Shutdown();
@@ -1841,31 +1017,12 @@ void SceneRenderer::Shutdown(bool deviceLost)
         m_resourceViewCache.reset();
     }
 
-    if (m_rayTracingSceneManager)
-    {
-        if (m_rayTracingSceneRecordingToken.IsValid())
-        {
-            m_rayTracingSceneManager->ReleaseUnsubmitted(
-                m_rayTracingSceneRecordingToken);
-        }
-        m_rayTracingSceneManager->Shutdown();
-        m_rayTracingSceneManager.reset();
-    }
-    m_rayTracingSceneRecordingToken = {};
+    m_rayTracingFrameOwner->Shutdown();
     m_hybridRayTracingFramePlan.reset();
     m_pendingHybridRayTracingObservation = {};
     m_hybridRayTracingExecutionReceipt.reset();
 
-    if (m_depthGPUCulling)
-    {
-        m_depthGPUCulling->Shutdown();
-        m_depthGPUCulling.reset();
-    }
-    if (m_opaqueGPUCulling)
-    {
-        m_opaqueGPUCulling->Shutdown();
-        m_opaqueGPUCulling.reset();
-    }
+    m_gpuDrivenFrameOwner->ShutdownLanes();
 
     m_renderGraph.reset();
     // The depth view owns the backend view allocation and the texture owns
@@ -1883,14 +1040,7 @@ void SceneRenderer::Shutdown(bool deviceLost)
     m_depthTexture.Reset();
     m_depthWidth = 0;
     m_depthHeight = 0;
-    m_rayTracingSceneStats = {};
-    m_rayTracingFrameBudgetStats = {};
-    m_completedPresentedMaterialBindingsAvailable = false;
-    m_completedPresentedMaterialBindingsOverflow = false;
-    m_completedPresentedMaterialBindings.clear();
-    m_completedPresentedSkinningPalettesAvailable = false;
-    m_completedPresentedSkinningPalettesOverflow = false;
-    m_completedPresentedSkinningPalettes.clear();
+    m_evidence->ClearPresentedBindings();
     m_pendingTemporalHistoryReset = false;
     m_previousObjectWorldMatrices.clear();
     m_preGraphPrepareCallbacks.clear();
@@ -1909,13 +1059,13 @@ void SceneRenderer::RequestTemporalHistoryReset()
 {
     m_pendingTemporalHistoryReset = true;
     m_presentedTemporalPresentationState.reset();
-    if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion())
     {
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->ResetHistory();
+        m_defaultRenderComposition->AmbientOcclusionResetHistory();
     }
-    if (FindCompositionFeature<VolumetricLightingFeatureAdapter>() != nullptr)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasVolumetricLighting())
     {
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>()->ResetHistory();
+        m_defaultRenderComposition->VolumetricLightingResetHistory();
     }
     if (m_viewHistoryCoordinator)
     {
@@ -1974,19 +1124,19 @@ void SceneRenderer::EvaluateAcceptedFrameHistory(
 
 void SceneRenderer::AbandonAcceptedFrameHistory() noexcept
 {
-    if (FindCompositionFeature<VolumetricLightingFeatureAdapter>())
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasVolumetricLighting())
     {
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>()->AbandonHistoryCandidate();
+        m_defaultRenderComposition->VolumetricLightingAbandonHistoryCandidate();
     }
-    if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>())
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion())
     {
         if (m_ambientOcclusionProbeSubmissionAccepted &&
             !m_ambientOcclusionProbePresented)
         {
-            FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->AbandonQualificationProbe();
+            m_defaultRenderComposition->AmbientOcclusionAbandonQualificationProbe();
             m_ambientOcclusionProbeAbandoned = true;
         }
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->AbandonHistoryCandidate();
+        m_defaultRenderComposition->AmbientOcclusionAbandonHistoryCandidate();
     }
     if (FindPostProcessEffect<ScreenSpaceOutlinePass>() != nullptr)
     {
@@ -1998,15 +1148,15 @@ void SceneRenderer::AbandonAcceptedFrameHistory() noexcept
         }
     }
     const bool reflectionProbeBoundToAcceptedFrame =
-        FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr &&
-        FindCompositionFeature<ReflectionFeatureAdapter>()->GetPendingSSRQualificationProbeIdentity()
+        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()) &&
+        m_defaultRenderComposition->ReflectionGetPendingSSRQualificationProbeIdentity()
             .has_value();
-    if (FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr &&
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection() &&
         !m_reflectionProbePresented &&
         (m_reflectionProbeSubmissionAccepted ||
          reflectionProbeBoundToAcceptedFrame))
     {
-        FindCompositionFeature<ReflectionFeatureAdapter>()->AbandonSSRQualificationProbe();
+        m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
         m_reflectionProbeSourceExecutionReceipt.reset();
         m_reflectionProbeSourceDiagnostics.reset();
         m_hiZReflectionProbeBinding = {};
@@ -2014,9 +1164,9 @@ void SceneRenderer::AbandonAcceptedFrameHistory() noexcept
         m_reflectionProbePresented = false;
         m_reflectionProbeAbandoned = true;
     }
-    if (FindCompositionFeature<PostProcessPipelineFeatureAdapter>())
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline())
     {
-        FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->AbandonTemporalHistoryCandidate();
+        m_defaultRenderComposition->PostProcessAbandonTemporalHistoryCandidate();
     }
     if (FindCompositionPass<RayTracedReflectionPass>() != nullptr &&
         m_activeViewHistoryCandidate.has_value())
@@ -2113,6 +1263,37 @@ void SceneRenderer::ClearExternalRenderTarget()
     RequestTemporalHistoryReset();
 }
 
+const SceneGPUDrivenCullingStats& SceneRenderer::GetGPUDrivenCullingStats() const
+{
+    return m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats;
+}
+
+namespace
+{
+    void ApplyCullingSettings(GPUCulling* depth, GPUCulling* opaque, const GPUCullingConfig& config)
+    {
+        if (depth)
+            depth->SetConfig(config);
+        if (opaque)
+            opaque->SetConfig(config);
+    }
+}
+
+void SceneRenderer::SetGPUDrivenCullingConfig(const GPUCullingConfig& config)
+{
+    InvalidateRenderFramePlan();
+    ApplyCullingSettings(m_gpuDrivenFrameOwner->m_depthGPUCulling.get(),
+                         m_gpuDrivenFrameOwner->m_opaqueGPUCulling.get(), config);
+}
+
+GPUCullingConfig SceneRenderer::GetGPUDrivenCullingConfig() const
+    {
+        const GPUCulling* owner = m_gpuDrivenFrameOwner->m_opaqueGPUCulling
+            ? m_gpuDrivenFrameOwner->m_opaqueGPUCulling.get()
+            : m_gpuDrivenFrameOwner->m_depthGPUCulling.get();
+        return owner ? owner->GetConfig() : GPUCullingConfig{};
+    }
+
 void SceneRenderer::SetGPUDrivenCullingMode(RenderGPUDrivenMode mode)
 {
     m_gpuDrivenCullingMode = mode;
@@ -2145,32 +1326,28 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
         m_lastAttemptedRenderExecutionReceipt;
     diagnostics.presentedExecutionReceipt =
         m_completedRenderExecutionReceipt;
-    diagnostics.mutationEvidence = m_completedMutationEvidence;
-    diagnostics.presentedMaterialBindingsAvailable =
-        m_completedPresentedMaterialBindingsAvailable;
-    diagnostics.presentedMaterialBindingsOverflow =
-        m_completedPresentedMaterialBindingsOverflow;
-    diagnostics.presentedMaterialBindings =
-        m_completedPresentedMaterialBindings;
-    diagnostics.presentedSkinningPalettesAvailable =
-        m_completedPresentedSkinningPalettesAvailable;
-    diagnostics.presentedSkinningPalettesOverflow =
-        m_completedPresentedSkinningPalettesOverflow;
-    diagnostics.presentedSkinningPalettes =
-        m_completedPresentedSkinningPalettes;
+    diagnostics.mutationEvidence = m_evidence->GetCompletedMutationEvidence();
+    m_evidence->ProjectPresentedBindings(diagnostics);
 
     diagnostics.renderSceneObjectCount = m_renderScene.GetObjectCount();
     diagnostics.renderSceneLightCount = m_renderScene.GetLightCount();
-    diagnostics.visibleObjectCount = m_visibleObjectIndices.size();
-    diagnostics.opaqueDrawItemCount = m_opaqueDrawItems.size();
-    diagnostics.maskedDrawItemCount = m_maskedDrawItems.size();
-    diagnostics.transparentDrawItemCount = m_transparentDrawItems.size();
+    diagnostics.visibleObjectCount = m_preparedSceneDraws->visibleObjectIndices.size();
+    if (const auto* taa = FindPostProcessEffect<TAA>())
+    {
+        const auto& resolved = taa->GetLastResolveStats();
+        diagnostics.stationaryRasterCoverage = rendered && resolved.executed &&
+            resolved.historySampled && resolved.stationaryRasterCoverage &&
+            resolved.historyIdentity.previousFrame.frameSequence == m_renderScene.GetAcceptedHeader().sequence;
+    }
+    diagnostics.opaqueDrawItemCount = m_preparedSceneDraws->opaqueDrawItems.size();
+    diagnostics.maskedDrawItemCount = m_preparedSceneDraws->maskedDrawItems.size();
+    diagnostics.transparentDrawItemCount = m_preparedSceneDraws->transparentDrawItems.size();
     diagnostics.transparentRejectedNonFiniteDepthCount =
-        m_transparentDrawListDiagnostics.rejectedNonFiniteDepthCount;
+        m_preparedSceneDraws->transparentDrawListDiagnostics.rejectedNonFiniteDepthCount;
     diagnostics.transparentOrderValid =
-        m_transparentDrawListDiagnostics.orderValid;
+        m_preparedSceneDraws->transparentDrawListDiagnostics.orderValid;
     diagnostics.transparentOrderHash =
-        m_transparentDrawListDiagnostics.orderHash;
+        m_preparedSceneDraws->transparentDrawListDiagnostics.orderHash;
     if (m_activeRenderPassResults != nullptr &&
         m_activeRenderPassResults->identity == m_activeRenderPassIdentity)
     {
@@ -2384,214 +1561,52 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
     {
         diagnostics.gpuResourceStats = m_renderResourceRegistry->GetStats();
     }
-    diagnostics.gpuDrivenCullingStats = m_gpuDrivenCullingStats;
+    diagnostics.gpuDrivenCullingStats = m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats;
     diagnostics.gpuDrivenCullingStats.gpuSceneDepthQualification =
-        m_depthGPUCulling
-            ? m_depthGPUCulling->GetGPUSceneQualificationDiagnostics()
+        m_gpuDrivenFrameOwner->m_depthGPUCulling
+            ? m_gpuDrivenFrameOwner->m_depthGPUCulling->GetGPUSceneQualificationDiagnostics()
             : GPUSceneCullingQualificationDiagnostics{};
     diagnostics.gpuDrivenCullingStats.gpuSceneOpaqueQualification =
-        m_opaqueGPUCulling
-            ? m_opaqueGPUCulling->GetGPUSceneQualificationDiagnostics()
+        m_gpuDrivenFrameOwner->m_opaqueGPUCulling
+            ? m_gpuDrivenFrameOwner->m_opaqueGPUCulling->GetGPUSceneQualificationDiagnostics()
             : GPUSceneCullingQualificationDiagnostics{};
     diagnostics.gpuDrivenCullingStats.directOpaqueRasterReadbackQualification =
         m_directOpaqueRasterReadbackQualification.GetDiagnostics();
-    const auto accumulateCullingUploadBytes =
-        [&diagnostics](const GPUCulling* culling)
-    {
-        if (!culling)
-            return;
-        diagnostics.gpuDrivenCullingStats.instanceUploadBytes +=
-            culling->GetLastInstanceUploadBytes();
-        diagnostics.gpuDrivenCullingStats.gpuSceneCandidateUploadBytes +=
-            culling->GetLastGPUSceneCandidateUploadBytes();
-        const GPUCullingIncrementalDiagnostics& incremental =
-            culling->GetIncrementalDiagnostics();
-        diagnostics.gpuDrivenCullingStats.activeRowUploadBytes +=
-            culling->GetLastActiveRowUploadBytes();
-        diagnostics.gpuDrivenCullingStats.activeRowCount +=
-            incremental.activeRowCount;
-        diagnostics.gpuDrivenCullingStats.activeRowHighWatermark = std::max(
-            diagnostics.gpuDrivenCullingStats.activeRowHighWatermark,
-            incremental.activeRowHighWatermark);
-        diagnostics.gpuDrivenCullingStats.instancePatchedRowCount +=
-            incremental.instancePatchedRowCount;
-        diagnostics.gpuDrivenCullingStats.gpuSceneCandidatePatchedRowCount +=
-            incremental.candidatePatchedRowCount;
-        diagnostics.gpuDrivenCullingStats.activeRowPatchedRowCount +=
-            incremental.activeRowPatchedRowCount;
-        diagnostics.gpuDrivenCullingStats.instanceFullMaterializationCount +=
-            incremental.instanceFullMaterializationCount;
-        diagnostics.gpuDrivenCullingStats.gpuSceneCandidateFullMaterializationCount +=
-            incremental.candidateFullMaterializationCount;
-        diagnostics.gpuDrivenCullingStats.activeRowFullMaterializationCount +=
-            incremental.activeRowFullMaterializationCount;
-        diagnostics.gpuDrivenCullingStats.continuityFullMaterializationCount +=
-            incremental.continuityFullMaterializationCount;
-        diagnostics.gpuDrivenCullingStats.capacityFullMaterializationCount +=
-            incremental.capacityFullMaterializationCount;
-        AccumulateUploadWork(
-            diagnostics.gpuDrivenCullingStats.canonicalInstanceUploadWork,
-            incremental.instanceUploadWork);
-        AccumulateUploadWork(
-            diagnostics.gpuDrivenCullingStats.canonicalCandidateUploadWork,
-            incremental.candidateUploadWork);
-        AccumulateUploadWork(
-            diagnostics.gpuDrivenCullingStats.canonicalActiveRowUploadWork,
-            incremental.activeRowUploadWork);
-    };
-    // Depth and opaque have independent completion-safe input slots. Report
-    // the real sum of both CPU copies rather than one logical object count.
-    diagnostics.gpuDrivenCullingStats.instanceUploadBytes = 0;
-    diagnostics.gpuDrivenCullingStats.gpuSceneCandidateUploadBytes = 0;
-    diagnostics.gpuDrivenCullingStats.activeRowUploadBytes = 0;
-    diagnostics.gpuDrivenCullingStats.activeRowCount = 0;
-    diagnostics.gpuDrivenCullingStats.activeRowHighWatermark = 0;
-    diagnostics.gpuDrivenCullingStats.instancePatchedRowCount = 0;
-    diagnostics.gpuDrivenCullingStats.gpuSceneCandidatePatchedRowCount = 0;
-    diagnostics.gpuDrivenCullingStats.activeRowPatchedRowCount = 0;
-    diagnostics.gpuDrivenCullingStats.instanceFullMaterializationCount = 0;
-    diagnostics.gpuDrivenCullingStats.gpuSceneCandidateFullMaterializationCount = 0;
-    diagnostics.gpuDrivenCullingStats.activeRowFullMaterializationCount = 0;
-    diagnostics.gpuDrivenCullingStats.continuityFullMaterializationCount = 0;
-    diagnostics.gpuDrivenCullingStats.capacityFullMaterializationCount = 0;
-    diagnostics.gpuDrivenCullingStats.canonicalInstanceUploadWork = {};
-    diagnostics.gpuDrivenCullingStats.canonicalCandidateUploadWork = {};
-    diagnostics.gpuDrivenCullingStats.canonicalActiveRowUploadWork = {};
-    accumulateCullingUploadBytes(m_depthGPUCulling.get());
-    accumulateCullingUploadBytes(m_opaqueGPUCulling.get());
-    const auto accumulateDirectRasterDiagnostics =
-        [&diagnostics](uint64 instanceBytes,
-                       uint64 indexBytes,
-                       uint32 instancePatchedRowCount,
-                       uint32 indexPatchedRowCount,
-                       uint32 activeInstanceCount,
-                       uint32 activeInstanceCapacity,
-                       bool instanceFullMaterialization,
-                       bool indexFullMaterialization,
-                       const RenderUploadWorkDiagnostics& instanceUploadWork,
-                       const RenderUploadWorkDiagnostics& indexUploadWork)
-    {
-        diagnostics.gpuDrivenCullingStats.directRasterInstanceUploadBytes +=
-            instanceBytes;
-        diagnostics.gpuDrivenCullingStats
-            .directRasterInstanceIndexUploadBytes += indexBytes;
-        diagnostics.gpuDrivenCullingStats
-            .directRasterInstancePatchedRowCount += instancePatchedRowCount;
-        diagnostics.gpuDrivenCullingStats
-            .directRasterIndexPatchedRowCount += indexPatchedRowCount;
-        diagnostics.gpuDrivenCullingStats.directRasterActiveInstanceCount +=
-            activeInstanceCount;
-        diagnostics.gpuDrivenCullingStats.directRasterActiveInstanceCapacity +=
-            activeInstanceCapacity;
-        diagnostics.gpuDrivenCullingStats
-            .directRasterInstanceFullMaterializationCount +=
-            instanceFullMaterialization ? 1U : 0U;
-        diagnostics.gpuDrivenCullingStats
-            .directRasterIndexFullMaterializationCount +=
-            indexFullMaterialization ? 1U : 0U;
-        AccumulateUploadWork(
-            diagnostics.gpuDrivenCullingStats.directRasterInstanceUploadWork,
-            instanceUploadWork);
-        AccumulateUploadWork(
-            diagnostics.gpuDrivenCullingStats.directRasterIndexUploadWork,
-            indexUploadWork);
-    };
-    diagnostics.gpuDrivenCullingStats.directRasterInstanceUploadBytes = 0;
-    diagnostics.gpuDrivenCullingStats.directRasterInstanceIndexUploadBytes = 0;
-    diagnostics.gpuDrivenCullingStats.directRasterInstancePatchedRowCount = 0;
-    diagnostics.gpuDrivenCullingStats.directRasterIndexPatchedRowCount = 0;
-    diagnostics.gpuDrivenCullingStats.directRasterActiveInstanceCount = 0;
-    diagnostics.gpuDrivenCullingStats.directRasterActiveInstanceCapacity = 0;
-    diagnostics.gpuDrivenCullingStats
-        .directRasterInstanceFullMaterializationCount = 0;
-    diagnostics.gpuDrivenCullingStats
-        .directRasterIndexFullMaterializationCount = 0;
-    diagnostics.gpuDrivenCullingStats.directRasterInstanceUploadWork = {};
-    diagnostics.gpuDrivenCullingStats.directRasterIndexUploadWork = {};
-    // Record results are graph-owned and identity-qualified.  Reading the
-    // pass objects directly here could retain a prior completed frame when the
-    // current graph fails before a pass publishes its new result.  Only a
-    // completed current recording may publish Direct-stream work.
-    const RenderPassRecordResults* const completedPassResults =
-        rendered && m_submissionQualifiedFrameDiagnostics &&
-            m_activeRenderPassResults != nullptr &&
-            m_activeRenderPassResults->identity == m_activeRenderPassIdentity
-        ? m_activeRenderPassResults.get()
-        : nullptr;
-    if (completedPassResults != nullptr)
-    {
-        const DepthPrepassDrawStats& depth = completedPassResults->depthStats;
-        accumulateDirectRasterDiagnostics(
-            depth.directInstanceUploadBytes,
-            depth.directInstanceIndexUploadBytes,
-            depth.directInstancePatchedRowCount,
-            depth.directInstanceIndexPatchedRowCount,
-            depth.directInstanceActiveCount,
-            depth.directInstanceActiveCapacity,
-            depth.directInstanceFullMaterialization,
-            depth.directInstanceIndexFullMaterialization,
-            depth.directInstanceUploadWork,
-            depth.directInstanceIndexUploadWork);
-        const OpaquePassDrawStats& opaque = completedPassResults->opaqueStats;
-        accumulateDirectRasterDiagnostics(
-            opaque.directInstanceUploadBytes,
-            opaque.directInstanceIndexUploadBytes,
-            opaque.directInstancePatchedRowCount,
-            opaque.directInstanceIndexPatchedRowCount,
-            opaque.directInstanceActiveCount,
-            opaque.directInstanceActiveCapacity,
-            opaque.directInstanceFullMaterialization,
-            opaque.directInstanceIndexFullMaterialization,
-            opaque.directInstanceUploadWork,
-            opaque.directInstanceIndexUploadWork);
-        diagnostics.gpuDrivenCullingStats.directOpaqueRasterTranscript =
-            opaque.directRasterTranscript;
-        const ShadowPassStats& shadow = completedPassResults->shadowStats;
-        accumulateDirectRasterDiagnostics(
-            shadow.directInstanceUploadBytes,
-            shadow.directInstanceIndexUploadBytes,
-            shadow.directInstancePatchedRowCount,
-            shadow.directInstanceIndexPatchedRowCount,
-            shadow.directInstanceActiveCount,
-            shadow.directInstanceActiveCapacity,
-            shadow.directInstanceFullMaterialization,
-            shadow.directInstanceIndexFullMaterialization,
-            shadow.directInstanceUploadWork,
-            shadow.directInstanceIndexUploadWork);
-        bool directTotalsSaturated = false;
-        diagnostics.mutationEvidence.directRaster = {};
-        AccumulateDirectMutationTotals(
-            diagnostics.mutationEvidence.directRaster,
-            depth.directMutationTotals,
-            directTotalsSaturated);
-        AccumulateDirectMutationTotals(
-            diagnostics.mutationEvidence.directRaster,
-            opaque.directMutationTotals,
-            directTotalsSaturated);
-        AccumulateDirectMutationTotals(
-            diagnostics.mutationEvidence.directRaster,
-            shadow.directMutationTotals,
-            directTotalsSaturated);
-        directTotalsSaturated = directTotalsSaturated ||
-            depth.directMutationTotalsSaturated ||
-            opaque.directMutationTotalsSaturated ||
-            shadow.directMutationTotalsSaturated;
-        diagnostics.mutationEvidence.directRasterOwnerCount = 3;
-        diagnostics.mutationEvidence.completion.saturated =
-            diagnostics.mutationEvidence.completion.saturated ||
-            directTotalsSaturated;
-    }
+    const RasterFrameInput rasterInput{
+        .identity = m_activeRenderPassIdentity,
+        .instancing = m_instancingDiagnostics,
+        .results = m_activeRenderPassResults.get(),
+        .depthCulling = m_gpuDrivenFrameOwner->m_depthGPUCulling.get(),
+        .opaqueCulling = m_gpuDrivenFrameOwner->m_opaqueGPUCulling.get(),
+        .velocityTarget = m_viewData.velocityTarget,
+        .rendered = rendered,
+        .submissionQualified = m_submissionQualifiedFrameDiagnostics,
+        .deferredDirectInstancing = m_viewData.deferredDirectInstancing};
+    auto raster = RasterFrameDiagnostics::Project(
+        rasterInput, std::move(diagnostics.gpuDrivenCullingStats));
+    diagnostics.gpuDrivenCullingStats = std::move(raster.culling);
+    diagnostics.instancing = raster.instancing;
+    diagnostics.vegetationVelocityDraws = raster.vegetationVelocityDraws;
     diagnostics.hzbRequested =
-        m_renderVisibility.diagnostics.occlusionRequested ||
+        m_preparedSceneDraws->visibility.diagnostics.occlusionRequested ||
         diagnostics.gpuDrivenCullingStats.occlusionRequestedButUnavailable;
     diagnostics.hzbSupported = false;
     diagnostics.hzbEnabled = false;
     diagnostics.hzbReason = diagnostics.hzbRequested
         ? "hierarchical depth buffer occlusion culling is not implemented"
         : "";
-    diagnostics.instancing = m_instancingDiagnostics;
-    diagnostics.policy = m_renderPolicyDiagnostics;
-    diagnostics.rayTracingSceneStats = m_rayTracingSceneStats;
+    diagnostics.policy = RenderPolicyFrameSummary::Capture(m_renderPolicyDiagnostics);
+    diagnostics.rayTracingSceneStats = m_rayTracingFrameOwner->GetStats();
+    diagnostics.diffuseGIRequested = m_diffuseGIEnabled;
+    if (m_defaultRenderComposition && m_defaultRenderComposition->GetDiffuseGI())
+    {
+        m_defaultRenderComposition->GetDiffuseGI()->Poll();
+        diagnostics.diffuseGI = m_defaultRenderComposition->GetDiffuseGI()->GetCompletedStats();
+        const auto& history=m_defaultRenderComposition->GetDiffuseGIHistory()->GetStats();
+        diagnostics.diffuseGI.historyFrameSequence=history.historyIdentity.previousFrame.frameSequence;
+        diagnostics.diffuseGI.historySampled=history.historySampled;
+        diagnostics.diffuseGI.historyCommitted=history.historyCommitted;
+    }
 
     diagnostics.requestedPostProcessEffectCount = m_postProcessStats.stackStats.requestedEffectCount;
     diagnostics.enabledPostProcessEffectCount = m_postProcessStats.stackStats.enabledEffectCount;
@@ -2693,235 +1708,62 @@ void SceneRenderer::RefreshSubmissionQualifiedFrameDiagnostics()
 
 void SceneRenderer::UpdateLiveMutationEvidence()
 {
-    RenderMutationEvidenceDiagnostics current{};
-    current.scene = m_renderScene.GetMutationTotals();
-    bool saturated = m_renderScene.IsMutationTotalsSaturated();
-
-    if (m_gpuSceneUpdate)
+    // The watermark remains the last completed presentation while a newer
+    // frame is only recorded or submitted. Sample each persistent owner once
+    // here, even if a pass had no instance batches in the presented frame.
+    DirectRasterMutationSnapshot direct;
+    if (m_submissionQualifiedFrameDiagnostics && m_frameDiagnostics.rendered &&
+        m_activeRenderPassResults && m_activeRenderPassIdentity.IsValid() &&
+        m_activeRenderPassResults->identity == m_activeRenderPassIdentity &&
+        m_activeRenderPassIdentity.frameSequence == m_renderScene.GetLastRenderedFrameSequence())
     {
-        current.gpuScenePublication = m_gpuSceneUpdate->GetMutationTotals();
-        saturated = saturated || m_gpuSceneUpdate->IsMutationTotalsSaturated();
-    }
-    if (m_gpuSceneUploader)
-    {
-        current.gpuSceneUpload = m_gpuSceneUploader->GetMutationTotals();
-        saturated = saturated || m_gpuSceneUploader->IsMutationTotalsSaturated();
-    }
-
-    const auto accumulateCulling = [&current, &saturated](const GPUCulling* culling)
-    {
-        if (culling == nullptr)
+        const auto sample = [](const auto* pass)
         {
-            return;
-        }
-        ++current.gpuCullingOwnerCount;
-        AccumulateGPUCullingMutationTotals(current.gpuCulling,
-                                           culling->GetMutationTotals(),
-                                           saturated);
-        saturated = saturated || culling->IsMutationTotalsSaturated();
-    };
-    accumulateCulling(m_depthGPUCulling.get());
-    accumulateCulling(m_opaqueGPUCulling.get());
-
-    // Direct stream caches are pass-owned. A graph-owned completed result
-    // supplies their exact persistent totals for the current recording; a
-    // later no-work frame intentionally retains the last observed owner view.
-    const RenderMutationEvidenceDiagnostics& frameEvidence =
-        m_frameDiagnostics.mutationEvidence;
-    if (frameEvidence.directRasterOwnerCount != 0)
-    {
-        current.directRaster = frameEvidence.directRaster;
-        current.directRasterOwnerCount = frameEvidence.directRasterOwnerCount;
-        saturated = saturated || frameEvidence.completion.saturated;
+            return pass ? pass->GetDirectMutationSnapshot() : DirectRasterMutationSnapshot{};
+        };
+        direct = RasterFrameDiagnostics::CombineOwners({
+            sample(FindCompositionPass<DepthPrepass>()),
+            sample(FindCompositionPass<OpaquePass>()),
+            sample(FindCompositionPass<ShadowPass>())});
     }
-    else
-    {
-        current.directRaster = m_liveMutationEvidence.directRaster;
-        current.directRasterOwnerCount =
-            m_liveMutationEvidence.directRasterOwnerCount;
-    }
-
-    if (MutationEvidenceDecreased(current, m_lastObservedMutationEvidence))
-    {
-        ++m_mutationEvidenceEpoch;
-        if (m_mutationEvidenceEpoch == 0)
-        {
-            ++m_mutationEvidenceEpoch;
-        }
-    }
-    current.completion.saturated = saturated;
-    m_lastObservedMutationEvidence = current;
-    m_liveMutationEvidence = current;
+    m_evidence->UpdateLiveMutationEvidence(
+        m_renderScene, m_gpuSceneUpdate.get(), m_gpuSceneUploader.get(),
+        m_gpuDrivenFrameOwner->m_depthGPUCulling.get(),
+        m_gpuDrivenFrameOwner->m_opaqueGPUCulling.get(),
+        direct);
 }
 
 void SceneRenderer::FreezeMutationEvidenceForPresentedFrame()
 {
     UpdateLiveMutationEvidence();
-    m_completedMutationEvidence = m_liveMutationEvidence;
-    SaturatingAdd(m_completedPresentationCount,
-                  1,
-                  m_completedPresentationCountSaturated);
-    RenderMutationCompletionWatermark& completion =
-        m_completedMutationEvidence.completion;
-    completion.available = true;
-    completion.saturated = completion.saturated ||
-                           m_completedPresentationCountSaturated;
-    completion.evidenceEpoch = m_mutationEvidenceEpoch;
-    completion.completedPresentationCount = m_completedPresentationCount;
-    completion.completedFrameSequence =
-        m_renderScene.GetLastRenderedFrameSequence();
-    completion.requiredSceneRevision =
-        m_renderScene.GetAcceptedHeader().requiredSceneRevision;
-    completion.appliedSceneRevision =
-        m_renderScene.GetRetainedStats().appliedSceneRevision;
-
-    RenderPresentedSceneReceipt presentedScene =
-        m_renderScene.GetPendingPresentedSceneReceipt();
-    if (presentedScene.IsStructurallyValid() &&
-        presentedScene.completedPresentedFrameSequence ==
-            completion.completedFrameSequence &&
-        presentedScene.requiredSceneRevision ==
-            completion.requiredSceneRevision &&
-        presentedScene.appliedSceneRevision == completion.appliedSceneRevision &&
-        m_renderScene.CommitPendingPresentedSceneReceipt(
-            completion.completedFrameSequence))
-    {
-        presentedScene.available = true;
-        m_completedMutationEvidence.presentedScene = presentedScene;
-    }
-    else
-    {
-        // Never relabel stale or incomplete accepted-frame evidence as a
-        // completed presentation receipt.
-        m_completedMutationEvidence.presentedScene = {};
-    }
-
-    // The mutation watermark is the only action evidence that may cross the
-    // latest-only diagnostics transport. Publishing it after Present prevents
-    // unsubmitted, failed, or merely recorded work from replacing it.
-    m_frameDiagnostics.mutationEvidence = m_completedMutationEvidence;
-    if (m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable)
-    {
-        m_toolDiagnosticsSnapshot.frame = m_frameDiagnostics;
-    }
+    m_evidence->FreezeMutationEvidenceForPresentedFrame(
+        m_renderScene, m_frameDiagnostics, m_toolDiagnosticsSnapshot);
 }
 
 void SceneRenderer::FreezePresentedMaterialBindingsForPresentedFrame()
 {
-    m_completedPresentedMaterialBindingsAvailable = false;
-    m_completedPresentedMaterialBindingsOverflow = false;
-    m_completedPresentedMaterialBindings.clear();
-    m_completedPresentedSkinningPalettesAvailable = false;
-    m_completedPresentedSkinningPalettesOverflow = false;
-    m_completedPresentedSkinningPalettes.clear();
-
-    const uint64 presentationSequence =
-        m_renderScene.GetLastRenderedFrameSequence();
-    const RenderPassRecordResults* const results =
-        m_submissionQualifiedFrameDiagnostics &&
-            m_frameDiagnostics.rendered &&
-            m_frameDiagnostics.graphCompiled &&
-            m_activeRenderPassResults != nullptr &&
-            m_activeRenderPassResults->identity == m_activeRenderPassIdentity &&
-            m_activeRenderPassIdentity.frameSequence == presentationSequence
-        ? m_activeRenderPassResults.get()
-        : nullptr;
-    if (results == nullptr || results->successfulMaterialBindingsOverflow)
-    {
-        m_completedPresentedMaterialBindingsOverflow =
-            results != nullptr && results->successfulMaterialBindingsOverflow;
-    }
-    else
-    {
-        m_completedPresentedMaterialBindings.reserve(
-            results->successfulMaterialBindings.size());
-        bool valid = true;
-        for (const RenderRecordedMaterialBindingReceipt& receipt :
-             results->successfulMaterialBindings)
-        {
-            if (!receipt.IsValid())
-            {
-                m_completedPresentedMaterialBindings.clear();
-                valid = false;
-                break;
-            }
-            m_completedPresentedMaterialBindings.push_back(
-                {receipt.material,
-                 receipt.contentRevision,
-                 receipt.descriptorContentKey,
-                 receipt.descriptorRevision,
-                 receipt.textureEntries,
-                 receipt.fallbackUsed,
-                 m_activeRenderPassIdentity.frameSequence,
-                 presentationSequence,
-                 receipt.parameterLayoutHash,
-                 receipt.featureMask,
-                 receipt.shadingModel,
-                 receipt.blendMode,
-                 receipt.surfacePathEligibility});
-        }
-        m_completedPresentedMaterialBindingsAvailable = valid;
-    }
-
-    if (results == nullptr || results->successfulSkinningPalettesOverflow)
-    {
-        m_completedPresentedSkinningPalettesOverflow =
-            results != nullptr && results->successfulSkinningPalettesOverflow;
-    }
-    else
-    {
-        m_completedPresentedSkinningPalettes.reserve(
-            results->successfulSkinningPalettes.size());
-        bool valid = true;
-        for (const RenderRecordedSkinningPaletteReceipt& receipt :
-             results->successfulSkinningPalettes)
-        {
-            if (!receipt.IsValid())
-            {
-                m_completedPresentedSkinningPalettes.clear();
-                valid = false;
-                break;
-            }
-            m_completedPresentedSkinningPalettes.push_back(
-                {receipt.metadata.providerComponentId,
-                 receipt.metadata.sourceModelResourceId,
-                 receipt.metadata.poseSequence,
-                 receipt.metadata.paletteHash,
-                 receipt.metadata.paletteCount,
-                 receipt.lane,
-                 m_activeRenderPassIdentity.frameSequence,
-                 presentationSequence});
-        }
-        m_completedPresentedSkinningPalettesAvailable = valid;
-    }
-
-    // This is a post-Present refinement.  No recorded or merely submitted
-    // material binding may replace the prior completion-qualified receipt.
-    m_frameDiagnostics.presentedMaterialBindingsAvailable =
-        m_completedPresentedMaterialBindingsAvailable;
-    m_frameDiagnostics.presentedMaterialBindingsOverflow =
-        m_completedPresentedMaterialBindingsOverflow;
-    m_frameDiagnostics.presentedMaterialBindings =
-        m_completedPresentedMaterialBindings;
-    m_frameDiagnostics.presentedSkinningPalettesAvailable =
-        m_completedPresentedSkinningPalettesAvailable;
-    m_frameDiagnostics.presentedSkinningPalettesOverflow =
-        m_completedPresentedSkinningPalettesOverflow;
-    m_frameDiagnostics.presentedSkinningPalettes =
-        m_completedPresentedSkinningPalettes;
-    if (m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable)
-    {
-        m_toolDiagnosticsSnapshot.frame = m_frameDiagnostics;
-    }
+    m_evidence->FreezePresentedMaterialBindingsForPresentedFrame(
+        m_renderScene.GetLastRenderedFrameSequence(),
+        m_submissionQualifiedFrameDiagnostics, m_activeRenderPassResults.get(),
+        m_activeRenderPassIdentity, m_frameDiagnostics, m_toolDiagnosticsSnapshot);
 }
 
 void SceneRenderer::PrepareFrameApplyResources(
     RenderResourceRegistry& registry)
 {
-    InvalidateRenderFramePlan();
+    FrameInstanceBatchCache::PriorDirect prior;
+    if (m_renderPolicyDiagnostics.planAvailable &&
+        m_renderPolicyDiagnostics.selectedPlan.viewPolicy.requestedMode == RenderGPUDrivenMode::ForceDisabled &&
+        m_renderPolicyDiagnostics.selectedPlan.viewPolicy.selectedTier == GPUDrivenTier::Direct)
+    {
+        prior.draws = m_preparedSceneDraws;
+        prior.plan = std::move(m_renderPolicyDiagnostics.selectedPlan);
+    }
     // A rejected apply must not expose visibility or preparation telemetry
     // from the previously accepted frame as if it belonged to this attempt.
     ClearPreparedDrawState();
+    InvalidateRenderFramePlan();
+    m_instanceBatchCache->m_priorDirect = std::move(prior);
     m_renderResourceRegistry = &registry;
     if (FindCompositionPass<DepthPrepass>())
     {
@@ -2981,37 +1823,7 @@ RenderFrameApplyResult SceneRenderer::ApplyFrameV5(
         // reach RHI binding. Preserve the accepted scene's request separately
         // so diagnostics can still distinguish it from no IBL request.
         m_environmentIBLRequested = environmentIBLRequested;
-        m_reflectionProbeSnapshots.clear();
-        m_reflectionProbeSnapshots.reserve(scene.GetProbes().size());
-        for (const auto& [probeId, probe] : scene.GetProbes())
-        {
-            static_cast<void>(probeId);
-            m_reflectionProbeSnapshots.push_back(probe);
-        }
-        std::sort(
-            m_reflectionProbeSnapshots.begin(),
-            m_reflectionProbeSnapshots.end(),
-            [](const RenderProbeSnapshot& left,
-               const RenderProbeSnapshot& right)
-            {
-                return left.probeId < right.probeId;
-            });
-        uint64 probeStateHash = 0xCBF29CE484222325ULL;
-        probeStateHash = MixGPUCullingQualificationIdentity(
-            probeStateHash, scene.GetRevision());
-        probeStateHash = MixGPUCullingQualificationIdentity(
-            probeStateHash, m_reflectionProbeSnapshots.size());
-        for (const RenderProbeSnapshot& probe : m_reflectionProbeSnapshots)
-        {
-            probeStateHash = MixGPUCullingQualificationIdentity(
-                probeStateHash, probe.probeId);
-            probeStateHash = MixGPUCullingQualificationIdentity(
-                probeStateHash,
-                (static_cast<uint64>(probe.texture.slot) << 32U) |
-                    probe.texture.generation);
-        }
-        m_reflectionProbeStateHash = probeStateHash == 0
-            ? 1 : probeStateHash;
+        m_reflectionFrameOwner->CaptureProbeSnapshots(scene);
     }
     return FinalizeFrameApply(frame, std::move(result), registry);
 }
@@ -3023,6 +1835,7 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
 {
     if (!result.IsApplied())
     {
+        m_instanceBatchCache->Clear();
         return result;
     }
 
@@ -3114,6 +1927,10 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
     m_viewData.frameNumber = m_renderScene.GetAcceptedHeader().sequence;
 
     const RenderFrameSettings& frameSettings = m_renderScene.GetSettings();
+    m_viewData.froxelFarDepthMeters = frameSettings.volumetricLighting.enabled
+        ? std::max(frameSettings.volumetricLighting.maxDistanceMeters,
+                   std::max(m_viewData.nearPlane, 0.001f) + 0.001f)
+        : 0.0f;
     const RenderAntiAliasingMode requestedAntiAliasingMode =
         frameSettings.postProcess.antiAliasingMode;
     const bool temporalAntiAliasingRequested =
@@ -3163,7 +1980,15 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
     }
 
     m_viewData.instancingMode = frameSettings.instancingMode;
-    SetGPUDrivenCullingMode(frameSettings.gpuCulling.mode);
+    m_viewData.deferredDirectInstancing = frameSettings.deferredDirectInstancing;
+    m_viewData.directionalShadowLightAngularRadius = frameSettings.shadows.softContactHardening
+        ? frameSettings.shadows.lightAngularRadiusRadians : 0.0f;
+    m_viewData.specularAntialiasing = frameSettings.shadows.specularAntialiasing;
+    // PrepareFrameApplyResources already invalidated this frame's state.
+    // The public setter also discards the previous Direct partition. Only
+    // invoke that extra invalidation when the requested policy changes.
+    if (m_gpuDrivenCullingMode != frameSettings.gpuCulling.mode)
+        SetGPUDrivenCullingMode(frameSettings.gpuCulling.mode);
     const RenderAmbientOcclusionSettings resolvedAmbientOcclusion =
         ResolveAmbientOcclusionSettings(frameSettings);
     m_postProcessSettings.enableBloom =
@@ -3221,6 +2046,10 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
     m_postProcessSettings.enableRayTracedReflections =
         frameSettings.rayTracing.enabled &&
         frameSettings.rayTracing.enableReflections;
+    m_diffuseGIEnabled = frameSettings.rayTracing.enabled && frameSettings.rayTracing.enableDiffuseGI;
+    m_litReflectionsEnabled = m_diffuseGIEnabled && frameSettings.rayTracing.enableLitReflections;
+    m_diffuseGISamplesPerPixel = frameSettings.rayTracing.maxRaysPerPixel;
+    m_diffuseGIDiagnosticView = frameSettings.rayTracing.diffuseGIDiagnosticView;
     ApplyPostProcessSettings(m_postProcessSettings);
 
     m_shadowPassConfig.shadowMapSize =
@@ -3255,7 +2084,11 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         frameSettings.gpuCulling.enableDistanceCulling;
     gpuCullingConfig.maxDrawDistance =
         frameSettings.gpuCulling.maxDrawDistance;
-    SetGPUDrivenCullingConfig(gpuCullingConfig);
+    // The accepted-frame entry already invalidated all published plan state.
+    // Refresh both cullers, including requested flags they may normalize, while
+    // preserving the private partition candidate for full policy revalidation.
+    ApplyCullingSettings(m_gpuDrivenFrameOwner->m_depthGPUCulling.get(),
+                         m_gpuDrivenFrameOwner->m_opaqueGPUCulling.get(), gpuCullingConfig);
 
     SceneRayTracingBudgetSettings rayTracingBudget =
         GetRayTracingBudgetSettings();
@@ -3279,6 +2112,54 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         m_renderScene.GetFeatures());
     const RenderFeatureSnapshotMetadata featureMetadata =
         m_featureSnapshot->GetMetadata();
+    m_viewData.currentVegetationWind = Vec4(0.0f);
+    m_viewData.previousVegetationWind = Vec4(0.0f);
+    m_viewData.natureAttributeFlags = 0;
+    if (featureMetadata.complete && m_featureSnapshot->landscape.size() == 1 &&
+        m_featureSnapshot->landscape.front().ValidateChannel() == RenderFeatureChannelValidationCode::Valid &&
+        m_featureSnapshot->landscape.front().IsStructurallyValid())
+    {
+        m_viewData.natureAttributeFlags |= ViewData::RVX_LANDSCAPE_ATTRIBUTES;
+    }
+    // The first Nature implementation is one wind field over a Direct scene.
+    if (featureMetadata.complete && m_featureSnapshot->vegetation.size() == 1 &&
+        frameSettings.gpuCulling.mode == RenderGPUDrivenMode::ForceDisabled &&
+        frameSettings.instancingMode == RenderInstancingMode::Disabled)
+    {
+        const VegetationRenderSnapshotItem& vegetation = m_featureSnapshot->vegetation.front();
+        const double time = m_renderScene.GetViewFamily().effectTime.simulationSeconds;
+        if (vegetation.ValidateChannel() == RenderFeatureChannelValidationCode::Valid &&
+            vegetation.IsStructurallyValid() && vegetation.density > 0.0f &&
+            std::isfinite(time))
+        {
+            m_viewData.natureAttributeFlags |= ViewData::RVX_FOLIAGE_ATTRIBUTES;
+            const double magnitude = std::hypot(
+                static_cast<double>(vegetation.wind.x), static_cast<double>(vegetation.wind.z));
+            if (magnitude > 0.0)
+            {
+                const double displacementScale =
+                    RVX_NATURE_MAX_WIND_OFFSET_METERS / std::max(1.0, magnitude);
+                constexpr double RVX_WIND_ANGULAR_FREQUENCY = 1.8;
+                constexpr double RVX_WIND_PERIOD = 6.283185307179586 / RVX_WIND_ANGULAR_FREQUENCY;
+                const float phase = static_cast<float>(
+                    std::fmod(time, RVX_WIND_PERIOD) * RVX_WIND_ANGULAR_FREQUENCY);
+                m_viewData.currentVegetationWind = Vec4(
+                    static_cast<float>(vegetation.wind.x * displacementScale),
+                    static_cast<float>(vegetation.wind.z * displacementScale), phase, 1.0f);
+            }
+        }
+    }
+    const bool previousWindAvailable = !result.temporalHistoryReset &&
+        m_activeViewHistoryAvailability.has_value() &&
+        m_activeViewHistoryAvailability->available &&
+        m_presentedTemporalPresentationState.has_value();
+    m_viewData.previousVegetationWind = previousWindAvailable
+        ? m_presentedTemporalPresentationState->vegetationWind
+        : m_viewData.currentVegetationWind;
+    if (m_pendingTemporalPresentationState)
+    {
+        m_pendingTemporalPresentationState->vegetationWind = m_viewData.currentVegetationWind;
+    }
     m_featureExtractionStats = {};
     m_featureExtractionStats.attempted = true;
     m_featureExtractionStats.usedProviderPath = true;
@@ -3338,6 +2219,14 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         prefilteredResource && prefilteredResource->texture &&
         brdfLUTResource && brdfLUTResource->texture;
     ++m_environmentIBLStats.frameCount;
+    // A removal snapshot has no environment consumer. It must be able to
+    // present so the previous environment's resources can actually retire.
+    // A requested but incomplete environment still fails the graph checks.
+    m_environmentIBLStats.localIrradianceRequested =
+        m_environmentIBLRequested && m_renderScene.GetSettings().enableLocalIrradiance;
+    m_environmentIBLStats.localIrradianceReady = false;
+    m_environmentIBLStats.localIrradianceExecutedFrame = 0;
+    m_environmentIBLStats.localIrradiancePresentedFrame = 0;
     m_environmentIBLStats.skyboxFound =
         m_renderScene.GetSky().skyTexture.IsValid();
     m_environmentIBLStats.uploadRequested = false;
@@ -3436,8 +2325,8 @@ RenderFrameExecutionResult SceneRenderer::RenderAcceptedFrame()
             GetRenderExecutionStatusName(
                 m_renderPolicyDiagnostics.executionReport.status),
             GetGPUDrivenFrameFailureStageName(
-                m_gpuDrivenFrameFailureStage));
-        if (GetRenderFeatureRegistry() != nullptr &&
+                m_gpuDrivenFrameOwner->m_gpuDrivenFrameFailureStage));
+        if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasFeatureRegistry() &&
             !m_pendingRenderExecutionReceipt.has_value())
         {
             const RenderExecutionReceipt& attempted =
@@ -3468,14 +2357,7 @@ RenderFrameExecutionResult SceneRenderer::RenderAcceptedFrame()
         result.code = RenderFrameExecutionCode::SubmissionFailed;
         return result;
     }
-    if ((m_depthGPUCulling &&
-         !m_depthGPUCulling->RetainSubmissionResources(*m_submissionBatch)) ||
-        (m_opaqueGPUCulling &&
-         !m_opaqueGPUCulling->RetainSubmissionResources(*m_submissionBatch)) ||
-        (m_depthGPUCullingRecordedState &&
-         !m_depthGPUCullingRecordedState->RetainSubmissionResources(*m_submissionBatch)) ||
-        (m_opaqueGPUCullingRecordedState &&
-         !m_opaqueGPUCullingRecordedState->RetainSubmissionResources(*m_submissionBatch)))
+    if (!m_gpuDrivenFrameOwner->RetainSubmissionResources(*m_submissionBatch))
     {
         result.code = RenderFrameExecutionCode::SubmissionFailed;
         return result;
@@ -3513,13 +2395,13 @@ bool SceneRenderer::CompleteToneMappingPixelProbe(
 bool SceneRenderer::ArmGPUSceneCullingQualificationCapture()
 {
     bool armed = false;
-    if (m_depthGPUCulling)
+    if (m_gpuDrivenFrameOwner->m_depthGPUCulling)
     {
-        armed = m_depthGPUCulling->ArmGPUSceneQualificationCapture() || armed;
+        armed = m_gpuDrivenFrameOwner->m_depthGPUCulling->ArmGPUSceneQualificationCapture() || armed;
     }
-    if (m_opaqueGPUCulling)
+    if (m_gpuDrivenFrameOwner->m_opaqueGPUCulling)
     {
-        armed = m_opaqueGPUCulling->ArmGPUSceneQualificationCapture() || armed;
+        armed = m_gpuDrivenFrameOwner->m_opaqueGPUCulling->ArmGPUSceneQualificationCapture() || armed;
     }
     return armed;
 }
@@ -3607,7 +2489,7 @@ bool SceneRenderer::CollectRenderQualityCumulativeTrackedUploadBytes(
 {
     outTrackedUploadBytes = 0;
     const RenderMutationEvidenceDiagnostics& evidence =
-        m_completedMutationEvidence;
+        m_evidence->GetCompletedMutationEvidence();
     if (!evidence.completion.available || evidence.completion.saturated)
     {
         return false;
@@ -3635,8 +2517,8 @@ bool SceneRenderer::CollectRenderQualityPerformanceTelemetry(
     if (!frameIdentity.IsValid() || m_renderGraph == nullptr ||
         m_transientResourcePool == nullptr ||
         m_renderResourceRegistry == nullptr ||
-        !m_completedMutationEvidence.completion.available ||
-        m_completedMutationEvidence.completion.completedFrameSequence !=
+        !m_evidence->GetCompletedMutationEvidence().completion.available ||
+        m_evidence->GetCompletedMutationEvidence().completion.completedFrameSequence !=
             frameIdentity.frameSequence)
     {
         return false;
@@ -3715,17 +2597,27 @@ bool SceneRenderer::CollectRenderQualityPerformanceTelemetry(
                 cumulativeUploadBytes))
             return false;
 
-        // The performance lab always builds particle and water feature passes.
-        // Their per-frame uploads are not monotonic mutation totals, therefore
+        // Particle and water uploads are not monotonic mutation totals. We
         // retain them separately and fold them into the exact-frame delta in
         // the session.  A stale stats record would otherwise attribute a later
         // frame's VFX upload to this presented receipt.
         const ParticleFeaturePassStats& particleStats =
             GetParticleFeaturePassStats();
         const WaterFeaturePassStats& waterStats = GetWaterFeaturePassStats();
-        if (particleStats.recordFrameIdentity != frameIdentity ||
-            waterStats.recordFrameIdentity != frameIdentity)
+        const auto& header = m_renderScene.GetAcceptedHeader();
+        const RenderFrameIdentity accepted = m_renderScene.HasAcceptedFrame()
+            ? RenderFrameIdentity{header.sequence, header.requiredSceneRevision,
+                                  header.surfaceGeneration, header.configurationRevision}
+            : RenderFrameIdentity{};
+        if (!Detail::HasExactFeatureUploadEvidence(
+                frameIdentity, accepted, m_renderScene.GetFeatures(), particleStats, waterStats))
         {
+            RVX_RENDER_WARN("Performance telemetry rejected feature upload identities for frame {} "
+                            "(accepted {}, particle {}, water {}, snapshot {})",
+                            frameIdentity.frameSequence, accepted.frameSequence,
+                            particleStats.recordFrameIdentity.frameSequence,
+                            waterStats.recordFrameIdentity.frameSequence,
+                            m_renderScene.GetFeatures().metadata.sequence);
             return false;
         }
         uint64 frameTrackedUploadBytes = 0;
@@ -3784,10 +2676,10 @@ bool SceneRenderer::CollectRenderQualityPerformanceTelemetry(
 
 bool SceneRenderer::ArmExposureQualificationProbe()
 {
-    if (FindCompositionFeature<PostProcessPipelineFeatureAdapter>() == nullptr || m_exposureProbeCompletion ||
+    if ((m_defaultRenderComposition == nullptr || !m_defaultRenderComposition->HasPostProcessPipeline()) || m_exposureProbeCompletion ||
         m_exposureProbeHistoryIdentity.has_value() ||
         m_exposureProbeSourceExecutionReceipt.has_value() ||
-        !FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->RequestExposureQualificationProbe())
+        !m_defaultRenderComposition->PostProcessRequestExposureQualificationProbe())
     {
         return false;
     }
@@ -3797,11 +2689,11 @@ bool SceneRenderer::ArmExposureQualificationProbe()
 
 bool SceneRenderer::ArmAmbientOcclusionQualificationProbe()
 {
-    if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() == nullptr ||
+    if ((m_defaultRenderComposition == nullptr || !m_defaultRenderComposition->HasAmbientOcclusion()) ||
         m_ambientOcclusionProbeSubmissionAccepted ||
         m_ambientOcclusionProbeHistoryIdentity.has_value() ||
         m_ambientOcclusionProbeSourceExecutionReceipt.has_value() ||
-        !FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->RequestQualificationProbe())
+        !m_defaultRenderComposition->AmbientOcclusionRequestQualificationProbe())
     {
         return false;
     }
@@ -3844,12 +2736,12 @@ void SceneRenderer::ClearHiZReflectionQualificationCompletion() noexcept
 
 bool SceneRenderer::ArmHiZReflectionQualificationProbe()
 {
-    if (FindCompositionFeature<ReflectionFeatureAdapter>() == nullptr ||
+    if ((m_defaultRenderComposition == nullptr || !m_defaultRenderComposition->HasReflection()) ||
         m_reflectionProbeSubmissionAccepted ||
         m_reflectionProbeSourceExecutionReceipt.has_value() ||
         m_reflectionProbeSourceDiagnostics.has_value() ||
-        FindCompositionFeature<ReflectionFeatureAdapter>()->HasPendingSSRQualificationProbe() ||
-        !FindCompositionFeature<ReflectionFeatureAdapter>()->ArmSSRQualificationProbe())
+        m_defaultRenderComposition->ReflectionHasPendingSSRQualificationProbe() ||
+        !m_defaultRenderComposition->ReflectionArmSSRQualificationProbe())
     {
         return false;
     }
@@ -3870,15 +2762,15 @@ bool SceneRenderer::ArmHiZReflectionQualificationProbe()
 void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
     const RenderSubmissionTracker& tracker)
 {
-    if (m_depthGPUCulling)
+    if (m_gpuDrivenFrameOwner->m_depthGPUCulling)
     {
         static_cast<void>(
-            m_depthGPUCulling->PollGPUSceneQualificationCapture(tracker));
+            m_gpuDrivenFrameOwner->m_depthGPUCulling->PollGPUSceneQualificationCapture(tracker));
     }
-    if (m_opaqueGPUCulling)
+    if (m_gpuDrivenFrameOwner->m_opaqueGPUCulling)
     {
         static_cast<void>(
-            m_opaqueGPUCulling->PollGPUSceneQualificationCapture(tracker));
+            m_gpuDrivenFrameOwner->m_opaqueGPUCulling->PollGPUSceneQualificationCapture(tracker));
     }
     static_cast<void>(
         m_directOpaqueRasterReadbackQualification.PollCompletion(tracker));
@@ -3896,12 +2788,12 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
             tracker.Query(*m_exposureProbeCompletion);
         if ((status == GPUCompletionStatus::Completed ||
              status == GPUCompletionStatus::CompatibilityWaitIdle) &&
-            m_exposureProbePresented && FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr)
+            m_exposureProbePresented && (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline()))
         {
             const RenderViewHistoryIdentity identity =
                 *m_exposureProbeHistoryIdentity;
             RenderPostProcessExecutionReceipt postProcess;
-            if (FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->CompleteExposureQualificationProbe(
+            if (m_defaultRenderComposition->PostProcessCompleteExposureQualificationProbe(
                     identity, postProcess))
             {
                 if (m_exposureProbeSourceExecutionReceipt.has_value() &&
@@ -3966,7 +2858,7 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
     }
 
     if (m_ambientOcclusionProbeSubmissionAccepted &&
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
+        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion()) &&
         (m_ambientOcclusionProbePresented ||
          m_ambientOcclusionProbeAbandoned))
     {
@@ -3975,7 +2867,7 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
                 ? *m_ambientOcclusionProbeSourceExecutionReceipt
                 : RenderExecutionReceipt{};
         const bool completed =
-            FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->CompleteQualificationProbe(
+            m_defaultRenderComposition->AmbientOcclusionCompleteQualificationProbe(
                 tracker, qualified.ambientOcclusion);
         if (completed && m_ambientOcclusionProbePresented &&
             m_ambientOcclusionProbeHistoryIdentity.has_value() &&
@@ -3994,7 +2886,7 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
             m_ambientOcclusionProbePresented = false;
             m_ambientOcclusionProbeAbandoned = false;
         }
-        else if (!FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->HasPendingQualificationProbe())
+        else if (!m_defaultRenderComposition->AmbientOcclusionHasPendingQualificationProbe())
         {
             m_lastAttemptedRenderExecutionReceipt =
                 m_ambientOcclusionProbeSourceExecutionReceipt.has_value()
@@ -4104,11 +2996,11 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
     }
 
     if (m_reflectionProbeSubmissionAccepted &&
-        FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr &&
+        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()) &&
         (m_reflectionProbePresented || m_reflectionProbeAbandoned))
     {
         SSRQualificationProbeStats probeStats;
-        const bool completed = FindCompositionFeature<ReflectionFeatureAdapter>()->PollSSRQualificationProbe(
+        const bool completed = m_defaultRenderComposition->ReflectionPollSSRQualificationProbe(
             tracker, probeStats);
         const bool sourceMatches = completed && probeStats.IsValid() &&
             m_reflectionProbePresented &&
@@ -4219,7 +3111,7 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
             m_reflectionProbePresented = false;
             m_reflectionProbeAbandoned = false;
         }
-        else if (!FindCompositionFeature<ReflectionFeatureAdapter>()->HasPendingSSRQualificationProbe())
+        else if (!m_defaultRenderComposition->ReflectionHasPendingSSRQualificationProbe())
         {
             const std::string failure = probeStats.failure.empty()
                 ? "Hi-Z reflection qualification probe failed or lost its presented source"
@@ -4244,12 +3136,12 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
     // snapshot here would incorrectly restamp it with mutable current-frame
     // state.
     m_frameDiagnostics.gpuDrivenCullingStats.gpuSceneDepthQualification =
-        m_depthGPUCulling
-        ? m_depthGPUCulling->GetGPUSceneQualificationDiagnostics()
+        m_gpuDrivenFrameOwner->m_depthGPUCulling
+        ? m_gpuDrivenFrameOwner->m_depthGPUCulling->GetGPUSceneQualificationDiagnostics()
         : GPUSceneCullingQualificationDiagnostics{};
     m_frameDiagnostics.gpuDrivenCullingStats.gpuSceneOpaqueQualification =
-        m_opaqueGPUCulling
-        ? m_opaqueGPUCulling->GetGPUSceneQualificationDiagnostics()
+        m_gpuDrivenFrameOwner->m_opaqueGPUCulling
+        ? m_gpuDrivenFrameOwner->m_opaqueGPUCulling->GetGPUSceneQualificationDiagnostics()
         : GPUSceneCullingQualificationDiagnostics{};
     m_frameDiagnostics.gpuDrivenCullingStats
         .directOpaqueRasterReadbackQualification =
@@ -4304,10 +3196,10 @@ void SceneRenderer::PollRenderQualityPerformanceCompletion(
 bool SceneRenderer::HasPendingGPUSceneCullingQualificationCompletion()
     const noexcept
 {
-    return (m_depthGPUCulling &&
-            m_depthGPUCulling->HasPendingGPUSceneQualificationCapture()) ||
-        (m_opaqueGPUCulling &&
-         m_opaqueGPUCulling->HasPendingGPUSceneQualificationCapture());
+    return (m_gpuDrivenFrameOwner->m_depthGPUCulling &&
+            m_gpuDrivenFrameOwner->m_depthGPUCulling->HasPendingGPUSceneQualificationCapture()) ||
+        (m_gpuDrivenFrameOwner->m_opaqueGPUCulling &&
+         m_gpuDrivenFrameOwner->m_opaqueGPUCulling->HasPendingGPUSceneQualificationCapture());
 }
 
 bool SceneRenderer::HasPendingDirectOpaqueRasterReadbackQualificationCompletion()
@@ -4413,6 +3305,12 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
     }
 
     bool submissionSemanticsAccepted = true;
+    if (m_defaultRenderComposition && !m_defaultRenderComposition->NotifyDiffuseGISubmission(
+        m_activeRenderPassIdentity.frameSequence,completion))
+    {
+        RVX_RENDER_ERROR("Diffuse GI rejected the exact submitted frame identity");
+        submissionSemanticsAccepted=false;
+    }
     if (!m_qualityPerformanceSession.NotifyGraphicsSubmission(completion))
     {
         // GFX24 performance evidence is completion-qualified independently
@@ -4422,8 +3320,7 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
         RVX_RENDER_WARN(
             "SceneRenderer: GFX24 performance session rejected the submitted Graphics completion value");
     }
-    if (m_rayTracingSceneStats.prepared &&
-        !m_rayTracingSceneRecordingToken.IsValid())
+    if (m_rayTracingFrameOwner->HasMissingRecordingToken())
     {
         // The command stream is already submitted. Reject its qualification,
         // but continue transferring every owner so the acquired presentation
@@ -4439,42 +3336,10 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
             "SceneRenderer: GPU-scene upload ownership rejected exact submission evidence");
         submissionSemanticsAccepted = false;
     }
-    bool rayTracingSceneSubmissionAccepted =
-        !m_hybridRayTracingFramePlan.has_value();
-    if (m_rayTracingSceneManager != nullptr &&
-        m_rayTracingSceneRecordingToken.IsValid())
-    {
-        const bool sceneSubmissionAccepted =
-            m_rayTracingSceneManager->NotifySubmission(
-                m_rayTracingSceneRecordingToken, completion, *tracker);
-        if (!sceneSubmissionAccepted)
-        {
-            RVX_RENDER_ERROR(
-                "SceneRenderer: ray-tracing scene rejected exact submission evidence");
-            submissionSemanticsAccepted = false;
-        }
-        if (m_hybridRayTracingFramePlan.has_value())
-        {
-            const RayTracingSceneExecutionReceipt& sceneReceipt =
-                m_rayTracingSceneManager->GetExecutionReceipt();
-            rayTracingSceneSubmissionAccepted = sceneSubmissionAccepted &&
-                sceneReceipt.submitted &&
-                sceneReceipt.preparationGeneration ==
-                    m_hybridRayTracingFramePlan
-                        ->GetRayTracingScenePreparationGeneration() &&
-                sceneReceipt.structuralSignature.hash ==
-                    m_hybridRayTracingFramePlan
-                        ->GetRayTracingSceneStructuralHash();
-            if (!rayTracingSceneSubmissionAccepted)
-            {
-                RVX_RENDER_ERROR(
-                    "SceneRenderer: submitted ray-tracing scene did not match the frozen HybridRayTracing plan");
-                submissionSemanticsAccepted = false;
-            }
-        }
-        m_rayTracingSceneRecordingToken = {};
-        m_rayTracingSceneStats = m_rayTracingSceneManager->GetStats();
-    }
+    const bool rayTracingSceneSubmissionAccepted =
+        m_rayTracingFrameOwner->NotifySubmission(
+            completion, *tracker, GetHybridRayTracingFramePlan(),
+            submissionSemanticsAccepted);
     const auto notifyGPUSceneQualification =
         [&completion, tracker](GPUCulling* owner,
                                 const std::shared_ptr<GPUCullingRecordedState>& recorded)
@@ -4494,9 +3359,9 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
         }
     };
     notifyGPUSceneQualification(
-        m_depthGPUCulling.get(), m_depthGPUCullingRecordedState);
+        m_gpuDrivenFrameOwner->m_depthGPUCulling.get(), m_gpuDrivenFrameOwner->m_depthGPUCullingRecordedState);
     notifyGPUSceneQualification(
-        m_opaqueGPUCulling.get(), m_opaqueGPUCullingRecordedState);
+        m_gpuDrivenFrameOwner->m_opaqueGPUCulling.get(), m_gpuDrivenFrameOwner->m_opaqueGPUCullingRecordedState);
     const DirectRasterReadbackRecordingIdentity directQualificationIdentity{
         m_activeRenderPassIdentity.graphIdentity,
         m_activeRenderPassIdentity.graphRecordingGeneration,
@@ -4555,45 +3420,24 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
             }
         }
     }
-    if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->RequiresHistoryCommit())
+    if (m_defaultRenderComposition &&
+        !m_defaultRenderComposition->NotifyLightingHistorySubmission(
+            m_activeViewHistoryCandidate ? &*m_activeViewHistoryCandidate : nullptr))
     {
-        const bool historySubmissionAccepted =
-            m_activeViewHistoryCandidate.has_value() &&
-            FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->NotifyHistorySubmission(
-                *m_activeViewHistoryCandidate);
-        if (!historySubmissionAccepted)
-        {
-            RVX_RENDER_ERROR(
-                "SceneRenderer: ambient-occlusion history did not bind the exact submitted view");
-        }
+        submissionSemanticsAccepted = false;
     }
-    if (FindCompositionFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>()->RequiresHistoryCommit())
-    {
-        const bool historySubmissionAccepted =
-            m_activeViewHistoryCandidate.has_value() &&
-            FindCompositionFeature<VolumetricLightingFeatureAdapter>()->NotifyHistorySubmission(
-                *m_activeViewHistoryCandidate);
-        if (!historySubmissionAccepted)
-        {
-            RVX_RENDER_ERROR(
-                "SceneRenderer: volumetric-lighting history did not bind the exact submitted view");
-            submissionSemanticsAccepted = false;
-        }
-    }
-    if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->HasPendingQualificationProbe())
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion() &&
+        m_defaultRenderComposition->AmbientOcclusionHasPendingQualificationProbe())
     {
         const bool exactIdentityAvailable =
             m_activeViewHistoryCandidate.has_value();
         const bool accepted = exactIdentityAvailable &&
             !m_ambientOcclusionProbeSubmissionAccepted &&
-            FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->NotifyQualificationProbeSubmission(
+            m_defaultRenderComposition->AmbientOcclusionNotifyQualificationProbeSubmission(
                 *m_activeViewHistoryCandidate, completion, *tracker);
         if (!accepted)
         {
-            FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->AbandonQualificationProbe();
+            m_defaultRenderComposition->AmbientOcclusionAbandonQualificationProbe();
             RVX_RENDER_WARN(
                 "SceneRenderer: ambient-occlusion qualification probe did not bind exact submission evidence");
         }
@@ -4641,11 +3485,11 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
             m_toonOutlineProbeAbandoned = false;
         }
     }
-    if (FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr &&
-        FindCompositionFeature<ReflectionFeatureAdapter>()->HasPendingSSRQualificationProbe())
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection() &&
+        m_defaultRenderComposition->ReflectionHasPendingSSRQualificationProbe())
     {
         const auto pendingIdentity =
-            FindCompositionFeature<ReflectionFeatureAdapter>()->GetPendingSSRQualificationProbeIdentity();
+            m_defaultRenderComposition->ReflectionGetPendingSSRQualificationProbeIdentity();
         const bool exactIdentityAvailable = pendingIdentity.has_value() &&
             pendingIdentity->IsValid() &&
             m_hiZReflectionProbeBinding.generation != 0 &&
@@ -4669,11 +3513,11 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
                 pendingIdentity->depthPyramidIdentity;
         const bool accepted = exactIdentityAvailable &&
             !m_reflectionProbeSubmissionAccepted &&
-            FindCompositionFeature<ReflectionFeatureAdapter>()->NotifySSRQualificationProbeSubmission(
+            m_defaultRenderComposition->ReflectionNotifySSRQualificationProbeSubmission(
                 *pendingIdentity, completion, *tracker);
         if (!accepted)
         {
-            FindCompositionFeature<ReflectionFeatureAdapter>()->AbandonSSRQualificationProbe();
+            m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
             m_hiZReflectionProbeBinding = {};
             m_reflectionProbeSubmissionAccepted = false;
             m_reflectionProbePresented = false;
@@ -4722,40 +3566,17 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
     {
         ReclaimGPUSceneRetiredRows();
     }
-    if (FindCompositionPass<RayTracedShadowPass>())
-    {
-        FindCompositionPass<RayTracedShadowPass>()->NotifySubmission(
-            m_activeRenderPassIdentity, completion);
-    }
-    bool rayTracedReflectionHistorySubmissionAccepted =
-        !m_hybridRayTracingFramePlan.has_value();
-    if (FindCompositionPass<RayTracedReflectionPass>())
-    {
-        const bool hybridReflectionRecorded =
-            m_hybridRayTracingFramePlan.has_value() &&
-            m_hybridRayTracingFramePlan->GetReflectionRoute() ==
-                HybridRayTracingReflectionRoute::RayTraced;
-        if (hybridReflectionRecorded)
-        {
-            rayTracedReflectionHistorySubmissionAccepted =
-                m_activeViewHistoryCandidate.has_value() &&
-                FindCompositionPass<RayTracedReflectionPass>()->NotifySubmission(
-                    m_activeRenderPassIdentity,
-                    *m_activeViewHistoryCandidate,
-                    completion);
-            if (!rayTracedReflectionHistorySubmissionAccepted)
-            {
-                RVX_RENDER_ERROR(
-                    "SceneRenderer: ray-traced reflection history did not bind the exact submitted view");
-                submissionSemanticsAccepted = false;
-            }
-        }
-        else
-        {
-            FindCompositionPass<RayTracedReflectionPass>()->NotifySubmission(
-                m_activeRenderPassIdentity, completion);
-        }
-    }
+    const bool hybridReflectionRecorded = m_hybridRayTracingFramePlan.has_value() &&
+        m_hybridRayTracingFramePlan->GetReflectionRoute() ==
+            HybridRayTracingReflectionRoute::RayTraced;
+    const bool rayTracedReflectionHistorySubmissionAccepted =
+        m_defaultRenderComposition
+            ? m_defaultRenderComposition->NotifyRayTracingPassSubmission(
+                  m_activeRenderPassIdentity, completion,
+                  m_activeViewHistoryCandidate ? &*m_activeViewHistoryCandidate : nullptr,
+                  m_hybridRayTracingFramePlan.has_value(), hybridReflectionRecorded,
+                  submissionSemanticsAccepted)
+            : !m_hybridRayTracingFramePlan.has_value();
     if (m_hybridRayTracingFramePlan.has_value())
     {
         const RenderHybridRayTracingExecutionReceipt* frozenHybrid = nullptr;
@@ -4899,17 +3720,18 @@ bool SceneRenderer::IsPendingSubmissionSemanticallyQualified() const noexcept
 
 void SceneRenderer::ReleaseUnsubmittedFrame()
 {
+    if(m_defaultRenderComposition) m_defaultRenderComposition->AbandonDiffuseGIRecording();
     // This path covers failed graph recording, failed submission, and frames
     // discarded before recording begins. None reached Present, so their
     // compatibility candidate must not advance committed temporal history.
     AbandonAcceptedFrameHistory();
-    if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion() &&
         !m_ambientOcclusionProbeSubmissionAccepted)
     {
         // A one-shot request may be armed before frame consumption. Preserve
         // it across ApplyFrameV5, but explicitly cancel it once that frame is
         // known not to have reached a real submission boundary.
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->AbandonQualificationProbe();
+        m_defaultRenderComposition->AmbientOcclusionAbandonQualificationProbe();
         m_ambientOcclusionProbeHistoryIdentity.reset();
         m_ambientOcclusionProbeSourceExecutionReceipt.reset();
         m_ambientOcclusionProbePresented = false;
@@ -4929,15 +3751,15 @@ void SceneRenderer::ReleaseUnsubmittedFrame()
         m_toonOutlineProbePresented = false;
         m_toonOutlineProbeAbandoned = false;
     }
-    if (FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr &&
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection() &&
         !m_reflectionProbeSubmissionAccepted &&
-        FindCompositionFeature<ReflectionFeatureAdapter>()->HasPendingSSRQualificationProbe())
+        m_defaultRenderComposition->ReflectionHasPendingSSRQualificationProbe())
     {
         // A render-owner request is armed before ApplyFrameV5 so it can bind
         // the exact admitted frame.  Accepting that frame must preserve the
         // still-unbound request, while a frame that never reaches submission
         // must cancel it rather than allowing it to attach to a later frame.
-        FindCompositionFeature<ReflectionFeatureAdapter>()->AbandonSSRQualificationProbe();
+        m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
         m_reflectionProbeSourceExecutionReceipt.reset();
         m_reflectionProbeSourceDiagnostics.reset();
         m_hiZReflectionProbeBinding = {};
@@ -4965,15 +3787,15 @@ void SceneRenderer::ReleaseUnsubmittedFrame()
         // lifecycle evidence. Copy that post-process receipt before exposing
         // this failed attempt, otherwise diagnostics could falsely claim an
         // unpresented candidate was still pending.
-        if (FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr)
+        if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline())
         {
             m_pendingRenderExecutionReceipt->postProcess =
-                FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->GetLastExecutionReceipt();
+                m_defaultRenderComposition->PostProcessGetLastExecutionReceipt();
         }
-        if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
+        if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion())
         {
             RenderAmbientOcclusionExecutionReceipt ambientOcclusion =
-                FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->GetLastExecutionReceipt();
+                m_defaultRenderComposition->AmbientOcclusionGetLastExecutionReceipt();
             ambientOcclusion.lightingConsumerExecuted =
                 m_pendingRenderExecutionReceipt->ambientOcclusion
                     .lightingConsumerExecuted;
@@ -5055,14 +3877,7 @@ void SceneRenderer::ReleaseUnsubmittedFrame()
         FindCompositionPass<RayTracedReflectionPass>()->ReleaseUnsubmittedFrame(
             m_activeRenderPassIdentity);
     }
-    if (m_rayTracingSceneManager != nullptr &&
-        m_rayTracingSceneRecordingToken.IsValid())
-    {
-        m_rayTracingSceneManager->ReleaseUnsubmitted(
-            m_rayTracingSceneRecordingToken);
-        m_rayTracingSceneRecordingToken = {};
-        m_rayTracingSceneStats = m_rayTracingSceneManager->GetStats();
-    }
+    m_rayTracingFrameOwner->ReleaseUnsubmitted();
     if (m_hybridRayTracingFramePlan.has_value())
     {
         HybridRayTracingExecutionObservation abandoned;
@@ -5136,8 +3951,11 @@ void SceneRenderer::PublishProvisionalFrameAccessSnapshots(
             *backBufferAccess;
     }
 
+    // Dense slot lookup avoids repeatedly scanning all prior imported textures.
+    // Mark a handle only after its provisional state was accepted.
+    std::array<uint32, 4096> publishedGenerations{};
     const auto publishExternalTexture =
-        [this](const RenderGraphExternalTextureAccess& access)
+        [this, &publishedGenerations](const RenderGraphExternalTextureAccess& access)
     {
         if (!access.resource.IsValid() ||
             !access.graphTexture.IsValid() ||
@@ -5146,16 +3964,15 @@ void SceneRenderer::PublishProvisionalFrameAccessSnapshots(
         {
             return;
         }
-        const auto duplicate = std::find_if(
-            m_frameAccessSnapshotRollback.resourceTextures.begin(),
-            m_frameAccessSnapshotRollback.resourceTextures.end(),
-            [&access](
-                const FrameAccessSnapshotRollback::ResourceTexture& rollback)
-            {
-                return rollback.resource == access.resource;
-            });
-        if (duplicate !=
-            m_frameAccessSnapshotRollback.resourceTextures.end())
+        const auto slot = access.resource.slot;
+        const auto& prior = m_frameAccessSnapshotRollback.resourceTextures;
+        if (slot < publishedGenerations.size())
+        {
+            if (publishedGenerations[slot] == access.resource.generation)
+                return;
+        }
+        else if (std::any_of(prior.begin(), prior.end(), [&access](const auto& rollback)
+                 { return rollback.resource == access.resource; }))
         {
             return;
         }
@@ -5179,6 +3996,8 @@ void SceneRenderer::PublishProvisionalFrameAccessSnapshots(
                 access.resource.generation);
             return;
         }
+        if (slot < publishedGenerations.size())
+            publishedGenerations[slot] = access.resource.generation;
         m_frameAccessSnapshotRollback.pending = true;
     };
     for (const RenderGraphExternalTextureAccess& access :
@@ -5247,13 +4066,13 @@ void SceneRenderer::RetireOwnerSnapshots(
     {
         return;
     }
-    if (m_depthGPUCulling)
+    if (m_gpuDrivenFrameOwner->m_depthGPUCulling)
     {
-        m_depthGPUCulling->RetireOwnerSnapshots(completion, *m_retirementQueue);
+        m_gpuDrivenFrameOwner->m_depthGPUCulling->RetireOwnerSnapshots(completion, *m_retirementQueue);
     }
-    if (m_opaqueGPUCulling)
+    if (m_gpuDrivenFrameOwner->m_opaqueGPUCulling)
     {
-        m_opaqueGPUCulling->RetireOwnerSnapshots(completion, *m_retirementQueue);
+        m_gpuDrivenFrameOwner->m_opaqueGPUCulling->RetireOwnerSnapshots(completion, *m_retirementQueue);
     }
     if (m_pipelineCache)
     {
@@ -5265,11 +4084,7 @@ void SceneRenderer::RetireOwnerSnapshots(
         m_materialSystem->RetireOwnerSnapshots(
             completion, *m_retirementQueue);
     }
-    if (m_rayTracingSceneManager)
-    {
-        m_rayTracingSceneManager->RetireOwnerSnapshots(
-            completion, *m_retirementQueue);
-    }
+    m_rayTracingFrameOwner->RetireOwnerSnapshots(completion, *m_retirementQueue);
     if (FindCompositionPass<RayTracedShadowPass>())
     {
         FindCompositionPass<RayTracedShadowPass>()->RetireOwnerSnapshots(
@@ -5283,13 +4098,36 @@ void SceneRenderer::RetireOwnerSnapshots(
 }
 
 void SceneRenderer::MarkAcceptedFramePresented(
-    bool externalQualificationAccepted)
+    bool externalQualificationAccepted, bool terminalTimingBound)
+{
+    // The last measured slot is already draining, so checking only whether
+    // the next frame needs Graphics timing would miss this failure.
+    if (!terminalTimingBound && m_qualityPerformanceSession.RequiresFrameTelemetry(
+            m_lastAttemptedRenderExecutionReceipt.frameIdentity))
+    {
+        m_qualityPerformanceSession.RejectAdmission(
+            RenderQualityPerformanceFailure::QueryReadbackFailed,
+            "No Graphics terminal timing was bound to the sampled frame.");
+    }
+    FinalizeFramePresentation(true, externalQualificationAccepted);
+}
+
+void SceneRenderer::DiscardUnpresentedFrame()
+{
+    FinalizeFramePresentation(false, false);
+}
+
+void SceneRenderer::FinalizeFramePresentation(
+    bool presentationAccepted, bool externalQualificationAccepted)
 {
     const uint64 presentedFrameSequence =
         m_renderScene.GetAcceptedHeader().sequence;
     const RenderViewIdentity presentedViewIdentity =
         m_renderScene.GetView().identity;
-    m_renderScene.MarkAcceptedFrameRendered();
+    if (presentationAccepted)
+    {
+        m_renderScene.MarkAcceptedFrameRendered();
+    }
     // Motion history is committed only after the full receipt and temporal
     // transaction below qualify. A physical Present with rejected evidence
     // must leave the prior qualified transforms intact.
@@ -5324,103 +4162,39 @@ void SceneRenderer::MarkAcceptedFramePresented(
     const std::optional<PendingTemporalPresentationState>
         presentedTemporalCandidate = m_pendingTemporalPresentationState;
 
-    const bool postProcessRequiresHistoryCommit =
-        FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr &&
-        FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->RequiresTemporalHistoryCommit();
-    const bool ambientOcclusionRequiresHistoryCommit =
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->RequiresHistoryCommit();
-    const bool volumetricLightingRequiresHistoryCommit =
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>()->RequiresHistoryCommit();
     const bool rayTracedReflectionHistoryRequired =
         m_hybridRayTracingFramePlan.has_value() &&
         m_hybridRayTracingFramePlan->GetReflectionRoute() ==
             HybridRayTracingReflectionRoute::RayTraced;
+    const RenderHistoryParticipants required =
+        m_defaultRenderComposition
+            ? m_defaultRenderComposition->GetHistoryParticipants(
+                  rayTracedReflectionHistoryRequired)
+            : RenderHistoryParticipants{.rayTracedReflection =
+                                            rayTracedReflectionHistoryRequired};
     const bool coordinatorCanCommit =
         externalQualificationAccepted && temporalPresentationStateMatches &&
         m_viewHistoryCoordinator && m_activeViewHistoryCandidate.has_value() &&
-        (!(postProcessRequiresHistoryCommit ||
-           ambientOcclusionRequiresHistoryCommit ||
-           volumetricLightingRequiresHistoryCommit ||
-           rayTracedReflectionHistoryRequired) || receiptMatches) &&
-        m_viewHistoryCoordinator->CanCommitPresented(
-            *m_activeViewHistoryCandidate);
-    // A presentation is a dual temporal transaction when TAA produced a
-    // candidate. Preflight both independently owned stores before advancing
-    // either one: an identity mismatch must abandon both candidates, never
-    // leave the coordinator committed while TAA rejected its history.
-    const bool postProcessCanCommit =
-        !postProcessRequiresHistoryCommit ||
-        (coordinatorCanCommit && FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr &&
-         m_activeViewHistoryCandidate.has_value() &&
-         FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->CanCommitTemporalHistoryAfterPresent(
-             *m_activeViewHistoryCandidate));
-    const bool ambientOcclusionCanCommit =
-        !ambientOcclusionRequiresHistoryCommit ||
-        (coordinatorCanCommit && FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
-         m_activeViewHistoryCandidate.has_value() &&
-         FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->CanCommitHistoryAfterPresent(
-             *m_activeViewHistoryCandidate));
-    const bool volumetricLightingCanCommit =
-        !volumetricLightingRequiresHistoryCommit ||
-        (coordinatorCanCommit && FindCompositionFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
-         m_activeViewHistoryCandidate.has_value() &&
-         FindCompositionFeature<VolumetricLightingFeatureAdapter>()->CanCommitHistoryAfterPresent(
-             *m_activeViewHistoryCandidate));
-    const bool rayTracedReflectionCanCommit =
-        !rayTracedReflectionHistoryRequired ||
-        (coordinatorCanCommit && FindCompositionPass<RayTracedReflectionPass>() != nullptr &&
-         FindCompositionPass<RayTracedReflectionPass>()->RequiresHistoryCommit() &&
-         m_activeViewHistoryCandidate.has_value() &&
-         FindCompositionPass<RayTracedReflectionPass>()->CanCommitHistoryAfterPresent(
-             *m_activeViewHistoryCandidate));
+        (!required.Any() || receiptMatches) &&
+        m_viewHistoryCoordinator->CanCommitPresented(*m_activeViewHistoryCandidate);
+    const bool allParticipantsCanCommit = !required.Any() ||
+        (coordinatorCanCommit && m_defaultRenderComposition &&
+         m_defaultRenderComposition->CanCommitPresentedHistory(
+             required, *m_activeViewHistoryCandidate));
 
+    // Preflight the view coordinator and every required effect before any
+    // history store advances. Failed or unmatched presentations retain the
+    // previous qualified view and discard candidates that did not commit.
+    RenderHistoryParticipants pending = required;
     bool historyCommitted = false;
-    bool postProcessHistoryCommitted = !postProcessRequiresHistoryCommit;
-    bool ambientOcclusionHistoryCommitted =
-        !ambientOcclusionRequiresHistoryCommit;
-    bool volumetricLightingHistoryCommitted =
-        !volumetricLightingRequiresHistoryCommit;
-    bool rayTracedReflectionHistoryCommitted =
-        !rayTracedReflectionHistoryRequired;
-    if (coordinatorCanCommit && postProcessCanCommit &&
-        ambientOcclusionCanCommit && volumetricLightingCanCommit &&
-        rayTracedReflectionCanCommit)
+    if (coordinatorCanCommit && allParticipantsCanCommit)
     {
-        // These commits cannot fail after their side-effect-free exact
-        // candidate preflights while this renderer owns the frame lifecycle.
         historyCommitted = m_viewHistoryCoordinator->CommitPresented(
             *m_activeViewHistoryCandidate);
-        if (historyCommitted && postProcessRequiresHistoryCommit)
+        if (historyCommitted && pending.Any())
         {
-            postProcessHistoryCommitted =
-                FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->CommitTemporalHistoryAfterPresent(
-                    *m_activeViewHistoryCandidate);
-        }
-        if (historyCommitted && postProcessHistoryCommitted &&
-            ambientOcclusionRequiresHistoryCommit)
-        {
-            ambientOcclusionHistoryCommitted =
-                FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->CommitHistoryAfterPresent(
-                    *m_activeViewHistoryCandidate);
-        }
-        if (historyCommitted && postProcessHistoryCommitted &&
-            ambientOcclusionHistoryCommitted &&
-            volumetricLightingRequiresHistoryCommit)
-        {
-            volumetricLightingHistoryCommitted =
-                FindCompositionFeature<VolumetricLightingFeatureAdapter>()->CommitHistoryAfterPresent(
-                    *m_activeViewHistoryCandidate);
-        }
-        if (historyCommitted && postProcessHistoryCommitted &&
-            ambientOcclusionHistoryCommitted &&
-            volumetricLightingHistoryCommitted &&
-            rayTracedReflectionHistoryRequired)
-        {
-            rayTracedReflectionHistoryCommitted =
-                FindCompositionPass<RayTracedReflectionPass>()->CommitHistoryAfterPresent(
-                    *m_activeViewHistoryCandidate);
+            m_defaultRenderComposition->CommitPresentedHistory(
+                pending, *m_activeViewHistoryCandidate);
         }
     }
 
@@ -5429,31 +4203,18 @@ void SceneRenderer::MarkAcceptedFramePresented(
     {
         m_viewHistoryCoordinator->Abandon(*m_activeViewHistoryCandidate);
     }
-    if (!postProcessHistoryCommitted && FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr)
+    if (pending.Any() && m_defaultRenderComposition)
     {
-        FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->AbandonTemporalHistoryCandidate();
+        m_defaultRenderComposition->AbandonPresentedHistory(
+            pending, m_activeViewHistoryCandidate
+                ? &*m_activeViewHistoryCandidate : nullptr);
     }
-    if (!ambientOcclusionHistoryCommitted &&
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
-    {
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->AbandonHistoryCandidate();
-    }
-    if (!volumetricLightingHistoryCommitted &&
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>() != nullptr)
-    {
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>()->AbandonHistoryCandidate();
-    }
-    if (!rayTracedReflectionHistoryCommitted &&
-        FindCompositionPass<RayTracedReflectionPass>() != nullptr &&
-        m_activeViewHistoryCandidate.has_value())
-    {
-        FindCompositionPass<RayTracedReflectionPass>()->AbandonSubmittedHistory(
-            *m_activeViewHistoryCandidate);
-    }
-    if (!historyCommitted || !postProcessHistoryCommitted ||
-        !ambientOcclusionHistoryCommitted ||
-        !volumetricLightingHistoryCommitted ||
-        !rayTracedReflectionHistoryCommitted)
+
+    const bool postProcessHistoryCommitted = !pending.postProcess;
+    const bool ambientOcclusionHistoryCommitted = !pending.ambientOcclusion;
+    const bool volumetricLightingHistoryCommitted = !pending.volumetricLighting;
+    const bool rayTracedReflectionHistoryCommitted = !pending.rayTracedReflection;
+    if (presentationAccepted && (!historyCommitted || pending.Any()))
     {
         // Preserve correctness if a lifecycle caller violates the accepted /
         // presented pairing or either exact-candidate preflight fails. The
@@ -5468,7 +4229,7 @@ void SceneRenderer::MarkAcceptedFramePresented(
         RVX_RENDER_ERROR(
             "SceneRenderer: presented frame failed temporal history preflight or commit");
     }
-    else
+    else if (m_viewHistoryCoordinator)
     {
         // A queued reset remains observable until the candidate carrying it
         // actually presents. Failed or abandoned candidates leave it pending.
@@ -5476,16 +4237,16 @@ void SceneRenderer::MarkAcceptedFramePresented(
             m_viewHistoryCoordinator->HasPendingReset();
     }
     if (m_pendingRenderExecutionReceipt.has_value() &&
-        FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr)
+        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline()))
     {
         m_pendingRenderExecutionReceipt->postProcess =
-            FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->GetLastExecutionReceipt();
+            m_defaultRenderComposition->PostProcessGetLastExecutionReceipt();
     }
     if (m_pendingRenderExecutionReceipt.has_value() &&
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
+        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion()))
     {
         RenderAmbientOcclusionExecutionReceipt ambientOcclusion =
-            FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->GetLastExecutionReceipt();
+            m_defaultRenderComposition->AmbientOcclusionGetLastExecutionReceipt();
         ambientOcclusion.lightingConsumerExecuted =
             m_pendingRenderExecutionReceipt->ambientOcclusion
                 .lightingConsumerExecuted;
@@ -5538,6 +4299,11 @@ void SceneRenderer::MarkAcceptedFramePresented(
         volumetricLightingHistoryCommitted &&
         rayTracedReflectionHistoryCommitted &&
         hybridRayTracingPresentationQualified;
+    if (presentationAccepted && presentationQualified &&
+        m_environmentIBLStats.localIrradianceExecutedFrame == presentedFrameSequence)
+    {
+        m_environmentIBLStats.localIrradiancePresentedFrame = presentedFrameSequence;
+    }
     // Apply-only callers do not have a render execution receipt, but still
     // use this boundary to commit scene motion history. Once a render receipt
     // exists, the history must follow the fully qualified presentation rather
@@ -5554,7 +4320,8 @@ void SceneRenderer::MarkAcceptedFramePresented(
         m_pendingReflectionDiagnostics->reflectionPlanIdentity != 0 &&
         m_pendingReflectionDiagnostics->lightingPlanIdentity != 0;
     if (m_ambientOcclusionProbeSubmissionAccepted &&
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
+        (presentationAccepted || !m_ambientOcclusionProbePresented) &&
+        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion()))
     {
         const bool probeMatchesPresentation =
             presentationQualified && presentedTemporalCandidate.has_value() &&
@@ -5568,7 +4335,7 @@ void SceneRenderer::MarkAcceptedFramePresented(
         }
         else
         {
-            FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->AbandonQualificationProbe();
+            m_defaultRenderComposition->AmbientOcclusionAbandonQualificationProbe();
             m_ambientOcclusionProbePresented = false;
             m_ambientOcclusionProbeAbandoned = true;
         }
@@ -5600,6 +4367,7 @@ void SceneRenderer::MarkAcceptedFramePresented(
         }
     }
     if (m_toonOutlineProbeSubmissionAccepted &&
+        (presentationAccepted || !m_toonOutlineProbePresented) &&
         FindPostProcessEffect<ScreenSpaceOutlinePass>() != nullptr)
     {
         const auto pendingIdentity =
@@ -5627,10 +4395,11 @@ void SceneRenderer::MarkAcceptedFramePresented(
         }
     }
     if (m_reflectionProbeSubmissionAccepted &&
-        FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr)
+        (presentationAccepted || !m_reflectionProbePresented) &&
+        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()))
     {
         const auto pendingIdentity =
-            FindCompositionFeature<ReflectionFeatureAdapter>()->GetPendingSSRQualificationProbeIdentity();
+            m_defaultRenderComposition->ReflectionGetPendingSSRQualificationProbeIdentity();
         const bool probeMatchesPresentation = presentationQualified &&
             pendingIdentity.has_value() && pendingIdentity->IsValid() &&
             m_hiZReflectionProbeBinding.IsBound() &&
@@ -5672,7 +4441,7 @@ void SceneRenderer::MarkAcceptedFramePresented(
             m_reflectionProbeSourceDiagnostics->depthPyramidIdentity ==
                 pendingIdentity->depthPyramidIdentity;
         if (probeMatchesPresentation &&
-            FindCompositionFeature<ReflectionFeatureAdapter>()->MarkSSRQualificationProbePresented(
+            m_defaultRenderComposition->ReflectionMarkSSRQualificationProbePresented(
                 *pendingIdentity))
         {
             m_reflectionProbePresented = true;
@@ -5680,7 +4449,7 @@ void SceneRenderer::MarkAcceptedFramePresented(
         }
         else
         {
-            FindCompositionFeature<ReflectionFeatureAdapter>()->AbandonSSRQualificationProbe();
+            m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
             m_reflectionProbePresented = false;
             m_reflectionProbeAbandoned = true;
         }
@@ -5709,11 +4478,15 @@ void SceneRenderer::MarkAcceptedFramePresented(
             m_completedRenderExecutionReceipt = presented;
             if (reflectionMatchesPresentation)
             {
-                RenderReflectionDiagnostics reflection =
-                    *m_pendingReflectionDiagnostics;
-                reflection.available = true;
-                m_completedReflectionDiagnostics = std::move(reflection);
+                m_completedReflectionDiagnostics = *m_pendingReflectionDiagnostics;
+                m_completedReflectionDiagnostics.available = true;
             }
+            else
+            {
+                m_completedReflectionDiagnostics = {};
+            }
+            m_frameDiagnostics.reflection = m_completedReflectionDiagnostics;
+            m_toolDiagnosticsSnapshot.frame.reflection = m_completedReflectionDiagnostics;
             if (m_reflectionProbeSubmissionAccepted &&
                 m_reflectionProbePresented &&
                 m_reflectionProbeSourceDiagnostics.has_value() &&
@@ -5730,9 +4503,9 @@ void SceneRenderer::MarkAcceptedFramePresented(
                     m_completedReflectionDiagnostics;
             }
             else if (m_reflectionProbeSubmissionAccepted &&
-                     FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr)
+                     (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()))
             {
-                FindCompositionFeature<ReflectionFeatureAdapter>()->AbandonSSRQualificationProbe();
+                m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
                 m_reflectionProbePresented = false;
                 m_reflectionProbeAbandoned = true;
             }
@@ -5806,9 +4579,9 @@ void SceneRenderer::MarkAcceptedFramePresented(
             presented.diagnostic =
                 "Presented render execution receipt failed structural validation";
             if (m_ambientOcclusionProbeSubmissionAccepted &&
-                FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
+                (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion()))
             {
-                FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->AbandonQualificationProbe();
+                m_defaultRenderComposition->AmbientOcclusionAbandonQualificationProbe();
                 m_ambientOcclusionProbePresented = false;
                 m_ambientOcclusionProbeAbandoned = true;
             }
@@ -5821,16 +4594,16 @@ void SceneRenderer::MarkAcceptedFramePresented(
                 m_toonOutlineProbeAbandoned = true;
             }
             if (m_reflectionProbeSubmissionAccepted &&
-                FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr)
+                (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()))
             {
-                FindCompositionFeature<ReflectionFeatureAdapter>()->AbandonSSRQualificationProbe();
+                m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
                 m_reflectionProbePresented = false;
                 m_reflectionProbeAbandoned = true;
             }
             m_lastAttemptedRenderExecutionReceipt = std::move(presented);
         }
     }
-    else
+    else if (presentationAccepted || m_pendingRenderExecutionReceipt.has_value())
     {
         RenderExecutionReceipt rejected =
             m_pendingRenderExecutionReceipt.has_value()
@@ -5846,22 +4619,32 @@ void SceneRenderer::MarkAcceptedFramePresented(
             rejected.hybridRayTracing.presentationQualified = false;
             rejected.hybridRayTracing.succeeded = false;
         }
-        rejected.diagnostic = !receiptMatches
-            ? "Presented frame did not qualify for a completed render execution receipt"
-            : !historyCommitted
-                ? "Presented frame failed temporal history qualification"
-                : "Presented frame failed TAA temporal history qualification";
-        if (m_reflectionProbeSubmissionAccepted &&
-            FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr)
+        if (!presentationAccepted)
         {
-            FindCompositionFeature<ReflectionFeatureAdapter>()->AbandonSSRQualificationProbe();
+            rejected.diagnostic = "Swap chain did not accept the submitted frame for presentation";
+        }
+        else
+        {
+            rejected.diagnostic = !receiptMatches
+                ? "Presented frame did not qualify for a completed render execution receipt"
+                : !historyCommitted
+                    ? "Presented frame failed temporal history qualification"
+                    : "Presented frame failed TAA temporal history qualification";
+        }
+        if (m_reflectionProbeSubmissionAccepted &&
+            (presentationAccepted || !m_reflectionProbePresented) &&
+            (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()))
+        {
+            m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
             m_reflectionProbePresented = false;
             m_reflectionProbeAbandoned = true;
         }
         m_lastAttemptedRenderExecutionReceipt = std::move(rejected);
     }
-    if (m_qualificationCaptureBridge.GetDiagnostics().state ==
-        QualificationCaptureState::PendingCompletion)
+    const QualificationCaptureDiagnostics& captureDiagnostics =
+        m_qualificationCaptureBridge.GetDiagnostics();
+    if (captureDiagnostics.state == QualificationCaptureState::PendingCompletion &&
+        captureDiagnostics.identity.frameIdentity.frameSequence == presentedFrameSequence)
     {
         if (!m_qualificationCaptureBridge.FinalizePresentedReceipt(
                 m_lastAttemptedRenderExecutionReceipt))
@@ -5885,7 +4668,10 @@ void SceneRenderer::MarkAcceptedFramePresented(
     m_toolDiagnosticsSnapshot.frame.presentedExecutionReceipt =
         m_completedRenderExecutionReceipt;
 
-    FreezeMutationEvidenceForPresentedFrame();
+    if (presentationAccepted)
+    {
+        FreezeMutationEvidenceForPresentedFrame();
+    }
     if (m_qualityPerformanceSession.RequiresFrameTelemetry(
             m_lastAttemptedRenderExecutionReceipt.frameIdentity))
     {
@@ -5899,7 +4685,10 @@ void SceneRenderer::MarkAcceptedFramePresented(
                 "SceneRenderer: GFX24 performance session rejected same-frame presentation telemetry");
         }
     }
-    FreezePresentedMaterialBindingsForPresentedFrame();
+    if (presentationAccepted)
+    {
+        FreezePresentedMaterialBindingsForPresentedFrame();
+    }
 }
 
 void SceneRenderer::SetSurfaceCompatibilityKey(uint64 key) noexcept
@@ -5961,11 +4750,11 @@ GPUSceneDiagnostics SceneRenderer::GetGPUSceneDiagnostics() const noexcept
         diagnostics.excludedMaterialBindingCount =
             publication.excludedMaterialBindingCount;
         diagnostics.renderClassificationParity =
-            m_sceneDrawClassification.IsValid() &&
+            m_sceneDrawPreparation->IsClassificationValid(m_preparedSceneDraws->classification) &&
             publication.HasRenderClassificationParity(
-                m_sceneDrawClassification.stats.sceneObjectCount,
-                m_sceneDrawClassification.stats.classifiedPacketCount,
-                m_sceneDrawClassification.stats.materialBindingCount);
+                m_preparedSceneDraws->classification.stats.sceneObjectCount,
+                m_preparedSceneDraws->classification.stats.classifiedPacketCount,
+                m_preparedSceneDraws->classification.stats.materialBindingCount);
         diagnostics.addCount = publication.addCount;
         diagnostics.updateCount = publication.updateCount;
         diagnostics.removeCount = publication.removeCount;
@@ -6098,339 +4887,96 @@ void SceneRenderer::ResolveRenderTargetExtent(uint32& width, uint32& height) con
     }
 }
 
+const std::vector<uint32_t>& SceneRenderer::GetVisibleObjectIndices() const
+{
+    return m_preparedSceneDraws->visibleObjectIndices;
+}
+
+const std::vector<RenderDrawItem>& SceneRenderer::GetOpaqueDrawItems() const
+{
+    return m_preparedSceneDraws->opaqueDrawItems;
+}
+
+const std::vector<RenderDrawItem>& SceneRenderer::GetMaskedDrawItems() const
+{
+    return m_preparedSceneDraws->maskedDrawItems;
+}
+
+const std::vector<RenderDrawItem>& SceneRenderer::GetTransparentDrawItems() const
+{
+    return m_preparedSceneDraws->transparentDrawItems;
+}
+
+const SceneMeshPassPreparation& SceneRenderer::GetMeshPassPreparation() const
+{
+    return m_preparedSceneDraws->GetMeshPassPreparation();
+}
+
+const RenderSceneDrawClassification& SceneRenderer::GetSceneDrawClassification() const
+{
+    return m_preparedSceneDraws->classification;
+}
+
+const RenderViewDrawPlan& SceneRenderer::GetRenderDrawPlan() const
+{
+    return m_preparedSceneDraws->drawPlan;
+}
+
+RenderDrawPlanBuildCode SceneRenderer::GetRenderDrawPlanBuildCode() const noexcept
+{
+    return m_preparedSceneDraws->drawPlanBuildCode;
+}
+
 void SceneRenderer::BuildMaterialDrawLists()
 {
-    ClearPreparedDrawState();
-
-    // Direct/Transparent/legacy consumers receive the CPU-final list. GPU
-    // candidates deliberately start from the coarser visible+drawable list so
-    // the GPU lane never inherits a CPU frustum pre-elimination.
-    const RenderDrawClassificationBindingResolver bindingResolver{
-        m_renderResourceRegistry, m_materialSystem.get()};
-    if (!BuildRenderSceneDrawClassification(
-            m_renderScene,
-            RenderSceneDrawClassificationSources{&bindingResolver},
-            m_sceneDrawClassification))
-    {
-        m_renderDrawPlanBuildCode =
-            RenderDrawPlanBuildCode::InvalidClassification;
-        return;
-    }
-
-    m_renderCandidates.Clear();
-    for (uint32 objectIndex = 0;
-         objectIndex < static_cast<uint32>(m_renderScene.GetObjectCount());
-         ++objectIndex)
-    {
-        const RenderObject& object = m_renderScene.GetObject(objectIndex);
-        RenderVisibilityCandidate candidate;
-        candidate.objectIndex = objectIndex;
-        // Scene visibility is view-independent. The view culling mask is
-        // applied only while projecting the frozen classification below.
-        candidate.objectVisible = object.visible;
-        candidate.drawable = object.drawable;
-        candidate.layerMask = object.layerMask;
-        candidate.worldBounds = object.bounds;
-        (void)m_renderCandidates.Add(candidate);
-    }
-
-    const GPUCullingConfig initialVisibilityConfig =
-        GetGPUDrivenCullingConfig();
-    RenderVisibilityRequest visibilityRequest;
-    visibilityRequest.viewProjection =
-        m_renderScene.GetView().viewProjectionMatrix;
-    visibilityRequest.cameraPosition =
-        m_renderScene.GetView().cameraPosition;
-    visibilityRequest.enableDistanceCulling =
-        initialVisibilityConfig.enableDistanceCulling;
-    visibilityRequest.maxDrawDistance =
-        initialVisibilityConfig.maxDrawDistance;
-    visibilityRequest.cullingMask = m_renderScene.GetView().cullingMask;
-    GPUVisibilityProvider visibilityProvider;
-    visibilityProvider.Evaluate(m_renderCandidates,
-                                visibilityRequest,
-                                m_renderVisibility);
-    m_visibleObjectIndices = m_renderVisibility.cpuVisibleObjectIndices;
-    m_coarseCandidateObjectIndices =
-        m_renderVisibility.coarseVisibleObjectIndices;
-    const uint32 viewCullingMask = m_renderScene.GetView().cullingMask;
-    const auto removeViewLayerMismatch = [this, viewCullingMask](uint32 index)
-    {
-        return index >= m_renderScene.GetObjectCount() ||
-               !IsRenderLayerVisible(
-                   m_renderScene.GetObject(index).layerMask,
-                   viewCullingMask);
-    };
-    std::erase_if(m_visibleObjectIndices, removeViewLayerMismatch);
-    std::erase_if(m_coarseCandidateObjectIndices, removeViewLayerMismatch);
-    m_renderScene.SortVisibleObjects(m_visibleObjectIndices,
-                                     m_renderScene.GetView().cameraPosition);
-    m_renderScene.SortVisibleObjects(m_coarseCandidateObjectIndices,
-                                     m_renderScene.GetView().cameraPosition);
-
-    const bool finalProjectionBuilt = ProjectRenderSceneDrawClassification(
-        m_sceneDrawClassification,
-        m_renderVisibility.cpuVisibleObjectMask,
-        viewCullingMask,
-        m_viewData.cameraPosition,
-        m_viewData.cameraForward,
-        m_opaqueDrawItems,
-        m_maskedDrawItems,
-        m_transparentDrawItems,
-        &m_transparentDrawListDiagnostics);
-
-    std::vector<RenderDrawItem> ignoredTransparentCandidates;
-    const bool coarseProjectionBuilt = ProjectRenderSceneDrawClassification(
-        m_sceneDrawClassification,
-        m_renderVisibility.coarseVisibleObjectMask,
-        viewCullingMask,
-        m_viewData.cameraPosition,
-        m_viewData.cameraForward,
-        m_coarseOpaqueDrawItems,
-        m_coarseMaskedDrawItems,
-        ignoredTransparentCandidates);
-
-    if (!finalProjectionBuilt || !coarseProjectionBuilt)
-    {
-        ClearPreparedDrawState();
-        m_renderDrawPlanBuildCode =
-            RenderDrawPlanBuildCode::InvalidClassification;
-        return;
-    }
-
-    PrepareMeshPassPackets();
-
+    const GPUCullingConfig config = GetGPUDrivenCullingConfig();
+    SceneDrawPreparationInput input{m_renderScene};
+    input.resources = m_renderResourceRegistry;
+    input.materials = m_materialSystem.get();
+    input.cameraPosition = m_viewData.cameraPosition;
+    input.cameraForward = m_viewData.cameraForward;
+    input.visibility.enableDistanceCulling = config.enableDistanceCulling;
+    input.visibility.maxDrawDistance = config.maxDrawDistance;
+    input.vegetationWindBoundsPadding = m_viewData.HasVegetationWind()
+        ? RVX_NATURE_MAX_WIND_OFFSET_METERS : 0.0f;
+    input.natureAttributeFlags = m_viewData.natureAttributeFlags;
+    input.occlusionRequested =
+        (m_gpuDrivenFrameOwner->m_depthGPUCulling && m_gpuDrivenFrameOwner->m_depthGPUCulling->WasOcclusionRequested()) ||
+        (m_gpuDrivenFrameOwner->m_opaqueGPUCulling && m_gpuDrivenFrameOwner->m_opaqueGPUCulling->WasOcclusionRequested());
+    m_preparedSceneDraws = m_sceneDrawPreparation->Prepare(input);
+    m_viewData.renderVisibility = m_preparedSceneDraws->hasPreparedVisibility
+        ? &m_preparedSceneDraws->visibility : nullptr;
+    // Both construction and static reissue validate the complete plan before
+    // publishing this immutable snapshot. Consume their result in this scope.
+    m_viewData.renderDrawPlan = m_preparedSceneDraws->drawPlanBuildCode == RenderDrawPlanBuildCode::Built
+        ? &m_preparedSceneDraws->drawPlan : nullptr;
+    m_viewData.meshPassPreparation = nullptr;
 }
+
 
 void SceneRenderer::ClearPreparedDrawState() noexcept
 {
-    m_sceneDrawClassification.Clear();
-    m_renderCandidates.Clear();
-    m_renderVisibility = {};
-    m_renderVisibility.structurallyValid = false;
-    m_visibleObjectIndices.clear();
-    m_coarseCandidateObjectIndices.clear();
-    m_opaqueDrawItems.clear();
-    m_maskedDrawItems.clear();
-    m_transparentDrawItems.clear();
-    m_coarseOpaqueDrawItems.clear();
-    m_coarseMaskedDrawItems.clear();
-    m_transparentDrawListDiagnostics = {};
-    m_meshPassPreparation.Clear();
-    m_renderDrawPlan = {};
-    m_renderDrawPlanBuildCode =
-        RenderDrawPlanBuildCode::InvalidPreparation;
+    m_preparedSceneDraws = m_sceneDrawPreparation->BeginNextFrame();
     m_viewData.renderVisibility = nullptr;
     m_viewData.renderDrawPlan = nullptr;
     m_viewData.meshPassPreparation = nullptr;
 }
 
-void SceneRenderer::PrepareMeshPassPackets()
-{
-    m_meshPassPreparation.Clear();
 
-    DepthMeshPassProcessor depthProcessor;
-    OpaqueMeshPassProcessor opaqueProcessor;
-    TransparentMeshPassProcessor transparentProcessor;
-    ShadowMeshPassProcessor shadowProcessor;
 
-    uint32 materialSourceOrdinal = 0;
-    const auto prepareMaterialItems =
-        [this, &depthProcessor, &opaqueProcessor, &materialSourceOrdinal](
-            const std::vector<RenderDrawItem>& drawItems)
-    {
-        for (const RenderDrawItem& item : drawItems)
-        {
-            MeshPassProcessorInput input = MakeMeshPassProcessorInput(
-                item.packet,
-                m_renderResourceRegistry,
-                m_materialSystem.get(),
-                materialSourceOrdinal++,
-                item.viewSpaceDepth,
-                item.classificationIndex);
-            m_meshPassPreparation.depth.Record(depthProcessor.Process(input));
-            m_meshPassPreparation.opaque.Record(opaqueProcessor.Process(input));
-        }
-    };
-    prepareMaterialItems(m_coarseOpaqueDrawItems);
-    prepareMaterialItems(m_coarseMaskedDrawItems);
-
-    for (uint32 sourceOrdinal = 0;
-         sourceOrdinal < static_cast<uint32>(m_transparentDrawItems.size());
-         ++sourceOrdinal)
-    {
-        const RenderDrawItem& item = m_transparentDrawItems[sourceOrdinal];
-        const MeshPassProcessorInput input = MakeMeshPassProcessorInput(
-            item.packet,
-            m_renderResourceRegistry,
-            m_materialSystem.get(),
-            sourceOrdinal,
-            item.viewSpaceDepth,
-            item.classificationIndex);
-        m_meshPassPreparation.transparent.Record(
-            transparentProcessor.Process(input));
-    }
-
-    uint32 shadowSourceOrdinal = 0;
-    const auto resolveClassificationIndex = [this](
-        const RenderDrawPacket& packet) noexcept
-    {
-        const auto found = std::find_if(
-            m_sceneDrawClassification.entries.begin(),
-            m_sceneDrawClassification.entries.end(),
-            [&packet](const RenderSceneDrawClassificationEntry& entry)
-            {
-                const RenderDrawPacket& classified = entry.draw.packet;
-                return classified.objectId == packet.objectId &&
-                       classified.primitiveData == packet.primitiveData &&
-                       classified.submeshIndex == packet.submeshIndex &&
-                       classified.geometryKey.mesh == packet.geometryKey.mesh &&
-                       classified.materialKey == packet.materialKey;
-            });
-        return found == m_sceneDrawClassification.entries.end()
-                   ? RVX_INVALID_INDEX
-                   : found->classificationIndex;
-    };
-    for (uint32 objectIndex = 0;
-         objectIndex < static_cast<uint32>(m_renderScene.GetObjectCount());
-         ++objectIndex)
-    {
-        const RenderObject& object = m_renderScene.GetObject(objectIndex);
-        if (object.meshBatchesAuthoritative)
-        {
-            for (const MeshBatch& batch : object.meshBatches)
-            {
-                const RenderDrawPacket packet = BuildShadowPacket(
-                    m_renderScene, object, batch);
-                const MeshPassProcessorInput input =
-                    MakeMeshPassProcessorInput(
-                        packet,
-                        m_renderResourceRegistry,
-                        m_materialSystem.get(),
-                        shadowSourceOrdinal++,
-                        0.0f,
-                        resolveClassificationIndex(packet));
-                m_meshPassPreparation.shadow.Record(
-                    shadowProcessor.Process(input));
-            }
-            continue;
-        }
-
-        // A non-resident legacy object has exactly the same conservative
-        // submesh-zero classification as the main surface path. Never invent
-        // shadow-only draws outside the frozen classification.
-        const MeshBatch batch = BuildLegacyShadowBatch(
-            object, objectIndex, 0, nullptr);
-        const RenderDrawPacket packet = BuildShadowPacket(
-            m_renderScene, object, batch);
-        const MeshPassProcessorInput input = MakeMeshPassProcessorInput(
-            packet,
-            m_renderResourceRegistry,
-            m_materialSystem.get(),
-            shadowSourceOrdinal++,
-            0.0f,
-            resolveClassificationIndex(packet));
-        m_meshPassPreparation.shadow.Record(shadowProcessor.Process(input));
-    }
-
-    m_meshPassPreparation.depth.FinalizeGroups();
-    m_meshPassPreparation.opaque.FinalizeGroups();
-    m_meshPassPreparation.transparent.FinalizeGroups();
-    m_meshPassPreparation.shadow.FinalizeGroups();
-
-    const uint32 firstPassVisibilityCandidate = static_cast<uint32>(
-        m_renderCandidates.GetCandidates().size());
-    const auto appendVisibilityCandidates = [this](
-                                                RenderPassKind pass,
-                                                const MeshPassPacketStream& stream)
-    {
-        for (uint32 sourcePacketIndex = 0;
-             sourcePacketIndex < static_cast<uint32>(stream.packets.size());
-             ++sourcePacketIndex)
-        {
-            const MeshPassProcessorResult& source =
-                stream.packets[sourcePacketIndex];
-            const RenderDrawPacket& packet = source.packet;
-            if (packet.primitiveData == RVX_INVALID_PRIMITIVE_DATA_INDEX ||
-                packet.primitiveData >= m_renderScene.GetObjectCount())
-            {
-                continue;
-            }
-            const RenderObject& object =
-                m_renderScene.GetObject(packet.primitiveData);
-            if (packet.objectId == 0 || object.entityId != packet.objectId ||
-                object.mesh != packet.geometryKey.mesh)
-            {
-                continue;
-            }
-            RenderVisibilityCandidate candidate;
-            candidate.sourcePacketIndex = sourcePacketIndex;
-            candidate.sourceOrdinal = source.sourceOrdinal;
-            candidate.objectIndex = packet.primitiveData;
-            candidate.pass = pass;
-            candidate.objectVisible = object.visible && IsRenderLayerVisible(
-                object.layerMask, m_renderScene.GetView().cullingMask);
-            candidate.drawable = object.drawable;
-            candidate.layerMask = object.layerMask;
-            candidate.worldBounds = object.bounds;
-            (void)m_renderCandidates.Add(candidate);
-        }
-    };
-    appendVisibilityCandidates(RenderPassKind::Depth,
-                               m_meshPassPreparation.depth);
-    appendVisibilityCandidates(RenderPassKind::Opaque,
-                               m_meshPassPreparation.opaque);
-    appendVisibilityCandidates(RenderPassKind::Transparent,
-                               m_meshPassPreparation.transparent);
-    // Shadow/light views are intentionally not governed by camera visibility.
-    GPUVisibilityProvider visibilityProvider;
-    visibilityProvider.AppendPassCandidates(m_renderCandidates,
-                                            firstPassVisibilityCandidate,
-                                            m_renderVisibility);
-    m_renderVisibility.diagnostics.occlusionRequested =
-        (m_depthGPUCulling && m_depthGPUCulling->WasOcclusionRequested()) ||
-        (m_opaqueGPUCulling && m_opaqueGPUCulling->WasOcclusionRequested());
-    m_renderVisibility.diagnostics.occlusionAvailable = false;
-    m_viewData.renderVisibility = &m_renderVisibility;
-
-    const auto validateStream = [](const MeshPassPacketStream& stream)
-    {
-        (void)stream;
-        RVX_DEBUG_ASSERT(stream.stats.HasCompleteRelevantOutcome());
-        RVX_DEBUG_ASSERT(
-            stream.stats.HasExactlyOneReasonPerRejectedPacket());
-    };
-    validateStream(m_meshPassPreparation.depth);
-    validateStream(m_meshPassPreparation.opaque);
-    validateStream(m_meshPassPreparation.transparent);
-    validateStream(m_meshPassPreparation.shadow);
-
-    RenderViewDrawPlanBuildResult drawPlan = BuildRenderViewDrawPlan(
-        m_renderScene.GetAcceptedHeader().sequence,
-        0,
-        m_sceneDrawClassification,
-        m_meshPassPreparation,
-        m_renderVisibility);
-    m_renderDrawPlanBuildCode = drawPlan.code;
-    m_renderDrawPlan = std::move(drawPlan.plan);
-    m_viewData.renderDrawPlan = m_renderDrawPlan.IsValid()
-                                    ? &m_renderDrawPlan
-                                    : nullptr;
-}
 
 void SceneRenderer::InvalidateRenderFramePlan()
 {
+    m_instanceBatchCache->m_priorDirect = {};
     m_renderPolicyDiagnostics = {};
     m_viewData.renderFrameExecutionPlan = nullptr;
     m_viewData.renderDrawPlan = nullptr;
     m_viewData.meshPassPreparation = nullptr;
     m_viewData.instanceBatchPlans = nullptr;
-    m_instanceBatchPlans = {};
     m_viewData.renderFrameExecutionReport = nullptr;
     m_viewData.renderVisibility = nullptr;
-    m_renderDrawPlan = {};
-    m_renderDrawPlanBuildCode =
-        RenderDrawPlanBuildCode::InvalidPreparation;
+    m_preparedSceneDraws.reset();
+    m_preparedSceneDraws = m_sceneDrawPreparation->InvalidateDrawPlan();
     m_frameDiagnostics.policy = {};
     m_gpuDrivenCullingEnabled = false;
     m_gpuDrivenPolicyDecision = {};
@@ -6439,25 +4985,20 @@ void SceneRenderer::InvalidateRenderFramePlan()
 
 void SceneRenderer::CompileRenderFramePlan()
 {
-    m_renderPolicyDiagnostics.planAvailable = false;
-    m_renderPolicyDiagnostics.reportAvailable = false;
-    m_renderPolicyDiagnostics.selectedPlan = {};
-    m_renderPolicyDiagnostics.executionReport = {};
-    m_renderPolicyDiagnostics.gpuSceneResidentVersion = 0;
-    m_renderPolicyDiagnostics.gpuSceneLeaseVersion = 0;
-    m_renderPolicyDiagnostics.measurement = {};
-    m_confirmedGPUDrivenTier = GPUDrivenTier::Direct;
+    const ScopedRenderSetupMeasurement measure("Policy.CompileFrame");
+    m_renderPolicyDiagnostics = {};
+    m_gpuDrivenFrameOwner->AdoptPlannedTier(nullptr);
     m_viewData.renderFrameExecutionPlan = nullptr;
     m_viewData.renderDrawPlan = nullptr;
     m_viewData.meshPassPreparation = nullptr;
     m_viewData.instanceBatchPlans = nullptr;
-    m_instanceBatchPlans = {};
     m_viewData.renderFrameExecutionReport = nullptr;
 
-    RenderPolicyResolverInput input;
+    FramePolicyInput input;
     input.request.frameSequence = m_renderScene.GetAcceptedHeader().sequence;
     input.request.gpuDrivenMode = m_gpuDrivenCullingMode;
     input.viewOrdinal = 0;
+    input.instancingMode = m_renderScene.GetSettings().instancingMode;
     m_renderPolicyDiagnostics.requestAvailable = true;
     m_renderPolicyDiagnostics.request = input.request;
 
@@ -6483,11 +5024,11 @@ void SceneRenderer::CompileRenderFramePlan()
     input.qualification = GetGPUDrivenBackendQualification(
         input.capabilities.backend);
 
-    const GPUCullingExecutionDecision depthGPUExecution = m_depthGPUCulling
-        ? m_depthGPUCulling->GetExecutionDecision()
+    const GPUCullingExecutionDecision depthGPUExecution = m_gpuDrivenFrameOwner->m_depthGPUCulling
+        ? m_gpuDrivenFrameOwner->m_depthGPUCulling->GetExecutionDecision()
         : GPUCullingExecutionDecision{};
-    const GPUCullingExecutionDecision opaqueGPUExecution = m_opaqueGPUCulling
-        ? m_opaqueGPUCulling->GetExecutionDecision()
+    const GPUCullingExecutionDecision opaqueGPUExecution = m_gpuDrivenFrameOwner->m_opaqueGPUCulling
+        ? m_gpuDrivenFrameOwner->m_opaqueGPUCulling->GetExecutionDecision()
         : GPUCullingExecutionDecision{};
 
     bool depthGPUPipelineReady = false;
@@ -6531,7 +5072,7 @@ void SceneRenderer::CompileRenderFramePlan()
             stackStats.enabledEffectCount > 0 &&
             stackStats.toneMappingBoundaryValid;
         const bool transparentSnapshotMayExecute =
-            !m_transparentDrawItems.empty() && FindCompositionPass<TransparentPass>() != nullptr &&
+            !m_preparedSceneDraws->transparentDrawItems.empty() && FindCompositionPass<TransparentPass>() != nullptr &&
             FindCompositionPass<TransparentPass>()->GetStatus().requestedEnabled &&
             FindCompositionPass<TransparentPass>()->GetStatus().supported &&
             FindCompositionPass<TransparentPass>()->GetStatus().enabled;
@@ -6546,157 +5087,45 @@ void SceneRenderer::CompileRenderFramePlan()
                                               deferredRecipeRequested ||
                                               transparentSnapshotMayExecute ||
                                               particleSnapshotMayExecute);
-        opaqueGPUPipelineReady =
-            formatPolicy.actualSceneColorFormat != RHIFormat::Unknown;
-        for (const RenderDrawGroupRange& group :
-             m_meshPassPreparation.opaque.groups)
-        {
-            opaqueGPUPipelineReady = opaqueGPUPipelineReady &&
-                m_pipelineCache->GetGPUDrivenPipelineForVariant(
-                    group.key.pipeline.materialVariant,
-                    formatPolicy.actualSceneColorFormat,
-                    group.key.pipeline.cullMode,
-                    group.key.pipeline.reverseWinding) != nullptr;
-        }
+        const ScopedRenderSetupMeasurement probe("Policy.ProbeOpaquePipelines");
+        opaqueGPUPipelineReady = FramePolicyCompiler::ProbeOpaquePipelines(
+            m_preparedSceneDraws->GetMeshPassPreparation().opaque.groups,
+            formatPolicy.actualSceneColorFormat,
+            [this](MaterialPipelineVariant variant, RHIFormat format, MaterialCullMode cull, bool reversed)
+            {
+                return m_pipelineCache->GetGPUDrivenPipelineForVariant(
+                    variant, format, cull, reversed) != nullptr;
+            });
     }
-    input.passes = {
-        MakeRenderPassPolicyFacts(RenderPassKind::Depth,
-                                  FindCompositionPass<DepthPrepass>(),
-                                  m_meshPassPreparation.depth,
-                                  depthGPUExecution,
-                                  depthGPUPipelineReady),
-        MakeRenderPassPolicyFacts(RenderPassKind::Opaque,
-                                  FindCompositionPass<OpaquePass>(),
-                                  m_meshPassPreparation.opaque,
-                                  opaqueGPUExecution,
-                                  opaqueGPUPipelineReady),
-        MakeRenderPassPolicyFacts(RenderPassKind::Shadow,
-                                  FindCompositionPass<ShadowPass>(),
-                                  m_meshPassPreparation.shadow,
-                                  GPUCullingExecutionDecision{},
-                                  false),
-        MakeRenderPassPolicyFacts(RenderPassKind::Transparent,
-                                  FindCompositionPass<TransparentPass>(),
-                                  m_meshPassPreparation.transparent,
-                                  GPUCullingExecutionDecision{},
-                                  false),
-    };
-
-    struct GPUDrivenLaneFacts
+    const auto passStatus = [](const IRenderPass* pass) -> FramePolicyPass
     {
-        const RenderPassPolicyFacts* passFacts = nullptr;
-        const GPUCulling* owner = nullptr;
-        GPUCullingExecutionDecision execution{};
+        return {pass && pass->IsRequestedEnabled(), pass && pass->IsSupported()};
     };
-    const std::array<GPUDrivenLaneFacts, 2> gpuDrivenLanes = {{
-        {&input.passes[0], m_depthGPUCulling.get(), depthGPUExecution},
-        {&input.passes[1], m_opaqueGPUCulling.get(), opaqueGPUExecution},
-    }};
-    const auto isRelevantTierOneLane = [](const GPUDrivenLaneFacts& lane)
+    const auto probeLane = [&passStatus](const IRenderPass* pass, const GPUCulling* owner,
+                                        GPUCullingExecutionDecision execution, bool pipelineReady,
+                                        const MeshPassPacketStream& stream)
     {
-        return lane.passFacts != nullptr && lane.passFacts->requested &&
-               lane.passFacts->supported && lane.passFacts->gpuDrivenAllowed &&
-               lane.passFacts->candidatePacketCount != 0;
-    };
-    const auto resolveAnyRelevantLane =
-        [&gpuDrivenLanes, &isRelevantTierOneLane](auto&& resolver)
-    {
-        bool hasRelevantLane = false;
-        bool hasPendingLane = false;
-        for (const GPUDrivenLaneFacts& lane : gpuDrivenLanes)
+        FramePolicyLane lane{passStatus(pass), execution, owner != nullptr, pipelineReady};
+        if (owner && lane.pass.requested && lane.pass.supported &&
+            stream.stats.gpuCandidatePacketCount != 0 && execution.pipelineReady && pipelineReady)
         {
-            if (!isRelevantTierOneLane(lane))
-            {
-                continue;
-            }
-            hasRelevantLane = true;
-            const RenderPolicyReadiness readiness = lane.owner != nullptr
-                ? resolver(lane)
-                : RenderPolicyReadiness::Unavailable;
-            if (readiness == RenderPolicyReadiness::Ready)
-            {
-                return RenderPolicyReadiness::Ready;
-            }
-            hasPendingLane |= readiness == RenderPolicyReadiness::Pending;
+            lane.gpuSceneReady = owner->IsGPUSceneExecutionReady();
         }
-        return hasRelevantLane && hasPendingLane
-            ? RenderPolicyReadiness::Pending
-            : RenderPolicyReadiness::Unavailable;
+        return lane;
     };
-    const auto isTierOneImplementationAvailable =
-        [&gpuDrivenLanes, &isRelevantTierOneLane]()
-    {
-        for (const GPUDrivenLaneFacts& lane : gpuDrivenLanes)
-        {
-            if (isRelevantTierOneLane(lane) && lane.owner != nullptr &&
-                IsGPUImplementationAvailable(lane.execution))
-            {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    input.view.rendererAllowsGPUDriven = true;
-    input.view.viewAllowsGPUDriven = true;
-    input.view.implementationAvailable = isTierOneImplementationAvailable();
-    const GPUCullingConfig cullingConfig = GetGPUDrivenCullingConfig();
-    input.view.requestedVisibility = cullingConfig.enableDistanceCulling
-        ? RenderVisibilityMode::GpuFrustumAndDistance
-        : RenderVisibilityMode::GpuFrustum;
-    input.view.visibilityShaderReadiness = resolveAnyRelevantLane(
-        [](const GPUDrivenLaneFacts& lane)
-        {
-            return lane.passFacts->gpuDrivenShaderReadiness;
-        });
-    input.view.visibilityPipelineReadiness = resolveAnyRelevantLane(
-        [](const GPUDrivenLaneFacts& lane)
-        {
-            return lane.passFacts->gpuDrivenPipelineReadiness;
-        });
-    input.view.sharedResourceReadiness = resolveAnyRelevantLane(
-        [](const GPUDrivenLaneFacts& lane)
-        {
-            return lane.passFacts->gpuDrivenResourceReadiness;
-        });
-    input.view.requiredBindingReadiness = resolveAnyRelevantLane(
-        [](const GPUDrivenLaneFacts& lane)
-        {
-            return ResolveGPUBindingReadiness(lane.execution);
-        });
-
-    const auto isPotentialGPUSceneLane =
-        [&isRelevantTierOneLane](const GPUDrivenLaneFacts& lane)
-    {
-        return isRelevantTierOneLane(lane) && lane.owner != nullptr &&
-               IsGPUImplementationAvailable(lane.execution) &&
-               lane.passFacts->gpuDrivenShaderReadiness ==
-                   RenderPolicyReadiness::Ready &&
-               lane.passFacts->gpuDrivenPipelineReadiness ==
-                   RenderPolicyReadiness::Ready &&
-               lane.passFacts->gpuDrivenResourceReadiness ==
-                   RenderPolicyReadiness::Ready;
-    };
-    bool hasPotentialGPUSceneLane = false;
-    bool allPotentialGPUSceneOwnersReady = true;
-    bool allPotentialGPUSceneBindingsReady = true;
-    for (const GPUDrivenLaneFacts& lane : gpuDrivenLanes)
-    {
-        if (!isPotentialGPUSceneLane(lane))
-        {
-            continue;
-        }
-        hasPotentialGPUSceneLane = true;
-        allPotentialGPUSceneOwnersReady &= lane.owner->IsGPUSceneExecutionReady();
-        allPotentialGPUSceneBindingsReady &=
-            ResolveGPUBindingReadiness(lane.execution) ==
-                RenderPolicyReadiness::Ready;
-    }
-    const bool gpuSceneImplementationAvailable =
-        hasPotentialGPUSceneLane && m_gpuSceneUpdate && m_gpuSceneUploader &&
+    input.depth = probeLane(FindCompositionPass<DepthPrepass>(),
+        m_gpuDrivenFrameOwner->m_depthGPUCulling.get(), depthGPUExecution,
+        depthGPUPipelineReady, m_preparedSceneDraws->GetMeshPassPreparation().depth);
+    input.opaque = probeLane(FindCompositionPass<OpaquePass>(),
+        m_gpuDrivenFrameOwner->m_opaqueGPUCulling.get(), opaqueGPUExecution,
+        opaqueGPUPipelineReady, m_preparedSceneDraws->GetMeshPassPreparation().opaque);
+    input.shadow = passStatus(FindCompositionPass<ShadowPass>());
+    input.transparent = passStatus(FindCompositionPass<TransparentPass>());
+    input.distanceCulling = GetGPUDrivenCullingConfig().enableDistanceCulling;
+    input.gpuSceneAvailable = m_gpuSceneUpdate && m_gpuSceneUploader &&
         m_pipelineCache && m_pipelineCache->IsInitialized();
-    const bool gpuSceneRasterReady = gpuSceneImplementationAvailable &&
-        m_pipelineCache->IsGPUSceneRasterReady();
+    input.gpuSceneRasterReady =
+        input.gpuSceneAvailable && m_pipelineCache->IsGPUSceneRasterReady();
     uint64 requiredResidentVersion = 0;
     if (m_gpuSceneUpdate)
     {
@@ -6704,11 +5133,11 @@ void SceneRenderer::CompileRenderFramePlan()
             m_gpuSceneUpdate->GetStats();
         const GPUSceneCommittedMirror& mirror =
             m_gpuSceneUpdate->GetCommittedMirrorForUpload();
-        if (m_sceneDrawClassification.IsValid() &&
+        if (m_sceneDrawPreparation->IsClassificationValid(m_preparedSceneDraws->classification) &&
             publication.HasRenderClassificationParity(
-                m_sceneDrawClassification.stats.sceneObjectCount,
-                m_sceneDrawClassification.stats.classifiedPacketCount,
-                m_sceneDrawClassification.stats.materialBindingCount) &&
+                m_preparedSceneDraws->classification.stats.sceneObjectCount,
+                m_preparedSceneDraws->classification.stats.classifiedPacketCount,
+                m_preparedSceneDraws->classification.stats.materialBindingCount) &&
             publication.failureReason == GPUScenePublicationFailureReason::None &&
             publication.committedVersion != 0 &&
             publication.committedSourceSequence ==
@@ -6724,343 +5153,70 @@ void SceneRenderer::CompileRenderFramePlan()
         residentReadiness =
             m_gpuSceneUploader->QueryExactVersionReadiness(requiredResidentVersion);
     }
-    input.gpuResidentScene.requiredResidentVersion = requiredResidentVersion;
-    input.gpuResidentScene.implementationReadiness = gpuSceneImplementationAvailable
-        ? RenderPolicyReadiness::Ready
-        : RenderPolicyReadiness::Unavailable;
-    input.gpuResidentScene.shaderReadiness =
-        gpuSceneImplementationAvailable && allPotentialGPUSceneOwnersReady
-        ? RenderPolicyReadiness::Ready
-        : RenderPolicyReadiness::Unavailable;
-    input.gpuResidentScene.pipelineReadiness =
-        gpuSceneImplementationAvailable && gpuSceneRasterReady
-            ? RenderPolicyReadiness::Ready
-            : RenderPolicyReadiness::Unavailable;
-    input.gpuResidentScene.bindingReadiness =
-        gpuSceneImplementationAvailable && allPotentialGPUSceneBindingsReady
-        ? RenderPolicyReadiness::Ready
-        : RenderPolicyReadiness::Unavailable;
+    input.requiredResidentVersion = requiredResidentVersion;
     switch (residentReadiness.status)
     {
         case GPUSceneResidentReadinessStatus::Ready:
-            input.gpuResidentScene.resourceReadiness = residentReadiness.IsReady()
+            input.residentReadiness = residentReadiness.IsReady()
                 ? RenderPolicyReadiness::Ready
                 : RenderPolicyReadiness::Unavailable;
             break;
         case GPUSceneResidentReadinessStatus::Pending:
-            input.gpuResidentScene.resourceReadiness =
+            input.residentReadiness =
                 RenderPolicyReadiness::Pending;
             break;
         case GPUSceneResidentReadinessStatus::Unavailable:
         default:
-            input.gpuResidentScene.resourceReadiness =
+            input.residentReadiness =
                 RenderPolicyReadiness::Unavailable;
             break;
     }
 
-    m_renderPolicyDiagnostics.measurement.frameSequence =
-        input.request.frameSequence;
-    const auto planStart = std::chrono::steady_clock::now();
-    const RenderPolicyResolution resolution = ResolveRenderPolicy(input);
-    const RenderFramePlanCompileResult compiled =
-        CompileRenderFrameExecutionPlan(
-            resolution, m_meshPassPreparation, m_renderDrawPlan);
-    m_renderPolicyDiagnostics.measurement.planCpuNanoseconds =
-        static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - planStart).count());
-    m_renderPolicyDiagnostics.measurement.planCpuTimingAvailable = true;
-    if (compiled.succeeded)
+    m_renderPolicyDiagnostics = FramePolicyCompiler::Compile(input,
+        *m_preparedSceneDraws, *m_instanceBatchCache);
+    if (m_renderPolicyDiagnostics.planAvailable)
     {
-        m_renderPolicyDiagnostics.planAvailable = true;
-        m_renderPolicyDiagnostics.selectedPlan = compiled.plan;
-        m_viewData.renderFrameExecutionPlan =
-            &m_renderPolicyDiagnostics.selectedPlan;
-        m_viewData.renderDrawPlan = &m_renderDrawPlan;
-        m_viewData.meshPassPreparation = &m_meshPassPreparation;
-        m_instanceBatchPlans = BuildSceneRenderInstanceBatchPlans(
-            m_renderPolicyDiagnostics.selectedPlan,
-            m_meshPassPreparation,
-            m_renderVisibility,
-            m_renderScene.GetSettings().instancingMode);
-        m_viewData.instanceBatchPlans = &m_instanceBatchPlans;
-        m_viewData.renderFrameExecutionReport =
-            &m_renderPolicyDiagnostics.executionReport;
-        m_renderPolicyDiagnostics.executionReport.frameSequence =
-            compiled.plan.frameSequence;
-        m_renderPolicyDiagnostics.executionReport.executedTier =
-            compiled.plan.viewPolicy.selectedTier;
-        m_renderPolicyDiagnostics.executionReport.tierFallbackReason =
-            RenderPolicyReason::None;
-        m_confirmedGPUDrivenTier = compiled.plan.viewPolicy.selectedTier;
-        for (const RenderPassExecutionPlan& passPlan : compiled.plan.passes)
-        {
-            RenderPassExecutionReport report;
-            report.pass = passPlan.pass;
-            report.executedVisibility = passPlan.visibility;
-            report.gpuDrivenLane.packetRange = passPlan.gpuEligiblePackets;
-            report.gpuDrivenLane.submission = passPlan.preferredSubmission;
-            report.directLane.packetRange = passPlan.directPackets;
-            report.directLane.submission = passPlan.fallbackSubmission;
-            report.skippedPacketCount = passPlan.partition.skippedPacketCount;
-            report.reason = passPlan.reason;
-            m_renderPolicyDiagnostics.executionReport.passes.push_back(report);
-        }
-        PopulatePlanMeasurement(m_renderPolicyDiagnostics, &m_renderDrawPlan);
+        m_viewData.renderFrameExecutionPlan = &m_renderPolicyDiagnostics.selectedPlan;
+        m_viewData.renderDrawPlan = &m_preparedSceneDraws->drawPlan;
+        m_viewData.meshPassPreparation = &m_preparedSceneDraws->GetMeshPassPreparation();
+        // Each graph freezes a value copy before this renderer reuses its storage.
+        m_viewData.instanceBatchPlans = &m_instanceBatchCache->GetPlans();
+        m_viewData.renderFrameExecutionReport = &m_renderPolicyDiagnostics.executionReport;
+        m_gpuDrivenFrameOwner->AdoptPlannedTier(&m_renderPolicyDiagnostics.selectedPlan);
     }
     ApplyRenderFramePlanProjection();
 }
 
 void SceneRenderer::ApplyRenderFramePlanProjection()
 {
-    bool depthGPU = false;
-    bool opaqueGPU = false;
-    m_gpuDrivenPolicyDecision = {};
-    m_gpuDrivenPolicyDecision.requestedMode = m_gpuDrivenCullingMode;
-
-    if (m_renderPolicyDiagnostics.planAvailable)
-    {
-        const RenderFrameExecutionPlan& plan =
-            m_renderPolicyDiagnostics.selectedPlan;
-        for (const RenderPassExecutionPlan& pass : plan.passes)
-        {
-            const bool gpu = pass.partition.gpuDrivenPacketCount != 0;
-            depthGPU |= pass.pass == RenderPassKind::Depth && gpu;
-            opaqueGPU |= pass.pass == RenderPassKind::Opaque && gpu;
-        }
-        m_gpuDrivenPolicyDecision.reason =
-            ProjectLegacyPolicyReason(plan.viewPolicy.reason);
-        m_gpuDrivenPolicyDecision.qualificationLevel =
-            plan.qualification.level;
-        m_gpuDrivenPolicyDecision.qualificationRevision =
-            plan.qualification.revision;
-        m_gpuDrivenPolicyDecision.passedQualificationGateMask =
-            plan.qualification.passedGateMask;
-        m_gpuDrivenPolicyDecision.requiredQualificationGateMask =
-            plan.qualification.requiredGateMask;
-        m_gpuDrivenPolicyDecision.missingQualificationGateMask =
-            plan.qualification.requiredGateMask &
-            ~plan.qualification.passedGateMask;
-        m_gpuDrivenPolicyDecision.backendQualified =
-            plan.qualification.level ==
-            GPUDrivenQualificationLevel::Qualified;
-        m_gpuDrivenPolicyDecision.capabilitiesReady =
-            plan.capabilities.supportsComputeVisibility &&
-            plan.capabilities.supportsDescriptorResourceBindings &&
-            plan.capabilities.indexedIndirectExecution.supportsCountBuffer;
-        m_gpuDrivenPolicyDecision.pipelineReady = depthGPU || opaqueGPU;
-    }
-
-    m_gpuDrivenCullingEnabled = depthGPU || opaqueGPU;
-    m_gpuDrivenPolicyDecision.enabled = m_gpuDrivenCullingEnabled;
+    m_gpuDrivenPolicyDecision = FramePolicyCompiler::Project(m_renderPolicyDiagnostics);
+    m_gpuDrivenCullingEnabled = m_gpuDrivenPolicyDecision.enabled;
 }
 
 void SceneRenderer::BuildGPUDrivenVisibilityInputs()
 {
-    m_depthGPUCullingFramePrepared = false;
-    m_opaqueGPUCullingFramePrepared = false;
-    m_gpuDrivenTier1PreparationFailed = false;
-    m_gpuDrivenFrameFailure = false;
-    m_gpuDrivenFrameFailureStage = GPUDrivenFrameFailureStage::None;
-    // These values are diagnostics for this render attempt, not the last
-    // prepared GPU lane. Reset both owners before policy, packet, or lane
-    // preflight can return so GPU-to-Direct and lane-count transitions cannot
-    // leak a prior frame's upload bytes into the completed-frame report.
-    if (m_depthGPUCulling)
-    {
-        m_depthGPUCulling->ResetFrameUploadDiagnostics();
-    }
-    if (m_opaqueGPUCulling)
-    {
-        m_opaqueGPUCulling->ResetFrameUploadDiagnostics();
-    }
-    // An explicitly armed capture must drain when its source slot is reused
-    // even if a later policy selects Direct rendering.  This is intentionally
-    // outside GPU-driven preparation; normal frames have no accepted capture
-    // and therefore perform no qualification map or copy work here.
-    const bool depthQualificationPending = m_depthGPUCulling &&
-        m_depthGPUCulling->GetGPUSceneQualificationDiagnostics()
-            .submissionAccepted;
-    const bool opaqueQualificationPending = m_opaqueGPUCulling &&
-        m_opaqueGPUCulling->GetGPUSceneQualificationDiagnostics()
-            .submissionAccepted;
-    if ((depthQualificationPending || opaqueQualificationPending) &&
-        m_renderContext != nullptr)
-    {
-        const uint32 frameSlot = m_renderContext->GetFrameIndex();
-        const bool depthSlotSelected = !depthQualificationPending ||
-            m_depthGPUCulling->SetFrameSlot(frameSlot);
-        const bool opaqueSlotSelected = !opaqueQualificationPending ||
-            m_opaqueGPUCulling->SetFrameSlot(frameSlot);
-        if (depthSlotSelected && opaqueSlotSelected)
-        {
-            if (RenderSubmissionTracker* tracker =
-                    RenderContextInternalAccess::GetSubmissionTracker(
-                        *m_renderContext))
-            {
-                if (depthQualificationPending)
-                {
-                    static_cast<void>(
-                        m_depthGPUCulling->CompleteGPUSceneQualificationCapture(
-                            frameSlot, *tracker));
-                }
-                if (opaqueQualificationPending)
-                {
-                    static_cast<void>(
-                        m_opaqueGPUCulling->CompleteGPUSceneQualificationCapture(
-                            frameSlot, *tracker));
-                }
-            }
-        }
-    }
-    m_gpuDrivenCullingStats = {};
+    const ScopedRenderSetupMeasurement measure("Policy.PrepareVisibilityInputs");
+    m_gpuDrivenFrameOwner->BeginVisibilityPreparation(
+        m_renderContext, *m_preparedSceneDraws, m_viewData.renderFrameExecutionPlan,
+        m_gpuDrivenPolicyDecision, m_gpuDrivenCullingEnabled);
     m_instancingDiagnostics = {};
-    m_gpuDrivenCullingStats.policyDecisionAvailable = true;
-    m_gpuDrivenCullingStats.policyDecision = m_gpuDrivenPolicyDecision;
-    m_gpuDrivenCullingStats.enabled = m_gpuDrivenCullingEnabled;
-    m_gpuDrivenCullingStats.opaqueMeshPassProcessorStats =
-        m_meshPassPreparation.opaque.stats;
-    m_gpuDrivenCullingStats.visibilityCandidateCount =
-        m_renderVisibility.diagnostics.sceneObjectCandidateCount;
-    m_gpuDrivenCullingStats.cpuVisibleCandidateCount =
-        m_renderVisibility.diagnostics.cpuVisibleObjectCount;
-    m_gpuDrivenCullingStats.passVisibilityCandidateCount =
-        m_renderVisibility.diagnostics.passCandidateCount;
-    m_gpuDrivenCullingStats.invalidVisibilityBoundsCount =
-        m_renderVisibility.diagnostics.invalidBoundsCount;
-    m_gpuDrivenCullingStats.gpuDeferredVisibilityCandidateCount =
-        m_renderVisibility.diagnostics.gpuDeferredCandidateCount;
-    m_gpuDrivenCullingStats.gpuVisibilityReadbackPerformed =
-        m_renderVisibility.diagnostics.gpuReadbackPerformed;
-    m_gpuDrivenCullingStats.occlusionRequestedButUnavailable =
-        (m_depthGPUCulling && m_depthGPUCulling->WasOcclusionRequested() &&
-         !m_depthGPUCulling->IsOcclusionAvailable()) ||
-        (m_opaqueGPUCulling && m_opaqueGPUCulling->WasOcclusionRequested() &&
-         !m_opaqueGPUCulling->IsOcclusionAvailable());
-    m_gpuDrivenCullingStats.gpuPlannedVisibilityCandidateCount = 0;
-    if (m_viewData.renderFrameExecutionPlan)
-    {
-        for (const RenderPassExecutionPlan& passPlan :
-             m_viewData.renderFrameExecutionPlan->passes)
-        {
-            if (passPlan.pass == RenderPassKind::Depth ||
-                passPlan.pass == RenderPassKind::Opaque)
-            {
-                m_gpuDrivenCullingStats.gpuPlannedVisibilityCandidateCount +=
-                    passPlan.gpuEligiblePackets.count;
-            }
-            if (passPlan.pass == RenderPassKind::Opaque)
-            {
-                for (uint32 offset = 0;
-                     offset < passPlan.gpuEligiblePackets.count;
-                     ++offset)
-                {
-                    const RenderDrawPacketReference& reference =
-                        m_viewData.renderFrameExecutionPlan->packetReferences[
-                            static_cast<size_t>(
-                                passPlan.gpuEligiblePackets.first + offset)];
-                    if (m_renderVisibility.IsDirectPacketVisible(
-                            RenderPassKind::Opaque,
-                            reference.sourcePacketIndex))
-                    {
-                        ++m_gpuDrivenCullingStats
-                              .cpuReferenceVisibleCullableDrawItemCount;
-                    }
-                    else
-                    {
-                        ++m_gpuDrivenCullingStats
-                              .cpuReferenceCulledDrawItemCount;
-                    }
-                }
-            }
-        }
-    }
-    m_gpuDrivenCullingStats.gpuDeferredVisibilityCandidateCount =
-        m_gpuDrivenCullingStats.gpuPlannedVisibilityCandidateCount;
-    m_renderVisibility.diagnostics.gpuDeferredCandidateCount =
-        m_gpuDrivenCullingStats.gpuDeferredVisibilityCandidateCount;
-    m_gpuDrivenCullingStats.inputOpaqueDrawItemCount =
-        static_cast<uint32>(m_coarseOpaqueDrawItems.size());
-    m_gpuDrivenCullingStats.inputMaskedDrawItemCount =
-        static_cast<uint32>(m_coarseMaskedDrawItems.size());
-    m_gpuDrivenCullingStats.outputOpaqueDrawItemCount =
-        static_cast<uint32>(m_opaqueDrawItems.size());
-    m_gpuDrivenCullingStats.outputMaskedDrawItemCount =
-        static_cast<uint32>(m_maskedDrawItems.size());
-    if (m_viewData.renderFrameExecutionPlan)
-    {
-        for (const RenderPassExecutionPlan& passPlan :
-             m_viewData.renderFrameExecutionPlan->passes)
-        {
-            if (passPlan.pass != RenderPassKind::Opaque)
-            {
-                continue;
-            }
-            for (uint32 offset = 0;
-                 offset < passPlan.gpuEligiblePackets.count;
-                 ++offset)
-            {
-                const size_t referenceIndex = static_cast<size_t>(
-                    passPlan.gpuEligiblePackets.first + offset);
-                if (referenceIndex >=
-                    m_viewData.renderFrameExecutionPlan->packetReferences.size())
-                {
-                    ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-                    break;
-                }
-                const uint32 sourcePacketIndex =
-                    m_viewData.renderFrameExecutionPlan
-                        ->packetReferences[referenceIndex]
-                        .sourcePacketIndex;
-                if (sourcePacketIndex >= m_meshPassPreparation.opaque.packets.size())
-                {
-                    ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-                    break;
-                }
-                const MaterialPipelineVariant variant =
-                    m_meshPassPreparation.opaque.packets[sourcePacketIndex]
-                        .packet.pipelineKey.materialVariant;
-                if (variant == MaterialPipelineVariant::Masked)
-                {
-                    ++m_gpuDrivenCullingStats.cullableMaskedDrawItemCount;
-                }
-                else
-                {
-                    ++m_gpuDrivenCullingStats.cullableOpaqueDrawItemCount;
-                }
-            }
-            break;
-        }
-    }
-    const GPUCulling* diagnosticGPUCulling = nullptr;
-    if (m_viewData.renderFrameExecutionPlan)
-    {
-        for (const RenderPassExecutionPlan& passPlan :
-             m_viewData.renderFrameExecutionPlan->passes)
-        {
-            if (passPlan.gpuEligiblePackets.count == 0)
-            {
-                continue;
-            }
-            if (passPlan.pass == RenderPassKind::Opaque && m_opaqueGPUCulling)
-            {
-                diagnosticGPUCulling = m_opaqueGPUCulling.get();
-            }
-            else if (passPlan.pass == RenderPassKind::Depth &&
-                     m_depthGPUCulling && diagnosticGPUCulling == nullptr)
-            {
-                diagnosticGPUCulling = m_depthGPUCulling.get();
-            }
-        }
-    }
-    if (diagnosticGPUCulling)
-    {
-        m_gpuDrivenCullingStats.executionDecisionAvailable = true;
-        m_gpuDrivenCullingStats.executionDecision =
-            diagnosticGPUCulling->GetExecutionDecision();
-    }
+    const bool visibilityBound = m_viewData.renderVisibility != nullptr;
+    const bool drawPlanBound = m_viewData.renderDrawPlan != nullptr;
+    const bool preparationBound = m_viewData.meshPassPreparation != nullptr;
+    m_preparedSceneDraws.reset();
+    m_preparedSceneDraws = m_sceneDrawPreparation->SetDeferredVisibilityCandidateCount(
+        m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.gpuDeferredVisibilityCandidateCount);
+    // COW may have replaced storage retained by a previous recording. Rebind
+    // every view pointer before graph construction; never mix old/new spans.
+    m_viewData.renderVisibility = visibilityBound ? &m_preparedSceneDraws->visibility : nullptr;
+    m_viewData.renderDrawPlan = drawPlanBound ? &m_preparedSceneDraws->drawPlan : nullptr;
+    m_viewData.meshPassPreparation = preparationBound
+        ? &m_preparedSceneDraws->GetMeshPassPreparation() : nullptr;
+    m_gpuDrivenFrameOwner->CompleteVisibilityMeasurement(
+        *m_preparedSceneDraws, m_viewData.renderFrameExecutionPlan);
 
     if (m_gpuDrivenCullingEnabled &&
-        (m_depthGPUCulling || m_opaqueGPUCulling) &&
+        (m_gpuDrivenFrameOwner->m_depthGPUCulling || m_gpuDrivenFrameOwner->m_opaqueGPUCulling) &&
         m_renderResourceRegistry != nullptr)
     {
         PrepareGPUDrivenGraphCullInputs();
@@ -7070,407 +5226,10 @@ void SceneRenderer::BuildGPUDrivenVisibilityInputs()
 
 void SceneRenderer::PrepareGPUDrivenGraphCullInputs()
 {
-    if (!m_gpuDrivenCullingEnabled ||
-        (!m_depthGPUCulling && !m_opaqueGPUCulling) ||
-        m_renderResourceRegistry == nullptr)
-    {
-        return;
-    }
-
-    m_gpuDrivenCullingStats.graphInputDrawItemCount = 0;
-    const RenderFrameExecutionPlan* framePlan =
-        m_viewData.renderFrameExecutionPlan;
-    if (framePlan == nullptr || !m_renderVisibility.structurallyValid)
-    {
-        return;
-    }
-    const bool buildGPUSceneCandidates =
-        framePlan->viewPolicy.selectedTier == GPUDrivenTier::GPUResidentScene;
-    const uint64 requiredResidentVersion =
-        framePlan->viewPolicy.requiredResidentVersion;
-
-    // RenderContext::BeginFrame has already waited this slot's previous
-    // submission before RenderAcceptedFrame reaches SceneRenderer. Select the
-    // matching per-flight CPU-written inputs before either owner uploads data.
-    const uint32 frameSlot = m_renderContext != nullptr
-        ? m_renderContext->GetFrameIndex()
-        : 0u;
-    if ((m_depthGPUCulling && !m_depthGPUCulling->SetFrameSlot(frameSlot)) ||
-        (m_opaqueGPUCulling && !m_opaqueGPUCulling->SetFrameSlot(frameSlot)))
-    {
-        ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-        m_gpuDrivenTier1PreparationFailed = true;
-        MarkGPUDrivenFrameFailure(GPUDrivenFrameFailureStage::Tier1FrameSlot);
-        return;
-    }
-    // RenderContext::BeginFrame waited this exact slot before this method is
-    // reached. Query the tracker anyway so a stale, foreign, or lost token
-    // cannot turn an explicitly armed capture into a host mapping.
-    if (RenderSubmissionTracker* tracker = m_renderContext
-            ? RenderContextInternalAccess::GetSubmissionTracker(*m_renderContext)
-            : nullptr)
-    {
-        if (m_depthGPUCulling)
-        {
-            static_cast<void>(m_depthGPUCulling->CompleteGPUSceneQualificationCapture(
-                frameSlot, *tracker));
-        }
-        if (m_opaqueGPUCulling)
-        {
-            static_cast<void>(m_opaqueGPUCulling->CompleteGPUSceneQualificationCapture(
-                frameSlot, *tracker));
-        }
-    }
-
-    const auto preparePass =
-        [this, framePlan, buildGPUSceneCandidates, requiredResidentVersion](RenderPassKind pass,
-                          const MeshPassPacketStream& stream,
-                          GPUCulling* owner,
-                          bool& outPrepared)
-    {
-        outPrepared = false;
-        if (owner == nullptr)
-        {
-            return;
-        }
-
-        const RenderPassExecutionPlan* passPlan = nullptr;
-        for (const RenderPassExecutionPlan& candidatePlan : framePlan->passes)
-        {
-            if (candidatePlan.pass == pass)
-            {
-                passPlan = &candidatePlan;
-                break;
-            }
-        }
-        if (passPlan == nullptr || passPlan->gpuEligiblePackets.count == 0)
-        {
-            return;
-        }
-        if (!ValidatePlannedGPUDrivenPacketRange(*framePlan, pass, stream) ||
-            passPlan->gpuEligiblePackets.count > owner->GetConfig().maxInstances)
-        {
-            ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::Tier1PacketRange);
-            return;
-        }
-
-        // The post-fence capture must start from the immutable execution plan,
-        // before this owner starts building its mutable active-row stream.
-        // Record every terminal partition so Direct/Skip work cannot be
-        // mistaken for an owner/candidate omission.
-        if (owner->IsGPUSceneQualificationCaptureArmed())
-        {
-            GPUCullingQualificationInputPlan inputPlan;
-            inputPlan.expectedPacketCount =
-                passPlan->partition.inputPacketCount;
-            inputPlan.expectedGPUInputPacketCount =
-                passPlan->gpuEligiblePackets.count;
-            inputPlan.directPacketCount = passPlan->directPackets.count;
-            inputPlan.skippedPacketCount = passPlan->skippedPackets.count;
-            inputPlan.planPacketIdentityHash = 0xCBF29CE484222325ull;
-            const std::array<DrawPacketRange, 3> ranges = {
-                passPlan->gpuEligiblePackets,
-                passPlan->directPackets,
-                passPlan->skippedPackets};
-            std::vector<bool> seenPacketIndices(
-                inputPlan.expectedPacketCount, false);
-            uint64 terminalPacketCount = 0;
-            bool planCoverageValid = inputPlan.expectedPacketCount != 0;
-            for (uint32 rangeIndex = 0; rangeIndex < ranges.size() &&
-                 planCoverageValid; ++rangeIndex)
-            {
-                const DrawPacketRange range = ranges[rangeIndex];
-                const uint64 rangeEnd =
-                    static_cast<uint64>(range.first) + range.count;
-                if (rangeEnd > framePlan->packetReferences.size())
-                {
-                    planCoverageValid = false;
-                    break;
-                }
-                terminalPacketCount += range.count;
-                for (uint64 referenceIndex = range.first;
-                     referenceIndex < rangeEnd; ++referenceIndex)
-                {
-                    const RenderDrawPacketReference& reference =
-                        framePlan->packetReferences[
-                            static_cast<size_t>(referenceIndex)];
-                    if (reference.pass != pass ||
-                        reference.sourcePacketIndex >= seenPacketIndices.size() ||
-                        seenPacketIndices[reference.sourcePacketIndex] ||
-                        reference.sourcePacketIndex >= stream.packets.size())
-                    {
-                        planCoverageValid = false;
-                        break;
-                    }
-                    seenPacketIndices[reference.sourcePacketIndex] = true;
-                    const uint64 identityHash =
-                        HashGPUCullingQualificationPacketReference(reference);
-                    if (identityHash == 0)
-                    {
-                        planCoverageValid = false;
-                        break;
-                    }
-                    inputPlan.planPacketIdentityHash =
-                        MixGPUCullingQualificationIdentity(
-                            inputPlan.planPacketIdentityHash, identityHash);
-                    if (rangeIndex == 0)
-                    {
-                        inputPlan.expectedGPUInputIdentityHashes.push_back(
-                            identityHash);
-                        // Direct visibility is an independent canonical
-                        // source.  Retain its GPU-eligible subset before the
-                        // mutable owner/candidate stream is collected, then
-                        // require the post-fence GPU visibility result to
-                        // include it.  GPU-conservative extras remain
-                        // diagnostic-only.
-                        if (m_renderVisibility.IsDirectPacketVisible(
-                                pass, reference.sourcePacketIndex))
-                        {
-                            inputPlan.expectedDirectVisibleIdentityHashes
-                                .push_back(identityHash);
-                        }
-                    }
-                }
-            }
-            inputPlan.exactlyOncePartitioned = planCoverageValid &&
-                terminalPacketCount == inputPlan.expectedPacketCount &&
-                std::all_of(seenPacketIndices.begin(), seenPacketIndices.end(),
-                            [](bool seen) { return seen; }) &&
-                passPlan->identityAccounting.IsExactlyOnce();
-            // Qualification is observational only.  A malformed accounting
-            // record is retained as fail-closed evidence by the owner, but it
-            // must not remove a draw packet or alter this frame's renderer
-            // execution.
-            static_cast<void>(
-                owner->BeginGPUSceneQualificationInputCoverage(inputPlan));
-        }
-
-        // Complete structural preflight occurs before the per-pass owner is
-        // reset. A malformed Depth plan therefore cannot touch Opaque state,
-        // and vice versa.
-        for (uint32 offset = 0;
-             offset < passPlan->gpuEligiblePackets.count;
-             ++offset)
-        {
-            const uint32 sourcePacketIndex =
-                stream.sortedGPUCandidatePacketIndices[offset];
-            const RenderDrawPacketReference& reference =
-                framePlan->packetReferences[static_cast<size_t>(
-                    passPlan->gpuEligiblePackets.first + offset)];
-            const RenderVisibilityCandidate* visibilityCandidate =
-                m_renderCandidates.Find(pass, sourcePacketIndex);
-            if (reference.sourcePacketIndex != sourcePacketIndex ||
-                visibilityCandidate == nullptr ||
-                !visibilityCandidate->objectVisible ||
-                !visibilityCandidate->drawable ||
-                visibilityCandidate->objectIndex >= m_renderScene.GetObjectCount() ||
-                sourcePacketIndex >= stream.packets.size() ||
-                stream.packets[sourcePacketIndex].packet.arguments.indexCount == 0)
-            {
-                ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-                MarkGPUDrivenFrameFailure(
-                    GPUDrivenFrameFailureStage::Tier1PacketRange);
-                return;
-            }
-        }
-
-        owner->BeginFrame(
-            m_renderScene.GetAcceptedHeader().requiredSceneRevision,
-            m_renderScene.GetGPUSceneChangedObjectIds(),
-            m_renderScene.GetGPUSceneRemovedObjectIds(),
-            m_renderScene.IsFullGPUSceneMutation());
-        bool gpuSceneCandidateStreamValid = buildGPUSceneCandidates &&
-            requiredResidentVersion != 0 && m_gpuSceneUpdate != nullptr &&
-            owner->IsGPUSceneExecutionReady();
-        uint32 plannedOffset = 0;
-        for (const RenderDrawGroupRange& group : stream.groups)
-        {
-            const RenderDrawGroupKey& key = group.key;
-            if (group.count == 0 ||
-                group.first >= stream.sortedGPUCandidatePacketIndices.size() ||
-                group.count > stream.sortedGPUCandidatePacketIndices.size() -
-                    group.first)
-            {
-                ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-                owner->EndFrame();
-                MarkGPUDrivenFrameFailure(
-                    GPUDrivenFrameFailureStage::Tier1DrawGroup);
-                return;
-            }
-            const uint32 leaderSourcePacketIndex =
-                stream.sortedGPUCandidatePacketIndices[group.first];
-            if (leaderSourcePacketIndex >= stream.packets.size())
-            {
-                ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-                owner->EndFrame();
-                MarkGPUDrivenFrameFailure(
-                    GPUDrivenFrameFailureStage::Tier1DrawGroup);
-                return;
-            }
-            const RenderDrawPacket& leaderPacket =
-                stream.packets[leaderSourcePacketIndex].packet;
-            const uint64 meshId =
-                (static_cast<uint64>(key.geometry.mesh.slot) << 32U) |
-                key.geometry.mesh.generation;
-            const uint64 materialId =
-                (static_cast<uint64>(leaderPacket.materialKey.material.slot) << 32U) |
-                leaderPacket.materialKey.material.generation;
-            const uint32 groupIndex = owner->BeginDrawGroup(
-                meshId,
-                materialId,
-                key.pipeline.materialVariant,
-                key.geometry.mesh,
-                leaderPacket.materialKey.material,
-                key);
-            if (groupIndex == RVX_INVALID_INDEX)
-            {
-                ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-                owner->EndFrame();
-                MarkGPUDrivenFrameFailure(
-                    GPUDrivenFrameFailureStage::Tier1DrawGroup);
-                return;
-            }
-
-            for (uint32 offset = 0; offset < group.count; ++offset)
-            {
-                const uint32 sourcePacketIndex =
-                    stream.sortedGPUCandidatePacketIndices[group.first + offset];
-                const size_t qualificationReferenceIndex = static_cast<size_t>(
-                    passPlan->gpuEligiblePackets.first + plannedOffset);
-                if (qualificationReferenceIndex >=
-                    framePlan->packetReferences.size())
-                {
-                    ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-                    owner->EndDrawGroup();
-                    owner->EndFrame();
-                    MarkGPUDrivenFrameFailure(
-                        GPUDrivenFrameFailureStage::Tier1PacketRange);
-                    return;
-                }
-                const RenderDrawPacketReference& qualificationReference =
-                    framePlan->packetReferences[qualificationReferenceIndex];
-                const uint64 qualificationIdentityHash =
-                    HashGPUCullingQualificationPacketReference(
-                        qualificationReference);
-                const MeshPassProcessorResult& result =
-                    stream.packets[sourcePacketIndex];
-                const RenderVisibilityCandidate* visibilityCandidate =
-                    m_renderCandidates.Find(pass, sourcePacketIndex);
-                GPUIndexedDrawDesc drawDesc;
-                drawDesc.indexCount = result.packet.arguments.indexCount;
-                drawDesc.firstIndex = result.packet.arguments.firstIndex;
-                drawDesc.vertexOffset = result.packet.arguments.vertexOffset;
-                const uint32 rasterInstanceIndex = visibilityCandidate != nullptr
-                    ? owner->AddVisibilityCandidateInstance(
-                          m_renderScene,
-                          *visibilityCandidate,
-                          result.packet,
-                          drawDesc,
-                          m_renderResourceRegistry)
-                    : RVX_INVALID_INDEX;
-                if (rasterInstanceIndex == RVX_INVALID_INDEX)
-                {
-                    ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-                    owner->EndDrawGroup();
-                    owner->EndFrame();
-                    MarkGPUDrivenFrameFailure(
-                        GPUDrivenFrameFailureStage::Tier1Instance);
-                    return;
-                }
-
-                // GPU-scene candidates are an optional companion stream. A
-                // failed exact lookup must not disturb the authoritative Tier
-                // 1 instance stream, and no ordinal-based reconstruction is
-                // permitted after that failure.
-                bool ownerCandidateMapped = !buildGPUSceneCandidates;
-                if (gpuSceneCandidateStreamValid)
-                {
-                    const std::optional<GPUSceneAcceptedDrawLookup> acceptedDraw =
-                        m_gpuSceneUpdate->ResolveAcceptedDraw(
-                            m_renderScene, *visibilityCandidate, result.packet);
-                    const uint32 requiredPassMask =
-                        GetGPUSceneCullingCandidatePassMask(pass);
-                    const std::vector<GPUCullingDrawGroup>& drawGroups =
-                        owner->GetDrawGroups();
-                    if (!acceptedDraw || !acceptedDraw->IsValid() ||
-                        acceptedDraw->committedVersion != requiredResidentVersion ||
-                        requiredPassMask == 0 || groupIndex >= drawGroups.size())
-                    {
-                        owner->InvalidateGPUSceneCandidates();
-                        gpuSceneCandidateStreamValid = false;
-                    }
-                    else
-                    {
-                        GPUSceneCullingCandidate gpuSceneCandidate;
-                        gpuSceneCandidate.primitiveSlot = acceptedDraw->primitive.slot;
-                        gpuSceneCandidate.primitiveGeneration =
-                            acceptedDraw->primitive.generation;
-                        gpuSceneCandidate.drawSlot = acceptedDraw->draw.slot;
-                        gpuSceneCandidate.drawGeneration = acceptedDraw->draw.generation;
-                        gpuSceneCandidate.objectIdLow =
-                            static_cast<uint32>(result.packet.objectId);
-                        gpuSceneCandidate.objectIdHigh = static_cast<uint32>(
-                            result.packet.objectId >> 32U);
-                        gpuSceneCandidate.requiredPassMask = requiredPassMask;
-                        gpuSceneCandidate.drawGroupIndex = groupIndex;
-                        gpuSceneCandidate.drawGroupVisibleOffset =
-                            drawGroups[groupIndex].visibleInstanceOffset;
-                        gpuSceneCandidate.rasterInstanceIndex = rasterInstanceIndex;
-                        gpuSceneCandidate.materialParameterSlot =
-                            result.packet.materialKey.material.slot;
-                        if (!owner->AddGPUSceneCandidate(
-                                gpuSceneCandidate,
-                                requiredResidentVersion))
-                        {
-                            owner->InvalidateGPUSceneCandidates();
-                            gpuSceneCandidateStreamValid = false;
-                        }
-                        else
-                        {
-                            ownerCandidateMapped = true;
-                        }
-                    }
-                }
-                if (owner->IsGPUSceneQualificationCaptureArmed() &&
-                    ownerCandidateMapped)
-                {
-                    // As above, collection evidence is never permitted to
-                    // change rendering behavior.  Failure remains visible in
-                    // the qualification diagnostics and report.
-                    static_cast<void>(
-                        owner->ObserveGPUSceneQualificationInputIdentity(
-                            qualificationIdentityHash));
-                }
-                ++plannedOffset;
-            }
-            owner->EndDrawGroup();
-        }
-
-        if (plannedOffset != passPlan->gpuEligiblePackets.count ||
-            owner->GetInstanceCount() != passPlan->gpuEligiblePackets.count)
-        {
-            ++m_gpuDrivenCullingStats.skippedMissingGpuDataCount;
-            owner->EndFrame();
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::Tier1FinalCount);
-            return;
-        }
-        owner->EndFrame();
-        outPrepared = true;
-        m_gpuDrivenCullingStats.graphInputDrawItemCount +=
-            owner->GetInstanceCount();
-    };
-
-    preparePass(RenderPassKind::Depth,
-                m_meshPassPreparation.depth,
-                m_depthGPUCulling.get(),
-                m_depthGPUCullingFramePrepared);
-    preparePass(RenderPassKind::Opaque,
-                m_meshPassPreparation.opaque,
-                m_opaqueGPUCulling.get(),
-                m_opaqueGPUCullingFramePrepared);
+    m_gpuDrivenFrameOwner->PrepareGPUDrivenGraphCullInputs(
+        *m_preparedSceneDraws, m_renderScene, m_renderContext, m_renderResourceRegistry,
+        m_gpuSceneUpdate.get(), m_viewData, m_gpuDrivenCullingEnabled,
+        m_renderPolicyDiagnostics);
 }
 
 const char* SceneRenderer::GetGPUDrivenFrameFailureStageName(
@@ -7523,112 +5282,13 @@ const char* SceneRenderer::GetGPUDrivenFrameFailureStageName(
 void SceneRenderer::MarkGPUDrivenFrameFailure(
     GPUDrivenFrameFailureStage stage) noexcept
 {
-    if (stage == GPUDrivenFrameFailureStage::None)
-    {
-        return;
-    }
-    if (m_gpuDrivenFrameFailureStage == GPUDrivenFrameFailureStage::None)
-    {
-        m_gpuDrivenFrameFailureStage = stage;
-    }
-    m_gpuDrivenFrameFailure = true;
-    m_gpuDrivenTierExecutionTestProbe.frameFailed = true;
-    if (!m_renderPolicyDiagnostics.planAvailable)
-    {
-        return;
-    }
-    RenderFrameExecutionReport& report =
-        m_renderPolicyDiagnostics.executionReport;
-    report.status = RenderExecutionStatus::Failed;
-    for (RenderPassExecutionReport& passReport : report.passes)
-    {
-        passReport.status = RenderExecutionStatus::Failed;
-        passReport.reason = RenderPolicyReason::UnexpectedRecordingFailure;
-    }
+    m_gpuDrivenFrameOwner->MarkGPUDrivenFrameFailure(m_renderPolicyDiagnostics, stage);
 }
 void SceneRenderer::ConfirmGPUDrivenActualTier()
 {
-    const RenderFrameExecutionPlan* framePlan =
-        m_viewData.renderFrameExecutionPlan;
-    m_confirmedGPUDrivenTier = framePlan
-        ? framePlan->viewPolicy.selectedTier
-        : GPUDrivenTier::Direct;
-    if (framePlan == nullptr)
-    {
-        return;
-    }
-
-    RenderFrameExecutionReport& report =
-        m_renderPolicyDiagnostics.executionReport;
-    report.executedTier = m_confirmedGPUDrivenTier;
-    report.tierFallbackReason = RenderPolicyReason::None;
-    const auto laneIsPlanned = [framePlan](RenderPassKind pass)
-    {
-        for (const RenderPassExecutionPlan& passPlan : framePlan->passes)
-        {
-            if (passPlan.pass == pass)
-            {
-                return passPlan.gpuEligiblePackets.count != 0;
-            }
-        }
-        return false;
-    };
-    const bool depthTier1Complete = !laneIsPlanned(RenderPassKind::Depth) ||
-        (m_depthGPUCullingFramePrepared && m_depthGPUCulling != nullptr &&
-         m_depthGPUCulling->GetInstanceCount() != 0);
-    const bool opaqueTier1Complete = !laneIsPlanned(RenderPassKind::Opaque) ||
-        (m_opaqueGPUCullingFramePrepared && m_opaqueGPUCulling != nullptr &&
-         m_opaqueGPUCulling->GetInstanceCount() != 0);
-    if (m_gpuDrivenTier1PreparationFailed || !depthTier1Complete ||
-        !opaqueTier1Complete)
-    {
-        MarkGPUDrivenFrameFailure(
-            GPUDrivenFrameFailureStage::TierConfirmationMissingTier1);
-        return;
-    }
-    if (m_confirmedGPUDrivenTier != GPUDrivenTier::GPUResidentScene)
-    {
-        return;
-    }
-
-    const uint64 requiredResidentVersion =
-        framePlan->viewPolicy.requiredResidentVersion;
-    const bool depthCompanionComplete = !laneIsPlanned(RenderPassKind::Depth) ||
-        (requiredResidentVersion != 0 && m_depthGPUCulling != nullptr &&
-         m_depthGPUCulling->HasCompleteGPUSceneCandidates(
-             requiredResidentVersion));
-    const bool opaqueCompanionComplete = !laneIsPlanned(RenderPassKind::Opaque) ||
-        (requiredResidentVersion != 0 && m_opaqueGPUCulling != nullptr &&
-         m_opaqueGPUCulling->HasCompleteGPUSceneCandidates(
-             requiredResidentVersion));
-    if (depthCompanionComplete && opaqueCompanionComplete)
-    {
-        // Readiness is an observation only.  The graph lease is acquired
-        // later, after all Tier 2 preflight checks have succeeded.
-        const GPUSceneResidentReadiness readiness =
-            m_gpuSceneUploader
-                ? m_gpuSceneUploader->QueryExactVersionReadiness(
-                      requiredResidentVersion)
-                : GPUSceneResidentReadiness{};
-        if (readiness.IsReady())
-        {
-            m_renderPolicyDiagnostics.gpuSceneResidentVersion =
-                readiness.residentVersion;
-        }
-        return;
-    }
-    if (framePlan->viewPolicy.immediateFallbackTier !=
-        GPUDrivenTier::IndirectGrouped)
-    {
-        MarkGPUDrivenFrameFailure(
-            (depthCompanionComplete && opaqueCompanionComplete)
-                ? GPUDrivenFrameFailureStage::TierConfirmationResidentNotReady
-                : GPUDrivenFrameFailureStage::TierConfirmationNoFallback);
-        return;
-    }
-    m_confirmedGPUDrivenTier = GPUDrivenTier::IndirectGrouped;
-    report.executedTier = m_confirmedGPUDrivenTier;
-    report.tierFallbackReason = RenderPolicyReason::PlannedFallback;
+    m_gpuDrivenFrameOwner->ConfirmGPUDrivenActualTier(
+        m_viewData.renderFrameExecutionPlan, m_gpuSceneUploader.get(),
+        m_renderPolicyDiagnostics);
 }
 void SceneRenderer::ApplyObjectMotionHistory()
 {
@@ -7675,7 +5335,7 @@ void SceneRenderer::UpdateObjectMotionHistory()
 
 const RayTracingSceneManagerStats& SceneRenderer::GetRayTracingSceneStats() const
 {
-    return m_rayTracingSceneStats;
+    return m_rayTracingFrameOwner->GetStats();
 }
 
 const CameraVelocityPassStats& SceneRenderer::GetCameraVelocityStats() const
@@ -7715,7 +5375,7 @@ const ObjectVelocityPassStats& SceneRenderer::GetObjectVelocityStats() const
 
 RHIAccelerationStructure* SceneRenderer::GetRayTracingTopLevelAS() const
 {
-    return m_rayTracingSceneManager ? m_rayTracingSceneManager->GetTopLevelAS() : nullptr;
+    return m_rayTracingFrameOwner->GetManager() ? m_rayTracingFrameOwner->GetManager()->GetTopLevelAS() : nullptr;
 }
 
 const RayTracedShadowPassStats& SceneRenderer::GetRayTracedShadowStats() const
@@ -7771,10 +5431,10 @@ SceneRayTracingFrameStats SceneRenderer::GetRayTracingFrameStats() const
             ? m_activeRenderPassResults->rayTracedReflectionCompositeStats
             : GetRayTracedReflectionCompositeStats();
 
-    SceneRayTracingFrameStats stats = m_rayTracingFrameBudgetStats;
-    stats.sceneSupported = m_rayTracingSceneStats.supported;
-    stats.scenePrepared = m_rayTracingSceneStats.prepared;
-    stats.tlasAvailable = m_rayTracingSceneStats.hasTopLevelAS || GetRayTracingTopLevelAS() != nullptr;
+    SceneRayTracingFrameStats stats = m_rayTracingFrameOwner->GetBudgetStats();
+    stats.sceneSupported = m_rayTracingFrameOwner->GetStats().supported;
+    stats.scenePrepared = m_rayTracingFrameOwner->GetStats().prepared;
+    stats.tlasAvailable = m_rayTracingFrameOwner->GetStats().hasTopLevelAS || GetRayTracingTopLevelAS() != nullptr;
     stats.shadowRequested = shadowStats.requested;
     stats.shadowSupported = shadowStats.supported;
     stats.shadowRecorded = shadowStats.dispatchRecorded;
@@ -7856,28 +5516,28 @@ SceneRayTracingFrameStats SceneRenderer::GetRayTracingFrameStats() const
     stats.estimatedReflectionRayCount = reflectionStats.estimatedRayCount;
     stats.estimatedTotalRayCount = stats.estimatedShadowRayCount + stats.estimatedReflectionRayCount;
     stats.estimatedReflectionDenoiseTapCount = denoiseStats.estimatedTapCount;
-    stats.trackedResourceBudget = m_rayTracingBudgetSettings.maxTrackedResourceBytes;
-    stats.blasCacheEvictionFrameThreshold = m_rayTracingBudgetSettings.blasCacheEvictionFrameThreshold;
-    stats.cachedBLASCount = m_rayTracingSceneStats.cachedBLASCount;
-    stats.evictedBLASCount = m_rayTracingSceneStats.evictedBLASCount;
-    stats.resourceBudgetEvictedBLASCount = m_rayTracingSceneStats.resourceBudgetEvictedBLASCount;
-    stats.releasedBLASScratchCount = m_rayTracingSceneStats.releasedBLASScratchCount;
-    stats.pendingBLASScratchReleaseCount = m_rayTracingSceneStats.pendingBLASScratchReleaseCount;
-    stats.cachedBLASAccelerationStructureBytes = m_rayTracingSceneStats.cachedBLASAccelerationStructureBytes;
-    stats.cachedBLASScratchBytes = m_rayTracingSceneStats.cachedBLASScratchBytes;
-    stats.releasedBLASScratchBytes = m_rayTracingSceneStats.releasedBLASScratchBytes;
-    stats.topLevelAccelerationStructureBytes = m_rayTracingSceneStats.topLevelAccelerationStructureBytes;
-    stats.topLevelScratchBytes = m_rayTracingSceneStats.topLevelScratchBytes;
-    stats.instanceBufferBytes = m_rayTracingSceneStats.instanceBufferBytes;
-    stats.materialMetadataBufferBytes = m_rayTracingSceneStats.materialMetadataBufferBytes;
-    stats.alphaMetadataBufferBytes = m_rayTracingSceneStats.alphaMetadataBufferBytes;
-    stats.totalTrackedResourceBytes = m_rayTracingSceneStats.totalTrackedResourceBytes;
-    stats.resourceByteAccountingOverflowed = m_rayTracingSceneStats.resourceByteAccountingOverflowed;
+    stats.trackedResourceBudget = m_rayTracingFrameOwner->GetBudgetSettings().maxTrackedResourceBytes;
+    stats.blasCacheEvictionFrameThreshold = m_rayTracingFrameOwner->GetBudgetSettings().blasCacheEvictionFrameThreshold;
+    stats.cachedBLASCount = m_rayTracingFrameOwner->GetStats().cachedBLASCount;
+    stats.evictedBLASCount = m_rayTracingFrameOwner->GetStats().evictedBLASCount;
+    stats.resourceBudgetEvictedBLASCount = m_rayTracingFrameOwner->GetStats().resourceBudgetEvictedBLASCount;
+    stats.releasedBLASScratchCount = m_rayTracingFrameOwner->GetStats().releasedBLASScratchCount;
+    stats.pendingBLASScratchReleaseCount = m_rayTracingFrameOwner->GetStats().pendingBLASScratchReleaseCount;
+    stats.cachedBLASAccelerationStructureBytes = m_rayTracingFrameOwner->GetStats().cachedBLASAccelerationStructureBytes;
+    stats.cachedBLASScratchBytes = m_rayTracingFrameOwner->GetStats().cachedBLASScratchBytes;
+    stats.releasedBLASScratchBytes = m_rayTracingFrameOwner->GetStats().releasedBLASScratchBytes;
+    stats.topLevelAccelerationStructureBytes = m_rayTracingFrameOwner->GetStats().topLevelAccelerationStructureBytes;
+    stats.topLevelScratchBytes = m_rayTracingFrameOwner->GetStats().topLevelScratchBytes;
+    stats.instanceBufferBytes = m_rayTracingFrameOwner->GetStats().instanceBufferBytes;
+    stats.materialMetadataBufferBytes = m_rayTracingFrameOwner->GetStats().materialMetadataBufferBytes;
+    stats.alphaMetadataBufferBytes = m_rayTracingFrameOwner->GetStats().alphaMetadataBufferBytes;
+    stats.totalTrackedResourceBytes = m_rayTracingFrameOwner->GetStats().totalTrackedResourceBytes;
+    stats.resourceByteAccountingOverflowed = m_rayTracingFrameOwner->GetStats().resourceByteAccountingOverflowed;
     stats.resourceBudgetExceeded =
-        m_rayTracingBudgetSettings.enabled &&
-        m_rayTracingBudgetSettings.maxTrackedResourceBytes > 0 &&
-        m_rayTracingSceneStats.resourceBudgetExceeded;
-    stats.resourceBudgetEvictionAttempted = m_rayTracingSceneStats.resourceBudgetEvictionAttempted;
+        m_rayTracingFrameOwner->GetBudgetSettings().enabled &&
+        m_rayTracingFrameOwner->GetBudgetSettings().maxTrackedResourceBytes > 0 &&
+        m_rayTracingFrameOwner->GetStats().resourceBudgetExceeded;
+    stats.resourceBudgetEvictionAttempted = m_rayTracingFrameOwner->GetStats().resourceBudgetEvictionAttempted;
     stats.shadowMaterialTextureCount = shadowStats.materialTextureCount;
     stats.shadowMaterialTexturesBound = shadowStats.materialTexturesBound;
     stats.shadowAlphaTextureCount = shadowStats.alphaTextureCount;
@@ -7917,79 +5577,36 @@ void SceneRenderer::ApplyPostProcessSettings(const PostProcessSettings& settings
     }
 }
 
+void SceneRenderer::PollDiffuseGICompletion()
+{
+    if(!m_defaultRenderComposition) return;
+    auto* transport=m_defaultRenderComposition->GetDiffuseGI();
+    auto* historyOwner=m_defaultRenderComposition->GetDiffuseGIHistory();
+    if(!transport || !historyOwner) return;
+    transport->Poll();
+    auto completed=transport->GetCompletedStats();
+    const auto& history=historyOwner->GetStats();
+    if(!completed.completed || !history.historyCommitted ||
+        history.historyIdentity.previousFrame.frameSequence!=completed.frameSequence ||
+        !m_completedRenderExecutionReceipt.presented ||
+        m_completedRenderExecutionReceipt.frameIdentity.frameSequence!=completed.frameSequence) return;
+    completed.historyFrameSequence=history.historyIdentity.previousFrame.frameSequence;
+    completed.historySampled=history.historySampled;
+    completed.historyCommitted=history.historyCommitted;
+    m_frameDiagnostics.diffuseGI=completed;
+    if(m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable &&
+        m_toolDiagnosticsSnapshot.frame.presentedExecutionReceipt.frameIdentity.frameSequence==completed.frameSequence)
+        m_toolDiagnosticsSnapshot.frame.diffuseGI=completed;
+}
+
+const SceneRayTracingBudgetSettings& SceneRenderer::GetRayTracingBudgetSettings() const
+{
+    return m_rayTracingFrameOwner->GetBudgetSettings();
+}
+
 void SceneRenderer::ApplyRayTracingBudgetSettings(const SceneRayTracingBudgetSettings& settings)
 {
-    m_rayTracingBudgetSettings = settings;
-    m_rayTracingBudgetSettings.maxTrackedResourceBytes = settings.maxTrackedResourceBytes;
-    m_rayTracingBudgetSettings.maxMeasuredGpuMs =
-        ClampFiniteRange(settings.maxMeasuredGpuMs, 0.0f, 0.0f, 1000.0f);
-    m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs =
-        ClampFiniteRange(settings.maxShadowMeasuredGpuMs, 0.0f, 0.0f, 1000.0f);
-    m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs =
-        ClampFiniteRange(settings.maxReflectionMeasuredGpuMs, 0.0f, 0.0f, 1000.0f);
-    m_rayTracingBudgetSettings.gpuTimingHysteresis =
-        ClampFiniteRange(settings.gpuTimingHysteresis, 0.15f, 0.0f, 0.95f);
-    m_rayTracingBudgetSettings.gpuTimingRecoveryRate =
-        ClampFiniteRange(settings.gpuTimingRecoveryRate, 0.05f, 0.001f, 1.0f);
-    m_rayTracingBudgetSettings.gpuTimingAdjustmentFrameCount =
-        std::clamp(settings.gpuTimingAdjustmentFrameCount, 1u, 120u);
-    m_rayTracingBudgetSettings.minReflectionResolutionScale =
-        ClampFiniteRange(settings.minReflectionResolutionScale, 0.25f, 0.25f, 1.0f);
-    m_rayTracingBudgetSettings.minShadowSamplesPerPixel =
-        std::clamp(settings.minShadowSamplesPerPixel, 1u, 8u);
-    m_rayTracingBudgetSettings.minReflectionSamplesPerPixel =
-        std::clamp(settings.minReflectionSamplesPerPixel, 1u, 4u);
-    m_rayTracingBudgetSettings.minReflectionDenoiseRadius =
-        std::min(settings.minReflectionDenoiseRadius, 3u);
-    m_rayTracingBudgetSettings.blasCacheEvictionFrameThreshold =
-        std::min<uint64>(settings.blasCacheEvictionFrameThreshold, 36000u);
-    if (!m_rayTracingBudgetSettings.enabled)
-    {
-        m_rayTracingGpuBudgetQualityScale = 1.0f;
-        m_rayTracingShadowGpuBudgetQualityScale = 1.0f;
-        m_rayTracingReflectionGpuBudgetQualityScale = 1.0f;
-        m_rayTracingLastMeasuredGpuMs = 0.0f;
-        m_rayTracingLastShadowMeasuredGpuMs = 0.0f;
-        m_rayTracingLastReflectionMeasuredGpuMs = 0.0f;
-        m_rayTracingLastMeasuredGpuMsValid = false;
-        m_rayTracingLastShadowMeasuredGpuMsValid = false;
-        m_rayTracingLastReflectionMeasuredGpuMsValid = false;
-        m_rayTracingGpuBudgetLastShadowEndTimestamp = 0;
-        m_rayTracingGpuBudgetLastReflectionEndTimestamp = 0;
-        m_rayTracingGpuBudgetOverBudgetFrameCount = 0;
-        m_rayTracingGpuBudgetUnderBudgetFrameCount = 0;
-        m_rayTracingShadowGpuBudgetOverBudgetFrameCount = 0;
-        m_rayTracingShadowGpuBudgetUnderBudgetFrameCount = 0;
-        m_rayTracingReflectionGpuBudgetOverBudgetFrameCount = 0;
-        m_rayTracingReflectionGpuBudgetUnderBudgetFrameCount = 0;
-    }
-    else
-    {
-        if (m_rayTracingBudgetSettings.maxMeasuredGpuMs <= 0.0f)
-        {
-            m_rayTracingGpuBudgetQualityScale = 1.0f;
-            m_rayTracingLastMeasuredGpuMs = 0.0f;
-            m_rayTracingLastMeasuredGpuMsValid = false;
-            m_rayTracingGpuBudgetOverBudgetFrameCount = 0;
-            m_rayTracingGpuBudgetUnderBudgetFrameCount = 0;
-        }
-        if (m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs <= 0.0f)
-        {
-            m_rayTracingShadowGpuBudgetQualityScale = 1.0f;
-            m_rayTracingLastShadowMeasuredGpuMs = 0.0f;
-            m_rayTracingLastShadowMeasuredGpuMsValid = false;
-            m_rayTracingShadowGpuBudgetOverBudgetFrameCount = 0;
-            m_rayTracingShadowGpuBudgetUnderBudgetFrameCount = 0;
-        }
-        if (m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs <= 0.0f)
-        {
-            m_rayTracingReflectionGpuBudgetQualityScale = 1.0f;
-            m_rayTracingLastReflectionMeasuredGpuMs = 0.0f;
-            m_rayTracingLastReflectionMeasuredGpuMsValid = false;
-            m_rayTracingReflectionGpuBudgetOverBudgetFrameCount = 0;
-            m_rayTracingReflectionGpuBudgetUnderBudgetFrameCount = 0;
-        }
-    }
+    m_rayTracingFrameOwner->ApplyBudgetSettings(settings);
 }
 
 void SceneRenderer::ApplyShadowPassConfig(const ShadowPassConfig& config)
@@ -8008,7 +5625,7 @@ void SceneRenderer::ApplyShadowPassConfig(const ShadowPassConfig& config)
 void SceneRenderer::FinalizeRenderExecutionReportStatus(bool graphExecuted) noexcept
 {
     if (!m_renderPolicyDiagnostics.planAvailable ||
-        (!graphExecuted && !m_gpuDrivenFrameFailure))
+        (!graphExecuted && !m_gpuDrivenFrameOwner->m_gpuDrivenFrameFailure))
     {
         return;
     }
@@ -8044,7 +5661,7 @@ bool SceneRenderer::HasSubmissionFailure() const noexcept
     // feature. CollectExecutionReceipt() validates the exact graph recording,
     // its semantic consumers, and every required feature receipt. If that
     // validation rejected the current frame, do not submit or present it.
-    if (GetRenderFeatureRegistry() != nullptr &&
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasFeatureRegistry() &&
         (!m_pendingRenderExecutionReceipt.has_value() ||
          !m_pendingRenderExecutionReceipt->executionSucceeded ||
          !m_pendingRenderExecutionReceipt->IsStructurallyValid()))
@@ -8071,6 +5688,7 @@ void SceneRenderer::Render()
         return;
     }
 
+    RenderSetupRecorder::ObserveWorker(RenderSetupWorkerPoint::Prepare);
     const auto renderPrepareStart = std::chrono::steady_clock::now();
 
     // Begin new frame for transient resource pool and view cache
@@ -8108,6 +5726,7 @@ void SceneRenderer::Render()
             std::chrono::steady_clock::now() - renderPrepareStart)
                                  .count());
 
+    RenderSetupRecorder::ObserveWorker(RenderSetupWorkerPoint::Policy);
     const auto policyStart = std::chrono::steady_clock::now();
 
     const bool rayTracedReflectionsRequested =
@@ -8203,7 +5822,7 @@ void SceneRenderer::Render()
 
     if (FindCompositionPass<RayTracedReflectionPass>() && rayTracedReflectionsRequested)
     {
-        FindCompositionPass<RayTracedReflectionPass>()->SetRayTracingScene(m_rayTracingSceneManager.get());
+        FindCompositionPass<RayTracedReflectionPass>()->SetRayTracingScene(m_rayTracingFrameOwner->GetManager());
         FindCompositionPass<RayTracedReflectionPass>()->SetConfig(reflectionConfig);
         FindCompositionPass<RayTracedReflectionPass>()->SetEnabled(true);
         if (FindCompositionPass<RayTracedReflectionDenoisePass>())
@@ -8243,7 +5862,7 @@ void SceneRenderer::Render()
         static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - policyStart)
                                  .count());
-    if (m_gpuDrivenFrameFailure)
+    if (m_gpuDrivenFrameOwner->m_gpuDrivenFrameFailure)
     {
         m_renderPolicyDiagnostics.reportAvailable =
             m_renderPolicyDiagnostics.planAvailable;
@@ -8261,8 +5880,12 @@ void SceneRenderer::Render()
     m_renderGraph = std::make_unique<RenderGraph>();
 
     // Build the render graph (creates depth buffer if needed, imports resources)
+    RenderSetupRecorder::ObserveWorker(RenderSetupWorkerPoint::Build);
     const auto graphBuildStart = std::chrono::steady_clock::now();
-    BuildRenderGraph();
+    {
+        const ScopedRenderSetupMeasurement measure("BuildRenderGraph");
+        BuildRenderGraph();
+    }
     m_currentCpuFrameTiming.graphBuild =
         static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - graphBuildStart)
@@ -8280,7 +5903,7 @@ void SceneRenderer::Render()
                                 m_featureCompositionFailureReason.c_str());
         return;
     }
-    if (m_gpuDrivenFrameFailure)
+    if (m_gpuDrivenFrameOwner->m_gpuDrivenFrameFailure)
     {
         m_renderPolicyDiagnostics.reportAvailable =
             m_renderPolicyDiagnostics.planAvailable;
@@ -8295,7 +5918,7 @@ void SceneRenderer::Render()
     // Finalize one immutable queue policy and allocation-free plan. Physical
     // resources are deliberately unavailable during this stage.
     const bool performanceTimingRequested =
-        m_recordedGraphQueuePolicy == RGQueuePolicy::GraphicsOnly;
+        m_qualityPerformanceSession.RequiresExactGraphicsFrame();
     RenderGraphCompileOptions compileOptions;
     // Performance timing requires one Graphics-only timestamp span. A visual
     // attachment bundle instead follows the renderer's normal queue policy:
@@ -8328,6 +5951,7 @@ void SceneRenderer::Render()
 
     // Prepare contexts, realize physical resources exactly once, record the
     // final plan, and transfer every lease/view into one completion owner.
+    RenderSetupRecorder::ObserveWorker(RenderSetupWorkerPoint::Record);
     const auto graphRealizeRecordStart = std::chrono::steady_clock::now();
     RHICommandContext* ctx = m_renderContext->GetGraphicsContext();
     bool graphExecuted = false;
@@ -8421,21 +6045,21 @@ void SceneRenderer::Render()
             MarkGPUDrivenFrameFailure(
                 GPUDrivenFrameFailureStage::GraphAdoption);
         }
-        graphExecuted = !m_gpuSceneCullingCommandRecordingFailed &&
+        graphExecuted = !m_gpuDrivenFrameOwner->m_gpuSceneCullingCommandRecordingFailed &&
             graphCompileValid &&
-            (!m_gpuSceneRasterCommandRecordingFailed ||
-             !m_gpuSceneRasterCommandRecordingFailed->load());
+            (!m_gpuDrivenFrameOwner->m_gpuSceneRasterCommandRecordingFailed ||
+             !m_gpuDrivenFrameOwner->m_gpuSceneRasterCommandRecordingFailed->load());
         if (!graphExecuted)
         {
-            if (m_gpuSceneCullingCommandRecordingFailed)
+            if (m_gpuDrivenFrameOwner->m_gpuSceneCullingCommandRecordingFailed)
             {
                 executionSkippedReason =
                     "GPU-scene culling command recording failed";
                 MarkGPUDrivenFrameFailure(
                     GPUDrivenFrameFailureStage::CullCommandRecording);
             }
-            else if (m_gpuSceneRasterCommandRecordingFailed &&
-                     m_gpuSceneRasterCommandRecordingFailed->load())
+            else if (m_gpuDrivenFrameOwner->m_gpuSceneRasterCommandRecordingFailed &&
+                     m_gpuDrivenFrameOwner->m_gpuSceneRasterCommandRecordingFailed->load())
             {
                 executionSkippedReason =
                     "GPU-scene raster command recording failed";
@@ -8461,10 +6085,10 @@ void SceneRenderer::Render()
                 m_renderPolicyDiagnostics.executionReport =
                     m_activeRenderPassResults->executionReport;
                 m_renderPolicyDiagnostics.executionReport.executedTier =
-                    m_confirmedGPUDrivenTier;
+                    m_gpuDrivenFrameOwner->m_confirmedGPUDrivenTier;
                 m_renderPolicyDiagnostics.executionReport.tierFallbackReason =
                     (m_viewData.renderFrameExecutionPlan &&
-                     m_confirmedGPUDrivenTier !=
+                     m_gpuDrivenFrameOwner->m_confirmedGPUDrivenTier !=
                          m_viewData.renderFrameExecutionPlan
                              ->viewPolicy.selectedTier)
                         ? RenderPolicyReason::PlannedFallback
@@ -8553,41 +6177,41 @@ void SceneRenderer::Render()
                     opaqueStats.instancedBatchCount;
                 m_instancingDiagnostics.opaqueFallbackBatchCount =
                     opaqueStats.instancingFallbackBatchCount;
-                m_gpuDrivenCullingStats.opaqueIndirectRequested = opaqueStats.gpuDrivenRequested;
-                m_gpuDrivenCullingStats.opaqueCullingReady = opaqueStats.gpuDrivenCullingReady;
-                m_gpuDrivenCullingStats.opaquePipelineReady = opaqueStats.gpuDrivenPipelineReady;
-                m_gpuDrivenCullingStats.opaqueIndirectEligible = opaqueStats.gpuDrivenEligible;
-                m_gpuDrivenCullingStats.opaqueIndirectSubmitted = opaqueStats.gpuDrivenSubmitted;
-                m_gpuDrivenCullingStats.opaqueDirectDrawCount = opaqueStats.directDrawCount;
-                m_gpuDrivenCullingStats.opaqueGpuDrivenIndirectBatchCount =
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaqueIndirectRequested = opaqueStats.gpuDrivenRequested;
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaqueCullingReady = opaqueStats.gpuDrivenCullingReady;
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaquePipelineReady = opaqueStats.gpuDrivenPipelineReady;
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaqueIndirectEligible = opaqueStats.gpuDrivenEligible;
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaqueIndirectSubmitted = opaqueStats.gpuDrivenSubmitted;
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaqueDirectDrawCount = opaqueStats.directDrawCount;
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaqueGpuDrivenIndirectBatchCount =
                     opaqueStats.gpuDrivenIndirectBatchCount;
-                m_gpuDrivenCullingStats
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats
                     .opaqueGpuDrivenSubmittedSourcePacketCount =
                     opaqueStats.gpuDrivenSubmittedSourcePacketCount;
-                m_gpuDrivenCullingStats
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats
                     .opaqueGpuDrivenIndirectSubmittedDrawUpperBound =
                     opaqueStats.gpuDrivenIndirectSubmittedDrawUpperBound;
-                m_gpuDrivenCullingStats
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats
                     .opaqueGpuDrivenExecutedDrawCountAvailable =
                     opaqueStats.gpuDrivenIndirectExecutedDrawCountAvailable;
-                m_gpuDrivenCullingStats.opaqueGpuDrivenIndirectDrawCount =
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaqueGpuDrivenIndirectDrawCount =
                     opaqueStats.gpuDrivenIndirectDrawCount;
-                m_gpuDrivenCullingStats.opaqueFallbackReason =
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.opaqueFallbackReason =
                     opaqueStats.gpuDrivenFallbackReason;
             }
-            if (m_opaqueGPUCulling && m_opaqueGPUCullingFramePrepared)
+            if (m_gpuDrivenFrameOwner->m_opaqueGPUCulling && m_gpuDrivenFrameOwner->m_opaqueGPUCullingFramePrepared)
             {
-                m_gpuDrivenCullingStats.gpuVisibilityCountsAvailable =
-                    m_opaqueGPUCulling->WasCpuFallbackUsedLastCull();
-                if (m_gpuDrivenCullingStats.gpuVisibilityCountsAvailable)
+                m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.gpuVisibilityCountsAvailable =
+                    m_gpuDrivenFrameOwner->m_opaqueGPUCulling->WasCpuFallbackUsedLastCull();
+                if (m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.gpuVisibilityCountsAvailable)
                 {
                     const GPUCulling::Statistics cullingStats =
-                        m_opaqueGPUCulling->GetStatistics();
-                    m_gpuDrivenCullingStats.visibleCullableDrawItemCount =
+                        m_gpuDrivenFrameOwner->m_opaqueGPUCulling->GetStatistics();
+                    m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.visibleCullableDrawItemCount =
                         cullingStats.visibleInstances;
-                    m_gpuDrivenCullingStats.frustumCulledDrawItemCount =
+                    m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.frustumCulledDrawItemCount =
                         cullingStats.frustumCulled;
-                    m_gpuDrivenCullingStats.distanceCulledDrawItemCount =
+                    m_gpuDrivenFrameOwner->m_gpuDrivenCullingStats.distanceCulledDrawItemCount =
                         cullingStats.distanceCulled;
                 }
             }
@@ -8620,21 +6244,21 @@ void SceneRenderer::Render()
             std::chrono::steady_clock::now() - graphRealizeRecordStart)
                                  .count());
 
-    if (m_activeLocalShadowPass)
+    if (auto* localShadow = m_defaultRenderComposition ? m_defaultRenderComposition->GetLocalShadowRecording() : nullptr)
     {
-        m_activeLocalShadowPass->FinalizeGraphExecution(
+        localShadow->FinalizeGraphExecution(
             graphExecuted && graphCompileValid);
         const LocalShadowPassExecutionEvidence localShadowEvidence =
-            m_activeLocalShadowPass->GetLastExecutionEvidence();
+            localShadow->GetLastExecutionEvidence();
         const bool localShadowWorkRequested =
-            m_localShadowAtlasPlan != nullptr &&
-            !m_localShadowAtlasPlan->GetPages().empty();
+            m_lightingFrameOwner->GetLocalShadowAtlasPlan() != nullptr &&
+            !m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetPages().empty();
         const bool localShadowEvidenceMatchesPlan =
             localShadowWorkRequested &&
             localShadowEvidence.atlasPlanIdentity ==
-                m_localShadowAtlasPlan->GetIdentityHash() &&
+                m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetIdentityHash() &&
             localShadowEvidence.atlasGeneration ==
-                m_localShadowAtlasPlan->GetAtlasGeneration();
+                m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetAtlasGeneration();
         m_localLightingStats.localShadowCasterDrawCount =
             localShadowEvidenceMatchesPlan
                 ? localShadowEvidence.casterDrawCount
@@ -8652,7 +6276,7 @@ void SceneRenderer::Render()
             for (const RenderLightingSurfaceExecutionEvidence& evidence :
                  m_activeRenderPassResults->lightingSurfaceEvidence)
             {
-                if (!evidence.IsValid())
+                if (!m_activeRenderPassResults->HasLightingSurfaceExecution(evidence))
                 {
                     continue;
                 }
@@ -8667,15 +6291,15 @@ void SceneRenderer::Render()
                     allLocalShadowReceiversExact &&
                     evidence.localShadowBound &&
                     evidence.lightingPlanIdentity ==
-                        m_localShadowAtlasPlan->GetLightingPlanIdentity() &&
+                        m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetLightingPlanIdentity() &&
                     evidence.localShadowPlanIdentity ==
-                        m_localShadowAtlasPlan->GetLocalShadowPlanIdentity() &&
+                        m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetLocalShadowPlanIdentity() &&
                     evidence.localShadowAtlasPlanIdentity ==
-                        m_localShadowAtlasPlan->GetIdentityHash() &&
+                        m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetIdentityHash() &&
                     evidence.localShadowAtlasGeneration ==
-                        m_localShadowAtlasPlan->GetAtlasGeneration() &&
+                        m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetAtlasGeneration() &&
                     evidence.localShadowPageCount ==
-                        m_localShadowAtlasPlan->GetPages().size();
+                        m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetPages().size();
             }
         }
         const bool exactLocalShadowReceiverExecution =
@@ -8726,10 +6350,10 @@ void SceneRenderer::Render()
         }
     }
 
-    if (GetRenderFeatureRegistry() && graphExecuted && graphCompileValid)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasFeatureRegistry() && graphExecuted && graphCompileValid)
     {
         const RenderFeatureRegistryCode evidenceCode =
-            GetRenderFeatureRegistry()->FinalizeGraphExecution(*m_renderGraph);
+            m_defaultRenderComposition->FinalizeGraphExecution(*m_renderGraph);
         if (evidenceCode != RenderFeatureRegistryCode::Success &&
             executionSkippedReason == nullptr)
         {
@@ -8742,14 +6366,14 @@ void SceneRenderer::Render()
     // completion evidence. Keep it pending until the matching render receipt
     // passes the separate presentation transaction below.
     m_pendingReflectionDiagnostics.reset();
-    if (FindCompositionFeature<ReflectionFeatureAdapter>() != nullptr &&
-        m_reflectionFramePlan != nullptr &&
-        FindCompositionFeature<ReflectionFeatureAdapter>()->HasFinalizedSSRComputeStats())
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection() &&
+        m_reflectionFrameOwner->GetPlan() != nullptr &&
+        m_defaultRenderComposition->ReflectionHasFinalizedSSRComputeStats())
     {
         const SSRComputeStats& stats =
-            FindCompositionFeature<ReflectionFeatureAdapter>()->GetFinalizedSSRComputeStats();
+            m_defaultRenderComposition->ReflectionGetFinalizedSSRComputeStats();
         const ReflectionSSRIdentity& ssrIdentity =
-            m_reflectionFramePlan->GetSSRIdentity();
+            m_reflectionFrameOwner->GetPlan()->GetSSRIdentity();
         const bool screenSpaceIntentMatches =
             stats.screenSpaceRequested == ssrIdentity.requested;
         const bool configurationMatches = !stats.screenSpaceRequested ||
@@ -8770,11 +6394,11 @@ void SceneRenderer::Render()
                     stats.depthPyramidIdentity ==
                         ssrIdentity.depthPyramidIdentityHash
                 : stats.depthPyramidIdentity == 0;
-        const bool identitiesMatch = m_lightingFramePlan != nullptr &&
+        const bool identitiesMatch = m_lightingFrameOwner->GetLightingPlan() != nullptr &&
             stats.reflectionPlanIdentity ==
-                m_reflectionFramePlan->GetIdentityHash() &&
+                m_reflectionFrameOwner->GetPlan()->GetIdentityHash() &&
             stats.lightingPlanIdentity ==
-                m_lightingFramePlan->GetIdentityHash() &&
+                m_lightingFrameOwner->GetLightingPlan()->GetIdentityHash() &&
             stats.reflectionSurfaceIdentity != 0 &&
             stats.exposureStateContentHash != 0 &&
             screenSpaceIntentMatches && configurationMatches &&
@@ -8816,7 +6440,7 @@ void SceneRenderer::Render()
             reflection.traceExtent = stats.traceExtent;
             reflection.resolvedExtent = stats.resolvedExtent;
             reflection.frameSequence =
-                m_reflectionFramePlan->GetFrameIdentity().frameSequence;
+                m_reflectionFrameOwner->GetPlan()->GetFrameIdentity().frameSequence;
             reflection.reflectionPlanIdentity = stats.reflectionPlanIdentity;
             reflection.lightingPlanIdentity = stats.lightingPlanIdentity;
             reflection.configurationIdentity = stats.screenSpaceRequested
@@ -8842,10 +6466,10 @@ void SceneRenderer::Render()
 
     FinalizeRenderExecutionReportStatus(graphExecuted);
 
-    if (GetRenderFeatureRegistry())
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasFeatureRegistry())
     {
         RenderExecutionReceipt receipt =
-            GetRenderFeatureRegistry()->CollectExecutionReceipt(
+            m_defaultRenderComposition->CollectExecutionReceipt(
                 m_executionBuildIdentity);
         receipt.schemaVersion = RVX_RENDER_EXECUTION_RECEIPT_SCHEMA_VERSION;
         if (m_activeRenderPassResults != nullptr &&
@@ -8863,14 +6487,14 @@ void SceneRenderer::Render()
             receipt.deferredOpaque.executedPacketCount =
                 deferredRoute.drawStats.executedPacketCount;
         }
-        const bool lightingPlanMatchesReceipt = m_lightingFramePlan != nullptr &&
-            m_lightingFramePlan->IsValid() &&
-            m_lightingFramePlan->GetFrameIdentity() == receipt.frameIdentity &&
-            m_lightingFramePlan->GetViewIdentity() == receipt.viewIdentity &&
+        const bool lightingPlanMatchesReceipt = m_lightingFrameOwner->GetLightingPlan() != nullptr &&
+            m_lightingFrameOwner->GetLightingPlan()->IsValid() &&
+            m_lightingFrameOwner->GetLightingPlan()->GetFrameIdentity() == receipt.frameIdentity &&
+            m_lightingFrameOwner->GetLightingPlan()->GetViewIdentity() == receipt.viewIdentity &&
             m_lightManager != nullptr &&
             m_lightManager->IsLightingPlanBound() &&
             m_lightManager->GetLightingPlanIdentity() ==
-                m_lightingFramePlan->GetIdentityHash();
+                m_lightingFrameOwner->GetLightingPlan()->GetIdentityHash();
         const bool exactGraphExecutionSucceeded =
             receipt.executionSucceeded && graphExecuted && graphCompileValid;
         const bool activeRenderPassResultsMatchReceipt =
@@ -9014,7 +6638,7 @@ void SceneRenderer::Render()
         if (lightingPlanMatchesReceipt)
         {
             const LightingFramePlanCapacityEvidence& capacity =
-                m_lightingFramePlan->GetCapacityEvidence();
+                m_lightingFrameOwner->GetLightingPlan()->GetCapacityEvidence();
             RenderLightingExecutionReceipt lighting;
             const auto hasLightingConsumer =
                 [this, activeRenderPassResultsMatchReceipt](
@@ -9029,12 +6653,12 @@ void SceneRenderer::Render()
                 return std::any_of(
                     m_activeRenderPassResults->lightingSurfaceEvidence.begin(),
                     m_activeRenderPassResults->lightingSurfaceEvidence.end(),
-                    [lightingPlanIdentity,
+                    [this, lightingPlanIdentity,
                      requireDirectionalShadow,
                      requireTextureIBL](
                         const RenderLightingSurfaceExecutionEvidence& evidence)
                     {
-                        return evidence.IsValid() &&
+                        return m_activeRenderPassResults->HasLightingSurfaceExecution(evidence) &&
                             evidence.lightingPlanIdentity ==
                                 lightingPlanIdentity &&
                             (!requireDirectionalShadow ||
@@ -9045,11 +6669,11 @@ void SceneRenderer::Render()
                     });
             };
             lighting.lightingPlanIdentity =
-                m_lightingFramePlan->GetIdentityHash();
+                m_lightingFrameOwner->GetLightingPlan()->GetIdentityHash();
             lighting.sceneLightStateHash =
-                m_lightingFramePlan->GetSceneLightStateHash();
+                m_lightingFrameOwner->GetLightingPlan()->GetSceneLightStateHash();
             if (const LightingLightCandidate* primary =
-                    m_lightingFramePlan->GetPrimaryDirectionalLight();
+                    m_lightingFrameOwner->GetLightingPlan()->GetPrimaryDirectionalLight();
                 primary != nullptr)
             {
                 lighting.primaryDirectionalLightId = primary->lightId;
@@ -9069,11 +6693,11 @@ void SceneRenderer::Render()
             lighting.spotLightOverflowCount =
                 capacity.overflowSpotLightCount;
             lighting.csmRequested =
-                m_lightingFramePlan->GetCSMRequest().requested;
+                m_lightingFrameOwner->GetLightingPlan()->GetCSMRequest().requested;
             lighting.csmInputsReady =
-                m_lightingFramePlan->GetCSMRequest().inputsReady;
+                m_lightingFrameOwner->GetLightingPlan()->GetCSMRequest().inputsReady;
             const uint32 plannedCascadeCount =
-                m_lightingFramePlan->GetCSMRequest().cascadeCount;
+                m_lightingFrameOwner->GetLightingPlan()->GetCSMRequest().cascadeCount;
             lighting.csmExecutionReady = exactGraphExecutionSucceeded &&
                 lighting.csmInputsReady &&
                 activeRenderPassResultsMatchReceipt &&
@@ -9091,9 +6715,9 @@ void SceneRenderer::Render()
                 hasLightingConsumer(
                     lighting.lightingPlanIdentity, true, false);
             lighting.iblRequested =
-                m_lightingFramePlan->GetIBLRequest().requested;
+                m_lightingFrameOwner->GetLightingPlan()->GetIBLRequest().requested;
             lighting.iblInputsReady =
-                m_lightingFramePlan->GetIBLRequest().inputsReady;
+                m_lightingFrameOwner->GetLightingPlan()->GetIBLRequest().inputsReady;
             lighting.iblExecutionReady = exactGraphExecutionSucceeded &&
                 lighting.iblInputsReady &&
                 hasLightingConsumer(
@@ -9112,10 +6736,10 @@ void SceneRenderer::Render()
                        feature.executedGraphPassCount ==
                            feature.graphPassCount;
             });
-        if (FindCompositionFeature<AmbientOcclusionFeatureAdapter>() != nullptr)
+        if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion())
         {
             receipt.ambientOcclusion =
-                FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->GetLastExecutionReceipt();
+                m_defaultRenderComposition->AmbientOcclusionGetLastExecutionReceipt();
         }
         if (receipt.ambientOcclusion.requested &&
             activeRenderPassResultsMatchReceipt)
@@ -9127,7 +6751,7 @@ void SceneRenderer::Render()
             const RenderLightingSurfaceExecutionEvidence& evidence =
                 m_activeRenderPassResults->lightingSurfaceEvidence[
                     static_cast<size_t>(route)];
-            if (evidence.IsValid() && evidence.route == route)
+            if (m_activeRenderPassResults->HasLightingSurfaceExecution(evidence) && evidence.route == route)
             {
                 receipt.ambientOcclusion.lightingConsumerExecuted = true;
                 receipt.ambientOcclusion.lightingAOFieldContentHash =
@@ -9151,13 +6775,12 @@ void SceneRenderer::Render()
                        feature.executedGraphPassCount ==
                            feature.graphPassCount;
             });
-        if (FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr)
+        if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline())
         {
             receipt.postProcess =
-                FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->GetLastExecutionReceipt();
+                m_defaultRenderComposition->PostProcessGetLastExecutionReceipt();
             receipt.toonOutline =
-                FindCompositionFeature<PostProcessPipelineFeatureAdapter>()
-                    ->GetLastToonOutlineExecutionReceipt();
+                m_defaultRenderComposition->PostProcessGetLastToonOutlineExecutionReceipt();
         }
         bool hybridRayTracingExecutionEvidenceValid = true;
         if (m_hybridRayTracingFramePlan.has_value())
@@ -9248,8 +6871,26 @@ void SceneRenderer::Render()
               (receipt.toonLighting.IsExecutionReady() &&
                receipt.toonOutline.materialTableContentHash ==
                    receipt.toonLighting.materialTableContentHash)));
+        bool localIrradianceEvidenceValid = !m_environmentIBLStats.localIrradianceRequested;
+        if (m_environmentIBLStats.localIrradianceRequested &&
+            m_environmentIBLStats.localIrradianceReady && exactGraphExecutionSucceeded &&
+            activeRenderPassResultsMatchReceipt && receipt.lighting.iblExecutionReady &&
+            UsesDeferredOpaquePath(receipt.resolvedRecipe))
+        {
+            if (const auto* pass = FindCompositionPass<DeferredLightingPass>())
+            {
+                const auto stats = pass->GetStats();
+                localIrradianceEvidenceValid = stats.localIrradianceBound &&
+                    stats.graphIdentity == m_activeRenderPassIdentity.graphIdentity &&
+                    stats.graphRecordingGeneration == m_activeRenderPassIdentity.graphRecordingGeneration;
+                if (localIrradianceEvidenceValid)
+                {
+                    m_environmentIBLStats.localIrradianceExecutedFrame = receipt.frameIdentity.frameSequence;
+                }
+            }
+        }
         receipt.executionSucceeded = receipt.executionSucceeded &&
-            graphExecuted && graphCompileValid &&
+            graphExecuted && graphCompileValid && localIrradianceEvidenceValid &&
             deformationExecutionEvidenceValid &&
             ambientOcclusionExecutionEvidenceValid &&
             postProcessExecutionEvidenceValid &&
@@ -9260,7 +6901,9 @@ void SceneRenderer::Render()
         receipt.succeeded = false;
         if (!receipt.executionSucceeded && receipt.diagnostic.empty())
         {
-            receipt.diagnostic = !deformationExecutionEvidenceValid
+            receipt.diagnostic = !localIrradianceEvidenceValid
+                ? "Local diffuse irradiance did not execute for the requested frame and graph"
+                : !deformationExecutionEvidenceValid
                 ? "Render deformation execution evidence did not match the active graph recording"
                 : !ambientOcclusionExecutionEvidenceValid
                     ? "Ambient-occlusion execution evidence did not match its opaque lighting consumer"
@@ -9322,7 +6965,7 @@ void SceneRenderer::Render()
                             true,
                             executionSkippedReason);
 
-    if (m_gpuDrivenFrameFailure)
+    if (m_gpuDrivenFrameOwner->m_gpuDrivenFrameFailure)
     {
         return;
     }
@@ -9357,947 +7000,51 @@ void SceneRenderer::ApplyRayTracingBudget(ShadowPassConfig& shadowConfig,
                                           bool reflectionRequested,
                                           bool denoiseRequested)
 {
-    if (FindCompositionPass<RayTracedShadowPass>())
+    if (auto* shadow = FindCompositionPass<RayTracedShadowPass>())
     {
-        FindCompositionPass<RayTracedShadowPass>()->RefreshCompletionDiagnostics();
+        shadow->RefreshCompletionDiagnostics();
     }
-
-    SceneRayTracingFrameStats budgetStats;
-    budgetStats.budgetEnabled = m_rayTracingBudgetSettings.enabled;
-    budgetStats.rayBudget = m_rayTracingBudgetSettings.maxRayCount;
-    budgetStats.denoiseTapBudget = m_rayTracingBudgetSettings.maxDenoiseTapCount;
-    budgetStats.trackedResourceBudget = m_rayTracingBudgetSettings.maxTrackedResourceBytes;
-    budgetStats.shadowRequested = shadowRequested;
-    budgetStats.reflectionRequested = reflectionRequested;
-    budgetStats.reflectionDenoiseRequested = denoiseRequested;
-    budgetStats.cachedBLASCount = m_rayTracingSceneStats.cachedBLASCount;
-    budgetStats.evictedBLASCount = m_rayTracingSceneStats.evictedBLASCount;
-    budgetStats.resourceBudgetEvictedBLASCount = m_rayTracingSceneStats.resourceBudgetEvictedBLASCount;
-    budgetStats.releasedBLASScratchCount = m_rayTracingSceneStats.releasedBLASScratchCount;
-    budgetStats.pendingBLASScratchReleaseCount = m_rayTracingSceneStats.pendingBLASScratchReleaseCount;
-    budgetStats.cachedBLASAccelerationStructureBytes =
-        m_rayTracingSceneStats.cachedBLASAccelerationStructureBytes;
-    budgetStats.cachedBLASScratchBytes = m_rayTracingSceneStats.cachedBLASScratchBytes;
-    budgetStats.releasedBLASScratchBytes = m_rayTracingSceneStats.releasedBLASScratchBytes;
-    budgetStats.topLevelAccelerationStructureBytes =
-        m_rayTracingSceneStats.topLevelAccelerationStructureBytes;
-    budgetStats.topLevelScratchBytes = m_rayTracingSceneStats.topLevelScratchBytes;
-    budgetStats.instanceBufferBytes = m_rayTracingSceneStats.instanceBufferBytes;
-    budgetStats.materialMetadataBufferBytes = m_rayTracingSceneStats.materialMetadataBufferBytes;
-    budgetStats.alphaMetadataBufferBytes = m_rayTracingSceneStats.alphaMetadataBufferBytes;
-    budgetStats.totalTrackedResourceBytes = m_rayTracingSceneStats.totalTrackedResourceBytes;
-    budgetStats.resourceByteAccountingOverflowed = m_rayTracingSceneStats.resourceByteAccountingOverflowed;
-    budgetStats.resourceBudgetExceeded =
-        m_rayTracingBudgetSettings.enabled &&
-        m_rayTracingBudgetSettings.maxTrackedResourceBytes > 0 &&
-        m_rayTracingSceneStats.resourceBudgetExceeded;
-    budgetStats.resourceBudgetEvictionAttempted = m_rayTracingSceneStats.resourceBudgetEvictionAttempted;
-    budgetStats.shadowWidth = shadowRequested ? m_viewData.viewportWidth : 0;
-    budgetStats.shadowHeight = shadowRequested ? m_viewData.viewportHeight : 0;
-
-    const uint32 requestedShadowSamples =
-        shadowRequested ? std::clamp(shadowConfig.rayTracedSamplesPerPixel, 1u, 8u) : 0u;
-    const uint32 requestedReflectionSamples =
-        reflectionRequested ? std::clamp(reflectionConfig.samplesPerPixel, 1u, 4u) : 0u;
-    const float requestedReflectionScale =
-        reflectionRequested ? ClampFiniteRange(reflectionConfig.resolutionScale, 1.0f, 0.25f, 1.0f) : 0.0f;
-    const uint32 requestedDenoiseRadius = denoiseRequested ? std::min(denoiseConfig.radius, 3u) : 0u;
-
-    uint32 appliedShadowSamples = requestedShadowSamples;
-    uint32 appliedReflectionSamples = requestedReflectionSamples;
-    float appliedReflectionScale = requestedReflectionScale;
-    uint32 appliedDenoiseRadius = requestedDenoiseRadius;
-
-    const auto estimateShadowRays =
-        [this](uint32 samplesPerPixel) -> uint64
-        {
-            return EstimateRayTracingPixelCount(m_viewData.viewportWidth, m_viewData.viewportHeight) *
-                   static_cast<uint64>(samplesPerPixel);
-        };
-    const auto estimateReflectionRays =
-        [this](float resolutionScale, uint32 samplesPerPixel) -> uint64
-        {
-            return EstimateReflectionRayCount(m_viewData.viewportWidth,
-                                              m_viewData.viewportHeight,
-                                              resolutionScale,
-                                              samplesPerPixel);
-        };
-    const auto estimateTotalRays =
-        [&](uint32 shadowSamples, float reflectionScale, uint32 reflectionSamples) -> uint64
-        {
-            const uint64 shadowRays = shadowRequested ? estimateShadowRays(shadowSamples) : 0u;
-            const uint64 reflectionRays = reflectionRequested
-                                              ? estimateReflectionRays(reflectionScale, reflectionSamples)
-                                              : 0u;
-            return shadowRays + reflectionRays;
-        };
-
-    budgetStats.requestedShadowSamplesPerPixel = requestedShadowSamples;
-    budgetStats.requestedReflectionSamplesPerPixel = requestedReflectionSamples;
-    budgetStats.requestedReflectionResolutionScale = requestedReflectionScale;
-    budgetStats.requestedReflectionDenoiseRadius = requestedDenoiseRadius;
-    budgetStats.requestedReflectionDenoiseKernelTapCount =
-        EstimateReflectionDenoiseKernelTapCount(requestedDenoiseRadius);
-    budgetStats.estimatedRayCountBeforeBudget =
-        estimateTotalRays(requestedShadowSamples, requestedReflectionScale, requestedReflectionSamples);
-    budgetStats.estimatedDenoiseTapCountBeforeBudget =
-        denoiseRequested
-            ? EstimateReflectionDenoiseTapCount(m_viewData.viewportWidth,
-                                                m_viewData.viewportHeight,
-                                                requestedReflectionScale,
-                                                requestedDenoiseRadius)
-            : 0u;
-
-    const RayTracedShadowPassStats& previousShadowStats = GetRayTracedShadowStats();
-    const RayTracedReflectionPassStats& previousReflectionStats = GetRayTracedReflectionStats();
-    const bool shadowTimingAvailable = previousShadowStats.gpuTimingResultAvailable;
-    const bool reflectionTimingAvailable = previousReflectionStats.gpuTimingResultAvailable;
-    const bool hasNewShadowGpuTimingSample =
-        shadowTimingAvailable &&
-        previousShadowStats.gpuTimingEndTimestamp != m_rayTracingGpuBudgetLastShadowEndTimestamp;
-    const bool hasNewReflectionGpuTimingSample =
-        reflectionTimingAvailable &&
-        previousReflectionStats.gpuTimingEndTimestamp != m_rayTracingGpuBudgetLastReflectionEndTimestamp;
-    const bool hasNewGpuTimingSample = hasNewShadowGpuTimingSample || hasNewReflectionGpuTimingSample;
-
-    if (hasNewGpuTimingSample)
-    {
-        float measuredGpuMs = 0.0f;
-        if (shadowTimingAvailable)
-        {
-            measuredGpuMs += previousShadowStats.gpuTimingElapsedMs;
-        }
-        if (reflectionTimingAvailable)
-        {
-            measuredGpuMs += previousReflectionStats.gpuTimingElapsedMs;
-        }
-
-        if (hasNewShadowGpuTimingSample && std::isfinite(previousShadowStats.gpuTimingElapsedMs) &&
-            previousShadowStats.gpuTimingElapsedMs >= 0.0f)
-        {
-            m_rayTracingLastShadowMeasuredGpuMs = previousShadowStats.gpuTimingElapsedMs;
-            m_rayTracingLastShadowMeasuredGpuMsValid = true;
-        }
-        if (hasNewReflectionGpuTimingSample && std::isfinite(previousReflectionStats.gpuTimingElapsedMs) &&
-            previousReflectionStats.gpuTimingElapsedMs >= 0.0f)
-        {
-            m_rayTracingLastReflectionMeasuredGpuMs = previousReflectionStats.gpuTimingElapsedMs;
-            m_rayTracingLastReflectionMeasuredGpuMsValid = true;
-        }
-        if (std::isfinite(measuredGpuMs) && measuredGpuMs >= 0.0f)
-        {
-            m_rayTracingLastMeasuredGpuMs = measuredGpuMs;
-            m_rayTracingLastMeasuredGpuMsValid = true;
-        }
-
-        if (hasNewShadowGpuTimingSample)
-        {
-            m_rayTracingGpuBudgetLastShadowEndTimestamp = previousShadowStats.gpuTimingEndTimestamp;
-        }
-        if (hasNewReflectionGpuTimingSample)
-        {
-            m_rayTracingGpuBudgetLastReflectionEndTimestamp = previousReflectionStats.gpuTimingEndTimestamp;
-        }
-    }
-
-    budgetStats.gpuTimeBudget = m_rayTracingBudgetSettings.maxMeasuredGpuMs;
-    budgetStats.shadowGpuTimeBudget = m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs;
-    budgetStats.reflectionGpuTimeBudget = m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs;
-    budgetStats.measuredGpuTimeAvailable = m_rayTracingLastMeasuredGpuMsValid;
-    budgetStats.measuredGpuTimeForBudgetMs = m_rayTracingLastMeasuredGpuMsValid
-                                               ? m_rayTracingLastMeasuredGpuMs
-                                               : 0.0f;
-    budgetStats.measuredShadowGpuTimeForBudgetMs = m_rayTracingLastShadowMeasuredGpuMsValid
-                                                     ? m_rayTracingLastShadowMeasuredGpuMs
-                                                     : 0.0f;
-    budgetStats.measuredReflectionGpuTimeForBudgetMs = m_rayTracingLastReflectionMeasuredGpuMsValid
-                                                         ? m_rayTracingLastReflectionMeasuredGpuMs
-                                                         : 0.0f;
-    budgetStats.gpuTimingRecoveryRate = m_rayTracingBudgetSettings.gpuTimingRecoveryRate;
-    budgetStats.gpuTimeBudgetAdjustmentFrameCount =
-        m_rayTracingBudgetSettings.gpuTimingAdjustmentFrameCount;
-
-    const auto updateGpuBudgetFeedback =
-        [this](float budget,
-               float measuredGpuMs,
-               bool measuredGpuMsValid,
-               bool hasNewSample,
-               bool requested,
-               float& qualityScale,
-               uint32& overBudgetFrameCount,
-               uint32& underBudgetFrameCount,
-               bool& budgetExceeded,
-               bool& qualityScaleAdjusted)
-        {
-            if (!m_rayTracingBudgetSettings.enabled || budget <= 0.0f || !requested)
-            {
-                qualityScale = 1.0f;
-                overBudgetFrameCount = 0;
-                underBudgetFrameCount = 0;
-                return;
-            }
-
-            if (!measuredGpuMsValid)
-                return;
-
-            budgetExceeded = measuredGpuMs > budget;
-            if (!hasNewSample)
-                return;
-
-            const float recoveryThreshold = budget * (1.0f - m_rayTracingBudgetSettings.gpuTimingHysteresis);
-            const uint32 adjustmentFrameCount = m_rayTracingBudgetSettings.gpuTimingAdjustmentFrameCount;
-            if (budgetExceeded && measuredGpuMs > 0.0f)
-            {
-                ++overBudgetFrameCount;
-                underBudgetFrameCount = 0;
-                if (overBudgetFrameCount >= adjustmentFrameCount)
-                {
-                    const float targetScale = static_cast<float>(
-                        std::sqrt(static_cast<double>(budget) / static_cast<double>(measuredGpuMs)));
-                    const float previousQualityScale = qualityScale;
-                    qualityScale = std::clamp(std::min(qualityScale, targetScale),
-                                              m_rayTracingBudgetSettings.minReflectionResolutionScale,
-                                              1.0f);
-                    qualityScaleAdjusted = qualityScale < previousQualityScale;
-                    overBudgetFrameCount = 0;
-                }
-            }
-            else if (measuredGpuMs < recoveryThreshold && qualityScale < 1.0f)
-            {
-                ++underBudgetFrameCount;
-                overBudgetFrameCount = 0;
-                if (underBudgetFrameCount >= adjustmentFrameCount)
-                {
-                    const float previousQualityScale = qualityScale;
-                    qualityScale = std::min(
-                        1.0f,
-                        qualityScale * (1.0f + m_rayTracingBudgetSettings.gpuTimingRecoveryRate));
-                    qualityScaleAdjusted = qualityScale > previousQualityScale;
-                    underBudgetFrameCount = 0;
-                }
-            }
-            else
-            {
-                overBudgetFrameCount = 0;
-                underBudgetFrameCount = 0;
-            }
-        };
-
-    updateGpuBudgetFeedback(m_rayTracingBudgetSettings.maxMeasuredGpuMs,
-                            m_rayTracingLastMeasuredGpuMs,
-                            m_rayTracingLastMeasuredGpuMsValid,
-                            hasNewGpuTimingSample,
-                            shadowRequested || reflectionRequested,
-                            m_rayTracingGpuBudgetQualityScale,
-                            m_rayTracingGpuBudgetOverBudgetFrameCount,
-                            m_rayTracingGpuBudgetUnderBudgetFrameCount,
-                            budgetStats.gpuTimeBudgetExceeded,
-                            budgetStats.gpuTimeBudgetQualityScaleAdjusted);
-    updateGpuBudgetFeedback(m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs,
-                            m_rayTracingLastShadowMeasuredGpuMs,
-                            m_rayTracingLastShadowMeasuredGpuMsValid,
-                            hasNewShadowGpuTimingSample,
-                            shadowRequested,
-                            m_rayTracingShadowGpuBudgetQualityScale,
-                            m_rayTracingShadowGpuBudgetOverBudgetFrameCount,
-                            m_rayTracingShadowGpuBudgetUnderBudgetFrameCount,
-                            budgetStats.shadowGpuTimeBudgetExceeded,
-                            budgetStats.shadowGpuTimeBudgetQualityScaleAdjusted);
-    updateGpuBudgetFeedback(m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs,
-                            m_rayTracingLastReflectionMeasuredGpuMs,
-                            m_rayTracingLastReflectionMeasuredGpuMsValid,
-                            hasNewReflectionGpuTimingSample,
-                            reflectionRequested,
-                            m_rayTracingReflectionGpuBudgetQualityScale,
-                            m_rayTracingReflectionGpuBudgetOverBudgetFrameCount,
-                            m_rayTracingReflectionGpuBudgetUnderBudgetFrameCount,
-                            budgetStats.reflectionGpuTimeBudgetExceeded,
-                            budgetStats.reflectionGpuTimeBudgetQualityScaleAdjusted);
-
-    budgetStats.gpuTimeBudgetOverBudgetFrameCount = m_rayTracingGpuBudgetOverBudgetFrameCount;
-    budgetStats.gpuTimeBudgetUnderBudgetFrameCount = m_rayTracingGpuBudgetUnderBudgetFrameCount;
-    budgetStats.shadowGpuTimeBudgetOverBudgetFrameCount = m_rayTracingShadowGpuBudgetOverBudgetFrameCount;
-    budgetStats.shadowGpuTimeBudgetUnderBudgetFrameCount = m_rayTracingShadowGpuBudgetUnderBudgetFrameCount;
-    budgetStats.reflectionGpuTimeBudgetOverBudgetFrameCount = m_rayTracingReflectionGpuBudgetOverBudgetFrameCount;
-    budgetStats.reflectionGpuTimeBudgetUnderBudgetFrameCount = m_rayTracingReflectionGpuBudgetUnderBudgetFrameCount;
-
-    if (m_rayTracingBudgetSettings.enabled && m_rayTracingBudgetSettings.maxRayCount > 0 &&
-        budgetStats.estimatedRayCountBeforeBudget > m_rayTracingBudgetSettings.maxRayCount)
-    {
-        const uint32 minReflectionSamples = std::min(m_rayTracingBudgetSettings.minReflectionSamplesPerPixel,
-                                                     appliedReflectionSamples == 0 ? 1u : appliedReflectionSamples);
-        const uint32 minShadowSamples = std::min(m_rayTracingBudgetSettings.minShadowSamplesPerPixel,
-                                                 appliedShadowSamples == 0 ? 1u : appliedShadowSamples);
-
-        if (reflectionRequested && appliedReflectionSamples > minReflectionSamples)
-        {
-            appliedReflectionSamples = minReflectionSamples;
-            budgetStats.budgetApplied = true;
-        }
-        if (shadowRequested && appliedShadowSamples > minShadowSamples)
-        {
-            appliedShadowSamples = minShadowSamples;
-            budgetStats.budgetApplied = true;
-        }
-
-        uint64 estimatedRays = estimateTotalRays(appliedShadowSamples,
-                                                 appliedReflectionScale,
-                                                 appliedReflectionSamples);
-        if (reflectionRequested && estimatedRays > m_rayTracingBudgetSettings.maxRayCount &&
-            appliedReflectionScale > m_rayTracingBudgetSettings.minReflectionResolutionScale)
-        {
-            const uint64 shadowRays = shadowRequested ? estimateShadowRays(appliedShadowSamples) : 0u;
-            const uint64 remainingReflectionBudget =
-                m_rayTracingBudgetSettings.maxRayCount > shadowRays
-                    ? m_rayTracingBudgetSettings.maxRayCount - shadowRays
-                    : 0u;
-            float budgetScale = m_rayTracingBudgetSettings.minReflectionResolutionScale;
-            if (remainingReflectionBudget > 0 && appliedReflectionSamples > 0 &&
-                m_viewData.viewportWidth > 0 && m_viewData.viewportHeight > 0)
-            {
-                const double fullResolutionPixels = static_cast<double>(m_viewData.viewportWidth) *
-                                                    static_cast<double>(m_viewData.viewportHeight);
-                const double affordablePixels =
-                    static_cast<double>(remainingReflectionBudget) /
-                    static_cast<double>(appliedReflectionSamples);
-                budgetScale = static_cast<float>(std::sqrt(std::max(0.0, affordablePixels / fullResolutionPixels)));
-            }
-            const float previousReflectionScale = appliedReflectionScale;
-            appliedReflectionScale = std::clamp(budgetScale,
-                                                m_rayTracingBudgetSettings.minReflectionResolutionScale,
-                                                appliedReflectionScale);
-            appliedReflectionScale = ReduceReflectionResolutionScaleToFitRayBudget(
-                m_viewData.viewportWidth,
-                m_viewData.viewportHeight,
-                appliedReflectionScale,
-                m_rayTracingBudgetSettings.minReflectionResolutionScale,
-                appliedReflectionSamples,
-                remainingReflectionBudget);
-            budgetStats.budgetApplied = budgetStats.budgetApplied ||
-                                        appliedReflectionScale < previousReflectionScale;
-            estimatedRays = estimateTotalRays(appliedShadowSamples,
-                                              appliedReflectionScale,
-                                              appliedReflectionSamples);
-        }
-
-        budgetStats.rayBudgetExceeded = estimatedRays > m_rayTracingBudgetSettings.maxRayCount;
-    }
-
-    if (m_rayTracingBudgetSettings.enabled && m_rayTracingBudgetSettings.maxDenoiseTapCount > 0 &&
-        budgetStats.estimatedDenoiseTapCountBeforeBudget > m_rayTracingBudgetSettings.maxDenoiseTapCount)
-    {
-        const uint32 minDenoiseRadius = std::min(m_rayTracingBudgetSettings.minReflectionDenoiseRadius,
-                                                 appliedDenoiseRadius);
-        while (appliedDenoiseRadius > minDenoiseRadius)
-        {
-            const uint64 estimatedTapCount =
-                EstimateReflectionDenoiseTapCount(m_viewData.viewportWidth,
-                                                  m_viewData.viewportHeight,
-                                                  appliedReflectionScale,
-                                                  appliedDenoiseRadius);
-            if (estimatedTapCount <= m_rayTracingBudgetSettings.maxDenoiseTapCount)
-                break;
-
-            --appliedDenoiseRadius;
-            budgetStats.budgetApplied = true;
-        }
-    }
-
-    const bool gpuTimeBudgetingEnabled =
-        m_rayTracingBudgetSettings.enabled &&
-        (m_rayTracingBudgetSettings.maxMeasuredGpuMs > 0.0f ||
-         m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs > 0.0f ||
-         m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs > 0.0f);
-    const float shadowGpuQualityScale =
-        std::min(m_rayTracingGpuBudgetQualityScale, m_rayTracingShadowGpuBudgetQualityScale);
-    const float reflectionGpuQualityScale =
-        std::min(m_rayTracingGpuBudgetQualityScale, m_rayTracingReflectionGpuBudgetQualityScale);
-    if (gpuTimeBudgetingEnabled && shadowRequested && shadowGpuQualityScale < 0.999f)
-    {
-        appliedShadowSamples = ApplyRayTracingGpuBudgetScale(
-            appliedShadowSamples,
-            std::min(m_rayTracingBudgetSettings.minShadowSamplesPerPixel,
-                     appliedShadowSamples == 0 ? 1u : appliedShadowSamples),
-            shadowGpuQualityScale);
-        budgetStats.shadowGpuTimeBudgetApplied = true;
-    }
-    if (gpuTimeBudgetingEnabled && reflectionRequested && reflectionGpuQualityScale < 0.999f)
-    {
-        appliedReflectionScale = std::max(m_rayTracingBudgetSettings.minReflectionResolutionScale,
-                                          appliedReflectionScale * reflectionGpuQualityScale);
-        appliedReflectionSamples = ApplyRayTracingGpuBudgetScale(
-            appliedReflectionSamples,
-            std::min(m_rayTracingBudgetSettings.minReflectionSamplesPerPixel,
-                     appliedReflectionSamples == 0 ? 1u : appliedReflectionSamples),
-            reflectionGpuQualityScale);
-        budgetStats.reflectionGpuTimeBudgetApplied = true;
-    }
-    if (gpuTimeBudgetingEnabled && denoiseRequested && reflectionGpuQualityScale < 0.999f)
-    {
-        appliedDenoiseRadius = ApplyRayTracingGpuBudgetScale(
-            appliedDenoiseRadius,
-            std::min(m_rayTracingBudgetSettings.minReflectionDenoiseRadius, appliedDenoiseRadius),
-            reflectionGpuQualityScale);
-        budgetStats.reflectionGpuTimeBudgetApplied = true;
-    }
-    budgetStats.gpuTimeBudgetApplied =
-        budgetStats.shadowGpuTimeBudgetApplied || budgetStats.reflectionGpuTimeBudgetApplied;
-    if (budgetStats.gpuTimeBudgetApplied)
-    {
-        budgetStats.budgetApplied = true;
-    }
-    budgetStats.gpuTimeBudgetQualityScale = m_rayTracingGpuBudgetQualityScale;
-    budgetStats.shadowGpuTimeBudgetQualityScale = m_rayTracingShadowGpuBudgetQualityScale;
-    budgetStats.reflectionGpuTimeBudgetQualityScale = m_rayTracingReflectionGpuBudgetQualityScale;
-
-    if (shadowRequested)
-    {
-        shadowConfig.rayTracedSamplesPerPixel = appliedShadowSamples;
-    }
-    if (reflectionRequested)
-    {
-        reflectionConfig.samplesPerPixel = appliedReflectionSamples;
-        reflectionConfig.resolutionScale = appliedReflectionScale;
-    }
-    if (denoiseRequested)
-    {
-        denoiseConfig.radius = appliedDenoiseRadius;
-    }
-
-    budgetStats.shadowSamplesPerPixel = appliedShadowSamples;
-    budgetStats.reflectionSamplesPerPixel = appliedReflectionSamples;
-    budgetStats.reflectionResolutionScale = appliedReflectionScale;
-    budgetStats.reflectionDenoiseRadius = appliedDenoiseRadius;
-    budgetStats.reflectionDenoiseKernelTapCount = EstimateReflectionDenoiseKernelTapCount(appliedDenoiseRadius);
-    budgetStats.reflectionWidth = reflectionRequested
-                                      ? ResolveRayTracingBudgetReflectionDimension(m_viewData.viewportWidth,
-                                                                                   appliedReflectionScale)
-                                      : 0u;
-    budgetStats.reflectionHeight = reflectionRequested
-                                       ? ResolveRayTracingBudgetReflectionDimension(m_viewData.viewportHeight,
-                                                                                    appliedReflectionScale)
-                                       : 0u;
-    budgetStats.estimatedShadowRayCount = shadowRequested ? estimateShadowRays(appliedShadowSamples) : 0u;
-    budgetStats.estimatedReflectionRayCount = reflectionRequested
-                                                  ? estimateReflectionRays(appliedReflectionScale,
-                                                                           appliedReflectionSamples)
-                                                  : 0u;
-    budgetStats.estimatedTotalRayCount = budgetStats.estimatedShadowRayCount +
-                                         budgetStats.estimatedReflectionRayCount;
-    budgetStats.estimatedReflectionDenoiseTapCount =
-        denoiseRequested
-            ? EstimateReflectionDenoiseTapCount(m_viewData.viewportWidth,
-                                                m_viewData.viewportHeight,
-                                                appliedReflectionScale,
-                                                appliedDenoiseRadius)
-            : 0u;
-    if (m_rayTracingBudgetSettings.enabled && m_rayTracingBudgetSettings.maxRayCount > 0)
-    {
-        budgetStats.rayBudgetExceeded =
-            budgetStats.estimatedTotalRayCount > m_rayTracingBudgetSettings.maxRayCount;
-    }
-    if (m_rayTracingBudgetSettings.enabled && m_rayTracingBudgetSettings.maxMeasuredGpuMs > 0.0f &&
-        m_rayTracingLastMeasuredGpuMsValid)
-    {
-        budgetStats.gpuTimeBudgetExceeded =
-            m_rayTracingLastMeasuredGpuMs > m_rayTracingBudgetSettings.maxMeasuredGpuMs;
-    }
-    if (m_rayTracingBudgetSettings.enabled && m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs > 0.0f &&
-        m_rayTracingLastShadowMeasuredGpuMsValid)
-    {
-        budgetStats.shadowGpuTimeBudgetExceeded =
-            m_rayTracingLastShadowMeasuredGpuMs > m_rayTracingBudgetSettings.maxShadowMeasuredGpuMs;
-    }
-    if (m_rayTracingBudgetSettings.enabled && m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs > 0.0f &&
-        m_rayTracingLastReflectionMeasuredGpuMsValid)
-    {
-        budgetStats.reflectionGpuTimeBudgetExceeded =
-            m_rayTracingLastReflectionMeasuredGpuMs > m_rayTracingBudgetSettings.maxReflectionMeasuredGpuMs;
-    }
-    if (m_rayTracingBudgetSettings.enabled && m_rayTracingBudgetSettings.maxDenoiseTapCount > 0)
-    {
-        budgetStats.denoiseTapBudgetExceeded =
-            budgetStats.estimatedReflectionDenoiseTapCount > m_rayTracingBudgetSettings.maxDenoiseTapCount;
-    }
-    if (m_rayTracingBudgetSettings.enabled && m_rayTracingBudgetSettings.maxTrackedResourceBytes > 0)
-    {
-        budgetStats.resourceBudgetExceeded = m_rayTracingSceneStats.resourceBudgetExceeded;
-    }
-
-    m_rayTracingFrameBudgetStats = budgetStats;
+    m_rayTracingFrameOwner->ApplyBudget(
+        m_viewData.viewportWidth, m_viewData.viewportHeight,
+        GetRayTracedShadowStats(), GetRayTracedReflectionStats(),
+        shadowConfig, reflectionConfig, denoiseConfig,
+        shadowRequested, reflectionRequested, denoiseRequested);
 }
 
 bool SceneRenderer::PrepareLightingFramePlan(std::string& outDiagnostic)
 {
-    outDiagnostic.clear();
-    m_lightingFramePlan.reset();
-
-    const RenderFrameHeaderV5& header = m_renderScene.GetAcceptedHeader();
-    const RenderViewSnapshot& view = m_renderScene.GetView();
-    const RenderFrameSettings& settings = m_renderScene.GetSettings();
-
-    LightingFramePlanRequest request;
-    request.frameIdentity = RenderFrameIdentity{
-        header.sequence,
-        header.requiredSceneRevision,
-        header.surfaceGeneration,
-        header.configurationRevision};
-    request.viewIdentity = view.identity;
-    request.lightingConfigurationRevision = header.configurationRevision;
-    request.quality = settings.pipelineRequest.quality;
-    request.qualityRevision = ComputeRenderPipelineProfileHash(
-        settings.pipelineRequest.recipe,
-        settings.pipelineRequest.quality);
-    request.pointLightCapacity = LightManager::MaxPointLights;
-    request.spotLightCapacity = LightManager::MaxSpotLights;
-    // No quality tier silently drops authored lights. A future recipe may opt
-    // into a declared stable truncation fallback, but required rendering and
-    // qualification remain fail-closed until that policy is machine-visible.
-    request.allowLocalLightTruncation = false;
-
-    request.lightCandidates.reserve(m_renderScene.GetLightCount());
-    for (const RenderLight& light : m_renderScene.GetLights())
-    {
-        if (!(light.intensity > 0.0f) ||
-            !IsRenderLayerVisible(light.layerMask, m_viewData.cullingMask))
-        {
-            continue;
-        }
-
-        LightingLightCandidate candidate;
-        candidate.lightId = light.lightId;
-        switch (light.type)
-        {
-            case RenderLight::Type::Directional:
-                candidate.type = RenderLightType::Directional;
-                break;
-            case RenderLight::Type::Point:
-                candidate.type = RenderLightType::Point;
-                break;
-            case RenderLight::Type::Spot:
-                candidate.type = RenderLightType::Spot;
-                break;
-            default:
-                outDiagnostic = "RenderScene contains an undeclared light type";
-                return false;
-        }
-        // Equal authoring priority is intentional for the first contract:
-        // stable lightId is the deterministic tie-breaker and scene order is
-        // never used as hidden policy.
-        candidate.priority = 0;
-        candidate.position = light.position;
-        candidate.direction = light.direction;
-        candidate.color = light.color;
-        if (light.colorTemperatureKelvin.has_value())
-        {
-            candidate.color *= EvaluateBlackbodyColorTemperature(
-                *light.colorTemperatureKelvin);
-        }
-        candidate.normalizedIntensity = light.intensity;
-        candidate.range = light.range;
-        candidate.innerConeRadians = light.innerConeAngle;
-        candidate.outerConeRadians = light.outerConeAngle;
-        candidate.layerMask = light.layerMask;
-        candidate.castsShadows = light.castsShadow;
-        request.lightCandidates.push_back(std::move(candidate));
-    }
-
-    // Particle systems contribute at most one value-owned, unshadowed point
-    // light each. This happens before LightingFramePlan is sealed so every
-    // raster path consumes the same admitted set; particle draw submission
-    // never reaches back into LightManager.
-    std::vector<ParticleRenderLightHint> particleLightHints;
-    if (FindCompositionPass<ParticleFeaturePass>() != nullptr)
-    {
-        std::string particleLightDiagnostic;
-        if (!FindCompositionPass<ParticleFeaturePass>()->CollectLightingHints(
-                particleLightHints, particleLightDiagnostic))
-        {
-            FindCompositionPass<ParticleFeaturePass>()->SetLightingHintAdmissionStats(0u, 0u, 0u);
-            outDiagnostic = particleLightDiagnostic.empty()
-                ? "Particle light hint validation failed"
-                : std::move(particleLightDiagnostic);
-            return false;
-        }
-        if (particleLightHints.size() > std::numeric_limits<uint32>::max())
-        {
-            FindCompositionPass<ParticleFeaturePass>()->SetLightingHintAdmissionStats(0u, 0u, 0u);
-            outDiagnostic = "Particle light hint count exceeds uint32 diagnostics";
-            return false;
-        }
-        request.lightCandidates.reserve(request.lightCandidates.size() +
-                                        particleLightHints.size());
-        for (const ParticleRenderLightHint& hint : particleLightHints)
-        {
-            LightingLightCandidate candidate;
-            candidate.lightId = hint.stableLightId;
-            candidate.type = RenderLightType::Point;
-            candidate.priority = 0u;
-            candidate.position = hint.position;
-            candidate.color = hint.color;
-            candidate.normalizedIntensity = hint.intensityCandela;
-            candidate.range = hint.rangeMeters;
-            candidate.layerMask = m_viewData.cullingMask;
-            candidate.castsShadows = false;
-            request.lightCandidates.push_back(std::move(candidate));
-        }
-    }
-
-    // The candidate order and capacity selection are data, not insertion
-    // order. In particular this gives particle hints stable admission when a
-    // declared local-light truncation policy is enabled in a future recipe.
-    std::sort(request.lightCandidates.begin(), request.lightCandidates.end(),
-              [](const LightingLightCandidate& left,
-                 const LightingLightCandidate& right)
-              {
-                  return left.lightId < right.lightId;
-              });
-    for (size_t index = 1; index < request.lightCandidates.size(); ++index)
-    {
-        if (request.lightCandidates[index - 1].lightId ==
-            request.lightCandidates[index].lightId)
-        {
-            if (FindCompositionPass<ParticleFeaturePass>() != nullptr)
-            {
-                const uint32 requested = static_cast<uint32>(
-                    particleLightHints.size());
-                FindCompositionPass<ParticleFeaturePass>()->SetLightingHintAdmissionStats(
-                    requested, 0u, requested);
-            }
-            outDiagnostic =
-                "Lighting frame plan rejects duplicate authored or particle stable light identities";
-            return false;
-        }
-    }
-
-    // The frame's accepted scene revision is the authoritative incremental
-    // lighting-state revision. Candidate values are additionally mixed into
-    // the plan identity by LightingFramePlanBuilder.
-    uint64 sceneLightStateHash = 0xCBF29CE484222325ull;
-    sceneLightStateHash = MixGPUCullingQualificationIdentity(
-        sceneLightStateHash, header.requiredSceneRevision);
-    sceneLightStateHash = MixGPUCullingQualificationIdentity(
-        sceneLightStateHash, request.lightCandidates.size());
-    request.sceneLightStateHash = sceneLightStateHash == 0
-        ? 1 : sceneLightStateHash;
-
-    const auto primaryDirectional = std::min_element(
-        request.lightCandidates.begin(),
-        request.lightCandidates.end(),
-        [](const LightingLightCandidate& left,
-           const LightingLightCandidate& right)
-        {
-            if (left.type != RenderLightType::Directional)
-            {
-                return false;
-            }
-            if (right.type != RenderLightType::Directional)
-            {
-                return true;
-            }
-            return left.priority != right.priority
-                ? left.priority > right.priority
-                : left.lightId < right.lightId;
-        });
-    const bool primaryDirectionalSelected =
-        primaryDirectional != request.lightCandidates.end() &&
-        primaryDirectional->type == RenderLightType::Directional;
-    request.csm.requested = settings.shadows.enabled &&
-        primaryDirectionalSelected && primaryDirectional->castsShadows;
-    if (request.csm.requested)
-    {
-        request.csm.inputsReady = m_shadowPassConfig.shadowMapSize != 0 &&
-            m_shadowPassConfig.numCascades != 0 &&
-            m_shadowPassConfig.numCascades <=
-                RVX_MAX_DIRECTIONAL_SHADOW_CASCADES;
-        request.csm.cascadeCount = m_shadowPassConfig.numCascades;
-        request.csm.configurationRevision = header.configurationRevision;
-    }
-
-    const RenderEnvironmentSnapshot& environment =
-        m_renderScene.GetEnvironment();
-    const bool completeEnvironmentHandles =
-        environment.irradianceTexture.IsValid() &&
-        environment.prefilteredTexture.IsValid() &&
-        environment.brdfLutTexture.IsValid();
-    const RenderTextureResourceData* irradiance = nullptr;
-    const RenderTextureResourceData* prefiltered = nullptr;
-    const RenderTextureResourceData* brdfLUT = nullptr;
-    if (completeEnvironmentHandles && m_renderResourceRegistry)
-    {
-        irradiance = m_renderResourceRegistry->ResolveTexture(
-            environment.irradianceTexture);
-        prefiltered = m_renderResourceRegistry->ResolveTexture(
-            environment.prefilteredTexture);
-        brdfLUT = m_renderResourceRegistry->ResolveTexture(
-            environment.brdfLutTexture);
-    }
-    const bool completeEnvironmentResources = irradiance && irradiance->texture &&
-        prefiltered && prefiltered->texture && brdfLUT && brdfLUT->texture;
-    request.ibl.requested = m_environmentIBLRequested;
-    if (request.ibl.requested)
-    {
-        request.ibl.inputsReady = completeEnvironmentResources;
-        request.ibl.normalizedIntensity = environment.intensity;
-        if (request.ibl.inputsReady)
-        {
-            uint64 resourceRevision = 0xCBF29CE484222325ull;
-            const auto mixHandle = [&resourceRevision](RenderResourceHandle handle)
-            {
-                resourceRevision = MixGPUCullingQualificationIdentity(
-                    resourceRevision,
-                    (static_cast<uint64>(handle.slot) << 32U) |
-                        handle.generation);
-            };
-            mixHandle(environment.irradianceTexture);
-            mixHandle(environment.prefilteredTexture);
-            mixHandle(environment.brdfLutTexture);
-            request.ibl.resourceRevision = resourceRevision == 0
-                ? 1 : resourceRevision;
-            request.ibl.prefilteredMipLevels =
-                std::max(1U, prefiltered->texture->GetMipLevels());
-        }
-    }
-
-    LightingFramePlanBuilder builder;
-    LightingFramePlanBuildResult result = builder.Build(request);
-    if (!result.Succeeded() || !result.plan.IsValid())
-    {
-        if (FindCompositionPass<ParticleFeaturePass>() != nullptr)
-        {
-            const uint32 requested = static_cast<uint32>(particleLightHints.size());
-            // A failed plan publishes no local-light set, so none of the
-            // packet hints may be reported as admitted.
-            FindCompositionPass<ParticleFeaturePass>()->SetLightingHintAdmissionStats(
-                requested, 0u, requested);
-        }
-        outDiagnostic = result.diagnostic.empty()
-            ? GetLightingFramePlanCodeName(result.code)
-            : std::move(result.diagnostic);
-        return false;
-    }
-
-    if (FindCompositionPass<ParticleFeaturePass>() != nullptr)
-    {
-        uint32 admitted = 0u;
-        const std::vector<LightingLightCandidate>& localLights =
-            result.plan.GetLocalLights();
-        for (const ParticleRenderLightHint& hint : particleLightHints)
-        {
-            const bool wasAdmitted = std::any_of(
-                localLights.begin(), localLights.end(),
-                [&hint](const LightingLightCandidate& candidate)
-                {
-                    return candidate.lightId == hint.stableLightId;
-                });
-            admitted += wasAdmitted ? 1u : 0u;
-        }
-        const uint32 requested = static_cast<uint32>(particleLightHints.size());
-        FindCompositionPass<ParticleFeaturePass>()->SetLightingHintAdmissionStats(
-            requested, admitted, requested - admitted);
-    }
-
-    m_lightingFramePlan =
-        std::make_shared<const LightingFramePlan>(std::move(result.plan));
-    return true;
+    LightingFrameInput input{m_renderScene, m_viewData, m_shadowPassConfig};
+    input.resources = m_renderResourceRegistry;
+    input.particles = FindCompositionPass<ParticleFeaturePass>();
+    input.environmentIBLRequested = m_environmentIBLRequested;
+    return m_lightingFrameOwner->PrepareLighting(input, outDiagnostic);
 }
+
 
 bool SceneRenderer::PrepareLocalShadowPlans(std::string& outDiagnostic)
 {
-    outDiagnostic.clear();
-    m_localShadowFramePlan.reset();
-    m_localShadowAtlasPlan.reset();
-    if (!m_lightingFramePlan || !m_lightingFramePlan->IsValid())
-    {
-        outDiagnostic =
-            "Local-shadow planning requires the current sealed LightingFramePlan";
-        return false;
-    }
-
-    const LocalShadowAtlasConfig atlasConfig =
-        ResolveLocalShadowAtlasConfig(m_lightingFramePlan->GetQuality());
-    if (atlasConfig.pageResolution == 0 || atlasConfig.pageCapacity == 0 ||
-        atlasConfig.pointLightCapacity == 0 ||
-        atlasConfig.spotLightCapacity == 0)
-    {
-        outDiagnostic = "The selected quality tier has no local-shadow atlas contract";
-        return false;
-    }
-
-    const uint64 configurationHash = HashLocalShadowAtlasConfig(atlasConfig);
-    if (m_localShadowAtlasConfigurationHash != 0 &&
-        m_localShadowAtlasConfigurationHash != configurationHash)
-    {
-        ++m_localShadowAtlasGeneration;
-        if (m_localShadowAtlasGeneration == 0)
-        {
-            m_localShadowAtlasGeneration = 1;
-        }
-    }
-    m_localShadowAtlasConfigurationHash = configurationHash;
-
-    LocalShadowFramePlanRequest frameRequest;
-    frameRequest.atlas = atlasConfig;
-    frameRequest.atlasGeneration = m_localShadowAtlasGeneration;
-    frameRequest.expectedLightingPlanIdentity =
-        m_lightingFramePlan->GetIdentityHash();
-    LocalShadowFramePlanBuilder frameBuilder;
-    LocalShadowFramePlanBuildResult frameResult =
-        frameBuilder.Build(*m_lightingFramePlan, frameRequest);
-    if (!frameResult.Succeeded() || !frameResult.plan.IsValid())
-    {
-        outDiagnostic = frameResult.diagnostic.empty()
-            ? GetLocalShadowFramePlanCodeName(frameResult.code)
-            : std::move(frameResult.diagnostic);
-        return false;
-    }
-
-    auto framePlan = std::make_shared<const LocalShadowFramePlan>(
-        std::move(frameResult.plan));
-    LocalShadowAtlasPlanRequest atlasRequest;
-    atlasRequest.atlasGeneration = m_localShadowAtlasGeneration;
-    atlasRequest.expectedLocalShadowPlanIdentity = framePlan->GetIdentityHash();
-    LocalShadowAtlasPlanBuilder atlasBuilder;
-    LocalShadowAtlasPlanBuildResult atlasResult = atlasBuilder.Build(
-        *m_lightingFramePlan, *framePlan, atlasRequest);
-    if (!atlasResult.Succeeded() || !atlasResult.plan.IsValid())
-    {
-        outDiagnostic = atlasResult.diagnostic.empty()
-            ? GetLocalShadowAtlasPlanCodeName(atlasResult.code)
-            : std::move(atlasResult.diagnostic);
-        return false;
-    }
-
-    m_localShadowFramePlan = std::move(framePlan);
-    m_localShadowAtlasPlan = std::make_shared<const LocalShadowAtlasPlan>(
-        std::move(atlasResult.plan));
-    return true;
+    return m_lightingFrameOwner->PrepareLocalShadows(outDiagnostic);
 }
+
 
 bool SceneRenderer::PrepareReflectionFramePlan(std::string& outDiagnostic)
 {
-    outDiagnostic.clear();
-    m_reflectionFramePlan.reset();
-    if (!m_lightingFramePlan || !m_lightingFramePlan->IsValid())
-    {
-        outDiagnostic =
-            "Reflection planning requires the current sealed LightingFramePlan";
-        return false;
-    }
-
-    const RenderFrameHeaderV5& header = m_renderScene.GetAcceptedHeader();
-    const RenderViewSnapshot& view = m_renderScene.GetView();
-    const RenderFrameSettings& settings = m_renderScene.GetSettings();
-    const RenderFrameIdentity frameIdentity{
-        header.sequence,
-        header.requiredSceneRevision,
-        header.surfaceGeneration,
-        header.configurationRevision};
-    const RenderOutputExtent extent{
-        m_viewData.viewportWidth, m_viewData.viewportHeight};
-
-    ReflectionFramePlanRequest request;
-    request.frameIdentity = frameIdentity;
-    request.viewIdentity = view.identity;
-    request.sceneProbeStateHash = m_reflectionProbeStateHash;
-    request.viewPosition = view.cameraPosition;
-    // Probe admission must use the sealed non-jittered camera frustum, not
-    // ReflectionFramePlanRequest's identity default.
-    request.viewProjection = view.viewProjectionMatrix;
-    request.viewCullingMask = m_viewData.cullingMask;
-    request.probeCandidates = m_reflectionProbeSnapshots;
-
-    const std::optional<SSRConfig> resolvedSSRQualityPolicy =
-        ResolveSSRQualityPolicy(settings.pipelineRequest.quality);
-    if (!resolvedSSRQualityPolicy.has_value())
-    {
-        outDiagnostic =
-            "Reflection planning rejected an undeclared SSR quality tier";
-        return false;
-    }
-    const SSRConfig& ssrConfig = *resolvedSSRQualityPolicy;
-    const uint64 ssrConfigurationIdentity =
-        ComputeSSRConfigurationIdentity(ssrConfig);
-    const SSRPipelineIdentityResolution ssrPipeline =
-        ResolveSSRPipelineIdentity(m_pipelineCache.get());
-
-    request.ssr.requested = settings.postProcess.enabled &&
-        settings.postProcess.enableSSR;
-    if (request.ssr.requested)
-    {
-        request.ssr.configurationIdentityHash = ssrConfigurationIdentity;
-        request.ssr.inputsReady = ssrPipeline.ready && extent.IsValid();
-        if (request.ssr.inputsReady)
-        {
-            request.ssr.pipelineIdentityHash = ssrPipeline.identity;
-            request.ssr.depthPyramidIdentityHash =
-                ComputeSSRDepthPyramidIdentity(
-                    frameIdentity, view.identity, extent,
-                    ssrConfigurationIdentity, ssrPipeline.identity);
-        }
-    }
-
-    request.ibl.lightingPlanIdentityHash =
-        m_lightingFramePlan->GetIdentityHash();
-    const LightingIBLRequest& lightingIBL =
-        m_lightingFramePlan->GetIBLRequest();
-    if (lightingIBL.requested && lightingIBL.inputsReady)
-    {
-        request.ibl.source = ReflectionIBLSource::Texture;
-        request.ibl.resourceRevision = lightingIBL.resourceRevision;
-        request.ibl.prefilteredMipLevels =
-            lightingIBL.prefilteredMipLevels;
-    }
-    else
-    {
-        request.ibl.source = ReflectionIBLSource::Analytic;
-        uint64 analyticIdentity = 0xCBF29CE484222325ULL;
-        analyticIdentity = MixGPUCullingQualificationIdentity(
-            analyticIdentity, request.ibl.lightingPlanIdentityHash);
-        analyticIdentity = MixGPUCullingQualificationIdentity(
-            analyticIdentity, settings.pipelineRequest.quality ==
-                RenderQualityTier::Low ? 1U : 2U);
-        request.ibl.analyticFallbackIdentityHash = analyticIdentity == 0
-            ? 1 : analyticIdentity;
-    }
-
-    uint64 fallbackIdentity = 0xCBF29CE484222325ULL;
-    fallbackIdentity = MixGPUCullingQualificationIdentity(
-        fallbackIdentity, header.configurationRevision);
-    fallbackIdentity = MixGPUCullingQualificationIdentity(
-        fallbackIdentity, ssrConfigurationIdentity);
-    request.fallback.configurationIdentityHash = fallbackIdentity == 0
-        ? 1 : fallbackIdentity;
-    uint64 reflectionRevision = MixGPUCullingQualificationIdentity(
-        request.fallback.configurationIdentityHash,
-        m_reflectionProbeStateHash);
-    request.reflectionConfigurationRevision = reflectionRevision == 0
-        ? 1 : reflectionRevision;
-
-    ReflectionFramePlanBuilder builder;
-    ReflectionFramePlanBuildResult result = builder.Build(request);
-    if (!result.Succeeded() || !result.plan.IsValid())
-    {
-        outDiagnostic = result.diagnostic.empty()
-            ? GetReflectionFramePlanCodeName(result.code)
-            : std::move(result.diagnostic);
-        return false;
-    }
-    m_reflectionFramePlan =
-        std::make_shared<const ReflectionFramePlan>(std::move(result.plan));
-    return true;
+    ReflectionFrameInput input{m_renderScene, m_viewData,
+        m_lightingFrameOwner->GetLightingPlan(), m_pipelineCache.get()};
+    return m_reflectionFrameOwner->Prepare(input, outDiagnostic);
 }
+
 
 void SceneRenderer::PreparePassesForFrame()
 {
-    m_activeLocalShadowPass.reset();
+    if (m_defaultRenderComposition) m_defaultRenderComposition->ResetLocalShadowRecording();
     m_lightingFramePlanFailureReason.clear();
     if (!PrepareLightingFramePlan(m_lightingFramePlanFailureReason))
     {
         RVX_CORE_ERROR(
             "SceneRenderer: LightingFramePlan preparation failed: {}",
             m_lightingFramePlanFailureReason);
-        m_lightingFramePlan.reset();
+        m_lightingFrameOwner->ClearLightingPlan();
     }
 
     m_localShadowPlanFailureReason.clear();
@@ -10306,8 +7053,8 @@ void SceneRenderer::PreparePassesForFrame()
         RVX_CORE_ERROR(
             "SceneRenderer: local-shadow planning failed: {}",
             m_localShadowPlanFailureReason);
-        m_localShadowFramePlan.reset();
-        m_localShadowAtlasPlan.reset();
+        m_lightingFrameOwner->ClearLocalShadowPlan();
+        m_lightingFrameOwner->ClearLocalShadowAtlasPlan();
     }
 
     m_reflectionFramePlanFailureReason.clear();
@@ -10316,16 +7063,16 @@ void SceneRenderer::PreparePassesForFrame()
         RVX_CORE_ERROR(
             "SceneRenderer: ReflectionFramePlan preparation failed: {}",
             m_reflectionFramePlanFailureReason);
-        m_reflectionFramePlan.reset();
+        m_reflectionFrameOwner->ClearPlan();
     }
 
     m_primaryDirectionalLight = {};
     m_primaryDirectionalLight.intensity = 0.0f;
     m_primaryDirectionalLight.color = Vec3(0.0f);
-    if (m_lightingFramePlan)
+    if (m_lightingFrameOwner->GetLightingPlan())
     {
         if (const LightingLightCandidate* primary =
-                m_lightingFramePlan->GetPrimaryDirectionalLight();
+                m_lightingFrameOwner->GetLightingPlan()->GetPrimaryDirectionalLight();
             primary != nullptr)
         {
             m_primaryDirectionalLight.selected = true;
@@ -10353,7 +7100,7 @@ void SceneRenderer::PreparePassesForFrame()
 
     if (FindCompositionPass<RayTracedShadowPass>())
     {
-        FindCompositionPass<RayTracedShadowPass>()->SetRayTracingScene(m_rayTracingSceneManager.get());
+        FindCompositionPass<RayTracedShadowPass>()->SetRayTracingScene(m_rayTracingFrameOwner->GetManager());
     }
     if (FindCompositionPass<CameraVelocityPass>())
     {
@@ -10366,7 +7113,7 @@ void SceneRenderer::PreparePassesForFrame()
     if (FindCompositionPass<RayTracedReflectionPass>())
     {
         FindCompositionPass<RayTracedReflectionPass>()->SetEnabled(false);
-        FindCompositionPass<RayTracedReflectionPass>()->SetRayTracingScene(m_rayTracingSceneManager.get());
+        FindCompositionPass<RayTracedReflectionPass>()->SetRayTracingScene(m_rayTracingFrameOwner->GetManager());
     }
     if (FindCompositionPass<RayTracedReflectionDenoisePass>())
     {
@@ -10380,189 +7127,14 @@ void SceneRenderer::PreparePassesForFrame()
         FindCompositionPass<RayTracedReflectionCompositePass>()->SetDenoisedReflectionSource(FindCompositionPass<RayTracedReflectionDenoisePass>());
     }
 
-    if (m_lightManager)
+    if (m_lightingFramePlanFailureReason.empty() && !m_localShadowPlanFailureReason.empty())
     {
-        if (!m_lightingFramePlan || !m_localShadowFramePlan ||
-            !m_localShadowAtlasPlan ||
-            !m_lightManager->CollectLights(*m_lightingFramePlan))
-        {
-            m_lightingFramePlanFailureReason =
-                "LightManager requires matching lighting and local-shadow plans";
-        }
-        else if (!m_lightManager->ApplyLocalShadowPlan(
-                     *m_localShadowFramePlan, *m_localShadowAtlasPlan))
-        {
-            m_lightingFramePlanFailureReason =
-                std::string("LightManager rejected the immutable local-shadow plan: ") +
-                GetLocalShadowBindingCodeName(
-                    m_lightManager->GetLocalShadowBindingCode());
-            m_lightingFramePlan.reset();
-        }
-        else
-        {
-            const LightingGpuUploadResult uploadResult =
-                m_lightManager->UpdateGPUBuffers();
-            if (!uploadResult.Succeeded())
-            {
-                m_lightingFramePlanFailureReason =
-                    std::string("LightManager GPU light upload failed: ") +
-                    GetLightingGpuUploadCodeName(uploadResult.code);
-                // An upload failure must not reach clustering, frozen graph
-                // resources, or feature composition.  The next frame starts
-                // from a fresh immutable plan and overwrites every buffer.
-                m_lightingFramePlan.reset();
-            }
-        }
-        m_localLightingStats.frameCount++;
-        m_localLightingStats.pointLightRequestedCount =
-            m_lightManager->GetPointLightRequestedCount();
-        m_localLightingStats.pointLightAdmittedCount =
-            m_lightManager->GetPointLightAdmittedCount();
-        m_localLightingStats.pointLightCapacity =
-            m_lightManager->GetPointLightCapacity();
-        m_localLightingStats.pointLightOverflowCount =
-            m_lightManager->GetPointLightOverflowCount();
-        m_localLightingStats.spotLightRequestedCount =
-            m_lightManager->GetSpotLightRequestedCount();
-        m_localLightingStats.spotLightAdmittedCount =
-            m_lightManager->GetSpotLightAdmittedCount();
-        m_localLightingStats.spotLightCapacity =
-            m_lightManager->GetSpotLightCapacity();
-        m_localLightingStats.spotLightOverflowCount =
-            m_lightManager->GetSpotLightOverflowCount();
-        m_localLightingStats.pointLightCount = m_lightManager->GetPointLightCount();
-        m_localLightingStats.spotLightCount = m_lightManager->GetSpotLightCount();
-        m_localLightingStats.lightConstantsBufferReady = m_lightManager->GetLightConstantsBuffer() != nullptr;
-        m_localLightingStats.pointLightsBufferReady = m_lightManager->GetPointLightsBuffer() != nullptr;
-        m_localLightingStats.spotLightsBufferReady = m_lightManager->GetSpotLightsBuffer() != nullptr;
-        m_localLightingStats.pointShadowRequestCount = m_lightManager->GetPointShadowRequestCount();
-        m_localLightingStats.spotShadowRequestCount = m_lightManager->GetSpotShadowRequestCount();
-        m_localLightingStats.localShadowRequestCount = m_lightManager->GetLocalShadowRequestCount();
-        m_localLightingStats.localShadowCasterDrawCount = 0;
-        const bool localShadowPlanReady =
-            m_lightManager->HasLocalShadowPlan() &&
-            m_localShadowFramePlan != nullptr &&
-            m_localShadowAtlasPlan != nullptr;
-        m_localLightingStats.localShadowAtlasReady = false;
-        m_localLightingStats.localShadowFallbackReason =
-            m_localLightingStats.localShadowRequestCount > 0 &&
-                    !localShadowPlanReady
-                ? std::string("local shadow planning failed: ") +
-                    GetLocalShadowBindingCodeName(
-                        m_lightManager->GetLocalShadowBindingCode())
-                : "";
-        m_localLightingStats.pointShadowSupported =
-            m_localLightingStats.pointShadowRequestCount == 0;
-        m_localLightingStats.pointShadowUnsupportedReason =
-            m_localLightingStats.pointShadowRequestCount > 0
-                ? "point-light shadow atlas execution is pending"
-                : "";
-        m_localLightingStats.spotShadowSupported =
-            m_localLightingStats.spotShadowRequestCount == 0;
-        m_localLightingStats.spotShadowUnsupportedReason =
-            m_localLightingStats.spotShadowRequestCount > 0
-                ? "spot-light shadow atlas execution is pending"
-                : "";
+        m_lightingFramePlanFailureReason = m_localShadowPlanFailureReason;
     }
-
-    const uint64 clusteredLightingFrameCount = m_clusteredLightingStats.frameCount + 1;
-    m_clusteredLightingStats = {};
-    m_clusteredLightingStats.frameCount = clusteredLightingFrameCount;
-    if (!m_clusteredLighting)
-    {
-        m_clusteredLightingStats.fallbackReason = "clustered lighting system is not created";
-    }
-    else
-    {
-        m_clusteredLightingStats.initialized = m_clusteredLighting->IsInitialized();
-        m_clusteredLightingStats.clusterAABBBufferReady = m_clusteredLighting->GetClusterAABBBuffer() != nullptr;
-        m_clusteredLightingStats.clusterBufferReady = m_clusteredLighting->GetClusterBuffer() != nullptr;
-        m_clusteredLightingStats.lightIndexBufferReady = m_clusteredLighting->GetLightIndexBuffer() != nullptr;
-        m_clusteredLightingStats.clusterConstantsBufferReady =
-            m_clusteredLighting->GetClusterConstantsBuffer() != nullptr;
-
-        if (!m_clusteredLightingStats.initialized)
-        {
-            m_clusteredLightingStats.fallbackReason = m_clusteredLighting->GetLastError();
-            if (m_clusteredLightingStats.fallbackReason.empty())
-            {
-                m_clusteredLightingStats.fallbackReason = "clustered lighting system is not initialized";
-            }
-        }
-        else if (!m_lightManager)
-        {
-            m_clusteredLightingStats.fallbackReason = "frame light manager is not available";
-        }
-        else if (!m_lightingFramePlan || !m_lightManager->IsLightingPlanBound())
-        {
-            m_clusteredLightingStats.fallbackReason =
-                m_lightingFramePlanFailureReason.empty()
-                    ? "frame light plan is not GPU-published"
-                    : m_lightingFramePlanFailureReason;
-        }
-        else
-        {
-            ClusteredLightingView clusteredView;
-            clusteredView.viewMatrix = m_viewData.viewMatrix;
-            clusteredView.projectionMatrix = m_viewData.projectionMatrix;
-            clusteredView.inverseProjectionMatrix =
-                m_viewData.inverseProjectionMatrix;
-            clusteredView.nearPlane = m_viewData.nearPlane;
-            clusteredView.farPlane = m_viewData.farPlane;
-            clusteredView.screenWidth = m_viewData.viewportWidth;
-            clusteredView.screenHeight = m_viewData.viewportHeight;
-            // Core camera extraction is canonical [0, 1] NDC for DX12,
-            // Vulkan, Metal, and the engine's OpenGL compatibility projection.
-            clusteredView.ndcDepthRange = ClusterNdcDepthRange::ZeroToOne;
-            clusteredView.reverseZ = m_pipelineCache &&
-                m_pipelineCache->IsReverseZ();
-
-            if (!m_clusteredLighting->BeginFrame(clusteredView))
-            {
-                m_clusteredLightingStats.fallbackReason = m_clusteredLighting->GetLastError();
-            }
-            else
-            {
-                m_clusteredLightingStats.frameBegun = true;
-                const bool lightsAssigned =
-                    m_clusteredLighting->AssignLights(*m_lightManager);
-                const ClusteredLighting::Statistics clusteredStats =
-                    m_clusteredLighting->GetStatistics();
-                m_clusteredLightingStats.clusterCount = clusteredStats.clusterCount;
-                m_clusteredLightingStats.lightIndexCount =
-                    clusteredStats.lightIndexCount;
-                m_clusteredLightingStats.activeClusters =
-                    clusteredStats.activeClusters;
-                m_clusteredLightingStats.totalLightAssignments =
-                    clusteredStats.totalLightAssignments;
-                m_clusteredLightingStats.maxLightsInCluster =
-                    clusteredStats.maxLightsInCluster;
-                m_clusteredLightingStats.overflowedClusterCount =
-                    clusteredStats.overflowedClusterCount;
-                m_clusteredLightingStats.overflowLightAssignmentCount =
-                    clusteredStats.overflowLightAssignmentCount;
-                m_clusteredLightingStats.avgLightsPerCluster =
-                    clusteredStats.avgLightsPerCluster;
-                if (!lightsAssigned)
-                {
-                    m_clusteredLightingStats.fallbackReason = m_clusteredLighting->GetLastError();
-                }
-                else
-                {
-                    m_clusteredLightingStats.lightsAssigned = true;
-                    if (!m_clusteredLighting->UploadFrameData())
-                    {
-                        m_clusteredLightingStats.fallbackReason = m_clusteredLighting->GetLastError();
-                    }
-                    else
-                    {
-                        m_clusteredLightingStats.gpuBuffersUploaded = true;
-                    }
-                }
-            }
-        }
-    }
-
+    m_lightingFrameOwner->UploadLighting(
+        {m_lightManager.get(), m_clusteredLighting.get(), m_pipelineCache.get()},
+        m_viewData, m_localLightingStats, m_clusteredLightingStats,
+        m_lightingFramePlanFailureReason);
 }
 
 void SceneRenderer::EnsureDepthBuffer(uint32_t width, uint32_t height)
@@ -10634,819 +7206,46 @@ void SceneRenderer::EnsureDepthBuffer(uint32_t width, uint32_t height)
 
 void SceneRenderer::PrepareRayTracingScene()
 {
-    m_rayTracingSceneStats = {};
-    m_rayTracingSceneRecordingToken = {};
-
-    if (!m_rayTracingSceneManager || !m_renderResourceRegistry)
-    {
-        m_rayTracingSceneStats.fallbackReason = "ray tracing scene dependencies are unavailable";
-        return;
-    }
-
-    if (!m_rayTracingSceneManager->IsSupported())
-    {
-        m_rayTracingSceneStats = m_rayTracingSceneManager->GetStats();
-        m_rayTracingSceneStats.fallbackReason = "RHI device does not support ray tracing";
-        return;
-    }
-
-    if (m_renderContext != nullptr)
-    {
-        if (RenderSubmissionTracker* const tracker =
-                RenderContextInternalAccess::GetSubmissionTracker(
-                    *m_renderContext))
-        {
-            (void)m_rayTracingSceneManager->PollCompletedBLASCompaction(
-                *tracker);
-        }
-    }
-
-    m_rayTracingSceneManager->SetBLASCacheEvictionFrameThreshold(
-        m_rayTracingBudgetSettings.blasCacheEvictionFrameThreshold);
-    m_rayTracingSceneManager->SetTrackedResourceBudget(
-        m_rayTracingBudgetSettings.enabled ? m_rayTracingBudgetSettings.maxTrackedResourceBytes : 0u);
-
-    RayTracingSceneOptions options;
-    RayTracingSceneBuildPlan plan = BuildRayTracingSceneBuildPlan(
-        m_renderScene,
-        m_coarseCandidateObjectIndices,
-        *m_renderResourceRegistry,
-        options);
-
-    m_rayTracingSceneManager->Prepare(plan);
-    m_rayTracingSceneStats = m_rayTracingSceneManager->GetStats();
+    const auto* shadowPass = FindCompositionPass<RayTracedShadowPass>();
+    const bool requested = ShouldPrepareRayTracingScene(
+        m_renderScene.GetSettings().pipelineRequest.recipe,
+        m_diffuseGIEnabled,
+        shadowPass != nullptr && shadowPass->IsRequestedEnabled(),
+        m_postProcessSettings.enableRayTracedReflections &&
+            FindCompositionPass<RayTracedReflectionPass>() != nullptr);
+    m_rayTracingFrameOwner->Prepare(
+        m_renderScene, m_renderResourceRegistry,
+        m_renderContext ? RenderContextInternalAccess::GetSubmissionTracker(
+                              *m_renderContext) : nullptr,
+        m_preparedSceneDraws->coarseCandidateObjectIndices,
+        requested, m_diffuseGIEnabled);
 }
 
 RayTracingSceneRecordInput SceneRenderer::AddRayTracingSceneBuildPass()
 {
-    RayTracingSceneRecordInput result;
-    result.required = m_hybridRayTracingFramePlan.has_value() &&
-        (m_hybridRayTracingFramePlan->GetShadowRoute() ==
-             HybridRayTracingShadowRoute::RayTraced ||
-         m_hybridRayTracingFramePlan->GetReflectionRoute() ==
-             HybridRayTracingReflectionRoute::RayTraced);
-    if (!m_renderGraph || !m_rayTracingSceneManager ||
-        !m_rayTracingSceneStats.prepared)
-    {
-        return result;
-    }
-
-    RHIBuffer* instanceBuffer = m_rayTracingSceneManager->GetInstanceBuffer();
-    RHIBuffer* tlasScratch = m_rayTracingSceneManager->GetTopLevelScratchBuffer();
-    RHIAccelerationStructureRef topLevelAS(
-        m_rayTracingSceneManager->GetTopLevelAS());
-    RHIBuffer* const topLevelASStorage =
-        topLevelAS ? topLevelAS->GetStorageBuffer() : nullptr;
-    const RayTracingTLASStructuralSignature& structuralSignature =
-        m_rayTracingSceneManager->GetPreparedTLASStructuralSignature();
-    if (!instanceBuffer || !tlasScratch || !topLevelAS ||
-        !topLevelASStorage ||
-        !HasFlag(topLevelASStorage->GetUsage(),
-                 RHIBufferUsage::AccelerationStructureStorage) ||
-        !topLevelASStorage->GetResourceInstanceId().IsValid() ||
-        m_rayTracingSceneStats.preparationGeneration == 0 ||
-        structuralSignature.hash == 0)
-    {
-        return result;
-    }
-
-    std::vector<RHIBuffer*> blasScratchBuffers;
-    m_rayTracingSceneManager->GatherPendingBuildScratchBuffers(blasScratchBuffers);
-
-    std::vector<RGBufferHandle> blasScratchHandles;
-    blasScratchHandles.reserve(blasScratchBuffers.size());
-    for (RHIBuffer* scratchBuffer : blasScratchBuffers)
-    {
-        if (!scratchBuffer)
-            continue;
-
-        RGBufferHandle scratchBufferHandle =
-            m_renderGraph->ImportBuffer(RHIBufferRef(scratchBuffer), RHIResourceState::Common);
-        m_renderGraph->SetExportState(scratchBufferHandle, RHIResourceState::Common);
-        blasScratchHandles.push_back(scratchBufferHandle);
-    }
-
-    struct RayTracingSceneBuildPassData
-    {
-        RayTracingSceneManager* manager = nullptr;
-        RayTracingSceneRecordingToken* recordingToken = nullptr;
-        RGBufferHandle instanceBuffer;
-        std::vector<RGBufferHandle> blasScratchBuffers;
-        RGBufferHandle tlasScratch;
-        RHIAccelerationStructureRef topLevelAS;
-        RHIResourceInstanceId topLevelASStorageId{};
-        RGBufferHandle topLevelASStorage;
-    };
-
-    RGBufferHandle instanceHandle =
-        m_renderGraph->ImportBuffer(RHIBufferRef(instanceBuffer), RHIResourceState::ShaderResource);
-    RGBufferHandle scratchHandle =
-        m_renderGraph->ImportBuffer(RHIBufferRef(tlasScratch), RHIResourceState::Common);
-    const RHIBufferAccessSnapshot topLevelASStorageAccess =
-        MakeRHIBufferAccessSnapshot(
-            RHIResourceState::AccelerationStructureRead,
-            RHIShaderStage::AllRayTracing);
-    RGBufferHandle topLevelASStorageHandle = m_renderGraph->ImportBuffer(
-        RHIBufferRef(topLevelASStorage),
-        topLevelASStorageAccess);
-    m_renderGraph->SetExportState(instanceHandle, RHIResourceState::ShaderResource);
-    m_renderGraph->SetExportState(scratchHandle, RHIResourceState::Common);
-    m_renderGraph->SetExportAccess(
-        topLevelASStorageHandle,
-        topLevelASStorageAccess.uniformAccess);
-
-    result.topLevelAS = topLevelAS;
-    result.storageResourceId = topLevelASStorage->GetResourceInstanceId();
-    result.topLevelASStorage = topLevelASStorageHandle;
-    result.preparationGeneration =
-        m_rayTracingSceneStats.preparationGeneration;
-    result.structuralHash = structuralSignature.hash;
-
-    m_renderGraph->AddPass<RayTracingSceneBuildPassData>(
-        "RayTracingSceneBuild",
-        RenderGraphPassType::RayTracing,
-        [this,
-         instanceHandle,
-         blasScratchHandles,
-         scratchHandle,
-         topLevelAS,
-         topLevelASStorageHandle,
-         topLevelASStorageId = result.storageResourceId](
-            RenderGraphBuilder& builder,
-            RayTracingSceneBuildPassData& data)
-        {
-            data.manager = m_rayTracingSceneManager.get();
-            data.recordingToken = &m_rayTracingSceneRecordingToken;
-            data.instanceBuffer = builder.Read(instanceHandle, RHIShaderStage::AllRayTracing);
-            data.blasScratchBuffers.clear();
-            data.blasScratchBuffers.reserve(blasScratchHandles.size());
-            for (RGBufferHandle handle : blasScratchHandles)
-            {
-                data.blasScratchBuffers.push_back(builder.Write(handle, RHIResourceState::UnorderedAccess));
-            }
-            data.tlasScratch = builder.Write(scratchHandle, RHIResourceState::UnorderedAccess);
-            data.topLevelAS = topLevelAS;
-            data.topLevelASStorageId = topLevelASStorageId;
-            data.topLevelASStorage = builder.Write(
-                topLevelASStorageHandle,
-                RHIResourceState::AccelerationStructureBuildWrite);
-        },
-        [](const RayTracingSceneBuildPassData& data,
-           RenderGraphPassContext& context)
-        {
-            if (data.manager == nullptr || data.recordingToken == nullptr ||
-                !data.topLevelAS || !data.topLevelASStorage.IsValid() ||
-                data.manager->GetTopLevelAS() != data.topLevelAS.Get() ||
-                data.topLevelAS->GetStorageBuffer() == nullptr ||
-                data.topLevelAS->GetStorageBuffer()->GetResourceInstanceId() !=
-                    data.topLevelASStorageId ||
-                context.GetBuffer(data.topLevelASStorage) !=
-                    data.topLevelAS->GetStorageBuffer() ||
-                !data.manager->RecordBuildCommands(
-                    context.Commands(),
-                    *data.recordingToken,
-                    RayTracingSceneRecordingFlags::EnableBLASCompaction))
-            {
-                context.MarkExecutionFailed(
-                    "RayTracingSceneBuild did not produce a submission-bound recording token");
-            }
-        });
-    return result;
+    const bool required = (m_diffuseGIEnabled &&
+                           !m_preparedSceneDraws->opaqueDrawItems.empty()) ||
+        (m_hybridRayTracingFramePlan &&
+         (m_hybridRayTracingFramePlan->GetShadowRoute() ==
+              HybridRayTracingShadowRoute::RayTraced ||
+          m_hybridRayTracingFramePlan->GetReflectionRoute() ==
+              HybridRayTracingReflectionRoute::RayTraced));
+    return m_rayTracingFrameOwner->AddBuildPass(m_renderGraph.get(), required);
 }
 
 void SceneRenderer::AddGPUDrivenCullingPass(
     const RenderPassRecordIdentity& recordIdentity)
 {
-    m_depthGPUCullingGraphHandles = {};
-    m_opaqueGPUCullingGraphHandles = {};
-    m_depthGPUCullingRecordedState.reset();
-    m_opaqueGPUCullingRecordedState.reset();
-    m_gpuDrivenTierExecutionTestProbe = {};
-    m_gpuSceneCullingCommandRecordingFailed = false;
-    m_gpuSceneRasterCommandRecordingFailed =
-        std::make_shared<std::atomic_bool>(false);
-
-    if (!m_renderGraph || !m_gpuDrivenCullingEnabled || !recordIdentity.IsValid())
-    {
-        return;
-    }
-    if (m_gpuDrivenFrameFailure)
-    {
-        return;
-    }
-    const RenderFrameExecutionPlan* const frozenPlan =
-        m_viewData.renderFrameExecutionPlan;
-    if (frozenPlan == nullptr)
-    {
-        MarkGPUDrivenFrameFailure(
-            GPUDrivenFrameFailureStage::TierConfirmationMissingTier1);
-        return;
-    }
-
-    struct GPUDrivenCullPassData
-    {
-        RGBufferHandle constants;
-        RGBufferHandle instances;
-        RGBufferHandle gpuSceneCandidates;
-        RGBufferHandle instanceIndices;
-        RGBufferHandle visibility;
-        RGBufferHandle visibleInstances;
-        RGBufferHandle indirectDraws;
-        RGBufferHandle drawCount;
-        std::array<RGBufferHandle, GPU_SCENE_RESIDENT_TABLE_COUNT> gpuSceneTables;
-        bool usesGPUScene = false;
-    };
-
-    GPUQueueDomain graphicsDomain = GPUQueueDomain::Graphics;
-    IRHIDevice* device = m_renderContext ? m_renderContext->GetDevice() : nullptr;
-    const RHIQueueTopology queueTopology = device
-        ? device->GetCapabilities().queueTopology
-        : RHIQueueTopology{};
-    TryGetGPUQueueDomain(
-        queueTopology,
-        RHICommandQueueType::Graphics,
-        graphicsDomain);
-    // SceneRenderer currently submits RenderGraph through Execute(graphicsCtx),
-    // so compute shader execution still belongs to the graphics physical domain.
-    const GPUQueueDomain computeExecutionDomain = graphicsDomain;
-    const Mat4 cullViewMatrix = m_viewData.viewMatrix;
-    const Mat4 cullProjectionMatrix = m_viewData.projectionMatrix;
-    SceneGPUDrivenCullingStats* const cullingStatsSink =
-        &m_gpuDrivenCullingStats;
-    bool* const gpuSceneCullingFailureSink =
-        &m_gpuSceneCullingCommandRecordingFailed;
-
-    const bool requestedGPUSceneTier =
-        frozenPlan->viewPolicy.selectedTier == GPUDrivenTier::GPUResidentScene;
-    const bool useGPUSceneTier = requestedGPUSceneTier &&
-        m_confirmedGPUDrivenTier == GPUDrivenTier::GPUResidentScene;
-    if (requestedGPUSceneTier && !useGPUSceneTier &&
-        m_confirmedGPUDrivenTier != GPUDrivenTier::IndirectGrouped)
-    {
-        MarkGPUDrivenFrameFailure(
-            GPUDrivenFrameFailureStage::TierConfirmationNoFallback);
-        return;
-    }
-    const auto laneIsPlanned = [frozenPlan](RenderPassKind pass)
-    {
-        for (const RenderPassExecutionPlan& passPlan : frozenPlan->passes)
-        {
-            if (passPlan.pass == pass)
-            {
-                return passPlan.gpuEligiblePackets.count != 0;
-            }
-        }
-        return false;
-    };
-    const bool depthLanePlanned = laneIsPlanned(RenderPassKind::Depth);
-    const bool opaqueLanePlanned = laneIsPlanned(RenderPassKind::Opaque);
-    struct GPUScenePassPreflight
-    {
-        GPUCulling* owner = nullptr;
-        std::shared_ptr<GPUCullingRecordedState> recordedState;
-        std::shared_ptr<const GPUSceneRasterBindingSnapshot> binding;
-        uint64 leaseVersion = 0;
-    };
-    std::optional<GPUSceneResidentGraphLease> gpuSceneLease;
-    const uint64 requiredResidentVersion =
-        frozenPlan->viewPolicy.requiredResidentVersion;
-    const auto canUseGPUSceneLease = [requiredResidentVersion](
-        const GPUCulling* owner, bool framePrepared)
-    {
-        return framePrepared && owner != nullptr &&
-               owner->GetInstanceCount() != 0 &&
-               owner->IsGPUSceneExecutionReady() &&
-               owner->HasCompleteGPUSceneCandidates(requiredResidentVersion);
-    };
-    GPUScenePassPreflight depthGPUScenePreflight;
-    GPUScenePassPreflight opaqueGPUScenePreflight;
-    if (useGPUSceneTier)
-    {
-        if (!m_gpuSceneUploader || !m_pipelineCache || !m_submissionBatch ||
-            requiredResidentVersion == 0 ||
-            (depthLanePlanned && !canUseGPUSceneLease(
-                m_depthGPUCulling.get(), m_depthGPUCullingFramePrepared)) ||
-            (opaqueLanePlanned && !canUseGPUSceneLease(
-                m_opaqueGPUCulling.get(), m_opaqueGPUCullingFramePrepared)))
-        {
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::TierConfirmationResidentNotReady);
-            return;
-        }
-        if (m_gpuDrivenGraphFailureInjection ==
-            GPUDrivenGraphFailureInjection::Acquire)
-        {
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::GPUSceneLeaseAcquire);
-            return;
-        }
-        ++m_gpuDrivenTierExecutionTestProbe.gpuSceneLeaseAcquireAttempts;
-        gpuSceneLease = m_gpuSceneUploader->AcquireCurrentGraphLease(
-            *m_renderGraph, m_submissionBatch.get(), requiredResidentVersion);
-        if (!gpuSceneLease)
-        {
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::GPUSceneLeaseAcquire);
-            return;
-        }
-        m_renderPolicyDiagnostics.gpuSceneLeaseVersion =
-            gpuSceneLease->version;
-        // Acquisition is the authoritative exact-version observation for
-        // this frame.  Do not retain either value across CompileRenderFramePlan.
-        m_renderPolicyDiagnostics.gpuSceneResidentVersion =
-            gpuSceneLease->version;
-        const GPUCullingRecordingIdentity cullingIdentity{
-            recordIdentity.graphIdentity,
-            recordIdentity.graphRecordingGeneration,
-            recordIdentity.frameSequence,
-            recordIdentity.viewOrdinal,
-            recordIdentity.recordEpoch};
-        GPUDrivenFrameFailureStage preflightFailureStage =
-            GPUDrivenFrameFailureStage::GPUSceneLeaseSeal;
-        const auto preflightGPUScenePass =
-            [this,
-             &gpuSceneLease,
-             &cullingIdentity,
-             &preflightFailureStage](GPUCulling* owner,
-                                      GPUScenePassPreflight& out)
-        {
-            if (owner == nullptr || !gpuSceneLease)
-            {
-                preflightFailureStage =
-                    GPUDrivenFrameFailureStage::GPUSceneLeaseAcquire;
-                return false;
-            }
-            if (m_gpuDrivenGraphFailureInjection ==
-                GPUDrivenGraphFailureInjection::Seal)
-            {
-                preflightFailureStage =
-                    GPUDrivenFrameFailureStage::GPUSceneLeaseSeal;
-                return false;
-            }
-            ++m_gpuDrivenTierExecutionTestProbe.gpuSceneSealAttempts;
-            owner->PublishGPUSceneQualificationRequiredLane(
-                GPUDrivenTier::GPUResidentScene);
-            std::shared_ptr<GPUCullingRecordedState> recordedState =
-                owner->SealForGPUSceneGraph(cullingIdentity, *gpuSceneLease);
-            if (!recordedState || !recordedState->IsValid())
-            {
-                preflightFailureStage =
-                    GPUDrivenFrameFailureStage::GPUSceneLeaseSeal;
-                return false;
-            }
-            const GPUSceneRasterResourceSnapshot rasterResources =
-                recordedState->GetGPUSceneRasterResourceSnapshot();
-            ObjectConstants objectConstants{};
-            objectConstants.world = Mat4Identity();
-            objectConstants.normalMatrix = Mat4Identity();
-            objectConstants.previousWorldViewProjection = Mat4Identity();
-            objectConstants.objectVelocityParams = Vec4(0.0f);
-            objectConstants.skinningParams = Vec4(0.0f);
-            GPUSceneRasterBindingSnapshot binding;
-            if (m_gpuDrivenGraphFailureInjection ==
-                    GPUDrivenGraphFailureInjection::Binding ||
-                !rasterResources.IsValid() ||
-                rasterResources.GetLeaseVersion() != gpuSceneLease->version ||
-                !m_pipelineCache->CreateGPUSceneRasterBindingSnapshot(
-                    rasterResources, objectConstants, binding) ||
-                !binding.IsReadyForBinding() ||
-                binding.leaseVersion != gpuSceneLease->version ||
-                binding.candidateBuffer.Get() != rasterResources.GetCandidates() ||
-                binding.primitiveBuffer.Get() != rasterResources.GetPrimitives() ||
-                binding.transformBuffer.Get() != rasterResources.GetTransforms())
-            {
-                preflightFailureStage =
-                    GPUDrivenFrameFailureStage::GPUSceneRasterBinding;
-                return false;
-            }
-            std::shared_ptr<const GPUSceneRasterBindingSnapshot> retainedBinding =
-                std::make_shared<GPUSceneRasterBindingSnapshot>(std::move(binding));
-            if (!retainedBinding->RetainSubmissionResources(*m_submissionBatch))
-            {
-                preflightFailureStage =
-                    GPUDrivenFrameFailureStage::GPUSceneRasterBinding;
-                return false;
-            }
-            out.owner = owner;
-            out.recordedState = std::move(recordedState);
-            out.binding = std::move(retainedBinding);
-            out.leaseVersion = gpuSceneLease->version;
-            return true;
-        };
-        if ((depthLanePlanned && !preflightGPUScenePass(
-                 m_depthGPUCulling.get(), depthGPUScenePreflight)) ||
-            (opaqueLanePlanned && !preflightGPUScenePass(
-                 m_opaqueGPUCulling.get(), opaqueGPUScenePreflight)))
-        {
-            RVX_VERIFY(m_gpuSceneUploader->CancelCurrentGraphLease(),
-                       "SceneRenderer: failed to cancel GPU-scene preflight lease");
-            MarkGPUDrivenFrameFailure(preflightFailureStage);
-            return;
-        }
-    }
-
-    const auto addPass =
-        [this,
-         graphicsDomain,
-         computeExecutionDomain,
-         cullViewMatrix,
-         cullProjectionMatrix,
-         cullingStatsSink,
-         gpuSceneCullingFailureSink,
-         recordIdentity,
-         &gpuSceneLease](
-            const char* name,
-            GPUCulling* owner,
-            bool framePrepared,
-            const GPUScenePassPreflight* gpuScenePreflight,
-            GPUCullingGraphHandles& outHandles,
-            std::shared_ptr<GPUCullingRecordedState>& outRecordedState,
-            bool& outGPUSceneRegistered) -> bool
-    {
-        outGPUSceneRegistered = false;
-        if (!framePrepared || owner == nullptr ||
-            owner->GetInstanceCount() == 0)
-        {
-            return false;
-        }
-
-        const bool usesGPUScene = gpuScenePreflight != nullptr;
-        if (owner == m_depthGPUCulling.get())
-        {
-            m_gpuDrivenTierExecutionTestProbe.depthActualTier = usesGPUScene
-                ? GPUDrivenTier::GPUResidentScene
-                : GPUDrivenTier::IndirectGrouped;
-            m_gpuDrivenTierExecutionTestProbe.depthGPUSceneLeaseVersion =
-                usesGPUScene ? gpuScenePreflight->leaseVersion : 0;
-        }
-        else if (owner == m_opaqueGPUCulling.get())
-        {
-            m_gpuDrivenTierExecutionTestProbe.opaqueActualTier = usesGPUScene
-                ? GPUDrivenTier::GPUResidentScene
-                : GPUDrivenTier::IndirectGrouped;
-            m_gpuDrivenTierExecutionTestProbe.opaqueGPUSceneLeaseVersion =
-                usesGPUScene ? gpuScenePreflight->leaseVersion : 0;
-        }
-        std::shared_ptr<GPUCullingRecordedState> recordedState;
-        std::shared_ptr<const GPUSceneRasterBindingSnapshot> gpuSceneBinding;
-        uint64 gpuSceneLeaseVersion = 0;
-        if (usesGPUScene)
-        {
-            if (!gpuSceneLease || gpuScenePreflight->owner != owner ||
-                !gpuScenePreflight->recordedState ||
-                !gpuScenePreflight->binding)
-            {
-                MarkGPUDrivenFrameFailure(
-                    GPUDrivenFrameFailureStage::GPUSceneLeaseSeal);
-                return false;
-            }
-            recordedState = gpuScenePreflight->recordedState;
-            gpuSceneBinding = gpuScenePreflight->binding;
-            gpuSceneLeaseVersion = gpuScenePreflight->leaseVersion;
-        }
-        else
-        {
-            const GPUCullingRecordingIdentity cullingIdentity{
-                recordIdentity.graphIdentity,
-                recordIdentity.graphRecordingGeneration,
-                recordIdentity.frameSequence,
-                recordIdentity.viewOrdinal,
-                recordIdentity.recordEpoch};
-            ++m_gpuDrivenTierExecutionTestProbe.tierOneSealAttempts;
-            owner->PublishGPUSceneQualificationRequiredLane(
-                GPUDrivenTier::IndirectGrouped);
-            recordedState = owner->SealForGraph(cullingIdentity);
-        }
-        if (!recordedState || !recordedState->IsValid())
-        {
-            RVX_RENDER_WARN("SceneRenderer: failed to seal {} GPU culling inputs", name);
-            MarkGPUDrivenFrameFailure(
-                usesGPUScene
-                    ? GPUDrivenFrameFailureStage::GPUSceneLeaseSeal
-                    : GPUDrivenFrameFailureStage::Tier1Seal);
-            return false;
-        }
-
-        const GPUCulling& recordedCulling = recordedState->GetCulling();
-        if (!usesGPUScene &&
-            recordedCulling.GetExecutionDecision().mode !=
-                GPUCullingExecutionMode::GpuCompute)
-        {
-            // Graph records a slim GPU-only seal. A normal Tier 1 CPU
-            // fallback would need the deliberately unsealed dense payload,
-            // so reject the lane before any graph mutation instead.
-            RVX_RENDER_WARN(
-                "SceneRenderer: {} GPU culling lost compute execution before graph registration",
-                name);
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::Tier1Seal);
-            return false;
-        }
-
-        RHIBuffer* constantsBuffer = recordedCulling.GetCullingConstantsBuffer();
-        RHIBuffer* instanceBuffer = usesGPUScene
-            ? nullptr
-            : recordedCulling.GetInstanceBuffer();
-        RHIBuffer* gpuSceneCandidateBuffer = usesGPUScene
-            ? recordedCulling.GetGPUSceneCandidateBuffer()
-            : nullptr;
-        RHIBuffer* instanceIndexBuffer = recordedCulling.GetInstanceIndexBuffer();
-        RHIBuffer* visibilityBuffer = recordedCulling.GetVisibilityBuffer();
-        RHIBuffer* visibleInstanceBuffer = recordedCulling.GetVisibleInstanceBuffer();
-        RHIBuffer* indirectDrawBuffer = recordedCulling.GetIndirectBuffer();
-        RHIBuffer* drawCountBuffer = recordedCulling.GetDrawCountBuffer();
-        if (!constantsBuffer || !instanceIndexBuffer ||
-            !visibilityBuffer || !visibleInstanceBuffer ||
-            !indirectDrawBuffer || !drawCountBuffer ||
-            (!usesGPUScene && !instanceBuffer) ||
-            (usesGPUScene && !gpuSceneCandidateBuffer))
-        {
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::PassRegistration);
-            return false;
-        }
-
-        const GPUCullingAccessSnapshots& accessSnapshots =
-            recordedState->GetAccessSnapshots();
-        GPUDrivenCullPassData handles;
-        handles.constants = m_renderGraph->ImportBuffer(
-            RHIBufferRef(constantsBuffer), accessSnapshots.constants);
-        if (usesGPUScene)
-        {
-            handles.gpuSceneCandidates = m_renderGraph->ImportBuffer(
-                RHIBufferRef(gpuSceneCandidateBuffer), accessSnapshots.gpuSceneCandidates);
-            handles.gpuSceneTables = gpuSceneLease->handles;
-            handles.usesGPUScene = true;
-        }
-        else
-        {
-            handles.instances = m_renderGraph->ImportBuffer(
-                RHIBufferRef(instanceBuffer), accessSnapshots.instances);
-        }
-        handles.instanceIndices = m_renderGraph->ImportBuffer(
-            RHIBufferRef(instanceIndexBuffer), accessSnapshots.instanceIndices);
-        handles.visibility = m_renderGraph->ImportBuffer(
-            RHIBufferRef(visibilityBuffer), accessSnapshots.visibility);
-        handles.visibleInstances = m_renderGraph->ImportBuffer(
-            RHIBufferRef(visibleInstanceBuffer), accessSnapshots.visibleInstances);
-        handles.indirectDraws = m_renderGraph->ImportBuffer(
-            RHIBufferRef(indirectDrawBuffer), accessSnapshots.indirectDraws);
-        handles.drawCount = m_renderGraph->ImportBuffer(
-            RHIBufferRef(drawCountBuffer), accessSnapshots.drawCount);
-
-        m_renderGraph->SetExportAccess(
-            handles.constants,
-            MakeRHIAccessSnapshot(RHIResourceState::ConstantBuffer,
-                                  RHIShaderStage::Compute,
-                                  computeExecutionDomain));
-        if (!usesGPUScene)
-        {
-            m_renderGraph->SetExportAccess(
-                handles.instances,
-                MakeRHIAccessSnapshot(RHIResourceState::ShaderResource,
-                                      RHIShaderStage::AllGraphics,
-                                      graphicsDomain));
-        }
-        if (usesGPUScene)
-        {
-            m_renderGraph->SetExportAccess(
-                handles.gpuSceneCandidates,
-                MakeRHIAccessSnapshot(RHIResourceState::ShaderResource,
-                                      RHIShaderStage::Vertex,
-                                      graphicsDomain));
-        }
-        m_renderGraph->SetExportAccess(
-            handles.instanceIndices,
-            MakeRHIAccessSnapshot(RHIResourceState::ShaderResource,
-                                  RHIShaderStage::Compute,
-                                  computeExecutionDomain));
-        m_renderGraph->SetExportAccess(
-            handles.visibility,
-            MakeRHIAccessSnapshot(RHIResourceState::UnorderedAccess,
-                                  RHIShaderStage::Compute,
-                                  computeExecutionDomain));
-        m_renderGraph->SetExportAccess(
-            handles.visibleInstances,
-            MakeRHIAccessSnapshot(RHIResourceState::VertexBuffer,
-                                  RHIShaderStage::Vertex,
-                                  graphicsDomain));
-        m_renderGraph->SetExportAccess(
-            handles.indirectDraws,
-            MakeRHIAccessSnapshot(RHIResourceState::IndirectArgument,
-                                  RHIShaderStage::None,
-                                  graphicsDomain));
-        m_renderGraph->SetExportAccess(
-            handles.drawCount,
-            MakeRHIAccessSnapshot(RHIResourceState::IndirectArgument,
-                                  RHIShaderStage::None,
-                                  graphicsDomain));
-        outHandles = {};
-        outHandles.constants = handles.constants;
-        outHandles.instances = handles.instances;
-        outHandles.gpuSceneCandidates = handles.gpuSceneCandidates;
-        if (usesGPUScene)
-        {
-            constexpr uint32 primitiveTableIndex =
-                static_cast<uint32>(GPUSceneResidentTable::Primitives);
-            constexpr uint32 transformTableIndex =
-                static_cast<uint32>(GPUSceneResidentTable::Transforms);
-            outHandles.gpuScenePrimitives = handles.gpuSceneTables[primitiveTableIndex];
-            outHandles.gpuSceneTransforms = handles.gpuSceneTables[transformTableIndex];
-            outHandles.gpuSceneRasterBinding = std::move(gpuSceneBinding);
-            outHandles.gpuSceneLeaseVersion = gpuSceneLeaseVersion;
-            outHandles.gpuSceneRasterEnabled = true;
-        }
-        outHandles.instanceIndices = handles.instanceIndices;
-        outHandles.visibility = handles.visibility;
-        outHandles.visibleInstances = handles.visibleInstances;
-        outHandles.indirectDraws = handles.indirectDraws;
-        outHandles.drawCount = handles.drawCount;
-        outRecordedState = recordedState;
-        outGPUSceneRegistered = usesGPUScene;
-
-        if (usesGPUScene &&
-            m_gpuDrivenGraphFailureInjection ==
-                GPUDrivenGraphFailureInjection::PassRegistration)
-        {
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::PassRegistration);
-            return false;
-        }
-        ++m_gpuDrivenTierExecutionTestProbe.graphPassRegistrationAttempts;
-        m_renderGraph->AddPass<GPUDrivenCullPassData>(
-            name,
-            RenderGraphPassType::Compute,
-            [handles, computeExecutionDomain](RenderGraphBuilder& builder,
-                                               GPUDrivenCullPassData& data)
-            {
-                data = handles;
-                data.constants = builder.Read(
-                    data.constants,
-                    MakeRHIAccessSnapshot(RHIResourceState::ConstantBuffer,
-                                          RHIShaderStage::Compute,
-                                          computeExecutionDomain));
-                if (data.usesGPUScene)
-                {
-                    data.gpuSceneCandidates = builder.Read(
-                        data.gpuSceneCandidates,
-                        MakeRHIAccessSnapshot(RHIResourceState::ShaderResource,
-                                              RHIShaderStage::Compute,
-                                              computeExecutionDomain));
-                    for (uint32 tableIndex = 0;
-                         tableIndex < GPU_SCENE_RESIDENT_TABLE_COUNT;
-                         ++tableIndex)
-                    {
-                        data.gpuSceneTables[tableIndex] = builder.Read(
-                            data.gpuSceneTables[tableIndex],
-                            MakeRHIAccessSnapshot(
-                                RHIResourceState::ShaderResource,
-                                RHIShaderStage::Compute,
-                                computeExecutionDomain));
-                    }
-                }
-                else
-                {
-                    data.instances = builder.Read(
-                        data.instances,
-                        MakeRHIAccessSnapshot(RHIResourceState::ShaderResource,
-                                              RHIShaderStage::Compute,
-                                              computeExecutionDomain));
-                }
-                data.instanceIndices = builder.Read(
-                    data.instanceIndices,
-                    MakeRHIAccessSnapshot(RHIResourceState::ShaderResource,
-                                          RHIShaderStage::Compute,
-                                          computeExecutionDomain));
-                const RHIAccessSnapshot unorderedAccess = MakeRHIAccessSnapshot(
-                    RHIResourceState::UnorderedAccess,
-                    RHIShaderStage::Compute,
-                    computeExecutionDomain);
-                data.visibility = builder.Write(data.visibility, unorderedAccess);
-                data.visibleInstances = builder.Write(
-                    data.visibleInstances, unorderedAccess);
-                data.indirectDraws = builder.Write(data.indirectDraws, unorderedAccess);
-                data.drawCount = builder.Write(data.drawCount, unorderedAccess);
-            },
-            [recordedState,
-             cullViewMatrix,
-             cullProjectionMatrix,
-             cullingStatsSink,
-             gpuSceneCullingFailureSink,
-             name,
-             usesGPUScene](const GPUDrivenCullPassData&, RHICommandContext& ctx)
-            {
-                if (usesGPUScene)
-                {
-                    if (!recordedState->CullGPUScene(
-                            ctx, cullViewMatrix, cullProjectionMatrix))
-                    {
-                        *gpuSceneCullingFailureSink = true;
-                        RVX_RENDER_ERROR(
-                            "SceneRenderer: {} GPU-scene culling command recording failed",
-                            name);
-                    }
-                }
-                else
-                {
-                    recordedState->Cull(ctx, cullViewMatrix, cullProjectionMatrix);
-                }
-                cullingStatsSink->graphPassRecorded = true;
-                cullingStatsSink->executionDecisionAvailable = true;
-                cullingStatsSink->executionDecision =
-                    recordedState->GetCulling().GetExecutionDecision();
-                cullingStatsSink->gpuExecutionRecorded =
-                    cullingStatsSink->gpuExecutionRecorded ||
-                    recordedState->GetCulling().WasGpuExecutionUsedLastCull();
-                cullingStatsSink->fallbackUsed =
-                    cullingStatsSink->fallbackUsed ||
-                    recordedState->GetCulling().WasCpuFallbackUsedLastCull();
-            });
-        return true;
-    };
-
-    bool depthGPUSceneRegistered = false;
-    const bool depthAdded = addPass("GPUDrivenDepthCull",
-                                    m_depthGPUCulling.get(),
-                                    m_depthGPUCullingFramePrepared,
-                                    useGPUSceneTier && depthLanePlanned
-                                        ? &depthGPUScenePreflight
-                                        : nullptr,
-                                    m_depthGPUCullingGraphHandles,
-                                    m_depthGPUCullingRecordedState,
-                                    depthGPUSceneRegistered);
-    bool opaqueGPUSceneRegistered = false;
-    const bool opaqueAdded = addPass("GPUDrivenOpaqueCull",
-                                     m_opaqueGPUCulling.get(),
-                                     m_opaqueGPUCullingFramePrepared,
-                                     useGPUSceneTier && opaqueLanePlanned
-                                         ? &opaqueGPUScenePreflight
-                                         : nullptr,
-                                     m_opaqueGPUCullingGraphHandles,
-                                     m_opaqueGPUCullingRecordedState,
-                                     opaqueGPUSceneRegistered);
-    if ((depthLanePlanned && !depthAdded) ||
-        (opaqueLanePlanned && !opaqueAdded))
-    {
-        if (gpuSceneLease && !depthAdded && !opaqueAdded &&
-            m_gpuSceneUploader)
-        {
-            RVX_VERIFY(m_gpuSceneUploader->CancelCurrentGraphLease(),
-                       "SceneRenderer: failed to cancel GPU-scene lease after pass registration failure");
-        }
-        MarkGPUDrivenFrameFailure(
-            GPUDrivenFrameFailureStage::PassRegistration);
-        return;
-    }
-    m_gpuDrivenCullingStats.graphPassAdded = depthAdded || opaqueAdded;
-    m_gpuDrivenCullingStats.gpuCullingGraphPassCount =
-        (depthAdded ? 1u : 0u) + (opaqueAdded ? 1u : 0u);
+    m_gpuDrivenFrameOwner->AddGPUDrivenCullingPass(
+        recordIdentity, m_renderGraph.get(), m_gpuSceneUploader.get(), m_pipelineCache.get(),
+        m_submissionBatch.get(), m_renderContext, m_viewData, m_gpuDrivenCullingEnabled,
+        m_renderPolicyDiagnostics);
 }
 
 void SceneRenderer::CommitGPUDrivenAccessSnapshots()
 {
-    if (!m_renderGraph)
-    {
-        return;
-    }
-    const auto commit = [this](GPUCulling* owner,
-                               const std::shared_ptr<GPUCullingRecordedState>& recordedState,
-                               const GPUCullingGraphHandles& handles)
-    {
-        if (!recordedState || !handles.IsValid())
-        {
-            return;
-        }
-        GPUCullingAccessSnapshots snapshots;
-        snapshots.constants = m_renderGraph->GetRealizedAccess(handles.constants);
-        snapshots.instances = handles.instances.IsValid()
-            ? m_renderGraph->GetRealizedAccess(handles.instances)
-            : recordedState->GetAccessSnapshots().instances;
-        snapshots.gpuSceneCandidates = handles.gpuSceneCandidates.IsValid()
-            ? m_renderGraph->GetRealizedAccess(handles.gpuSceneCandidates)
-            : recordedState->GetAccessSnapshots().gpuSceneCandidates;
-        snapshots.instanceIndices = m_renderGraph->GetRealizedAccess(handles.instanceIndices);
-        snapshots.visibility = m_renderGraph->GetRealizedAccess(handles.visibility);
-        snapshots.visibleInstances = m_renderGraph->GetRealizedAccess(handles.visibleInstances);
-        snapshots.indirectDraws = m_renderGraph->GetRealizedAccess(handles.indirectDraws);
-        snapshots.drawCount = m_renderGraph->GetRealizedAccess(handles.drawCount);
-        recordedState->CommitAccessSnapshots(snapshots);
-        if (owner == nullptr ||
-            !owner->CommitFrameSlotAccessSnapshots(
-                recordedState->GetSourceFrameSlot(), snapshots))
-        {
-            RVX_RENDER_ERROR(
-                "SceneRenderer: failed to publish GPU-culling access to source frame slot {}",
-                recordedState->GetSourceFrameSlot());
-            MarkGPUDrivenFrameFailure(
-                GPUDrivenFrameFailureStage::AccessSnapshotCommit);
-        }
-    };
-    commit(m_depthGPUCulling.get(),
-           m_depthGPUCullingRecordedState,
-           m_depthGPUCullingGraphHandles);
-    commit(m_opaqueGPUCulling.get(),
-           m_opaqueGPUCullingRecordedState,
-           m_opaqueGPUCullingGraphHandles);
+    m_gpuDrivenFrameOwner->CommitGPUDrivenAccessSnapshots(
+        m_renderGraph.get(), m_renderPolicyDiagnostics);
 }
 
 namespace
@@ -11591,17 +7390,65 @@ void SceneRenderer::UpdateEnvironmentIBLBindingDiagnostics(
 
 void SceneRenderer::BuildRenderGraph()
 {
+    std::optional<ScopedRenderSetupMeasurement> section;
+    section.emplace("Setup.Environment");
     // Freeze first-use queue ownership and compilation policy together.
-    m_recordedGraphQueuePolicy = m_qualityPerformanceSession.RequiresExactGraphicsFrame()
+    const IRHIDevice* const renderDevice =
+        m_renderContext ? m_renderContext->GetDevice() : nullptr;
+    const RayTracingSceneManager* const rayTracingScene =
+        m_rayTracingFrameOwner->GetManager();
+    // A multi-queue plan records all contexts before queue submission. A
+    // fresh Vulkan TLAS must be built in the trace's recording context until
+    // its exact storage has a prior accepted submission.
+    const bool freshVulkanTLAS =
+        renderDevice != nullptr &&
+        renderDevice->GetBackendType() == RHIBackendType::Vulkan &&
+        rayTracingScene != nullptr && rayTracingScene->GetStats().prepared &&
+        !rayTracingScene->HasSubmittedCurrentTopLevelAS();
+    // Begin single-queue diagnostics before even the first resource upload.
+    // Changing queues at the capture tick would strand previous frame inputs
+    // on Compute without a matching ownership release.
+    m_recordedGraphQueuePolicy = (m_graphicsOnlyForPassDiagnostics ||
+                                  m_qualityPerformanceSession.RequiresExactGraphicsFrame() ||
+                                  freshVulkanTLAS)
         ? RGQueuePolicy::GraphicsOnly : RGQueuePolicy::PreferMultiQueue;
     m_featureCompositionFailureReason.clear();
-    if (!m_lightingFramePlan || !m_lightingFramePlan->IsValid())
+    if (!m_lightingFrameOwner->GetLightingPlan() || !m_lightingFrameOwner->GetLightingPlan()->IsValid())
     {
         m_featureCompositionFailureReason =
             m_lightingFramePlanFailureReason.empty()
                 ? "Renderer has no valid LightingFramePlan for this frame/view"
                 : m_lightingFramePlanFailureReason;
         return;
+    }
+    // Policy and draw data are finalized before entering the graph. While
+    // the owner realizes the view targets and lighting, copy only CPU values.
+    // The task joins before the graph can execute, even on an early return.
+    std::future<FrameRasterCopyCache::Staged> rasterCopies;
+    const auto* const execution = m_viewData.renderFrameExecutionPlan;
+    const auto* const batches = m_viewData.instanceBatchPlans;
+    const auto* const prepared = m_preparedSceneDraws.get();
+    if (!m_gpuDrivenCullingEnabled && prepared && execution &&
+        execution == &m_renderPolicyDiagnostics.selectedPlan &&
+        CanOverlapDirectPreparation(*prepared, *execution) &&
+        execution->packetReferences.size() >= 4096 && batches &&
+        m_viewData.renderDrawPlan == &prepared->drawPlan &&
+        m_viewData.renderVisibility == &prepared->visibility)
+    {
+        try
+        {
+            if (!m_rasterCopyCache)
+                m_rasterCopyCache = std::make_shared<FrameRasterCopyCache>();
+            rasterCopies = std::async(std::launch::async | std::launch::deferred,
+                [execution, batches, draws = m_preparedSceneDraws, cache = m_rasterCopyCache]
+                {
+                    return cache->Prepare(*execution, *batches, *draws);
+                });
+        }
+        catch (const std::system_error&)
+        {
+            // Fall back to the synchronous snapshot factory.
+        }
     }
     // RenderContext's logical frame slot may advance independently from the
     // physical RHI device slot used by the Direct resident streams. Freeze the
@@ -11618,6 +7465,7 @@ void SceneRenderer::BuildRenderGraph()
     m_viewData.environmentIrradianceTexture = {};
     m_viewData.environmentPrefilteredTexture = {};
     m_viewData.environmentBRDFLUTTexture = {};
+    m_viewData.localIrradianceTexture = {};
     m_viewData.exposureState = {};
     m_viewData.exposureStateSchemaVersion = 0;
     m_viewData.exposureStateStride = 0;
@@ -11748,6 +7596,7 @@ void SceneRenderer::BuildRenderGraph()
     EnvironmentIBLFrameBindingResult environmentBinding;
     if (m_pipelineCache)
     {
+        const ScopedRenderSetupMeasurement measure("UpdateEnvironmentIBLFrameResources");
         environmentBinding =
             m_pipelineCache->UpdateEnvironmentIBLFrameResources(
                 environmentFrameResources);
@@ -11772,6 +7621,37 @@ void SceneRenderer::BuildRenderGraph()
         environmentBinding.textureIBLSamplingEnabled,
         std::move(environmentFallbackReason));
 
+    if (m_environmentIBLStats.localIrradianceRequested)
+    {
+        const auto handle = m_renderScene.GetEnvironment().localIrradianceTexture;
+        const auto* resource = m_renderResourceRegistry && handle.IsValid()
+            ? m_renderResourceRegistry->ResolveTexture(handle) : nullptr;
+        if (!m_viewData.textureIBLEnabled || !resource || !resource->texture ||
+            !m_renderResourceRegistry->IsGPUReadyExact(handle))
+        {
+            m_featureCompositionFailureReason = !m_viewData.textureIBLEnabled
+                ? "Local irradiance has no active environment binding"
+                : "Local irradiance texture is unavailable for this resource generation";
+            return;
+        }
+        if (!RetainRenderSubmissionResource(m_submissionBatch.get(), Ref<RefCounted>(resource->texture)))
+        {
+            m_featureCompositionFailureReason = "Local irradiance texture could not be retained through submission";
+            return;
+        }
+        const auto probe = m_renderGraph->ImportTexture(resource->texture, resource->accessSnapshot);
+        if (!probe.IsValid())
+        {
+            m_featureCompositionFailureReason = "Local irradiance atlas import failed";
+            return;
+        }
+        m_frameExternalTextureAccesses.push_back({handle, probe});
+        m_renderGraph->SetExportState(probe, RHIResourceState::ShaderResource);
+        m_viewData.localIrradianceTexture = probe;
+        m_environmentIBLStats.localIrradianceReady = true;
+    }
+
+    section.emplace("Setup.SceneUploads");
     // Record pending GPUScene row uploads before execution passes import the
     // exact resident version. Publication itself does not select a render tier.
     if (m_gpuSceneUploader)
@@ -11780,6 +7660,7 @@ void SceneRenderer::BuildRenderGraph()
             *m_renderGraph, m_submissionBatch.get(), m_recordedGraphQueuePolicy);
     }
 
+    section.emplace("Setup.FrameTargets");
     RGTextureHandle backBufferTarget;
     RGTextureHandle sceneColorTarget;
 
@@ -11919,6 +7800,7 @@ void SceneRenderer::BuildRenderGraph()
         }
     }
 
+    section.emplace("Setup.VelocityTarget");
     const bool velocityTargetRequested =
         (FindCompositionPass<CameraVelocityPass>() && FindCompositionPass<CameraVelocityPass>()->IsEnabled()) ||
         (FindCompositionPass<ObjectVelocityPass>() && FindCompositionPass<ObjectVelocityPass>()->IsEnabled());
@@ -11959,6 +7841,7 @@ void SceneRenderer::BuildRenderGraph()
     // required presentation transform for that color domain, not an optional
     // visual effect. The typed PostProcessPipeline feature owns the single
     // HDR-to-presentation graph boundary for every presentable recipe.
+    section.emplace("Setup.PostProcessPolicy");
     PostProcessSettings effectivePostProcessSettings = m_postProcessSettings;
     effectivePostProcessSettings.toneMappingOutputColorSpace =
         ResolveToneMappingOutputColorSpace(backBufferFormat);
@@ -11991,7 +7874,7 @@ void SceneRenderer::BuildRenderGraph()
         ? FindCompositionPass<TransparentPass>()->GetStatus()
         : RenderPassStatus{};
     const bool transparentSnapshotMayExecute =
-        !m_transparentDrawItems.empty() &&
+        !m_preparedSceneDraws->transparentDrawItems.empty() &&
         transparentPassStatus.requestedEnabled &&
         transparentPassStatus.supported && transparentPassStatus.enabled;
     const ParticleVfxRequirements particleVfxRequirements =
@@ -12020,6 +7903,7 @@ void SceneRenderer::BuildRenderGraph()
     // records work. A configuration/history discontinuity deliberately picks
     // the finite bootstrap buffer; it never mutates committed history until a
     // matching candidate crosses Present later in this frame lifecycle.
+    section.emplace("Setup.Exposure");
     ExposureFrameInput exposureFrameInput;
     if (GetPostProcessStack() == nullptr || m_pipelineCache == nullptr ||
         !m_activeViewHistoryCandidate.has_value() ||
@@ -12035,13 +7919,16 @@ void SceneRenderer::BuildRenderGraph()
             *m_activeViewHistoryCandidate,
             m_activeViewHistoryAvailability->available,
             m_activeViewHistoryAvailability->resetReasons);
-    if (!exposureFrameInput.IsValid() ||
-        !m_pipelineCache->UpdateFrameExposureStateBuffer(
-            exposureFrameInput.stateBuffer.Get()))
     {
-        m_featureCompositionFailureReason =
-            "Physical exposure state could not be prepared for HDR producers";
-        return;
+        const ScopedRenderSetupMeasurement measure("UpdateFrameExposureStateBuffer");
+        if (!exposureFrameInput.IsValid() ||
+            !m_pipelineCache->UpdateFrameExposureStateBuffer(
+                exposureFrameInput.stateBuffer.Get()))
+        {
+            m_featureCompositionFailureReason =
+                "Physical exposure state could not be prepared for HDR producers";
+            return;
+        }
     }
     const ExposureTemporalHistoryDecision effectiveTemporalHistory =
         ResolveExposureTemporalHistory(
@@ -12080,6 +7967,7 @@ void SceneRenderer::BuildRenderGraph()
         exposureFrameInput.configurationHash;
     m_viewData.exposureStateContentHash = exposureFrameInput.contentHash;
 
+    section.emplace("Setup.ColorTargets");
     m_postProcessStats.requestedSceneColorFormat = m_sceneColorFormatPolicy.requestedSceneColorFormat;
     m_postProcessStats.actualSceneColorFormat = m_sceneColorFormatPolicy.actualSceneColorFormat;
     m_postProcessStats.backBufferFormat = m_sceneColorFormatPolicy.backBufferFormat;
@@ -12201,10 +8089,10 @@ void SceneRenderer::BuildRenderGraph()
             hybridBackend == RHIBackendType::DX12 ||
             hybridBackend == RHIBackendType::Vulkan;
         const bool sceneInputsReady =
-            m_rayTracingSceneManager != nullptr &&
-            m_rayTracingSceneStats.prepared &&
-            m_rayTracingSceneManager->GetTopLevelAS() != nullptr &&
-            m_rayTracingSceneManager->GetInstanceBuffer() != nullptr;
+            m_rayTracingFrameOwner->GetManager() != nullptr &&
+            m_rayTracingFrameOwner->GetStats().prepared &&
+            m_rayTracingFrameOwner->GetManager()->GetTopLevelAS() != nullptr &&
+            m_rayTracingFrameOwner->GetManager()->GetInstanceBuffer() != nullptr;
         const bool shadowPipelineReady = m_pipelineCache != nullptr &&
             m_pipelineCache->GetRayTracedShadowPipeline() != nullptr &&
             m_pipelineCache->GetRayTracedShadowShaderTable() != nullptr &&
@@ -12236,10 +8124,10 @@ void SceneRenderer::BuildRenderGraph()
         request.profileHash = ComputeRenderPipelineProfileHash(
             request.recipe, request.quality);
         request.rayTracingScenePreparationGeneration =
-            m_rayTracingSceneStats.preparationGeneration;
+            m_rayTracingFrameOwner->GetStats().preparationGeneration;
         request.rayTracingSceneStructuralHash =
-            m_rayTracingSceneManager != nullptr
-                ? m_rayTracingSceneManager
+            m_rayTracingFrameOwner->GetManager() != nullptr
+                ? m_rayTracingFrameOwner->GetManager()
                       ->GetPreparedTLASStructuralSignature().hash
                 : 0;
         request.reflectionHistoryReset =
@@ -12273,7 +8161,7 @@ void SceneRenderer::BuildRenderGraph()
         request.shadow.implementationSupported = productionHybridBackend;
         request.shadow.pipelineReady = shadowPipelineReady;
         request.shadow.inputsReady = sceneInputsReady &&
-            m_lightingFramePlan->GetPrimaryDirectionalLight() != nullptr;
+            m_lightingFrameOwner->GetLightingPlan()->GetPrimaryDirectionalLight() != nullptr;
         request.shadow.dispatchReady = request.shadow.requested &&
             request.shadow.pipelineReady && request.shadow.inputsReady;
         request.reflection.requested =
@@ -12299,16 +8187,16 @@ void SceneRenderer::BuildRenderGraph()
             request.reflection.pipelineReady && request.reflection.inputsReady;
         request.rasterCSMReady = FindCompositionPass<ShadowPass>() != nullptr &&
             FindCompositionPass<ShadowPass>()->IsEnabled() &&
-            m_lightingFramePlan->GetCSMRequest().inputsReady;
+            m_lightingFrameOwner->GetLightingPlan()->GetCSMRequest().inputsReady;
         request.screenSpaceReflectionReady =
-            m_reflectionFramePlan != nullptr &&
-            m_reflectionFramePlan->GetSSRIdentity().inputsReady;
+            m_reflectionFrameOwner->GetPlan() != nullptr &&
+            m_reflectionFrameOwner->GetPlan()->GetSSRIdentity().inputsReady;
         request.reflectionProbeReady =
-            m_reflectionFramePlan != nullptr &&
-            !m_reflectionFramePlan->GetSelectedProbes().empty();
+            m_reflectionFrameOwner->GetPlan() != nullptr &&
+            !m_reflectionFrameOwner->GetPlan()->GetSelectedProbes().empty();
         request.imageBasedLightingReady =
-            m_reflectionFramePlan != nullptr &&
-            m_reflectionFramePlan->GetIBLIdentity()
+            m_reflectionFrameOwner->GetPlan() != nullptr &&
+            m_reflectionFrameOwner->GetPlan()->GetIBLIdentity()
                     .lightingPlanIdentityHash != 0;
 
         HybridRayTracingFramePlan hybridPlan =
@@ -12322,93 +8210,28 @@ void SceneRenderer::BuildRenderGraph()
         m_hybridRayTracingFramePlan = std::move(hybridPlan);
     }
 
+    section.emplace("Setup.Lighting");
     RayTracingSceneRecordInput rayTracingSceneRecordInput =
         AddRayTracingSceneBuildPass();
 
-    auto lightingResources =
-        std::make_shared<RenderLightingFrameResourceSnapshot>();
-    lightingResources->lightingPlanIdentity =
-        m_lightingFramePlan->GetIdentityHash();
-    FrameLightResources mutableLightResources;
-    if (m_lightManager)
+    if (!m_lightingFramePlanFailureReason.empty())
     {
-        mutableLightResources.lightConstantsBuffer =
-            m_lightManager->GetLightConstantsBuffer();
-        mutableLightResources.pointLightsBuffer =
-            m_lightManager->GetPointLightsBuffer();
-        mutableLightResources.spotLightsBuffer =
-            m_lightManager->GetSpotLightsBuffer();
+        m_featureCompositionFailureReason = m_lightingFramePlanFailureReason;
+        return;
     }
-    if (m_clusteredLighting && m_clusteredLighting->IsInitialized())
+    auto lightingResources = m_lightingFrameOwner->FreezeLighting(
+        {m_lightManager.get(), m_clusteredLighting.get(), m_pipelineCache.get()},
+        *m_renderGraph, m_viewData, {irradianceView, prefilteredView, brdfLUTView},
+        m_featureCompositionFailureReason);
+    if (!lightingResources)
     {
-        mutableLightResources.clusterConstantsBuffer =
-            m_clusteredLighting->GetClusterConstantsBuffer();
-        mutableLightResources.clusterBuffer =
-            m_clusteredLighting->GetClusterBuffer();
-        mutableLightResources.clusterLightIndexBuffer =
-            m_clusteredLighting->GetLightIndexBuffer();
-    }
-    if (m_pipelineCache &&
-        m_pipelineCache->FreezeFrameLightResources(
-            mutableLightResources,
-            lightingResources->frozenLightResources))
-    {
-        const FrozenFrameLightResources& frozen =
-            lightingResources->frozenLightResources;
-        lightingResources->lightConstants = m_renderGraph->ImportBuffer(
-            frozen.lightConstantsBuffer, RHIResourceState::ConstantBuffer);
-        lightingResources->pointLights = m_renderGraph->ImportBuffer(
-            frozen.pointLightsBuffer, RHIResourceState::ShaderResource);
-        lightingResources->spotLights = m_renderGraph->ImportBuffer(
-            frozen.spotLightsBuffer, RHIResourceState::ShaderResource);
-        lightingResources->clusterConstants = m_renderGraph->ImportBuffer(
-            frozen.clusterConstantsBuffer, RHIResourceState::ConstantBuffer);
-        lightingResources->clusterData = m_renderGraph->ImportBuffer(
-            frozen.clusterBuffer, RHIResourceState::ShaderResource);
-        lightingResources->clusterLightIndices = m_renderGraph->ImportBuffer(
-            frozen.clusterLightIndexBuffer, RHIResourceState::ShaderResource);
-    }
-    lightingResources->textureIBLEnabled =
-        m_viewData.textureIBLEnabled != 0;
-    if (lightingResources->textureIBLEnabled)
-    {
-        lightingResources->environmentIBLIrradianceView = irradianceView;
-        lightingResources->environmentIBLPrefilteredView = prefilteredView;
-        lightingResources->environmentIBLBRDFLUTView = brdfLUTView;
-        lightingResources->environmentIBLIrradiance =
-            m_viewData.environmentIrradianceTexture;
-        lightingResources->environmentIBLPrefiltered =
-            m_viewData.environmentPrefilteredTexture;
-        lightingResources->environmentIBLBRDFLUT =
-            m_viewData.environmentBRDFLUTTexture;
-    }
-    const LightingLightCandidate* const plannedPrimaryDirectional =
-        m_lightingFramePlan->GetPrimaryDirectionalLight();
-    const uint64 plannedPrimaryDirectionalId = plannedPrimaryDirectional
-        ? plannedPrimaryDirectional->lightId : 0;
-    if (!m_lightManager || !m_lightManager->IsLightingPlanBound() ||
-        m_lightManager->GetLightingPlanIdentity() !=
-            m_lightingFramePlan->GetIdentityHash() ||
-        m_lightManager->GetPrimaryDirectionalLightId() !=
-            plannedPrimaryDirectionalId ||
-        m_lightManager->GetPlanLocalLightAdmittedCount() !=
-            m_lightingFramePlan->GetCapacityEvidence()
-                .selectedLocalLightCount ||
-        !m_clusteredLightingStats.frameBegun ||
-        !m_clusteredLightingStats.lightsAssigned ||
-        !m_clusteredLightingStats.gpuBuffersUploaded ||
-        !lightingResources->IsComplete() ||
-        m_lightingFramePlan->GetIBLRequest().inputsReady !=
-            lightingResources->textureIBLEnabled)
-    {
-        m_featureCompositionFailureReason =
-            "LightingFramePlan RHI resources are incomplete or identity-mismatched";
         return;
     }
 
     // All main-chain raster passes record from this immutable, graph-specific
     // snapshot.  The epoch advances after every RenderGraph::Clear() / build;
     // a GPU slice from an older recording cannot be accepted by Depth/Opaque.
+    section.emplace("Setup.PassContext");
     RenderPassRecordContext passRecordContext;
     passRecordContext.view = m_viewData;
     passRecordContext.primaryDirectionalLight = m_primaryDirectionalLight;
@@ -12474,21 +8297,28 @@ void SceneRenderer::BuildRenderGraph()
     }
     passRecordContext.deformationResources =
         std::move(deformationResources);
-    passRecordContext.lightingPlan = m_lightingFramePlan;
+    passRecordContext.lightingPlan = m_lightingFrameOwner->GetLightingPlan();
     passRecordContext.lightingResources = std::move(lightingResources);
     // Surface MRT allocation is a sealed-plan decision.  It is required when
     // either the optional SSR route was requested or the selected local probe
     // route needs a materialized receiver, never inferred from mutable pass
     // registration state later in composition.
     passRecordContext.requiresReflectionSurfaceData =
-        m_reflectionFramePlan != nullptr &&
-        (m_reflectionFramePlan->GetSSRIdentity().requested ||
-         !m_reflectionFramePlan->GetSelectedProbes().empty());
+        m_reflectionFrameOwner->GetPlan() != nullptr &&
+        (m_reflectionFrameOwner->GetPlan()->GetSSRIdentity().requested ||
+         !m_reflectionFrameOwner->GetPlan()->GetSelectedProbes().empty());
     passRecordContext.requiresQualificationSurfaceData =
         m_qualificationCaptureBridge.IsAwaitingGraphRecord();
-    passRecordContext.localShadowAtlasPlan = m_localShadowAtlasPlan;
-    m_activeLocalShadowPass = std::make_shared<LocalShadowPass>();
-    passRecordContext.localShadowPass = m_activeLocalShadowPass;
+    passRecordContext.requiresDiffuseSurfaceData = m_diffuseGIEnabled && !m_preparedSceneDraws->opaqueDrawItems.empty();
+    passRecordContext.litReflections = m_litReflectionsEnabled && passRecordContext.requiresDiffuseSurfaceData;
+    passRecordContext.diffuseGISamplesPerPixel = m_diffuseGISamplesPerPixel;
+    passRecordContext.diffuseGIDiagnosticView = m_diffuseGIDiagnosticView;
+    passRecordContext.localShadowAtlasPlan = m_lightingFrameOwner->GetLocalShadowAtlasPlan();
+    if (!m_defaultRenderComposition)
+    {
+        m_defaultRenderComposition = std::make_unique<DefaultRenderComposition>();
+    }
+    passRecordContext.localShadowPass = m_defaultRenderComposition->BeginLocalShadowRecording();
     AddGPUDrivenCullingPass(passRecordContext.identity);
     passRecordContext.executionPlan = m_viewData.renderFrameExecutionPlan;
     passRecordContext.drawPlan = m_viewData.renderDrawPlan;
@@ -12497,9 +8327,9 @@ void SceneRenderer::BuildRenderGraph()
     passRecordContext.visibility = m_viewData.renderVisibility;
     passRecordContext.executionReport = m_viewData.renderFrameExecutionReport;
     passRecordContext.renderScene = &m_renderScene;
-    passRecordContext.opaqueDrawItems = &m_opaqueDrawItems;
-    passRecordContext.maskedDrawItems = &m_maskedDrawItems;
-    passRecordContext.transparentDrawItems = &m_transparentDrawItems;
+    passRecordContext.opaqueDrawItems = &m_preparedSceneDraws->opaqueDrawItems;
+    passRecordContext.maskedDrawItems = &m_preparedSceneDraws->maskedDrawItems;
+    passRecordContext.transparentDrawItems = &m_preparedSceneDraws->transparentDrawItems;
     passRecordContext.directOpaqueRasterReadbackQualification =
         &m_directOpaqueRasterReadbackQualification;
     passRecordContext.directOpaqueRasterReadbackSourceFrameSlot =
@@ -12510,7 +8340,7 @@ void SceneRenderer::BuildRenderGraph()
     passRecordContext.results->directionalShadowOutput.identity =
         passRecordContext.identity;
     passRecordContext.results->directionalShadowOutput.lightingPlanIdentity =
-        m_lightingFramePlan->GetIdentityHash();
+        m_lightingFrameOwner->GetLightingPlan()->GetIdentityHash();
     passRecordContext.results->localShadowOutput = {};
     passRecordContext.results->localShadowOutput.identity =
         passRecordContext.identity;
@@ -12519,64 +8349,60 @@ void SceneRenderer::BuildRenderGraph()
     passRecordContext.results->localShadowOutput.viewIdentity =
         passRecordContext.featureViewIdentity;
     passRecordContext.results->localShadowOutput.lightingPlanIdentity =
-        m_lightingFramePlan->GetIdentityHash();
+        m_lightingFrameOwner->GetLightingPlan()->GetIdentityHash();
     passRecordContext.results->shadowStats = {};
-    passRecordContext.frameSnapshot = MakeRenderPassFrameSnapshot(
-        passRecordContext, *passRecordContext.results);
+    passRecordContext.preparedDraws = m_preparedSceneDraws;
+    section.emplace("Setup.DrawSnapshot");
+    if (rasterCopies.valid() && passRecordContext.preparedDraws.get() == prepared &&
+        passRecordContext.executionPlan == execution && passRecordContext.instanceBatchPlans == batches &&
+        passRecordContext.drawPlan == &prepared->drawPlan &&
+        passRecordContext.visibility == &prepared->visibility)
+    {
+        section.emplace("Setup.JoinRasterCopies");
+        auto copy = rasterCopies.get();
+        section.emplace(copy.ReusedStorage() ? "Setup.FreezeReusedRaster" : "Setup.FreezeNewRaster");
+        passRecordContext.frameSnapshot = m_rasterCopyCache->Freeze(
+            passRecordContext, *passRecordContext.results, std::move(copy));
+    }
+    else
+    {
+        passRecordContext.frameSnapshot = MakeRenderPassFrameSnapshot(
+            passRecordContext, *passRecordContext.results);
+    }
     m_activeRenderPassResults = passRecordContext.results;
     m_activeRenderDeformationResources =
         passRecordContext.deformationResources;
     m_activeRenderPassIdentity = passRecordContext.identity;
-    const std::shared_ptr<std::atomic_bool> gpuSceneRasterRecordingFailure =
-        m_gpuSceneRasterCommandRecordingFailed;
-    const auto makeGPUDrivenInputs =
-        [&passRecordContext,
-         gpuSceneRasterRecordingFailure](
-            const std::shared_ptr<GPUCullingRecordedState>& recordedState,
-            const GPUCullingGraphHandles& handles)
-    {
-        RenderPassGPUDrivenInputs inputs;
-        inputs.identity = passRecordContext.identity;
-        inputs.recordedState = handles.IsValid() ? recordedState : nullptr;
-        inputs.instances = handles.instances;
-        inputs.gpuSceneCandidates = handles.gpuSceneCandidates;
-        inputs.gpuScenePrimitives = handles.gpuScenePrimitives;
-        inputs.gpuSceneTransforms = handles.gpuSceneTransforms;
-        // GPU culling produces the compacted raster-instance indirection
-        // stream. Graphics passes consume that stream directly at IA slot 6;
-        // the identity stream remains a Direct-instancing owner resource.
-        inputs.instanceIndices = handles.visibleInstances;
-        inputs.indirectDraws = handles.indirectDraws;
-        inputs.drawCount = handles.drawCount;
-        inputs.gpuSceneRasterBinding = handles.gpuSceneRasterBinding;
-        inputs.gpuSceneRecordingFailure =
-            handles.gpuSceneRasterEnabled ? gpuSceneRasterRecordingFailure : nullptr;
-        inputs.gpuSceneLeaseVersion = handles.gpuSceneLeaseVersion;
-        inputs.gpuSceneRasterEnabled = handles.gpuSceneRasterEnabled;
-        return inputs;
-    };
-    passRecordContext.depthGPUDriven = makeGPUDrivenInputs(
-        m_depthGPUCullingRecordedState, m_depthGPUCullingGraphHandles);
-    passRecordContext.opaqueGPUDriven = makeGPUDrivenInputs(
-        m_opaqueGPUCullingRecordedState, m_opaqueGPUCullingGraphHandles);
+    m_gpuDrivenFrameOwner->PopulateRecordInputs(passRecordContext);
 
-    // ForwardStandard retains the established chain. DeferredQuality splits
-    // that same inventory around shared opaque submission and real compute
-    // lighting; RenderGraph edges remain the authoritative execution order.
+    // Start read-only packet validation while the render owner registers
+    // effects. Both consumers join through their own once_flag. The future
+    // is scoped inside the snapshot owner, including on an early return.
+    std::future<void> directPreparation;
+    const auto* frozenDraws = passRecordContext.frameSnapshot.get();
+    if (frozenDraws && frozenDraws->preparedDraws &&
+        CanOverlapDirectPreparation(*frozenDraws->preparedDraws, frozenDraws->executionPlan) &&
+        frozenDraws->GetMeshPassPreparation().opaque.packets.size() >= 1024)
+    {
+        try
+        {
+            directPreparation = std::async(std::launch::async | std::launch::deferred, [frozenDraws]
+            {
+                static_cast<void>(frozenDraws->GetFrozenShadowBatch(frozenDraws->view));
+                static_cast<void>(frozenDraws->GetFrozenDirectBatch(
+                    RenderPassKind::Opaque, frozenDraws->view));
+            });
+        }
+        catch (const std::system_error&)
+        {
+            // A saturated worker pool leaves both calls to their consumers.
+        }
+    }
+
     const bool selectedCompositionMissing =
-        GetRenderFeatureRegistry() == nullptr ||
-        FindCompositionFeature<LegacyForwardFeatureAdapter>() == nullptr ||
-        FindCompositionFeature<AmbientOcclusionFeatureAdapter>() == nullptr ||
-        FindCompositionFeature<ForwardLightingFeatureAdapter>() == nullptr ||
-        FindCompositionFeature<ReflectionFeatureAdapter>() == nullptr ||
-        FindCompositionFeature<VolumetricLightingFeatureAdapter>() == nullptr ||
-        FindCompositionFeature<ForwardSpecialFeatureAdapter>() == nullptr ||
-        FindCompositionFeature<TranslucencyFeatureAdapter>() == nullptr ||
-        FindCompositionFeature<PostProcessPipelineFeatureAdapter>() == nullptr ||
-        (deferredRecipeRequested &&
-         (FindCompositionFeature<DeferredGeometryFeatureAdapter>() == nullptr ||
-          FindCompositionFeature<DeferredLightingFeatureAdapter>() == nullptr ||
-          FindCompositionFeature<DeferredForwardSpecialFeatureAdapter>() == nullptr));
+        m_defaultRenderComposition == nullptr ||
+        !m_defaultRenderComposition->HasRecipeComposition(
+            m_renderScene.GetSettings().pipelineRequest.recipe);
     if (GetRenderPassRegistry() != nullptr && selectedCompositionMissing &&
         !EnsureDefaultRenderComposition())
     {
@@ -12584,26 +8410,21 @@ void SceneRenderer::BuildRenderGraph()
             "Raster render feature composition could not be established";
         return;
     }
-    if (!GetRenderPassRegistry() || !GetRenderFeatureRegistry() ||
-        !FindCompositionFeature<LegacyForwardFeatureAdapter>() || !FindCompositionFeature<AmbientOcclusionFeatureAdapter>() ||
-        !FindCompositionFeature<ForwardLightingFeatureAdapter>() || !FindCompositionFeature<ReflectionFeatureAdapter>() ||
-        !FindCompositionFeature<VolumetricLightingFeatureAdapter>() ||
-        !FindCompositionFeature<ForwardSpecialFeatureAdapter>() || !FindCompositionFeature<TranslucencyFeatureAdapter>() ||
-        !FindCompositionFeature<PostProcessPipelineFeatureAdapter>() ||
-        (deferredRecipeRequested &&
-         (!FindCompositionFeature<DeferredGeometryFeatureAdapter>() || !FindCompositionFeature<DeferredLightingFeatureAdapter>() ||
-          !FindCompositionFeature<DeferredForwardSpecialFeatureAdapter>())))
+    if (!GetRenderPassRegistry() || m_defaultRenderComposition == nullptr ||
+        !m_defaultRenderComposition->HasRecipeComposition(
+            m_renderScene.GetSettings().pipelineRequest.recipe))
     {
         m_featureCompositionFailureReason =
             "Raster render feature composition is unavailable";
         return;
     }
 
-    FindCompositionFeature<LegacyForwardFeatureAdapter>()->SetRecordContext(passRecordContext);
-    FindCompositionFeature<ForwardLightingFeatureAdapter>()->SetRecordContext(passRecordContext);
-    ReflectionFeatureRecordContext reflectionRecordContext;
-    reflectionRecordContext.pass = passRecordContext;
-    reflectionRecordContext.plan = m_reflectionFramePlan;
+    section.emplace("Setup.EffectInputs");
+    RenderCompositionFrameInputs compositionInputs;
+    compositionInputs.pass = passRecordContext;
+    RenderCompositionReflectionInputs& reflectionRecordContext =
+        compositionInputs.reflection;
+    reflectionRecordContext.plan = m_reflectionFrameOwner->GetPlan();
     const std::optional<SSRConfig> resolvedSSRQualityPolicy =
         ResolveSSRQualityPolicy(
             m_renderScene.GetSettings().pipelineRequest.quality);
@@ -12616,8 +8437,8 @@ void SceneRenderer::BuildRenderGraph()
     reflectionRecordContext.ssrQualityPolicy = *resolvedSSRQualityPolicy;
     reflectionRecordContext.ssrConfigurationIdentity =
         ComputeSSRConfigurationIdentity(*resolvedSSRQualityPolicy);
-    if (m_reflectionFramePlan != nullptr &&
-        m_reflectionFramePlan->GetSSRIdentity().requested)
+    if (m_reflectionFrameOwner->GetPlan() != nullptr &&
+        m_reflectionFrameOwner->GetPlan()->GetSSRIdentity().requested)
     {
         const SSRPipelineIdentityResolution ssrPipeline =
             ResolveSSRPipelineIdentity(m_pipelineCache.get());
@@ -12629,10 +8450,10 @@ void SceneRenderer::BuildRenderGraph()
         reflectionRecordContext.hybridRayTracingPlan =
             *m_hybridRayTracingFramePlan;
     }
-    if (m_reflectionFramePlan != nullptr)
+    if (m_reflectionFrameOwner->GetPlan() != nullptr)
     {
         const std::vector<ReflectionProbeSelection>& probes =
-            m_reflectionFramePlan->GetSelectedProbes();
+            m_reflectionFrameOwner->GetPlan()->GetSelectedProbes();
         const size_t realizedProbeCount = std::min(
             probes.size(), reflectionRecordContext.probeTextures.size());
         for (size_t probeIndex = 0; probeIndex < realizedProbeCount;
@@ -12664,10 +8485,8 @@ void SceneRenderer::BuildRenderGraph()
             m_frameExternalTextureAccesses.push_back({handle, graphTexture});
         }
     }
-    FindCompositionFeature<ReflectionFeatureAdapter>()->SetRecordContext(
-        std::move(reflectionRecordContext));
-    VolumetricLightingFeatureRecordContext volumetricLightingRecordContext;
-    volumetricLightingRecordContext.passRecordContext = passRecordContext;
+    RenderCompositionVolumetricInputs& volumetricLightingRecordContext =
+        compositionInputs.volumetricLighting;
     volumetricLightingRecordContext.settings =
         m_renderScene.GetSettings().volumetricLighting;
     if (m_activeViewHistoryCandidate.has_value() &&
@@ -12691,12 +8510,8 @@ void SceneRenderer::BuildRenderGraph()
             }
         }
     }
-    FindCompositionFeature<VolumetricLightingFeatureAdapter>()->SetRecordContext(
-        std::move(volumetricLightingRecordContext));
-    FindCompositionFeature<ForwardSpecialFeatureAdapter>()->SetRecordContext(passRecordContext);
-    FindCompositionFeature<TranslucencyFeatureAdapter>()->SetRecordContext(passRecordContext);
-    AmbientOcclusionFeatureRecordContext ambientOcclusionRecordContext;
-    ambientOcclusionRecordContext.passRecordContext = passRecordContext;
+    RenderCompositionAmbientOcclusionInputs& ambientOcclusionRecordContext =
+        compositionInputs.ambientOcclusion;
     ambientOcclusionRecordContext.settings = ResolveAmbientOcclusionSettings(
         m_renderScene.GetSettings());
     if (m_activeViewHistoryCandidate.has_value() &&
@@ -12709,21 +8524,8 @@ void SceneRenderer::BuildRenderGraph()
         ambientOcclusionRecordContext.historyAvailable =
             effectiveTemporalHistory.available;
     }
-    FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->SetRecordContext(
-        std::move(ambientOcclusionRecordContext));
-    if (FindCompositionFeature<DeferredGeometryFeatureAdapter>() != nullptr)
-    {
-        FindCompositionFeature<DeferredGeometryFeatureAdapter>()->SetRecordContext(passRecordContext);
-    }
-    if (FindCompositionFeature<DeferredLightingFeatureAdapter>() != nullptr)
-    {
-        FindCompositionFeature<DeferredLightingFeatureAdapter>()->SetRecordContext(passRecordContext);
-    }
-    if (FindCompositionFeature<DeferredForwardSpecialFeatureAdapter>() != nullptr)
-    {
-        FindCompositionFeature<DeferredForwardSpecialFeatureAdapter>()->SetRecordContext(passRecordContext);
-    }
-    PostProcessPipelineRecordContext postProcessRecordContext;
+    RenderCompositionPostProcessInputs& postProcessRecordContext =
+        compositionInputs.postProcess;
     postProcessRecordContext.frameIdentity =
         passRecordContext.featureFrameIdentity;
     postProcessRecordContext.viewIdentity =
@@ -12768,6 +8570,22 @@ void SceneRenderer::BuildRenderGraph()
             effectiveTemporalHistory.resetReasons;
         postProcessRecordContext.frameInputs.historyAvailable =
             effectiveTemporalHistory.available;
+        // The ordinary reactive and disocclusion tests remain mandatory for
+        // animated geometry, changes of view, partial source snapshots and
+        // effects whose time-dependent coverage is independent of ECS writes.
+        const auto& features = *m_featureSnapshot;
+        postProcessRecordContext.frameInputs.stationaryRasterCoverage =
+            effectiveTemporalHistory.available && !effectiveTemporalHistory.reset &&
+            m_preparedSceneDraws->reusedStaticPreparation &&
+            m_viewData.previousViewProjectionValid != 0 &&
+            m_viewData.viewProjectionMatrix == m_viewData.previousViewProjectionMatrix &&
+            !m_renderScene.GetSettings().rayTracing.enabled && features.metadata.complete &&
+            features.metadata.skippedProviderCount == 0 &&
+            features.particles.items.empty() && features.water.items.empty() &&
+            features.terrain.items.empty() && features.vegetation.empty() && features.rivers.empty() &&
+            std::none_of(m_preparedSceneDraws->classification.entries.begin(),
+                         m_preparedSceneDraws->classification.entries.end(),
+                         [](const auto& item) { return item.skinned; });
     }
     postProcessRecordContext.frameInputs.sceneColorDomain =
         PostProcessColorDomain::SceneLinearHDR;
@@ -12778,9 +8596,8 @@ void SceneRenderer::BuildRenderGraph()
         IsSRGBFormat(backBufferFormat)
             ? PostProcessColorDomain::DisplayLinearLDR
             : PostProcessColorDomain::DisplayEncodedLDR;
-    postProcessRecordContext.passRecordContext = passRecordContext;
-    FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->SetRecordContext(
-        std::move(postProcessRecordContext));
+    section.emplace("Setup.ConfigureComposition");
+    m_defaultRenderComposition->SetFrameRecordInputs(std::move(compositionInputs));
 
     const RenderFrameHeaderV5& acceptedHeader =
         m_renderScene.GetAcceptedHeader();
@@ -12825,8 +8642,12 @@ void SceneRenderer::BuildRenderGraph()
             BuildRenderFeatureCapabilityMask(capabilities);
     }
 
-    const RenderFeatureFramePrepareResult featurePrepare =
-        GetRenderFeatureRegistry()->PrepareFrame(featureContext);
+    section.emplace("Setup.FeatureRegistration");
+    const RenderFeatureFramePrepareResult featurePrepare = [&]
+    {
+        const ScopedRenderSetupMeasurement measure("PrepareFeatures");
+        return m_defaultRenderComposition->PrepareFrame(featureContext);
+    }();
     if (!featurePrepare.Succeeded())
     {
         m_featureCompositionFailureReason =
@@ -12834,7 +8655,7 @@ void SceneRenderer::BuildRenderGraph()
                 ? GetRenderFeatureRegistryCodeName(featurePrepare.code)
                 : featurePrepare.diagnostic;
         m_lastAttemptedRenderExecutionReceipt =
-            GetRenderFeatureRegistry()->CollectExecutionReceipt(
+            m_defaultRenderComposition->CollectExecutionReceipt(
                 m_executionBuildIdentity);
         return;
     }
@@ -12847,115 +8668,21 @@ void SceneRenderer::BuildRenderGraph()
         passRecordContext.identity.recordEpoch};
     RenderGraphBlackboard blackboard(provenance);
     RenderFeatureGraphBuilder featureGraphBuilder(*m_renderGraph, provenance);
-    const RenderFeatureRegistryCode compositionCode =
-        GetRenderFeatureRegistry()->AddPasses(featureGraphBuilder, blackboard);
+    const RenderFeatureRegistryCode compositionCode = [&]
+    {
+        const ScopedRenderSetupMeasurement measure("AddFeaturePasses");
+        return m_defaultRenderComposition->AddPasses(featureGraphBuilder, blackboard);
+    }();
 
-    LegacyForwardFeaturePassChainStats passChain;
-    const TranslucencyFeaturePassChainStats translucencyChain =
-        FindCompositionFeature<TranslucencyFeatureAdapter>()->GetPassChainStats();
-    if (UsesDeferredOpaquePath(featurePrepare.pipeline.resolvedRecipe))
+    if (directPreparation.valid())
     {
-        const DeferredRecipeFeaturePassChainStats geometryChain =
-            FindCompositionFeature<DeferredGeometryFeatureAdapter>()->GetPassChainStatsSnapshot();
-        const DeferredRecipeFeaturePassChainStats postLightingChain =
-            FindCompositionFeature<DeferredForwardSpecialFeatureAdapter>()->GetPassChainStatsSnapshot();
-        passChain.frameSequence = geometryChain.frameSequence != 0
-            ? geometryChain.frameSequence
-            : (postLightingChain.frameSequence != 0
-                ? postLightingChain.frameSequence
-                : translucencyChain.frameSequence);
-        passChain.registeredPassCount = geometryChain.registeredPassCount;
-        passChain.graphPassCount = geometryChain.graphPassCount +
-            postLightingChain.graphPassCount +
-            translucencyChain.graphPassCount + 1U;
-        passChain.skippedDisabledPassCount =
-            geometryChain.skippedDisabledPassCount +
-            postLightingChain.skippedDisabledPassCount +
-            translucencyChain.skippedDisabledPassCount;
-        passChain.skippedUnsupportedPassCount =
-            geometryChain.skippedUnsupportedPassCount +
-            postLightingChain.skippedUnsupportedPassCount +
-            translucencyChain.skippedUnsupportedPassCount;
-        passChain.passStatuses = geometryChain.passStatuses;
-        passChain.graphPassNames = geometryChain.graphPassNames;
-        passChain.graphPassNames.emplace_back("DeferredLightingPass");
-        passChain.graphPassNames.insert(
-            passChain.graphPassNames.end(),
-            postLightingChain.graphPassNames.begin(),
-            postLightingChain.graphPassNames.end());
-        passChain.graphPassNames.insert(
-            passChain.graphPassNames.end(),
-            translucencyChain.graphPassNames.begin(),
-            translucencyChain.graphPassNames.end());
-        passChain.unsupportedPassNames = geometryChain.unsupportedPassNames;
-        passChain.unsupportedPassNames.insert(
-            passChain.unsupportedPassNames.end(),
-            postLightingChain.unsupportedPassNames.begin(),
-            postLightingChain.unsupportedPassNames.end());
-        passChain.unsupportedPassNames.insert(
-            passChain.unsupportedPassNames.end(),
-            translucencyChain.unsupportedPassNames.begin(),
-            translucencyChain.unsupportedPassNames.end());
+        section.emplace("Setup.JoinDirectPackets");
+        directPreparation.get();
     }
-    else
-    {
-        const LegacyForwardFeaturePassChainStats surfaceChain =
-            FindCompositionFeature<LegacyForwardFeatureAdapter>()->GetPassChainStatsSnapshot();
-        const LegacyForwardFeaturePassChainStats lightingChain =
-            FindCompositionFeature<ForwardLightingFeatureAdapter>()->GetPassChainStatsSnapshot();
-        const LegacyForwardFeaturePassChainStats specialChain =
-            FindCompositionFeature<ForwardSpecialFeatureAdapter>()->GetPassChainStatsSnapshot();
-        passChain.frameSequence = surfaceChain.frameSequence != 0
-            ? surfaceChain.frameSequence
-            : (lightingChain.frameSequence != 0
-                ? lightingChain.frameSequence : specialChain.frameSequence);
-        passChain.registeredPassCount = surfaceChain.registeredPassCount != 0
-            ? surfaceChain.registeredPassCount
-            : (lightingChain.registeredPassCount != 0
-                ? lightingChain.registeredPassCount
-                : specialChain.registeredPassCount);
-        passChain.graphPassCount = surfaceChain.graphPassCount +
-            lightingChain.graphPassCount + specialChain.graphPassCount +
-            translucencyChain.graphPassCount;
-        passChain.skippedDisabledPassCount =
-            surfaceChain.skippedDisabledPassCount +
-            lightingChain.skippedDisabledPassCount +
-            specialChain.skippedDisabledPassCount +
-            translucencyChain.skippedDisabledPassCount;
-        passChain.skippedUnsupportedPassCount =
-            surfaceChain.skippedUnsupportedPassCount +
-            lightingChain.skippedUnsupportedPassCount +
-            specialChain.skippedUnsupportedPassCount +
-            translucencyChain.skippedUnsupportedPassCount;
-        passChain.passStatuses = surfaceChain.passStatuses.empty()
-            ? lightingChain.passStatuses : surfaceChain.passStatuses;
-        passChain.graphPassNames = surfaceChain.graphPassNames;
-        passChain.graphPassNames.insert(
-            passChain.graphPassNames.end(),
-            lightingChain.graphPassNames.begin(),
-            lightingChain.graphPassNames.end());
-        passChain.graphPassNames.insert(
-            passChain.graphPassNames.end(),
-            specialChain.graphPassNames.begin(),
-            specialChain.graphPassNames.end());
-        passChain.graphPassNames.insert(
-            passChain.graphPassNames.end(),
-            translucencyChain.graphPassNames.begin(),
-            translucencyChain.graphPassNames.end());
-        passChain.unsupportedPassNames = surfaceChain.unsupportedPassNames;
-        passChain.unsupportedPassNames.insert(
-            passChain.unsupportedPassNames.end(),
-            lightingChain.unsupportedPassNames.begin(),
-            lightingChain.unsupportedPassNames.end());
-        passChain.unsupportedPassNames.insert(
-            passChain.unsupportedPassNames.end(),
-            specialChain.unsupportedPassNames.begin(),
-            specialChain.unsupportedPassNames.end());
-        passChain.unsupportedPassNames.insert(
-            passChain.unsupportedPassNames.end(),
-            translucencyChain.unsupportedPassNames.begin(),
-            translucencyChain.unsupportedPassNames.end());
-    }
+    section.emplace("Setup.PostRegistration");
+    const RenderCompositionPassChainSnapshot passChain =
+        m_defaultRenderComposition->CollectPassChainSnapshot(
+            featurePrepare.pipeline.resolvedRecipe);
     ++m_passChainStats.frameCount;
     m_passChainStats.passStatuses = passChain.passStatuses;
     m_passChainStats.registeredPassCount = passChain.registeredPassCount;
@@ -12998,51 +8725,11 @@ void SceneRenderer::BuildRenderGraph()
     {
         m_featureCompositionFailureReason =
             GetRenderFeatureRegistryCodeName(compositionCode);
-        std::vector<RenderFeatureReadiness> readinessCandidates;
-        if (UsesDeferredOpaquePath(featurePrepare.pipeline.resolvedRecipe))
-        {
-            readinessCandidates = {
-                FindCompositionFeature<DeferredGeometryFeatureAdapter>()->ResolveReadiness(),
-                FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->ResolveReadiness(),
-                FindCompositionFeature<DeferredLightingFeatureAdapter>()->ResolveReadiness(),
-                FindCompositionFeature<ReflectionFeatureAdapter>()->ResolveReadiness(),
-                FindCompositionFeature<VolumetricLightingFeatureAdapter>()->ResolveReadiness(),
-                FindCompositionFeature<DeferredForwardSpecialFeatureAdapter>()->ResolveReadiness(),
-                FindCompositionFeature<TranslucencyFeatureAdapter>()->ResolveReadiness(),
-                FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->ResolveReadiness()};
-        }
-        else
-        {
-            readinessCandidates.push_back(
-                FindCompositionFeature<LegacyForwardFeatureAdapter>()->ResolveReadiness());
-            readinessCandidates.push_back(
-                FindCompositionFeature<AmbientOcclusionFeatureAdapter>()->ResolveReadiness());
-            readinessCandidates.push_back(
-                FindCompositionFeature<ForwardLightingFeatureAdapter>()->ResolveReadiness());
-            readinessCandidates.push_back(
-                FindCompositionFeature<ReflectionFeatureAdapter>()->ResolveReadiness());
-            readinessCandidates.push_back(
-                FindCompositionFeature<VolumetricLightingFeatureAdapter>()->ResolveReadiness());
-            readinessCandidates.push_back(
-                FindCompositionFeature<ForwardSpecialFeatureAdapter>()->ResolveReadiness());
-            readinessCandidates.push_back(
-                FindCompositionFeature<TranslucencyFeatureAdapter>()->ResolveReadiness());
-            readinessCandidates.push_back(
-                FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->ResolveReadiness());
-        }
-        const auto failedReadiness = std::find_if(
-            readinessCandidates.begin(), readinessCandidates.end(),
-            [](const RenderFeatureReadiness& readiness)
-            {
-                return !readiness.IsReadyToExecute() &&
-                       !readiness.diagnostic.empty();
-            });
-        if (failedReadiness != readinessCandidates.end())
-        {
-            m_featureCompositionFailureReason = failedReadiness->diagnostic;
-        }
+        m_featureCompositionFailureReason =
+            m_defaultRenderComposition->GetCompositionFailureDiagnostic(
+                featurePrepare.pipeline.resolvedRecipe, compositionCode);
         m_lastAttemptedRenderExecutionReceipt =
-            GetRenderFeatureRegistry()->CollectExecutionReceipt(
+            m_defaultRenderComposition->CollectExecutionReceipt(
                 m_executionBuildIdentity);
         return;
     }
@@ -13157,7 +8844,7 @@ void SceneRenderer::BuildRenderGraph()
     // presentation boundary. SceneRenderer deliberately has no direct stack
     // execution bypass: the feature consumes TranslucencyOutputs v5 and
     // publishes PostProcessOutputs v2 inside the same graph composition.
-    m_postProcessStats.stackStats = FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->GetLastPlanStats();
+    m_postProcessStats.stackStats = m_defaultRenderComposition->PostProcessGetLastPlanStats();
 }
 
 void SceneRenderer::AddPass(std::unique_ptr<IRenderPass> pass)
@@ -13323,9 +9010,9 @@ void SceneRenderer::SetupDefaultPostProcess()
     // SetupDefaultRenderFeatures may seal the registry before this stack is
     // constructed. Bind only after the stack, its effects, and its settings
     // are complete; SetStack invalidates any prior frozen graph state.
-    if (FindCompositionFeature<PostProcessPipelineFeatureAdapter>() != nullptr)
+    if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline())
     {
-        FindCompositionFeature<PostProcessPipelineFeatureAdapter>()->SetStack(
+        m_defaultRenderComposition->PostProcessSetStack(
             GetPostProcessStack());
     }
 }

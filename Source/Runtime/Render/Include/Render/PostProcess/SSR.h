@@ -154,7 +154,7 @@ namespace RVX
         bool screenSpaceTraceInputsReady = false;
         RGTextureHandle sceneColor{};
         RGTextureHandle deviceDepth{};
-        /** Deferred GBuffer1, otherwise absent and reconstructed from depth. */
+        /** Required RGBA16F selected-lobe reflection guide, never GBuffer1. */
         RGTextureHandle normalRoughness{};
         std::array<RGTextureHandle, RVX_SSR_LOCAL_PROBE_CAPACITY>
             probeTextures{};

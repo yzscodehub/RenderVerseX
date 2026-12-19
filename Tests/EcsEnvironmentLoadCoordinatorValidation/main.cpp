@@ -40,6 +40,8 @@ namespace
     class ImmediateEnvironmentLoader final : public RVX::Resource::IResourceLoader
     {
     public:
+        explicit ImmediateEnvironmentLoader(RVX::AssetId* localId) : m_localId(localId) {}
+
         RVX::ResourceType GetResourceType() const override
         {
             return RVX::ResourceType::Environment;
@@ -108,6 +110,19 @@ namespace
             data.irradiance = makeTexture("#irradiance", true);
             data.prefiltered = makeTexture("#prefiltered", true);
             data.brdfLUT = makeTexture("#brdf", false);
+            if (m_localId)
+            {
+                auto local = makeTexture("#local", false);
+                RVX::Resource::TextureMetadata metadata;
+                metadata.width = 16;
+                metadata.height = 5;
+                metadata.isSRGB = false;
+                metadata.usage = RVX::Resource::TextureUsage::Data;
+                metadata.format = RVX::Resource::TextureFormat::RGBA16F;
+                local->SetData(std::vector<RVX::uint8>(16 * 5 * 8, 0), metadata);
+                *m_localId = RVX::AssetId{local.GetId()};
+                data.localIrradiance = std::move(local);
+            }
             data.environmentResolution = preparation->hdrOptions.cubemapResolution;
             data.irradianceResolution = preparation->hdrOptions.irradianceResolution;
             data.prefilteredResolution = preparation->hdrOptions.prefilteredResolution;
@@ -134,9 +149,14 @@ namespace
                        RVX::Resource::ResourceHandle<RVX::Resource::IResource>(prepared.prefiltered)) &&
                    bundle.AddDependency(
                        RVX::Resource::ResourceHandle<RVX::Resource::IResource>(prepared.brdfLUT)) &&
+                   (!prepared.localIrradiance || bundle.AddDependency(
+                       RVX::Resource::ResourceHandle<RVX::Resource::IResource>(prepared.localIrradiance))) &&
                    bundle.SetRoot(RVX::Resource::ResourceHandle<RVX::Resource::IResource>(root)) &&
                    bundle.SetObservedContentIdentity(MakeObservedIdentity());
         }
+
+    private:
+        RVX::AssetId* m_localId;
     };
 
     class ResourceGateway final : public RVX::IRenderResourceGateway
@@ -206,6 +226,18 @@ namespace
                            RVX::RenderResourceFailureCode::None};
         }
 
+        void SetGenerationStatus(RVX::AssetId id, RVX::RenderResourceStatusCode code)
+        {
+            ASSERT_TRUE(m_assets.contains(id));
+            m_statuses.at(m_assets.at(id)).code = code;
+        }
+
+        void HoldUpload(RVX::AssetId id)
+        {
+            ASSERT_TRUE(m_assets.contains(id));
+            m_statuses.at(m_assets.at(id)).state = RVX::RenderResourcePublicState::Reserved;
+        }
+
         void MakeUploadsReady() noexcept
         {
             m_uploadsReady = true;
@@ -232,7 +264,7 @@ namespace
     class ResourceSubsystemScope final
     {
     public:
-        ResourceSubsystemScope()
+        explicit ResourceSubsystemScope(RVX::AssetId* localId = nullptr)
         {
             m_resources.SetRenderResourceGateway(&m_gateway);
             RVX::Resource::ResourceManagerConfig config;
@@ -240,7 +272,7 @@ namespace
             RVX::Resource::ResourceManagerDependencies dependencies;
             std::string loaderError;
             if (!dependencies.loaderCatalog.Add(
-                    std::make_unique<ImmediateEnvironmentLoader>(), loaderError))
+                    std::make_unique<ImmediateEnvironmentLoader>(localId), loaderError))
             {
                 throw std::runtime_error(loaderError);
             }
@@ -406,6 +438,93 @@ TEST(EcsEnvironmentLoadCoordinatorValidation, EnvironmentAdoptionIsAtomicAndSpec
     EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 1u);
 }
 
+TEST(EcsEnvironmentLoadCoordinatorValidation, LocalIrradianceGatesAdoptionAndPresentationUntilReady)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    RVX::AssetId localId;
+    ResourceSubsystemScope resources(&localId);
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    PresentedRetirementProof proof;
+    EcsEnvironmentLoadCoordinator coordinator(runtime, resources.m_resources, &proof);
+    std::string error;
+    const auto handle = coordinator.RequestEnvironment(
+        MakeEnvironmentDesc("five-textures.hdr", runtime.GetSceneRuntimeId()), error);
+    ASSERT_TRUE(handle.IsValid()) << error;
+    resources.PublishEnvironment();
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_TRUE(localId.IsValid());
+    ASSERT_TRUE(coordinator.GetStatus(handle)->hasLocalIrradiance);
+    resources.m_gateway.MakeUploadsReady();
+    resources.m_gateway.HoldUpload(localId);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetStatus(handle)->state, EcsEnvironmentLoadState::PendingGpuReadiness);
+    resources.m_gateway.MakeUploadsReady();
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_EQ(coordinator.GetStatus(handle)->state, EcsEnvironmentLoadState::PendingAdopt);
+    resources.m_gateway.HoldUpload(localId);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_FALSE(coordinator.GetStatus(handle)->skyboxEntity.IsValid());
+    resources.m_gateway.MakeUploadsReady();
+    ASSERT_TRUE(coordinator.Update());
+    const auto waiting = coordinator.GetStatus(handle);
+    ASSERT_EQ(waiting->state, EcsEnvironmentLoadState::PendingPresentation);
+    const auto* sky = runtime.GetRegistry().TryGet<RVX::SceneECS::Skybox>(waiting->skyboxEntity);
+    const auto* instance = runtime.GetRegistry().TryGet<EnvironmentInstanceFragment>(waiting->skyboxEntity);
+    ASSERT_NE(sky, nullptr);
+    ASSERT_NE(instance, nullptr);
+    EXPECT_EQ(sky->localIrradianceAssetId, localId);
+    EXPECT_EQ(instance->localIrradianceAssetId, localId);
+    resources.m_gateway.HoldUpload(localId);
+    auto malformed = MakeReceipt(*waiting);
+    ++malformed.skyboxWriteVersion;
+    EXPECT_EQ(coordinator.TryConfirmPresentation(handle, malformed),
+              EcsEnvironmentPresentationResult::Rejected);
+    EXPECT_EQ(coordinator.TryConfirmPresentation(handle, MakeReceipt(*waiting)),
+              EcsEnvironmentPresentationResult::WaitingForGpu);
+    EXPECT_FALSE(coordinator.ConfirmPresentation(handle, MakeReceipt(*waiting)));
+    EXPECT_EQ(coordinator.GetStatus(handle)->state, EcsEnvironmentLoadState::PendingPresentation);
+    EXPECT_EQ(coordinator.GetStatus(handle)->presentedFrameSequence, 0U);
+    resources.m_gateway.MakeUploadsReady();
+    EXPECT_EQ(coordinator.TryConfirmPresentation(handle, MakeReceipt(*waiting)),
+              EcsEnvironmentPresentationResult::Confirmed);
+    EXPECT_EQ(coordinator.GetStatus(handle)->state, EcsEnvironmentLoadState::FullyResident);
+    EXPECT_TRUE(coordinator.Cancel(handle));
+    ASSERT_TRUE(coordinator.Update());
+    resources.PublishEnvironment();
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_FALSE(coordinator.IsValid(handle));
+    EXPECT_FALSE(runtime.GetRegistry().IsAlive(waiting->skyboxEntity));
+}
+
+TEST(EcsEnvironmentLoadCoordinatorValidation, StaleLocalIrradianceGenerationRejectsPresentation)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    RVX::AssetId localId;
+    ResourceSubsystemScope resources(&localId);
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    PresentedRetirementProof proof;
+    EcsEnvironmentLoadCoordinator coordinator(runtime, resources.m_resources, &proof);
+    std::string error;
+    const auto handle = coordinator.RequestEnvironment(
+        MakeEnvironmentDesc("stale-field.hdr", runtime.GetSceneRuntimeId()), error);
+    ASSERT_TRUE(handle.IsValid()) << error;
+    AdvanceToPresentation(coordinator, resources, handle);
+    const auto waiting = coordinator.GetStatus(handle);
+    ASSERT_TRUE(waiting.has_value());
+    resources.m_gateway.SetGenerationStatus(localId, RVX::RenderResourceStatusCode::StaleGeneration);
+    EXPECT_EQ(coordinator.TryConfirmPresentation(handle, MakeReceipt(*waiting)),
+              EcsEnvironmentPresentationResult::Rejected);
+    EXPECT_EQ(coordinator.GetStatus(handle)->state, EcsEnvironmentLoadState::FailedRetained);
+    EXPECT_EQ(coordinator.GetStatus(handle)->presentedFrameSequence, 0U);
+    resources.m_gateway.SetGenerationStatus(localId, RVX::RenderResourceStatusCode::Current);
+    EXPECT_FALSE(coordinator.ConfirmPresentation(handle, MakeReceipt(*waiting)));
+    EXPECT_TRUE(coordinator.Cancel(handle));
+    ASSERT_TRUE(coordinator.Update());
+    resources.PublishEnvironment();
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_FALSE(coordinator.IsValid(handle));
+}
+
 TEST(EcsEnvironmentLoadCoordinatorValidation,
      FourGpuReadyTexturesGateAtomicSkyboxAdoptionAndExactPresentation)
 {
@@ -431,6 +550,8 @@ TEST(EcsEnvironmentLoadCoordinatorValidation,
     EXPECT_TRUE(skybox->irradianceAssetId.IsValid());
     EXPECT_TRUE(skybox->prefilteredEnvironmentAssetId.IsValid());
     EXPECT_TRUE(skybox->brdfLutAssetId.IsValid());
+    EXPECT_FALSE(skybox->localIrradianceAssetId.IsValid());
+    EXPECT_FALSE(waiting->hasLocalIrradiance);
     EXPECT_TRUE(runtime.GetRegistry().HasTag<RVX::SceneECS::SpecializedRenderRetirement>(
         waiting->skyboxEntity));
 

@@ -10,8 +10,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <initializer_list>
+#include <limits>
+#include <memory_resource>
 #include <optional>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace RVX
 {
@@ -280,11 +285,15 @@ namespace
     public:
         IdentityValidator(EcsFrozenSceneBridgeIdDeriver idDeriver,
                           ECS::SceneRuntimeId sceneRuntimeId,
-                          EcsFrozenSceneBridgeResult& result)
+                          EcsFrozenSceneBridgeResult& result,
+                          size_t expectedIdentities)
             : m_idDeriver(idDeriver)
             , m_sceneRuntimeId(sceneRuntimeId)
             , m_result(result)
         {
+            if (expectedIdentities <= m_sourceByRenderId.max_size() &&
+                expectedIdentities <= m_sourceByRenderId.max_bucket_count())
+                m_sourceByRenderId.reserve(expectedIdentities);
         }
 
         [[nodiscard]] bool Register(const SceneECS::FrozenSceneObjectId& sourceId,
@@ -347,7 +356,9 @@ namespace
         EcsFrozenSceneBridgeIdDeriver m_idDeriver = nullptr;
         ECS::SceneRuntimeId m_sceneRuntimeId;
         EcsFrozenSceneBridgeResult& m_result;
-        std::unordered_map<uint64, SceneECS::FrozenSceneObjectId> m_sourceByRenderId;
+        // Nodes and buckets die with this validation, before their storage.
+        std::pmr::monotonic_buffer_resource m_storage{std::pmr::new_delete_resource()};
+        std::pmr::unordered_map<uint64, SceneECS::FrozenSceneObjectId> m_sourceByRenderId{&m_storage};
     };
 } // namespace
 
@@ -375,6 +386,12 @@ bool EcsFrozenSceneBridge::Build(
     EcsFrozenSceneBridgeResult* outResult) const
 {
     EcsFrozenSceneBridgeResult result;
+    // A caller may return arbitrary old output. Take ownership before the
+    // reset, but use only bounded vector capacity, never its identities.
+    std::vector<RenderPrimitiveProxy> recycled;
+    recycled.swap(outOutput.renderProxies.primitives);
+    auto temporal = std::move(outOutput.primitiveTemporalValues);
+    auto bindings = std::move(outOutput.materialBindings);
     ClearForFailure(outOutput, snapshot.revision);
 
     auto fail = [&]()
@@ -404,8 +421,17 @@ bool EcsFrozenSceneBridge::Build(
     outOutput.renderWorldTransformWriteVersion =
         snapshot.renderWorldTransformWriteVersion;
     outOutput.renderProxies.BeginBuild(snapshot.revision);
-    outOutput.renderProxies.primitives.reserve(snapshot.meshes.size());
+    // Reuse outer storage only at the requested capacity. Keep unprocessed
+    // rows private until every visible proxy has been replaced.
+    const bool reuseRows = recycled.capacity() == snapshot.meshes.size();
+    if (!reuseRows)
+        outOutput.renderProxies.primitives.reserve(snapshot.meshes.size());
     outOutput.renderProxies.lights.reserve(snapshot.lights.size());
+    if (temporal.capacity() == snapshot.meshes.size())
+    {
+        temporal.clear();
+        outOutput.primitiveTemporalValues.swap(temporal);
+    }
     outOutput.primitiveTemporalValues.reserve(snapshot.meshes.size());
     outOutput.lightValues.reserve(snapshot.lights.size());
     outOutput.cameras.reserve(snapshot.cameras.size());
@@ -414,15 +440,43 @@ bool EcsFrozenSceneBridge::Build(
     outOutput.particles.reserve(snapshot.particles.size());
     outOutput.water.reserve(snapshot.water.size());
     outOutput.terrain.reserve(snapshot.terrain.size());
+    outOutput.landscape.reserve(snapshot.landscape.size());
+    outOutput.vegetation.reserve(snapshot.vegetation.size());
+    outOutput.rivers.reserve(snapshot.rivers.size());
 
+    // Hints only. Keep registration and its first error in source order,
+    // including omitted probes and disabled water in the upper bound.
+    const auto addCount = [](size_t& total, size_t count)
+    {
+        constexpr size_t limit = std::numeric_limits<size_t>::max();
+        total = count <= limit - total ? total + count : limit;
+    };
+    size_t identityCount = 0;
+    for (const size_t count : {snapshot.cameras.size(), snapshot.lights.size(),
+                               snapshot.skyboxes.size(), snapshot.reflectionProbes.size(),
+                               snapshot.particles.size(), snapshot.water.size(),
+                               snapshot.terrain.size(), snapshot.landscape.size(),
+                               snapshot.vegetation.size(), snapshot.rivers.size()})
+        addCount(identityCount, count);
     size_t materialBindingCount = 0;
     for (const SceneECS::FrozenSceneMesh& mesh : snapshot.meshes)
     {
-        materialBindingCount += mesh.materialSlots.size();
+        addCount(materialBindingCount, mesh.materialSlots.size());
+        if (mesh.visibility.visible)
+        {
+            addCount(identityCount, mesh.skinningPalette ? 2u : 1u);
+            addCount(identityCount, mesh.materialSlots.size());
+        }
     }
-    outOutput.materialBindings.reserve(materialBindingCount);
+    if (bindings.capacity() == materialBindingCount)
+    {
+        bindings.clear();
+        outOutput.materialBindings.swap(bindings);
+    }
+    if (materialBindingCount <= outOutput.materialBindings.max_size())
+        outOutput.materialBindings.reserve(materialBindingCount);
 
-    IdentityValidator identityValidator(m_idDeriver, snapshot.sceneRuntimeId, result);
+    IdentityValidator identityValidator(m_idDeriver, snapshot.sceneRuntimeId, result, identityCount);
 
     for (const SceneECS::FrozenSceneCamera& camera : snapshot.cameras)
     {
@@ -527,6 +581,22 @@ bool EcsFrozenSceneBridge::Build(
         proxy.visible = mesh.visibility.visible;
         proxy.castsShadow = mesh.visibility.castsShadow;
         proxy.receivesShadow = mesh.visibility.receivesShadow;
+        const size_t index = outOutput.primitiveTemporalValues.size();
+        if (index < recycled.size() && !mesh.materialSlots.empty())
+        {
+            auto& prior = recycled[index];
+            const auto takeStorage = [&mesh](auto& destination, auto& storage)
+            {
+                if (storage.capacity() >= mesh.materialSlots.size() &&
+                    storage.capacity() <= SceneECS::MaterialSlots::MaxSlotCount)
+                {
+                    storage.clear();
+                    destination.swap(storage);
+                }
+            };
+            takeStorage(proxy.materialAssetIds, prior.materialAssetIds);
+            takeStorage(proxy.materialModes, prior.materialModes);
+        }
         proxy.materialAssetIds.reserve(mesh.materialSlots.size());
         proxy.materialModes.reserve(mesh.materialSlots.size());
 
@@ -611,7 +681,12 @@ bool EcsFrozenSceneBridge::Build(
         proxy.sortKey = proxy.materialAssetIds.empty()
                             ? 0
                             : proxy.materialAssetIds.front().value;
-        outOutput.renderProxies.primitives.push_back(std::move(proxy));
+        if (!reuseRows)
+            outOutput.renderProxies.primitives.push_back(std::move(proxy));
+        else if (index < recycled.size())
+            recycled[index] = std::move(proxy);
+        else
+            recycled.push_back(std::move(proxy));
         outOutput.primitiveTemporalValues.push_back({
             .primitiveId = {.value = meshId},
             .ownerId = meshId,
@@ -624,6 +699,12 @@ bool EcsFrozenSceneBridge::Build(
             .previousWorldTransformSourceRevision =
                 mesh.previousSimulationSourceRevision,
         });
+    }
+
+    if (reuseRows)
+    {
+        recycled.resize(outOutput.primitiveTemporalValues.size());
+        outOutput.renderProxies.primitives.swap(recycled);
     }
 
     for (const SceneECS::FrozenSceneLight& light : snapshot.lights)
@@ -726,6 +807,7 @@ bool EcsFrozenSceneBridge::Build(
             .blur = skybox.source.blur,
             .scatteringIntensity = skybox.source.scatteringIntensity,
             .contributesToLighting = skybox.source.contributesToLighting,
+            .localIrradianceAssetId = skybox.source.localIrradianceAssetId,
         });
     }
 
@@ -926,6 +1008,126 @@ bool EcsFrozenSceneBridge::Build(
             .state = std::move(state),
         });
     }
+    for (const SceneECS::FrozenSceneLandscape& landscape : snapshot.landscape)
+    {
+        if (!landscape.sourceEntity.IsValid() ||
+            landscape.sourceEntity != landscape.id.entity ||
+            !landscape.state.IsStructurallyValid())
+        {
+            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
+            return fail();
+        }
+        uint64 landscapeId = 0;
+        if (!identityValidator.Register(landscape.id,
+                                        SceneECS::FrozenSceneObjectType::Landscape,
+                                        landscapeId))
+        {
+            return fail();
+        }
+
+        const RenderFeatureSourceIdentity expectedSource =
+            MakeFeatureSourceIdentity(landscape.id.sceneRuntimeId,
+                                      landscape.sourceEntity);
+        if (landscape.state.ValidateChannel(expectedSource) !=
+                RenderFeatureChannelValidationCode::Valid ||
+            landscape.payloadRevision !=
+                landscape.state.header.configurationRevision)
+        {
+            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
+            return fail();
+        }
+
+        LandscapeRenderSnapshotItem state = landscape.state;
+        state.componentId = landscapeId;
+        outOutput.landscape.push_back({
+            .id = landscapeId,
+            .source = MakeObjectSourceIdentity(landscape.id.sceneRuntimeId,
+                                               landscape.sourceEntity),
+            .sourceEntity = landscape.sourceEntity,
+            .payloadRevision = landscape.payloadRevision,
+            .state = std::move(state),
+        });
+    }
+    for (const SceneECS::FrozenSceneVegetation& vegetation : snapshot.vegetation)
+    {
+        if (!vegetation.sourceEntity.IsValid() ||
+            vegetation.sourceEntity != vegetation.id.entity ||
+            !vegetation.state.IsStructurallyValid())
+        {
+            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
+            return fail();
+        }
+        uint64 vegetationId = 0;
+        if (!identityValidator.Register(vegetation.id,
+                                        SceneECS::FrozenSceneObjectType::Vegetation,
+                                        vegetationId))
+        {
+            return fail();
+        }
+
+        const RenderFeatureSourceIdentity expectedSource =
+            MakeFeatureSourceIdentity(vegetation.id.sceneRuntimeId,
+                                      vegetation.sourceEntity);
+        if (vegetation.state.ValidateChannel(expectedSource) !=
+                RenderFeatureChannelValidationCode::Valid ||
+            vegetation.payloadRevision !=
+                vegetation.state.header.configurationRevision)
+        {
+            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
+            return fail();
+        }
+
+        VegetationRenderSnapshotItem state = vegetation.state;
+        state.componentId = vegetationId;
+        outOutput.vegetation.push_back({
+            .id = vegetationId,
+            .source = MakeObjectSourceIdentity(vegetation.id.sceneRuntimeId,
+                                               vegetation.sourceEntity),
+            .sourceEntity = vegetation.sourceEntity,
+            .payloadRevision = vegetation.payloadRevision,
+            .state = std::move(state),
+        });
+    }
+    for (const SceneECS::FrozenSceneRiver& rivers : snapshot.rivers)
+    {
+        if (!rivers.sourceEntity.IsValid() ||
+            rivers.sourceEntity != rivers.id.entity ||
+            !rivers.state.IsStructurallyValid())
+        {
+            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
+            return fail();
+        }
+        uint64 riversId = 0;
+        if (!identityValidator.Register(rivers.id,
+                                        SceneECS::FrozenSceneObjectType::River,
+                                        riversId))
+        {
+            return fail();
+        }
+
+        const RenderFeatureSourceIdentity expectedSource =
+            MakeFeatureSourceIdentity(rivers.id.sceneRuntimeId,
+                                      rivers.sourceEntity);
+        if (rivers.state.ValidateChannel(expectedSource) !=
+                RenderFeatureChannelValidationCode::Valid ||
+            rivers.payloadRevision !=
+                rivers.state.header.configurationRevision)
+        {
+            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
+            return fail();
+        }
+
+        RiverRenderSnapshotItem state = rivers.state;
+        state.componentId = riversId;
+        outOutput.rivers.push_back({
+            .id = riversId,
+            .source = MakeObjectSourceIdentity(rivers.id.sceneRuntimeId,
+                                               rivers.sourceEntity),
+            .sourceEntity = rivers.sourceEntity,
+            .payloadRevision = rivers.payloadRevision,
+            .state = std::move(state),
+        });
+    }
 
     if (snapshot.selectedCamera.has_value())
     {
@@ -955,6 +1157,9 @@ bool EcsFrozenSceneBridge::Build(
     result.particleCount = static_cast<uint32>(outOutput.particles.size());
     result.waterCount = static_cast<uint32>(outOutput.water.size());
     result.terrainCount = static_cast<uint32>(outOutput.terrain.size());
+    result.landscapeCount = static_cast<uint32>(outOutput.landscape.size());
+    result.vegetationCount = static_cast<uint32>(outOutput.vegetation.size());
+    result.riversCount = static_cast<uint32>(outOutput.rivers.size());
     if (outResult != nullptr)
     {
         *outResult = result;

@@ -13,6 +13,7 @@
 
 namespace RVX
 {
+    class IPostProcessPipelineProvider;
     class PipelineCache;
     class ResourceViewCache;
     class IRHIDevice;
@@ -116,6 +117,7 @@ namespace RVX
         /** Bind cooked pipeline/layout resources at the renderer lifecycle boundary. */
         void SetResources(PipelineCache* pipelineCache,
                           ResourceViewCache* viewCache);
+        void SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache);
 
         [[nodiscard]] const ScreenSpaceOutlineConfig& GetConfig() const noexcept
         {
@@ -164,7 +166,9 @@ namespace RVX
         void BeginExecutionRecording() noexcept;
         void ClearQualificationProbeState(bool retainReadback) noexcept;
 
-        PipelineCache* m_pipelineCache = nullptr;
+        void SetPipelineResources(IPostProcessPipelineProvider* pipelines, ResourceViewCache* viewCache);
+
+        IPostProcessPipelineProvider* m_pipelines = nullptr;
         ResourceViewCache* m_viewCache = nullptr;
         IRHIDevice* m_resourceDevice = nullptr;
         RHISamplerRef m_pointClampSampler;

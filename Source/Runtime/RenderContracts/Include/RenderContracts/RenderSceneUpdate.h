@@ -119,6 +119,15 @@ namespace RVX
     [[nodiscard]] bool AreTerrainRenderSnapshotItemsEqual(
         const TerrainRenderSnapshotItem& left,
         const TerrainRenderSnapshotItem& right) noexcept;
+    [[nodiscard]] bool AreLandscapeRenderSnapshotItemsEqual(
+        const LandscapeRenderSnapshotItem& left,
+        const LandscapeRenderSnapshotItem& right) noexcept;
+    [[nodiscard]] bool AreVegetationRenderSnapshotItemsEqual(
+        const VegetationRenderSnapshotItem& left,
+        const VegetationRenderSnapshotItem& right) noexcept;
+    [[nodiscard]] bool AreRiverRenderSnapshotItemsEqual(
+        const RiverRenderSnapshotItem& left,
+        const RiverRenderSnapshotItem& right) noexcept;
 
     struct RenderPrimitiveMutation
     {
@@ -169,6 +178,27 @@ namespace RVX
         TerrainRenderSnapshotItem state;
     };
 
+    struct RenderLandscapeMutation
+    {
+        RenderSceneMutationOperation operation = RenderSceneMutationOperation::Upsert;
+        uint64 componentId = 0;
+        LandscapeRenderSnapshotItem state;
+    };
+
+    struct RenderVegetationMutation
+    {
+        RenderSceneMutationOperation operation = RenderSceneMutationOperation::Upsert;
+        uint64 componentId = 0;
+        VegetationRenderSnapshotItem state;
+    };
+
+    struct RenderRiverMutation
+    {
+        RenderSceneMutationOperation operation = RenderSceneMutationOperation::Upsert;
+        uint64 componentId = 0;
+        RiverRenderSnapshotItem state;
+    };
+
     template<typename State>
     struct RenderSingletonMutation
     {
@@ -192,6 +222,9 @@ namespace RVX
         std::vector<RenderParticleMutation> particles;
         std::vector<RenderWaterMutation> water;
         std::vector<RenderTerrainMutation> terrain;
+        std::vector<RenderLandscapeMutation> landscape;
+        std::vector<RenderVegetationMutation> vegetation;
+        std::vector<RenderRiverMutation> rivers;
 
         [[nodiscard]] bool IsStructurallyValid() const noexcept;
         [[nodiscard]] bool Empty() const noexcept;
@@ -220,6 +253,12 @@ namespace RVX
         bool RemoveWater(uint64 componentId);
         bool UpsertTerrain(TerrainRenderSnapshotItem state, bool newlyCreated = false);
         bool RemoveTerrain(uint64 componentId);
+        bool UpsertLandscape(LandscapeRenderSnapshotItem state, bool newlyCreated = false);
+        bool RemoveLandscape(uint64 componentId);
+        bool UpsertVegetation(VegetationRenderSnapshotItem state, bool newlyCreated = false);
+        bool RemoveVegetation(uint64 componentId);
+        bool UpsertRiver(RiverRenderSnapshotItem state, bool newlyCreated = false);
+        bool RemoveRiver(uint64 componentId);
         void UpsertSky(RenderSkySnapshot state);
         void RemoveSky();
         void UpsertEnvironment(RenderEnvironmentSnapshot state);
@@ -256,6 +295,9 @@ namespace RVX
         std::unordered_map<uint64, PendingState<ParticleRenderSnapshotItem>> m_particles;
         std::unordered_map<uint64, PendingState<WaterRenderSnapshotItem>> m_water;
         std::unordered_map<uint64, PendingState<TerrainRenderSnapshotItem>> m_terrain;
+        std::unordered_map<uint64, PendingState<LandscapeRenderSnapshotItem>> m_landscape;
+        std::unordered_map<uint64, PendingState<VegetationRenderSnapshotItem>> m_vegetation;
+        std::unordered_map<uint64, PendingState<RiverRenderSnapshotItem>> m_rivers;
         std::optional<RenderSingletonMutation<RenderSkySnapshot>> m_sky;
         std::optional<RenderSingletonMutation<RenderEnvironmentSnapshot>> m_environment;
     };

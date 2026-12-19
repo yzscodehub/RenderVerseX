@@ -120,7 +120,7 @@ namespace RVX
          * @param width New width
          * @param height New height
          */
-        void ResizeSwapChain(uint32_t width, uint32_t height);
+        bool ResizeSwapChain(uint32_t width, uint32_t height);
 
         /**
          * @brief Check if swap chain exists
@@ -173,16 +173,22 @@ namespace RVX
         [[nodiscard]] bool HasAcquiredPresentationImage() const noexcept;
 
         /**
-         * @brief Present the frame to the screen
+         * @brief Return the native acceptance of the submitted frame.
          */
-        void Present();
+        RHIPresentResult Present();
+
+        /** @brief Whether the native surface needs a new set of back buffers. */
+        [[nodiscard]] bool NeedsSwapChainRecreation() const noexcept;
 
         /**
-         * @brief Wait for all GPU work to complete
+         * @brief Wait for all GPU work and verify device health.
          *
          * Useful for shutdown or resource recreation.
          */
-        void WaitIdle();
+        bool WaitIdle();
+
+        /** @brief Wait and release all completion-owned frame graph state for shutdown. */
+        [[nodiscard]] bool DrainForShutdown();
 
         /**
          * @brief Bind a source frame sequence to the same submitted Graphics
@@ -266,6 +272,7 @@ namespace RVX
 
         void CreateCommandContexts();
         void DestroyCommandContexts();
+        [[nodiscard]] bool RetireCompletedFrameGraphExecutions();
 
         RenderContextConfig m_config;
         bool m_initialized = false;

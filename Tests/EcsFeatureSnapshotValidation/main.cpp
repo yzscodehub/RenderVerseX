@@ -523,3 +523,98 @@ TEST(EcsFeatureSnapshotValidation,
     EXPECT_TRUE(runtime.GetLatestFrozenSnapshot()->particles.empty());
     EXPECT_EQ(runtime.GetFeatureSnapshotCounts().particleCount, 0U);
 }
+
+TEST(EcsFeatureSnapshotValidation, NatureChannelsRetainStableValuesAndRemoveBySource)
+{
+    ECS::Registry registry;
+    SceneFeatureSnapshotStore store(registry.GetSceneRuntimeId());
+    const ECS::EntityRef source = registry.GetRef(registry.CreateEntity());
+    const auto identity = store.MakeSourceIdentity(source);
+    ASSERT_TRUE(identity.has_value());
+
+    LandscapeRenderSnapshotItem landscape;
+    landscape.worldBounds = AABB({-8.0f, 0.0f, -8.0f}, {8.0f, 2.0f, 8.0f});
+    VegetationRenderSnapshotItem vegetation;
+    vegetation.wind = {1.0f, 0.0f, 2.0f};
+    RiverRenderSnapshotItem river;
+    EXPECT_FALSE(store.PublishRiver(source, river, 1));
+    river.centerline = {{{-3.0f, 0.5f, 0.0f}, 1.0f},
+                        {{3.0f, 0.5f, 0.0f}, 1.5f}};
+    ASSERT_TRUE(store.PublishLandscape(source, landscape, 1));
+    ASSERT_TRUE(store.PublishVegetation(source, vegetation, 1));
+    ASSERT_TRUE(store.PublishRiver(source, river, 1));
+
+    FrozenSceneSnapshot first = MakeSnapshot(registry.GetSceneRuntimeId(), 1);
+    ASSERT_TRUE(store.FreezeInto(first));
+    EcsFrameExtractor extractor;
+    EcsFrameExtractionResult initial = extractor.Extract(MakeInput(1), BuildBridgeOutput(first));
+    ASSERT_TRUE(initial.IsComplete());
+    ASSERT_NE(initial.sceneUpdate, nullptr);
+    ASSERT_TRUE(initial.sceneUpdate->fullReset);
+    ASSERT_EQ(initial.sceneUpdate->landscape.size(), 1U);
+    ASSERT_EQ(initial.sceneUpdate->vegetation.size(), 1U);
+    ASSERT_EQ(initial.sceneUpdate->rivers.size(), 1U);
+    const uint64 riverId = initial.sceneUpdate->rivers.front().componentId;
+    EXPECT_NE(initial.sceneUpdate->landscape.front().componentId, riverId);
+    EXPECT_NE(initial.sceneUpdate->vegetation.front().componentId, riverId);
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+
+    // Repeating one authored value at the same revision must not dirtify the scene.
+    ASSERT_TRUE(store.PublishRiver(source, river, 1));
+    river.speed = 2.0f;
+    EXPECT_FALSE(store.PublishRiver(source, river, 1));
+    ASSERT_TRUE(store.PublishRiver(source, river, 2));
+    EXPECT_FALSE(store.PublishRiver(source, river, 1));
+    FrozenSceneSnapshot second = MakeSnapshot(registry.GetSceneRuntimeId(), 2);
+    ASSERT_TRUE(store.FreezeInto(second));
+    ASSERT_EQ(first.rivers.size(), 1U);
+    EXPECT_FLOAT_EQ(first.rivers.front().state.speed, 1.0f);
+    EcsFrameExtractionResult incremental = extractor.Extract(MakeInput(2), BuildBridgeOutput(second));
+    ASSERT_TRUE(incremental.IsComplete());
+    ASSERT_NE(incremental.sceneUpdate, nullptr);
+    EXPECT_FALSE(incremental.sceneUpdate->fullReset);
+    EXPECT_TRUE(incremental.sceneUpdate->landscape.empty());
+    EXPECT_TRUE(incremental.sceneUpdate->vegetation.empty());
+    ASSERT_EQ(incremental.sceneUpdate->rivers.size(), 1U);
+    EXPECT_FLOAT_EQ(incremental.sceneUpdate->rivers.front().state.speed, 2.0f);
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+
+    ASSERT_TRUE(store.RemoveNature(*identity));
+    FrozenSceneSnapshot third = MakeSnapshot(registry.GetSceneRuntimeId(), 3);
+    ASSERT_TRUE(store.FreezeInto(third));
+    EcsFrameExtractionResult removed = extractor.Extract(MakeInput(3), BuildBridgeOutput(third));
+    ASSERT_TRUE(removed.IsComplete());
+    ASSERT_NE(removed.sceneUpdate, nullptr);
+    ASSERT_EQ(removed.sceneUpdate->rivers.size(), 1U);
+    EXPECT_EQ(removed.sceneUpdate->rivers.front().operation, RenderSceneMutationOperation::Remove);
+    EXPECT_EQ(removed.sceneUpdate->rivers.front().componentId, riverId);
+}
+
+TEST(EcsFeatureSnapshotValidation, NatureSourceDestructionWithdrawsSnapshotBeforeRenderAck)
+{
+    SceneEcsRuntime runtime;
+    const ECS::EntityHandle source = runtime.CreateEntity();
+    ASSERT_TRUE(source.IsValid());
+    ASSERT_TRUE(runtime.AddFragment(source, NatureRuntimeTag{}));
+    VegetationRenderSnapshotItem vegetation;
+    EXPECT_FALSE(runtime.PublishVegetationFeatureSnapshot(source, vegetation, 1));
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "publish-vegetation",
+        .phase = ECS::ProcessorPhase::Feature,
+        .run = [&runtime, source, vegetation](ECS::Registry&)
+        {
+            EXPECT_TRUE(runtime.PublishVegetationFeatureSnapshot(source, vegetation, 1));
+        },
+    }));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    ASSERT_EQ(runtime.GetLatestFrozenSnapshot()->vegetation.size(), 1U);
+    runtime.ClearProcessors();
+    ASSERT_EQ(runtime.RequestDestroy(source, ToCleanupDomainMask(CleanupDomain::None)),
+              DestroyRequestResult::Accepted);
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_TRUE(runtime.GetLatestFrozenSnapshot()->vegetation.empty());
+    const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(source);
+    ASSERT_NE(lifecycle, nullptr);
+    EXPECT_EQ(lifecycle->requiredCleanupDomains & ToCleanupDomainMask(CleanupDomain::Render),
+              ToCleanupDomainMask(CleanupDomain::Render));
+}

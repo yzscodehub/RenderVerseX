@@ -45,9 +45,19 @@ namespace RVX
     };
 
     /**
-     * @brief All source-bound timing samples made consumable by prior polls.
+     * The source could not bind timestamps at submission, or readback failed
+     * after completion. This identity proves neither completion nor duration.
+     */
+    struct RenderGpuFrameReadbackFailure
+    {
+        uint64 sourceFrameSequence = 0;
+        uint64 completionValue = 0;
+    };
+
+    /**
+     * @brief All source-bound timing outcomes made consumable by prior polls.
      *
-     * `count == 0` is the fail-closed empty result. A successful drain always
+     * Failures are separate from measured intervals. A successful drain always
      * contains a complete, ordered prefix of completion-owned samples; there
      * is no partial dequeue and no overwrite behaviour.
      */
@@ -57,6 +67,10 @@ namespace RVX
                    RVX_RENDER_GPU_FRAME_TIMING_SAMPLE_QUEUE_CAPACITY>
             samples{};
         uint32 count = 0;
+        std::array<RenderGpuFrameReadbackFailure,
+                   RVX_RENDER_GPU_FRAME_TIMING_SAMPLE_QUEUE_CAPACITY>
+            failures{};
+        uint32 failureCount = 0;
     };
 
     /**

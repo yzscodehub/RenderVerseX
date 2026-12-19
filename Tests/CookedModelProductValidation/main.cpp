@@ -8,6 +8,8 @@
 #include "Resource/Cooked/CookedMaterialArtifact.h"
 #include "Resource/Cooked/CookedModelArtifact.h"
 #include "AssetImport/GLTFImporter.h"
+#include "AssetImport/TextureLoader.h"
+#include "Resource/Cooked/CookedTextureArtifact.h"
 #include "Resource/Loader/CookedModelLoader.h"
 #include "Resource/ResourceManager.h"
 #include "Resource/Types/ModelResource.h"
@@ -17,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -76,6 +79,49 @@ namespace
         file.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
         prefix.resize(static_cast<size_t>(file.gcount()));
         return prefix;
+    }
+
+    constexpr std::string_view CoveragePng4x4 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAIElEQVR4nGP4z8AARjCaEUwjAUaIDAMDI8N/RgiNpgIA+uwK+zkaM/EAAAAASUVORK5CYII=";
+    constexpr std::string_view CoveragePng5x3 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAUAAAADCAYAAABbNsX4AAAAHklEQVR4nGNkYPjPgAz+MzD+Z0IRgQLG/+hKGRgYALpZBQEF2+28AAAAAElFTkSuQmCC";
+
+    bool WriteCoverageGltf(const fs::path& output,
+                           std::string_view png,
+                           std::string_view materialDefinitions)
+    {
+        const auto fixture = ReadBytes(fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/ModelViewer/R7Triangle.gltf");
+        const std::string source(fixture.begin(), fixture.end());
+        const size_t materials = source.find("  \"materials\": ");
+        const size_t buffers = source.find("  \"buffers\": ");
+        if (materials == std::string::npos || buffers == std::string::npos || materials >= buffers)
+        {
+            return false;
+        }
+        std::ofstream file(output, std::ios::binary);
+        file << source.substr(0, materials) << "  \"materials\": ["
+             << materialDefinitions << "],\n"
+             << "  \"images\": [{\"uri\":\"data:image/png;base64," << png << "\"}],\n"
+             << "  \"textures\": [{\"source\":0}],\n"
+             << source.substr(buffers);
+        file.close();
+        return static_cast<bool>(file);
+    }
+
+    std::string CoverageMaterial(std::string_view extras,
+                                 std::string_view mode,
+                                 std::string_view cutoff,
+                                 std::string_view baseColorAlpha = "1")
+    {
+        return "{\"alphaMode\":\"" + std::string(mode) +
+            "\",\"alphaCutoff\":" + std::string(cutoff) +
+            ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1," + std::string(baseColorAlpha) +
+            "],\"baseColorTexture\":{\"index\":0}}" + std::string(extras) + "}";
+    }
+
+    fs::path CoverageTexturePath(const fs::path& model)
+    {
+        return model.parent_path() / (model.stem().string() + ".rvdeps") / "textures/texture_0.rva";
     }
 
     std::string HexEncode(std::string_view value)
@@ -2356,6 +2402,148 @@ TEST(CookedModelProductValidation, TextureProductsUseModelPlatformCompressionCon
         }
     }
     EXPECT_GT(textureBindingCount, 0u);
+}
+
+TEST(CookedModelProductValidation, OptInMaskPreservesCookedMipCoverageAndLinearColor)
+{
+    LogGuard logGuard;
+    TemporaryDirectory temporary;
+    const auto source = temporary.Get() / "OptedIn.gltf";
+    const auto cooked = temporary.Get() / "OptedIn.rva";
+    const auto material = CoverageMaterial(
+        ",\"extras\":{\"rvxPreserveAlphaCoverage\":true}", "MASK", "0.65", "0.8");
+    ASSERT_TRUE(WriteCoverageGltf(source, CoveragePng4x4, material));
+    RVX::Tools::ModelImporter importer;
+    const auto result = importer.Import(source, cooked);
+    ASSERT_TRUE(result.success) << result.error;
+    RVX::Resource::CookedTextureArtifact texture;
+    std::string error;
+    ASSERT_TRUE(RVX::Resource::DeserializeCookedTextureArtifact(
+        ReadBytes(CoverageTexturePath(cooked)), texture, error)) << error;
+    EXPECT_EQ(texture.metadata.format, RVX::Resource::TextureFormat::RGBA8);
+    EXPECT_TRUE(texture.metadata.isSRGB);
+    EXPECT_EQ(texture.metadata.mipLevels, 3u);
+    ASSERT_EQ(texture.pixels.size(), 84u);
+    const auto coverage = [&](size_t begin, size_t count)
+    {
+        size_t passing = 0;
+        for (size_t pixel = begin; pixel < begin + count; ++pixel)
+        {
+            if (static_cast<float>(texture.pixels[pixel * 4 + 3]) / 255.0f * .8f >= .65f)
+            {
+                ++passing;
+            }
+        }
+        return passing;
+    };
+    EXPECT_EQ(coverage(0, 16), 4u);
+    EXPECT_EQ(coverage(16, 4), 1u);
+    EXPECT_EQ(coverage(20, 1), 0u);
+    // The transparent blue pixels contribute area to alpha but cannot bleed
+    // into the red color of the covered pixels.
+    EXPECT_EQ(texture.pixels[2], 0u);
+    EXPECT_EQ(texture.pixels[6], 255u);
+    EXPECT_EQ(texture.pixels[72], 255u);
+    EXPECT_EQ(texture.pixels[73], 0u);
+    EXPECT_EQ(texture.pixels[74], 0u);
+    EXPECT_GE(texture.pixels[75], 208u);
+}
+
+TEST(CookedModelProductValidation, MaskCoverageMipIncludesOddBorderAndPreservesFlatColor)
+{
+    LogGuard logGuard;
+    TemporaryDirectory temporary;
+    const auto source = temporary.Get() / "Odd.gltf";
+    const auto cooked = temporary.Get() / "Odd.rva";
+    const auto material = CoverageMaterial(
+        ",\"extras\":{\"rvxPreserveAlphaCoverage\":true}", "MASK", "0.5");
+    ASSERT_TRUE(WriteCoverageGltf(source, CoveragePng5x3, material));
+    RVX::Tools::ModelImporter importer;
+    const auto result = importer.Import(source, cooked);
+    ASSERT_TRUE(result.success) << result.error;
+    RVX::Resource::CookedTextureArtifact odd;
+    std::string error;
+    ASSERT_TRUE(RVX::Resource::DeserializeCookedTextureArtifact(
+        ReadBytes(CoverageTexturePath(cooked)), odd, error)) << error;
+    EXPECT_EQ(odd.metadata.width, 5u);
+    EXPECT_EQ(odd.metadata.height, 3u);
+    ASSERT_EQ(odd.pixels.size(), 72u);
+    EXPECT_EQ(odd.pixels[60], 255u);
+    EXPECT_EQ(odd.pixels[63], 85u);
+    EXPECT_EQ(odd.pixels[67], 153u);
+    EXPECT_EQ(odd.pixels[71], 119u);
+
+    RVX::Resource::TextureResource flat;
+    constexpr std::array<RVX::uint8, 4> rgba{91, 127, 151, 166};
+    std::vector<RVX::uint8> pixels;
+    for (size_t i = 0; i < 16; ++i)
+    {
+        pixels.insert(pixels.end(), rgba.begin(), rgba.end());
+    }
+    flat.SetData(std::move(pixels), {.width = 4, .height = 4});
+    ASSERT_TRUE(RVX::Resource::TextureLoader::BakeAlphaCoverageMipChain(
+        flat, .5f, .8f, error)) << error;
+    ASSERT_EQ(flat.GetData().size(), 84u);
+    for (size_t i = 0; i < flat.GetData().size(); ++i)
+    {
+        EXPECT_EQ(flat.GetData()[i], rgba[i % rgba.size()]);
+    }
+}
+
+TEST(CookedModelProductValidation, MaskMipPolicyRejectsConflictingUseAndInvalidOptIn)
+{
+    LogGuard logGuard;
+    TemporaryDirectory temporary;
+    constexpr std::string_view enable = ",\"extras\":{\"rvxPreserveAlphaCoverage\":true}";
+    const std::string first = CoverageMaterial(enable, "MASK", "0.65", "0.8");
+    RVX::Tools::ModelImporter importer;
+    const auto source = temporary.Get() / "Reuse.gltf";
+    const auto shared = temporary.Get() / "Shared.rva";
+    ASSERT_TRUE(WriteCoverageGltf(source, CoveragePng4x4, first + "," + first));
+    const auto reuse = importer.Import(source, shared);
+    ASSERT_TRUE(reuse.success) << reuse.error;
+    EXPECT_TRUE(fs::exists(CoverageTexturePath(shared)));
+    EXPECT_FALSE(fs::exists(CoverageTexturePath(shared).parent_path() / "texture_1.rva"));
+
+    const std::array invalid{
+        std::pair{first + "," + CoverageMaterial(enable, "MASK", "0.66", "0.8"), "incompatible"},
+        std::pair{first + "," + CoverageMaterial(enable, "MASK", "0.65", "0.9"), "incompatible"},
+        std::pair{first + "," + CoverageMaterial("", "BLEND", "0.65", "0.8"), "incompatible"},
+        std::pair{first + ",{\"emissiveTexture\":{\"index\":0}}", "incompatible"},
+        std::pair{CoverageMaterial(enable, "BLEND", "0.6"), "requires a MASK"},
+        std::pair{CoverageMaterial(enable, "MASK", "1.1"), "alphaCutoff"},
+        std::pair{CoverageMaterial(enable, "MASK", "0.6", "-0.1"), "baseColorFactor alpha"},
+        std::pair{CoverageMaterial(",\"extras\":{\"rvxPreserveAlphaCoverage\":1}", "MASK", "0.6"), "boolean"}
+    };
+    for (size_t i = 0; i < invalid.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        ASSERT_TRUE(WriteCoverageGltf(source, CoveragePng4x4, invalid[i].first));
+        const auto output = temporary.Get() / ("Rejected" + std::to_string(i) + ".rva");
+        const auto result = importer.Import(source, output);
+        EXPECT_FALSE(result.success);
+        EXPECT_NE(result.error.find(invalid[i].second), std::string::npos) << result.error;
+        EXPECT_FALSE(fs::exists(output));
+    }
+}
+
+TEST(CookedModelProductValidation, DisabledMaskMipPolicyKeepsLegacyTextureBytes)
+{
+    LogGuard logGuard;
+    TemporaryDirectory temporary;
+    const auto source = temporary.Get() / "Legacy.gltf";
+    const auto implicit = temporary.Get() / "Implicit.rva";
+    const auto explicitFalse = temporary.Get() / "False.rva";
+    RVX::Tools::ModelImporter importer;
+    ASSERT_TRUE(WriteCoverageGltf(source, CoveragePng4x4, CoverageMaterial("", "MASK", "0.65", "0.8")));
+    const auto baseline = importer.Import(source, implicit);
+    ASSERT_TRUE(baseline.success) << baseline.error;
+    ASSERT_TRUE(WriteCoverageGltf(source, CoveragePng4x4, CoverageMaterial(
+        ",\"extras\":{\"rvxPreserveAlphaCoverage\":false}", "MASK", "0.65", "0.8")));
+    const auto disabled = importer.Import(source, explicitFalse);
+    ASSERT_TRUE(disabled.success) << disabled.error;
+    EXPECT_EQ(ReadBytes(CoverageTexturePath(implicit)), ReadBytes(CoverageTexturePath(explicitFalse)));
+    EXPECT_NE(ReadPrefix(CoverageTexturePath(explicitFalse)).find("format=BC7"), std::string::npos);
 }
 
 TEST(CookedModelProductValidation, CorruptionAndDependencyEscapeFailClosed)

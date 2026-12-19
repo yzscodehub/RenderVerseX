@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
 #include <memory>
 #include <string>
 
@@ -14,8 +13,6 @@ namespace RVX
 {
 namespace
 {
-    constexpr uint64 RVX_PYRAMID_CONSTANT_BUFFER_ALIGNMENT = 256;
-
     struct OpaqueSceneColorPyramidGPUConstants
     {
         float sourceIsFullResolution = 0.0f;
@@ -36,12 +33,6 @@ namespace
         std::shared_ptr<OpaqueSceneColorPyramidBuildReceipt> receipt{};
     };
 
-    [[nodiscard]] uint64 AlignConstantBufferSize(uint64 size) noexcept
-    {
-        return (size + RVX_PYRAMID_CONSTANT_BUFFER_ALIGNMENT - 1u) &
-            ~(RVX_PYRAMID_CONSTANT_BUFFER_ALIGNMENT - 1u);
-    }
-
     [[nodiscard]] RenderOutputExtent CalculateMipExtent(
         RenderOutputExtent baseExtent,
         uint32 mipIndex) noexcept
@@ -53,34 +44,6 @@ namespace
             extent.height = std::max(1u, extent.height / 2u);
         }
         return extent;
-    }
-
-    [[nodiscard]] RHIBufferRef CreateConstants(
-        IRHIDevice& device,
-        bool sourceIsFullResolution)
-    {
-        RHIBufferDesc description;
-        description.size = AlignConstantBufferSize(
-            sizeof(OpaqueSceneColorPyramidGPUConstants));
-        description.usage = RHIBufferUsage::Constant;
-        description.memoryType = RHIMemoryType::Upload;
-        description.debugName = "OpaqueSceneColorPyramidConstants";
-        RHIBufferRef constants = device.CreateBuffer(description);
-        if (!constants)
-        {
-            return {};
-        }
-
-        void* const mapped = constants->Map();
-        if (mapped == nullptr)
-        {
-            return {};
-        }
-        const OpaqueSceneColorPyramidGPUConstants values{
-            sourceIsFullResolution ? 1.0f : 0.0f};
-        std::memcpy(mapped, &values, sizeof(values));
-        constants->Unmap();
-        return constants;
     }
 
     [[nodiscard]] bool IsValidSource(
@@ -294,11 +257,11 @@ bool BuildOpaqueSceneColorPyramid(
                         return;
                     }
 
-                    RHIBufferRef constants = CreateConstants(
-                        *device, data.sourceIsFullResolution);
-                    if (!constants ||
-                        !graphContext.RetainSubmissionResource(
-                            Ref<RefCounted>(constants)))
+                    const OpaqueSceneColorPyramidGPUConstants values{
+                        data.sourceIsFullResolution ? 1.0f : 0.0f};
+                    const RGConstantRange constants = graphContext.UploadConstants(
+                        *device, &values, sizeof(values), "OpaqueSceneColorPyramidConstants");
+                    if (!constants)
                     {
                         markFailed(
                             "OpaqueSceneColorPyramid constants allocation failed");
@@ -310,11 +273,7 @@ bool BuildOpaqueSceneColorPyramid(
                     descriptorDesc.debugName =
                         "OpaqueSceneColorPyramidDescriptorSet";
                     descriptorDesc.BindBuffer(
-                        0,
-                        constants.Get(),
-                        0,
-                        AlignConstantBufferSize(
-                            sizeof(OpaqueSceneColorPyramidGPUConstants)));
+                        0, constants.buffer, constants.offset, constants.size);
                     descriptorDesc.BindTexture(1, sourceView);
                     descriptorDesc.BindSampler(
                         2, pipelineCache.GetEnvironmentIBLSamplerRef().Get());

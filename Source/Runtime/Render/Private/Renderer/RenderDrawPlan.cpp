@@ -5,10 +5,14 @@
 
 #include "Render/Renderer/RenderDrawPlan.h"
 #include "Render/Policy/RenderFramePlanCompiler.h"
+#include "Renderer/SceneDrawPreparation.h"
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
+#include <future>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 namespace RVX
@@ -45,16 +49,32 @@ namespace
         HashValue(hash, handle.generation);
     }
 
-    void HashPacketIdentity(uint64& hash,
-                            const RenderDrawPacket& packet) noexcept
+    struct PacketKeyHashes
+    {
+        explicit PacketKeyHashes(const std::array<uint64, 4>& keys) noexcept
+            : pipeline(keys[0]), geometry(keys[1]), material(keys[2]) {}
+
+        explicit PacketKeyHashes(const RenderDrawPacket& packet) noexcept
+            : pipeline(GetStableHash(packet.pipelineKey)),
+              geometry(GetStableHash(packet.geometryKey)),
+              material(GetStableHash(packet.materialKey))
+        {
+        }
+        uint64 pipeline;
+        uint64 geometry;
+        uint64 material;
+    };
+
+    void HashPacketIdentity(uint64& hash, const RenderDrawPacket& packet,
+                            const PacketKeyHashes& keys) noexcept
     {
         HashValue(hash, static_cast<uint8>(packet.pass));
         HashValue(hash, packet.objectId);
         HashValue(hash, packet.primitiveData);
         HashValue(hash, packet.submeshIndex);
-        HashValue(hash, GetStableHash(packet.pipelineKey));
-        HashValue(hash, GetStableHash(packet.geometryKey));
-        HashValue(hash, GetStableHash(packet.materialKey));
+        HashValue(hash, keys.pipeline);
+        HashValue(hash, keys.geometry);
+        HashValue(hash, keys.material);
         HashValue(hash, packet.materialInstanceKey.textureBindingHash);
         HashValue(hash,
                   static_cast<uint8>(
@@ -67,22 +87,23 @@ namespace
         HashValue(hash, static_cast<uint32>(packet.flags));
     }
 
-    [[nodiscard]] uint64 ComputePassIntegrityHash(
-        const RenderPassDrawPlan& plan) noexcept
+    void HashEntry(uint64& hash, const RenderPassDrawPlanEntry& entry,
+                   const PacketKeyHashes& keys, uint64 groupHash) noexcept
     {
-        uint64 hash = FNV_OFFSET;
-        HashValue(hash, static_cast<uint8>(plan.pass));
-        for (const RenderPassDrawPlanEntry& entry : plan.entries)
-        {
-            HashValue(hash, entry.sourcePacketIndex);
-            HashValue(hash, entry.sourceOrdinal);
-            HashValue(hash, entry.classificationIndex);
-            HashPacketIdentity(hash, entry.packet);
-            HashValue(hash, GetStableHash(entry.semanticGroup));
-            HashValue(hash, std::bit_cast<uint32>(entry.viewDepth));
-            HashValue(hash, static_cast<uint8>(entry.passRelevant));
-            HashValue(hash, static_cast<uint8>(entry.cpuVisible));
-        }
+        HashValue(hash, entry.sourcePacketIndex);
+        HashValue(hash, entry.sourceOrdinal);
+        HashValue(hash, entry.classificationIndex);
+        HashPacketIdentity(hash, entry.packet, keys);
+        HashValue(hash, static_cast<uint32>(entry.packet.translucencySortPriority));
+        HashValue(hash, groupHash);
+        HashValue(hash, std::bit_cast<uint32>(entry.viewDepth));
+        HashValue(hash, static_cast<uint8>(entry.passRelevant));
+        HashValue(hash, static_cast<uint8>(entry.cpuVisible));
+    }
+
+    [[nodiscard]] uint64 FinishPassIntegrityHash(
+        uint64 hash, const RenderPassDrawPlan& plan) noexcept
+    {
         HashValue(hash, plan.stats.inputPacketCount);
         HashValue(hash, plan.stats.semanticPacketCount);
         HashValue(hash, plan.stats.viewCandidatePacketCount);
@@ -221,6 +242,34 @@ namespace
                 pass == RenderPassKind::Opaque) && !transparent;
     }
 
+    [[nodiscard]] bool HasValidStructure(const RenderPassDrawPlan& plan) noexcept
+    {
+        const auto& stats = plan.stats;
+        if (!plan.structurallyValid || plan.pass == RenderPassKind::None ||
+            plan.entries.size() != stats.inputPacketCount ||
+            stats.visiblePacketCount > stats.viewCandidatePacketCount ||
+            stats.viewCandidatePacketCount != stats.semanticPacketCount ||
+            stats.candidatePrimitiveCount > stats.semanticPacketCount ||
+            stats.visiblePrimitiveCount > stats.visiblePacketCount ||
+            stats.materialBindingCount != stats.visiblePacketCount ||
+            stats.uniqueMaterialCount > stats.materialBindingCount ||
+            stats.semanticDrawGroupCount > stats.visiblePacketCount ||
+            stats.integrityHash == 0)
+        {
+            return false;
+        }
+        for (uint32 index = 0; index < stats.inputPacketCount; ++index)
+        {
+            const auto& entry = plan.entries[index];
+            if (entry.sourcePacketIndex != index || entry.packet.pass != plan.pass ||
+                (entry.cpuVisible && !entry.passRelevant))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool BuildPassPlan(
         RenderPassKind pass,
         const MeshPassPacketStream& stream,
@@ -242,13 +291,27 @@ namespace
         std::vector<uint32> candidatePrimitives;
         std::vector<uint32> visiblePrimitives;
         std::vector<RenderResourceHandle> materials;
-        std::vector<RenderDrawGroupKey> semanticGroups;
+        // entries reserves the entire stream above. Its keys stay at stable
+        // addresses while we sort compact references by their full values.
+        struct GroupRef
+        {
+            const RenderDrawGroupKey* key;
+            uint64 hash;
+        };
+        std::vector<GroupRef> semanticGroups;
+        const size_t candidates = stream.stats.relevantPacketCount;
+        candidatePrimitives.reserve(candidates);
+        visiblePrimitives.reserve(candidates);
+        materials.reserve(candidates);
+        semanticGroups.reserve(candidates);
         std::vector<uint8> classificationCoverage(
             classification.entries.size(), 0);
         uint64 candidateHash = FNV_OFFSET;
         uint64 visibleHash = FNV_OFFSET;
         uint64 materialHash = FNV_OFFSET;
         uint64 groupHash = FNV_OFFSET;
+        uint64 integrityHash = FNV_OFFSET;
+        HashValue(integrityHash, static_cast<uint8>(pass));
 
         for (uint32 sourcePacketIndex = 0;
              sourcePacketIndex < static_cast<uint32>(stream.packets.size());
@@ -269,7 +332,7 @@ namespace
             }
             classificationCoverage[source.classificationIndex] = 1;
 
-            RenderPassDrawPlanEntry entry;
+            auto& entry = outPlan.entries.emplace_back();
             entry.sourcePacketIndex = sourcePacketIndex;
             entry.sourceOrdinal = source.sourceOrdinal;
             entry.classificationIndex = source.classificationIndex;
@@ -291,7 +354,9 @@ namespace
             {
                 entry.cpuVisible = false;
             }
-            outPlan.entries.push_back(entry);
+            const PacketKeyHashes keys(entry.packet);
+            const uint64 entryGroupHash = GetStableHash(entry.semanticGroup);
+            HashEntry(integrityHash, entry, keys, entryGroupHash);
 
             if (!entry.passRelevant)
             {
@@ -302,7 +367,7 @@ namespace
             candidatePrimitives.push_back(entry.packet.primitiveData);
             HashValue(candidateHash, entry.sourcePacketIndex);
             HashValue(candidateHash, entry.sourceOrdinal);
-            HashPacketIdentity(candidateHash, entry.packet);
+            HashPacketIdentity(candidateHash, entry.packet, keys);
             if (!entry.cpuVisible)
             {
                 continue;
@@ -311,9 +376,9 @@ namespace
             ++outPlan.stats.materialBindingCount;
             visiblePrimitives.push_back(entry.packet.primitiveData);
             materials.push_back(entry.packet.materialKey.material);
-            semanticGroups.push_back(entry.semanticGroup);
+            semanticGroups.push_back({&entry.semanticGroup, entryGroupHash});
             HashValue(visibleHash, entry.sourcePacketIndex);
-            HashPacketIdentity(visibleHash, entry.packet);
+            HashPacketIdentity(visibleHash, entry.packet, keys);
         }
 
         for (uint32 classificationIndex = 0;
@@ -341,10 +406,14 @@ namespace
         sortUnique(candidatePrimitives);
         sortUnique(visiblePrimitives);
         sortUnique(materials);
-        const RenderDrawGroupKeyLess groupLess;
-        std::sort(semanticGroups.begin(), semanticGroups.end(), groupLess);
+        std::sort(semanticGroups.begin(), semanticGroups.end(),
+                  [](GroupRef a, GroupRef b)
+                  {
+                      return RenderDrawGroupKeyLess{}(*a.key, *b.key);
+                  });
         semanticGroups.erase(
-            std::unique(semanticGroups.begin(), semanticGroups.end()),
+            std::unique(semanticGroups.begin(), semanticGroups.end(),
+                        [](GroupRef a, GroupRef b) { return *a.key == *b.key; }),
             semanticGroups.end());
 
         outPlan.stats.inputPacketCount =
@@ -361,48 +430,40 @@ namespace
         {
             HashHandle(materialHash, material);
         }
-        for (const RenderDrawGroupKey& group : semanticGroups)
+        for (const GroupRef& group : semanticGroups)
         {
-            HashValue(groupHash, GetStableHash(group));
+            HashValue(groupHash, group.hash);
         }
         outPlan.stats.candidateIdentityHash = candidateHash;
         outPlan.stats.visibleIdentityHash = visibleHash;
         outPlan.stats.materialIdentityHash = materialHash;
         outPlan.stats.semanticGroupHash = groupHash;
-        outPlan.stats.integrityHash = ComputePassIntegrityHash(outPlan);
+        outPlan.stats.integrityHash = FinishPassIntegrityHash(integrityHash, outPlan);
         outPlan.structurallyValid = true;
-        return outPlan.IsValid();
+        // Entries were hashed in place after their last write. Check every
+        // structural invariant here and rehash only at external validation.
+        if (!HasValidStructure(outPlan))
+        {
+            outFailure = RenderDrawPlanBuildCode::InvalidPreparation;
+            return false;
+        }
+        return true;
     }
 } // namespace
 
 bool RenderPassDrawPlan::IsValid() const noexcept
 {
-    if (!structurallyValid || pass == RenderPassKind::None ||
-        entries.size() != stats.inputPacketCount ||
-        stats.visiblePacketCount > stats.viewCandidatePacketCount ||
-        stats.viewCandidatePacketCount != stats.semanticPacketCount ||
-        stats.candidatePrimitiveCount > stats.semanticPacketCount ||
-        stats.visiblePrimitiveCount > stats.visiblePacketCount ||
-        stats.materialBindingCount != stats.visiblePacketCount ||
-        stats.uniqueMaterialCount > stats.materialBindingCount ||
-        stats.semanticDrawGroupCount > stats.visiblePacketCount ||
-        stats.integrityHash == 0 ||
-        stats.integrityHash != ComputePassIntegrityHash(*this))
+    if (!HasValidStructure(*this))
     {
         return false;
     }
-    for (uint32 index = 0;
-         index < static_cast<uint32>(entries.size());
-         ++index)
+    uint64 hash = FNV_OFFSET;
+    HashValue(hash, static_cast<uint8>(pass));
+    for (const auto& entry : entries)
     {
-        if (entries[index].sourcePacketIndex != index ||
-            entries[index].packet.pass != pass ||
-            (entries[index].cpuVisible && !entries[index].passRelevant))
-        {
-            return false;
-        }
+        HashEntry(hash, entry, PacketKeyHashes(entry.packet), GetStableHash(entry.semanticGroup));
     }
-    return true;
+    return stats.integrityHash == FinishPassIntegrityHash(hash, *this);
 }
 
 const RenderPassDrawPlan* RenderViewDrawPlan::FindPass(
@@ -417,6 +478,51 @@ const RenderPassDrawPlan* RenderViewDrawPlan::FindPass(
     return found == passes.end() ? nullptr : &*found;
 }
 
+void RenderDrawPlanPassWitness::CaptureIfAbsent(
+    const std::array<RenderPassDrawPlan, 4>& passes)
+{
+    if (m_passes)
+    {
+        return;
+    }
+    // Private to SceneDrawPreparation. Each caller just completed a validated
+    // build or checked the prior value in ReissueStaticViewDrawPlan.
+    m_passes = std::make_shared<const std::array<RenderPassDrawPlan, 4>>(passes);
+}
+
+bool RenderDrawPlanPassWitness::Matches(
+    const std::array<RenderPassDrawPlan, 4>& passes) const noexcept
+{
+    if (!m_passes)
+    {
+        return false;
+    }
+    for (size_t index = 0; index < passes.size(); ++index)
+    {
+        const auto& current = passes[index];
+        const auto& validated = (*m_passes)[index];
+        if (current.pass != validated.pass ||
+            current.structurallyValid != validated.structurallyValid ||
+            current.stats != validated.stats ||
+            current.entries.size() != validated.entries.size())
+        {
+            return false;
+        }
+        for (size_t row = 0; row < current.entries.size(); ++row)
+        {
+            const auto& a = current.entries[row];
+            const auto& b = validated.entries[row];
+            // Integrity hashes distinguish +0 and -0 even though operator== does not.
+            if (std::bit_cast<uint32>(a.viewDepth) != std::bit_cast<uint32>(b.viewDepth) ||
+                a != b)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool RenderViewDrawPlan::IsValid() const noexcept
 {
     if (!structurallyValid || frameSequence == 0 ||
@@ -426,13 +532,27 @@ bool RenderViewDrawPlan::IsValid() const noexcept
     }
     for (size_t index = 0; index < passes.size(); ++index)
     {
-        if (passes[index].pass != CANONICAL_PASSES[index] ||
-            !passes[index].IsValid())
+        if (passes[index].pass != CANONICAL_PASSES[index])
         {
             return false;
         }
     }
-    return semanticHash == ComputeViewPlanSemanticHash(*this);
+    return semanticHash == ComputeViewPlanSemanticHash(*this) &&
+           (passWitness.Matches(passes) ||
+            std::all_of(passes.begin(), passes.end(),
+                        [](const RenderPassDrawPlan& pass) { return pass.IsValid(); }));
+}
+
+bool Detail::ReissueStaticViewDrawPlan(RenderViewDrawPlan& plan, uint64 sequence) noexcept
+{
+    if (!sequence || plan.frameSequence != sequence - 1 || !plan.IsValid())
+    {
+        return false;
+    }
+    plan.frameSequence = sequence;
+    // Pass contents and their validated integrity hashes are unchanged.
+    plan.semanticHash = ComputeViewPlanSemanticHash(plan);
+    return plan.semanticHash != 0;
 }
 
 RenderViewDrawPlanBuildResult BuildRenderViewDrawPlan(
@@ -442,13 +562,160 @@ RenderViewDrawPlanBuildResult BuildRenderViewDrawPlan(
     const SceneMeshPassPreparation& preparation,
     const RenderVisibilityResult& visibility)
 {
+    return Detail::BuildRecordingDrawPlan(frameSequence, viewOrdinal, classification,
+                                           preparation, visibility, false);
+}
+
+// Only the pass-independent ordering is cached. Current visibility selects
+// a subset of that ordering, including when a material loses its first draw.
+struct Detail::RasterProjectionIndex
+{
+    struct Lane
+    {
+        std::vector<std::array<uint64, 4>> hashes;
+        std::vector<uint32> primitiveOrder;
+        std::vector<uint32> materialOrder;
+        std::vector<uint32> groupOrder;
+    };
+    std::array<Lane, 2> lanes;
+};
+
+std::shared_ptr<const Detail::RasterProjectionIndex> Detail::MakeRasterProjectionIndex(
+    const RenderViewDrawPlan& plan)
+{
+    auto index = std::make_shared<RasterProjectionIndex>();
+    for (size_t i = 0; i < index->lanes.size(); ++i)
+    {
+        auto& lane = index->lanes[i];
+        const auto& entries = plan.passes[i].entries;
+        lane.hashes.reserve(entries.size());
+        for (const auto& entry : entries)
+        {
+            const PacketKeyHashes keys(entry.packet);
+            lane.hashes.push_back({keys.pipeline, keys.geometry, keys.material,
+                                   GetStableHash(entry.semanticGroup)});
+        }
+        lane.primitiveOrder.resize(entries.size());
+        std::iota(lane.primitiveOrder.begin(), lane.primitiveOrder.end(), 0u);
+        lane.materialOrder = lane.groupOrder = lane.primitiveOrder;
+        const auto sortRows = [&](auto& rows, auto less)
+        {
+            std::sort(rows.begin(), rows.end(), [&](uint32 a, uint32 b)
+                      { return less(entries[a], entries[b]); });
+        };
+        sortRows(lane.primitiveOrder, [](const auto& a, const auto& b)
+                 { return a.packet.primitiveData < b.packet.primitiveData; });
+        sortRows(lane.materialOrder, [](const auto& a, const auto& b)
+                 { return a.packet.materialKey.material < b.packet.materialKey.material; });
+        sortRows(lane.groupOrder, [](const auto& a, const auto& b)
+                 { return RenderDrawGroupKeyLess{}(a.semanticGroup, b.semanticGroup); });
+    }
+    return index;
+}
+
+static void RefreshVisibleStats(const Detail::RasterProjectionIndex::Lane& lane,
+                                RenderPassDrawPlan& pass)
+{
+    auto& stats = pass.stats;
+    const auto& entries = pass.entries;
+    stats.visiblePacketCount = 0;
+    uint64 visible = FNV_OFFSET;
+    for (const auto& entry : entries)
+    {
+        if (!entry.cpuVisible)
+            continue;
+        ++stats.visiblePacketCount;
+        HashValue(visible, entry.sourcePacketIndex);
+        HashPacketIdentity(visible, entry.packet, PacketKeyHashes(lane.hashes[entry.sourcePacketIndex]));
+    }
+    stats.materialBindingCount = stats.visiblePacketCount;
+    stats.visibleIdentityHash = visible;
+    const auto visitUnique = [&](const auto& order, auto key, auto visit)
+    {
+        uint32 previous = RVX_INVALID_INDEX;
+        uint32 count = 0;
+        for (uint32 i : order)
+        {
+            if (!entries[i].cpuVisible ||
+                (previous != RVX_INVALID_INDEX && key(entries[i]) == key(entries[previous])))
+                continue;
+            visit(i);
+            previous = i;
+            ++count;
+        }
+        return count;
+    };
+    stats.visiblePrimitiveCount = visitUnique(lane.primitiveOrder,
+        [](const auto& e) { return e.packet.primitiveData; }, [](uint32) {});
+    stats.materialIdentityHash = FNV_OFFSET;
+    stats.uniqueMaterialCount = visitUnique(lane.materialOrder,
+        [](const auto& e) { return e.packet.materialKey.material; },
+        [&](uint32 i) { HashHandle(stats.materialIdentityHash, entries[i].packet.materialKey.material); });
+    stats.semanticGroupHash = FNV_OFFSET;
+    stats.semanticDrawGroupCount = visitUnique(lane.groupOrder,
+        [](const auto& e) -> const auto& { return e.semanticGroup; },
+        [&](uint32 i) { HashValue(stats.semanticGroupHash, lane.hashes[i][3]); });
+}
+
+static bool ReprojectPass(const RenderPassDrawPlan& prior,
+                          const MeshPassPacketStream& stream,
+                          const RenderVisibilityResult& visibility,
+                          const Detail::RasterProjectionIndex::Lane* lane,
+                          RenderPassDrawPlan& output)
+{
+    if (prior.entries.size() != stream.packets.size() ||
+        (lane && lane->hashes.size() != prior.entries.size()))
+        return false;
+    output = prior;
+    bool visibilityChanged = false;
+    uint64 hash = FNV_OFFSET;
+    HashValue(hash, static_cast<uint8>(prior.pass));
+    for (uint32 i = 0; i < output.entries.size(); ++i)
+    {
+        const auto& source = stream.packets[i];
+        auto& entry = output.entries[i];
+        bool visible = false;
+        if (!std::isfinite(source.viewDepth) ||
+            source.packet != entry.packet || source.sourceOrdinal != entry.sourceOrdinal ||
+            source.classificationIndex != entry.classificationIndex ||
+            source.IsRelevant() != entry.passRelevant ||
+            !IsVisibleSource(visibility, prior.pass, i, visible))
+            return false;
+        if (lane)
+        {
+            const bool selected = entry.passRelevant && visible;
+            visibilityChanged |= entry.cpuVisible != selected;
+            entry.cpuVisible = selected;
+            entry.viewDepth = source.viewDepth;
+            HashEntry(hash, entry, PacketKeyHashes(lane->hashes[i]), lane->hashes[i][3]);
+        }
+    }
+    // The shadow stream is copied verbatim and has no camera mask.
+    if (lane)
+    {
+        if (visibilityChanged)
+            RefreshVisibleStats(*lane, output);
+        output.stats.integrityHash = FinishPassIntegrityHash(hash, output);
+    }
+    return output.stats.integrityHash != 0;
+}
+
+static RenderViewDrawPlanBuildResult BuildViewPlan(
+    uint64 frameSequence, uint32 viewOrdinal,
+    const RenderSceneDrawClassification& classification,
+    const SceneMeshPassPreparation& preparation,
+    const RenderVisibilityResult& visibility, bool parallel,
+    const std::array<RenderPassDrawPlan, 4>* prior,
+    const Detail::RasterProjectionIndex* projection,
+    std::array<RenderPassDrawPlan, 4>* witness)
+{
     RenderViewDrawPlanBuildResult result;
     if (frameSequence == 0)
     {
         result.code = RenderDrawPlanBuildCode::InvalidIdentity;
         return result;
     }
-    if (!classification.IsValid())
+    if (!prior && !classification.IsValid())
     {
         result.code = RenderDrawPlanBuildCode::InvalidClassification;
         return result;
@@ -462,31 +729,102 @@ RenderViewDrawPlanBuildResult BuildRenderViewDrawPlan(
     result.plan.frameSequence = frameSequence;
     result.plan.viewOrdinal = viewOrdinal;
     result.plan.sceneClassificationHash = classification.stats.semanticHash;
-    for (size_t index = 0; index < CANONICAL_PASSES.size(); ++index)
+    // Each task owns one pass, including its scratch arrays and error code.
+    // No graph, material owner, registry or command context enters a worker.
+    const auto buildPass = [&](size_t index)
     {
-        const RenderPassKind pass = CANONICAL_PASSES[index];
-        const MeshPassPacketStream* stream = GetStream(preparation, pass);
-        if (stream == nullptr ||
-            !BuildPassPlan(pass,
-                           *stream,
-                           classification,
-                           visibility,
-                           result.plan.passes[index],
-                           result.code))
+        const auto pass = CANONICAL_PASSES[index];
+        const auto* stream = GetStream(preparation, pass);
+        auto code = RenderDrawPlanBuildCode::InvalidPreparation;
+        if (prior && stream && pass != RenderPassKind::Transparent &&
+            (*prior)[index].pass == pass &&
+            projection &&
+            ReprojectPass((*prior)[index], *stream, visibility,
+                          index < projection->lanes.size() ? &projection->lanes[index] : nullptr,
+                          result.plan.passes[index]))
+            return RenderDrawPlanBuildCode::Built;
+        if (stream && BuildPassPlan(pass, *stream, classification, visibility,
+                                   result.plan.passes[index], code))
+            return RenderDrawPlanBuildCode::Built;
+        return code;
+    };
+    const auto build = [&](size_t index)
+    {
+        const auto code = buildPass(index);
+        // Capture this worker's validated rows while they are still hot.
+        // Every pass owns a separate destination, including on cold fallback.
+        if (witness && code == RenderDrawPlanBuildCode::Built)
+            (*witness)[index] = result.plan.passes[index];
+        return code;
+    };
+    if (parallel)
+    {
+        // The futures join before any move of result, including on unwind.
+        // Deferred execution is a legal fallback where threads are scarce.
+        auto depth = std::async(std::launch::async | std::launch::deferred, build, 0u);
+        auto opaque = std::async(std::launch::async | std::launch::deferred, build, 1u);
+        const auto shadow = build(2u);
+        const auto transparent = build(3u);
+        const std::array codes{depth.get(), opaque.get(), shadow, transparent};
+        for (const auto code : codes)
         {
-            result.plan = {};
-            return result;
+            if (code != RenderDrawPlanBuildCode::Built)
+            {
+                result.plan = {};
+                result.code = code;
+                return result;
+            }
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < CANONICAL_PASSES.size(); ++i)
+        {
+            result.code = build(i);
+            if (result.code != RenderDrawPlanBuildCode::Built)
+            {
+                result.plan = {};
+                return result;
+            }
         }
     }
     result.plan.semanticHash = ComputeViewPlanSemanticHash(result.plan);
     result.plan.structurallyValid = true;
-    if (!result.plan.IsValid())
+    // BuildPassPlan verified every pass, in the fixed canonical order.
+    if (!result.plan.sceneClassificationHash || !result.plan.semanticHash)
     {
         result.plan = {};
         result.code = RenderDrawPlanBuildCode::InvalidPreparation;
         return result;
     }
     result.code = RenderDrawPlanBuildCode::Built;
+    return result;
+}
+
+RenderViewDrawPlanBuildResult Detail::BuildRecordingDrawPlan(
+    uint64 frameSequence, uint32 viewOrdinal,
+    const RenderSceneDrawClassification& classification,
+    const SceneMeshPassPreparation& preparation,
+    const RenderVisibilityResult& visibility, bool parallel)
+{
+    return BuildViewPlan(frameSequence, viewOrdinal, classification, preparation,
+                         visibility, parallel, nullptr, nullptr, nullptr);
+}
+
+RenderViewDrawPlanBuildResult SceneDrawPreparation::BuildCameraDrawPlan(
+    uint64 frameSequence, const RenderSceneDrawClassification& classification,
+    const SceneMeshPassPreparation& preparation,
+    const RenderVisibilityResult& visibility, bool parallel,
+    const std::array<RenderPassDrawPlan, 4>& prior,
+    const Detail::RasterProjectionIndex& projection)
+{
+    std::array<RenderPassDrawPlan, 4> witness;
+    auto result = BuildViewPlan(frameSequence, 0, classification, preparation,
+                                visibility, parallel, &prior, &projection, &witness);
+    // Publish only after every worker has joined and the view hash is valid.
+    if (result.code == RenderDrawPlanBuildCode::Built)
+        result.plan.passWitness.m_passes =
+            std::make_shared<const std::array<RenderPassDrawPlan, 4>>(std::move(witness));
     return result;
 }
 

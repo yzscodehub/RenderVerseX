@@ -385,12 +385,13 @@ namespace RVX
 
         void EnsureTextureSubresourceTracking(TextureResource& resource)
         {
-            if (resource.hasSubresourceTracking ||
+            if (resource.subresourceAccesses ||
                 resource.currentAccessSnapshot.subresourceOverrides.empty())
             {
                 return;
             }
 
+            auto& accesses = resource.subresourceAccesses.emplace();
             for (const RHITextureSubresourceAccessSnapshot& accessOverride :
                  resource.currentAccessSnapshot.subresourceOverrides)
             {
@@ -410,14 +411,11 @@ namespace RVX
                     for (uint32 layer = baseLayer; layer < baseLayer + layerCount; ++layer)
                     {
                         const uint32 key = mip + layer * resource.desc.mipLevels;
-                        resource.subresourceAccesses[key] = accessOverride.access;
-                        resource.subresourceStates[key] =
-                            ProjectRHIResourceState(accessOverride.access);
+                        accesses[key] = accessOverride.access;
                     }
                 }
             }
             resource.currentAccessSnapshot.subresourceOverrides.clear();
-            resource.hasSubresourceTracking = true;
         }
 
         void MergeBufferRanges(std::vector<BufferResource::RangeState>& ranges)
@@ -2232,9 +2230,8 @@ namespace RVX
         {
             texture.currentState = texture.initialState;
             texture.currentAccessSnapshot = texture.initialAccessSnapshot;
-            texture.subresourceStates.clear();
-            texture.subresourceAccesses.clear();
-            texture.hasSubresourceTracking = false;
+            texture.requireGraphicsPoolBoundary = false;
+            texture.subresourceAccesses.reset();
         }
         for (auto& buffer : graph.buffers)
         {
@@ -2423,7 +2420,7 @@ namespace RVX
             if (resourceIndex < graph.textures.size() &&
                 !graph.textures[resourceIndex].imported)
             {
-                const TextureResource& resource = graph.textures[resourceIndex];
+                TextureResource& resource = graph.textures[resourceIndex];
                 uint32 baseMip = 0;
                 uint32 mipCount = 0;
                 uint32 baseLayer = 0;
@@ -2476,6 +2473,16 @@ namespace RVX
                 resolveBeforeFromLease = firstUseFromLease;
                 if (firstUseFromLease)
                 {
+                    // A discard on a non-Graphics queue can omit the initial
+                    // release only if the physical texture starts in the
+                    // canonical pool boundary or is still uninitialized.
+                    if (barrier.discardIntent == RHIDiscardIntent::Discard &&
+                        barrier.accessBefore.domain != GPUQueueDomain::Graphics &&
+                        !HasDependencyKind(barrier.dependencyKind,
+                                           RHIDependencyKind::Ownership))
+                    {
+                        resource.requireGraphicsPoolBoundary = true;
+                    }
                     for (uint32 layer = baseLayer;
                          layer < baseLayer + layerCount;
                          ++layer)
@@ -2672,9 +2679,11 @@ namespace RVX
                                                     : AllSubresourcesForTexture(resource.desc);
                     bool rangeIsAll = IsAllSubresourceRange(range);
 
-                    if (resource.hasSubresourceTracking || !rangeIsAll)
+                    if (resource.subresourceAccesses || !rangeIsAll)
                     {
-                        resource.hasSubresourceTracking = true;
+                        if (!resource.subresourceAccesses)
+                            resource.subresourceAccesses.emplace();
+                        auto& accesses = *resource.subresourceAccesses;
                         uint32 baseMip = 0;
                         uint32 mipCount = 0;
                         uint32 baseLayer = 0;
@@ -2686,9 +2695,9 @@ namespace RVX
                             for (uint32 layer = baseLayer; layer < baseLayer + layerCount; ++layer)
                             {
                                 uint32 key = mip + layer * resource.desc.mipLevels;
-                                auto accessIt = resource.subresourceAccesses.find(key);
+                                const auto accessIt = accesses.find(key);
                                 const RHIAccessSnapshot currentAccess =
-                                    accessIt != resource.subresourceAccesses.end()
+                                    accessIt != accesses.end()
                                         ? accessIt->second
                                         : resource.currentAccessSnapshot.uniformAccess;
                                 const RHIDiscardIntent effectiveDiscard =
@@ -2718,9 +2727,7 @@ namespace RVX
                                             RHISubresourceRange{mip, 1, layer, 1, range.aspect},
                                             effectiveDiscard));
                                 }
-                                resource.subresourceAccesses[key] = desiredAccess;
-                                resource.subresourceStates[key] =
-                                    ProjectRHIResourceState(desiredAccess);
+                                accesses[key] = desiredAccess;
                             }
                         }
 
@@ -2729,9 +2736,7 @@ namespace RVX
                             resource.currentAccessSnapshot.uniformAccess = desiredAccess;
                             resource.currentAccessSnapshot.subresourceOverrides.clear();
                             resource.currentState = ProjectRHIResourceState(desiredAccess);
-                            resource.subresourceStates.clear();
-                            resource.subresourceAccesses.clear();
-                            resource.hasSubresourceTracking = false;
+                            resource.subresourceAccesses.reset();
                         }
                     }
                     else
@@ -2948,6 +2953,8 @@ namespace RVX
                     : nullptr;
             if (terminalAccess == nullptr)
                 continue;
+            // Export may be this imported texture's only surviving use.
+            EnsureTextureSubresourceTracking(resource);
             RHIAccessSnapshot desired = *terminalAccess;
             const auto appendRelease = [&](const RHIAccessSnapshot& current,
                                            const RHISubresourceRange& range)
@@ -3000,8 +3007,9 @@ namespace RVX
                             resourceIndex, std::move(barrier)});
                 }
             };
-            if (resource.hasSubresourceTracking)
+            if (resource.subresourceAccesses)
             {
+                const auto& accesses = *resource.subresourceAccesses;
                 for (uint32 mip = 0; mip < resource.desc.mipLevels; ++mip)
                 {
                     for (uint32 layer = 0;
@@ -3009,9 +3017,9 @@ namespace RVX
                          ++layer)
                     {
                         const uint32 key = mip + layer * resource.desc.mipLevels;
-                        const auto it = resource.subresourceAccesses.find(key);
+                        const auto it = accesses.find(key);
                         const RHIAccessSnapshot& current =
-                            it != resource.subresourceAccesses.end()
+                            it != accesses.end()
                                 ? it->second
                                 : resource.currentAccessSnapshot.uniformAccess;
                         appendRelease(

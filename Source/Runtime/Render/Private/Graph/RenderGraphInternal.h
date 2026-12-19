@@ -5,6 +5,7 @@
 #include "RHI/RHIHeap.h"
 #include <deque>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -213,12 +214,13 @@ namespace RVX
         RHIResourceState currentState = RHIResourceState::Undefined;
         RHITextureAccessSnapshot initialAccessSnapshot;
         RHITextureAccessSnapshot currentAccessSnapshot;
-        std::unordered_map<uint32, RHIResourceState> subresourceStates;
-        std::unordered_map<uint32, RHIAccessSnapshot> subresourceAccesses;
-        bool hasSubresourceTracking = false;
+        // Whole-texture accesses need only the uniform snapshot. An engaged
+        // map tracks sparse overrides until the next whole-texture transition.
+        std::optional<std::unordered_map<uint32, RHIAccessSnapshot>> subresourceAccesses;
         std::optional<RHIResourceState> exportState;
         std::optional<RHIAccessSnapshot> exportAccess;
         std::optional<RHIAccessSnapshot> poolTerminalAccess;
+        bool requireGraphicsPoolBoundary = false;
         bool imported = false;
         std::string importedDiagnosticName;
         RGImportedResourceClass importedResourceClass =
@@ -430,6 +432,17 @@ namespace RVX
         std::deque<RHIBufferDesc> bufferDescSnapshots;
         std::vector<TextureViewResource> textureViews;
         std::vector<Ref<RefCounted>> executionResources;
+        std::mutex executionResourceMutex;
+        // Index into executionResources so the execution remains the single
+        // owner of each upload page. Never cache a raw buffer across frames.
+        size_t constantPageIndex = std::numeric_limits<size_t>::max();
+        uint64 constantCursor = 0;
+
+        void ForgetConstantPage() noexcept
+        {
+            constantPageIndex = std::numeric_limits<size_t>::max();
+            constantCursor = 0;
+        }
         std::vector<Pass> passes;
         std::vector<uint32> executionOrder;
         std::vector<std::vector<uint32>> passDependencies;

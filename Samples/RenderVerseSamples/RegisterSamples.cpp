@@ -24,6 +24,7 @@
 #include "Scenes/TemporalAASample.h"
 #include "Scenes/TransparentMaterialsSample.h"
 #include "Scenes/WaterSurfaceSample.h"
+#include "Samples/SampleManifest.h"
 #include "Samples/SampleRegistry.h"
 
 #include <memory>
@@ -65,6 +66,19 @@ namespace RVX
                                     SampleRegistry& registry,
                                     std::string* outError)
     {
+        // The shared manifest also describes these separately staged Cooked host scenes.
+        // Keep its source identity while validating exact development-host coverage.
+        SampleManifestCatalog developmentManifest = manifest;
+        developmentManifest.samples.erase("authored-living-room");
+        developmentManifest.samples.erase("bistro-showcase");
+        developmentManifest.samples.erase("rainfall-gorge");
+        developmentManifest.samples.erase("roadside-station");
+        // Older staged manifests also advertised these cooked-only demos.
+        // Ignore their metadata without registering any legacy controller.
+        developmentManifest.samples.erase("courtyard-showcase");
+        developmentManifest.samples.erase("workshop-showcase");
+        developmentManifest.samples.erase("service-bay");
+
         return RegisterBuiltInSample<ModelRenderingSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<PhysicalExposureSample>(
@@ -111,6 +125,6 @@ namespace RVX
                    manifest, registry, outError) &&
                RegisterBuiltInSample<RenderingStressSample>(
                    manifest, registry, outError) &&
-               registry.ValidateManifestCoverage(manifest, outError);
+               registry.ValidateManifestCoverage(developmentManifest, outError);
     }
 } // namespace RVX

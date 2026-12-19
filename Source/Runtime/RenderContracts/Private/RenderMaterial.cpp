@@ -56,7 +56,10 @@ namespace
 
 uint64 GetMaterialParameterLayoutHashV2() noexcept
 {
-    return Fnv1a64(RVX_MATERIAL_PARAMETER_LAYOUT_SCHEMA_V2);
+    // This ABI identifier is checked at every draw and receipt. Force constant
+    // evaluation even when the optimizer would otherwise keep the byte loop.
+    constexpr uint64 layoutHash = Fnv1a64(RVX_MATERIAL_PARAMETER_LAYOUT_SCHEMA_V2);
+    return layoutHash;
 }
 
 uint64 GetMaterialFeatureMaskV2(

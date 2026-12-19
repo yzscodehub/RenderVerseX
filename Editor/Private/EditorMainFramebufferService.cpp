@@ -67,7 +67,8 @@ EditorMainFramebufferPresentResult EditorMainFramebufferService::Present(
 {
     EditorMainFramebufferPresentResult result;
     result.attempted = true;
-    if (desc.useMainSwapChain)
+    if (desc.useMainSwapChain ||
+        (desc.renderContext && desc.renderContext->HasAcquiredPresentationImage()))
     {
         if (!desc.renderContext)
         {
@@ -75,9 +76,15 @@ EditorMainFramebufferPresentResult EditorMainFramebufferService::Present(
             return result;
         }
 
-        desc.renderContext->Present();
-        result.presented = true;
-        result.mainSwapChainPresented = true;
+        const RHIPresentResult presentResult = desc.renderContext->Present();
+        result.presented = IsRHIPresentAccepted(presentResult);
+        result.mainSwapChainPresented = result.presented;
+        if (!result.presented)
+        {
+            result.fallbackReason = presentResult == RHIPresentResult::Failed
+                ? "Main swap-chain presentation failed"
+                : "Main swap chain did not accept presentation";
+        }
         return result;
     }
 
@@ -87,9 +94,20 @@ EditorMainFramebufferPresentResult EditorMainFramebufferService::Present(
         return result;
     }
 
+    if (glfwGetWindowAttrib(desc.window, GLFW_CLIENT_API) == GLFW_NO_API)
+    {
+        result.fallbackReason = "Main window has no OpenGL context for fallback presentation";
+        return result;
+    }
+
+    static_cast<void>(glfwGetError(nullptr));
     glfwSwapBuffers(desc.window);
-    result.presented = true;
     result.glfwSwapBuffersUsed = true;
+    result.presented = glfwGetError(nullptr) == GLFW_NO_ERROR;
+    if (!result.presented)
+    {
+        result.fallbackReason = "GLFW buffer swap failed";
+    }
     return result;
 }
 

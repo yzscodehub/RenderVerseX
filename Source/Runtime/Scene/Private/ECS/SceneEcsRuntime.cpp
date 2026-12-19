@@ -126,6 +126,11 @@ CleanupDomainMask SceneEcsRuntime::InferRequiredCleanupDomains(
         domains |= ToCleanupDomainMask(CleanupDomain::WaterFeature) |
                    ToCleanupDomainMask(CleanupDomain::Render);
     }
+    if (m_featureSnapshotStore.ContainsNature(entity))
+    {
+        // Hold the source handle until the Render coordinator confirms removal.
+        domains |= ToCleanupDomainMask(CleanupDomain::Render);
+    }
     if (m_registry.TryGet<TerrainRuntimeTag>(entity) != nullptr)
     {
         domains |= ToCleanupDomainMask(CleanupDomain::TerrainFeature) |
@@ -440,6 +445,11 @@ bool SceneEcsRuntime::RemoveProcessorRegistrationScope(
     }
 }
 
+bool SceneEcsRuntime::IsProcessorRegistrationSafe() const
+{
+    return IsOwnerThread() && !m_executingProcessorPhase.has_value();
+}
+
 bool SceneEcsRuntime::RegisterRenderExtractionProcessor(
     std::string name,
     uint32 order,
@@ -548,14 +558,39 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
 {
     SceneEcsTickResult result;
     ResetCommandBarrierExecution(result);
-    if (!IsOwnerThread() || !std::isfinite(request.variableDeltaSeconds) ||
+    if (!IsOwnerThread())
+    {
+        return result;
+    }
+    if (!std::isfinite(request.variableDeltaSeconds) ||
         request.variableDeltaSeconds < 0.0 ||
         (request.fixedStepCount != 0 &&
          (!std::isfinite(request.fixedDeltaSeconds) ||
           request.fixedDeltaSeconds <= 0.0)) ||
         !CompileProcessors())
     {
+        m_previousOwnerTickSucceeded = false;
         return result;
+    }
+
+    // Writable Registry references are scoped to processor callbacks. Reuse
+    // only at top-level owner boundaries, after those callbacks have returned.
+    const bool allowStaticReuse =
+        !m_tickInProgress && !m_executingProcessorPhase.has_value();
+    struct TickStateRestore
+    {
+        bool& inProgress;
+        bool previous;
+        ~TickStateRestore() { inProgress = previous; }
+    } restore{m_tickInProgress, std::exchange(m_tickInProgress, true)};
+    if (allowStaticReuse)
+    {
+        if (!m_previousOwnerTickSucceeded)
+        {
+            m_transformHierarchy.InvalidateStaticReuse();
+            m_spatialIndex.m_synchronizedVersions.reset();
+        }
+        m_previousOwnerTickSucceeded = false;
     }
 
     result.frameSequence = ++m_frameSequence;
@@ -581,7 +616,8 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
     // BeginSimulation playback deliberately runs before any frame processor.
     result.commandBarriers[ToBarrierIndex(SceneCommandBarrier::BeginSimulation)] =
         ExecuteCommandBarrier(SceneCommandBarrier::BeginSimulation);
-    result.beginSimulationTransforms = m_transformHierarchy.BeginSimulationFrame();
+    result.beginSimulationTransforms =
+        m_transformHierarchy.BeginSimulationFrameForTick(allowStaticReuse);
     if (!runPhase(ECS::ProcessorPhase::BeginSimulation,
                   ECS::ProcessorStepMode::Variable,
                   request.variableDeltaSeconds,
@@ -631,7 +667,8 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
         // Root motion and kinematic intent are expressed in Scene fragments.
         // Resolve them before handing transforms to physics so fixed consumers
         // never see the previous substep's world pose.
-        result.prePhysicsFixedTransforms = m_transformHierarchy.ResolveSimulationTransforms();
+        result.prePhysicsFixedTransforms =
+            m_transformHierarchy.ResolveSimulationTransformsForTick(allowStaticReuse);
         if (!runPhase(ECS::ProcessorPhase::SceneToPhysics,
                       ECS::ProcessorStepMode::Fixed,
                       request.fixedDeltaSeconds,
@@ -653,7 +690,8 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
 
         // Transform resolve belongs to this fixed phase, after physics writes and
         // before processors that consume the resolved fixed simulation state.
-        result.fixedTransforms = m_transformHierarchy.ResolveSimulationTransforms();
+        result.fixedTransforms =
+            m_transformHierarchy.ResolveSimulationTransformsForTick(allowStaticReuse);
         if (!runPhase(ECS::ProcessorPhase::FixedTransformResolve,
                       ECS::ProcessorStepMode::Fixed,
                       request.fixedDeltaSeconds,
@@ -706,8 +744,10 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
 
     // Variable Transform processors may change local transforms without a fixed
     // substep, so resolve immediately before all presentation-facing consumers.
-    result.presentationTransforms = m_transformHierarchy.ResolveSimulationTransforms();
-    result.synchronizedRenderTransformCount = m_transformHierarchy.SynchronizeRenderWorldTransforms();
+    result.presentationTransforms =
+        m_transformHierarchy.ResolveSimulationTransformsForTick(allowStaticReuse);
+    result.synchronizedRenderTransformCount =
+        m_transformHierarchy.SynchronizeRenderWorldTransformsForTick(allowStaticReuse);
     if (!runPhase(ECS::ProcessorPhase::Bounds,
                   ECS::ProcessorStepMode::Variable,
                   request.variableDeltaSeconds,
@@ -722,7 +762,8 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
         return result;
     }
 
-    result.spatial = m_spatialIndex.Synchronize();
+    result.spatial = m_spatialIndex.SynchronizeForTick(
+        allowStaticReuse && m_transformHierarchy.m_resolvedVersions.has_value());
     if (!runPhase(ECS::ProcessorPhase::Feature,
                   ECS::ProcessorStepMode::Variable,
                   request.variableDeltaSeconds,
@@ -764,6 +805,10 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
 
     result.advancedRetirementCount = AdvanceRetirements();
     result.recycledEntityCount = RecycleRecyclableEntities();
+    if (allowStaticReuse)
+    {
+        m_previousOwnerTickSucceeded = true;
+    }
     result.succeeded = true;
     return result;
 }
@@ -776,6 +821,10 @@ std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentation
     }
     try
     {
+        for (const ECS::EntityHandle entity : m_pendingDestroyEntities)
+        {
+            static_cast<void>(m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity}));
+        }
         FrozenSceneSnapshot frozen = m_sceneSnapshotBuilder.Build(m_registry);
         if (!m_featureSnapshotStore.FreezeInto(frozen) ||
             !m_skinningSnapshotStore.FreezeInto(frozen))
@@ -826,6 +875,66 @@ bool SceneEcsRuntime::PublishTerrainFeatureSnapshot(
                m_registry.GetRef(entity), std::move(state), payloadRevision);
 }
 
+bool SceneEcsRuntime::CanAttachNatureFeaturePublisher(SceneEntityRef source) const
+{
+    if (!IsProcessorRegistrationSafe() || source.sceneRuntimeId != GetSceneRuntimeId() ||
+        m_registry.TryGet<NatureRuntimeTag>(source.entity) == nullptr)
+    {
+        return false;
+    }
+    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(source.entity);
+    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
+           !m_featureSnapshotStore.ContainsNature(source.entity);
+}
+
+bool SceneEcsRuntime::PublishLandscapeFeatureSnapshot(
+    ECS::EntityHandle entity,
+    LandscapeRenderSnapshotItem state,
+    uint64 payloadRevision)
+{
+    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
+        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
+    {
+        return false;
+    }
+    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
+    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
+           m_featureSnapshotStore.PublishLandscape(
+               m_registry.GetRef(entity), std::move(state), payloadRevision);
+}
+
+bool SceneEcsRuntime::PublishVegetationFeatureSnapshot(
+    ECS::EntityHandle entity,
+    VegetationRenderSnapshotItem state,
+    uint64 payloadRevision)
+{
+    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
+        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
+    {
+        return false;
+    }
+    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
+    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
+           m_featureSnapshotStore.PublishVegetation(
+               m_registry.GetRef(entity), std::move(state), payloadRevision);
+}
+
+bool SceneEcsRuntime::PublishRiverFeatureSnapshot(
+    ECS::EntityHandle entity,
+    RiverRenderSnapshotItem state,
+    uint64 payloadRevision)
+{
+    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
+        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
+    {
+        return false;
+    }
+    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
+    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
+           m_featureSnapshotStore.PublishRiver(
+               m_registry.GetRef(entity), std::move(state), payloadRevision);
+}
+
 bool SceneEcsRuntime::RemoveFeatureSnapshots(ECS::EntityHandle entity)
 {
     return IsOwnerThread() && entity.IsValid() &&
@@ -848,6 +957,13 @@ bool SceneEcsRuntime::RemoveWaterFeatureSnapshot(ECS::EntityHandle entity)
            m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
            m_featureSnapshotStore.RemoveWater(
                SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
+}
+
+bool SceneEcsRuntime::RemoveNatureFeatureSnapshots(ECS::EntityHandle entity)
+{
+    return IsOwnerThread() && entity.IsValid() &&
+           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
+           m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity});
 }
 
 bool SceneEcsRuntime::RemoveTerrainFeatureSnapshot(ECS::EntityHandle entity)
@@ -2191,6 +2307,9 @@ uint32 SceneEcsRuntime::PublishPendingDestroyCleanup(CleanupReason reason)
             continue;
         }
 
+        // Feature work can request deferred destruction after the freeze.
+        // Remove those values before the following presentation boundary.
+        static_cast<void>(m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity}));
         if (requiresAcknowledgement)
         {
             m_cleanupRequiredEntities.push_back(entity);
@@ -2481,6 +2600,12 @@ SceneEcsDiagnosticsSnapshot SceneEcsRuntime::GetDiagnosticsSnapshot() const
         .queuedCommandBufferCount = queuedCommandBufferCount,
         .appliedCommandBufferCount = appliedCommandBufferCount,
         .rejectedCommandBufferCount = rejectedCommandBufferCount,
+        .staticPhaseReuse = {
+            .simulationTransformResolves = m_transformHierarchy.m_staticResolveReuseCount,
+            .previousSimulationTransformCopies = m_transformHierarchy.m_staticPreviousReuseCount,
+            .renderTransformSynchronizations = m_transformHierarchy.m_staticRenderReuseCount,
+            .spatialSynchronizations = m_spatialIndex.m_staticSynchronizeReuseCount,
+        },
     };
 }
 

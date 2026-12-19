@@ -138,6 +138,14 @@ namespace RVX
         void ResolveQueries(RHIQueryPool* pool, uint32 firstQuery, uint32 queryCount,
                            RHIBuffer* destBuffer, uint64 destOffset) override;
         void ResetQueries(RHIQueryPool* pool, uint32 firstQuery, uint32 queryCount) override;
+        bool TryWriteTimestamp(RHIQueryPool* pool, uint32 index) noexcept override;
+        bool TryResolveQueries(RHIQueryPool* pool, uint32 firstQuery,
+                               uint32 queryCount, RHIBuffer* destBuffer,
+                               uint64 destOffset) noexcept override;
+        bool TryResetQueries(RHIQueryPool* pool, uint32 firstQuery,
+                             uint32 queryCount) noexcept override;
+        static bool ValidateTimestampSubmission(
+            std::span<VulkanCommandContext* const> contexts);
 
         // Dynamic Render State
         void SetStencilReference(uint32 reference) override;
@@ -201,6 +209,22 @@ namespace RVX
         void InsertAccelerationStructureBarrier(
             RHIAccelerationStructure* accelerationStructure);
 
+        enum class TimestampCommandType : uint8 { Reset, Write, Resolve };
+        struct TimestampCommand
+        {
+            RHIQueryPoolRef pool;
+            TimestampCommandType type;
+            uint32 firstQuery;
+            uint32 queryCount;
+        };
+        VulkanTimestampQueryPool* ValidateTimestampPool(
+            RHIQueryPool* pool, uint32 firstQuery, uint32 queryCount,
+            const char* operation) const noexcept;
+        bool RetainTimestampCommand(
+            RHIQueryPool* pool, TimestampCommandType type,
+            uint32 firstQuery, uint32 queryCount,
+            RHIBuffer* destination = nullptr) noexcept;
+
         VulkanDevice* m_device;
         RHICommandQueueType m_queueType;
         VkCommandPool m_commandPool = VK_NULL_HANDLE;
@@ -219,6 +243,8 @@ namespace RVX
         };
         std::vector<PendingAccelerationStructureCompactionQuery>
             m_pendingAccelerationStructureCompactionQueries;
+        std::vector<TimestampCommand> m_timestampCommands;
+        std::vector<RHIBufferRef> m_timestampResolveBuffers;
         bool m_isRecording = false;
         bool m_inRenderPass = false;
 

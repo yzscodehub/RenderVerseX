@@ -1,11 +1,11 @@
+#include "Passes/DirectDrawPacketBatchInternal.h"
 #include "Render/Passes/DirectDrawPacketBatch.h"
 #include "Render/Policy/RenderFramePlanCompiler.h"
 #include "Render/Visibility/RenderVisibility.h"
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
-#include <vector>
+#include <utility>
 
 namespace RVX
 {
@@ -82,6 +82,24 @@ namespace
         return static_cast<uint64>(range.first) + range.count <= size;
     }
 
+    // Only after ValidateRenderFrameExecutionPlan in this call. It checks
+    // every packet ID against its signature and frame, and establishes exact
+    // source-index coverage across all three ranges. Bind that signature to
+    // the current stream without building another ID, signature or bitmap.
+    [[nodiscard]] bool MatchesValidatedReference(
+        const RenderDrawPacketReference& reference,
+        const MeshPassProcessorResult& source) noexcept
+    {
+        // Decomposition also makes added signature fields a compile error.
+        const auto& [disposition, reason, packet, groupKey, directLayout,
+                     sourceOrdinal, viewDepth, classificationIndex] = reference.sourceSignature;
+        return disposition == source.disposition && reason == source.reason &&
+               packet == source.packet && groupKey == source.groupKey &&
+               directLayout == source.directLayout &&
+               sourceOrdinal == source.sourceOrdinal && viewDepth == source.viewDepth &&
+               classificationIndex == source.classificationIndex;
+    }
+
     enum class PacketPlanShape : uint8
     {
         Invalid = 0,
@@ -129,19 +147,13 @@ namespace
     }
 } // namespace
 
-DirectDrawPacketBatchBuildResult BuildDirectDrawPacketBatch(
+static DirectDrawPacketBatchBuildResult MaterializeDirectStream(
     const RenderFrameExecutionPlan& plan,
     RenderPassKind pass,
     const MeshPassPacketStream& stream,
     const RenderVisibilityResult* visibility)
 {
     DirectDrawPacketBatchBuildResult result;
-    if (!IsCanonicalPass(pass) || !IsCanonicalPlan(plan) ||
-        !ValidateRenderFrameExecutionPlan(plan))
-    {
-        return result;
-    }
-
     const RenderPassExecutionPlan* passPlan = FindPassPlan(plan, pass);
     const PacketPlanShape shape = passPlan != nullptr
         ? ClassifyPacketPlanShape(*passPlan, stream)
@@ -172,7 +184,6 @@ DirectDrawPacketBatchBuildResult BuildDirectDrawPacketBatch(
         return result;
     }
 
-    std::vector<bool> seenSourceIndices(stream.packets.size(), false);
     DirectDrawPacketBatch batch;
     batch.pass = pass;
     batch.packets.reserve(directCount);
@@ -185,8 +196,7 @@ DirectDrawPacketBatchBuildResult BuildDirectDrawPacketBatch(
         const RenderDrawPacketReference& reference =
             plan.packetReferences[static_cast<size_t>(referenceIndex)];
         if (reference.pass != pass ||
-            reference.sourcePacketIndex >= stream.packets.size() ||
-            seenSourceIndices[reference.sourcePacketIndex])
+            reference.sourcePacketIndex >= stream.packets.size())
         {
             return result;
         }
@@ -196,9 +206,7 @@ DirectDrawPacketBatchBuildResult BuildDirectDrawPacketBatch(
         if ((source.disposition != MeshPassDisposition::Direct &&
              !(allowGPUCandidatesInDirectLane &&
                source.disposition == MeshPassDisposition::GPUCandidate)) ||
-            !RenderDrawPacketReferenceMatchesSource(plan,
-                                                  reference,
-                                                  source) ||
+            !MatchesValidatedReference(reference, source) ||
             !IsValidDirectLayout(source.directLayout) ||
             (visibility != nullptr &&
              !visibility->HasDirectPacketSource(pass,
@@ -209,11 +217,8 @@ DirectDrawPacketBatchBuildResult BuildDirectDrawPacketBatch(
             return result;
         }
 
-        seenSourceIndices[reference.sourcePacketIndex] = true;
-        if ((source.disposition == MeshPassDisposition::Direct ||
-             source.disposition == MeshPassDisposition::GPUCandidate) &&
-            (visibility == nullptr ||
-             visibility->IsDirectPacketVisible(pass, reference.sourcePacketIndex)))
+        if (visibility == nullptr ||
+            visibility->IsDirectPacketVisible(pass, reference.sourcePacketIndex))
         {
             batch.packets.push_back(DirectDrawPacket{
                 source.packet,
@@ -239,15 +244,12 @@ DirectDrawPacketBatchBuildResult BuildDirectDrawPacketBatch(
         const uint32 sourceIndex = reference.sourcePacketIndex;
         if (sourceIndex != stream.sortedGPUCandidatePacketIndices[offset] ||
             sourceIndex >= stream.packets.size() ||
-            seenSourceIndices[sourceIndex] ||
             stream.packets[sourceIndex].disposition !=
                 MeshPassDisposition::GPUCandidate ||
-            !RenderDrawPacketReferenceMatchesSource(
-                plan, reference, stream.packets[sourceIndex]))
+            !MatchesValidatedReference(reference, stream.packets[sourceIndex]))
         {
             return result;
         }
-        seenSourceIndices[sourceIndex] = true;
     }
 
     for (uint32 offset = 0; offset < passPlan->skippedPackets.count; ++offset)
@@ -256,35 +258,58 @@ DirectDrawPacketBatchBuildResult BuildDirectDrawPacketBatch(
             plan.packetReferences[static_cast<size_t>(
                 static_cast<uint64>(passPlan->skippedPackets.first) + offset)];
         const uint32 sourceIndex = reference.sourcePacketIndex;
-        const MeshPassProcessorResult& source =
-            sourceIndex < stream.packets.size() ? stream.packets[sourceIndex]
-                                                : MeshPassProcessorResult{};
-        if (reference.pass != pass ||
-            sourceIndex >= stream.packets.size() ||
-            seenSourceIndices[sourceIndex] ||
-            (shape == PacketPlanShape::AllSkip
+        if (reference.pass != pass || sourceIndex >= stream.packets.size())
+        {
+            return result;
+        }
+        const auto& source = stream.packets[sourceIndex];
+        if ((shape == PacketPlanShape::AllSkip
                  ? false
                  : (source.disposition != MeshPassDisposition::Skip &&
                     !(shape == PacketPlanShape::GPUWithDirectSkipped &&
                       source.disposition == MeshPassDisposition::Direct))) ||
-            !RenderDrawPacketReferenceMatchesSource(plan, reference, source))
+            !MatchesValidatedReference(reference, source))
         {
             return result;
         }
-        seenSourceIndices[sourceIndex] = true;
-    }
-
-    if (!std::all_of(seenSourceIndices.begin(),
-                     seenSourceIndices.end(),
-                     [](bool value) { return value; }))
-    {
-        return result;
     }
 
     result.succeeded = true;
     result.reason = RenderPolicyReason::None;
     result.batch = std::move(batch);
     return result;
+}
+
+DirectDrawPacketBatchBuildResult BuildDirectDrawPacketBatch(
+    const RenderFrameExecutionPlan& plan,
+    RenderPassKind pass,
+    const MeshPassPacketStream& stream,
+    const RenderVisibilityResult* visibility)
+{
+    if (!IsCanonicalPass(pass) || !IsCanonicalPlan(plan) ||
+        !ValidateRenderFrameExecutionPlan(plan))
+    {
+        return {};
+    }
+    return MaterializeDirectStream(plan, pass, stream, visibility);
+}
+
+SceneDirectDrawPacketBatches BuildSceneDirectDrawPacketBatches(
+    const RenderFrameExecutionPlan& plan,
+    const SceneMeshPassPreparation& preparation,
+    const RenderVisibilityResult& visibility)
+{
+    if (!IsCanonicalPlan(plan) || !ValidateRenderFrameExecutionPlan(plan))
+    {
+        return {};
+    }
+    // Camera visibility does not constrain shadow casters. A bad stream
+    // invalidates only its own batch, just as in the single-pass entry point.
+    return {
+        MaterializeDirectStream(plan, RenderPassKind::Depth, preparation.depth, &visibility),
+        MaterializeDirectStream(plan, RenderPassKind::Opaque, preparation.opaque, &visibility),
+        MaterializeDirectStream(plan, RenderPassKind::Shadow, preparation.shadow, nullptr),
+    };
 }
 
 bool ValidatePlannedGPUDrivenPacketRange(
@@ -330,7 +355,6 @@ bool ValidatePlannedGPUDrivenPacketRange(
         return false;
     }
 
-    std::vector<bool> seenSourceIndices(stream.packets.size(), false);
     for (uint32 offset = 0; offset < passPlan->gpuEligiblePackets.count; ++offset)
     {
         const uint32 sourceIndex =
@@ -338,15 +362,11 @@ bool ValidatePlannedGPUDrivenPacketRange(
         const RenderDrawPacketReference& reference =
             plan.packetReferences[static_cast<size_t>(
                 static_cast<uint64>(passPlan->gpuEligiblePackets.first) + offset)];
-        if (seenSourceIndices[sourceIndex] ||
-            reference.sourcePacketIndex != sourceIndex ||
-            !RenderDrawPacketReferenceMatchesSource(plan,
-                                                   reference,
-                                                   stream.packets[sourceIndex]))
+        if (reference.sourcePacketIndex != sourceIndex ||
+            !MatchesValidatedReference(reference, stream.packets[sourceIndex]))
         {
             return false;
         }
-        seenSourceIndices[sourceIndex] = true;
     }
 
     for (uint32 offset = 0; offset < passPlan->directPackets.count; ++offset)
@@ -356,16 +376,12 @@ bool ValidatePlannedGPUDrivenPacketRange(
                 static_cast<uint64>(passPlan->directPackets.first) + offset)];
         const uint32 sourceIndex = reference.sourcePacketIndex;
         if (sourceIndex >= stream.packets.size() ||
-            seenSourceIndices[sourceIndex] ||
             stream.packets[sourceIndex].disposition !=
                 MeshPassDisposition::Direct ||
-            !RenderDrawPacketReferenceMatchesSource(plan,
-                                                  reference,
-                                                  stream.packets[sourceIndex]))
+            !MatchesValidatedReference(reference, stream.packets[sourceIndex]))
         {
             return false;
         }
-        seenSourceIndices[sourceIndex] = true;
     }
 
     for (uint32 offset = 0; offset < passPlan->skippedPackets.count; ++offset)
@@ -376,25 +392,14 @@ bool ValidatePlannedGPUDrivenPacketRange(
         const uint32 sourceIndex = reference.sourcePacketIndex;
         if (reference.pass != pass ||
             sourceIndex >= stream.packets.size() ||
-            seenSourceIndices[sourceIndex] ||
             (stream.packets[sourceIndex].disposition != MeshPassDisposition::Skip &&
              !(shape == PacketPlanShape::GPUWithDirectSkipped &&
                stream.packets[sourceIndex].disposition ==
                    MeshPassDisposition::Direct)) ||
-            !RenderDrawPacketReferenceMatchesSource(plan,
-                                                   reference,
-                                                   stream.packets[sourceIndex]))
+            !MatchesValidatedReference(reference, stream.packets[sourceIndex]))
         {
             return false;
         }
-        seenSourceIndices[sourceIndex] = true;
-    }
-
-    if (!std::all_of(seenSourceIndices.begin(),
-                     seenSourceIndices.end(),
-                     [](bool value) { return value; }))
-    {
-        return false;
     }
 
     return true;

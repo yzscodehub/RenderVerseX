@@ -245,8 +245,10 @@ namespace RVX
             const VulkanValidationMessageCounts counts =
                 GetValidationMessageCounts();
             RHINativeValidationDiagnostics diagnostics;
-            diagnostics.available = m_validationEnabled;
+            diagnostics.available =
+                m_validationEnabled && m_debugMessenger != VK_NULL_HANDLE;
             diagnostics.enabled = m_validationEnabled;
+            diagnostics.readComplete = diagnostics.available;
             diagnostics.messageCount =
                 static_cast<uint64>(counts.errors) + counts.warnings;
             diagnostics.warningCount = counts.warnings;
@@ -467,6 +469,7 @@ namespace RVX
         PFN_vkCmdDrawIndexedIndirectCount m_vkCmdDrawIndexedIndirectCount = nullptr;
         PFN_vkCmdDrawIndexedIndirectCountKHR m_vkCmdDrawIndexedIndirectCountKHR = nullptr;
         bool m_validationEnabled = false;
+        uint8 m_graphicsTimestampValidBits = 0;
         std::atomic<uint32> m_validationErrorCount{0};
         std::atomic<uint32> m_validationWarningCount{0};
         std::atomic<RHIDeviceRuntimeStatus> m_runtimeStatus{

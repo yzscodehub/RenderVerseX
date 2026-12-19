@@ -10,6 +10,7 @@
 // =============================================================================
 
 #include "../Include/FullscreenTriangle.hlsli"
+#include "../Include/NormalMapEncoding.hlsli"
 #include "../Include/SurfaceMaterial.hlsli"
 
 cbuffer ScreenSpaceOutlineVerifierConstants : register(b0, space0)

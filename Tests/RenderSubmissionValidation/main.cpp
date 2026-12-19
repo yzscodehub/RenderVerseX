@@ -114,7 +114,11 @@ namespace RVX::Tests
             {
             }
 
-            uint64 GetCompletedValue() const override { return m_completedValue; }
+            uint64 GetCompletedValue() const override
+            {
+                ++queryCount;
+                return m_completedValue;
+            }
             void Signal(uint64 value) override { Complete(value); }
             void SignalOnQueue(uint64 value, RHICommandQueueType) override { Complete(value); }
             void Wait(uint64 value, uint64 = UINT64_MAX) override
@@ -134,6 +138,7 @@ namespace RVX::Tests
                 m_nextValue = std::max(m_nextValue, value + 1);
             }
 
+            mutable uint32 queryCount = 0;
             uint32 waitCount = 0;
             uint64 waitedValue = 0;
 
@@ -911,6 +916,121 @@ namespace RVX::Tests
         device.GetFence(0)->Complete(second.value);
         EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
         EXPECT_TRUE(state->destroyed);
+    }
+
+    TEST(RenderSubmissionValidation, LargeRetirementPollPreservesReleaseOrderAcrossPendingAndLostEntries)
+    {
+        class OrderedProbe final : public RefCounted
+        {
+        public:
+            OrderedProbe(std::vector<uint32>& order, uint32 index)
+                : m_order(order), m_index(index) {}
+            ~OrderedProbe() override { m_order.push_back(m_index); }
+
+        private:
+            std::vector<uint32>& m_order;
+            uint32 m_index;
+        };
+
+        constexpr uint32 prefix = 2048;
+        constexpr uint32 count = 4096;
+        std::vector<uint32> released;
+        released.reserve(count + 1);
+        FakeDevice device(MakeCapabilities(
+            RHIQueueCompletionMode::NativeTimeline,
+            {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy}, 3));
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        FakeCommandContext graphics(RHICommandQueueType::Graphics);
+        FakeCommandContext compute(RHICommandQueueType::Compute);
+        FakeCommandContext copy(RHICommandQueueType::Copy);
+        GPUCompletionToken ready;
+        GPUCompletionToken pending;
+        GPUCompletionToken lost;
+        ASSERT_TRUE(InsertGPUCompletionPoint(ready, tracker.Submit(&graphics)));
+        ASSERT_TRUE(InsertGPUCompletionPoint(pending, tracker.Submit(&compute)));
+        ASSERT_TRUE(InsertGPUCompletionPoint(lost, tracker.Submit(&copy)));
+
+        std::vector<uint32> expected;
+        for (uint32 i = 0; i < prefix; ++i)
+        {
+            ASSERT_TRUE(queue.Enqueue({ready, Ref<RefCounted>(new OrderedProbe(released, i)), 1}));
+            expected.push_back(i);
+        }
+        std::vector<RenderRetirementEntry> batch;
+        batch.push_back({lost, Ref<RefCounted>(new OrderedProbe(released, count)), 8});
+        for (uint32 i = prefix; i < count; ++i)
+        {
+            const bool completed = i % 2 == 0;
+            batch.push_back({completed ? ready : pending,
+                             Ref<RefCounted>(new OrderedProbe(released, i)), 1});
+            if (completed)
+            {
+                expected.push_back(i);
+            }
+        }
+        ASSERT_TRUE(queue.EnqueueBatch(std::move(batch)));
+        EXPECT_TRUE(released.empty());
+        device.GetFence(0)->Complete(ready.points[0].value);
+        device.GetFence(2)->SetCompletedValue(UINT64_MAX);
+        const uint32 graphicsQueries = device.GetFence(0)->queryCount;
+        const uint32 computeQueries = device.GetFence(1)->queryCount;
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Lost);
+        EXPECT_EQ(device.GetFence(0)->queryCount - graphicsQueries, expected.size());
+        EXPECT_EQ(device.GetFence(1)->queryCount - computeQueries, count - expected.size());
+        EXPECT_EQ(released, expected);
+        const auto mixed = queue.GetDiagnostics();
+        EXPECT_EQ(mixed.entryCount, count - expected.size() + 1);
+        EXPECT_EQ(mixed.estimatedBytes, count - expected.size() + 8);
+        EXPECT_EQ(mixed.oldestPendingCompletionValues[1], pending.points[0].value);
+        EXPECT_EQ(mixed.oldestPendingCompletionValues[2], lost.points[0].value);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Lost);
+        EXPECT_EQ(released, expected);
+
+        device.GetFence(1)->Complete(pending.points[0].value);
+        for (uint32 i = prefix + 1; i < count; i += 2)
+        {
+            expected.push_back(i);
+        }
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Lost);
+        EXPECT_EQ(released, expected);
+        EXPECT_EQ(queue.GetDiagnostics().entryCount, 1u);
+        EXPECT_EQ(queue.ForceDeviceLostTeardown(), GPUCompletionStatus::Lost);
+        expected.push_back(count);
+        EXPECT_EQ(released, expected);
+        EXPECT_EQ(queue.GetDiagnostics().entryCount, 0u);
+    }
+
+    TEST(RenderSubmissionValidation, RejectedRetirementBatchDoesNotAppendItsValidPrefix)
+    {
+        FakeDevice device(MakeCapabilities(
+            RHIQueueCompletionMode::NativeTimeline,
+            {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy}, 3));
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        FakeCommandContext graphics(RHICommandQueueType::Graphics);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&graphics)));
+        const auto retained = std::make_shared<RetirementProbeState>();
+        ASSERT_TRUE(queue.Enqueue({token, MakeRetirementProbe(retained), 64}));
+        const auto rejected = std::make_shared<RetirementProbeState>();
+        std::vector<RenderRetirementEntry> batch;
+        batch.push_back({token, MakeRetirementProbe(rejected), 128});
+        GPUCompletionToken invalid = token;
+        invalid.points[0].value = 0;
+        batch.push_back({invalid, MakeRetirementProbe(std::make_shared<RetirementProbeState>()), 256});
+        EXPECT_FALSE(queue.EnqueueBatch(std::move(batch)));
+        EXPECT_TRUE(rejected->destroyed);
+        EXPECT_FALSE(retained->destroyed);
+        EXPECT_EQ(queue.GetDiagnostics().entryCount, 1u);
+        EXPECT_EQ(queue.GetDiagnostics().estimatedBytes, 64u);
+        device.GetFence(0)->Complete(token.points[0].value);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_TRUE(retained->destroyed);
     }
 
     TEST(RenderSubmissionValidation, ZeroPointRetirementReleasesOnRenderThread)

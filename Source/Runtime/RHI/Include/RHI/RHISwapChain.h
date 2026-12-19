@@ -27,10 +27,17 @@ namespace RVX
         // Get current back buffer
         virtual RHITexture* GetCurrentBackBuffer() = 0;
         virtual RHITextureView* GetCurrentBackBufferView() = 0;
+        // Explicit-acquire backends can return GetBufferCount() when no image is owned.
         virtual uint32 GetCurrentBackBufferIndex() const = 0;
 
-        // Present and acquire next image
-        virtual void Present() = 0;
+        // Submit the rendered image for presentation.
+        virtual RHIPresentResult Present() = 0;
+
+        /** @brief Whether the owning runtime must retire and rebuild this surface. */
+        [[nodiscard]] virtual bool NeedsSurfaceRebuild() const noexcept
+        {
+            return false;
+        }
 
         /**
          * @brief Whether this swap chain currently owns an acquired image that

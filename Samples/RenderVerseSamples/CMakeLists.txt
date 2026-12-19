@@ -188,12 +188,83 @@ rvx_register_module_target(
     ALIASES RVX::Gfx24SampleScenarios
 )
 
+function(rvx_configure_gorge_profile)
+    # Cook and runtime sample the same longitudinal profile. The sample verifies
+    # the packaged copy against the source bytes used to configure the runtime.
+    set(gorge_layout "${CMAKE_CURRENT_SOURCE_DIR}/Showcases/RainfallGorge/Scene.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gorge_layout}")
+    file(READ "${gorge_layout}" layout_json)
+    file(SHA256 "${gorge_layout}" layout_sha256)
+    file(SIZE "${gorge_layout}" layout_size)
+    string(JSON count LENGTH "${layout_json}" river)
+    if(count LESS 2 OR count GREATER 4096)
+        message(FATAL_ERROR "Invalid Rainfall Gorge cross-section count")
+    endif()
+    math(EXPR last "${count} - 1")
+    set(rows "")
+    foreach(i RANGE 0 ${last})
+        foreach(j RANGE 0 3)
+            string(JSON coord${j} GET "${layout_json}" river ${i} ${j})
+        endforeach()
+        if(coord3 LESS_EQUAL 0 OR (i GREATER 0 AND coord0 LESS_EQUAL previous_z))
+            message(FATAL_ERROR "Invalid river cross-section at ${i}")
+        endif()
+        set(previous_z "${coord0}")
+        string(APPEND rows "    Vec4(float(${coord1}),float(${coord2}),float(${coord0}),float(${coord3})),\n")
+    endforeach()
+    foreach(property sunDirectionToLight sunColor wind riverTint)
+        string(JSON vector_length LENGTH "${layout_json}" "${property}")
+        if(NOT vector_length EQUAL 3)
+            message(FATAL_ERROR "Invalid gorge ${property}")
+        endif()
+        foreach(j RANGE 0 2)
+            string(JSON value_type TYPE "${layout_json}" "${property}" ${j})
+            if(NOT value_type STREQUAL "NUMBER")
+                message(FATAL_ERROR "Expected numeric gorge ${property}[${j}]")
+            endif()
+            string(JSON v${j} GET "${layout_json}" "${property}" ${j})
+        endforeach()
+        if(property STREQUAL "sunDirectionToLight" AND
+           (v1 LESS_EQUAL 0 OR (v0 EQUAL 0 AND v2 EQUAL 0)))
+            message(FATAL_ERROR "Gorge sun must be above the horizon with a defined azimuth")
+        endif()
+        set(${property} "Vec3(float(${v0}), float(${v1}), float(${v2}))")
+    endforeach()
+    string(JSON sun_intensity GET "${layout_json}" sunIntensity)
+    string(JSON river_speed GET "${layout_json}" riverSpeed)
+    string(JSON walk_speed GET "${layout_json}" walkthrough speedZ)
+    string(JSON path_count LENGTH "${layout_json}" walkthrough waypoints)
+    if(path_count LESS 2 OR path_count GREATER 256 OR walk_speed LESS_EQUAL 0 OR
+       sun_intensity LESS_EQUAL 0 OR river_speed LESS_EQUAL 0)
+        message(FATAL_ERROR "Invalid gorge lighting, flow speed or trajectory")
+    endif()
+    math(EXPR last "${path_count} - 1")
+    set(waypoints "")
+    foreach(i RANGE 0 ${last})
+        foreach(j RANGE 0 2)
+            string(JSON coord${j} GET "${layout_json}" walkthrough waypoints ${i} ${j})
+        endforeach()
+        if(i GREATER 0 AND coord2 GREATER_EQUAL previous_z)
+            message(FATAL_ERROR "The gorge tour must ascend in decreasing world Z order")
+        endif()
+        set(previous_z "${coord2}")
+        string(APPEND waypoints "    Vec3(float(${coord0}),float(${coord1}),float(${coord2})),\n")
+    endforeach()
+    configure_file(Scenes/GorgeLayout.cpp.in generated/GorgeLayout.cpp @ONLY)
+endfunction()
+rvx_configure_gorge_profile()
+
 # GFX25 contains the model and PBR scenarios in the same narrow scenario
 # boundary. They author public scene/resource contracts only; the executable
 # host remains responsible for renderer/backend composition and cooked assets.
 add_library(RVX_Gfx25SampleScenarios STATIC
+    Scenes/AuthoredLivingRoomSample.cpp
+    Scenes/BistroShowcaseSample.cpp
     Scenes/ModelViewerSample.cpp
     Scenes/PBRMaterialsSample.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/GorgeLayout.cpp"
+    Scenes/RainfallGorgeSample.cpp
+    Scenes/RoadsideStationSample.cpp
 )
 target_compile_features(RVX_Gfx25SampleScenarios PRIVATE cxx_std_20)
 target_include_directories(RVX_Gfx25SampleScenarios PRIVATE
@@ -208,6 +279,7 @@ rvx_apply_scenario_contract_include_roots(
     RVX_ECS
     RVX_Engine
     RVX_Geometry
+    RVX_HAL
     RVX_Physics
     RVX_RenderContracts
     RVX_ResourceRuntime
@@ -216,6 +288,7 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Scene
     RVX_World
 )
+target_link_libraries(RVX_Gfx25SampleScenarios PUBLIC RVX::Nature)
 target_link_libraries(RVX_Gfx25SampleScenarios PRIVATE
     RVX::SampleScenarioContracts
     glm::glm-header-only
@@ -440,6 +513,10 @@ rvx_assert_gfx_sample_scenario_closure(
 rvx_assert_gfx_sample_scenario_closure(
     RVX_Gfx25SampleScenarios
     SOURCE_CONTRACT_FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/GorgeLayout.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/GorgeLayout.cpp.in"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/RainfallGorgeSample.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/RainfallGorgeSample.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/ModelViewerSample.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/ModelViewerSample.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/PBRMaterialsSample.cpp"

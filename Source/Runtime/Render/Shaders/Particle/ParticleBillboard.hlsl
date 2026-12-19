@@ -5,6 +5,7 @@
 
 #include "../Include/FullscreenTriangle.hlsli"
 #include "../Include/Exposure.hlsli"
+#include "../Include/FroxelDepth.hlsli"
 #include "../Translucency/WeightedBlendedOIT.hlsli"
 
 cbuffer ParticleBillboardFrameConstants : register(b0, space0)
@@ -15,6 +16,7 @@ cbuffer ParticleBillboardFrameConstants : register(b0, space0)
     float4 CameraUp;
     float4 InverseExtentAndReverseZ;
     float4 ViewportOriginAndTargetExtent;
+    float4 FroxelDepthRange;
 };
 
 struct ParticleBillboardInstance
@@ -47,14 +49,18 @@ SamplerState gLinearClamp : register(s5, space0);
 
 float GetParticleVolumetricTransmittance(float4 pixelPosition)
 {
+    if (FroxelDepthRange.y <= FroxelDepthRange.x)
+        return 1.0f;
+
     const float2 localPixel = pixelPosition.xy -
         ViewportOriginAndTargetExtent.xy;
     const float2 uv = saturate(localPixel * InverseExtentAndReverseZ.xy);
-    const float canonicalDepth = InverseExtentAndReverseZ.z > 0.5f
-        ? 1.0f - saturate(pixelPosition.z)
-        : saturate(pixelPosition.z);
+    uint width, height, slices;
+    gFroxelVolumetricLighting.GetDimensions(width, height, slices);
+    const float viewDepth = RVXFroxelViewDepth(pixelPosition.z, InverseProjection);
+    const float slice = RVXFroxelLogSlice(viewDepth, FroxelDepthRange.xy, slices);
     return saturate(gFroxelVolumetricLighting.SampleLevel(
-        gLinearClamp, float3(uv, canonicalDepth), 0.0f).a);
+        gLinearClamp, float3(uv, slice), 0.0f).a);
 }
 
 bool TryGetParticleProducerPreExposure(out float outPreExposure)
@@ -82,6 +88,18 @@ struct VSOutput
     nointerpolation float4 SoftDepthDistortionReactive : TEXCOORD6;
 };
 
+struct DistortionVSOutput
+{
+    float4 Position : SV_Position;
+    float4 Color : COLOR0;
+    float2 UV : TEXCOORD0;
+    nointerpolation uint Flags : TEXCOORD2;
+    nointerpolation uint FlipbookFrameIndex : TEXCOORD3;
+    nointerpolation uint PackedAtlasTiles : TEXCOORD4;
+    nointerpolation float4 AtlasUVOffsetScale : TEXCOORD5;
+    nointerpolation float4 SoftDepthDistortionReactive : TEXCOORD6;
+};
+
 float2 GetQuadCorner(uint vertexId)
 {
     // Two clockwise triangles. The rasterizer is explicitly no-cull.
@@ -92,7 +110,7 @@ float2 GetQuadCorner(uint vertexId)
     return Corners[vertexId];
 }
 
-VSOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+VSOutput BuildBillboardVertex(uint vertexId, uint instanceId)
 {
     const ParticleBillboardInstance particle = gParticles[instanceId];
     const float2 corner = GetQuadCorner(vertexId);
@@ -117,6 +135,26 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     output.PackedAtlasTiles = particle.PackedAtlasTiles;
     output.AtlasUVOffsetScale = particle.AtlasUVOffsetScale;
     output.SoftDepthDistortionReactive = particle.SoftDepthDistortionReactive;
+    return output;
+}
+
+VSOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+{
+    return BuildBillboardVertex(vertexId, instanceId);
+}
+
+DistortionVSOutput DistortionVS(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+{
+    const VSOutput vertex = BuildBillboardVertex(vertexId, instanceId);
+    DistortionVSOutput output;
+    output.Position = vertex.Position;
+    output.Color = vertex.Color;
+    output.UV = vertex.UV;
+    output.Flags = vertex.Flags;
+    output.FlipbookFrameIndex = vertex.FlipbookFrameIndex;
+    output.PackedAtlasTiles = vertex.PackedAtlasTiles;
+    output.AtlasUVOffsetScale = vertex.AtlasUVOffsetScale;
+    output.SoftDepthDistortionReactive = vertex.SoftDepthDistortionReactive;
     return output;
 }
 
@@ -269,13 +307,23 @@ RVXWeightedBlendedOITTargets PSWeightedBlendedOIT(VSOutput input)
             input.Position.z, InverseExtentAndReverseZ.z > 0.5f));
 }
 
-float2 PSDistortionMain(VSOutput input) : SV_Target0
+float2 PSDistortionMain(DistortionVSOutput input) : SV_Target0
 {
+    VSOutput billboard;
+    billboard.Position = input.Position;
+    billboard.Color = input.Color;
+    billboard.UV = input.UV;
+    billboard.BlendMode = 0u;
+    billboard.Flags = input.Flags;
+    billboard.FlipbookFrameIndex = input.FlipbookFrameIndex;
+    billboard.PackedAtlasTiles = input.PackedAtlasTiles;
+    billboard.AtlasUVOffsetScale = input.AtlasUVOffsetScale;
+    billboard.SoftDepthDistortionReactive = input.SoftDepthDistortionReactive;
     float radialFade = 0.0f;
-    const float4 color = EvaluateParticleColor(input, radialFade);
+    const float alpha = EvaluateParticleStraightColor(billboard, radialFade).a;
     const float2 direction = normalize((input.UV - 0.5f) + float2(0.0001f, 0.0f));
     const float displacementPixels = min(
-        input.SoftDepthDistortionReactive.z, 64.0f) * color.a;
+        input.SoftDepthDistortionReactive.z, 64.0f) * alpha;
     return direction * displacementPixels;
 }
 

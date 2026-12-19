@@ -103,6 +103,78 @@ float SampleDirectionalShadowPCF(
     return tapCount > 0.5 ? visibility / tapCount : 1.0;
 }
 
+// Bound both passes so the high-quality mode has a fixed upper GPU cost
+// and does not read neighboring cascade slices.
+static const float RVX_DIRECTIONAL_SHADOW_MAX_PCSS_TEXELS = 12.0;
+
+float2 GetDirectionalPenumbraScale(float4x4 cascadeTransform, float angularRadius)
+{
+    // Cascades are orthographic. Divide UV scale by normalized depth scale
+    // to project the angular emitter radius per unit of light-space depth.
+    const float2 uvPerMeter = 0.5 * float2(
+        length(cascadeTransform[0].xyz), length(cascadeTransform[1].xyz));
+    const float lightDepthScale = length(cascadeTransform[2].xyz);
+    return uvPerMeter * tan(angularRadius) / max(lightDepthScale, 1.0e-6);
+}
+
+float2 GetDirectionalPenumbraRadius(
+    float2 penumbraScale, float receiverDepth, float blockerDepth, float texelSize)
+{
+    return clamp(penumbraScale * max(receiverDepth - blockerDepth, 0.0f),
+                 texelSize * 0.5f, texelSize * RVX_DIRECTIONAL_SHADOW_MAX_PCSS_TEXELS);
+}
+
+float SampleDirectionalShadowPCSS(float2 uv, float receiverDepth, int cascadeIndex)
+{
+    const float texelSize = DirectionalShadowReceiverParams.w;
+    const float maxRadius = texelSize * RVX_DIRECTIONAL_SHADOW_MAX_PCSS_TEXELS;
+    const float2 penumbraScale = GetDirectionalPenumbraScale(
+        DirectionalShadowViewProjections[cascadeIndex],
+        DirectionalShadowReceiverParams.y);
+    // The cascade near plane is an upper bound on the receiver/blocker gap.
+    const float2 searchRadius = clamp(penumbraScale * receiverDepth, texelSize, maxRadius);
+    const int extent = max(1, (int)round(1.0 / texelSize));
+    float blockerSum = 0.0;
+    float blockerCount = 0.0;
+    [unroll]
+    for (int i = 0; i < RVX_DIRECTIONAL_SHADOW_POISSON_TAP_COUNT; ++i)
+    {
+        const float2 tapUV = uv + RVX_DIRECTIONAL_SHADOW_POISSON_DISK[i] * searchRadius;
+        if (all(tapUV >= 0.0) && all(tapUV <= 1.0))
+        {
+            const int2 texel = min(int2(tapUV * extent), extent - 1);
+            const float storedDepth = DirectionalShadowMapTexture.Load(
+                int4(texel, cascadeIndex, 0)).r;
+            if (storedDepth < receiverDepth)
+            {
+                blockerSum += storedDepth;
+                blockerCount += 1.0;
+            }
+        }
+    }
+    if (blockerCount == 0.0)
+    {
+        return 1.0;
+    }
+
+    const float blockerDepth = blockerSum / blockerCount;
+    const float2 radius = GetDirectionalPenumbraRadius(
+        penumbraScale, receiverDepth, blockerDepth, texelSize);
+    float visibility = 0.0;
+    float tapCount = 0.0;
+    [unroll]
+    for (int i = 0; i < RVX_DIRECTIONAL_SHADOW_POISSON_TAP_COUNT; ++i)
+    {
+        const float2 tapUV = uv + RVX_DIRECTIONAL_SHADOW_POISSON_DISK[i] * radius;
+        if (all(tapUV >= 0.0) && all(tapUV <= 1.0))
+        {
+            visibility += CompareDirectionalShadowDepth(tapUV, receiverDepth, cascadeIndex);
+            tapCount += 1.0;
+        }
+    }
+    return tapCount > 0.0 ? visibility / tapCount : 1.0;
+}
+
 float SampleDirectionalShadowCascade(
     float3 worldPos,
     float3 worldNormal,
@@ -133,11 +205,17 @@ float SampleDirectionalShadowCascade(
 
     const float compareDepth = shadowNdc.z -
         max(DirectionalShadowParams.y, 0.0);
-    const float lit = SampleDirectionalShadowPCF(
-        shadowUV,
-        compareDepth,
-        DirectionalShadowParams.w,
-        cascadeIndex);
+    float lit;
+    [branch]
+    if (DirectionalShadowReceiverParams.y > 0.0 && DirectionalShadowReceiverParams.w > 0.0)
+    {
+        lit = SampleDirectionalShadowPCSS(shadowUV, compareDepth, cascadeIndex);
+    }
+    else
+    {
+        lit = SampleDirectionalShadowPCF(shadowUV, compareDepth,
+                                        DirectionalShadowParams.w, cascadeIndex);
+    }
     return lerp(1.0 - saturate(DirectionalShadowParams.z), 1.0, lit);
 }
 

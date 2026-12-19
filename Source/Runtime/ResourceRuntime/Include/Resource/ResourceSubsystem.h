@@ -134,6 +134,12 @@ namespace RVX::Resource
             AssetId assetId,
             RenderResourceKind kind) const;
 
+        /** @brief Update-thread lookup for drawing only. Returns an invalid
+         * handle when the exact asset and kind have no usable GPU content.
+         * Use ResolveRenderResource when publication details are required. */
+        [[nodiscard]] RenderResourceHandle ResolveAvailableRenderHandle(
+            AssetId assetId, RenderResourceKind kind) const noexcept;
+
         /**
          * @brief Read one exact Resource publication without mutating its state.
          *
@@ -168,6 +174,9 @@ namespace RVX::Resource
 
         /** @brief Release retained request payloads after observing terminal state. */
         void DrainTerminalRenderRequests();
+
+        /** @brief Enable CPU closure retirement after a successful, normal Render drain. */
+        [[nodiscard]] bool ConfirmRenderBackendDrained() noexcept;
 
         /**
          * @brief Admit an exact ResourceManager closure result for GPU retirement.
@@ -459,6 +468,7 @@ namespace RVX::Resource
         bool m_publicationViewAvailable = false;
         bool m_initialized = false;
         bool m_renderShuttingDown = false;
+        bool m_renderBackendDrained = false;
         uint64 m_nextRequestSequence = 1;
         uint64 m_nextFifoOrder = 1;
         uint64 m_nextSourceRevision = 1;

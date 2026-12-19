@@ -468,6 +468,16 @@ const TranslucencyPlanEntry* TranslucencyFramePlan::FindEntry(
     {
         return nullptr;
     }
+    // The compiler emits dense mesh ordinals followed by dense particle
+    // ordinals. Keep the search fallback for incomplete or rejected plans.
+    const uint64 index = static_cast<uint64>(sourceOrdinal) +
+        (kind == TranslucencySourceKind::Mesh ? 0u : m_summary.meshCandidateCount);
+    if (index < m_entries.size())
+    {
+        const auto& entry = m_entries[static_cast<size_t>(index)];
+        if (entry.sourceKind == kind && entry.sourceOrdinal == sourceOrdinal)
+            return &entry;
+    }
     const auto found = std::find_if(
         m_entries.begin(), m_entries.end(),
         [kind, sourceOrdinal](const TranslucencyPlanEntry& entry)

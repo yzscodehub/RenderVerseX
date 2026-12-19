@@ -14,6 +14,7 @@
 #include "Render/Renderer/MeshBatch.h"
 #include "Render/Renderer/RenderDrawPacketCache.h"
 
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -198,6 +199,10 @@ namespace RVX
     public:
         RenderScene() = default;
 
+        /** Freeze only indexed draw objects for graph recording. There is
+         * no frame identity, history, lighting selection or cache in the copy. */
+        [[nodiscard]] RenderScene CaptureDrawObjects() const;
+
         void Clear();
         /** @brief Apply v5 frame state directly against a persistent scene database. */
         [[nodiscard]] RenderFrameApplyResult ApplyFrameV5(
@@ -260,7 +265,7 @@ namespace RVX
 
         [[nodiscard]] const std::vector<RenderObject>& GetObjects() const
         {
-            return m_objects;
+            return m_objectTable.Read().objects;
         }
         [[nodiscard]] const std::vector<RenderLight>& GetLights() const
         {
@@ -322,7 +327,7 @@ namespace RVX
 
         [[nodiscard]] size_t GetObjectCount() const
         {
-            return m_objects.size();
+            return GetObjects().size();
         }
         [[nodiscard]] size_t GetLightCount() const
         {
@@ -330,15 +335,15 @@ namespace RVX
         }
         [[nodiscard]] uint32 GetDrawCount() const noexcept
         {
-            return m_drawCount;
+            return m_objectTable.Read().drawCount;
         }
         [[nodiscard]] const RenderObject& GetObject(size_t index) const
         {
-            return m_objects[index];
+            return GetObjects()[index];
         }
         [[nodiscard]] RenderObject& GetMutableObject(size_t index)
         {
-            return m_objects[index];
+            return m_objectTable.Expose(index);
         }
         [[nodiscard]] const RenderLight& GetLight(size_t index) const
         {
@@ -347,10 +352,11 @@ namespace RVX
 
         void AddObject(const RenderObject& object)
         {
-            m_objectIndices.insert_or_assign(
-                object.entityId, static_cast<uint32>(m_objects.size()));
-            m_drawCount += static_cast<uint32>(object.meshBatches.size());
-            m_objects.push_back(object);
+            auto& table = m_objectTable.Write();
+            table.indices.insert_or_assign(
+                object.entityId, static_cast<uint32>(table.objects.size()));
+            table.drawCount += static_cast<uint32>(object.meshBatches.size());
+            table.objects.push_back(object);
         }
         [[nodiscard]] bool AddLight(const RenderLight& light)
         {
@@ -426,9 +432,41 @@ namespace RVX
             const RenderSceneDatabaseChanges& changes,
             RenderSceneRealizationMode realizationMode) noexcept;
 
-        std::vector<RenderObject> m_objects;
+        struct ObjectTable
+        {
+            std::vector<RenderObject> objects;
+            std::unordered_map<uint64, uint32> indices;
+            uint32 drawCount = 0;
+        };
+
+        // Ordinary scene copies are independent. A pass alone may share the
+        // current table. All mutations of that table first require Write().
+        class ObjectTableOwner
+        {
+        public:
+            ObjectTableOwner() = default;
+            ObjectTableOwner(const ObjectTableOwner& other);
+            ObjectTableOwner& operator=(const ObjectTableOwner& other);
+            ObjectTableOwner(ObjectTableOwner&&) noexcept = default;
+            ObjectTableOwner& operator=(ObjectTableOwner&&) noexcept = default;
+            [[nodiscard]] const ObjectTable& Read() const noexcept
+            {
+                if (m_data)
+                    return *m_data;
+                static const ObjectTable empty{};
+                return empty;
+            }
+            [[nodiscard]] ObjectTable& Write();
+            [[nodiscard]] RenderObject& Expose(size_t index);
+            [[nodiscard]] ObjectTableOwner Freeze() const;
+
+        private:
+            std::shared_ptr<ObjectTable> m_data;
+            bool m_exposed = false;
+        };
+
+        ObjectTableOwner m_objectTable;
         std::vector<RenderLight> m_lights;
-        std::unordered_map<uint64, uint32> m_objectIndices;
         std::unordered_map<uint64, uint32> m_lightIndices;
         RenderFrameHeaderV5 m_acceptedHeader{};
         RenderViewFamilySnapshot m_viewFamily{};
@@ -464,7 +502,6 @@ namespace RVX
         uint64 m_appliedSceneRevision = 0;
         uint64 m_sourceSceneDatabaseId = 0;
         uint64 m_observedResourceContentRevision = 0;
-        uint32 m_drawCount = 0;
         std::vector<uint64> m_gpuSceneChangedObjectIds;
         std::vector<uint64> m_gpuSceneRemovedObjectIds;
         std::vector<uint64> m_pendingRenderedObjectIds;

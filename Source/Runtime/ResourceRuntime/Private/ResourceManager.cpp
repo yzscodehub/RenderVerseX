@@ -662,7 +662,8 @@ namespace
         };
         if (startsWithMagic(RVX_AUDIO_ARTIFACT_MAGIC))
             return ResourceType::Audio;
-        if (startsWithMagic(RVX_ENVIRONMENT_ARTIFACT_MAGIC))
+        if (startsWithMagic(RVX_ENVIRONMENT_ARTIFACT_MAGIC) ||
+            startsWithMagic(RVX_ENVIRONMENT_ARTIFACT_V3_MAGIC))
             return ResourceType::Environment;
         file.clear();
         file.seekg(0, std::ios::beg);
@@ -3975,7 +3976,7 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
         }
     }
 
-    // Environment roots own strong handles to their four IBL textures just as
+    // Environment roots own strong handles to their lighting textures just as
     // materials own texture handles.  If those dependencies survived an
     // earlier root eviction, rebind the newly prepared root to the canonical
     // cache objects before publication.  Otherwise the root would retain
@@ -4013,6 +4014,7 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
             !rebindTexture(data.irradiance) ||
             !rebindTexture(data.prefiltered) ||
             !rebindTexture(data.brdfLUT) ||
+            (data.localIrradiance && !rebindTexture(data.localIrradiance)) ||
             !environment->SetPreparedData(std::move(data)))
         {
             outError = {ResourceLoadErrorCode::PublishFailure,

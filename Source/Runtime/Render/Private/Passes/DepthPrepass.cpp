@@ -7,11 +7,13 @@
 #include "Render/Animation/RenderDeformationFrameResources.h"
 
 #include "Passes/MaterialTextureGraphBindings.h"
+#include "Passes/RigidObjectBatch.h"
 #include "Core/Log.h"
 #include "Render/GPUDriven/GPUCulling.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Material/MaterialSystem.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/RasterPipelines.h"
 #include "Render/Passes/RenderPassClearValues.h"
 #include "Render/Renderer/RenderDrawItem.h"
 #include "Render/Renderer/RenderScene.h"
@@ -348,6 +350,7 @@ void DepthPrepass::InitializeGraphRecorder(
     m_opaqueDrawItems = opaqueDrawItems;
     m_maskedDrawItems = maskedDrawItems;
     m_gpuCulling = gpuCulling;
+    m_gpuCullingRecordedState = gpuInputs.recordedState;
     m_gpuDrivenInstanceHandle = gpuInputs.instances;
     m_gpuSceneCandidateHandle = gpuInputs.gpuSceneCandidates;
     m_gpuScenePrimitiveHandle = gpuInputs.gpuScenePrimitives;
@@ -403,7 +406,7 @@ void DepthPrepass::AddToGraph(
         context.frameSnapshot->view.renderFrameExecutionPlan ==
             &context.frameSnapshot->executionPlan &&
         context.frameSnapshot->view.meshPassPreparation ==
-            &context.frameSnapshot->meshPassPreparation &&
+            &context.frameSnapshot->GetMeshPassPreparation() &&
         context.frameSnapshot->view.renderVisibility ==
             &context.frameSnapshot->visibility &&
         context.frameSnapshot->view.renderFrameExecutionReport ==
@@ -516,6 +519,7 @@ void DepthPrepass::AddToGraph(
             // The recorder is graph-owned. All frame input is copied from the
             // sealed typed context; persistent pass state is configuration only.
             data.recorder = std::make_unique<DepthPrepass>();
+            data.recorder->m_recordingSnapshot = data.execution.frameSnapshot;
             data.recorder->SetResources(pipelineCache);
             data.recorder->SetMaterialSystem(materialSystem);
             data.recorder->SetResourceRegistry(resourceRegistry);
@@ -716,11 +720,12 @@ bool DepthPrepass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
     {
         return true;
     }
-    const DirectDrawPacketBatchBuildResult direct = BuildDirectDrawPacketBatch(
-        *view.renderFrameExecutionPlan,
-        RenderPassKind::Depth,
-        view.meshPassPreparation->depth,
-        view.renderVisibility);
+    const auto* cached = m_recordingSnapshot
+        ? m_recordingSnapshot->GetFrozenDirectBatch(RenderPassKind::Depth, view) : nullptr;
+    const auto fallback = cached ? DirectDrawPacketBatchBuildResult{} :
+        BuildDirectDrawPacketBatch(*view.renderFrameExecutionPlan, RenderPassKind::Depth,
+                                   view.meshPassPreparation->depth, view.renderVisibility);
+    const auto& direct = cached ? *cached : fallback;
     std::vector<GPUInstanceData> instances;
     std::vector<RasterInstanceStreamKey> instanceKeys;
     std::vector<RasterInstanceStreamBatch> instanceBatches;
@@ -857,28 +862,12 @@ bool DepthPrepass::TryDrawGPUDrivenIndirect(RHICommandContext& ctx,
     {
         return false;
     }
-    if (frameSet)
-    {
-        ctx.SetDescriptorSet(0, frameSet);
-    }
-
-    if (usesGPUSceneRaster)
-    {
-        static constexpr std::array<uint32, 1> gpuSceneObjectOffsets{0u};
-        ctx.SetDescriptorSet(1,
-                             m_gpuSceneRasterBinding->objectDescriptorSet.Get(),
-                             gpuSceneObjectOffsets);
-    }
-    else if (tier1ObjectBinding != nullptr)
-    {
-        ctx.SetDescriptorSet(1,
-                             tier1ObjectBinding->descriptorSet.Get(),
-                             tier1ObjectBinding->dynamicOffsets);
-    }
-
     m_drawStats.gpuDrivenIndirectExecutedDrawCountAvailable =
         m_gpuCulling->WasCpuFallbackUsedLastCull();
     bool submittedAnyGroup = false;
+    auto* const qualification = !usesGPUSceneRaster && m_gpuCullingRecordedState &&
+        m_gpuCullingRecordedState->HasTierOneRasterCapture() && m_resourceRegistry
+        ? m_gpuCullingRecordedState.get() : nullptr;
     for (const PlannedGPUDrivenDepthDraw& batch : plannedBatches)
     {
         if (!batch.pipeline)
@@ -886,6 +875,24 @@ bool DepthPrepass::TryDrawGPUDrivenIndirect(RHICommandContext& ctx,
             return false;
         }
         ctx.SetPipeline(batch.pipeline.Get());
+        if (frameSet)
+        {
+            ctx.SetDescriptorSet(0, frameSet);
+        }
+
+        if (usesGPUSceneRaster)
+        {
+            static constexpr std::array<uint32, 1> gpuSceneObjectOffsets{0u};
+            ctx.SetDescriptorSet(1,
+                                 m_gpuSceneRasterBinding->objectDescriptorSet.Get(),
+                                 gpuSceneObjectOffsets);
+        }
+        else if (tier1ObjectBinding != nullptr)
+        {
+            ctx.SetDescriptorSet(1,
+                                 tier1ObjectBinding->descriptorSet.Get(),
+                                 tier1ObjectBinding->dynamicOffsets);
+        }
         ctx.SetVertexBuffer(0, batch.buffers.positionBuffer);
         ctx.SetVertexBuffer(6, m_gpuCulling->GetVisibleInstanceBuffer());
         if (batch.buffers.boneIndicesBuffer)
@@ -912,6 +919,13 @@ bool DepthPrepass::TryDrawGPUDrivenIndirect(RHICommandContext& ctx,
         }
         if (submission.recorded)
         {
+            if (qualification)
+            {
+                static_cast<void>(qualification->RecordTierOneDepthRasterGroup(
+                    {m_recordIdentity.graphIdentity, m_recordIdentity.graphRecordingGeneration,
+                     m_recordIdentity.frameSequence, m_recordIdentity.viewOrdinal, m_recordIdentity.recordEpoch},
+                    batch.groupIndex, request.indexedIndirect, *m_resourceRegistry));
+            }
             submittedAnyGroup = true;
             ++m_drawStats.gpuDrivenIndirectBatchCount;
             m_drawStats.gpuDrivenIndirectSubmittedDrawUpperBound +=
@@ -948,11 +962,14 @@ bool DepthPrepass::BuildPlannedDirectBatch(
         return false;
     }
 
-    const DirectDrawPacketBatchBuildResult built =
+    const auto* cached = m_recordingSnapshot
+        ? m_recordingSnapshot->GetFrozenDirectBatch(RenderPassKind::Depth, view) : nullptr;
+    const auto fallback = cached ? DirectDrawPacketBatchBuildResult{} :
         BuildDirectDrawPacketBatch(*view.renderFrameExecutionPlan,
                                    RenderPassKind::Depth,
                                    view.meshPassPreparation->depth,
                                    view.renderVisibility);
+    const auto& built = cached ? *cached : fallback;
     if (!built.succeeded)
     {
         m_drawStats.failureReason = RenderPolicyReason::InconsistentFacts;
@@ -1117,22 +1134,23 @@ bool DepthPrepass::BuildPlannedDirectBatch(
     }
 
     ApplyDirectInstancePlan(context, view, outPlannedDraws);
+    RigidObjectBatch rigidBatch(outPlannedDraws);
 
-    // Materialize the copying MeshGPUBuffers view only after instancing has
+    // Resolve the streams and selected submesh only after instancing has
     // either compacted transactionally or left the source packet vector intact.
     for (PlannedDepthDraw& planned : outPlannedDraws)
     {
         const RenderDrawPacket& packet = planned.packet.packet;
         const RenderObject* const object = ResolveUniqueObject(
             *m_renderScene, packet.objectId, packet.primitiveData);
-        MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
-            m_resourceRegistry, packet.geometryKey.mesh);
+        SubmeshGPUInfo submesh;
+        MeshGPUBuffers buffers = ResolveRenderSubmeshBuffers(
+            m_resourceRegistry, packet.geometryKey.mesh, packet.geometryKey.submeshIndex, submesh);
         if (object == nullptr || object->mesh != packet.geometryKey.mesh ||
             planned.skinned != IsSkinnedPacket(packet) ||
             planned.skinned != object->HasSkinningData() ||
             !buffers.IsValid() || buffers.positionBuffer == nullptr ||
             buffers.indexBuffer == nullptr ||
-            packet.geometryKey.submeshIndex >= buffers.submeshes.size() ||
             (planned.masked &&
              (!buffers.uvBuffer || !buffers.hasUVs ||
               (packet.pipelineKey.requiresUV1 &&
@@ -1143,8 +1161,6 @@ bool DepthPrepass::BuildPlannedDirectBatch(
             return false;
         }
 
-        const SubmeshGPUInfo submesh =
-            buffers.submeshes[packet.geometryKey.submeshIndex];
         if (packet.submeshIndex != packet.geometryKey.submeshIndex ||
             packet.arguments.indexCount != submesh.indexCount ||
             packet.arguments.firstIndex != submesh.indexOffset ||
@@ -1158,6 +1174,12 @@ bool DepthPrepass::BuildPlannedDirectBatch(
 
         planned.submesh = submesh;
         planned.buffers = std::move(buffers);
+        if (rigidBatch.Includes(planned) && !rigidBatch.Append(*object, view))
+        {
+            m_drawStats.failureReason = RenderPolicyReason::UnexpectedRecordingFailure;
+            outPlannedDraws.clear();
+            return false;
+        }
         if (planned.instanced)
         {
             if (planned.pipeline == nullptr)
@@ -1183,8 +1205,7 @@ bool DepthPrepass::BuildPlannedDirectBatch(
                   packet.pipelineKey.cullMode,
                   packet.pipelineKey.reverseWinding);
         if (planned.pipeline == nullptr ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(planned.pipeline)))
+            !m_pipelineCache->GetRasterPipelineBinding(planned.pipeline).RetainForSubmission(context))
         {
             m_drawStats.failureReason = RenderPolicyReason::UnexpectedRecordingFailure;
             outPlannedDraws.clear();
@@ -1214,7 +1235,7 @@ bool DepthPrepass::BuildPlannedDirectBatch(
             }
         }
 
-        if (planned.instanced)
+        if (planned.instanced || rigidBatch.Includes(planned))
         {
             continue;
         }
@@ -1259,6 +1280,13 @@ bool DepthPrepass::BuildPlannedDirectBatch(
             outPlannedDraws.clear();
             return false;
         }
+    }
+    if (!rigidBatch.Publish(*m_pipelineCache, view.previousViewProjectionMatrix,
+                            context, outPlannedDraws))
+    {
+        m_drawStats.failureReason = RenderPolicyReason::UnexpectedRecordingFailure;
+        outPlannedDraws.clear();
+        return false;
     }
     return true;
 }
@@ -1358,14 +1386,8 @@ void DepthPrepass::ApplyDirectInstancePlan(
         return;
     }
 
-    struct InstancedBinding
-    {
-        uint32 leaderIndex = 0;
-        RHIPipeline* pipeline = nullptr;
-        ObjectConstantBinding objectBinding;
-    };
-    std::vector<InstancedBinding> bindings;
-    bindings.reserve(instancedBatchCount);
+    std::vector<RHIPipeline*> pipelines;
+    pipelines.reserve(instancedBatchCount);
     for (const RenderInstanceBatch& batch : m_directInstancePlan.batches)
     {
         if (!batch.instanced)
@@ -1378,32 +1400,28 @@ void DepthPrepass::ApplyDirectInstancePlan(
         RHIPipeline* pipeline = m_pipelineCache->GetGPUDrivenDepthOnlyPipeline(
             leader.packet.packet.pipelineKey.cullMode,
             leader.packet.packet.pipelineKey.reverseWinding);
-        ObjectConstantBinding binding;
         if (pipeline == nullptr || leader.masked || leader.skinned ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(pipeline)) ||
-            !m_pipelineCache->CreateObjectConstantBinding(
-                Mat4Identity(),
-                Mat4Identity(),
-                Mat4Identity(),
-                view.previousViewProjectionMatrix,
-                false,
-                true,
-                {},
-                {},
-                m_directInstanceStream.instances.Get(),
-                binding) ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(binding.constantBuffer)) ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(binding.instanceBuffer)) ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(binding.descriptorSet)))
+            !m_pipelineCache->GetRasterPipelineBinding(pipeline).RetainForSubmission(context))
         {
             fallback();
             return;
         }
-        bindings.push_back({leaderIndex, pipeline, std::move(binding)});
+        pipelines.push_back(pipeline);
+    }
+
+    // Object constants are invariant across this stream's rigid groups.
+    // Keep the binding local to this recording and retain it before compaction.
+    ObjectConstantBinding sharedObject;
+    if (!m_pipelineCache->CreateObjectConstantBinding(
+            Mat4Identity(), Mat4Identity(), Mat4Identity(),
+            view.previousViewProjectionMatrix, false, true, {}, {},
+            m_directInstanceStream.instances.Get(), sharedObject) ||
+        !context.RetainSubmissionResource(Ref<RefCounted>(sharedObject.constantBuffer)) ||
+        !context.RetainSubmissionResource(Ref<RefCounted>(sharedObject.instanceBuffer)) ||
+        !context.RetainSubmissionResource(Ref<RefCounted>(sharedObject.descriptorSet)))
+    {
+        fallback();
+        return;
     }
 
     std::vector<PlannedDepthDraw> batched;
@@ -1422,8 +1440,8 @@ void DepthPrepass::ApplyDirectInstancePlan(
         PlannedDepthDraw leader = std::move(plannedDraws[leaderIndex]);
         const RasterInstanceStreamBatchBinding& streamBinding =
             m_directInstanceStream.batchBindings[committedBatchBindingIndex++];
-        leader.pipeline = bindings[bindingIndex].pipeline;
-        leader.objectBinding = std::move(bindings[bindingIndex].objectBinding);
+        leader.pipeline = pipelines[bindingIndex];
+        leader.objectBinding = sharedObject;
         leader.instanceIndexBuffer = m_directInstanceStream.instanceIndices;
         leader.packet.packet.arguments.instanceCount =
             static_cast<uint32>(batch.members.size());
@@ -1762,8 +1780,7 @@ void DepthPrepass::Execute(RenderGraphPassContext& context,
                               group.batchKey.pipeline.cullMode,
                               group.batchKey.pipeline.reverseWinding);
                     if (pipeline == nullptr ||
-                        !context.RetainSubmissionResource(
-                            Ref<RefCounted>(pipeline)))
+                        !m_pipelineCache->GetRasterPipelineBinding(pipeline).RetainForSubmission(context))
                     {
                         gpuPreflightReady = false;
                         break;

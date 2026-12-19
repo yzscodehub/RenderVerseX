@@ -60,4 +60,56 @@ namespace RVX
         uint64 gpuSceneLeaseVersion = 0;
         RenderPolicyMeasurement measurement{};
     };
+
+    /** Lightweight telemetry for presentation, polling and host reports.
+     * Full source signatures stay on the render owner and in the frozen graph.
+     * GetRenderPolicyDiagnostics() remains the detailed per-packet inspection API.
+     */
+    struct RenderPolicyFrameSummary
+    {
+        struct Plan
+        {
+            uint64 frameSequence = 0;
+            uint32 viewOrdinal = 0;
+            RenderViewPolicy viewPolicy{};
+            uint64 packetReferenceCount = 0;
+            std::vector<RenderPassExecutionPlan> passes{};
+            RenderCapabilitySnapshot capabilities{};
+            RenderQualificationSnapshot qualification{};
+        };
+
+        bool requestAvailable = false;
+        bool planAvailable = false;
+        bool reportAvailable = false;
+        RenderFramePolicyRequest request{};
+        Plan selectedPlan{};
+        RenderFrameExecutionReport executionReport{};
+        uint64 gpuSceneResidentVersion = 0;
+        uint64 gpuSceneLeaseVersion = 0;
+        RenderPolicyMeasurement measurement{};
+
+        [[nodiscard]] static RenderPolicyFrameSummary Capture(const RenderPolicyDiagnostics& source)
+        {
+            const auto& plan = source.selectedPlan;
+            return {
+                .requestAvailable = source.requestAvailable,
+                .planAvailable = source.planAvailable,
+                .reportAvailable = source.reportAvailable,
+                .request = source.request,
+                .selectedPlan = {
+                    .frameSequence = plan.frameSequence,
+                    .viewOrdinal = plan.viewOrdinal,
+                    .viewPolicy = plan.viewPolicy,
+                    .packetReferenceCount = plan.packetReferences.size(),
+                    .passes = plan.passes,
+                    .capabilities = plan.capabilities,
+                    .qualification = plan.qualification,
+                },
+                .executionReport = source.executionReport,
+                .gpuSceneResidentVersion = source.gpuSceneResidentVersion,
+                .gpuSceneLeaseVersion = source.gpuSceneLeaseVersion,
+                .measurement = source.measurement,
+            };
+        }
+    };
 } // namespace RVX

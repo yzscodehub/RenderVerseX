@@ -360,15 +360,15 @@ TEST(RenderClipConventionValidation, WaterAndParticleUseTheSingleSharedPolicy)
     const std::filesystem::path root{RVX_SOURCE_DIR};
     const std::string convention = ReadTextFile(
         root / "Source/Runtime/Render/Include/Render/Renderer/RenderClipConvention.h");
-    const std::string pipelineCache = ReadTextFile(
-        root / "Source/Runtime/Render/Private/PipelineCache.cpp");
+    const std::string frameBindings = ReadTextFile(
+        root / "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.cpp");
     const std::string water = ReadTextFile(
         root / "Source/Runtime/Render/Private/Passes/WaterFeaturePass.cpp");
     const std::string particles = ReadTextFile(
         root / "Source/Runtime/Render/Private/Passes/ParticleFeaturePass.cpp");
 
     EXPECT_NE(convention.find("ApplyBackendClipConvention"), std::string::npos);
-    EXPECT_NE(pipelineCache.find("ApplyBackendClipConvention("), std::string::npos);
+    EXPECT_NE(frameBindings.find("ApplyBackendClipConvention("), std::string::npos);
     EXPECT_NE(water.find("ApplyBackendClipConvention(\n                view.jitteredViewProjectionMatrix"),
               std::string::npos);
     EXPECT_NE(particles.find("ApplyBackendClipConvention(\n                view.jitteredViewProjectionMatrix"),

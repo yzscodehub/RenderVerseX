@@ -1,6 +1,7 @@
 #include "RHI/RHICapabilities.h"
 #include "RHI/RHIBuffer.h"
 #include "RHI/RHICommandContext.h"
+#include "RHI/RHICreationTiming.h"
 #include "RHI/RHIDevice.h"
 #include "RHI/RHIDeviceStatus.h"
 #include "RHI/RHIPresentation.h"
@@ -11,11 +12,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <new>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -511,6 +514,104 @@ namespace RVX::Tests
             return surface;
         }
     } // namespace
+
+    TEST(RHIContractValidation, ResourceCreationCaptureRecordsAttemptsAndInclusiveDurations)
+    {
+        RHICreationCounters counters;
+        EXPECT_EQ(GetActiveRHICreationCounters(), nullptr);
+        {
+            const ScopedRHICreationCapture capture(&counters);
+            EXPECT_EQ(GetActiveRHICreationCounters(), &counters);
+            {
+                const ScopedRHICreationTimer pipeline(RHICreationKind::GraphicsPipeline);
+                const ScopedRHICreationTimer shader(RHICreationKind::Shader);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            {
+                const ScopedRHICreationTimer buffer(RHICreationKind::Buffer, 4096u);
+            }
+            {
+                const ScopedRHICreationTimer placedBuffer(RHICreationKind::Buffer, 256u);
+            }
+        }
+        EXPECT_EQ(GetActiveRHICreationCounters(), nullptr);
+
+        const auto& pipeline = counters.byKind[static_cast<size_t>(RHICreationKind::GraphicsPipeline)];
+        const auto& shader = counters.byKind[static_cast<size_t>(RHICreationKind::Shader)];
+        const auto& buffers = counters.byKind[static_cast<size_t>(RHICreationKind::Buffer)];
+        EXPECT_EQ(pipeline.calls, 1u);
+        EXPECT_EQ(shader.calls, 1u);
+        EXPECT_GT(shader.nanoseconds, 0u);
+        EXPECT_GE(pipeline.nanoseconds, shader.nanoseconds);
+        EXPECT_EQ(pipeline.requestedBytes, 0u);
+        EXPECT_EQ(shader.requestedBytes, 0u);
+        EXPECT_EQ(buffers.calls, 2u);
+        EXPECT_EQ(buffers.requestedBytes, 4352u);
+    }
+
+    TEST(RHIContractValidation, ResourceCreationCaptureRestoresOuterDestinationAfterUnwind)
+    {
+        RHICreationCounters outer;
+        RHICreationCounters inner;
+        constexpr auto buffer = static_cast<size_t>(RHICreationKind::Buffer);
+        struct CreationFailure {};
+        {
+            const ScopedRHICreationCapture capture(&outer);
+            const auto recordFailure = [&inner]
+            {
+                const ScopedRHICreationCapture nestedCapture(&inner);
+                EXPECT_EQ(GetActiveRHICreationCounters(), &inner);
+                const ScopedRHICreationTimer failedBuffer(RHICreationKind::Buffer, 1024u);
+                throw CreationFailure{};
+            };
+            EXPECT_THROW(recordFailure(), CreationFailure);
+            EXPECT_EQ(GetActiveRHICreationCounters(), &outer);
+            {
+                const ScopedRHICreationCapture suspendedCapture(nullptr);
+                EXPECT_EQ(GetActiveRHICreationCounters(), nullptr);
+                const ScopedRHICreationTimer ignoredBuffer(RHICreationKind::Buffer, 512u);
+            }
+            EXPECT_EQ(GetActiveRHICreationCounters(), &outer);
+            const ScopedRHICreationTimer bufferCreation(RHICreationKind::Buffer, 2048u);
+        }
+        EXPECT_EQ(GetActiveRHICreationCounters(), nullptr);
+        EXPECT_EQ(outer.byKind[buffer].calls, 1u);
+        EXPECT_EQ(outer.byKind[buffer].requestedBytes, 2048u);
+        EXPECT_EQ(inner.byKind[buffer].calls, 1u);
+        EXPECT_EQ(inner.byKind[buffer].requestedBytes, 1024u);
+    }
+
+    TEST(RHIContractValidation, ResourceCreationCaptureIsLocalToTheRecordingThread)
+    {
+        RHICreationCounters mainCounters;
+        RHICreationCounters workerCounters;
+        bool workerStartedWithoutCapture = false;
+        bool workerRestoredEmptyCapture = false;
+        {
+            const ScopedRHICreationCapture capture(&mainCounters);
+            std::thread worker([&]
+            {
+                workerStartedWithoutCapture = GetActiveRHICreationCounters() == nullptr;
+                {
+                    const ScopedRHICreationCapture workerCapture(&workerCounters);
+                    const ScopedRHICreationTimer buffer(RHICreationKind::Buffer, 512u);
+                }
+                workerRestoredEmptyCapture = GetActiveRHICreationCounters() == nullptr;
+            });
+            worker.join();
+            EXPECT_EQ(GetActiveRHICreationCounters(), &mainCounters);
+            const ScopedRHICreationTimer buffer(RHICreationKind::Buffer, 256u);
+        }
+
+        constexpr auto buffer = static_cast<size_t>(RHICreationKind::Buffer);
+        EXPECT_TRUE(workerStartedWithoutCapture);
+        EXPECT_TRUE(workerRestoredEmptyCapture);
+        EXPECT_EQ(GetActiveRHICreationCounters(), nullptr);
+        EXPECT_EQ(mainCounters.byKind[buffer].calls, 1u);
+        EXPECT_EQ(mainCounters.byKind[buffer].requestedBytes, 256u);
+        EXPECT_EQ(workerCounters.byKind[buffer].calls, 1u);
+        EXPECT_EQ(workerCounters.byKind[buffer].requestedBytes, 512u);
+    }
 
     TEST(RHIContractValidation,
          TimestampQueryContractValidatesPoolQueueRangeAndResolveDestination)

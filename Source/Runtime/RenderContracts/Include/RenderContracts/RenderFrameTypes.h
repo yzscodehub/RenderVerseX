@@ -511,6 +511,7 @@ namespace RVX
         RenderResourceHandle prefilteredTexture;
         RenderResourceHandle brdfLutTexture;
         float32 intensity = 1.0f;
+        RenderResourceHandle localIrradianceTexture{};
     };
 
     enum class RenderToneMappingOperator : uint8
@@ -602,6 +603,12 @@ namespace RVX
         float32 shadowBias = 0.005f;
         float32 normalBias = 0.02f;
         float32 cascadeBlendRatio = 0.05f;
+        /** Opt-in contact-hardening filtering for the directional cascades. */
+        bool softContactHardening = false;
+        /** Directional emitter angular radius, in radians. */
+        float32 lightAngularRadiusRadians = 0.009f;
+        /** Widen specular lobes using rasterized normal variance. */
+        bool specularAntialiasing = false;
     };
 
     /**
@@ -657,11 +664,43 @@ namespace RVX
         float32 maxDrawDistance = 1000.0f;
     };
 
+    struct RenderDiffuseGIStats
+    {
+        uint64 frameSequence = 0;
+        uint32 rays = 0;
+        uint32 invalidSamples = 0;
+        uint32 hits = 0;
+        uint32 transmissionSegments = 0;
+        bool completed = false;
+        uint32 failureMask = 0;
+        uint32 firstInvalidPixel = 0;
+        uint64 historyFrameSequence = 0;
+        bool historySampled = false;
+        bool historyCommitted = false;
+        uint32 reflectedRays = 0;
+    };
+
+    enum class RenderDiffuseGIDiagnosticView : uint8
+    {
+        Beauty = 0,
+        RawDiffuse,
+        SpatialDiffuse,
+        TemporalDiffuse,
+        RasterDiffuse,
+        SelectedSpecular,
+        Residual
+    };
+
     struct RenderRayTracingSettings
     {
         bool enabled = false;
         bool enableShadows = false;
         bool enableReflections = false;
+        bool enableDiffuseGI = false;
+        // Environment/emissive split-sum selected-lobe reflection; requires
+        // diffuse transport. Punctual-light scenes fail admission at record time.
+        bool enableLitReflections = false;
+        RenderDiffuseGIDiagnosticView diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::Beauty;
         uint32 maxInstances = 262144;
         uint32 maxRaysPerPixel = 1;
         bool budgetEnabled = false;
@@ -710,6 +749,9 @@ namespace RVX
         RenderGPUCullingSettings gpuCulling;
         RenderRayTracingSettings rayTracing;
         RenderTemporalSettings temporal;
+        bool enableLocalIrradiance = false;
+        /** Explicit experiment on the Deferred opaque Direct lane only. */
+        bool deferredDirectInstancing = false;
     };
 
     struct RenderFrameCaptureRequest

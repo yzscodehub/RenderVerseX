@@ -15,6 +15,7 @@
 
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 namespace
 {
@@ -33,6 +34,8 @@ namespace
     class AdvancingTransport final : public IEcsRenderFrameTransport
     {
     public:
+        bool presentsFrames = true;
+
         [[nodiscard]] EcsRenderFrameTransportReceipt TryPublish(
             EcsRenderFrameTransportCandidate candidate) noexcept override
         {
@@ -47,7 +50,7 @@ namespace
             receipt.frameSequence = candidate.frameSequence;
             receipt.completedProgress = {
                 .appliedRenderSceneRevision = candidate.targetRenderSceneRevision,
-                .presentedFrameSequence = candidate.frameSequence,
+                .presentedFrameSequence = presentsFrames ? candidate.frameSequence : 0,
             };
             return receipt;
         }
@@ -90,14 +93,26 @@ namespace
 
     void PublishLatest(SceneECS::SceneEcsRuntime& runtime,
                        EcsRenderFramePipeline& pipeline,
-                       uint64 sequence)
+                       uint64 sequence,
+                       Resource::ResourceSubsystem* resources = nullptr)
     {
         const std::shared_ptr<const SceneECS::FrozenSceneSnapshot> snapshot =
             runtime.GetLatestFrozenSnapshot();
         ASSERT_NE(snapshot, nullptr);
         ASSERT_TRUE(snapshot->selectedCamera.has_value());
-        const EcsRenderFramePipelineResult result =
-            pipeline.Publish(*snapshot, ExternalRenderInput(sequence));
+        auto input = ExternalRenderInput(sequence);
+        if (resources)
+        {
+            input.assetResolver = {
+                .context = resources,
+                .resolve = [](void* context, AssetId asset, RenderResourceKind kind) noexcept
+                {
+                    return static_cast<Resource::ResourceSubsystem*>(context)
+                        ->ResolveRenderResource(asset, kind).handle;
+                },
+            };
+        }
+        const EcsRenderFramePipelineResult result = pipeline.Publish(*snapshot, input);
         EXPECT_TRUE(result.IsPublished()) << "pipeline=" << static_cast<uint32>(result.code)
                                           << " bridge=" << static_cast<uint32>(result.bridge.code)
                                           << " extraction=" << static_cast<uint32>(result.extractionCode);
@@ -197,6 +212,17 @@ namespace
             data.irradiance = makeTexture("#irradiance", true);
             data.prefiltered = makeTexture("#prefiltered", true);
             data.brdfLUT = makeTexture("#brdf", false);
+            if (context.resolvedPath.ends_with("local-field.hdr"))
+            {
+                data.localIrradiance = makeTexture("#local", false);
+                Resource::TextureMetadata metadata;
+                metadata.width = 16;
+                metadata.height = 5;
+                metadata.isSRGB = false;
+                metadata.usage = Resource::TextureUsage::Data;
+                metadata.format = Resource::TextureFormat::RGBA16F;
+                data.localIrradiance->SetData(std::vector<uint8>(16 * 5 * 8, 0), metadata);
+            }
             data.environmentResolution = 1;
             data.irradianceResolution = 1;
             data.prefilteredResolution = 1;
@@ -222,6 +248,8 @@ namespace
                        Resource::ResourceHandle<Resource::IResource>(prepared.prefiltered)) &&
                    bundle.AddDependency(
                        Resource::ResourceHandle<Resource::IResource>(prepared.brdfLUT)) &&
+                   (!prepared.localIrradiance || bundle.AddDependency(
+                       Resource::ResourceHandle<Resource::IResource>(prepared.localIrradiance))) &&
                    bundle.SetRoot(Resource::ResourceHandle<Resource::IResource>(root));
         }
     };
@@ -229,6 +257,21 @@ namespace
     class ReadyResourceGateway final : public IRenderResourceGateway
     {
     public:
+        void SetTextureState(AssetId id, RenderResourcePublicState state)
+        {
+            ASSERT_TRUE(m_assets.contains(id));
+            m_statuses.at(m_assets.at(id)).state = state;
+        }
+
+        void CompleteBackendDrain()
+        {
+            for (auto& [handle, status] : m_statuses)
+            {
+                (void)handle;
+                status.state = RenderResourcePublicState::Released;
+            }
+        }
+
         RenderResourceReserveResult ReserveResource(
             AssetId assetId, RenderResourceKind) noexcept override
         {
@@ -562,6 +605,39 @@ TEST(EcsWorldRuntimeCompositionValidation, ShutdownUnregistersOnlyCompositionPro
     EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
 }
 
+TEST(EcsWorldRuntimeCompositionValidation, DisabledFeaturesKeepFixedStepsAndRenderPublication)
+{
+    SceneECS::SceneEcsRuntime runtime;
+    const ECS::EntityHandle camera = AddCamera(runtime);
+    AdvancingTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    auto evaluator = std::make_shared<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>(
+        [](uint64) { return std::shared_ptr<const Resource::AnimationResource>{}; });
+    WorldEcsRuntimeCompositionOptions options;
+    options.enablePhysics = false;
+    options.enableAnimation = false;
+    options.resourceAnimationEvaluator = evaluator;
+    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, std::move(options));
+    ASSERT_TRUE(composition.Initialize());
+    EXPECT_EQ(composition.GetPhysicsBridge(), nullptr);
+    EXPECT_EQ(composition.GetAnimationBridge(), nullptr);
+    EXPECT_FALSE(composition.GetRuntimeDiagnostics().physicsInitialized);
+    EXPECT_FALSE(composition.GetRuntimeDiagnostics().resourceAnimationEvaluatorAvailable);
+
+    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+    EXPECT_EQ(composition.GetRuntimeDiagnostics().sceneFixedStepSequence, 1u);
+    PublishLatest(runtime, pipeline, 1);
+    ASSERT_EQ(runtime.RequestDestroy(
+                  camera,
+                  SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
+              SceneECS::DestroyRequestResult::Accepted);
+    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()))
+        << composition.GetDiagnostics().lastDiagnostic;
+    EXPECT_TRUE(composition.IsShutdownComplete());
+    EXPECT_EQ(composition.GetDiagnostics().scene.entityCount, 0u);
+    EXPECT_FALSE(evaluator->IsShutdown());
+}
+
 TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPhasesAsOneRuntime)
 {
     SceneECS::SceneEcsRuntime runtime;
@@ -865,6 +941,69 @@ TEST(EcsWorldRuntimeCompositionValidation,
     EXPECT_TRUE(shutdownComplete) << composition.GetDiagnostics().lastDiagnostic;
 }
 
+TEST(EcsWorldRuntimeCompositionValidation, LocalIrradiancePresentationWaitKeepsTickAliveAndConfirmsOnce)
+{
+    using ResourceSceneAdapters::EcsEnvironmentLoadState;
+    ResourceScope resources;
+    SceneECS::SceneEcsRuntime runtime;
+    static_cast<void>(AddCamera(runtime));
+    AdvancingTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    WorldEcsRuntimeComposition composition(runtime, pipeline, &resources.m_resources);
+    ASSERT_TRUE(composition.Initialize());
+    std::string error;
+    const auto request = composition.RequestEnvironment(
+        {.path = "local-field.hdr", .expectedSceneRuntimeId = runtime.GetSceneRuntimeId()}, error);
+    ASSERT_TRUE(request.IsValid()) << error;
+
+    uint64 sequence = 1;
+    bool exercisedWait = false;
+    for (; sequence <= 24 && !exercisedWait; ++sequence)
+    {
+        resources.Tick();
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
+            << composition.GetDiagnostics().lastDiagnostic;
+        PublishLatest(runtime, pipeline, sequence, &resources.m_resources);
+        const auto status = composition.GetEnvironmentStatus(request);
+        ASSERT_TRUE(status.has_value());
+        if (status->state != EcsEnvironmentLoadState::PendingPresentation ||
+            !pipeline.BuildEnvironmentPresentationReceipt(
+                status->sceneRuntimeId, status->skyboxEntity, status->skyboxWriteVersion))
+            continue;
+
+        const auto* sky = runtime.GetRegistry().TryGet<SceneECS::Skybox>(status->skyboxEntity);
+        ASSERT_NE(sky, nullptr);
+        const AssetId local = sky->localIrradianceAssetId;
+        ASSERT_TRUE(local.IsValid());
+        resources.m_gateway.SetTextureState(local, RenderResourcePublicState::Uploading);
+        const auto waiting = composition.Tick(TickRequest());
+        EXPECT_TRUE(waiting.succeeded) << composition.GetDiagnostics().lastDiagnostic;
+        EXPECT_EQ(waiting.confirmedEnvironmentPresentations, 0U);
+        EXPECT_EQ(composition.GetEnvironmentStatus(request)->state,
+                  EcsEnvironmentLoadState::PendingPresentation);
+        resources.m_gateway.SetTextureState(local, RenderResourcePublicState::GPUReady);
+        const auto confirmed = composition.Tick(TickRequest());
+        EXPECT_TRUE(confirmed.succeeded) << composition.GetDiagnostics().lastDiagnostic;
+        EXPECT_EQ(confirmed.confirmedEnvironmentPresentations, 1U);
+        EXPECT_EQ(composition.GetEnvironmentStatus(request)->state,
+                  EcsEnvironmentLoadState::FullyResident);
+        EXPECT_EQ(composition.Tick(TickRequest()).confirmedEnvironmentPresentations, 0U);
+        exercisedWait = true;
+    }
+    EXPECT_TRUE(exercisedWait);
+    ASSERT_TRUE(composition.BeginShutdown());
+    for (; sequence <= 48 && !composition.IsShutdownComplete(); ++sequence)
+    {
+        resources.Tick();
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
+            << composition.GetDiagnostics().lastDiagnostic;
+        if (composition.NeedsRenderPublicationDuringShutdown())
+            PublishLatest(runtime, pipeline, sequence, &resources.m_resources);
+        static_cast<void>(composition.PrepareForShutdown(TickRequest()));
+    }
+    EXPECT_TRUE(composition.IsShutdownComplete()) << composition.GetDiagnostics().lastDiagnostic;
+}
+
 TEST(EcsWorldRuntimeCompositionValidation, ResourceEnvironmentPresentationIsConfirmedThenShutdownDrains)
 {
     ResourceScope resources;
@@ -987,6 +1126,10 @@ TEST(EcsWorldRuntimeCompositionValidation,
     EXPECT_FALSE(compositionA.GetEnvironmentStatus(environmentB).has_value());
     EXPECT_FALSE(compositionA.CancelEnvironment(environmentB));
 
+    const auto missing = ResourceSceneAdapters::EcsSceneAssetLoadHandle::Create(0, 0);
+    EXPECT_FALSE(compositionA.GetModelState({runtimeA.GetSceneRuntimeId(), missing}));
+    EXPECT_FALSE(compositionA.GetModelState({runtimeB.GetSceneRuntimeId(), missing}));
+    EXPECT_FALSE(compositionA.GetModelState({}));
     EXPECT_FALSE(compositionA.RequestModel(
         {.path = "foreign.ecsmodel", .expectedSceneRuntimeId = runtimeB.GetSceneRuntimeId()}, error).IsValid());
     EXPECT_FALSE(compositionA.RequestEnvironment(
@@ -1021,6 +1164,57 @@ TEST(EcsWorldRuntimeCompositionValidation, ShutdownRetainsOutstandingWorkUntilAn
     EXPECT_TRUE(drained) << composition.GetDiagnostics().lastDiagnostic;
     EXPECT_TRUE(composition.IsShutdownComplete());
     EXPECT_EQ(composition.GetDiagnostics().scene.entityCount, 0U);
+}
+
+TEST(EcsWorldRuntimeCompositionValidation,
+     BackendDrainReleasesWorldAndResourceClosureWithoutPresenting)
+{
+    ResourceScope resources;
+    SceneECS::SceneEcsRuntime runtime;
+    static_cast<void>(AddCamera(runtime));
+    AdvancingTransport transport;
+    transport.presentsFrames = false;
+    EcsRenderFramePipeline pipeline(transport);
+    WorldEcsRuntimeComposition composition(runtime, pipeline, &resources.m_resources);
+    ASSERT_TRUE(composition.Initialize());
+
+    std::string error;
+    const auto environment = composition.RequestEnvironment(
+        {.path = "drained.hdr", .expectedSceneRuntimeId = runtime.GetSceneRuntimeId()},
+        error);
+    ASSERT_TRUE(environment.IsValid()) << error;
+    bool pendingPresentation = false;
+    for (uint64 sequence = 1; sequence <= 24 && !pendingPresentation; ++sequence)
+    {
+        resources.Tick();
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
+            << composition.GetDiagnostics().lastDiagnostic;
+        PublishLatest(runtime, pipeline, sequence);
+        const auto status = composition.GetEnvironmentStatus(environment);
+        pendingPresentation = status.has_value() &&
+            status->state == ResourceSceneAdapters::EcsEnvironmentLoadState::PendingPresentation;
+    }
+    ASSERT_TRUE(pendingPresentation);
+    ASSERT_TRUE(composition.BeginShutdown());
+    EXPECT_FALSE(composition.PrepareForShutdown(TickRequest()));
+
+    resources.m_resources.BeginRenderShutdown();
+    resources.m_gateway.CompleteBackendDrain();
+    resources.m_resources.DrainTerminalRenderRequests();
+    ASSERT_TRUE(resources.m_resources.ConfirmRenderBackendDrained());
+    pipeline.ConfirmBackendDrained();
+
+    bool drained = false;
+    for (uint32 attempt = 0; attempt < 24 && !drained; ++attempt)
+    {
+        resources.Tick();
+        drained = composition.PrepareForShutdown(TickRequest());
+    }
+    EXPECT_TRUE(drained) << composition.GetDiagnostics().lastDiagnostic;
+    EXPECT_EQ(composition.GetDiagnostics().scene.entityCount, 0U);
+    EXPECT_EQ(composition.GetDiagnostics().trackedEnvironmentRequestCount, 0U);
+    EXPECT_EQ(pipeline.GetCompletedProgress().presentedFrameSequence, 0U);
+    EXPECT_FALSE(pipeline.HasOutstandingProofs());
 }
 
 TEST(EcsWorldRuntimeCompositionValidation, PendingSnapshotCameraDoesNotBlockShutdown)

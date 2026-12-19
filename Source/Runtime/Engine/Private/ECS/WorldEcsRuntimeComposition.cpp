@@ -113,6 +113,12 @@ WorldEcsRuntimeComposition::WorldEcsRuntimeComposition(
     , m_resources(resources)
     , m_options(std::move(options))
 {
+    if (!m_options.enableAnimation)
+    {
+        m_options.animationEvaluator = {};
+        m_options.animationAssetService.reset();
+        m_options.resourceAnimationEvaluator.reset();
+    }
 }
 
 WorldEcsRuntimeComposition::~WorldEcsRuntimeComposition() noexcept
@@ -139,51 +145,57 @@ bool WorldEcsRuntimeComposition::Initialize()
 
     try
     {
-        Physics::PhysicsWorldConfig config = m_options.physicsConfig;
-        config.backend = Physics::PhysicsBackendType::BuiltIn;
-        if (!m_physicsWorld.Initialize(config))
+        if (m_options.enablePhysics)
         {
-            RollBackInitialization("Built-in PhysicsWorld initialization failed.");
-            return false;
-        }
-
-        m_physicsBridge = std::make_unique<PhysicsSceneAdapters::PhysicsEcsBridge>(
-            m_runtime, m_physicsWorld);
-        AnimationSceneAdapters::AnimationEcsPoseEvaluator animationEvaluator =
-            m_options.animationEvaluator;
-        AnimationSceneAdapters::AnimationEcsCleanupCallback animationCleanup;
-        if (m_options.resourceAnimationEvaluator != nullptr)
-        {
-            if (m_options.resourceAnimationEvaluator->IsShutdown())
+            Physics::PhysicsWorldConfig config = m_options.physicsConfig;
+            config.backend = Physics::PhysicsBackendType::BuiltIn;
+            if (!m_physicsWorld.Initialize(config))
             {
-                RollBackInitialization(
-                    "Injected ResourceAnimationEcsEvaluator was already shut down.");
+                RollBackInitialization("Built-in PhysicsWorld initialization failed.");
                 return false;
             }
-            animationEvaluator = m_options.resourceAnimationEvaluator->CreatePoseEvaluator();
-            animationCleanup = m_options.resourceAnimationEvaluator->CreateCleanupCallback();
+            m_physicsBridge = std::make_unique<PhysicsSceneAdapters::PhysicsEcsBridge>(
+                m_runtime, m_physicsWorld);
         }
-        if (m_options.animationAssetService != nullptr &&
-            m_options.animationAssetService->IsShutdown())
+        if (m_options.enableAnimation)
         {
-            RollBackInitialization("Injected EcsAnimationAssetService was already shut down.");
-            return false;
-        }
-        m_animationBridge = std::make_unique<AnimationSceneAdapters::AnimationEcsBridge>(
-            m_runtime,
-            std::move(animationEvaluator),
-            [this](ECS::SceneRuntimeId sceneRuntimeId,
-                   ECS::EntityHandle entity,
-                   uint64 packedPhysicsBody) noexcept
+            AnimationSceneAdapters::AnimationEcsPoseEvaluator animationEvaluator =
+                m_options.animationEvaluator;
+            AnimationSceneAdapters::AnimationEcsCleanupCallback animationCleanup;
+            if (m_options.resourceAnimationEvaluator != nullptr)
             {
-                if (m_physicsBridge == nullptr)
+                if (m_options.resourceAnimationEvaluator->IsShutdown())
                 {
+                    RollBackInitialization(
+                        "Injected ResourceAnimationEcsEvaluator was already shut down.");
                     return false;
                 }
-                const Physics::BodyHandle body = m_physicsBridge->FindBody(sceneRuntimeId, entity);
-                return body.IsValid() && body.GetPackedValue() == packedPhysicsBody;
-            },
-            std::move(animationCleanup));
+                animationEvaluator = m_options.resourceAnimationEvaluator->CreatePoseEvaluator();
+                animationCleanup = m_options.resourceAnimationEvaluator->CreateCleanupCallback();
+            }
+            if (m_options.animationAssetService != nullptr &&
+                m_options.animationAssetService->IsShutdown())
+            {
+                RollBackInitialization("Injected EcsAnimationAssetService was already shut down.");
+                return false;
+            }
+            m_animationBridge = std::make_unique<AnimationSceneAdapters::AnimationEcsBridge>(
+                m_runtime,
+                std::move(animationEvaluator),
+                [this](ECS::SceneRuntimeId sceneRuntimeId,
+                       ECS::EntityHandle entity,
+                       uint64 packedPhysicsBody) noexcept
+                {
+                    if (m_physicsBridge == nullptr)
+                    {
+                        return false;
+                    }
+                    const Physics::BodyHandle body =
+                        m_physicsBridge->FindBody(sceneRuntimeId, entity);
+                    return body.IsValid() && body.GetPackedValue() == packedPhysicsBody;
+                },
+                std::move(animationCleanup));
+        }
         if (m_options.audioGateway != nullptr)
         {
             m_audioBridge = std::make_unique<Audio::AudioEcsBridge>(
@@ -364,6 +376,16 @@ WorldEcsRuntimeComposition::GetModelStatus(
     return m_modelCoordinator != nullptr && request.IsValid() &&
                    request.sceneRuntimeId == m_runtime.GetSceneRuntimeId() ?
                m_modelCoordinator->GetStatus(request.handle) :
+               std::nullopt;
+}
+
+std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStateSnapshot>
+WorldEcsRuntimeComposition::GetModelState(
+    ResourceSceneAdapters::EcsModelAssetLoadRef request) const
+{
+    return m_modelCoordinator != nullptr && request.IsValid() &&
+                   request.sceneRuntimeId == m_runtime.GetSceneRuntimeId() ?
+               m_modelCoordinator->GetState(request.handle) :
                std::nullopt;
 }
 
@@ -990,11 +1012,12 @@ WorldEcsRuntimeCompositionDiagnostics WorldEcsRuntimeComposition::GetDiagnostics
 
 bool WorldEcsRuntimeComposition::RegisterProcessors()
 {
-    return m_physicsBridge != nullptr && m_animationBridge != nullptr &&
-           m_physicsBridge->RegisterProcessors() ==
-               PhysicsSceneAdapters::PhysicsEcsBridgeRegistrationResult::Registered &&
-           m_animationBridge->RegisterProcessors() ==
-               AnimationSceneAdapters::AnimationEcsBridgeRegistrationResult::Registered &&
+    return (m_physicsBridge == nullptr ||
+            m_physicsBridge->RegisterProcessors() ==
+                PhysicsSceneAdapters::PhysicsEcsBridgeRegistrationResult::Registered) &&
+           (m_animationBridge == nullptr ||
+            m_animationBridge->RegisterProcessors() ==
+                AnimationSceneAdapters::AnimationEcsBridgeRegistrationResult::Registered) &&
            (m_audioBridge == nullptr ||
             m_audioBridge->RegisterProcessors() == Audio::AudioEcsBridgeRegistrationResult::Registered) &&
            (m_scriptBridge == nullptr ||
@@ -1058,6 +1081,12 @@ bool WorldEcsRuntimeComposition::ConfirmPresentations(
     {
         for (const ResourceSceneAdapters::EcsSceneAssetLoadHandle handle : m_modelHandles)
         {
+            const auto state = m_modelCoordinator->GetState(handle);
+            if (!state || state->state !=
+                              ResourceSceneAdapters::EcsSceneAssetLoadState::MinimumResidentPendingPresentation)
+            {
+                continue;
+            }
             const auto status = m_modelCoordinator->GetStatus(handle);
             if (!status.has_value() || status->state !=
                                            ResourceSceneAdapters::EcsSceneAssetLoadState::
@@ -1103,17 +1132,20 @@ bool WorldEcsRuntimeComposition::ConfirmPresentations(
                 status->skyboxWriteVersion);
             if (receipt.has_value())
             {
-                const bool confirmed = m_environmentCoordinator->ConfirmPresentation(handle, *receipt);
-                if (confirmed)
+                using ResourceSceneAdapters::EcsEnvironmentPresentationResult;
+                switch (m_environmentCoordinator->TryConfirmPresentation(handle, *receipt))
                 {
-                    ++result.confirmedEnvironmentPresentations;
+                    case EcsEnvironmentPresentationResult::Confirmed:
+                        ++result.confirmedEnvironmentPresentations;
+                        break;
+                    case EcsEnvironmentPresentationResult::WaitingForGpu:
+                        break;
+                    case EcsEnvironmentPresentationResult::Rejected:
+                        SetDiagnostic(
+                            "Environment presentation receipt was rejected by its exact Resource coordinator.");
+                        succeeded = false;
+                        break;
                 }
-                else
-                {
-                    SetDiagnostic(
-                        "Environment presentation receipt was rejected by its exact Resource coordinator.");
-                }
-                succeeded = confirmed && succeeded;
             }
         }
     }
@@ -1201,10 +1233,10 @@ bool WorldEcsRuntimeComposition::IsShutdownDrained() noexcept
     const SceneECS::SceneEcsDiagnosticsSnapshot scene = m_runtime.GetDiagnosticsSnapshot();
     const bool genericDrained =
         m_genericRetirement != nullptr && m_genericRetirement->PrepareForShutdown();
-    const bool physicsDrained = m_physicsBridge != nullptr &&
+    const bool physicsDrained = m_physicsBridge == nullptr ||
                                 IsPhysicsDrained(m_physicsBridge->GetDiagnosticsSnapshot(),
                                                  m_physicsWorld.GetRuntimeDiagnosticsSnapshot());
-    const bool animationDrained = m_animationBridge != nullptr &&
+    const bool animationDrained = m_animationBridge == nullptr ||
                                   IsAnimationDrained(m_animationBridge->GetDiagnosticsSnapshot());
     const bool audioDrained = m_audioBridge == nullptr ||
                               IsAudioDrained(m_audioBridge->GetDiagnosticsSnapshot());

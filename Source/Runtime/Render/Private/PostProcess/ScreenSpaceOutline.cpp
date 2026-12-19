@@ -9,6 +9,7 @@
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Material/MaterialGPUData.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 #include "Resources/RenderSubmissionTracker.h"
 
 #include <algorithm>
@@ -639,19 +640,18 @@ void ScreenSpaceOutlinePass::AddToGraph(
         },
         [this](const OutlinePassData& data, RenderGraphPassContext& context)
         {
-            if (!data.inputsDeclared || m_pipelineCache == nullptr)
+            if (!data.inputsDeclared || m_pipelines == nullptr)
             {
                 context.MarkExecutionFailed(
                     "ScreenSpaceOutline graph inputs or resources are unavailable");
                 return;
             }
 
-            RHIPipeline* const pipeline =
-                m_pipelineCache->GetScreenSpaceOutlinePipeline(
-                    RHIFormat::RGBA16_FLOAT);
-            RHIDescriptorSetLayout* const setLayout =
-                m_pipelineCache->GetScreenSpaceOutlineSetLayout();
-            IRHIDevice* const device = m_pipelineCache->GetDevice();
+            const auto binding = m_pipelines->Acquire(
+                PostProcessEffect::Outline, RHIFormat::RGBA16_FLOAT);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* const device = m_pipelines->GetDevice();
             RHITexture* const sceneColor = context.GetTexture(data.sceneColor);
             RHITexture* const output = context.GetTexture(data.output);
             RHIBuffer* const materialTable =
@@ -723,6 +723,12 @@ void ScreenSpaceOutlinePass::AddToGraph(
                                               RHIStoreOp::Store);
             renderPassDesc.SetRenderArea(0, 0, output->GetWidth(),
                                          output->GetHeight());
+
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("ScreenSpaceOutline submission ownership rejected pipeline resources");
+                return;
+            }
 
             RHICommandContext& commands = context.Commands();
             commands.BeginRenderPass(renderPassDesc);
@@ -858,19 +864,18 @@ void ScreenSpaceOutlinePass::AddToGraph(
         },
         [this](const VerifierPassData& data, RenderGraphPassContext& context)
         {
-            if (!data.inputsDeclared || m_pipelineCache == nullptr)
+            if (!data.inputsDeclared || m_pipelines == nullptr)
             {
                 context.MarkExecutionFailed(
                     "ScreenSpaceOutline qualification verifier inputs or resources are unavailable");
                 return;
             }
 
-            RHIPipeline* const pipeline =
-                m_pipelineCache->GetScreenSpaceOutlineVerifierPipeline(
-                    RHIFormat::R8_UNORM);
-            RHIDescriptorSetLayout* const setLayout =
-                m_pipelineCache->GetScreenSpaceOutlineVerifierSetLayout();
-            IRHIDevice* const device = m_pipelineCache->GetDevice();
+            const auto binding = m_pipelines->Acquire(
+                PostProcessEffect::OutlineVerifier, RHIFormat::R8_UNORM);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* const device = m_pipelines->GetDevice();
             RHITexture* const preOutline = context.GetTexture(data.preOutline);
             RHITexture* const postOutline = context.GetTexture(data.postOutline);
             RHITexture* const mask = context.GetTexture(data.mask);
@@ -938,6 +943,12 @@ void ScreenSpaceOutlinePass::AddToGraph(
             renderPassDesc.AddColorAttachment(maskView, RHILoadOp::DontCare,
                                               RHIStoreOp::Store);
             renderPassDesc.SetRenderArea(0, 0, mask->GetWidth(), mask->GetHeight());
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("ScreenSpaceOutline submission ownership rejected pipeline resources");
+                return;
+            }
+
             RHICommandContext& commands = context.Commands();
             commands.BeginRenderPass(renderPassDesc);
             commands.SetPipeline(pipeline);
@@ -1318,13 +1329,28 @@ void ScreenSpaceOutlinePass::ClearQualificationProbeState(
     }
 }
 
-void ScreenSpaceOutlinePass::SetResources(PipelineCache* pipelineCache,
-                                          ResourceViewCache* viewCache)
+void ScreenSpaceOutlinePass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
 {
-    m_pipelineCache = pipelineCache;
+    if (auto* pipelines = pipelineCache ? pipelineCache->GetPostProcessPipelines() : nullptr)
+    {
+        SetResources(*pipelines, viewCache);
+        return;
+    }
+    SetPipelineResources(nullptr, viewCache);
+}
+
+void ScreenSpaceOutlinePass::SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache)
+{
+    SetPipelineResources(&pipelines, viewCache);
+}
+
+void ScreenSpaceOutlinePass::SetPipelineResources(IPostProcessPipelineProvider* pipelines,
+    ResourceViewCache* viewCache)
+{
+    m_pipelines = pipelines;
     m_viewCache = viewCache;
     IRHIDevice* const device =
-        m_pipelineCache != nullptr ? m_pipelineCache->GetDevice() : nullptr;
+        m_pipelines != nullptr ? m_pipelines->GetDevice() : nullptr;
     if (device != m_resourceDevice)
     {
         BeginExecutionRecording();
@@ -1346,7 +1372,7 @@ void ScreenSpaceOutlinePass::RefreshSupportState()
             "ScreenSpaceOutline requires finite positive depth and normal thresholds");
         return;
     }
-    if (m_pipelineCache == nullptr || !m_pipelineCache->IsInitialized())
+    if (m_pipelines == nullptr || m_pipelines->GetDevice() == nullptr)
     {
         MarkUnsupported("ScreenSpaceOutline requires an initialized PipelineCache");
         return;
@@ -1356,10 +1382,7 @@ void ScreenSpaceOutlinePass::RefreshSupportState()
         MarkUnsupported("ScreenSpaceOutline requires an initialized ResourceViewCache");
         return;
     }
-    if (m_pipelineCache->GetScreenSpaceOutlinePipeline(
-            RHIFormat::RGBA16_FLOAT) == nullptr ||
-        m_pipelineCache->GetScreenSpaceOutlineLayout() == nullptr ||
-        m_pipelineCache->GetScreenSpaceOutlineSetLayout() == nullptr ||
+    if (!m_pipelines->GetDefault(PostProcessEffect::Outline).IsComplete() ||
         !EnsureRuntimeResources())
     {
         MarkUnsupported("ScreenSpaceOutline cooked fullscreen resources are unavailable");
@@ -1373,7 +1396,7 @@ void ScreenSpaceOutlinePass::RefreshSupportState()
 bool ScreenSpaceOutlinePass::EnsureRuntimeResources()
 {
     IRHIDevice* const device =
-        m_pipelineCache != nullptr ? m_pipelineCache->GetDevice() : nullptr;
+        m_pipelines != nullptr ? m_pipelines->GetDevice() : nullptr;
     if (device == nullptr)
     {
         return false;

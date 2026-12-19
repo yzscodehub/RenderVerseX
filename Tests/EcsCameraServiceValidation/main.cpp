@@ -75,6 +75,38 @@ TEST(EcsCameraServiceValidation, ActivationExclusivelyAndDeterministicallySwitch
     EXPECT_EQ(secondCamera->priority, std::numeric_limits<int32>::max());
 }
 
+TEST(EcsCameraServiceValidation, LookAtUsesLatestRootOriginAndResolvesAttachedCameras)
+{
+    SceneEcsRuntime runtime;
+    WorldEcsCameraService cameras(runtime);
+    const auto camera = cameras.CreateMainCamera();
+    const auto parent = runtime.CreateEntity({});
+    ASSERT_TRUE(camera.IsValid());
+    ASSERT_TRUE(parent.IsValid());
+    ASSERT_TRUE(Tick(runtime).succeeded);
+    const auto& registry = runtime.GetRegistry();
+    const uint64 before = registry.GetFragmentWriteVersion<SimulationWorldTransform>();
+    ASSERT_TRUE(cameras.SetPose(camera, {.position = {3.0f, 1.0f, 2.0f}}));
+    EXPECT_FALSE(cameras.LookAt(camera, {3.0f, 1.0f, 2.0f}));
+    ASSERT_TRUE(cameras.LookAt(camera, {3.0f, 1.0f, 0.0f}));
+    EXPECT_EQ(registry.GetFragmentWriteVersion<SimulationWorldTransform>(), before);
+    ASSERT_TRUE(Tick(runtime).succeeded);
+    const auto first = runtime.GetLatestFrozenSnapshot();
+    ASSERT_EQ(first->cameras.size(), 1u);
+    EXPECT_FLOAT_EQ(first->cameras[0].worldTransform[3].x, 3.0f);
+
+    ASSERT_EQ(runtime.Reparent(camera.entity, parent, ReparentMode::KeepLocal), ReparentResult::Applied);
+    ASSERT_EQ(runtime.SetSimulationWorldPose(parent, {4.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f, 0.0f}),
+              SetWorldPoseResult::Applied);
+    EXPECT_FALSE(cameras.LookAt(camera, {7.0f, 1.0f, 2.0f}));
+    ASSERT_TRUE(cameras.LookAt(camera, {8.0f, 1.0f, 2.0f}));
+    ASSERT_TRUE(Tick(runtime).succeeded);
+    const auto second = runtime.GetLatestFrozenSnapshot();
+    ASSERT_EQ(second->cameras.size(), 1u);
+    EXPECT_FLOAT_EQ(second->cameras[0].worldTransform[3].x, 7.0f);
+    EXPECT_NEAR(second->cameras[0].worldTransform[2].x, -1.0f, 1e-5f);
+}
+
 TEST(EcsCameraServiceValidation, ProjectionPoseAndLookAtRejectNonFiniteInputs)
 {
     SceneEcsRuntime runtime;

@@ -635,6 +635,19 @@ namespace
         }
     }
 
+    // Successful BC fixtures need a legal 4x4 base. Expand the authored test
+    // pattern here, never in the production cooker (which preserves extents).
+    void WriteBlockAlignedTestTga(const fs::path& path, const std::vector<uint8_t>& rgba2x2)
+    {
+        ASSERT_EQ(rgba2x2.size(), 16u);
+        std::vector<uint8_t> rgba(64u);
+        for (size_t y = 0; y < 4; ++y)
+            for (size_t x = 0; x < 4; ++x)
+                std::copy_n(rgba2x2.data() + ((y / 2) * 2 + x / 2) * 4,
+                            4, rgba.data() + (y * 4 + x) * 4);
+        WriteRgbaTga(path, 4, 4, rgba);
+    }
+
     template <typename T>
     void AppendPod(std::vector<uint8_t>& bytes, const T& value)
     {
@@ -966,7 +979,7 @@ TEST_F(RenderHonestyValidationFixture, CookDirectoryWritesManifestForCookedOutpu
         255, 0, 0, 255, 0, 255, 0, 255,
         0, 0, 255, 255, 255, 255, 255, 255
     };
-    WriteRgbaTga(source, 2, 2, rgba);
+    WriteBlockAlignedTestTga(source, rgba);
     WriteTextFile(sourceRoot / "Ignored.txt", "not importable");
 
     RVX::Tools::AssetPipeline pipeline;
@@ -1423,7 +1436,7 @@ TEST_F(RenderHonestyValidationFixture, CookManifestV2ChangesRecipeWhenCookSettin
     const fs::path outputRoot = dir / "Cooked";
     const fs::path manifestPath = outputRoot / "CookManifest.rvxmanifest";
     fs::create_directories(outputRoot);
-    WriteRgbaTga(sourceRoot / "Textures" / "Settings.tga", 2, 2, {
+    WriteBlockAlignedTestTga(sourceRoot / "Textures" / "Settings.tga", {
         32, 64, 128, 255, 64, 128, 32, 255,
         128, 32, 64, 255, 255, 255, 255, 255
     });
@@ -1505,7 +1518,7 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliWritesManifestForTextureDirecto
         255, 32, 16, 255, 32, 255, 16, 255,
         32, 16, 255, 255, 255, 255, 255, 255
     };
-    WriteRgbaTga(sourceRoot / "Textures" / "Albedo.tga", 2, 2, rgba);
+    WriteBlockAlignedTestTga(sourceRoot / "Textures" / "Albedo.tga", rgba);
 
     const std::string command = WrapSystemCommand(
         QuoteCommandArgument(fs::path(RVX_COOK_EXECUTABLE_PATH)) +
@@ -1563,9 +1576,9 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliAppliesTextureCompressionProfil
         16, 64, 192, 255, 96, 128, 224, 255,
         144, 192, 80, 255, 240, 224, 128, 255
     };
-    WriteRgbaTga(sourceRoot / "Textures" / "Albedo.tga", 2, 2, opaqueRgba);
-    WriteRgbaTga(sourceRoot / "Textures" / "Foliage.tga", 2, 2, alphaRgba);
-    WriteRgbaTga(sourceRoot / "Textures" / "Hero.tga", 2, 2, heroRgba);
+    WriteBlockAlignedTestTga(sourceRoot / "Textures" / "Albedo.tga", opaqueRgba);
+    WriteBlockAlignedTestTga(sourceRoot / "Textures" / "Foliage.tga", alphaRgba);
+    WriteBlockAlignedTestTga(sourceRoot / "Textures" / "Hero.tga", heroRgba);
     WriteTextFile(profilePath,
                   "RVX_COOK_PROFILE_V1\n"
                   "texture.compression=none\n"
@@ -1704,7 +1717,7 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliWritesBC7TextureArtifact)
         24, 48, 192, 255, 64, 96, 224, 255,
         128, 160, 96, 255, 240, 224, 128, 255
     };
-    WriteRgbaTga(sourceRoot / "Textures" / "Hero.tga", 2, 2, rgba);
+    WriteBlockAlignedTestTga(sourceRoot / "Textures" / "Hero.tga", rgba);
 
     const std::string command = WrapSystemCommand(
         QuoteCommandArgument(fs::path(RVX_COOK_EXECUTABLE_PATH)) +
@@ -1731,11 +1744,14 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliWritesBC7TextureArtifact)
     EXPECT_NE(artifact.find("requestedCompression=1"), std::string::npos);
     EXPECT_NE(artifact.find("requestedCompressionMode=BC7"), std::string::npos);
     EXPECT_NE(artifact.find("compression=BC7"), std::string::npos);
-    EXPECT_NE(artifact.find("dataSize=32"), std::string::npos);
+    EXPECT_NE(artifact.find("width=4"), std::string::npos);
+    EXPECT_NE(artifact.find("height=4"), std::string::npos);
+    EXPECT_NE(artifact.find("mipLevels=3"), std::string::npos);
+    EXPECT_NE(artifact.find("dataSize=48"), std::string::npos);
 
     std::vector<uint8_t> payload;
     ASSERT_TRUE(ExtractCookedTexturePayload(artifact, payload));
-    ASSERT_EQ(payload.size(), 32u);
+    ASSERT_EQ(payload.size(), 48u);
     EXPECT_EQ(payload[0] & 0x7Fu, 1u << 6u);
 
     std::array<std::array<uint8_t, 4>, 16> decodedPixels{};
@@ -1753,7 +1769,7 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliWritesBC7TextureArtifact)
     EXPECT_EQ(texture->GetFormat(), RVX::Resource::TextureFormat::BC7);
     EXPECT_EQ(texture->GetUsage(), RVX::Resource::TextureUsage::Color);
     EXPECT_TRUE(texture->IsSRGB());
-    EXPECT_EQ(texture->GetData().size(), 32u);
+    EXPECT_EQ(texture->GetData().size(), 48u);
 
     fs::remove_all(dir);
 #endif
@@ -1777,7 +1793,7 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliRewritesGltfTextureUrisToCooked
         255, 32, 16, 255, 32, 255, 16, 255,
         32, 16, 255, 255, 255, 255, 255, 255
     };
-    WriteRgbaTga(sourceTexture, 2, 2, rgba);
+    WriteBlockAlignedTestTga(sourceTexture, rgba);
     WriteTextFile(sourceModel,
                   "{\n"
                   "  \"asset\": { \"version\": \"2.0\" },\n"
@@ -1957,6 +1973,51 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliRejectsInvalidMeshCookProfile)
 
     fs::remove_all(dir);
 #endif
+}
+
+TEST_F(RenderHonestyValidationFixture, UnalignedTextureBasePreservesAutoAndRejectsForcedBC)
+{
+    const fs::path dir = MakeTempDir("rvx_unaligned_texture_policy");
+    const fs::path source = dir / "Albedo.tga";
+    const std::vector<uint8_t> rgba{
+        255, 32, 16, 255, 32, 255, 16, 255,
+        32, 16, 255, 255, 255, 255, 255, 255};
+    WriteRgbaTga(source, 2, 2, rgba);
+    RVX::Tools::TextureImporter importer;
+    RVX::Tools::TextureImportOptions options;
+    options.generateMipmaps = true;
+    options.compress = true;
+    options.compressionMode = RVX::Tools::TextureCompressionMode::Auto;
+    const auto automatic = importer.Import(source, dir / "Auto.rva", &options);
+    ASSERT_TRUE(automatic.success) << automatic.error;
+    ASSERT_FALSE(automatic.warnings.empty());
+    const auto artifact = ReadBinaryFile(dir / "Auto.rva");
+    EXPECT_NE(artifact.find("format=RGBA8"), std::string::npos);
+    EXPECT_NE(artifact.find("width=2"), std::string::npos);
+    EXPECT_NE(artifact.find("height=2"), std::string::npos);
+    EXPECT_NE(artifact.find("mipLevels=2"), std::string::npos);
+    std::vector<uint8_t> payload;
+    ASSERT_TRUE(ExtractCookedTexturePayload(artifact, payload));
+    // The original 2x2 base is byte-exact; the following 1x1 mip is generated,
+    // not part of the source input or evidence of resizing the base extent.
+    ASSERT_EQ(payload.size(), 20u);
+    EXPECT_TRUE(std::equal(rgba.begin(), rgba.end(), payload.begin()));
+    EXPECT_EQ(payload.back(), 255u);
+    for (auto mode : {RVX::Tools::TextureCompressionMode::BC1,
+                      RVX::Tools::TextureCompressionMode::BC3,
+                      RVX::Tools::TextureCompressionMode::BC5,
+                      RVX::Tools::TextureCompressionMode::BC7})
+    {
+        SCOPED_TRACE(static_cast<int>(mode));
+        options.compressionMode = mode;
+        const fs::path output = dir / ("Forced" + std::to_string(static_cast<int>(mode)) + ".rva");
+        const auto forced = importer.Import(source, output, &options);
+        EXPECT_FALSE(forced.success);
+        EXPECT_NE(forced.error.find("4-texel-aligned base extent"), std::string::npos);
+        EXPECT_TRUE(forced.outputPaths.empty());
+        EXPECT_FALSE(fs::exists(output));
+    }
+    fs::remove_all(dir);
 }
 
 TEST_F(RenderHonestyValidationFixture, TextureImporterWritesCookedMipArtifact)

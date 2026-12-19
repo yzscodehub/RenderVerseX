@@ -2,10 +2,11 @@
 
 #include "Render/Features/RenderFeatureGraphBuilder.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 #include "RHI/RHIRenderPass.h"
 
 #include <array>
-#include <cstring>
+#include <span>
 
 namespace RVX
 {
@@ -17,8 +18,7 @@ namespace RVX
             std::array<RGTextureViewHandle, 3> outputViews{};
             RenderOutputExtent extent{};
             IRHIDevice* device = nullptr;
-            RHIPipelineRef pipeline;
-            RHIDescriptorSetLayoutRef layout;
+            PostProcessPipelineBinding binding;
             RHIBufferRef parameters;
             std::shared_ptr<TransparentTemporalResolveReceipt> receipt;
         };
@@ -76,11 +76,15 @@ namespace RVX
                 return false;
             }
         }
-        RHIPipelineRef pipeline(surface.rawCandidates ? pipelines.GetTransparentTemporalCandidateResolvePipeline() :
-            pipelines.GetTransparentTemporalResolvePipeline(surface.historyAvailable));
-        RHIDescriptorSetLayoutRef layout(surface.rawCandidates ? pipelines.GetTransparentTemporalCandidateResolveSetLayout() :
-            pipelines.GetTransparentTemporalResolveSetLayout());
-        if (!pipeline || !layout || !pipelines.GetDevice())
+        const auto variant = surface.rawCandidates ? TransparentTemporalResolveVariant::Candidates :
+            (surface.historyAvailable ? TransparentTemporalResolveVariant::WithHistory :
+                                       TransparentTemporalResolveVariant::WithoutHistory);
+        auto* const provider = pipelines.GetPostProcessPipelines();
+        const auto binding = provider ? provider->AcquireTransparentTemporalResolve(variant)
+                                      : PostProcessPipelineBinding{};
+        auto* const device = provider ? provider->GetDevice() : nullptr;
+        if (!binding.IsComplete() || device == nullptr ||
+            (surface.rawCandidates && device != pipelines.GetDevice()))
         {
             failure = "Transparent temporal pipeline unavailable: " + pipelines.GetLastError();
             return false;
@@ -92,17 +96,9 @@ namespace RVX
             static_assert(sizeof(RawConstants) == 80);
             const RawConstants constants{surface.inverseProjectionMatrix,
                 Vec4(surface.historyAvailable ? 1.0f : 0.0f, 0, 0, 0)};
-            RHIBufferDesc desc;
-            desc.size = 256;
-            desc.usage = RHIBufferUsage::Constant;
-            desc.memoryType = RHIMemoryType::Upload;
-            desc.debugName = "TransparentTemporalAdmissionParameters";
-            parameters = pipelines.GetDevice()->CreateBuffer(desc);
-            void* mapped = parameters ? parameters->Map() : nullptr;
-            if (!mapped) { failure = "Transparent temporal parameter upload unavailable"; return false; }
-            std::memset(mapped, 0, 256);
-            std::memcpy(mapped, &constants, sizeof(constants));
-            parameters->Unmap();
+            parameters = pipelines.CreateRecordingConstants(
+                "TransparentTemporalAdmissionParameters", std::as_bytes(std::span{&constants, 1}));
+            if (!parameters) { failure = "Transparent temporal parameter upload unavailable"; return false; }
         }
         std::array<RGTextureHandle, 3> targets;
         constexpr std::array<RHIFormat, 3> outputFormats{
@@ -123,15 +119,13 @@ namespace RVX
         }
         const auto receipt = std::make_shared<TransparentTemporalResolveReceipt>();
         const auto extent = surface.extent;
-        auto* device = pipelines.GetDevice();
         const bool added = builder.AddPass<ResolveData>("TransparentTemporalResolve",
             RenderGraphPassType::Graphics,
             [=](RenderGraphBuilder& graph, ResolveData& data)
             {
                 data.extent = extent;
                 data.device = device;
-                data.pipeline = pipeline;
-                data.layout = layout;
+                data.binding = binding;
                 data.receipt = receipt;
                 data.parameters = parameters;
                 data.inputViews.resize(inputs.size());
@@ -162,7 +156,7 @@ namespace RVX
                     context.MarkExecutionFailed(reason);
                 };
                 RHIDescriptorSetDesc desc;
-                desc.layout = data.layout.Get();
+                desc.layout = data.binding.setLayout.Get();
                 for (uint32 i = 0; i < data.inputViews.size(); ++i)
                 {
                     auto* input = context.GetTextureView(data.inputViews[i]);
@@ -181,8 +175,7 @@ namespace RVX
                 auto descriptors = data.device->CreateDescriptorSet(desc);
                 if (!velocity || !reactiveView || !depthView || !descriptors ||
                     !context.RetainSubmissionResource(Ref<RefCounted>(descriptors)) ||
-                    !context.RetainSubmissionResource(Ref<RefCounted>(data.pipeline)) ||
-                    !context.RetainSubmissionResource(Ref<RefCounted>(data.layout)))
+                    !data.binding.RetainForSubmission(context))
                 { fail("Transparent temporal output/binding retention failed"); return; }
                 RHIRenderPassDesc pass;
                 pass.AddColorAttachment(velocity, RHILoadOp::DontCare, RHIStoreOp::Store);
@@ -191,7 +184,7 @@ namespace RVX
                 pass.SetRenderArea(0, 0, data.extent.width, data.extent.height);
                 auto& commands = context.Commands();
                 commands.BeginRenderPass(pass);
-                commands.SetPipeline(data.pipeline.Get());
+                commands.SetPipeline(data.binding.pipeline.Get());
                 commands.SetDescriptorSet(0, descriptors.Get());
                 RHIViewport viewport;
                 viewport.width = static_cast<float32>(data.extent.width);

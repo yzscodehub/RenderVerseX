@@ -1,6 +1,7 @@
 #include "Render/GPUScene/GPUSceneDiagnostics.h"
 #include "Render/Material/MaterialSystem.h"
 #include "Engine/RenderRuntimeDiagnostics.h"
+#include "HAL/Window/NativeSurface.h"
 #include "Samples/FrameworkAssessment.h"
 #include "Samples/RuntimeFrameDriver.h"
 #include "Samples/SampleCLI.h"
@@ -9,6 +10,7 @@
 #include "Samples/SampleRunner.h"
 #include "Samples/SampleScenarioDiagnostics.h"
 #include "Samples/SampleScreenshotWriter.h"
+#include "Samples/SampleShowcase.h"
 #include "Samples/SampleSurfaceQualification.h"
 
 #include <gtest/gtest.h>
@@ -18,6 +20,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -61,6 +64,24 @@ namespace RVX
             const RenderDiagnosticsSnapshot& diagnostics) noexcept
         {
             return RuntimeFrameDriver::HasReached(request, diagnostics);
+        }
+
+        [[nodiscard]] static std::optional<RuntimeFrameWaitCode>
+        ResolveWaitOutcome(
+            const RuntimeFrameWaitRequest& request,
+            const RenderDiagnosticsSnapshot& diagnostics) noexcept
+        {
+            return RuntimeFrameDriver::ResolveWaitOutcome(request, diagnostics);
+        }
+
+        [[nodiscard]] static bool IsPublicationBlockedBySuspendedSurface(
+            const RuntimeFrameWaitRequest& request,
+            const RenderDiagnosticsSnapshot& diagnostics,
+            const EngineRenderRuntimeDiagnostics& engineDiagnostics,
+            const HAL::NativeSurfaceDesc& surface) noexcept
+        {
+            return RuntimeFrameDriver::IsPublicationBlockedBySuspendedSurface(
+                request, diagnostics, engineDiagnostics, surface);
         }
     };
 
@@ -680,6 +701,39 @@ namespace
         EXPECT_TRUE(options.translucencyQualificationProbeEnabled);
         EXPECT_TRUE(options.diagnostics);
         EXPECT_FALSE(options.enableValidation);
+    }
+
+    TEST(SampleCLIValidation, SceneCaptureDefaultsToQHD)
+    {
+        const char* argv[] = {"RenderVerseSamples", "--sample", "pbr-materials",
+                              "--screenshot", "scene.ppm"};
+        RVX::SampleRunnerCLIOptions options;
+        std::string error;
+        ASSERT_TRUE(RVX::ParseSampleRunnerCLI(
+            static_cast<int>(std::size(argv)), argv, options, &error)) << error;
+        EXPECT_EQ(options.common.width, 2560u);
+        EXPECT_EQ(options.common.height, 1440u);
+    }
+
+    TEST(SampleCLIValidation, BorderlessWindowIsOptIn)
+    {
+        const char* defaultArgs[] = {"RenderVerseSamples"};
+        RVX::SampleRunnerCLIOptions defaultOptions;
+        std::string error;
+        ASSERT_TRUE(RVX::ParseSampleRunnerCLI(
+            static_cast<int>(std::size(defaultArgs)), defaultArgs, defaultOptions, &error))
+            << error;
+        EXPECT_FALSE(defaultOptions.common.borderlessWindow);
+
+        const char* captureArgs[] = {
+            "RenderVerseSamples", "--borderless-window", "--width", "3840", "--height", "2160"};
+        RVX::SampleRunnerCLIOptions captureOptions;
+        ASSERT_TRUE(RVX::ParseSampleRunnerCLI(
+            static_cast<int>(std::size(captureArgs)), captureArgs, captureOptions, &error))
+            << error;
+        EXPECT_TRUE(captureOptions.common.borderlessWindow);
+        EXPECT_EQ(captureOptions.common.width, 3840u);
+        EXPECT_EQ(captureOptions.common.height, 2160u);
     }
 
     TEST(SampleCLIValidation,
@@ -1939,6 +1993,553 @@ namespace
         EXPECT_TRUE(options.workloadScaleExplicit);
     }
 
+    TEST(SampleCLIValidation, ShowcaseProfileDefaultsAndLegacyQualityRemainIndependent)
+    {
+        const char* args[]{"RenderVerseSamples", "--sample", "authored-living-room",
+                           "--backend", "vulkan", "--showcase-profile", "cinematic",
+                           "--quality", "ultra", "--showcase-tour"};
+        RVX::SampleRunnerCLIOptions options;
+        std::string error;
+        ASSERT_TRUE(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(args)), args,
+                                             options, &error)) << error;
+        EXPECT_EQ(options.showcaseProfile, RVX::SampleShowcaseProfile::Cinematic);
+        EXPECT_EQ(options.pipelineRecipe, RVX::SamplePipelineRecipe::DeferredQuality);
+        EXPECT_EQ(options.qualityTier, RVX::SampleQualityTier::Ultra);
+        EXPECT_TRUE(options.showcaseTour);
+        EXPECT_TRUE(options.roomGI);
+        EXPECT_TRUE(options.roomGISsr);
+        EXPECT_EQ(options.roomExposureEV100, 1.0f);
+        EXPECT_EQ(options.roomGISeed, 2603u);
+    }
+
+    TEST(SampleCLIValidation, DeformingSamplesKeepRequiredObjectBindingsWhenAutoIsTheDefault)
+    {
+        RVX::SampleRunnerCLIOptions options;
+        RVX::SampleInfo info;
+        EXPECT_EQ(options.ResolveInstancingMode(info), RVX::RenderInstancingMode::Auto);
+        info.requiresPerObjectBindings = true;
+        EXPECT_EQ(options.ResolveInstancingMode(info), RVX::RenderInstancingMode::Disabled);
+        options.instancingMode = RVX::RenderInstancingMode::Disabled;
+        info.requiresPerObjectBindings = false;
+        EXPECT_EQ(options.ResolveInstancingMode(info), RVX::RenderInstancingMode::Disabled);
+    }
+
+    TEST(SampleCLIValidation, DeferredDirectInstancingIsAnExplicitShowcaseExperiment)
+    {
+        const auto parse = [](std::initializer_list<const char*> extra, RVX::SampleRunnerCLIOptions& result)
+        {
+            std::vector<const char*> args{"samples", "--backend", "dx12", "--sample", "bistro-showcase",
+                "--showcase-profile", "realtime", "--view", "hero"};
+            args.insert(args.end(), extra.begin(), extra.end());
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), result, nullptr);
+        };
+        RVX::SampleRunnerCLIOptions control;
+        ASSERT_TRUE(parse({"--render-path", "direct"}, control));
+        EXPECT_FALSE(control.deferredDirectInstancing);
+        RVX::SampleRunnerCLIOptions optIn;
+        ASSERT_TRUE(parse({"--render-path", "direct", "--deferred-instancing"}, optIn));
+        EXPECT_TRUE(optIn.deferredDirectInstancing);
+        const auto reject = [&](std::initializer_list<const char*> extra)
+        {
+            RVX::SampleRunnerCLIOptions options;
+            EXPECT_FALSE(parse(extra, options));
+        };
+        reject({"--deferred-instancing"});
+        reject({"--deferred-instancing", "--render-path", "auto"});
+        reject({"--deferred-instancing", "--render-path", "gpu-driven"});
+        reject({"--deferred-instancing", "--render-path", "direct", "--pipeline", "forward-plus"});
+        reject({"--deferred-instancing", "--render-path", "direct", "--instancing", "disabled"});
+        reject({"--deferred-instancing", "--render-path", "direct", "--deferred-instancing"});
+    }
+
+    TEST(SampleCLIValidation, CaptureWindowRequiresExplicitConsecutiveShowcaseFrames)
+    {
+        const auto parse = [](std::initializer_list<const char*> extra, RVX::SampleRunnerCLIOptions& result)
+        {
+            std::vector<const char*> args{"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile",
+                "realtime", "--view", "street", "--smoke", "--wait-ready", "--frames", "120",
+                "--capture-tick", "120", "--screenshot", "street.ppm"};
+            args.insert(args.end(), extra.begin(), extra.end());
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), result, nullptr);
+        };
+        RVX::SampleRunnerCLIOptions single;
+        ASSERT_TRUE(parse({}, single));
+        EXPECT_EQ(1u, single.captureWindow);
+        RVX::SampleRunnerCLIOptions pair;
+        ASSERT_TRUE(parse({"--capture-window", "2"}, pair));
+        EXPECT_EQ(2u, pair.captureWindow);
+        EXPECT_EQ(120u, pair.captureTick);
+        EXPECT_EQ("street.ppm", pair.common.screenshotPath);
+        RVX::SampleRunnerCLIOptions moving;
+        ASSERT_TRUE(parse({"--capture-window", "32", "--showcase-tour"}, moving));
+        EXPECT_EQ(32u, moving.captureWindow);
+        EXPECT_TRUE(moving.showcaseTour);
+        for (const char* invalid : {"0", "1", "33", "-2", "2.5", "4x", "4294967296"})
+        {
+            RVX::SampleRunnerCLIOptions result;
+            EXPECT_FALSE(parse({"--capture-window", invalid}, result)) << invalid;
+        }
+        const auto reject = [&](std::initializer_list<const char*> extra)
+        {
+            RVX::SampleRunnerCLIOptions result;
+            EXPECT_FALSE(parse(extra, result));
+        };
+        reject({"--capture-window", "4", "--capture-window", "4"});
+        reject({"--capture-window", "4", "--width", "1280"});
+        reject({"--capture-window", "4", "--height", "720"});
+        reject({"--capture-window", "4", "--pixel-probe", "2", "3"});
+        reject({"--capture-window", "4", "--exposure-qualification-probe"});
+        reject({"--capture-window", "4", "--qualification-bundle", "evidence"});
+        reject({"--capture-window", "4", "--benchmark-frame-series", "perf.json"});
+        reject({"--capture-window", "4", "--lifetime-report", "lifetime.json"});
+        reject({"--capture-window", "4", "--room-gi-view", "beauty"});
+    }
+
+    TEST(SampleCLIValidation, CaptureWindowRejectsMissingOptionsWrongScopeAndUnlistedEndTick)
+    {
+        const auto parse = [](std::initializer_list<const char*> args)
+        {
+            RVX::SampleRunnerCLIOptions options;
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.begin(), options, nullptr);
+        };
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--smoke", "--wait-ready",
+            "--frames", "120", "--capture-tick", "120", "--screenshot", "a.ppm", "--capture-window", "3"}));
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "authored-living-room", "--showcase-profile", "cinematic",
+            "--smoke", "--wait-ready", "--frames", "120", "--capture-tick", "120", "--screenshot", "a.ppm",
+            "--capture-window", "3"}));
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile", "realtime",
+            "--smoke", "--wait-ready", "--frames", "4", "--capture-tick", "4", "--screenshot", "a.ppm",
+            "--capture-window", "5"}));
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile", "realtime",
+            "--smoke", "--frames", "120", "--capture-tick", "120", "--screenshot", "a.ppm",
+            "--capture-window", "3"}));
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile", "realtime",
+            "--smoke", "--wait-ready", "--frames", "120", "--screenshot", "a.ppm", "--capture-window", "3"}));
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile", "realtime",
+            "--smoke", "--wait-ready", "--frames", "121", "--capture-tick", "120", "--screenshot", "a.ppm",
+            "--capture-window", "3"}));
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile", "realtime",
+            "--smoke", "--wait-ready", "--capture-tick", "8", "--screenshot", "a.ppm", "--capture-window", "3"}));
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile", "realtime",
+            "--wait-ready", "--frames", "120", "--capture-tick", "120", "--screenshot", "a.ppm", "--capture-window", "3"}));
+        EXPECT_FALSE(parse({"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile", "realtime",
+            "--smoke", "--wait-ready", "--frames", "120", "--capture-tick", "120", "--capture-window", "3"}));
+
+        RVX::SampleScenarioManifest manifest;
+        manifest.id = "bistro-showcase";
+        manifest.defaultRecipe = RVX::SamplePipelineRecipe::DeferredQuality;
+        manifest.defaultQualityProfile = RVX::SampleQualityTier::High;
+        manifest.fixedTime = {1u, 60u, 17u};
+        RVX::SampleCameraBookmark bookmark;
+        bookmark.id = "street";
+        bookmark.position = {0.0f, 1.0f, 4.0f};
+        bookmark.target = {0.0f, 1.0f, 0.0f};
+        manifest.cameraBookmarks.push_back(bookmark);
+        manifest.captureTicks = {120};
+        manifest.visualContractVersion = 1;
+        for (const char* tick : {"119", "120"})
+        {
+            const char* args[] = {"samples", "--backend", "dx12", "--sample", "bistro-showcase", "--showcase-profile", "realtime",
+                "--view", "street", "--smoke", "--wait-ready", "--frames", tick, "--capture-tick", tick,
+                "--screenshot", "a.ppm", "--capture-window", "8"};
+            RVX::SampleRunnerCLIOptions options;
+            std::string error;
+            ASSERT_TRUE(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(args)), args, options, &error))
+                << error;
+            EXPECT_EQ(std::string_view(tick) == "120",
+                      RVX::SampleRunnerTestAccess::ResolveManifestContract(manifest, options, error)) << error;
+        }
+    }
+
+    TEST(SampleCLIValidation, RoomGlobalIBLRequiresTheFixedRealtimeRoomWithoutGIExperiments)
+    {
+        const auto parse = [](std::initializer_list<const char*> extra,
+                              RVX::SampleRunnerCLIOptions& options)
+        {
+            std::vector<const char*> args{"samples", "--sample", "authored-living-room",
+                "--showcase-profile", "realtime", "--room-global-ibl"};
+            args.insert(args.end(), extra.begin(), extra.end());
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), options, nullptr);
+        };
+        RVX::SampleRunnerCLIOptions comparison;
+        ASSERT_TRUE(parse({"--pipeline", "deferred", "--view", "hero",
+                           "--quality", "ultra", "--room-exposure-ev100", "1.5"}, comparison));
+        EXPECT_TRUE(comparison.roomGlobalIBL);
+        EXPECT_FALSE(comparison.roomGI);
+        EXPECT_FALSE(comparison.roomGISsr);
+        EXPECT_EQ(comparison.qualityTier, RVX::SampleQualityTier::Ultra);
+        EXPECT_EQ(comparison.roomExposureEV100, 1.5f);
+        EXPECT_EQ(comparison.viewBookmarkId, "hero");
+        RVX::SampleRunnerCLIOptions defaults;
+        ASSERT_TRUE(parse({}, defaults));
+        EXPECT_TRUE(defaults.roomGlobalIBL);
+        EXPECT_EQ(defaults.pipelineRecipe, RVX::SamplePipelineRecipe::DeferredQuality);
+
+        const auto reject = [&](std::initializer_list<const char*> extra)
+        {
+            RVX::SampleRunnerCLIOptions invalid;
+            EXPECT_FALSE(parse(extra, invalid));
+        };
+        reject({"--showcase-tour"});
+        reject({"--deterministic-orbit"});
+        reject({"--ambient-occlusion-qualification-probe"});
+        reject({"--view", "walkthrough"});
+        reject({"--pipeline", "forward-plus"});
+        reject({"--room-gi"});
+        reject({"--room-gi-ssr"});
+        reject({"--room-gi-seed", "42"});
+        reject({"--room-gi-view", "beauty"});
+        reject({"--room-gi-view", "raw"});
+        reject({"--room-global-ibl"});
+
+        const auto parseOther = [](std::initializer_list<const char*> args)
+        {
+            RVX::SampleRunnerCLIOptions options;
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.begin(), options, nullptr);
+        };
+        EXPECT_FALSE(parseOther({"samples", "--sample", "authored-living-room", "--room-global-ibl"}));
+        EXPECT_FALSE(parseOther({"samples", "--sample", "authored-living-room",
+                                 "--showcase-profile", "cinematic", "--room-global-ibl"}));
+        EXPECT_FALSE(parseOther({"samples", "--sample", "bistro-showcase",
+                                 "--showcase-profile", "realtime", "--room-global-ibl"}));
+        const char* args[]{"samples", "--sample", "authored-living-room",
+                           "--showcase-profile", "realtime", "--view", "hero"};
+        RVX::SampleRunnerCLIOptions ordinary;
+        ASSERT_TRUE(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(args)), args, ordinary, nullptr));
+        EXPECT_FALSE(ordinary.roomGlobalIBL);
+        EXPECT_FALSE(ordinary.roomGI);
+    }
+
+    TEST(SampleCLIValidation, RoomGlobalIBLReportsExplicitIntentAndRejectsStaleLocalEvidence)
+    {
+        RVX::SampleReport report;
+        report.showcaseProfile = RVX::SampleShowcaseProfile::Realtime;
+        report.presentedFrameSequence = 47;
+        auto& diagnostics = report.renderDiagnostics;
+        diagnostics.textureIBLEnabled = true;
+        diagnostics.lastPresentedFrameSequence = RVX::DiagnosticValue<RVX::uint64>::Available(47);
+        std::ostringstream ordinary;
+        RVX::WriteSampleReportJson(ordinary, report);
+        EXPECT_EQ(ordinary.str().find("\"roomGlobalIBL\""), std::string::npos);
+        EXPECT_EQ(ordinary.str().find("\"localIrradiance\""), std::string::npos);
+
+        report.roomGlobalIBL = true;
+        std::ostringstream control;
+        RVX::WriteSampleReportJson(control, report);
+        EXPECT_NE(control.str().find("\"roomGlobalIBL\": true"), std::string::npos);
+        EXPECT_NE(control.str().find("\"localIrradiance\": {\"requested\": false, \"inputsReady\": false, "
+                                     "\"executedFrame\": 0, \"presentedFrame\": 0}"), std::string::npos);
+        EXPECT_TRUE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 47));
+        EXPECT_FALSE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 46));
+        EXPECT_FALSE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 0));
+        diagnostics.textureIBLEnabled = false;
+        EXPECT_FALSE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 47));
+        diagnostics.textureIBLEnabled = true;
+        diagnostics.diffuseGIRequested = true;
+        EXPECT_FALSE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 47));
+        diagnostics.diffuseGIRequested = false;
+        diagnostics.localIrradianceExecutedFrame = 46;
+        EXPECT_FALSE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 47));
+        diagnostics.localIrradianceExecutedFrame = 0;
+        diagnostics.localIrradiancePresentedFrame = 47;
+        EXPECT_FALSE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 47));
+        diagnostics.localIrradiancePresentedFrame = 0;
+        diagnostics.localIrradianceReady = true;
+        EXPECT_FALSE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 47));
+        diagnostics.localIrradianceReady = false;
+        diagnostics.localIrradianceRequested = true;
+        EXPECT_FALSE(RVX::HasSamplePresentedRoomGlobalIBL(diagnostics, 47));
+    }
+
+    TEST(SampleCLIValidation, ShowcaseCinematicRoomKeepsIncidentLitReflectionsAtStaticBookmark)
+    {
+        const char* args[]{"samples", "--sample", "authored-living-room", "--view", "hero",
+                           "--showcase-profile", "cinematic"};
+        RVX::SampleRunnerCLIOptions options;
+        std::string error;
+        ASSERT_TRUE(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(args)), args, options, &error))
+            << error;
+        EXPECT_TRUE(options.roomGI);
+        EXPECT_FALSE(options.roomGISsr);
+    }
+
+    TEST(SampleCLIValidation, ShowcaseProfilesRejectInvalidScopeAndOwnedCameraTours)
+    {
+        const auto parse = [](std::initializer_list<const char*> argv)
+        {
+            std::vector<const char*> args(argv);
+            RVX::SampleRunnerCLIOptions options;
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), options, nullptr);
+        };
+        EXPECT_FALSE(parse({"samples", "--sample", "model-rendering", "--showcase-profile", "realtime"}));
+        EXPECT_FALSE(parse({"samples", "--sample", "bistro-showcase", "--showcase-profile", "legacy"}));
+        EXPECT_FALSE(parse({"samples", "--sample", "authored-living-room", "--showcase-profile", "realtime",
+                            "--room-gi"}));
+        EXPECT_FALSE(parse({"samples", "--sample", "authored-living-room", "--showcase-profile", "cinematic",
+                            "--pipeline", "forward-plus"}));
+        EXPECT_FALSE(parse({"samples", "--sample", "authored-living-room", "--showcase-profile", "cinematic",
+                            "--showcase-tour", "--room-gi-view", "raw"}));
+        EXPECT_TRUE(parse({"samples", "--sample", "authored-living-room", "--showcase-profile", "cinematic",
+                           "--showcase-tour", "--room-gi-view", "beauty", "--room-gi-ssr"}));
+        EXPECT_FALSE(parse({"samples", "--sample", "roadside-station", "--showcase-profile", "realtime",
+                            "--view", "walkthrough", "--showcase-tour"}));
+        EXPECT_TRUE(parse({"samples", "--sample", "rainfall-gorge", "--showcase-profile", "realtime",
+                           "--view", "forest"}));
+        EXPECT_TRUE(parse({"samples", "--sample", "roadside-station", "--showcase-profile", "realtime",
+                           "--view", "walkthrough"}));
+    }
+
+    TEST(SampleCLIValidation, ShowcaseDefinitionsAreBundledWithStableLegacyLighting)
+    {
+        using RVX::SampleShowcaseProfile;
+        std::string error;
+        const auto* bistro = RVX::FindSampleShowcaseDefinition("bistro-showcase", error);
+        ASSERT_NE(bistro, nullptr) << error;
+        EXPECT_EQ(bistro->lights.size(), 18u);
+        EXPECT_TRUE(RVX::GetSampleShowcaseStyle(*bistro, SampleShowcaseProfile::Legacy).bloom);
+        EXPECT_EQ(RVX::GetSampleShowcaseStyle(*bistro, SampleShowcaseProfile::Legacy).shadowAtlasResolution,
+                  2048u);
+        EXPECT_TRUE(RVX::GetSampleShowcaseStyle(*bistro, SampleShowcaseProfile::Cinematic).softContactHardening);
+        const auto* station = RVX::FindSampleShowcaseDefinition("roadside-station", error);
+        ASSERT_NE(station, nullptr) << error;
+        EXPECT_EQ(station->lights.size(), 6u);
+        EXPECT_EQ(station->inspectionLights.size(), 5u);
+        EXPECT_FLOAT_EQ(station->inspectionLights[0].intensity, 300.0f);
+        const auto* room = RVX::FindSampleShowcaseDefinition("authored-living-room", error);
+        ASSERT_NE(room, nullptr) << error;
+        EXPECT_TRUE(room->lights.empty());
+        EXPECT_EQ(RVX::GetSampleShowcaseStyle(*room, SampleShowcaseProfile::Cinematic).exposureEV100, 1.0f);
+        const auto start = RVX::EvaluateSampleShowcaseTour(bistro->tour, 0);
+        const auto midpoint = RVX::EvaluateSampleShowcaseTour(bistro->tour, 90);
+        const auto after = RVX::EvaluateSampleShowcaseTour(bistro->tour, 4000);
+        EXPECT_FLOAT_EQ(start.cameraOffset.x, 0.0f);
+        EXPECT_FLOAT_EQ(midpoint.cameraOffset.x, bistro->tour[1].cameraOffset.x * 0.5f);
+        EXPECT_EQ(after.tick, bistro->tour.back().tick);
+    }
+
+    TEST(SampleCLIValidation, ShowcaseReportFieldsAreOptIn)
+    {
+        RVX::SampleReport report;
+        std::ostringstream legacy;
+        RVX::WriteSampleReportJson(legacy, report);
+        EXPECT_EQ(legacy.str().find("\"showcaseProfile\""), std::string::npos);
+        EXPECT_EQ(legacy.str().find("\"showcaseTour\""), std::string::npos);
+        report.showcaseProfile = RVX::SampleShowcaseProfile::Cinematic;
+        report.showcaseTour = true;
+        std::ostringstream showcase;
+        RVX::WriteSampleReportJson(showcase, report);
+        EXPECT_NE(showcase.str().find("\"showcaseProfile\": \"cinematic\""), std::string::npos);
+        EXPECT_NE(showcase.str().find("\"showcaseTour\": true"), std::string::npos);
+    }
+
+    TEST(SampleCLIValidation, LocalIrradianceRequiresCurrentExecutionAndPresentation)
+    {
+        RVX::SampleRenderDiagnostics diagnostics;
+        diagnostics.lastPresentedFrameSequence = RVX::DiagnosticValue<RVX::uint64>::Available(47);
+        diagnostics.textureIBLEnabled = true;
+        diagnostics.localIrradianceRequested = true;
+        diagnostics.localIrradianceReady = true;
+        EXPECT_FALSE(RVX::HasSamplePresentedLocalIrradiance(diagnostics));
+        diagnostics.localIrradianceExecutedFrame = 47;
+        EXPECT_FALSE(RVX::HasSamplePresentedLocalIrradiance(diagnostics));
+        diagnostics.localIrradiancePresentedFrame = 47;
+        EXPECT_TRUE(RVX::HasSamplePresentedLocalIrradiance(diagnostics));
+        diagnostics.localIrradianceExecutedFrame = 46;
+        EXPECT_FALSE(RVX::HasSamplePresentedLocalIrradiance(diagnostics));
+        diagnostics.localIrradianceExecutedFrame = 47;
+        diagnostics.textureIBLEnabled = false;
+        EXPECT_FALSE(RVX::HasSamplePresentedLocalIrradiance(diagnostics));
+    }
+
+    TEST(SampleCLIValidation, ShowcaseRiverEvidenceRequiresTheSamePresentedFrame)
+    {
+        constexpr RVX::uint64 Frame = 47;
+        auto receipt = MakeSuccessfulRenderExecutionReceipt(Frame);
+        ASSERT_FALSE(receipt.features.empty());
+        EXPECT_FALSE(RVX::HasSamplePresentedRiver(receipt, Frame));
+        auto& feature = receipt.features.front();
+        feature.graphPassNames = {"RiverSurface", "DepthPrepass"};
+        EXPECT_TRUE(RVX::HasSamplePresentedRiver(receipt, Frame));
+        EXPECT_FALSE(RVX::HasSamplePresentedRiver(receipt, Frame + 1));
+        feature.executedGraphPassCount = 1;
+        EXPECT_FALSE(RVX::HasSamplePresentedRiver(receipt, Frame));
+        feature.executedGraphPassCount = 2;
+        receipt.presented = false;
+        EXPECT_FALSE(RVX::HasSamplePresentedRiver(receipt, Frame));
+    }
+
+    TEST(SampleCLIValidation, RoomGIExposureIsExplicitFiniteAndSceneScoped)
+    {
+        for (const char* value : {"0", "-2", "3", "16", "nan", "inf", "17", "1junk"})
+        {
+            SCOPED_TRACE(value);
+            const char* argv[]{"RenderVerseSamples", "--sample", "authored-living-room",
+                "--pipeline", "deferred", "--room-gi", "--room-exposure-ev100", value};
+            RVX::SampleRunnerCLIOptions options;
+            std::string error;
+            const bool valid = std::string_view(value)=="0" || std::string_view(value)=="-2" ||
+                std::string_view(value)=="3" || std::string_view(value)=="16";
+            EXPECT_EQ(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(argv)),argv,options,&error),valid) << error;
+            if(valid) {EXPECT_TRUE(options.roomGI);EXPECT_TRUE(options.roomExposureEV100.has_value());}
+        }
+        const char* wrongScene[]{"RenderVerseSamples","--sample","model-viewer","--room-exposure-ev100","0"};
+        RVX::SampleRunnerCLIOptions options;
+        std::string error;
+        EXPECT_FALSE(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(wrongScene)),wrongScene,options,&error));
+        const char* wrongRecipe[]{"RenderVerseSamples","--sample","authored-living-room","--room-gi"};
+        EXPECT_FALSE(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(wrongRecipe)),wrongRecipe,options,&error));
+    }
+
+    TEST(SampleCLIValidation, RoomGISeedRequiresExplicitGIAndNonzeroUInt32)
+    {
+        for (const auto* value : {"1", "4294967295", "0", "-1", "4294967296", "17junk"})
+        {
+            SCOPED_TRACE(value);
+            const char* argv[]{"RenderVerseSamples", "--sample", "authored-living-room",
+                "--pipeline", "deferred", "--room-gi", "--room-gi-seed", value};
+            RVX::SampleRunnerCLIOptions options;
+            std::string error;
+            const std::string_view text = value;
+            const bool expected = text == "1" || text == "4294967295";
+            EXPECT_EQ(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(argv)), argv, options, &error),
+                      expected) << error;
+            if (expected)
+                EXPECT_EQ(options.roomGISeed, text == "1" ? 1u : 4294967295u);
+        }
+        const char* argv[]{"RenderVerseSamples", "--sample", "authored-living-room",
+            "--pipeline", "deferred", "--room-gi-seed", "17"};
+        RVX::SampleRunnerCLIOptions options;
+        std::string error;
+        EXPECT_FALSE(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(argv)), argv, options, &error));
+    }
+
+    TEST(SampleCLIValidation, RoomGISsrRequiresDeferredRoomGIBeauty)
+    {
+        const auto parse = [](const char* scene, const char* pipeline, const char* view,
+                              bool gi, bool ssr, RVX::SampleRunnerCLIOptions& options)
+        {
+            std::vector<const char*> args = {"RenderVerseSamples", "--sample", scene,
+                "--pipeline", pipeline, "--room-gi-view", view};
+            if (gi) args.push_back("--room-gi");
+            if (ssr) args.push_back("--room-gi-ssr");
+            std::string error;
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), options, &error);
+        };
+        RVX::SampleRunnerCLIOptions ordinary, requested, noGI, wrongView, wrongPipeline, wrongScene;
+        EXPECT_TRUE(parse("authored-living-room", "deferred", "beauty", true, false, ordinary));
+        EXPECT_FALSE(ordinary.roomGISsr);
+        EXPECT_TRUE(parse("authored-living-room", "deferred", "beauty", true, true, requested));
+        EXPECT_TRUE(requested.roomGISsr);
+        EXPECT_FALSE(parse("authored-living-room", "deferred", "beauty", false, true, noGI));
+        EXPECT_FALSE(parse("authored-living-room", "deferred", "raw", true, true, wrongView));
+        EXPECT_FALSE(parse("authored-living-room", "forward-plus", "beauty", true, true, wrongPipeline));
+        EXPECT_FALSE(parse("post-processing", "deferred", "beauty", true, true, wrongScene));
+    }
+
+    TEST(SampleCLIValidation, RoomGISsrReportFieldsRequireExplicitIntentAndCurrentSchema)
+    {
+        RVX::SampleReport report;
+        const auto serialize = [&]
+        {
+            std::ostringstream json;
+            RVX::WriteSampleReportJson(json, report);
+            return json.str();
+        };
+        const auto legacySchema = RVX::RVX_SAMPLE_REPORT_ROOM_GI_SSR_SCHEMA_VERSION - 1;
+        const auto key = "\"presentedSSRTrace\"";
+        EXPECT_EQ(serialize().find(key), std::string::npos);
+        report.includeRoomGISsrDiagnostics = true;
+        EXPECT_NE(serialize().find(key), std::string::npos);
+        report.schemaVersion = legacySchema;
+        EXPECT_EQ(serialize().find(key), std::string::npos);
+    }
+
+    TEST(SampleCLIValidation, RoomGISsrRequiresTheCompleteTraceOnTheGIFrame)
+    {
+        RVX::SampleRenderDiagnostics diagnostics;
+        diagnostics.diffuseGIFrameSequence = 32;
+        auto& trace = diagnostics.presentedSSRTrace;
+        trace = {.frameSequence = 32, .presented = true, .graphExecutionFinalized = true,
+                 .executed = true, .hiZBuilt = true, .traceScheduled = true,
+                 .hiZMipCount = 5, .hiZPassCount = 5, .tracePassCount = 1, .resolvePassCount = 1};
+        const auto observed = [&] { return trace.ExecutedFor(diagnostics.diffuseGIFrameSequence); };
+        EXPECT_TRUE(observed());
+        for (auto field : {&RVX::SamplePresentedSSRTrace::presented,
+                           &RVX::SamplePresentedSSRTrace::graphExecutionFinalized,
+                           &RVX::SamplePresentedSSRTrace::executed, &RVX::SamplePresentedSSRTrace::hiZBuilt,
+                           &RVX::SamplePresentedSSRTrace::traceScheduled})
+        {
+            trace.*field = false;
+            EXPECT_FALSE(observed());
+            trace.*field = true;
+        }
+        --trace.hiZPassCount;
+        EXPECT_FALSE(observed());
+        ++trace.hiZPassCount;
+        trace.tracePassCount = 0;
+        EXPECT_FALSE(observed());
+        trace.tracePassCount = 1;
+        trace.resolvePassCount = 0;
+        EXPECT_FALSE(observed());
+        trace.resolvePassCount = 1;
+        ++diagnostics.diffuseGIFrameSequence;
+        EXPECT_FALSE(observed());
+    }
+
+    TEST(SampleCLIValidation, RoomGISsrWarmupAcceptsDelayedGIAndCaptureRequiresItsExactFrame)
+    {
+        RVX::SampleRenderDiagnostics diagnostics;
+        diagnostics.lastPresentedFrameSequence = RVX::DiagnosticValue<RVX::uint64>::Available(637);
+        diagnostics.presentedSSRTrace = {.frameSequence = 637, .presented = true,
+            .graphExecutionFinalized = true, .executed = true, .hiZBuilt = true,
+            .traceScheduled = true, .hiZMipCount = 12, .hiZPassCount = 12,
+            .tracePassCount = 1, .resolvePassCount = 1};
+        diagnostics.diffuseGIRequested = true;
+        diagnostics.diffuseGICompleted = true;
+        diagnostics.diffuseGIFrameSequence = 636;
+        diagnostics.diffuseGIRays = 512;
+        diagnostics.diffuseGIHistorySampled = true;
+        diagnostics.diffuseGIHistoryCommitted = true;
+        diagnostics.diffuseGIHistoryFrameSequence = 636;
+        EXPECT_TRUE(RVX::HasSampleRoomGISsrWarmupEvidence(diagnostics));
+        EXPECT_FALSE(RVX::HasSampleRoomGISsrCaptureEvidence(diagnostics, 637));
+        EXPECT_FALSE(RVX::HasSampleRoomGISsrCaptureEvidence(diagnostics, 636));
+
+        diagnostics.presentedSSRTrace.frameSequence = 636;
+        EXPECT_FALSE(RVX::HasSampleRoomGISsrWarmupEvidence(diagnostics));
+        diagnostics.presentedSSRTrace.frameSequence = 637;
+        diagnostics.diffuseGIFrameSequence = 637;
+        EXPECT_FALSE(RVX::HasSampleRoomGISsrCaptureEvidence(diagnostics, 637));
+        diagnostics.diffuseGIHistoryFrameSequence = 637;
+        EXPECT_TRUE(RVX::HasSampleRoomGISsrCaptureEvidence(diagnostics, 637));
+
+        diagnostics.diffuseGIFrameSequence = 638;
+        EXPECT_FALSE(RVX::HasSampleRoomGISsrWarmupEvidence(diagnostics));
+        diagnostics.diffuseGIFrameSequence = 636;
+        diagnostics.litReflectionRays = 1;
+        EXPECT_FALSE(RVX::HasSampleRoomGISsrWarmupEvidence(diagnostics));
+        diagnostics.litReflectionRays = 0;
+        diagnostics.diffuseGICompleted = false;
+        EXPECT_FALSE(RVX::HasSampleRoomGISsrWarmupEvidence(diagnostics));
+    }
+
+    TEST(SampleCLIValidation, RoomGIComponentViewsRequireAnExplicitGIRequest)
+    {
+        for (const char* mode : {"raw","spatial","history","raster-diffuse","specular","residual","unknown"})
+        {
+            const char* argv[]{"RenderVerseSamples","--sample","authored-living-room",
+                "--pipeline","deferred","--room-gi","--room-gi-view",mode};
+            RVX::SampleRunnerCLIOptions options;
+            std::string error;
+            EXPECT_EQ(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(argv)),argv,options,&error),
+                std::string_view(mode)!="unknown") << mode << ": " << error;
+        }
+        const char* argv[]{"RenderVerseSamples","--sample","authored-living-room","--room-gi-view","raw"};
+        RVX::SampleRunnerCLIOptions options;
+        std::string error;
+        EXPECT_FALSE(RVX::ParseSampleRunnerCLI(static_cast<int>(std::size(argv)),argv,options,&error));
+    }
+
     TEST(SampleCLIValidation,
          RunnerQualificationCaptureUsesBoundedReadinessWait)
     {
@@ -2015,6 +2616,81 @@ namespace
         EXPECT_FALSE(RVX::ParseSampleRunnerCLI(
             static_cast<int>(std::size(argv)), argv, options, &error));
         EXPECT_NE(error.find("bundle.json"), std::string::npos);
+    }
+
+    TEST(SampleCLIValidation, ShowcaseGpuPassTimingIsSeparateFromCaptureAndFormalQualification)
+    {
+        const auto parse = [](const char* sample, const char* path,
+                              std::initializer_list<const char*> extra,
+                              RVX::SampleRunnerCLIOptions& options, std::string& error)
+        {
+            std::vector<const char*> args{
+                "samples", "--sample", sample, "--showcase-profile", "realtime",
+                "--pipeline", "forward-plus", "--backend", "dx12", "--quality", "high",
+                "--smoke", "--width", "2560", "--height", "1440", "--view", "hero",
+                "--capture-tick", "24", "--render-path", path,
+                "--showcase-gpu-pass-report", "diagnostics/gpu-passes.json"};
+            args.insert(args.end(), extra);
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), options, &error);
+        };
+        RVX::SampleRunnerCLIOptions options;
+        std::string error;
+        ASSERT_TRUE(parse("bistro-showcase", "gpu-driven", {}, options, error)) << error;
+        EXPECT_TRUE(options.HasPerformanceSession());
+        EXPECT_TRUE(options.RequiresReadinessWait());
+        EXPECT_GE(options.readyMaxFrames, 512u);
+        EXPECT_EQ(options.GetPerformanceReportPath(), "diagnostics/gpu-passes.json");
+        EXPECT_TRUE(options.qualificationPerformancePath.empty());
+        EXPECT_TRUE(options.qualificationPerformanceBaselineIdentity.empty());
+        RVX::SampleScenarioManifest manifest;
+        manifest.id = "bistro-showcase";
+        manifest.defaultRecipe = RVX::SamplePipelineRecipe::DeferredQuality;
+        manifest.defaultQualityProfile = RVX::SampleQualityTier::High;
+        manifest.fixedTime = {1u, 60u, 43u};
+        RVX::SampleCameraBookmark bookmark;
+        bookmark.id = "hero";
+        manifest.cameraBookmarks.push_back(bookmark);
+        manifest.captureTicks = {24};
+        manifest.visualContractVersion = 1;
+        ASSERT_TRUE(RVX::SampleRunnerTestAccess::ResolveManifestContract(manifest, options, error)) << error;
+        EXPECT_EQ(options.pipelineRecipe, RVX::SamplePipelineRecipe::ForwardStandard);
+        EXPECT_EQ(options.deterministicSeed, 43u);
+        EXPECT_EQ(options.common.frames, 24u);
+        const auto reject = [&](const char* sample, const char* lane,
+                                std::initializer_list<const char*> extra)
+        {
+            RVX::SampleRunnerCLIOptions invalid;
+            std::string diagnostic;
+            EXPECT_FALSE(parse(sample, lane, extra, invalid, diagnostic));
+            EXPECT_FALSE(diagnostic.empty());
+        };
+        reject("render-quality-lab", "direct", {});
+        reject("bistro-showcase", "auto", {});
+        reject("rainfall-gorge", "gpu-driven", {});
+        reject("rainfall-gorge", "direct", {"--view", "walkthrough"});
+        reject("roadside-station", "direct", {"--view", "play"});
+        reject("bistro-showcase", "direct", {"--showcase-tour"});
+        reject("bistro-showcase", "direct", {"--report", "diagnostics/./gpu-passes.json"});
+#if defined(_WIN32)
+        reject("bistro-showcase", "direct", {"--report", "diagnostics/GPU-PASSES.JSON"});
+#endif
+        for (const char* overrideName : {"--room-gi-ssr", "--room-gi-view", "--room-exposure-ev100"})
+        {
+            const char* args[] = {"samples", "--backend", "dx12", "--sample", "authored-living-room",
+                "--showcase-profile", "cinematic", "--view", "hero", "--smoke", "--render-path", "direct",
+                "--width", "2560", "--height", "1440", "--capture-tick", "120",
+                "--showcase-gpu-pass-report", "gpu-passes.json", overrideName,
+                std::string_view(overrideName) == "--room-gi-view" ? "raw" : "2"};
+            RVX::SampleRunnerCLIOptions invalid;
+            const auto count = std::size(args) - (std::string_view(overrideName) == "--room-gi-ssr" ? 1 : 0);
+            EXPECT_FALSE(RVX::ParseSampleRunnerCLI(static_cast<int>(count), args, invalid, nullptr));
+        }
+        reject("bistro-showcase", "direct", {"--ready-max-frames", "100"});
+        reject("bistro-showcase", "direct", {"--benchmark-frame-series", "benchmark.json"});
+        reject("bistro-showcase", "direct", {"--showcase-gpu-pass-report", "other/gpu-passes.json"});
+        reject("bistro-showcase", "direct", {"--screenshot", "a.ppm"});
+        reject("bistro-showcase", "direct", {"--qualification-performance", "a/performance.json",
+                                              "--qualification-performance-baseline", "approved"});
     }
 
     TEST(SampleCLIValidation,
@@ -2167,6 +2843,22 @@ namespace
         EXPECT_TRUE(RVX::HasRequiredGPUCullingQualificationComparison(
             diagnostics));
         EXPECT_FALSE(RVX::HasRequiredGPUCullingQualificationMatch(diagnostics));
+
+        for (auto* lane : {&diagnostics.gpuSceneDepthQualification,
+                           &diagnostics.gpuSceneOpaqueQualification})
+        {
+            diagnostics.gpuSceneDepthQualification = makeCompletedLane();
+            diagnostics.gpuSceneOpaqueQualification = makeCompletedLane();
+            lane->capturedTier = "IndirectGrouped";
+            lane->rasterPayloadCompared = lane->rasterPayloadMatched = true;
+            EXPECT_FALSE(RVX::HasRequiredGPUCullingQualificationComparison(diagnostics));
+            EXPECT_FALSE(RVX::HasRequiredGPUCullingQualificationMatch(diagnostics));
+            lane->tierOneRasterTranscriptCompared = true;
+            EXPECT_TRUE(RVX::HasRequiredGPUCullingQualificationComparison(diagnostics));
+            EXPECT_FALSE(RVX::HasRequiredGPUCullingQualificationMatch(diagnostics));
+            lane->tierOneRasterTranscriptMatched = true;
+            EXPECT_TRUE(RVX::HasRequiredGPUCullingQualificationMatch(diagnostics));
+        }
 
         // A completed Depth lane must also not mask a required Opaque lane
         // that has neither completed nor compared its post-fence evidence.
@@ -4357,6 +5049,7 @@ namespace
         request.minimumPublishedSequence = target;
         request.minimumSubmittedSequence = target;
         request.minimumPresentedSequence = target;
+        request.requireExactPresentation = true;
         request.captureRequestId = CaptureRequestId;
 
         RVX::RenderDiagnosticsSnapshot diagnostics;
@@ -4380,8 +5073,112 @@ namespace
         diagnostics.lastPublishedFrameSequence = target;
         diagnostics.lastSubmittedFrameSequence = target;
         diagnostics.lastPresentedFrameSequence = target;
+        diagnostics.lastCapture.frameSequence = target - 1u;
+        EXPECT_EQ(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+                      request, diagnostics),
+                  RVX::RuntimeFrameWaitCode::CaptureFailed);
+
+        diagnostics.lastCapture.frameSequence = target;
         EXPECT_TRUE(RVX::RuntimeFrameDriverTestAccess::HasReached(
             request, diagnostics));
+    }
+
+    TEST(SampleCLIValidation,
+         ExactFrameWaitRejectsSkippedTargetAndPreservesMinimumSemantics)
+    {
+        constexpr RVX::uint64 TargetSequence = 41;
+        RVX::RuntimeFrameWaitRequest request;
+        request.minimumPresentedSequence = TargetSequence;
+        request.requireExactPresentation = true;
+
+        RVX::RenderDiagnosticsSnapshot diagnostics;
+        diagnostics.lifecycle = RVX::RenderLifecycleState::Running;
+        diagnostics.lastPublishedFrameSequence = TargetSequence;
+        diagnostics.lastSubmittedFrameSequence = TargetSequence;
+        diagnostics.lastPresentedFrameSequence = TargetSequence - 1u;
+        EXPECT_FALSE(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+            request, diagnostics).has_value());
+
+        diagnostics.lastUnpresentedFrameSequence = TargetSequence;
+        EXPECT_EQ(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+                      request, diagnostics),
+                  RVX::RuntimeFrameWaitCode::TargetPresentationSkipped);
+
+        diagnostics.lastPresentedFrameSequence = TargetSequence + 1u;
+        EXPECT_EQ(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+                      request, diagnostics),
+                  RVX::RuntimeFrameWaitCode::TargetPresentationSkipped);
+        diagnostics.lastUnpresentedFrameSequence = 0;
+        EXPECT_EQ(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+                      request, diagnostics),
+                  RVX::RuntimeFrameWaitCode::TargetPresentationSuperseded);
+
+        request.requireExactPresentation = false;
+        EXPECT_EQ(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+                      request, diagnostics),
+                  RVX::RuntimeFrameWaitCode::Reached);
+    }
+
+    TEST(SampleCLIValidation,
+         ExactFrameWaitDetectsSuspendedNativeSurfaceBeforePublication)
+    {
+        RVX::RuntimeFrameWaitRequest request;
+        request.requireExactPresentation = true;
+        request.minimumPublishedSequence = 23;
+        request.minimumPresentedSequence = 23;
+        RVX::RenderDiagnosticsSnapshot diagnostics;
+        diagnostics.surfaceGeneration = 1;
+        diagnostics.surfaceWidth = 1280;
+        diagnostics.surfaceHeight = 720;
+        diagnostics.lastPublishedFrameSequence = 22;
+        diagnostics.lastSubmittedFrameSequence = 22;
+        diagnostics.lastPresentedFrameSequence = 22;
+        RVX::EngineRenderRuntimeDiagnostics engineDiagnostics;
+        engineDiagnostics.available = true;
+        engineDiagnostics.requiredSceneFrameSequence = 22;
+        RVX::HAL::NativeSurfaceDesc surface;
+        surface.platform = RVX::HAL::NativeSurfacePlatform::Win32;
+        surface.generation = 2;
+
+        const auto isBlocked = [&]()
+        {
+            return RVX::RuntimeFrameDriverTestAccess::
+                IsPublicationBlockedBySuspendedSurface(
+                    request, diagnostics, engineDiagnostics, surface);
+        };
+        EXPECT_TRUE(isBlocked());
+        EXPECT_FALSE(request.CanAwaitLoadingSurface());
+        request.allowSurfaceWaitDuringLoading = true;
+        EXPECT_TRUE(request.CanAwaitLoadingSurface());
+        request.captureRequestId = 5;
+        EXPECT_FALSE(request.CanAwaitLoadingSurface());
+        request.captureRequestId = 0;
+        request.pumpRenderProgressOnly = true;
+        EXPECT_FALSE(request.CanAwaitLoadingSurface());
+        request.pumpRenderProgressOnly = false;
+        request.advanceEngine = false;
+        EXPECT_FALSE(request.CanAwaitLoadingSurface());
+        request.advanceEngine = true;
+        EXPECT_TRUE(isBlocked());
+
+        surface.width = 1280;
+        surface.height = 720;
+        EXPECT_FALSE(isBlocked());
+        surface.width = 0;
+        surface.height = 0;
+
+        engineDiagnostics.requiredSceneFrameSequence = 23;
+        EXPECT_FALSE(isBlocked());
+        engineDiagnostics.requiredSceneFrameSequence = 22;
+        diagnostics.lastPublishedFrameSequence = 23;
+        EXPECT_FALSE(isBlocked());
+        diagnostics.lastPublishedFrameSequence = 22;
+
+        surface.generation = 0;
+        EXPECT_FALSE(isBlocked());
+        surface.generation = 2;
+        request.requireExactPresentation = false;
+        EXPECT_FALSE(isBlocked());
     }
 
     TEST(SampleCLIValidation,

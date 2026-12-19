@@ -1512,7 +1512,8 @@ namespace
         const bool canEncodeBC =
             metadata.format == Resource::TextureFormat::RGBA8 &&
             metadata.depth == 1 &&
-            metadata.arrayLayers == 1;
+            metadata.arrayLayers == 1 &&
+            metadata.width % 4 == 0 && metadata.height % 4 == 0;
         const bool isOpaque = canEncodeBC ? IsOpaqueRgbaMipChain(sourceData) : false;
         const bool compressionRequested =
             importOptions.compress &&
@@ -1538,7 +1539,7 @@ namespace
                 else
                 {
                     selectedMode = TextureCompressionMode::None;
-                    warnings.push_back("Texture BC compression supports only RGBA8 2D textures; writing uncompressed RGBA mip data");
+                    warnings.push_back("Portable BC compression requires RGBA8 2D textures with 4-texel-aligned base extent; preserving uncompressed mip data");
                 }
             }
 
@@ -1546,7 +1547,7 @@ namespace
             {
                 if (!canEncodeBC)
                 {
-                    outError = "Texture compression mode BC5 requires RGBA8 2D texture data";
+                    outError = "Texture compression mode BC5 requires RGBA8 2D texture data with 4-texel-aligned base extent";
                     return false;
                 }
                 cookedData = CompressRgbaMipChainToBC5(sourceData,
@@ -1560,7 +1561,7 @@ namespace
             {
                 if (!canEncodeBC)
                 {
-                    outError = "Texture compression mode BC7 requires RGBA8 2D texture data";
+                    outError = "Texture compression mode BC7 requires RGBA8 2D texture data with 4-texel-aligned base extent";
                     return false;
                 }
                 cookedData = CompressRgbaMipChainToBC7(sourceData,
@@ -1574,7 +1575,7 @@ namespace
             {
                 if (!canEncodeBC)
                 {
-                    outError = "Texture compression mode BC3 requires RGBA8 2D texture data";
+                    outError = "Texture compression mode BC3 requires RGBA8 2D texture data with 4-texel-aligned base extent";
                     return false;
                 }
                 cookedData = CompressRgbaMipChainToBC3(sourceData,
@@ -1588,7 +1589,7 @@ namespace
             {
                 if (!canEncodeBC)
                 {
-                    outError = "Texture compression mode BC1 requires RGBA8 2D texture data";
+                    outError = "Texture compression mode BC1 requires RGBA8 2D texture data with 4-texel-aligned base extent";
                     return false;
                 }
                 if (!isOpaque)
@@ -1812,6 +1813,92 @@ namespace
                 return false;
             }
         }
+        return true;
+    }
+
+    bool ReadLocalIrradiance(const EnvironmentImportOptions& options,
+                             const fs::path& sourcePath,
+                             Resource::CookedEnvironmentTexture& texture,
+                             CookContentIdentity& identity,
+                             std::string& error)
+    {
+        const std::string& relative = *options.localIrradiance;
+        constexpr const char* invalidPath =
+            "environment.localIrradiance requires a canonical source-relative .rvxprobes path";
+        if (relative.find_first_of("\\:<>\"|?*") != std::string::npos ||
+            std::any_of(relative.begin(), relative.end(),
+                        [](unsigned char ch) { return ch < 32 || ch == 127; }) ||
+            !IsCanonicalRelativePath(relative) || fs::path(relative).extension() != ".rvxprobes")
+        {
+            error = invalidPath;
+            return false;
+        }
+        for (const auto& component : fs::path(relative))
+        {
+            const std::string name = component.generic_string();
+            const std::string base = ToLower(name.substr(0, name.find('.')));
+            if (name.front() == ' ' || name.back() == ' ' || name.back() == '.' ||
+                base == "con" || base == "prn" || base == "aux" || base == "nul" ||
+                (base.size() == 4 && (base.starts_with("com") || base.starts_with("lpt")) &&
+                 base[3] >= '0' && base[3] <= '9'))
+            {
+                error = invalidPath;
+                return false;
+            }
+        }
+        fs::path root;
+        if (options.sourceRoot.empty() || !ResolveDirectoryRoot(options.sourceRoot, root, error))
+        {
+            error = "environment.localIrradiance requires a valid source root";
+            return false;
+        }
+        std::error_code ec;
+        const auto sky = fs::canonical(sourcePath, ec);
+        if (ec || !IsPathContainedByRoot(sky, root) ||
+            (ToLower(sky.extension().string()) != ".hdr" && ToLower(sky.extension().string()) != ".exr"))
+        {
+            error = "environment.localIrradiance requires a static HDR/EXR inside the source root";
+            return false;
+        }
+        const auto file = fs::canonical(root / relative, ec);
+        if (ec || !IsPathContainedByRoot(file, root) ||
+            file.lexically_relative(root).generic_string() != relative ||
+            !fs::is_regular_file(file, ec) || ec)
+        {
+            error = "environment.localIrradiance is missing, aliased or outside the source root: " + relative;
+            return false;
+        }
+        // The V2 source closure records URIs relative to the importing file.
+        // A sibling subtree would require a forbidden parent traversal.
+        if (!IsPathContainedByRoot(file, sky.parent_path()))
+        {
+            error = "environment.localIrradiance must be beside the HDR/EXR or in a subdirectory of it";
+            return false;
+        }
+        // RVXIPV01 has a 16-byte header and at most 64^3 probes plus one atlas row.
+        constexpr uint64 maxBytes = 16u + 64u * 8u * (1u + 64u * 64u) * 8u;
+        const auto count = fs::file_size(file, ec);
+        if (ec || count < 16 || count > maxBytes)
+        {
+            error = "environment.localIrradiance has an invalid byte count: " + relative;
+            return false;
+        }
+        std::vector<uint8> bytes(static_cast<size_t>(count));
+        std::ifstream input(file, std::ios::binary);
+        if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(count)) ||
+            input.peek() != std::char_traits<char>::eof() || input.bad())
+        {
+            error = "environment.localIrradiance changed or could not be read: " + relative;
+            return false;
+        }
+        if (!Resource::DeserializeLocalIrradianceVolume(bytes, texture, error))
+        {
+            error = "environment.localIrradiance: " + error;
+            return false;
+        }
+        Sha256Accumulator hasher;
+        hasher.Update(bytes.data(), bytes.size());
+        identity = {relative, static_cast<uint64>(count), hasher.Finalize()};
         return true;
     }
 
@@ -2474,6 +2561,8 @@ namespace
                 AppendCanonicalInteger(settings, "environment.quality", resolved.quality);
                 AppendCanonicalFloat(settings, "environment.exposure", resolved.exposure);
                 AppendCanonicalBool(settings, "environment.applyGamma", resolved.applyGamma);
+                if (resolved.localIrradiance)
+                    settings += "environment.localIrradiance=" + *resolved.localIrradiance + '\n';
                 break;
             }
             case AssetType::Audio:
@@ -2573,7 +2662,7 @@ namespace
 
         auto tryAddFile = [&pipeline, &files](const fs::directory_entry& entry)
         {
-            if (!entry.is_regular_file())
+            if (ToLower(entry.path().extension().string()) == ".rvxprobes" || !entry.is_regular_file())
             {
                 return;
             }
@@ -3945,6 +4034,7 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
                                 : EnvironmentImportOptions{};
                             canonicalEnvironmentOptions->artifactSourcePath =
                                 relativePath.generic_string();
+                            canonicalEnvironmentOptions->sourceRoot = canonicalSourceRoot;
                             importOptions = &*canonicalEnvironmentOptions;
                         }
                         else if (assetType == AssetType::Audio)
@@ -3962,7 +4052,15 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
                         std::vector<CookContentIdentity> sourceDependenciesBeforeImport;
                         std::string sourceClosureError;
                         ImportResult result;
-                        if (isExternalGltf &&
+                        const bool hasLocalIrradiance = canonicalEnvironmentOptions &&
+                            canonicalEnvironmentOptions->localIrradiance.has_value();
+                        if (hasLocalIrradiance &&
+                            !CaptureContentIdentity(canonicalSourceRoot, filePath,
+                                                    sourceBeforeImport, sourceClosureError))
+                        {
+                            result.error = "Environment source capture failed: " + sourceClosureError;
+                        }
+                        else if (isExternalGltf &&
                             !CollectGltfSourceDependencyClosure(
                                 canonicalSourceRoot,
                                 filePath,
@@ -4010,6 +4108,13 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
                                 dependencyPaths.emplace_back(dependencyPath);
                             }
 
+                            std::vector<fs::path> sourceDependencyPaths;
+                            if (hasLocalIrradiance)
+                            {
+                                sourceDependenciesBeforeImport = std::move(result.sourceDependencies);
+                                sourceDependencyPaths.push_back(
+                                    canonicalSourceRoot / *canonicalEnvironmentOptions->localIrradiance);
+                            }
                             std::string identityError;
                             if (!importer || !CookManifest::PopulateSuccessfulEntry(
                                                  entry,
@@ -4019,6 +4124,7 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
                                                  outPath,
                                                  productPaths,
                                                  dependencyPaths,
+                                                 sourceDependencyPaths,
                                                  BuildCanonicalCookSettings(assetType, importOptions),
                                                  importer ? std::string(importer->GetName()) : std::string{},
                                                  identityError))
@@ -4035,15 +4141,16 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
                             }
                             else
                             {
-                                if (isExternalGltf &&
+                                if ((isExternalGltf || hasLocalIrradiance) &&
                                     !SourceClosuresEqual(sourceBeforeImport,
                                                          sourceDependenciesBeforeImport,
                                                          entry.sourceContent,
                                                          entry.sourceDependencies))
                                 {
                                     entry.success = false;
-                                    entry.error =
-                                        "glTF source dependency closure changed while the cooked product was produced";
+                                    entry.error = hasLocalIrradiance
+                                        ? "Environment source or local irradiance changed during cook"
+                                        : "glTF source dependency closure changed while the cooked product was produced";
                                     entry.dependencyOutputs.clear();
                                     entry.dependencies.clear();
                                     entry.artifacts.clear();
@@ -5174,6 +5281,31 @@ ImportResult ModelImporter::Import(const fs::path& sourcePath,
                 ? TextureCompressionMode::BC5
                 : TextureCompressionMode::BC7;
         textureOptions.compress = true;
+        if (index < imported.textureAlphaCoverage.size() && imported.textureAlphaCoverage[index])
+        {
+            const auto& policy = *imported.textureAlphaCoverage[index];
+            if (!Resource::TextureLoader::BakeAlphaCoverageMipChain(
+                    *textureOwner, policy.alphaCutoff, policy.baseColorAlpha, result.error))
+            {
+                fs::remove_all(stagingDependencyDirectory, fileError);
+                return result;
+            }
+            // Preserve the calibrated UNORM8 alpha. The current BC7 writer
+            // shares interpolation indices across RGB and alpha in each block.
+            textureOptions.compressionMode = TextureCompressionMode::None;
+            textureOptions.compress = false;
+        }
+        const auto& textureMetadata = textureOwner->GetMetadata();
+        if (textureOptions.compress &&
+            (textureMetadata.width % 4 != 0 || textureMetadata.height % 4 != 0))
+        {
+            // Choose a portable artifact at cook time, not a runtime resize
+            // or source fallback. Preserve the authored dimensions and UVs.
+            textureOptions.compressionMode = TextureCompressionMode::None;
+            textureOptions.compress = false;
+            result.warnings.push_back("Model texture " + std::to_string(index) +
+                " preserves uncompressed texels because its base extent is not BC-block aligned");
+        }
         textureOptions.sRGB = sourceReference.isSRGB;
         if (!WriteTextureArtifact(stagingTexturePath,
                                   artifactSourcePath,
@@ -5659,6 +5791,16 @@ ImportResult EnvironmentImporter::Import(const fs::path& sourcePath,
         artifactSourcePath = importOptions.artifactSourcePath;
     }
 
+    Resource::CookedEnvironmentArtifact artifact;
+    if (importOptions.localIrradiance)
+    {
+        CookContentIdentity dependency;
+        if (!ReadLocalIrradiance(importOptions, sourcePath, artifact.localIrradiance.emplace(),
+                                 dependency, result.error))
+            return result;
+        result.sourceDependencies.push_back(std::move(dependency));
+    }
+
     Resource::EnvironmentLoadOptions loadOptions;
     loadOptions.quality = static_cast<Resource::HDRIBLQualityProfile>(
         importOptions.quality);
@@ -5703,7 +5845,6 @@ ImportResult EnvironmentImporter::Import(const fs::path& sourcePath,
         return result;
     }
 
-    Resource::CookedEnvironmentArtifact artifact;
     artifact.sourcePath = artifactSourcePath;
     artifact.importOptionsHash =
         Resource::EnvironmentLoader::ComputeImportOptionsHash(loadOptions);

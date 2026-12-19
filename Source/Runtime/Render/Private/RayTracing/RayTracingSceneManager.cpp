@@ -265,6 +265,14 @@ namespace
         metadata.materialIdLow = static_cast<uint32>(source.materialId & 0xFFFF'FFFFull);
         metadata.materialIdHigh = static_cast<uint32>((source.materialId >> 32) & 0xFFFF'FFFFull);
         metadata.workflow = source.workflow;
+        metadata.specularColorAndFactor = source.specularColorAndFactor;
+        metadata.clearcoatAndTransmission = source.clearcoatAndTransmission;
+        metadata.volumeParameters = source.volumeParameters;
+        metadata.attenuationColor = source.attenuationColor;
+        metadata.sourceTextureFlags = source.sourceTextureFlags;
+        metadata.sourceMaterialValid = source.sourceMaterialValid ? 1u : 0u;
+        metadata.shadingModel = source.shadingModel;
+        metadata.normalMapEncoding = source.normalMapEncoding;
         metadata.baseColorTextureTableIndex = baseColorTextureTableIndex;
         metadata.metallicRoughnessTextureTableIndex = metallicRoughnessTextureTableIndex;
         metadata.normalTextureTableIndex = normalTextureTableIndex;
@@ -928,12 +936,15 @@ bool RayTracingSceneManager::AcceptRecordingSubmission(
     {
         ++m_tlasGeneration;
     }
+    const RHIBuffer* const storage =
+        m_topLevelAS ? m_topLevelAS->GetStorageBuffer() : nullptr;
     m_executionReceipt = {
         token.preparationGeneration,
         m_tlasGeneration,
         m_submittedTLASStructuralSignature,
         m_preparedTLASUpdate,
-        true};
+        true,
+        storage ? storage->GetResourceInstanceId() : RHIResourceInstanceId{}};
     m_stats.submittedTLASBuild = true;
     m_stats.submittedTLASUpdate = m_preparedTLASUpdate;
     m_stats.submittedGeneration = token.preparationGeneration;
@@ -942,6 +953,14 @@ bool RayTracingSceneManager::AcceptRecordingSubmission(
     m_activeRecording = {};
     UpdateResourceStats();
     return true;
+}
+
+bool RayTracingSceneManager::HasSubmittedCurrentTopLevelAS() const
+{
+    const RHIBuffer* const storage =
+        m_topLevelAS ? m_topLevelAS->GetStorageBuffer() : nullptr;
+    return storage != nullptr &&
+        m_executionReceipt.HasSubmittedTopLevelStorage(storage->GetResourceInstanceId());
 }
 
 void RayTracingSceneManager::ReleaseUnsubmitted(const RayTracingSceneRecordingToken& token)

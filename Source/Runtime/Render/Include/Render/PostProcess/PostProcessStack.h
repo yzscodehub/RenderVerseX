@@ -73,6 +73,8 @@ namespace RVX
             RenderHistoryResetReason::HistoryUnavailable;
         /** True only when the exact prior-presented history is reusable. */
         bool historyAvailable = false;
+        /** Same unjittered camera, surfaces, resources, and prior presentation. */
+        bool stationaryRasterCoverage = false;
 
         bool HasDepth() const { return depth.IsValid(); }
         bool HasNormal() const { return normal.IsValid(); }

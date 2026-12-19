@@ -882,17 +882,18 @@ namespace RVX::ResourceSceneAdapters
                      proof.diagnostic.empty() ? "Render retirement proof failed." : proof.diagnostic);
                 return false;
             }
-            const bool neverPublished =
-                proof.state == EcsSceneAssetRetirementProofState::NeverPublished;
+            const bool withoutPresentation =
+                proof.state == EcsSceneAssetRetirementProofState::NeverPublished ||
+                proof.state == EcsSceneAssetRetirementProofState::BackendDrained;
             if (proof.state != EcsSceneAssetRetirementProofState::Presented &&
-                !neverPublished)
+                !withoutPresentation)
             {
                 return true;
             }
-            if ((!neverPublished &&
+            if ((!withoutPresentation &&
                  (proof.appliedRenderSceneRevision == 0 ||
                   proof.presentedFrameSequence == 0)) ||
-                (neverPublished &&
+                (withoutPresentation &&
                  (proof.appliedRenderSceneRevision != 0 ||
                   proof.presentedFrameSequence != 0)))
             {
@@ -1294,6 +1295,18 @@ namespace RVX::ResourceSceneAdapters
     bool EcsSceneAssetLoadCoordinator::IsValid(EcsSceneAssetLoadHandle handle) const
     {
         return IsOwnerThread() && Resolve(handle) != nullptr;
+    }
+
+    std::optional<EcsSceneAssetLoadStateSnapshot> EcsSceneAssetLoadCoordinator::GetState(
+        EcsSceneAssetLoadHandle handle) const
+    {
+        const Entry* entry = IsOwnerThread() ? Resolve(handle) : nullptr;
+        if (entry == nullptr)
+            return std::nullopt;
+
+        // UpdateEntry refreshes the Resource snapshot even after residency.
+        // A terminal Ready operation can still gain or lose subscribers.
+        return EcsSceneAssetLoadStateSnapshot::FromStatus(entry->status);
     }
 
     std::optional<EcsSceneAssetLoadStatus> EcsSceneAssetLoadCoordinator::GetStatus(

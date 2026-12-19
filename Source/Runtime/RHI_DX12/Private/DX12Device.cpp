@@ -6,8 +6,14 @@
 #include "DX12Query.h"
 #include "DX12Upload.h"
 #include "Core/Log.h"
+#include "RHI/RHICreationTiming.h"
 #include "RHI/RHIPipelineValidation.h"
 #include "RHI/RHITexture.h"
+
+#ifdef RVX_USE_D3D12MA
+#define D3D12MA_D3D12_HEADERS_ALREADY_INCLUDED
+#include <D3D12MemAlloc.h>
+#endif
 
 #include <cstdlib>
 #include <fstream>
@@ -195,7 +201,16 @@ namespace RVX
             const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO& info)
         {
             RHIAccelerationStructureBuildSizes sizes;
-            sizes.accelerationStructureSize = info.ResultDataMaxSizeInBytes;
+            // Native prebuild requirements are byte counts, not necessarily
+            // allocation-aligned (e.g. a two-instance TLAS can require 2176).
+            // RHI AS allocations require aligned sizes. Preserve zero/error
+            // results and reject overflow rather than weakening that contract.
+            constexpr uint64 mask = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT - 1;
+            if (info.ResultDataMaxSizeInBytes > std::numeric_limits<uint64>::max() - mask)
+            {
+                return {};
+            }
+            sizes.accelerationStructureSize = (info.ResultDataMaxSizeInBytes + mask) & ~mask;
             sizes.buildScratchSize = info.ScratchDataSizeInBytes;
             sizes.updateScratchSize = info.UpdateScratchDataSizeInBytes;
             return sizes;
@@ -348,14 +363,21 @@ namespace RVX
         allocatorDesc.pAdapter = m_adapter.Get();
         allocatorDesc.Flags = D3D12MA::ALLOCATOR_FLAG_NONE;
 
-        if (FAILED(D3D12MA::CreateAllocator(&allocatorDesc, &m_memoryAllocator)))
+        ComPtr<D3D12MA::Allocator> allocator;
+        const HRESULT allocatorResult =
+            D3D12MA::CreateAllocator(&allocatorDesc, allocator.GetAddressOf());
+        if (SUCCEEDED(allocatorResult) && allocator)
         {
-            RVX_RHI_WARN("Failed to create D3D12 Memory Allocator, using committed resources");
+            m_memoryAllocator.Attach(allocator.Detach());
+            RVX_RHI_INFO("DX12 resource allocator: D3D12MA");
         }
         else
         {
-            RVX_RHI_INFO("D3D12 Memory Allocator initialized");
+            RVX_RHI_WARN("DX12 resource allocator: committed (D3D12MA initialization failed: 0x{:08X})",
+                         static_cast<uint32>(allocatorResult));
         }
+        #else
+        RVX_RHI_INFO("DX12 resource allocator: committed (D3D12MA disabled or unavailable)");
         #endif
 
         if (!InitializeCapabilities())
@@ -395,9 +417,7 @@ namespace RVX
 
         m_descriptorHeapManager.Shutdown();
 
-        #ifdef RVX_USE_D3D12MA
         m_memoryAllocator.Reset();
-        #endif
 
         for (ComPtr<ID3D12Fence>& timelineFence : m_queueTimelineFences)
         {
@@ -1495,6 +1515,8 @@ namespace RVX
         // Timestamp frequency is queue-specific in D3D12.  The public RHI
         // projection is deliberately Graphics-only, so do not advertise the
         // feature until the Graphics queue has produced a usable frequency.
+        m_capabilities.constantBufferRangeAlignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+        m_capabilities.maxConstantBufferRange = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
         m_capabilities.supportsTimestampQueries = false;
         m_capabilities.timestampFrequency = 0;
         if (m_graphicsQueue)
@@ -1662,26 +1684,31 @@ namespace RVX
     // =============================================================================
     RHIBufferRef DX12Device::CreateBuffer(const RHIBufferDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Buffer, desc.size);
         return CreateDX12Buffer(this, desc);
     }
 
     RHITextureRef DX12Device::CreateTexture(const RHITextureDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Texture);
         return CreateDX12Texture(this, desc);
     }
 
     RHITextureViewRef DX12Device::CreateTextureView(RHITexture* texture, const RHITextureViewDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::TextureView);
         return CreateDX12TextureView(this, texture, desc);
     }
 
     RHISamplerRef DX12Device::CreateSampler(const RHISamplerDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Sampler);
         return CreateDX12Sampler(this, desc);
     }
 
     RHIShaderRef DX12Device::CreateShader(const RHIShaderDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Shader);
         return CreateDX12Shader(this, desc);
     }
 
@@ -1695,11 +1722,13 @@ namespace RVX
 
     RHITextureRef DX12Device::CreatePlacedTexture(RHIHeap* heap, uint64 offset, const RHITextureDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Texture);
         return CreateDX12PlacedTexture(this, heap, offset, desc);
     }
 
     RHIBufferRef DX12Device::CreatePlacedBuffer(RHIHeap* heap, uint64 offset, const RHIBufferDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::Buffer, desc.size);
         return CreateDX12PlacedBuffer(this, heap, offset, desc);
     }
 
@@ -1776,16 +1805,19 @@ namespace RVX
     // =============================================================================
     RHIDescriptorSetLayoutRef DX12Device::CreateDescriptorSetLayout(const RHIDescriptorSetLayoutDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::DescriptorSetLayout);
         return CreateDX12DescriptorSetLayout(this, desc);
     }
 
     RHIPipelineLayoutRef DX12Device::CreatePipelineLayout(const RHIPipelineLayoutDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::PipelineLayout);
         return CreateDX12PipelineLayout(this, desc);
     }
 
     RHIPipelineRef DX12Device::CreateGraphicsPipeline(const RHIGraphicsPipelineDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::GraphicsPipeline);
         const RHIPipelineValidationResult validation =
             ValidateRHIGraphicsPipelineDesc(desc);
         if (!validation)
@@ -1809,6 +1841,7 @@ namespace RVX
 
     RHIPipelineRef DX12Device::CreateComputePipeline(const RHIComputePipelineDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::ComputePipeline);
         return CreateDX12ComputePipeline(this, desc);
     }
 
@@ -1924,6 +1957,7 @@ namespace RVX
 
     RHIDescriptorSetRef DX12Device::CreateDescriptorSet(const RHIDescriptorSetDesc& desc)
     {
+        const ScopedRHICreationTimer creationTiming(RHICreationKind::DescriptorSet);
         return CreateDX12DescriptorSet(this, desc);
     }
 

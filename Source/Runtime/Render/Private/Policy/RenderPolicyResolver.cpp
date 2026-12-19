@@ -878,7 +878,9 @@ namespace RVX
              (IsConcreteBackend(plan.capabilities.backend) &&
               plan.qualification.backend == plan.capabilities.backend));
 
-        std::vector<bool> referenced(plan.packetReferences.size(), false);
+        // Every checked range starts at the previous end. A cursor from zero
+        // to packetReferences.size() proves exact coverage without a bitmap.
+        // Per-pass source indices remain independent of that storage order.
         uint64 canonicalCursor = 0;
         RenderPassKind previousPass = RenderPassKind::None;
         bool hasGPUDrivenPackets = false;
@@ -947,8 +949,8 @@ namespace RVX
                 passPlan.directPackets,
                 passPlan.skippedPackets,
             };
-            std::vector<bool> sourceIndices(
-                passPlan.partition.inputPacketCount, false);
+            std::vector<uint8> sourceIndices(
+                passPlan.partition.inputPacketCount, 0);
             uint64 terminalPacketCount = 0;
             for (const DrawPacketRange range : ranges)
             {
@@ -965,8 +967,7 @@ namespace RVX
                     const RenderDrawPacketId& packetId = reference.packetId;
                     const RenderPreparedDrawPacketSignature& sourceSignature =
                         reference.sourceSignature;
-                    if (referenced[static_cast<size_t>(index)] ||
-                        reference.pass != passPlan.pass ||
+                    if (reference.pass != passPlan.pass ||
                         reference.sourcePacketIndex >= sourceIndices.size() ||
                         sourceIndices[reference.sourcePacketIndex] ||
                         packetId.frameSequence != plan.frameSequence ||
@@ -996,17 +997,16 @@ namespace RVX
                     {
                         return false;
                     }
-                    referenced[static_cast<size_t>(index)] = true;
                     sourceIndices[reference.sourcePacketIndex] = true;
                 }
                 canonicalCursor = end;
             }
-            const uint32 unaccountedPacketIdCount = static_cast<uint32>(
-                std::count(sourceIndices.begin(), sourceIndices.end(), false));
-            if (terminalPacketCount > std::numeric_limits<uint32>::max())
-            {
+            // Every visited source was in bounds and unique across all
+            // lanes. Its cardinality is exactly the number of visited rows.
+            if (terminalPacketCount > sourceIndices.size())
                 return false;
-            }
+            const uint32 unaccountedPacketIdCount =
+                passPlan.partition.inputPacketCount - static_cast<uint32>(terminalPacketCount);
             const RenderPacketIdentityAccounting actualAccounting = {
                 passPlan.partition.inputPacketCount,
                 static_cast<uint32>(terminalPacketCount),
@@ -1022,11 +1022,7 @@ namespace RVX
             previousPass = passPlan.pass;
         }
 
-        const bool allReferencesCovered =
-            std::all_of(referenced.begin(), referenced.end(),
-                        [](bool value) { return value; });
-        if (!allReferencesCovered ||
-            canonicalCursor != plan.packetReferences.size())
+        if (canonicalCursor != plan.packetReferences.size())
         {
             return false;
         }

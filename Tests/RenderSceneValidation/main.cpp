@@ -3,9 +3,12 @@
 #include "Render/Lighting/LightManager.h"
 #include "Render/Lighting/LightingFramePlan.h"
 #include "Render/Passes/RenderPassRecordContext.h"
+#include "Render/Policy/RenderFramePlanCompiler.h"
 #include "Render/Renderer/RenderDrawItem.h"
 #include "Render/Renderer/RenderDrawPacket.h"
 #include "Render/Renderer/RenderSceneDatabase.h"
+#include "Renderer/SceneDrawPreparation.h"
+#include "Renderer/SceneRendererEvidence.h"
 #include "Render/Renderer/SceneRenderer.h"
 #include "Render/Renderer/RenderScene.h"
 #include "RenderContracts/RenderFramePacketV5.h"
@@ -16,9 +19,11 @@
 #include "Runtime/RenderResourceGateway.h"
 
 #include <algorithm>
+#include <bit>
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -132,9 +137,24 @@ namespace RVX
             SceneRenderer& renderer,
             const RenderMutationEvidenceDiagnostics& previous) noexcept
         {
-            renderer.m_lastObservedMutationEvidence = previous;
+            renderer.m_evidence->m_lastObservedMutationEvidence = previous;
             renderer.UpdateLiveMutationEvidence();
-            return renderer.m_mutationEvidenceEpoch;
+            return renderer.m_evidence->m_mutationEvidenceEpoch;
+        }
+
+        static void PublishSubmittedRasterWork(
+            SceneRenderer& renderer, RenderGraph& graph, uint64 sequence)
+        {
+            auto results = std::make_shared<RenderPassRecordResults>();
+            results->identity = {&graph, graph.GetGraphIdentity(), graph.GetRecordingGeneration(),
+                                 sequence, 0, 9};
+            results->opaqueStats.directInstanceUploadBytes = 96;
+            results->opaqueStats.directMutationTotals.instanceUploadBytes = 384;
+            results->shadowStats.directMutationTotalsSaturated = true;
+            renderer.m_activeRenderPassIdentity = results->identity;
+            renderer.m_activeRenderPassResults = std::move(results);
+            renderer.m_submissionQualifiedFrameDiagnostics = true;
+            renderer.RefreshFrameDiagnostics(true, true, true, true, nullptr);
         }
 
         static const RenderObject& ApplyMotionHistoryWithoutViewReset(SceneRenderer& renderer)
@@ -285,11 +305,29 @@ namespace
                   SceneRendererTestAccess::GetBackBufferAccessSnapshot(renderer, 1u));
     }
 
+    class IrradianceTestTexture final : public RHITexture
+    {
+    public:
+        explicit IrradianceTestTexture(RHIFormat format) : m_format(format) {}
+        uint32 GetWidth() const override { return 16; }
+        uint32 GetHeight() const override { return 5; }
+        uint32 GetDepth() const override { return 1; }
+        uint32 GetMipLevels() const override { return 1; }
+        uint32 GetArraySize() const override { return 1; }
+        RHIFormat GetFormat() const override { return m_format; }
+        RHITextureUsage GetUsage() const override { return RHITextureUsage::ShaderResource; }
+        RHITextureDimension GetDimension() const override { return RHITextureDimension::Texture2D; }
+        RHISampleCount GetSampleCount() const override { return RHISampleCount::Count1; }
+
+    private:
+        RHIFormat m_format;
+    };
+
     class RegistryFixture final
     {
     public:
-        RegistryFixture()
-            : gateway(MakeConfig())
+        explicit RegistryFixture(bool registerAssetIds = false)
+            : gateway(MakeConfig()), m_registerAssetIds(registerAssetIds)
         {
             EXPECT_TRUE(registry.Initialize(&gateway.GetStatusTable(),
                                             &retirement));
@@ -324,7 +362,8 @@ namespace
                 handle, queued, uploading, RenderStatusWriter::Render));
             EXPECT_TRUE(registry.BeginPending(handle,
                                               kind,
-                                              dependencies));
+                                              dependencies,
+                                              m_registerAssetIds ? asset : AssetId{}));
             if (ready)
             {
                 EXPECT_TRUE(registry.Commit(handle));
@@ -380,7 +419,8 @@ namespace
             uploading.state = RenderResourcePublicState::Uploading;
             EXPECT_TRUE(gateway.GetStatusTable().CompareExchange(
                 handle, queued, uploading, RenderStatusWriter::Render));
-            EXPECT_TRUE(registry.BeginPending(handle, RenderResourceKind::Mesh, {}));
+            EXPECT_TRUE(registry.BeginPending(handle, RenderResourceKind::Mesh, {},
+                                              m_registerAssetIds ? asset : AssetId{}));
             EXPECT_TRUE(registry.SetPendingMeshMetadata(
                 handle, createInfo, submeshes));
             if (includeBoneIndexSemantic)
@@ -401,6 +441,20 @@ namespace
             EXPECT_TRUE(gateway.GetStatusTable().CompareExchange(
                 handle, uploading, gpuReady, RenderStatusWriter::Render));
             return handle;
+        }
+
+        void CompletePendingTexture(RenderResourceHandle handle, RHIFormat format)
+        {
+            ASSERT_TRUE(registry.SetPendingTexture(
+                handle, RHITextureRef(new IrradianceTestTexture(format)), 16 * 5 * 8));
+            ASSERT_TRUE(registry.Commit(handle));
+            const PackedRenderResourceStatus uploading{
+                handle.generation, RenderResourcePublicState::Uploading,
+                RenderResourceFailureCode::None};
+            PackedRenderResourceStatus ready = uploading;
+            ready.state = RenderResourcePublicState::GPUReady;
+            ASSERT_TRUE(gateway.GetStatusTable().CompareExchange(
+                handle, uploading, ready, RenderStatusWriter::Render));
         }
 
         void CompletePendingMesh(
@@ -473,6 +527,9 @@ namespace
         RenderResourceGateway gateway;
         RenderRetirementQueue retirement;
         RenderResourceRegistry registry;
+
+    private:
+        bool m_registerAssetIds = false;
     };
 
     ParticleRenderSnapshotItem MakeParticleFeature()
@@ -750,6 +807,830 @@ TEST(RenderSceneValidation, AppliesTransactionallyAndOwnsPacketValues)
     EXPECT_EQ(scene.GetFeatures().particles.items[0].systemName,
               "packet-owned-feature");
     EXPECT_EQ(scene.GetAcceptedHeader().sequence, 10U);
+}
+
+TEST(RenderSceneValidation, VisibleSortMatchesOriginalIndexOrderWithTiesAndDuplicates)
+{
+    RenderScene scene;
+    std::mt19937 random(0x5A17U);
+    std::vector<uint32> indices;
+    constexpr uint32 objectCount = 4096;
+    for (uint32 i = 0; i < objectCount; ++i)
+    {
+        RenderObject object;
+        object.entityId = i + 1;
+        // Exercise exact ties, equal distances from opposite positions,
+        // high sort-key bits and fractional centers in the same input.
+        const auto coordinate = [&]()
+        {
+            return static_cast<float32>(random() % 65536U) / 123.0f - 256.0f;
+        };
+        const Vec3 center = i < 512 ? Vec3(i % 2 ? -3.0f : 3.0f, 4.0f, 0.0f)
+                                   : Vec3{coordinate(), coordinate(), coordinate()};
+        object.bounds = AABB(center - Vec3(0.1f), center + Vec3(0.1f));
+        object.sortKey = i < 512 ? 0 : (static_cast<uint64>(random() % 8U) << 40U);
+        scene.AddObject(object);
+        indices.push_back(i);
+        if (i % 11 == 0)
+            indices.push_back(i);
+    }
+    std::shuffle(indices.begin(), indices.end(), random);
+    const auto compare = [&](const std::vector<uint32>& input, const Vec3& eye)
+    {
+        auto expected = input;
+        auto actual = input;
+        std::sort(expected.begin(), expected.end(), [&](uint32 lhs, uint32 rhs)
+        {
+            const auto& left = scene.GetObject(lhs);
+            const auto& right = scene.GetObject(rhs);
+            if (left.sortKey != right.sortKey)
+                return left.sortKey < right.sortKey;
+            const Vec3 a = left.bounds.GetCenter() - eye;
+            const Vec3 b = right.bounds.GetCenter() - eye;
+            return dot(a, a) < dot(b, b);
+        });
+        scene.SortVisibleObjects(actual, eye);
+        EXPECT_EQ(actual, expected);
+    };
+    compare(indices, Vec3(0.0f));
+    compare(indices, Vec3(0.125f, -19.37f, 83.25f));
+    indices.resize(1024);
+    compare(indices, Vec3(1.0f));
+    indices.resize(1023);
+    compare(indices, Vec3(1.0f));
+    indices.resize(17);
+    compare(indices, Vec3(-1.0f));
+}
+
+TEST(RenderSceneValidation, DrawObjectTableSharesOnlyFrozenDataAndIsolatesEscapedReferences)
+{
+    RenderScene scene;
+    RenderObject first;
+    first.entityId = 11;
+    first.meshBatches.emplace_back().primitiveData = 77;
+    scene.AddObject(first);
+    RenderPassRecordContext context;
+    context.renderScene = &scene;
+    RenderPassRecordResults results;
+    const auto graph = MakeRenderPassFrameSnapshot(context, results);
+    ASSERT_NE(graph, nullptr);
+    ASSERT_EQ(graph->scene.GetObjectCount(), 1u);
+    EXPECT_EQ(graph->scene.FindObject(11), scene.FindObject(11));
+    EXPECT_EQ(graph->scene.GetObjects().data(), scene.GetObjects().data());
+    EXPECT_EQ(graph->scene.GetDrawCount(), 1u);
+    EXPECT_FALSE(graph->scene.HasAcceptedFrame());
+
+    // An ordinary scene copy is still an independent editable value.
+    RenderScene copied = scene;
+    EXPECT_NE(copied.FindObject(11), scene.FindObject(11));
+    copied.GetMutableObject(0).meshBatches.clear();
+    EXPECT_EQ(graph->scene.GetObject(0).meshBatches.size(), 1u);
+    auto other = scene.CaptureDrawObjects();
+    auto second = first;
+    second.entityId = 12;
+    other.AddObject(second);
+    EXPECT_NE(other.FindObject(11), scene.FindObject(11));
+    EXPECT_EQ(other.GetObjectCount(), 2u);
+    EXPECT_EQ(other.GetDrawCount(), 2u);
+    EXPECT_EQ(scene.FindObject(12), nullptr);
+
+    auto& escaped = scene.GetMutableObject(0);
+    EXPECT_NE(&escaped, graph->scene.FindObject(11));
+    escaped.entityId = 22;
+    escaped.meshBatches.emplace_back().primitiveData = 99;
+    const auto frozen = scene.CaptureDrawObjects();
+    escaped.entityId = 33;
+    escaped.meshBatches.clear();
+    EXPECT_EQ(frozen.FindObject(11), nullptr);
+    ASSERT_NE(frozen.FindObject(22), nullptr);
+    ASSERT_EQ(frozen.GetDrawCount(), 2u);
+    ASSERT_EQ(frozen.GetObject(0).meshBatches.size(), 2u);
+    EXPECT_EQ(frozen.GetObject(0).meshBatches[1].primitiveData, 99u);
+    const auto afterEdit = scene.CaptureDrawObjects();
+    EXPECT_NE(afterEdit.FindObject(33), nullptr);
+    EXPECT_EQ(afterEdit.GetDrawCount(), 0u);
+    scene.Clear();
+    EXPECT_EQ(scene.GetObjectCount(), 0u);
+    EXPECT_EQ(graph->scene.GetObject(0).entityId, 11u);
+    EXPECT_EQ(graph->scene.GetObject(0).meshBatches[0].primitiveData, 77u);
+    RenderScene moved = std::move(other);
+    EXPECT_EQ(moved.GetDrawCount(), 2u);
+    EXPECT_EQ(other.GetObjectCount(), 0u);
+    other.Clear();
+    other.AddObject(first);
+    EXPECT_EQ(other.GetObjectCount(), 1u);
+}
+
+TEST(RenderSceneValidation, RasterProjectionsKeepAssetOrderAcrossReversedMaterialAdmission)
+{
+    for (const bool reverse : {false, true})
+    {
+        SCOPED_TRACE(reverse);
+        RegistryFixture resources(/*registerAssetIds=*/true);
+        // Swap the assets assigned to the first two slots on the second run.
+        const auto first = resources.Add({reverse ? 302U : 301U}, RenderResourceKind::Material, true);
+        const auto second = resources.Add({reverse ? 301U : 302U}, RenderResourceKind::Material, true);
+        const auto low = reverse ? second : first;
+        const auto high = reverse ? first : second;
+        ASSERT_EQ(resources.registry.GetExactAssetId(low).value, 301U);
+        ASSERT_NE(low.slot, high.slot);
+        MeshUploadCreateInfo info;
+        info.indexCount = 15;
+        const auto mesh = resources.AddMeshWithMetadata(
+            {305}, info, {{0, 3, 0, MeshUploadPrimitiveTopology::Triangles},
+                          {3, 3, 0, MeshUploadPrimitiveTopology::Triangles},
+                          {6, 3, 0, MeshUploadPrimitiveTopology::Triangles},
+                          {9, 3, 0, MeshUploadPrimitiveTopology::Triangles},
+                          {12, 3, 0, MeshUploadPrimitiveTopology::Triangles}});
+        auto nearObject = MakePrimitive(mesh, high);
+        nearObject.submeshes = {
+            {0, high, RenderMaterialMode::Opaque},
+            {1, low, RenderMaterialMode::Opaque},
+            {2, high, RenderMaterialMode::Masked},
+            {3, low, RenderMaterialMode::Masked},
+            {4, low, RenderMaterialMode::Transparent}};
+        auto farObject = nearObject;
+        farObject.objectId = 43;
+        farObject.source.entitySlot = 43;
+        farObject.worldTransform[3].z = -0.25f;
+        farObject.previousWorldTransform = farObject.worldTransform;
+        auto frame = MakeFrame(1, 1, 1, false, {farObject, nearObject});
+        ASSERT_NE(frame.frame, nullptr);
+        RenderScene scene;
+        ASSERT_TRUE(scene.ApplyFrameV5(*frame.frame, frame.database, resources.registry).IsApplied());
+        SceneDrawPreparationInput input{scene};
+        input.resources = &resources.registry;
+        const auto prepared = SceneDrawPreparation{}.Prepare(input);
+        ASSERT_EQ(prepared->drawPlanBuildCode, RenderDrawPlanBuildCode::Built);
+        EXPECT_TRUE(prepared->drawPlan.IsValid());
+        EXPECT_EQ(prepared->drawPlan.frameSequence, 1U);
+        const auto check = [&](const std::vector<RenderDrawItem>& items, uint32 base)
+        {
+            ASSERT_EQ(items.size(), 4U);
+            for (uint32 i = 0; i < 4; ++i)
+            {
+                const auto& item = items[i];
+                EXPECT_EQ(item.material, i < 2 ? low : high);
+                EXPECT_EQ(item.submeshIndex, base + (i < 2 ? 1U : 0U));
+                EXPECT_EQ(item.packet.objectId, 42U + i % 2U);
+                EXPECT_EQ(item.sortKey, BuildOpaqueDrawSortKey(item));
+                ASSERT_LT(item.classificationIndex, prepared->classification.entries.size());
+                EXPECT_EQ(item.packet,
+                          prepared->classification.entries[item.classificationIndex].draw.packet);
+            }
+        };
+        check(prepared->opaqueDrawItems, 0);
+        check(prepared->coarseOpaqueDrawItems, 0);
+        check(prepared->maskedDrawItems, 2);
+        check(prepared->coarseMaskedDrawItems, 2);
+        ASSERT_EQ(prepared->transparentDrawItems.size(), 2U);
+        EXPECT_EQ(prepared->transparentDrawItems.front().packet.objectId, 43U);
+        EXPECT_EQ(prepared->transparentDrawListDiagnostics.orderHash,
+                  BuildTransparentDrawOrderHash(prepared->transparentDrawItems));
+        for (const auto* stream : {&prepared->GetMeshPassPreparation().depth,
+                                   &prepared->GetMeshPassPreparation().opaque})
+        {
+            ASSERT_EQ(stream->packets.size(), 8U);
+            EXPECT_TRUE(stream->stats.HasCompleteRelevantOutcome());
+            EXPECT_TRUE(stream->stats.HasExactlyOneReasonPerRejectedPacket());
+            for (uint32 i = 0; i < 8; ++i)
+            {
+                const auto& source = i < 4 ? prepared->coarseOpaqueDrawItems
+                                           : prepared->coarseMaskedDrawItems;
+                ASSERT_LT(i % 4U, source.size());
+                EXPECT_EQ(stream->packets[i].sourceOrdinal, i);
+                EXPECT_EQ(stream->packets[i].classificationIndex,
+                          source[i % 4U].classificationIndex);
+            }
+        }
+    }
+}
+
+TEST(RenderSceneValidation, RasterOrderFallsBackForSyntheticAndStaleCoarseEntries)
+{
+    for (const bool registerAssetIds : {false, true})
+    {
+        SCOPED_TRACE(registerAssetIds);
+        RegistryFixture resources(registerAssetIds);
+        const auto mesh = resources.Add({401}, RenderResourceKind::Mesh, true);
+        const auto material = resources.Add({402}, RenderResourceKind::Material, true);
+        PreparedSceneDraws state;
+        state.classification.entries.resize(3);
+        for (uint32 i = 0; i < 3; ++i)
+        {
+            RenderDrawItem item;
+            item.classificationIndex = i;
+            item.mesh = mesh;
+            item.material = material;
+            item.packet.objectId = 3U - i;
+            state.coarseOpaqueDrawItems.push_back(item);
+        }
+        // A culled row with a stale generation must keep both lists in their
+        // original order, even when the two visible entries are fully resolved.
+        state.opaqueDrawItems = {state.coarseOpaqueDrawItems[0], state.coarseOpaqueDrawItems[1]};
+        if (registerAssetIds)
+        {
+            ++state.coarseOpaqueDrawItems.back().material.generation;
+        }
+        Detail::OrderAssetBackedRasterDraws(state, &resources.registry);
+        EXPECT_EQ(state.opaqueDrawItems.front().packet.objectId, 3U);
+        EXPECT_EQ(state.coarseOpaqueDrawItems.front().packet.objectId, 3U);
+        EXPECT_EQ(state.coarseOpaqueDrawItems.back().packet.objectId, 1U);
+        if (registerAssetIds)
+        {
+            EXPECT_EQ(state.coarseOpaqueDrawItems.back().material.generation, material.generation + 1U);
+            state.coarseOpaqueDrawItems.back().material = material;
+            Detail::OrderAssetBackedRasterDraws(state, nullptr);
+            EXPECT_EQ(state.opaqueDrawItems.front().packet.objectId, 3U);
+            Detail::OrderAssetBackedRasterDraws(state, &resources.registry);
+            EXPECT_EQ(state.opaqueDrawItems.front().packet.objectId, 2U);
+            EXPECT_EQ(state.coarseOpaqueDrawItems.front().packet.objectId, 1U);
+        }
+    }
+}
+
+TEST(RenderSceneValidation, MaterialReceiptValidatesDuplicatesAndOwnsOnlyTheWinningTextures)
+{
+    RenderPassRecordResults results;
+    MaterialParameterTableBindingEvidence row;
+    row.material = {11, 1};
+    row.contentRevision = 3;
+    row.descriptorContentKey = 12;
+    row.descriptorRevision = 7;
+    row.textureEntries.push_back({MaterialUploadTextureSlot::BaseColor, {52, 2}, 4});
+    ASSERT_TRUE(results.RecordSuccessfulMaterialBinding(row));
+    const auto& stored = results.successfulMaterialBindings;
+    ASSERT_EQ(1u, stored.size());
+    ASSERT_EQ(1u, stored[0].textureEntries.size());
+    row.textureEntries[0].contentRevision = 0;
+    EXPECT_FALSE(results.RecordSuccessfulMaterialBinding(row));
+    EXPECT_EQ(4u, stored[0].textureEntries[0].contentRevision);
+    row.textureEntries[0].contentRevision = 5;
+    ASSERT_TRUE(results.RecordSuccessfulMaterialBinding(row));
+    EXPECT_EQ(4u, stored[0].textureEntries[0].contentRevision);
+    ++row.descriptorContentKey;
+    ASSERT_TRUE(results.RecordSuccessfulMaterialBinding(row));
+    EXPECT_EQ(5u, stored[0].textureEntries[0].contentRevision);
+
+    auto earlier = stored.front();
+    --earlier.descriptorRevision;
+    earlier.textureEntries[0].contentRevision = 6;
+    ASSERT_TRUE(results.RecordSuccessfulMaterialBindingReceipt(earlier));
+    EXPECT_EQ(5u, stored[0].textureEntries[0].contentRevision);
+    ++row.material.generation;
+    row.textureEntries.clear();
+    ASSERT_TRUE(results.RecordSuccessfulMaterialBinding(row));
+    ASSERT_EQ(2u, stored.size());
+    EXPECT_EQ(5u, stored[0].textureEntries[0].contentRevision);
+    EXPECT_TRUE(stored[1].textureEntries.empty());
+}
+
+TEST(RenderSceneValidation, StaticPreparationRequiresTheSameViewAndReissuesTheExactFrame)
+{
+    RegistryFixture resources;
+    MeshUploadCreateInfo info;
+    info.indexCount = 3;
+    const auto mesh = resources.AddMeshWithMetadata(
+        {8117}, info, {{0, 3, 0, MeshUploadPrimitiveTopology::Triangles}});
+    RenderSceneMutationAccumulator reset;
+    reset.Begin(0, true);
+    ASSERT_TRUE(reset.UpsertPrimitive(MakePrimitive(mesh, {}, {0, 0, -3}), true));
+    RenderSceneDatabase database;
+    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
+    RenderScene scene;
+    SceneDrawPreparation owner;
+    SceneDrawPreparationInput input{scene};
+    input.resources = &resources.registry;
+    const auto tick = [&](uint64 sequence, bool present = true)
+    {
+        static_cast<void>(owner.BeginNextFrame());
+        EXPECT_TRUE(ApplyPersistentStaticFrame(scene, database, resources.registry, sequence).IsApplied());
+        auto prepared = owner.Prepare(input);
+        if (present)
+        {
+            scene.MarkAcceptedFrameRendered();
+            EXPECT_TRUE(scene.CommitPendingPresentedSceneReceipt(sequence));
+        }
+        return prepared;
+    };
+
+    EXPECT_FALSE(tick(1)->reusedStaticPreparation);
+    const auto original = tick(2);
+    ASSERT_EQ(original->drawPlanBuildCode, RenderDrawPlanBuildCode::Built);
+    const auto reused = tick(3);
+    ASSERT_TRUE(reused->reusedStaticPreparation);
+    EXPECT_NE(original.get(), reused.get());
+    EXPECT_EQ(&original->GetMeshPassPreparation(), &reused->GetMeshPassPreparation());
+    EXPECT_EQ(original->drawPlan.frameSequence, 2u);
+    EXPECT_EQ(reused->drawPlan.frameSequence, 3u);
+    EXPECT_NE(original->drawPlan.semanticHash, reused->drawPlan.semanticHash);
+    EXPECT_TRUE(original->drawPlan.IsValid());
+    EXPECT_TRUE(reused->drawPlan.IsValid());
+    const auto reference = SceneDrawPreparation{}.Prepare(input);
+    EXPECT_FALSE(reference->drawPlan.passWitness.Matches(reference->drawPlan.passes));
+    ASSERT_TRUE(reused->drawPlan.passWitness.Matches(reused->drawPlan.passes));
+    EXPECT_TRUE(reused->drawPlan.passWitness.Matches(reference->drawPlan.passes));
+    EXPECT_EQ(reused->drawPlan.semanticHash, reference->drawPlan.semanticHash);
+    EXPECT_EQ(reused->visibleObjectIndices, reference->visibleObjectIndices);
+    // A retained graph must outlive future camera changes and owner resets.
+    RenderPassRecordContext context;
+    context.identity.frameSequence = 3;
+    context.preparedDraws = reused;
+    context.drawPlan = &reused->drawPlan;
+    context.meshPassPreparation = &reused->GetMeshPassPreparation();
+    context.view.meshPassPreparation = context.meshPassPreparation;
+    RenderPassRecordResults results;
+    const auto frozen = MakeRenderPassFrameSnapshot(context, results);
+    ASSERT_TRUE(frozen->drawPlan.passWitness.Matches(frozen->drawPlan.passes));
+    ASSERT_FALSE(frozen->drawPlan.passes[2].entries.empty());
+    EXPECT_NE(frozen->drawPlan.passes[2].entries.data(), reused->drawPlan.passes[2].entries.data());
+    auto edited = frozen->drawPlan;
+    auto& shadow = edited.passes[2];
+    ASSERT_EQ(shadow.pass, RenderPassKind::Shadow);
+    ASSERT_EQ(std::bit_cast<uint32>(shadow.entries.front().viewDepth), 0u);
+    shadow.entries.front().viewDepth = std::bit_cast<float32>(0x80000000u);
+    EXPECT_FALSE(edited.passWitness.Matches(edited.passes));
+    EXPECT_FALSE(edited.IsValid());
+    shadow.entries.front().viewDepth = 0.0f;
+    ASSERT_TRUE(edited.IsValid());
+    ++shadow.entries.front().packet.arguments.instanceCount;
+    EXPECT_FALSE(edited.IsValid());
+    --shadow.entries.front().packet.arguments.instanceCount;
+    shadow.stats.materialIdentityHash ^= 1;
+    EXPECT_FALSE(edited.IsValid());
+    shadow.stats.materialIdentityHash ^= 1;
+    shadow.structurallyValid = false;
+    EXPECT_FALSE(edited.IsValid());
+    shadow.structurallyValid = true;
+    ++edited.frameSequence;
+    EXPECT_TRUE(edited.passWitness.Matches(edited.passes));
+    EXPECT_FALSE(edited.IsValid());
+    EXPECT_TRUE(frozen->drawPlan.IsValid());
+    EXPECT_EQ(&frozen->GetMeshPassPreparation(), &reused->GetMeshPassPreparation());
+    EXPECT_EQ(frozen->view.meshPassPreparation, &frozen->GetMeshPassPreparation());
+    ASSERT_FALSE(frozen->GetMeshPassPreparation().opaque.packets.empty());
+    const auto* packets = frozen->GetMeshPassPreparation().opaque.packets.data();
+
+    // A borrowed stream cannot acquire the renderer's lifetime merely by
+    // attaching an unrelated owner, even when packet values are identical.
+    auto borrowed = reused->GetMeshPassPreparation();
+    context.view.meshPassPreparation = &borrowed;
+    const auto mismatched = MakeRenderPassFrameSnapshot(context, results);
+    EXPECT_NE(&mismatched->GetMeshPassPreparation(), &reused->GetMeshPassPreparation());
+    context.meshPassPreparation = &borrowed;
+    const auto copied = MakeRenderPassFrameSnapshot(context, results);
+    EXPECT_NE(&copied->GetMeshPassPreparation(), &borrowed);
+    EXPECT_NE(copied->GetMeshPassPreparation().opaque.packets.data(), packets);
+    borrowed.Clear();
+    EXPECT_EQ(copied->GetMeshPassPreparation().opaque.packets.size(),
+              reused->GetMeshPassPreparation().opaque.packets.size());
+
+    input.cameraForward.x = .1f;
+    input.cameraPosition.z = 1.0f;
+    const auto moved = tick(4);
+    EXPECT_FALSE(moved->reusedStaticPreparation);
+    auto different = moved->drawPlan;
+    different.passWitness = reused->drawPlan.passWitness;
+    EXPECT_FALSE(different.passWitness.Matches(different.passes));
+    EXPECT_TRUE(different.IsValid());
+    EXPECT_NE(&moved->GetMeshPassPreparation(), &frozen->GetMeshPassPreparation());
+    input.natureAttributeFlags = ViewData::RVX_LANDSCAPE_ATTRIBUTES;
+    EXPECT_FALSE(tick(5, false)->reusedStaticPreparation);
+    EXPECT_FALSE(tick(6)->reusedStaticPreparation);
+    EXPECT_TRUE(tick(7)->reusedStaticPreparation);
+    static_cast<void>(owner.Clear());
+    EXPECT_FALSE(tick(8)->reusedStaticPreparation);
+    EXPECT_FALSE(tick(10)->reusedStaticPreparation);
+    EXPECT_EQ(frozen->GetMeshPassPreparation().opaque.packets.data(), packets);
+    EXPECT_EQ(frozen->view.meshPassPreparation, &frozen->GetMeshPassPreparation());
+    EXPECT_EQ(frozen->drawPlan.frameSequence, 3u);
+
+    // The graph can release its original recording while compatibility
+    // consumers still hold copies. Only the packet block stays shared.
+    RenderPassFrameSnapshot assigned;
+    {
+        const auto source = MakeRenderPassFrameSnapshot(context, results);
+        assigned = *source;
+        EXPECT_FALSE(assigned.drawPlanValidation.IsFrozen(assigned.drawPlan));
+    }
+    RenderPassFrameSnapshot movedCopy(std::move(assigned));
+    RenderPassFrameSnapshot finalCopy;
+    finalCopy = std::move(movedCopy);
+    RenderPassFrameSnapshot constructed(finalCopy);
+    for (const auto* copy : {&constructed, &finalCopy})
+    {
+        EXPECT_EQ(copy->view.renderFrameExecutionPlan, &copy->executionPlan);
+        EXPECT_EQ(copy->view.renderDrawPlan, &copy->drawPlan);
+        EXPECT_EQ(copy->view.renderVisibility, &copy->visibility);
+        EXPECT_EQ(copy->view.meshPassPreparation, &copy->GetMeshPassPreparation());
+        EXPECT_EQ(copy->view.instanceBatchPlans, &copy->instanceBatchPlans);
+        EXPECT_EQ(copy->view.renderFrameExecutionReport, &results.executionReport);
+        EXPECT_FALSE(copy->drawPlanValidation.IsFrozen(copy->drawPlan));
+    }
+    constructed.view.renderDrawPlan = &original->drawPlan;
+    constructed.view.meshPassPreparation = &borrowed;
+    finalCopy = constructed;
+    EXPECT_EQ(finalCopy.view.renderDrawPlan, nullptr);
+    EXPECT_EQ(finalCopy.view.meshPassPreparation, nullptr);
+}
+
+TEST(RenderSceneValidation, MovingCameraMatchesColdVisibilityDepthOrderAndDrawIdentity)
+{
+    RegistryFixture resources(true);
+    const auto material = resources.Add({8811}, RenderResourceKind::Material, true);
+    MeshUploadCreateInfo info;
+    info.indexCount = 9;
+    const auto mesh = resources.AddMeshWithMetadata(
+        {8812}, info, {{0, 3, 0, MeshUploadPrimitiveTopology::Triangles},
+                       {3, 3, 0, MeshUploadPrimitiveTopology::Triangles},
+                       {6, 3, 0, MeshUploadPrimitiveTopology::Triangles}});
+    auto a = MakePrimitive(mesh, material);
+    a.submeshes = {{0, material, RenderMaterialMode::Opaque},
+                   {1, material, RenderMaterialMode::Masked},
+                   {2, material, RenderMaterialMode::Transparent}};
+    auto b = a;
+    b.objectId = b.source.entitySlot = 43;
+    b.material = resources.Add({8813}, RenderResourceKind::Material, true);
+    for (auto& submesh : b.submeshes)
+        submesh.material = b.material;
+    b.worldTransform[3].x = 0.5f;
+    b.boundsMin.x += 0.5f;
+    b.boundsMax.x += 0.5f;
+    b.worldTransform[3].z = -0.25f;
+    b.previousWorldTransform = b.worldTransform;
+    RenderSceneMutationAccumulator reset;
+    reset.Begin(0, true);
+    ASSERT_TRUE(reset.UpsertPrimitive(a, true));
+    ASSERT_TRUE(reset.UpsertPrimitive(b, true));
+    RenderSceneDatabase database;
+    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
+    RenderScene scene;
+    SceneDrawPreparation owner;
+    SceneDrawPreparationInput input{scene};
+    input.resources = &resources.registry;
+    const auto step = [&](uint64 sequence, float32 x, float32 forward)
+    {
+        static_cast<void>(owner.BeginNextFrame());
+        RenderFrameHeaderV5 header;
+        header.sequence = sequence;
+        header.worldRevision = header.temporalEpoch = header.requiredSceneRevision = 1;
+        RenderViewSnapshot view;
+        CompleteFrameIdentity(header, view, 1280, 720);
+        view.cameraPosition = {x, 0, 0};
+        view.cameraDirection = {0, 0, forward};
+        view.viewMatrix[3].x = -x;
+        view.viewProjectionMatrix = view.viewMatrix;
+        view.inverseViewProjectionMatrix[3].x = x;
+        RenderExtractionDiagnostics diagnostics;
+        diagnostics.complete = true;
+        diagnostics.code = RenderExtractionCode::Complete;
+        const auto frame = RenderFramePacketV5::Create(
+            header, view, RenderFrameSettings{}, RenderFrameCaptureRequest{}, diagnostics);
+        EXPECT_NE(frame, nullptr);
+        if (frame)
+            EXPECT_TRUE(scene.ApplyFrameV5(*frame, database, resources.registry).IsApplied());
+        input.cameraPosition = view.cameraPosition;
+        input.cameraForward = view.cameraDirection;
+        const auto prepared = owner.Prepare(input);
+        scene.MarkAcceptedFrameRendered();
+        EXPECT_TRUE(scene.CommitPendingPresentedSceneReceipt(sequence));
+        return prepared;
+    };
+    const auto compareCold = [&](const PreparedSceneDraws& actual)
+    {
+        const auto cold = SceneDrawPreparation{}.Prepare(input);
+        ASSERT_TRUE(cold->drawPlan.IsValid());
+        ASSERT_TRUE(actual.drawPlan.IsValid());
+        if (actual.reusedCameraIndependentPackets)
+            EXPECT_TRUE(actual.drawPlan.passWitness.Matches(cold->drawPlan.passes));
+        EXPECT_EQ(actual.drawPlan.semanticHash, cold->drawPlan.semanticHash);
+        for (size_t pass = 0; pass < actual.drawPlan.passes.size(); ++pass)
+        {
+            const auto& current = actual.drawPlan.passes[pass];
+            // Force the independent integrity check even if this view has a witness.
+            EXPECT_TRUE(current.IsValid());
+            EXPECT_EQ(current.entries, cold->drawPlan.passes[pass].entries);
+            EXPECT_EQ(current.stats, cold->drawPlan.passes[pass].stats);
+        }
+        EXPECT_EQ(actual.drawPlan.frameSequence, cold->drawPlan.frameSequence);
+        EXPECT_EQ(actual.classification.stats, cold->classification.stats);
+        EXPECT_EQ(actual.visibleObjectIndices, cold->visibleObjectIndices);
+        EXPECT_EQ(actual.visibility.cpuVisibleObjectMask, cold->visibility.cpuVisibleObjectMask);
+        EXPECT_EQ(actual.coarseCandidateObjectIndices, cold->coarseCandidateObjectIndices);
+        const auto& projected = actual.candidates.GetCandidates();
+        const auto& reference = cold->candidates.GetCandidates();
+        ASSERT_EQ(projected.size(), reference.size());
+        for (size_t i = 0; i < projected.size(); ++i)
+        {
+            const auto& x = projected[i];
+            const auto& y = reference[i];
+            EXPECT_EQ(x.candidateIndex, y.candidateIndex);
+            EXPECT_EQ(x.sourcePacketIndex, y.sourcePacketIndex);
+            EXPECT_EQ(x.sourceOrdinal, y.sourceOrdinal);
+            EXPECT_EQ(x.objectIndex, y.objectIndex);
+            EXPECT_EQ(x.pass, y.pass);
+            EXPECT_EQ(x.objectVisible, y.objectVisible);
+            EXPECT_EQ(x.drawable, y.drawable);
+            EXPECT_EQ(x.layerMask, y.layerMask);
+            EXPECT_EQ(x.worldBounds.GetMin(), y.worldBounds.GetMin());
+            EXPECT_EQ(x.worldBounds.GetMax(), y.worldBounds.GetMax());
+        }
+        EXPECT_EQ(actual.transparentDrawListDiagnostics.orderHash,
+                  cold->transparentDrawListDiagnostics.orderHash);
+        const auto compareStream = [](const MeshPassPacketStream& live, const MeshPassPacketStream& fresh)
+        {
+            ASSERT_EQ(live.packets.size(), fresh.packets.size());
+            for (size_t i = 0; i < live.packets.size(); ++i)
+            {
+                EXPECT_EQ(live.packets[i].packet, fresh.packets[i].packet);
+                EXPECT_EQ(live.packets[i].classificationIndex, fresh.packets[i].classificationIndex);
+                EXPECT_EQ(live.packets[i].viewDepth, fresh.packets[i].viewDepth);
+            }
+            EXPECT_EQ(live.sortedGPUCandidatePacketIndices, fresh.sortedGPUCandidatePacketIndices);
+            ASSERT_EQ(live.sortedGPUCandidates.size(), fresh.sortedGPUCandidates.size());
+            for (size_t i = 0; i < live.sortedGPUCandidates.size(); ++i)
+                EXPECT_EQ(live.sortedGPUCandidates[i].viewDepth, fresh.sortedGPUCandidates[i].viewDepth);
+            ASSERT_EQ(live.groups.size(), fresh.groups.size());
+            for (size_t i = 0; i < live.groups.size(); ++i)
+            {
+                EXPECT_EQ(live.groups[i].key, fresh.groups[i].key);
+                EXPECT_EQ(live.groups[i].first, fresh.groups[i].first);
+                EXPECT_EQ(live.groups[i].count, fresh.groups[i].count);
+            }
+        };
+        const auto& live = actual.GetMeshPassPreparation();
+        const auto& fresh = cold->GetMeshPassPreparation();
+        compareStream(live.depth, fresh.depth);
+        compareStream(live.opaque, fresh.opaque);
+        compareStream(live.transparent, fresh.transparent);
+        compareStream(live.shadow, fresh.shadow);
+    };
+    static_cast<void>(step(1, 0, -1));
+    const auto original = step(2, 0, -1);
+    ASSERT_EQ(original->transparentDrawItems.size(), 2U);
+    EXPECT_EQ(original->transparentDrawItems.front().packet.objectId, 43U);
+    const auto originalHash = original->drawPlan.semanticHash;
+    const auto reversed = step(3, 0, 1);
+    ASSERT_TRUE(reversed->reusedCameraIndependentPackets);
+    EXPECT_FALSE(reversed->reusedStaticPreparation);
+    EXPECT_TRUE(reversed->drawPlan.passWitness.Matches(reversed->drawPlan.passes));
+    EXPECT_TRUE(owner.IsClassificationValid(reversed->classification));
+    auto altered = reversed->classification;
+    ASSERT_FALSE(altered.entries.empty());
+    ++altered.entries.front().draw.packet.arguments.indexCount;
+    EXPECT_FALSE(owner.IsClassificationValid(altered));
+    altered = reversed->classification;
+    ++altered.stats.materialBindingCount;
+    EXPECT_FALSE(owner.IsClassificationValid(altered));
+    altered = reversed->classification;
+    altered.structurallyValid = false;
+    EXPECT_FALSE(owner.IsClassificationValid(altered));
+    EXPECT_FALSE(reversed->drawPlan.passWitness.Matches(original->drawPlan.passes));
+    auto changedDepth = reversed->drawPlan;
+    ASSERT_FALSE(changedDepth.passes[0].entries.empty());
+    changedDepth.passes[0].entries.front().viewDepth += 1.0f;
+    EXPECT_FALSE(changedDepth.passWitness.Matches(changedDepth.passes));
+    EXPECT_FALSE(changedDepth.IsValid());
+    ASSERT_EQ(reversed->transparentDrawItems.size(), 2U);
+    EXPECT_EQ(reversed->transparentDrawItems.front().packet.objectId, 42U);
+    compareCold(*reversed);
+    const auto outside = step(4, 20, 1);
+    ASSERT_TRUE(outside->reusedCameraIndependentPackets);
+    EXPECT_TRUE(outside->visibleObjectIndices.empty());
+    EXPECT_TRUE(outside->transparentDrawItems.empty());
+    compareCold(*outside);
+    const auto returned = step(5, 0, -1);
+    EXPECT_TRUE(returned->reusedCameraIndependentPackets);
+    compareCold(*returned);
+    EXPECT_EQ(original->drawPlan.semanticHash, originalHash);
+    EXPECT_TRUE(original->drawPlan.IsValid());
+    EXPECT_EQ(original->transparentDrawItems.front().packet.objectId, 43U);
+
+    // Keep membership fixed through multiple depth/order changes before
+    // crossing the frustum again. Retained old snapshots must not change.
+    const auto moving = step(6, 0.05f, 1);
+    ASSERT_TRUE(moving->reusedCameraIndependentPackets);
+    compareCold(*moving);
+    const auto movingAgain = step(7, 0.10f, -1);
+    ASSERT_TRUE(movingAgain->reusedCameraIndependentPackets);
+    compareCold(*movingAgain);
+    EXPECT_TRUE(moving->drawPlan.IsValid());
+    EXPECT_TRUE(returned->drawPlan.IsValid());
+    EXPECT_TRUE(original->drawPlan.IsValid());
+
+    const auto partial = step(8, 2.25f, -1);
+    ASSERT_TRUE(partial->reusedCameraIndependentPackets);
+    ASSERT_EQ(partial->visibleObjectIndices.size(), 1U);
+    compareCold(*partial);
+    const auto replaced = step(9, -1.75f, -1);
+    ASSERT_TRUE(replaced->reusedCameraIndependentPackets);
+    ASSERT_EQ(replaced->visibleObjectIndices.size(), 1U);
+    EXPECT_NE(partial->visibleObjectIndices, replaced->visibleObjectIndices);
+    const auto* before = partial->drawPlan.FindPass(RenderPassKind::Opaque);
+    const auto* after = replaced->drawPlan.FindPass(RenderPassKind::Opaque);
+    ASSERT_NE(before, nullptr);
+    ASSERT_NE(after, nullptr);
+    EXPECT_EQ(before->stats.visiblePacketCount, after->stats.visiblePacketCount);
+    EXPECT_NE(before->stats.visibleIdentityHash, after->stats.visibleIdentityHash);
+    EXPECT_NE(before->stats.materialIdentityHash, after->stats.materialIdentityHash);
+    EXPECT_NE(before->stats.semanticGroupHash, after->stats.semanticGroupHash);
+    compareCold(*replaced);
+    EXPECT_TRUE(partial->drawPlan.passWitness.Matches(partial->drawPlan.passes));
+    EXPECT_FALSE(partial->drawPlan.passWitness.Matches(replaced->drawPlan.passes));
+    const auto both = step(10, 0, -1);
+    compareCold(*both);
+
+    input.occlusionRequested = true;
+    const auto settingsChanged = step(11, 0, 1);
+    EXPECT_FALSE(settingsChanged->reusedCameraIndependentPackets);
+    compareCold(*settingsChanged);
+    auto& exposed = scene.GetMutableObject(0);
+    exposed.visible = false;
+    const auto edited = step(12, 0, -1);
+    EXPECT_FALSE(edited->reusedCameraIndependentPackets);
+    compareCold(*edited);
+    exposed.visible = true;
+    const auto restored = step(13, 0, 1);
+    EXPECT_FALSE(restored->reusedCameraIndependentPackets);
+    compareCold(*restored);
+}
+
+TEST(RenderSceneValidation, ParallelCameraPlansMatchSerialRebuildAcrossDisocclusion)
+{
+    const auto compareStream = [](const MeshPassPacketStream& actual, const MeshPassPacketStream& cold)
+    {
+        const auto compareRows = [](const auto& a, const auto& b)
+        {
+            ASSERT_EQ(a.size(), b.size());
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                EXPECT_EQ(BuildRenderPreparedDrawPacketSignature(a[i]),
+                          BuildRenderPreparedDrawPacketSignature(b[i]));
+                EXPECT_EQ(std::bit_cast<uint32>(a[i].viewDepth), std::bit_cast<uint32>(b[i].viewDepth));
+                EXPECT_EQ(a[i].geometryAssetId, b[i].geometryAssetId);
+                EXPECT_EQ(a[i].materialAssetId, b[i].materialAssetId);
+            }
+        };
+        compareRows(actual.packets, cold.packets);
+        EXPECT_EQ(actual.sortedGPUCandidatePacketIndices, cold.sortedGPUCandidatePacketIndices);
+        compareRows(actual.sortedGPUCandidates, cold.sortedGPUCandidates);
+    };
+    RegistryFixture resources(true);
+    const auto firstMaterial = resources.Add({8911}, RenderResourceKind::Material, true);
+    const auto secondMaterial = resources.Add({8912}, RenderResourceKind::Material, true);
+    MeshUploadCreateInfo info;
+    info.indexCount = 3;
+    const auto mesh = resources.AddMeshWithMetadata(
+        {8913}, info, {{0, 3, 0, MeshUploadPrimitiveTopology::Triangles}});
+    RenderSceneMutationAccumulator reset;
+    reset.Begin(0, true);
+    constexpr uint32 count = 1152;
+    for (uint32 i = 0; i < count; ++i)
+    {
+        const auto material = i % 2 == 0 ? firstMaterial : secondMaterial;
+        auto primitive = MakePrimitive(mesh, material,
+            {i % 2 == 0 ? -0.5f : 0.5f, 0.0f, float32(i % 17) / 32.0f});
+        primitive.objectId = primitive.source.entitySlot = i + 1;
+        primitive.submeshes = {{0, material, RenderMaterialMode::Opaque}};
+        ASSERT_TRUE(reset.UpsertPrimitive(primitive, true));
+    }
+    RenderSceneDatabase database;
+    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
+    RenderScene scene;
+    SceneDrawPreparation owner;
+    SceneDrawPreparationInput input{scene};
+    input.resources = &resources.registry;
+    std::shared_ptr<const PreparedSceneDraws> retained;
+    uint64 retainedHash = 0;
+    uint64 sequence = 0;
+    for (float32 x : {0.0f, 0.1f, 0.2f, -1.75f, 1.75f, 0.0f})
+    {
+        static_cast<void>(owner.BeginNextFrame());
+        RenderFrameHeaderV5 header;
+        header.sequence = ++sequence;
+        header.worldRevision = header.temporalEpoch = header.requiredSceneRevision = 1;
+        RenderViewSnapshot view;
+        CompleteFrameIdentity(header, view, 2560, 1440);
+        view.cameraPosition = {x, 0.0f, 0.0f};
+        // Make consecutive frames differ in depth even before membership changes.
+        view.cameraDirection = {0.0f, 0.0f, sequence % 2 ? 1.0f : -1.0f};
+        view.viewMatrix[3].x = -x;
+        view.viewProjectionMatrix = view.viewMatrix;
+        view.inverseViewProjectionMatrix[3].x = x;
+        RenderExtractionDiagnostics diagnostics;
+        diagnostics.complete = true;
+        diagnostics.code = RenderExtractionCode::Complete;
+        const auto frame = RenderFramePacketV5::Create(
+            header, view, RenderFrameSettings{}, RenderFrameCaptureRequest{}, diagnostics);
+        ASSERT_NE(frame, nullptr);
+        ASSERT_TRUE(scene.ApplyFrameV5(*frame, database, resources.registry).IsApplied());
+        input.cameraPosition = view.cameraPosition;
+        input.cameraForward = view.cameraDirection;
+        const auto live = owner.Prepare(input);
+        ASSERT_TRUE(live->drawPlan.IsValid());
+        scene.MarkAcceptedFrameRendered();
+        ASSERT_TRUE(scene.CommitPendingPresentedSceneReceipt(sequence));
+        if (sequence < 3)
+            continue;
+
+        ASSERT_TRUE(live->reusedCameraIndependentPackets);
+        const auto& streams = live->GetMeshPassPreparation();
+        ASSERT_EQ(count, streams.opaque.packets.size());
+        ASSERT_EQ(count, streams.depth.packets.size());
+        ASSERT_EQ(count, streams.shadow.packets.size());
+        ASSERT_EQ(live->visibleObjectIndices.size(), std::abs(x) > 1.5f ? count / 2 : count);
+        const auto cold = SceneDrawPreparation{}.Prepare(input);
+        const auto& reference = cold->GetMeshPassPreparation();
+        compareStream(streams.depth, reference.depth);
+        compareStream(streams.opaque, reference.opaque);
+        compareStream(streams.shadow, reference.shadow);
+        const auto serial = BuildRenderViewDrawPlan(sequence, 0, cold->classification,
+                                                    cold->GetMeshPassPreparation(), cold->visibility);
+        ASSERT_TRUE(serial.IsSuccess());
+        EXPECT_EQ(live->drawPlan.semanticHash, serial.plan.semanticHash);
+        EXPECT_TRUE(live->drawPlan.passWitness.Matches(serial.plan.passes));
+        EXPECT_EQ(live->visibleObjectIndices, cold->visibleObjectIndices);
+        EXPECT_EQ(live->coarseCandidateObjectIndices, cold->coarseCandidateObjectIndices);
+        if (sequence == 4)
+        {
+            retained = live;
+            retainedHash = live->drawPlan.semanticHash;
+        }
+    }
+    ASSERT_NE(retained, nullptr);
+    EXPECT_TRUE(retained->drawPlan.IsValid());
+    EXPECT_EQ(retained->drawPlan.semanticHash, retainedHash);
+    EXPECT_EQ(retained->visibleObjectIndices.size(), count / 2);
+}
+
+TEST(RenderSceneValidation, FrozenPlanProofNeverTransfersToAnEditableCopy)
+{
+    RegistryFixture resources;
+    MeshUploadCreateInfo info;
+    info.indexCount = 3;
+    const auto mesh = resources.AddMeshWithMetadata(
+        {8117}, info, {{0, 3, 0, MeshUploadPrimitiveTopology::Triangles}});
+    RenderSceneMutationAccumulator reset;
+    reset.Begin(0, true);
+    ASSERT_TRUE(reset.UpsertPrimitive(MakePrimitive(mesh, {}, {0, 0, -3}), true));
+    RenderSceneDatabase database;
+    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
+    RenderScene scene;
+    ASSERT_TRUE(ApplyPersistentStaticFrame(scene, database, resources.registry, 1).IsApplied());
+    SceneDrawPreparationInput input{scene};
+    input.resources = &resources.registry;
+    auto prepared = SceneDrawPreparation{}.Prepare(input);
+    ASSERT_TRUE(prepared->drawPlan.IsValid());
+    RenderPassRecordContext context;
+    context.identity.frameSequence = 1;
+    context.drawPlan = &prepared->drawPlan;
+    RenderPassRecordResults results;
+    const auto original = MakeRenderPassFrameSnapshot(context, results);
+    RenderPassExecutionData execution;
+    execution.frameSnapshot = original;
+    EXPECT_TRUE(original->drawPlanValidation.IsFrozen(original->drawPlan));
+    EXPECT_EQ(execution.GetDrawPlan(), &original->drawPlan);
+
+    auto copy = std::make_shared<RenderPassFrameSnapshot>(*original);
+    execution.frameSnapshot = copy;
+    EXPECT_FALSE(copy->drawPlanValidation.IsFrozen(copy->drawPlan));
+    EXPECT_EQ(execution.GetDrawPlan(), &copy->drawPlan);
+    auto& pass = copy->drawPlan.passes.front();
+    ASSERT_FALSE(pass.entries.empty());
+    ++pass.entries.front().sourcePacketIndex;
+    copy->view.renderDrawPlan = &copy->drawPlan;
+    copy->drawPlanValidation = original->drawPlanValidation;
+    EXPECT_FALSE(copy->drawPlanValidation.IsFrozen(copy->drawPlan));
+    EXPECT_EQ(execution.GetDrawPlan(), nullptr);
+    context.drawPlan = &copy->drawPlan;
+    execution.frameSnapshot = MakeRenderPassFrameSnapshot(context, results);
+    EXPECT_EQ(execution.GetDrawPlan(), nullptr);
+    execution.frameSnapshot = original;
+    EXPECT_EQ(execution.GetDrawPlan(), &original->drawPlan);
+}
+
+TEST(RenderSceneValidation, StaticFramesKeepNaturePublicationAndAdvanceOnlyFrameIdentity)
+{
+    RegistryFixture resources;
+    RenderSceneMutationAccumulator reset;
+    reset.Begin(0, true);
+    VegetationRenderSnapshotItem vegetation;
+    vegetation.componentId = 53;
+    vegetation.header.source = {.sceneRuntimeId = 1, .entitySlot = 2, .entityGeneration = 1};
+    vegetation.header.captureSequence = 1;
+    vegetation.header.configurationRevision = 1;
+    ASSERT_TRUE(reset.UpsertVegetation(vegetation, true));
+    RenderSceneDatabase database;
+    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
+
+    RenderScene scene;
+    ASSERT_TRUE(ApplyPersistentStaticFrame(scene, database, resources.registry, 1).IsApplied());
+    scene.MarkAcceptedFrameRendered();
+    ASSERT_TRUE(ApplyPersistentStaticFrame(scene, database, resources.registry, 2).IsApplied());
+    ASSERT_EQ(scene.GetFeatures().vegetation.size(), 1U);
+    EXPECT_EQ(scene.GetFeatures().metadata.natureFrameSequence, 2U);
+    EXPECT_EQ(scene.GetFeatures().vegetation.front().header, vegetation.header);
+    EXPECT_EQ(scene.GetFeatures().metadata.sequence, 1U);
 }
 
 TEST(RenderSceneValidation,
@@ -1160,6 +2041,8 @@ TEST(RenderSceneValidation,
     EXPECT_EQ(scene.GetMutationTotals().rebuiltObjectCount, objectCount);
     EXPECT_EQ(scene.GetObjectCount(), objectCount);
     EXPECT_EQ(scene.GetDrawCount(), objectCount);
+    const auto firstDraw = scene.CaptureDrawObjects();
+    ASSERT_EQ(firstDraw.GetObject(0).previousWorldMatrixValid, 0u);
     scene.MarkAcceptedFrameRendered();
 
     // First reuse settles previous matrices once. The following reuse must be
@@ -1174,7 +2057,10 @@ TEST(RenderSceneValidation,
     EXPECT_EQ(scene.GetViewFamily().frame.sequence, 2U);
     EXPECT_EQ(scene.GetViewFamily().identity.frameSequence, 2U);
     EXPECT_EQ(scene.GetGPUSceneChangedObjectIds().size(), objectCount);
+    EXPECT_EQ(firstDraw.GetObject(0).previousWorldMatrixValid, 0u);
+    EXPECT_EQ(scene.GetObject(0).previousWorldMatrixValid, 1u);
     scene.MarkAcceptedFrameRendered();
+    const auto settledDraw = scene.CaptureDrawObjects();
 
     const RenderDrawPacketCacheStats beforeStatic =
         scene.GetDrawPacketCacheStats();
@@ -1184,6 +2070,7 @@ TEST(RenderSceneValidation,
         scene.ApplyFrameV5(*staticFrame, database, resources.registry);
     ASSERT_TRUE(reused.IsApplied());
     EXPECT_FALSE(reused.sceneMutated);
+    EXPECT_EQ(scene.GetObjects().data(), settledDraw.GetObjects().data());
     EXPECT_FALSE(scene.IsFullGPUSceneMutation());
     EXPECT_TRUE(scene.GetGPUSceneChangedObjectIds().empty());
     EXPECT_TRUE(scene.GetGPUSceneRemovedObjectIds().empty());
@@ -1223,6 +2110,9 @@ TEST(RenderSceneValidation,
     EXPECT_EQ(scene.GetGPUSceneChangedObjectIds(),
               std::vector<uint64>({26U}));
     ASSERT_NE(scene.FindObject(26), nullptr);
+    ASSERT_NE(settledDraw.FindObject(26), nullptr);
+    EXPECT_NE(scene.FindObject(26), settledDraw.FindObject(26));
+    EXPECT_FLOAT_EQ(settledDraw.FindObject(26)->worldMatrix[3].y, 0.0f);
     EXPECT_EQ(scene.FindObject(26)->objectRevision, 2U);
     EXPECT_EQ(Vec3(scene.FindObject(26)->worldMatrix[3]),
               (Vec3{25.0F, 4.0F, 0.0F}));
@@ -1236,6 +2126,73 @@ TEST(RenderSceneValidation,
                   RenderDrawPacketCacheInvalidationReason::ObjectRevisionChanged),
               beforeDirty.GetInvalidationCount(
                   RenderDrawPacketCacheInvalidationReason::ObjectRevisionChanged));
+    scene.MarkAcceptedFrameRendered();
+    // A transform update needs one unmodified frame to settle the previous
+    // position before the database can apply incremental swap removal.
+    const auto poseFrame = MakeFramePacketV5(5, 2, 7, 3);
+    ASSERT_NE(poseFrame, nullptr);
+    ASSERT_TRUE(scene.ApplyFrameV5(*poseFrame, database, resources.registry).IsApplied());
+    scene.MarkAcceptedFrameRendered();
+    const auto beforeRemoval = scene.CaptureDrawObjects();
+    const auto oldLastId = beforeRemoval.GetObject(objectCount - 1).entityId;
+    const auto removedId = beforeRemoval.GetObject(0).entityId;
+    RenderSceneMutationAccumulator remove;
+    remove.Begin(2);
+    ASSERT_TRUE(remove.RemovePrimitive(removedId));
+    ASSERT_TRUE(database.Apply(remove.Build(3)).IsApplied());
+    const auto removedFrame = MakeFramePacketV5(6, 3, 7, 3);
+    ASSERT_NE(removedFrame, nullptr);
+    ASSERT_TRUE(scene.ApplyFrameV5(*removedFrame, database, resources.registry).IsApplied());
+    ASSERT_EQ(scene.GetPendingPresentedSceneReceipt().realizationMode,
+              RenderSceneRealizationMode::Incremental);
+    ASSERT_EQ(scene.GetObjectCount(), objectCount - 1);
+    EXPECT_EQ(scene.FindObject(removedId), nullptr);
+    EXPECT_EQ(beforeRemoval.FindObject(removedId), &beforeRemoval.GetObject(0));
+    ASSERT_NE(scene.FindObject(oldLastId), nullptr);
+    ASSERT_EQ(scene.FindObject(oldLastId)->meshBatches.size(), 1u);
+    ASSERT_EQ(beforeRemoval.FindObject(oldLastId)->meshBatches.size(), 1u);
+    EXPECT_EQ(scene.FindObject(oldLastId)->meshBatches[0].primitiveData, 0u);
+    EXPECT_EQ(beforeRemoval.FindObject(oldLastId)->meshBatches[0].primitiveData, objectCount - 1);
+    EXPECT_EQ(beforeRemoval.GetDrawCount(), objectCount);
+}
+
+TEST(RenderSceneValidation,
+     SubmittedRasterWorkCannotOverwriteThePreviousPresentWatermark)
+{
+    RegistryFixture resources;
+    RenderGraph graph;
+    SceneRenderer renderer;
+    V5FrameInput first = MakeFrame(101, 1, 1, false, {});
+    ASSERT_NE(first.frame, nullptr);
+    ASSERT_TRUE(renderer.ApplyFrameV5(*first.frame, first.database, resources.registry).IsApplied());
+    renderer.MarkAcceptedFramePresented();
+    const auto prior = renderer.GetFrameDiagnostics().mutationEvidence;
+    ASSERT_TRUE(prior.completion.available);
+    ASSERT_EQ(101u, prior.completion.completedFrameSequence);
+    const auto next = MakeFramePacketV5(102, 1, 1, 1, false);
+    ASSERT_NE(next, nullptr);
+    ASSERT_TRUE(renderer.ApplyFrameV5(*next, first.database, resources.registry).IsApplied());
+    SceneRendererTestAccess::PublishSubmittedRasterWork(renderer, graph, 102u);
+    ASSERT_EQ(renderer.GetFrameDiagnostics().gpuDrivenCullingStats.directRasterInstanceUploadBytes, 96u);
+    const auto checkWatermark = [&]
+    {
+        ASSERT_TRUE(renderer.GetToolDiagnosticsSnapshot().frameDiagnosticsAvailable);
+        for (const auto* frame : {&renderer.GetFrameDiagnostics(),
+                                  &renderer.GetToolDiagnosticsSnapshot().frame})
+        {
+            const auto& evidence = frame->mutationEvidence;
+            EXPECT_EQ(evidence.completion.completedFrameSequence, 101u);
+            EXPECT_EQ(evidence.completion.completedPresentationCount, prior.completion.completedPresentationCount);
+            EXPECT_EQ(evidence.completion.evidenceEpoch, prior.completion.evidenceEpoch);
+            EXPECT_EQ(evidence.completion.saturated, prior.completion.saturated);
+            EXPECT_EQ(evidence.directRasterOwnerCount, prior.directRasterOwnerCount);
+            EXPECT_EQ(evidence.directRaster.instanceUploadBytes, prior.directRaster.instanceUploadBytes);
+            EXPECT_EQ(evidence.presentedScene.completedPresentedFrameSequence, 101u);
+        }
+    };
+    checkWatermark();
+    renderer.DiscardUnpresentedFrame();
+    checkWatermark();
 }
 
 TEST(RenderSceneValidation,
@@ -1506,7 +2463,7 @@ TEST(RenderSceneValidation,
 }
 
 TEST(RenderSceneValidation,
-     ObjectMotionHistoryAdvancesOnlyForSuccessfullyPresentedFrame)
+     UnpresentedFrameKeepsLastPresentedHistoryAndEvidenceUntilRecovery)
 {
     RegistryFixture resources;
     MeshUploadCreateInfo createInfo;
@@ -1531,6 +2488,10 @@ TEST(RenderSceneValidation,
         SceneRendererTestAccess::FindObjectMotionHistory(renderer, 42);
     ASSERT_NE(firstPresented, nullptr);
     EXPECT_FLOAT_EQ((*firstPresented)[3].x, 1.0F);
+    ASSERT_EQ(renderer.GetLastPresentedFrameSequence(), 601U);
+    ASSERT_EQ(renderer.GetFrameDiagnostics().mutationEvidence.presentedScene
+                  .completedPresentedFrameSequence,
+              601U);
 
     V5FrameInput abandoned = MakeFrame(
         602,
@@ -1541,6 +2502,11 @@ TEST(RenderSceneValidation,
     ASSERT_NE(abandoned.frame, nullptr);
     ASSERT_TRUE(renderer.ApplyFrameV5(
         *abandoned.frame, abandoned.database, resources.registry).IsApplied());
+    renderer.DiscardUnpresentedFrame();
+    EXPECT_EQ(renderer.GetLastPresentedFrameSequence(), 601U);
+    EXPECT_EQ(renderer.GetFrameDiagnostics().mutationEvidence.presentedScene
+                  .completedPresentedFrameSequence,
+              601U);
     const Mat4* afterAbandonedApply =
         SceneRendererTestAccess::FindObjectMotionHistory(renderer, 42);
     ASSERT_NE(afterAbandonedApply, nullptr);
@@ -1553,8 +2519,10 @@ TEST(RenderSceneValidation,
         false,
         {MakePrimitive(mesh, {}, {3.0F, 0.0F, 0.0F})});
     ASSERT_NE(retry.frame, nullptr);
-    ASSERT_TRUE(renderer.ApplyFrameV5(
-        *retry.frame, retry.database, resources.registry).IsApplied());
+    const RenderFrameApplyResult recovery = renderer.ApplyFrameV5(
+        *retry.frame, retry.database, resources.registry);
+    ASSERT_TRUE(recovery.IsApplied());
+    EXPECT_TRUE(recovery.temporalHistoryReset);
     const Mat4* beforeRetryPresent =
         SceneRendererTestAccess::FindObjectMotionHistory(renderer, 42);
     ASSERT_NE(beforeRetryPresent, nullptr);
@@ -1565,6 +2533,10 @@ TEST(RenderSceneValidation,
         SceneRendererTestAccess::FindObjectMotionHistory(renderer, 42);
     ASSERT_NE(retryPresented, nullptr);
     EXPECT_FLOAT_EQ((*retryPresented)[3].x, 3.0F);
+    EXPECT_EQ(renderer.GetLastPresentedFrameSequence(), 603U);
+    EXPECT_EQ(renderer.GetFrameDiagnostics().mutationEvidence.presentedScene
+                  .completedPresentedFrameSequence,
+              603U);
 }
 
 TEST(RenderSceneValidation,
@@ -1605,6 +2577,7 @@ TEST(RenderSceneValidation,
         renderer.ApplyFrameV5(*rejected.frame, rejected.database, resources.registry)
             .IsApplied());
     renderer.MarkAcceptedFramePresented(false);
+    EXPECT_EQ(renderer.GetLastPresentedFrameSequence(), 702U);
     const Mat4* afterRejected =
         SceneRendererTestAccess::FindObjectMotionHistory(renderer, 42);
     ASSERT_NE(afterRejected, nullptr);
@@ -1684,7 +2657,12 @@ TEST(RenderSceneValidation,
     EXPECT_EQ(retry.previousSkinningPalette.poseSequence, 1U);
     EXPECT_FLOAT_EQ(retry.previousSkinningMatrices[0][3].x, 1.0f);
 
+    const auto recording = scene.CaptureDrawObjects();
+    EXPECT_EQ(recording.GetObjects().data(), scene.GetObjects().data());
     scene.MarkAcceptedFrameRendered();
+    EXPECT_NE(recording.GetObjects().data(), scene.GetObjects().data());
+    EXPECT_EQ(recording.GetObject(0).previousSkinningPalette.poseSequence, 1U);
+    EXPECT_FLOAT_EQ(recording.GetObject(0).previousSkinningMatrices[0][3].x, 1.0f);
     const RenderObject& settledAfterPresent = scene.GetObject(0);
     ASSERT_TRUE(settledAfterPresent.HasValidPreviousSkinningPalette());
     EXPECT_EQ(settledAfterPresent.previousSkinningPalette.poseSequence, 4U);
@@ -2574,6 +3552,74 @@ TEST(RenderSceneValidation, UsesReadyFallbackForPendingRequiredMesh)
     EXPECT_TRUE(scene.GetObject(0).drawable);
 }
 
+TEST(RenderSceneValidation, LocalIrradianceTracksUploadGenerationAndIncrementalRetirement)
+{
+    RegistryFixture resources;
+    RenderEnvironmentSnapshot environment;
+    environment.irradianceTexture = resources.Add({401}, RenderResourceKind::Texture, true);
+    environment.prefilteredTexture = resources.Add({402}, RenderResourceKind::Texture, true);
+    environment.brdfLutTexture = resources.Add({403}, RenderResourceKind::Texture, true);
+    const auto local = resources.Add({404}, RenderResourceKind::Texture, false);
+    const auto wrong = resources.Add({405}, RenderResourceKind::Texture, false);
+    resources.CompletePendingTexture(wrong, RHIFormat::RGBA8_UNORM);
+    environment.localIrradianceTexture = local;
+    RenderSceneDatabase database;
+    RenderScene scene;
+    const auto publish = [&]()
+    {
+        RenderSceneMutationAccumulator changes;
+        const uint64 revision = database.GetRevision();
+        changes.Begin(revision, revision == 0);
+        changes.UpsertEnvironment(environment);
+        return database.Apply(changes.Build(revision + 1)).IsApplied();
+    };
+    const auto apply = [&](uint64 sequence)
+    {
+        const auto frame = MakeFramePacketV5(sequence, database.GetRevision());
+        const bool applied = frame &&
+            scene.ApplyFrameV5(*frame, database, resources.registry).IsApplied();
+        if (applied)
+            scene.MarkAcceptedFrameRendered();
+        return applied;
+    };
+
+    ASSERT_TRUE(publish());
+    ASSERT_TRUE(apply(1));
+    EXPECT_FALSE(scene.GetEnvironment().localIrradianceTexture.IsValid());
+    EXPECT_TRUE(scene.GetReferencedResources().empty());
+    resources.CompletePendingTexture(local, RHIFormat::RGBA16_FLOAT);
+    ASSERT_TRUE(apply(2));
+    EXPECT_EQ(scene.GetEnvironment().localIrradianceTexture, local);
+    EXPECT_EQ(scene.GetReferencedResources().size(), 4U);
+    const uint64 fullRebuilds = scene.GetRetainedStats().fullRebuildCount;
+    environment.localIrradianceTexture = {};
+    ASSERT_TRUE(publish());
+    ASSERT_TRUE(apply(3));
+    EXPECT_EQ(scene.GetRetainedStats().fullRebuildCount, fullRebuilds);
+    EXPECT_EQ(scene.GetReferencedResources().size(), 3U);
+    EXPECT_EQ(scene.GetEnvironment().irradianceTexture, environment.irradianceTexture);
+
+    environment.localIrradianceTexture = local;
+    ++environment.localIrradianceTexture.generation;
+    ASSERT_TRUE(publish());
+    ASSERT_TRUE(apply(4));
+    EXPECT_TRUE(scene.GetReferencedResources().empty());
+    environment.localIrradianceTexture = wrong;
+    ASSERT_TRUE(publish());
+    ASSERT_TRUE(apply(5));
+    EXPECT_FALSE(scene.GetEnvironment().localIrradianceTexture.IsValid());
+    environment.localIrradianceTexture = local;
+    ASSERT_TRUE(publish());
+    ASSERT_TRUE(apply(6));
+    EXPECT_EQ(scene.GetEnvironment().localIrradianceTexture, local);
+    EXPECT_EQ(scene.GetReferencedResources().size(), 4U);
+    environment.localIrradianceTexture.generation = 0;
+    EXPECT_FALSE(publish());
+    environment.localIrradianceTexture = local;
+    environment.brdfLutTexture = {};
+    EXPECT_FALSE(publish());
+}
+
 TEST(RenderSceneValidation,
      StaticDatabasePromotesFallbackWhenWatchedResourceBecomesReady)
 {
@@ -3132,14 +4178,15 @@ TEST(RenderSceneValidation, StampsExactResourceClosureTransactionally)
     ASSERT_TRUE(InsertGPUCompletionPoint(
         completion,
         GPUCompletionPoint{GPUQueueDomain::Graphics, 17}));
-    const std::vector<RenderResourceHandle> roots{material};
+    // A root can also occur as a dependency and be repeated in either role.
+    const std::vector<RenderResourceHandle> roots{material, texture, material, {}, texture};
     ASSERT_TRUE(resources.registry.MergeLastUseClosure(roots, completion));
     EXPECT_EQ(resources.registry.GetLastUse(material).count, 1U);
     EXPECT_EQ(resources.registry.GetLastUse(material).points[0].value, 17U);
     EXPECT_EQ(resources.registry.GetLastUse(texture).points[0].value, 17U);
 
     const std::vector<RenderResourceHandle> staleRoots{
-        RenderResourceHandle{material.slot, material.generation + 1}};
+        material, texture, RenderResourceHandle{material.slot, material.generation + 1}};
     GPUCompletionToken later;
     ASSERT_TRUE(InsertGPUCompletionPoint(
         later,

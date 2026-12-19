@@ -1,9 +1,11 @@
 #include "Render/Submission/RasterInstanceStream.h"
+#include "Diagnostics/RenderMutationCounter.h"
 #include "Render/Passes/DirectDrawPacketBatch.h"
 #include "Render/Renderer/RenderScene.h"
 #include "Resources/RenderResourceRegistry.h"
 #include "Render/Submission/RenderInstanceBatchPlan.h"
 #include "Render/Visibility/RenderVisibility.h"
+#include "Submission/ResidentShadowStream.h"
 
 #include <algorithm>
 #include <cstring>
@@ -57,18 +59,6 @@ namespace
         HashRasterTranscriptValue(hash, domain);
         HashRasterTranscriptValue(hash, value);
         return hash;
-    }
-
-    void SaturatingAdd(uint64& total, uint64 value, bool& saturated) noexcept
-    {
-        const uint64 maximum = std::numeric_limits<uint64>::max();
-        if (saturated || value > maximum - total)
-        {
-            total = maximum;
-            saturated = true;
-            return;
-        }
-        total += value;
     }
 
     [[nodiscard]] bool IsValidRasterInstanceStreamKey(
@@ -1494,31 +1484,150 @@ namespace
                                       std::move(candidateBindings));
     if (cache != nullptr)
     {
-        SaturatingAdd(cache->mutationTotals.instancePatchedRowCount,
+        AccumulateRenderCounter(cache->mutationTotals.instancePatchedRowCount,
                       instancePatchedRowCount,
                       cache->mutationTotalsSaturated);
-        SaturatingAdd(cache->mutationTotals.indexPatchedRowCount,
+        AccumulateRenderCounter(cache->mutationTotals.indexPatchedRowCount,
                       indexPatchedRowCount,
                       cache->mutationTotalsSaturated);
-        SaturatingAdd(cache->mutationTotals.instanceUploadBytes,
+        AccumulateRenderCounter(cache->mutationTotals.instanceUploadBytes,
                       instanceUploadBytes,
                       cache->mutationTotalsSaturated);
-        SaturatingAdd(cache->mutationTotals.indexUploadBytes,
+        AccumulateRenderCounter(cache->mutationTotals.indexUploadBytes,
                       indexUploadBytes,
                       cache->mutationTotalsSaturated);
         if (needsNewGeneration)
         {
-            SaturatingAdd(cache->mutationTotals.instanceFullMaterializationCount,
+            AccumulateRenderCounter(cache->mutationTotals.instanceFullMaterializationCount,
                           1,
                           cache->mutationTotalsSaturated);
-            SaturatingAdd(cache->mutationTotals.indexFullMaterializationCount,
+            AccumulateRenderCounter(cache->mutationTotals.indexFullMaterializationCount,
                           1,
                           cache->mutationTotalsSaturated);
         }
     }
     return true;
 }
+
+// The cold builder and the shadow residency check must produce the same
+// complete GPU row, including invalid-bound defaults and unused ABI fields.
+[[nodiscard]] bool BuildRasterInstanceRow(
+    const RenderInstanceBatch& batch,
+    const RenderDrawPacket& packet,
+    const RenderScene& scene,
+    GPUInstanceData& instance,
+    RasterInstanceStreamKey& key)
+{
+    if (packet.primitiveData == RVX_INVALID_PRIMITIVE_DATA_INDEX ||
+        packet.primitiveData >= scene.GetObjectCount())
+        return false;
+    const RenderObject& object = scene.GetObject(packet.primitiveData);
+    if (packet.objectId == 0 || object.entityId != packet.objectId ||
+        object.mesh != packet.geometryKey.mesh)
+        return false;
+
+    instance.worldMatrix = object.worldMatrix;
+    instance.normalMatrix = object.normalMatrix;
+    const RenderVisibilityGPUInput visibility =
+        MakeRenderVisibilityGPUInput(object.bounds);
+    const Vec3 center = visibility.forceVisible == 0
+        ? object.bounds.GetCenter() : Vec3(0.0f);
+    const float radius = visibility.forceVisible == 0
+        ? length(object.bounds.GetExtent()) : 0.0f;
+    instance.boundingSphere = Vec4(center, radius);
+    instance.aabbMin = visibility.aabbMin;
+    instance.aabbMax = visibility.aabbMax;
+    instance.meshId = packet.geometryKey.mesh.slot;
+    instance.materialId = batch.key.usesMaterialParameterTable
+        ? packet.materialKey.material.slot
+        : RVX_INVALID_INDEX;
+    instance.indexCount = packet.arguments.indexCount;
+    instance.firstIndex = packet.arguments.firstIndex;
+    instance.vertexOffset = packet.arguments.vertexOffset;
+    // Direct raster resolves source order through the persistent index
+    // stream. Keep GPU-culling-only packet indices invalid so a
+    // draw-order change cannot dirty an otherwise static instance row.
+    instance.forceVisible = visibility.forceVisible;
+    key = {packet.objectId, packet.submeshIndex};
+    return true;
+}
 } // namespace
+
+bool TryReuseResidentShadowStream(
+    IRHIDevice& device,
+    const RenderInstanceBatchPlan& plan,
+    const DirectDrawPacketBatch& directBatch,
+    const RenderScene& scene,
+    const RasterInstanceStreamCache& cache,
+    RasterInstanceStream& outStream)
+{
+    const uint32 slot = device.GetCurrentFrameIndex() % RVX_MAX_FRAME_COUNT;
+    const auto& resident = cache.frameSlots[slot];
+    if (!resident.IsValid() || !plan.IsComplete() ||
+        plan.pass != RenderPassKind::Shadow || directBatch.pass != plan.pass ||
+        plan.executedPacketCount != directBatch.packets.size() ||
+        plan.instancedBatchCount != resident.residentBatches.size())
+    {
+        return false;
+    }
+
+    // Walk the canonical input order without staging instance, key, batch or
+    // semantic arrays. Singletons are still recorded by the direct draw path.
+    size_t batchIndex = 0;
+    uint32 next = 0;
+    for (const auto& input : plan.batches)
+    {
+        if (!input.instanced)
+            continue;
+        if (batchIndex >= resident.residentBatches.size())
+            return false;
+        const auto& batch = resident.residentBatches[batchIndex++];
+        if (input.key.pass != RenderPassKind::Shadow || input.key != batch.key ||
+            input.firstInstance != next || batch.indexSegmentBase != next ||
+            input.members.size() < 2 || input.members.size() != batch.activeCount ||
+            batch.activeCount > resident.instanceCount - next)
+        {
+            return false;
+        }
+        for (uint32 j = 0; j < batch.activeCount; ++j, ++next)
+        {
+            const auto& member = input.members[j];
+            const uint32 row = resident.residentDrawOrder[next];
+            if (row >= resident.instanceCapacity || member.directPacketIndex >= directBatch.packets.size())
+                return false;
+            const auto& draw = directBatch.packets[member.directPacketIndex];
+            GPUInstanceData instance{};
+            RasterInstanceStreamKey key;
+            if (member.packetId != draw.packetId ||
+                draw.packet.geometryKey != input.key.geometry ||
+                (!input.key.usesMaterialParameterTable && draw.packet.materialKey != input.key.material) ||
+                !BuildRasterInstanceRow(input, draw.packet, scene, instance, key) ||
+                batch.activeKeys[j] != key || resident.residentKeys[row] != key ||
+                resident.residentRasterSemanticIdentities[row] != 0 ||
+                !IsSameInstanceData(resident.residentInstances[row], instance))
+            {
+                return false;
+            }
+        }
+    }
+    if (next != resident.instanceCount || batchIndex != resident.residentBatches.size())
+        return false;
+
+    std::vector<RasterInstanceStreamBatchBinding> bindings;
+    try
+    {
+        bindings.reserve(resident.residentBatches.size());
+        for (const auto& batch : resident.residentBatches)
+            bindings.push_back({batch.key, batch.indexSegmentBase, batch.activeCount});
+    }
+    catch (...)
+    {
+        return false;
+    }
+    PublishActiveRasterInstanceStream(outStream, cache.frameSlots, slot,
+        0, 0, 0, 0, false, false, {}, {}, std::move(bindings));
+    return true;
+}
 
 bool CreateRasterInstanceStream(IRHIDevice& device,
                                 std::span<const GPUInstanceData> instances,
@@ -1650,63 +1759,21 @@ bool BuildRasterInstanceData(
         const uint32 inputFirstInstance = static_cast<uint32>(outInstances.size());
         for (const RenderInstanceBatchMember& member : batch.members)
         {
-            if (member.directPacketIndex >= directBatch.packets.size())
-            {
-                outInstances.clear();
-                outSemanticIdentities.clear();
-                outKeys.clear();
-                outBatches.clear();
-                return false;
-            }
-            const DirectDrawPacket& draw =
-                directBatch.packets[member.directPacketIndex];
-            const RenderDrawPacket& packet = draw.packet;
-            if (packet.primitiveData == RVX_INVALID_PRIMITIVE_DATA_INDEX ||
-                packet.primitiveData >= scene.GetObjectCount())
-            {
-                outInstances.clear();
-                outSemanticIdentities.clear();
-                outKeys.clear();
-                outBatches.clear();
-                return false;
-            }
-            const RenderObject& object = scene.GetObject(packet.primitiveData);
-            if (packet.objectId == 0 || object.entityId != packet.objectId ||
-                object.mesh != packet.geometryKey.mesh)
-            {
-                outInstances.clear();
-                outSemanticIdentities.clear();
-                outKeys.clear();
-                outBatches.clear();
-                return false;
-            }
-
             GPUInstanceData instance{};
-            instance.worldMatrix = object.worldMatrix;
-            instance.normalMatrix = object.normalMatrix;
-            const RenderVisibilityGPUInput visibility =
-                MakeRenderVisibilityGPUInput(object.bounds);
-            const Vec3 center = visibility.forceVisible == 0
-                ? object.bounds.GetCenter() : Vec3(0.0f);
-            const float radius = visibility.forceVisible == 0
-                ? length(object.bounds.GetExtent()) : 0.0f;
-            instance.boundingSphere = Vec4(center, radius);
-            instance.aabbMin = visibility.aabbMin;
-            instance.aabbMax = visibility.aabbMax;
-            instance.meshId = packet.geometryKey.mesh.slot;
-            instance.materialId = batch.key.usesMaterialParameterTable
-                ? packet.materialKey.material.slot
-                : RVX_INVALID_INDEX;
-            instance.indexCount = packet.arguments.indexCount;
-            instance.firstIndex = packet.arguments.firstIndex;
-            instance.vertexOffset = packet.arguments.vertexOffset;
-            // Direct raster resolves source order through the persistent index
-            // stream. Keep GPU-culling-only packet indices invalid so a
-            // draw-order change cannot dirty an otherwise static instance row.
-            instance.forceVisible = visibility.forceVisible;
+            RasterInstanceStreamKey key;
+            if (member.directPacketIndex >= directBatch.packets.size() ||
+                !BuildRasterInstanceRow(batch, directBatch.packets[member.directPacketIndex].packet,
+                                        scene, instance, key))
+            {
+                outInstances.clear();
+                outSemanticIdentities.clear();
+                outKeys.clear();
+                outBatches.clear();
+                return false;
+            }
             outInstances.push_back(instance);
             outSemanticIdentities.push_back(0);
-            outKeys.push_back({packet.objectId, packet.submeshIndex});
+            outKeys.push_back(key);
         }
         outBatches.push_back({batch.key,
                               inputFirstInstance,

@@ -13,6 +13,18 @@
 
 namespace RVX
 {
+    /** @brief Per-World built-in processors selected at creation. */
+    struct WorldFeatureConfig
+    {
+        bool physics = true;
+        bool animation = true;
+        bool particles = true;
+        bool water = true;
+        bool terrain = true;
+
+        [[nodiscard]] bool operator==(const WorldFeatureConfig&) const = default;
+    };
+
     /**
      * @brief Immutable creation contract for one ECS World.
      *
@@ -23,6 +35,7 @@ namespace RVX
     {
         std::string name = "World";
         Physics::PhysicsWorldConfig physics{};
+        WorldFeatureConfig features{};
     };
 
     /**

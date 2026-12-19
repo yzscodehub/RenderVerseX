@@ -221,6 +221,11 @@ RenderResourcePublicState RenderRuntimeTestHarness::GetResourceState(
                : RenderResourcePublicState::Released;
 }
 
+bool RenderRuntimeTestHarness::RequestRelease(RenderResourceHandle handle)
+{
+    return m_gateway && m_gateway->RequestRelease(handle).code == RenderReleaseCode::Accepted;
+}
+
 bool RenderRuntimeTestHarness::IsGPUReady(uint64 resourceId) const
 {
     return GetResourceState(resourceId) == RenderResourcePublicState::GPUReady;

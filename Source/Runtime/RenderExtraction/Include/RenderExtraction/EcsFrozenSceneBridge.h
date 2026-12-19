@@ -143,6 +143,7 @@ namespace RVX
         float32 blur = 0.0f;
         float32 scatteringIntensity = 1.0f;
         bool contributesToLighting = true;
+        AssetId localIrradianceAssetId{};
     };
 
     /**
@@ -210,6 +211,42 @@ namespace RVX
     };
 
     /** @brief Full owned output of one non-incremental frozen ECS extraction. */
+    /** @brief Landscape value with a stable ECS-derived RenderScene identity. */
+    struct EcsFrozenSceneLandscapeValue
+    {
+        uint64 id = 0;
+        /** @brief Outer ECS provenance mirrored by state.header.source. */
+        RenderSceneObjectSourceIdentity source;
+        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
+        uint64 payloadRevision = 0;
+        LandscapeRenderSnapshotItem state;
+    };
+
+    /** @brief Full owned output of one non-incremental frozen ECS extraction. */
+    /** @brief Vegetation value with a stable ECS-derived RenderScene identity. */
+    struct EcsFrozenSceneVegetationValue
+    {
+        uint64 id = 0;
+        /** @brief Outer ECS provenance mirrored by state.header.source. */
+        RenderSceneObjectSourceIdentity source;
+        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
+        uint64 payloadRevision = 0;
+        VegetationRenderSnapshotItem state;
+    };
+
+    /** @brief Full owned output of one non-incremental frozen ECS extraction. */
+    /** @brief River value with a stable ECS-derived RenderScene identity. */
+    struct EcsFrozenSceneRiverValue
+    {
+        uint64 id = 0;
+        /** @brief Outer ECS provenance mirrored by state.header.source. */
+        RenderSceneObjectSourceIdentity source;
+        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
+        uint64 payloadRevision = 0;
+        RiverRenderSnapshotItem state;
+    };
+
+    /** @brief Full owned output of one non-incremental frozen ECS extraction. */
     struct EcsFrozenSceneBridgeOutput
     {
         RenderProxySnapshot renderProxies;
@@ -222,6 +259,9 @@ namespace RVX
         std::vector<EcsFrozenSceneParticleValue> particles;
         std::vector<EcsFrozenSceneWaterValue> water;
         std::vector<EcsFrozenSceneTerrainValue> terrain;
+        std::vector<EcsFrozenSceneLandscapeValue> landscape;
+        std::vector<EcsFrozenSceneVegetationValue> vegetation;
+        std::vector<EcsFrozenSceneRiverValue> rivers;
         std::optional<uint64> selectedCameraId;
         ECS::SceneRuntimeId sceneRuntimeId;
         uint64 snapshotRevision = 0;
@@ -242,6 +282,9 @@ namespace RVX
         uint32 particleCount = 0;
         uint32 waterCount = 0;
         uint32 terrainCount = 0;
+        uint32 landscapeCount = 0;
+        uint32 vegetationCount = 0;
+        uint32 riversCount = 0;
     };
 
     /** @brief Test seam for collision verification; production uses DeriveRenderId. */

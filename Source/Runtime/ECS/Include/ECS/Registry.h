@@ -7,6 +7,7 @@
 #include "ECS/FragmentPool.h"
 #include "ECS/StructuralJournal.h"
 
+#include <limits>
 #include <memory>
 #include <thread>
 #include <typeindex>
@@ -236,6 +237,27 @@ namespace RVX::ECS
             AssertOwnerThread();
             const FragmentPool<T>* pool = TryGetPool<T>();
             return pool != nullptr ? pool->GetEntityWriteVersion(entity) : 0;
+        }
+
+        /**
+         * @brief Returns the sole row written after previous, or Invalid for
+         * no writes or an inconclusive history. Includes disabled rows.
+         * Callers must first verify unchanged registry identity and structural
+         * journal sequence since sampling GetFragmentWriteVersion<T>().
+         */
+        template<Fragment T>
+        [[nodiscard]] EntityHandle GetSingleFragmentWriterSince(uint64 previous) const
+        {
+            AssertOwnerThread();
+            const auto* pool = TryGetPool<T>();
+            if (!pool || pool->m_writeVersion <= previous ||
+                pool->m_writeVersion == std::numeric_limits<uint64>::max() ||
+                pool->m_lastDifferentWriterVersion > previous ||
+                pool->GetEntityWriteVersion(pool->m_lastWriter) != pool->m_writeVersion)
+            {
+                return EntityHandle::Invalid();
+            }
+            return pool->m_lastWriter;
         }
 
         template<typename T>

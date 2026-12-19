@@ -601,6 +601,15 @@ namespace RVX::SceneECS
         std::optional<ECS::ProcessorExecutionFailure> processorFailure;
     };
 
+    /** @brief Cumulative hits at owner-thread Scene phase boundaries. */
+    struct SceneStaticPhaseReuseCounters
+    {
+        uint64 simulationTransformResolves = 0;
+        uint64 previousSimulationTransformCopies = 0;
+        uint64 renderTransformSynchronizations = 0;
+        uint64 spatialSynchronizations = 0;
+    };
+
     /** @brief Point-in-time runtime counters and version diagnostics. */
     struct SceneEcsDiagnosticsSnapshot
     {
@@ -624,6 +633,7 @@ namespace RVX::SceneECS
         uint32 queuedCommandBufferCount = 0;
         uint64 appliedCommandBufferCount = 0;
         uint64 rejectedCommandBufferCount = 0;
+        SceneStaticPhaseReuseCounters staticPhaseReuse;
     };
 
     /** @brief Terminal outcome of one owner-thread skinned-mesh pose-owner rebind. */
@@ -787,6 +797,8 @@ namespace RVX::SceneECS
          */
         [[nodiscard]] bool RemoveProcessorRegistrationScope(
             ProcessorRegistrationScope& scope);
+        /** @brief Check owner affinity and whether processor callbacks are inactive. */
+        [[nodiscard]] bool IsProcessorRegistrationSafe() const;
         /**
          * @brief Register value-only render extraction work after Freeze.
          *
@@ -833,6 +845,20 @@ namespace RVX::SceneECS
             ECS::EntityHandle entity,
             TerrainRenderSnapshotItem state,
             uint64 payloadRevision = 0);
+        /** @brief Check whether a live Nature source can start its publication. */
+        [[nodiscard]] bool CanAttachNatureFeaturePublisher(SceneEntityRef source) const;
+        [[nodiscard]] bool PublishLandscapeFeatureSnapshot(
+            ECS::EntityHandle entity,
+            LandscapeRenderSnapshotItem state,
+            uint64 payloadRevision = 0);
+        [[nodiscard]] bool PublishVegetationFeatureSnapshot(
+            ECS::EntityHandle entity,
+            VegetationRenderSnapshotItem state,
+            uint64 payloadRevision = 0);
+        [[nodiscard]] bool PublishRiverFeatureSnapshot(
+            ECS::EntityHandle entity,
+            RiverRenderSnapshotItem state,
+            uint64 payloadRevision = 0);
         /** @brief Remove every feature value for an exact entity during cleanup. */
         [[nodiscard]] bool RemoveFeatureSnapshots(ECS::EntityHandle entity);
         /** @brief Remove only the particle value for an exact entity during cleanup. */
@@ -841,6 +867,7 @@ namespace RVX::SceneECS
         [[nodiscard]] bool RemoveWaterFeatureSnapshot(ECS::EntityHandle entity);
         /** @brief Remove only the terrain value for an exact entity during cleanup. */
         [[nodiscard]] bool RemoveTerrainFeatureSnapshot(ECS::EntityHandle entity);
+        [[nodiscard]] bool RemoveNatureFeatureSnapshots(ECS::EntityHandle entity);
         [[nodiscard]] SceneFeatureSnapshotStoreCounts GetFeatureSnapshotCounts() const
         {
             return m_featureSnapshotStore.GetCounts();
@@ -1108,6 +1135,8 @@ namespace RVX::SceneECS
         SceneSkinningSnapshotStore m_skinningSnapshotStore;
         std::shared_ptr<const FrozenSceneSnapshot> m_latestFrozenSnapshot;
         std::optional<ECS::ProcessorPhase> m_executingProcessorPhase;
+        bool m_tickInProgress = false;
+        bool m_previousOwnerTickSucceeded = false;
         uint64 m_frameSequence = 0;
         uint64 m_fixedStepSequence = 0;
         std::vector<ECS::EntityHandle> m_pendingDestroyEntities;

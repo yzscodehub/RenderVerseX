@@ -1,5 +1,19 @@
 # Qualification-only opt-ins are deliberately absent from normal developer
 # presets. Their guards fail closed when a required primary backend is absent.
+if(WIN32 AND RVX_ENABLE_DX12 AND TARGET RVX_ShaderCompiler)
+    # Buildable in developer configurations, but never selected by a generic
+    # raster/native lane that may intentionally use a software adapter.
+    rvx_add_gtest(
+        NAME RayTracedDiffuseGIValidationDX12
+        LANE qualification
+        SOURCES RayTracedDiffuseGIValidation/main.cpp
+        LIBS RVX::Core RVX::RHI_BackendFactory RVX::ShaderCompiler ${RVX_ALL_BACKENDS}
+        INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+        DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        TAGS backend.dx12 trait.gpu subsystem.render suite.rtgi-transport
+        TIMEOUT 60
+    )
+endif()
 option(RVX_ENABLE_P0_QUALIFICATION_MATRIX
     "Register the strict DX12/Vulkan P0 sample qualification matrix" OFF)
 if(RVX_ENABLE_P0_QUALIFICATION_MATRIX)
@@ -2747,28 +2761,8 @@ endif()
     )
 endfunction()
 
-function(rvx_add_renderverse_gfx25_native_candidates)
-    if(NOT TARGET RenderVerseSamplesCooked OR NOT TARGET RVXCook)
-        message(FATAL_ERROR
-            "GFX25 candidates require RenderVerseSamplesCooked and RVXCook")
-    endif()
-    if(WIN32)
-        set(_rvx_backend_name DX12)
-        set(_rvx_backend_lower dx12)
-        set(_rvx_platform_tag platform.windows)
-    elseif(APPLE)
-        set(_rvx_backend_name Metal)
-        set(_rvx_backend_lower metal)
-        set(_rvx_platform_tag platform.macos)
-    elseif(UNIX)
-        set(_rvx_backend_name Vulkan)
-        set(_rvx_backend_lower vulkan)
-        set(_rvx_platform_tag platform.linux)
-    else()
-        message(FATAL_ERROR
-            "GFX25 candidates support only Windows, Linux, and macOS")
-    endif()
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+function(rvx_add_gfx25_candidate_cooked_shaders _rvx_backend_name)
+    string(TOLOWER "${_rvx_backend_name}" _rvx_backend_lower)
     set(_rvx_shader_root
         "${CMAKE_CURRENT_BINARY_DIR}/Fixtures/Gfx25CandidateShaders/${_rvx_backend_name}")
     set(_rvx_shader_stamp
@@ -2797,6 +2791,34 @@ function(rvx_add_renderverse_gfx25_native_candidates)
             TARGET ${_rvx_shader_target}
             MODULE Tests)
     endif()
+endfunction()
+
+function(rvx_add_renderverse_gfx25_native_candidates)
+    if(NOT TARGET RenderVerseSamplesCooked OR NOT TARGET RVXCook)
+        message(FATAL_ERROR
+            "GFX25 candidates require RenderVerseSamplesCooked and RVXCook")
+    endif()
+    if(WIN32)
+        set(_rvx_backend_name DX12)
+        set(_rvx_backend_lower dx12)
+        set(_rvx_platform_tag platform.windows)
+    elseif(APPLE)
+        set(_rvx_backend_name Metal)
+        set(_rvx_backend_lower metal)
+        set(_rvx_platform_tag platform.macos)
+    elseif(UNIX)
+        set(_rvx_backend_name Vulkan)
+        set(_rvx_backend_lower vulkan)
+        set(_rvx_platform_tag platform.linux)
+    else()
+        message(FATAL_ERROR
+            "GFX25 candidates support only Windows, Linux, and macOS")
+    endif()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    rvx_add_gfx25_candidate_cooked_shaders("${_rvx_backend_name}")
+    set(_rvx_shader_root
+        "${CMAKE_CURRENT_BINARY_DIR}/Fixtures/Gfx25CandidateShaders/${_rvx_backend_name}")
+    set(_rvx_shader_target "RVXGfx25CandidateCookedShaders${_rvx_backend_name}")
 
     foreach(_rvx_sample_id IN ITEMS model-viewer pbr-materials)
         if(_rvx_sample_id STREQUAL "model-viewer")
@@ -5460,6 +5482,16 @@ if(RVX_ENABLE_GFX24_RASTER_CORRECTNESS)
     # plus its non-GPU series validator. The generated suite target is
     # RVXValidationSuiteGfx24RasterCorrectness.
     rvx_add_renderverse_gfx24_raster_correctness()
+endif()
+# The local showcase tools need both cooked targets on Windows. Creating
+# these opt-in build targets does not register new qualification cases.
+if(WIN32 AND TARGET RenderVerseSamplesCooked AND TARGET RVXCook)
+    if(RVX_ENABLE_DX12)
+        rvx_add_gfx25_candidate_cooked_shaders(DX12)
+    endif()
+    if(RVX_ENABLE_VULKAN)
+        rvx_add_gfx25_candidate_cooked_shaders(Vulkan)
+    endif()
 endif()
 if(RVX_ENABLE_GFX25_NATIVE_CANDIDATES)
     rvx_add_renderverse_gfx25_native_candidates()

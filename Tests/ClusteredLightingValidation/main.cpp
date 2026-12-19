@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -43,6 +44,11 @@ namespace
         }
 
         void Unmap() override { ++unmapCount; }
+        bool CommitMappedWrite() override
+        {
+            Unmap();
+            return !rejectCommit;
+        }
 
         const std::string& GetDebugName() const { return m_debugName; }
         const std::vector<uint8>& GetStorage() const { return m_storage; }
@@ -50,6 +56,7 @@ namespace
 
         uint32 mapCount = 0;
         uint32 unmapCount = 0;
+        bool rejectCommit = false;
 
     private:
         RHIBufferDesc m_desc;
@@ -901,6 +908,120 @@ TEST_F(ClusteredLightingValidationFixture, BeginFrameAssignLightsAndUploadWrites
     EXPECT_EQ(constants.screenParams.y, 480.0f);
 }
 
+TEST_F(ClusteredLightingValidationFixture, MovingCameraReassignsLightsOnTheSameViewSpaceGrid)
+{
+    FakeDevice device;
+    ClusteredLighting lighting;
+    ASSERT_TRUE(lighting.Initialize(&device, SmallConfig()));
+    LightManager lights;
+    lights.AddPointLight(Vec3(0, 0, -2), Vec3(1.0f), 2.0f, 100.0f);
+    for (float x : {0.0f, 1.0f, 200.0f})
+        lights.AddSpotLight(Vec3(x, 0, -2), Vec3(0, 0, -1), Vec3(1.0f),
+                            2.0f, 100.0f, radians(10.0f), radians(25.0f));
+
+    auto view = TestClusteredView();
+    ASSERT_TRUE(lighting.BeginFrame(view));
+    ASSERT_TRUE(lighting.AssignLights(lights));
+    ASSERT_TRUE(lighting.UploadFrameData());
+    const auto firstIdentity = lighting.GetCurrentUploadIdentity();
+    ASSERT_NE(firstIdentity, 0u);
+    const auto* bounds = static_cast<const FakeBuffer*>(lighting.GetClusterAABBBuffer());
+    const auto firstBounds = bounds->GetStorage();
+    ClusteredLighting::UploadedData data;
+    ASSERT_TRUE(lighting.TryGetUploadedData(data));
+    ASSERT_EQ(data.indices.size(), data.clusters.size() * 3);
+    for (size_t i = 0; i < data.clusters.size(); ++i)
+    {
+        EXPECT_EQ(data.clusters[i].offset, 3 * i);
+        EXPECT_EQ(data.clusters[i].pointCount, 1u);
+        EXPECT_EQ(data.clusters[i].spotCount, 2u);
+        EXPECT_EQ(data.indices[3 * i].lightType, 0u);
+        EXPECT_EQ(data.indices[3 * i + 1].lightType, 1u);
+        EXPECT_EQ(data.indices[3 * i + 1].lightIndex, 0u);
+        EXPECT_EQ(data.indices[3 * i + 2].lightIndex, 1u);
+    }
+
+    view.viewMatrix[3].x = -200.0f;
+    ASSERT_TRUE(lighting.BeginFrame(view));
+    EXPECT_EQ(lighting.GetCurrentUploadIdentity(), 0u);
+    EXPECT_FALSE(lighting.TryGetUploadedData(data));
+    ASSERT_TRUE(lighting.AssignLights(lights));
+    ASSERT_TRUE(lighting.UploadFrameData());
+    EXPECT_NE(firstIdentity, lighting.GetCurrentUploadIdentity());
+    EXPECT_EQ(firstBounds, bounds->GetStorage());
+    EXPECT_EQ(2u, bounds->mapCount);
+    ASSERT_TRUE(lighting.TryGetUploadedData(data));
+    ASSERT_EQ(data.indices.size(), data.clusters.size());
+    for (size_t i = 0; i < data.clusters.size(); ++i)
+    {
+        EXPECT_EQ(data.clusters[i].offset, i);
+        EXPECT_EQ(data.clusters[i].pointCount, 0u);
+        EXPECT_EQ(data.clusters[i].spotCount, 1u);
+        EXPECT_EQ(data.indices[i].lightType, 1u);
+        EXPECT_EQ(data.indices[i].lightIndex, 2u);
+    }
+}
+
+TEST_F(ClusteredLightingValidationFixture, ProjectionChangesAndFailedRebuildsMatchColdBounds)
+{
+    FakeDevice device;
+    ClusteredLighting lighting;
+    auto config = SmallConfig();
+    ASSERT_TRUE(lighting.Initialize(&device, config));
+    const auto compareCold = [&](const ClusteredLightingView& view)
+    {
+        FakeDevice referenceDevice;
+        ClusteredLighting cold;
+        ASSERT_TRUE(cold.Initialize(&referenceDevice, config));
+        ASSERT_TRUE(cold.BeginFrame(view));
+        ASSERT_TRUE(cold.UploadFrameData());
+        ASSERT_TRUE(lighting.BeginFrame(view));
+        ASSERT_TRUE(lighting.UploadFrameData());
+        const auto bytes = [](RHIBuffer* buffer) -> const std::vector<uint8>&
+        {
+            return static_cast<FakeBuffer*>(buffer)->GetStorage();
+        };
+        EXPECT_EQ(bytes(lighting.GetClusterAABBBuffer()), bytes(cold.GetClusterAABBBuffer()));
+        EXPECT_EQ(bytes(lighting.GetClusterConstantsBuffer()), bytes(cold.GetClusterConstantsBuffer()));
+    };
+    auto view = TestClusteredView();
+    compareCold(view);
+    compareCold(view);
+    auto invalidCamera = view;
+    invalidCamera.viewMatrix[1].x = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(lighting.BeginFrame(invalidCamera));
+    EXPECT_EQ(lighting.GetCurrentUploadIdentity(), 0u);
+    compareCold(view);
+    view.screenWidth = 2560;
+    view.screenHeight = 1440;
+    compareCold(view);
+    view = TestClusteredView(0.2f, 180.0f, 74.0f, 1.7f,
+                             ClusterNdcDepthRange::MinusOneToOne, true);
+    compareCold(view);
+    // A finite inverse with w = 1 - x overwrites the first cell, then
+    // fails at the right edge. Neither the broken key nor the old grid
+    // may authorize reuse on the next frame.
+    auto broken = view;
+    broken.inverseProjectionMatrix = Mat4Identity();
+    broken.inverseProjectionMatrix[0].w = -1.0f;
+    EXPECT_FALSE(lighting.BeginFrame(broken));
+    EXPECT_FALSE(lighting.BeginFrame(broken));
+    EXPECT_FALSE(lighting.UploadFrameData());
+    EXPECT_EQ(lighting.GetCurrentUploadIdentity(), 0u);
+    compareCold(view);
+    config.clusterCountX = 4;
+    config.clusterCountY = 1; // Same total cells, different partition.
+    ASSERT_TRUE(lighting.Reconfigure(config));
+    compareCold(view);
+    auto* bounds = static_cast<FakeBuffer*>(lighting.GetClusterAABBBuffer());
+    bounds->rejectCommit = true;
+    ASSERT_TRUE(lighting.BeginFrame(view));
+    EXPECT_FALSE(lighting.UploadFrameData());
+    EXPECT_EQ(lighting.GetCurrentUploadIdentity(), 0u);
+    bounds->rejectCommit = false;
+    compareCold(view);
+}
+
 TEST_F(ClusteredLightingValidationFixture, EmptyLightAssignmentClearsFrameStats)
 {
     FakeDevice device;
@@ -957,13 +1078,16 @@ TEST_F(ClusteredLightingValidationFixture,
     EXPECT_GT(stats.overflowLightAssignmentCount, 0U);
     EXPECT_LE(stats.maxLightsInCluster, config.maxLightsPerCluster);
 
-    FakeCommandContext ctx;
-    // The caller must not upload a rejected/truncated assignment. The class
-    // still exposes UploadFrameData for valid callers, so validate the
-    // fail-closed contract by observing that no buffer was touched here.
-    static_cast<void>(ctx);
+    EXPECT_FALSE(lighting.UploadFrameData());
     EXPECT_EQ(device.FindBuffer("ClusterDataBuffer")->mapCount, 0U);
     EXPECT_EQ(device.FindBuffer("ClusterLightIndexBuffer")->mapCount, 0U);
+    ClusteredLighting::UploadedData uploaded;
+    EXPECT_FALSE(lighting.TryGetUploadedData(uploaded));
+    lights.Clear();
+    lights.AddPointLight(Vec3(0, 0, -2), Vec3(1), 2.0f, 100.0f);
+    ASSERT_TRUE(lighting.AssignLights(lights)) << lighting.GetLastError();
+    ASSERT_TRUE(lighting.UploadFrameData());
+    ASSERT_TRUE(lighting.TryGetUploadedData(uploaded));
 }
 
 TEST_F(ClusteredLightingValidationFixture, OperationsRejectInvalidOrder)
@@ -993,6 +1117,45 @@ TEST_F(ClusteredLightingValidationFixture, OperationsRejectInvalidOrder)
     EXPECT_FALSE(lighting.GetLastError().empty());
 }
 
+TEST_F(ClusteredLightingValidationFixture, InvalidNextViewCannotRepublishPriorUpload)
+{
+    FakeDevice device;
+    ClusteredLighting lighting;
+    ASSERT_TRUE(lighting.Initialize(&device, SmallConfig()));
+    ASSERT_TRUE(lighting.BeginFrame(TestClusteredView()));
+    ASSERT_TRUE(lighting.AssignLights(LightManager{}));
+    ASSERT_TRUE(lighting.UploadFrameData());
+    ClusteredLighting::UploadedData data;
+    ASSERT_TRUE(lighting.TryGetUploadedData(data));
+    ASSERT_FALSE(data.clusters.empty());
+    auto invalid = TestClusteredView();
+    invalid.screenWidth = 0;
+    EXPECT_FALSE(lighting.BeginFrame(invalid));
+    EXPECT_FALSE(lighting.UploadFrameData());
+    EXPECT_FALSE(lighting.TryGetUploadedData(data));
+    EXPECT_TRUE(data.clusters.empty());
+    EXPECT_TRUE(data.indices.empty());
+}
+
+TEST_F(ClusteredLightingValidationFixture, FailedCommitInvalidatesUploadedClusterView)
+{
+    FakeDevice device;
+    ClusteredLighting lighting;
+    ASSERT_TRUE(lighting.Initialize(&device, SmallConfig()));
+    ASSERT_TRUE(lighting.BeginFrame(TestClusteredView()));
+    ASSERT_TRUE(lighting.AssignLights(LightManager{}));
+    ASSERT_TRUE(lighting.UploadFrameData());
+    FakeBuffer* constants = device.FindBuffer("ClusterConstantsBuffer");
+    ASSERT_NE(constants, nullptr);
+    constants->rejectCommit = true;
+    EXPECT_FALSE(lighting.UploadFrameData());
+    ClusteredLighting::UploadedData unpublished;
+    EXPECT_FALSE(lighting.TryGetUploadedData(unpublished));
+    constants->rejectCommit = false;
+    ASSERT_TRUE(lighting.UploadFrameData());
+    EXPECT_TRUE(lighting.TryGetUploadedData(unpublished));
+}
+
 TEST_F(ClusteredLightingValidationFixture, PartialUploadFailureIsVisible)
 {
     FakeDevice device;
@@ -1007,6 +1170,8 @@ TEST_F(ClusteredLightingValidationFixture, PartialUploadFailureIsVisible)
 
     EXPECT_FALSE(lighting.UploadFrameData());
     EXPECT_FALSE(lighting.GetLastError().empty());
+    ClusteredLighting::UploadedData unpublished;
+    EXPECT_FALSE(lighting.TryGetUploadedData(unpublished));
 
     FakeBuffer* aabbBuffer = device.FindBuffer("ClusterAABBBuffer");
     FakeBuffer* clusterBuffer = device.FindBuffer("ClusterDataBuffer");

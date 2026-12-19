@@ -78,6 +78,9 @@ namespace RVX
         Water,
         Terrain,
         Probe,
+        Landscape,
+        Vegetation,
+        River,
     };
 
     /** @brief Generation-safe ECS identity which may own a retained render identity. */

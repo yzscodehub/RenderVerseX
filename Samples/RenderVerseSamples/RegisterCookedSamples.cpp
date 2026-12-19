@@ -2,9 +2,13 @@
 
 #include "RegisterCookedSamples.h"
 
+#include "Scenes/AuthoredLivingRoomSample.h"
+#include "Scenes/BistroShowcaseSample.h"
 #include "Scenes/ModelViewerSample.h"
 #include "Scenes/PBRMaterialsSample.h"
+#include "Scenes/RainfallGorgeSample.h"
 #include "Scenes/RenderQualityLabSample.h"
+#include "Scenes/RoadsideStationSample.h"
 #include "Scenes/TransparentMaterialsSample.h"
 #include "Samples/SampleRegistry.h"
 
@@ -43,7 +47,8 @@ namespace RVX
         template <typename SampleType>
         bool RegisterCookedSample(const SampleManifestCatalog& manifest,
                                   SampleRegistry& registry,
-                                  std::string* outError)
+                                  std::string* outError,
+                                  bool allowMissing = false)
         {
             SampleType sample;
             SampleInfo info = sample.GetInfo();
@@ -51,6 +56,10 @@ namespace RVX
             const SampleScenarioManifest* scenarioManifest = manifest.Find(info.id);
             if (scenarioManifest == nullptr)
             {
+                if (allowMissing)
+                {
+                    return true;
+                }
                 if (outError != nullptr)
                 {
                     *outError = "Cooked Sample manifest is missing registered scenario: " +
@@ -75,6 +84,10 @@ namespace RVX
     {
         return RegisterCookedSample<RenderQualityLabSample>(
                    manifest, registry, outError) &&
+               RegisterCookedSample<AuthoredLivingRoomSample>(manifest, registry, outError, true) &&
+               RegisterCookedSample<BistroShowcaseSample>(manifest, registry, outError, true) &&
+               RegisterCookedSample<RainfallGorgeSample>(manifest, registry, outError, true) &&
+               RegisterCookedSample<RoadsideStationSample>(manifest, registry, outError, true) &&
                RegisterCookedSample<ModelViewerSample>(
                    manifest, registry, outError) &&
                RegisterCookedSample<PBRMaterialsSample>(

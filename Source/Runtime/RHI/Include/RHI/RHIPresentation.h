@@ -10,6 +10,22 @@
 
 namespace RVX
 {
+    /** @brief The native presentation request's acceptance, before display. */
+    enum class RHIPresentResult : uint8
+    {
+        NotPresented = 0,
+        Presented,
+        PresentedSuboptimal,
+        OutOfDate,
+        Failed
+    };
+
+    [[nodiscard]] constexpr bool IsRHIPresentAccepted(RHIPresentResult result) noexcept
+    {
+        return result == RHIPresentResult::Presented ||
+               result == RHIPresentResult::PresentedSuboptimal;
+    }
+
     /** @brief Backend-neutral swap-chain present-mode request. */
     enum class RHIPresentMode : uint8
     {

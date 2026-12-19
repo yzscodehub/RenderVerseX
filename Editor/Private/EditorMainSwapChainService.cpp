@@ -100,11 +100,17 @@ EditorMainSwapChainEnsureResult EditorMainSwapChainService::Ensure(
     {
         if (RHISwapChain* swapChain = desc.renderContext->GetSwapChain())
         {
-            if (swapChain->GetWidth() != result.width ||
+            if (desc.renderContext->NeedsSwapChainRecreation() ||
+                swapChain->GetWidth() != result.width ||
                 swapChain->GetHeight() != result.height)
             {
-                desc.renderContext->ResizeSwapChain(result.width,
-                                                    result.height);
+                if (!desc.renderContext->ResizeSwapChain(result.width, result.height) ||
+                    desc.renderContext->NeedsSwapChainRecreation())
+                {
+                    result.fallbackReason =
+                        "Editor main-window swap-chain recreation did not complete";
+                    return result;
+                }
                 result.resized = true;
             }
         }

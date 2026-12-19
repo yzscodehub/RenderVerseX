@@ -175,21 +175,47 @@ namespace RVX
             : 0U;
     }
 
-    void DX12SwapChain::Present()
+    RHIPresentResult DX12SwapChain::ClassifyPresentResult(HRESULT result) noexcept
     {
-        UINT syncInterval = m_vsync ? 1 : 0;
+        if (result == S_OK)
+        {
+            return RHIPresentResult::Presented;
+        }
+        if (result == DXGI_STATUS_OCCLUDED)
+        {
+            return RHIPresentResult::NotPresented;
+        }
+        return RHIPresentResult::Failed;
+    }
+
+    RHIPresentResult DX12SwapChain::Present()
+    {
+        if (!m_swapChain)
+        {
+            return RHIPresentResult::Failed;
+        }
+
+        const UINT syncInterval = m_vsync ? 1 : 0;
         const UINT presentFlags = ResolvePresentFlags(
             m_vsync, m_tearingSupported);
 
-        HRESULT hr = m_swapChain->Present(syncInterval, presentFlags);
+        const HRESULT hr = m_swapChain->Present(syncInterval, presentFlags);
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         {
-            m_device->HandleDeviceLost(hr);
-            return;
+            m_device->HandleDeviceLost(hr, RHIDeviceFaultOperation::Present);
+            return RHIPresentResult::Failed;
         }
 
+        const RHIPresentResult result = ClassifyPresentResult(hr);
+        if (result == RHIPresentResult::Failed)
+        {
+            RVX_RHI_ERROR("DX12 swap-chain present failed: 0x{:08X}",
+                          static_cast<uint32>(hr));
+            return result;
+        }
         m_currentBackBufferIndex = m_swapChain->GetCurrentBackBufferIndex();
+        return result;
     }
 
     void DX12SwapChain::Resize(uint32 width, uint32 height)

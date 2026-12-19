@@ -203,8 +203,15 @@ if(WIN32)
             # Use FORCE to override any previous NOTFOUND value
             set(D3D12_LIB "${D3D12_SDK_LIB}" CACHE FILEPATH "Path to D3D12.lib" FORCE)
             find_package(directx12-agility CONFIG)
-            # vcpkg port name is `d3d12-memory-allocator` and it exports `unofficial::D3D12MemoryAllocator`.
-            find_package(d3d12-memory-allocator CONFIG)
+            option(RVX_DX12_USE_D3D12MA "Use D3D12 Memory Allocator when available" ON)
+            if(RVX_DX12_USE_D3D12MA)
+                find_package(D3D12MemoryAllocator CONFIG QUIET)
+                if(NOT TARGET GPUOpen::D3D12MemoryAllocator AND
+                   NOT TARGET unofficial::D3D12MemoryAllocator AND
+                   NOT TARGET D3D12MemoryAllocator)
+                    find_package(d3d12-memory-allocator CONFIG QUIET)
+                endif()
+            endif()
         else()
             message(WARNING "D3D12.lib not found in Windows SDK - disabling DX12 backend. "
                             "Searched in: ${_WIN_SDK_SEARCH_PATHS}")
@@ -344,6 +351,7 @@ add_subdirectory(Source/Runtime/Audio) # Audio subsystem
 add_subdirectory(Source/Runtime/World)      # World owns the single Scene ECS runtime
 add_subdirectory(Source/Runtime/RenderExtraction) # Frozen ECS values to render contracts
 add_subdirectory(Source/Runtime/Render)       # Render module (includes RenderGraph)
+add_subdirectory(Source/Runtime/Nature)
 add_subdirectory(Source/Runtime/Engine)
 if(RVX_BUILD_DEVELOPER)
     add_subdirectory(Source/Developer/EngineDevelopmentComposition)

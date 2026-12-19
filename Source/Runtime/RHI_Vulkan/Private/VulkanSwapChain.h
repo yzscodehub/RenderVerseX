@@ -20,7 +20,11 @@ namespace RVX
         VulkanSwapChain(VulkanDevice* device, const RHISwapChainDesc& desc);
         ~VulkanSwapChain() override;
 
-        void Present() override;
+        RHIPresentResult Present() override;
+        [[nodiscard]] bool NeedsSurfaceRebuild() const noexcept override
+        {
+            return m_needsSurfaceRebuild;
+        }
         [[nodiscard]] bool HasAcquiredPresentationImage() const noexcept override
         {
             return m_hasAcquiredImage;
@@ -52,6 +56,7 @@ namespace RVX
             return m_abortAcquireRetirementPending;
         }
         VkSemaphore GetCurrentRenderFinishedSemaphore() const;
+        static RHIPresentResult ClassifyPresentResult(VkResult result) noexcept;
 
     private:
         void CreateSwapchain();
@@ -71,6 +76,7 @@ namespace RVX
         RHIFormat m_format = RHIFormat::BGRA8_UNORM;
         RHIPresentMode m_presentMode = RHIPresentMode::Auto;
         bool m_vsync = false;
+        bool m_needsSurfaceRebuild = false;
 
         std::vector<RHITextureRef> m_backBuffers;
         std::vector<RHITextureViewRef> m_backBufferViews;

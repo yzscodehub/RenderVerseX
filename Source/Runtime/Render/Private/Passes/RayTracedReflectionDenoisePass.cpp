@@ -4,6 +4,7 @@
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/RayTracingPipelines.h"
 #include "Render/Renderer/ViewData.h"
 #include "Resources/RenderSubmissionResourceBatch.h"
 #include "RHI/RHIRenderPass.h"
@@ -61,7 +62,7 @@ namespace RVX
     void RayTracedReflectionDenoisePass::OnRemove()
     {
         m_device = nullptr;
-        m_pipelineCache = nullptr;
+        m_rtPipelines = nullptr;
         m_viewCache = nullptr;
         m_reflectionPass = nullptr;
         m_reflectionReadHandle = {};
@@ -80,14 +81,15 @@ namespace RVX
     void RayTracedReflectionDenoisePass::SetResources(PipelineCache* pipelineCache,
                                                       ResourceViewCache* viewCache)
     {
-        IRHIDevice* newDevice = pipelineCache ? pipelineCache->GetDevice() : nullptr;
+        auto* pipelines = pipelineCache ? pipelineCache->GetRayTracingPipelineProvider() : nullptr;
+        IRHIDevice* newDevice = pipelines ? pipelines->GetDevice() : nullptr;
         if (newDevice != m_device)
         {
             m_constantBuffer.Reset();
             m_device = newDevice;
         }
 
-        m_pipelineCache = pipelineCache;
+        m_rtPipelines = pipelines;
         m_viewCache = viewCache;
     }
 
@@ -111,7 +113,7 @@ namespace RVX
             return false;
         }
 
-        if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+        if (!m_rtPipelines || !m_rtPipelines->IsReady())
         {
             m_unsupportedReason = "Ray traced reflection denoise requires an initialized PipelineCache";
             return false;
@@ -123,8 +125,8 @@ namespace RVX
             return false;
         }
 
-        if (!m_pipelineCache->GetRayTracedReflectionDenoiseSetLayout() ||
-            !m_pipelineCache->GetRayTracedReflectionDenoisePipeline())
+        if (!m_rtPipelines->GetRayTracedReflectionDenoiseSetLayout() ||
+            !m_rtPipelines->GetRayTracedReflectionDenoisePipeline())
         {
             m_unsupportedReason = "Ray traced reflection denoise pipeline resources are not available";
             return false;
@@ -327,7 +329,7 @@ namespace RVX
                 "RayTracedReflectionDenoisePass did not declare its required graph output");
             return;
         }
-        if (!m_pipelineCache ||
+        if (!m_rtPipelines ||
             !m_reflectionReadHandle.IsValid() ||
             !m_depthReadHandle.IsValid() ||
             !m_normalGuideReadHandle.IsValid() ||
@@ -368,10 +370,10 @@ namespace RVX
         }
 
         RHIPipeline* pipeline =
-            m_pipelineCache->GetRayTracedReflectionDenoisePipeline(
+            m_rtPipelines->GetRayTracedReflectionDenoisePipeline(
                 m_outputFormat);
-        RHIDescriptorSetLayout* setLayout = m_pipelineCache->GetRayTracedReflectionDenoiseSetLayout();
-        IRHIDevice* device = m_pipelineCache->GetDevice();
+        RHIDescriptorSetLayout* setLayout = m_rtPipelines->GetRayTracedReflectionDenoiseSetLayout();
+        IRHIDevice* device = m_rtPipelines->GetDevice();
         if (!pipeline || !setLayout || !device)
         {
             RVX_CORE_WARN("RayTracedReflectionDenoisePass: pipeline resources are unavailable");
@@ -412,7 +414,12 @@ namespace RVX
             return;
         }
 
+        const auto pipelineDependencies = m_rtPipelines->GetDependencies(
+            RayTracingPipelineKind::ReflectionDenoise);
         if (!context.RetainSubmissionResource(descriptorSet) ||
+            !context.RetainSubmissionResource(Ref<RefCounted>(pipeline)) ||
+            !context.RetainSubmissionResource(Ref<RefCounted>(setLayout)) ||
+            !pipelineDependencies.RetainForSubmission(context) ||
             !context.RetainSubmissionResource(
                 Ref<RefCounted>(m_constantBuffer)))
         {
@@ -451,7 +458,7 @@ namespace RVX
 
     bool RayTracedReflectionDenoisePass::EnsureRuntimeResources()
     {
-        IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : m_device;
+        IRHIDevice* device = m_rtPipelines ? m_rtPipelines->GetDevice() : m_device;
         if (!device)
             return false;
 

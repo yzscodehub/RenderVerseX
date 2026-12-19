@@ -133,6 +133,7 @@ namespace RVX::ResourceSceneAdapters
                                      .prefilteredEnvironmentAssetId =
                                          batch.skybox.prefilteredEnvironmentAssetId,
                                      .brdfLutAssetId = batch.skybox.brdfLutAssetId,
+                                     .localIrradianceAssetId = batch.skybox.localIrradianceAssetId,
                                  }).IsQueued();
         recorded = recorded &&
                    transaction.Add<ECS::Tag<SceneECS::SpecializedRenderRetirement>>(entity).IsQueued();
@@ -168,6 +169,7 @@ namespace RVX::ResourceSceneAdapters
         Resource::ResourceHandle<Resource::EnvironmentResource> environment;
         Resource::AssetResidencyLease residencyLease;
         EcsEnvironmentAdoptionBatch batch;
+        std::array<RenderResourceHandle, 5> readyTextures{};
         EcsSceneAssetRetirementRequest retirementRequest;
         EcsSceneAssetRetirementBeginReceipt retirementAdmission;
         bool adopted = false;
@@ -303,37 +305,47 @@ namespace RVX::ResourceSceneAdapters
     bool EcsEnvironmentLoadCoordinator::CheckGpuReadiness(Entry& entry)
     {
         bool pending = false;
-        const std::array<AssetId, 4> textures = {
+        const bool hasLocal = entry.batch.skybox.localIrradianceAssetId.IsValid();
+        const std::array<AssetId, 5> textures = {
             entry.batch.skybox.environmentAssetId,
             entry.batch.skybox.irradianceAssetId,
             entry.batch.skybox.prefilteredEnvironmentAssetId,
             entry.batch.skybox.brdfLutAssetId,
+            entry.batch.skybox.localIrradianceAssetId,
         };
-        for (AssetId assetId : textures)
+        std::array<RenderResourceHandle, 5> current{};
+        const size_t count = hasLocal ? textures.size() : textures.size() - 1;
+        for (size_t index = 0; index < count; ++index)
         {
             const Resource::RenderResourceResolveResult resolved =
-                m_resources.ResolveRenderResource(assetId, RenderResourceKind::Texture);
+                m_resources.ResolveRenderResource(textures[index], RenderResourceKind::Texture);
             if (resolved.code == Resource::RenderResourceResolveCode::NotFound)
             {
                 pending = true;
                 continue;
             }
             if (resolved.code != Resource::RenderResourceResolveCode::Resolved ||
-                resolved.status.code == RenderResourceStatusCode::StaleGeneration ||
-                resolved.status.code == RenderResourceStatusCode::InvalidHandle ||
+                !resolved.handle.IsValid() ||
+                resolved.status.code != RenderResourceStatusCode::Current ||
+                (hasLocal && entry.readyTextures[index].IsValid() &&
+                 entry.readyTextures[index] != resolved.handle) ||
                 resolved.status.state == RenderResourcePublicState::Failed ||
                 resolved.status.state == RenderResourcePublicState::Released ||
                 resolved.status.state == RenderResourcePublicState::Evicting)
             {
-                Fail(entry, EcsEnvironmentLoadState::Failed,
-                     "An exact Environment texture failed before ECS Skybox adoption.");
+                Fail(entry, entry.adopted ? EcsEnvironmentLoadState::FailedRetained :
+                                            EcsEnvironmentLoadState::Failed,
+                     "An exact Environment texture failed or changed generation before presentation.");
                 return false;
             }
             if (resolved.status.state != RenderResourcePublicState::GPUReady)
             {
                 pending = true;
             }
+            current[index] = resolved.handle;
         }
+        if (!pending && hasLocal)
+            entry.readyTextures = current;
         return !pending;
     }
 
@@ -391,9 +403,16 @@ namespace RVX::ResourceSceneAdapters
         EcsEnvironmentLoadHandle handle,
         const EcsEnvironmentPresentationReceipt& receipt)
     {
+        return TryConfirmPresentation(handle, receipt) == EcsEnvironmentPresentationResult::Confirmed;
+    }
+
+    EcsEnvironmentPresentationResult EcsEnvironmentLoadCoordinator::TryConfirmPresentation(
+        EcsEnvironmentLoadHandle handle,
+        const EcsEnvironmentPresentationReceipt& receipt)
+    {
         if (!IsOwnerThread())
         {
-            return false;
+            return EcsEnvironmentPresentationResult::Rejected;
         }
         Entry* entry = Resolve(handle);
         if (entry == nullptr || entry->status.state != EcsEnvironmentLoadState::PendingPresentation ||
@@ -401,14 +420,20 @@ namespace RVX::ResourceSceneAdapters
             receipt.skyboxEntity != entry->status.skyboxEntity ||
             receipt.skyboxWriteVersion != entry->status.skyboxWriteVersion)
         {
-            return false;
+            return EcsEnvironmentPresentationResult::Rejected;
+        }
+        if (entry->batch.skybox.localIrradianceAssetId.IsValid() && !CheckGpuReadiness(*entry))
+        {
+            return entry->status.state == EcsEnvironmentLoadState::PendingPresentation
+                ? EcsEnvironmentPresentationResult::WaitingForGpu
+                : EcsEnvironmentPresentationResult::Rejected;
         }
         entry->status.presentedFrozenSourceSnapshotRevision =
             receipt.frozenSourceSnapshotRevision;
         entry->status.presentedRenderSceneRevision = receipt.renderSceneRevision;
         entry->status.presentedFrameSequence = receipt.carryingPresentedFrameSequence;
         entry->status.state = EcsEnvironmentLoadState::FullyResident;
-        return true;
+        return EcsEnvironmentPresentationResult::Confirmed;
     }
 
     bool EcsEnvironmentLoadCoordinator::BeginRetirement(Entry& entry)
@@ -506,14 +531,15 @@ namespace RVX::ResourceSceneAdapters
                      proof.diagnostic.empty() ? "Render retirement proof failed." : proof.diagnostic);
                 return false;
             }
-            const bool neverPublished = proof.state == EcsSceneAssetRetirementProofState::NeverPublished;
-            if (proof.state != EcsSceneAssetRetirementProofState::Presented && !neverPublished)
+            const bool withoutPresentation = proof.state == EcsSceneAssetRetirementProofState::NeverPublished ||
+                proof.state == EcsSceneAssetRetirementProofState::BackendDrained;
+            if (proof.state != EcsSceneAssetRetirementProofState::Presented && !withoutPresentation)
             {
                 return true;
             }
-            if ((!neverPublished &&
+            if ((!withoutPresentation &&
                  (proof.appliedRenderSceneRevision == 0 || proof.presentedFrameSequence == 0)) ||
-                (neverPublished &&
+                (withoutPresentation &&
                  (proof.appliedRenderSceneRevision != 0 || proof.presentedFrameSequence != 0)))
             {
                 Fail(entry, EcsEnvironmentLoadState::FailedRetained,
@@ -644,6 +670,7 @@ namespace RVX::ResourceSceneAdapters
                     entry.status.prefilteredMipLevels = data.prefilteredMipLevels;
                     entry.status.brdfLUTResolution = data.brdfLUTResolution;
                     entry.status.exposure = data.intensity;
+                    entry.status.hasLocalIrradiance = data.localIrradiance.IsValid();
                     entry.batch = {
                         .sourceEnvironmentAssetId = AssetId{entry.environment.GetId()},
                         .skybox = {
@@ -654,6 +681,7 @@ namespace RVX::ResourceSceneAdapters
                             .brdfLutAssetId = AssetId{data.brdfLUT.GetId()},
                             .exposure = data.intensity,
                             .contributesToLighting = true,
+                            .localIrradianceAssetId = AssetId{data.localIrradiance.GetId()},
                         },
                     };
                     if (!HasCompleteEnvironmentAssetSet(entry.batch))
@@ -684,6 +712,8 @@ namespace RVX::ResourceSceneAdapters
         }
         if (entry.status.state == EcsEnvironmentLoadState::PendingAdopt)
         {
+            if (entry.batch.skybox.localIrradianceAssetId.IsValid() && !CheckGpuReadiness(entry))
+                return entry.status.state != EcsEnvironmentLoadState::Failed;
             return Adopt(entry);
         }
         if (entry.status.state == EcsEnvironmentLoadState::AwaitingRenderProof ||

@@ -402,6 +402,49 @@ TEST(HDRTextureLoaderValidation, IrradianceSampleCountChangesNonUniformOutput)
     EXPECT_TRUE(CubemapDiffers(oneSample, eightSamples));
 }
 
+TEST(HDRTextureLoaderValidation, ConstantEnvironmentProducesPiTimesRadianceIrradiance)
+{
+    constexpr float pi = 3.14159265358979323846f;
+    const std::array radiances = {
+        std::array{0.0f, 0.0f, 0.0f},
+        std::array{0.25f, 1.0f, 4.0f}};
+    HDRTextureLoader loader;
+    for (const auto& radiance : radiances)
+    {
+        CubemapFaces environment;
+        environment.faceSize = 4;
+        for (auto& face : environment.faces)
+        {
+            for (uint32 texel = 0; texel < 16; ++texel)
+            {
+                face.insert(face.end(), {radiance[0], radiance[1], radiance[2], 1.0f});
+            }
+        }
+
+        // This is true irradiance, not the Lambertian-convolved radiance E/PI.
+        // Its integral is PI*L for every normal and every nonzero sample count.
+        for (uint32 samples : {1u, 16u, 128u})
+        {
+            const CubemapFaces irradiance = loader.GenerateIrradianceMap(
+                environment, 2, samples);
+            ASSERT_EQ(2u, irradiance.faceSize);
+            for (const auto& face : irradiance.faces)
+            {
+                ASSERT_EQ(16u, face.size());
+                for (size_t texel = 0; texel < face.size(); texel += 4)
+                {
+                    for (size_t channel = 0; channel < radiance.size(); ++channel)
+                    {
+                        EXPECT_NEAR(pi * radiance[channel], face[texel + channel], 1.0e-5f)
+                            << "samples=" << samples << " channel=" << channel;
+                    }
+                    EXPECT_FLOAT_EQ(1.0f, face[texel + 3]);
+                }
+            }
+        }
+    }
+}
+
 TEST(HDRTextureLoaderValidation, IrradianceZeroSamplesClampToOneSample)
 {
     HDRTextureLoader loader;

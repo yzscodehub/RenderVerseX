@@ -6,6 +6,7 @@
  */
 
 #include "Core/Types.h"
+#include "RenderContracts/NatureRenderSnapshot.h"
 #include "RenderContracts/ParticleRenderSnapshot.h"
 #include "RenderContracts/TerrainRenderSnapshot.h"
 #include "RenderContracts/WaterRenderSnapshot.h"
@@ -33,7 +34,11 @@ namespace RVX
         size_t particleItemCount = 0;
         size_t waterItemCount = 0;
         size_t terrainItemCount = 0;
+        size_t landscapeItemCount = 0;
+        size_t vegetationItemCount = 0;
+        size_t riversItemCount = 0;
         size_t skippedProviderCount = 0;
+        uint64 natureFrameSequence = 0;
     };
 
     struct RenderFeatureSnapshot
@@ -42,6 +47,9 @@ namespace RVX
         ParticleRenderSnapshot particles;
         WaterRenderSnapshot water;
         TerrainRenderSnapshot terrain;
+        std::vector<LandscapeRenderSnapshotItem> landscape;
+        std::vector<VegetationRenderSnapshotItem> vegetation;
+        std::vector<RiverRenderSnapshotItem> rivers;
 
         void Clear()
         {
@@ -49,12 +57,16 @@ namespace RVX
             particles.Clear();
             water.Clear();
             terrain.Clear();
+            landscape.clear();
+            vegetation.clear();
+            rivers.clear();
         }
 
         void BeginBuild(uint64 sequence)
         {
             Clear();
             metadata.sequence = sequence;
+            metadata.natureFrameSequence = sequence;
             metadata.status = RenderFeatureSnapshotStatus::Incomplete;
             particles.BeginBuild(sequence);
             water.BeginBuild(sequence);
@@ -68,6 +80,9 @@ namespace RVX
             metadata.particleItemCount = particles.items.size();
             metadata.waterItemCount = water.items.size();
             metadata.terrainItemCount = terrain.items.size();
+            metadata.landscapeItemCount = landscape.size();
+            metadata.vegetationItemCount = vegetation.size();
+            metadata.riversItemCount = rivers.size();
             particles.MarkComplete();
             water.MarkComplete();
             terrain.MarkComplete();
@@ -82,12 +97,21 @@ namespace RVX
             terrain.MarkIncomplete();
         }
 
+        /** @brief Bind retained Nature values to a newly accepted render frame. */
+        void AdvanceNatureFrameSequence(uint64 sequence) noexcept
+        {
+            metadata.natureFrameSequence = sequence;
+        }
+
         RenderFeatureSnapshotMetadata GetMetadata() const
         {
             RenderFeatureSnapshotMetadata snapshotMetadata = metadata;
             snapshotMetadata.particleItemCount = particles.items.size();
             snapshotMetadata.waterItemCount = water.items.size();
             snapshotMetadata.terrainItemCount = terrain.items.size();
+            snapshotMetadata.landscapeItemCount = landscape.size();
+            snapshotMetadata.vegetationItemCount = vegetation.size();
+            snapshotMetadata.riversItemCount = rivers.size();
             return snapshotMetadata;
         }
     };

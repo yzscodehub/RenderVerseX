@@ -26,7 +26,7 @@ namespace RVX
                         OpaqueRasterSurfaceRoute::ForwardSpecialOpaque;
             case OpaqueRasterOutputFamily::DeferredGBuffer:
                 // The request identifies the canonical first GBuffer target;
-                // PipelineCache owns the remaining three fixed targets.
+                // The raster family owns the remaining three fixed targets.
                 return surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque &&
                     colorTargetFormat == RHIFormat::RGBA8_UNORM_SRGB;
             default:
@@ -44,12 +44,14 @@ namespace RVX
             return prepared;
         }
 
+        RHIPipeline* selectedPipeline = nullptr;
+
         if (request.outputFamily == OpaqueRasterOutputFamily::DeferredGBuffer)
         {
             switch (request.route)
             {
                 case OpaqueRasterSubmissionRoute::Direct:
-                    prepared.m_pipeline = m_pipelineCache.GetGBufferPipelineForVariant(
+                    selectedPipeline = m_pipelineCache.GetGBufferPipelineForVariant(
                         request.materialVariant,
                         request.skinned
                             ? DefaultLitDirectVertexInputMode::Skinned
@@ -60,7 +62,7 @@ namespace RVX
 
                 case OpaqueRasterSubmissionRoute::Instanced:
                 case OpaqueRasterSubmissionRoute::GPUDriven:
-                    prepared.m_pipeline = request.usesMaterialParameterTable
+                    selectedPipeline = request.usesMaterialParameterTable
                         ? m_pipelineCache
                               .GetInstancedMaterialGBufferPipelineForVariant(
                                   request.materialVariant,
@@ -73,7 +75,7 @@ namespace RVX
                     break;
 
                 case OpaqueRasterSubmissionRoute::GPUScene:
-                    prepared.m_pipeline = request.usesMaterialParameterTable
+                    selectedPipeline = request.usesMaterialParameterTable
                         ? m_pipelineCache
                               .GetGPUSceneInstancedMaterialGBufferPipelineForVariant(
                                   request.materialVariant,
@@ -88,6 +90,7 @@ namespace RVX
                 default:
                     break;
             }
+            prepared.m_binding = m_pipelineCache.GetRasterPipelineBinding(selectedPipeline);
             return prepared;
         }
 
@@ -97,7 +100,7 @@ namespace RVX
             switch (request.route)
             {
                 case OpaqueRasterSubmissionRoute::Direct:
-                    prepared.m_pipeline =
+                    selectedPipeline =
                         m_pipelineCache.GetForwardSurfaceDataPipelineForVariant(
                             request.materialVariant,
                             request.colorTargetFormat,
@@ -109,7 +112,7 @@ namespace RVX
                     break;
                 case OpaqueRasterSubmissionRoute::Instanced:
                 case OpaqueRasterSubmissionRoute::GPUDriven:
-                    prepared.m_pipeline = request.usesMaterialParameterTable
+                    selectedPipeline = request.usesMaterialParameterTable
                         ? m_pipelineCache
                               .GetInstancedMaterialForwardSurfaceDataPipelineForVariant(
                                   request.materialVariant,
@@ -124,7 +127,7 @@ namespace RVX
                                   request.reverseWinding);
                     break;
                 case OpaqueRasterSubmissionRoute::GPUScene:
-                    prepared.m_pipeline = request.usesMaterialParameterTable
+                    selectedPipeline = request.usesMaterialParameterTable
                         ? m_pipelineCache
                               .GetGPUSceneInstancedMaterialForwardSurfaceDataPipelineForVariant(
                                   request.materialVariant,
@@ -141,13 +144,14 @@ namespace RVX
                 default:
                     break;
             }
+            prepared.m_binding = m_pipelineCache.GetRasterPipelineBinding(selectedPipeline);
             return prepared;
         }
 
         switch (request.route)
         {
             case OpaqueRasterSubmissionRoute::Direct:
-                prepared.m_pipeline = m_pipelineCache.GetPipelineForVariant(
+                selectedPipeline = m_pipelineCache.GetPipelineForVariant(
                     request.materialVariant,
                     request.colorTargetFormat,
                     request.skinned
@@ -159,7 +163,7 @@ namespace RVX
 
             case OpaqueRasterSubmissionRoute::Instanced:
             case OpaqueRasterSubmissionRoute::GPUDriven:
-                prepared.m_pipeline = request.usesMaterialParameterTable
+                selectedPipeline = request.usesMaterialParameterTable
                     ? m_pipelineCache.GetInstancedMaterialPipelineForVariant(
                           request.materialVariant,
                           request.colorTargetFormat,
@@ -173,7 +177,7 @@ namespace RVX
                 break;
 
             case OpaqueRasterSubmissionRoute::GPUScene:
-                prepared.m_pipeline = request.usesMaterialParameterTable
+                selectedPipeline = request.usesMaterialParameterTable
                     ? m_pipelineCache.GetGPUSceneInstancedMaterialPipelineForVariant(
                           request.materialVariant,
                           request.colorTargetFormat,
@@ -190,6 +194,7 @@ namespace RVX
                 break;
         }
 
+        prepared.m_binding = m_pipelineCache.GetRasterPipelineBinding(selectedPipeline);
         return prepared;
     }
 

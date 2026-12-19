@@ -146,6 +146,10 @@ namespace
                 result.resultClass = RenderResultClass::FrameFatal;
                 result.lifecycle = RenderLifecycleState::Running;
                 break;
+            case RenderRuntimeCode::SurfaceNotReady:
+                result.resultClass = RenderResultClass::RecoverableFrame;
+                result.lifecycle = RenderLifecycleState::Running;
+                break;
             case RenderRuntimeCode::DeviceLost:
                 result.resultClass = RenderResultClass::RuntimeFatal;
                 result.lifecycle = RenderLifecycleState::Failed;
@@ -234,6 +238,7 @@ namespace
         result.handle = source.handle;
         result.nativeError = source.nativeError;
         result.message = source.message;
+        result.submissionNotPresented = source.submissionNotPresented;
         return result;
     }
 
@@ -936,6 +941,20 @@ namespace
         return m_diagnosticsPublisher.GetSnapshot();
     }
 
+    std::shared_ptr<const RenderDiagnosticsSnapshot>
+        RenderThreadRuntime::AcquireDiagnosticsSnapshot() const noexcept
+    {
+        return m_diagnosticsPublisher.AcquireShared();
+    }
+
+    std::shared_ptr<const RenderDiagnosticsSnapshot>
+        RenderThreadRuntime::WaitForDiagnosticsChange(
+            uint64 observedPublicationSequence,
+            std::chrono::steady_clock::time_point deadline) const
+    {
+        return m_diagnosticsPublisher.WaitForChange(observedPublicationSequence, deadline);
+    }
+
     RenderRuntimeResult RenderThreadRuntime::GetLastRuntimeResult() const
     {
         std::lock_guard lock(m_stateMutex);
@@ -1464,6 +1483,13 @@ namespace
                    : RenderResourceStatus{};
     }
 
+    bool RenderThreadRuntime::IsAvailableForRendering(
+        RenderResourceHandle handle) const noexcept
+    {
+        return m_resourceGateway != nullptr &&
+               m_resourceGateway->IsAvailableForRendering(handle);
+    }
+
     RenderPumpDecision RenderThreadRuntime::PumpOnce() noexcept
     {
         try
@@ -1963,16 +1989,31 @@ namespace
                         GetLastRuntimeResult().backend,
                         GetCurrentSurfaceSnapshot().generation);
                     frameResult.frameSequence = sequence;
-                    if (frameResult.code == RenderRuntimeCode::Running)
+                    const bool frameConsumed =
+                        frameResult.code == RenderRuntimeCode::Running;
+                    const uint64 appliedSceneRevision =
+                        m_renderSceneDatabase.GetRevision();
+                    if (frameResult.submissionNotPresented ||
+                        frameResult.code == RenderRuntimeCode::SurfaceNotReady)
                     {
-                        const uint64 appliedSceneRevision =
-                            m_renderSceneDatabase.GetRevision();
+                        std::lock_guard lock(m_stateMutex);
+                        m_diagnosticsState.lastUnpresentedFrameSequence = sequence;
+                    }
+                    if (frameConsumed || frameResult.submissionNotPresented)
+                    {
+                        m_renderSceneDatabase.AcknowledgeChangesThrough(
+                            appliedSceneRevision);
+                        m_lastAppliedFrameSequence.store(
+                            sequence, std::memory_order_release);
+                        m_lastSubmittedFrameSequence.store(
+                            sequence, std::memory_order_release);
+                    }
+                    if (frameConsumed && !frameResult.submissionNotPresented)
+                    {
                         const uint32 objectCount = static_cast<uint32>(
                             m_renderSceneDatabase.GetPrimitiveCount());
                         const uint32 lightCount = static_cast<uint32>(
                             m_renderSceneDatabase.GetLightCount());
-                        m_renderSceneDatabase.AcknowledgeChangesThrough(
-                            appliedSceneRevision);
                         {
                             std::lock_guard lock(m_stateMutex);
                             // Frame-feature diagnostics describe the last
@@ -2026,10 +2067,6 @@ namespace
                             m_diagnosticsState.frameFeatures.extraction =
                                 m_pendingFrameV5->GetExtractionDiagnostics();
                         }
-                        m_lastAppliedFrameSequence.store(
-                            sequence, std::memory_order_release);
-                        m_lastSubmittedFrameSequence.store(
-                            sequence, std::memory_order_release);
                         m_lastPresentedFrameSequence.store(
                             sequence, std::memory_order_release);
                     }
@@ -2038,7 +2075,8 @@ namespace
                     {
                         return FailOnRenderThread(std::move(frameResult));
                     }
-                    else
+                    else if (!frameConsumed &&
+                             frameResult.code != RenderRuntimeCode::SurfaceNotReady)
                     {
                         StoreRuntimeResult(frameResult);
                         RecordFailure(frameResult);
@@ -2915,7 +2953,8 @@ namespace
                 runtime.backend,
                 m_lastSubmittedFrameSequence.load(std::memory_order_acquire),
                 currentSurface.generation);
-            if (mode == RenderTeardownMode::NormalDrain)
+            if (mode == RenderTeardownMode::NormalDrain &&
+                shutdown.code == RenderShutdownCode::Completed)
             {
                 // Shutdown may resolve the only remaining delayed GPU sample.
                 // Copy that completion-owned data before the consumer destroys

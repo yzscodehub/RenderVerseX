@@ -52,6 +52,14 @@ enum class AssetType : uint8
     Effect = 13
 };
 
+/** @brief Content-addressed identity for a source, dependency, or cooked artifact. */
+struct CookContentIdentity
+{
+    std::string relativePath;
+    uint64 byteCount = 0;
+    std::string sha256;
+};
+
 /**
  * @brief Asset import result
  */
@@ -71,16 +79,8 @@ struct ImportResult
      */
     std::vector<std::string> dependencyOutputPaths;
     std::vector<std::string> warnings;
-};
-
-/**
- * @brief Content-addressed identity for a source, dependency, or cooked artifact
- */
-struct CookContentIdentity
-{
-    std::string relativePath;
-    uint64 byteCount = 0;
-    std::string sha256;
+    /** Offline source bytes actually consumed, checked again before publication. */
+    std::vector<CookContentIdentity> sourceDependencies;
 };
 
 /**
@@ -311,11 +311,15 @@ struct ModelImportOptions
 /** @brief Deterministic HDR/EXR environment cook settings. */
 struct EnvironmentImportOptions
 {
-    /** 0=Validation, 1=Low, 2=Medium, 3=High. */
+    /** 0=Validation, 1=Low, 2=Default, 3=High; mirrors HDRIBLQualityProfile. */
     uint8 quality = 1;
     float32 exposure = 1.0f;
     bool applyGamma = false;
     std::string artifactSourcePath;
+    /** Optional canonical path relative to the cook source root. */
+    std::optional<std::string> localIrradiance;
+    /** Offline resolution context only. CookDirectory supplies its canonical root. */
+    fs::path sourceRoot;
 };
 
 /** @brief Deterministic PCM16 audio cook settings. */

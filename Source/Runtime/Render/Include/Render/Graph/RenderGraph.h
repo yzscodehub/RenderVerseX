@@ -208,6 +208,19 @@ namespace RVX
         Copy,
     };
 
+    /** Immutable constant range retained by this exact graph execution. */
+    struct RGConstantRange
+    {
+        RHIBuffer* buffer = nullptr;
+        uint64 offset = 0;
+        uint64 size = 0;
+
+        [[nodiscard]] explicit operator bool() const noexcept
+        {
+            return buffer != nullptr && size != 0;
+        }
+    };
+
     /** @brief Execution-only access to physical resources owned by one graph execution. */
     class RenderGraphPassContext
     {
@@ -224,6 +237,13 @@ namespace RVX
         RHITextureView* GetTextureView(RGTextureViewHandle handle) const;
         [[nodiscard]] bool RetainSubmissionResource(
             Ref<RefCounted> resource) const;
+        /**
+         * Upload one immutable uniform block during command recording. Bind
+         * all three returned fields. The range never escapes its execution
+         * or becomes writable again, including on a delayed submission.
+         */
+        [[nodiscard]] RGConstantRange UploadConstants(
+            IRHIDevice& device, const void* data, uint64 byteCount, const char* debugName) const;
 
         /**
          * @brief Mark a callback that ran but failed to record its required work.
@@ -391,6 +411,21 @@ namespace RVX
 
         /** @brief Exact number of graph passes recorded in this definition. */
         [[nodiscard]] size_t GetRecordedPassCount() const noexcept;
+
+        /** @brief Copy the recorded name without building a submission plan. Empty if out of range. */
+        [[nodiscard]] std::string GetRecordedPassName(size_t index) const;
+
+        /** Execution-only projection in definition order. Owns its strings so
+         * reset or a subsequent recording cannot change a consumer's evidence. */
+        struct PassOutcome
+        {
+            std::string name;
+            bool culled = false;
+            bool executedLastRun = false;
+            bool semanticExecutionSucceededLastRun = false;
+            std::string semanticExecutionDiagnostic;
+        };
+        [[nodiscard]] std::vector<PassOutcome> GetPassOutcomes() const;
 
         // Create transient resources
         RGTextureHandle CreateTexture(const RHITextureDesc& desc);

@@ -102,6 +102,25 @@ namespace RVX
                 : RGTextureHandle{};
         }
 
+        [[nodiscard]] RGBufferHandle ImportBuffer(RHIBufferRef buffer,
+            const RHIBufferAccessSnapshot& access, const RGImportedResourceMetadata& metadata = {})
+        {
+            return IsValid() && buffer ? m_graph->ImportBuffer(std::move(buffer), access, metadata) : RGBufferHandle{};
+        }
+        [[nodiscard]] RGTextureHandle ImportTexture(RHITextureRef texture,
+            const RHITextureAccessSnapshot& access, const RGImportedResourceMetadata& metadata = {})
+        {
+            return IsValid() && texture ? m_graph->ImportTexture(std::move(texture), access, metadata) : RGTextureHandle{};
+        }
+        void SetExportAccess(RGBufferHandle handle, const RHIAccessSnapshot& access)
+        { if (IsValid()) m_graph->SetExportAccess(handle, access); }
+        void SetExportAccess(RGTextureHandle handle, const RHIAccessSnapshot& access)
+        { if (IsValid()) m_graph->SetExportAccess(handle, access); }
+        void SetExportState(RGBufferHandle handle, RHIResourceState state)
+        { if (IsValid()) m_graph->SetExportState(handle, state); }
+        void SetExportState(RGTextureHandle handle, RHIResourceState state)
+        { if (IsValid()) m_graph->SetExportState(handle, state); }
+
         template<typename Data>
         [[nodiscard]] bool AddPass(
             const char* name,

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 
 namespace RVX
 {
@@ -61,16 +62,8 @@ namespace RVX
         {
             return false;
         }
-        std::vector<RenderRetirementEntry> entries;
-        try
-        {
-            entries.push_back(std::move(entry));
-        }
-        catch (...)
-        {
-            return false;
-        }
-        return EnqueueBatch(std::move(entries));
+        RenderRetirementEntry staged = std::move(entry);
+        return AppendEntries({&staged, 1});
     }
 
     bool RenderRetirementQueue::EnqueueBatch(
@@ -81,6 +74,12 @@ namespace RVX
             return false;
         }
 
+        return AppendEntries(entries);
+    }
+
+    bool RenderRetirementQueue::AppendEntries(std::span<RenderRetirementEntry> entries)
+    {
+        static_assert(std::is_nothrow_move_constructible_v<RenderRetirementEntry>);
         size_t retainedCount = 0;
         for (RenderRetirementEntry& entry : entries)
         {
@@ -100,18 +99,26 @@ namespace RVX
             }
         }
 
-        try
+        const size_t limit = m_entries.max_size();
+        if (retainedCount > limit - m_entries.size())
         {
-            if (retainedCount > std::numeric_limits<size_t>::max() -
-                                    m_entries.size())
+            return false;
+        }
+        const size_t required = m_entries.size() + retainedCount;
+        const size_t capacity = m_entries.capacity();
+        if (required > capacity)
+        {
+            // Single-entry callers also use this path. Leave room for the
+            // next append without sacrificing all-or-nothing batch admission.
+            const size_t growth = std::min(capacity / 2, limit - capacity);
+            try
+            {
+                m_entries.reserve(std::max(required, capacity + growth));
+            }
+            catch (...)
             {
                 return false;
             }
-            m_entries.reserve(m_entries.size() + retainedCount);
-        }
-        catch (...)
-        {
-            return false;
         }
 
         for (RenderRetirementEntry& entry : entries)
@@ -138,7 +145,9 @@ namespace RVX
         bool pending = false;
         bool lost = false;
         bool usedCompatibility = false;
-        for (auto entry = m_entries.begin(); entry != m_entries.end();)
+        static_assert(std::is_nothrow_move_assignable_v<RenderRetirementEntry>);
+        auto retained = m_entries.begin();
+        for (auto entry = m_entries.begin(); entry != m_entries.end(); ++entry)
         {
             GPUCompletionStatus status = m_tracker->Query(entry->completion);
             if (status == GPUCompletionStatus::Pending &&
@@ -148,23 +157,24 @@ namespace RVX
                 status = m_tracker->Wait(entry->completion);
             }
 
-            if (status == GPUCompletionStatus::Lost)
+            if (IsSatisfied(status))
             {
-                lost = true;
-                ++entry;
-                continue;
-            }
-            if (!IsSatisfied(status))
-            {
-                pending = true;
-                ++entry;
+                usedCompatibility |=
+                    status == GPUCompletionStatus::CompatibilityWaitIdle;
+                // Release in query order, before inspecting the next token.
+                entry->object.Reset();
                 continue;
             }
 
-            usedCompatibility |=
-                status == GPUCompletionStatus::CompatibilityWaitIdle;
-            entry = m_entries.erase(entry);
+            lost |= status == GPUCompletionStatus::Lost;
+            pending |= status != GPUCompletionStatus::Lost;
+            if (retained != entry)
+            {
+                *retained = std::move(*entry);
+            }
+            ++retained;
         }
+        m_entries.erase(retained, m_entries.end());
 
         if (lost)
         {

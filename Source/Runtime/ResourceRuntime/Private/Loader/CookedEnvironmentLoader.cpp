@@ -28,7 +28,7 @@ namespace
     {
         EnvironmentHandle root;
         EnvironmentResource* synchronousRoot = nullptr;
-        std::array<TextureHandle, 4> textures;
+        std::array<TextureHandle, 5> textures;
     };
 
     bool ReadArtifact(
@@ -61,6 +61,7 @@ namespace
             case CookedEnvironmentTextureRole::Irradiance: return "irradiance";
             case CookedEnvironmentTextureRole::Prefiltered: return "prefiltered";
             case CookedEnvironmentTextureRole::BrdfLut: return "brdf_lut";
+            case CookedEnvironmentTextureRole::LocalIrradiance: return "local_irradiance";
             default: return "unknown";
         }
     }
@@ -88,8 +89,11 @@ namespace
         std::string& outError)
     {
         BuiltEnvironment built;
-        for (const CookedEnvironmentTexture& cooked : artifact.textures)
+        const size_t count = artifact.textures.size() + (artifact.localIrradiance ? 1u : 0u);
+        for (size_t index = 0; index < count; ++index)
         {
+            const auto& cooked = index < artifact.textures.size()
+                ? artifact.textures[index] : *artifact.localIrradiance;
             const size_t roleIndex = static_cast<size_t>(cooked.role);
             if (roleIndex >= built.textures.size() || built.textures[roleIndex])
             {
@@ -106,8 +110,8 @@ namespace
             metadata.isCubemap = cooked.cubemap;
             metadata.isArray = cooked.arrayLayers > 1;
             metadata.isSRGB = false;
-            metadata.usage = cooked.role ==
-                    CookedEnvironmentTextureRole::BrdfLut
+            metadata.usage = cooked.role == CookedEnvironmentTextureRole::BrdfLut ||
+                             cooked.role == CookedEnvironmentTextureRole::LocalIrradiance
                 ? TextureUsage::Data
                 : TextureUsage::Color;
 
@@ -132,6 +136,8 @@ namespace
             CookedEnvironmentTextureRole::Prefiltered)];
         data.brdfLUT = built.textures[static_cast<size_t>(
             CookedEnvironmentTextureRole::BrdfLut)];
+        data.localIrradiance = built.textures[static_cast<size_t>(
+            CookedEnvironmentTextureRole::LocalIrradiance)];
         data.environmentResolution = data.environment->GetWidth();
         data.irradianceResolution = data.irradiance->GetWidth();
         data.prefilteredResolution = data.prefiltered->GetWidth();
@@ -234,8 +240,10 @@ bool CookedEnvironmentLoader::Prepare(
         outError = {ResourceLoadErrorCode::LoaderFailure, std::move(error)};
         return false;
     }
-    for (const TextureHandle& texture : built.textures)
+    const size_t count = artifact.textures.size() + (artifact.localIrradiance ? 1u : 0u);
+    for (size_t index = 0; index < count; ++index)
     {
+        const TextureHandle& texture = built.textures[index];
         if (!outBundle.AddDependency(ResourceHandle<IResource>(texture)))
         {
             outError = {ResourceLoadErrorCode::LoaderFailure,

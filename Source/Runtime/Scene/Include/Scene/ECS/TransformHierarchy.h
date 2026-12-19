@@ -8,6 +8,8 @@
 #include "ECS/Registry.h"
 #include "Scene/ECS/Fragments.h"
 
+#include <array>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -96,6 +98,19 @@ namespace RVX::SceneECS
         uint32 SynchronizeRenderWorldTransforms();
 
     private:
+        friend class SceneEcsRuntime;
+
+        using ResolveVersions = std::array<uint64, 5>;
+        using CopyVersions = std::array<uint64, 4>;
+
+        template<ECS::Fragment... Fragments>
+        [[nodiscard]] std::array<uint64, sizeof...(Fragments) + 2> ReadVersions() const;
+
+        TransformResolveStats BeginSimulationFrameForTick(bool allowReuse);
+        TransformResolveStats ResolveSimulationTransformsForTick(bool allowReuse);
+        uint32 SynchronizeRenderWorldTransformsForTick(bool allowReuse);
+        void InvalidateStaticReuse() noexcept;
+
         enum class ResolveState : uint8
         {
             Unvisited = 0,
@@ -107,11 +122,17 @@ namespace RVX::SceneECS
         [[nodiscard]] bool WouldCreateCycle(ECS::EntityHandle child,
                                             ECS::EntityHandle parent) const;
         ResolveState ResolveOne(ECS::EntityHandle entity,
-                                std::vector<ECS::EntityHandle>& stack,
                                 std::unordered_map<ECS::EntityHandle, ResolveState>& states,
                                 TransformResolveStats& stats);
 
         ECS::Registry* m_registry = nullptr;
         uint64 m_nextSimulationWorldRevision = 1;
+        std::optional<ResolveVersions> m_resolvedVersions;
+        TransformResolveStats m_reusedResolveStats;
+        std::optional<CopyVersions> m_previousVersions;
+        std::optional<CopyVersions> m_renderVersions;
+        uint64 m_staticResolveReuseCount = 0;
+        uint64 m_staticPreviousReuseCount = 0;
+        uint64 m_staticRenderReuseCount = 0;
     };
 } // namespace RVX::SceneECS

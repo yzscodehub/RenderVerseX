@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace RVX::SceneECS
 {
@@ -14,6 +15,26 @@ namespace
     {
         return glm::all(glm::equal(left.GetMin(), right.GetMin())) &&
                glm::all(glm::equal(left.GetMax(), right.GetMax()));
+    }
+
+    bool FiniteVector(const Vec3& value)
+    {
+        return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+    }
+
+    bool CanReuseBounds(const Bounds& bounds, const RenderWorldTransform& transform, const AABB& world)
+    {
+        if (!transform.sourceRevision || transform.sourceRevision == std::numeric_limits<uint64>::max() ||
+            !FiniteVector(bounds.center) || !FiniteVector(bounds.extents) ||
+            !world.IsValid() || !FiniteVector(world.GetMin()) || !FiniteVector(world.GetMax()))
+            return false;
+        for (int column = 0; column < 4; ++column)
+        {
+            const auto& value = transform.matrix[column];
+            if (!FiniteVector(Vec3(value)) || value.w != (column == 3 ? 1.0f : 0.0f))
+                return false;
+        }
+        return true;
     }
 
     void SortResults(std::vector<SpatialQueryResult>& results)
@@ -33,15 +54,93 @@ SceneSpatialIndex::SceneSpatialIndex(ECS::Registry& registry)
 {
 }
 
+SceneSpatialIndex::SyncVersions SceneSpatialIndex::ReadVersions() const
+{
+    return {m_registry->GetSceneRuntimeId().GetValue(),
+            m_registry->GetStructuralJournal().GetNextSequence(),
+            m_registry->GetFragmentWriteVersion<Bounds>(),
+            m_registry->GetFragmentWriteVersion<RenderWorldTransform>(),
+            m_registry->GetFragmentWriteVersion<Active>(),
+            m_registry->GetFragmentWriteVersion<Layer>(),
+            m_registry->GetFragmentWriteVersion<EntityLifecycleState>()};
+}
+
 SpatialSynchronizeStats SceneSpatialIndex::Synchronize()
 {
+    return SynchronizeForTick(false);
+}
+
+SpatialSynchronizeStats SceneSpatialIndex::SynchronizeForTick(bool allowReuse)
+{
     SpatialSynchronizeStats stats;
+    if (m_registry != nullptr && !m_registry->IsOwnerThread())
+    {
+        return stats;
+    }
     if (m_registry == nullptr || m_sceneRuntimeId != m_registry->GetSceneRuntimeId())
     {
         stats.removed = static_cast<uint32>(m_entries.size());
         m_entries.clear();
+        m_synchronizedVersions.reset();
         return stats;
     }
+
+    if (allowReuse && m_synchronizedVersions)
+    {
+        const SyncVersions current = ReadVersions();
+        if (*m_synchronizedVersions == current)
+        {
+            ++m_staticSynchronizeReuseCount;
+            stats.indexed = static_cast<uint32>(m_entries.size());
+            stats.unchanged = stats.indexed;
+            return stats;
+        }
+
+        // Enablement and membership changes advance the structural journal.
+        // No other component or structural version may change on this path.
+        constexpr size_t transformIndex = 3;
+        const uint64 previous = (*m_synchronizedVersions)[transformIndex];
+        const uint64 latest = current[transformIndex];
+        SyncVersions expected = *m_synchronizedVersions;
+        expected[transformIndex] = latest;
+        if (previous != 0 && latest > previous && latest != std::numeric_limits<uint64>::max() &&
+            current == expected)
+        {
+            const auto entity = m_registry->GetSingleFragmentWriterSince<RenderWorldTransform>(previous);
+            const auto found = m_entries.find(entity);
+            if (entity.IsValid() && found != m_entries.end() && m_registry->IsEnabled(entity) &&
+                m_registry->IsFragmentEnabled<Bounds>(entity) &&
+                m_registry->IsFragmentEnabled<RenderWorldTransform>(entity) &&
+                m_registry->IsFragmentEnabled<Active>(entity) &&
+                m_registry->IsFragmentEnabled<Layer>(entity) &&
+                m_registry->IsFragmentEnabled<EntityLifecycleState>(entity))
+            {
+                const auto& bounds = *m_registry->TryGet<Bounds>(entity);
+                const auto& transform = *m_registry->TryGet<RenderWorldTransform>(entity);
+                const auto& active = *m_registry->TryGet<Active>(entity);
+                const auto& layer = *m_registry->TryGet<Layer>(entity);
+                const auto& lifecycle = *m_registry->TryGet<EntityLifecycleState>(entity);
+                Entry& entry = found->second;
+                const AABB world = MakeWorldBounds(bounds.center, bounds.extents, transform.matrix);
+                if (active.value && lifecycle.phase == EntityLifecyclePhase::Alive &&
+                    layer.value == entry.value.layer && entry.transformWriteVersion != 0 &&
+                    entry.transformWriteVersion <= previous && CanReuseBounds(bounds, transform, world))
+                {
+                    // The full path counts a changed write version even
+                    // when the resulting world bounds compare equal.
+                    entry.value.worldBounds = world;
+                    entry.transformWriteVersion = latest;
+                    m_synchronizedVersions = current;
+                    stats.indexed = static_cast<uint32>(m_entries.size());
+                    stats.updated = 1;
+                    stats.unchanged = stats.indexed - 1;
+                    return stats;
+                }
+            }
+        }
+    }
+    m_synchronizedVersions.reset();
+    bool reusable = allowReuse;
 
     std::unordered_map<ECS::EntityHandle, Entry> synchronized;
     synchronized.reserve(m_entries.size());
@@ -51,7 +150,7 @@ SpatialSynchronizeStats SceneSpatialIndex::Synchronize()
                  ECS::Read<Active>,
                  ECS::Read<Layer>,
                  ECS::Read<EntityLifecycleState>>()
-        .Each([this, &synchronized, &stats](ECS::EntityHandle entity,
+        .Each([this, &synchronized, &stats, &reusable](ECS::EntityHandle entity,
                                             const Bounds& bounds,
                                             const RenderWorldTransform& transform,
                                             const Active& active,
@@ -66,6 +165,7 @@ SpatialSynchronizeStats SceneSpatialIndex::Synchronize()
             Entry entry;
             entry.value.id = {.sceneRuntimeId = m_sceneRuntimeId, .entity = entity};
             entry.value.worldBounds = MakeWorldBounds(bounds.center, bounds.extents, transform.matrix);
+            reusable = reusable && CanReuseBounds(bounds, transform, entry.value.worldBounds);
             entry.value.layer = layer.value;
             entry.boundsWriteVersion = m_registry->GetFragmentWriteVersion<Bounds>(entity);
             entry.transformWriteVersion =
@@ -109,6 +209,15 @@ SpatialSynchronizeStats SceneSpatialIndex::Synchronize()
 
     m_entries.swap(synchronized);
     stats.indexed = static_cast<uint32>(m_entries.size());
+    if (reusable)
+    {
+        const auto versions = ReadVersions();
+        if (versions[0] != 0 && versions[1] != 0 &&
+            std::ranges::find(versions, std::numeric_limits<uint64>::max()) == versions.end())
+        {
+            m_synchronizedVersions = versions;
+        }
+    }
     return stats;
 }
 

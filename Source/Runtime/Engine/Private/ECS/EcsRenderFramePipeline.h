@@ -11,9 +11,11 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace RVX
 {
+    class IFramePublicationGate;
     class RenderSubsystem;
 
     /** @brief One immutable candidate transferred to the Render transport. */
@@ -81,10 +83,11 @@ namespace RVX
         [[nodiscard]] EcsRenderFrameTransportReceipt TryPublish(
             EcsRenderFrameTransportCandidate candidate) noexcept override;
 
-    private:
+        /** Fresh observation shared by the frame transport and ECS owner. */
         [[nodiscard]] EcsSceneRenderPublicationProgress
         ReadCompletedProgress() const noexcept;
 
+    private:
         RenderSubsystem& m_render;
     };
 
@@ -160,11 +163,14 @@ namespace RVX
 
         [[nodiscard]] EcsRenderFramePipelineResult Publish(
             const SceneECS::FrozenSceneSnapshot& snapshot,
-            const EcsFrameExtractionInput& input);
+            const EcsFrameExtractionInput& input,
+            IFramePublicationGate* gate = nullptr);
 
         /** @brief Advance only monotonic Render completion evidence. */
         [[nodiscard]] bool ObserveCompletedProgress(
             EcsSceneRenderPublicationProgress progress);
+
+        void ConfirmBackendDrained() noexcept { m_proofGateway.ConfirmBackendDrained(); }
 
         [[nodiscard]] ResourceSceneAdapters::IEcsSceneAssetRetirementProofGateway&
         GetAssetRetirementProofGateway() noexcept
@@ -223,6 +229,9 @@ namespace RVX
 
         IEcsRenderFrameTransport& m_transport;
         EcsFrozenSceneBridge m_bridge;
+        // Exclusive bridge scratch. Neither extraction nor proof publication
+        // borrows these values beyond ObserveExtractionCandidate.
+        std::vector<RenderPrimitiveProxy> m_primitiveScratch;
         EcsFrameExtractor m_extractor;
         EcsSceneRenderProofGateway m_proofGateway;
         EcsSceneRenderPublicationProgress m_completedProgress;

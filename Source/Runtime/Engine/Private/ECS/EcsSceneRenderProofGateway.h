@@ -9,6 +9,7 @@
 #include "ResourceSceneAdapters/ECS/EcsEnvironmentPresentationReceipt.h"
 #include "ResourceSceneAdapters/ECS/EcsSceneAssetLoadCoordinator.h"
 
+#include <compare>
 #include <optional>
 #include <span>
 #include <string>
@@ -66,6 +67,9 @@ namespace RVX
         /** Advance immutable completed transport progress without a candidate. */
         [[nodiscard]] bool ObservePublicationProgress(
             EcsSceneRenderPublicationProgress progress);
+
+        /** @brief Seal the proof gateway after a completed normal backend shutdown. */
+        void ConfirmBackendDrained() noexcept;
 
         /**
          * @brief Build exact activation evidence for a subset carried by one
@@ -129,6 +133,7 @@ namespace RVX
             uint64 acceptedFrameSequenceAtObserve = 0;
             bool fullReset = false;
             std::vector<RenderedMember> members;
+            bool presentationObserved = false;
         };
 
         struct RemovalEvidence
@@ -155,12 +160,31 @@ namespace RVX
         };
 
     private:
+        struct MemberIdentity
+        {
+            uint64 runtime;
+            uint64 entity;
+            EcsRenderSceneRetainedMemberType type;
+
+            auto operator<=>(const MemberIdentity&) const = default;
+        };
+
+        [[nodiscard]] static MemberIdentity IdentityOf(const RenderedMember& member) noexcept;
+        [[nodiscard]] static bool ContainsIdentity(
+            std::span<const MemberIdentity> sorted,
+            const RenderedMember& member) noexcept;
+        [[nodiscard]] size_t FindKnownEntity(ECS::SceneRuntimeId runtime,
+                                             ECS::EntityHandle entity) const noexcept;
 
         [[nodiscard]] bool IsTrustedFor(ECS::SceneRuntimeId sceneRuntimeId) const noexcept;
         [[nodiscard]] bool IsProgressMonotonic(
             const EcsSceneRenderPublicationProgress& progress) const noexcept;
         void ApplyProgress(EcsSceneRenderPublicationProgress progress) noexcept;
-        void RecordReliableCandidate(const Candidate& candidate,
+        void UpdateMembershipHistory(const Candidate& candidate,
+                                     std::span<const MemberIdentity> observedIdentities,
+                                     bool frameAccepted) noexcept;
+        void RecordReliableCandidate(Candidate&& candidate,
+                                     std::span<const MemberIdentity> observedIdentities,
                                      bool frameAccepted) noexcept;
         void RefreshRetirementEntries() noexcept;
         [[nodiscard]] RetirementEntry* Resolve(
@@ -172,9 +196,18 @@ namespace RVX
 
         EcsFrameExtractor& m_extractor;
         std::optional<Candidate> m_pendingCandidate;
+        // Scratch indices contain exactly the inspected values, while ordered
+        // member records retain their original publication and receipt order.
+        std::vector<uint64> m_primitiveIds;
+        std::vector<uint64> m_temporalIds;
+        std::vector<MemberIdentity> m_observedMemberIndex;
         std::vector<RenderedMember> m_currentReliableMembers;
-        std::vector<RenderedMember> m_lastPresentedMembers;
         std::vector<RenderedMember> m_knownReliableMembers;
+        // Mirrors the same bounded lifetime history, sorted for membership.
+        std::vector<MemberIdentity> m_knownMemberIndex;
+        // Indexed by the first key of an entity only after the bounded,
+        // sorted key set has filled and can no longer grow or reorder.
+        std::vector<uint8> m_incompleteEntityHistory;
         std::vector<RemovalEvidence> m_removalEvidence;
         std::vector<RenderedMember> m_unpresentedRemovals;
         std::vector<Candidate> m_presentedCandidates;
@@ -184,6 +217,7 @@ namespace RVX
         bool m_hasTrustedReliableSnapshot = false;
         bool m_historyContinuityLost = false;
         bool m_presentationHistoryContinuityLost = false;
+        bool m_backendDrained = false;
         uint64 m_nextCorrelation = 1;
     };
 } // namespace RVX

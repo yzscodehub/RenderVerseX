@@ -11,6 +11,7 @@
  */
 
 #include "Render/Material/MaterialClassification.h"
+#include "Render/Pipelines/RasterPipelines.h"
 #include "RHI/RHIDefinitions.h"
 
 namespace RVX
@@ -57,8 +58,7 @@ namespace RVX
     /**
      * @brief Complete pipeline selection input for one opaque raster batch.
      *
-     * DeferredGBuffer selects PipelineCache's canonical four-target family;
-     * it is never emulated by a Forward pipeline.
+     * DeferredGBuffer selects the canonical four-target raster family.
      */
     struct OpaqueRasterPipelineRequest
     {
@@ -95,27 +95,31 @@ namespace RVX
 
         [[nodiscard]] RHIPipeline* GetPipeline() const noexcept
         {
-            return m_pipeline;
+            return m_binding.pipeline.Get();
         }
 
         [[nodiscard]] bool IsReady() const noexcept
         {
-            return m_request.IsValid() && m_pipeline != nullptr;
+            return m_request.IsValid() && m_binding.pipeline;
+        }
+
+        [[nodiscard]] bool RetainForSubmission(RenderGraphPassContext& context) const
+        {
+            return m_binding.RetainForSubmission(context);
         }
 
     private:
         friend class OpaqueRasterPipelineSelector;
 
         OpaqueRasterPipelineRequest m_request{};
-        RHIPipeline* m_pipeline = nullptr;
+        RasterPipelineBinding m_binding;
     };
 
     /**
      * @brief Resolves opaque-raster pipelines through the selected output family.
      *
-     * PipelineCache remains the cache owner.  This selector contains no cache,
-     * graphics state, or attachment lifetime and is consequently safe to use
-     * from both Forward and GBuffer preparation.
+     * The raster family owns the cached binding. The selector captures the
+     * exact generation after choosing the output family and submission route.
      */
     class OpaqueRasterPipelineSelector final
     {

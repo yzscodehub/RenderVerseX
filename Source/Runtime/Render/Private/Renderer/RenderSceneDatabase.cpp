@@ -133,7 +133,10 @@ namespace
         Water,
         Terrain,
         Sky,
-        Environment
+        Environment,
+        Landscape,
+        Vegetation,
+        River,
     };
 
     struct MutationDigestTuple
@@ -411,6 +414,44 @@ namespace
         return hash;
     }
 
+    uint64 ComputeMutationPayloadDigest(const LandscapeRenderSnapshotItem& state)
+    {
+        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
+        MixFeatureHeader(hash, state.header);
+        Diagnostics::MixContentHashValue(hash, state.componentId);
+        Diagnostics::MixContentHashValue(hash, state.seed);
+        MixAABB(hash, state.worldBounds);
+        return hash;
+    }
+
+    uint64 ComputeMutationPayloadDigest(const VegetationRenderSnapshotItem& state)
+    {
+        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
+        MixFeatureHeader(hash, state.header);
+        Diagnostics::MixContentHashValue(hash, state.componentId);
+        Diagnostics::MixContentHashValue(hash, state.seed);
+        MixFloat(hash, state.density);
+        MixVec3(hash, state.wind);
+        return hash;
+    }
+
+    uint64 ComputeMutationPayloadDigest(const RiverRenderSnapshotItem& state)
+    {
+        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
+        MixFeatureHeader(hash, state.header);
+        Diagnostics::MixContentHashValue(hash, state.componentId);
+        MixFloat(hash, state.speed);
+        MixVec3(hash, state.tint);
+        Diagnostics::MixContentHashValue(hash, state.cinematic ? 1U : 0U);
+        Diagnostics::MixContentHashValue(hash, state.centerline.size());
+        for (const RiverRenderPoint& point : state.centerline)
+        {
+            MixVec3(hash, point.position);
+            MixFloat(hash, point.halfWidth);
+        }
+        return hash;
+    }
+
     uint64 ComputeMutationPayloadDigest(const RenderSkySnapshot& state)
     {
         uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
@@ -438,6 +479,8 @@ namespace
         MixResourceHandle(hash, state.prefilteredTexture);
         MixResourceHandle(hash, state.brdfLutTexture);
         MixFloat(hash, state.intensity);
+        if (state.localIrradianceTexture.IsValid())
+            MixResourceHandle(hash, state.localIrradianceTexture);
         return hash;
     }
 
@@ -467,6 +510,9 @@ namespace
         AccumulateOperationSummary(target.particles, source.particles);
         AccumulateOperationSummary(target.water, source.water);
         AccumulateOperationSummary(target.terrain, source.terrain);
+        AccumulateOperationSummary(target.landscape, source.landscape);
+        AccumulateOperationSummary(target.vegetation, source.vegetation);
+        AccumulateOperationSummary(target.rivers, source.rivers);
         AccumulateOperationSummary(target.sky, source.sky);
         AccumulateOperationSummary(target.environment, source.environment);
     }
@@ -1134,6 +1180,7 @@ namespace
         return left.irradianceTexture == right.irradianceTexture &&
                left.prefilteredTexture == right.prefilteredTexture &&
                left.brdfLutTexture == right.brdfLutTexture &&
+               left.localIrradianceTexture == right.localIrradianceTexture &&
                left.intensity == right.intensity;
     }
 } // namespace
@@ -1255,6 +1302,30 @@ RenderSceneDatabase::BuildChangeJournalEntry(
                            MutationDigestKind::Terrain,
                            &RenderTerrainMutation::componentId,
                            digestTuples);
+    AppendMutationIds(batch.landscape,
+                      entry.landscape,
+                      &RenderLandscapeMutation::componentId);
+    AppendMutationEvidence(batch.landscape,
+                           entry.mutationSummary.landscape,
+                           MutationDigestKind::Landscape,
+                           &RenderLandscapeMutation::componentId,
+                           digestTuples);
+    AppendMutationIds(batch.vegetation,
+                      entry.vegetation,
+                      &RenderVegetationMutation::componentId);
+    AppendMutationEvidence(batch.vegetation,
+                           entry.mutationSummary.vegetation,
+                           MutationDigestKind::Vegetation,
+                           &RenderVegetationMutation::componentId,
+                           digestTuples);
+    AppendMutationIds(batch.rivers,
+                      entry.rivers,
+                      &RenderRiverMutation::componentId);
+    AppendMutationEvidence(batch.rivers,
+                           entry.mutationSummary.rivers,
+                           MutationDigestKind::River,
+                           &RenderRiverMutation::componentId,
+                           digestTuples);
     AppendSingletonEvidence(batch.sky,
                             entry.mutationSummary.sky,
                             MutationDigestKind::Sky,
@@ -1341,6 +1412,27 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
             m_terrainGenerations,
             &RenderTerrainMutation::componentId,
             RenderFeatureChannelId::Terrain,
+            batch.fullReset) ||
+        !ValidateFeatureGenerationSafeMutations(
+            batch.landscape,
+            m_landscape,
+            m_landscapeGenerations,
+            &RenderLandscapeMutation::componentId,
+            RenderFeatureChannelId::Landscape,
+            batch.fullReset) ||
+        !ValidateFeatureGenerationSafeMutations(
+            batch.vegetation,
+            m_vegetation,
+            m_vegetationGenerations,
+            &RenderVegetationMutation::componentId,
+            RenderFeatureChannelId::Vegetation,
+            batch.fullReset) ||
+        !ValidateFeatureGenerationSafeMutations(
+            batch.rivers,
+            m_rivers,
+            m_riversGenerations,
+            &RenderRiverMutation::componentId,
+            RenderFeatureChannelId::River,
             batch.fullReset))
     {
         result.code = RenderSceneUpdateApplyCode::InvalidMutation;
@@ -1371,6 +1463,12 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
             batch.water, m_water, &RenderWaterMutation::componentId);
         auto terrain = PrepareIncrementalValuePlan(
             batch.terrain, m_terrain, &RenderTerrainMutation::componentId);
+        auto landscape = PrepareIncrementalValuePlan(
+            batch.landscape, m_landscape, &RenderLandscapeMutation::componentId);
+        auto vegetation = PrepareIncrementalValuePlan(
+            batch.vegetation, m_vegetation, &RenderVegetationMutation::componentId);
+        auto rivers = PrepareIncrementalValuePlan(
+            batch.rivers, m_rivers, &RenderRiverMutation::componentId);
         auto primitiveGenerations = PrepareSceneObjectGenerationPlan(
             batch.primitives,
             m_primitiveGenerations,
@@ -1399,6 +1497,18 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
             batch.terrain,
             m_terrainGenerations,
             &RenderTerrainMutation::componentId);
+        auto landscapeGenerations = PrepareFeatureGenerationPlan(
+            batch.landscape,
+            m_landscapeGenerations,
+            &RenderLandscapeMutation::componentId);
+        auto vegetationGenerations = PrepareFeatureGenerationPlan(
+            batch.vegetation,
+            m_vegetationGenerations,
+            &RenderVegetationMutation::componentId);
+        auto riversGenerations = PrepareFeatureGenerationPlan(
+            batch.rivers,
+            m_riversGenerations,
+            &RenderRiverMutation::componentId);
         auto sky = PrepareIncrementalSingleton(batch.sky);
         auto environment = PrepareIncrementalSingleton(batch.environment);
 
@@ -1413,6 +1523,9 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
         ReserveIncrementalTarget(m_particles, particles);
         ReserveIncrementalTarget(m_water, water);
         ReserveIncrementalTarget(m_terrain, terrain);
+        ReserveIncrementalTarget(m_landscape, landscape);
+        ReserveIncrementalTarget(m_vegetation, vegetation);
+        ReserveIncrementalTarget(m_rivers, rivers);
         ReserveIncrementalTarget(m_primitiveGenerations, primitiveGenerations);
         ReserveIncrementalTarget(m_lightGenerations, lightGenerations);
         ReserveIncrementalTarget(m_decalGenerations, decalGenerations);
@@ -1420,6 +1533,9 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
         ReserveIncrementalTarget(m_particleGenerations, particleGenerations);
         ReserveIncrementalTarget(m_waterGenerations, waterGenerations);
         ReserveIncrementalTarget(m_terrainGenerations, terrainGenerations);
+        ReserveIncrementalTarget(m_landscapeGenerations, landscapeGenerations);
+        ReserveIncrementalTarget(m_vegetationGenerations, vegetationGenerations);
+        ReserveIncrementalTarget(m_riversGenerations, riversGenerations);
         m_changeHistory.push_back(BuildChangeJournalEntry(batch));
 
         CommitIncrementalPlan(m_primitives, primitives);
@@ -1430,6 +1546,9 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
         CommitIncrementalPlan(m_particles, particles);
         CommitIncrementalPlan(m_water, water);
         CommitIncrementalPlan(m_terrain, terrain);
+        CommitIncrementalPlan(m_landscape, landscape);
+        CommitIncrementalPlan(m_vegetation, vegetation);
+        CommitIncrementalPlan(m_rivers, rivers);
         CommitIncrementalPlan(m_primitiveGenerations, primitiveGenerations);
         CommitIncrementalPlan(m_lightGenerations, lightGenerations);
         CommitIncrementalPlan(m_decalGenerations, decalGenerations);
@@ -1437,6 +1556,9 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
         CommitIncrementalPlan(m_particleGenerations, particleGenerations);
         CommitIncrementalPlan(m_waterGenerations, waterGenerations);
         CommitIncrementalPlan(m_terrainGenerations, terrainGenerations);
+        CommitIncrementalPlan(m_landscapeGenerations, landscapeGenerations);
+        CommitIncrementalPlan(m_vegetationGenerations, vegetationGenerations);
+        CommitIncrementalPlan(m_riversGenerations, riversGenerations);
         if (sky.has_value())
             m_sky = std::move(*sky);
         if (environment.has_value())
@@ -1463,9 +1585,15 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
     auto particleGenerations = m_particleGenerations;
     auto waterGenerations = m_waterGenerations;
     auto terrainGenerations = m_terrainGenerations;
+    auto landscapeGenerations = m_landscapeGenerations;
+    auto vegetationGenerations = m_vegetationGenerations;
+    auto riversGenerations = m_riversGenerations;
     auto particles = batch.fullReset ? decltype(m_particles){} : m_particles;
     auto water = batch.fullReset ? decltype(m_water){} : m_water;
     auto terrain = batch.fullReset ? decltype(m_terrain){} : m_terrain;
+    auto landscape = batch.fullReset ? decltype(m_landscape){} : m_landscape;
+    auto vegetation = batch.fullReset ? decltype(m_vegetation){} : m_vegetation;
+    auto rivers = batch.fullReset ? decltype(m_rivers){} : m_rivers;
     auto sky = batch.fullReset ? decltype(m_sky){} : m_sky;
     auto environment = batch.fullReset ? decltype(m_environment){} : m_environment;
 
@@ -1496,6 +1624,9 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
     ApplyMutations(batch.particles, particles, &RenderParticleMutation::instanceId);
     ApplyMutations(batch.water, water, &RenderWaterMutation::componentId);
     ApplyMutations(batch.terrain, terrain, &RenderTerrainMutation::componentId);
+    ApplyMutations(batch.landscape, landscape, &RenderLandscapeMutation::componentId);
+    ApplyMutations(batch.vegetation, vegetation, &RenderVegetationMutation::componentId);
+    ApplyMutations(batch.rivers, rivers, &RenderRiverMutation::componentId);
     AdvanceAcceptedFeatureSources(batch.particles,
                                   particleGenerations,
                                   &RenderParticleMutation::instanceId);
@@ -1505,6 +1636,15 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
     AdvanceAcceptedFeatureSources(batch.terrain,
                                   terrainGenerations,
                                   &RenderTerrainMutation::componentId);
+    AdvanceAcceptedFeatureSources(batch.landscape,
+                                  landscapeGenerations,
+                                  &RenderLandscapeMutation::componentId);
+    AdvanceAcceptedFeatureSources(batch.vegetation,
+                                  vegetationGenerations,
+                                  &RenderVegetationMutation::componentId);
+    AdvanceAcceptedFeatureSources(batch.rivers,
+                                  riversGenerations,
+                                  &RenderRiverMutation::componentId);
     ApplySingleton(batch.sky, sky);
     ApplySingleton(batch.environment, environment);
 
@@ -1525,8 +1665,14 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
     m_particleGenerations.swap(particleGenerations);
     m_water.swap(water);
     m_terrain.swap(terrain);
+    m_landscape.swap(landscape);
+    m_vegetation.swap(vegetation);
+    m_rivers.swap(rivers);
     m_waterGenerations.swap(waterGenerations);
     m_terrainGenerations.swap(terrainGenerations);
+    m_landscapeGenerations.swap(landscapeGenerations);
+    m_vegetationGenerations.swap(vegetationGenerations);
+    m_riversGenerations.swap(riversGenerations);
     m_sky.swap(sky);
     m_environment.swap(environment);
     m_revision = batch.targetSceneRevision;
@@ -1558,8 +1704,14 @@ void RenderSceneDatabase::Clear()
     m_particleGenerations.clear();
     m_water.clear();
     m_terrain.clear();
+    m_landscape.clear();
+    m_vegetation.clear();
+    m_rivers.clear();
     m_waterGenerations.clear();
     m_terrainGenerations.clear();
+    m_landscapeGenerations.clear();
+    m_vegetationGenerations.clear();
+    m_riversGenerations.clear();
     m_sky.reset();
     m_environment.reset();
     m_changeHistory.clear();
@@ -1616,6 +1768,9 @@ RenderSceneDatabaseChanges RenderSceneDatabase::CollectChangesSince(
         AppendIds(batch.particles, result.particles);
         AppendIds(batch.water, result.water);
         AppendIds(batch.terrain, result.terrain);
+        AppendIds(batch.landscape, result.landscape);
+        AppendIds(batch.vegetation, result.vegetation);
+        AppendIds(batch.rivers, result.rivers);
         result.skyChanged = result.skyChanged || batch.skyChanged;
         result.environmentChanged = result.environmentChanged ||
                                     batch.environmentChanged;
@@ -1632,6 +1787,9 @@ RenderSceneDatabaseChanges RenderSceneDatabase::CollectChangesSince(
     SortUnique(result.particles);
     SortUnique(result.water);
     SortUnique(result.terrain);
+    SortUnique(result.landscape);
+    SortUnique(result.vegetation);
+    SortUnique(result.rivers);
     result.canonicalMutationDigest = rangeDigest;
     result.available = true;
     return result;

@@ -85,6 +85,14 @@ counts, every artifact's size and SHA-256, and a deterministic hash of the
 sorted artifact set. The receipt and all cooked output are build evidence and
 must never be committed.
 
+The Windows DX12 target uses the installed D3D12 Memory Allocator when
+available. For a shared package the Shipping test admits the exact target
+filename and requires the corresponding DLL beside the consumer. Static
+packages and explicit `-DRVX_DX12_USE_D3D12MA=OFF` builds add no allocator
+DLL to the dependency policy. The DX12 startup log identifies the actual
+allocator, including a fallback to committed resources on initialization
+failure.
+
 ## Runtime evidence
 
 The Shipping consumer writes one `RVX_SHIPPING_EVIDENCE` version 2 JSON report.

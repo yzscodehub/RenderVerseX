@@ -12,8 +12,8 @@
 #include "RHI/RHIRenderPass.h"
 
 #include <algorithm>
-#include <cstring>
 #include <memory>
+#include <span>
 
 namespace RVX
 {
@@ -55,7 +55,7 @@ namespace
     {
         float zenithColor[4] = {0.4f, 0.6f, 1.0f, 1.0f};
         float horizonColor[4] = {0.8f, 0.85f, 0.9f, 1.0f};
-        float groundColor[4] = {0.3f, 0.25f, 0.2f, 0.999f};
+        float groundColor[4] = {0.3f, 0.25f, 0.2f, 1.0f};
         float sunDirection[4] = {0.5f, 0.5f, 0.5f, 1.0f};
         float sunColor[4] = {1.0f, 0.95f, 0.9f, 0.0f};
         float textureParams[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -154,20 +154,9 @@ namespace
         return true;
     }
 
-    [[nodiscard]] bool CreateRecordConstants(GraphPassData& data)
+    [[nodiscard]] bool CreateRecordConstants(GraphPassData& data, PipelineCache& pipelines)
     {
         if (data.device == nullptr || !data.frameSnapshot)
-        {
-            return false;
-        }
-
-        RHIBufferDesc bufferDesc;
-        bufferDesc.size = AlignSkyboxConstantBufferSize(sizeof(SkyboxGPUConstants));
-        bufferDesc.usage = RHIBufferUsage::Constant;
-        bufferDesc.memoryType = RHIMemoryType::Upload;
-        bufferDesc.debugName = "SkyboxRecordConstants";
-        data.constantBuffer = data.device->CreateBuffer(bufferDesc);
-        if (!data.constantBuffer)
         {
             return false;
         }
@@ -175,10 +164,11 @@ namespace
         const RenderSkySnapshot& sky = data.frameSnapshot->sky;
         const ViewData& view = data.execution.view;
         const float exposure = std::max(0.0f, sky.intensity);
-        const float farDepth = data.reverseZ ? 0.001f : 0.999f;
         SkyboxGPUConstants constants;
+        // The sky must be behind all geometry, even with a very small near plane.
+        constants.groundColor[3] = PipelineCache::GetDepthClearValue(data.reverseZ);
 
-        const auto setPureTintFallback = [&constants, &sky, exposure, farDepth]
+        const auto setPureTintFallback = [&constants, &sky, exposure]
         {
             constants.zenithColor[0] = sky.tint.x;
             constants.zenithColor[1] = sky.tint.y;
@@ -191,7 +181,6 @@ namespace
             constants.groundColor[0] = sky.tint.x;
             constants.groundColor[1] = sky.tint.y;
             constants.groundColor[2] = sky.tint.z;
-            constants.groundColor[3] = farDepth;
             constants.sunDirection[0] = 0.0f;
             constants.sunDirection[1] = 1.0f;
             constants.sunDirection[2] = 0.0f;
@@ -207,7 +196,6 @@ namespace
         if (sky.mode == RenderSkyMode::Cubemap && data.usingCubemap)
         {
             constants.zenithColor[3] = exposure;
-            constants.groundColor[3] = farDepth;
             constants.textureParams[0] = 1.0f;
             constants.textureParams[1] = std::max(0.0f, sky.blurLevel);
             constants.textureParams[2] = sky.rotationRadians;
@@ -225,7 +213,6 @@ namespace
             constants.groundColor[0] = sky.groundColor.x;
             constants.groundColor[1] = sky.groundColor.y;
             constants.groundColor[2] = sky.groundColor.z;
-            constants.groundColor[3] = farDepth;
             constants.sunDirection[0] = sky.sunDirection.x;
             constants.sunDirection[1] = sky.sunDirection.y;
             constants.sunDirection[2] = sky.sunDirection.z;
@@ -250,17 +237,14 @@ namespace
         constants.inverseViewProjection =
             view.inverseJitteredViewProjectionMatrix;
 
-        void* mapped = data.constantBuffer->Map();
-        if (mapped == nullptr)
-        {
-            return false;
-        }
-        std::memcpy(mapped, &constants, sizeof(constants));
-        return data.constantBuffer->CommitMappedWrite();
+        data.constantBuffer = pipelines.CreateRecordingConstants(
+            "SkyboxRecordConstants", std::as_bytes(std::span{&constants, 1}));
+        return data.constantBuffer != nullptr;
     }
 
     [[nodiscard]] bool PrepareRecording(GraphPassData& data,
-                                        RenderGraphBuilder& builder)
+                                        RenderGraphBuilder& builder,
+                                        PipelineCache* pipelines)
     {
         if (!data.contextValid || !data.frameSnapshot || !data.requestedEnabled ||
             !data.supported || !data.device ||
@@ -308,7 +292,7 @@ namespace
             return false;
         }
 
-        if (!ResolveSkyTexture(data, builder) || !CreateRecordConstants(data))
+        if (!pipelines || !ResolveSkyTexture(data, builder) || !CreateRecordConstants(data, *pipelines))
         {
             return false;
         }
@@ -701,7 +685,7 @@ void SkyboxPass::AddToGraph(RenderGraph& graph,
                 }
             }
 
-            if (!PrepareRecording(data, builder))
+            if (!PrepareRecording(data, builder, pipelineCache))
             {
                 data.colorHandle = {};
                 data.depthHandle = {};

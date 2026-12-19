@@ -330,9 +330,9 @@ float RVX_BilateralFilter(float2 uv, float2 axis)
     const float normalThreshold = saturate(FilterParams.y);
 
     [loop]
-    for (int offset = -8; offset <= 8; ++offset)
+    for (int offset = -spatialRadius; offset <= spatialRadius; ++offset)
     {
-        if (offset == 0 || abs(offset) > spatialRadius)
+        if (offset == 0)
         {
             continue;
         }

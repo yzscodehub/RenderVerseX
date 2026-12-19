@@ -8,9 +8,12 @@
 #include "RenderContracts/RenderFrameValidation.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <memory_resource>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -73,6 +76,44 @@ namespace
                IsFinite(view.farPlane) && view.nearPlane > 0.0f &&
                view.farPlane > view.nearPlane && IsFinite(view.exposure) &&
                view.exposure >= 0.0f;
+    }
+
+    [[nodiscard]] bool UniqueMaterialBindingIds(std::vector<uint64>& slots)
+    {
+        // Zero marks an unbound slot. Defer those errors until the original
+        // per-primitive validation point, even on the collision fallback.
+        if (slots.size() >= 32 && slots.size() <= slots.max_size() / 4)
+        {
+            const size_t capacity = std::bit_ceil(slots.size() * 2);
+            const auto shift = 64 - std::countr_zero(capacity);
+            std::vector<uint64> table(capacity);
+            bool complete = true;
+            for (const uint64 id : slots)
+            {
+                if (id == 0)
+                    continue;
+                size_t index = static_cast<size_t>((id * 0x9E3779B97F4A7C15ULL) >> shift);
+                unsigned probes = 0;
+                while (table[index] != 0 && table[index] != id && probes < 48)
+                {
+                    index = (index + 1) & (capacity - 1);
+                    ++probes;
+                }
+                if (table[index] == id)
+                    return false;
+                if (table[index] != 0)
+                {
+                    complete = false;
+                    break;
+                }
+                table[index] = id;
+            }
+            if (complete)
+                return true;
+        }
+        std::sort(slots.begin(), slots.end());
+        return std::adjacent_find(slots.begin(), slots.end(),
+            [](uint64 a, uint64 b) { return a != 0 && a == b; }) == slots.end();
     }
 
     [[nodiscard]] bool IsValidPrimitiveProxy(
@@ -163,6 +204,9 @@ namespace
             case EcsRenderSceneRetainedMemberType::Skybox:
             case EcsRenderSceneRetainedMemberType::Particle:
             case EcsRenderSceneRetainedMemberType::Water:
+            case EcsRenderSceneRetainedMemberType::Landscape:
+            case EcsRenderSceneRetainedMemberType::Vegetation:
+            case EcsRenderSceneRetainedMemberType::River:
             case EcsRenderSceneRetainedMemberType::Terrain:
             case EcsRenderSceneRetainedMemberType::Probe: return true;
             case EcsRenderSceneRetainedMemberType::Invalid:
@@ -195,6 +239,15 @@ namespace
                 break;
             case EcsRenderSceneRetainedMemberType::Terrain:
                 sourceType = SceneECS::FrozenSceneObjectType::Terrain;
+                break;
+            case EcsRenderSceneRetainedMemberType::Landscape:
+                sourceType = SceneECS::FrozenSceneObjectType::Landscape;
+                break;
+            case EcsRenderSceneRetainedMemberType::Vegetation:
+                sourceType = SceneECS::FrozenSceneObjectType::Vegetation;
+                break;
+            case EcsRenderSceneRetainedMemberType::River:
+                sourceType = SceneECS::FrozenSceneObjectType::River;
                 break;
             case EcsRenderSceneRetainedMemberType::Probe:
                 sourceType = SceneECS::FrozenSceneObjectType::Probe;
@@ -628,24 +681,38 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
                     RenderExtractionCode::MissingProvider);
     }
 
-    std::unordered_map<uint64, const RenderPrimitiveProxy*> proxies;
+    // Retain the original proxy insertion and traversal order. All borrowed
+    // values are confined to this extraction and never enter the candidate.
+    struct PrimitiveInput
+    {
+        const RenderPrimitiveProxy* proxy = nullptr;
+        size_t firstSlot = 0;
+        const EcsFrozenScenePrimitiveTemporalValue* temporal = nullptr;
+        size_t boundSlotCount = 0;
+    };
+    // Only this temporary index borrows the arena. Keep the original bucket
+    // reservation and insertion sequence for per-primitive error precedence.
+    std::pmr::monotonic_buffer_resource proxyStorage{std::pmr::new_delete_resource()};
+    std::pmr::unordered_map<uint64, PrimitiveInput> proxies{&proxyStorage};
     proxies.reserve(source.renderProxies.primitives.size());
+    std::vector<uint64> slotIds;
+    size_t slotCount = 0;
     for (const RenderPrimitiveProxy& proxy : source.renderProxies.primitives)
     {
         if (!proxy.id.IsValid() || proxy.ownerId == 0 ||
             proxy.materialAssetIds.size() != proxy.materialModes.size() ||
             proxy.materialAssetIds.size() >
                 static_cast<size_t>(std::numeric_limits<uint32>::max()) ||
+            proxy.materialAssetIds.size() > slotIds.max_size() - slotCount ||
             !IsValidPrimitiveProxy(proxy) ||
-            !proxies.emplace(proxy.id.value, &proxy).second)
+            !proxies.emplace(proxy.id.value, PrimitiveInput{&proxy, slotCount}).second)
         {
             return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
                         RenderExtractionCode::CountMismatch);
         }
+        slotCount += proxy.materialAssetIds.size();
     }
 
-    std::unordered_map<uint64, const EcsFrozenScenePrimitiveTemporalValue*> temporals;
-    temporals.reserve(source.primitiveTemporalValues.size());
     for (const EcsFrozenScenePrimitiveTemporalValue& temporal :
          source.primitiveTemporalValues)
     {
@@ -659,54 +726,54 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
              SceneECS::FrozenSceneObjectType::Mesh,
              0});
         if (!temporal.primitiveId.IsValid() || proxy == proxies.end() ||
-            temporal.ownerId != proxy->second->ownerId ||
+            temporal.ownerId != proxy->second.proxy->ownerId ||
             !temporal.sourceEntity.IsValid() ||
             temporal.source != expectedSource ||
             temporal.primitiveId.value != expectedRenderId ||
             !IsFinite(temporal.previousWorldTransform) ||
-            !temporals.emplace(temporal.primitiveId.value, &temporal).second)
+            proxy->second.temporal != nullptr)
         {
             return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
                         RenderExtractionCode::CountMismatch);
         }
+        proxy->second.temporal = &temporal;
     }
-    if (temporals.size() != proxies.size())
+    if (source.primitiveTemporalValues.size() != proxies.size())
     {
         return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
                     RenderExtractionCode::CountMismatch);
     }
 
-    std::unordered_map<uint64,
-                       std::vector<const EcsFrozenSceneMaterialBindingValue*>>
-        materialBindings;
-    materialBindings.reserve(proxies.size());
-    std::unordered_set<uint64> materialBindingIds;
-    materialBindingIds.reserve(source.materialBindings.size());
+    slotIds.resize(slotCount);
     for (const EcsFrozenSceneMaterialBindingValue& binding :
          source.materialBindings)
     {
         const auto proxy = proxies.find(binding.primitiveId.value);
         if (binding.id == 0 || !binding.primitiveId.IsValid() ||
             proxy == proxies.end() ||
-            !materialBindingIds.insert(binding.id).second ||
             !IsValidMaterialMode(binding.materialMode) ||
-            binding.slot >= proxy->second->materialAssetIds.size())
+            binding.slot >= proxy->second.proxy->materialAssetIds.size())
         {
             return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
                         RenderExtractionCode::CountMismatch);
         }
-        std::vector<const EcsFrozenSceneMaterialBindingValue*>& bindings =
-            materialBindings[binding.primitiveId.value];
-        if (bindings.empty())
-            bindings.resize(proxy->second->materialAssetIds.size());
-        if (bindings[binding.slot] != nullptr ||
-            proxy->second->materialAssetIds[binding.slot] != binding.materialAssetId ||
-            proxy->second->materialModes[binding.slot] != binding.materialMode)
+        PrimitiveInput& record = proxy->second;
+        uint64& slot = slotIds[record.firstSlot + binding.slot];
+        if (slot != 0 ||
+            record.proxy->materialAssetIds[binding.slot] != binding.materialAssetId ||
+            record.proxy->materialModes[binding.slot] != binding.materialMode)
         {
             return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
                         RenderExtractionCode::CountMismatch);
         }
-        bindings[binding.slot] = &binding;
+        slot = binding.id;
+        ++record.boundSlotCount;
+    }
+    // Each occupied slot already matches its proxy's material and mode.
+    if (!UniqueMaterialBindingIds(slotIds))
+    {
+        return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
+                    RenderExtractionCode::CountMismatch);
     }
 
     RetainedSceneState currentScene;
@@ -790,34 +857,122 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
         }
     }
 
-    currentScene.primitives.reserve(proxies.size());
-    for (const auto& [id, proxy] : proxies)
+    currentScene.landscape.reserve(source.landscape.size());
+    std::unordered_set<uint64> landscapeIds;
+    landscapeIds.reserve(source.landscape.size());
+    for (const EcsFrozenSceneLandscapeValue& value : source.landscape)
     {
+        const EcsRenderSceneRetirementMember member{
+            .entity = value.sourceEntity,
+            .type = EcsRenderSceneRetainedMemberType::Landscape};
+        const RenderSceneObjectSourceIdentity expectedObjectSource =
+            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
+        const RenderFeatureSourceIdentity expectedFeatureSource =
+            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
+        if (value.id == 0 || !value.sourceEntity.IsValid() ||
+            value.source != expectedObjectSource ||
+            value.payloadRevision != value.state.header.configurationRevision ||
+            value.state.ValidateChannel(expectedFeatureSource) !=
+                RenderFeatureChannelValidationCode::Valid ||
+            value.state.componentId != value.id ||
+            !value.state.IsStructurallyValid() ||
+            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
+            !landscapeIds.insert(value.id).second ||
+            !currentScene.landscape.emplace(value.id, value.state).second)
+        {
+            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
+                        RenderExtractionCode::CountMismatch);
+        }
+    }
+
+    currentScene.vegetation.reserve(source.vegetation.size());
+    std::unordered_set<uint64> vegetationIds;
+    vegetationIds.reserve(source.vegetation.size());
+    for (const EcsFrozenSceneVegetationValue& value : source.vegetation)
+    {
+        const EcsRenderSceneRetirementMember member{
+            .entity = value.sourceEntity,
+            .type = EcsRenderSceneRetainedMemberType::Vegetation};
+        const RenderSceneObjectSourceIdentity expectedObjectSource =
+            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
+        const RenderFeatureSourceIdentity expectedFeatureSource =
+            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
+        if (value.id == 0 || !value.sourceEntity.IsValid() ||
+            value.source != expectedObjectSource ||
+            value.payloadRevision != value.state.header.configurationRevision ||
+            value.state.ValidateChannel(expectedFeatureSource) !=
+                RenderFeatureChannelValidationCode::Valid ||
+            value.state.componentId != value.id ||
+            !value.state.IsStructurallyValid() ||
+            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
+            !vegetationIds.insert(value.id).second ||
+            !currentScene.vegetation.emplace(value.id, value.state).second)
+        {
+            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
+                        RenderExtractionCode::CountMismatch);
+        }
+    }
+
+    currentScene.rivers.reserve(source.rivers.size());
+    std::unordered_set<uint64> riversIds;
+    riversIds.reserve(source.rivers.size());
+    for (const EcsFrozenSceneRiverValue& value : source.rivers)
+    {
+        const EcsRenderSceneRetirementMember member{
+            .entity = value.sourceEntity,
+            .type = EcsRenderSceneRetainedMemberType::River};
+        const RenderSceneObjectSourceIdentity expectedObjectSource =
+            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
+        const RenderFeatureSourceIdentity expectedFeatureSource =
+            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
+        if (value.id == 0 || !value.sourceEntity.IsValid() ||
+            value.source != expectedObjectSource ||
+            value.payloadRevision != value.state.header.configurationRevision ||
+            value.state.ValidateChannel(expectedFeatureSource) !=
+                RenderFeatureChannelValidationCode::Valid ||
+            value.state.componentId != value.id ||
+            !value.state.IsStructurallyValid() ||
+            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
+            !riversIds.insert(value.id).second ||
+            !currentScene.rivers.emplace(value.id, value.state).second)
+        {
+            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
+                        RenderExtractionCode::CountMismatch);
+        }
+    }
+
+    const bool contiguousSourceRevision =
+        m_acceptedScene.has_value() &&
+        source.sceneRuntimeId == m_acceptedSceneRuntimeId &&
+        m_acceptedSourceRevision != std::numeric_limits<uint64>::max() &&
+        source.snapshotRevision == m_acceptedSourceRevision + 1;
+    const bool fullReset = m_forceFullReset || !contiguousSourceRevision;
+    // Unique proxy IDs plus equal cardinality and exact per-ID values prove
+    // the entire map. A source revision alone never authorizes reuse.
+    currentScene.reuseAcceptedPrimitives =
+        !fullReset && m_acceptedScene->primitives.size() == proxies.size();
+    if (!currentScene.reuseAcceptedPrimitives)
+        currentScene.primitives.reserve(proxies.size());
+    // Reuse both vectors while the accepted prefix matches. Each iteration
+    // overwrites all projected fields, including the zero-slot material.
+    RenderPrimitiveSnapshot scratchPrimitive;
+    for (auto current = proxies.cbegin(); current != proxies.cend(); ++current)
+    {
+        auto& primitive = scratchPrimitive;
+        const auto& [id, record] = *current;
+        const RenderPrimitiveProxy* const proxy = record.proxy;
         if (proxy->hasSkinningPaletteProvider &&
             !proxy->skinningPalette.IsValidFor(proxy->skinningMatrices))
         {
             return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
                         RenderExtractionCode::CountMismatch);
         }
-        const auto bindings = materialBindings.find(id);
-        if ((proxy->materialAssetIds.empty() && bindings != materialBindings.end()) ||
-            (!proxy->materialAssetIds.empty() && bindings == materialBindings.end()))
-        {
-            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
-                        RenderExtractionCode::CountMismatch);
-        }
-        if (bindings != materialBindings.end() &&
-            std::any_of(bindings->second.begin(), bindings->second.end(),
-                        [](const EcsFrozenSceneMaterialBindingValue* binding)
-                        {
-                            return binding == nullptr;
-                        }))
+        if (record.boundSlotCount != proxy->materialAssetIds.size())
         {
             return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
                         RenderExtractionCode::CountMismatch);
         }
 
-        RenderPrimitiveSnapshot primitive;
         if (!ResolveRequiredAsset(input.assetResolver, proxy->meshAssetId,
                                   RenderResourceKind::Mesh, primitive.mesh))
         {
@@ -825,17 +980,17 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
                         RenderExtractionCode::InvalidResourceReference);
         }
         primitive.objectId = id;
-        primitive.source = temporals.at(id)->source;
+        primitive.source = record.temporal->source;
+        primitive.submeshes.clear();
         primitive.submeshes.reserve(proxy->materialAssetIds.size());
         for (size_t slot = 0; slot < proxy->materialAssetIds.size(); ++slot)
         {
-            const EcsFrozenSceneMaterialBindingValue& binding =
-                *bindings->second[slot];
+            const AssetId material = proxy->materialAssetIds[slot];
             RenderSubmeshMaterialBinding resolvedBinding;
             resolvedBinding.submeshIndex = static_cast<uint32>(slot);
-            resolvedBinding.materialMode = binding.materialMode;
-            if (binding.materialAssetId.IsValid() &&
-                !ResolveRequiredAsset(input.assetResolver, binding.materialAssetId,
+            resolvedBinding.materialMode = proxy->materialModes[slot];
+            if (material.IsValid() &&
+                !ResolveRequiredAsset(input.assetResolver, material,
                                       RenderResourceKind::Material,
                                       resolvedBinding.material))
             {
@@ -844,10 +999,10 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
             }
             primitive.submeshes.push_back(resolvedBinding);
         }
-        if (!primitive.submeshes.empty())
-            primitive.material = primitive.submeshes.front().material;
+        primitive.material = primitive.submeshes.empty()
+            ? RenderResourceHandle{} : primitive.submeshes.front().material;
         primitive.worldTransform = proxy->worldMatrix;
-        primitive.previousWorldTransform = temporals.at(id)->previousWorldTransform;
+        primitive.previousWorldTransform = record.temporal->previousWorldTransform;
         primitive.boundsMin = proxy->bounds.GetMin();
         primitive.boundsMax = proxy->bounds.GetMax();
         primitive.flags = BuildPrimitiveFlags(*proxy);
@@ -856,6 +1011,23 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
         primitive.skinMatrices = proxy->skinningMatrices;
         primitive.hasSkinningPaletteProvider = proxy->hasSkinningPaletteProvider;
         primitive.skinningPalette = proxy->skinningPalette;
+        if (currentScene.reuseAcceptedPrimitives)
+        {
+            const auto& accepted = m_acceptedScene->primitives;
+            const auto previous = accepted.find(id);
+            if (previous != accepted.end() &&
+                AreRenderPrimitiveSnapshotsEqual(previous->second, primitive))
+            {
+                continue;
+            }
+
+            // Materialize the already verified prefix without resolving any
+            // resource twice or changing the order of subsequent callbacks.
+            currentScene.reuseAcceptedPrimitives = false;
+            currentScene.primitives.reserve(proxies.size());
+            for (auto prefix = proxies.cbegin(); prefix != current; ++prefix)
+                currentScene.primitives.emplace(prefix->first, accepted.at(prefix->first));
+        }
         currentScene.primitives.emplace(id, std::move(primitive));
     }
 
@@ -1046,7 +1218,12 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
                 !ResolveRequiredAsset(input.assetResolver,
                                       sourceSky.brdfLutAssetId,
                                       RenderResourceKind::Texture,
-                                      environment.brdfLutTexture))
+                                      environment.brdfLutTexture) ||
+                (sourceSky.localIrradianceAssetId.IsValid() &&
+                 !ResolveRequiredAsset(input.assetResolver,
+                                       sourceSky.localIrradianceAssetId,
+                                       RenderResourceKind::Texture,
+                                       environment.localIrradianceTexture)))
             {
                 return fail(EcsFrameExtractionResultCode::RequiredAssetUnresolved,
                             RenderExtractionCode::InvalidResourceReference);
@@ -1056,12 +1233,6 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
         }
     }
 
-    const bool contiguousSourceRevision =
-        m_acceptedScene.has_value() &&
-        source.sceneRuntimeId == m_acceptedSceneRuntimeId &&
-        m_acceptedSourceRevision != std::numeric_limits<uint64>::max() &&
-        source.snapshotRevision == m_acceptedSourceRevision + 1;
-    const bool fullReset = m_forceFullReset || !contiguousSourceRevision;
     const uint64 nextSceneRevision = m_acceptedSceneRevision + 1;
     RenderSceneMutationAccumulator accumulator;
     accumulator.Begin(fullReset ? 0 : m_acceptedSceneRevision, fullReset);
@@ -1122,6 +1293,33 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
                             RenderExtractionCode::CountMismatch);
             }
         }
+        for (const auto& [id, landscape] : currentScene.landscape)
+        {
+            (void)id;
+            if (!accumulator.UpsertLandscape(landscape, true))
+            {
+                return fail(EcsFrameExtractionResultCode::SealFailed,
+                            RenderExtractionCode::CountMismatch);
+            }
+        }
+        for (const auto& [id, vegetation] : currentScene.vegetation)
+        {
+            (void)id;
+            if (!accumulator.UpsertVegetation(vegetation, true))
+            {
+                return fail(EcsFrameExtractionResultCode::SealFailed,
+                            RenderExtractionCode::CountMismatch);
+            }
+        }
+        for (const auto& [id, rivers] : currentScene.rivers)
+        {
+            (void)id;
+            if (!accumulator.UpsertRiver(rivers, true))
+            {
+                return fail(EcsFrameExtractionResultCode::SealFailed,
+                            RenderExtractionCode::CountMismatch);
+            }
+        }
         if (currentScene.sky.has_value())
             accumulator.UpsertSky(*currentScene.sky);
         if (currentScene.environment.has_value())
@@ -1130,27 +1328,30 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
     else
     {
         const RetainedSceneState& acceptedScene = *m_acceptedScene;
-        for (const auto& [id, ignored] : acceptedScene.primitives)
+        if (!currentScene.reuseAcceptedPrimitives)
         {
-            (void)ignored;
-            if (!currentScene.primitives.contains(id) &&
-                !accumulator.RemovePrimitive(id))
+            for (const auto& [id, ignored] : acceptedScene.primitives)
             {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, primitive] : currentScene.primitives)
-        {
-            const auto previous = acceptedScene.primitives.find(id);
-            if (previous == acceptedScene.primitives.end() ||
-                !AreRenderPrimitiveSnapshotsEqual(previous->second, primitive))
-            {
-                if (!accumulator.UpsertPrimitive(
-                        primitive, previous == acceptedScene.primitives.end()))
+                (void)ignored;
+                if (!currentScene.primitives.contains(id) &&
+                    !accumulator.RemovePrimitive(id))
                 {
                     return fail(EcsFrameExtractionResultCode::SealFailed,
                                 RenderExtractionCode::CountMismatch);
+                }
+            }
+            for (const auto& [id, primitive] : currentScene.primitives)
+            {
+                const auto previous = acceptedScene.primitives.find(id);
+                if (previous == acceptedScene.primitives.end() ||
+                    !AreRenderPrimitiveSnapshotsEqual(previous->second, primitive))
+                {
+                    if (!accumulator.UpsertPrimitive(
+                            primitive, previous == acceptedScene.primitives.end()))
+                    {
+                        return fail(EcsFrameExtractionResultCode::SealFailed,
+                                    RenderExtractionCode::CountMismatch);
+                    }
                 }
             }
         }
@@ -1257,6 +1458,36 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
                             RenderExtractionCode::CountMismatch);
             }
         }
+        for (const auto& [id, ignored] : acceptedScene.landscape)
+        {
+            (void)ignored;
+            if (!currentScene.landscape.contains(id) &&
+                !accumulator.RemoveLandscape(id))
+            {
+                return fail(EcsFrameExtractionResultCode::SealFailed,
+                            RenderExtractionCode::CountMismatch);
+            }
+        }
+        for (const auto& [id, ignored] : acceptedScene.vegetation)
+        {
+            (void)ignored;
+            if (!currentScene.vegetation.contains(id) &&
+                !accumulator.RemoveVegetation(id))
+            {
+                return fail(EcsFrameExtractionResultCode::SealFailed,
+                            RenderExtractionCode::CountMismatch);
+            }
+        }
+        for (const auto& [id, ignored] : acceptedScene.rivers)
+        {
+            (void)ignored;
+            if (!currentScene.rivers.contains(id) &&
+                !accumulator.RemoveRiver(id))
+            {
+                return fail(EcsFrameExtractionResultCode::SealFailed,
+                            RenderExtractionCode::CountMismatch);
+            }
+        }
         for (const auto& [id, terrain] : currentScene.terrain)
         {
             const auto previous = acceptedScene.terrain.find(id);
@@ -1265,6 +1496,48 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
             {
                 if (!accumulator.UpsertTerrain(
                         terrain, previous == acceptedScene.terrain.end()))
+                {
+                    return fail(EcsFrameExtractionResultCode::SealFailed,
+                                RenderExtractionCode::CountMismatch);
+                }
+            }
+        }
+        for (const auto& [id, landscape] : currentScene.landscape)
+        {
+            const auto previous = acceptedScene.landscape.find(id);
+            if (previous == acceptedScene.landscape.end() ||
+                !AreLandscapeRenderSnapshotItemsEqual(previous->second, landscape))
+            {
+                if (!accumulator.UpsertLandscape(
+                        landscape, previous == acceptedScene.landscape.end()))
+                {
+                    return fail(EcsFrameExtractionResultCode::SealFailed,
+                                RenderExtractionCode::CountMismatch);
+                }
+            }
+        }
+        for (const auto& [id, vegetation] : currentScene.vegetation)
+        {
+            const auto previous = acceptedScene.vegetation.find(id);
+            if (previous == acceptedScene.vegetation.end() ||
+                !AreVegetationRenderSnapshotItemsEqual(previous->second, vegetation))
+            {
+                if (!accumulator.UpsertVegetation(
+                        vegetation, previous == acceptedScene.vegetation.end()))
+                {
+                    return fail(EcsFrameExtractionResultCode::SealFailed,
+                                RenderExtractionCode::CountMismatch);
+                }
+            }
+        }
+        for (const auto& [id, rivers] : currentScene.rivers)
+        {
+            const auto previous = acceptedScene.rivers.find(id);
+            if (previous == acceptedScene.rivers.end() ||
+                !AreRiverRenderSnapshotItemsEqual(previous->second, rivers))
+            {
+                if (!accumulator.UpsertRiver(
+                        rivers, previous == acceptedScene.rivers.end()))
                 {
                     return fail(EcsFrameExtractionResultCode::SealFailed,
                                 RenderExtractionCode::CountMismatch);
@@ -1364,6 +1637,24 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
             addExplicitRemoval(EcsRenderSceneRetainedMemberType::Terrain,
                                mutation.componentId);
     }
+    for (const RenderLandscapeMutation& mutation : sceneUpdate.landscape)
+    {
+        if (mutation.operation == RenderSceneMutationOperation::Remove)
+            addExplicitRemoval(EcsRenderSceneRetainedMemberType::Landscape,
+                               mutation.componentId);
+    }
+    for (const RenderVegetationMutation& mutation : sceneUpdate.vegetation)
+    {
+        if (mutation.operation == RenderSceneMutationOperation::Remove)
+            addExplicitRemoval(EcsRenderSceneRetainedMemberType::Vegetation,
+                               mutation.componentId);
+    }
+    for (const RenderRiverMutation& mutation : sceneUpdate.rivers)
+    {
+        if (mutation.operation == RenderSceneMutationOperation::Remove)
+            addExplicitRemoval(EcsRenderSceneRetainedMemberType::River,
+                               mutation.componentId);
+    }
 
     result.diagnostics.code = RenderExtractionCode::Complete;
     result.diagnostics.complete = true;
@@ -1371,7 +1662,8 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
     result.diagnostics.proxyVisitCount = static_cast<uint32>(
         source.renderProxies.primitives.size() + source.lightValues.size() +
         source.reflectionProbes.size() + source.particles.size() +
-        source.water.size() + source.terrain.size());
+        source.water.size() + source.terrain.size() + source.landscape.size() +
+        source.vegetation.size() + source.rivers.size());
     RenderFrameHeaderV5 header;
     header.sequence = input.sequence;
     header.requiredSceneRevision = targetSceneRevision;
@@ -1498,6 +1790,15 @@ EcsFrameExtractor::SubmitRetirementBarrier(EcsRenderSceneRetirementBarrier barri
             case EcsRenderSceneRetainedMemberType::Terrain:
                 retained = acceptedScene.terrain.contains(renderId);
                 break;
+            case EcsRenderSceneRetainedMemberType::Landscape:
+                retained = acceptedScene.landscape.contains(renderId);
+                break;
+            case EcsRenderSceneRetainedMemberType::Vegetation:
+                retained = acceptedScene.vegetation.contains(renderId);
+                break;
+            case EcsRenderSceneRetainedMemberType::River:
+                retained = acceptedScene.rivers.contains(renderId);
+                break;
             case EcsRenderSceneRetainedMemberType::Probe:
                 retained = acceptedScene.probes.contains(renderId);
                 break;
@@ -1552,6 +1853,13 @@ EcsRenderSceneRetirementResolution EcsFrameExtractor::ResolveLastPublication(
 
     if (reliableSceneAccepted)
     {
+        // Retirement must see the complete candidate, including unchanged
+        // meshes on a frame that only updates other categories.
+        if (m_candidateScene->reuseAcceptedPrimitives)
+        {
+            m_candidateScene->primitives.swap(m_acceptedScene->primitives);
+            m_candidateScene->reuseAcceptedPrimitives = false;
+        }
         const RetainedSceneState& candidateScene = *m_candidateScene;
         const auto identityStillRetained = [&candidateScene](
                                                const PendingRetirementIdentity& identity)
@@ -1571,6 +1879,12 @@ EcsRenderSceneRetirementResolution EcsFrameExtractor::ResolveLastPublication(
                     return candidateScene.water.contains(identity.renderId);
                 case EcsRenderSceneRetainedMemberType::Terrain:
                     return candidateScene.terrain.contains(identity.renderId);
+                case EcsRenderSceneRetainedMemberType::Landscape:
+                    return candidateScene.landscape.contains(identity.renderId);
+                case EcsRenderSceneRetainedMemberType::Vegetation:
+                    return candidateScene.vegetation.contains(identity.renderId);
+                case EcsRenderSceneRetainedMemberType::River:
+                    return candidateScene.rivers.contains(identity.renderId);
                 case EcsRenderSceneRetainedMemberType::Probe:
                     return candidateScene.probes.contains(identity.renderId);
                 case EcsRenderSceneRetainedMemberType::Invalid:

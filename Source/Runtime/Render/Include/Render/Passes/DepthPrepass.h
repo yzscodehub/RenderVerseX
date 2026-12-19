@@ -24,10 +24,12 @@ namespace RVX
 {
     class RenderResourceRegistry;
     class GPUCulling;
+    class GPUCullingRecordedState;
     class RenderScene;
     class MaterialSystem;
     class RenderDeformationFrameResources;
     struct ObjectConstantBinding;
+    struct RenderPassFrameSnapshot;
     struct GPUSceneRasterBindingSnapshot;
 
     /**
@@ -80,6 +82,11 @@ namespace RVX
         {
             return m_publishedRecordResults
                 ? m_publishedRecordResults->depthStats : m_drawStats;
+        }
+        [[nodiscard]] DirectRasterMutationSnapshot GetDirectMutationSnapshot() const noexcept
+        {
+            return m_directInstanceStreamCache ? m_directInstanceStreamCache->GetMutationSnapshot()
+                                               : DirectRasterMutationSnapshot{};
         }
         void PublishRecordResults(
             const std::shared_ptr<RenderPassRecordResults>& results,
@@ -150,7 +157,9 @@ namespace RVX
         PipelineCache* m_pipelineCache = nullptr;
         MaterialSystem* m_materialSystem = nullptr;
         const RenderScene* m_renderScene = nullptr;
+        std::shared_ptr<const RenderPassFrameSnapshot> m_recordingSnapshot;
         const GPUCulling* m_gpuCulling = nullptr;
+        std::shared_ptr<GPUCullingRecordedState> m_gpuCullingRecordedState;
         const std::vector<RenderDrawItem>* m_opaqueDrawItems = nullptr;
         const std::vector<RenderDrawItem>* m_maskedDrawItems = nullptr;
         RGTextureHandle m_depthTargetHandle;

@@ -1,5 +1,6 @@
 #include "Common/GpuTestUtils.h"
 #include "Common/MaterialCopyProbe.h"
+#include "Common/RenderGraphConstantRangeNative.h"
 #include "Common/RenderGraphValidationAccess.h"
 #include "Core/Core.h"
 #include "Render/Context/RenderContext.h"
@@ -10,6 +11,7 @@
 #include "Render/PostProcess/Exposure.h"
 #include "Render/Submission/RasterInstanceStream.h"
 #include "RenderContracts/RenderExposure.h"
+#include "RenderContracts/ResourceUploadRequest.h"
 #include "RHI/RHI.h"
 #include "RHI_BackendFactory/RHIBackendFactory.h"
 #include "ShaderCompiler/ShaderCompiler.h"
@@ -19,6 +21,7 @@
 #include "VulkanPipeline.h"
 #include "VulkanRayTracing.h"
 #include "VulkanResources.h"
+#include "VulkanSwapChain.h"
 
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
@@ -633,13 +636,21 @@ namespace
         bool completed = false;
     };
 
+    struct NativeNormalMapReadbackCase
+    {
+        std::array<uint8, 3> texel;
+        RHIFormat format;
+        float normalScale = 1.0f;
+    };
+
     NativeSurfaceAlphaMaskReadback ExecuteNativeSurfaceAlphaMaskScenario(
         IRHIDevice& device,
         VulkanDevice& vulkanDevice,
         const char* sourceFile,
         const char* pixelEntry,
         bool useUV1,
-        const char* debugName)
+        const char* debugName,
+        const NativeNormalMapReadbackCase* normalReadback = nullptr)
     {
         NativeSurfaceAlphaMaskReadback result;
         const char* phase = "initialization";
@@ -767,6 +778,18 @@ namespace
         {
             RVX::Test::AppendMaterialCopyProbe(productionPixelSource, shaderDirectory);
         }
+        if (normalReadback)
+        {
+            productionPixelSource += R"(
+                float4 PSReadSurfaceNormal(PSInput input, bool front : SV_IsFrontFace) : SV_Target0
+                {
+                    const ResolvedForwardSurfaceData surface = ResolveForwardSurfaceData(input, front);
+                    // Retain the production vertex/fragment interface. The
+                    // shim sets ReceivesShadowValue to zero for this probe.
+                    return float4(surface.normal * 0.5f + 0.5f, 1.0f - input.ReceivesShadowValue);
+                }
+            )";
+        }
         const bool isDepthOnly = std::string_view(sourceFile) == "DepthOnly.hlsl";
         const bool isVelocity = std::string_view(sourceFile) == "ObjectVelocity.hlsl";
         phase = "production shader compilation";
@@ -887,6 +910,18 @@ namespace
             static_cast<uint32>(MaterialGPUBlendMode::Masked);
         material.uvTransforms[0].scaleOffset = {1.37f, 0.71f, 0.18f, -0.22f};
         material.uvTransforms[0].rotationUVSet = {0.6f, 0.8f, useUV1 ? 1.0f : 0.0f, 0.0f};
+        if (normalReadback)
+        {
+            material.textureFlags = static_cast<uint32>(MaterialTextureFlags::HasNormal);
+            material.alphaMode = static_cast<uint32>(MaterialGPUAlphaMode::Opaque);
+            material.shadingModel = static_cast<uint32>(MaterialGPUShadingModel::StandardLit);
+            material.workflow = static_cast<uint32>(MaterialGPUWorkflow::MetallicRoughness);
+            material.blendMode = static_cast<uint32>(MaterialGPUBlendMode::Opaque);
+            material.normalScale = normalReadback->normalScale;
+            material.uvTransforms[static_cast<size_t>(MaterialUploadTextureSlot::Normal)]
+                .rotationUVSet.w = static_cast<float>(
+                    GetMaterialNormalMapEncoding(normalReadback->format));
+        }
         if (RVX::Test::IsMaterialCopyProbe(pixelEntry))
         {
             RVX::Test::FillMaterialCopySentinels(material);
@@ -901,25 +936,56 @@ namespace
         RHIBufferRef materialBuffer = CreateVulkanUploadBuffer(
             device, RHIBufferUsage::Constant, 0, materialBytes.data(), materialBytes.size(),
             "VulkanNativeSurfaceAlphaMaterialConstants");
-        constexpr std::array<uint8, 16> alphaTexels{{
+        std::array<uint8, 16> alphaTexels{{
             255u, 255u, 255u, 0u, 255u, 255u, 255u, 255u,
             255u, 255u, 255u, 255u, 255u, 255u, 255u, 0u,
         }};
+        const bool bc5 = normalReadback && normalReadback->format == RHIFormat::BC5_UNORM;
+        if (normalReadback)
+        {
+            const auto& texel = normalReadback->texel;
+            if (bc5)
+            {
+                // Select endpoint zero for every texel in each BC4 channel.
+                alphaTexels.fill(0u);
+                alphaTexels[0] = texel[0];
+                alphaTexels[8] = texel[1];
+            }
+            else
+            {
+                for (size_t i = 0; i < alphaTexels.size(); i += 4u)
+                {
+                    alphaTexels[i] = texel[0];
+                    alphaTexels[i + 1] = texel[1];
+                    alphaTexels[i + 2] = texel[2];
+                    alphaTexels[i + 3] = 255u;
+                }
+            }
+        }
+        const uint32 textureExtent = bc5 ? 4u : 2u;
+        const RHIFormat textureFormat = bc5 ? RHIFormat::BC5_UNORM : RHIFormat::RGBA8_UNORM;
         constexpr uint32 kRowPitch = 256u;
         std::array<uint8, kRowPitch * 2u> alphaUploadBytes{};
-        std::memcpy(alphaUploadBytes.data(), alphaTexels.data(), 8u);
-        std::memcpy(alphaUploadBytes.data() + kRowPitch, alphaTexels.data() + 8u, 8u);
+        if (bc5)
+        {
+            std::memcpy(alphaUploadBytes.data(), alphaTexels.data(), alphaTexels.size());
+        }
+        else
+        {
+            std::memcpy(alphaUploadBytes.data(), alphaTexels.data(), 8u);
+            std::memcpy(alphaUploadBytes.data() + kRowPitch, alphaTexels.data() + 8u, 8u);
+        }
         RHIBufferRef textureUpload = CreateVulkanUploadBuffer(
             device, RHIBufferUsage::CopySrc, 0, alphaUploadBytes.data(), alphaUploadBytes.size(),
             "VulkanNativeSurfaceAlphaTextureUpload");
         RHITextureDesc sourceTextureDesc = RHITextureDesc::Texture2D(
-            2u, 2u, RHIFormat::RGBA8_UNORM,
+            textureExtent, textureExtent, textureFormat,
             RHITextureUsage::ShaderResource | RHITextureUsage::CopyDst);
         sourceTextureDesc.debugName = "VulkanNativeSurfaceAlphaTexture";
         RHITextureRef sourceTexture = device.CreateTexture(sourceTextureDesc);
         RHITextureViewRef sourceTextureView = CreateVulkanTextureView(
             device, sourceTexture.Get(), RHITextureViewType::ShaderResource,
-            RHIFormat::RGBA8_UNORM, RHITextureDimension::Texture2D,
+            textureFormat, RHITextureDimension::Texture2D,
             "VulkanNativeSurfaceAlphaTextureSRV");
         RHITextureDesc directionalShadowArrayDesc = RHITextureDesc::Texture2D(
             1u, 1u, RHIFormat::R32_FLOAT, RHITextureUsage::ShaderResource);
@@ -1173,7 +1239,7 @@ namespace
         context->TextureBarrier({sourceTexture.Get(), RHIResourceState::Undefined, RHIResourceState::CopyDest});
         RHIBufferTextureCopyDesc uploadCopy;
         uploadCopy.bufferRowPitch = kRowPitch;
-        uploadCopy.textureRegion = {0, 0, 2, 2};
+        uploadCopy.textureRegion = {0, 0, textureExtent, textureExtent};
         context->CopyBufferToTexture(textureUpload.Get(), sourceTexture.Get(), uploadCopy);
         context->TextureBarrier({sourceTexture.Get(), RHIResourceState::CopyDest, RHIResourceState::ShaderResource});
         context->TextureBarrier({directionalShadowArray.Get(), RHIResourceState::Undefined,
@@ -1560,6 +1626,27 @@ TEST(VulkanValidation,
     EXPECT_EQ(messagesAfter.errors, messagesBefore.errors);
     EXPECT_EQ(messagesAfter.warnings, messagesBefore.warnings);
     context.Shutdown();
+}
+
+TEST(VulkanValidation, PresentResultSeparatesSuboptimalFromOutOfDate)
+{
+    EXPECT_EQ(VulkanSwapChain::ClassifyPresentResult(VK_SUCCESS),
+              RHIPresentResult::Presented);
+
+    const RHIPresentResult suboptimal =
+        VulkanSwapChain::ClassifyPresentResult(VK_SUBOPTIMAL_KHR);
+    EXPECT_EQ(suboptimal, RHIPresentResult::PresentedSuboptimal);
+    EXPECT_TRUE(IsRHIPresentAccepted(suboptimal));
+
+    const RHIPresentResult outOfDate =
+        VulkanSwapChain::ClassifyPresentResult(VK_ERROR_OUT_OF_DATE_KHR);
+    EXPECT_EQ(outOfDate, RHIPresentResult::OutOfDate);
+    EXPECT_FALSE(IsRHIPresentAccepted(outOfDate));
+
+    EXPECT_EQ(VulkanSwapChain::ClassifyPresentResult(VK_ERROR_DEVICE_LOST),
+              RHIPresentResult::Failed);
+    EXPECT_EQ(VulkanSwapChain::ClassifyPresentResult(VK_ERROR_SURFACE_LOST_KHR),
+              RHIPresentResult::Failed);
 }
 
 TEST(VulkanValidation, DeviceCreation)
@@ -2713,6 +2800,45 @@ TEST(VulkanValidation,
     EXPECT_LT(coveredPixelCount,
               NativeSurfaceAlphaMaskReadback::Extent *
                   (NativeSurfaceAlphaMaskReadback::Extent - 1u));
+}
+
+TEST(VulkanValidation, NativeDefaultLitDecodesBC5NormalsAndPreservesRGB)
+{
+    RHIDeviceDesc deviceDesc;
+    deviceDesc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, deviceDesc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* vulkanDevice = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkanDevice, nullptr);
+
+    struct Case
+    {
+        const char* name;
+        NativeNormalMapReadbackCase input;
+        std::array<uint8, 3> expected;
+    };
+    // Expected world normals encoded to RGB8 on a +Z surface with +X tangent.
+    // The RGB control deliberately has a different Z from the BC5 reconstruction.
+    const Case cases[] = {
+        {"flat BC5", {{128u, 128u, 0u}, RHIFormat::BC5_UNORM}, {128u, 128u, 255u}},
+        {"tilted BC5", {{204u, 128u, 0u}, RHIFormat::BC5_UNORM}, {204u, 128u, 230u}},
+        {"zero-strength grazing BC5", {{255u, 128u, 0u}, RHIFormat::BC5_UNORM, 0.0f},
+         {128u, 128u, 255u}},
+        {"tilted RGB", {{204u, 128u, 160u}, RHIFormat::RGBA8_UNORM}, {245u, 128u, 177u}},
+    };
+    for (const Case& sample : cases)
+    {
+        SCOPED_TRACE(sample.name);
+        const auto result = ExecuteNativeSurfaceAlphaMaskScenario(
+            *device, *vulkanDevice, "DefaultLit.hlsl", "PSReadSurfaceNormal", false,
+            "VulkanDefaultLitNormalReadback", &sample.input);
+        ASSERT_TRUE(result.completed);
+        for (size_t channel = 0; channel < sample.expected.size(); ++channel)
+        {
+            EXPECT_NEAR(result.centerPixel[channel], sample.expected[channel], 2.0f);
+        }
+        EXPECT_EQ(result.centerPixel[3], 255u);
+    }
 }
 
 TEST(VulkanValidation,
@@ -3897,6 +4023,11 @@ TEST(VulkanValidation, Sampler)
     ASSERT_NE(nullptr, sampler.Get());
 }
 
+TEST(VulkanValidation, RenderGraphConstantRangesUseDistinctNonDynamicBindings)
+{
+    RVX::Test::RunRenderGraphConstantRangesNative(RHIBackendType::Vulkan);
+}
+
 TEST(VulkanValidation, CommandContext)
 {
     RHIDeviceDesc deviceDesc;
@@ -3913,25 +4044,101 @@ TEST(VulkanValidation, CommandContext)
     device->WaitIdle();
 }
 
-TEST(VulkanValidation, QueryCapabilitiesReportUnsupportedUntilImplemented)
+TEST(VulkanValidation, GraphicsTimestampsResolveAfterExactFenceCompletion)
 {
     RHIDeviceDesc deviceDesc;
     auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, deviceDesc);
     RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
 
     const RHICapabilities& caps = device->GetCapabilities();
-    EXPECT_FALSE(caps.supportsTimestampQueries);
     EXPECT_FALSE(caps.supportsOcclusionQueries);
     EXPECT_FALSE(caps.supportsPipelineStatisticsQueries);
-    EXPECT_EQ(caps.timestampFrequency, 0u);
+    ASSERT_TRUE(ValidateRHICapabilities(caps));
 
     RHIQueryPoolDesc queryDesc;
     queryDesc.type = RHIQueryType::Timestamp;
     queryDesc.queueType = RHICommandQueueType::Graphics;
     queryDesc.count = 2;
-    queryDesc.debugName = "UnsupportedTimestampQueries";
+    queryDesc.debugName = "VulkanGraphicsTimestamps";
     EXPECT_TRUE(ValidateRHIQueryPoolDesc(queryDesc));
-    EXPECT_EQ(device->CreateQueryPool(queryDesc).Get(), nullptr);
+    if (!caps.supportsTimestampQueries)
+    {
+        EXPECT_EQ(caps.timestampFrequency, 0u);
+        EXPECT_EQ(device->CreateQueryPool(queryDesc).Get(), nullptr);
+        return;
+    }
+
+    auto* vulkanDevice = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkanDevice, nullptr);
+    uint32 queueFamilyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(vulkanDevice->GetPhysicalDevice(),
+        &queueFamilyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(queueFamilyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(vulkanDevice->GetPhysicalDevice(),
+        &queueFamilyCount, families.data());
+    ASSERT_LT(vulkanDevice->GetGraphicsQueueFamily(), queueFamilyCount);
+
+    auto pool = device->CreateQueryPool(queryDesc);
+    ASSERT_NE(pool.Get(), nullptr);
+    EXPECT_EQ(pool->GetTimestampFrequency(), caps.timestampFrequency);
+    EXPECT_GT(pool->GetTimestampFrequency(), 0u);
+    EXPECT_EQ(pool->GetTimestampValidBits(),
+        families[vulkanDevice->GetGraphicsQueueFamily()].timestampValidBits);
+
+    RHIBufferDesc readbackDesc;
+    readbackDesc.size = 2 * sizeof(uint64);
+    readbackDesc.usage = RHIBufferUsage::CopyDst;
+    readbackDesc.memoryType = RHIMemoryType::Readback;
+    readbackDesc.debugName = "VulkanTimestampReadback";
+    auto readback = device->CreateBuffer(readbackDesc);
+    auto commands = device->CreateCommandContext(RHICommandQueueType::Graphics);
+    auto terminal = device->CreateCommandContext(RHICommandQueueType::Graphics);
+    auto fence = device->CreateFence(0);
+    ASSERT_NE(readback.Get(), nullptr);
+    ASSERT_NE(commands.Get(), nullptr);
+    ASSERT_NE(terminal.Get(), nullptr);
+    ASSERT_NE(fence.Get(), nullptr);
+
+    const auto validationBefore = vulkanDevice->GetValidationMessageCounts();
+    // A resolve recorded in a separate context is allowed, but without
+    // submitted reset/write work its WAIT flag must never reach Vulkan.
+    terminal->Begin();
+    ASSERT_TRUE(terminal->TryResolveQueries(pool.Get(), 0, 2, readback.Get(), 0));
+    terminal->End();
+    EXPECT_EQ(device->SubmitCommandContext(terminal.Get(), fence.Get()), 0u);
+
+    for (int frame = 0; frame < 2; ++frame)
+    {
+        commands->Begin();
+        ASSERT_TRUE(commands->TryResetQueries(pool.Get(), 0, 2));
+        ASSERT_TRUE(commands->TryWriteTimestamp(pool.Get(), 0));
+        commands->End();
+        terminal->Begin();
+        ASSERT_TRUE(terminal->TryWriteTimestamp(pool.Get(), 1));
+        ASSERT_TRUE(terminal->TryResolveQueries(pool.Get(), 0, 2, readback.Get(), 0));
+        terminal->End();
+        RHIQueueSubmissionPlan plan;
+        plan.batches.push_back({.queueType = RHICommandQueueType::Graphics,
+                                .contexts = {commands.Get()}});
+        plan.batches.push_back({.queueType = RHICommandQueueType::Graphics,
+                                .contexts = {terminal.Get()},
+                                .prerequisiteBatchIndices = {0u}});
+        plan.terminalGraphicsBatchIndex = 1;
+        const uint64 completion = device->SubmitQueuePlan(plan, fence.Get());
+        ASSERT_GT(completion, 0u);
+        device->WaitForFence(fence.Get(), completion);
+
+        const auto* mapped = static_cast<const uint64*>(readback->Map());
+        ASSERT_NE(mapped, nullptr);
+        const uint64 ticks = CalculateRHITimestampElapsedDelta(
+            mapped[0], mapped[1], pool->GetTimestampValidBits());
+        EXPECT_GT(ticks, 0u);
+        EXPECT_LT(ticks, caps.timestampFrequency);
+        readback->Unmap();
+    }
+    const auto validationAfter = vulkanDevice->GetValidationMessageCounts();
+    EXPECT_EQ(validationBefore.errors, validationAfter.errors);
+    EXPECT_EQ(validationBefore.warnings, validationAfter.warnings);
 }
 
 TEST(VulkanValidation, SynchronizationCapabilities)

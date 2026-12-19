@@ -1,13 +1,18 @@
+#include "Graph/RenderSetupRecorder.h"
 #include "Render/Policy/RenderPolicyDiagnostics.h"
 #include "Render/Policy/RenderFramePlanCompiler.h"
 #include "Render/Policy/RenderPolicyResolver.h"
 #include "Render/Passes/DirectDrawPacketBatch.h"
 #include "Render/RenderDiagnostics.h"
 #include "Render/Visibility/RenderVisibility.h"
+#include "Renderer/FrameInstanceBatchCache.h"
+#include "Renderer/FramePolicyCompiler.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <limits>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -563,6 +568,51 @@ namespace
         EXPECT_FALSE(frameDiagnostics.policy.reportAvailable);
     }
 
+    TEST(RenderPolicyValidation, FrameSummaryPreservesPolicyAndExecutionWithoutCopyingSourcePackets)
+    {
+        RenderPolicyDiagnostics live;
+        live.requestAvailable = live.planAvailable = live.reportAvailable = true;
+        live.request.frameSequence = 90;
+        live.request.gpuDrivenMode = RenderGPUDrivenMode::ForceEnabled;
+        live.selectedPlan.frameSequence = 90;
+        live.selectedPlan.viewOrdinal = 3;
+        live.selectedPlan.viewPolicy.selectedTier = GPUDrivenTier::GPUResidentScene;
+        live.selectedPlan.capabilities.supportsComputeVisibility = true;
+        live.selectedPlan.qualification.revision = 29;
+        live.selectedPlan.packetReferences.resize(4096);
+        live.selectedPlan.passes.emplace_back().pass = RenderPassKind::Opaque;
+        live.executionReport.frameSequence = 90;
+        live.executionReport.executedTier = GPUDrivenTier::IndirectGrouped;
+        live.executionReport.passes.emplace_back().directLane.executedDrawCount = 123;
+        live.gpuSceneResidentVersion = 19;
+        live.gpuSceneLeaseVersion = 18;
+        live.measurement.drawPlanHash = 999;
+
+        const auto published = RenderPolicyFrameSummary::Capture(live);
+        live = {};
+        EXPECT_TRUE(published.requestAvailable && published.planAvailable && published.reportAvailable);
+        EXPECT_EQ(published.request.frameSequence, 90u);
+        EXPECT_EQ(published.request.gpuDrivenMode, RenderGPUDrivenMode::ForceEnabled);
+        EXPECT_EQ(published.selectedPlan.frameSequence, 90u);
+        EXPECT_EQ(published.selectedPlan.viewOrdinal, 3u);
+        EXPECT_EQ(published.selectedPlan.viewPolicy.selectedTier, GPUDrivenTier::GPUResidentScene);
+        EXPECT_EQ(published.selectedPlan.packetReferenceCount, 4096u);
+        EXPECT_TRUE(published.selectedPlan.capabilities.supportsComputeVisibility);
+        EXPECT_EQ(published.selectedPlan.qualification.revision, 29u);
+        ASSERT_EQ(published.selectedPlan.passes.size(), 1u);
+        EXPECT_EQ(published.selectedPlan.passes.front().pass, RenderPassKind::Opaque);
+        EXPECT_EQ(published.executionReport.frameSequence, 90u);
+        EXPECT_EQ(published.executionReport.executedTier, GPUDrivenTier::IndirectGrouped);
+        ASSERT_EQ(published.executionReport.passes.size(), 1u);
+        EXPECT_EQ(published.executionReport.passes.front().directLane.executedDrawCount, 123u);
+        EXPECT_EQ(published.gpuSceneResidentVersion, 19u);
+        EXPECT_EQ(published.gpuSceneLeaseVersion, 18u);
+        EXPECT_EQ(published.measurement.drawPlanHash, 999u);
+        EXPECT_TRUE(published.measurement.nonGating);
+        EXPECT_FALSE(published.measurement.usedForAutoDecision);
+        EXPECT_EQ(RenderPolicyFrameSummary::Capture(live).selectedPlan.packetReferenceCount, 0u);
+    }
+
     TEST(RenderPolicyValidation, RequestPlanAndReportRemainIndependentValueContracts)
     {
         RenderPolicyDiagnostics diagnostics;
@@ -629,6 +679,67 @@ namespace
         const RenderPolicyResolution after =
             ResolveRenderPolicy(MakeValidResolverInput());
         EXPECT_EQ(before, after);
+    }
+
+    TEST(RenderPolicyValidation, RasterProbesDeduplicateOnlyMatchingVariantsWithinTheCurrentView)
+    {
+        std::array<RenderDrawGroupRange, 506> groups{};
+        groups[1].key.pipeline.materialVariant = MaterialPipelineVariant::Masked;
+        groups[2].key.pipeline.cullMode = MaterialCullMode::NoCull;
+        groups[3].key.pipeline.reverseWinding = true;
+        groups[4].key.pipeline = groups[1].key.pipeline;
+        groups[4].key.geometry.mesh = RenderResourceHandle{7, 5};
+        uint32 probes = 0;
+        bool rejectMasked = false;
+        RHIFormat target = RHIFormat::RGBA16_FLOAT;
+        const auto probe = [&](MaterialPipelineVariant material, RHIFormat format, MaterialCullMode, bool)
+        {
+            ++probes;
+            EXPECT_EQ(target, format);
+            return !rejectMasked || material != MaterialPipelineVariant::Masked;
+        };
+        EXPECT_FALSE(FramePolicyCompiler::ProbeOpaquePipelines(groups, RHIFormat::Unknown, probe));
+        EXPECT_EQ(0u, probes);
+        EXPECT_TRUE(FramePolicyCompiler::ProbeOpaquePipelines(groups, target, probe));
+        EXPECT_EQ(4u, probes);
+        rejectMasked = true;
+        EXPECT_FALSE(FramePolicyCompiler::ProbeOpaquePipelines(groups, target, probe));
+        EXPECT_EQ(6u, probes);
+        target = RHIFormat::RGBA8_UNORM;
+        rejectMasked = false;
+        EXPECT_TRUE(FramePolicyCompiler::ProbeOpaquePipelines(groups, target, probe));
+        EXPECT_EQ(10u, probes);
+    }
+
+    TEST(RenderPolicyValidation, DrawCountsRequireAllParticipatingLanes)
+    {
+        RenderPassExecutionReport pass;
+        pass.status = RenderExecutionStatus::Completed;
+        EXPECT_FALSE(pass.GetCompleteDrawCount());
+        auto& cpu = pass.directLane;
+        cpu.status = RenderExecutionStatus::Completed;
+        cpu.executedCountsAvailable = true;
+        ASSERT_TRUE(pass.GetCompleteDrawCount().has_value());
+        EXPECT_EQ(pass.GetCompleteDrawCount(), 0u);
+        auto& gpu = pass.gpuDrivenLane;
+        gpu.packetRange.count = 34;
+        EXPECT_FALSE(pass.GetCompleteDrawCount());
+        gpu.status = RenderExecutionStatus::Completed;
+        EXPECT_FALSE(pass.GetCompleteDrawCount());
+        cpu.executedDrawCount = 7;
+        EXPECT_FALSE(pass.GetCompleteDrawCount());
+        gpu.executedCountsAvailable = true;
+        gpu.executedDrawCount = 3;
+        EXPECT_EQ(pass.GetCompleteDrawCount(), 10u);
+        gpu.executedDrawCount = std::numeric_limits<uint32>::max();
+        EXPECT_FALSE(pass.GetCompleteDrawCount());
+        gpu.executedDrawCount = 3;
+        cpu.status = RenderExecutionStatus::Failed;
+        EXPECT_FALSE(pass.GetCompleteDrawCount());
+        cpu = {};
+        EXPECT_EQ(pass.GetCompleteDrawCount(), 3u);
+        pass.status = RenderExecutionStatus::Failed;
+        EXPECT_FALSE(pass.GetCompleteDrawCount());
     }
 
     TEST(RenderPolicyValidation, HybridPassReportPreservesIndependentLanes)
@@ -2040,6 +2151,132 @@ namespace
         EXPECT_EQ((RenderPacketIdentityAccounting{
                       kPacketCount, kPacketCount, kPacketCount, 0, 0}),
                   opaque.identityAccounting);
+    }
+
+    TEST(RenderPolicyValidation, FramePlanReservesActualSourceCountAcrossAllTerminalLanes)
+    {
+        SceneMeshPassPreparation preparation;
+        for (uint32 index = 0; index < 257; ++index)
+        {
+            preparation.opaque.Record(MakePreparedPacket(
+                RenderPassKind::Opaque, MeshPassDisposition::GPUCandidate,
+                MeshPassEligibilityReason::None, index, index + 1));
+        }
+        preparation.depth.Record(MakePreparedPacket(
+            RenderPassKind::Depth, MeshPassDisposition::Skip,
+            MeshPassEligibilityReason::PassIrrelevant, 0, 301));
+        preparation.shadow.Record(MakePreparedPacket(
+            RenderPassKind::Shadow, MeshPassDisposition::Direct,
+            MeshPassEligibilityReason::PassRequiresDirect, 0, 302));
+        preparation.transparent.Record(MakePreparedPacket(
+            RenderPassKind::Transparent, MeshPassDisposition::Direct,
+            MeshPassEligibilityReason::Transparent, 0, 303));
+        preparation.depth.FinalizeGroups();
+        preparation.opaque.FinalizeGroups();
+        preparation.shadow.FinalizeGroups();
+        preparation.transparent.FinalizeGroups();
+
+        // Match this STL's one-shot reservation without assuming its growth factor.
+        constexpr size_t total = 257 + 3;
+        std::vector<RenderDrawPacketReference> reserved;
+        reserved.reserve(total);
+        for (const auto mode : {RenderGPUDrivenMode::ForceDisabled,
+                                RenderGPUDrivenMode::Auto,
+                                RenderGPUDrivenMode::ForceEnabled})
+        {
+            const auto resolution = ResolvePreparation(
+                preparation, 705, 2, RenderPolicyReadiness::Ready, true, mode);
+            const auto compiled = CompileRenderFrameExecutionPlan(resolution, preparation);
+            ASSERT_TRUE(compiled.succeeded);
+            ASSERT_TRUE(ValidateRenderFrameExecutionPlan(compiled.plan));
+            ASSERT_EQ(total, compiled.plan.packetReferences.size());
+            EXPECT_EQ(reserved.capacity(), compiled.plan.packetReferences.capacity());
+            ASSERT_EQ(4u, compiled.plan.passes.size());
+            EXPECT_EQ(1u, compiled.plan.passes[0].skippedPackets.count);
+            EXPECT_EQ(257u, compiled.plan.passes[1].partition.inputPacketCount);
+            EXPECT_EQ(258u, compiled.plan.passes[2].directPackets.first);
+            EXPECT_EQ(259u, compiled.plan.passes[3].directPackets.first);
+            for (const auto& pass : compiled.plan.passes)
+                EXPECT_TRUE(pass.identityAccounting.IsExactlyOnce());
+        }
+    }
+
+    TEST(RenderPolicyValidation, InstanceCacheRejectsAssetOrderAndSignatureDriftAndRetriesCold)
+    {
+        SceneMeshPassPreparation preparation;
+        for (uint32 i = 0; i < 3; ++i)
+        {
+            auto draw = MakePreparedPacket(RenderPassKind::Shadow, MeshPassDisposition::Direct,
+                MeshPassEligibilityReason::PassRequiresDirect, i, 20 + i);
+            draw.packet.primitiveData = i;
+            draw.packet.geometryKey.mesh = {3, 9};
+            draw.packet.materialKey.material = {4, 7};
+            draw.packet.arguments = {12, 1, 8, -2, 0};
+            draw.directLayout.vertexStreams = MeshPassVertexStreams::Position;
+            draw.directLayout.bindings = MeshPassBindingRequirements::Frame |
+                MeshPassBindingRequirements::Object | MeshPassBindingRequirements::Geometry;
+            draw.directLayout.primitiveDataBinding = PrimitiveDataBinding::PerDrawConstants;
+            draw.groupKey.layout = draw.directLayout;
+            draw.geometryAssetId = {10};
+            draw.materialAssetId = {20};
+            preparation.shadow.Record(draw);
+        }
+        preparation.shadow.FinalizeGroups();
+        RenderVisibilityResult visibility;
+        visibility.structurallyValid = true;
+        FrameInstanceBatchCache cache;
+        uint64 sequence = 70;
+        const auto check = [&](bool hit)
+        {
+            const auto resolution = ResolvePreparation(preparation, ++sequence, 0);
+            const auto compiled = CompileRenderFrameExecutionPlan(resolution, preparation);
+            ASSERT_TRUE(compiled.succeeded);
+            const auto cold = BuildSceneRenderInstanceBatchPlans(
+                compiled.plan, preparation, visibility, RenderInstancingMode::Auto);
+            ASSERT_TRUE(cold.structurallyValid);
+            RenderSetupTiming timing;
+            RenderSetupRecorder recorder(timing);
+            cache.Prepare(compiled.plan, preparation, visibility, RenderInstancingMode::Auto);
+            const auto& plans = cache.GetPlans();
+            ASSERT_TRUE(plans.structurallyValid);
+            EXPECT_EQ(cold.shadow, plans.shadow);
+            EXPECT_EQ(hit, std::any_of(timing.measurements.begin(), timing.measurements.end(),
+                [](const auto& sample) { return sample.name == "Policy.ReuseShadowBatches"; }));
+            for (const auto& sample : timing.measurements)
+            {
+                EXPECT_NE("Policy.ReuseDepthBatches", sample.name);
+                EXPECT_NE("Policy.ReuseOpaqueBatches", sample.name);
+            }
+        };
+        check(false);
+        ASSERT_EQ(1u, cache.GetPlans().shadow.instancedBatchCount);
+        check(true);
+        auto& draws = preparation.shadow.packets;
+        draws[0].geometryAssetId = {11};
+        check(false);
+        draws[0].materialAssetId = {21};
+        check(false);
+        std::swap(draws[0], draws[1]);
+        check(false);
+        ++draws[0].sourceOrdinal;
+        check(false);
+        ++draws[0].packet.arguments.indexCount;
+        check(false);
+        check(true);
+
+        const auto resolution = ResolvePreparation(preparation, ++sequence, 0);
+        const auto compiled = CompileRenderFrameExecutionPlan(resolution, preparation);
+        ASSERT_TRUE(compiled.succeeded);
+        ++draws[0].classificationIndex;
+        cache.Prepare(compiled.plan, preparation, visibility, RenderInstancingMode::Auto);
+        EXPECT_FALSE(cache.GetPlans().structurallyValid);
+        EXPECT_TRUE(cache.GetPlans().depthValid);
+        EXPECT_TRUE(cache.GetPlans().opaqueValid);
+        EXPECT_FALSE(cache.GetPlans().shadowValid);
+        EXPECT_TRUE(cache.GetPlans().shadow.batches.empty());
+        --draws[0].classificationIndex;
+        check(false);
+        check(true);
     }
 
     TEST(RenderPolicyValidation, ResolverRejectsMalformedCountsAndFramePlanRanges)

@@ -1,5 +1,7 @@
 #include "Runtime/RenderThreadPlatform.h"
 
+#include "Render/Graph/RenderSetupTiming.h"
+
 #import <Foundation/Foundation.h>
 
 #include <pthread.h>
@@ -7,6 +9,26 @@
 
 namespace RVX
 {
+    RenderSetupWorkerSample CaptureRenderWorkerSample() noexcept
+    {
+        return {};
+    }
+
+    bool IsRenderWorkerOnLowerClass() noexcept
+    {
+        return false;
+    }
+
+    bool TryPreferPerformanceRenderCores() noexcept
+    {
+        return false;
+    }
+
+    bool TryUseNormalRenderWorkerPriority() noexcept
+    {
+        return false;
+    }
+
     RenderThreadPlatformBootstrap::RenderThreadPlatformBootstrap() noexcept
     {
         m_state = reinterpret_cast<void*>([[NSAutoreleasePool alloc] init]);

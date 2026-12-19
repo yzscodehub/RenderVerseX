@@ -7,6 +7,21 @@ namespace RVX::Resource
 
 bool EnvironmentResourceData::IsStructurallyValid() const noexcept
 {
+    if (localIrradiance)
+    {
+        const ResourceId id = localIrradiance.GetId();
+        const TextureMetadata& atlas = localIrradiance->GetMetadata();
+        if (id == InvalidResourceId || id == environment.GetId() || id == irradiance.GetId() ||
+            id == prefiltered.GetId() || id == brdfLUT.GetId() ||
+            atlas.format != TextureFormat::RGBA16F || atlas.usage != TextureUsage::Data ||
+            atlas.isArray || atlas.isCubemap || atlas.isSRGB || atlas.arrayLayers != 1 ||
+            atlas.depth != 1 || atlas.mipLevels != 1 || atlas.width < 16 || atlas.width > 512 ||
+            atlas.width % 8 != 0 || atlas.height < 5 || atlas.height > 4097 ||
+            localIrradiance->IsDefaultFallback() || localIrradiance->IsStreamingPlaceholder())
+        {
+            return false;
+        }
+    }
     return environment.IsValid() && irradiance.IsValid() &&
            prefiltered.IsValid() && brdfLUT.IsValid() &&
            environment.GetId() != InvalidResourceId &&
@@ -21,7 +36,8 @@ bool EnvironmentResourceData::IsStructurallyValid() const noexcept
 bool EnvironmentResourceData::IsValid() const noexcept
 {
     return IsStructurallyValid() && environment.IsLoaded() &&
-           irradiance.IsLoaded() && prefiltered.IsLoaded() && brdfLUT.IsLoaded();
+           irradiance.IsLoaded() && prefiltered.IsLoaded() && brdfLUT.IsLoaded() &&
+           (!localIrradiance || localIrradiance.IsLoaded());
 }
 
 size_t EnvironmentResource::GetMemoryUsage() const
@@ -37,7 +53,8 @@ size_t EnvironmentResource::GetGPUMemoryUsage() const
         m_data.environment,
         m_data.irradiance,
         m_data.prefiltered,
-        m_data.brdfLUT};
+        m_data.brdfLUT,
+        m_data.localIrradiance};
     for (const TextureHandle& texture : textures)
     {
         if (texture.IsValid())
@@ -49,12 +66,13 @@ size_t EnvironmentResource::GetGPUMemoryUsage() const
 std::vector<ResourceId> EnvironmentResource::GetRequiredDependencies() const
 {
     std::vector<ResourceId> dependencies;
-    dependencies.reserve(4);
+    dependencies.reserve(m_data.localIrradiance ? 5 : 4);
     const TextureHandle textures[] = {
         m_data.environment,
         m_data.irradiance,
         m_data.prefiltered,
-        m_data.brdfLUT};
+        m_data.brdfLUT,
+        m_data.localIrradiance};
     for (const TextureHandle& texture : textures)
     {
         if (texture.IsValid())

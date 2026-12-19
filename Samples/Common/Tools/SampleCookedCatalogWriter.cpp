@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,6 +33,7 @@ namespace
     struct Options
     {
         fs::path inputCatalog;
+        fs::path sourceCatalog;
         fs::path outputCatalog;
         fs::path assetRoot;
         fs::path sourceRoot;
@@ -67,6 +69,7 @@ namespace
         std::cout
             << "RVXSampleCookedCatalogWriter\n"
             << "  --input-catalog <path>\n"
+            << "  --source-catalog <path> (preserve licensed source entry selected by --derived-from)\n"
             << "  --output-catalog <path>\n"
             << "  --asset-root <path>\n"
             << "  --source-root <path>\n"
@@ -204,6 +207,7 @@ namespace
                 return false;
             }
             if (argument == "--input-catalog") outOptions.inputCatalog = value;
+            else if (argument == "--source-catalog") outOptions.sourceCatalog = value;
             else if (argument == "--output-catalog") outOptions.outputCatalog = value;
             else if (argument == "--asset-root") outOptions.assetRoot = value;
             else if (argument == "--source-root") outOptions.sourceRoot = value;
@@ -374,6 +378,74 @@ namespace
         return identity;
     }
 
+    bool LoadLicensedSource(const Options& options, Json& outEntry,
+                            fs::path& outLicense, std::string& outError)
+    {
+        try
+        {
+            std::ifstream input(options.sourceCatalog, std::ios::binary);
+            const Json catalog = Json::parse(input, nullptr, false);
+            if (!input || catalog.is_discarded() ||
+                catalog.value("schemaId", "") != "RVX.SampleAssetCatalog" ||
+                catalog.value("schemaVersion", 0) != 4 || !catalog.at("assets").is_array())
+                throw std::runtime_error("Licensed source catalog must be schema v4");
+            uint32_t matches = 0;
+            for (const auto& entry : catalog.at("assets"))
+                if (entry.value("id", "") == options.derivedFrom)
+                { outEntry = entry; ++matches; }
+            if (matches != 1 || outEntry.at("kind") != options.assetKind ||
+                outEntry.at("usagePolicy") != options.usagePolicy ||
+                outEntry.at("qualificationEligible") != options.qualificationEligible ||
+                !outEntry.at("redistributable").get<bool>())
+                throw std::runtime_error("Source asset must match kind/policy/eligibility and permit redistribution");
+            const auto root = options.sourceCatalog.parent_path();
+            const std::string modelPath = outEntry.at("path").get<std::string>();
+            const std::string licensePath = outEntry.at("license").at("file").get<std::string>();
+            if (!IsStrictRelativePath(modelPath) || !IsStrictRelativePath(licensePath) ||
+                outEntry.at("license").at("spdxId").get<std::string>().empty() ||
+                outEntry.at("source").at("author").get<std::string>().empty() ||
+                outEntry.at("attribution").get<std::string>().empty())
+                throw std::runtime_error("Incomplete source attribution or invalid source/license path");
+            fs::path model;
+            if (!ResolveContained(root, root / modelPath, model, outError) ||
+                !ResolveContained(root, root / licensePath, outLicense, outError)) return false;
+            if (model != fs::weakly_canonical(options.sourceRoot / options.sourcePath))
+                throw std::runtime_error("Source catalog entry does not name the cooked input");
+            bool modelCovered = false;
+            std::vector<std::string> seen;
+            for (const auto& file : outEntry.at("files"))
+            {
+                const std::string relative = file.at("path").get<std::string>();
+                if (!IsStrictRelativePath(relative) ||
+                    std::find(seen.begin(), seen.end(), relative) != seen.end())
+                    throw std::runtime_error("Duplicate or invalid licensed source file");
+                seen.push_back(relative);
+                fs::path physical;
+                uint64_t bytes = 0;
+                std::string hash;
+                if (!ResolveContained(root, root / relative, physical, outError) ||
+                    !HashFile(physical, bytes, hash, outError)) return false;
+                if (file.at("byteCount") != bytes || file.at("sha256") != hash)
+                    throw std::runtime_error("Licensed source file hash/size mismatch: " + relative);
+                modelCovered |= relative == modelPath;
+            }
+            if (!modelCovered)
+                throw std::runtime_error("Source inventory must cover the cooked input");
+            // Built-in catalogs enumerate runtime dependency closure only;
+            // their separately declared license is hashed when staged below.
+            // If the catalog includes that file, its declared hash was also
+            // verified above. Never infer a license from generated defaults.
+            if (!fs::is_regular_file(outLicense) || fs::file_size(outLicense) == 0)
+                throw std::runtime_error("Declared source license is missing or empty");
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            outError = error.what();
+            return false;
+        }
+    }
+
     bool WriteCatalog(const Options& options, std::string& outError)
     {
         if (!IsStrictRelativePath(options.cookedRootRelative) ||
@@ -466,6 +538,32 @@ namespace
         }
 
         std::vector<PackageFile> packageFiles;
+        Json licensedSource;
+        std::string stagedLicenseRelative;
+        if (!options.sourceCatalog.empty())
+        {
+            fs::path sourceLicense;
+            if (!LoadLicensedSource(options, licensedSource, sourceLicense, outError)) return false;
+            fs::path stagedLicense;
+            if (!ResolveContained(options.assetRoot, options.cookedRoot / "LICENSE.source.txt",
+                                  stagedLicense, outError)) return false;
+            uint64_t bytes = 0;
+            std::string hash;
+            if (!HashFile(sourceLicense, bytes, hash, outError)) return false;
+            if (fs::exists(stagedLicense))
+            {
+                uint64_t existingBytes = 0;
+                std::string existingHash;
+                if (!HashFile(stagedLicense, existingBytes, existingHash, outError)) return false;
+                if (existingBytes != bytes || existingHash != hash)
+                { outError = "Refusing to overwrite a different staged license"; return false; }
+            }
+            else if (!fs::copy_file(sourceLicense, stagedLicense, fs::copy_options::none, error))
+            { outError = "Could not stage source license: " + error.message(); return false; }
+            stagedLicenseRelative = fs::relative(stagedLicense, normalizedAssetRoot, error).generic_string();
+            if (error || !IsStrictRelativePath(stagedLicenseRelative)) return false;
+            packageFiles.push_back({stagedLicenseRelative, "license", bytes, hash});
+        }
         const std::string manifestRelative = fs::relative(options.manifestPath,
                                                           normalizedAssetRoot,
                                                           error).generic_string();
@@ -618,6 +716,14 @@ namespace
                 }},
             }},
         };
+        if (!licensedSource.is_null())
+        {
+            entry["license"] = licensedSource.at("license");
+            entry["license"]["file"] = stagedLicenseRelative;
+            entry["source"] = licensedSource.at("source");
+            entry["attribution"] = licensedSource.at("attribution");
+            entry["redistributable"] = licensedSource.at("redistributable");
+        }
         catalog["assets"].push_back(std::move(entry));
 
         const fs::path temporary = options.outputCatalog.string() + ".tmp";

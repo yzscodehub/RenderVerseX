@@ -1,4 +1,43 @@
 # Multi-module and product-composition validation.
+if(TARGET RVXCook)
+    rvx_add_validation_test(
+        LANE integration
+        NAME EnvironmentCookProfileValidation
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_environment_cook_profile.py
+            --cook $<TARGET_FILE:RVXCook> --build-root ${CMAKE_BINARY_DIR}
+        BUILD_TARGETS RVXCook
+        TAGS subsystem.resource suite.cook trait.contract
+        TIMEOUT 300
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+endif()
+if(TARGET RVXSampleCookedCatalogWriter AND TARGET RVXCook)
+    rvx_add_validation_test(
+        LANE integration
+        NAME PortableModelTextureCookValidation
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_unaligned_model_texture_cook.py
+            --cook $<TARGET_FILE:RVXCook> --build-root ${CMAKE_BINARY_DIR}
+        BUILD_TARGETS RVXCook
+        TAGS subsystem.resource suite.cook trait.contract
+        TIMEOUT 60
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    rvx_add_validation_test(
+        LANE integration
+        NAME LicensedCookedCatalogValidation
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_licensed_cooked_catalog.py
+            --writer $<TARGET_FILE:RVXSampleCookedCatalogWriter>
+            --cook $<TARGET_FILE:RVXCook>
+            --build-root ${CMAKE_BINARY_DIR}
+        BUILD_TARGETS RVXSampleCookedCatalogWriter RVXCook
+        TAGS product.samples subsystem.resource suite.cook trait.contract
+        TIMEOUT 60
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+endif()
 rvx_add_gtest(
     NAME CookedEnvironmentAudioArtifactValidation
     LANE integration
@@ -106,8 +145,31 @@ if(RVX_ENABLE_TSAN)
     )
 endif()
 
-# Product command-line failures are composition behavior, not unit behavior.
+# Product command-line behavior exercises the assembled sample host.
+if(TARGET RenderVerseSamplesCooked)
+    rvx_add_validation_test(
+        LANE integration
+        NAME CookedRoadsideStationManifestCompatibility
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_cooked_roadside_station_manifest.py
+            $<TARGET_FILE:RenderVerseSamplesCooked>
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Manifests/renderverse-samples.json
+        BUILD_TARGETS RenderVerseSamplesCooked
+        TAGS product.samples suite.cli trait.contract
+        TIMEOUT 30
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:RenderVerseSamplesCooked>"
+    )
+endif()
 if(TARGET RenderVerseSamples)
+    rvx_add_validation_test(
+        LANE integration
+        NAME RenderVerseSamplesManifestCoverage
+        COMMAND $<TARGET_FILE:RenderVerseSamples> --list
+        BUILD_TARGETS RenderVerseSamples
+        TAGS product.samples suite.cli trait.contract
+        TIMEOUT 30
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:RenderVerseSamples>"
+    )
     rvx_add_validation_test(
         LANE integration
         NAME RenderVerseSamplesUnknownAssetFailsClosed

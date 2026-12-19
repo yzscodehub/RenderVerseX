@@ -11,6 +11,7 @@
 #include "Core/Subsystem/SubsystemCollection.h"
 #include "Engine/ECS/IWorldEcsRuntimeServices.h"
 #include "Engine/EngineRuntimeDependencies.h"
+#include "Engine/FramePublicationGate.h"
 #include "Engine/RenderRuntimeDiagnostics.h"
 #include "Render/RenderRuntimeTypes.h"
 #include "RenderContracts/RenderFrameTypes.h"
@@ -173,7 +174,7 @@ namespace RVX
         // =====================================================================
 
         /**
-         * @brief Create a new world
+         * @brief Reuse a live World by name or create one with the default features.
          * @param name Name of the world (default: "Main")
          * @return Pointer to the created world
          */
@@ -181,8 +182,9 @@ namespace RVX
 
         /**
          * @brief Create a World from a complete pre-initialization contract.
+         * An existing World must match the requested features to be reused.
          * @param config World configuration applied before subsystems initialize.
-         * @return Pointer to the created world
+         * @return A live World, or nullptr on initialization failure or feature conflict.
          */
         World* CreateWorld(const WorldConfig& config);
 
@@ -235,6 +237,9 @@ namespace RVX
          * without advancing frame, simulation, render, or clock state.
          */
         void TickFixed(float32 deltaTime, float64 absoluteTimeSeconds);
+
+        /** Borrow the gate only during this tick. No callback occurs without a ready candidate. */
+        void TickFixed(float32 deltaTime, float64 absoluteTimeSeconds, IFramePublicationGate& gate);
 
         /**
          * @brief Process simulation without a separate legacy render call.
@@ -319,7 +324,8 @@ namespace RVX
         struct WorldEntry;
 
         bool InitializeSubsystems();
-        void TickFrame(float32 deltaTime, float64 absoluteTimeSeconds);
+        void TickFrame(float32 deltaTime, float64 absoluteTimeSeconds,
+                       IFramePublicationGate* gate = nullptr);
         void TickSubsystems(float deltaTime);
         void ShutdownSubsystems();
         void TickWorlds(float deltaTime);
@@ -328,7 +334,8 @@ namespace RVX
                                float64 absoluteTimeSeconds,
                                uint64 simulationTick,
                                float64 simulationSeconds,
-                               uint32 deterministicSeed);
+                               uint32 deterministicSeed,
+                               IFramePublicationGate* gate = nullptr);
         void FinalizeDestroyRequestedWorlds(float deltaTime);
         [[nodiscard]] bool RollbackFailedInitialization();
         [[nodiscard]] bool BeginWorldShutdown(WorldEntry& entry);

@@ -39,6 +39,10 @@ namespace RVX
         uint32& outDrawCount,
         std::string& outDiagnostic)>;
 
+    /** Declare the immutable caster inputs used by one atlas page. */
+    using LocalShadowCasterAccessRecorder = std::function<bool(
+        RenderGraphBuilder& builder, const LocalShadowAtlasPage& page)>;
+
     /** Immutable request pinned to one CPU atlas/matrix plan generation. */
     struct LocalShadowPassRequest
     {
@@ -48,6 +52,7 @@ namespace RVX
         /** Optional non-zero stale-resource-generation pin. */
         uint64 expectedAtlasGeneration = 0;
         LocalShadowCasterRecorder recordCasters{};
+        LocalShadowCasterAccessRecorder declareCasterReads{};
     };
 
     /**

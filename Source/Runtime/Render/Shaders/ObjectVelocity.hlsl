@@ -17,11 +17,19 @@
 //   Slot 5: Bone weights buffer (float4)
 // =============================================================================
 
+#include "Include/NormalMapEncoding.hlsli"
 #include "Include/SurfaceMaterial.hlsli"
+#include "Include/NatureWind.hlsli"
+#include "GPUDriven/GPUSceneRaster.hlsli"
 
 cbuffer ViewConstants : register(b0, space0)
 {
     float4x4 ViewProjection;
+    // The common ViewConstants wind tail begins at register c33.
+    float4 UnusedPrimaryViewConstants[29];
+    float4 CurrentVegetationWind;
+    float4 PreviousVegetationWind;
+    float4x4 PreviousVegetationViewProjection;
 };
 
 cbuffer ObjectConstants : register(b0, space1)
@@ -193,7 +201,24 @@ VSMaskedOutput VSMainMasked(VSMaskedInput input)
 VSMaskedOutput VSMainMaskedRigid(VSMaskedRigidInput input)
 {
     const float4 localPosition = float4(input.Position, 1.0f);
-    const VSOutput velocity = BuildVelocityOutput(localPosition, localPosition);
+    VSOutput velocity = BuildVelocityOutput(localPosition, localPosition);
+    if (RVXUsesVegetationWind(input.TexCoord1) &&
+        (RVXWindActive(CurrentVegetationWind) || RVXWindActive(PreviousVegetationWind)))
+    {
+        // Use the same affine rows and world offset as the depth and color
+        // passes. The previous offset is a direction so it adds only the
+        // displacement to the already composed previous object position.
+        float4 currentWorld = RVXTransformRigidAffinePosition(
+            World[0], World[1], World[2], input.Position);
+        currentWorld.xyz += RVXVegetationWindOffset(
+            input.Position, input.TexCoord1, CurrentVegetationWind);
+        const float3 previousOffset = RVXVegetationWindOffset(
+            input.Position, input.TexCoord1, PreviousVegetationWind);
+        velocity.CurrentClip = mul(ViewProjection, currentWorld);
+        velocity.PreviousClip += mul(
+            PreviousVegetationViewProjection, float4(previousOffset, 0.0f));
+        velocity.Position = velocity.CurrentClip;
+    }
 
     VSMaskedOutput output;
     output.Position = velocity.Position;

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string_view>
 
 namespace RVX::Resource
 {
@@ -19,6 +20,15 @@ namespace
     constexpr uint32 MaxTextureDimension = 16384;
     constexpr uint32 MaxMipLevels = 32;
     constexpr uint32 CubemapLayerCount = 6;
+    constexpr uint32 LocalProbeTexels = 8;
+    constexpr uint32 MaxProbeAxis = 64;
+
+    bool IsVolumeExtent(uint32 width, uint32 height)
+    {
+        return width >= 2 * LocalProbeTexels && width <= MaxProbeAxis * LocalProbeTexels &&
+               width % LocalProbeTexels == 0 && height >= 5 &&
+               height <= 1 + MaxProbeAxis * MaxProbeAxis;
+    }
 
     uint16 FloatToHalfBits(float32 value)
     {
@@ -88,6 +98,8 @@ namespace
 
     Hash::SHA256Digest HashHalfPayload(std::span<const uint16> values)
     {
+        if constexpr (std::endian::native == std::endian::little)
+            return Hash::ComputeSHA256(values.data(), values.size_bytes());
         CookedArtifactIO::Writer bytes;
         for (uint16 value : values)
             bytes.U16(value);
@@ -99,13 +111,96 @@ namespace
         return std::all_of(digest.begin(), digest.end(),
                            [](uint8 value) { return value == 0; });
     }
+
+    uint32 ProbeAxisSize(uint16 bits)
+    {
+        for (uint32 count = 2; count <= MaxProbeAxis; ++count)
+        {
+            if (FloatToHalfBits(static_cast<float32>(count)) == bits)
+                return count;
+        }
+        return 0;
+    }
+
+    bool ValidateLocalIrradiance(const CookedEnvironmentTexture& texture,
+                                 std::string& outError)
+    {
+        const auto& values = texture.rgba16f;
+        if (!IsVolumeExtent(texture.width, texture.height) || texture.mipLevels != 1 ||
+            values.size() != static_cast<size_t>(texture.width) * texture.height * 4)
+        {
+            outError = "Local irradiance requires a single bounded 2D probe atlas";
+            return false;
+        }
+
+        // Positive finite binary16 bit patterns are ordered like their values.
+        constexpr uint16 HalfOne = 0x3c00;
+        constexpr uint16 HalfInfinity = 0x7c00;
+        constexpr uint16 HalfMaxDistance = 0x5000; // 32 m
+        constexpr uint16 HalfMaxMoment = 0x6400; // 1024 m^2
+        const uint32 nx = ProbeAxisSize(values[0]);
+        const uint32 ny = ProbeAxisSize(values[1]);
+        const uint32 nz = ProbeAxisSize(values[2]);
+        const size_t rowSize = texture.width * 4u;
+        if (nx * LocalProbeTexels != texture.width || 1 + ny * nz != texture.height ||
+            values[3] != HalfOne || values[7] != 0 ||
+            !std::all_of(values.begin() + 11, values.begin() + rowSize,
+                         [](uint16 value) { return value == 0; }))
+        {
+            outError = "Local irradiance grid dimensions or header padding are invalid";
+            return false;
+        }
+        for (size_t axis = 0; axis < 3; ++axis)
+        {
+            if ((values[4 + axis] & 0x7fffu) >= HalfInfinity ||
+                values[8 + axis] == 0 || values[8 + axis] >= HalfInfinity)
+            {
+                outError = "Local irradiance grid origin or spacing is invalid";
+                return false;
+            }
+        }
+
+        bool anyValid = false;
+        for (size_t base = rowSize; base < values.size(); base += LocalProbeTexels * 4)
+        {
+            for (size_t face = 0; face < 6; ++face)
+            {
+                const size_t offset = base + face * 4;
+                if (values[offset] >= HalfInfinity || values[offset + 1] >= HalfInfinity ||
+                    values[offset + 2] >= HalfInfinity || values[offset + 3] > HalfMaxDistance ||
+                    values[base + 24 + face] > HalfMaxMoment)
+                {
+                    outError = "Local irradiance probe radiance or distance moments are invalid";
+                    return false;
+                }
+            }
+            const uint16 valid = values[base + 30];
+            if ((valid != 0 && valid != HalfOne) || values[base + 31] != 0)
+            {
+                outError = "Local irradiance probe validity or padding is invalid";
+                return false;
+            }
+            anyValid = anyValid || valid == HalfOne;
+        }
+        if (!anyValid)
+        {
+            outError = "Local irradiance volume has no valid probes";
+            return false;
+        }
+        if (IsZeroDigest(texture.contentHash) || HashHalfPayload(values) != texture.contentHash)
+        {
+            outError = "Local irradiance texture content hash mismatch";
+            return false;
+        }
+        return true;
+    }
 } // namespace
 
 bool CookedEnvironmentTexture::IsValid(std::string& outError) const
 {
-    const bool expectedCubemap =
-        role != CookedEnvironmentTextureRole::BrdfLut;
-    if (width == 0 || width > MaxTextureDimension || height == 0 ||
+    const bool expectedCubemap = role < CookedEnvironmentTextureRole::BrdfLut;
+    if (role > CookedEnvironmentTextureRole::LocalIrradiance ||
+        width == 0 || width > MaxTextureDimension || height == 0 ||
         height > MaxTextureDimension || mipLevels == 0 ||
         mipLevels > MaxMipLevels || arrayLayers == 0 ||
         cubemap != expectedCubemap ||
@@ -123,6 +218,9 @@ bool CookedEnvironmentTexture::IsValid(std::string& outError) const
         outError = "Cooked environment texture size does not match metadata";
         return false;
     }
+    if (role == CookedEnvironmentTextureRole::LocalIrradiance &&
+        !ValidateLocalIrradiance(*this, outError))
+        return false;
     outError.clear();
     return true;
 }
@@ -147,7 +245,55 @@ bool CookedEnvironmentArtifact::IsValid(std::string& outError) const
         if (!texture.IsValid(outError))
             return false;
     }
+    if (localIrradiance)
+    {
+        if (localIrradiance->role != CookedEnvironmentTextureRole::LocalIrradiance)
+        {
+            outError = "Cooked environment fifth texture must be local irradiance";
+            return false;
+        }
+        if (!localIrradiance->IsValid(outError))
+            return false;
+    }
     outError.clear();
+    return true;
+}
+
+bool DeserializeLocalIrradianceVolume(
+    std::span<const uint8> bytes,
+    CookedEnvironmentTexture& outTexture,
+    std::string& outError)
+{
+    outTexture = {};
+    constexpr std::string_view Magic = "RVXIPV01";
+    CookedArtifactIO::Reader reader(bytes);
+    std::span<const uint8> magic;
+    CookedEnvironmentTexture texture;
+    texture.role = CookedEnvironmentTextureRole::LocalIrradiance;
+    texture.mipLevels = 1;
+    texture.arrayLayers = 1;
+    if (!reader.Bytes(Magic.size(), magic) ||
+        !std::equal(magic.begin(), magic.end(), Magic.begin()) ||
+        !reader.U32(texture.width) || !reader.U32(texture.height) ||
+        !IsVolumeExtent(texture.width, texture.height) ||
+        reader.Remaining() != static_cast<size_t>(texture.width) * texture.height * 8u)
+    {
+        outError = "Invalid RVXIPV01 header or byte count";
+        return false;
+    }
+    texture.rgba16f.resize(reader.Remaining() / sizeof(uint16));
+    for (uint16& value : texture.rgba16f)
+    {
+        if (!reader.U16(value))
+        {
+            outError = "Truncated RVXIPV01 probe atlas";
+            return false;
+        }
+    }
+    texture.contentHash = HashHalfPayload(texture.rgba16f);
+    if (!texture.IsValid(outError))
+        return false;
+    outTexture = std::move(texture);
     return true;
 }
 
@@ -159,6 +305,15 @@ bool BuildCookedEnvironmentTexture(
 {
     outTexture = {};
     const TextureMetadata& metadata = texture.GetMetadata();
+    if (role == CookedEnvironmentTextureRole::LocalIrradiance &&
+        (metadata.format != TextureFormat::RGBA16F || metadata.isSRGB ||
+         metadata.depth != 1 || metadata.isArray || metadata.isCubemap ||
+         metadata.arrayLayers != 1 || metadata.mipLevels != 1 ||
+         !IsVolumeExtent(metadata.width, metadata.height)))
+    {
+        outError = "Local irradiance requires a linear RGBA16F 2D atlas";
+        return false;
+    }
     CookedEnvironmentTexture converted;
     converted.role = role;
     converted.width = metadata.width;
@@ -235,9 +390,13 @@ bool SerializeCookedEnvironmentArtifact(
         return false;
     payload.U64(artifact.importOptionsHash);
     payload.Float(artifact.intensity);
-    payload.U32(EnvironmentTextureCount);
-    for (const CookedEnvironmentTexture& texture : artifact.textures)
+    const bool hasVolume = artifact.localIrradiance.has_value();
+    const uint32 textureCount = EnvironmentTextureCount + (hasVolume ? 1u : 0u);
+    payload.U32(textureCount);
+    for (uint32 index = 0; index < textureCount; ++index)
     {
+        const auto& texture = index < EnvironmentTextureCount
+            ? artifact.textures[index] : *artifact.localIrradiance;
         payload.U8(static_cast<uint8>(texture.role));
         payload.U8(texture.cubemap ? 1u : 0u);
         payload.U16(0);
@@ -246,14 +405,15 @@ bool SerializeCookedEnvironmentArtifact(
         payload.U32(texture.mipLevels);
         payload.U32(texture.arrayLayers);
         payload.U64(static_cast<uint64>(texture.rgba16f.size()));
-        const Hash::SHA256Digest digest = HashHalfPayload(texture.rgba16f);
+        const Hash::SHA256Digest digest = index == EnvironmentTextureCount
+            ? texture.contentHash : HashHalfPayload(texture.rgba16f);
         payload.Bytes(digest);
         for (uint16 value : texture.rgba16f)
             payload.U16(value);
     }
     return CookedArtifactIO::WriteEnvelope(
-        RVX_ENVIRONMENT_ARTIFACT_MAGIC,
-        RVX_ENVIRONMENT_ARTIFACT_SCHEMA_VERSION,
+        hasVolume ? RVX_ENVIRONMENT_ARTIFACT_V3_MAGIC : RVX_ENVIRONMENT_ARTIFACT_MAGIC,
+        hasVolume ? RVX_ENVIRONMENT_ARTIFACT_V3_SCHEMA_VERSION : RVX_ENVIRONMENT_ARTIFACT_SCHEMA_VERSION,
         payload.Data(),
         outBytes,
         outError);
@@ -267,10 +427,13 @@ bool DeserializeCookedEnvironmentArtifact(
     outArtifact = {};
     std::span<const uint8> payloadBytes;
     Hash::SHA256Digest payloadHash{};
+    constexpr std::string_view VolumeMagic = RVX_ENVIRONMENT_ARTIFACT_V3_MAGIC;
+    const bool hasVolume = bytes.size() >= VolumeMagic.size() &&
+        std::equal(VolumeMagic.begin(), VolumeMagic.end(), bytes.begin());
     if (!CookedArtifactIO::ReadEnvelope(
             bytes,
-            RVX_ENVIRONMENT_ARTIFACT_MAGIC,
-            RVX_ENVIRONMENT_ARTIFACT_SCHEMA_VERSION,
+            hasVolume ? RVX_ENVIRONMENT_ARTIFACT_V3_MAGIC : RVX_ENVIRONMENT_ARTIFACT_MAGIC,
+            hasVolume ? RVX_ENVIRONMENT_ARTIFACT_V3_SCHEMA_VERSION : RVX_ENVIRONMENT_ARTIFACT_SCHEMA_VERSION,
             payloadBytes,
             payloadHash,
             outError))
@@ -284,19 +447,22 @@ bool DeserializeCookedEnvironmentArtifact(
     if (!payload.String(parsed.sourcePath) ||
         !payload.U64(parsed.importOptionsHash) ||
         !payload.Float(parsed.intensity) ||
-        !payload.U32(textureCount) || textureCount != EnvironmentTextureCount)
+        !payload.U32(textureCount) ||
+        textureCount != EnvironmentTextureCount + (hasVolume ? 1u : 0u))
     {
         outError = "Cooked environment root payload is invalid";
         return false;
     }
-    for (CookedEnvironmentTexture& texture : parsed.textures)
+    for (uint32 index = 0; index < textureCount; ++index)
     {
+        const bool local = index == EnvironmentTextureCount;
+        auto& texture = local ? parsed.localIrradiance.emplace() : parsed.textures[index];
         uint8 role = 0;
         uint8 cubemap = 0;
         uint16 reserved = 0;
         uint64 elementCount = 0;
         std::span<const uint8> digestBytes;
-        if (!payload.U8(role) || role >= EnvironmentTextureCount ||
+        if (!payload.U8(role) || role != index ||
             !payload.U8(cubemap) || cubemap > 1 ||
             !payload.U16(reserved) || reserved != 0 ||
             !payload.U32(texture.width) ||
@@ -305,8 +471,11 @@ bool DeserializeCookedEnvironmentArtifact(
             !payload.U32(texture.arrayLayers) ||
             !payload.U64(elementCount) ||
             elementCount > std::numeric_limits<size_t>::max() ||
+            !payload.Bytes(Hash::RVX_SHA256_DIGEST_SIZE, digestBytes) ||
             elementCount > payload.Remaining() / sizeof(uint16) ||
-            !payload.Bytes(Hash::RVX_SHA256_DIGEST_SIZE, digestBytes))
+            (local && (!IsVolumeExtent(texture.width, texture.height) ||
+                       texture.mipLevels != 1 || texture.arrayLayers != 1 || cubemap != 0 ||
+                       elementCount != static_cast<uint64>(texture.width) * texture.height * 4)))
         {
             outError = "Cooked environment texture metadata is invalid";
             return false;
@@ -324,8 +493,9 @@ bool DeserializeCookedEnvironmentArtifact(
                 return false;
             }
         }
-        if (!texture.IsValid(outError) || IsZeroDigest(texture.contentHash) ||
-            HashHalfPayload(texture.rgba16f) != texture.contentHash)
+        // The atlas hash and its semantic layout are checked together by parsed.IsValid.
+        if (!local && (!texture.IsValid(outError) || IsZeroDigest(texture.contentHash) ||
+                       HashHalfPayload(texture.rgba16f) != texture.contentHash))
         {
             if (outError.empty())
                 outError = "Cooked environment texture content hash mismatch";

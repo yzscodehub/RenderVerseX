@@ -4,10 +4,14 @@
  */
 
 #include "Render/Lighting/ClusteredLighting.h"
-#include "Render/Lighting/LightManager.h"
+
 #include "Core/Log.h"
+#include "Graph/RenderSetupRecorder.h"
+#include "Render/Lighting/LightManager.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -20,6 +24,10 @@ namespace
     constexpr uint64 RVX_MAX_CLUSTERED_LIGHTING_CLUSTERS = 1ull << 20;
     constexpr uint64 RVX_MAX_CLUSTERED_LIGHTING_INDICES = 1ull << 24;
     constexpr float RVX_CLUSTERING_EPSILON = 0.0001f;
+
+    // Different views and different uploads to one instance are both distinct.
+    // Zero denotes the absence of a fully committed upload.
+    std::atomic<uint64> s_nextClusterUploadIdentity{1};
 
     bool CheckedMultiply(uint64 a, uint64 b, uint64& out)
     {
@@ -131,8 +139,24 @@ bool ClusteredLighting::Reconfigure(const ClusteringConfig& config)
     return Initialize(device, config);
 }
 
+bool ClusteredLighting::MatchesClusterProjection(const ClusteredLightingView& view) const noexcept
+{
+    // The grid is in view space. Camera motion changes the light positions,
+    // not the projection rays. Reconfiguration releases the entire grid.
+    return m_screenWidth == view.screenWidth && m_screenHeight == view.screenHeight &&
+           m_frameNearPlane == view.nearPlane && m_frameFarPlane == view.farPlane &&
+           m_ndcDepthRange == view.ndcDepthRange && m_reverseZ == view.reverseZ &&
+           std::memcmp(&m_projMatrix, &view.projectionMatrix, sizeof(Mat4)) == 0 &&
+           std::memcmp(&m_invProjMatrix, &view.inverseProjectionMatrix, sizeof(Mat4)) == 0;
+}
+
 bool ClusteredLighting::BeginFrame(const ClusteredLightingView& view)
 {
+    // Only a successful BeginFrame certifies the complete grid. A failed
+    // rebuild may have overwritten a prefix of the previous bounds.
+    const bool hadBounds = m_frameBegun;
+    m_currentUpload = false;
+    m_frameBegun = false;
     if (!m_initialized)
     {
         SetLastError("ClusteredLighting must be initialized before BeginFrame");
@@ -165,6 +189,9 @@ bool ClusteredLighting::BeginFrame(const ClusteredLightingView& view)
         return false;
     }
 
+    const bool reuseBounds = hadBounds && MatchesClusterProjection(view);
+    const ScopedRenderSetupMeasurement projection(
+        reuseBounds ? "Lighting.ReuseClusterAABBs" : "Lighting.BuildClusterAABBs");
     m_viewMatrix = view.viewMatrix;
     m_projMatrix = view.projectionMatrix;
     m_invProjMatrix = view.inverseProjectionMatrix;
@@ -179,7 +206,7 @@ bool ClusteredLighting::BeginFrame(const ClusteredLightingView& view)
     // logarithmic view-space depth used for cluster slicing.  BuildClusterAABBs
     // unprojects both planes and then intersects their view rays at each
     // logarithmic depth boundary.
-    if (!BuildClusterAABBs())
+    if (!reuseBounds && !BuildClusterAABBs())
     {
         m_frameBegun = false;
         ClearClusters();
@@ -194,6 +221,7 @@ bool ClusteredLighting::BeginFrame(const ClusteredLightingView& view)
 
 void ClusteredLighting::ReleaseResources()
 {
+    m_currentUpload = false;
     m_clusterAABBBuffer.Reset();
     m_clusterBuffer.Reset();
     m_lightIndexBuffer.Reset();
@@ -343,7 +371,11 @@ bool ClusteredLighting::UploadBuffer(RHIBuffer* buffer, const void* data, uint64
     }
 
     std::memcpy(mapped, data, static_cast<size_t>(size));
-    buffer->Unmap();
+    if (!buffer->CommitMappedWrite())
+    {
+        SetLastError(std::string("ClusteredLighting failed to publish ") + label);
+        return false;
+    }
     return true;
 }
 
@@ -518,6 +550,7 @@ void ClusteredLighting::ClearClusters()
 
 bool ClusteredLighting::AssignLights(const LightManager& lightManager)
 {
+    m_currentUpload = false;
     if (!m_initialized)
     {
         SetLastError("ClusteredLighting must be initialized before AssignLights");
@@ -530,20 +563,29 @@ bool ClusteredLighting::AssignLights(const LightManager& lightManager)
         return false;
     }
 
+    const ScopedRenderSetupMeasurement assignment("Lighting.AssignClusterLights");
     ClearClusters();
 
     const auto& pointLights = lightManager.GetPointLights();
     const auto& spotLights = lightManager.GetSpotLights();
 
-    // Transform lights to view space
-    std::vector<Vec3> pointLightPositionsView;
-    pointLightPositionsView.reserve(pointLights.size());
-    
-    for (const auto& light : pointLights)
+    // LightManager caps both lists at admission. Transform each accepted
+    // light once per assignment, preserving point-then-spot index order.
+    std::array<Vec3, LightManager::MaxPointLights> pointLightPositionsView;
+    std::array<Vec3, LightManager::MaxSpotLights> spotLightPositionsView;
+    if (pointLights.size() > pointLightPositionsView.size() ||
+        spotLights.size() > spotLightPositionsView.size())
     {
-        Vec4 viewPos = m_viewMatrix * Vec4(light.position, 1.0f);
-        pointLightPositionsView.push_back(Vec3(viewPos));
+        SetLastError("ClusteredLighting received more lights than the per-type GPU capacity");
+        return false;
     }
+    const auto transform = [this](const auto& light)
+    {
+        const Vec4 viewPos = m_viewMatrix * Vec4(light.position, 1.0f);
+        return Vec3(viewPos);
+    };
+    std::transform(pointLights.begin(), pointLights.end(), pointLightPositionsView.begin(), transform);
+    std::transform(spotLights.begin(), spotLights.end(), spotLightPositionsView.begin(), transform);
 
     // Assign lights to clusters
     for (uint32 i = 0; i < m_clusters.size(); ++i)
@@ -579,8 +621,7 @@ bool ClusteredLighting::AssignLights(const LightManager& lightManager)
         // Test spot lights (similar process)
         for (uint32 li = 0; li < spotLights.size(); ++li)
         {
-            Vec4 viewPos = m_viewMatrix * Vec4(spotLights[li].position, 1.0f);
-            if (IntersectsCluster(aabb, Vec3(viewPos), spotLights[li].range))
+            if (IntersectsCluster(aabb, spotLightPositionsView[li], spotLights[li].range))
             {
                 if (m_clusters[i].count < m_config.maxLightsPerCluster)
                 {
@@ -652,6 +693,7 @@ bool ClusteredLighting::UpdateGPUBuffers(RHICommandContext& ctx)
 
 bool ClusteredLighting::UploadFrameData()
 {
+    m_currentUpload = false;
     if (!m_initialized)
     {
         SetLastError("ClusteredLighting must be initialized before UpdateGPUBuffers");
@@ -661,6 +703,12 @@ bool ClusteredLighting::UploadFrameData()
     if (!m_frameBegun)
     {
         SetLastError("ClusteredLighting requires BeginFrame before UpdateGPUBuffers");
+        return false;
+    }
+
+    if (m_stats.overflowLightAssignmentCount != 0)
+    {
+        SetLastError("ClusteredLighting refuses to upload an overflowed light assignment");
         return false;
     }
 
@@ -712,6 +760,14 @@ bool ClusteredLighting::UploadFrameData()
         return false;
     }
 
+    // Publish only when the complete GPU upload succeeded. No CPU copy of
+    // write-combined Upload memory is needed for the frozen graph inputs.
+    m_uploadedConstants = constants;
+    do
+    {
+        m_uploadIdentity = s_nextClusterUploadIdentity.fetch_add(1, std::memory_order_relaxed);
+    } while (m_uploadIdentity == 0);
+    m_currentUpload = true;
     m_lastError.clear();
     return true;
 }

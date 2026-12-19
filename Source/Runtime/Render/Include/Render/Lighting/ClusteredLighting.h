@@ -13,6 +13,7 @@
 #include "RHI/RHI.h"
 
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -236,6 +237,32 @@ namespace RVX
          */
         RHIBuffer* GetClusterConstantsBuffer() const { return m_clusterConstantsBuffer.Get(); }
 
+        struct UploadedData
+        {
+            GPUClusterConstants constants{};
+            std::span<const GPUCluster> clusters;
+            std::span<const LightIndex> indices;
+        };
+
+        // Identifies this exact upload across views and cluster instances.
+        [[nodiscard]] uint64 GetCurrentUploadIdentity() const noexcept
+        {
+            return m_currentUpload && m_initialized && m_frameBegun ? m_uploadIdentity : 0;
+        }
+
+        // Borrow only for the synchronous freeze on the owning thread. The
+        // next BeginFrame/AssignLights or release invalidates both spans.
+        [[nodiscard]] bool TryGetUploadedData(UploadedData& data) const noexcept
+        {
+            data = {};
+            if (!m_currentUpload || !m_initialized || !m_frameBegun)
+            {
+                return false;
+            }
+            data = {m_uploadedConstants, m_clusters, m_lightIndices};
+            return true;
+        }
+
         // =========================================================================
         // Debug
         // =========================================================================
@@ -272,6 +299,7 @@ namespace RVX
             Vec4 maxPoint;  // .w unused
         };
 
+        [[nodiscard]] bool MatchesClusterProjection(const ClusteredLightingView& view) const noexcept;
         bool BuildClusterAABBs();
         void ClearClusters();
         bool IntersectsCluster(const ClusterAABB& cluster, const Vec3& lightPos, float range);
@@ -311,6 +339,9 @@ namespace RVX
         std::vector<ClusterAABB> m_clusterAABBs;
         std::vector<GPUCluster> m_clusters;
         std::vector<LightIndex> m_lightIndices;
+        GPUClusterConstants m_uploadedConstants{};
+        bool m_currentUpload = false;
+        uint64 m_uploadIdentity = 0;
 
         // GPU buffers
         RHIBufferRef m_clusterAABBBuffer;

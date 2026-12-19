@@ -9,8 +9,13 @@
 #include "Render/Submission/DirectRasterReadbackQualification.h"
 #include "Render/Submission/OpaqueRasterSubmission.h"
 
-#include "Passes/MaterialTextureGraphBindings.h"
+#include "Passes/DeferredDirectInstanceLayout.h"
+#include "Passes/DirectOpaquePipelineBatch.h"
+#include "Passes/GPUResidentOpaqueOrder.h"
+#include "Passes/OpaqueMaterialPreparation.h"
+#include "Passes/RigidRasterTranscript.h"
 #include "Core/Log.h"
+#include "Graph/RenderSetupRecorder.h"
 #include "Render/GPUDriven/GPUCulling.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Lighting/ClusteredLighting.h"
@@ -24,16 +29,25 @@
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/ViewData.h"
 #include "Render/Submission/RenderSubmissionStrategy.h"
+#include "Renderer/SceneDrawPreparation.h"
 #include "Resources/RenderResourceResolver.h"
 #include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderSubmissionResourceBatch.h"
 #include "RHI/RHIRenderPass.h"
+#include "Submission/RenderInstanceBatchPlanInternal.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace RVX
@@ -284,11 +298,100 @@ namespace
             !IsOpaqueSurfaceEligibility(packet.pipelineKey.surfacePathEligibility);
     }
 
+    [[nodiscard]] bool DeclareOpaqueTextureReads(
+        RenderGraphBuilder& builder, const RenderResourceRegistry* registry,
+        RenderPassRecordResults& results, OpaqueRasterSurfaceRoute route,
+        const std::vector<RenderDrawItem>* opaque, const std::vector<RenderDrawItem>* masked,
+        const GPUCulling* culling)
+    {
+        const ScopedRenderSetupMeasurement measurement(
+            route == OpaqueRasterSurfaceRoute::DeferredOpaque ? "GBuffer.TextureReads" :
+            route == OpaqueRasterSurfaceRoute::ForwardSpecialOpaque ? "ForwardSpecial.TextureReads" :
+            "Opaque.TextureReads");
+        if (!registry)
+            return true;
+
+        // Imports are shared by the graph. Each pass must still declare its
+        // own first read in source order, even for an already imported texture.
+        OpaqueMaterialPixelReads reads;
+        std::unordered_map<RenderResourceHandle, RGTextureHandle, RenderResourceHandleHash> imports;
+        const auto read = [&](RenderResourceHandle texture)
+        {
+            if (imports.empty() && !results.externalTextureAccesses.empty())
+            {
+                imports.reserve(results.externalTextureAccesses.size());
+                for (const auto& access : results.externalTextureAccesses)
+                    imports.try_emplace(access.resource, access.graphTexture);
+            }
+            RGTextureHandle handle;
+            if (const auto found = imports.find(texture); found != imports.end())
+            {
+                handle = found->second;
+            }
+            else
+            {
+                const auto* data = registry->ResolveTexture(texture);
+                if (!data || !data->texture)
+                    return true; // Preserve the material's explicit fallback.
+                handle = builder.ImportTexture(data->texture, data->accessSnapshot);
+                if (!handle.IsValid())
+                    return false;
+                results.externalTextureAccesses.push_back({texture, handle});
+            }
+            handle = builder.Read(handle, MakeRGAccessDesc(
+                RHIResourceState::ShaderResource, RHIShaderStage::Pixel));
+            if (!handle.IsValid())
+                return false;
+            builder.SetExportState(handle, RHIResourceState::ShaderResource);
+            return true;
+        };
+        const auto resolve = [registry](RenderResourceHandle material)
+        {
+            return registry->ResolveMaterial(material);
+        };
+        for (const auto* items : {opaque, masked})
+        {
+            if (!items)
+                continue;
+            for (const auto& item : *items)
+            {
+                if (IsPacketSelectedForSurfaceRoute(item.packet, route) &&
+                    !reads.Declare(item.material, resolve, read))
+                    return false;
+            }
+        }
+        if (culling)
+        {
+            for (const auto& group : culling->GetDrawGroups())
+            {
+                if (SelectsOpaqueGPUGroup(route, group.batchKey.pipeline.surfacePathEligibility) &&
+                    !reads.Declare(group.material, resolve, read))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool IsDrawItemSelectedForSurfaceRoute(
         const RenderDrawItem& item,
         OpaqueRasterSurfaceRoute route) noexcept
     {
         return IsPacketSelectedForSurfaceRoute(item.packet, route);
+    }
+
+    [[nodiscard]] bool UsesDeferredDirectInstancing(
+        const ViewData& view,
+        OpaqueRasterOutputFamily family,
+        OpaqueRasterSurfaceRoute route) noexcept
+    {
+        return view.deferredDirectInstancing &&
+               family == OpaqueRasterOutputFamily::DeferredGBuffer &&
+               route == OpaqueRasterSurfaceRoute::DeferredOpaque &&
+               view.instancingMode == RenderInstancingMode::Auto &&
+               view.renderFrameExecutionPlan != nullptr &&
+               view.renderFrameExecutionPlan->viewPolicy.requestedMode ==
+                   RenderGPUDrivenMode::ForceDisabled &&
+               view.renderFrameExecutionPlan->viewPolicy.selectedTier == GPUDrivenTier::Direct;
     }
 
     OpaqueRasterPipelineRequest MakeOpaquePipelineRequest(
@@ -621,8 +724,12 @@ namespace
 
     [[nodiscard]] OpaquePassDrawStats CombineOpaqueRouteDrawStats(
         const OpaquePassDrawStats& lhs,
-        const OpaquePassDrawStats& rhs) noexcept
+        const OpaquePassDrawStats& rhs,
+        const OpaquePassDrawStats* latestOwnerSnapshot) noexcept
     {
+        // Only DeferredOpaque can prepare a Direct instance stream on a
+        // split frame. Keep both per-attempt upload receipts from that route,
+        // including unavailable host-visibility evidence and zero-work frames.
         OpaquePassDrawStats result = lhs;
         result.instancingMode = lhs.instancingMode == rhs.instancingMode
             ? lhs.instancingMode
@@ -636,6 +743,11 @@ namespace
         result.plannedInstancingInstanceCount += rhs.plannedInstancingInstanceCount;
         result.plannedInstancingBatchCount += rhs.plannedInstancingBatchCount;
         result.directDrawCount += rhs.directDrawCount;
+        // Keep the two surface routes ordered. A zero count is an empty
+        // subset, not proof that either subset contained a particular object.
+        result.directObjectSequenceHash =
+            (lhs.directObjectSequenceHash ^ rhs.directDrawCount) * 1099511628211ull ^
+            rhs.directObjectSequenceHash;
         result.submittedDrawCount += rhs.submittedDrawCount;
         result.submittedInstanceCount += rhs.submittedInstanceCount;
         result.instancedBatchCount += rhs.instancedBatchCount;
@@ -659,7 +771,10 @@ namespace
         // surface routes. Leave it unavailable rather than publishing one
         // route as if it described the aggregate.
         result.directRasterTranscript = {};
-        result.directMutationTotals = {};
+        // Both recorders observe the same persistent cache after graph setup.
+        // A completed empty route still carries a valid cumulative snapshot.
+        result.directMutationTotals = latestOwnerSnapshot
+            ? latestOwnerSnapshot->directMutationTotals : DirectRasterMutationTotals{};
         result.directMutationTotalsSaturated =
             lhs.directMutationTotalsSaturated || rhs.directMutationTotalsSaturated;
         result.gpuDrivenRequested = lhs.gpuDrivenRequested ||
@@ -801,9 +916,15 @@ namespace
         if (results.deferredOpaqueRoute.available &&
             results.forwardSpecialOpaqueRoute.available)
         {
+            const auto& previous = route == OpaqueRasterSurfaceRoute::DeferredOpaque
+                ? results.forwardSpecialOpaqueRoute : results.deferredOpaqueRoute;
+            const OpaquePassDrawStats* latestOwnerSnapshot =
+                status == RenderExecutionStatus::Completed ? &drawStats :
+                previous.status == RenderExecutionStatus::Completed ? &previous.drawStats : nullptr;
             results.opaqueStats = CombineOpaqueRouteDrawStats(
                 results.deferredOpaqueRoute.drawStats,
-                results.forwardSpecialOpaqueRoute.drawStats);
+                results.forwardSpecialOpaqueRoute.drawStats,
+                latestOwnerSnapshot);
             results.opaqueShadowStats = CombineOpaqueRouteShadowStats(
                 results.deferredOpaqueRoute.shadowStats,
                 results.forwardSpecialOpaqueRoute.shadowStats);
@@ -901,7 +1022,7 @@ struct OpaquePass::PlannedOpaqueDraw
     OpaqueRasterPreparedSubmission rasterSubmission;
     RHIDescriptorSet* frameSet = nullptr;
     ObjectConstantBinding objectBinding;
-    MaterialBindingResult materialBinding;
+    std::shared_ptr<const MaterialBindingResult> materialBinding;
     RenderSkinningPaletteMetadata skinningPalette{};
     SkinningPaletteSliceBinding skinningSlice{};
     bool allowNormalMap = false;
@@ -912,6 +1033,148 @@ struct OpaquePass::PlannedOpaqueDraw
     uint32 representedPacketCount = 1;
     bool instanced = false;
 };
+
+// Revalidate the template before borrowing frozen uploads. The view, pipeline,
+// packet identities and material readiness are resolved for every recording.
+struct OpaquePass::RigidCommandCache
+{
+    struct Pages final : RefCounted
+    {
+        std::vector<std::shared_ptr<const void>> pins;
+        std::vector<ObjectConstantBinding> bindings;
+    };
+
+    // A graph can still be executing after another graph replaced this item.
+    // It retains Pages independently through the submission completion token.
+    struct Entry final : RefCounted
+    {
+        RenderScene frozen;
+        std::vector<PlannedOpaqueDraw> draws;
+        // Same order and frozen object table as draws. The camera matrix is
+        // supplied separately on each upload and never stored in this array.
+        std::vector<RigidObjectConstantInput> rigidInputs;
+        // The recording owns this entry exclusively. Only empty storage
+        // follows it to the next frame, never bindings from a prior upload.
+        std::vector<ObjectConstantBinding> bindingScratch;
+        Ref<Pages> pages;
+        std::unique_ptr<MaterialSystem::BindingBatch> materials;
+        RigidRasterTranscript transcript;
+        const RenderResourceRegistry* registry = nullptr;
+        RHIPipelineLayoutRef layout;
+        uint64 revision = 0;
+        uint64 sequence = 0;
+        uint32 viewOrdinal = 0;
+        Mat4 previousProjection{};
+
+        bool MatchesScene(const OpaquePass& pass) const
+        {
+            return sequence + 1 == pass.m_recordIdentity.frameSequence &&
+                   viewOrdinal == pass.m_recordIdentity.viewOrdinal &&
+                   registry == pass.m_resourceRegistry &&
+                   revision == registry->GetContentRevision() &&
+                   layout.Get() == pass.m_pipelineCache->GetDefaultLayout() &&
+                   &frozen.GetObjects() == &pass.m_renderScene->GetObjects();
+        }
+
+        bool CanReusePages(const OpaquePass& pass, const ViewData& view) const
+        {
+            if (!pages || pages->pins.empty() || pages->pins.size() != pages->bindings.size() ||
+                std::memcmp(&previousProjection, &view.previousViewProjectionMatrix, sizeof(Mat4)) != 0)
+                return false;
+
+            for (size_t i = 0; i < pages->pins.size(); ++i)
+            {
+                if (!pass.m_pipelineCache->IsRecordedObjectPageReusable(
+                        pages->bindings[i].constantBuffer.Get(), pages->pins[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        bool MatchesGeometry(std::span<const DirectDrawPacket* const> selected) const
+        {
+            if (draws.size() != selected.size())
+                return false;
+            // The captured scene owns the table. A write or exposure through
+            // a mutable reference forces a different table at the next freeze.
+            for (size_t i = 0; i < draws.size(); ++i)
+            {
+                const auto& prior = draws[i].packet;
+                const auto& current = *selected[i];
+                if (prior.packet != current.packet || prior.layout != current.layout ||
+                    prior.geometryAssetId != current.geometryAssetId ||
+                    prior.materialAssetId != current.materialAssetId ||
+                    prior.sourcePacketIndex != current.sourcePacketIndex ||
+                    prior.sourceOrdinal != current.sourceOrdinal ||
+                    !registry->ResolveMesh(current.packet.geometryKey.mesh))
+                    return false;
+            }
+            return true;
+        }
+    };
+    std::mutex mutex;
+    Ref<Entry> available;
+};
+
+void OpaquePass::KeepRigidCommands(
+    const ViewData& view, std::vector<PlannedOpaqueDraw>& draws)
+{
+    if (!m_rigidCommands || draws.size() < 2 || view.deferredDirectInstancing ||
+        !view.previousViewProjectionValid ||
+        view.resetTemporalHistory || !m_pipelineCache->GetDefaultLayout())
+        return;
+
+    Ref<RigidCommandCache::Entry> entry(new RigidCommandCache::Entry());
+    entry->frozen = m_renderScene->CaptureDrawObjects();
+    if (&entry->frozen.GetObjects() != &m_renderScene->GetObjects())
+        return;
+    entry->registry = m_resourceRegistry;
+    entry->revision = m_resourceRegistry->GetContentRevision();
+    entry->layout = RHIPipelineLayoutRef(m_pipelineCache->GetDefaultLayout());
+    entry->sequence = m_recordIdentity.frameSequence;
+    entry->viewOrdinal = m_recordIdentity.viewOrdinal;
+    entry->previousProjection = view.previousViewProjectionMatrix;
+    if (m_reusedRigidPages)
+    {
+        auto& prior = *static_cast<RigidCommandCache::Entry*>(m_reusedRigidPages.Get());
+        entry->pages = prior.pages;
+        entry->rigidInputs = std::move(prior.rigidInputs);
+        entry->bindingScratch = std::move(prior.bindingScratch);
+        entry->materials = std::move(prior.materials);
+        entry->transcript = std::move(prior.transcript);
+    }
+    if (!entry->pages)
+    {
+        entry->pages = Ref<RigidCommandCache::Pages>(new RigidCommandCache::Pages());
+        uint64 page = 0;
+        for (const auto& draw : draws)
+        {
+            if (draw.skinned || draw.instanced || draw.usesMaterialParameterTable ||
+                !draw.objectBinding.IsValid())
+                return;
+            if (page == draw.objectBinding.pageIdentity)
+                continue;
+            auto pin = m_pipelineCache->PinRecordedObjectPage(draw.objectBinding.constantBuffer.Get());
+            if (!pin)
+                return;
+            entry->pages->pins.push_back(std::move(pin));
+            entry->pages->bindings.push_back(draw.objectBinding);
+            page = draw.objectBinding.pageIdentity;
+        }
+    }
+    // No borrowed frame descriptor, unchecked material or old execution ID
+    // may be used by the next graph. Live mesh streams are resolved only
+    // against the exact retained table and registry revision above.
+    entry->draws = std::move(draws);
+    for (auto& draw : entry->draws)
+    {
+        draw.packet.packetId = {};
+        draw.frameSet = nullptr;
+        draw.materialBinding.reset();
+    }
+    std::lock_guard lock(m_rigidCommands->mutex);
+    m_rigidCommands->available = std::move(entry);
+}
 
 struct OpaquePass::PlannedGPUDrivenOpaqueDraw
 {
@@ -1128,9 +1391,9 @@ OpaqueRasterPipelinePreflightResult OpaquePass::PreflightRasterPipelines(
         return true;
     };
 
-    // Deferred geometry intentionally does not infer CPU direct-instancing
-    // from the view's batch plan. The published Direct lane is preflighted as
-    // Direct; only a sealed GPU lane may select a GPU submission route.
+    // The frozen Direct lane must always have a complete per-packet path.
+    // Optional instance pipelines are checked against the visible route
+    // batches during setup and never replace this fallback preflight.
     if (!preflightPacketRange(opaquePlan->directPackets,
                               OpaqueRasterSubmissionRoute::Direct))
     {
@@ -1296,6 +1559,7 @@ bool OpaquePass::CreateMaterialClassificationTableSnapshot(
     MaterialParameterTableSnapshot& outSnapshot,
     std::string& outError) const
 {
+    const ScopedRenderSetupMeasurement measurement("GBuffer.MaterialClassification");
     outSnapshot = {};
     outError.clear();
 
@@ -1406,6 +1670,8 @@ void OpaquePass::OnAdd(IRHIDevice* device)
 void OpaquePass::OnRemove()
 {
     RVX_CORE_DEBUG("OpaquePass removed");
+    m_rigidCommands.reset();
+    m_reusedRigidPages.Reset();
     m_pipelineCache = nullptr;
     m_materialSystem = nullptr;
     m_lightManager = nullptr;
@@ -1416,6 +1682,7 @@ void OpaquePass::OnRemove()
     m_opaqueDrawItems = nullptr;
     m_maskedDrawItems = nullptr;
     m_directInstancePlan = {};
+    m_deferredInstanceInputs.clear();
     m_directInstanceStream = {};
     m_directInstanceHandle = {};
     m_directInstanceIndexHandle = {};
@@ -1605,12 +1872,13 @@ void OpaquePass::AddToGraphInternal(
             {
                 return false;
             }
-            const std::array<RGTextureHandle, 6> targets = {
+            const std::array<RGTextureHandle, 7> targets = {
                 forwardSurfaceTargets.hdrSceneColor,
                 forwardSurfaceTargets.normalRoughnessMetallic,
                 forwardSurfaceTargets.materialIdentity,
                 forwardSurfaceTargets.baseIndirectSpecular,
                 forwardSurfaceTargets.specularResponse,
+                forwardSurfaceTargets.reflectionGuide,
                 forwardSurfaceTargets.depth};
             return std::all_of(
                 targets.begin(), targets.end(),
@@ -1652,7 +1920,7 @@ void OpaquePass::AddToGraphInternal(
         context.frameSnapshot->view.renderFrameExecutionPlan ==
             &context.frameSnapshot->executionPlan &&
         context.frameSnapshot->view.meshPassPreparation ==
-            &context.frameSnapshot->meshPassPreparation &&
+            &context.frameSnapshot->GetMeshPassPreparation() &&
         context.frameSnapshot->view.renderVisibility ==
             &context.frameSnapshot->visibility &&
         context.frameSnapshot->view.renderFrameExecutionReport ==
@@ -1762,6 +2030,27 @@ void OpaquePass::AddToGraphInternal(
         lightingResources = execution.lightingResources;
     const std::shared_ptr<RasterInstanceStreamCache> directInstanceStreamCache =
         m_directInstanceStreamCache;
+    std::shared_ptr<RigidCommandCache> rigidCommands;
+    if (outputFamily == OpaqueRasterOutputFamily::DeferredGBuffer &&
+        surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque)
+    {
+        // Only a renderer-prepared, continuous rigid scene can promote a
+        // completed preflight. Never reuse across edits, cuts or lane changes.
+        if (sourceContextValid && execution.frameSnapshot && context.preparedDraws &&
+            execution.frameSnapshot->preparedDraws == context.preparedDraws &&
+            (context.preparedDraws->reusedStaticPreparation ||
+             context.preparedDraws->reusedCameraIndependentPackets) && !gpuPlanned &&
+            !execution.view.deferredDirectInstancing && !execution.view.resetTemporalHistory &&
+            execution.view.previousViewProjectionValid && execution.GetExecutionPlan() &&
+            execution.GetExecutionPlan()->viewPolicy.selectedTier == GPUDrivenTier::Direct)
+        {
+            if (!m_rigidCommands)
+                m_rigidCommands = std::make_shared<RigidCommandCache>();
+            rigidCommands = m_rigidCommands;
+        }
+        else
+            m_rigidCommands.reset();
+    }
     DirectRasterReadbackQualification* const directReadbackQualification =
         sourceContextValid ? context.directOpaqueRasterReadbackQualification
                            : nullptr;
@@ -1797,6 +2086,7 @@ void OpaquePass::AddToGraphInternal(
          maskedDrawItems,
          gpuPlanned,
          directInstanceStreamCache,
+         rigidCommands,
          directReadbackQualification,
          directReadbackSourceFrameSlot,
          outputFamily,
@@ -1828,6 +2118,8 @@ void OpaquePass::AddToGraphInternal(
             }
 
             data.recorder = std::make_unique<OpaquePass>();
+            data.recorder->m_recordingSnapshot = data.execution.frameSnapshot;
+            data.recorder->m_rigidCommands = rigidCommands;
             data.recorder->SetResources(
                 pipelineCache,
                 materialSystem,
@@ -1850,58 +2142,8 @@ void OpaquePass::AddToGraphInternal(
                 surfaceRoute,
                 deferredTargets,
                 forwardSurfaceTargets);
-            const auto declareDrawTextures = [&](
-                const std::vector<RenderDrawItem>* drawItems)
-            {
-                if (drawItems == nullptr)
-                {
-                    return true;
-                }
-                for (const RenderDrawItem& item : *drawItems)
-                {
-                    if (!IsDrawItemSelectedForSurfaceRoute(
-                            item, surfaceRoute))
-                    {
-                        continue;
-                    }
-                    if (!DeclareMaterialTextureGraphReads(
-                            builder,
-                            resourceRegistry,
-                            item.material,
-                            *results))
-                    {
-                        return false;
-                    }
-                }
-                return true;
-            };
-            bool materialReadsDeclared =
-                declareDrawTextures(opaqueDrawItems) &&
-                declareDrawTextures(maskedDrawItems);
-            if (materialReadsDeclared && gpuCulling != nullptr)
-            {
-                for (const GPUCullingDrawGroup& group :
-                     gpuCulling->GetDrawGroups())
-                {
-                    if (surfaceRoute != OpaqueRasterSurfaceRoute::AllOpaque &&
-                        !IsSurfaceEligibilitySelectedForRoute(
-                            group.batchKey.pipeline.surfacePathEligibility,
-                            surfaceRoute))
-                    {
-                        continue;
-                    }
-                    if (!DeclareMaterialTextureGraphReads(
-                            builder,
-                            resourceRegistry,
-                            group.material,
-                            *results))
-                    {
-                        materialReadsDeclared = false;
-                        break;
-                    }
-                }
-            }
-            if (!materialReadsDeclared)
+            if (!DeclareOpaqueTextureReads(builder, resourceRegistry, *results, surfaceRoute,
+                                           opaqueDrawItems, maskedDrawItems, gpuCulling))
             {
                 data.contextValid = false;
                 OpaquePassDrawStats failedStats;
@@ -2012,6 +2254,7 @@ void OpaquePass::Setup(RenderGraphBuilder& builder, const ViewData& view)
     m_shadowStats = {};
     m_lightingBindingSnapshot.reset();
     m_directInstancePlan = {};
+    m_deferredInstanceInputs.clear();
     m_directInstanceStream.instanceUploadBytes = 0;
     m_directInstanceStream.indexUploadBytes = 0;
     m_directInstanceStream.instancePatchedRowCount = 0;
@@ -2404,33 +2647,46 @@ void OpaquePass::Setup(RenderGraphBuilder& builder, const ViewData& view)
     else if (m_outputFamily ==
              OpaqueRasterOutputFamily::ForwardSceneHDRWithSurfaceData)
     {
-        const std::array<RGTextureHandle, 5> targets = {
+        const std::array<RGTextureHandle, 6> targets = {
             m_forwardSurfaceTargets.hdrSceneColor,
             m_forwardSurfaceTargets.normalRoughnessMetallic,
             m_forwardSurfaceTargets.materialIdentity,
             m_forwardSurfaceTargets.baseIndirectSpecular,
-            m_forwardSurfaceTargets.specularResponse};
-        const std::array<RHIFormat, 5> expectedFormats = {
+            m_forwardSurfaceTargets.specularResponse,
+            m_forwardSurfaceTargets.reflectionGuide};
+        const std::array<RHIFormat, 6> expectedFormats = {
             m_pipelineCache != nullptr
                 ? m_pipelineCache->GetSceneRenderTargetFormat()
                 : RHIFormat::Unknown,
             RHIFormat::RGBA8_UNORM,
             RHIFormat::R32_UINT,
             RHIFormat::RGBA16_FLOAT,
+            RHIFormat::RGBA16_FLOAT,
             RHIFormat::RGBA16_FLOAT};
-        constexpr std::array<const char*, 5> viewNames = {
+        constexpr std::array<const char*, 6> viewNames = {
             "ForwardSceneHDRRTV",
             "ForwardSurfaceNormalRTV",
             "ForwardSurfaceMaterialIdentityRTV",
             "ForwardBaseIndirectSpecularRTV",
-            "ForwardSpecularResponseRTV"};
+            "ForwardSpecularResponseRTV",
+            "ForwardReflectionGuideRTV"};
 
-        std::array<const RHITextureDesc*, 5> colorDescs{};
+        std::array<const RHITextureDesc*, 6> colorDescs{};
         bool validTargets = m_forwardSurfaceTargets.IsValid();
         uint32 width = 0;
         uint32 height = 0;
         for (uint32 index = 0; index < targets.size() && validTargets; ++index)
         {
+            for (uint32 prior = 0; prior < index; ++prior)
+            {
+                validTargets = validTargets &&
+                    targets[prior].index != targets[index].index;
+            }
+            if (!validTargets || targets[index].hasSubresourceRange)
+            {
+                validTargets = false;
+                break;
+            }
             const RHITextureDesc* const desc =
                 builder.GetTextureDesc(targets[index]);
             const RHIFormat expectedFormat = index == 0
@@ -2722,7 +2978,13 @@ void OpaquePass::Setup(RenderGraphBuilder& builder, const ViewData& view)
         }
     }
 
-    if (m_gpuDrivenOpaqueIndirectEnabled && m_gpuCulling)
+    // Both deferred recorders share a sealed culling stream. Only a route
+    // with selected groups reads it. Validation of the full plan and source
+    // identities remains independent of this resource selection.
+    const auto selection = m_gpuDrivenOpaqueIndirectEnabled && m_gpuCulling
+        ? SelectOpaqueGPUResources(m_gpuCulling->GetDrawGroups(), m_surfaceRoute)
+        : OpaqueGPUResourceSelection{};
+    if (selection.hasGroups)
     {
         if (m_gpuSceneRasterEnabled)
         {
@@ -2758,40 +3020,31 @@ void OpaquePass::Setup(RenderGraphBuilder& builder, const ViewData& view)
             builder.Read(m_gpuDrivenDrawCountHandle, RHIResourceState::IndirectArgument);
         }
 
-        const bool needsMaterialParameterTable = std::any_of(
-            m_gpuCulling->GetDrawGroups().begin(),
-            m_gpuCulling->GetDrawGroups().end(),
-            [](const GPUCullingDrawGroup& group)
-            {
-                return group.batchKey.usesMaterialParameterTable;
-            });
-        if (needsMaterialParameterTable)
+        if (selection.tablePackets != 0)
         {
+            const ScopedRenderSetupMeasurement measurement(
+                m_surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque ? "GBuffer.GPU.MaterialTable" :
+                m_surfaceRoute == OpaqueRasterSurfaceRoute::ForwardSpecialOpaque ? "ForwardSpecial.GPU.MaterialTable" :
+                "Opaque.GPU.MaterialTable");
             std::vector<MaterialParameterTableEntryRequest> requests;
-            if (view.meshPassPreparation != nullptr)
+            const auto resolveBasis = [this](RenderResourceHandle handle, bool& allowNormalMap)
             {
-                for (const MeshPassProcessorResult& result :
-                     view.meshPassPreparation->opaque.sortedGPUCandidates)
-                {
-                    if (!result.groupKey.usesMaterialParameterTable)
-                    {
-                        continue;
-                    }
-                    const MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
-                        m_resourceRegistry, result.packet.geometryKey.mesh);
-                    if (!buffers.IsValid())
-                    {
-                        requests.clear();
-                        break;
-                    }
-                    requests.push_back({
-                        result.packet.materialKey.material,
-                        buffers.HasNormalMapTangentBasis()});
-                }
-            }
+                // Match the Direct table contract without copying all submeshes.
+                const auto* mesh = m_resourceRegistry ? m_resourceRegistry->ResolveMesh(handle) : nullptr;
+                if (!mesh || !HasMeshBufferSemantic(*mesh, RenderMeshBufferSemantic::Position) ||
+                    !HasMeshBufferSemantic(*mesh, RenderMeshBufferSemantic::Index))
+                    return false;
+                allowNormalMap = mesh->createInfo.hasTangentBasis &&
+                    HasMeshBufferSemantic(*mesh, RenderMeshBufferSemantic::Normal) &&
+                    HasMeshBufferSemantic(*mesh, RenderMeshBufferSemantic::UV) &&
+                    HasMeshBufferSemantic(*mesh, RenderMeshBufferSemantic::Tangent);
+                return true;
+            };
 
             MaterialParameterTableSnapshot table;
-            if (requests.empty() || m_materialSystem == nullptr ||
+            if (!view.meshPassPreparation || !m_materialSystem ||
+                !CollectOpaqueTableRequests(view.meshPassPreparation->opaque.sortedGPUCandidates,
+                    m_surfaceRoute, selection.tablePackets, resolveBasis, requests) ||
                 !m_materialSystem->CreateMaterialParameterTableSnapshot(
                     requests, nullptr, table) ||
                 !builder.RetainSubmissionResource(
@@ -2818,8 +3071,8 @@ void OpaquePass::Setup(RenderGraphBuilder& builder, const ViewData& view)
                 }
                 else
                 {
-                    builder.Read(m_gpuMaterialParameterHandle,
-                                 RHIShaderStage::Pixel);
+                    if (!builder.Read(m_gpuMaterialParameterHandle, RHIShaderStage::Pixel).IsValid())
+                        m_gpuMaterialTablePreflightFailed = true;
                 }
             }
         }
@@ -2834,14 +3087,11 @@ void OpaquePass::Setup(RenderGraphBuilder& builder, const ViewData& view)
 bool OpaquePass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
                                              const ViewData& view)
 {
+    const bool deferredInstances =
+        UsesDeferredDirectInstancing(view, m_outputFamily, m_surfaceRoute);
     if (m_renderScene == nullptr ||
         view.instancingMode == RenderInstancingMode::Disabled ||
-        // The existing instance stream is keyed to the complete Opaque draw
-        // plan.  A deferred frame records two strict subsets of that plan, so
-        // reusing its slot map here would make either route claim another
-        // route's rows.  Submit the split routes Direct until a route-aware
-        // instance-plan artifact exists.
-        m_surfaceRoute != OpaqueRasterSurfaceRoute::AllOpaque)
+        (m_surfaceRoute != OpaqueRasterSurfaceRoute::AllOpaque && !deferredInstances))
     {
         return true;
     }
@@ -2854,38 +3104,83 @@ bool OpaquePass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
         return false;
     }
 
-    m_directInstancePlan = view.instanceBatchPlans->opaque;
-    if (m_directInstancePlan.instancedBatchCount == 0)
+    const RenderInstanceBatchPlan& complete = view.instanceBatchPlans->opaque;
+    if (!deferredInstances)
     {
-        return true;
+        m_directInstancePlan = complete;
+        if (m_directInstancePlan.instancedBatchCount == 0)
+            return true;
     }
-    const DirectDrawPacketBatchBuildResult direct = BuildDirectDrawPacketBatch(
-        *view.renderFrameExecutionPlan,
-        RenderPassKind::Opaque,
-        view.meshPassPreparation->opaque,
-        view.renderVisibility);
-    if (!direct.succeeded ||
-        direct.batch.packets.size() !=
-            m_directInstancePlan.executedPacketCount)
+    const auto* cached = m_recordingSnapshot
+        ? m_recordingSnapshot->GetFrozenDirectBatch(RenderPassKind::Opaque, view) : nullptr;
+    const auto fallback = cached ? DirectDrawPacketBatchBuildResult{} :
+        BuildDirectDrawPacketBatch(*view.renderFrameExecutionPlan, RenderPassKind::Opaque,
+                                   view.meshPassPreparation->opaque, view.renderVisibility);
+    const auto& direct = cached ? *cached : fallback;
+    if (!direct.succeeded || direct.batch.packets.size() != complete.executedPacketCount)
     {
         return false;
+    }
+    DirectDrawPacketBatch filtered;
+    const DirectDrawPacketBatch* selected = &direct.batch;
+    if (deferredInstances)
+    {
+        // Match BuildPlannedDirectBatch's visible subsequence. Only the local
+        // batch indices are rebuilt. The frozen packet and primitive IDs stay
+        // in the full source stream's coordinate system.
+        const auto& packets = direct.batch.packets;
+        for (size_t i = 0; i < packets.size(); ++i)
+        {
+            const auto& item = packets[i];
+            if (IsPacketInvalidForOpaqueRoute(item.packet))
+                return false;
+            if (!IsPacketSelectedForSurfaceRoute(item.packet, m_surfaceRoute))
+            {
+                if (selected == &direct.batch)
+                {
+                    filtered.pass = direct.batch.pass;
+                    filtered.packets.reserve(packets.size());
+                    filtered.packets.insert(filtered.packets.end(), packets.begin(), packets.begin() + i);
+                    selected = &filtered;
+                }
+            }
+            else if (selected == &filtered)
+            {
+                filtered.packets.push_back(item);
+            }
+        }
+        m_directInstancePlan = BuildOrderedDeferredInstanceBatchPlan(*selected, view.instancingMode);
+        if (m_directInstancePlan.instancedBatchCount == 0)
+            return true;
     }
 
     std::vector<MaterialParameterTableEntryRequest> materialRequests;
     for (const RenderInstanceBatch& batch : m_directInstancePlan.batches)
     {
-        if (!batch.instanced || !batch.key.usesMaterialParameterTable)
+        if (!batch.instanced)
         {
             continue;
         }
+        if (deferredInstances)
+        {
+            const auto& pipeline = batch.key.pipeline;
+            const OpaqueRasterPipelineSelector selector(*m_pipelineCache);
+            if (!selector.Prepare(MakeOpaquePipelineRequest(
+                    m_outputFamily, m_surfaceRoute, OpaqueRasterSubmissionRoute::Instanced,
+                    pipeline.materialVariant, RHIFormat::RGBA8_UNORM_SRGB, pipeline.cullMode,
+                    pipeline.reverseWinding, false, batch.key.usesMaterialParameterTable)).IsReady())
+                return false;
+        }
+        if (!batch.key.usesMaterialParameterTable)
+            continue;
         for (const RenderInstanceBatchMember& member : batch.members)
         {
-            if (member.directPacketIndex >= direct.batch.packets.size())
+            if (member.directPacketIndex >= selected->packets.size())
             {
                 return false;
             }
             const RenderDrawPacket& packet =
-                direct.batch.packets[member.directPacketIndex].packet;
+                selected->packets[member.directPacketIndex].packet;
             const RenderMeshResourceData* const mesh =
                 m_resourceRegistry != nullptr
                     ? m_resourceRegistry->ResolveMesh(packet.geometryKey.mesh)
@@ -2929,7 +3224,7 @@ bool OpaquePass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
     std::vector<RasterInstanceStreamKey> instanceKeys;
     std::vector<RasterInstanceStreamBatch> instanceBatches;
     if (!BuildRasterInstanceData(m_directInstancePlan,
-                                 direct.batch,
+                                 *selected,
                                  *m_renderScene,
                                  instances,
                                  semanticIdentities,
@@ -2959,6 +3254,8 @@ bool OpaquePass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
         return false;
     }
 
+    if (deferredInstances)
+        m_deferredInstanceInputs = std::move(instances);
     m_directInstanceHandle = builder.ImportBuffer(
         m_directInstanceStream.instances,
         RHIResourceState::ShaderResource);
@@ -3035,7 +3332,7 @@ bool OpaquePass::FinalizeDirectRasterSemanticEvidence(
             return false;
         }
         const uint64 fixedRasterMaterialKey =
-            planned.materialBinding.descriptorContentKey;
+            planned.materialBinding->descriptorContentKey;
         for (uint32 instanceOffset = 0;
              instanceOffset < arguments.instanceCount;
              ++instanceOffset)
@@ -3098,7 +3395,7 @@ bool OpaquePass::BuildCompleteDirectRasterTranscript(
         for (const PlannedOpaqueDraw& planned : plannedDraws)
         {
             evidence.push_back({planned.packet,
-                                planned.materialBinding.descriptorContentKey,
+                                planned.materialBinding->descriptorContentKey,
                                 planned.usesMaterialParameterTable,
                                 planned.representedPacketCount,
                                 planned.instanced});
@@ -3319,6 +3616,11 @@ bool OpaquePass::TryDrawGPUDrivenIndirect(RHICommandContext& ctx,
     m_drawStats.gpuDrivenIndirectExecutedDrawCountAvailable =
         m_gpuCulling->WasCpuFallbackUsedLastCull();
 
+    // Only a sealed, armed Tier1 capture needs a post-submit CPU sidecar.
+    // A split Deferred frame appends both routes to the same recording.
+    auto* const qualification = !usesGPUSceneRaster && m_gpuCullingRecordedState &&
+        m_gpuCullingRecordedState->HasTierOneRasterCapture() && m_resourceRegistry
+        ? m_gpuCullingRecordedState.get() : nullptr;
     bool submittedAny = false;
     for (const PlannedGPUDrivenOpaqueDraw& batch : plannedBatches)
     {
@@ -3383,6 +3685,14 @@ bool OpaquePass::TryDrawGPUDrivenIndirect(RHICommandContext& ctx,
         }
         if (submission.recorded)
         {
+            if (qualification)
+            {
+                static_cast<void>(qualification->RecordTierOneRasterGroup(
+                    {m_recordIdentity.graphIdentity, m_recordIdentity.graphRecordingGeneration,
+                     m_recordIdentity.frameSequence, m_recordIdentity.viewOrdinal, m_recordIdentity.recordEpoch},
+                    batch.groupIndex, request.indexedIndirect, batch.materialBinding.descriptorContentKey,
+                    m_gpuRasterMaterialSemanticKeysBySlot, *m_resourceRegistry));
+            }
             const GPUCullingDrawGroup& submittedGroup =
                 m_gpuCulling->GetDrawGroups()[batch.groupIndex];
             if (submittedGroup.maxDrawCount >
@@ -3453,6 +3763,9 @@ bool OpaquePass::BuildPlannedDirectBatch(
     RHIDescriptorSet* frameSet,
     std::vector<PlannedOpaqueDraw>& outPlannedDraws)
 {
+    const bool deferred = m_outputFamily == OpaqueRasterOutputFamily::DeferredGBuffer;
+    std::optional<ScopedRenderSetupMeasurement> measurement;
+    measurement.emplace(deferred ? "GBuffer.Direct.PacketPreflight" : "Opaque.Direct.PacketPreflight");
     outPlannedDraws.clear();
     m_drawStats.planRequested = true;
     m_drawStats.failureReason = RenderPolicyReason::UnexpectedRecordingFailure;
@@ -3466,11 +3779,14 @@ bool OpaquePass::BuildPlannedDirectBatch(
         return false;
     }
 
-    const DirectDrawPacketBatchBuildResult built =
+    const auto* cached = m_recordingSnapshot
+        ? m_recordingSnapshot->GetFrozenDirectBatch(RenderPassKind::Opaque, view) : nullptr;
+    const auto fallback = cached ? DirectDrawPacketBatchBuildResult{} :
         BuildDirectDrawPacketBatch(*view.renderFrameExecutionPlan,
                                    RenderPassKind::Opaque,
                                    view.meshPassPreparation->opaque,
                                    view.renderVisibility);
+    const auto& built = cached ? *cached : fallback;
     if (!built.succeeded ||
         built.batch.packets.size() > std::numeric_limits<uint32>::max())
     {
@@ -3511,216 +3827,309 @@ bool OpaquePass::BuildPlannedDirectBatch(
         return false;
     }
 
-    outPlannedDraws.reserve(selectedPackets.size());
-    for (const DirectDrawPacket* drawPtr : selectedPackets)
+    m_reusedRigidPages.Reset();
+    Ref<RigidCommandCache::Entry> prior;
+    bool reusePages = false;
+    if (m_rigidCommands && cached && !view.deferredDirectInstancing &&
+        !view.resetTemporalHistory && view.previousViewProjectionValid)
     {
-        const DirectDrawPacket& draw = *drawPtr;
-        const RenderDrawPacket& packet = draw.packet;
-        if (packet.pass != RenderPassKind::Opaque ||
-            !packet.pipelineKey.materialPolicyValid ||
-            packet.primitiveData == RVX_INVALID_PRIMITIVE_DATA_INDEX ||
-            !packet.geometryKey.mesh.IsValid() ||
-            packet.geometryKey.indexType != MeshUploadIndexType::UInt32 ||
-            packet.pipelineKey.topology != MeshUploadPrimitiveTopology::Triangles ||
-            packet.arguments.indexCount == 0 ||
-            packet.arguments.instanceCount != 1 ||
-            packet.arguments.firstInstance != 0)
+        Ref<RigidCommandCache::Entry> entry;
         {
-            RVX_RENDER_ERROR(
-                "OpaquePass: Direct packet {} failed draw/material-policy preflight",
-                draw.sourceOrdinal);
-            outPlannedDraws.clear();
-            return false;
+            std::lock_guard lock(m_rigidCommands->mutex);
+            entry = std::move(m_rigidCommands->available);
         }
-
-        const RenderObject* const object = ResolveUniqueObject(
-            *m_renderScene, packet.objectId, packet.primitiveData);
-        if (object == nullptr ||
-            object->mesh != packet.geometryKey.mesh ||
-            (object->hasSkinningPaletteProvider &&
-             !object->HasValidSkinningPalette()))
+        if (entry && entry->MatchesScene(*this))
+            prior = std::move(entry);
+        if (prior && prior->MatchesGeometry(selectedPackets))
         {
-            RVX_RENDER_ERROR(
-                "OpaquePass: Direct packet {} failed unique render-object resolution",
-                draw.sourceOrdinal);
-            outPlannedDraws.clear();
-            return false;
+            const ScopedRenderSetupMeasurement reuse("GBuffer.Direct.ReuseRigidGeometry");
+            reusePages = prior->CanReusePages(*this, view);
+            if (reusePages && !context.RetainSubmissionResource(Ref<RefCounted>(prior->pages)))
+                return false;
+            outPlannedDraws = std::move(prior->draws);
+            for (size_t i = 0; i < selectedPackets.size(); ++i)
+            {
+                auto& draw = outPlannedDraws[i];
+                draw.packet.packetId = selectedPackets[i]->packetId;
+                draw.frameSet = frameSet;
+            }
         }
-
-        const bool masked = IsMaskedPacket(packet);
-        const bool skinned = IsSkinnedPacket(packet);
-        const bool missingMaterial =
-            HasDrawFlag(packet.flags, RenderDrawFlags::MissingMaterial) ||
-            !packet.materialKey.material.IsValid();
-        const RenderSubmissionLayout expectedLayout =
-            MakeExpectedDirectLayout(packet);
-        if (draw.layout != expectedLayout ||
-            draw.layout.primitiveDataBinding !=
-                PrimitiveDataBinding::PerDrawConstants ||
-            (static_cast<uint32>(draw.layout.vertexStreams) &
-             static_cast<uint32>(MeshPassVertexStreams::InstanceIndex)) != 0 ||
-            (masked && !HasDrawFlag(packet.flags, RenderDrawFlags::Masked)) ||
-            (!masked && HasDrawFlag(packet.flags, RenderDrawFlags::Masked)) ||
-            (packet.pipelineKey.materialVariant != MaterialPipelineVariant::Opaque &&
-             packet.pipelineKey.materialVariant != MaterialPipelineVariant::Masked) ||
-            packet.pipelineKey.materialVariant !=
-                GetPipelineVariantForRenderMode(packet.materialKey.materialMode) ||
-            packet.pipelineKey.skinned != skinned ||
-            skinned != object->HasSkinningData() ||
-            (masked && packet.materialKey.materialMode != MaterialRenderMode::Masked) ||
-            (!masked && packet.materialKey.materialMode != MaterialRenderMode::Opaque) ||
-            missingMaterial !=
-                HasDrawFlag(packet.flags, RenderDrawFlags::MissingMaterial) ||
-            HasDrawFlag(packet.flags, RenderDrawFlags::CastsShadow) !=
-                (packet.pipelineKey.materialPolicyValid &&
-                 object->castsShadow &&
-                 MaterialShadowPolicyCasts(
-                     packet.pipelineKey.shadowPolicy)) ||
-            HasDrawFlag(packet.flags, RenderDrawFlags::ReceivesShadow) !=
-                (packet.pipelineKey.materialPolicyValid &&
-                 object->receivesShadow &&
-                 MaterialShadowPolicyReceives(
-                     packet.pipelineKey.shadowPolicy)))
+        else if (prior)
         {
-            RVX_RENDER_ERROR(
-                "OpaquePass: Direct packet {} failed material/layout semantic preflight",
-                draw.sourceOrdinal);
-            outPlannedDraws.clear();
-            return false;
+            // Changed visibility invalidates ordered evidence. BindingBatch
+            // independently validates every requested material and dependency.
+            prior->transcript = {};
+            prior->rigidInputs.clear();
         }
-
-        const RenderMeshResourceData* const mesh =
-            m_resourceRegistry->ResolveMesh(packet.geometryKey.mesh);
-        const bool hasPosition = mesh != nullptr && HasMeshBufferSemantic(
-            *mesh, RenderMeshBufferSemantic::Position);
-        const bool hasNormal = mesh != nullptr && HasMeshBufferSemantic(
-            *mesh, RenderMeshBufferSemantic::Normal);
-        const bool hasUV = mesh != nullptr && HasMeshBufferSemantic(
-            *mesh, RenderMeshBufferSemantic::UV);
-        const bool hasUV1 = mesh != nullptr && HasMeshBufferSemantic(
-            *mesh, RenderMeshBufferSemantic::UV1);
-        const bool hasTangent = mesh != nullptr && HasMeshBufferSemantic(
-            *mesh, RenderMeshBufferSemantic::Tangent);
-        const bool hasIndex = mesh != nullptr && HasMeshBufferSemantic(
-            *mesh, RenderMeshBufferSemantic::Index);
-        MeshUploadSubmesh syntheticSubmesh;
-        const MeshUploadSubmesh* const submesh = mesh != nullptr
-            ? ResolveMeshSubmesh(*mesh, packet.geometryKey.submeshIndex,
-                                 syntheticSubmesh)
-            : nullptr;
-        if (!hasPosition || !hasNormal || !hasUV || !hasTangent || !hasIndex ||
-            (packet.pipelineKey.requiresUV1 && !hasUV1) ||
-            submesh == nullptr)
-        {
-            RVX_RENDER_ERROR(
-                "OpaquePass: Direct packet {} has incomplete uploaded mesh buffers "
-                "(mesh={}:{}, submesh={}, valid={}, position={}, normal={}, "
-                "uv={}, uv1={}, requiresUV1={}, tangent={}, index={}, submeshCount={})",
-                draw.sourceOrdinal,
-                packet.geometryKey.mesh.slot,
-                packet.geometryKey.mesh.generation,
-                packet.geometryKey.submeshIndex,
-                hasPosition && hasIndex,
-                hasPosition,
-                hasNormal,
-                hasUV,
-                hasUV1,
-                packet.pipelineKey.requiresUV1,
-                hasTangent,
-                hasIndex,
-                mesh != nullptr
-                    ? (mesh->submeshes.empty() && mesh->createInfo.indexCount != 0
-                           ? 1u
-                           : static_cast<uint32>(mesh->submeshes.size()))
-                    : 0u);
-            outPlannedDraws.clear();
-            return false;
-        }
-
-        if (packet.submeshIndex != packet.geometryKey.submeshIndex ||
-            packet.arguments.indexCount != submesh->indexCount ||
-            packet.arguments.firstIndex != submesh->indexOffset ||
-            packet.arguments.vertexOffset != submesh->baseVertex)
-        {
-            RVX_RENDER_ERROR(
-                "OpaquePass: Direct packet {} does not match uploaded submesh arguments",
-                draw.sourceOrdinal);
-            outPlannedDraws.clear();
-            return false;
-        }
-
-        const bool allowNormalMap = hasNormal && hasUV && hasTangent &&
-            mesh->createInfo.hasTangentBasis;
-        if (skinned &&
-            (!object->HasSkinningData() ||
-             !HasMeshBufferSemantic(*mesh,
-                                    RenderMeshBufferSemantic::BoneIndices) ||
-             !HasMeshBufferSemantic(*mesh,
-                                    RenderMeshBufferSemantic::BoneWeights)))
-        {
-            RVX_RENDER_ERROR(
-                "OpaquePass: Direct packet {} has incomplete skinning inputs",
-                draw.sourceOrdinal);
-            outPlannedDraws.clear();
-            return false;
-        }
-
-        const bool usesDefaultMaterial =
-            HasMeshPassBindingRequirement(draw.layout.bindings,
-                                          MeshPassBindingRequirements::DefaultMaterial);
-        const bool usesMaterial =
-            HasMeshPassBindingRequirement(draw.layout.bindings,
-                                          MeshPassBindingRequirements::Material);
-        if ((missingMaterial &&
-             (!usesDefaultMaterial || usesMaterial)) ||
-            (!missingMaterial &&
-             (usesDefaultMaterial || !usesMaterial)))
-        {
-            RVX_RENDER_ERROR(
-                "OpaquePass: Direct packet {} has inconsistent material binding requirements",
-                draw.sourceOrdinal);
-            outPlannedDraws.clear();
-            return false;
-        }
-
-        PlannedOpaqueDraw planned;
-        planned.packet = draw;
-        planned.frameSet = frameSet;
-        planned.allowNormalMap = allowNormalMap;
-        planned.receivesShadow = HasDrawFlag(
-            packet.flags, RenderDrawFlags::ReceivesShadow);
-        planned.skinned = skinned;
-        if (skinned && object->HasValidSkinningPalette())
-        {
-            planned.skinningPalette = object->skinningPalette;
-        }
-        if (planned.frameSet == nullptr)
-        {
-            RVX_RENDER_ERROR(
-                "OpaquePass: Direct packet {} produced an incomplete frame descriptor",
-                draw.sourceOrdinal);
-            outPlannedDraws.clear();
-            return false;
-        }
-        outPlannedDraws.push_back(std::move(planned));
+        if (prior && !reusePages)
+            prior->pages.Reset();
     }
 
-    if (m_surfaceRoute == OpaqueRasterSurfaceRoute::AllOpaque)
+    const bool reuseGeometry = !outPlannedDraws.empty();
+    if (!reuseGeometry)
+    {
+        outPlannedDraws.reserve(selectedPackets.size());
+        for (const DirectDrawPacket* drawPtr : selectedPackets)
+        {
+            const DirectDrawPacket& draw = *drawPtr;
+            const RenderDrawPacket& packet = draw.packet;
+            if (packet.pass != RenderPassKind::Opaque ||
+                !packet.pipelineKey.materialPolicyValid ||
+                packet.primitiveData == RVX_INVALID_PRIMITIVE_DATA_INDEX ||
+                !packet.geometryKey.mesh.IsValid() ||
+                packet.geometryKey.indexType != MeshUploadIndexType::UInt32 ||
+                packet.pipelineKey.topology != MeshUploadPrimitiveTopology::Triangles ||
+                packet.arguments.indexCount == 0 ||
+                packet.arguments.instanceCount != 1 ||
+                packet.arguments.firstInstance != 0)
+            {
+                RVX_RENDER_ERROR(
+                    "OpaquePass: Direct packet {} failed draw/material-policy preflight",
+                    draw.sourceOrdinal);
+                outPlannedDraws.clear();
+                return false;
+            }
+
+            const RenderObject* const object = ResolveUniqueObject(
+                *m_renderScene, packet.objectId, packet.primitiveData);
+            if (object == nullptr ||
+                object->mesh != packet.geometryKey.mesh ||
+                (object->hasSkinningPaletteProvider &&
+                 !object->HasValidSkinningPalette()))
+            {
+                RVX_RENDER_ERROR(
+                    "OpaquePass: Direct packet {} failed unique render-object resolution",
+                    draw.sourceOrdinal);
+                outPlannedDraws.clear();
+                return false;
+            }
+
+            const bool masked = IsMaskedPacket(packet);
+            const bool skinned = IsSkinnedPacket(packet);
+            const bool missingMaterial =
+                HasDrawFlag(packet.flags, RenderDrawFlags::MissingMaterial) ||
+                !packet.materialKey.material.IsValid();
+            const RenderSubmissionLayout expectedLayout =
+                MakeExpectedDirectLayout(packet);
+            if (draw.layout != expectedLayout ||
+                draw.layout.primitiveDataBinding !=
+                    PrimitiveDataBinding::PerDrawConstants ||
+                (static_cast<uint32>(draw.layout.vertexStreams) &
+                 static_cast<uint32>(MeshPassVertexStreams::InstanceIndex)) != 0 ||
+                (masked && !HasDrawFlag(packet.flags, RenderDrawFlags::Masked)) ||
+                (!masked && HasDrawFlag(packet.flags, RenderDrawFlags::Masked)) ||
+                (packet.pipelineKey.materialVariant != MaterialPipelineVariant::Opaque &&
+                 packet.pipelineKey.materialVariant != MaterialPipelineVariant::Masked) ||
+                packet.pipelineKey.materialVariant !=
+                    GetPipelineVariantForRenderMode(packet.materialKey.materialMode) ||
+                packet.pipelineKey.skinned != skinned ||
+                skinned != object->HasSkinningData() ||
+                (masked && packet.materialKey.materialMode != MaterialRenderMode::Masked) ||
+                (!masked && packet.materialKey.materialMode != MaterialRenderMode::Opaque) ||
+                missingMaterial !=
+                    HasDrawFlag(packet.flags, RenderDrawFlags::MissingMaterial) ||
+                HasDrawFlag(packet.flags, RenderDrawFlags::CastsShadow) !=
+                    (packet.pipelineKey.materialPolicyValid &&
+                     object->castsShadow &&
+                     MaterialShadowPolicyCasts(
+                         packet.pipelineKey.shadowPolicy)) ||
+                HasDrawFlag(packet.flags, RenderDrawFlags::ReceivesShadow) !=
+                    (packet.pipelineKey.materialPolicyValid &&
+                     object->receivesShadow &&
+                     MaterialShadowPolicyReceives(
+                         packet.pipelineKey.shadowPolicy)))
+            {
+                RVX_RENDER_ERROR(
+                    "OpaquePass: Direct packet {} failed material/layout semantic preflight",
+                    draw.sourceOrdinal);
+                outPlannedDraws.clear();
+                return false;
+            }
+
+            const RenderMeshResourceData* const mesh =
+                m_resourceRegistry->ResolveMesh(packet.geometryKey.mesh);
+            const bool hasPosition = mesh != nullptr && HasMeshBufferSemantic(
+                *mesh, RenderMeshBufferSemantic::Position);
+            const bool hasNormal = mesh != nullptr && HasMeshBufferSemantic(
+                *mesh, RenderMeshBufferSemantic::Normal);
+            const bool hasUV = mesh != nullptr && HasMeshBufferSemantic(
+                *mesh, RenderMeshBufferSemantic::UV);
+            const bool hasUV1 = mesh != nullptr && HasMeshBufferSemantic(
+                *mesh, RenderMeshBufferSemantic::UV1);
+            const bool hasTangent = mesh != nullptr && HasMeshBufferSemantic(
+                *mesh, RenderMeshBufferSemantic::Tangent);
+            const bool hasIndex = mesh != nullptr && HasMeshBufferSemantic(
+                *mesh, RenderMeshBufferSemantic::Index);
+            MeshUploadSubmesh syntheticSubmesh;
+            const MeshUploadSubmesh* const submesh = mesh != nullptr
+                ? ResolveMeshSubmesh(*mesh, packet.geometryKey.submeshIndex,
+                                     syntheticSubmesh)
+                : nullptr;
+            if (!hasPosition || !hasNormal || !hasUV || !hasTangent || !hasIndex ||
+                (packet.pipelineKey.requiresUV1 && !hasUV1) ||
+                submesh == nullptr)
+            {
+                RVX_RENDER_ERROR(
+                    "OpaquePass: Direct packet {} has incomplete uploaded mesh buffers "
+                    "(mesh={}:{}, submesh={}, valid={}, position={}, normal={}, "
+                    "uv={}, uv1={}, requiresUV1={}, tangent={}, index={}, submeshCount={})",
+                    draw.sourceOrdinal,
+                    packet.geometryKey.mesh.slot,
+                    packet.geometryKey.mesh.generation,
+                    packet.geometryKey.submeshIndex,
+                    hasPosition && hasIndex,
+                    hasPosition,
+                    hasNormal,
+                    hasUV,
+                    hasUV1,
+                    packet.pipelineKey.requiresUV1,
+                    hasTangent,
+                    hasIndex,
+                    mesh != nullptr
+                        ? (mesh->submeshes.empty() && mesh->createInfo.indexCount != 0
+                               ? 1u
+                               : static_cast<uint32>(mesh->submeshes.size()))
+                        : 0u);
+                outPlannedDraws.clear();
+                return false;
+            }
+
+            if (packet.submeshIndex != packet.geometryKey.submeshIndex ||
+                packet.arguments.indexCount != submesh->indexCount ||
+                packet.arguments.firstIndex != submesh->indexOffset ||
+                packet.arguments.vertexOffset != submesh->baseVertex)
+            {
+                RVX_RENDER_ERROR(
+                    "OpaquePass: Direct packet {} does not match uploaded submesh arguments",
+                    draw.sourceOrdinal);
+                outPlannedDraws.clear();
+                return false;
+            }
+
+            const bool allowNormalMap = hasNormal && hasUV && hasTangent &&
+                mesh->createInfo.hasTangentBasis;
+            if (skinned &&
+                (!object->HasSkinningData() ||
+                 !HasMeshBufferSemantic(*mesh,
+                                        RenderMeshBufferSemantic::BoneIndices) ||
+                 !HasMeshBufferSemantic(*mesh,
+                                        RenderMeshBufferSemantic::BoneWeights)))
+            {
+                RVX_RENDER_ERROR(
+                    "OpaquePass: Direct packet {} has incomplete skinning inputs",
+                    draw.sourceOrdinal);
+                outPlannedDraws.clear();
+                return false;
+            }
+
+            const bool usesDefaultMaterial =
+                HasMeshPassBindingRequirement(draw.layout.bindings,
+                                              MeshPassBindingRequirements::DefaultMaterial);
+            const bool usesMaterial =
+                HasMeshPassBindingRequirement(draw.layout.bindings,
+                                              MeshPassBindingRequirements::Material);
+            if ((missingMaterial &&
+                 (!usesDefaultMaterial || usesMaterial)) ||
+                (!missingMaterial &&
+                 (usesDefaultMaterial || !usesMaterial)))
+            {
+                RVX_RENDER_ERROR(
+                    "OpaquePass: Direct packet {} has inconsistent material binding requirements",
+                    draw.sourceOrdinal);
+                outPlannedDraws.clear();
+                return false;
+            }
+
+            PlannedOpaqueDraw planned;
+            planned.packet = draw;
+            planned.frameSet = frameSet;
+            planned.allowNormalMap = allowNormalMap;
+            planned.receivesShadow = HasDrawFlag(
+                packet.flags, RenderDrawFlags::ReceivesShadow);
+            planned.skinned = skinned;
+            if (skinned && object->HasValidSkinningPalette())
+            {
+                planned.skinningPalette = object->skinningPalette;
+            }
+            if (planned.frameSet == nullptr)
+            {
+                RVX_RENDER_ERROR(
+                    "OpaquePass: Direct packet {} produced an incomplete frame descriptor",
+                    draw.sourceOrdinal);
+                outPlannedDraws.clear();
+                return false;
+            }
+            outPlannedDraws.push_back(std::move(planned));
+        }
+    }
+
+    measurement.emplace(deferred ? "GBuffer.Direct.GeometryAndPipelines" : "Opaque.Direct.GeometryAndPipelines");
+    const bool deferredInstances =
+        UsesDeferredDirectInstancing(view, m_outputFamily, m_surfaceRoute);
+    if (m_surfaceRoute == OpaqueRasterSurfaceRoute::AllOpaque || deferredInstances)
     {
         ApplyDirectInstancePlan(
             context, view, colorTargetFormat, outPlannedDraws);
     }
 
-    // Resolve the copying MeshGPUBuffers view only after the transactional
+    // Only ordinary rigid draws share the fallback palette/instance layout.
+    const auto ordinaryRigid = [](const auto& draw) { return !draw.instanced && !draw.skinned; };
+    const bool batchRigid = outPlannedDraws.size() > 1 &&
+        (deferredInstances
+            ? std::count_if(outPlannedDraws.begin(), outPlannedDraws.end(), ordinaryRigid) > 1
+            : std::all_of(outPlannedDraws.begin(), outPlannedDraws.end(), ordinaryRigid));
+    std::vector<RigidObjectConstantInput> transientInputs;
+    auto& rigidInputs = prior ? prior->rigidInputs : transientInputs;
+    const bool gatherRigidInputs = batchRigid && !reusePages &&
+        (!reuseGeometry || rigidInputs.size() != outPlannedDraws.size());
+    if (gatherRigidInputs)
+    {
+        rigidInputs.clear();
+        rigidInputs.reserve(outPlannedDraws.size());
+    }
+
+    const OpaqueRasterPipelineSelector pipelineSelector(*m_pipelineCache);
+    DirectOpaquePipelineBatch directPipelines(
+        [&pipelineSelector](const OpaqueRasterPipelineRequest& request)
+        {
+            return pipelineSelector.Prepare(request);
+        },
+        [&context](const OpaqueRasterPreparedSubmission& submission)
+        {
+            return submission.RetainForSubmission(context);
+        });
+
+    // Resolve the streams and selected submesh only after the transactional
     // instance-plan compaction. A failed compaction leaves every source packet
     // in place, so the ordinary fallback still materializes each one.
     for (PlannedOpaqueDraw& planned : outPlannedDraws)
     {
+        if (reuseGeometry)
+        {
+            if (gatherRigidInputs)
+            {
+                // The exact packet and frozen table identify this same row.
+                // Previous view-projection lives in the object upload, so a
+                // moving camera still needs a fresh batch of constants.
+                const auto& object = m_renderScene->GetObject(planned.packet.packet.primitiveData);
+                rigidInputs.push_back({object.worldMatrix, object.normalMatrix,
+                    object.previousWorldMatrix, object.previousWorldMatrixValid != 0,
+                    planned.receivesShadow});
+            }
+            // Select and retain the current PSO generation, including its layout.
+            auto request = planned.rasterSubmission.GetRequest();
+            request.colorTargetFormat = colorTargetFormat;
+            planned.rasterSubmission = directPipelines.Resolve(request);
+            if (!planned.rasterSubmission.IsReady())
+                return false;
+            continue;
+        }
         const RenderDrawPacket& packet = planned.packet.packet;
         const RenderObject* const object = ResolveUniqueObject(
             *m_renderScene, packet.objectId, packet.primitiveData);
-        MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
-            m_resourceRegistry, packet.geometryKey.mesh);
+        SubmeshGPUInfo submesh;
+        MeshGPUBuffers buffers = ResolveRenderSubmeshBuffers(
+            m_resourceRegistry, packet.geometryKey.mesh, packet.geometryKey.submeshIndex, submesh);
         if (object == nullptr ||
             object->mesh != packet.geometryKey.mesh ||
             (object->hasSkinningPaletteProvider &&
@@ -3737,8 +4146,7 @@ bool OpaquePass::BuildPlannedDirectBatch(
             buffers.uvBuffer == nullptr || !buffers.hasUVs ||
             (packet.pipelineKey.requiresUV1 &&
              !buffers.HasTextureCoordinateSet(1)) ||
-            buffers.tangentBuffer == nullptr || buffers.indexBuffer == nullptr ||
-            packet.geometryKey.submeshIndex >= buffers.submeshes.size())
+            buffers.tangentBuffer == nullptr || buffers.indexBuffer == nullptr)
         {
             RVX_RENDER_ERROR(
                 "OpaquePass: Direct packet {} failed final geometry/object materialization",
@@ -3747,8 +4155,6 @@ bool OpaquePass::BuildPlannedDirectBatch(
             return false;
         }
 
-        const SubmeshGPUInfo submesh =
-            buffers.submeshes[packet.geometryKey.submeshIndex];
         if (packet.submeshIndex != packet.geometryKey.submeshIndex ||
             packet.arguments.indexCount != submesh.indexCount ||
             packet.arguments.firstIndex != submesh.indexOffset ||
@@ -3765,6 +4171,13 @@ bool OpaquePass::BuildPlannedDirectBatch(
         planned.allowNormalMap = buffers.HasNormalMapTangentBasis();
         planned.submesh = submesh;
         planned.buffers = std::move(buffers);
+        if (gatherRigidInputs && ordinaryRigid(planned))
+        {
+            rigidInputs.push_back({object->worldMatrix, object->normalMatrix,
+                object->previousWorldMatrix, object->previousWorldMatrixValid != 0 &&
+                    view.previousViewProjectionValid != 0 && !view.resetTemporalHistory,
+                planned.receivesShadow});
+        }
         if (planned.instanced)
         {
             if (!planned.rasterSubmission.IsReady())
@@ -3778,8 +4191,7 @@ bool OpaquePass::BuildPlannedDirectBatch(
             continue;
         }
 
-        const OpaqueRasterPipelineSelector pipelineSelector(*m_pipelineCache);
-        planned.rasterSubmission = pipelineSelector.Prepare(
+        planned.rasterSubmission = directPipelines.Resolve(
             MakeOpaquePipelineRequest(
                 m_outputFamily,
                 m_surfaceRoute,
@@ -3790,9 +4202,7 @@ bool OpaquePass::BuildPlannedDirectBatch(
                 packet.pipelineKey.reverseWinding,
                 planned.skinned,
                 false));
-        if (!planned.rasterSubmission.IsReady() ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(planned.rasterSubmission.GetPipeline())))
+        if (!planned.rasterSubmission.IsReady())
         {
             RVX_RENDER_ERROR(
                 "OpaquePass: Direct packet {} has no compatible graphics pipeline",
@@ -3802,6 +4212,35 @@ bool OpaquePass::BuildPlannedDirectBatch(
         }
     }
 
+    measurement.emplace(deferred ? "GBuffer.Direct.Bindings" : "Opaque.Direct.Bindings");
+    if (prior && batchRigid)
+        m_reusedRigidPages = Ref<RefCounted>(prior);
+    MaterialSystem::BindingBatch ordinaryBindings(*m_materialSystem);
+    auto* rigid = static_cast<RigidCommandCache::Entry*>(m_reusedRigidPages.Get());
+    Ref<RefCounted> replayOwner;
+    if (rigid && rigid->materials)
+    {
+        replayOwner = rigid->materials->ResumeForReplay(*m_materialSystem);
+        if (!replayOwner)
+            rigid->materials.reset();
+        else if (!context.RetainSubmissionResource(replayOwner))
+            return false;
+    }
+    if (rigid && !rigid->materials)
+    {
+        try
+        {
+            rigid->materials = std::make_unique<MaterialSystem::BindingBatch>(*m_materialSystem);
+        }
+        catch (const std::bad_alloc&)
+        {
+            // The ordinary batch needs no persistent state.
+        }
+    }
+    auto& materialBindings = rigid && rigid->materials ? *rigid->materials : ordinaryBindings;
+    // The planned draws own immutable results until recording finishes. Even
+    // non-adjacent repeats retain their GPU resources just once in this graph.
+    std::unordered_set<const MaterialBindingResult*> retainedBindings;
     for (PlannedOpaqueDraw& planned : outPlannedDraws)
     {
         const RenderDrawPacket& packet = planned.packet.packet;
@@ -3825,33 +4264,34 @@ bool OpaquePass::BuildPlannedDirectBatch(
             return false;
         }
 
-        planned.materialBinding = m_materialSystem->PrepareMaterialBinding(
-            packet.materialKey.material, nullptr, materialOptions);
-        if (!planned.materialBinding.IsDrawable() ||
-            (missingMaterial && !planned.materialBinding.usedFallback) ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(planned.materialBinding.constantBuffer)) ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(planned.materialBinding.descriptorSetRef)))
+        planned.materialBinding = materialBindings.PrepareShared(
+            packet.materialKey.material, materialOptions);
+        const MaterialBindingResult& binding = *planned.materialBinding;
+        if (!binding.IsDrawable() ||
+            (missingMaterial && !binding.usedFallback) ||
+            (!(replayOwner && materialBindings.UsesReplayOwner()) &&
+             retainedBindings.insert(&binding).second &&
+             (!context.RetainSubmissionResource(Ref<RefCounted>(binding.constantBuffer)) ||
+              !context.RetainSubmissionResource(Ref<RefCounted>(binding.descriptorSetRef)))))
         {
             RVX_RENDER_ERROR(
                 "OpaquePass: Direct packet {} material binding or submission ownership failed: {}",
                 planned.packet.sourceOrdinal,
-                planned.materialBinding.message);
+                binding.message);
             ++m_drawStats.skippedMaterialBindingCount;
             outPlannedDraws.clear();
             return false;
         }
         ++m_drawStats.materialBindingCount;
-        if (planned.materialBinding.usedFallback)
+        if (binding.usedFallback)
         {
             ++m_drawStats.materialFallbackBindingCount;
         }
-        m_drawStats.materialTextureFlags |= planned.materialBinding.textureFlags;
+        m_drawStats.materialTextureFlags |= binding.textureFlags;
         m_drawStats.materialFallbackTextureFlags |=
-            planned.materialBinding.fallbackTextureFlags;
+            binding.fallbackTextureFlags;
 
-        if (planned.instanced)
+        if (planned.instanced || (batchRigid && ordinaryRigid(planned)))
         {
             continue;
         }
@@ -3899,6 +4339,69 @@ bool OpaquePass::BuildPlannedDirectBatch(
         }
         planned.skinningSlice = skinningSlice;
     }
+    if (rigid && rigid->materials)
+    {
+        try
+        {
+            auto owner = materialBindings.PinForReplay();
+            if (!owner || (!replayOwner && !context.RetainSubmissionResource(owner)))
+                rigid->materials.reset();
+            else if (replayOwner && owner == replayOwner)
+            {
+                // Count only complete hits after every draw was revalidated.
+                // The enclosing Bindings scope measures the actual work.
+                const ScopedRenderSetupMeasurement hit("GBuffer.Direct.ReuseMaterialBindings");
+            }
+        }
+        catch (const std::bad_alloc&)
+        {
+            // Per-draw references already protect the ordinary recording.
+            rigid->materials.reset();
+        }
+    }
+    if (batchRigid && !reusePages)
+    {
+        measurement.emplace(deferred ? "GBuffer.Direct.RigidConstants" : "Opaque.Direct.RigidConstants");
+        std::vector<ObjectConstantBinding> bindings;
+        if (rigid)
+            bindings.swap(rigid->bindingScratch);
+        if (!m_pipelineCache->CreateRigidObjectConstantBindings(
+                rigidInputs, view.previousViewProjectionMatrix, bindings) ||
+            bindings.size() != rigidInputs.size())
+        {
+            RVX_RENDER_ERROR("OpaquePass: batch object upload failed before direct recording");
+            outPlannedDraws.clear();
+            return false;
+        }
+        uint64 retainedPage = 0;
+        size_t i = 0;
+        for (PlannedOpaqueDraw& planned : outPlannedDraws)
+        {
+            if (!ordinaryRigid(planned))
+                continue;
+            auto& binding = bindings[i];
+            // A page has a single immutable descriptor and instance fallback.
+            // Dynamic offsets stay distinct even for adjacent identical meshes.
+            if (!binding.IsValid() || (binding.pageIdentity != retainedPage &&
+                (!context.RetainSubmissionResource(Ref<RefCounted>(binding.constantBuffer)) ||
+                 (binding.instanceBuffer &&
+                  !context.RetainSubmissionResource(Ref<RefCounted>(binding.instanceBuffer))) ||
+                 !context.RetainSubmissionResource(Ref<RefCounted>(binding.descriptorSet)))))
+            {
+                RVX_RENDER_ERROR("OpaquePass: incomplete batch object binding at draw {}", i);
+                outPlannedDraws.clear();
+                return false;
+            }
+            retainedPage = binding.pageIdentity;
+            planned.objectBinding = std::move(binding);
+            ++i;
+        }
+        if (rigid)
+        {
+            bindings.clear();
+            bindings.swap(rigid->bindingScratch);
+        }
+    }
     return true;
 }
 
@@ -3914,14 +4417,41 @@ void OpaquePass::ApplyDirectInstancePlan(
     {
         return;
     }
-    const auto fallback = [this]()
+    const bool deferred = UsesDeferredDirectInstancing(view, m_outputFamily, m_surfaceRoute);
+    size_t batchBindingIndex = 0;
+    uint32 logicalFirst = RVX_INVALID_INDEX;
+    uint32 memberIndex = RVX_INVALID_INDEX;
+    const auto fallback = [&](const char* reason)
     {
         m_drawStats.instancingFallbackBatchCount +=
             m_directInstancePlan.instancedBatchCount;
+        if (deferred)
+        {
+            const auto& bindings = m_directInstanceStream.batchBindings;
+            const auto* binding = batchBindingIndex < bindings.size() ? &bindings[batchBindingIndex] : nullptr;
+            RVX_RENDER_WARN(
+                "Deferred Direct instance fallback: {} frame={} slot={} batch={} member={} "
+                "logicalFirst={} physicalFirst={} count={} indexCapacity={}",
+                reason, m_recordIdentity.frameSequence, m_directInstanceStream.activeFrameSlot,
+                batchBindingIndex, memberIndex, logicalFirst,
+                binding ? binding->firstInstance : RVX_INVALID_INDEX,
+                binding ? binding->instanceCount : 0u, m_directInstanceStream.activeIndexCapacity);
+        }
     };
-    if (m_directInstancingPreflightFailed ||
-        !m_directInstanceStream.IsValid() ||
-        m_directInstancePlan.pass != RenderPassKind::Opaque ||
+    if (m_directInstancingPreflightFailed)
+        return fallback("setup preflight");
+    std::optional<DeferredDirectInstanceLayout> layout;
+    if (deferred)
+    {
+        if (!m_directInstanceStreamCache)
+            return fallback("missing resident cache");
+        if (const char* error = layout.emplace().Begin(
+                m_directInstanceStream, *m_directInstanceStreamCache, m_deferredInstanceInputs))
+            return fallback(error);
+    }
+    else if (!m_directInstanceStream.IsValid())
+        return fallback("invalid stream");
+    if (m_directInstancePlan.pass != RenderPassKind::Opaque ||
         m_directInstancePlan.executedPacketCount != plannedDraws.size() ||
         m_directInstancePlan.submittedInstanceCount != plannedDraws.size() ||
         m_directInstancePlan.submittedDrawCount !=
@@ -3929,15 +4459,15 @@ void OpaquePass::ApplyDirectInstancePlan(
         m_directInstanceStream.batchBindings.size() !=
             m_directInstancePlan.instancedBatchCount)
     {
-        fallback();
-        return;
+        return fallback("plan or stream counts");
     }
 
     std::vector<bool> consumed(plannedDraws.size(), false);
     uint32 instancedBatchCount = 0;
-    size_t batchBindingIndex = 0;
     for (const RenderInstanceBatch& batch : m_directInstancePlan.batches)
     {
+        logicalFirst = batch.firstInstance;
+        memberIndex = 0;
         if (batch.members.empty() ||
             batch.members.size() > std::numeric_limits<uint32>::max() ||
             (batch.instanced &&
@@ -3945,8 +4475,25 @@ void OpaquePass::ApplyDirectInstancePlan(
               batch.reason != RenderInstanceBatchReason::None)) ||
             (!batch.instanced && batch.members.size() != 1))
         {
-            fallback();
-            return;
+            return fallback("invalid batch shape");
+        }
+
+        if (batch.instanced)
+        {
+            if (batch.key.usesMaterialParameterTable && !m_directMaterialParameterTable)
+                return fallback("missing material table");
+            if (batchBindingIndex >= m_directInstanceStream.batchBindings.size())
+                return fallback("missing binding");
+            const auto& binding = m_directInstanceStream.batchBindings[batchBindingIndex];
+            if (binding.key != batch.key || binding.instanceCount != batch.members.size())
+                return fallback("binding key or count");
+            if (layout)
+            {
+                if (const char* error = layout->BeginBatch(binding, batch.firstInstance))
+                    return fallback(error);
+            }
+            else if (binding.firstInstance != batch.firstInstance)
+                return fallback("legacy first instance");
         }
 
         for (const RenderInstanceBatchMember& member : batch.members)
@@ -3954,8 +4501,7 @@ void OpaquePass::ApplyDirectInstancePlan(
             if (member.directPacketIndex >= plannedDraws.size() ||
                 consumed[member.directPacketIndex])
             {
-                fallback();
-                return;
+                return fallback("packet index or duplicate");
             }
 
             const PlannedOpaqueDraw& planned =
@@ -3972,55 +4518,40 @@ void OpaquePass::ApplyDirectInstancePlan(
                  planned.packet.packet.materialKey.material !=
                      batch.key.material.material))
             {
-                fallback();
-                return;
+                return fallback("packet identity, key or material");
+            }
+            if (layout && batch.instanced)
+            {
+                const auto& packet = planned.packet.packet;
+                if (const char* error = layout->CheckMember({packet.objectId, packet.submeshIndex}))
+                    return fallback(error);
             }
             consumed[member.directPacketIndex] = true;
+            ++memberIndex;
         }
 
         if (!batch.instanced)
         {
             continue;
         }
-        if (batch.key.usesMaterialParameterTable &&
-            !m_directMaterialParameterTable)
-        {
-            fallback();
-            return;
-        }
-        if (batchBindingIndex >= m_directInstanceStream.batchBindings.size())
-        {
-            fallback();
-            return;
-        }
-        const RasterInstanceStreamBatchBinding& streamBinding =
-            m_directInstanceStream.batchBindings[batchBindingIndex++];
-        if (streamBinding.key != batch.key ||
-            streamBinding.firstInstance != batch.firstInstance ||
-            streamBinding.instanceCount != batch.members.size())
-        {
-            fallback();
-            return;
-        }
+        ++batchBindingIndex;
         ++instancedBatchCount;
     }
     if (!std::all_of(consumed.begin(), consumed.end(),
                      [](bool value) { return value; }) ||
         instancedBatchCount != m_directInstancePlan.instancedBatchCount ||
-        batchBindingIndex != m_directInstanceStream.batchBindings.size())
+        batchBindingIndex != m_directInstanceStream.batchBindings.size() ||
+        (layout && !layout->Complete()))
     {
-        fallback();
-        return;
+        return fallback("incomplete coverage");
     }
 
-    struct InstancedBinding
-    {
-        uint32 leaderIndex = 0;
-        OpaqueRasterPreparedSubmission rasterSubmission;
-        ObjectConstantBinding objectBinding;
-    };
-    std::vector<InstancedBinding> bindings;
+    // All groups use the same instance buffer and identity transforms. Only
+    // the validated receiver flag varies in set 1. Set 2 remains per draw.
+    std::array<ObjectConstantBinding, 2> sharedObjects{};
+    std::vector<OpaqueRasterPreparedSubmission> bindings;
     bindings.reserve(instancedBatchCount);
+    memberIndex = 0;
     for (const RenderInstanceBatch& batch : m_directInstancePlan.batches)
     {
         if (!batch.instanced)
@@ -4028,6 +4559,8 @@ void OpaquePass::ApplyDirectInstancePlan(
             continue;
         }
 
+        batchBindingIndex = bindings.size();
+        logicalFirst = batch.firstInstance;
         const uint32 leaderIndex = batch.members.front().directPacketIndex;
         const PlannedOpaqueDraw& leader = plannedDraws[leaderIndex];
         const OpaqueRasterPipelineSelector pipelineSelector(*m_pipelineCache);
@@ -4042,11 +4575,15 @@ void OpaquePass::ApplyDirectInstancePlan(
                 leader.packet.packet.pipelineKey.reverseWinding,
                 false,
                 batch.key.usesMaterialParameterTable));
-        ObjectConstantBinding objectBinding;
-        if (!rasterSubmission.IsReady() || leader.skinned ||
-            !context.RetainSubmissionResource(
-                Ref<RefCounted>(rasterSubmission.GetPipeline())) ||
-            !m_pipelineCache->CreateObjectConstantBinding(
+        if (!rasterSubmission.IsReady() || leader.skinned)
+            return fallback("instance pipeline or skinned leader");
+        if (!rasterSubmission.RetainForSubmission(context))
+            return fallback("pipeline retention");
+        bindings.push_back(std::move(rasterSubmission));
+        auto& objectBinding = sharedObjects[leader.receivesShadow ? 1u : 0u];
+        if (objectBinding.descriptorSet)
+            continue;
+        if (!m_pipelineCache->CreateObjectConstantBinding(
                 Mat4Identity(),
                 Mat4Identity(),
                 Mat4Identity(),
@@ -4056,19 +4593,17 @@ void OpaquePass::ApplyDirectInstancePlan(
                 {},
                 {},
                 m_directInstanceStream.instances.Get(),
-                objectBinding) ||
-            !context.RetainSubmissionResource(
+                objectBinding))
+            return fallback("instance object binding");
+        if (!context.RetainSubmissionResource(
                 Ref<RefCounted>(objectBinding.constantBuffer)) ||
             !context.RetainSubmissionResource(
                 Ref<RefCounted>(objectBinding.instanceBuffer)) ||
             !context.RetainSubmissionResource(
                 Ref<RefCounted>(objectBinding.descriptorSet)))
         {
-            fallback();
-            return;
+            return fallback("object binding retention");
         }
-        bindings.push_back(
-            {leaderIndex, std::move(rasterSubmission), std::move(objectBinding)});
     }
 
     std::vector<PlannedOpaqueDraw> batched;
@@ -4087,9 +4622,8 @@ void OpaquePass::ApplyDirectInstancePlan(
         PlannedOpaqueDraw leader = std::move(plannedDraws[leaderIndex]);
         const RasterInstanceStreamBatchBinding& streamBinding =
             m_directInstanceStream.batchBindings[committedBatchBindingIndex++];
-        leader.rasterSubmission =
-            std::move(bindings[bindingIndex].rasterSubmission);
-        leader.objectBinding = std::move(bindings[bindingIndex].objectBinding);
+        leader.rasterSubmission = std::move(bindings[bindingIndex]);
+        leader.objectBinding = sharedObjects[leader.receivesShadow ? 1u : 0u];
         leader.instanceIndexBuffer = m_directInstanceStream.instanceIndices;
         leader.packet.packet.arguments.instanceCount =
             static_cast<uint32>(batch.members.size());
@@ -4111,39 +4645,77 @@ bool OpaquePass::TryDrawPlannedDirect(
     RenderPassRecordResults* results)
 {
     static const DirectRenderSubmissionStrategy strategy;
+    RHIPipeline* boundPipeline = nullptr;
+    RHIDescriptorSet* boundFrameSet = nullptr;
+    const MaterialBindingResult* boundMaterial = nullptr;
+    // All streams use offset zero and the index format is fixed for this recording.
+    std::array<RHIBuffer*, 8> boundVertexBuffers{};
+    RHIBuffer* boundIndexBuffer = nullptr;
+    const auto bindVertexBuffer = [&](uint32 slot, RHIBuffer* buffer)
+    {
+        if (boundVertexBuffers[slot] != buffer)
+        {
+            ctx.SetVertexBuffer(slot, buffer);
+            boundVertexBuffers[slot] = buffer;
+        }
+    };
+    bool recordedTableDraw = false;
     for (const PlannedOpaqueDraw& planned : plannedDraws)
     {
         if (!planned.rasterSubmission.IsReady())
         {
             return false;
         }
-        ctx.SetPipeline(planned.rasterSubmission.GetPipeline());
-        ctx.SetDescriptorSet(0, planned.frameSet);
+        RHIPipeline* const pipeline = planned.rasterSubmission.GetPipeline();
+        if (pipeline != boundPipeline)
+        {
+            ctx.SetPipeline(pipeline);
+            boundPipeline = pipeline;
+            // A different pipeline can invalidate descriptor state even when
+            // it consumes the same immutable frame set.
+            boundFrameSet = nullptr;
+            boundMaterial = nullptr;
+            boundVertexBuffers.fill(nullptr);
+            boundIndexBuffer = nullptr;
+        }
+        if (planned.frameSet != boundFrameSet)
+        {
+            ctx.SetDescriptorSet(0, planned.frameSet);
+            boundFrameSet = planned.frameSet;
+        }
         ctx.SetDescriptorSet(1,
                              planned.objectBinding.descriptorSet.Get(),
                              planned.objectBinding.dynamicOffsets);
-        ctx.SetDescriptorSet(2,
-                             planned.materialBinding.descriptorSet,
-                             planned.materialBinding.dynamicOffsets);
-        ctx.SetVertexBuffer(0, planned.buffers.positionBuffer);
-        ctx.SetVertexBuffer(1, planned.buffers.normalBuffer);
-        ctx.SetVertexBuffer(2, planned.buffers.uvBuffer);
-        ctx.SetVertexBuffer(3, planned.buffers.tangentBuffer);
-        ctx.SetVertexBuffer(
+        const MaterialBindingResult& binding = *planned.materialBinding;
+        if (!boundMaterial || boundMaterial->descriptorSet != binding.descriptorSet ||
+            boundMaterial->dynamicOffsets != binding.dynamicOffsets)
+        {
+            ctx.SetDescriptorSet(2, binding.descriptorSet, binding.dynamicOffsets);
+            boundMaterial = &binding;
+        }
+        bindVertexBuffer(0, planned.buffers.positionBuffer);
+        bindVertexBuffer(1, planned.buffers.normalBuffer);
+        bindVertexBuffer(2, planned.buffers.uvBuffer);
+        bindVertexBuffer(3, planned.buffers.tangentBuffer);
+        bindVertexBuffer(
             7,
             planned.packet.packet.pipelineKey.requiresUV1
                 ? planned.buffers.uv1Buffer
                 : planned.buffers.uvBuffer);
         if (planned.skinned)
         {
-            ctx.SetVertexBuffer(4, planned.buffers.boneIndicesBuffer);
-            ctx.SetVertexBuffer(5, planned.buffers.boneWeightsBuffer);
+            bindVertexBuffer(4, planned.buffers.boneIndicesBuffer);
+            bindVertexBuffer(5, planned.buffers.boneWeightsBuffer);
         }
         if (planned.instanced)
         {
-            ctx.SetVertexBuffer(6, planned.instanceIndexBuffer.Get());
+            bindVertexBuffer(6, planned.instanceIndexBuffer.Get());
         }
-        ctx.SetIndexBuffer(planned.buffers.indexBuffer, RHIFormat::R32_UINT);
+        if (boundIndexBuffer != planned.buffers.indexBuffer)
+        {
+            ctx.SetIndexBuffer(planned.buffers.indexBuffer, RHIFormat::R32_UINT);
+            boundIndexBuffer = planned.buffers.indexBuffer;
+        }
 
         const RenderDrawArguments& args = planned.packet.packet.arguments;
         RenderSubmissionRequest request;
@@ -4161,10 +4733,11 @@ bool OpaquePass::TryDrawPlannedDirect(
         }
         if (submission.recorded)
         {
+            recordedTableDraw |= planned.instanced && planned.usesMaterialParameterTable;
             if (results != nullptr)
             {
                 static_cast<void>(results->RecordSuccessfulMaterialBinding(
-                    planned.materialBinding));
+                    binding));
                 if (planned.skinned && planned.skinningPalette.paletteCount != 0)
                 {
                     static_cast<void>(results->RecordSuccessfulSkinningPalette(
@@ -4172,11 +4745,20 @@ bool OpaquePass::TryDrawPlannedDirect(
                         RenderSkinningPaletteExecutionLane::Direct));
                 }
             }
+            if (!planned.instanced)
+            {
+                const auto& recorded = planned.packet.packet;
+                uint64 hash = m_drawStats.directDrawCount == 0 ?
+                    14695981039346656037ull : m_drawStats.directObjectSequenceHash;
+                hash = (hash ^ recorded.objectId) * 1099511628211ull;
+                m_drawStats.directObjectSequenceHash =
+                    (hash ^ recorded.submeshIndex) * 1099511628211ull;
+            }
             ++m_drawStats.directDrawCount;
             ++m_drawStats.submittedDrawCount;
             RecordSuccessfulToonDraw(
                 m_resourceRegistry,
-                planned.materialBinding,
+                binding,
                 1u,
                 m_drawStats);
             m_drawStats.submittedInstanceCount += args.instanceCount;
@@ -4201,7 +4783,7 @@ bool OpaquePass::TryDrawPlannedDirect(
             }
         }
     }
-    if (results != nullptr)
+    if (results != nullptr && recordedTableDraw)
     {
         for (const MaterialParameterTableBindingEvidence& evidence :
              m_directMaterialParameterBindingEvidence)
@@ -4465,7 +5047,7 @@ void OpaquePass::Execute(
         }
     }
 
-    std::array<RHITextureView*, 5> forwardSurfaceTargetViews{};
+    std::array<RHITextureView*, 6> forwardSurfaceTargetViews{};
     if (m_outputFamily ==
         OpaqueRasterOutputFamily::ForwardSceneHDRWithSurfaceData)
     {
@@ -4489,6 +5071,16 @@ void OpaquePass::Execute(
                     index);
                 reportPlannedFailure(routePlan.gpuPacketCount != 0);
                 return;
+            }
+            for (uint32 prior = 0; prior < index; ++prior)
+            {
+                if (forwardSurfaceTargetViews[prior]->GetTexture() ==
+                    forwardSurfaceTargetViews[index]->GetTexture())
+                {
+                    RVX_CORE_WARN("OpaquePass: aliased forward surface-data targets");
+                    reportPlannedFailure(routePlan.gpuPacketCount != 0);
+                    return;
+                }
             }
         }
     }
@@ -4796,7 +5388,7 @@ void OpaquePass::Execute(
     }
     m_lightingBindingSnapshot = std::make_shared<LightingBindingSnapshot>();
     if (!m_pipelineCache->CreateLightingBindingSnapshot(
-            drawView, lightingRequest, *m_lightingBindingSnapshot) ||
+            drawView, lightingRequest, *m_lightingBindingSnapshot, &context) ||
         !m_lightingBindingSnapshot->MatchesLightingPlan(
             m_lightingPlan->GetIdentityHash()) ||
         !RetainLightingBindingSnapshot(context, *m_lightingBindingSnapshot))
@@ -4857,8 +5449,11 @@ void OpaquePass::Execute(
         const bool directRasterSemanticEvidenceFinalized = executeDirectLane &&
             FinalizeDirectRasterSemanticEvidence(plannedDraws);
 
-        if (m_directReadbackQualification != nullptr &&
-            m_directReadbackQualification->IsArmed())
+        // Prepare consumes the one-shot arm. Keep its original value through
+        // post-draw transcript generation so both qualification paths stay cold.
+        const bool directReadbackArmed = m_directReadbackQualification != nullptr &&
+            m_directReadbackQualification->IsArmed();
+        if (directReadbackArmed)
         {
             const DirectRasterReadbackRecordingIdentity qualificationIdentity{
                 m_recordIdentity.graphIdentity,
@@ -4960,8 +5555,22 @@ void OpaquePass::Execute(
             }
             if (gpuPreflightReady)
             {
+                const ScopedRenderSetupMeasurement measurement(
+                    m_surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque ? "GBuffer.GPU.Bindings" :
+                    m_surfaceRoute == OpaqueRasterSurfaceRoute::ForwardSpecialOpaque ? "ForwardSpecial.GPU.Bindings" :
+                    "Opaque.GPU.Bindings");
                 const auto& groups = m_gpuCulling->GetDrawGroups();
                 const OpaqueRasterPipelineSelector pipelineSelector(*m_pipelineCache);
+                DirectOpaquePipelineBatch pipelines(
+                    [&pipelineSelector](const OpaqueRasterPipelineRequest& request)
+                    {
+                        return pipelineSelector.Prepare(request);
+                    },
+                    [&context](const OpaqueRasterPreparedSubmission& submission)
+                    {
+                        return submission.RetainForSubmission(context);
+                    });
+                MaterialSystem::BindingBatch bindings(*m_materialSystem);
                 plannedGPUBatches.reserve(groups.size());
                 for (uint32 groupIndex = 0;
                      groupIndex < static_cast<uint32>(groups.size());
@@ -4982,13 +5591,13 @@ void OpaquePass::Execute(
                     {
                         continue;
                     }
-                    const MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
+                    MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
                         m_resourceRegistry, group.mesh);
                     const OpaqueRasterSubmissionRoute route = usesGPUSceneRaster
                         ? OpaqueRasterSubmissionRoute::GPUScene
                         : OpaqueRasterSubmissionRoute::GPUDriven;
                     OpaqueRasterPreparedSubmission rasterSubmission =
-                        pipelineSelector.Prepare(MakeOpaquePipelineRequest(
+                        pipelines.Resolve(MakeOpaquePipelineRequest(
                             m_outputFamily,
                             m_surfaceRoute,
                             route,
@@ -5002,14 +5611,11 @@ void OpaquePass::Execute(
                     options.allowNormalMap = buffers.HasNormalMapTangentBasis();
                     options.materialParameterTable =
                         m_gpuMaterialParameterTable.Get();
-                    MaterialBindingResult binding = m_materialSystem->PrepareMaterialBinding(
-                        group.material, nullptr, options);
+                    MaterialBindingResult binding = bindings.Prepare(group.material, options);
                     if (!buffers.IsValid() || !buffers.uvBuffer ||
                         (group.batchKey.pipeline.requiresUV1 &&
                          !buffers.HasTextureCoordinateSet(1)) ||
                         !rasterSubmission.IsReady() || !binding.IsDrawable() ||
-                        !context.RetainSubmissionResource(
-                            Ref<RefCounted>(rasterSubmission.GetPipeline())) ||
                         !context.RetainSubmissionResource(
                             Ref<RefCounted>(binding.constantBuffer)) ||
                         !context.RetainSubmissionResource(
@@ -5028,55 +5634,50 @@ void OpaquePass::Execute(
                         binding.fallbackTextureFlags;
                     PlannedGPUDrivenOpaqueDraw planned;
                     planned.groupIndex = groupIndex;
-                    planned.buffers = buffers;
+                    planned.buffers = std::move(buffers);
                     planned.rasterSubmission = std::move(rasterSubmission);
                     planned.materialBinding = std::move(binding);
                     plannedGPUBatches.emplace_back(std::move(planned));
                 }
             }
-            if (gpuPreflightReady &&
-                m_surfaceRoute == OpaqueRasterSurfaceRoute::AllOpaque &&
-                !usesGPUSceneRaster &&
-                m_gpuCullingRecordedState != nullptr &&
-                m_resourceRegistry != nullptr)
+            // The selected resident tier can temporarily execute its planned
+            // IndirectGrouped fallback while a new scene version uploads.
+            if (gpuPreflightReady && m_gpuCulling->WasGpuExecutionUsedLastCull() &&
+                view.renderFrameExecutionPlan->viewPolicy.requestedMode == RenderGPUDrivenMode::ForceEnabled &&
+                (view.renderFrameExecutionPlan->viewPolicy.selectedTier == GPUDrivenTier::GPUResidentScene ||
+                 view.renderFrameExecutionPlan->viewPolicy.selectedTier == GPUDrivenTier::IndirectGrouped))
             {
-                std::vector<uint64> fixedRasterMaterialKeysByGroup;
-                try
+                const GPUResidentOpaqueOrder order = OrderGPUResidentOpaqueDraws(
+                    view.meshPassPreparation->opaque, m_gpuCulling->GetDrawGroups(),
+                    m_surfaceRoute, plannedDirect, plannedGPUBatches);
+                if (order == GPUResidentOpaqueOrder::Invalid)
                 {
-                    fixedRasterMaterialKeysByGroup.assign(
-                        m_gpuCulling->GetDrawGroups().size(), 0);
-                    for (const PlannedGPUDrivenOpaqueDraw& planned :
-                         plannedGPUBatches)
-                    {
-                        if (planned.groupIndex >=
-                            fixedRasterMaterialKeysByGroup.size())
-                        {
-                            fixedRasterMaterialKeysByGroup.clear();
-                            break;
-                        }
-                        const GPUCullingDrawGroup& group =
-                            m_gpuCulling->GetDrawGroups()[planned.groupIndex];
-                        if (!group.batchKey.usesMaterialParameterTable)
-                        {
-                            fixedRasterMaterialKeysByGroup[planned.groupIndex] =
-                                planned.materialBinding.descriptorContentKey;
-                        }
-                    }
-                    if (fixedRasterMaterialKeysByGroup.size() ==
-                        m_gpuCulling->GetDrawGroups().size())
-                    {
-                        static_cast<void>(
-                            m_gpuCullingRecordedState
-                                ->FinalizeTierOneRasterSemanticEvidence(
-                                    fixedRasterMaterialKeysByGroup,
-                                    m_gpuRasterMaterialSemanticKeysBySlot,
-                                    *m_resourceRegistry));
-                    }
+                    m_drawStats.failureReason = RenderPolicyReason::InconsistentFacts;
+                    updatePlanReport(RenderExecutionStatus::Failed, m_drawStats.failureReason,
+                                     0, true, opaquePlan->visibility);
+                    return;
                 }
-                catch (...)
+                // Separate routes can alternate within one frame. Report only
+                // the first decision and subsequent tier/order transitions.
+                static std::array<std::atomic<uint32>, 3> previous{};
+                const uint32 route = static_cast<uint32>(m_surfaceRoute);
+                const uint32 state = static_cast<uint32>(order) + (usesGPUSceneRaster ? 8u : 0u);
+                if (previous[route].exchange(state, std::memory_order_relaxed) != state)
                 {
-                    // Qualification evidence remains fail-closed. The
-                    // already valid Tier1 raster submission must continue.
+                    const char* outcome = "ordered";
+                    switch (order)
+                    {
+                        case GPUResidentOpaqueOrder::Reordered: outcome = "reordered"; break;
+                        case GPUResidentOpaqueOrder::MixedLanes: outcome = "not-representable/mixed"; break;
+                        case GPUResidentOpaqueOrder::ReversedMembers: outcome = "not-representable/member-order"; break;
+                        case GPUResidentOpaqueOrder::InterleavedGroups: outcome = "not-representable/interleaved"; break;
+                        default: break;
+                    }
+                    RVX_RENDER_INFO("{} opaque order={} route={} frame={} groups={} candidates={}",
+                        usesGPUSceneRaster ? "GPUResidentScene" : "IndirectGrouped", outcome,
+                        m_surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque ? "DeferredOpaque" :
+                        m_surfaceRoute == OpaqueRasterSurfaceRoute::ForwardSpecialOpaque ? "ForwardSpecialOpaque" : "AllOpaque",
+                        m_recordIdentity.frameSequence, plannedGPUBatches.size(), plannedGPUCount);
                 }
             }
         }
@@ -5142,6 +5743,11 @@ void OpaquePass::Execute(
                 RHILoadOp::Clear,
                 RHIStoreOp::Store,
                 {0.0f, 0.0f, 0.0f, 0.0f});
+            rpDesc.AddColorAttachment(
+                forwardSurfaceTargetViews[5],
+                RHILoadOp::Clear,
+                RHIStoreOp::Store,
+                {0.5f, 0.5f, 1.0f, 0.0f});
         }
         else
         {
@@ -5203,8 +5809,12 @@ void OpaquePass::Execute(
         if (executeDirectLane)
         {
             const auto laneStart = std::chrono::steady_clock::now();
-            directRecorded = TryDrawPlannedDirect(
-                ctx, plannedDraws, results);
+            const bool deferred = m_outputFamily == OpaqueRasterOutputFamily::DeferredGBuffer;
+            {
+                const ScopedRenderSetupMeasurement measure(
+                    deferred ? "GBuffer.Direct.DrawCommands" : "Opaque.Direct.DrawCommands");
+                directRecorded = TryDrawPlannedDirect(ctx, plannedDraws, results);
+            }
             directLaneSubmissionCpuNanoseconds = static_cast<uint64>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - laneStart).count());
@@ -5215,8 +5825,41 @@ void OpaquePass::Execute(
             // history-preserving slot-6 resident index stream.
             if (directRecorded)
             {
-                static_cast<void>(BuildCompleteDirectRasterTranscript(
-                    plannedDraws, m_drawStats.directRasterTranscript));
+                const ScopedRenderSetupMeasurement measure(
+                    deferred ? "GBuffer.Direct.Transcript" : "Opaque.Direct.Transcript");
+                auto* rigid = static_cast<RigidCommandCache::Entry*>(m_reusedRigidPages.Get());
+                const bool eligible = rigid && !plannedGPU && directRasterSemanticEvidenceFinalized &&
+                    m_drawStats.directDrawCount == plannedDraws.size() &&
+                    &rigid->frozen.GetObjects() == &m_renderScene->GetObjects() &&
+                    rigid->registry == m_resourceRegistry &&
+                    rigid->revision == m_resourceRegistry->GetContentRevision();
+                if (eligible && rigid->transcript.TryReuse(plannedDraws, *m_resourceRegistry,
+                        m_drawStats.directDrawCount, directReadbackArmed, m_drawStats.directRasterTranscript))
+                {
+                    // Count hits only. The outer scope includes all validation.
+                    const ScopedRenderSetupMeasurement hit("GBuffer.Direct.ReuseRigidTranscript");
+                }
+                else
+                {
+                    const bool built = BuildCompleteDirectRasterTranscript(
+                        plannedDraws, m_drawStats.directRasterTranscript);
+                    if (rigid)
+                    {
+                        rigid->transcript = {};
+                        if (built && eligible && !directReadbackArmed)
+                        {
+                            try
+                            {
+                                rigid->transcript.Capture(plannedDraws, *m_resourceRegistry,
+                                                          m_drawStats.directRasterTranscript);
+                            }
+                            catch (const std::bad_alloc&)
+                            {
+                                // Optional caching cannot invalidate current diagnostics.
+                            }
+                        }
+                    }
+                }
             }
         }
         ctx.EndRenderPass();
@@ -5235,6 +5878,17 @@ void OpaquePass::Execute(
         }
 
         const bool passRecorded = gpuRecorded && directRecorded;
+        if (passRecorded && !plannedGPU && executeDirectLane && m_rigidCommands)
+        {
+            try
+            {
+                KeepRigidCommands(view, plannedDraws);
+            }
+            catch (const std::bad_alloc&)
+            {
+                // Optional retained storage cannot invalidate a recorded frame.
+            }
+        }
         if (!passRecorded && m_gpuSceneRasterEnabled &&
             m_gpuSceneRecordingFailure)
         {
@@ -5246,19 +5900,15 @@ void OpaquePass::Execute(
 
         if (passRecorded && consumesSurfaceLighting && results != nullptr)
         {
-            const uint64 lightingWorkCount =
-                static_cast<uint64>(m_drawStats.executedPacketCount) +
-                static_cast<uint64>(
-                    m_drawStats.gpuDrivenIndirectDrawCount);
-            if (lightingWorkCount != 0)
+            RenderLightingSurfaceExecutionEvidence evidence;
+            evidence.route = m_surfaceRoute == OpaqueRasterSurfaceRoute::ForwardSpecialOpaque
+                ? RenderLightingSurfaceRoute::ForwardSpecialOpaque
+                : RenderLightingSurfaceRoute::ForwardOpaque;
+            evidence.SetOpaqueWork(m_drawStats);
+            if (evidence.workCount != 0 || evidence.recordedIndirectBatchCount != 0)
             {
-                RenderLightingSurfaceExecutionEvidence evidence;
                 evidence.lightingPlanIdentity =
                     m_lightingPlan->GetIdentityHash();
-                evidence.route = m_surfaceRoute ==
-                        OpaqueRasterSurfaceRoute::ForwardSpecialOpaque
-                    ? RenderLightingSurfaceRoute::ForwardSpecialOpaque
-                    : RenderLightingSurfaceRoute::ForwardOpaque;
                 evidence.frozenBufferMask = 0x3fu;
                 evidence.directionalShadowBound = shadowResources.enabled;
                 evidence.localShadowBound = localShadowResources.enabled;
@@ -5283,7 +5933,6 @@ void OpaquePass::Execute(
                     consumesAmbientOcclusion
                     ? m_ambientOcclusionInput.fieldContentHash
                     : 0;
-                evidence.workCount = lightingWorkCount;
                 evidence.executed = true;
                 if (!results->RecordLightingSurfaceExecution(evidence))
                 {

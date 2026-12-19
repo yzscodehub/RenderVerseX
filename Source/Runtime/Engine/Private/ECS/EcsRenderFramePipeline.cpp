@@ -5,8 +5,10 @@
 
 #include "EcsRenderFramePipeline.h"
 
+#include "Engine/FramePublicationGate.h"
 #include "Render/RenderSubsystem.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace RVX
@@ -32,17 +34,18 @@ EcsRenderSubsystemFrameTransport::EcsRenderSubsystemFrameTransport(
 EcsSceneRenderPublicationProgress
 EcsRenderSubsystemFrameTransport::ReadCompletedProgress() const noexcept
 {
-    const RenderDiagnosticsSnapshot diagnostics = m_render.GetDiagnosticsSnapshot();
+    // Acquire separately on each poll. Copying every material, texture
+    // receipt and GPU probe just to read two progress counters is avoidable.
+    const auto diagnostics = m_render.AcquireDiagnosticsSnapshot();
     const RenderRuntimeResult runtime = m_render.GetLastRuntimeResult();
     return {
-        .appliedRenderSceneRevision = diagnostics.sceneValues.available
-                                          ? diagnostics.sceneValues.appliedSceneRevision
+        .appliedRenderSceneRevision = diagnostics && diagnostics->sceneValues.available
+                                          ? diagnostics->sceneValues.appliedSceneRevision
                                           : 0,
-        .presentedFrameSequence = diagnostics.lastPresentedFrameSequence,
+        .presentedFrameSequence = diagnostics ? diagnostics->lastPresentedFrameSequence : 0,
         .deviceLost = runtime.code == RenderRuntimeCode::DeviceLost ||
-                      (diagnostics.lastFailure.available &&
-                       diagnostics.lastFailure.runtime.code ==
-                           RenderRuntimeCode::DeviceLost),
+                      (diagnostics && diagnostics->lastFailure.available &&
+                       diagnostics->lastFailure.runtime.code == RenderRuntimeCode::DeviceLost),
     };
 }
 
@@ -130,10 +133,12 @@ EcsFramePublicationDisposition EcsRenderFramePipeline::ToPublicationDisposition(
 
 EcsRenderFramePipelineResult EcsRenderFramePipeline::Publish(
     const SceneECS::FrozenSceneSnapshot& snapshot,
-    const EcsFrameExtractionInput& input)
+    const EcsFrameExtractionInput& input,
+    IFramePublicationGate* gate)
 {
     EcsRenderFramePipelineResult result;
     EcsFrozenSceneBridgeOutput source;
+    source.renderProxies.primitives.swap(m_primitiveScratch);
     if (!m_bridge.Build(snapshot, source, &result.bridge))
     {
         result.code = EcsRenderFramePipelineCode::BridgeFailed;
@@ -167,6 +172,23 @@ EcsRenderFramePipelineResult EcsRenderFramePipeline::Publish(
         return result;
     }
 
+    // Only the bridge sees this storage again. Keep it bounded even after a
+    // large hidden scene, and never pin variable-sized skinning palettes.
+    auto& primitives = source.renderProxies.primitives;
+    constexpr size_t MaxScratchBytes = 4u * 1024u * 1024u;
+    constexpr size_t MaxPrimitiveBytes = sizeof(RenderPrimitiveProxy) +
+        SceneECS::MaterialSlots::MaxSlotCount * (sizeof(AssetId) + sizeof(RenderMaterialMode));
+    if (!primitives.empty() && primitives.capacity() <= MaxScratchBytes / MaxPrimitiveBytes &&
+        std::all_of(primitives.begin(), primitives.end(), [](const RenderPrimitiveProxy& proxy)
+        {
+            return proxy.skinningMatrices.capacity() == 0 &&
+                   proxy.materialAssetIds.capacity() <= SceneECS::MaterialSlots::MaxSlotCount &&
+                   proxy.materialModes.capacity() <= SceneECS::MaterialSlots::MaxSlotCount;
+        }))
+    {
+        m_primitiveScratch.swap(primitives);
+    }
+
     EcsRenderFrameTransportCandidate candidate;
     candidate.candidateIdentity = extraction.candidateIdentity;
     candidate.sourceSceneRuntimeId = extraction.sourceSceneRuntimeId;
@@ -186,8 +208,20 @@ EcsRenderFramePipelineResult EcsRenderFramePipeline::Publish(
         .targetRenderSceneRevision = candidate.targetRenderSceneRevision,
         .frameSequence = candidate.frameSequence,
     };
+    // No transport lock is held while the host waits. On rejection, close
+    // both pending observations with the last trusted progress and no transfer.
     const EcsRenderFrameTransportReceipt transportReceipt =
-        m_transport.TryPublish(std::move(candidate));
+        gate == nullptr || gate->BeforePublish(candidate.frameSequence)
+        ? m_transport.TryPublish(std::move(candidate))
+        : EcsRenderFrameTransportReceipt{
+              .disposition = EcsRenderFrameTransportDisposition::NotAccepted,
+              .candidateIdentity = candidate.candidateIdentity,
+              .sourceSceneRuntimeId = candidate.sourceSceneRuntimeId,
+              .sourceSnapshotRevision = candidate.sourceSnapshotRevision,
+              .targetRenderSceneRevision = candidate.targetRenderSceneRevision,
+              .frameSequence = candidate.frameSequence,
+              .completedProgress = m_completedProgress,
+          };
     const bool receiptMatches = Matches(transportReceipt, receiptExpected);
     const bool legalDisposition =
         !frameOnly || transportReceipt.disposition !=

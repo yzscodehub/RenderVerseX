@@ -11,6 +11,8 @@
 
 #include <array>
 #include <compare>
+#include <limits>
+#include <optional>
 #include <vector>
 
 namespace RVX
@@ -167,6 +169,28 @@ namespace RVX
         uint32 materialTextureFlags = 0;
         uint32 materialFallbackTextureFlags = 0;
         RenderPolicyReason reason = RenderPolicyReason::ConservativeDefault;
+
+        /** A known empty Direct subset cannot supply a count for an
+         * indirect lane whose GPU count buffer has not been read back. */
+        [[nodiscard]] std::optional<uint32> GetCompleteDrawCount() const noexcept
+        {
+            if (status != RenderExecutionStatus::Completed)
+                return std::nullopt;
+            uint64 count = 0;
+            bool observed = false;
+            for (const auto* lane : {&gpuDrivenLane, &directLane})
+            {
+                if (lane->status == RenderExecutionStatus::NotAttempted && lane->packetRange.count == 0)
+                    continue;
+                if (lane->status != RenderExecutionStatus::Completed || !lane->executedCountsAvailable)
+                    return std::nullopt;
+                observed = true;
+                count += lane->executedDrawCount;
+            }
+            if (!observed || count > std::numeric_limits<uint32>::max())
+                return std::nullopt;
+            return static_cast<uint32>(count);
+        }
 
         bool operator==(const RenderPassExecutionReport&) const = default;
     };

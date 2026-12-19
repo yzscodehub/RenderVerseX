@@ -7,6 +7,7 @@
 #include "Core/Log.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/PostProcessPipelines.h"
 
 #include <cstring>
 
@@ -54,10 +55,26 @@ void FilmGrainPass::Configure(const PostProcessSettings& settings)
 
 void FilmGrainPass::SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache)
 {
-    m_pipelineCache = pipelineCache;
+    if (auto* pipelines = pipelineCache ? pipelineCache->GetPostProcessPipelines() : nullptr)
+    {
+        SetResources(*pipelines, viewCache);
+        return;
+    }
+    SetPipelineResources(nullptr, viewCache);
+}
+
+void FilmGrainPass::SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache)
+{
+    SetPipelineResources(&pipelines, viewCache);
+}
+
+void FilmGrainPass::SetPipelineResources(IPostProcessPipelineProvider* pipelines,
+    ResourceViewCache* viewCache)
+{
+    m_pipelines = pipelines;
     m_viewCache = viewCache;
 
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
     if (device != m_resourceDevice)
     {
         m_constantBuffer.Reset();
@@ -134,15 +151,16 @@ void FilmGrainPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGText
         },
         [this](const FilmGrainData& data, RenderGraphPassContext& context)
         {
-            if (!m_pipelineCache)
+            if (!m_pipelines)
             {
                 RVX_CORE_WARN("FilmGrain: missing resources during execution");
                 return;
             }
 
-            RHIPipeline* pipeline = m_pipelineCache->GetFilmGrainPipeline(data.outputFormat);
-            RHIDescriptorSetLayout* setLayout = m_pipelineCache->GetPostProcessSetLayout();
-            IRHIDevice* device = m_pipelineCache->GetDevice();
+            const auto binding = m_pipelines->Acquire(PostProcessEffect::FilmGrain, data.outputFormat);
+            RHIPipeline* const pipeline = binding.pipeline.Get();
+            RHIDescriptorSetLayout* const setLayout = binding.setLayout.Get();
+            IRHIDevice* device = m_pipelines->GetDevice();
             if (!pipeline || !setLayout || !device)
             {
                 RVX_CORE_WARN("FilmGrain: fullscreen pipeline resources are unavailable");
@@ -199,6 +217,12 @@ void FilmGrainPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGText
             renderPassDesc.AddColorAttachment(outputView, RHILoadOp::DontCare, RHIStoreOp::Store);
             renderPassDesc.SetRenderArea(0, 0, outputTexture->GetWidth(), outputTexture->GetHeight());
 
+            if (!binding.RetainForSubmission(context))
+            {
+                context.MarkExecutionFailed("FilmGrain submission ownership rejected pipeline resources");
+                return;
+            }
+
             RHICommandContext& ctx = context.Commands();
             ctx.BeginRenderPass(renderPassDesc);
             ctx.SetPipeline(pipeline);
@@ -223,7 +247,7 @@ void FilmGrainPass::AddToGraph(RenderGraph& graph, RGTextureHandle input, RGText
 
 bool FilmGrainPass::EnsureRuntimeResources()
 {
-    IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : nullptr;
+    IRHIDevice* device = m_pipelines ? m_pipelines->GetDevice() : nullptr;
     if (!device)
     {
         MarkUnsupported("FilmGrain requires an RHI device");
@@ -298,7 +322,7 @@ bool FilmGrainPass::UpdateConstants(uint32 width,
 
 void FilmGrainPass::RefreshSupportState()
 {
-    if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+    if (!m_pipelines || m_pipelines->GetDevice() == nullptr)
     {
         MarkUnsupported("FilmGrain requires an initialized PipelineCache");
         return;
@@ -310,9 +334,7 @@ void FilmGrainPass::RefreshSupportState()
         return;
     }
 
-    if (!m_pipelineCache->GetFilmGrainPipeline() ||
-        !m_pipelineCache->GetPostProcessLayout() ||
-        !m_pipelineCache->GetPostProcessSetLayout())
+    if (!m_pipelines->GetDefault(PostProcessEffect::FilmGrain).IsComplete())
     {
         MarkUnsupported("FilmGrain fullscreen pipeline resources are not available");
         return;

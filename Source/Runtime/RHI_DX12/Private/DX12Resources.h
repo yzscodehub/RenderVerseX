@@ -61,10 +61,11 @@ namespace RVX
         DX12Device* m_device = nullptr;
         RHIBufferDesc m_desc;
 
+        // Reverse member destruction releases the D3D resource, allocation,
+        // then its allocator. The COM types keep the layout package-independent.
+        ComPtr<IUnknown> m_allocatorOwner;
+        ComPtr<IUnknown> m_allocationOwner;
         ComPtr<ID3D12Resource> m_resource;
-        #ifdef RVX_USE_D3D12MA
-        ComPtr<D3D12MA::Allocation> m_allocation;
-        #endif
         bool m_ownsResource = true;  // False for placed resources (memory owned by heap)
 
         DX12DescriptorHandle m_cbvHandle;
@@ -147,10 +148,9 @@ namespace RVX
         RHITextureDesc m_desc;
         DXGI_FORMAT m_dxgiFormat = DXGI_FORMAT_UNKNOWN;
 
+        ComPtr<IUnknown> m_allocatorOwner;
+        ComPtr<IUnknown> m_allocationOwner;
         ComPtr<ID3D12Resource> m_resource;
-        #ifdef RVX_USE_D3D12MA
-        ComPtr<D3D12MA::Allocation> m_allocation;
-        #endif
     };
 
     // =============================================================================
@@ -193,11 +193,13 @@ namespace RVX
         ~DX12Sampler() override;
 
         const DX12DescriptorHandle& GetHandle() const { return m_handle; }
+        const D3D12_SAMPLER_DESC& GetNativeDesc() const { return m_nativeDesc; }
         bool IsValid() const { return m_handle.IsValid(); }
 
     private:
         DX12Device* m_device = nullptr;
         DX12DescriptorHandle m_handle;
+        D3D12_SAMPLER_DESC m_nativeDesc = {};
     };
 
     // =============================================================================

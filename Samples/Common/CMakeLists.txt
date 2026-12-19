@@ -3,6 +3,16 @@
 # =============================================================================
 find_package(nlohmann_json CONFIG REQUIRED)
 
+set(_rvx_showcases "${CMAKE_CURRENT_SOURCE_DIR}/../RenderVerseSamples/Showcases")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_rvx_showcases}/Bistro/Scene.json"
+    "${_rvx_showcases}/LivingRoom/Scene.json"
+    "${_rvx_showcases}/Northline/Scene.json")
+file(READ "${_rvx_showcases}/Bistro/Scene.json" RVX_BISTRO_DEFINITION)
+file(READ "${_rvx_showcases}/LivingRoom/Scene.json" RVX_LIVING_ROOM_DEFINITION)
+file(READ "${_rvx_showcases}/Northline/Scene.json" RVX_NORTHLINE_DEFINITION)
+configure_file(Private/ShowcaseDefinitions.h.in generated/ShowcaseDefinitions.h @ONLY)
+
 # Narrow compile-contract surface for scenario-only libraries. It exports only
 # Samples' own public headers. Cross-module contract roots are applied PRIVATE
 # to each concrete scenario target by rvx_apply_scenario_contract_include_roots,
@@ -54,11 +64,14 @@ add_library(RVX_SampleCommon STATIC
     Private/SampleScenarioDiagnostics.cpp
     Private/SampleSceneLifetimeScope.cpp
     Private/SampleScreenshotWriter.cpp
+    Private/SampleShowcase.cpp
+    Private/ShowcaseGpuPassReport.cpp
 )
 
 target_include_directories(RVX_SampleCommon PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>
 )
+target_include_directories(RVX_SampleCommon PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 target_link_libraries(RVX_SampleCommon PUBLIC
     RVX::Core

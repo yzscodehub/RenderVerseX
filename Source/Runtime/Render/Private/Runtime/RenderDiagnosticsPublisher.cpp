@@ -68,7 +68,13 @@ namespace RVX
     {
         auto publication =
             std::make_shared<const RenderDiagnosticsSnapshot>(std::move(snapshot));
-        m_snapshot.Store(std::move(publication));
+        {
+            // Pair installation with the wait predicate and unlock-to-wait
+            // transition. Ordinary snapshot reads still use SnapshotStorage.
+            std::lock_guard lock(m_waitMutex);
+            m_snapshot.Store(std::move(publication));
+        }
+        m_publicationChanged.notify_all();
     }
 
     std::shared_ptr<const RenderDiagnosticsSnapshot>
@@ -81,6 +87,29 @@ namespace RVX
     {
         const auto snapshot = AcquireShared();
         return snapshot != nullptr ? *snapshot : RenderDiagnosticsSnapshot{};
+    }
+
+    std::shared_ptr<const RenderDiagnosticsSnapshot>
+        RenderDiagnosticsPublisher::WaitForChange(
+            uint64 observedPublicationSequence,
+            std::chrono::steady_clock::time_point deadline) const
+    {
+        std::shared_ptr<const RenderDiagnosticsSnapshot> snapshot;
+        const auto hasChanged = [&]() {
+            snapshot = AcquireShared();
+            return snapshot != nullptr &&
+                   snapshot->publicationSequence != observedPublicationSequence;
+        };
+
+        if (!hasChanged())
+        {
+            std::unique_lock lock(m_waitMutex);
+            if (!m_publicationChanged.wait_until(lock, deadline, hasChanged))
+            {
+                return {};
+            }
+        }
+        return snapshot;
     }
 
     bool RenderDiagnosticsPublisher::SaveArtifact(

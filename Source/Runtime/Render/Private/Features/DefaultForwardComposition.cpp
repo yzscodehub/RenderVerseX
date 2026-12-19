@@ -3,9 +3,6 @@
  * @brief Composition-owned Forward+, Deferred, and Hybrid RT feature wiring.
  */
 
-#include "Render/Renderer/SceneRenderer.h"
-
-#include "Context/RenderContextInternal.h"
 #include "Core/Log.h"
 #include "Features/AmbientOcclusionFeatureAdapter.h"
 #include "Features/DefaultRenderComposition.h"
@@ -25,145 +22,90 @@
 
 namespace RVX
 {
-bool SceneRenderer::SetupDefaultRenderFeatures()
+bool DefaultRenderComposition::InitializeDefaultFeatures(
+    const DefaultRenderPassBundleDependencies& dependencies)
 {
-    if (m_defaultRenderComposition == nullptr)
+    if (HasInstalledDefaultPassBundle())
     {
-        m_defaultRenderComposition =
-            std::make_unique<DefaultRenderComposition>();
+        return EnsureDefaultFeatures(dependencies.pipelineCache);
     }
-    else if (m_defaultRenderComposition->HasInstalledDefaultPassBundle())
-    {
-        return EnsureDefaultRenderComposition();
-    }
-
-    DefaultRenderPassBundleDependencies dependencies{};
-    dependencies.device = m_renderContext != nullptr
-        ? m_renderContext->GetDevice()
-        : nullptr;
-    dependencies.pipelineCache = m_pipelineCache.get();
-    dependencies.materialSystem = m_materialSystem.get();
-    dependencies.lightManager = m_lightManager.get();
-    dependencies.clusteredLighting = m_clusteredLighting.get();
-    dependencies.resourceViewCache = m_resourceViewCache.get();
-    dependencies.resourceRegistry = m_renderResourceRegistry;
-    dependencies.rayTracingScene = m_rayTracingSceneManager.get();
-    dependencies.submissionTracker = m_renderContext != nullptr
-        ? RenderContextInternalAccess::GetSubmissionTracker(*m_renderContext)
-        : nullptr;
-    dependencies.shaderProgramProvider = m_shaderProgramProvider.get();
-    dependencies.featureSnapshot = m_featureSnapshot.get();
-    dependencies.shadowConfig = m_shadowPassConfig;
-    dependencies.reverseZ = m_pipelineCache != nullptr &&
-        m_pipelineCache->GetConfig().reverseZ;
 
     std::unique_ptr<DefaultRenderPassBundle> passBundle =
         CreateDefaultRenderPassBundle(dependencies);
     if (passBundle == nullptr)
     {
-        RVX_RENDER_ERROR(
-            "SceneRenderer: default pass-bundle construction failed");
+        RVX_RENDER_ERROR("SceneRenderer: default pass-bundle construction failed");
         return false;
     }
-    m_defaultRenderComposition->InstallDefaultPassBundle(
-        std::move(passBundle));
-
-    if (!EnsureDefaultRenderComposition())
+    InstallDefaultPassBundle(std::move(passBundle));
+    ConfigureDiffuseGI(dependencies.device, dependencies.pipelineCache,
+        dependencies.rayTracingScene, dependencies.resourceRegistry,
+        dependencies.resourceViewCache, dependencies.submissionTracker);
+    if (!EnsureDefaultFeatures(dependencies.pipelineCache))
     {
         return false;
     }
-
-    RVX_RENDER_DEBUG(
-        "SceneRenderer: raster compositions sealed with {} feature(s)",
-        m_defaultRenderComposition->GetFeatureCount());
+    RVX_RENDER_DEBUG("SceneRenderer: raster compositions sealed with {} feature(s)",
+        GetFeatureCount());
     return true;
 }
 
-bool SceneRenderer::EnsureDefaultRenderComposition()
+bool DefaultRenderComposition::EnsureDefaultFeatures(PipelineCache* pipelineCache)
 {
-    if (m_defaultRenderComposition == nullptr)
-    {
-        RVX_RENDER_ERROR(
-            "SceneRenderer: cannot compose raster recipes without a composition owner");
-        return false;
-    }
-
     DefaultRenderPassBundle& passBundle =
-        m_defaultRenderComposition->GetPassBundle();
+        GetPassBundle();
     const bool deferredDependenciesReady =
         passBundle.FindPass<OpaquePass>() != nullptr &&
-        m_pipelineCache != nullptr &&
+        pipelineCache != nullptr &&
         passBundle.FindPass<DeferredLightingPass>() != nullptr;
     const bool fullCompositionReady =
-        m_defaultRenderComposition->GetFeatureRegistry() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<LegacyForwardFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<ForwardLightingFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<ReflectionFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<ForwardSpecialFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<TranslucencyFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<PostProcessPipelineFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<DeferredGeometryFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<DeferredLightingFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<DeferredForwardSpecialFeatureAdapter>() != nullptr;
+        GetFeatureRegistry() != nullptr &&
+        FindFeature<LegacyForwardFeatureAdapter>() != nullptr &&
+        FindFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
+        FindFeature<ForwardLightingFeatureAdapter>() != nullptr &&
+        FindFeature<ReflectionFeatureAdapter>() != nullptr &&
+        FindFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
+        FindFeature<ForwardSpecialFeatureAdapter>() != nullptr &&
+        FindFeature<TranslucencyFeatureAdapter>() != nullptr &&
+        FindFeature<PostProcessPipelineFeatureAdapter>() != nullptr &&
+        FindFeature<DeferredGeometryFeatureAdapter>() != nullptr &&
+        FindFeature<DeferredLightingFeatureAdapter>() != nullptr &&
+        FindFeature<DeferredForwardSpecialFeatureAdapter>() != nullptr;
     if (fullCompositionReady)
     {
         return true;
     }
 
     const bool forwardOnlyCompositionReady =
-        m_defaultRenderComposition->GetFeatureRegistry() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<LegacyForwardFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<ForwardLightingFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<ReflectionFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<ForwardSpecialFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<TranslucencyFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<PostProcessPipelineFeatureAdapter>() != nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<DeferredGeometryFeatureAdapter>() == nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<DeferredLightingFeatureAdapter>() == nullptr &&
-        m_defaultRenderComposition
-                ->FindFeature<DeferredForwardSpecialFeatureAdapter>() == nullptr;
+        GetFeatureRegistry() != nullptr &&
+        FindFeature<LegacyForwardFeatureAdapter>() != nullptr &&
+        FindFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
+        FindFeature<ForwardLightingFeatureAdapter>() != nullptr &&
+        FindFeature<ReflectionFeatureAdapter>() != nullptr &&
+        FindFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
+        FindFeature<ForwardSpecialFeatureAdapter>() != nullptr &&
+        FindFeature<TranslucencyFeatureAdapter>() != nullptr &&
+        FindFeature<PostProcessPipelineFeatureAdapter>() != nullptr &&
+        FindFeature<DeferredGeometryFeatureAdapter>() == nullptr &&
+        FindFeature<DeferredLightingFeatureAdapter>() == nullptr &&
+        FindFeature<DeferredForwardSpecialFeatureAdapter>() == nullptr;
     if (forwardOnlyCompositionReady)
     {
         if (!deferredDependenciesReady)
         {
             return true;
         }
-        m_defaultRenderComposition->ResetFeatures();
+        ResetFeatures();
     }
 
-    if (m_defaultRenderComposition->GetFeatureRegistry() != nullptr)
+    if (GetFeatureRegistry() != nullptr)
     {
         RVX_RENDER_ERROR(
             "SceneRenderer: raster composition ownership is inconsistent");
         return false;
     }
 
-    m_defaultRenderComposition->BeginFeatureRegistration();
+    BeginFeatureRegistration();
     std::vector<RenderPipelineRecipe> recipes = {
         RenderPipelineRecipe::ForwardStandard};
     if (deferredDependenciesReady)
@@ -174,14 +116,14 @@ bool SceneRenderer::EnsureDefaultRenderComposition()
     for (const RenderPipelineRecipe recipe : recipes)
     {
         const RenderFeatureRegistryCode recipeCode =
-            m_defaultRenderComposition->DeclareImplementedRecipe(recipe);
+            DeclareImplementedRecipe(recipe);
         if (recipeCode != RenderFeatureRegistryCode::Success)
         {
             RVX_RENDER_ERROR(
                 "SceneRenderer: failed to declare '{}' recipe: {}",
                 GetRenderPipelineRecipeName(recipe),
                 GetRenderFeatureRegistryCodeName(recipeCode));
-            m_defaultRenderComposition->ResetFeatures();
+            ResetFeatures();
             return false;
         }
     }
@@ -191,7 +133,7 @@ bool SceneRenderer::EnsureDefaultRenderComposition()
         const char* name)
     {
         const RenderFeatureRegistryCode code =
-            m_defaultRenderComposition->RegisterFeature(std::move(feature));
+            RegisterFeature(std::move(feature));
         if (code != RenderFeatureRegistryCode::Success)
         {
             RVX_RENDER_ERROR(
@@ -208,34 +150,36 @@ bool SceneRenderer::EnsureDefaultRenderComposition()
             "ForwardStandard") ||
         !registerFeature(
             std::make_unique<AmbientOcclusionFeatureAdapter>(
-                m_pipelineCache.get()),
+                pipelineCache),
             "AmbientOcclusion") ||
         !registerFeature(
             std::make_unique<ForwardLightingFeatureAdapter>(&passBundle),
             "ForwardLighting") ||
         !registerFeature(
             std::make_unique<ReflectionFeatureAdapter>(
-                &passBundle, m_pipelineCache.get()),
+                &passBundle, pipelineCache,GetDiffuseGI(),
+                GetDiffuseGIHistory()),
             "ReflectionResolve") ||
         !registerFeature(
             std::make_unique<VolumetricLightingFeatureAdapter>(
-                m_pipelineCache.get()),
+                pipelineCache),
             "VolumetricLighting") ||
         !registerFeature(
             std::make_unique<ForwardSpecialFeatureAdapter>(
-                &passBundle, m_pipelineCache.get(),
-                m_defaultRenderComposition->GetOpaqueSceneColorHistory()),
+                &passBundle, pipelineCache,
+                GetOpaqueSceneColorHistory()),
             "ForwardSpecial") ||
         !registerFeature(
             std::make_unique<TranslucencyFeatureAdapter>(
-                &passBundle, m_pipelineCache.get()),
+                &passBundle, pipelineCache),
             "Translucency") ||
         !registerFeature(
             std::make_unique<PostProcessPipelineFeatureAdapter>(
-                GetPostProcessStack(), m_defaultRenderComposition->GetOpaqueSceneColorHistory()),
+                GetPostProcessStack(), GetOpaqueSceneColorHistory(),
+                GetDiffuseGIHistory()),
             "PostProcessPipeline"))
     {
-        m_defaultRenderComposition->ResetFeatures();
+        ResetFeatures();
         return false;
     }
 
@@ -243,31 +187,31 @@ bool SceneRenderer::EnsureDefaultRenderComposition()
     {
         if (!registerFeature(
                 std::make_unique<DeferredGeometryFeatureAdapter>(
-                    &passBundle, m_pipelineCache.get()),
+                    &passBundle, pipelineCache),
                 "DeferredGeometry") ||
             !registerFeature(
                 std::make_unique<DeferredLightingFeatureAdapter>(
-                    &passBundle, m_pipelineCache.get()),
+                    &passBundle, pipelineCache),
                 "DeferredLighting") ||
             !registerFeature(
                 std::make_unique<DeferredForwardSpecialFeatureAdapter>(
-                    &passBundle, m_pipelineCache.get(),
-                    m_defaultRenderComposition->GetOpaqueSceneColorHistory()),
+                    &passBundle, pipelineCache,
+                    GetOpaqueSceneColorHistory()),
                 "DeferredForwardSpecial"))
         {
-            m_defaultRenderComposition->ResetFeatures();
+            ResetFeatures();
             return false;
         }
     }
 
     const RenderFeatureRegistryCode sealCode =
-        m_defaultRenderComposition->SealFeatures();
+        SealFeatures();
     if (sealCode != RenderFeatureRegistryCode::Success)
     {
         RVX_RENDER_ERROR(
             "SceneRenderer: failed to seal raster compositions: {}",
             GetRenderFeatureRegistryCodeName(sealCode));
-        m_defaultRenderComposition->ResetFeatures();
+        ResetFeatures();
         return false;
     }
     return true;

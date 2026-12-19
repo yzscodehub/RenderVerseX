@@ -124,6 +124,13 @@ target_sources(RVX_RenderFoundation PRIVATE
     Private/Runtime/RenderThreadRuntime.cpp
     Private/GPUUploadService.cpp
     Private/PipelineCache.cpp
+    Private/Pipelines/ObjectConstantBindings.cpp
+    Private/Pipelines/MaterialPipelineLayout.cpp
+    Private/Pipelines/GraphicsPipelineStateHash.cpp
+    Private/Pipelines/FrameBindingResources.cpp
+    Private/Pipelines/PipelineStateStore.cpp
+    Private/Pipelines/PipelineManifest.cpp
+    Private/Pipelines/RenderShaderProgramLoader.cpp
     Private/Context/RenderContext.cpp
     Private/Context/RenderFrameTimingOwner.cpp
     Private/Context/FrameSynchronizer.cpp
@@ -132,6 +139,8 @@ target_sources(RVX_RenderFoundation PRIVATE
     Private/Renderer/RenderDrawPacketCache.cpp
     Private/Renderer/RenderScene.cpp
     Private/Renderer/RenderSceneDatabase.cpp
+    Private/Renderer/SceneDrawPreparation.cpp
+    Private/Renderer/FramePolicyCompiler.cpp
     Private/Renderer/RenderDrawItem.cpp
     Private/Renderer/RenderDrawPlan.cpp
     Private/Animation/RenderDeformationFrameResources.cpp
@@ -198,6 +207,7 @@ add_library(RVX::RenderFoundation ALIAS RVX_RenderFoundation)
 add_library(RVX_RenderSurface STATIC)
 target_sources(RVX_RenderSurface PRIVATE
     Private/Passes/OpaquePass.cpp
+    Private/Pipelines/RasterPipelines.cpp
     Private/Submission/OpaqueRasterSubmission.cpp
     Private/Passes/DepthPrepass.cpp
     Private/Passes/TransparentPass.cpp
@@ -221,6 +231,8 @@ target_sources(RVX_RenderLighting PRIVATE
     Private/Passes/ShadowPass.cpp
     Private/Passes/LocalShadowPass.cpp
     Private/Passes/DeferredLightingPass.cpp
+    Private/Pipelines/DeferredLightingPipelines.cpp
+    Private/Pipelines/LightingEffectPipelines.cpp
     Private/Lighting/FroxelVolumetricLighting.cpp
     Private/Lighting/GroundTruthAmbientOcclusion.cpp
     Private/Lighting/VolumetricLightingFramePlan.cpp
@@ -251,6 +263,8 @@ target_sources(RVX_RenderPostProcess PRIVATE
     Private/PostProcess/ScreenSpaceOutline.cpp
     Private/PostProcess/ToneMapping.cpp
     Private/PostProcess/Bloom.cpp
+    Private/Pipelines/ToneBloomPipelines.cpp
+    Private/Pipelines/PostProcessPipelines.cpp
     Private/PostProcess/FXAA.cpp
     Private/PostProcess/SSR.cpp
     Private/PostProcess/TAA.cpp
@@ -293,8 +307,15 @@ target_link_libraries(RVX_RenderWater PUBLIC
 )
 add_library(RVX::RenderWater ALIAS RVX_RenderWater)
 
+add_library(RVX_RenderNature STATIC Private/Nature/RiverRenderer.cpp)
+rvx_configure_render_component(RVX_RenderNature)
+target_link_libraries(RVX_RenderNature PUBLIC RVX::RenderFoundation RVX::RenderGraph)
+add_library(RVX::RenderNature ALIAS RVX_RenderNature)
+
 add_library(RVX_RenderRayTracing STATIC)
 target_sources(RVX_RenderRayTracing PRIVATE
+    Private/RayTracing/DiffuseGI.cpp
+    Private/Pipelines/RayTracingPipelines.cpp
     Private/RayTracing/HybridRayTracingFramePlan.cpp
     Private/RayTracing/RayTracingScene.cpp
     Private/RayTracing/RayTracingSceneManager.cpp
@@ -315,8 +336,17 @@ add_library(RVX::RenderRayTracing ALIAS RVX_RenderRayTracing)
 # =============================================================================
 add_library(RVX_RenderComposition STATIC)
 target_sources(RVX_RenderComposition PRIVATE
+    Private/Features/DiffuseGIHistory.cpp
+    Private/Features/DiffuseGIFrameRecorder.cpp
     Private/Renderer/RenderPassRegistry.cpp
     Private/Renderer/SceneRenderer.cpp
+    Private/Pipelines/PipelineCacheCompatibility.cpp
+    Private/Renderer/SceneRendererEvidence.cpp
+    Private/Renderer/RasterFrameDiagnostics.cpp
+    Private/Renderer/LightingFrameOwner.cpp
+    Private/Renderer/GPUDrivenFrameOwner.cpp
+    Private/Renderer/RayTracingFrameOwner.cpp
+    Private/Renderer/ReflectionFrameOwner.cpp
     Private/Features/DefaultRenderComposition.cpp
     Private/Features/DefaultForwardComposition.cpp
     Private/Features/DefaultRenderPassBundle.cpp
@@ -344,6 +374,7 @@ target_link_libraries(RVX_RenderComposition PUBLIC
     RVX::RenderPostProcess
     RVX::RenderParticles
     RVX::RenderWater
+    RVX::RenderNature
     RVX::RenderRayTracing
 )
 add_library(RVX::RenderComposition ALIAS RVX_RenderComposition)
@@ -401,6 +432,11 @@ rvx_register_module_target(
     TARGET RVX_RenderParticles
     MODULE Render
     ALIASES RVX::RenderParticles
+)
+rvx_register_module_target(
+    TARGET RVX_RenderNature
+    MODULE Render
+    ALIASES RVX::RenderNature
 )
 rvx_register_module_target(
     TARGET RVX_RenderWater

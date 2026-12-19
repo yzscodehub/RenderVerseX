@@ -27,7 +27,7 @@ namespace RVX
         // The internal m_currentBackBuffer tracks the logical rotation for Present timing
         // but externally we always return 0 since that's the only accessible buffer
         uint32 GetCurrentBackBufferIndex() const override { return 0; }
-        void Present() override;
+        RHIPresentResult Present() override;
         void Resize(uint32 width, uint32 height) override;
         uint32 GetWidth() const override { return m_width; }
         uint32 GetHeight() const override { return m_height; }

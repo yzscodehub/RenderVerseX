@@ -18,6 +18,7 @@
 #include "Render/Submission/RenderInstanceBatchPlan.h"
 
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,7 @@ namespace RVX
     class PipelineCache;
     class RenderDeformationFrameResources;
     struct DirectionalShadowCascadeBindingSnapshot;
+    struct RenderPassFrameSnapshot;
     struct ObjectConstantBinding;
 
     /**
@@ -106,10 +108,7 @@ namespace RVX
 
         void SetResources(PipelineCache* pipelineCache,
                           MaterialSystem* materialSystem = nullptr);
-        void SetResourceRegistry(const RenderResourceRegistry* registry)
-        {
-            m_resourceRegistry = registry;
-        }
+        void SetResourceRegistry(const RenderResourceRegistry* registry);
         void SetConfig(const ShadowPassConfig& config);
 
         /**
@@ -125,6 +124,11 @@ namespace RVX
             return m_publishedRecordResults
                 ? m_publishedRecordResults->shadowStats : m_stats;
         }
+        [[nodiscard]] DirectRasterMutationSnapshot GetDirectMutationSnapshot() const noexcept
+        {
+            return m_directInstanceStreamCache ? m_directInstanceStreamCache->GetMutationSnapshot()
+                                               : DirectRasterMutationSnapshot{};
+        }
         void PublishRecordResults(
             const std::shared_ptr<RenderPassRecordResults>& results,
             const RenderPassRecordIdentity& expectedIdentity)
@@ -135,13 +139,15 @@ namespace RVX
             }
         }
 
-        void SetEnabled(bool enabled) { m_enabled = enabled; }
+        void SetEnabled(bool enabled);
         bool IsRequestedEnabled() const override { return m_enabled; }
         bool IsSupported() const override;
         const std::string& GetUnsupportedReason() const override { return m_unsupportedReason; }
         bool IsEnabled() const override { return IsRequestedEnabled() && IsSupported(); }
 
     private:
+        struct ValidatedCaster;
+        struct CasterPreflight;
         struct PlannedShadowDraw;
 
         void Setup(RenderGraphBuilder& builder, const ViewData& view) override;
@@ -157,7 +163,8 @@ namespace RVX
         void Setup(RenderGraphBuilder& builder,
                    const ViewData& view,
                    const PrimaryDirectionalLightRecordInput& primaryLight,
-                   const LocalShadowAtlasPlan* localShadowAtlasPlan = nullptr);
+                   const LocalShadowAtlasPlan* localShadowAtlasPlan = nullptr,
+                   const RenderPassFrameSnapshot* snapshot = nullptr);
         void Execute(RenderGraphPassContext& context,
                      const ViewData& view,
                      const PrimaryDirectionalLightRecordInput& primaryLight);
@@ -167,6 +174,7 @@ namespace RVX
                            const PrimaryDirectionalLightRecordInput& primaryLight);
         bool BuildPlannedShadowDraws(RenderGraphBuilder& builder,
                                      const ViewData& view,
+                                     const DirectDrawPacketBatchBuildResult& direct,
                                      bool localShadowPipelinesRequired);
         bool BuildCascadeFrameBindings(
             RenderGraphBuilder& builder,
@@ -179,7 +187,8 @@ namespace RVX
         bool PrepareSharedCasterState(
             RenderGraphBuilder& builder,
             const ViewData& view,
-            bool localShadowPipelinesRequired);
+            bool localShadowPipelinesRequired,
+            const RenderPassFrameSnapshot* snapshot);
         bool RecordLocalShadowPage(
             RHICommandContext& context,
             const LocalShadowAtlasPage& page,
@@ -187,10 +196,13 @@ namespace RVX
             std::string& outDiagnostic) const;
         [[nodiscard]] bool HasPreparedLocalShadowCasterState() const noexcept;
         bool PrepareDirectInstanceStream(RenderGraphBuilder& builder,
-                                         const ViewData& view);
-        void ApplyDirectInstancePlan(RenderGraphBuilder& builder,
-                                     const ViewData& view,
-                                     bool localShadowPipelinesRequired);
+                                         const ViewData& view,
+                                         const DirectDrawPacketBatchBuildResult& direct);
+        [[nodiscard]] bool ValidateCasters(const ViewData& view, const DirectDrawPacketBatch& batch,
+                                           std::vector<ValidatedCaster>& casters);
+        [[nodiscard]] bool TryPlanInstancedDraws(
+            RenderGraphBuilder& builder, const ViewData& view,
+            bool localShadowPipelinesRequired, std::span<const ValidatedCaster> casters);
 
         bool m_enabled = false;
         mutable std::string m_unsupportedReason = "ShadowPass has not been configured";
@@ -208,6 +220,7 @@ namespace RVX
         std::vector<RGTextureHandle> m_cascadeTextureHandles;
         std::vector<RGTextureViewHandle> m_cascadeViewHandles;
         std::vector<PlannedShadowDraw> m_plannedShadowDraws;
+        std::unique_ptr<CasterPreflight> m_casterPreflight;
         std::unique_ptr<DirectionalShadowCascadeBindingSnapshot>
             m_cascadeFrameBindings;
         /** Immutable set-0 pages matching the sealed local atlas page order. */
@@ -220,7 +233,6 @@ namespace RVX
         RGBufferHandle m_directInstanceIndexHandle;
         RGBufferHandle m_currentPaletteReadHandle;
         RGBufferHandle m_previousPaletteReadHandle;
-        RenderInstanceBatchPlan m_directInstancePlan;
         std::shared_ptr<RasterInstanceStreamCache> m_directInstanceStreamCache =
             std::make_shared<RasterInstanceStreamCache>();
         RasterInstanceStream m_directInstanceStream;

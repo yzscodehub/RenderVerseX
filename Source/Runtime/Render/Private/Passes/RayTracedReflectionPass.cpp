@@ -3,6 +3,7 @@
 #include "RHI/RHIRayTracing.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/RayTracingPipelines.h"
 #include "Render/RayTracing/HybridRayTracingFramePlan.h"
 #include "Render/RayTracing/RayTracingResourceBindings.h"
 #include "Render/RayTracing/RayTracingSceneManager.h"
@@ -316,7 +317,7 @@ namespace RVX
         m_activeHistoryReservation.reset();
         m_device = nullptr;
         m_resourceRegistry = nullptr;
-        m_pipelineCache = nullptr;
+        m_rtPipelines = nullptr;
         m_viewCache = nullptr;
         m_sceneManager = nullptr;
         m_reflectionHandle = {};
@@ -356,11 +357,12 @@ namespace RVX
     void RayTracedReflectionPass::SetResources(PipelineCache* pipelineCache,
                                                ResourceViewCache* viewCache)
     {
-        if (m_pipelineCache != pipelineCache)
+        auto* pipelines = pipelineCache ? pipelineCache->GetRayTracingPipelineProvider() : nullptr;
+        if (m_rtPipelines != pipelines)
         {
             m_fallbackVelocityTexture.Reset();
         }
-        m_pipelineCache = pipelineCache;
+        m_rtPipelines = pipelines;
         m_viewCache = viewCache;
     }
 
@@ -435,7 +437,7 @@ namespace RVX
             return false;
         }
 
-        if (!m_pipelineCache || !m_pipelineCache->IsInitialized())
+        if (!m_rtPipelines || !m_rtPipelines->IsReady())
         {
             m_unsupportedReason = "Ray traced reflections require an initialized PipelineCache";
             return false;
@@ -447,9 +449,9 @@ namespace RVX
             return false;
         }
 
-        if (!m_pipelineCache->GetRayTracedReflectionPipeline() ||
-            !m_pipelineCache->GetRayTracedReflectionShaderTable() ||
-            !m_pipelineCache->GetRayTracedReflectionSetLayout())
+        if (!m_rtPipelines->GetRayTracedReflectionPipeline() ||
+            !m_rtPipelines->GetRayTracedReflectionShaderTable() ||
+            !m_rtPipelines->GetRayTracedReflectionSetLayout())
         {
             m_unsupportedReason = "Ray traced reflection pipeline resources are not available";
             return false;
@@ -964,7 +966,7 @@ namespace RVX
             m_stats.dispatchRecorded = false;
             return;
         }
-        if (!m_pipelineCache ||
+        if (!m_rtPipelines ||
             !m_sceneManager ||
             !m_sceneColorReadHandle.IsValid() ||
             !m_depthReadHandle.IsValid() ||
@@ -982,10 +984,10 @@ namespace RVX
             return;
         }
 
-        RHIPipeline* pipeline = m_pipelineCache->GetRayTracedReflectionPipeline();
-        RHIShaderTable* shaderTable = m_pipelineCache->GetRayTracedReflectionShaderTable();
-        RHIDescriptorSetLayout* setLayout = m_pipelineCache->GetRayTracedReflectionSetLayout();
-        IRHIDevice* device = m_pipelineCache->GetDevice();
+        RHIPipeline* pipeline = m_rtPipelines->GetRayTracedReflectionPipeline();
+        RHIShaderTable* shaderTable = m_rtPipelines->GetRayTracedReflectionShaderTable();
+        RHIDescriptorSetLayout* setLayout = m_rtPipelines->GetRayTracedReflectionSetLayout();
+        IRHIDevice* device = m_rtPipelines->GetDevice();
         if (!pipeline || !shaderTable || !setLayout || !device)
         {
             m_stats.dispatchRecorded = false;
@@ -1207,7 +1209,14 @@ namespace RVX
         m_stats.descriptorSetAvailable = true;
         m_stats.exposureStateDescriptorBound = true;
 
+        const auto pipelineDependencies = m_rtPipelines->GetDependencies(
+            RayTracingPipelineKind::Reflection);
         if (!context.RetainSubmissionResource(descriptorSet) ||
+            !context.RetainSubmissionResource(Ref<RefCounted>(pipeline)) ||
+            !context.RetainSubmissionResource(Ref<RefCounted>(setLayout)) ||
+            !context.RetainSubmissionResource(Ref<RefCounted>(shaderTable)) ||
+            !context.RetainSubmissionResource(Ref<RefCounted>(tlas)) ||
+            !pipelineDependencies.RetainForSubmission(context) ||
             !context.RetainSubmissionResource(
                 Ref<RefCounted>(m_constantBuffer)))
         {
@@ -1230,22 +1239,20 @@ namespace RVX
         const uint32 timingStartQuery = GetRayTracedReflectionTimingStartQuery(timingFrameIndex);
         const uint32 timingEndQuery = GetRayTracedReflectionTimingEndQuery(timingFrameIndex);
         RHIBuffer* timingReadbackBuffer = GetTimingReadbackBuffer(timingFrameIndex);
-        if (m_timingQueryPool)
-        {
-            ctx.WriteTimestamp(m_timingQueryPool.Get(), timingStartQuery);
-        }
+        const bool timingStarted = m_timingQueryPool &&
+            ctx.GetQueueType() == RHICommandQueueType::Graphics &&
+            ctx.TryResetQueries(m_timingQueryPool.Get(), timingStartQuery,
+                RVX_RAY_TRACED_REFLECTION_TIMING_QUERY_COUNT_PER_FRAME) &&
+            ctx.TryWriteTimestamp(m_timingQueryPool.Get(), timingStartQuery);
         ctx.DispatchRays(dispatchDesc);
-        if (m_timingQueryPool)
+        if (timingStarted && ctx.TryWriteTimestamp(m_timingQueryPool.Get(), timingEndQuery))
         {
-            ctx.WriteTimestamp(m_timingQueryPool.Get(), timingEndQuery);
             m_stats.gpuTimingQueriesRecorded = true;
-            if (timingReadbackBuffer)
+            if (timingReadbackBuffer &&
+                ctx.TryResolveQueries(m_timingQueryPool.Get(), timingStartQuery,
+                    RVX_RAY_TRACED_REFLECTION_TIMING_QUERY_COUNT_PER_FRAME,
+                    timingReadbackBuffer, 0))
             {
-                ctx.ResolveQueries(m_timingQueryPool.Get(),
-                                   timingStartQuery,
-                                   RVX_RAY_TRACED_REFLECTION_TIMING_QUERY_COUNT_PER_FRAME,
-                                   timingReadbackBuffer,
-                                   0);
                 m_timingReadbackValid[timingFrameIndex] = true;
                 m_stats.gpuTimingResolveRecorded = true;
             }
@@ -1669,13 +1676,15 @@ namespace RVX
         readbackBuffer->Unmap();
         m_timingReadbackValid[frameIndex] = false;
 
-        if (timestamps[1] < timestamps[0])
+        const uint8 validBits = m_timingQueryPool ? m_timingQueryPool->GetTimestampValidBits() : 0;
+        if (validBits == 0 || (validBits == 64 && timestamps[1] < timestamps[0]))
             return;
 
         m_stats.gpuTimingResultAvailable = true;
         m_stats.gpuTimingStartTimestamp = timestamps[0];
         m_stats.gpuTimingEndTimestamp = timestamps[1];
-        m_stats.gpuTimingElapsedTicks = timestamps[1] - timestamps[0];
+        m_stats.gpuTimingElapsedTicks =
+            CalculateRHITimestampElapsedDelta(timestamps[0], timestamps[1], validBits);
         m_stats.gpuTimingElapsedMs = static_cast<float>(
             (static_cast<double>(m_stats.gpuTimingElapsedTicks) * 1000.0) /
             static_cast<double>(m_stats.gpuTimestampFrequency));
@@ -1758,7 +1767,7 @@ namespace RVX
         if (m_fallbackVelocityTexture)
             return true;
 
-        IRHIDevice* device = m_pipelineCache ? m_pipelineCache->GetDevice() : m_device;
+        IRHIDevice* device = m_rtPipelines ? m_rtPipelines->GetDevice() : m_device;
         if (!device)
             return false;
 

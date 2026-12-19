@@ -6,8 +6,14 @@
 #include "RHI/RHICommandContext.h"
 
 #include <algorithm>
+#include <bitset>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <new>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace RVX
 {
@@ -19,6 +25,8 @@ namespace
         0x100000001B3ull;
     constexpr uint64 RASTER_MESH_MATERIAL_SEMANTIC_DOMAIN =
         0x5256584D4553484Bull; // "RVXMESHK"
+    constexpr uint64 RASTER_DEPTH_GEOMETRY_DOMAIN =
+        0x5256584445505448ull; // "RVXDEPTH"
 
     void HashRasterResourceSemanticByte(uint64& hash, uint8 value) noexcept
     {
@@ -39,6 +47,93 @@ namespace
         }
     }
 
+    bool IsExactStream(const UploadByteRange& range, uint64 count,
+                       uint32 stride, size_t available) noexcept
+    {
+        return range.stride == stride && range.offset <= available &&
+               range.size <= available - range.offset &&
+               range.size % stride == 0 && range.size / stride == count;
+    }
+
+    [[nodiscard]] AABB MeasurePositionBounds(const MeshUploadPayload& payload) noexcept
+    {
+        const auto bytes = GetUploadPayloadBytes(payload);
+        const auto& range = payload.positionRange;
+        const auto count = payload.createInfo.vertexCount;
+        if (count == 0 || !IsExactStream(range, count, sizeof(Vec3), bytes.size()))
+            return {};
+
+        // Include unreferenced vertices as well. A conservative box can
+        // cover all submeshes and either index width without an index scan.
+        AABB bounds;
+        for (uint64 i = 0; i < count; ++i)
+        {
+            Vec3 p;
+            std::memcpy(&p, bytes.data() + range.offset + i * sizeof(Vec3), sizeof(Vec3));
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                return {};
+            bounds.Expand(p);
+        }
+        return bounds;
+    }
+
+    void ClassifyVegetationWind(const MeshUploadPayload& payload, RenderMeshResourceData& mesh)
+    {
+        const auto& info = payload.createInfo;
+        const auto bytes = GetUploadPayloadBytes(payload);
+        // The direct velocity pass consumes R32_UINT indices and float2 UV1.
+        // Other layouts remain available to their existing consumers.
+        if (!payload.uv1Range.size || !info.vertexCount || !info.indexCount ||
+            info.indexType != MeshUploadIndexType::UInt32 ||
+            !IsExactStream(payload.uv1Range, info.vertexCount, sizeof(Vec2), bytes.size()) ||
+            !IsExactStream(payload.positionRange, info.vertexCount, sizeof(Vec3), bytes.size()) ||
+            !IsExactStream(payload.indexRange, info.indexCount, sizeof(uint32), bytes.size()))
+            return;
+
+        const auto hasWeights = [&](const MeshUploadSubmesh& part)
+        {
+            if (part.topology != MeshUploadPrimitiveTopology::Triangles ||
+                part.indexCount == 0 || part.indexCount % 3 != 0 ||
+                static_cast<uint64>(part.indexOffset) + part.indexCount > info.indexCount)
+                return false;
+
+            bool weighted = false;
+            for (uint64 i = 0; i < part.indexCount; ++i)
+            {
+                uint32 rawIndex = 0;
+                std::memcpy(&rawIndex, bytes.data() + payload.indexRange.offset +
+                                (part.indexOffset + i) * sizeof(uint32), sizeof(rawIndex));
+                const int64 vertex = static_cast<int64>(rawIndex) + part.baseVertex;
+                if (vertex < 0 || static_cast<uint64>(vertex) >= info.vertexCount)
+                    return false;
+                Vec2 uv;
+                std::memcpy(&uv, bytes.data() + payload.uv1Range.offset +
+                                static_cast<uint64>(vertex) * sizeof(Vec2), sizeof(uv));
+                if (!std::isfinite(uv.x) || !std::isfinite(uv.y))
+                    return false;
+                // Match NatureWind.hlsli's exact marker and saturate(weight).
+                // Continue through the range so a bad later index cannot qualify it.
+                weighted |= uv.x == -32768.0f && uv.y > 0.0f;
+            }
+            return weighted;
+        };
+        if (mesh.submeshes.empty())
+        {
+            if (info.indexCount <= std::numeric_limits<uint32>::max() &&
+                hasWeights({0, static_cast<uint32>(info.indexCount), 0, info.topology}))
+                mesh.vegetationWindSubmeshes.push_back(1);
+            return;
+        }
+        for (size_t index = 0; index < mesh.submeshes.size(); ++index)
+        {
+            if (hasWeights(mesh.submeshes[index]))
+            {
+                mesh.vegetationWindSubmeshes.resize(index + 1);
+                mesh.vegetationWindSubmeshes[index] = 1;
+            }
+        }
+    }
+
 } // namespace
 
     RenderResourceRegistry::~RenderResourceRegistry()
@@ -56,6 +151,16 @@ namespace
         {
             return false;
         }
+        constexpr uint32 RVX_INDEXED_RESOURCE_SLOTS = 16u * 1024u;
+        try
+        {
+            m_slotIndex.assign(std::min(statusTable->GetCapacity(), RVX_INDEXED_RESOURCE_SLOTS),
+                               nullptr);
+        }
+        catch (const std::bad_alloc&)
+        {
+            m_slotIndex.clear(); // All lookups can fall back to the owning map.
+        }
         m_statusTable = statusTable;
         m_retirementQueue = retirementQueue;
         BumpContentRevision();
@@ -66,6 +171,7 @@ namespace
     {
         const bool hadState = !m_entries.empty() || m_statusTable != nullptr ||
                               m_retirementQueue != nullptr;
+        m_slotIndex.clear();
         m_entries.clear();
         m_retirementQueue = nullptr;
         m_statusTable = nullptr;
@@ -180,7 +286,9 @@ namespace
         entry.pendingOperation = operation;
         entry.pendingSourceRevision = sourceRevision;
         entry.lastAcceptedSourceRevision = sourceRevision;
-        m_entries.insert_or_assign(handle.slot, std::move(entry));
+        auto it = m_entries.insert_or_assign(handle.slot, std::move(entry)).first;
+        if (handle.slot < m_slotIndex.size())
+            m_slotIndex[handle.slot] = &it->second;
         return true;
     }
 
@@ -221,6 +329,22 @@ namespace
         const MeshUploadCreateInfo& createInfo,
         const std::vector<MeshUploadSubmesh>& submeshes)
     {
+        return StorePendingMeshMetadata(handle, createInfo, submeshes, nullptr);
+    }
+
+    bool RenderResourceRegistry::SetPendingMeshMetadata(
+        RenderResourceHandle handle,
+        const MeshUploadPayload& payload)
+    {
+        return StorePendingMeshMetadata(handle, payload.createInfo, payload.submeshes, &payload);
+    }
+
+    bool RenderResourceRegistry::StorePendingMeshMetadata(
+        RenderResourceHandle handle,
+        const MeshUploadCreateInfo& createInfo,
+        const std::vector<MeshUploadSubmesh>& submeshes,
+        const MeshUploadPayload* payload)
+    {
         Entry* entry = FindExact(handle);
         if (entry == nullptr || !entry->pending)
         {
@@ -233,6 +357,10 @@ namespace
         }
         mesh->createInfo = createInfo;
         mesh->submeshes = submeshes;
+        mesh->uploadedPositionBounds = payload ? MeasurePositionBounds(*payload) : AABB{};
+        mesh->vegetationWindSubmeshes.clear();
+        if (payload)
+            ClassifyVegetationWind(*payload, *mesh);
         return true;
     }
 
@@ -399,7 +527,7 @@ namespace
         const bool hasCommitted = entry->committed.has_value();
         if (!hasCommitted)
         {
-            m_entries.erase(handle.slot);
+            EraseSlot(handle.slot);
         }
         // A failed replacement preserves the prior committed data and its
         // content revision. Consumers must not rebuild against an update that
@@ -424,7 +552,7 @@ namespace
         {
             return false;
         }
-        m_entries.erase(handle.slot);
+        EraseSlot(handle.slot);
         BumpContentRevision();
         return true;
     }
@@ -442,56 +570,50 @@ namespace
         std::span<const RenderResourceHandle> roots,
         const GPUCompletionToken& completion)
     {
-        std::vector<RenderResourceHandle> closure;
-        const auto collect = [this, &closure](auto&& self,
-                                               RenderResourceHandle handle)
-            -> bool
+        // Registry nodes remain stable throughout this render-owner operation.
+        // Validate generation before testing the slot bit so a stale duplicate
+        // can never hide behind a valid root. Sparse slots use node identity.
+        std::bitset<16384> visited;
+        std::vector<Entry*> closure;
+        closure.reserve(std::min(roots.size(), m_entries.size()));
+        const auto collect = [&](RenderResourceHandle handle)
         {
-            if (!handle.IsValid() ||
-                std::find(closure.begin(), closure.end(), handle) !=
-                    closure.end())
-            {
+            if (!handle.IsValid())
                 return true;
-            }
-            const Entry* entry = FindExact(handle);
-            if (entry == nullptr)
-            {
+            Entry* const entry = FindExact(handle);
+            if (!entry)
                 return false;
-            }
-            closure.push_back(handle);
-            for (RenderResourceHandle dependency : entry->dependencies)
+            if (handle.slot < visited.size())
             {
-                if (!self(self, dependency))
-                {
-                    return false;
-                }
+                if (visited[handle.slot])
+                    return true;
+                visited[handle.slot] = true;
             }
+            else if (std::find(closure.begin(), closure.end(), entry) != closure.end())
+                return true;
+            closure.push_back(entry);
             return true;
         };
-        for (RenderResourceHandle root : roots)
-        {
-            if (!collect(collect, root))
-            {
+        for (const auto root : roots)
+            if (!collect(root))
                 return false;
-            }
-        }
+        // Iterative traversal also bounds stack use for deep dependency chains.
+        for (size_t i = 0; i < closure.size(); ++i)
+            for (const auto dependency : closure[i]->dependencies)
+                if (!collect(dependency))
+                    return false;
 
         std::vector<GPUCompletionToken> merged;
         merged.reserve(closure.size());
-        for (RenderResourceHandle handle : closure)
+        for (const Entry* entry : closure)
         {
-            const Entry* entry = FindExact(handle);
-            GPUCompletionToken candidate = entry->lastUse;
+            auto candidate = entry->lastUse;
             if (!MergeGPUCompletionToken(candidate, completion))
-            {
                 return false;
-            }
             merged.push_back(candidate);
         }
-        for (size_t index = 0; index < closure.size(); ++index)
-        {
-            FindExact(closure[index])->lastUse = merged[index];
-        }
+        for (size_t i = 0; i < closure.size(); ++i)
+            closure[i]->lastUse = merged[i];
         return true;
     }
 
@@ -499,8 +621,7 @@ namespace
         RenderResourceHandle handle) const
     {
         const Entry* entry = FindExact(handle);
-        if (entry == nullptr || !entry->committed ||
-            !IsReady(handle, RenderResourceKind::Mesh))
+        if (!HasReadyData(entry, handle, RenderResourceKind::Mesh))
         {
             return nullptr;
         }
@@ -511,8 +632,7 @@ namespace
         RenderResourceHandle handle) const
     {
         const Entry* entry = FindExact(handle);
-        if (entry == nullptr || !entry->committed ||
-            !IsReady(handle, RenderResourceKind::Texture))
+        if (!HasReadyData(entry, handle, RenderResourceKind::Texture))
         {
             return nullptr;
         }
@@ -523,24 +643,53 @@ namespace
         RenderResourceHandle handle) const
     {
         const Entry* entry = FindExact(handle);
-        if (entry == nullptr || !entry->committed ||
-            !IsReady(handle, RenderResourceKind::Material))
+        if (!HasReadyData(entry, handle, RenderResourceKind::Material))
         {
             return nullptr;
         }
         return std::get_if<RenderMaterialResourceData>(&*entry->committed);
     }
 
-    MeshGPUBuffers RenderResourceRegistry::ResolveMeshBuffers(
-        RenderResourceHandle handle) const
+    bool RenderResourceRegistry::ResolveMeshBufferAccess(
+        const RHIBuffer* buffer, RHIBufferAccessSnapshot& outAccess) const
+    {
+        if (!buffer) return false;
+        bool found = false;
+        for (const auto& [slot, entry] : m_entries)
+        {
+            if (!entry.committed) continue;
+            const auto* mesh = std::get_if<RenderMeshResourceData>(&*entry.committed);
+            if (!mesh) continue;
+            for (const auto& owned : mesh->buffers)
+            {
+                if (owned.buffer.Get() != buffer) continue;
+                if (found) return false;
+                outAccess = owned.accessSnapshot;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    static size_t DrawSubmeshCount(const RenderMeshResourceData& mesh)
+    {
+        return mesh.submeshes.empty() && mesh.createInfo.indexCount != 0
+            ? 1u : mesh.submeshes.size();
+    }
+
+    // Called only for indices below DrawSubmeshCount, including the implicit range.
+    static SubmeshGPUInfo DrawSubmeshAt(const RenderMeshResourceData& mesh, size_t index)
+    {
+        if (mesh.submeshes.empty())
+            return {0, static_cast<uint32>(mesh.createInfo.indexCount), 0};
+        const auto& part = mesh.submeshes[index];
+        return {part.indexOffset, part.indexCount, part.baseVertex};
+    }
+
+    static MeshGPUBuffers ResolveMeshStreams(const RenderMeshResourceData& mesh)
     {
         MeshGPUBuffers buffers;
-        const RenderMeshResourceData* mesh = ResolveMesh(handle);
-        if (mesh == nullptr)
-        {
-            return buffers;
-        }
-        for (const RenderOwnedBuffer& owned : mesh->buffers)
+        for (const RenderOwnedBuffer& owned : mesh.buffers)
         {
             RHIBuffer* buffer = owned.buffer.Get();
             switch (owned.semantic)
@@ -577,24 +726,37 @@ namespace
             }
         }
         buffers.hasTangents = buffers.tangentBuffer != nullptr &&
-                              mesh->createInfo.hasTangentBasis;
-        buffers.submeshes.reserve(mesh->submeshes.size());
-        for (const MeshUploadSubmesh& submesh : mesh->submeshes)
-        {
-            buffers.submeshes.push_back(SubmeshGPUInfo{
-                submesh.indexOffset,
-                submesh.indexCount,
-                submesh.baseVertex});
-        }
-        if (buffers.submeshes.empty() && mesh->createInfo.indexCount != 0)
-        {
-            buffers.submeshes.push_back(SubmeshGPUInfo{
-                0,
-                static_cast<uint32>(mesh->createInfo.indexCount),
-                0});
-        }
+                              mesh.createInfo.hasTangentBasis;
         buffers.isResident = buffers.positionBuffer != nullptr &&
                              buffers.indexBuffer != nullptr;
+        return buffers;
+    }
+
+    MeshGPUBuffers RenderResourceRegistry::ResolveMeshBuffers(
+        RenderResourceHandle handle) const
+    {
+        const auto* mesh = ResolveMesh(handle);
+        if (!mesh)
+            return {};
+        MeshGPUBuffers buffers = ResolveMeshStreams(*mesh);
+        const size_t count = DrawSubmeshCount(*mesh);
+        buffers.submeshes.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            buffers.submeshes.push_back(DrawSubmeshAt(*mesh, i));
+        return buffers;
+    }
+
+    MeshGPUBuffers RenderResourceRegistry::ResolveSubmeshBuffers(
+        RenderResourceHandle handle, uint32 index, SubmeshGPUInfo& outSubmesh) const
+    {
+        outSubmesh = {};
+        const auto* mesh = ResolveMesh(handle);
+        if (!mesh || index >= DrawSubmeshCount(*mesh))
+            return {};
+        MeshGPUBuffers buffers = ResolveMeshStreams(*mesh);
+        if (!buffers.IsValid())
+            return {};
+        outSubmesh = DrawSubmeshAt(*mesh, index);
         return buffers;
     }
 
@@ -659,6 +821,23 @@ namespace
         return entry != nullptr ? entry->assetId : AssetId{};
     }
 
+    std::optional<uint64> RenderResourceRegistry::ResolveDepthRasterSemanticIdentity(
+        RenderResourceHandle mesh, uint32 submesh, uint32 indexCount,
+        uint32 firstIndex, int32 vertexOffset) const noexcept
+    {
+        const AssetId asset = GetExactAssetId(mesh);
+        if (!asset.IsValid() || !IsReady(mesh, RenderResourceKind::Mesh) || indexCount == 0)
+            return std::nullopt;
+        uint64 hash = RASTER_RESOURCE_SEMANTIC_FNV_OFFSET;
+        HashRasterResourceSemanticUnsigned(hash, RASTER_DEPTH_GEOMETRY_DOMAIN);
+        HashRasterResourceSemanticUnsigned(hash, asset.value);
+        HashRasterResourceSemanticUnsigned(hash, submesh);
+        HashRasterResourceSemanticUnsigned(hash, indexCount);
+        HashRasterResourceSemanticUnsigned(hash, firstIndex);
+        HashRasterResourceSemanticUnsigned(hash, static_cast<uint32>(vertexOffset));
+        return hash ? hash : uint64{1};
+    }
+
     std::optional<uint64>
         RenderResourceRegistry::CombineRasterMeshAndMaterialSemanticIdentity(
             RenderResourceHandle mesh,
@@ -667,7 +846,7 @@ namespace
         const Entry* const meshEntry = FindExact(mesh);
         if (meshEntry == nullptr || meshEntry->kind != RenderResourceKind::Mesh ||
             !meshEntry->assetId.IsValid() ||
-            !IsReady(mesh, RenderResourceKind::Mesh) ||
+            !HasReadyData(meshEntry, mesh, RenderResourceKind::Mesh) ||
             rasterMaterialSemanticKey == 0)
         {
             return std::nullopt;
@@ -690,11 +869,7 @@ namespace
         {
             return false;
         }
-        const RenderResourceStatus status = m_statusTable->Query(handle);
-        return status.code == RenderResourceStatusCode::Current &&
-               (status.state == RenderResourcePublicState::GPUReady ||
-                status.state == RenderResourcePublicState::ReplacementQueued ||
-                status.state == RenderResourcePublicState::Replacing);
+        return m_statusTable->CanUseCommitted(handle);
     }
 
     RenderResourceStatus RenderResourceRegistry::QueryStatus(
@@ -782,19 +957,27 @@ namespace
         return entry != nullptr ? entry->contentRevision : 0;
     }
 
+    void RenderResourceRegistry::EraseSlot(uint32 slot)
+    {
+        if (slot < m_slotIndex.size())
+            m_slotIndex[slot] = nullptr;
+        m_entries.erase(slot);
+    }
+
     RenderResourceRegistry::Entry* RenderResourceRegistry::FindExact(
         RenderResourceHandle handle)
     {
-        auto it = m_entries.find(handle.slot);
-        return it != m_entries.end() &&
-                       it->second.generation == handle.generation
-                   ? &it->second
-                   : nullptr;
+        return const_cast<Entry*>(std::as_const(*this).FindExact(handle));
     }
 
     const RenderResourceRegistry::Entry* RenderResourceRegistry::FindExact(
         RenderResourceHandle handle) const
     {
+        if (handle.slot < m_slotIndex.size())
+        {
+            const Entry* entry = m_slotIndex[handle.slot];
+            return entry && entry->generation == handle.generation ? entry : nullptr;
+        }
         const auto it = m_entries.find(handle.slot);
         return it != m_entries.end() &&
                        it->second.generation == handle.generation
@@ -901,17 +1084,14 @@ namespace
         RenderResourceHandle handle,
         RenderResourceKind kind) const
     {
-        const Entry* entry = FindExact(handle);
-        if (entry == nullptr || entry->kind != kind || m_statusTable == nullptr)
-        {
-            return false;
-        }
-        const RenderResourceStatus status = m_statusTable->Query(handle);
-        return status.code == RenderResourceStatusCode::Current &&
-               entry->committed.has_value() &&
-               (status.state == RenderResourcePublicState::GPUReady ||
-                status.state == RenderResourcePublicState::ReplacementQueued ||
-                status.state == RenderResourcePublicState::Replacing);
+        return HasReadyData(FindExact(handle), handle, kind);
+    }
+
+    bool RenderResourceRegistry::HasReadyData(
+        const Entry* entry, RenderResourceHandle handle, RenderResourceKind kind) const noexcept
+    {
+        return entry && entry->generation == handle.generation && entry->kind == kind &&
+               entry->committed.has_value() && m_statusTable && m_statusTable->CanUseCommitted(handle);
     }
 
     uint64 RenderResourceRegistry::BumpContentRevision() noexcept

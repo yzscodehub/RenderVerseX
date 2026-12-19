@@ -46,6 +46,43 @@ namespace
     }
 
     TEST(RayTracingSceneLifecycleValidation,
+         PriorSubmissionProvesOnlyTheExactTopLevelStorage)
+    {
+        const RHIResourceInstanceId original{41u};
+        const RHIResourceInstanceId replacement{43u};
+        RayTracingSceneExecutionReceipt receipt;
+        EXPECT_FALSE(receipt.HasSubmittedTopLevelStorage(original));
+
+        receipt.topLevelStorageId = original;
+        EXPECT_FALSE(receipt.HasSubmittedTopLevelStorage(original));
+        receipt.submitted = true;
+        EXPECT_TRUE(receipt.HasSubmittedTopLevelStorage(original));
+        EXPECT_FALSE(receipt.HasSubmittedTopLevelStorage(replacement));
+        EXPECT_FALSE(receipt.HasSubmittedTopLevelStorage({}));
+
+        receipt.topLevelStorageId = replacement;
+        EXPECT_TRUE(receipt.HasSubmittedTopLevelStorage(replacement));
+        EXPECT_FALSE(receipt.HasSubmittedTopLevelStorage(original));
+    }
+
+    TEST(RayTracingSceneLifecycleValidation,
+         RasterRecipesPrepareAccelerationStructuresOnlyForExplicitRayTracing)
+    {
+        EXPECT_FALSE(ShouldPrepareRayTracingScene(
+            RenderPipelineRecipe::ForwardStandard, false, false, false));
+        EXPECT_FALSE(ShouldPrepareRayTracingScene(
+            RenderPipelineRecipe::DeferredQuality, false, false, false));
+        EXPECT_TRUE(ShouldPrepareRayTracingScene(
+            RenderPipelineRecipe::DeferredQuality, true, false, false));
+        EXPECT_TRUE(ShouldPrepareRayTracingScene(
+            RenderPipelineRecipe::ForwardStandard, false, true, false));
+        EXPECT_TRUE(ShouldPrepareRayTracingScene(
+            RenderPipelineRecipe::ForwardStandard, false, false, true));
+        EXPECT_TRUE(ShouldPrepareRayTracingScene(
+            RenderPipelineRecipe::HybridRayTracing, false, false, false));
+    }
+
+    TEST(RayTracingSceneLifecycleValidation,
          StructuralSignatureChangesForMeshContentRevision)
     {
         RayTracingSceneBuildPlan plan = MakePlan();

@@ -4,6 +4,7 @@
 // color/depth attachments.
 
 #include "../Include/Exposure.hlsli"
+#include "../Include/FroxelDepth.hlsli"
 
 cbuffer WaterSurfaceConstants : register(b0, space0)
 {
@@ -25,6 +26,7 @@ cbuffer WaterSurfaceConstants : register(b0, space0)
     // z = CPU-reduced temporal phase, w = enabled.
     float4 WaveSteepnessTemporalPhase[8];
     float4 OpaqueSceneColorUVTransform;
+    float4 FroxelDepthRange;
 };
 
 Texture2D gOpaqueSceneColorPyramid : register(t1, space0);
@@ -219,12 +221,16 @@ WaterTargets PSMain(VSOutput input)
     const float3 composed = lerp(refracted,
         lerp(surfaceColor, FoamColorAndParameters.xyz * producerPreExposure,
              foam), waterResponse);
-    const float canonicalDepth = InverseExtentAndReverseZ.z > 0.5f
-        ? 1.0f - saturate(input.Position.z)
-        : saturate(input.Position.z);
-    const float transmittance = saturate(
-        gFroxelVolumetricLighting.SampleLevel(
-            gLinearClamp, float3(saturate(uv), canonicalDepth), 0.0f).a);
+    float transmittance = 1.0f;
+    if (FroxelDepthRange.y > FroxelDepthRange.x)
+    {
+        uint width, height, slices;
+        gFroxelVolumetricLighting.GetDimensions(width, height, slices);
+        const float viewDepth = RVXFroxelViewDepth(input.Position.z, InverseProjection);
+        const float slice = RVXFroxelLogSlice(viewDepth, FroxelDepthRange.xy, slices);
+        transmittance = saturate(gFroxelVolumetricLighting.SampleLevel(
+            gLinearClamp, float3(saturate(uv), slice), 0.0f).a);
+    }
     // The refracted opaque snapshot already contains its own volume
     // integration. Attenuate only the water surface contribution to avoid a
     // second extinction/scattering application to the background.

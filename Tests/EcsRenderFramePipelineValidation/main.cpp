@@ -1,4 +1,5 @@
 #include "EcsRenderFramePipeline.h"
+#include "Engine/FramePublicationGate.h"
 
 #include <gtest/gtest.h>
 
@@ -193,6 +194,90 @@ public:
 } // namespace
 
 TEST(EcsRenderFramePipelineValidation,
+     GateRunsAfterExtractionBeforeTransportAndRejectsWithoutAdvancingProof)
+{
+    struct Gate final : IFramePublicationGate
+    {
+        Gate(const EcsRenderFramePipeline& pipeline, const FakeTransport& transport)
+            : m_pipeline(pipeline), m_transport(transport) {}
+
+        bool BeforePublish(uint64 sequence) noexcept override
+        {
+            ++calls;
+            candidate = sequence;
+            pending = m_pipeline.GetExtractor().HasPendingCandidate();
+            priorTransfers = m_transport.callCount;
+            return allow;
+        }
+
+        const EcsRenderFramePipeline& m_pipeline;
+        const FakeTransport& m_transport;
+        bool allow = true;
+        bool pending = false;
+        uint64 candidate = 0;
+        uint32 calls = 0;
+        uint32 priorTransfers = 0;
+    };
+
+    AssetResolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
+    FakeTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    Gate gate(pipeline, transport);
+    const ECS::SceneRuntimeId runtime{1022};
+    const ECS::EntityHandle entity = ECS::EntityHandle::Create(11, 3);
+    const auto first = MakeSnapshot(runtime, 1, 17);
+    resolver.rejectAll = true;
+    ASSERT_EQ(pipeline.Publish(first, Input(resolver, 1), &gate).code,
+              EcsRenderFramePipelineCode::ExtractionFailed);
+    EXPECT_EQ(gate.calls, 0u);
+    EXPECT_EQ(transport.callCount, 0u);
+    resolver.rejectAll = false;
+    transport.nextProgress = {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1};
+    ASSERT_TRUE(pipeline.Publish(first, Input(resolver, 1), &gate).IsPublished());
+    EXPECT_TRUE(gate.pending);
+    EXPECT_EQ(gate.priorTransfers, 0u);
+    EXPECT_EQ(gate.candidate, 1u);
+    EXPECT_EQ(transport.callCount, 1u);
+
+    auto changed = MakeSnapshot(runtime, 2, 18);
+    changed.meshes.front().worldTransform = Translation(9.0f);
+    gate.allow = false;
+    transport.nextProgress = {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2};
+    const auto rejected = pipeline.Publish(changed, Input(resolver, 2), &gate);
+    ASSERT_EQ(rejected.code, EcsRenderFramePipelineCode::TransportNotAccepted);
+    ASSERT_TRUE(rejected.publication.has_value());
+    EXPECT_EQ(rejected.publication->disposition, EcsFramePublicationDisposition::NotAccepted);
+    EXPECT_EQ(rejected.publication->carryingFrameSequence, 2u);
+    EXPECT_EQ(rejected.publication->completedProgress.presentedFrameSequence, 1u);
+    EXPECT_EQ(gate.calls, 2u);
+    EXPECT_EQ(gate.candidate, 2u);
+    EXPECT_TRUE(gate.pending);
+    EXPECT_EQ(transport.callCount, 1u);
+    EXPECT_FALSE(pipeline.GetExtractor().HasPendingCandidate());
+    EXPECT_EQ(pipeline.GetExtractor().GetAcceptedSceneRevision(), 1u);
+    EXPECT_EQ(pipeline.GetExtractor().GetAcceptedFrameSequence(), 1u);
+    EXPECT_FALSE(pipeline.BuildMinimumResidentPresentationReceipt(runtime, entity, Versions(entity, 18)));
+
+    gate.allow = true;
+    transport.nextProgress = {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 3};
+    ASSERT_TRUE(pipeline.Publish(changed, Input(resolver, 3), &gate).IsPublished());
+    EXPECT_EQ(gate.priorTransfers, 1u);
+    EXPECT_EQ(gate.candidate, 3u);
+    EXPECT_EQ(transport.callCount, 2u);
+    EXPECT_TRUE(transport.lastCandidateHasSceneUpdate);
+    EXPECT_TRUE(pipeline.BuildMinimumResidentPresentationReceipt(runtime, entity, Versions(entity, 18)));
+
+    // A gated tick never installs a persistent hook on ordinary publication.
+    gate.allow = false;
+    transport.nextProgress.presentedFrameSequence = 4;
+    ++changed.revision;
+    ASSERT_TRUE(pipeline.Publish(changed, Input(resolver, 4)).IsPublished());
+    EXPECT_EQ(gate.calls, 3u);
+    EXPECT_EQ(transport.callCount, 3u);
+    EXPECT_FALSE(transport.lastCandidateHasSceneUpdate);
+}
+
+TEST(EcsRenderFramePipelineValidation,
      AcceptedPublicationCarriesExactSnapshotReceiptAndMinimumResidentProof)
 {
     AssetResolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
@@ -277,6 +362,49 @@ TEST(EcsRenderFramePipelineValidation,
     EXPECT_FALSE(transport.lastSceneUpdateFullReset);
     EXPECT_EQ(transport.lastSceneUpdateBaseRevision, 1U);
     EXPECT_EQ(transport.lastCandidate.targetRenderSceneRevision, 2U);
+}
+
+TEST(EcsRenderFramePipelineValidation,
+     RecycledPrimitiveStorageRechecksMaterialsAndNeverPublishesRejectedValues)
+{
+    AssetResolver resolver{{{101, {1, 1}}, {201, {2, 1}}, {202, {3, 1}}}};
+    FakeTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    const ECS::SceneRuntimeId runtime{1021};
+    const ECS::EntityHandle entity = ECS::EntityHandle::Create(11, 3);
+    transport.nextProgress = {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1};
+    ASSERT_TRUE(pipeline.Publish(MakeSnapshot(runtime, 1, 17), Input(resolver, 1)).IsPublished());
+
+    auto changed = MakeSnapshot(runtime, 2, 18);
+    auto& mesh = changed.meshes.front();
+    mesh.materialSlots.front().source.materialAssetId = {202};
+    mesh.materialSlots.front().source.materialMode = RenderMaterialMode::Masked;
+    mesh.materialSlotsSource.values[0] = mesh.materialSlots.front().source;
+    transport.nextDisposition = EcsRenderFrameTransportDisposition::NotAccepted;
+    const auto rejected = pipeline.Publish(changed, Input(resolver, 2));
+    ASSERT_EQ(rejected.code, EcsRenderFramePipelineCode::TransportNotAccepted);
+    EXPECT_TRUE(transport.lastCandidateHasSceneUpdate);
+    EXPECT_EQ(pipeline.GetExtractor().GetAcceptedSceneRevision(), 1u);
+    EXPECT_FALSE(pipeline.BuildMinimumResidentPresentationReceipt(runtime, entity, Versions(entity, 18)));
+
+    // Storage was returned after observation even though transport rejected the change.
+    transport.nextDisposition = EcsRenderFrameTransportDisposition::Accepted;
+    transport.nextProgress = {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 3};
+    ASSERT_TRUE(pipeline.Publish(MakeSnapshot(runtime, 2, 19), Input(resolver, 3)).IsPublished());
+    EXPECT_FALSE(transport.lastCandidateHasSceneUpdate);
+    EXPECT_TRUE(pipeline.BuildMinimumResidentPresentationReceipt(runtime, entity, Versions(entity, 19)));
+
+    resolver.handles.erase(201);
+    const auto unavailable = pipeline.Publish(MakeSnapshot(runtime, 3, 20), Input(resolver, 4));
+    EXPECT_EQ(unavailable.code, EcsRenderFramePipelineCode::ExtractionFailed);
+    EXPECT_EQ(unavailable.extractionCode, EcsFrameExtractionResultCode::RequiredAssetUnresolved);
+    EXPECT_EQ(transport.callCount, 3u);
+    EXPECT_FALSE(pipeline.GetExtractor().HasPendingCandidate());
+    resolver.handles.emplace(201, RenderResourceHandle{2, 2});
+    transport.nextProgress = {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 4};
+    ASSERT_TRUE(pipeline.Publish(MakeSnapshot(runtime, 3, 20), Input(resolver, 4)).IsPublished());
+    EXPECT_TRUE(transport.lastCandidateHasSceneUpdate);
+    EXPECT_EQ(transport.lastCandidate.targetRenderSceneRevision, 2u);
 }
 
 TEST(EcsRenderFramePipelineValidation,

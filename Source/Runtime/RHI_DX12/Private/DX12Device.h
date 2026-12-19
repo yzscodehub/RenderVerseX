@@ -174,9 +174,7 @@ namespace RVX
         ID3D12CommandSignature* GetCommandSignature(
             const RHIIndirectCommandLayout& layout);
 
-        #ifdef RVX_USE_D3D12MA
-        D3D12MA::Allocator* GetMemoryAllocator() const { return m_memoryAllocator.Get(); }
-        #endif
+        IUnknown* GetMemoryAllocator() const noexcept { return m_memoryAllocator.Get(); }
 
         // =========================================================================
         // Device Lost Handling
@@ -248,10 +246,9 @@ namespace RVX
         uint64 m_nextFrameFenceValue = 1;
         uint32 m_frameIndex = 0;
 
-        // Memory Allocator
-        #ifdef RVX_USE_D3D12MA
-        ComPtr<D3D12MA::Allocator> m_memoryAllocator;
-        #endif
+        // Type-erased COM owner keeps backend-private headers ABI-identical
+        // in targets compiled without the allocator package definition.
+        ComPtr<IUnknown> m_memoryAllocator;
 
         // Descriptor Heaps
         DX12DescriptorHeapManager m_descriptorHeapManager;

@@ -5,6 +5,7 @@
 
 #include "Features/PostProcessPipelineFeatureAdapter.h"
 #include "Features/OpaqueSceneColorHistory.h"
+#include "Features/DiffuseGIHistory.h"
 
 #include "Core/Diagnostics/ContentHash.h"
 #include "Render/PostProcess/Bloom.h"
@@ -202,9 +203,11 @@ namespace
 } // namespace
 
 PostProcessPipelineFeatureAdapter::PostProcessPipelineFeatureAdapter(
-    PostProcessStack* stack, OpaqueSceneColorHistory* opaqueHistory) noexcept
+    PostProcessStack* stack, OpaqueSceneColorHistory* opaqueHistory,
+    DiffuseGIHistory* diffuseHistory) noexcept
     : m_stack(stack)
     , m_opaqueHistory(opaqueHistory)
+    , m_diffuseHistory(diffuseHistory)
 {
 }
 
@@ -212,6 +215,9 @@ void PostProcessPipelineFeatureAdapter::SetRecordContext(
     PostProcessPipelineRecordContext context)
 {
     m_recordContext = std::move(context);
+    if (m_diffuseHistory)
+        m_diffuseHistory->Prepare(m_recordContext.frameIdentity,
+            m_recordContext.viewIdentity,m_recordContext.frameInputs);
     if (m_opaqueHistory)
         m_opaqueHistory->Prepare(m_recordContext.frameIdentity,
             m_recordContext.viewIdentity, m_recordContext.frameInputs);
@@ -556,6 +562,8 @@ bool PostProcessPipelineFeatureAdapter::CommitTemporalHistoryAfterPresent(
 
     if (m_opaqueHistory && !m_opaqueHistory->Commit(identity))
         return false;
+    if (m_diffuseHistory && !m_diffuseHistory->Commit(identity))
+        return false;
     RefreshExecutionReceipt();
     SnapshotExposureProbeSourceReceipt();
     return (!requiresTAA || m_lastExecutionReceipt.historyCommitted) &&
@@ -584,6 +592,7 @@ bool PostProcessPipelineFeatureAdapter::CanCommitTemporalHistoryAfterPresent(
         !m_lastExecutionReceipt.exposureHistoryCommitted;
     const TAA* const taa = requiresTAA ? m_stack->GetEffect<TAA>() : nullptr;
     return (m_opaqueHistory == nullptr || m_opaqueHistory->CanCommit(identity)) &&
+           (m_diffuseHistory == nullptr || m_diffuseHistory->CanCommit(identity)) &&
            (!requiresTAA ||
             (taa != nullptr &&
              taa->CanCommitHistoryAfterPresent(identity))) &&
@@ -593,6 +602,7 @@ bool PostProcessPipelineFeatureAdapter::CanCommitTemporalHistoryAfterPresent(
 
 void PostProcessPipelineFeatureAdapter::AbandonTemporalHistoryCandidate() noexcept
 {
+    if (m_diffuseHistory) m_diffuseHistory->Abandon();
     if (m_opaqueHistory)
         m_opaqueHistory->Abandon();
     if (m_stack == nullptr)
@@ -637,6 +647,7 @@ bool PostProcessPipelineFeatureAdapter::RequiresTemporalHistoryCommit() const no
         m_lastExecutionReceipt.exposureHistoryCandidateProduced &&
         !m_lastExecutionReceipt.exposureHistoryCommitted;
     return taaRequiresCommit || exposureRequiresCommit ||
+        (m_diffuseHistory && m_diffuseHistory->RequiresCommit()) ||
         (m_opaqueHistory && m_opaqueHistory->RequiresCommit());
 }
 

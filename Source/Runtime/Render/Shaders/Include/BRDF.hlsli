@@ -84,21 +84,31 @@ float G_SmithGGXCorrelated(
 // Schlick's approximation
 // =============================================================================
 
+// Unit-vector dot products can exceed one by an ULP. Keep the cosine in
+// its physical domain before evaluating the fifth power; HLSL pow on a
+// negative base can return NaN even when the exponent is the integer five.
+float RVX_SchlickWeight(float cosine)
+{
+    float x = 1.0 - saturate(cosine);
+    float x2 = x * x;
+    return x2 * x2 * x;
+}
+
 float3 F_Schlick(float VdotH, float3 F0)
 {
-    return F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+    return F0 + (1.0 - F0) * RVX_SchlickWeight(VdotH);
 }
 
 float3 F_SchlickWithF90(float VdotH, float3 F0, float3 F90)
 {
-    return F0 + (F90 - F0) * pow(1.0 - VdotH, 5.0);
+    return F0 + (F90 - F0) * RVX_SchlickWeight(VdotH);
 }
 
 // Fresnel with roughness for ambient specular
 float3 F_SchlickRoughness(float NdotV, float3 F0, float roughness)
 {
     float3 oneMinusRoughness = 1.0 - roughness;
-    return F0 + (max(oneMinusRoughness, F0) - F0) * pow(1.0 - NdotV, 5.0);
+    return F0 + (max(oneMinusRoughness, F0) - F0) * RVX_SchlickWeight(NdotV);
 }
 
 // =============================================================================
@@ -161,6 +171,14 @@ float3 LambertianDiffuse(float3 albedo)
     return albedo * INV_PI;
 }
 
+// Cooked irradiance cubemaps store E = integral(L * NdotL dOmega), not E/PI.
+// Apply the Lambertian BRDF once when converting irradiance to outgoing light.
+// Authored constant ambient terms and prefiltered specular radiance are not E.
+float3 EvaluateLambertianIrradiance(float3 irradiance, float3 diffuseReflectance)
+{
+    return irradiance * LambertianDiffuse(diffuseReflectance);
+}
+
 // =============================================================================
 // Disney Diffuse BRDF (more accurate but more expensive)
 // =============================================================================
@@ -168,8 +186,8 @@ float3 LambertianDiffuse(float3 albedo)
 float3 DisneyDiffuse(float3 albedo, float NdotV, float NdotL, float VdotH, float roughness)
 {
     float FD90 = 0.5 + 2.0 * VdotH * VdotH * roughness;
-    float FdV = 1.0 + (FD90 - 1.0) * pow(1.0 - NdotV, 5.0);
-    float FdL = 1.0 + (FD90 - 1.0) * pow(1.0 - NdotL, 5.0);
+    float FdV = 1.0 + (FD90 - 1.0) * RVX_SchlickWeight(NdotV);
+    float FdL = 1.0 + (FD90 - 1.0) * RVX_SchlickWeight(NdotL);
     return albedo * INV_PI * FdV * FdL;
 }
 
@@ -200,7 +218,7 @@ float3 F_SchlickRoughnessWithF90(
     float roughness)
 {
     const float3 roughF90 = max((1.0 - roughness) * F90, F0);
-    return F0 + (roughF90 - F0) * pow(1.0 - NdotV, 5.0);
+    return F0 + (roughF90 - F0) * RVX_SchlickWeight(NdotV);
 }
 
 /** KHR_materials_specular dielectric F0, preserving the metallic endpoint. */

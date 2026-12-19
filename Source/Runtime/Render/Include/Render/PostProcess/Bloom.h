@@ -11,7 +11,7 @@
 
 namespace RVX
 {
-    class PipelineCache;
+    class IToneBloomPipelineProvider;
     class ResourceViewCache;
 
     /**
@@ -52,7 +52,8 @@ namespace RVX
         /**
          * @brief Provide GPU resources required by the fullscreen Bloom path
          */
-        void SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache);
+        void SetResources(IRHIDevice* device, IToneBloomPipelineProvider* pipelines,
+                          ResourceViewCache* viewCache);
 
         // =========================================================================
         // Configuration
@@ -102,19 +103,20 @@ namespace RVX
                                     uint64 exposureStateContentHash,
                                     RGTextureHandle output);
         bool EnsureRuntimeResources();
-        RHIBufferRef CreatePassConstants(uint32 width,
-                                         uint32 height,
-                                         float threshold,
-                                         float intensity,
-                                         float radius,
-                                         float softKnee,
-                                         PassMode mode) const;
+        RGConstantRange CreatePassConstants(const RenderGraphPassContext& context,
+                                            uint32 width,
+                                            uint32 height,
+                                            float threshold,
+                                            float intensity,
+                                            float radius,
+                                            float softKnee,
+                                            PassMode mode) const;
 
         float m_threshold = 1.0f;
         float m_intensity = 1.0f;
         float m_radius = 0.5f;
         float m_softKnee = 0.5f;
-        PipelineCache* m_pipelineCache = nullptr;
+        IToneBloomPipelineProvider* m_pipelines = nullptr;
         ResourceViewCache* m_viewCache = nullptr;
         IRHIDevice* m_resourceDevice = nullptr;
         RHISamplerRef m_sampler;

@@ -10,6 +10,7 @@
 
 namespace RVX
 {
+    class IRayTracingPipelineProvider;
     class PipelineCache;
     class RayTracedReflectionPass;
     class ResourceViewCache;
@@ -61,7 +62,7 @@ namespace RVX
 
     private:
         IRHIDevice* m_device = nullptr;
-        PipelineCache* m_pipelineCache = nullptr;
+        IRayTracingPipelineProvider* m_rtPipelines = nullptr;
         ResourceViewCache* m_viewCache = nullptr;
         const RayTracedReflectionPass* m_reflectionPass = nullptr;
         RayTracedReflectionDenoisePassConfig m_config;

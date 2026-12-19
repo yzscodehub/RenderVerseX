@@ -2411,13 +2411,18 @@ TEST(ResourceRuntimePolicyValidation,
     EXPECT_EQ(gateway.enqueueAttempts, 1U);
     EXPECT_EQ(gateway.acceptedCount, 1U);
 
+    const AssetId id{textureHandle.GetId()};
     const RenderResourceResolveResult resolved =
-        subsystem.ResolveRenderResource(AssetId{textureHandle.GetId()},
-                                        RenderResourceKind::Texture);
+        subsystem.ResolveRenderResource(id, RenderResourceKind::Texture);
     ASSERT_EQ(resolved.code, RenderResourceResolveCode::Resolved);
+    EXPECT_FALSE(subsystem.ResolveAvailableRenderHandle(id, RenderResourceKind::Texture).IsValid());
     gateway.PublishTerminal(resolved.handle,
                             RenderResourcePublicState::GPUReady);
     subsystem.DrainTerminalRenderRequests();
+    EXPECT_EQ(subsystem.ResolveAvailableRenderHandle(id, RenderResourceKind::Texture), resolved.handle);
+    EXPECT_FALSE(subsystem.ResolveAvailableRenderHandle(id, RenderResourceKind::Mesh).IsValid());
+    EXPECT_FALSE(subsystem.ResolveAvailableRenderHandle({}, RenderResourceKind::Texture).IsValid());
+    EXPECT_FALSE(subsystem.ResolveAvailableRenderHandle(AssetId{302}, RenderResourceKind::Texture).IsValid());
     subsystem.BeginRenderShutdown();
     subsystem.Deinitialize();
 

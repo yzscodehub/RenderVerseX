@@ -2,6 +2,7 @@
 
 /** @file RenderResourceRegistry.h @brief Exact-generation Render-owned RHI resources */
 
+#include "Core/Math/AABB.h"
 #include "RenderContracts/IRenderResourceGateway.h"
 #include "RenderContracts/ResourceUploadRequest.h"
 #include "Render/Resources/RenderResourceTypes.h"
@@ -55,6 +56,17 @@ namespace RVX
         std::vector<RenderOwnedBuffer> buffers;
         MeshUploadCreateInfo createInfo;
         std::vector<MeshUploadSubmesh> submeshes;
+        // Derived from the exact indexed UV1 stream at upload, never from a
+        // material's request for a second texture coordinate set.
+        std::vector<uint8> vegetationWindSubmeshes;
+        // Computed from the exact uploaded positions. Declared import bounds
+        // alone may be stale after a vertex edit. Invalid means no rejection.
+        AABB uploadedPositionBounds{};
+
+        [[nodiscard]] bool HasVegetationWindWeights(uint32 index) const noexcept
+        {
+            return index < vegetationWindSubmeshes.size() && vegetationWindSubmeshes[index] != 0;
+        }
     };
 
     struct RenderTextureResourceData
@@ -137,6 +149,9 @@ namespace RVX
             RenderResourceHandle handle,
             const MeshUploadCreateInfo& createInfo,
             const std::vector<MeshUploadSubmesh>& submeshes);
+        [[nodiscard]] bool SetPendingMeshMetadata(
+            RenderResourceHandle handle,
+            const MeshUploadPayload& payload);
         [[nodiscard]] bool SetPendingTexture(
             RenderResourceHandle handle,
             RHITextureRef texture,
@@ -176,8 +191,14 @@ namespace RVX
             RenderResourceHandle handle) const;
         [[nodiscard]] MeshGPUBuffers ResolveMeshBuffers(
             RenderResourceHandle handle) const;
+        /** Exact-generation streams and one copied range. The submeshes list stays empty. */
+        [[nodiscard]] MeshGPUBuffers ResolveSubmeshBuffers(
+            RenderResourceHandle handle, uint32 index, SubmeshGPUInfo& outSubmesh) const;
         [[nodiscard]] RHITexture* ResolveTextureObject(
             RenderResourceHandle handle) const;
+        /** Exact committed access for a static mesh buffer; ambiguous owners fail. */
+        [[nodiscard]] bool ResolveMeshBufferAccess(
+            const RHIBuffer* buffer, RHIBufferAccessSnapshot& outAccess) const;
         /** @brief Commit the access realized by RenderGraph for an imported texture. */
         [[nodiscard]] bool CommitTextureAccessSnapshot(
             RenderResourceHandle handle,
@@ -205,6 +226,10 @@ namespace RVX
             CombineRasterMeshAndMaterialSemanticIdentity(
                 RenderResourceHandle mesh,
                 uint64 rasterMaterialSemanticKey) const noexcept;
+        /** Geometry consumed by the unmasked depth-only raster shader. */
+        [[nodiscard]] std::optional<uint64> ResolveDepthRasterSemanticIdentity(
+            RenderResourceHandle mesh, uint32 submesh, uint32 indexCount,
+            uint32 firstIndex, int32 vertexOffset) const noexcept;
         [[nodiscard]] bool IsGPUReadyExact(RenderResourceHandle handle) const;
         /** @brief Query the public lifecycle state for an exact generation. */
         [[nodiscard]] RenderResourceStatus QueryStatus(
@@ -247,10 +272,18 @@ namespace RVX
             GPUCompletionToken lastUse;
         };
 
+        void EraseSlot(uint32 slot);
         Entry* FindExact(RenderResourceHandle handle);
         const Entry* FindExact(RenderResourceHandle handle) const;
+        [[nodiscard]] bool StorePendingMeshMetadata(
+            RenderResourceHandle handle,
+            const MeshUploadCreateInfo& createInfo,
+            const std::vector<MeshUploadSubmesh>& submeshes,
+            const MeshUploadPayload* payload);
         [[nodiscard]] bool RetireData(RenderResourceGPUData& data,
                                       const GPUCompletionToken& completion);
+        [[nodiscard]] bool HasReadyData(const Entry* entry, RenderResourceHandle handle,
+                                        RenderResourceKind kind) const noexcept;
         [[nodiscard]] bool IsReady(RenderResourceHandle handle,
                                    RenderResourceKind kind) const;
         uint64 BumpContentRevision() noexcept;
@@ -258,6 +291,9 @@ namespace RVX
         RenderResourceStatusTable* m_statusTable = nullptr;
         RenderRetirementQueue* m_retirementQueue = nullptr;
         std::unordered_map<uint32, Entry> m_entries;
+        // The map owns the entries. Node addresses survive rehash. A bounded
+        // direct index accelerates common slots without limiting capacity.
+        std::vector<Entry*> m_slotIndex;
         uint64 m_contentRevision = 1;
     };
 } // namespace RVX

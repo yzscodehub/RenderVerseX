@@ -1,0 +1,532 @@
+{
+  "schemaVersion": 1,
+  "profiles": {
+    "legacy": {
+      "exposureEV100": 0.85,
+      "bloom": true,
+      "bloomThreshold": 2.4,
+      "bloomIntensity": 0.1,
+      "shadowAtlasResolution": 2048,
+      "shadowCascadeCount": 3,
+      "shadowMaxDistance": 64,
+      "shadowBias": 0.001,
+      "shadowFilterRadius": 1,
+      "cascadeBlendRatio": 0.05
+    },
+    "realtime": {
+      "exposureEV100": 0.85,
+      "bloom": false,
+      "bloomThreshold": 2.4,
+      "bloomIntensity": 0.1,
+      "shadowAtlasResolution": 2048,
+      "shadowCascadeCount": 3,
+      "shadowMaxDistance": 58,
+      "shadowBias": 0.001,
+      "shadowFilterRadius": 1,
+      "cascadeBlendRatio": 0.05
+    },
+    "cinematic": {
+      "exposureEV100": 0.85,
+      "bloom": true,
+      "bloomThreshold": 2.2,
+      "bloomIntensity": 0.12,
+      "shadowAtlasResolution": 4096,
+      "shadowCascadeCount": 3,
+      "shadowMaxDistance": 64,
+      "shadowBias": 0.001,
+      "shadowFilterRadius": 1.4,
+      "cascadeBlendRatio": 0.09,
+      "specularAntialiasing": true,
+      "softContactHardening": true
+    }
+  },
+  "lights": [
+    {
+      "kind": "directional",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": [
+        1,
+        0.61,
+        0.34
+      ],
+      "intensity": 12,
+      "range": 10,
+      "innerConeDegrees": 0,
+      "outerConeDegrees": 45,
+      "shadowBias": 0.001,
+      "castsShadows": true,
+      "eulerDegrees": [
+        -24,
+        -56.31,
+        0
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        -6.72,
+        3.0,
+        7.13
+      ],
+      "color": [
+        1,
+        0.63,
+        0.34
+      ],
+      "intensity": 48.0,
+      "range": 5.2,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": true,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        -5.97,
+        3.0,
+        11.55
+      ],
+      "color": [
+        1,
+        0.63,
+        0.34
+      ],
+      "intensity": 62.0,
+      "range": 5.2,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": true,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        -2.99,
+        3.0,
+        13.06
+      ],
+      "color": [
+        1,
+        0.63,
+        0.34
+      ],
+      "intensity": 38.0,
+      "range": 4.6,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": true,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -11.93,
+        2.24,
+        7.35
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 10.0,
+      "range": 3.8,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -10.59,
+        2.24,
+        4.85
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 8.0,
+      "range": 3.4,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -9.37,
+        2.24,
+        14.06
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 10.0,
+      "range": 3.8,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -6.49,
+        2.24,
+        15.2
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 9.0,
+      "range": 3.6,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -3.66,
+        2.24,
+        16.33
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 8.0,
+      "range": 3.5,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -12.97,
+        2.09,
+        9.9
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 4.5,
+      "range": 2.15,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -11.6,
+        2.09,
+        12.98
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 4.5,
+      "range": 2.15,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -12.37,
+        2.83,
+        11.46
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 15.0,
+      "range": 3.9,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -11.67,
+        2.26,
+        9.35
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 4.0,
+      "range": 2.5,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -10.31,
+        2.26,
+        12.45
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 4.0,
+      "range": 2.5,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -4.35,
+        2.4,
+        7.85
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 6.0,
+      "range": 2.5,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -3.75,
+        2.4,
+        9.27
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 7.0,
+      "range": 2.5,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -2.17,
+        2.4,
+        10.14
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 7.0,
+      "range": 2.5,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -0.6,
+        2.4,
+        11.01
+      ],
+      "color": [
+        1,
+        0.44,
+        0.14
+      ],
+      "intensity": 6.0,
+      "range": 2.5,
+      "innerConeDegrees": 31,
+      "outerConeDegrees": 56,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        -90,
+        0,
+        0
+      ]
+    }
+  ],
+  "inspectionLights": [],
+  "tour": [
+    {
+      "tick": 0,
+      "cameraOffset": [
+        0,
+        0,
+        0
+      ],
+      "targetOffset": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "tick": 180,
+      "cameraOffset": [
+        0.45,
+        0.05,
+        0.55
+      ],
+      "targetOffset": [
+        0.16,
+        0.07,
+        0
+      ]
+    },
+    {
+      "tick": 420,
+      "cameraOffset": [
+        1.05,
+        0.14,
+        0.85
+      ],
+      "targetOffset": [
+        0.35,
+        0.13,
+        0.15
+      ]
+    },
+    {
+      "tick": 620,
+      "cameraOffset": [
+        1.3,
+        0.18,
+        1.05
+      ],
+      "targetOffset": [
+        0.55,
+        0.14,
+        0.28
+      ]
+    }
+  ]
+}

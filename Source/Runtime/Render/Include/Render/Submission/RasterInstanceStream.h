@@ -220,6 +220,11 @@ namespace RVX
         /** @brief Monotonic work committed by this persistent cache. */
         DirectRasterMutationTotals mutationTotals{};
         bool mutationTotalsSaturated = false;
+
+        [[nodiscard]] DirectRasterMutationSnapshot GetMutationSnapshot() const noexcept
+        {
+            return {mutationTotals, 1U, mutationTotalsSaturated};
+        }
     };
 
     /**

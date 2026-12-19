@@ -21,6 +21,8 @@ void WindowSubsystem::Initialize()
     desc.resizable = m_config.resizable;
     desc.fullscreen = m_config.fullscreen;
     desc.graphicsApi = m_config.graphicsApi;
+    desc.decorated = m_config.decorated;
+    desc.focusOnShow = m_config.focusOnShow;
 
     m_window = HAL::CreateWindow(desc);
 

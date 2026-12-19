@@ -1,6 +1,321 @@
 {
   "schemaVersion": 1,
   "entries": [
+    {
+      "path": "Source/Runtime/Render/Private/Passes/OpaquePass.cpp",
+      "owner": "Entry",
+      "symbol": "layout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "The opaque rigid-command cache pins the layout for identity comparison. PipelineCache owns the submitted layout and tracks its final GPU use independently.",
+      "normalRelease": "Replacing or clearing the cached entry drops only the identity pin. Recorded work retains its pipeline dependencies through submission completion.",
+      "deviceLostRelease": "Release the cached identity during render-owner teardown without replaying it on another device."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Resources/RecordingUploadCache.h",
+      "owner": "Entry",
+      "symbol": "buffer",
+      "policy": "PoolAvailability",
+      "completionSource": "RecordingUploadCache captures the newly submitted Graphics completion token from the bound RenderSubmissionTracker.",
+      "normalRelease": "Reuse requires completion and sole cache ownership. Aborted unsubmitted writes are discarded. Graph submission references independently retain buffers in use.",
+      "deviceLostRelease": "Quarantine lost, failed or replaced-timeline storage until the device cache is reset."
+    },
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGISpatialShader",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGISpatialPipeline",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGISpatialSetLayout",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGISpatialLayout",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "GISpatialData",
+  "symbol": "pipeline",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph resources retained through submission completion",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "GISpatialData",
+  "symbol": "layout",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph resources retained through submission completion",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "GISpatialData",
+  "symbol": "constants",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph resources retained through submission completion",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "GICompositeData",
+  "symbol": "sampler",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph resources retained through submission completion",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "GICompositeData",
+  "symbol": "parameters",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph resources retained through submission completion",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGICompositeShader",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGICompositePipeline",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGICompositeSetLayout",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGICompositeLayout",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "GICompositeData",
+  "symbol": "pipeline",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "recorded replacement retains immutable pipeline through submission completion",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "GICompositeData",
+  "symbol": "layout",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "recorded replacement retains immutable pipeline through submission completion",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGIShaders",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGIPipeline",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGIShaderTable",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGISetLayout",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+  "owner": "RayTracingPipelines",
+  "symbol": "m_diffuseGIPipelineLayout",
+  "policy": "OwnerSnapshot",
+  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+  "normalRelease": "owner replacement retires after the captured snapshot completes",
+  "deviceLostRelease": "owner explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "pipeline",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "table",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "layout",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "accelerationStructure",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "sampler",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "constants",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "materials",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "geometry",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "zero",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "counters",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "readback",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "textures",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
+{
+  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
+  "owner": "DiffuseGIFrame",
+  "symbol": "meshBuffers",
+  "policy": "SubmissionBatch",
+  "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+  "normalRelease": "immutable graph record retained through submission completion and diagnostic polling",
+  "deviceLostRelease": "submission batch explicit device-lost teardown"
+},
 {
   "path": "Source/Runtime/Render/Private/PostProcess/TransparentTemporalResolve.cpp",
   "owner": "ResolveData",
@@ -11,8 +326,8 @@
   "deviceLostRelease": "submission batch explicit device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-  "owner": "PipelineCache",
+  "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+  "owner": "PostProcessPipelines",
   "symbol": "m_transparentTemporalCandidateLayout",
   "policy": "ShutdownAfterDrain",
   "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -20,8 +335,8 @@
   "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-  "owner": "PipelineCache",
+  "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+  "owner": "PostProcessPipelines",
   "symbol": "m_transparentTemporalCandidateSetLayout",
   "policy": "ShutdownAfterDrain",
   "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -38,8 +353,8 @@
   "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-  "owner": "PipelineCache",
+  "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+  "owner": "PostProcessPipelines",
   "symbol": "m_transmissionDepthPyramidPixelShader",
   "policy": "ShutdownAfterDrain",
   "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -47,8 +362,8 @@
   "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-  "owner": "PipelineCache",
+  "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+  "owner": "PostProcessPipelines",
   "symbol": "m_transmissionDepthPyramidPipeline",
   "policy": "ShutdownAfterDrain",
   "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -83,7 +398,7 @@
   "deviceLostRelease": "submission batch explicit device-lost teardown"
 },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshotRequest",
       "symbol": "transmissionDepthPyramidView",
       "policy": "SubmissionBatch",
@@ -92,7 +407,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "transmissionDepthPyramidView",
       "policy": "SubmissionBatch",
@@ -101,7 +416,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "transmissionDepthPyramidView",
       "policy": "OwnerSnapshot",
@@ -110,8 +425,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_transparentTemporalResolvePixelShader",
       "policy": "ShutdownAfterDrain",
       "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -119,8 +434,8 @@
       "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_transparentTemporalResolveSetLayout",
       "policy": "ShutdownAfterDrain",
       "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -128,8 +443,8 @@
       "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_transparentTemporalResolveLayout",
       "policy": "ShutdownAfterDrain",
       "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -137,8 +452,8 @@
       "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_transparentTemporalResolvePipeline",
       "policy": "ShutdownAfterDrain",
       "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -146,8 +461,8 @@
       "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_transparentTemporalResolveNoHistoryPixelShader",
       "policy": "ShutdownAfterDrain",
       "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
@@ -155,31 +470,13 @@
       "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_transparentTemporalResolveNoHistoryPipeline",
       "policy": "ShutdownAfterDrain",
       "completionSource": "Render owner drains active queues before cache reinitialization or shutdown",
       "normalRelease": "cache owns the shader generation; exact graph records independently retain pipeline and descriptor layout through their submission completion",
       "deviceLostRelease": "explicit cache shutdown after render owner device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/PostProcess/TransparentTemporalResolve.cpp",
-      "owner": "ResolveData",
-      "symbol": "pipeline",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue completion token for the graph recording",
-      "normalRelease": "RenderGraphPassContext retains the exact record resource in the completion-owned submission batch",
-      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/PostProcess/TransparentTemporalResolve.cpp",
-      "owner": "ResolveData",
-      "symbol": "layout",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue completion token for the graph recording",
-      "normalRelease": "RenderGraphPassContext retains the exact record resource in the completion-owned submission batch",
-      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
     },
     {
       "path": "Source/Runtime/Render/Include/Render/Context/RenderContext.h",
@@ -877,52 +1174,7 @@
     {
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
-      "symbol": "m_bloomPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_bloomPixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_bloomVertexShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_cameraVelocityPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
       "symbol": "m_cameraVelocityPixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_chromaticAberrationPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -949,15 +1201,6 @@
     {
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
-      "symbol": "m_colorGradingPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
       "symbol": "m_colorGradingPixelShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -976,24 +1219,6 @@
     {
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
-      "symbol": "m_bloomSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_bloomPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
       "symbol": "m_opaqueSceneColorPyramidVertexShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1004,69 +1229,6 @@
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
       "symbol": "m_opaqueSceneColorPyramidPixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_opaqueSceneColorPyramidSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_opaqueSceneColorPyramidPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_opaqueSceneColorPyramidPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_deferredLightingComputeShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_deferredLightingPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_deferredLightingPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_deferredLightingSetLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -1100,8 +1262,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_directionalShadowSampler",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1109,8 +1271,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackClusterBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1118,8 +1280,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackClusterConstantsBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1127,8 +1289,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackClusterLightIndexBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1136,8 +1298,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackDirectionalShadowTexture",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1145,8 +1307,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackDirectionalShadowView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1154,8 +1316,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackLightConstantsBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1163,8 +1325,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackPointLightsBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1172,8 +1334,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackRayTracedShadowMaskTexture",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1181,8 +1343,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackRayTracedShadowMaskView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1190,18 +1352,9 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackSpotLightsBuffer",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_filmGrainPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -1226,18 +1379,9 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_frameDescriptorSet",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_fxaaPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -1325,8 +1469,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ObjectConstantBindings.h",
+      "owner": "ObjectConstantBindings",
       "symbol": "m_objectConstantBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1334,8 +1478,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ObjectConstantBindings.h",
+      "owner": "ObjectConstantBindings",
       "symbol": "m_objectDescriptorSet",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1343,8 +1487,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ObjectConstantBindings.h",
+      "owner": "ObjectConstantBindings",
       "symbol": "m_objectInstanceFallbackBuffer",
       "policy": "SurfaceGeneration",
       "completionSource": "surface generation last Graphics completion point",
@@ -1388,17 +1532,17 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_pipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/PipelineStateStore.h",
+      "owner": "PipelineStateStore",
+      "symbol": "m_pipelines",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/MaterialPipelineLayout.h",
+      "owner": "MaterialPipelineLayout",
       "symbol": "m_pipelineLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1424,26 +1568,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_postProcessPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_postProcessSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionAnyHitShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1451,8 +1577,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionClosestHitShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1460,8 +1586,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionCompositePipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1469,8 +1595,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionCompositePixelShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1478,8 +1604,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionCompositeVertexShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1487,8 +1613,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionDenoisePipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1496,8 +1622,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionDenoisePipelineLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1505,8 +1631,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionDenoisePixelShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1514,8 +1640,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionDenoiseSetLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1523,8 +1649,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionDenoiseVertexShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1532,8 +1658,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionMissShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1541,8 +1667,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1550,8 +1676,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionPipelineLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1559,8 +1685,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionRayGenShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1568,8 +1694,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionSetLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1577,8 +1703,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedReflectionShaderTable",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1586,8 +1712,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedShadowAnyHitShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1595,8 +1721,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedShadowClosestHitShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1604,8 +1730,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedShadowMissShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1613,8 +1739,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedShadowPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1622,8 +1748,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedShadowPipelineLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1631,8 +1757,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedShadowRayGenShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1640,8 +1766,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedShadowSetLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1649,8 +1775,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
       "symbol": "m_rayTracedShadowShaderTable",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1658,8 +1784,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/MaterialPipelineLayout.h",
+      "owner": "MaterialPipelineLayout",
       "symbol": "m_setLayouts",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1714,24 +1840,6 @@
     {
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
-      "symbol": "m_taaPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_taaResolvePipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
       "symbol": "m_taaResolvePixelShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -1741,34 +1849,7 @@
     {
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
-      "symbol": "m_taaSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
       "symbol": "m_taaVertexShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_toneMappingPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_toneMappingPixelShader",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -1847,18 +1928,9 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_viewConstantBuffer",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_vignettePipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -1904,33 +1976,6 @@
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
       "symbol": "m_weightedBlendedOITCompositePixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_weightedBlendedOITCompositeSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_weightedBlendedOITCompositePipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_weightedBlendedOITCompositePipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -3235,10 +3280,19 @@
     {
       "path": "Source/Runtime/RHI_DX12/Private/DX12Resources.h",
       "owner": "DX12Buffer",
-      "symbol": "m_allocation",
+      "symbol": "m_allocatorOwner",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "normalRelease": "the retained DX12 wrapper releases its allocator after its resource and D3D12MA allocation",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/RHI_DX12/Private/DX12Resources.h",
+      "owner": "DX12Buffer",
+      "symbol": "m_allocationOwner",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "the retained DX12 wrapper releases its allocation after the D3D resource and before the allocator",
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
@@ -3271,10 +3325,19 @@
     {
       "path": "Source/Runtime/RHI_DX12/Private/DX12Resources.h",
       "owner": "DX12Texture",
-      "symbol": "m_allocation",
+      "symbol": "m_allocatorOwner",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "normalRelease": "the retained DX12 wrapper releases its allocator after its resource and D3D12MA allocation",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/RHI_DX12/Private/DX12Resources.h",
+      "owner": "DX12Texture",
+      "symbol": "m_allocationOwner",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "the retained DX12 wrapper releases its allocation after the D3D resource and before the allocator",
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
@@ -4494,6 +4557,42 @@
     },
     {
       "path": "Source/Runtime/Render/Include/Render/Material/MaterialSystem.h",
+      "owner": "PageDescriptorOwners",
+      "symbol": "constantBuffer",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "the material cache queues this immutable page owner for retirement after the captured submission completes",
+      "deviceLostRelease": "explicit material cache device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Material/MaterialSystem.h",
+      "owner": "PageDescriptorOwners",
+      "symbol": "layout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "the material cache queues this immutable page owner for retirement after the captured submission completes",
+      "deviceLostRelease": "explicit material cache device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Material/MaterialSystem.h",
+      "owner": "PageDescriptorOwners",
+      "symbol": "textures",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "the material cache queues this immutable page owner for retirement after the captured submission completes",
+      "deviceLostRelease": "explicit material cache device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Material/MaterialSystem.h",
+      "owner": "PageDescriptorOwners",
+      "symbol": "views",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "the material cache queues this immutable page owner for retirement after the captured submission completes",
+      "deviceLostRelease": "explicit material cache device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Material/MaterialSystem.h",
       "owner": "MaterialBindingSnapshot",
       "symbol": "constantBuffer",
       "policy": "SubmissionBatch",
@@ -4517,6 +4616,15 @@
       "policy": "SubmissionBatch",
       "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
       "normalRelease": "submission batch transfer to retirement after token completion",
+      "deviceLostRelease": "submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Material/MaterialSystem.h",
+      "owner": "MaterialBindingSnapshot",
+      "symbol": "parameterTable",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "the material snapshot and graph submission retain the exact parameter table through GPU completion",
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
@@ -4619,7 +4727,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "DirectionalShadowCascadeBindingSnapshot",
       "symbol": "frameDescriptorSets",
       "policy": "SubmissionBatch",
@@ -4628,7 +4736,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "DirectionalShadowCascadeBindingSnapshot",
       "symbol": "viewConstantPageBuffer",
       "policy": "SubmissionBatch",
@@ -4637,7 +4745,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "clusterBuffer",
       "policy": "OwnerSnapshot",
@@ -4646,7 +4754,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "clusterConstantsBuffer",
       "policy": "OwnerSnapshot",
@@ -4655,7 +4763,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "clusterLightIndexBuffer",
       "policy": "OwnerSnapshot",
@@ -4664,7 +4772,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "directionalShadowSampler",
       "policy": "OwnerSnapshot",
@@ -4673,7 +4781,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "directionalShadowView",
       "policy": "OwnerSnapshot",
@@ -4682,7 +4790,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "environmentIBLBRDFLUTView",
       "policy": "OwnerSnapshot",
@@ -4691,7 +4799,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "environmentIBLIrradianceView",
       "policy": "OwnerSnapshot",
@@ -4700,7 +4808,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "environmentIBLPrefilteredView",
       "policy": "OwnerSnapshot",
@@ -4709,7 +4817,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "environmentIBLSampler",
       "policy": "OwnerSnapshot",
@@ -4718,7 +4826,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "lightConstantsBuffer",
       "policy": "OwnerSnapshot",
@@ -4727,7 +4835,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "pointLightsBuffer",
       "policy": "OwnerSnapshot",
@@ -4736,7 +4844,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "rayTracedShadowMaskView",
       "policy": "OwnerSnapshot",
@@ -4745,7 +4853,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "spotLightsBuffer",
       "policy": "OwnerSnapshot",
@@ -4754,7 +4862,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "viewConstantBuffer",
       "policy": "OwnerSnapshot",
@@ -4763,7 +4871,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "candidateBuffer",
       "policy": "SubmissionBatch",
@@ -4772,7 +4880,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "depthPipeline",
       "policy": "SubmissionBatch",
@@ -4781,7 +4889,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "frameSetLayout",
       "policy": "SubmissionBatch",
@@ -4790,7 +4898,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "instancedMaterialOpaquePipeline",
       "policy": "SubmissionBatch",
@@ -4799,7 +4907,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "maskedPipeline",
       "policy": "SubmissionBatch",
@@ -4808,7 +4916,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "materialSetLayout",
       "policy": "SubmissionBatch",
@@ -4817,7 +4925,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "objectConstantBuffer",
       "policy": "SubmissionBatch",
@@ -4826,7 +4934,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "objectDescriptorSet",
       "policy": "SubmissionBatch",
@@ -4835,7 +4943,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "objectSetLayout",
       "policy": "SubmissionBatch",
@@ -4844,7 +4952,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "opaquePipeline",
       "policy": "SubmissionBatch",
@@ -4853,7 +4961,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "pipelineLayout",
       "policy": "SubmissionBatch",
@@ -4862,7 +4970,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "primitiveBuffer",
       "policy": "SubmissionBatch",
@@ -4871,7 +4979,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "GPUSceneRasterBindingSnapshot",
       "symbol": "transformBuffer",
       "policy": "SubmissionBatch",
@@ -4880,7 +4988,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "ObjectConstantBinding",
       "symbol": "constantBuffer",
       "policy": "SubmissionBatch",
@@ -4889,7 +4997,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "ObjectConstantBinding",
       "symbol": "descriptorSet",
       "policy": "SubmissionBatch",
@@ -4898,7 +5006,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "ObjectConstantBinding",
       "symbol": "instanceBuffer",
       "policy": "SubmissionBatch",
@@ -4907,8 +5015,8 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentClusterBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4916,8 +5024,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentClusterConstantsBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4925,8 +5033,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentClusterLightIndexBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4934,8 +5042,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentDirectionalShadowSampler",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4943,8 +5051,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentDirectionalShadowView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4952,8 +5060,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentEnvironmentIBLBRDFLUTView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4961,8 +5069,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentEnvironmentIBLIrradianceView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4970,8 +5078,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentEnvironmentIBLPrefilteredView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4979,8 +5087,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentLightConstantsBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4988,8 +5096,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentPointLightsBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -4997,8 +5105,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentRayTracedShadowMaskView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -5006,8 +5114,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentSpotLightsBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -5015,8 +5123,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_environmentIBLSampler",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -5024,8 +5132,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackEnvironmentIBLBRDFLUTTexture",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -5033,8 +5141,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackEnvironmentIBLBRDFLUTView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -5042,8 +5150,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackEnvironmentIBLCubemapTexture",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -5051,8 +5159,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackEnvironmentIBLCubemapView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -5177,8 +5285,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ObjectConstantBindings.h",
+      "owner": "ObjectConstantBindings",
       "symbol": "m_objectPageDescriptorCache",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -5267,7 +5375,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "RasterDrawBindingSnapshot",
       "symbol": "frameDescriptorSet",
       "policy": "SubmissionBatch",
@@ -5276,7 +5384,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "RasterDrawBindingSnapshot",
       "symbol": "objectConstantBuffer",
       "policy": "SubmissionBatch",
@@ -5285,7 +5393,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "RasterDrawBindingSnapshot",
       "symbol": "objectDescriptorSet",
       "policy": "SubmissionBatch",
@@ -5294,7 +5402,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "RasterDrawBindingSnapshot",
       "symbol": "viewConstantBuffer",
       "policy": "SubmissionBatch",
@@ -5312,7 +5420,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/Renderer/SceneRenderer.h",
+      "path": "Source/Runtime/Render/Include/Render/Renderer/SceneRendererTypes.h",
       "owner": "SceneRendererExternalTargetDesc",
       "symbol": "colorTarget",
       "policy": "OwnerSnapshot",
@@ -5321,7 +5429,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/Renderer/SceneRenderer.h",
+      "path": "Source/Runtime/Render/Include/Render/Renderer/SceneRendererTypes.h",
       "owner": "SceneRendererExternalTargetDesc",
       "symbol": "depthTarget",
       "policy": "OwnerSnapshot",
@@ -6014,12 +6122,12 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Private/PipelineCache.cpp",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RenderShaderProgramLoader.h",
       "owner": "RenderShaderLoadResult",
       "symbol": "shader",
       "policy": "OwnerSnapshot",
-      "completionSource": "provider result is transferred into the PipelineCache owner before any GPU submission",
-      "normalRelease": "successful loads move ownership into PipelineCache; failed loads release before GPU use",
+      "completionSource": "provider result is transferred into the pipeline owner before any GPU submission",
+      "normalRelease": "successful loads move ownership into the pipeline owner; failed loads release before GPU use",
       "deviceLostRelease": "pre-submission provider result releases without waiting for GPU completion"
     },
     {
@@ -6059,6 +6167,33 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
+      "path": "Source/Runtime/Render/Private/Renderer/LightingFrameOwner.h",
+      "owner": "LightingEnvironmentViews",
+      "symbol": "irradiance",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "borrowed during FreezeLighting and copied into the submission-owned environment view snapshot",
+      "deviceLostRelease": "submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Renderer/LightingFrameOwner.h",
+      "owner": "LightingEnvironmentViews",
+      "symbol": "prefiltered",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "borrowed during FreezeLighting and copied into the submission-owned environment view snapshot",
+      "deviceLostRelease": "submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Renderer/LightingFrameOwner.h",
+      "owner": "LightingEnvironmentViews",
+      "symbol": "brdfLUT",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "borrowed during FreezeLighting and copied into the submission-owned environment view snapshot",
+      "deviceLostRelease": "submission batch explicit device-lost teardown"
+    },
+    {
       "path": "Source/Runtime/Render/Include/Render/Passes/RenderPassRecordContext.h",
       "owner": "RenderLightingFrameResourceSnapshot",
       "symbol": "environmentIBLIrradianceView",
@@ -6086,7 +6221,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "FrozenFrameLightResources",
       "symbol": "lightConstantsBuffer",
       "policy": "SubmissionBatch",
@@ -6095,7 +6230,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "FrozenFrameLightResources",
       "symbol": "pointLightsBuffer",
       "policy": "SubmissionBatch",
@@ -6104,7 +6239,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "FrozenFrameLightResources",
       "symbol": "spotLightsBuffer",
       "policy": "SubmissionBatch",
@@ -6113,7 +6248,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "FrozenFrameLightResources",
       "symbol": "clusterConstantsBuffer",
       "policy": "SubmissionBatch",
@@ -6122,7 +6257,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "FrozenFrameLightResources",
       "symbol": "clusterBuffer",
       "policy": "SubmissionBatch",
@@ -6131,7 +6266,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "FrozenFrameLightResources",
       "symbol": "clusterLightIndexBuffer",
       "policy": "SubmissionBatch",
@@ -6140,7 +6275,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "viewConstantBuffer",
       "policy": "SubmissionBatch",
@@ -6149,7 +6284,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "directionalShadowView",
       "policy": "SubmissionBatch",
@@ -6158,7 +6293,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "directionalShadowSampler",
       "policy": "SubmissionBatch",
@@ -6167,7 +6302,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "lightConstantsBuffer",
       "policy": "SubmissionBatch",
@@ -6176,7 +6311,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "pointLightsBuffer",
       "policy": "SubmissionBatch",
@@ -6185,7 +6320,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "spotLightsBuffer",
       "policy": "SubmissionBatch",
@@ -6194,7 +6329,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "rayTracedShadowMaskView",
       "policy": "SubmissionBatch",
@@ -6203,7 +6338,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "clusterConstantsBuffer",
       "policy": "SubmissionBatch",
@@ -6212,7 +6347,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "clusterBuffer",
       "policy": "SubmissionBatch",
@@ -6221,7 +6356,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "clusterLightIndexBuffer",
       "policy": "SubmissionBatch",
@@ -6230,7 +6365,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "environmentIBLIrradianceView",
       "policy": "SubmissionBatch",
@@ -6239,7 +6374,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "environmentIBLPrefilteredView",
       "policy": "SubmissionBatch",
@@ -6248,7 +6383,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "environmentIBLBRDFLUTView",
       "policy": "SubmissionBatch",
@@ -6257,7 +6392,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "environmentIBLSampler",
       "policy": "SubmissionBatch",
@@ -6266,7 +6401,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "frameSetLayout",
       "policy": "SubmissionBatch",
@@ -6275,7 +6410,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "frameDescriptorSet",
       "policy": "SubmissionBatch",
@@ -6284,7 +6419,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "RasterObjectBindingSnapshot",
       "symbol": "objectConstantBuffer",
       "policy": "SubmissionBatch",
@@ -6293,30 +6428,12 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "RasterObjectBindingSnapshot",
       "symbol": "objectDescriptorSet",
       "policy": "SubmissionBatch",
       "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
       "normalRelease": "transparent graph recording transfers object bindings into submission retention",
-      "deviceLostRelease": "submission batch explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/Passes/DeferredLightingPass.cpp",
-      "owner": "DeferredLightingExecutionResources",
-      "symbol": "pipeline",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
-      "normalRelease": "captureless deferred graph callback retains its sealed pipeline until token completion",
-      "deviceLostRelease": "submission batch explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/Passes/DeferredLightingPass.cpp",
-      "owner": "DeferredLightingExecutionResources",
-      "symbol": "descriptorSetLayout",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
-      "normalRelease": "captureless deferred graph callback retains its sealed descriptor layout until token completion",
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
@@ -6338,7 +6455,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "SkinningPaletteBufferBinding",
       "symbol": "currentPaletteBuffer",
       "policy": "OwnerSnapshot",
@@ -6347,7 +6464,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "SkinningPaletteBufferBinding",
       "symbol": "previousPaletteBuffer",
       "policy": "OwnerSnapshot",
@@ -6356,8 +6473,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ObjectConstantBindings.h",
+      "owner": "ObjectConstantBindings",
       "symbol": "m_objectSkinningCurrentFallbackBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6365,8 +6482,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ObjectConstantBindings.h",
+      "owner": "ObjectConstantBindings",
       "symbol": "m_objectSkinningPreviousFallbackBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6374,7 +6491,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshotRequest",
       "symbol": "exposureStateBuffer",
       "policy": "SubmissionBatch",
@@ -6383,7 +6500,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "exposureStateBuffer",
       "policy": "SubmissionBatch",
@@ -6392,7 +6509,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "exposureStateBuffer",
       "policy": "OwnerSnapshot",
@@ -6428,8 +6545,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_exposureComputeSetLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6437,8 +6554,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_exposureComputePipelineLayout",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6446,26 +6563,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_exposurePostProcessSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_exposurePostProcessPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_exposureHistogramClearPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6473,8 +6572,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_exposureHistogramBuildPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6482,8 +6581,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
       "symbol": "m_exposureAdaptationPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6491,8 +6590,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackExposureStateBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6500,8 +6599,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_currentExposureStateBuffer",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6635,7 +6734,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshotRequest",
       "symbol": "ambientOcclusionView",
       "policy": "SubmissionBatch",
@@ -6644,7 +6743,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "ambientOcclusionView",
       "policy": "SubmissionBatch",
@@ -6653,7 +6752,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "ambientOcclusionView",
       "policy": "OwnerSnapshot",
@@ -6662,7 +6761,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshotRequest",
       "symbol": "opaqueSceneColorPyramidView",
       "policy": "SubmissionBatch",
@@ -6671,7 +6770,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshotRequest",
       "symbol": "opaqueSceneColorPyramidSampler",
       "policy": "SubmissionBatch",
@@ -6680,7 +6779,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "opaqueSceneColorPyramidView",
       "policy": "SubmissionBatch",
@@ -6689,7 +6788,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "opaqueSceneColorPyramidSampler",
       "policy": "SubmissionBatch",
@@ -6698,7 +6797,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "opaqueSceneColorPyramidView",
       "policy": "OwnerSnapshot",
@@ -6707,116 +6806,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoSurfacePixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoHorizonPixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoBilateralHorizontalPixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoBilateralVerticalPixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoTemporalPixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoSurfacePipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoHorizonPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoBilateralHorizontalPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoBilateralVerticalPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_gtaoTemporalPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackAmbientOcclusionTexture",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -6824,40 +6815,13 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackAmbientOcclusionView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
       "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/Lighting/GroundTruthAmbientOcclusion.cpp",
-      "owner": "GTAOPassData",
-      "symbol": "pipeline",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
-      "normalRelease": "submission batch transfer to retirement after token completion",
-      "deviceLostRelease": "submission batch explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/Lighting/GroundTruthAmbientOcclusion.cpp",
-      "owner": "GTAOPassData",
-      "symbol": "pipelineLayout",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
-      "normalRelease": "submission batch transfer to retirement after token completion",
-      "deviceLostRelease": "submission batch explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/Lighting/GroundTruthAmbientOcclusion.cpp",
-      "owner": "GTAOPassData",
-      "symbol": "setLayout",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
-      "normalRelease": "submission batch transfer to retirement after token completion",
-      "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
       "path": "Source/Runtime/Render/Private/Lighting/GroundTruthAmbientOcclusion.cpp",
@@ -6935,60 +6899,6 @@
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
       "symbol": "m_screenSpaceOutlineVerifierPixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_screenSpaceOutlineSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_screenSpaceOutlinePipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_screenSpaceOutlineVerifierSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_screenSpaceOutlineVerifierPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_screenSpaceOutlinePipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_screenSpaceOutlineVerifierPipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -7274,7 +7184,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "localShadowAtlasView",
       "policy": "OwnerSnapshot",
@@ -7283,7 +7193,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "localShadowAtlasView",
       "policy": "SubmissionBatch",
@@ -7294,25 +7204,7 @@
     {
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
-      "symbol": "m_ssrHiZBasePipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
       "symbol": "m_ssrHiZBasePixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_ssrHiZReducePipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -7330,43 +7222,7 @@
     {
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
-      "symbol": "m_ssrPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_ssrResolvePipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
       "symbol": "m_ssrResolvePixelShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_ssrSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_ssrTracePipeline",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
       "normalRelease": "owner replacement retires after the captured snapshot completes",
@@ -7580,7 +7436,7 @@
       "deviceLostRelease": "ray-tracing scene explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Private/Renderer/SceneRenderer.cpp",
+      "path": "Source/Runtime/Render/Private/Renderer/RayTracingFrameOwner.cpp",
       "owner": "RayTracingSceneBuildPassData",
       "symbol": "topLevelAS",
       "policy": "SubmissionBatch",
@@ -7616,7 +7472,7 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshotRequest",
       "symbol": "froxelVolumetricLightingView",
       "policy": "SubmissionBatch",
@@ -7625,7 +7481,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterBindingTypes.h",
       "owner": "LightingBindingSnapshot",
       "symbol": "froxelVolumetricLightingView",
       "policy": "SubmissionBatch",
@@ -7634,7 +7490,7 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
       "owner": "FrameDescriptorBindingOwners",
       "symbol": "froxelVolumetricLightingView",
       "policy": "OwnerSnapshot",
@@ -7643,98 +7499,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricInjectionComputeShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricIntegrationComputeShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricTemporalComputeShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricCompositeComputeShader",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricSetLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricPipelineLayout",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricInjectionPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricIntegrationPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricTemporalPipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
-      "symbol": "m_froxelVolumetricCompositePipeline",
-      "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
-      "deviceLostRelease": "owner explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackFroxelVolumetricLightingTexture",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -7742,8 +7508,8 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
-      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
-      "owner": "PipelineCache",
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
       "symbol": "m_fallbackFroxelVolumetricLightingView",
       "policy": "OwnerSnapshot",
       "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
@@ -7790,24 +7556,6 @@
       "path": "Source/Runtime/Render/Private/Lighting/FroxelVolumetricLighting.cpp",
       "owner": "FroxelStageGraphData",
       "symbol": "sampler",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
-      "normalRelease": "graph pass ownership transfers to retirement after the exact submission token completes",
-      "deviceLostRelease": "submission batch explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/Lighting/FroxelVolumetricLighting.cpp",
-      "owner": "FroxelStageGraphData",
-      "symbol": "pipeline",
-      "policy": "SubmissionBatch",
-      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
-      "normalRelease": "graph pass ownership transfers to retirement after the exact submission token completes",
-      "deviceLostRelease": "submission batch explicit device-lost teardown"
-    },
-    {
-      "path": "Source/Runtime/Render/Private/Lighting/FroxelVolumetricLighting.cpp",
-      "owner": "FroxelStageGraphData",
-      "symbol": "setLayout",
       "policy": "SubmissionBatch",
       "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
       "normalRelease": "graph pass ownership transfers to retirement after the exact submission token completes",
@@ -7866,6 +7614,564 @@
       "completionSource": "exact Graphics queue token returned by RenderSubmissionTracker::Submit for the recorded copy pass",
       "normalRelease": "the graph execution retains the copy-pass alias in its submission batch while the bridge keeps the physical readback completion-owned until mapping",
       "deviceLostRelease": "submission abandonment or device loss releases the graph alias and the bridge later clears the rejected physical readback without mapping"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ObjectConstantBindings.h",
+      "owner": "ObjectConstantBindings",
+      "symbol": "m_objectLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for the PipelineCache-owned layout",
+      "normalRelease": "ObjectConstantBindings holds the layout for descriptor creation and releases its reference at shutdown; the cache layout and recorded bindings retain their own completion-owned references",
+      "deviceLostRelease": "object bindings and the enclosing pipeline cache release their layout references during explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ToneBloomPipelines.h",
+      "owner": "ToneBloomPipelineBinding",
+      "symbol": "pipeline",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread last-submitted snapshot for provider-owned defaults; exact queue token for recorded binding copies retained by RetainForSubmission",
+      "normalRelease": "provider resets its default references at shutdown; recorded binding resources remain retained through their submission completion",
+      "deviceLostRelease": "provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ToneBloomPipelines.h",
+      "owner": "ToneBloomPipelineBinding",
+      "symbol": "layout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread last-submitted snapshot for provider-owned defaults; exact queue token for recorded binding copies retained by RetainForSubmission",
+      "normalRelease": "provider resets its default references at shutdown; recorded binding resources remain retained through their submission completion",
+      "deviceLostRelease": "provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ToneBloomPipelines.h",
+      "owner": "ToneBloomPipelineBinding",
+      "symbol": "setLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread last-submitted snapshot for provider-owned defaults; exact queue token for recorded binding copies retained by RetainForSubmission",
+      "normalRelease": "provider resets its default references at shutdown; recorded binding resources remain retained through their submission completion",
+      "deviceLostRelease": "provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ToneBloomPipelines.h",
+      "owner": "ToneBloomPipelineBinding",
+      "symbol": "vertexShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread last-submitted snapshot for provider-owned defaults; exact queue token for recorded binding copies retained by RetainForSubmission",
+      "normalRelease": "provider resets its default references at shutdown; recorded binding resources remain retained through their submission completion",
+      "deviceLostRelease": "provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/ToneBloomPipelines.h",
+      "owner": "ToneBloomPipelineBinding",
+      "symbol": "pixelShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread last-submitted snapshot for provider-owned defaults; exact queue token for recorded binding copies retained by RetainForSubmission",
+      "normalRelease": "provider resets its default references at shutdown; recorded binding resources remain retained through their submission completion",
+      "deviceLostRelease": "provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/ToneBloomPipelines.cpp",
+      "owner": "ToneBloomPipelines",
+      "symbol": "m_fullscreenVertex",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for the shared fullscreen program",
+      "normalRelease": "provider releases its shared program alias at reset; recorded binding copies retain the program through their exact submission completion",
+      "deviceLostRelease": "provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.h",
+      "owner": "FrameBindingResources",
+      "symbol": "m_frameSetLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for the shared MaterialPipelineLayout frame set layout",
+      "normalRelease": "frame binding resources release their layout alias at reset; the material layout and submitted binding snapshots retain their own completion-owned references",
+      "deviceLostRelease": "frame binding resources and the material layout release their references during explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/DeferredLightingPipelines.h",
+      "owner": "DeferredLightingPipelineBinding",
+      "symbol": "pipeline",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for deferred pipeline owner state; exact queue token for each binding retained by RetainForSubmission",
+      "normalRelease": "the family resets base and diffuse-surface bindings during shutdown; each recorded binding retains its pipeline, pipeline layout, descriptor set layout, and shader in the submission batch through completion",
+      "deviceLostRelease": "family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/DeferredLightingPipelines.h",
+      "owner": "DeferredLightingPipelineBinding",
+      "symbol": "layout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for deferred pipeline owner state; exact queue token for each binding retained by RetainForSubmission",
+      "normalRelease": "the family resets base and diffuse-surface bindings during shutdown; each recorded binding retains its pipeline, pipeline layout, descriptor set layout, and shader in the submission batch through completion",
+      "deviceLostRelease": "family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/DeferredLightingPipelines.h",
+      "owner": "DeferredLightingPipelineBinding",
+      "symbol": "setLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for deferred pipeline owner state; exact queue token for each binding retained by RetainForSubmission",
+      "normalRelease": "the family resets base and diffuse-surface bindings during shutdown; each recorded binding retains its pipeline, pipeline layout, descriptor set layout, and shader in the submission batch through completion",
+      "deviceLostRelease": "family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/DeferredLightingPipelines.h",
+      "owner": "DeferredLightingPipelineBinding",
+      "symbol": "shader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for deferred pipeline owner state; exact queue token for each binding retained by RetainForSubmission",
+      "normalRelease": "the family resets base and diffuse-surface bindings during shutdown; each recorded binding retains its pipeline, pipeline layout, descriptor set layout, and shader in the submission batch through completion",
+      "deviceLostRelease": "family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterPipelines.h",
+      "owner": "RasterPipelineBinding",
+      "symbol": "pipeline",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for renderer-owned pipeline bindings; exact queue token for recorded resources retained by RetainForSubmission",
+      "normalRelease": "owner entries are cleared with the associated layout or on reset; resources retained for recorded draws remain with the submission batch through completion",
+      "deviceLostRelease": "raster pipeline family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterPipelines.h",
+      "owner": "RasterPipelineBinding",
+      "symbol": "layout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for renderer-owned pipeline bindings; exact queue token for recorded resources retained by RetainForSubmission",
+      "normalRelease": "owner entries are cleared with the associated layout or on reset; resources retained for recorded draws remain with the submission batch through completion",
+      "deviceLostRelease": "raster pipeline family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterPipelines.h",
+      "owner": "RasterPipelineBinding",
+      "symbol": "vertexShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for renderer-owned pipeline bindings; exact queue token for recorded resources retained by RetainForSubmission",
+      "normalRelease": "owner entries are cleared with the associated layout or on reset; resources retained for recorded draws remain with the submission batch through completion",
+      "deviceLostRelease": "raster pipeline family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterPipelines.h",
+      "owner": "RasterPipelineBinding",
+      "symbol": "pixelShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for renderer-owned pipeline bindings; exact queue token for recorded resources retained by RetainForSubmission",
+      "normalRelease": "owner entries are cleared with the associated layout or on reset; resources retained for recorded draws remain with the submission batch through completion",
+      "deviceLostRelease": "raster pipeline family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RasterPipelines.h",
+      "owner": "RasterPipelineBinding",
+      "symbol": "setLayouts",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for renderer-owned pipeline bindings; exact queue token for recorded resources retained by RetainForSubmission",
+      "normalRelease": "owner entries are cleared with the associated layout or on reset; resources retained for recorded draws remain with the submission batch through completion",
+      "deviceLostRelease": "raster pipeline family and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
+      "symbol": "m_compositeLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for the shared post-process layout",
+      "normalRelease": "ray tracing owner releases its alias at reset; shared and graph-retained resource references follow their existing completion policy",
+      "deviceLostRelease": "ray tracing owner and shared layout owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
+      "owner": "RayTracingPipelines",
+      "symbol": "m_compositeSetLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for the shared post-process layout",
+      "normalRelease": "ray tracing owner releases its alias at reset; shared and graph-retained resource references follow their existing completion policy",
+      "deviceLostRelease": "ray tracing owner and shared layout owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/PostProcessPipelines.h",
+      "owner": "PostProcessLayoutBinding",
+      "symbol": "layout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for provider-owned layouts; exact queue token for layouts retained by recorded pipeline bindings",
+      "normalRelease": "provider clears its layout references after defaults are reset; recorded bindings retain layout references through exact submission completion",
+      "deviceLostRelease": "post-process pipeline provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/PostProcessPipelines.h",
+      "owner": "PostProcessLayoutBinding",
+      "symbol": "setLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for provider-owned layouts; exact queue token for layouts retained by recorded pipeline bindings",
+      "normalRelease": "provider clears its layout references after defaults are reset; recorded bindings retain layout references through exact submission completion",
+      "deviceLostRelease": "post-process pipeline provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/PostProcessPipelines.h",
+      "owner": "PostProcessPipelineBinding",
+      "symbol": "pipeline",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for provider-owned defaults; exact queue token for recording copies retained by RetainForSubmission",
+      "normalRelease": "provider resets its default references; recorded pipeline and shader references stay with the submission batch through completion",
+      "deviceLostRelease": "post-process pipeline provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/PostProcessPipelines.h",
+      "owner": "PostProcessPipelineBinding",
+      "symbol": "vertexShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for provider-owned defaults; exact queue token for recording copies retained by RetainForSubmission",
+      "normalRelease": "provider resets its default references; recorded pipeline and shader references stay with the submission batch through completion",
+      "deviceLostRelease": "post-process pipeline provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/PostProcessPipelines.h",
+      "owner": "PostProcessPipelineBinding",
+      "symbol": "pixelShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for provider-owned defaults; exact queue token for recording copies retained by RetainForSubmission",
+      "normalRelease": "provider resets its default references; recorded pipeline and shader references stay with the submission batch through completion",
+      "deviceLostRelease": "post-process pipeline provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "ProgramPair",
+      "symbol": "vertex",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for the active post-process shader generation",
+      "normalRelease": "provider clears shader program references at reset; recorded bindings retain shader references through exact submission completion",
+      "deviceLostRelease": "post-process pipeline provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "ProgramPair",
+      "symbol": "pixel",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot for the active post-process shader generation",
+      "normalRelease": "provider clears shader program references at reset; recorded bindings retain shader references through exact submission completion",
+      "deviceLostRelease": "post-process pipeline provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",
+      "owner": "RayTracingPipelineDependencies",
+      "symbol": "layout",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit for the graph recording that retained these dependencies",
+      "normalRelease": "the frozen dependency snapshot retains the selected layout and shader references for recording; the submission batch owns the retained references through exact completion",
+      "deviceLostRelease": "submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",
+      "owner": "RayTracingPipelineDependencies",
+      "symbol": "shaders",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit for the graph recording that retained these dependencies",
+      "normalRelease": "the frozen dependency snapshot retains the selected layout and shader references for recording; the submission batch owns the retained references through exact completion",
+      "deviceLostRelease": "submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
+      "symbol": "m_exposureHistogramClearComputeShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
+      "symbol": "m_exposureHistogramBuildComputeShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
+      "symbol": "m_exposureAdaptationComputeShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/PostProcessPipelines.cpp",
+      "owner": "PostProcessPipelines",
+      "symbol": "m_transparentTemporalCandidateShader",
+      "policy": "ShutdownAfterDrain",
+      "completionSource": "Render owner drains active queues before pipeline family reset or cache shutdown",
+      "normalRelease": "owner releases the admission shader generation after drain; graph recording retains its exact pipeline and descriptor resources through submission",
+      "deviceLostRelease": "explicit pipeline family reset after render owner device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/PostProcessPipelines.h",
+      "owner": "ExposureComputeBinding",
+      "symbol": "pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit for the recording that retained the exposure binding",
+      "normalRelease": "the frozen exposure binding retains its pipeline, shader, and inherited layouts in the submission batch through exact completion",
+      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/PostProcessPipelines.h",
+      "owner": "ExposureComputeBinding",
+      "symbol": "computeShader",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit for the recording that retained the exposure binding",
+      "normalRelease": "the frozen exposure binding retains its pipeline, shader, and inherited layouts in the submission batch through exact completion",
+      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_fullscreenVertex",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_gtaoShaders",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_gtaoPipelines",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_gtaoPipelineLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_gtaoSetLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_froxelShaders",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_froxelPipelines",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_froxelLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Pipelines/LightingEffectPipelines.cpp",
+      "owner": "LightingEffectPipelines",
+      "symbol": "m_froxelSetLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/LightingEffectPipelines.h",
+      "owner": "LightingEffectPipelineBinding",
+      "symbol": "pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "GTAO retains the frozen pipeline binding during graph setup and Froxel retains it during command recording; the submission batch keeps all retained references through exact completion",
+      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/LightingEffectPipelines.h",
+      "owner": "LightingEffectPipelineBinding",
+      "symbol": "layout",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "GTAO retains the frozen pipeline binding during graph setup and Froxel retains it during command recording; the submission batch keeps all retained references through exact completion",
+      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/LightingEffectPipelines.h",
+      "owner": "LightingEffectPipelineBinding",
+      "symbol": "setLayout",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "GTAO retains the frozen pipeline binding during graph setup and Froxel retains it during command recording; the submission batch keeps all retained references through exact completion",
+      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/LightingEffectPipelines.h",
+      "owner": "LightingEffectPipelineBinding",
+      "symbol": "shader",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "GTAO retains the frozen pipeline binding during graph setup and Froxel retains it during command recording; the submission batch keeps all retained references through exact completion",
+      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/LightingEffectPipelines.h",
+      "owner": "LightingEffectPipelineBinding",
+      "symbol": "pixelShader",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "GTAO retains the frozen pipeline binding during graph setup and Froxel retains it during command recording; the submission batch keeps all retained references through exact completion",
+      "deviceLostRelease": "unsubmitted graph abandonment or explicit device-lost batch teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.cpp",
+      "owner": "RiverDraw",
+      "symbol": "neutral",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.cpp",
+      "owner": "RiverDraw",
+      "symbol": "layout",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.cpp",
+      "owner": "RiverDraw",
+      "symbol": "pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.cpp",
+      "owner": "RiverDraw",
+      "symbol": "sampler",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.h",
+      "owner": "RiverRenderer",
+      "symbol": "m_set",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.h",
+      "owner": "RiverRenderer",
+      "symbol": "m_layout",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.h",
+      "owner": "RiverRenderer",
+      "symbol": "m_pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.h",
+      "owner": "RiverRenderer",
+      "symbol": "m_sampler",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.h",
+      "owner": "Slot",
+      "symbol": "constants",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Nature/RiverRenderer.h",
+      "owner": "Slot",
+      "symbol": "ribbon",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
+      "normalRelease": "RiverSurface retains its graph bindings and buffers through the exact submission batch until completion",
+      "deviceLostRelease": "abandon the unsubmitted graph or tear down the device-lost batch"
+    },
+    {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanCommandContext.h",
+      "owner": "TimestampCommand",
+      "symbol": "pool",
+      "policy": "OwnerSnapshot",
+      "completionSource": "the graphics fence for the recording context containing the timestamp commands",
+      "normalRelease": "context retains the pool and readback until completed context reuse or discard of the unsubmitted recording",
+      "deviceLostRelease": "release when the device-lost command context is destroyed"
+    },
+    {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanCommandContext.h",
+      "owner": "VulkanCommandContext",
+      "symbol": "m_timestampResolveBuffers",
+      "policy": "OwnerSnapshot",
+      "completionSource": "the graphics fence for the recording context containing the timestamp commands",
+      "normalRelease": "context retains the pool and readback until completed context reuse or discard of the unsubmitted recording",
+      "deviceLostRelease": "release when the device-lost command context is destroyed"
+    },
+    {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanResources.h",
+      "owner": "VulkanTimestampQueryPool",
+      "symbol": "m_queryPool",
+      "policy": "OwnerSnapshot",
+      "completionSource": "graphics completion retained by the timing owner and recording contexts",
+      "normalRelease": "destroy the native pool after final completed graphics recording releases its reference",
+      "deviceLostRelease": "release on ordered Vulkan device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Passes/ParticleFeaturePass.cpp",
+      "owner": "ParticleBillboardRenderer",
+      "symbol": "m_distortionVertexShader",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
+      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "deviceLostRelease": "owner explicit device-lost teardown"
     }
   ]
 }

@@ -14,7 +14,11 @@
 #include "RHI/RHIRenderPass.h"
 
 #include <array>
+#include <functional>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace RVX
@@ -109,16 +113,64 @@ namespace RVX
                        resources->GetPreviousPaletteBuffer().Get();
         }
 
+        struct VelocityMaterialKey
+        {
+            RenderResourceHandle material;
+            RHIBuffer* parameterTable = nullptr;
+            bool allowNormalMap = false;
+            uint64 registryRevision = 0;
+
+            bool operator==(const VelocityMaterialKey&) const noexcept = default;
+        };
+
+        struct VelocityMaterialKeyHash
+        {
+            size_t operator()(const VelocityMaterialKey& key) const noexcept
+            {
+                return RenderResourceHandleHash{}(key.material) ^
+                    (std::hash<RHIBuffer*>{}(key.parameterTable) << 1) ^
+                    static_cast<size_t>(key.allowNormalMap) ^
+                    (std::hash<uint64>{}(key.registryRevision) << 2);
+            }
+        };
+
+        using VelocityMaterials = std::unordered_map<VelocityMaterialKey,
+            std::shared_ptr<const MaterialBindingSnapshot>, VelocityMaterialKeyHash>;
+
+        bool CanShareVelocityMaterial(const MaterialBindingResult& binding,
+                                      const VelocityMaterialKey& key) noexcept
+        {
+            if (!key.material.IsValid() || binding.material != key.material ||
+                binding.contentRevision == 0)
+                return false;
+            if (!binding.usedFallback)
+                return true;
+
+            // Deliberate normal-map suppression is stable. Missing textures,
+            // samplers or failed view creation must be retried per draw.
+            bool suppressedNormal = false;
+            for (const auto& texture : binding.textureEntries)
+            {
+                if (!texture.fallbackUsed)
+                    continue;
+                if (key.allowNormalMap || texture.slot != MaterialUploadTextureSlot::Normal)
+                    return false;
+                suppressedNormal = true;
+            }
+            return suppressedNormal;
+        }
+
         struct DrawRecord
         {
             MeshGPUBuffers buffers{};
             SubmeshGPUInfo submesh{};
             std::array<uint32, 1> objectDynamicOffsets{0};
-            MaterialBindingSnapshot material{};
+            std::shared_ptr<const MaterialBindingSnapshot> material;
             RHIPipelineRef pipeline;
             bool masked = false;
             bool skinned = false;
             bool requiresUV1 = false;
+            bool vegetationWind = false;
         };
 
         struct GraphPassData
@@ -247,6 +299,7 @@ namespace RVX
             {
                 return false;
             }
+            std::unordered_set<const MaterialBindingSnapshot*> retainedMaterials;
             for (const DrawRecord& draw : data.draws)
             {
                 if (!RetainResource(builder, draw.buffers.positionBuffer) ||
@@ -255,28 +308,39 @@ namespace RVX
                     !RetainResource(builder, draw.buffers.uv1Buffer) ||
                     !RetainResource(builder, draw.pipeline.Get()) ||
                     !RetainResource(builder, draw.buffers.boneIndicesBuffer) ||
-                    !RetainResource(builder, draw.buffers.boneWeightsBuffer) ||
-                    !RetainResource(builder, draw.material.constantBuffer.Get()) ||
-                    !RetainResource(builder, draw.material.descriptorSet.Get()) ||
-                    !RetainResource(builder, draw.material.layout.Get()))
+                    !RetainResource(builder, draw.buffers.boneWeightsBuffer))
                 {
                     return false;
                 }
-                for (const RHISamplerRef& sampler : draw.material.samplers)
+                if (!draw.masked)
+                    continue;
+                if (!draw.material || !draw.material->IsDrawable())
+                    return false;
+                if (!retainedMaterials.insert(draw.material.get()).second)
+                    continue;
+                if (!draw.material->parameterTable ||
+                    !RetainResource(builder, draw.material->parameterTable.Get()) ||
+                    !RetainResource(builder, draw.material->constantBuffer.Get()) ||
+                    !RetainResource(builder, draw.material->descriptorSet.Get()) ||
+                    !RetainResource(builder, draw.material->layout.Get()))
+                {
+                    return false;
+                }
+                for (const RHISamplerRef& sampler : draw.material->samplers)
                 {
                     if (!RetainResource(builder, sampler.Get()))
                     {
                         return false;
                     }
                 }
-                for (const RHITextureViewRef& view : draw.material.textureViews)
+                for (const RHITextureViewRef& view : draw.material->textureViews)
                 {
                     if (!RetainResource(builder, view.Get()))
                     {
                         return false;
                     }
                 }
-                for (const RHITextureRef& texture : draw.material.textures)
+                for (const RHITextureRef& texture : draw.material->textures)
                 {
                     if (!RetainResource(builder, texture.Get()))
                     {
@@ -289,7 +353,8 @@ namespace RVX
 
         bool PrepareDrawRecord(GraphPassData& data,
                                const RenderDrawItem& item,
-                               bool masked)
+                               bool masked,
+                               VelocityMaterials& materials)
         {
             ObjectVelocityPassStats& stats = data.results->objectVelocityStats;
             const RenderScene& scene = data.frameSnapshot->scene;
@@ -306,7 +371,14 @@ namespace RVX
                 return false;
             }
             const bool skinned = object.HasSkinningData();
-            if (!skinned &&
+            const RenderMeshResourceData* const windMesh =
+                masked && !skinned && item.packet.pipelineKey.requiresUV1 &&
+                data.execution.view.HasVegetationWind() && data.resourceRegistry
+                    ? data.resourceRegistry->ResolveMesh(object.mesh)
+                    : nullptr;
+            const bool vegetationWind =
+                windMesh && windMesh->HasVegetationWindWeights(item.submeshIndex);
+            if (!skinned && !vegetationWind &&
                 MatricesEqual(object.worldMatrix, object.previousWorldMatrix))
             {
                 // CameraVelocity owns camera-only motion for static rigid
@@ -347,6 +419,7 @@ namespace RVX
             record.masked = masked;
             record.skinned = skinned;
             record.requiresUV1 = item.packet.pipelineKey.requiresUV1;
+            record.vegetationWind = vegetationWind;
             const DefaultLitDirectVertexInputMode inputMode = skinned
                 ? DefaultLitDirectVertexInputMode::Skinned
                 : DefaultLitDirectVertexInputMode::Rigid;
@@ -370,15 +443,26 @@ namespace RVX
             {
                 MaterialBindingOptions materialOptions;
                 materialOptions.allowNormalMap = false;
-                if (!data.materialSystem->CreateMaterialBindingSnapshot(
-                        item.material,
-                        nullptr,
-                        materialOptions,
-                        record.material) ||
-                    !record.material.IsDrawable())
+                const VelocityMaterialKey key{
+                    item.material, materialOptions.materialParameterTable,
+                    materialOptions.allowNormalMap, data.resourceRegistry->GetContentRevision()};
+                if (const auto found = materials.find(key); found != materials.end())
                 {
-                    ++stats.skippedMaterialBindingCount;
-                    return false;
+                    record.material = found->second;
+                }
+                else
+                {
+                    auto snapshot = std::make_shared<MaterialBindingSnapshot>();
+                    if (!data.materialSystem->CreateMaterialBindingSnapshot(
+                            item.material, nullptr, materialOptions, *snapshot) ||
+                        !snapshot->IsDrawable())
+                    {
+                        ++stats.skippedMaterialBindingCount;
+                        return false;
+                    }
+                    record.material = std::move(snapshot);
+                    if (CanShareVelocityMaterial(record.material->binding, key))
+                        materials.emplace(key, record.material);
                 }
             }
 
@@ -518,14 +602,17 @@ namespace RVX
                 }
             }
 
+            // The registry, material system and view cache belong to this
+            // synchronous preparation. No lookups survive the recording.
+            VelocityMaterials materials;
             data.draws.reserve(stats.drawItemCount);
             for (const RenderDrawItem& item : data.frameSnapshot->opaqueDrawItems)
             {
-                PrepareDrawRecord(data, item, false);
+                PrepareDrawRecord(data, item, false, materials);
             }
             for (const RenderDrawItem& item : data.frameSnapshot->maskedDrawItems)
             {
-                PrepareDrawRecord(data, item, true);
+                PrepareDrawRecord(data, item, true, materials);
             }
             if (data.draws.empty())
             {
@@ -672,7 +759,8 @@ namespace RVX
             {
                 if (draw.buffers.IsValid() && draw.buffers.positionBuffer &&
                     draw.buffers.indexBuffer &&
-                    (!draw.masked || (draw.buffers.uvBuffer && draw.material.IsDrawable())))
+                    (!draw.masked || (draw.buffers.uvBuffer && draw.material &&
+                                      draw.material->IsDrawable())))
                 {
                     ++drawableCount;
                 }
@@ -711,7 +799,8 @@ namespace RVX
             {
                 if (!draw.buffers.IsValid() || !draw.buffers.positionBuffer ||
                     !draw.buffers.indexBuffer ||
-                    (draw.masked && (!draw.buffers.uvBuffer || !draw.material.IsDrawable())))
+                    (draw.masked && (!draw.buffers.uvBuffer || !draw.material ||
+                                     !draw.material->IsDrawable())))
                 {
                     ++stats.skippedMissingResourceCount;
                     continue;
@@ -727,8 +816,8 @@ namespace RVX
                 if (draw.masked)
                 {
                     ctx.SetDescriptorSet(2,
-                                         draw.material.descriptorSet.Get(),
-                                         draw.material.binding.dynamicOffsets);
+                                         draw.material->descriptorSet.Get(),
+                                         draw.material->binding.dynamicOffsets);
                 }
                 ctx.SetVertexBuffer(0, draw.buffers.positionBuffer);
                 if (draw.masked)
@@ -755,6 +844,10 @@ namespace RVX
                 ++stats.drawCount;
                 if (draw.masked)
                     ++stats.maskedDrawCount;
+                // Counts submitted draws referencing weighted vertices. Pixel
+                // coverage and instantaneous displacement are not inferred.
+                if (draw.vegetationWind)
+                    ++stats.vegetationVelocityDraws;
                 if (draw.skinned)
                 {
                     const uint64 deformationHash =

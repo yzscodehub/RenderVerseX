@@ -311,7 +311,18 @@ void Engine::TickFixed(float32 deltaTime, float64 absoluteTimeSeconds)
     TickFrame(deltaTime, absoluteTimeSeconds);
 }
 
-void Engine::TickFrame(float32 deltaTime, float64 absoluteTimeSeconds)
+void Engine::TickFixed(float32 deltaTime, float64 absoluteTimeSeconds, IFramePublicationGate& gate)
+{
+    if (!m_initialized || !IsValidFrameTime(deltaTime, absoluteTimeSeconds))
+    {
+        return;
+    }
+
+    TickFrame(deltaTime, absoluteTimeSeconds, &gate);
+}
+
+void Engine::TickFrame(float32 deltaTime, float64 absoluteTimeSeconds,
+                       IFramePublicationGate* gate)
 {
     RVX_ASSERT(IsValidFrameTime(deltaTime, absoluteTimeSeconds));
 
@@ -322,7 +333,8 @@ void Engine::TickFrame(float32 deltaTime, float64 absoluteTimeSeconds)
                       absoluteTimeSeconds,
                       m_effectSimulationTick,
                       m_effectSimulationSeconds,
-                      m_effectDeterministicSeed);
+                      m_effectDeterministicSeed,
+                      gate);
     FinalizeDestroyRequestedWorlds(deltaTime);
 
     if (auto* window = GetSubsystem<WindowSubsystem>(); window != nullptr && window->ShouldClose())
@@ -387,6 +399,32 @@ void Engine::Shutdown()
     // drain intentionally retains all state so a later owner-thread Tick or
     // Shutdown retry can publish the exact active frozen snapshot again.
     ShutdownWorlds();
+    if (!m_worlds.empty() && m_ecsRenderComposition)
+    {
+        if (const auto* render = GetSubsystem<RenderSubsystem>())
+        {
+            const auto diagnostics = render->GetDiagnosticsSnapshot();
+            const bool presentationWasRejected =
+                diagnostics.lastUnpresentedFrameSequence >
+                diagnostics.lastPresentedFrameSequence;
+            // A failed diagnostic graph may never reach submission. Only the
+            // normal StopRender and confirmed backend drain below can then
+            // retire pending ECS proofs. No Present is synthesized.
+            const bool diagnosticGraphRejected =
+                m_config.renderRuntime.graphicsOnlyForPassDiagnostics &&
+                diagnostics.HasUnsubmittedGraphFailure();
+            if (presentationWasRejected || diagnosticGraphRejected ||
+                m_ecsRenderComposition->IsPresentationSurfaceUnavailable())
+            {
+                if (m_ecsRenderComposition->TryDrainUnavailablePresentation())
+                {
+                    ShutdownWorlds();
+                }
+                shutdown.render =
+                    m_ecsRenderComposition->GetStats().lastShutdownResult;
+            }
+        }
+    }
     shutdown.worldCountAfterShutdown = m_worlds.size();
     shutdown.activeWorldCleared = m_activeWorld == nullptr;
     if (!m_worlds.empty())
@@ -463,6 +501,10 @@ World* Engine::CreateWorld(const std::string& name)
 {
     WorldConfig config;
     config.name = name;
+    if (const World* existing = GetWorld(name))
+    {
+        config.features = existing->GetConfig().features;
+    }
     return CreateWorld(config);
 }
 
@@ -490,19 +532,21 @@ World* Engine::CreateWorld(const WorldConfig& config)
             config.name);
         return nullptr;
     }
-    if (m_ecsAnimationAssetService == nullptr || m_resourceAnimationEvaluator == nullptr ||
-        m_ecsAnimationAssetService->IsShutdown() || m_resourceAnimationEvaluator->IsShutdown())
+    if (config.features.animation &&
+        (m_ecsAnimationAssetService == nullptr || m_resourceAnimationEvaluator == nullptr ||
+         m_ecsAnimationAssetService->IsShutdown() || m_resourceAnimationEvaluator->IsShutdown()))
     {
         RVX_CORE_ERROR(
             "Cannot create World '{}' without active Engine-owned animation services",
             config.name);
         return nullptr;
     }
-    if (m_particleEcsGateway == nullptr || m_waterEcsGateway == nullptr ||
-        m_terrainEcsGateway == nullptr)
+    if ((config.features.particles && m_particleEcsGateway == nullptr) ||
+        (config.features.water && m_waterEcsGateway == nullptr) ||
+        (config.features.terrain && m_terrainEcsGateway == nullptr))
     {
         RVX_CORE_ERROR(
-            "Cannot create World '{}' without all Engine-owned ECS feature runtime gateways",
+            "Cannot create World '{}' without its requested ECS feature runtime gateways",
             config.name);
         return nullptr;
     }
@@ -513,6 +557,11 @@ World* Engine::CreateWorld(const WorldConfig& config)
         if (existing->second.destroyRequested)
         {
             RVX_CORE_WARN("World '{}' is draining and cannot be recreated yet", config.name);
+            return nullptr;
+        }
+        if (existing->second.world->GetConfig().features != config.features)
+        {
+            RVX_CORE_ERROR("World '{}' already exists with different runtime features", config.name);
             return nullptr;
         }
         return existing->second.world.get();
@@ -528,11 +577,16 @@ World* Engine::CreateWorld(const WorldConfig& config)
 
         WorldEcsRuntimeCompositionOptions options;
         options.physicsConfig = config.physics;
-        options.animationAssetService = m_ecsAnimationAssetService;
-        options.resourceAnimationEvaluator = m_resourceAnimationEvaluator;
-        options.particleGateway = m_particleEcsGateway.get();
-        options.waterGateway = m_waterEcsGateway.get();
-        options.terrainGateway = m_terrainEcsGateway.get();
+        options.enablePhysics = config.features.physics;
+        options.enableAnimation = config.features.animation;
+        if (options.enableAnimation)
+        {
+            options.animationAssetService = m_ecsAnimationAssetService;
+            options.resourceAnimationEvaluator = m_resourceAnimationEvaluator;
+        }
+        options.particleGateway = config.features.particles ? m_particleEcsGateway.get() : nullptr;
+        options.waterGateway = config.features.water ? m_waterEcsGateway.get() : nullptr;
+        options.terrainGateway = config.features.terrain ? m_terrainEcsGateway.get() : nullptr;
         Resource::ResourceSubsystem* resources = GetSubsystem<Resource::ResourceSubsystem>();
         entry.ecsRuntime = std::make_unique<WorldEcsRuntimeComposition>(
             entry.world->GetSceneEcsRuntime(),
@@ -1026,7 +1080,8 @@ void Engine::RenderAfterWorlds(float32 deltaTime,
                                float64 absoluteTimeSeconds,
                                uint64 simulationTick,
                                float64 simulationSeconds,
-                               uint32 deterministicSeed)
+                               uint32 deterministicSeed,
+                               IFramePublicationGate* gate)
 {
     if (m_ecsRenderComposition == nullptr)
     {
@@ -1053,7 +1108,8 @@ void Engine::RenderAfterWorlds(float32 deltaTime,
         absoluteTimeSeconds,
         simulationTick,
         simulationSeconds,
-        deterministicSeed));
+        deterministicSeed,
+        gate));
 }
 
 bool Engine::SetRenderFrameSettings(const RenderFrameSettings& settings) noexcept

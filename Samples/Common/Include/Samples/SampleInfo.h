@@ -13,6 +13,9 @@
 
 namespace RVX
 {
+    inline constexpr uint32 RVX_SAMPLE_DEFAULT_WIDTH = 2560;
+    inline constexpr uint32 RVX_SAMPLE_DEFAULT_HEIGHT = 1440;
+
     /** @brief Product-facing domain used to organize sample scenarios. */
     enum class SampleDomain : uint8
     {
@@ -53,6 +56,26 @@ namespace RVX
         High,
         Ultra
     };
+
+    /** @brief Scene presentation policy, independent of the renderer quality tier. */
+    enum class SampleShowcaseProfile : uint8
+    {
+        Legacy = 0,
+        Realtime,
+        Cinematic
+    };
+
+    [[nodiscard]] inline constexpr const char* GetSampleShowcaseProfileName(
+        SampleShowcaseProfile profile) noexcept
+    {
+        switch (profile)
+        {
+            case SampleShowcaseProfile::Realtime: return "realtime";
+            case SampleShowcaseProfile::Cinematic: return "cinematic";
+            case SampleShowcaseProfile::Legacy: return "legacy";
+        }
+        return "invalid";
+    }
 
     /** @brief Return the stable manifest spelling for a sample domain. */
     inline constexpr const char* GetSampleDomainName(
@@ -326,5 +349,7 @@ namespace RVX
         bool deterministicQualification = false;
         /** Cooked-only primary effect asset used by an effect-focused VFX scenario. */
         std::string defaultEffectAssetId;
+        /** Per-object deformation data is required in all raster consumers. */
+        bool requiresPerObjectBindings = false;
     };
 } // namespace RVX

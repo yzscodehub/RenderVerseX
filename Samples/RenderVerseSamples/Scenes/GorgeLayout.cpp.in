@@ -1,0 +1,22 @@
+#include "Scenes/GorgeLayout.h"
+
+#include <array>
+
+namespace RVX::Gorge
+{
+    const std::string_view RVX_GORGE_LAYOUT_SHA256 = "@layout_sha256@";
+    const std::size_t RVX_GORGE_LAYOUT_BYTE_COUNT = @layout_size@;
+    static constexpr std::array<Vec4, @count@> RVX_GORGE_POINTS{{
+@rows@    }};
+    const std::span<const Vec4> RVX_GORGE_PROFILE{RVX_GORGE_POINTS};
+    static constexpr std::array<Vec3, @path_count@> RVX_GORGE_CAMERA_PATH{{
+@waypoints@    }};
+    const std::span<const Vec3> RVX_GORGE_WAYPOINTS{RVX_GORGE_CAMERA_PATH};
+    const Vec3 RVX_GORGE_SUN = @sunDirectionToLight@;
+    const Vec3 RVX_GORGE_SUN_COLOR = @sunColor@;
+    const float RVX_GORGE_SUN_INTENSITY = float(@sun_intensity@);
+    const Vec3 RVX_GORGE_WIND = @wind@;
+    const float RVX_GORGE_RIVER_SPEED = float(@river_speed@);
+    const Vec3 RVX_GORGE_RIVER_TINT = @riverTint@;
+    const float RVX_GORGE_WALK_SPEED = float(@walk_speed@);
+}

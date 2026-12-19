@@ -13,6 +13,7 @@
 #include "Render/Visibility/RenderVisibility.h"
 
 #include <array>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -157,6 +158,20 @@ namespace RVX
         [[nodiscard]] bool IsValid() const noexcept;
     };
 
+    /** Independent validated pass values shared across static frames and editable copies. */
+    class RenderDrawPlanPassWitness final
+    {
+    public:
+        [[nodiscard]] bool Matches(
+            const std::array<RenderPassDrawPlan, 4>& passes) const noexcept;
+
+    private:
+        friend class SceneDrawPreparation;
+        void CaptureIfAbsent(const std::array<RenderPassDrawPlan, 4>& passes);
+
+        std::shared_ptr<const std::array<RenderPassDrawPlan, 4>> m_passes;
+    };
+
     /** @brief Immutable per-frame/view draw intent consumed before policy selection. */
     struct RenderViewDrawPlan
     {
@@ -166,6 +181,7 @@ namespace RVX
         std::array<RenderPassDrawPlan, 4> passes{};
         uint64 semanticHash = 0;
         bool structurallyValid = false;
+        RenderDrawPlanPassWitness passWitness{};
 
         [[nodiscard]] const RenderPassDrawPlan* FindPass(
             RenderPassKind pass) const noexcept;

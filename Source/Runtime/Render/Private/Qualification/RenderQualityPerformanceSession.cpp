@@ -116,7 +116,8 @@ namespace
     [[nodiscard]] bool IsGraphicsTerminalCommandSpanValid(
         const RenderGpuFrameTimingSample& sample) noexcept
     {
-        if (sample.sourceFrameSequence == 0 || sample.completionValue == 0)
+        if (sample.sourceFrameSequence == 0 || sample.completionValue == 0 ||
+            sample.timestampValidBits == 0 || sample.timestampValidBits > 64)
         {
             return false;
         }
@@ -618,6 +619,8 @@ bool RenderQualityPerformanceSession::MarkFramePresented(
 bool RenderQualityPerformanceSession::RequiresFrameTelemetry(
     const RenderFrameIdentity& frameIdentity) const noexcept
 {
+    if (m_diagnostics.IsTerminal())
+        return false;
     const auto found = std::find_if(
         m_slots.begin(), m_slots.end(), [&frameIdentity](const Slot& slot)
         {
@@ -683,7 +686,14 @@ void RenderQualityPerformanceSession::AbortCurrentFrame(
     const char* diagnostic) noexcept
 {
     if (m_recordingSlot == nullptr)
+    {
+        // An accepted frame can fail in graph compilation before PrepareFrame
+        // reserves its slot. End the failed series without abandoning earlier
+        // completion-owned slots or arming future teardown frames.
+        if (RequiresExactGraphicsFrame())
+            RejectAdmission(failure, diagnostic);
         return;
+    }
     Slot* slot = m_recordingSlot;
     if (slot->timing)
     {
@@ -734,13 +744,33 @@ bool RenderQualityPerformanceSession::BindGraphicsTerminalCommandSpans(
         return true;
     if (m_diagnostics.state == RenderQualityPerformanceSessionState::Rejected)
         return false;
-    if (samples.count > samples.samples.size())
+    if (samples.count > samples.samples.size() ||
+        samples.failureCount > samples.failures.size() ||
+        samples.count + samples.failureCount > samples.samples.size())
     {
         return Reject(
             RenderQualityPerformanceFailure::QueryReadbackFailed,
             "RenderContext returned an invalid Graphics terminal timing batch size.");
     }
 
+    for (uint32 index = 0; index < samples.failureCount; ++index)
+    {
+        const auto& failure = samples.failures[index];
+        if (failure.sourceFrameSequence == 0 || failure.completionValue == 0)
+            return Reject(RenderQualityPerformanceFailure::QueryReadbackFailed,
+                          "Invalid source identity for a failed Graphics readback.");
+        for (const auto& slot : m_slots)
+        {
+            // An ordinary frame can complete while the exact session starts.
+            if (!slot.inUse || slot.frameIdentity.frameSequence != failure.sourceFrameSequence)
+                continue;
+            if (slot.graphicsCompletionValue != failure.completionValue)
+                return Reject(RenderQualityPerformanceFailure::ReceiptMismatch,
+                              "Failed Graphics readback has a foreign completion value.");
+            return Reject(RenderQualityPerformanceFailure::QueryReadbackFailed,
+                          "The sampled frame's Graphics timing readback failed after completion.");
+        }
+    }
     for (uint32 sampleIndex = 0; sampleIndex < samples.count; ++sampleIndex)
     {
         const RenderGpuFrameTimingSample& sample = samples.samples[sampleIndex];
@@ -920,7 +950,7 @@ void RenderQualityPerformanceSession::NotifyDeviceLost() noexcept
     for (Slot& slot : m_slots)
     {
         if (slot.inUse && slot.timing)
-            slot.timing->OnRenderGraphDeviceLost();
+            slot.timing->NotifyDeviceLost();
     }
     static_cast<void>(Reject(
         RenderQualityPerformanceFailure::DeviceLost,
@@ -1228,7 +1258,14 @@ bool RenderQualityPerformanceSession::CommitCompletedSample(
         const float64 expectedMilliseconds =
             (static_cast<float64>(timing.elapsedTimestampTicks) * 1000.0) /
             static_cast<float64>(timestampFrequency);
+        // The exact Graphics pass owner requires an unwrapped 64-bit clock.
+        // The terminal API can separately represent shorter, wrapping domains.
+        const bool outsideGraphicsSpan = graphicsTerminalCommandSpan.timestampValidBits == 64 &&
+            (timing.startTimestamp < graphicsTerminalCommandSpan.startTimestamp ||
+             timing.endTimestamp > graphicsTerminalCommandSpan.endTimestamp);
         if (timing.executionIndex != index || timing.passName.empty() ||
+            outsideGraphicsSpan || (index && timing.startTimestamp < timings[index - 1].endTimestamp) ||
+            !std::isfinite(timing.durationMilliseconds) ||
             timing.endTimestamp < timing.startTimestamp ||
             (timing.startTimestamp == 0 && timing.endTimestamp == 0) ||
             timing.elapsedTimestampTicks !=
@@ -1497,11 +1534,14 @@ bool RenderQualityPerformanceSessionTestAccess::CommitCompletedSample(
     uint64 timestampFrequency,
     std::span<const RenderGraphPassTimingSample> timings) noexcept
 {
+    // The synthetic helper models a 400-tick terminal interval around the
+    // caller's graph. Negative cases supply an explicit terminal span below.
+    const uint64 base = timings.empty() ? 1u : timings.front().startTimestamp;
     const RenderGpuFrameTimingSample graphicsTerminalCommandSpan{
         binding.frameIdentity.frameSequence,
         completionValue,
-        10'000 + completionValue * 10,
-        10'000 + completionValue * 10 + 400,
+        base,
+        base + 400,
         400,
         timestampFrequency,
         64,
@@ -1688,7 +1728,8 @@ void RenderQualityPerformanceSessionTestAccess::
     slot.telemetryBound = true;
 
     slot.timing->m_enabled = true;
-    slot.timing->m_samples = {{0, "Depth", 100, 200, 100, 0.1}};
+    const uint64 start = 10'000 + completionValue * 10;
+    slot.timing->m_samples = {{0, "Depth", start + 100, start + 200, 100, 0.1}};
     slot.timing->m_diagnostics.state = RenderGraphPassTimingState::Completed;
     slot.timing->m_diagnostics.failure = RenderGraphPassTimingFailure::None;
     slot.timing->m_diagnostics.expectedPassCount = 1;

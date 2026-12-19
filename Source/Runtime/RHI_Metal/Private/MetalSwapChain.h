@@ -27,7 +27,7 @@ namespace RVX
         RHITextureView* GetCurrentBackBufferView() override;
 
         void Resize(uint32 width, uint32 height) override;
-        void Present() override;
+        RHIPresentResult Present() override;
         [[nodiscard]] bool HasAcquiredPresentationImage() const noexcept override
         {
             return m_currentDrawable != nil;

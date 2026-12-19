@@ -1,8 +1,11 @@
+#include "Passes/DirectDrawPacketBatchInternal.h"
 #include "Render/Submission/RenderInstanceBatchPlan.h"
 #include "Render/Visibility/RenderVisibility.h"
+#include "Submission/RenderInstanceBatchPlanInternal.h"
 
 #include <algorithm>
 #include <tuple>
+#include <unordered_map>
 
 namespace RVX
 {
@@ -205,6 +208,95 @@ RenderInstanceBatchPlan BuildRenderInstanceBatchPlan(
     return plan;
 }
 
+RenderInstanceBatchPlan BuildOrderedDeferredInstanceBatchPlan(
+    const DirectDrawPacketBatch& directBatch, RenderInstancingMode mode)
+{
+    // Unlike the canonical full-view plan, this route must preserve the
+    // original depth-tie order. Form runs in the visible projection itself.
+    struct Run
+    {
+        RenderInstanceBatchKey key;
+        RenderInstanceBatchReason reason;
+        uint32 first;
+        uint32 count = 1;
+        bool selected = false;
+    };
+    RenderInstanceBatchPlan plan;
+    plan.pass = directBatch.pass;
+    plan.executedPacketCount = static_cast<uint32>(directBatch.packets.size());
+    plan.submittedInstanceCount = plan.executedPacketCount;
+    std::vector<Run> runs;
+    runs.reserve(directBatch.packets.size());
+    for (uint32 index = 0; index < plan.executedPacketCount; ++index)
+    {
+        const DirectDrawPacket& direct = directBatch.packets[index];
+        const auto key = MakeBatchKey(direct);
+        auto reason = GetEligibilityReason(direct);
+        if (mode != RenderInstancingMode::Auto)
+            reason = RenderInstanceBatchReason::ModeDisabled;
+        else if (directBatch.pass != RenderPassKind::Opaque || key.pass != RenderPassKind::Opaque ||
+                 !key.pipeline.materialPolicyValid ||
+                 key.pipeline.surfacePathEligibility != SurfacePathEligibility::DeferredOpaque)
+            reason = RenderInstanceBatchReason::UnsupportedPass;
+
+        if (reason == RenderInstanceBatchReason::None && !runs.empty() &&
+            runs.back().reason == RenderInstanceBatchReason::None && runs.back().key == key)
+            ++runs.back().count;
+        else
+            runs.push_back({key, reason, index});
+    }
+
+    // A resident stream owns one active segment per key. Choose the longest
+    // run for that segment, breaking ties in favor of the first occurrence.
+    // The map is never used to order draws.
+    std::unordered_map<RenderInstanceBatchKey, size_t, RenderDrawGroupKeyHasher> longest;
+    for (size_t i = 0; i < runs.size(); ++i)
+    {
+        Run& run = runs[i];
+        if (run.count < 2)
+            continue;
+        auto [it, inserted] = longest.try_emplace(run.key, i);
+        if (!inserted)
+        {
+            Run& earlier = runs[it->second];
+            if (earlier.count >= run.count)
+                continue;
+            earlier.selected = false;
+            it->second = i;
+        }
+        run.selected = true;
+    }
+
+    uint32 nextInstance = 0;
+    plan.batches.reserve(runs.size());
+    for (const Run& run : runs)
+    {
+        const uint32 drawSize = run.selected ? run.count : 1;
+        for (uint32 start = run.first; start < run.first + run.count; start += drawSize)
+        {
+            auto& batch = plan.batches.emplace_back();
+            batch.key = run.key;
+            batch.instanced = run.selected;
+            if (batch.instanced)
+            {
+                batch.firstInstance = nextInstance;
+                nextInstance += drawSize;
+                ++plan.instancedBatchCount;
+            }
+            else
+            {
+                batch.reason = run.reason == RenderInstanceBatchReason::None
+                    ? RenderInstanceBatchReason::Singleton : run.reason;
+            }
+            batch.members.reserve(drawSize);
+            for (uint32 index = start; index < start + drawSize; ++index)
+                batch.members.push_back({directBatch.packets[index].packetId, index});
+        }
+    }
+    plan.submittedDrawCount = static_cast<uint32>(plan.batches.size());
+    return plan;
+}
+
 SceneRenderInstanceBatchPlans BuildSceneRenderInstanceBatchPlans(
     const RenderFrameExecutionPlan& framePlan,
     const SceneMeshPassPreparation& preparation,
@@ -212,12 +304,8 @@ SceneRenderInstanceBatchPlans BuildSceneRenderInstanceBatchPlans(
     RenderInstancingMode mode)
 {
     SceneRenderInstanceBatchPlans plans;
-    const DirectDrawPacketBatchBuildResult depth = BuildDirectDrawPacketBatch(
-        framePlan, RenderPassKind::Depth, preparation.depth, &visibility);
-    const DirectDrawPacketBatchBuildResult opaque = BuildDirectDrawPacketBatch(
-        framePlan, RenderPassKind::Opaque, preparation.opaque, &visibility);
-    const DirectDrawPacketBatchBuildResult shadow = BuildDirectDrawPacketBatch(
-        framePlan, RenderPassKind::Shadow, preparation.shadow, nullptr);
+    const auto [depth, opaque, shadow] =
+        BuildSceneDirectDrawPacketBatches(framePlan, preparation, visibility);
     if (depth.succeeded)
     {
         plans.depth = BuildRenderInstanceBatchPlan(depth.batch, mode);

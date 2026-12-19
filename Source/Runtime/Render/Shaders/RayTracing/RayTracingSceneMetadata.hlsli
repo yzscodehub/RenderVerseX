@@ -74,6 +74,14 @@ struct RayTracingInstanceMaterialMetadata
     RayTracingMaterialTextureSamplingMetadata MetallicRoughnessTextureSampling;
     RayTracingMaterialTextureSamplingMetadata NormalTextureSampling;
     RayTracingMaterialTextureSamplingMetadata EmissiveTextureSampling;
+    float4 SpecularColorAndFactor;
+    float4 ClearcoatAndTransmission;
+    float4 VolumeParameters; // IOR, thickness, attenuation distance, reserved
+    float4 AttenuationColor;
+    uint SourceTextureFlags;
+    uint SourceMaterialValid;
+    uint ShadingModel;
+    uint NormalMapEncoding;
 };
 
 #endif // RVX_RAY_TRACING_SCENE_METADATA_HLSLI

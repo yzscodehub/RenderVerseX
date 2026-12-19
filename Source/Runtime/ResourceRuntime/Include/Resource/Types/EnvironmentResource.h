@@ -27,6 +27,7 @@ namespace RVX::Resource
         uint32 prefilteredMipLevels = 0;
         uint32 brdfLUTResolution = 0;
         float32 intensity = 1.0f;
+        TextureHandle localIrradiance;
 
         /** @brief Validate immutable dependency identity without requiring residency. */
         [[nodiscard]] bool IsStructurallyValid() const noexcept;

@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
 #include <memory>
 #include <string>
 
@@ -14,8 +13,6 @@ namespace RVX
 {
 namespace
 {
-    constexpr uint64 RVX_TRANSMISSION_DEPTH_CONSTANT_ALIGNMENT = 256;
-
     struct TransmissionDepthPyramidGPUConstants
     {
         float sourceIsFullResolution = 0.0f;
@@ -44,12 +41,6 @@ namespace
         std::shared_ptr<TransmissionDepthPyramidBuildReceipt> receipt{};
     };
 
-    [[nodiscard]] uint64 AlignConstantBufferSize(uint64 size) noexcept
-    {
-        return (size + RVX_TRANSMISSION_DEPTH_CONSTANT_ALIGNMENT - 1u) &
-            ~(RVX_TRANSMISSION_DEPTH_CONSTANT_ALIGNMENT - 1u);
-    }
-
     [[nodiscard]] RenderOutputExtent CalculateMipExtent(
         RenderOutputExtent baseExtent,
         uint32 mipIndex) noexcept
@@ -61,38 +52,6 @@ namespace
             extent.height = std::max(1u, extent.height / 2u);
         }
         return extent;
-    }
-
-    [[nodiscard]] RHIBufferRef CreateConstants(
-        IRHIDevice& device,
-        bool sourceIsFullResolution,
-        bool reverseZ,
-        bool sourceCanonical)
-    {
-        RHIBufferDesc description;
-        description.size = AlignConstantBufferSize(
-            sizeof(TransmissionDepthPyramidGPUConstants));
-        description.usage = RHIBufferUsage::Constant;
-        description.memoryType = RHIMemoryType::Upload;
-        description.debugName = "TransmissionDepthPyramidConstants";
-        RHIBufferRef constants = device.CreateBuffer(description);
-        if (!constants)
-        {
-            return {};
-        }
-
-        void* const mapped = constants->Map();
-        if (mapped == nullptr)
-        {
-            return {};
-        }
-        const TransmissionDepthPyramidGPUConstants values{
-            sourceIsFullResolution ? 1.0f : 0.0f,
-            reverseZ ? 1.0f : 0.0f,
-            sourceCanonical ? 1.0f : 0.0f};
-        std::memcpy(mapped, &values, sizeof(values));
-        constants->Unmap();
-        return constants;
     }
 
     [[nodiscard]] bool IsFullFrameDepthSnapshot(
@@ -328,11 +287,12 @@ bool BuildTransmissionDepthPyramid(
                         return;
                     }
 
-                    RHIBufferRef constants = CreateConstants(
-                        *data.device,
-                        data.sourceIsFullResolution,
-                        data.reverseZ,
-                        data.sourceCanonical);
+                    const TransmissionDepthPyramidGPUConstants values{
+                        data.sourceIsFullResolution ? 1.0f : 0.0f,
+                        data.reverseZ ? 1.0f : 0.0f,
+                        data.sourceCanonical ? 1.0f : 0.0f};
+                    const RGConstantRange constants = graphContext.UploadConstants(
+                        *data.device, &values, sizeof(values), "TransmissionDepthPyramidConstants");
                     if (!constants)
                     {
                         markFailed(
@@ -345,19 +305,13 @@ bool BuildTransmissionDepthPyramid(
                     descriptorDesc.debugName =
                         "TransmissionDepthPyramidDescriptorSet";
                     descriptorDesc.BindBuffer(
-                        0,
-                        constants.Get(),
-                        0,
-                        AlignConstantBufferSize(
-                            sizeof(TransmissionDepthPyramidGPUConstants)));
+                        0, constants.buffer, constants.offset, constants.size);
                     descriptorDesc.BindTexture(1, sourceView);
                     descriptorDesc.BindSampler(2, data.sampler.Get());
                     RHIDescriptorSetRef descriptorSet =
                         data.device->CreateDescriptorSet(descriptorDesc);
                     if (!descriptorSet ||
                         !descriptorSet->IsReadyForBinding(data.setLayout.Get()) ||
-                        !graphContext.RetainSubmissionResource(
-                            Ref<RefCounted>(constants)) ||
                         !graphContext.RetainSubmissionResource(
                             Ref<RefCounted>(descriptorSet)) ||
                         !graphContext.RetainSubmissionResource(

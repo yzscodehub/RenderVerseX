@@ -32,6 +32,9 @@ cbuffer SSRConstants : register(b0, space0)
 
 Texture2D<float4> SceneColor : register(t1, space0);
 Texture2D<float> StageSource : register(t2, space0);
+// Dedicated reflection guide, NOT the canonical GBuffer normal/roughness:
+// xy = selected lobe oct normal, z = perceptual roughness, w = lobe 0/1/2.
+// Keep the descriptor name/binding stable while changing its typed producer.
 Texture2D<float4> NormalRoughness : register(t3, space0);
 Texture2D<float> HiZPyramid : register(t4, space0);
 Texture2D<float4> RawReflection : register(t5, space0);
@@ -90,6 +93,13 @@ bool RVX_IsFiniteNonZeroRadiance(float3 radiance)
 {
     return all(isfinite(radiance)) &&
         max(radiance.x, max(radiance.y, radiance.z)) > RVX_SSR_EPSILON;
+}
+
+bool RVX_IsValidReflectionGuide(float4 guide)
+{
+    return all(isfinite(guide)) && all(guide.xy >= 0.0) &&
+        all(guide.xy <= 1.0) && guide.z >= 0.0 && guide.z <= 1.0 &&
+        (guide.w == 1.0 || guide.w == 2.0);
 }
 
 float2 RVX_OctWrap(float2 value)
@@ -256,6 +266,23 @@ float RVX_SolveBoundaryTravel(float4 clipOrigin,
     return (targetNDC * clipOrigin.w - originComponent) / denominator;
 }
 
+float RVX_ConfirmedSSRHitConfidence(float2 hitUV, float hitDistance, float roughness)
+{
+    // Called only after geometric intersection/refinement succeeds. Distance
+    // is an admission limit, not attenuation of a confirmed radiance sample.
+    // Keep the roughness coverage heuristic until the single-ray estimator
+    // is replaced by a rough-specular integral; the small receiver-space
+    // filter below is not a GGX cone filter.
+    if (!all(isfinite(hitUV)) || !isfinite(hitDistance) || !isfinite(roughness) ||
+        any(hitUV < 0.0) || any(hitUV > 1.0) || hitDistance < 0.0 ||
+        hitDistance > TraceParameters.x || roughness < 0.0 ||
+        roughness >= TraceParameters.z)
+        return 0.0;
+    const float roughnessCoverage = saturate(1.0 - roughness /
+        max(TraceParameters.z, RVX_SSR_EPSILON));
+    return RVX_EdgeConfidence(hitUV) * roughnessCoverage;
+}
+
 SSRTraceOutput PSTrace(FullscreenInput input)
 {
     SSRTraceOutput output;
@@ -284,16 +311,19 @@ SSRTraceOutput PSTrace(FullscreenInput input)
     output.radiance.a = receiverViewDepth;
 
     const float4 normalSample = NormalRoughness.Load(int3(sourcePixel, 0));
-    const float roughness = (TraceControl.w & RVX_SSR_FLAG_NORMAL_SOURCE) != 0u
-        ? saturate(normalSample.z)
-        : 0.2;
+    if ((TraceControl.w & RVX_SSR_FLAG_NORMAL_SOURCE) == 0u ||
+        !RVX_IsValidReflectionGuide(normalSample))
+    {
+        return output;
+    }
+    const float roughness = saturate(normalSample.z);
     if (roughness >= TraceParameters.z)
     {
         return output;
     }
 
     const float3 world = RVX_ReconstructWorld(uv, deviceDepth);
-    const float3 normal = RVX_ReconstructNormal(uv);
+    const float3 normal = RVX_DecodeOctNormal(normalSample.xy);
     const float3 incident = RVX_SafeNormalize(
         world - CameraPosition.xyz, CameraForward.xyz);
     const float3 rayDirection = RVX_SafeNormalize(
@@ -526,12 +556,7 @@ SSRTraceOutput PSTrace(FullscreenInput input)
         return output;
     }
 
-    const float edge = RVX_EdgeConfidence(hitUV);
-    const float distanceConfidence =
-        saturate(1.0 - hitDistance / max(TraceParameters.x, RVX_SSR_EPSILON));
-    const float roughnessConfidence =
-        saturate(1.0 - roughness / max(TraceParameters.z, RVX_SSR_EPSILON));
-    const float confidence = edge * distanceConfidence * roughnessConfidence;
+    const float confidence = RVX_ConfirmedSSRHitConfidence(hitUV, hitDistance, roughness);
     output.radiance.rgb = max(
         SceneColor.SampleLevel(LinearClampSampler, hitUV, 0.0).rgb, 0.0);
     output.confidence = confidence;
@@ -634,12 +659,27 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
                                   float2 uv,
                                   float3 receiverWorld,
                                   float3 receiverNormal,
+                                  float4 receiverGuide,
                                   out float3 radiance,
                                   out float confidence)
 {
     radiance = 0.0;
     confidence = 0.0;
-    if ((TraceControl.w & RVX_SSR_FLAG_HALF_RESOLUTION_TRACE) == 0u)
+    const bool halfResolution =
+        (TraceControl.w & RVX_SSR_FLAG_HALF_RESOLUTION_TRACE) != 0u;
+    if ((TraceControl.w & RVX_SSR_FLAG_SCREEN_SPACE_REQUESTED) == 0u)
+        return;
+    // Respect trace eligibility at the receiver as well: an excluded lobe
+    // must not acquire a neighbor's hit, or pay for a fruitless filter kernel.
+    if (!RVX_IsValidReflectionGuide(receiverGuide) || receiverGuide.z >= TraceParameters.z)
+    {
+        return;
+    }
+    // Receiver-space denoising of the single-ray estimator, not a GGX cone
+    // integral. Smooth lobes retain the exact full-res / bilinear half-res
+    // paths. Rough lobes get a bounded edge-aware kernel in trace texels.
+    const bool filterRoughLobe = receiverGuide.z > 0.1;
+    if (!halfResolution && !filterRoughLobe)
     {
         confidence = saturate(
             ReflectionConfidence.Load(int3(pixel, 0)));
@@ -655,6 +695,11 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
     const int2 traceBase = int2(traceBaseFloat);
     const float2 traceFraction = saturate(tracePosition - traceBaseFloat);
     const float receiverViewDepth = RVX_ViewDepth(receiverWorld);
+    const float traceScale = float(traceExtent.y) / float(renderExtent.y);
+    const float filterSigma = clamp(
+        receiverGuide.z * receiverGuide.z * 12.0 * traceScale, 0.5, 1.5);
+    const int filterRadius = int(ceil(2.0 * filterSigma));
+    const int2 filterCenter = int2(floor(tracePosition + 0.5));
     // Trace alpha is fp16 linear depth. Keep the edge threshold above both
     // its maximum 100 m quantization and the authored intersection thickness.
     const float depthTolerance = max(
@@ -663,20 +708,27 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
     float guideWeightSum = 0.0;
     float hitWeightSum = 0.0;
     float3 weightedRadiance = 0.0;
-    [unroll]
-    for (uint offsetY = 0u; offsetY < 2u; ++offsetY)
+    // Clip the footprint once. Keep the original row-major order and
+    // relative offsets so bilinear weights and rough-lobe sums are unchanged.
+    const int2 origin = filterRoughLobe ? filterCenter : traceBase;
+    const int firstOffset = filterRoughLobe ? -filterRadius : 0;
+    const int lastOffset = filterRoughLobe ? filterRadius : 1;
+    const int2 begin = max(int2(firstOffset, firstOffset), -origin);
+    const int2 end = min(int2(lastOffset, lastOffset), int2(traceExtent) - 1 - origin);
+    [loop]
+    for (int offsetY = begin.y; offsetY <= end.y; ++offsetY)
     {
-        [unroll]
-        for (uint offsetX = 0u; offsetX < 2u; ++offsetX)
+        [loop]
+        for (int offsetX = begin.x; offsetX <= end.x; ++offsetX)
         {
-            const int2 candidateSigned = clamp(
-                traceBase + int2(offsetX, offsetY),
-                int2(0, 0), int2(traceExtent) - int2(1, 1));
+            const int2 candidateSigned = origin + int2(offsetX, offsetY);
             const uint2 candidate = uint2(candidateSigned);
-            const float spatialWeight =
-                (offsetX == 0u ? 1.0 - traceFraction.x
+            const float2 filterOffset = float2(candidateSigned) - tracePosition;
+            const float spatialWeight = filterRoughLobe
+                ? exp(-0.5 * dot(filterOffset, filterOffset) / (filterSigma * filterSigma))
+                : (offsetX == 0 ? 1.0 - traceFraction.x
                                : traceFraction.x) *
-                (offsetY == 0u ? 1.0 - traceFraction.y
+                  (offsetY == 0 ? 1.0 - traceFraction.y
                                : traceFraction.y);
             const float4 raw = RawReflection.Load(int3(candidate, 0));
             const float candidateConfidence = saturate(
@@ -685,11 +737,11 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
                 RVX_TexelCenterUV(candidate, traceExtent);
             const uint2 candidateFullPixel =
                 RVX_TexelFromUV(candidateUV, renderExtent);
+            const float4 candidateGuide =
+                NormalRoughness.Load(int3(candidateFullPixel, 0));
             const float3 candidateNormal =
                 (TraceControl.w & RVX_SSR_FLAG_NORMAL_SOURCE) != 0u
-                    ? RVX_DecodeOctNormal(
-                          NormalRoughness.Load(
-                              int3(candidateFullPixel, 0)).xy)
+                    ? RVX_DecodeOctNormal(candidateGuide.xy)
                     : RVX_ReconstructNormal(candidateUV);
             const float depthDelta = abs(raw.a - receiverViewDepth);
             float depthWeight = saturate(
@@ -701,9 +753,13 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
             normalWeight *= normalWeight;
             const bool guideFinite = all(isfinite(raw)) && raw.a > 0.0 &&
                 isfinite(candidateConfidence) &&
-                all(isfinite(candidateNormal));
+                all(isfinite(candidateNormal)) &&
+                RVX_IsValidReflectionGuide(candidateGuide) &&
+                candidateGuide.w == receiverGuide.w;
+            const float roughnessWeight = saturate(
+                1.0 - abs(candidateGuide.z - receiverGuide.z) * 8.0);
             const float guideWeight = guideFinite
-                ? spatialWeight * depthWeight * normalWeight : 0.0;
+                ? spatialWeight * depthWeight * normalWeight * roughnessWeight : 0.0;
             const float hitWeight = guideWeight * candidateConfidence;
             guideWeightSum += guideWeight;
             hitWeightSum += hitWeight;
@@ -756,8 +812,17 @@ SSRResolveOutput PSResolve(FullscreenInput input)
     const float3 baseIndirectSpecular = max(rawBaseIndirectSpecular, 0.0);
     const bool qualificationRadianceRoute =
         (TraceControl.w & RVX_SSR_FLAG_QUALIFICATION_RADIANCE_ROUTE) != 0u;
-    const float3 specularResponse = max(
-        SpecularResponse.Load(int3(pixel, 0)).rgb, 0.0);
+    const float3 rawSpecularResponse = SpecularResponse.Load(int3(pixel, 0)).rgb;
+    const float3 specularResponse = max(rawSpecularResponse, 0.0);
+    const float4 reflectionGuide = NormalRoughness.Load(int3(pixel, 0));
+    if (!all(isfinite(rawBaseIndirectSpecular)) ||
+        !all(isfinite(rawSpecularResponse)) ||
+        !all(isfinite(reflectionGuide)))
+    {
+        output.sceneColor = scene;
+        output.route = 0.125;
+        return output;
+    }
     const float maximumBase = max(
         baseIndirectSpecular.x,
         max(baseIndirectSpecular.y, baseIndirectSpecular.z));
@@ -770,20 +835,25 @@ SSRResolveOutput PSResolve(FullscreenInput input)
         // A zero-response material is not a reflection receiver. An existing
         // nonzero baseline paired with zero response is instead a broken
         // producer contract and deliberately maps to an invalid class.
-        output.route = maximumBase <= RVX_SSR_EPSILON
+        output.route = maximumBase <= RVX_SSR_EPSILON && reflectionGuide.w == 0.0
             ? 0.06666667
             : 0.125;
         return output;
     }
+    if ((TraceControl.w & RVX_SSR_FLAG_NORMAL_SOURCE) == 0u ||
+        !RVX_IsValidReflectionGuide(reflectionGuide))
+    {
+        output.sceneColor = scene;
+        output.route = 0.125;
+        return output;
+    }
 
     const float3 world = RVX_ReconstructWorld(uv, depth);
-    const float3 normal = RVX_ReconstructNormal(uv);
+    const float3 normal = RVX_DecodeOctNormal(reflectionGuide.xy);
     const float3 viewDirection = RVX_SafeNormalize(
         CameraPosition.xyz - world, -CameraForward.xyz);
     const float3 reflectionDirection = reflect(-viewDirection, normal);
-    const float roughness = (TraceControl.w & RVX_SSR_FLAG_NORMAL_SOURCE) != 0u
-        ? saturate(NormalRoughness.Load(int3(pixel, 0)).z)
-        : 0.2;
+    const float roughness = saturate(reflectionGuide.z);
     const float lod = roughness * max(ProbeControl.w - 1.0, 0.0);
     int highestInfluencingPriority = -2147483647;
     [unroll]
@@ -828,13 +898,13 @@ SSRResolveOutput PSResolve(FullscreenInput input)
         // volume, within the highest-priority overlapping group.
         const float localWeight = influence;
         probeWeightSum += localWeight;
-        const float3 probeDirection = RVX_LocalProbeDirection(
-            world, reflectionDirection, probeIndex);
         // A zero influence has no physical contribution and cannot affect the
         // qualification route. Avoid sampling it too: multiplying a malformed
         // sample by zero can still propagate NaN on some shader backends.
         if (localWeight > RVX_SSR_EPSILON)
         {
+            const float3 probeDirection = RVX_LocalProbeDirection(
+                world, reflectionDirection, probeIndex);
             const float3 rawLocalProbeRadiance =
                 LocalProbes[probeIndex].SampleLevel(
                     LinearClampSampler, probeDirection, lod).rgb;
@@ -866,11 +936,12 @@ SSRResolveOutput PSResolve(FullscreenInput input)
     float3 screenSpaceRadiance = 0.0;
     float confidence = 0.0;
     RVX_ResolveScreenSpaceSample(
-        pixel, uv, world, normal, screenSpaceRadiance, confidence);
+        pixel, uv, world, normal, reflectionGuide, screenSpaceRadiance, confidence);
     // Screen-space source radiance was sampled from the producer's already
     // pre-exposed HDR scene, so it receives only the destination material
     // response. Local cubemap radiance above receives both response and the
-    // producer pre-exposure. The existing exact baseline is subtracted once.
+    // producer pre-exposure. Only the selected lobe's exact baseline is
+    // subtracted once; the unselected layer's IBL remains in scene unchanged.
     const float3 ssr = screenSpaceRadiance * specularResponse;
     const float3 routed = lerp(probeSpecular, ssr, confidence);
     const float3 resolved = max(

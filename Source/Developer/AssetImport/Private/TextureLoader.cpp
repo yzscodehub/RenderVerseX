@@ -4,6 +4,7 @@
 
 #include <stb_image.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -246,6 +247,119 @@ namespace RVX::Resource
             return mipChain;
         }
 
+        using PremultipliedPixel = std::array<float, 4>;
+        using AlphaHistogram = std::array<size_t, 256>;
+
+        std::vector<PremultipliedPixel> FilterCoverageMip(
+            const std::vector<uint8_t>& decoded,
+            const std::vector<PremultipliedPixel>& previous,
+            uint32 previousWidth,
+            uint32 previousHeight,
+            uint32 width,
+            uint32 height)
+        {
+            static const auto colorDecode = []
+            {
+                std::array<float, 256> table{};
+                for (size_t i = 0; i < table.size(); ++i)
+                {
+                    table[i] = SRGBToLinear(static_cast<uint8_t>(i));
+                }
+                return table;
+            }();
+            std::vector<PremultipliedPixel> next(static_cast<size_t>(width) * height);
+            const double area = static_cast<double>(previousWidth) * previousHeight;
+            for (uint32 y = 0; y < height; ++y)
+            {
+                const uint64 top = static_cast<uint64>(y) * previousHeight;
+                const uint64 bottom = top + previousHeight;
+                for (uint32 x = 0; x < width; ++x)
+                {
+                    const uint64 left = static_cast<uint64>(x) * previousWidth;
+                    const uint64 right = left + previousWidth;
+                    PremultipliedPixel sum{};
+                    // Exact rectangular overlap in rational source texel units.
+                    // This includes the last row/column for odd-sized sources.
+                    for (uint64 sy = top / height; sy <= (bottom - 1) / height; ++sy)
+                    {
+                        const uint64 wy = std::min(bottom, (sy + 1) * height) -
+                                          std::max(top, sy * height);
+                        for (uint64 sx = left / width; sx <= (right - 1) / width; ++sx)
+                        {
+                            const uint64 wx = std::min(right, (sx + 1) * width) -
+                                              std::max(left, sx * width);
+                            const float weight = static_cast<float>(
+                                static_cast<double>(wx) * static_cast<double>(wy) / area);
+                            const size_t source = static_cast<size_t>(sy) * previousWidth +
+                                                  static_cast<size_t>(sx);
+                            PremultipliedPixel value{};
+                            if (previous.empty())
+                            {
+                                const uint8* rgba = decoded.data() + source * 4;
+                                const float alpha = static_cast<float>(rgba[3]) / 255.0f;
+                                value = {colorDecode[rgba[0]] * alpha, colorDecode[rgba[1]] * alpha,
+                                         colorDecode[rgba[2]] * alpha, alpha};
+                            }
+                            else
+                            {
+                                value = previous[source];
+                            }
+                            for (size_t channel = 0; channel < value.size(); ++channel)
+                            {
+                                sum[channel] += value[channel] * weight;
+                            }
+                        }
+                    }
+                    next[static_cast<size_t>(y) * width + x] = sum;
+                }
+            }
+            return next;
+        }
+
+        double FindCoverageScale(const AlphaHistogram& histogram,
+                                 uint32 firstPassingAlpha,
+                                 double targetCount)
+        {
+            if (firstPassingAlpha == 0 || firstPassingAlpha >= histogram.size())
+            {
+                return 1.0;
+            }
+            size_t currentCount = 0;
+            for (size_t i = firstPassingAlpha; i < histogram.size(); ++i)
+            {
+                currentCount += histogram[i];
+            }
+            double bestScale = 1.0;
+            double bestError = std::abs(static_cast<double>(currentCount) - targetCount);
+            size_t covered = 0;
+            const auto consider = [&](double scale)
+            {
+                const double error = std::abs(static_cast<double>(covered) - targetCount);
+                if (error < bestError ||
+                    (error == bestError && std::abs(scale - 1.0) < std::abs(bestScale - 1.0)))
+                {
+                    bestScale = scale;
+                    bestError = error;
+                }
+            };
+            for (size_t byte = histogram.size() - 1; byte > 0; --byte)
+            {
+                if (histogram[byte] == 0)
+                {
+                    continue;
+                }
+                // Rounding scaled alpha to UNORM8 changes the MASK decision
+                // at the half-byte below the first passing byte. Tied alpha
+                // groups cannot break apart under uniform scaling.
+                const double boundary = (static_cast<double>(firstPassingAlpha) - 0.5) /
+                                        static_cast<double>(byte);
+                consider(boundary * (1.0 - 1e-9));
+                covered += histogram[byte];
+                consider(boundary * (1.0 + 1e-9));
+            }
+            return bestScale;
+        }
+
         struct CancellableImageReader
         {
             const stbi_uc* data = nullptr;
@@ -470,6 +584,77 @@ namespace RVX::Resource
         }
 
         return texture;
+    }
+
+    bool TextureLoader::BakeAlphaCoverageMipChain(TextureResource& texture,
+                                                  float alphaCutoff,
+                                                  float baseColorAlpha,
+                                                  std::string& outError)
+    {
+        outError.clear();
+        TextureMetadata metadata = texture.GetMetadata();
+        const auto& decoded = texture.GetData();
+        if (!std::isfinite(alphaCutoff) || alphaCutoff < 0.0f || alphaCutoff > 1.0f ||
+            !std::isfinite(baseColorAlpha) || baseColorAlpha < 0.0f || baseColorAlpha > 1.0f ||
+            metadata.format != TextureFormat::RGBA8 || metadata.usage != TextureUsage::Color ||
+            !metadata.isSRGB || metadata.depth != 1 || metadata.arrayLayers != 1 ||
+            metadata.isCubemap || metadata.isArray || metadata.width == 0 || metadata.height == 0 ||
+            metadata.width > decoded.size() / 4 / metadata.height)
+        {
+            outError = "Alpha coverage mips require sRGB RGBA8 color data and valid MASK alpha inputs.";
+            return false;
+        }
+        const size_t baseCount = static_cast<size_t>(metadata.width) * metadata.height;
+        uint32 firstPassingAlpha = 0;
+        while (firstPassingAlpha < 256 &&
+               ByteToUnit(static_cast<uint8_t>(firstPassingAlpha)) * baseColorAlpha < alphaCutoff)
+        {
+            ++firstPassingAlpha;
+        }
+        size_t baseCovered = 0;
+        for (size_t pixel = 0; pixel < baseCount; ++pixel)
+        {
+            if (decoded[pixel * 4 + 3] >= firstPassingAlpha)
+            {
+                ++baseCovered;
+            }
+        }
+        const double coverage = static_cast<double>(baseCovered) / static_cast<double>(baseCount);
+        std::vector<uint8_t> chain;
+        chain.reserve(decoded.size());
+        chain.insert(chain.end(), decoded.data(), decoded.data() + baseCount * 4);
+        metadata.mipLevels = CalculateMipLevelCount(metadata.width, metadata.height);
+        std::vector<PremultipliedPixel> previous;
+        uint32 previousWidth = metadata.width;
+        uint32 previousHeight = metadata.height;
+        for (uint32 level = 1; level < metadata.mipLevels; ++level)
+        {
+            const uint32 width = std::max(1u, previousWidth / 2);
+            const uint32 height = std::max(1u, previousHeight / 2);
+            // Keep the unscaled premultiplied pixels for the next level. A
+            // coverage correction changes stored bytes only, never the filter.
+            previous = FilterCoverageMip(decoded, previous, previousWidth, previousHeight, width, height);
+            AlphaHistogram histogram{};
+            for (const auto& pixel : previous)
+            {
+                ++histogram[UnitToByte(pixel[3])];
+            }
+            const double scale = FindCoverageScale(histogram, firstPassingAlpha,
+                                                   coverage * static_cast<double>(previous.size()));
+            for (const auto& pixel : previous)
+            {
+                for (size_t channel = 0; channel < 3; ++channel)
+                {
+                    chain.push_back(pixel[3] > 0.0f ? LinearToSRGBByte(pixel[channel] / pixel[3]) : 0);
+                }
+                const double alpha = UnitToByte(pixel[3]) * scale;
+                chain.push_back(static_cast<uint8_t>(std::clamp(std::round(alpha), 0.0, 255.0)));
+            }
+            previousWidth = width;
+            previousHeight = height;
+        }
+        texture.SetData(std::move(chain), metadata);
+        return true;
     }
 
     TextureResource* TextureLoader::CreateStreamingPlaceholder(

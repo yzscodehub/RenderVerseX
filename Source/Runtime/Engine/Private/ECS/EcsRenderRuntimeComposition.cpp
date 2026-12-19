@@ -106,38 +106,23 @@ namespace
         EcsSceneRenderPublicationProgress
         ReadCompletedProgress() const noexcept override
         {
-            const RenderDiagnosticsSnapshot diagnostics =
-                m_render.GetDiagnosticsSnapshot();
-            const RenderRuntimeResult runtime = m_render.GetLastRuntimeResult();
-            return {
-                .appliedRenderSceneRevision = diagnostics.sceneValues.available
-                                                  ? diagnostics.sceneValues.appliedSceneRevision
-                                                  : 0,
-                .presentedFrameSequence = diagnostics.lastPresentedFrameSequence,
-                .deviceLost = runtime.code == RenderRuntimeCode::DeviceLost ||
-                              (diagnostics.lastFailure.available &&
-                               diagnostics.lastFailure.runtime.code ==
-                                   RenderRuntimeCode::DeviceLost),
-            };
+            return m_transport.ReadCompletedProgress();
         }
 
-        RenderFrameCaptureResult ReadLastCaptureResult() const noexcept override
+        EcsRenderCaptureProgress ReadCaptureProgress() const noexcept override
         {
-            return m_render.GetDiagnosticsSnapshot().lastCapture;
+            const auto publication = m_render.AcquireDiagnosticsSnapshot();
+            if (!publication)
+                return {};
+            const auto& capture = publication->lastCapture;
+            return {capture.code, capture.requestId, capture.frameSequence};
         }
 
         RenderResourceHandle ResolveRenderAsset(
             AssetId assetId,
             RenderResourceKind kind) const noexcept override
         {
-            const Resource::RenderResourceResolveResult resolved =
-                m_resources.ResolveRenderResource(assetId, kind);
-            return resolved.code == Resource::RenderResourceResolveCode::Resolved &&
-                           resolved.handle.IsValid() &&
-                           resolved.status.code == RenderResourceStatusCode::Current &&
-                           resolved.status.state == RenderResourcePublicState::GPUReady
-                       ? resolved.handle
-                       : RenderResourceHandle{};
+            return m_resources.ResolveAvailableRenderHandle(assetId, kind);
         }
 
         RenderResizeResult RequestResize(const HAL::NativeSurfaceDesc& surface) override
@@ -167,6 +152,11 @@ namespace
         void DrainTerminalRenderRequests() override
         {
             m_resources.DrainTerminalRenderRequests();
+        }
+
+        bool ConfirmResourceBackendDrained() noexcept override
+        {
+            return m_resources.ConfirmRenderBackendDrained();
         }
 
     private:
@@ -269,7 +259,8 @@ std::optional<EcsRenderFramePipelineResult> EcsRenderRuntimeComposition::Tick(
     float64 absoluteTime,
     uint64 simulationTick,
     float64 simulationSeconds,
-    uint32 deterministicSeed)
+    uint32 deterministicSeed,
+    IFramePublicationGate* gate)
 {
     if (!m_renderConfigured || m_services == nullptr || m_pipeline == nullptr)
     {
@@ -320,14 +311,14 @@ std::optional<EcsRenderFramePipelineResult> EcsRenderRuntimeComposition::Tick(
 
     ++m_stats.publicationAttempts;
     m_stats.lastAttemptedSequence = input.sequence;
-    EcsRenderFramePipelineResult result = m_pipeline->Publish(*activeSnapshot, input);
+    EcsRenderFramePipelineResult result = m_pipeline->Publish(*activeSnapshot, input, gate);
     m_stats.lastPipelineCode = result.code;
     m_stats.completedProgress = m_pipeline->GetCompletedProgress();
     if (result.code == EcsRenderFramePipelineCode::Published)
     {
         ++m_stats.publicationAccepted;
         RecordReliablePublicationEvidence(*activeSnapshot, result);
-        RecordAcceptedOneShotValues(result, input.temporalEpoch);
+        RecordAcceptedOneShotValues(result, input.temporalEpoch, input.captureRequest.requestId);
         ObservePresentedOneShotValues();
     }
     else if (result.code ==
@@ -419,8 +410,16 @@ bool EcsRenderRuntimeComposition::QueueCapture(
     const RenderFrameCaptureRequest& request) noexcept
 {
     if (m_shutdownRequested || !IsCaptureRequestValid(request) ||
-        m_pendingCapture.requestId != 0 ||
+        request.requestId <= m_pendingCapture.requestId ||
         request.requestId <= m_stats.lastAcknowledgedCaptureRequestId)
+    {
+        return false;
+    }
+    // A synchronous host can observe Present after its last update tick and
+    // immediately request the next image. Retire only a confirmed carrying
+    // frame. Do not publish an extra simulation tick or replace a pending read.
+    if (m_pendingCapture.requestId != 0 &&
+        (!PollCompletedProgress() || m_pendingCapture.requestId != 0))
     {
         return false;
     }
@@ -454,6 +453,46 @@ bool EcsRenderRuntimeComposition::CanStop() const noexcept
 bool EcsRenderRuntimeComposition::HasOutstandingProofs() const noexcept
 {
     return m_pipeline != nullptr && m_pipeline->HasOutstandingProofs();
+}
+
+bool EcsRenderRuntimeComposition::IsPresentationSurfaceUnavailable() const
+{
+    return m_renderConfigured && m_services != nullptr &&
+           (!m_services->IsWindowInitialized() ||
+            !IsNativeSurfaceValidFor(m_services->CaptureRenderSurface(),
+                                     ResolveBackend()));
+}
+
+bool EcsRenderRuntimeComposition::TryDrainUnavailablePresentation()
+{
+    if (m_shutdownComplete)
+        return true;
+    if (!m_services || !m_pipeline)
+        return false;
+    BeginShutdown();
+    if (!m_resourceShutdownBegun)
+    {
+        m_services->BeginResourceShutdown();
+        m_resourceShutdownBegun = true;
+    }
+    ++m_stats.shutdownStopAttempts;
+    m_stats.lastShutdownResult = m_services->StopRender();
+    m_services->DrainTerminalRenderRequests();
+    ++m_stats.terminalDrainAttempts;
+    const auto& result = m_stats.lastShutdownResult;
+    if (result.code != RenderShutdownCode::Completed ||
+        result.terminalCause != RenderTerminalCause::NormalStop ||
+        result.teardownMode != RenderTeardownMode::NormalDrain ||
+        !m_services->ConfirmResourceBackendDrained())
+    {
+        ++m_stats.shutdownStopFailures;
+        return false;
+    }
+    m_pipeline->ConfirmBackendDrained();
+    m_stats.shutdownBlockedByOutstandingProofs = false;
+    m_shutdownComplete = true;
+    m_stats.shutdownComplete = true;
+    return true;
 }
 
 bool EcsRenderRuntimeComposition::TryShutdown()
@@ -517,7 +556,7 @@ bool EcsRenderRuntimeComposition::IsTerminalCapture(
     RenderFrameCaptureResultCode code) noexcept
 {
     return code >= RenderFrameCaptureResultCode::Completed &&
-           code <= RenderFrameCaptureResultCode::MapFailed;
+           code <= RenderFrameCaptureResultCode::NotPresented;
 }
 
 bool EcsRenderRuntimeComposition::IsTerminalShutdown(
@@ -652,7 +691,8 @@ bool EcsRenderRuntimeComposition::ObserveWindowSurface()
 
 void EcsRenderRuntimeComposition::RecordAcceptedOneShotValues(
     const EcsRenderFramePipelineResult& result,
-    uint64 inputTemporalEpoch) noexcept
+    uint64 inputTemporalEpoch,
+    uint64 inputCaptureId)
 {
     if (!result.publication.has_value() ||
         result.publication->disposition != EcsFramePublicationDisposition::Accepted)
@@ -660,15 +700,26 @@ void EcsRenderRuntimeComposition::RecordAcceptedOneShotValues(
         return;
     }
     const uint64 sequence = result.publication->carryingFrameSequence;
-    if (m_temporalResetPending && inputTemporalEpoch == m_temporalEpoch)
+    if (m_temporalResetPending && inputTemporalEpoch == m_temporalEpoch &&
+        m_pendingTemporalFrameSequence == 0)
     {
+        // Every later packet carries this epoch until one such frame presents.
         m_pendingTemporalEpoch = inputTemporalEpoch;
         m_pendingTemporalFrameSequence = sequence;
         m_stats.pendingTemporalFrameSequence = sequence;
     }
-    if (m_pendingCapture.requestId != 0)
+    // A request arriving after extraction belongs to a later packet.
+    if (inputCaptureId != 0 && m_pendingCapture.requestId == inputCaptureId)
     {
-        m_pendingCaptureFrameSequence = sequence;
+        if (!m_pendingCaptureFrames.empty() &&
+            m_pendingCaptureFrames.back().last == sequence - 1)
+        {
+            m_pendingCaptureFrames.back().last = sequence;
+        }
+        else
+        {
+            m_pendingCaptureFrames.push_back({sequence, sequence});
+        }
         m_stats.pendingCaptureFrameSequence = sequence;
     }
 }
@@ -730,21 +781,34 @@ void EcsRenderRuntimeComposition::ObservePresentedOneShotValues() noexcept
         m_pendingTemporalEpoch = 0;
         m_stats.pendingTemporalFrameSequence = 0;
     }
-    if (m_pendingCapture.requestId == 0 || m_pendingCaptureFrameSequence == 0 ||
-        progress.presentedFrameSequence < m_pendingCaptureFrameSequence)
+    if (m_pendingCaptureFrames.empty())
     {
         return;
     }
-    const RenderFrameCaptureResult capture = m_services->ReadLastCaptureResult();
+    const EcsRenderCaptureProgress capture = m_services->ReadCaptureProgress();
     if (!IsTerminalCapture(capture.code) ||
         capture.requestId != m_pendingCapture.requestId ||
-        capture.frameSequence != m_pendingCaptureFrameSequence)
+        (capture.code != RenderFrameCaptureResultCode::NotPresented &&
+         progress.presentedFrameSequence < capture.frameSequence))
+    {
+        return;
+    }
+    // One request can be carried by several frames before a result arrives.
+    // Rejected and scene-only publications can leave gaps in that sequence.
+    const auto carryingRange = std::lower_bound(
+        m_pendingCaptureFrames.begin(), m_pendingCaptureFrames.end(),
+        capture.frameSequence, [](const CaptureFrameRange& range, uint64 sequence)
+        {
+            return range.last < sequence;
+        });
+    if (carryingRange == m_pendingCaptureFrames.end() ||
+        capture.frameSequence < carryingRange->first)
     {
         return;
     }
     m_stats.lastAcknowledgedCaptureRequestId = m_pendingCapture.requestId;
     m_pendingCapture = {};
-    m_pendingCaptureFrameSequence = 0;
+    m_pendingCaptureFrames.clear();
     m_stats.pendingCaptureFrameSequence = 0;
 }
 

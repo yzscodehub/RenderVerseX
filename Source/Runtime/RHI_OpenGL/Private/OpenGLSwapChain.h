@@ -25,7 +25,7 @@ namespace RVX
         RHITextureView* GetCurrentBackBufferView() override;
         uint32 GetCurrentBackBufferIndex() const override { return m_currentBufferIndex; }
 
-        void Present() override;
+        RHIPresentResult Present() override;
         void Resize(uint32 width, uint32 height) override;
 
         uint32 GetWidth() const override { return m_width; }

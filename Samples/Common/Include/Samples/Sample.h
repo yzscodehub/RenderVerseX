@@ -55,6 +55,25 @@ namespace RVX
         }
     };
 
+    /**
+     * @brief Opt in when a showcase owns its motion and uses no built-in simulation bridges.
+     *
+     * Scene transforms, cameras, resource adoption and render publication remain active.
+     * Nature publishes its own landscape, vegetation and river snapshots.
+     */
+    [[nodiscard]] inline SampleWorldRequirements MakeRenderShowcaseWorldRequirements()
+    {
+        SampleWorldRequirements requirements;
+        requirements.world.features = {
+            .physics = false,
+            .animation = false,
+            .particles = false,
+            .water = false,
+            .terrain = false
+        };
+        return requirements;
+    }
+
     /** @brief One independently testable scene hosted by SampleRunner. */
     class ISample
     {
@@ -72,9 +91,11 @@ namespace RVX
         [[nodiscard]] virtual SampleAssessmentContract
             GetAssessmentContract() const
         {
-            return MakeDefaultSampleAssessmentContract();
+            return MakeDefaultSampleAssessmentContract(GetWorldRequirements().world.features.physics);
         }
         virtual bool Setup(SampleContext& context, std::string& outError) = 0;
+        /** The scene owns the camera pose, including initialization and epoch reset. */
+        [[nodiscard]] virtual bool ControlsCameraPose() const noexcept { return false; }
         /**
          * @brief Reset scenario-local deterministic state after host pre-roll.
          *

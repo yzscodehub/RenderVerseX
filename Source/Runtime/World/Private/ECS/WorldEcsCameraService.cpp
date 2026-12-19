@@ -316,17 +316,26 @@ bool WorldEcsCameraService::LookAt(WorldEcsCameraRef camera, const Vec3& target)
         return false;
     }
 
-    // Resolve through the Scene authority first so a LookAt issued in the
-    // same frame as SetPose observes the camera's actual world-space origin.
-    m_runtime.ResolveSimulationTransforms();
-    const SceneECS::SimulationWorldTransform* transform =
-        m_runtime.GetRegistry().TryGet<SceneECS::SimulationWorldTransform>(camera.entity);
-    if (transform == nullptr)
+    const auto& registry = m_runtime.GetRegistry();
+    const auto* local = registry.TryGet<SceneECS::LocalTransform>(camera.entity);
+    Vec3 position;
+    if (local && registry.IsEnabled(camera.entity) &&
+        registry.IsFragmentEnabled<SceneECS::LocalTransform>(camera.entity) &&
+        registry.IsFragmentEnabled<SceneECS::SimulationWorldTransform>(camera.entity) &&
+        !m_runtime.GetTransformHierarchy().GetParent(camera.entity).IsValid())
     {
-        return false;
+        // The origin of a root is its authored translation, including a
+        // SetPose earlier this tick. Resolve the final orientation at Tick.
+        position = local->translation;
     }
-
-    const Vec3 position = Vec3(transform->matrix[3]);
+    else
+    {
+        m_runtime.ResolveSimulationTransforms();
+        const auto* transform = registry.TryGet<SceneECS::SimulationWorldTransform>(camera.entity);
+        if (!transform)
+            return false;
+        position = Vec3(transform->matrix[3]);
+    }
     const Vec3 direction = target - position;
     if (!IsFinite(position) || glm::dot(direction, direction) <= kLookAtTargetEpsilonSquared)
     {

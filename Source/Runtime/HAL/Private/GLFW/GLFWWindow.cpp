@@ -63,6 +63,9 @@ namespace RVX::HAL
         }
 
         glfwWindowHint(GLFW_RESIZABLE, desc.resizable ? GLFW_TRUE : GLFW_FALSE);
+        glfwWindowHint(GLFW_DECORATED, desc.decorated ? GLFW_TRUE : GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUSED, desc.focusOnShow ? GLFW_TRUE : GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, desc.focusOnShow ? GLFW_TRUE : GLFW_FALSE);
 
         // Create window
         m_window = glfwCreateWindow(

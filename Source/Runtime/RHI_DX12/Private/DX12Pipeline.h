@@ -58,11 +58,25 @@ namespace RVX
         uint32 GetSetLayoutCount() const { return static_cast<uint32>(m_setLayouts.size()); }
         DX12DescriptorSetLayout* GetSetLayout(uint32 setIndex) const;
 
-        // Get root parameter index for a CBV binding
+        struct RootCBVBinding
+        {
+            uint32 rootIndex = UINT32_MAX;
+            uint32 dynamicIndex = UINT32_MAX;
+        };
+
+        RootCBVBinding GetRootCBVBinding(uint32 setIndex, uint32 binding) const
+        {
+            if (setIndex >= m_setLayouts.size())
+                return {};
+            const auto& roots = m_setLayouts[setIndex].commonCBVs;
+            if (binding < roots.size())
+                return roots[binding];
+            const auto it = m_sparseCBVs.find({setIndex, binding});
+            return it != m_sparseCBVs.end() ? it->second : RootCBVBinding{};
+        }
         uint32 GetRootCBVIndex(uint32 setIndex, uint32 binding) const
         {
-            auto it = m_rootCBVIndices.find({setIndex, binding});
-            return it != m_rootCBVIndices.end() ? it->second : UINT32_MAX;
+            return GetRootCBVBinding(setIndex, binding).rootIndex;
         }
         uint32 GetSrvUavTableIndex(uint32 setIndex) const;
         uint32 GetSamplerTableIndex(uint32 setIndex) const;
@@ -73,10 +87,17 @@ namespace RVX
         DX12Device* m_device = nullptr;
         ComPtr<ID3D12RootSignature> m_rootSignature;
         uint32 m_pushConstantRootIndex = UINT32_MAX;
-        std::vector<DX12DescriptorSetLayout*> m_setLayouts;
-        std::map<std::pair<uint32, uint32>, uint32> m_rootCBVIndices;  // (setIndex, binding) -> root param index
-        std::unordered_map<uint32, uint32> m_srvUavTableIndices;
-        std::unordered_map<uint32, uint32> m_samplerTableIndices;
+        // Root indices depend on all preceding sets in this pipeline layout.
+        // Keep low registers dense without sizing an array to a sparse shader register.
+        struct SetLayout
+        {
+            DX12DescriptorSetLayout* layout = nullptr;
+            uint32 srvUavTable = UINT32_MAX;
+            uint32 samplerTable = UINT32_MAX;
+            std::array<RootCBVBinding, 8> commonCBVs{};
+        };
+        std::vector<SetLayout> m_setLayouts;
+        std::map<std::pair<uint32, uint32>, RootCBVBinding> m_sparseCBVs;
     };
 
     // =============================================================================

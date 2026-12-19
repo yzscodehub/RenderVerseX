@@ -5,7 +5,13 @@
 // available to every rigid vertex permutation; the GPU-scene descriptors below
 // remain selected only by RVX_GPU_SCENE_RASTER, so Direct/Tier1 b0/t1 stay
 // byte-for-byte independent.
+// FXC's SM5 handler searches relative to the entry point. DXC first
+// resolves relative to this header, which already lives in GPUDriven/.
+#if defined(RVX_DX11_FLATTENED_REGISTER_SPACES)
 #include "GPUDriven/GPUSceneCulling.hlsli"
+#else
+#include "GPUSceneCulling.hlsli"
+#endif
 
 // Rigid object transforms are evaluated from their explicit affine rows in
 // every raster path. Keeping this operation sequence shared with Direct/Tier1

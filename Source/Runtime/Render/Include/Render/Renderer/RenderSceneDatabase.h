@@ -60,13 +60,16 @@ namespace RVX
         std::vector<uint64> particles;
         std::vector<uint64> water;
         std::vector<uint64> terrain;
+        std::vector<uint64> landscape;
+        std::vector<uint64> vegetation;
+        std::vector<uint64> rivers;
 
         [[nodiscard]] bool Empty() const noexcept
         {
             return !fullReset && !skyChanged && !environmentChanged &&
                    primitives.empty() && lights.empty() && decals.empty() &&
                    probes.empty() && particles.empty() && water.empty() &&
-                   terrain.empty();
+                   terrain.empty() && landscape.empty() && vegetation.empty() && rivers.empty();
         }
     };
 
@@ -137,6 +140,9 @@ namespace RVX
         }
         [[nodiscard]] const auto& GetWater() const noexcept { return m_water; }
         [[nodiscard]] const auto& GetTerrain() const noexcept { return m_terrain; }
+        [[nodiscard]] const auto& GetLandscape() const noexcept { return m_landscape; }
+        [[nodiscard]] const auto& GetVegetation() const noexcept { return m_vegetation; }
+        [[nodiscard]] const auto& GetRiver() const noexcept { return m_rivers; }
         [[nodiscard]] const std::optional<RenderSkySnapshot>& GetSky() const noexcept
         {
             return m_sky;
@@ -182,6 +188,9 @@ namespace RVX
             std::vector<uint64> particles;
             std::vector<uint64> water;
             std::vector<uint64> terrain;
+            std::vector<uint64> landscape;
+            std::vector<uint64> vegetation;
+            std::vector<uint64> rivers;
         };
 
         [[nodiscard]] static ChangeJournalEntry BuildChangeJournalEntry(
@@ -202,8 +211,14 @@ namespace RVX
         FeatureGenerationMap m_particleGenerations;
         std::unordered_map<uint64, WaterRenderSnapshotItem> m_water;
         std::unordered_map<uint64, TerrainRenderSnapshotItem> m_terrain;
+        std::unordered_map<uint64, LandscapeRenderSnapshotItem> m_landscape;
+        std::unordered_map<uint64, VegetationRenderSnapshotItem> m_vegetation;
+        std::unordered_map<uint64, RiverRenderSnapshotItem> m_rivers;
         FeatureGenerationMap m_waterGenerations;
         FeatureGenerationMap m_terrainGenerations;
+        FeatureGenerationMap m_landscapeGenerations;
+        FeatureGenerationMap m_vegetationGenerations;
+        FeatureGenerationMap m_riversGenerations;
         std::optional<RenderSkySnapshot> m_sky;
         std::optional<RenderEnvironmentSnapshot> m_environment;
         std::deque<ChangeJournalEntry> m_changeHistory;

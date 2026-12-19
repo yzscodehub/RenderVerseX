@@ -1313,9 +1313,7 @@ namespace
         {
             return false;
         }
-        if (!m_registry->SetPendingMeshMetadata(handle,
-                                                payload.createInfo,
-                                                payload.submeshes))
+        if (!m_registry->SetPendingMeshMetadata(handle, payload))
         {
             return false;
         }

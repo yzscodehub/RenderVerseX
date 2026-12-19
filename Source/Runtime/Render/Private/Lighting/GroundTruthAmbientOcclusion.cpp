@@ -6,12 +6,12 @@
 #include "Render/Lighting/GroundTruthAmbientOcclusion.h"
 
 #include "Render/PipelineCache.h"
+#include "Render/Pipelines/LightingEffectPipelines.h"
 #include "Resources/RenderSubmissionTracker.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <memory>
 
@@ -33,16 +33,8 @@ namespace RVX
 
 namespace
 {
-    constexpr uint64 RVX_GTAO_CONSTANT_BUFFER_ALIGNMENT = 256;
 
-    enum class GTAOStage : uint8
-    {
-        Surface = 0,
-        Horizon,
-        BilateralHorizontal,
-        BilateralVertical,
-        Temporal,
-    };
+    using GTAOStage = GTAOPipelineStage;
 
     struct GTAOGPUConstants
     {
@@ -90,9 +82,7 @@ namespace
         GTAOGPUConstants constants{};
         GTAOStage stage = GTAOStage::Surface;
         IRHIDevice* device = nullptr;
-        RHIPipelineRef pipeline;
-        RHIPipelineLayoutRef pipelineLayout;
-        RHIDescriptorSetLayoutRef setLayout;
+        LightingEffectPipelineBinding pipelineBinding;
         RHISamplerRef sampler;
         std::shared_ptr<GroundTruthAmbientOcclusionExecutionState>
             executionState;
@@ -120,12 +110,6 @@ namespace
         std::shared_ptr<GroundTruthAmbientOcclusionExecutionState>
             executionState;
     };
-
-    [[nodiscard]] uint64 AlignConstantBufferSize(uint64 size) noexcept
-    {
-        return (size + RVX_GTAO_CONSTANT_BUFFER_ALIGNMENT - 1) &
-               ~(RVX_GTAO_CONSTANT_BUFFER_ALIGNMENT - 1);
-    }
 
     [[nodiscard]] uint32 AlignReadbackRowPitch(
         RHIBackendType backend,
@@ -182,33 +166,6 @@ namespace
     {
         return status == GPUCompletionStatus::Completed ||
                status == GPUCompletionStatus::CompatibilityWaitIdle;
-    }
-
-    [[nodiscard]] RHIBufferRef CreateImmutablePassConstants(
-        IRHIDevice& device,
-        const GTAOGPUConstants& constants,
-        const char* debugName)
-    {
-        RHIBufferDesc bufferDesc;
-        bufferDesc.size = AlignConstantBufferSize(sizeof(GTAOGPUConstants));
-        bufferDesc.usage = RHIBufferUsage::Constant;
-        bufferDesc.memoryType = RHIMemoryType::Upload;
-        bufferDesc.debugName = debugName;
-
-        RHIBufferRef buffer = device.CreateBuffer(bufferDesc);
-        if (!buffer)
-        {
-            return {};
-        }
-
-        void* const mapped = buffer->Map();
-        if (mapped == nullptr)
-        {
-            return {};
-        }
-        std::memcpy(mapped, &constants, sizeof(constants));
-        buffer->Unmap();
-        return buffer;
     }
 
     [[nodiscard]] RGTextureViewHandle AddTextureSRV(
@@ -304,23 +261,6 @@ namespace
                desc.mipLevels == 1 && desc.arraySize == 1 &&
                desc.dimension == RHITextureDimension::Texture2D &&
                desc.sampleCount == RHISampleCount::Count1 && desc.format == format;
-    }
-
-    [[nodiscard]] RHIPipeline* ResolvePipeline(
-        PipelineCache& cache,
-        GTAOStage stage) noexcept
-    {
-        switch (stage)
-        {
-            case GTAOStage::Surface: return cache.GetGTAOSurfacePipeline();
-            case GTAOStage::Horizon: return cache.GetGTAOHorizonPipeline();
-            case GTAOStage::BilateralHorizontal:
-                return cache.GetGTAOBilateralHorizontalPipeline();
-            case GTAOStage::BilateralVertical:
-                return cache.GetGTAOBilateralVerticalPipeline();
-            case GTAOStage::Temporal: return cache.GetGTAOTemporalPipeline();
-            default: return nullptr;
-        }
     }
 
     [[nodiscard]] const char* GetStageConstantsDebugName(GTAOStage stage) noexcept
@@ -682,12 +622,8 @@ GroundTruthAmbientOcclusionOutput GroundTruthAmbientOcclusion::AddToGraph(
                               RGTextureHandle inputAO,
                               RGTextureHandle output)
     {
-        const RHIPipelineRef pipeline(
-            ResolvePipeline(*m_pipelineCache, stage));
-        const RHIPipelineLayoutRef pipelineLayout(
-            m_pipelineCache->GetGTAOLayout());
-        const RHIDescriptorSetLayoutRef setLayout(
-            m_pipelineCache->GetGTAOSetLayout());
+        const auto& pipelines = *m_pipelineCache->GetLightingEffectPipelines();
+        const LightingEffectPipelineBinding pipelineBinding = pipelines.GetGTAOBinding(stage);
         const RHISamplerRef sampler = m_sampler;
         IRHIDevice* const device = m_device;
         graph.AddPass<GTAOPassData>(
@@ -695,7 +631,7 @@ GroundTruthAmbientOcclusionOutput GroundTruthAmbientOcclusion::AddToGraph(
             RenderGraphPassType::Graphics,
             [inputs, normalSource, velocity, historyVisibilityRead,
              historyDepthRead, constants, executionState, stage, inputAO,
-             output, device, pipeline, pipelineLayout, setLayout,
+             output, device, pipelineBinding,
              sampler](RenderGraphBuilder& builder, GTAOPassData& data)
             {
                 data.deviceDepth = builder.Read(
@@ -741,18 +677,10 @@ GroundTruthAmbientOcclusionOutput GroundTruthAmbientOcclusion::AddToGraph(
                 data.stage = stage;
                 data.executionState = executionState;
                 data.device = device;
-                data.pipeline = pipeline;
-                data.pipelineLayout = pipelineLayout;
-                data.setLayout = setLayout;
+                data.pipelineBinding = pipelineBinding;
                 data.sampler = sampler;
                 data.resourcesRetained = data.device != nullptr &&
-                    data.pipeline && data.pipelineLayout && data.setLayout &&
-                    data.sampler && builder.RetainSubmissionResource(
-                        Ref<RefCounted>(data.pipeline)) &&
-                    builder.RetainSubmissionResource(
-                        Ref<RefCounted>(data.pipelineLayout)) &&
-                    builder.RetainSubmissionResource(
-                        Ref<RefCounted>(data.setLayout)) &&
+                    data.sampler && data.pipelineBinding.RetainForSubmission(builder) &&
                     builder.RetainSubmissionResource(
                         Ref<RefCounted>(data.sampler));
                 builder.SetExportState(data.output, RHIResourceState::ShaderResource);
@@ -760,8 +688,8 @@ GroundTruthAmbientOcclusionOutput GroundTruthAmbientOcclusion::AddToGraph(
             [](const GTAOPassData& data, RenderGraphPassContext& context)
             {
                 if (data.executionState->failed || !data.resourcesRetained ||
-                    data.device == nullptr || !data.pipeline ||
-                    !data.pipelineLayout || !data.setLayout || !data.sampler)
+                    data.device == nullptr || !data.pipelineBinding.IsComplete() ||
+                    !data.sampler)
                 {
                     data.executionState->failed = true;
                     context.MarkExecutionFailed(
@@ -794,11 +722,10 @@ GroundTruthAmbientOcclusionOutput GroundTruthAmbientOcclusion::AddToGraph(
                     return;
                 }
 
-                RHIBufferRef constants = CreateImmutablePassConstants(
-                    *data.device, data.constants,
+                const RGConstantRange constants = context.UploadConstants(
+                    *data.device, &data.constants, sizeof(data.constants),
                     GetStageConstantsDebugName(data.stage));
-                if (!constants ||
-                    !context.RetainSubmissionResource(Ref<RefCounted>(constants)))
+                if (!constants)
                 {
                     data.executionState->failed = true;
                     context.MarkExecutionFailed("GTAO immutable constants could not be retained");
@@ -806,10 +733,10 @@ GroundTruthAmbientOcclusionOutput GroundTruthAmbientOcclusion::AddToGraph(
                 }
 
                 RHIDescriptorSetDesc descriptorDesc;
-                descriptorDesc.layout = data.setLayout.Get();
+                descriptorDesc.layout = data.pipelineBinding.setLayout.Get();
                 descriptorDesc.debugName = GetStageDescriptorDebugName(data.stage);
-                descriptorDesc.BindBuffer(0, constants.Get(), 0,
-                                          AlignConstantBufferSize(sizeof(GTAOGPUConstants)));
+                descriptorDesc.BindBuffer(
+                    0, constants.buffer, constants.offset, constants.size);
                 descriptorDesc.BindTexture(1, deviceDepthView);
                 descriptorDesc.BindTexture(2, normalSourceView);
                 descriptorDesc.BindTexture(3, inputAOView);
@@ -820,7 +747,7 @@ GroundTruthAmbientOcclusionOutput GroundTruthAmbientOcclusion::AddToGraph(
                 RHIDescriptorSetRef descriptorSet =
                     data.device->CreateDescriptorSet(descriptorDesc);
                 if (!descriptorSet ||
-                    !descriptorSet->IsReadyForBinding(data.setLayout.Get()) ||
+                    !descriptorSet->IsReadyForBinding(data.pipelineBinding.setLayout.Get()) ||
                     !context.RetainSubmissionResource(Ref<RefCounted>(descriptorSet)))
                 {
                     data.executionState->failed = true;
@@ -835,7 +762,7 @@ GroundTruthAmbientOcclusionOutput GroundTruthAmbientOcclusion::AddToGraph(
                                              outputTexture->GetHeight());
                 RHICommandContext& commands = context.Commands();
                 commands.BeginRenderPass(renderPassDesc);
-                commands.SetPipeline(data.pipeline.Get());
+                commands.SetPipeline(data.pipelineBinding.pipeline.Get());
                 commands.SetDescriptorSet(0, descriptorSet.Get());
                 RHIViewport viewport;
                 viewport.width = static_cast<float>(outputTexture->GetWidth());
@@ -1335,14 +1262,9 @@ bool GroundTruthAmbientOcclusion::CanSampleHistory(
 
 bool GroundTruthAmbientOcclusion::HasPipelineResources() const noexcept
 {
-    return m_pipelineCache != nullptr && m_pipelineCache->IsInitialized() &&
-           m_device != nullptr && m_pipelineCache->GetGTAOSurfacePipeline() != nullptr &&
-           m_pipelineCache->GetGTAOHorizonPipeline() != nullptr &&
-           m_pipelineCache->GetGTAOBilateralHorizontalPipeline() != nullptr &&
-           m_pipelineCache->GetGTAOBilateralVerticalPipeline() != nullptr &&
-           m_pipelineCache->GetGTAOTemporalPipeline() != nullptr &&
-           m_pipelineCache->GetGTAOLayout() != nullptr &&
-           m_pipelineCache->GetGTAOSetLayout() != nullptr;
+    const auto* pipelines = m_pipelineCache
+        ? m_pipelineCache->GetLightingEffectPipelines() : nullptr;
+    return m_device != nullptr && pipelines != nullptr && pipelines->IsGTAOReady();
 }
 
 bool GroundTruthAmbientOcclusion::EnsureHistoryResources(uint32 width, uint32 height)

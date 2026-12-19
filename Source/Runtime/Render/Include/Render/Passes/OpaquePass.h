@@ -44,6 +44,7 @@ namespace RVX
     struct GPUSceneRasterBindingSnapshot;
     struct LightingBindingSnapshot;
     struct RenderPassRecordContext;
+    struct RenderPassFrameSnapshot;
     struct RenderPassRecordResults;
     struct RenderLightingFrameResourceSnapshot;
     class RenderDeformationFrameResources;
@@ -109,9 +110,9 @@ namespace RVX
     /**
      * @brief Forward opaque HDR and exact reflection-replacement MRT bundle.
      *
-     * The final two targets are always produced together with the surface
-     * guides.  They contain the pre-exposed indirect-specular term already
-     * present in HDR and its dimensionless material response respectively.
+     * The final three targets form one selected-lobe replacement bundle:
+     * pre-exposed baseline in HDR, dimensionless response, and reflection guide.
+     * The base-surface normal remains independent for AO and stylized consumers.
      */
     struct OpaqueForwardSurfaceTargets
     {
@@ -120,6 +121,7 @@ namespace RVX
         RGTextureHandle materialIdentity{};
         RGTextureHandle baseIndirectSpecular{};
         RGTextureHandle specularResponse{};
+        RGTextureHandle reflectionGuide{};
         RGTextureHandle depth{};
 
         [[nodiscard]] bool IsValid() const noexcept
@@ -128,16 +130,17 @@ namespace RVX
                    normalRoughnessMetallic.IsValid() &&
                    materialIdentity.IsValid() &&
                    baseIndirectSpecular.IsValid() &&
-                   specularResponse.IsValid() && depth.IsValid();
+                   specularResponse.IsValid() && reflectionGuide.IsValid() &&
+                   depth.IsValid();
         }
     };
 
     /**
      * @brief Opaque geometry render pass
-     * 
+     *
      * Renders all opaque geometry in the scene with front-to-back sorting
      * for optimal early-z rejection.
-     * 
+     *
      * Uses separate vertex buffer slots:
      *   Slot 0: Position
      *   Slot 1: Normal
@@ -227,6 +230,11 @@ namespace RVX
             return m_publishedRecordResults
                 ? m_publishedRecordResults->opaqueStats : m_drawStats;
         }
+        [[nodiscard]] DirectRasterMutationSnapshot GetDirectMutationSnapshot() const noexcept
+        {
+            return m_directInstanceStreamCache ? m_directInstanceStreamCache->GetMutationSnapshot()
+                                               : DirectRasterMutationSnapshot{};
+        }
         void PublishRecordResults(
             const std::shared_ptr<RenderPassRecordResults>& results,
             const RenderPassRecordIdentity& expectedIdentity)
@@ -239,6 +247,10 @@ namespace RVX
     private:
         struct PlannedOpaqueDraw;
         struct PlannedGPUDrivenOpaqueDraw;
+        struct RigidCommandCache;
+        void KeepRigidCommands(const ViewData& view, std::vector<PlannedOpaqueDraw>& draws);
+        std::shared_ptr<RigidCommandCache> m_rigidCommands;
+        Ref<RefCounted> m_reusedRigidPages;
 
         void Setup(RenderGraphBuilder& builder, const ViewData& view) override;
         void Execute(RHICommandContext& ctx, const ViewData& view) override;
@@ -307,8 +319,8 @@ namespace RVX
         RGTextureViewHandle m_environmentIBLBRDFLUTViewHandle;
         std::array<RGTextureHandle, 4> m_gBufferTargetHandles{};
         std::array<RGTextureViewHandle, 4> m_gBufferTargetViewHandles{};
-        std::array<RGTextureHandle, 5> m_forwardSurfaceTargetHandles{};
-        std::array<RGTextureViewHandle, 5>
+        std::array<RGTextureHandle, 6> m_forwardSurfaceTargetHandles{};
+        std::array<RGTextureViewHandle, 6>
             m_forwardSurfaceTargetViewHandles{};
         RHIFormat m_colorTargetFormat = RHIFormat::Unknown;
         RGBufferHandle m_gpuDrivenInstanceHandle;
@@ -329,6 +341,8 @@ namespace RVX
         RenderPassRecordIdentity m_recordIdentity{};
         uint32 m_directReadbackSourceFrameSlot = RVX_INVALID_INDEX;
         RasterInstanceStream m_directInstanceStream;
+        /** Exact frame-local input rows for the opt-in Deferred path. */
+        std::vector<GPUInstanceData> m_deferredInstanceInputs;
         RHIBufferRef m_directMaterialParameterTable;
         RHIBufferRef m_gpuMaterialParameterTable;
         /** CPU-only receipts for materials actually indexed by table draws. */
@@ -372,6 +386,7 @@ namespace RVX
         LightManager* m_lightManager = nullptr;
         ClusteredLighting* m_clusteredLighting = nullptr;
         const RenderScene* m_renderScene = nullptr;
+        std::shared_ptr<const RenderPassFrameSnapshot> m_recordingSnapshot;
         const GPUCulling* m_gpuCulling = nullptr;
         std::shared_ptr<GPUCullingRecordedState> m_gpuCullingRecordedState;
         const std::vector<RenderDrawItem>* m_opaqueDrawItems = nullptr;

@@ -72,6 +72,18 @@ float RVXSampleTransmissionDepthPyramid(Texture2D<float> source, float2 uv, floa
     return nearest;
 }
 
+// A perfectly thin sheet has no displacement or absorption length. If the
+// filtered background footprint crosses a foreground silhouette, use native
+// blending against the already depth-tested destination at this exact pixel.
+// A thick material cannot use the same approximation.
+float RVXTransmissionMissAlpha(float baseAlpha, float transmission,
+                                float fresnel, float thickness)
+{
+    return thickness == 0.0f
+        ? baseAlpha * saturate(fresnel + (1.0f - transmission))
+        : baseAlpha;
+}
+
 // One shared decision for production refraction and native pixel tests. A
 // rejected candidate never authorizes sampling the unshifted color implicitly.
 bool RVXResolveTransmissionSampleUV(Texture2D<float> depthPyramid,

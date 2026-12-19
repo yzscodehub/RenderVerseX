@@ -338,19 +338,17 @@ namespace RVX
 
     DX12DescriptorSetLayout* DX12PipelineLayout::GetSetLayout(uint32 setIndex) const
     {
-        return setIndex < m_setLayouts.size() ? m_setLayouts[setIndex] : nullptr;
+        return setIndex < m_setLayouts.size() ? m_setLayouts[setIndex].layout : nullptr;
     }
 
     uint32 DX12PipelineLayout::GetSrvUavTableIndex(uint32 setIndex) const
     {
-        auto it = m_srvUavTableIndices.find(setIndex);
-        return it != m_srvUavTableIndices.end() ? it->second : UINT32_MAX;
+        return setIndex < m_setLayouts.size() ? m_setLayouts[setIndex].srvUavTable : UINT32_MAX;
     }
 
     uint32 DX12PipelineLayout::GetSamplerTableIndex(uint32 setIndex) const
     {
-        auto it = m_samplerTableIndices.find(setIndex);
-        return it != m_samplerTableIndices.end() ? it->second : UINT32_MAX;
+        return setIndex < m_setLayouts.size() ? m_setLayouts[setIndex].samplerTable : UINT32_MAX;
     }
 
     void DX12PipelineLayout::CreateRootSignature(const RHIPipelineLayoutDesc& desc)
@@ -360,6 +358,7 @@ namespace RVX
         std::vector<D3D12_ROOT_PARAMETER1> rootParams;
         std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> rangesStorage;
 
+        m_sparseCBVs.clear();
         m_setLayouts.clear();
         m_setLayouts.reserve(desc.setLayouts.size());
 
@@ -370,7 +369,8 @@ namespace RVX
         for (uint32 setIndex = 0; setIndex < desc.setLayouts.size(); ++setIndex)
         {
             auto* setLayout = static_cast<DX12DescriptorSetLayout*>(desc.setLayouts[setIndex]);
-            m_setLayouts.push_back(setLayout);
+            auto& roots = m_setLayouts.emplace_back();
+            roots.layout = setLayout;
             if (!setLayout) continue;
 
             const auto& entries = setLayout->GetEntries();
@@ -390,7 +390,12 @@ namespace RVX
                     param.Descriptor.Flags = ToDX12RootDescriptorDataFlags(entry);
                     param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-                    m_rootCBVIndices[{setIndex, entry.binding}] = static_cast<uint32>(rootParams.size());
+                    const RootCBVBinding cbv{static_cast<uint32>(rootParams.size()),
+                                             setLayout->GetDynamicBindingIndex(entry.binding)};
+                    if (entry.binding < roots.commonCBVs.size())
+                        roots.commonCBVs[entry.binding] = cbv;
+                    else
+                        m_sparseCBVs[{setIndex, entry.binding}] = cbv;
                     rootParams.push_back(param);
                     cbvRegister++;
                 }
@@ -450,7 +455,7 @@ namespace RVX
                 tableParam.DescriptorTable.pDescriptorRanges = ranges.data();
                 tableParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-                m_srvUavTableIndices[setIndex] = static_cast<uint32>(rootParams.size());
+                roots.srvUavTable = static_cast<uint32>(rootParams.size());
                 rootParams.push_back(tableParam);
             }
 
@@ -465,7 +470,7 @@ namespace RVX
                 tableParam.DescriptorTable.pDescriptorRanges = ranges.data();
                 tableParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-                m_samplerTableIndices[setIndex] = static_cast<uint32>(rootParams.size());
+                roots.samplerTable = static_cast<uint32>(rootParams.size());
                 rootParams.push_back(tableParam);
             }
         }
@@ -1524,10 +1529,6 @@ namespace RVX
             {
                 m_cbvSrvUavHandle = heapManager.AllocateGpuCbvSrvUavRange(m_cbvSrvUavCount);
             }
-            if (m_samplerCount > 0)
-            {
-                m_samplerHandle = heapManager.AllocateGpuSamplerRange(m_samplerCount);
-            }
         }
 
         m_bindings = GetDescriptorSnapshot();
@@ -1543,9 +1544,9 @@ namespace RVX
             heapManager.FreeGpuCbvSrvUavRange(m_cbvSrvUavHandle, m_cbvSrvUavCount);
         }
 
-        if (m_samplerHandle.IsValid() && m_samplerCount > 0)
+        if (m_samplerHandle.IsValid())
         {
-            heapManager.FreeGpuSamplerRange(m_samplerHandle, m_samplerCount);
+            heapManager.ReleaseGpuSamplerTable(m_samplerHandle);
         }
     }
 
@@ -1557,8 +1558,7 @@ namespace RVX
             return false;
         }
 
-        if ((m_cbvSrvUavCount > 0 && !m_cbvSrvUavHandle.IsValid()) ||
-            (m_samplerCount > 0 && !m_samplerHandle.IsValid()))
+        if (m_cbvSrvUavCount > 0 && !m_cbvSrvUavHandle.IsValid())
         {
             RVX_RHI_ERROR("DX12DescriptorSet initialization failed: native descriptor range allocation failed");
             return false;
@@ -1569,6 +1569,34 @@ namespace RVX
             if (!UpdateBindingInternal(binding))
                 return false;
         }
+        if (m_samplerCount > 0)
+        {
+            if (m_samplerCount > DX12DescriptorHeapManager::SHADER_VISIBLE_SAMPLER_DESCRIPTORS)
+            {
+                RVX_RHI_ERROR("DX12 sampler table exceeds the shader-visible heap capacity");
+                return false;
+            }
+            std::vector<const DX12Sampler*> samplers(m_samplerCount);
+            for (const auto& binding : m_bindings)
+            {
+                if (binding.sampler)
+                {
+                    const uint32 index = m_layout->GetSamplerIndex(binding.binding);
+                    if (index >= m_samplerCount || binding.arrayElement >= m_samplerCount - index)
+                    {
+                        RVX_RHI_ERROR("DX12DescriptorSet: sampler binding {} has no descriptor table slot", binding.binding);
+                        return false;
+                    }
+                    samplers[index + binding.arrayElement] = static_cast<const DX12Sampler*>(binding.sampler);
+                }
+            }
+            m_samplerHandle = m_device->GetDescriptorHeapManager().AcquireGpuSamplerTable(samplers);
+            if (!m_samplerHandle.IsValid())
+            {
+                RVX_RHI_ERROR("DX12DescriptorSet initialization failed: native sampler table creation failed");
+                return false;
+            }
+        }
         return true;
     }
 
@@ -1578,7 +1606,6 @@ namespace RVX
         auto& heapManager = m_device->GetDescriptorHeapManager();
 
         const uint32 cbvSrvUavSize = heapManager.GetCbvSrvUavDescriptorSize();
-        const uint32 samplerSize = heapManager.GetSamplerDescriptorSize();
 
         // Handle texture views. Sampled texture ranges are SRV descriptors;
         // storage texture ranges are UAV descriptors. This matters now that a
@@ -1623,33 +1650,6 @@ namespace RVX
             else
             {
                 RVX_RHI_ERROR("DX12DescriptorSet: texture binding {} is not declared in layout", binding.binding);
-                return false;
-            }
-        }
-
-        // Handle sampler - copy to Sampler heap
-        if (binding.sampler && m_samplerHandle.IsValid())
-        {
-            auto* dx12Sampler = static_cast<DX12Sampler*>(binding.sampler);
-            const DX12DescriptorHandle& srcHandle = dx12Sampler->GetHandle();
-            if (srcHandle.IsValid())
-            {
-                uint32 dstIndex = m_layout->GetSamplerIndex(binding.binding);
-                if (dstIndex != UINT32_MAX)
-                {
-                    D3D12_CPU_DESCRIPTOR_HANDLE dst = m_samplerHandle.cpuHandle;
-                    dst.ptr += static_cast<SIZE_T>(dstIndex + binding.arrayElement) * samplerSize;
-                    d3dDevice->CopyDescriptorsSimple(1, dst, srcHandle.cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-                }
-                else
-                {
-                    RVX_RHI_ERROR("DX12DescriptorSet: sampler binding {} has no descriptor table slot", binding.binding);
-                    return false;
-                }
-            }
-            else
-            {
-                RVX_RHI_ERROR("DX12DescriptorSet: sampler binding {} has no native sampler descriptor", binding.binding);
                 return false;
             }
         }

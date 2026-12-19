@@ -32,6 +32,8 @@ namespace RVX
         std::string resourcePath;
         /** @brief Physical catalog path retained solely for evidence/report lookup. */
         std::filesystem::path sourcePath;
+        /** @brief Exact Scene and generation used to acquire the cached status. */
+        ResourceSceneAdapters::EcsModelAssetLoadRef lastReadinessRequest;
 
         /** @brief Pointer-free root identity from the latest status snapshot. */
         [[nodiscard]] SceneECS::SceneEntityRef GetRootEntityRef() const noexcept
@@ -136,6 +138,9 @@ namespace RVX
         [[nodiscard]] ResourceSceneAdapters::EcsSceneAssetLoadStatus UpdateReadiness(
             LoadedSampleModel& model) const;
 
+        /** @brief Refresh model.status in place, reusing only a proven stable resident value. */
+        void PollReadiness(LoadedSampleModel& model) const;
+
         [[nodiscard]] bool Cancel(LoadedSampleModel& model) const;
 
         /** @brief Cancel while retaining only value retirement evidence. */
@@ -155,6 +160,8 @@ namespace RVX
         GetContentVerificationReceipt(const std::filesystem::path& path) const;
 
     private:
+        void RefreshReadiness(LoadedSampleModel& model) const;
+
         [[nodiscard]] bool RequestResolved(
             std::string resourcePath,
             const std::filesystem::path& sourcePath,

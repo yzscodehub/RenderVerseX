@@ -196,7 +196,8 @@ namespace RVX
         UnhandledException = 11,
         OwnershipViolation = 12,
         StartupTimedOut = 13,
-        ShutdownTimedOut = 14
+        ShutdownTimedOut = 14,
+        SurfaceNotReady = 15
     };
 
     enum class RenderTerminalCause : uint8
@@ -235,6 +236,8 @@ namespace RVX
         uint64 surfaceGeneration = 0;
         uint32 nativeError = 0;
         std::string message{};
+        /** A frame was submitted, but the swap chain did not accept its presentation. */
+        bool submissionNotPresented = false;
     };
 
     enum class RenderShutdownCode : uint8
@@ -261,6 +264,15 @@ namespace RVX
         std::string message{};
     };
 
+    /** Optional scheduling observations for an explicitly instrumented run. */
+    enum class RenderWorkerObservation : uint8
+    {
+        Disabled = 0,
+        DefaultPriority,
+        NormalPriority,
+        PerformanceClass
+    };
+
     struct RenderRuntimeConfig
     {
         RHIBackendType backendType = RHIBackendType::Auto;
@@ -277,6 +289,36 @@ namespace RVX
         Diagnostics::TraceContext startupTraceContext{};
         std::chrono::milliseconds startupWatchdog{60000};
         std::chrono::milliseconds shutdownWatchdog{30000};
+        /** @brief Retain recent source-bound GPU completions for a frame-series observer. */
+        bool retainGpuFrameTimingSamples = false;
+        /** @brief Record inclusive CPU setup scopes and render-thread creation calls. */
+        bool captureGraphSetupTiming = false;
+        /** @brief Query backend device-local memory budgets periodically on benchmark frames. */
+        bool sampleFrameMemory = false;
+        /** Capture all graph work on Graphics, including warm-up and teardown.
+         * Never change queue ownership midway through a diagnostic session. */
+        bool graphicsOnlyForPassDiagnostics = false;
+        RenderWorkerObservation workerObservation = RenderWorkerObservation::Disabled;
+        /** Opt a latency-sensitive host into ordinary thread priority, where supported. */
+        bool preferNormalWorkerPriority = false;
+        /** Optional CPU work budget for a dedicated worker on hybrid Windows systems.
+         * Zero leaves placement to the host. Diagnostic modes override this setting. */
+        uint64 performanceCoreBudgetNanoseconds = 0;
+
+        [[nodiscard]] bool RequestsPerformanceCores() const noexcept
+        {
+            return workerObservation == RenderWorkerObservation::PerformanceClass ||
+                   (workerObservation == RenderWorkerObservation::Disabled && performanceCoreBudgetNanoseconds != 0);
+        }
+
+        [[nodiscard]] bool RequestsNormalWorkerPriority() const noexcept
+        {
+            // Explicit diagnostic controls must remain capable of exercising
+            // the unmodified platform bootstrap in the same executable.
+            return workerObservation == RenderWorkerObservation::NormalPriority ||
+                   workerObservation == RenderWorkerObservation::PerformanceClass ||
+                   (workerObservation == RenderWorkerObservation::Disabled && preferNormalWorkerPriority);
+        }
     };
 
     /** @brief Structured exception raised only after runtime startup fails. */
@@ -356,7 +398,7 @@ namespace RVX
         RenderRuntimeCode code) noexcept
     {
         return code >= RenderRuntimeCode::None &&
-               code <= RenderRuntimeCode::ShutdownTimedOut;
+               code <= RenderRuntimeCode::SurfaceNotReady;
     }
 
     [[nodiscard]] constexpr bool IsDeclaredRenderShutdownCode(

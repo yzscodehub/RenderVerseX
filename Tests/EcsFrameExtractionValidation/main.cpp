@@ -17,6 +17,8 @@ struct TestAssetResolver
 {
     std::unordered_map<uint64, RenderResourceHandle> handles;
     uint64 rejectedAssetId = 0;
+    std::array<uint64, 6> firstResolvedIds{};
+    size_t resolutionCount = 0;
 };
 
 [[nodiscard]] RenderResourceHandle ResolveAsset(
@@ -24,9 +26,12 @@ struct TestAssetResolver
     AssetId assetId,
     RenderResourceKind) noexcept
 {
-    const auto* resolver = static_cast<const TestAssetResolver*>(context);
+    auto* resolver = static_cast<TestAssetResolver*>(context);
     if (resolver == nullptr || assetId.value == resolver->rejectedAssetId)
         return {};
+    if (resolver->resolutionCount < resolver->firstResolvedIds.size())
+        resolver->firstResolvedIds[resolver->resolutionCount] = assetId.value;
+    ++resolver->resolutionCount;
     const auto found = resolver->handles.find(assetId.value);
     return found != resolver->handles.end() ? found->second
                                             : RenderResourceHandle{};
@@ -350,6 +355,350 @@ void RemoveLight(EcsFrozenSceneBridgeOutput& output)
     return barrier;
 }
 } // namespace
+
+TEST(EcsFrameExtractionValidation, LocalIrradianceRequiresResolutionAndTracksGenerationIndependentlyOfQuality)
+{
+    TestAssetResolver resolver = MakeResolver();
+    EcsFrameExtractor extractor;
+    const auto makeSource = [](uint64 revision)
+    {
+        auto source = MakeBridgeOutput(ECS::SceneRuntimeId{81}, revision, false, true);
+        auto& sky = source.skyboxes.front();
+        sky.contributesToLighting = true;
+        sky.irradianceAssetId = {301};
+        sky.prefilteredEnvironmentAssetId = {302};
+        sky.brdfLutAssetId = {303};
+        sky.localIrradianceAssetId = {304};
+        return source;
+    };
+    const auto source = makeSource(1);
+    resolver.handles[301] = {11, 1};
+    resolver.handles[302] = {12, 1};
+    resolver.handles[303] = {13, 1};
+    EXPECT_EQ(extractor.Extract(MakeInput(resolver, 1), source).code,
+              EcsFrameExtractionResultCode::RequiredAssetUnresolved);
+    EXPECT_FALSE(extractor.HasPendingCandidate());
+
+    resolver.handles[304] = {14, 1};
+    const auto first = extractor.Extract(MakeInput(resolver, 1), source);
+    ASSERT_TRUE(first.IsComplete());
+    ASSERT_NE(first.sceneUpdate, nullptr);
+    ASSERT_TRUE(first.sceneUpdate->environment.has_value());
+    EXPECT_FALSE(first.frameV5->GetSettings().enableLocalIrradiance);
+    EXPECT_EQ(first.sceneUpdate->environment->state.localIrradianceTexture,
+              resolver.handles.at(304));
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+
+    ++resolver.handles[304].generation;
+    const auto changed = extractor.Extract(MakeInput(resolver, 2), makeSource(2));
+    ASSERT_TRUE(changed.IsComplete());
+    ASSERT_NE(changed.sceneUpdate, nullptr);
+    EXPECT_FALSE(changed.sceneUpdate->fullReset);
+    ASSERT_TRUE(changed.sceneUpdate->environment.has_value());
+    EXPECT_EQ(changed.sceneUpdate->environment->state.localIrradianceTexture,
+              resolver.handles.at(304));
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+
+    auto quality = MakeInput(resolver, 3);
+    quality.settings.enableLocalIrradiance = true;
+    const auto enabled = extractor.Extract(quality, makeSource(3));
+    ASSERT_TRUE(enabled.IsComplete());
+    EXPECT_TRUE(enabled.IsFrameOnly());
+    EXPECT_TRUE(enabled.frameV5->GetSettings().enableLocalIrradiance);
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+
+    auto legacy = makeSource(4);
+    legacy.skyboxes.front().localIrradianceAssetId = {};
+    const auto removed = extractor.Extract(MakeInput(resolver, 4), legacy);
+    ASSERT_TRUE(removed.IsComplete());
+    ASSERT_NE(removed.sceneUpdate, nullptr);
+    ASSERT_TRUE(removed.sceneUpdate->environment.has_value());
+    EXPECT_FALSE(removed.sceneUpdate->environment->state.localIrradianceTexture.IsValid());
+    EXPECT_EQ(removed.sceneUpdate->environment->state.irradianceTexture, resolver.handles.at(301));
+}
+
+TEST(EcsFrameExtractionValidation,
+     ShuffledPrimitiveSidecarsKeepSlotOrderAndRejectedChangesDoNotLeak)
+{
+    const ECS::SceneRuntimeId runtime{812};
+    TestAssetResolver resolver = MakeResolver();
+    EcsFrameExtractor extractor;
+    auto source = MakeBridgeOutput(runtime, 1, true);
+    ASSERT_EQ(source.primitiveTemporalValues.size(), 2U);
+    ASSERT_EQ(source.materialBindings.size(), 4U);
+    std::swap(source.primitiveTemporalValues[0], source.primitiveTemporalValues[1]);
+    std::swap(source.materialBindings[0], source.materialBindings[3]);
+    std::swap(source.materialBindings[1], source.materialBindings[2]);
+    std::swap(source.materialBindings[1], source.materialBindings[3]);
+    const auto full = extractor.Extract(MakeInput(resolver, 1), source);
+    ASSERT_TRUE(full.IsComplete());
+    ASSERT_NE(full.sceneUpdate, nullptr);
+    ASSERT_EQ(full.sceneUpdate->primitives.size(), 2U);
+    source.materialBindings.clear();
+    source.primitiveTemporalValues.clear();
+    source.renderProxies.primitives.clear();
+    for (const auto& mutation : full.sceneUpdate->primitives)
+    {
+        const auto& primitive = mutation.state;
+        const bool first = primitive.mesh == resolver.handles.at(101);
+        EXPECT_EQ(primitive.mesh, resolver.handles.at(first ? 101 : 102));
+        EXPECT_FLOAT_EQ(primitive.previousWorldTransform[3].x, first ? 9.0f : 19.0f);
+        ASSERT_EQ(primitive.submeshes.size(), 2U);
+        EXPECT_EQ(primitive.submeshes[0].submeshIndex, 0U);
+        EXPECT_EQ(primitive.submeshes[1].submeshIndex, 1U);
+        EXPECT_EQ(primitive.submeshes[0].material, resolver.handles.at(first ? 201 : 203));
+        EXPECT_EQ(primitive.submeshes[1].material, resolver.handles.at(first ? 202 : 204));
+        EXPECT_EQ(primitive.submeshes[0].materialMode, RenderMaterialMode::Masked);
+        EXPECT_EQ(primitive.submeshes[1].materialMode, RenderMaterialMode::Transparent);
+        EXPECT_EQ(primitive.material, primitive.submeshes[0].material);
+    }
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+    ++resolver.handles.at(202).generation;
+    const auto changed = extractor.Extract(MakeInput(resolver, 2), MakeBridgeOutput(runtime, 2, true));
+    ASSERT_TRUE(changed.IsComplete());
+    ASSERT_NE(changed.sceneUpdate, nullptr);
+    ASSERT_EQ(changed.sceneUpdate->primitives.size(), 1U);
+    EXPECT_EQ(changed.sceneUpdate->primitives.front().state.submeshes.at(1).material,
+              resolver.handles.at(202));
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::NotAccepted));
+    EXPECT_EQ(extractor.GetAcceptedSceneRevision(), 1U);
+    --resolver.handles.at(202).generation;
+    const auto retry = extractor.Extract(MakeInput(resolver, 3), MakeBridgeOutput(runtime, 2, true));
+    ASSERT_TRUE(retry.IsComplete());
+    EXPECT_TRUE(retry.IsFrameOnly());
+}
+
+TEST(EcsFrameExtractionValidation,
+     LargeBindingSetsHandleClusteredIdsAndRebuildEditedBridgeRows)
+{
+    TestAssetResolver resolver = MakeResolver();
+    const ECS::SceneRuntimeId runtime{816};
+    auto snapshot = MakeSnapshot(runtime, 1);
+    for (uint32 index = 100; index < 131; ++index)
+        snapshot.meshes.push_back(MakeMesh(runtime, index, 101, 201, 10.0f));
+    EcsFrozenSceneBridge bridge;
+    EcsFrozenSceneBridgeOutput output;
+    EcsFrameExtractor extractor;
+    ASSERT_TRUE(bridge.Build(snapshot, output));
+    ASSERT_EQ(output.materialBindings.size(), 64U);
+    const auto full = extractor.Extract(MakeInput(resolver, 1), output);
+    ASSERT_TRUE(full.IsComplete());
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+    output.renderProxies.primitives.front().skinningMatrices.push_back(Mat4{1.0f});
+    output.primitiveTemporalValues.back().previousWorldTransform = Mat4{0.0f};
+    output.materialBindings.front().materialAssetId = AssetId{999};
+    ++snapshot.revision;
+    ASSERT_TRUE(bridge.Build(snapshot, output));
+    ASSERT_EQ(output.materialBindings.size(), 64U);
+    ASSERT_TRUE(output.renderProxies.primitives.front().skinningMatrices.empty());
+    const auto rejectDuplicate = [&]
+    {
+        const auto saved = output.materialBindings.back().id;
+        output.materialBindings.back().id = output.materialBindings.front().id;
+        const auto failed = extractor.Extract(MakeInput(resolver, 2), output);
+        EXPECT_EQ(failed.code, EcsFrameExtractionResultCode::InvalidBridgeOutput);
+        EXPECT_FALSE(extractor.HasPendingCandidate());
+        output.materialBindings.back().id = saved;
+    };
+    rejectDuplicate();
+    // The inverse multiplier makes all IDs start at bucket zero and forces
+    // the bounded probe loop to defer to the complete sorted check.
+    uint64 ordinal = 0;
+    for (auto& binding : output.materialBindings)
+        binding.id = ++ordinal * 0xF1DE83E19937733DULL;
+    rejectDuplicate();
+    resolver.resolutionCount = 0;
+    const auto retry = extractor.Extract(MakeInput(resolver, 2), output);
+    ASSERT_TRUE(retry.IsFrameOnly());
+    EXPECT_EQ(resolver.resolutionCount, 96U);
+    EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+}
+
+TEST(EcsFrameExtractionValidation,
+     StaticPrimitivesResolveEverySlotOnceEvenWhenTheLastMaterialChanges)
+{
+    TestAssetResolver resolver = MakeResolver();
+    const ECS::SceneRuntimeId runtime{814};
+    EcsFrameExtractor extractor;
+    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 1), MakeBridgeOutput(runtime, 1, true)).IsComplete());
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+    const auto order = resolver.firstResolvedIds;
+    ASSERT_EQ(resolver.resolutionCount, order.size());
+
+    resolver.resolutionCount = 0;
+    const auto unchanged = extractor.Extract(MakeInput(resolver, 2), MakeBridgeOutput(runtime, 2, true));
+    ASSERT_TRUE(unchanged.IsFrameOnly());
+    EXPECT_EQ(resolver.resolutionCount, order.size());
+    EXPECT_EQ(resolver.firstResolvedIds, order);
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+
+    // Use the actual callback order, independent of unordered_map iteration on this platform.
+    const uint64 lastMaterial = order.back();
+    ASSERT_TRUE(lastMaterial == 202 || lastMaterial == 204);
+    resolver.rejectedAssetId = lastMaterial;
+    const auto source = MakeBridgeOutput(runtime, 3, true);
+    const auto failed = extractor.Extract(MakeInput(resolver, 3), source);
+    EXPECT_EQ(failed.code, EcsFrameExtractionResultCode::RequiredAssetUnresolved);
+    EXPECT_FALSE(extractor.HasPendingCandidate());
+    resolver.rejectedAssetId = 0;
+    resolver.resolutionCount = 0;
+    ++resolver.handles.at(lastMaterial).generation;
+    const auto changed = extractor.Extract(MakeInput(resolver, 3), source);
+    ASSERT_TRUE(changed.IsComplete());
+    EXPECT_EQ(resolver.resolutionCount, order.size());
+    EXPECT_EQ(resolver.firstResolvedIds, order);
+    ASSERT_NE(changed.sceneUpdate, nullptr);
+    ASSERT_EQ(changed.sceneUpdate->primitives.size(), 1U);
+    EXPECT_EQ(changed.sceneUpdate->primitives.front().state.submeshes.at(1).material,
+              resolver.handles.at(lastMaterial));
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+    EXPECT_TRUE(extractor.Extract(MakeInput(resolver, 4), MakeBridgeOutput(runtime, 4, true)).IsFrameOnly());
+}
+
+TEST(EcsFrameExtractionValidation,
+     UnchangedMeshesSurviveRejectedAndAcceptedLightChangesUntilExactReplacement)
+{
+    TestAssetResolver resolver = MakeResolver();
+    const ECS::SceneRuntimeId runtime{815};
+    EcsFrameExtractor extractor;
+    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 1), MakeBridgeOutput(runtime, 1, true)).IsComplete());
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+    const EcsRenderSceneRetirementMember member{
+        ECS::EntityHandle::Create(11, 1), EcsRenderSceneRetainedMemberType::Mesh};
+    ASSERT_TRUE(extractor.SubmitRetirementBarrier(MakeBarrier(runtime, 815, {member})).IsAccepted());
+    auto lightOnly = MakeBridgeOutput(runtime, 2, true);
+    RemoveLight(lightOnly);
+    for (auto disposition : {EcsFramePublicationDisposition::NotAccepted,
+                             EcsFramePublicationDisposition::Accepted})
+    {
+        const auto sequence = disposition == EcsFramePublicationDisposition::Accepted ? 3U : 2U;
+        const auto candidate = extractor.Extract(MakeInput(resolver, sequence), lightOnly);
+        ASSERT_TRUE(candidate.IsComplete());
+        ASSERT_NE(candidate.sceneUpdate, nullptr);
+        EXPECT_TRUE(candidate.sceneUpdate->primitives.empty());
+        EXPECT_EQ(candidate.sceneUpdate->lights.size(), 1U);
+        const auto resolution = extractor.ResolveLastPublication(disposition);
+        ASSERT_TRUE(resolution.resolvedCandidate);
+        EXPECT_EQ(resolution.bindingCount, 0U);
+    }
+
+    // Same count and same assets, but one different entity must remove the prior mesh.
+    auto replacement = MakeSnapshot(runtime, 3, true);
+    replacement.lights.clear();
+    replacement.meshes.back() = MakeMesh(runtime, 13, 101, 201, 10.0f);
+    EcsFrozenSceneBridgeOutput output;
+    ASSERT_TRUE(EcsFrozenSceneBridge{}.Build(replacement, output));
+    const auto changed = extractor.Extract(MakeInput(resolver, 4), output);
+    ASSERT_TRUE(changed.IsComplete());
+    ASSERT_NE(changed.sceneUpdate, nullptr);
+    EXPECT_FALSE(changed.sceneUpdate->fullReset);
+    EXPECT_EQ(changed.sceneUpdate->primitives.size(), 2U);
+    const auto resolution = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
+    ASSERT_EQ(resolution.bindingCount, 1U);
+    EXPECT_EQ(resolution.bindings[0].correlation.value, 815U);
+    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 4U);
+}
+
+TEST(EcsFrameExtractionValidation,
+     InvalidPrimitiveSidecarsCannotReuseAcceptedValidationOrPublishPartialCandidates)
+{
+    const ECS::SceneRuntimeId runtime{813};
+    TestAssetResolver resolver = MakeResolver();
+    EcsFrameExtractor extractor;
+    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 1), MakeBridgeOutput(runtime, 1, true)).IsComplete());
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+    const auto clean = MakeBridgeOutput(runtime, 2, true);
+    ASSERT_EQ(clean.materialBindings.size(), 4U);
+    ASSERT_EQ(clean.primitiveTemporalValues.size(), 2U);
+    const auto reject = [&](auto corrupt)
+    {
+        auto dirty = clean;
+        corrupt(dirty);
+        const auto failed = extractor.Extract(MakeInput(resolver, 2), dirty);
+        EXPECT_EQ(failed.code, EcsFrameExtractionResultCode::InvalidBridgeOutput);
+        EXPECT_EQ(failed.diagnostics.code, RenderExtractionCode::CountMismatch);
+        EXPECT_EQ(failed.sceneUpdate, nullptr);
+        EXPECT_EQ(failed.frameV5, nullptr);
+        EXPECT_FALSE(extractor.HasPendingCandidate());
+        EXPECT_EQ(extractor.GetAcceptedSceneRevision(), 1U);
+    };
+    reject([](auto& d) { d.renderProxies.primitives.back().id = d.renderProxies.primitives.front().id; });
+    reject([](auto& d) { d.primitiveTemporalValues.pop_back(); });
+    reject([](auto& d) { d.primitiveTemporalValues.back() = d.primitiveTemporalValues.front(); });
+    reject([](auto& d) { ++d.primitiveTemporalValues.front().ownerId; });
+    reject([](auto& d) { d.primitiveTemporalValues.front().source = {}; });
+    reject([](auto& d) { d.materialBindings.pop_back(); });
+    reject([](auto& d) { d.materialBindings.clear(); });
+    reject([](auto& d) { d.materialBindings.front().id = 0; });
+    reject([](auto& d) { d.materialBindings.front().primitiveId = {}; });
+    reject([](auto& d) { d.materialBindings.front().slot = std::numeric_limits<uint32>::max(); });
+    reject([](auto& d)
+    {
+        // An empty span cannot consume the first slot of an adjacent primitive.
+        const auto target = d.materialBindings.front().primitiveId;
+        for (auto& proxy : d.renderProxies.primitives)
+        {
+            if (proxy.id.value == target.value)
+            {
+                proxy.materialAssetIds.clear();
+                proxy.materialModes.clear();
+            }
+        }
+    });
+    reject([](auto& d) { d.materialBindings.front().slot = 2; });
+    reject([](auto& d) { d.materialBindings.front().materialAssetId = AssetId{701}; });
+    reject([](auto& d) { d.materialBindings.front().materialMode = RenderMaterialMode::Opaque; });
+    reject([](auto& d)
+    {
+        // Two distinct IDs refer to exactly the same slot and asset.
+        const auto id = d.materialBindings.back().id;
+        d.materialBindings.back() = d.materialBindings.front();
+        d.materialBindings.back().id = id;
+    });
+    reject([](auto& d)
+    {
+        // Even valid, disjoint slots on separate primitives cannot share an ID.
+        d.materialBindings.back().id = d.materialBindings.front().id;
+    });
+    const auto retry = extractor.Extract(MakeInput(resolver, 2), clean);
+    ASSERT_TRUE(retry.IsComplete());
+    EXPECT_TRUE(retry.IsFrameOnly());
+}
+
+TEST(EcsFrameExtractionValidation,
+     SlotErrorsPreservePrimitiveResolutionAndGlobalValidationPrecedence)
+{
+    TestAssetResolver resolver = MakeResolver();
+    EcsFrameExtractor extractor;
+    auto source = MakeBridgeOutput(ECS::SceneRuntimeId{814}, 1, true);
+    // Reproduce the original proxy-index traversal without assuming a
+    // platform-specific unordered_map order or hard-coding a hashed ID.
+    std::unordered_map<uint64, const RenderPrimitiveProxy*> originalOrder;
+    originalOrder.reserve(source.renderProxies.primitives.size());
+    for (const auto& proxy : source.renderProxies.primitives)
+        originalOrder.emplace(proxy.id.value, &proxy);
+    ASSERT_EQ(originalOrder.size(), 2U);
+    const auto firstId = originalOrder.begin()->first;
+    resolver.rejectedAssetId = originalOrder.begin()->second->meshAssetId.value;
+    std::erase_if(source.materialBindings, [firstId](const auto& binding)
+    {
+        return binding.primitiveId.value != firstId;
+    });
+    ASSERT_EQ(source.materialBindings.size(), 2U);
+
+    // Missing slots on the later primitive are checked after resolving the
+    // first one, even when both missing slots have the zero sentinel.
+    const auto unresolved = extractor.Extract(MakeInput(resolver, 1), source);
+    EXPECT_EQ(unresolved.code, EcsFrameExtractionResultCode::RequiredAssetUnresolved);
+    EXPECT_EQ(unresolved.diagnostics.code, RenderExtractionCode::InvalidResourceReference);
+    EXPECT_FALSE(extractor.HasPendingCandidate());
+
+    source.materialBindings.back().id = source.materialBindings.front().id;
+    const auto duplicate = extractor.Extract(MakeInput(resolver, 1), source);
+    EXPECT_EQ(duplicate.code, EcsFrameExtractionResultCode::InvalidBridgeOutput);
+    EXPECT_EQ(duplicate.diagnostics.code, RenderExtractionCode::CountMismatch);
+    EXPECT_FALSE(extractor.HasPendingCandidate());
+}
 
 TEST(EcsFrameExtractionValidation,
      FullIncrementalAndNoOpPacketsPreserveEcsSidecarsWithoutViewFiltering)

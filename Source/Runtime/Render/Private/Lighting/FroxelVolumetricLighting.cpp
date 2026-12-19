@@ -2,16 +2,15 @@
 
 #include "Render/Lighting/ClusteredLighting.h"
 #include "Render/Lighting/LightManager.h"
+#include "Render/Pipelines/LightingEffectPipelines.h"
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
 
 namespace RVX
 {
     namespace
     {
-        constexpr uint64 RVX_FROXEL_CONSTANT_BUFFER_ALIGNMENT = 256;
         constexpr uint32 RVX_FROXEL_INJECTION_GROUP_SIZE = 4;
         constexpr uint32 RVX_FROXEL_INTEGRATION_GROUP_SIZE = 4;
         constexpr uint32 RVX_FROXEL_COMPOSITE_GROUP_SIZE = 8;
@@ -38,12 +37,6 @@ namespace RVX
         };
 
         static_assert(sizeof(FroxelVolumetricGPUConstants) == 176);
-
-        [[nodiscard]] uint64 AlignConstantBufferSize(uint64 size) noexcept
-        {
-            return (size + RVX_FROXEL_CONSTANT_BUFFER_ALIGNMENT - 1) &
-                   ~(RVX_FROXEL_CONSTANT_BUFFER_ALIGNMENT - 1);
-        }
 
         [[nodiscard]] uint32 DivideRoundUp(uint32 value, uint32 divisor) noexcept
         {
@@ -178,30 +171,12 @@ namespace RVX
             return constants;
         }
 
-        [[nodiscard]] bool CreateAndUploadConstants(
+        [[nodiscard]] RGConstantRange CreateAndUploadConstants(
+            const RenderGraphPassContext& context,
             IRHIDevice& device,
-            const FroxelVolumetricGPUConstants& constants,
-            RHIBufferRef& outBuffer)
+            const FroxelVolumetricGPUConstants& constants)
         {
-            RHIBufferDesc desc;
-            desc.size = AlignConstantBufferSize(sizeof(constants));
-            desc.usage = RHIBufferUsage::Constant;
-            desc.memoryType = RHIMemoryType::Upload;
-            desc.debugName = "FroxelVolumetricConstants";
-            outBuffer = device.CreateBuffer(desc);
-            if (!outBuffer)
-            {
-                return false;
-            }
-            void* const mapped = outBuffer->Map();
-            if (mapped == nullptr)
-            {
-                outBuffer.Reset();
-                return false;
-            }
-            std::memcpy(mapped, &constants, sizeof(constants));
-            outBuffer->Unmap();
-            return true;
+            return context.UploadConstants(device, &constants, sizeof(constants), "FroxelVolumetricConstants");
         }
     } // namespace
 
@@ -248,8 +223,7 @@ namespace RVX
             RHITextureRef froxelOutputOwner;
             RHITextureRef neutralShadowOwner;
             RHISamplerRef sampler;
-            RHIPipelineRef pipeline;
-            RHIDescriptorSetLayoutRef setLayout;
+            LightingEffectPipelineBinding pipelineBinding;
             IRHIDevice* device = nullptr;
             FroxelVolumetricGPUConstants constants{};
             std::shared_ptr<FroxelVolumetricLightingExecutionState> executionState{};
@@ -289,7 +263,7 @@ namespace RVX
                                RenderGraphPassContext& context)
         {
             if (!data.inputsDeclared || !data.executionState || !data.device ||
-                !data.pipeline || !data.setLayout || !data.sampler ||
+                !data.pipelineBinding.IsComplete() || !data.sampler ||
                 !AreExactFrozenBuffers(data, context))
             {
                 MarkStageFailed(data, context,
@@ -317,8 +291,8 @@ namespace RVX
                 return;
             }
 
-            RHIBufferRef constants;
-            if (!CreateAndUploadConstants(*data.device, data.constants, constants))
+            const RGConstantRange constants = CreateAndUploadConstants(context, *data.device, data.constants);
+            if (!constants)
             {
                 MarkStageFailed(data, context,
                                 "Froxel volumetric stage could not upload constants");
@@ -326,10 +300,9 @@ namespace RVX
             }
 
             RHIDescriptorSetDesc descriptorDesc;
-            descriptorDesc.layout = data.setLayout.Get();
+            descriptorDesc.layout = data.pipelineBinding.setLayout.Get();
             descriptorDesc.debugName = "FroxelVolumetricLightingDescriptorSet";
-            descriptorDesc.BindBuffer(0, constants.Get(), 0,
-                                      AlignConstantBufferSize(sizeof(data.constants)));
+            descriptorDesc.BindBuffer(0, constants.buffer, constants.offset, constants.size);
             descriptorDesc.BindTexture(1, depth);
             descriptorDesc.BindTexture(2, directionalShadow);
             descriptorDesc.BindTexture(3, localShadow);
@@ -357,11 +330,9 @@ namespace RVX
             {
                 return !resource || context.RetainSubmissionResource(resource);
             };
-            if (!descriptorSet || !descriptorSet->IsReadyForBinding(data.setLayout.Get()) ||
+            if (!descriptorSet || !descriptorSet->IsReadyForBinding(data.pipelineBinding.setLayout.Get()) ||
                 !context.RetainSubmissionResource(Ref<RefCounted>(descriptorSet)) ||
-                !context.RetainSubmissionResource(Ref<RefCounted>(constants)) ||
-                !context.RetainSubmissionResource(Ref<RefCounted>(data.pipeline)) ||
-                !context.RetainSubmissionResource(Ref<RefCounted>(data.setLayout)) ||
+                !data.pipelineBinding.RetainForSubmission(context) ||
                 !context.RetainSubmissionResource(Ref<RefCounted>(data.sampler)) ||
                 !retainOptional(Ref<RefCounted>(data.froxelInputOwner)) ||
                 !context.RetainSubmissionResource(Ref<RefCounted>(data.froxelHistoryOwner)) ||
@@ -421,7 +392,7 @@ namespace RVX
             }
 
             RHICommandContext& commands = context.Commands();
-            commands.SetPipeline(data.pipeline.Get());
+            commands.SetPipeline(data.pipelineBinding.pipeline.Get());
             commands.SetDescriptorSet(0, descriptorSet.Get());
             commands.Dispatch(groupsX, groupsY, groupsZ);
             data.executionState->stageRecorded[static_cast<size_t>(data.stage)].store(
@@ -469,11 +440,10 @@ namespace RVX
             RecordFailure("Froxel volumetric lighting requires native compute-pipeline support");
             return false;
         }
-        if (m_pipelineCache->GetFroxelVolumetricInjectionPipeline() == nullptr ||
-            m_pipelineCache->GetFroxelVolumetricIntegrationPipeline() == nullptr ||
-            m_pipelineCache->GetFroxelVolumetricTemporalPipeline() == nullptr ||
-            m_pipelineCache->GetFroxelVolumetricCompositePipeline() == nullptr ||
-            m_pipelineCache->GetFroxelVolumetricSetLayout() == nullptr)
+        auto* pipelines = m_pipelineCache->GetLightingEffectPipelines();
+        if (pipelines == nullptr ||
+            pipelines->AcquireFroxelPipeline(FroxelPipelineStage::Injection) == nullptr ||
+            !pipelines->IsFroxelReady())
         {
             RecordFailure(m_pipelineCache->GetLastError().empty()
                               ? "Froxel volumetric cooked compute programs are unavailable"
@@ -500,6 +470,7 @@ namespace RVX
             shadowDesc.arraySize = 2;
             shadowDesc.debugName = "FroxelVolumetricNeutralShadowArray";
             m_neutralShadowTexture = m_device->CreateTexture(shadowDesc);
+            m_neutralShadowAccess = {};
             if (!m_neutralShadowTexture)
             {
                 RecordFailure("Froxel volumetric lighting could not create neutral shadow fallback");
@@ -527,6 +498,7 @@ namespace RVX
         }
 
         ResetHistory();
+        m_historyAccess = {};
         m_historyTextures[0].Reset();
         m_historyTextures[1].Reset();
         RHITextureDesc desc = RHITextureDesc::Texture2D(
@@ -549,7 +521,6 @@ namespace RVX
         m_historyWidth = grid.froxelWidth;
         m_historyHeight = grid.froxelHeight;
         m_historyDepth = grid.depthSliceCount;
-        m_historyResourceStatesInitialized = false;
         return true;
     }
 
@@ -618,7 +589,8 @@ namespace RVX
         }
 
         if (!featureBuilder.IsValid() || m_hasPendingHistory ||
-            m_pendingExecutionState || !inputs.HasCompleteLightingResources() ||
+            m_pendingExecutionState || HasPendingResourceSubmission() ||
+            !inputs.HasCompleteLightingResources() ||
             inputs.lightingPlanIdentity != plan.GetLightingPlanIdentity() ||
             !IsCandidateIdentityCompatible(plan, inputs.historyCandidate) ||
             !IsCommittedHistoryCompatible(plan, inputs))
@@ -693,19 +665,17 @@ namespace RVX
         const RGTextureHandle resolved = featureBuilder.CreateTexture(resolvedDesc);
         const uint32 readIndex = m_committedHistoryIndex;
         const uint32 writeIndex = 1u - readIndex;
-        const RHIResourceState historyInitialState = m_historyResourceStatesInitialized
-            ? RHIResourceState::ShaderResource : RHIResourceState::Undefined;
         const RGTextureHandle historyRead = featureBuilder.ImportTexture(
             RHITextureRef(m_historyTextures[readIndex]),
-            historyInitialState,
+            m_historyAccess[readIndex],
             {"FroxelVolumetricHistoryRead", RGImportedResourceClass::History});
         const RGTextureHandle historyWrite = featureBuilder.ImportTexture(
             RHITextureRef(m_historyTextures[writeIndex]),
-            historyInitialState,
+            m_historyAccess[writeIndex],
             {"FroxelVolumetricHistoryWrite", RGImportedResourceClass::History});
         const RGTextureHandle neutralShadow = featureBuilder.ImportTexture(
             RHITextureRef(m_neutralShadowTexture),
-            RHIResourceState::Undefined,
+            m_neutralShadowAccess,
             {"FroxelVolumetricNeutralShadow", RGImportedResourceClass::Persistent});
         if (!injected.IsValid() || !integrated.IsValid() || !resolved.IsValid() ||
             !historyRead.IsValid() || !historyWrite.IsValid() ||
@@ -718,18 +688,17 @@ namespace RVX
         const bool temporalHistoryUsed = plan.UsesTemporalHistory();
         const FroxelVolumetricGPUConstants constants = BuildConstants(
             view, plan, temporalHistoryUsed, m_pipelineCache->IsReverseZ());
-        const RHIPipelineRef injectionPipeline(
-            m_pipelineCache->GetFroxelVolumetricInjectionPipeline());
-        const RHIPipelineRef integrationPipeline(
-            m_pipelineCache->GetFroxelVolumetricIntegrationPipeline());
-        const RHIPipelineRef temporalPipeline(
-            m_pipelineCache->GetFroxelVolumetricTemporalPipeline());
-        const RHIPipelineRef compositePipeline(
-            m_pipelineCache->GetFroxelVolumetricCompositePipeline());
-        const RHIDescriptorSetLayoutRef setLayout(
-            m_pipelineCache->GetFroxelVolumetricSetLayout());
-        if (!injectionPipeline || !integrationPipeline || !temporalPipeline ||
-            !compositePipeline || !setLayout)
+        const auto& pipelines = *m_pipelineCache->GetLightingEffectPipelines();
+        const LightingEffectPipelineBinding injectionPipeline =
+            pipelines.GetFroxelBinding(FroxelPipelineStage::Injection);
+        const LightingEffectPipelineBinding integrationPipeline =
+            pipelines.GetFroxelBinding(FroxelPipelineStage::Integration);
+        const LightingEffectPipelineBinding temporalPipeline =
+            pipelines.GetFroxelBinding(FroxelPipelineStage::Temporal);
+        const LightingEffectPipelineBinding compositePipeline =
+            pipelines.GetFroxelBinding(FroxelPipelineStage::Composite);
+        if (!injectionPipeline.IsComplete() || !integrationPipeline.IsComplete() ||
+            !temporalPipeline.IsComplete() || !compositePipeline.IsComplete())
         {
             RecordFailure("Froxel volumetric lighting lost native pipeline ownership before graph registration");
             return output;
@@ -754,10 +723,10 @@ namespace RVX
                                device = m_device, sampler = m_linearClampSampler,
                                neutralShadowOwner = m_neutralShadowTexture,
                                readOwner = m_historyTextures[readIndex],
-                               writeOwner = m_historyTextures[writeIndex], setLayout](
+                               writeOwner = m_historyTextures[writeIndex]](
                                   FroxelStage stage,
                                   const char* name,
-                                  const RHIPipelineRef& pipeline,
+                                  const LightingEffectPipelineBinding& pipelineBinding,
                                   RGTextureHandle froxelInput,
                                   RGTextureHandle froxelOutput,
                                   RHITextureRef froxelInputOwner,
@@ -789,8 +758,7 @@ namespace RVX
                     data.froxelOutputOwner = froxelOutputOwner;
                     data.neutralShadowOwner = neutralShadowOwner;
                     data.sampler = sampler;
-                    data.pipeline = pipeline;
-                    data.setLayout = setLayout;
+                    data.pipelineBinding = pipelineBinding;
                     data.device = device;
                     data.constants = constants;
                     data.executionState = executionState;
@@ -849,8 +817,12 @@ namespace RVX
                     }
                     if (stage == FroxelStage::Composite)
                     {
+                        // This is the graph-local HDR surface. Later passes
+                        // declare their own reads, and the next frame's
+                        // compute discard requires a Graphics/Common lease.
+                        // Only the persistent history above must remain an SRV.
                         builder.SetExportState(data.hdrOutput,
-                                               RHIResourceState::ShaderResource);
+                                               RHIResourceState::Common);
                     }
                     data.inputsDeclared = data.deviceDepthView.IsValid() &&
                         data.directionalShadowView.IsValid() &&
@@ -886,6 +858,12 @@ namespace RVX
         }
 
         m_pendingExecutionState = executionState;
+        m_pendingImports.graph = &graph;
+        m_pendingImports.identity = inputs.historyCandidate;
+        m_pendingImports.planIdentity = plan.GetIdentityHash();
+        m_pendingImports.history[readIndex] = historyRead;
+        m_pendingImports.history[writeIndex] = historyWrite;
+        m_pendingImports.neutralShadow = neutralShadow;
         m_pendingHistoryIndex = writeIndex;
         m_pendingHistoryIdentity = inputs.historyCandidate;
         m_pendingVolumetricPlanIdentity = plan.GetIdentityHash();
@@ -961,14 +939,29 @@ namespace RVX
         const RenderViewHistoryIdentity& candidateIdentity,
         uint64 volumetricPlanIdentity) noexcept
     {
-        if (!m_hasPendingHistory || !candidateIdentity.IsValid() ||
-            candidateIdentity != m_pendingHistoryIdentity ||
+        if (!HasPendingResourceSubmission() || !candidateIdentity.IsValid() ||
+            candidateIdentity != m_pendingImports.identity ||
             volumetricPlanIdentity == 0 ||
-            volumetricPlanIdentity != m_pendingVolumetricPlanIdentity)
+            volumetricPlanIdentity != m_pendingImports.planIdentity)
         {
             return false;
         }
-        m_historyResourceStatesInitialized = true;
+        // The exact submission owns the physical transitions independently
+        // of whether the resulting image can become a Presented history.
+        const RenderGraph& graph = *m_pendingImports.graph;
+        if (graph.GetGraphIdentity() != m_pendingImports.history[0].graphIdentity ||
+            graph.GetRecordingGeneration() != m_pendingImports.history[0].recordingGeneration)
+        {
+            return false;
+        }
+        m_historyAccess[0] = graph.GetRealizedAccess(m_pendingImports.history[0]);
+        m_historyAccess[1] = graph.GetRealizedAccess(m_pendingImports.history[1]);
+        m_neutralShadowAccess = graph.GetRealizedAccess(m_pendingImports.neutralShadow);
+        m_pendingImports = {};
+        if (!m_hasPendingHistory)
+        {
+            return true;
+        }
         m_pendingHistorySubmissionAccepted = true;
         m_lastStats.historySubmissionAccepted = true;
         return true;
@@ -998,6 +991,12 @@ namespace RVX
         const RenderViewHistoryIdentity& candidateIdentity,
         uint64 volumetricPlanIdentity) noexcept
     {
+        if (candidateIdentity == m_pendingImports.identity &&
+            volumetricPlanIdentity != 0 &&
+            volumetricPlanIdentity == m_pendingImports.planIdentity)
+        {
+            m_pendingImports = {};
+        }
         if (!m_hasPendingHistory || candidateIdentity != m_pendingHistoryIdentity ||
             volumetricPlanIdentity == 0 ||
             volumetricPlanIdentity != m_pendingVolumetricPlanIdentity)
@@ -1015,7 +1014,7 @@ namespace RVX
     void FroxelVolumetricLighting::ResetHistory() noexcept
     {
         m_historyValid = false;
-        m_historyResourceStatesInitialized = false;
+        m_pendingImports = {};
         m_committedHistoryIndex = 0;
         m_pendingHistoryIndex = 0;
         m_hasPendingHistory = false;
@@ -1033,6 +1032,8 @@ namespace RVX
         m_historyTextures[0].Reset();
         m_historyTextures[1].Reset();
         m_neutralShadowTexture.Reset();
+        m_neutralShadowAccess = {};
+        m_historyAccess = {};
         m_linearClampSampler.Reset();
         m_historyWidth = 0;
         m_historyHeight = 0;

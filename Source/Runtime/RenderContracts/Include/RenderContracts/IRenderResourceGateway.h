@@ -144,5 +144,20 @@ namespace RVX
          */
         [[nodiscard]] virtual RenderResourceStatus QueryResourceStatus(
             RenderResourceHandle handle) const noexcept = 0;
+
+        /**
+         * @brief Can this exact generation supply committed content for rendering?
+         * Use QueryResourceStatus for revisions, replacement progress or failures.
+         * Availability alone does not pin the resource or identify its content.
+         */
+        [[nodiscard]] virtual bool IsAvailableForRendering(
+            RenderResourceHandle handle) const noexcept
+        {
+            if (!handle.IsValid())
+                return false;
+            const RenderResourceStatus status = QueryResourceStatus(handle);
+            return status.code == RenderResourceStatusCode::Current &&
+                   status.state == RenderResourcePublicState::GPUReady;
+        }
     };
 } // namespace RVX

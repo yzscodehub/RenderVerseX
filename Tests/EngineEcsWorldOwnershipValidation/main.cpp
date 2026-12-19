@@ -39,6 +39,20 @@ public:
 [[maybe_unused]] ::testing::Environment* const g_logEnvironment =
     ::testing::AddGlobalTestEnvironment(new LogEnvironment());
 
+TEST(EngineEcsWorldOwnershipValidation, EveryRuntimeFeatureParticipatesInWorldReuse)
+{
+    const WorldFeatureConfig defaults{};
+    EXPECT_EQ(defaults, (WorldFeatureConfig{true, true, true, true, true}));
+    for (auto feature : {&WorldFeatureConfig::physics, &WorldFeatureConfig::animation,
+                         &WorldFeatureConfig::particles, &WorldFeatureConfig::water,
+                         &WorldFeatureConfig::terrain})
+    {
+        WorldFeatureConfig custom = defaults;
+        custom.*feature = false;
+        EXPECT_NE(custom, defaults);
+    }
+}
+
 TEST(EngineEcsWorldOwnershipValidation,
      RejectsAResourceSubsystemWithoutRuntimeDependencies)
 {
@@ -66,6 +80,10 @@ TEST(EngineEcsWorldOwnershipValidation,
     EXPECT_EQ(engine.CreateWorld(worldConfig), nullptr);
     EXPECT_EQ(engine.GetWorld(worldConfig.name), nullptr);
     EXPECT_EQ(engine.GetWorldEcsRuntimeServices(nullptr), nullptr);
+
+    worldConfig.features = {false, false, false, false, false};
+    EXPECT_EQ(engine.CreateWorld(worldConfig), nullptr);
+    EXPECT_EQ(engine.GetWorld(worldConfig.name), nullptr);
 
     const uint64 frameBeforeSimulationTick = engine.GetFrameNumber();
     engine.TickWithoutRender(0.0f);

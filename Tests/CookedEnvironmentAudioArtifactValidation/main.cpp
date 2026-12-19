@@ -202,6 +202,44 @@ Resource::CookedEnvironmentArtifact MakeEnvironmentArtifact()
     return artifact;
 }
 
+void SetVolumeHalf(std::vector<uint8>& bytes, size_t index, uint16 bits)
+{
+    const size_t offset = 16 + index * 2;
+    bytes[offset] = static_cast<uint8>(bits);
+    bytes[offset + 1] = static_cast<uint8>(bits >> 8);
+}
+
+std::vector<uint8> MakeProbeVolume()
+{
+    std::vector<uint8> bytes{'R', 'V', 'X', 'I', 'P', 'V', '0', '1', 16, 0, 0, 0, 5, 0, 0, 0};
+    bytes.resize(16 + 16 * 5 * 8);
+    for (size_t axis = 0; axis < 3; ++axis)
+    {
+        SetVolumeHalf(bytes, axis, 0x4000); // 2 probes per axis.
+        SetVolumeHalf(bytes, 4 + axis, 0xbc00); // Origin -1 m.
+        SetVolumeHalf(bytes, 8 + axis, 0x3c00); // Spacing 1 m.
+    }
+    SetVolumeHalf(bytes, 3, 0x3c00);
+    for (size_t probe = 0; probe < 8; ++probe)
+    {
+        const size_t base = 64 + probe * 32;
+        for (size_t face = 0; face < 6; ++face)
+        {
+            SetVolumeHalf(bytes, base + face * 4, static_cast<uint16>(0x3800 + face));
+            SetVolumeHalf(bytes, base + face * 4 + 3, 0x5000); // 32 m.
+            SetVolumeHalf(bytes, base + 24 + face, 0x6400); // 1024 m^2.
+        }
+    }
+    SetVolumeHalf(bytes, 64 + 7 * 32 + 30, 0x3c00);
+    return bytes;
+}
+
+void RehashSuffix(std::vector<uint8>& bytes, size_t start)
+{
+    const auto digest = Hash::ComputeSHA256(bytes.data() + start, bytes.size() - start);
+    std::copy(digest.begin(), digest.end(), bytes.begin() + (start - digest.size()));
+}
+
 void EnsureLoggingInitialized()
 {
     if (!Log::GetCoreLogger())
@@ -261,6 +299,9 @@ TEST(CookedEnvironmentAudioArtifactValidation,
     Resource::CookedEnvironmentArtifact parsed;
     ASSERT_TRUE(Resource::DeserializeCookedEnvironmentArtifact(
         first, parsed, error)) << error;
+    EXPECT_FALSE(parsed.localIrradiance);
+    EXPECT_EQ(Hash::FormatSHA256Digest(Hash::ComputeSHA256(first.data(), first.size())),
+              "06c5fbff99c55165345030cd7f7202e78eec3b1b9b47554c7ecc2110d92b0591");
     EXPECT_EQ(parsed.textures[2].mipLevels, 2u);
     EXPECT_EQ(parsed.textures[2].arrayLayers, 6u);
     EXPECT_EQ(parsed.textures[3].arrayLayers, 1u);
@@ -269,6 +310,162 @@ TEST(CookedEnvironmentAudioArtifactValidation,
     EXPECT_FALSE(Resource::DeserializeCookedEnvironmentArtifact(
         first, parsed, error));
     EXPECT_NE(error.find("hash"), std::string::npos);
+}
+
+TEST(CookedEnvironmentAudioArtifactValidation,
+     LocalIrradianceV3PublishesExactLinearAtlasAndDependencies)
+{
+    auto artifact = MakeEnvironmentArtifact();
+    const auto volume = MakeProbeVolume();
+    std::string error;
+    ASSERT_TRUE(Resource::DeserializeLocalIrradianceVolume(
+        volume, artifact.localIrradiance.emplace(), error)) << error;
+    std::vector<uint8> bytes;
+    ASSERT_TRUE(Resource::SerializeCookedEnvironmentArtifact(artifact, bytes, error)) << error;
+    Resource::CookedEnvironmentArtifact parsed;
+    ASSERT_TRUE(Resource::DeserializeCookedEnvironmentArtifact(bytes, parsed, error)) << error;
+    ASSERT_TRUE(parsed.localIrradiance);
+    EXPECT_EQ(parsed.localIrradiance->contentHash,
+              Hash::ComputeSHA256(volume.data() + 16, volume.size() - 16));
+    std::vector<uint8> again;
+    ASSERT_TRUE(Resource::SerializeCookedEnvironmentArtifact(parsed, again, error));
+    EXPECT_EQ(bytes, again);
+
+    EnsureLoggingInitialized();
+    ScopedTempDirectory directory("local");
+    const auto path = directory.Get() / "Local.rva";
+    {
+        std::ofstream file(path, std::ios::binary);
+        ASSERT_TRUE(file.write(reinterpret_cast<const char*>(bytes.data()),
+                               static_cast<std::streamsize>(bytes.size())));
+    }
+    Resource::CookedEnvironmentLoader loader;
+    const auto root = PrepareCookedResource(loader, path, Resource::ResourceType::Environment, error);
+    ASSERT_TRUE(root) << error;
+    const auto* environment = dynamic_cast<const Resource::EnvironmentResource*>(root.Get());
+    ASSERT_NE(environment, nullptr);
+    const auto& data = environment->GetData();
+    ASSERT_TRUE(data.IsValid());
+    ASSERT_TRUE(data.localIrradiance);
+    const auto& atlas = *data.localIrradiance;
+    EXPECT_EQ(atlas.GetFormat(), Resource::TextureFormat::RGBA16F);
+    EXPECT_EQ(atlas.GetUsage(), Resource::TextureUsage::Data);
+    EXPECT_FALSE(atlas.IsSRGB());
+    EXPECT_FALSE(atlas.IsCubemap());
+    EXPECT_FALSE(atlas.GetMetadata().isArray);
+    EXPECT_EQ(atlas.GetMipLevels(), 1u);
+    EXPECT_EQ(atlas.GetWidth(), 16u);
+    EXPECT_EQ(atlas.GetHeight(), 5u);
+    EXPECT_EQ(atlas.GetData(), std::vector<uint8>(volume.begin() + 16, volume.end()));
+    const auto dependencies = environment->GetRequiredDependencies();
+    ASSERT_EQ(dependencies.size(), 5u);
+    EXPECT_EQ(dependencies.back(), data.localIrradiance.GetId());
+    EXPECT_EQ(environment->GetGPUMemoryUsage(),
+              data.environment->GetGPUMemoryUsage() + data.irradiance->GetGPUMemoryUsage() +
+              data.prefiltered->GetGPUMemoryUsage() + data.brdfLUT->GetGPUMemoryUsage() +
+              volume.size() - 16);
+    auto invalid = data;
+    invalid.localIrradiance = data.brdfLUT;
+    EXPECT_FALSE(invalid.IsStructurallyValid());
+    invalid.localIrradiance = Resource::TextureHandle(new Resource::TextureResource());
+    invalid.localIrradiance->SetId(Resource::GenerateResourceId("unpublished-atlas"));
+    invalid.localIrradiance->SetData(atlas.GetData(), atlas.GetMetadata());
+    EXPECT_TRUE(invalid.IsStructurallyValid());
+    EXPECT_FALSE(invalid.IsValid());
+    invalid.localIrradiance->SetSRGB(true);
+    EXPECT_FALSE(invalid.IsStructurallyValid());
+    invalid.localIrradiance = nullptr;
+    Resource::EnvironmentResource legacy;
+    ASSERT_TRUE(legacy.SetData(invalid));
+    EXPECT_EQ(legacy.GetRequiredDependencies().size(), 4u);
+}
+
+TEST(CookedEnvironmentAudioArtifactValidation,
+     LocalIrradianceRejectsMalformedInputEvenWithRecomputedHashes)
+{
+    const auto volume = MakeProbeVolume();
+    auto artifact = MakeEnvironmentArtifact();
+    std::string error;
+    ASSERT_TRUE(Resource::DeserializeLocalIrradianceVolume(
+        volume, artifact.localIrradiance.emplace(), error)) << error;
+    std::vector<uint8> bytes;
+    ASSERT_TRUE(Resource::SerializeCookedEnvironmentArtifact(artifact, bytes, error)) << error;
+    constexpr size_t magicSize = sizeof(Resource::RVX_ENVIRONMENT_ARTIFACT_V3_MAGIC) - 1;
+    constexpr size_t payload = magicSize + 12 + Hash::RVX_SHA256_DIGEST_SIZE;
+    const size_t atlas = bytes.size() - (volume.size() - 16);
+    const size_t metadata = atlas - Hash::RVX_SHA256_DIGEST_SIZE - 28;
+    ASSERT_EQ(bytes[magicSize - 1], '3');
+    ASSERT_EQ(bytes[magicSize], 3u);
+    ASSERT_EQ(bytes[metadata], 4u);
+    Resource::CookedEnvironmentArtifact output;
+    Resource::CookedEnvironmentTexture texture;
+    const auto reject = [&](std::vector<uint8> bad)
+    {
+        EXPECT_FALSE(Resource::DeserializeLocalIrradianceVolume(bad, texture, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_TRUE(texture.rgba16f.empty());
+    };
+    auto invalid = volume;
+    invalid[7] = '2';
+    reject(invalid);
+    invalid = volume;
+    invalid[11] = 0xff;
+    reject(invalid);
+    invalid = volume;
+    invalid.push_back(0);
+    reject(invalid);
+    invalid.resize(volume.size() - 1);
+    reject(invalid);
+    const auto malformed = [&](size_t index, uint16 bits)
+    {
+        SCOPED_TRACE(index);
+        auto raw = volume;
+        SetVolumeHalf(raw, index, bits);
+        reject(raw);
+        auto cooked = bytes;
+        std::copy(raw.begin() + 16, raw.end(), cooked.begin() + atlas);
+        RehashSuffix(cooked, atlas);
+        RehashSuffix(cooked, payload);
+        EXPECT_FALSE(Resource::DeserializeCookedEnvironmentArtifact(cooked, output, error));
+        EXPECT_FALSE(output.localIrradiance);
+        EXPECT_NE(error.find("Local irradiance"), std::string::npos);
+    };
+    malformed(0, 0x4100); // Fractional count.
+    malformed(1, 0x3c00);
+    malformed(2, 0x5410);
+    malformed(3, 0);
+    malformed(4, 0xfc00);
+    malformed(7, 1);
+    malformed(8, 0);
+    malformed(9, 0xbc00);
+    malformed(10, 0x7e00);
+    malformed(63, 1);
+    malformed(64, 0xbc00);
+    malformed(65, 0x7c00);
+    malformed(64 + 23, 0x5001);
+    malformed(64 + 29, 0x6401);
+    malformed(64 + 30, 0x3800);
+    malformed(64 + 31, 1);
+    malformed(64 + 7 * 32 + 30, 0); // No valid probes.
+
+    for (size_t offset : {metadata, metadata + 1, metadata + 2, metadata + 4,
+                          metadata + 8, metadata + 12, metadata + 16, metadata + 20,
+                          atlas - 1, payload + 16 + artifact.sourcePath.size()})
+    {
+        SCOPED_TRACE(offset);
+        auto bad = bytes;
+        bad[offset] ^= 1;
+        RehashSuffix(bad, payload);
+        EXPECT_FALSE(Resource::DeserializeCookedEnvironmentArtifact(bad, output, error));
+    }
+    auto mismatch = bytes;
+    mismatch[magicSize - 1] = '2';
+    EXPECT_FALSE(Resource::DeserializeCookedEnvironmentArtifact(mismatch, output, error));
+    mismatch[magicSize] = 2;
+    EXPECT_FALSE(Resource::DeserializeCookedEnvironmentArtifact(mismatch, output, error));
+    artifact.localIrradiance->contentHash[0] ^= 1;
+    EXPECT_FALSE(Resource::SerializeCookedEnvironmentArtifact(artifact, bytes, error));
+    EXPECT_TRUE(bytes.empty());
 }
 
 TEST(CookedEnvironmentAudioArtifactValidation,

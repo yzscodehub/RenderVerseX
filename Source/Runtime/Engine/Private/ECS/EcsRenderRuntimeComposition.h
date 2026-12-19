@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace RVX
 {
@@ -86,6 +87,14 @@ namespace RVX
         bool shutdownComplete = false;
     };
 
+    /** Capture identity for publication acknowledgement. Pixel storage stays in Render. */
+    struct EcsRenderCaptureProgress
+    {
+        RenderFrameCaptureResultCode code = RenderFrameCaptureResultCode::None;
+        uint64 requestId = 0;
+        uint64 frameSequence = 0;
+    };
+
     /**
      * @brief Narrow subsystem seam needed by the ECS render owner.
      *
@@ -109,8 +118,8 @@ namespace RVX
         [[nodiscard]] virtual EcsSceneRenderPublicationProgress
         ReadCompletedProgress() const noexcept = 0;
         /** @brief Latest exact terminal capture value observed from Render. */
-        [[nodiscard]] virtual RenderFrameCaptureResult
-        ReadLastCaptureResult() const noexcept = 0;
+        [[nodiscard]] virtual EcsRenderCaptureProgress
+        ReadCaptureProgress() const noexcept = 0;
         [[nodiscard]] virtual RenderResourceHandle ResolveRenderAsset(
             AssetId assetId,
             RenderResourceKind kind) const noexcept = 0;
@@ -122,15 +131,16 @@ namespace RVX
         virtual void BeginResourceShutdown() = 0;
         [[nodiscard]] virtual RenderShutdownResult StopRender() = 0;
         virtual void DrainTerminalRenderRequests() = 0;
+        [[nodiscard]] virtual bool ConfirmResourceBackendDrained() noexcept = 0;
     };
 
     /**
      * @brief One Engine-global composition that publishes only frozen ECS snapshots.
      *
      * Per-world composition owns all Scene mutation and retirement progress. It
-     * must call CanStop() and drain its own work before this owner is allowed to
-     * stop Render.  This class independently prevents premature Render stop
-     * while its exact ECS presentation-proof gateway retains any token.
+     * drains its own work before normal Render stop. A global shutdown with
+     * unavailable presentation can close Render first, then let the same
+     * World coordinators consume exact terminal-backend retirement proof.
      */
     class EcsRenderRuntimeComposition final : public NonMovable
     {
@@ -156,7 +166,8 @@ namespace RVX
             float64 absoluteTime,
             uint64 simulationTick,
             float64 simulationSeconds,
-            uint32 deterministicSeed);
+            uint32 deterministicSeed,
+            IFramePublicationGate* gate = nullptr);
 
         /** @brief Observe Render completion even after BeginShutdown sealed publication. */
         [[nodiscard]] bool PollCompletedProgress();
@@ -180,6 +191,9 @@ namespace RVX
          * @return False without side effects while ECS proof ownership remains.
          */
         [[nodiscard]] bool TryShutdown();
+        /** @brief A suspended or lost native surface prevents further publication. */
+        [[nodiscard]] bool IsPresentationSurfaceUnavailable() const;
+        [[nodiscard]] bool TryDrainUnavailablePresentation();
 
         [[nodiscard]] EcsRenderFramePipeline& GetPipeline() noexcept
         {
@@ -222,7 +236,8 @@ namespace RVX
         void ObservePresentedOneShotValues() noexcept;
         void RecordAcceptedOneShotValues(
             const EcsRenderFramePipelineResult& result,
-            uint64 inputTemporalEpoch) noexcept;
+            uint64 inputTemporalEpoch,
+            uint64 inputCaptureId);
         void RecordReliablePublicationEvidence(
             const SceneECS::FrozenSceneSnapshot& snapshot,
             const EcsRenderFramePipelineResult& result) noexcept;
@@ -230,6 +245,12 @@ namespace RVX
         RenderRuntimeConfig m_config{};
         RenderFrameSettings m_settings{};
         RenderFrameCaptureRequest m_pendingCapture{};
+        struct CaptureFrameRange
+        {
+            uint64 first = 0;
+            uint64 last = 0;
+        };
+        std::vector<CaptureFrameRange> m_pendingCaptureFrames;
         std::unique_ptr<IEcsRenderRuntimeCompositionServices> m_services;
         std::unique_ptr<EcsRenderFramePipeline> m_pipeline;
         HAL::NativeSurfaceDesc m_surface{};
@@ -244,7 +265,6 @@ namespace RVX
         uint64 m_temporalEpoch = 1;
         uint64 m_pendingTemporalFrameSequence = 0;
         uint64 m_pendingTemporalEpoch = 0;
-        uint64 m_pendingCaptureFrameSequence = 0;
         bool m_temporalResetPending = false;
         bool m_prepared = false;
         bool m_renderConfigured = false;

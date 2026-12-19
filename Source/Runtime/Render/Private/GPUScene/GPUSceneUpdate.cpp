@@ -5,6 +5,7 @@
 
 #include "GPUScene/GPUSceneUpdate.h"
 
+#include "Diagnostics/RenderMutationCounter.h"
 #include "Render/Renderer/RenderDrawPacket.h"
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Visibility/RenderVisibility.h"
@@ -13,7 +14,6 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
-#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -22,18 +22,6 @@ namespace RVX
 namespace
 {
     constexpr float32 RVX_GPU_SCENE_AFFINE_EPSILON = 0.0001F;
-
-    void SaturatingAdd(uint64& total, uint64 value, bool& saturated) noexcept
-    {
-        const uint64 maximum = std::numeric_limits<uint64>::max();
-        if (saturated || value > maximum - total)
-        {
-            total = maximum;
-            saturated = true;
-            return;
-        }
-        total += value;
-    }
 
     [[nodiscard]] bool IsLiveSchemaHeader(
         const GPUSceneRowHeader& header,
@@ -418,13 +406,13 @@ void GPUSceneUpdate::RecordCommittedMutation(
 {
     if (fullPublication)
     {
-        SaturatingAdd(m_mutationTotals.fullPublicationCount,
+        AccumulateRenderCounter(m_mutationTotals.fullPublicationCount,
                       1,
                       m_mutationTotalsSaturated);
     }
     else
     {
-        SaturatingAdd(m_mutationTotals.incrementalPublicationCount,
+        AccumulateRenderCounter(m_mutationTotals.incrementalPublicationCount,
                       1,
                       m_mutationTotalsSaturated);
     }
@@ -435,25 +423,25 @@ void GPUSceneUpdate::RecordCommittedMutation(
                                static_cast<uint64>(stats.noOpCount);
     if (actionCount == 0)
     {
-        SaturatingAdd(m_mutationTotals.identityOnlyPublicationCount,
+        AccumulateRenderCounter(m_mutationTotals.identityOnlyPublicationCount,
                       1,
                       m_mutationTotalsSaturated);
     }
     else
     {
-        SaturatingAdd(m_mutationTotals.materializedObjectCount,
+        AccumulateRenderCounter(m_mutationTotals.materializedObjectCount,
                       static_cast<uint64>(stats.candidateObjectCount),
                       m_mutationTotalsSaturated);
-        SaturatingAdd(m_mutationTotals.addCount,
+        AccumulateRenderCounter(m_mutationTotals.addCount,
                       static_cast<uint64>(stats.addCount),
                       m_mutationTotalsSaturated);
-        SaturatingAdd(m_mutationTotals.updateCount,
+        AccumulateRenderCounter(m_mutationTotals.updateCount,
                       static_cast<uint64>(stats.updateCount),
                       m_mutationTotalsSaturated);
-        SaturatingAdd(m_mutationTotals.removeCount,
+        AccumulateRenderCounter(m_mutationTotals.removeCount,
                       static_cast<uint64>(stats.removeCount),
                       m_mutationTotalsSaturated);
-        SaturatingAdd(m_mutationTotals.noOpCount,
+        AccumulateRenderCounter(m_mutationTotals.noOpCount,
                       static_cast<uint64>(stats.noOpCount),
                       m_mutationTotalsSaturated);
     }

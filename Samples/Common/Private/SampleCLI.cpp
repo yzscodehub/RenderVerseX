@@ -1951,6 +1951,17 @@ namespace RVX
         return false;
     }
 
+    bool HasSamplePresentedRoomGlobalIBL(
+        const SampleRenderDiagnostics& diagnostics, uint64 frameSequence) noexcept
+    {
+        return frameSequence != 0 &&
+               diagnostics.lastPresentedFrameSequence.GetValue().value_or(0) == frameSequence &&
+               diagnostics.textureIBLEnabled && !diagnostics.diffuseGIRequested &&
+               !diagnostics.localIrradianceRequested && !diagnostics.localIrradianceReady &&
+               diagnostics.localIrradianceExecutedFrame == 0 &&
+               diagnostics.localIrradiancePresentedFrame == 0;
+    }
+
     const char* GetSampleBackendName(RHIBackendType backend)
     {
         switch (backend)
@@ -2144,6 +2155,10 @@ namespace RVX
                     return false;
                 }
             }
+            else if (arg == "--borderless-window")
+            {
+                options.borderlessWindow = true;
+            }
             else if (arg == "--quality")
             {
                 const char* value = requireValue("--quality");
@@ -2197,8 +2212,9 @@ namespace RVX
             << "  --toon-outline-qualification-probe\n"
             << "  --translucency-qualification-probe\n"
             << "  --report <path.json>\n"
-            << "  --width <pixels>\n"
-            << "  --height <pixels>\n"
+            << "  --width <pixels> (default " << RVX_SAMPLE_DEFAULT_WIDTH << ")\n"
+            << "  --height <pixels> (default " << RVX_SAMPLE_DEFAULT_HEIGHT << ")\n"
+            << "  --borderless-window  Create a window without a title bar or borders\n"
             << "  --quality <name>\n"
             << "  --diagnostics\n"
             << "  --validation | --no-validation\n";
@@ -2446,6 +2462,20 @@ namespace RVX
         }
         stream << "  \"sampleName\": " << Diagnostics::JsonString(report.sampleName) << ",\n";
         stream << "  \"category\": " << Diagnostics::JsonString(report.category) << ",\n";
+        if (report.showcaseProfile != SampleShowcaseProfile::Legacy)
+        {
+            stream << "  \"showcaseProfile\": "
+                   << Diagnostics::JsonString(GetSampleShowcaseProfileName(report.showcaseProfile))
+                   << ",\n";
+        }
+        if (report.roomGlobalIBL)
+        {
+            stream << "  \"roomGlobalIBL\": true,\n";
+        }
+        if (report.showcaseTour)
+        {
+            stream << "  \"showcaseTour\": true,\n";
+        }
         stream << "  \"requestedBackend\": "
                << Diagnostics::JsonString(GetSampleBackendName(report.requestedBackend)) << ",\n";
         stream << "  \"backend\": " << Diagnostics::JsonString(GetSampleBackendName(report.backend)) << ",\n";
@@ -2919,11 +2949,40 @@ namespace RVX
         }
         const SampleRenderDiagnostics& renderDiagnostics = report.renderDiagnostics;
         stream << "  \"renderDiagnostics\": {\n";
+        stream << "    \"diffuseGIRequested\": " << Diagnostics::JsonBool(renderDiagnostics.diffuseGIRequested) << ",\n";
+        stream << "    \"diffuseGICompleted\": " << Diagnostics::JsonBool(renderDiagnostics.diffuseGICompleted) << ",\n";
+        stream << "    \"diffuseGIFrameSequence\": " << renderDiagnostics.diffuseGIFrameSequence << ",\n";
+        stream << "    \"diffuseGIRays\": " << renderDiagnostics.diffuseGIRays << ",\n";
+        stream << "    \"diffuseGIHits\": " << renderDiagnostics.diffuseGIHits << ",\n";
+        stream << "    \"diffuseGIInvalidSamples\": " << renderDiagnostics.diffuseGIInvalidSamples << ",\n";
+        stream << "    \"litReflectionRays\": " << renderDiagnostics.litReflectionRays << ",\n";
+        if (report.includeRoomGISsrDiagnostics &&
+            report.schemaVersion >= RVX_SAMPLE_REPORT_ROOM_GI_SSR_SCHEMA_VERSION)
+        {
+            const auto& ssr = renderDiagnostics.presentedSSRTrace;
+            stream << "    \"presentedSSRTrace\": {\"frameSequence\": " << ssr.frameSequence
+                   << ", \"presented\": " << Diagnostics::JsonBool(ssr.presented)
+                   << ", \"graphExecutionFinalized\": " << Diagnostics::JsonBool(ssr.graphExecutionFinalized)
+                   << ", \"executed\": " << Diagnostics::JsonBool(ssr.executed)
+                   << ", \"hiZBuilt\": " << Diagnostics::JsonBool(ssr.hiZBuilt)
+                   << ", \"traceScheduled\": " << Diagnostics::JsonBool(ssr.traceScheduled)
+                   << ", \"hiZMipCount\": " << ssr.hiZMipCount
+                   << ", \"hiZPassCount\": " << ssr.hiZPassCount
+                   << ", \"tracePassCount\": " << ssr.tracePassCount
+                   << ", \"resolvePassCount\": " << ssr.resolvePassCount << "},\n";
+        }
+        stream << "    \"diffuseGIHistoryFrameSequence\": " << renderDiagnostics.diffuseGIHistoryFrameSequence << ",\n";
+        stream << "    \"diffuseGIHistorySampled\": " << Diagnostics::JsonBool(renderDiagnostics.diffuseGIHistorySampled) << ",\n";
+        stream << "    \"diffuseGIHistoryCommitted\": " << Diagnostics::JsonBool(renderDiagnostics.diffuseGIHistoryCommitted) << ",\n";
         stream << "    \"available\": " << Diagnostics::JsonBool(renderDiagnostics.available) << ",\n";
         stream << "    \"renderAttempted\": " << Diagnostics::JsonBool(renderDiagnostics.renderAttempted) << ",\n";
         stream << "    \"rendered\": " << Diagnostics::JsonBool(renderDiagnostics.rendered) << ",\n";
         stream << "    \"graphBuilt\": " << Diagnostics::JsonBool(renderDiagnostics.graphBuilt) << ",\n";
         stream << "    \"graphCompiled\": " << Diagnostics::JsonBool(renderDiagnostics.graphCompiled) << ",\n";
+        if (renderDiagnostics.presentedRiverSurface)
+        {
+            stream << "    \"presentedRiverSurface\": true,\n";
+        }
         stream << "    \"renderGraphTotalPasses\": " << renderDiagnostics.renderGraphTotalPasses << ",\n";
         stream << "    \"visibleObjectCount\": " << renderDiagnostics.visibleObjectCount << ",\n";
         stream << "    \"renderSceneLightCount\": " << renderDiagnostics.renderSceneLightCount << ",\n";
@@ -4089,6 +4148,18 @@ namespace RVX
         stream << "    \"clusteredLightingActiveClusters\": "
                << renderDiagnostics.clusteredLightingActiveClusters << ",\n";
         stream << "    \"textureIBLEnabled\": " << Diagnostics::JsonBool(renderDiagnostics.textureIBLEnabled) << ",\n";
+        if (renderDiagnostics.vegetationVelocityDraws)
+            stream << "    \"vegetationVelocityDraws\": " << renderDiagnostics.vegetationVelocityDraws << ",\n";
+        if (renderDiagnostics.localIrradianceRequested || report.roomGlobalIBL)
+        {
+            stream << "    \"localIrradiance\": {\"requested\": "
+                   << Diagnostics::JsonBool(renderDiagnostics.localIrradianceRequested)
+                   << ", \"inputsReady\": "
+                   << Diagnostics::JsonBool(renderDiagnostics.localIrradianceReady)
+                   << ", \"executedFrame\": " << renderDiagnostics.localIrradianceExecutedFrame
+                   << ", \"presentedFrame\": " << renderDiagnostics.localIrradiancePresentedFrame
+                   << "},\n";
+        }
         stream << "    \"directionalShadowSamplingEnabled\": "
                << Diagnostics::JsonBool(
                       renderDiagnostics.directionalShadowSamplingEnabled)
@@ -4365,6 +4436,20 @@ namespace RVX
                << Diagnostics::JsonString(
                       renderDiagnostics.instancingRequestedMode)
                << ",\n";
+        if (renderDiagnostics.deferredInstancing.requested)
+        {
+            const auto& work = renderDiagnostics.deferredInstancing;
+            stream << "    \"deferredInstancing\": {\"requested\": true, \"frameSequence\": "
+                   << work.frameSequence
+                   << ", \"preflightSucceeded\": " << Diagnostics::JsonBool(work.preflightSucceeded)
+                   << ", \"plannedPackets\": " << work.plannedPackets
+                   << ", \"plannedBatches\": " << work.plannedBatches
+                   << ", \"executedPackets\": " << work.executedPackets
+                   << ", \"draws\": " << work.draws
+                   << ", \"instances\": " << work.instances
+                   << ", \"batches\": " << work.batches
+                   << ", \"fallbackBatches\": " << work.fallbackBatches << "},\n";
+        }
         stream << "    \"opaqueInstancingPlanAvailable\": "
                << Diagnostics::JsonBool(
                       renderDiagnostics.opaqueInstancingPlanAvailable)

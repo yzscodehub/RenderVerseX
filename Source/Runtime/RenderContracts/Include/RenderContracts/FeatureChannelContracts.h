@@ -20,6 +20,9 @@ namespace RVX
         Particle = 1,
         Water = 2,
         Terrain = 3,
+        Landscape = 4,
+        Vegetation = 5,
+        River = 6,
     };
 
     // GFX17 adds an immutable effect descriptor and packet-level frame
@@ -31,6 +34,9 @@ namespace RVX
     // fake-FFT fields rather than inventing a compatibility fallback.
     inline constexpr uint32 RVX_WATER_RENDER_SNAPSHOT_SCHEMA_VERSION = 3;
     inline constexpr uint32 RVX_TERRAIN_RENDER_SNAPSHOT_SCHEMA_VERSION = 2;
+    inline constexpr uint32 RVX_LANDSCAPE_RENDER_SNAPSHOT_SCHEMA_VERSION = 1;
+    inline constexpr uint32 RVX_VEGETATION_RENDER_SNAPSHOT_SCHEMA_VERSION = 1;
+    inline constexpr uint32 RVX_RIVER_RENDER_SNAPSHOT_SCHEMA_VERSION = 1;
 
     /** @brief Explicit generation-qualified Scene source; opaque render IDs are not decoded. */
     struct RenderFeatureSourceIdentity
@@ -69,7 +75,10 @@ namespace RVX
         {
             case RenderFeatureChannelId::Particle:
             case RenderFeatureChannelId::Water:
-            case RenderFeatureChannelId::Terrain: return true;
+            case RenderFeatureChannelId::Terrain:
+            case RenderFeatureChannelId::Landscape:
+            case RenderFeatureChannelId::Vegetation:
+            case RenderFeatureChannelId::River: return true;
             case RenderFeatureChannelId::Invalid:
             default: return false;
         }
@@ -86,6 +95,12 @@ namespace RVX
                 return RVX_WATER_RENDER_SNAPSHOT_SCHEMA_VERSION;
             case RenderFeatureChannelId::Terrain:
                 return RVX_TERRAIN_RENDER_SNAPSHOT_SCHEMA_VERSION;
+            case RenderFeatureChannelId::Landscape:
+                return RVX_LANDSCAPE_RENDER_SNAPSHOT_SCHEMA_VERSION;
+            case RenderFeatureChannelId::Vegetation:
+                return RVX_VEGETATION_RENDER_SNAPSHOT_SCHEMA_VERSION;
+            case RenderFeatureChannelId::River:
+                return RVX_RIVER_RENDER_SNAPSHOT_SCHEMA_VERSION;
             case RenderFeatureChannelId::Invalid:
             default: return 0;
         }
@@ -132,6 +147,9 @@ namespace RVX
     struct ParticleRenderSnapshotItem;
     struct WaterRenderSnapshotItem;
     struct TerrainRenderSnapshotItem;
+    struct LandscapeRenderSnapshotItem;
+    struct VegetationRenderSnapshotItem;
+    struct RiverRenderSnapshotItem;
 
     struct ParticleRenderFeatureChannelDescriptor
     {
@@ -157,11 +175,38 @@ namespace RVX
             RVX_TERRAIN_RENDER_SNAPSHOT_SCHEMA_VERSION;
     };
 
+    struct LandscapeRenderFeatureChannelDescriptor
+    {
+        static constexpr RenderFeatureChannelId ChannelId =
+            RenderFeatureChannelId::Landscape;
+        static constexpr uint32 SchemaVersion =
+            RVX_LANDSCAPE_RENDER_SNAPSHOT_SCHEMA_VERSION;
+    };
+
+    struct VegetationRenderFeatureChannelDescriptor
+    {
+        static constexpr RenderFeatureChannelId ChannelId =
+            RenderFeatureChannelId::Vegetation;
+        static constexpr uint32 SchemaVersion =
+            RVX_VEGETATION_RENDER_SNAPSHOT_SCHEMA_VERSION;
+    };
+
+    struct RiverRenderFeatureChannelDescriptor
+    {
+        static constexpr RenderFeatureChannelId ChannelId =
+            RenderFeatureChannelId::River;
+        static constexpr uint32 SchemaVersion =
+            RVX_RIVER_RENDER_SNAPSHOT_SCHEMA_VERSION;
+    };
+
     /** @brief Single compile-time catalog used by every typed feature-channel layer. */
     using RenderFeatureChannelCatalog = std::tuple<
         ParticleRenderFeatureChannelDescriptor,
         WaterRenderFeatureChannelDescriptor,
-        TerrainRenderFeatureChannelDescriptor>;
+        TerrainRenderFeatureChannelDescriptor,
+        LandscapeRenderFeatureChannelDescriptor,
+        VegetationRenderFeatureChannelDescriptor,
+        RiverRenderFeatureChannelDescriptor>;
 
     inline constexpr size_t RVX_RENDER_FEATURE_CHANNEL_COUNT =
         std::tuple_size_v<RenderFeatureChannelCatalog>;
@@ -207,5 +252,5 @@ namespace RVX
     static_assert(static_cast<uint32>(RenderFeatureChannelId::Particle) == 1);
     static_assert(static_cast<uint32>(RenderFeatureChannelId::Water) == 2);
     static_assert(static_cast<uint32>(RenderFeatureChannelId::Terrain) == 3);
-    static_assert(RVX_RENDER_FEATURE_CHANNEL_COUNT == 3);
+    static_assert(RVX_RENDER_FEATURE_CHANNEL_COUNT == 6);
 } // namespace RVX

@@ -17,6 +17,7 @@
 #include "Samples/SampleFeatureReporter.h"
 #include "Samples/SampleInfo.h"
 #include "Samples/SampleParticleVfxDiagnostics.h"
+#include "Samples/SampleRenderQualityDiagnostics.h"
 #include "Samples/SampleWaterSurfaceDiagnostics.h"
 
 #include <array>
@@ -36,6 +37,8 @@ namespace RVX
 
     /** @brief Current JSON schema version written by sample report producers. */
     inline constexpr uint32 RVX_SAMPLE_REPORT_SCHEMA_VERSION = 36;
+    /** Optional room study diagnostics use the current visual-contract report. */
+    inline constexpr uint32 RVX_SAMPLE_REPORT_ROOM_GI_SSR_SCHEMA_VERSION = 36;
     inline constexpr uint32
         RVX_SAMPLE_REPORT_PRE_RENDER_EXECUTION_RECEIPT_SCHEMA_VERSION = 20;
     inline constexpr uint32
@@ -363,12 +366,13 @@ namespace RVX
         bool toonOutlineQualificationProbeEnabled = false;
         /** GFX15 qualification intent; execution evidence remains renderer-owned. */
         bool translucencyQualificationProbeEnabled = false;
-        uint32 width = 1280;
-        uint32 height = 720;
+        uint32 width = RVX_SAMPLE_DEFAULT_WIDTH;
+        uint32 height = RVX_SAMPLE_DEFAULT_HEIGHT;
         std::string quality = "default";
         bool diagnostics = false;
         bool enableValidation = true;
         bool showHelp = false;
+        bool borderlessWindow = false;
     };
 
     /**
@@ -1107,6 +1111,17 @@ namespace RVX
 
     struct SampleRenderDiagnostics
     {
+        bool diffuseGIRequested = false;
+        bool diffuseGICompleted = false;
+        uint64 diffuseGIFrameSequence = 0;
+        uint32 diffuseGIRays = 0;
+        uint32 diffuseGIInvalidSamples = 0;
+        uint32 litReflectionRays = 0;
+        uint32 diffuseGIHits = 0;
+        uint64 diffuseGIHistoryFrameSequence = 0;
+        bool diffuseGIHistorySampled = false;
+        bool diffuseGIHistoryCommitted = false;
+        SamplePresentedSSRTrace presentedSSRTrace{};
         bool available = false;
         bool renderAttempted = false;
         bool rendered = false;
@@ -1187,6 +1202,7 @@ namespace RVX
         bool transparentOpaqueSceneColorPyramidBuilt = false;
         bool transparentReactiveMaskAttachmentBound = false;
         bool transparentTemporalExecutionQualified = false;
+        bool presentedRiverSurface = false;
         uint32 transparentReactiveMaskWriteDrawCount = 0;
         uint32 transparentPriorityBucketCount = 0;
         uint32 transparentFallbackCount = 0;
@@ -1432,6 +1448,12 @@ namespace RVX
         std::string renderPolicySelectedTier;
         std::string renderPolicyExecutedTier;
         std::string renderPolicyTierFallbackReason;
+        bool localIrradianceRequested = false;
+        bool localIrradianceReady = false;
+        uint64 localIrradianceExecutedFrame = 0;
+        uint64 localIrradiancePresentedFrame = 0;
+        DeferredDirectInstancingDiagnostics deferredInstancing{};
+        uint32 vegetationVelocityDraws = 0;
     };
 
     /** @brief One resolved asset and its provenance in a sample report. */
@@ -1676,6 +1698,8 @@ namespace RVX
         std::string validationRunId;
         std::string sampleName;
         std::string category = "sample";
+        SampleShowcaseProfile showcaseProfile = SampleShowcaseProfile::Legacy;
+        bool showcaseTour = false;
         RHIBackendType requestedBackend = RHIBackendType::Auto;
         RHIBackendType backend = RHIBackendType::Auto;
         uint32 frameCount = 0;
@@ -1724,6 +1748,8 @@ namespace RVX
         SampleRenderDiagnostics renderDiagnostics;
         std::optional<SamplePixelProbeReport> pixelProbe;
         bool pass = false;
+        bool includeRoomGISsrDiagnostics = false;
+        bool roomGlobalIBL = false;
     };
 
     struct SampleAppDesc
@@ -1774,6 +1800,10 @@ namespace RVX
     /** @brief SHA-256 from Render's full canonical receipt representation. */
     [[nodiscard]] std::string ComputeRenderExecutionReceiptSha256(
         const RenderExecutionReceipt& receipt);
+
+    /** The fixed-room control must present texture IBL without a local or ray-traced contribution. */
+    [[nodiscard]] bool HasSamplePresentedRoomGlobalIBL(
+        const SampleRenderDiagnostics& diagnostics, uint64 frameSequence) noexcept;
 
     void WriteSampleReportJson(std::ostream& stream, const SampleReport& report);
     bool WriteSampleReportJson(const SampleReport& report,

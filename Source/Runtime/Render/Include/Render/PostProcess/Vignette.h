@@ -13,6 +13,7 @@
 
 namespace RVX
 {
+    class IPostProcessPipelineProvider;
     class PipelineCache;
     class ResourceViewCache;
 
@@ -72,6 +73,7 @@ namespace RVX
          * @brief Provide GPU resources required by the fullscreen Vignette path
          */
         void SetResources(PipelineCache* pipelineCache, ResourceViewCache* viewCache);
+        void SetResources(IPostProcessPipelineProvider& pipelines, ResourceViewCache* viewCache);
 
         // =========================================================================
         // Configuration
@@ -110,7 +112,9 @@ namespace RVX
                              uint32 mode);
 
         VignetteConfig m_config;
-        PipelineCache* m_pipelineCache = nullptr;
+        void SetPipelineResources(IPostProcessPipelineProvider* pipelines, ResourceViewCache* viewCache);
+
+        IPostProcessPipelineProvider* m_pipelines = nullptr;
         ResourceViewCache* m_viewCache = nullptr;
         IRHIDevice* m_resourceDevice = nullptr;
         RHIBufferRef m_constantBuffer;

@@ -42,24 +42,32 @@ inline void RunTransparentTemporalReference(RHIBackendType backend, bool allowHi
     ASSERT_NE(layout, nullptr);
     ASSERT_EQ(layout->GetEntries().size(), rawCandidates ? 8u : 5u);
 
-    constexpr uint32 width = 10;
+    constexpr uint32 width = 13;
     constexpr uint32 rowPitch = 256;
     std::vector<RHIFormat> formats{RHIFormat::RG16_FLOAT, RHIFormat::R8_UNORM,
         RHIFormat::RGBA16_FLOAT, RHIFormat::R32_UINT, rawCandidates ? RHIFormat::D32_FLOAT : RHIFormat::R32_FLOAT};
     std::array<uint16, width * 2> opaque{};
     std::array<uint8, width> reactive{};
     std::array<uint16, width * 4> surface{};
-    // Raw raster candidates (128 | geometry-history 64) must not be admitted.
+    // The last three raw cases include an unknown high bit, an already
+    // resolved qualification bit and an impossible fractional layer count.
     const std::array<uint32, width> flags = rawCandidates ?
-        std::array<uint32, width>{0, 227, 195, 227, 225, 243, 227, 227, 227, 163} :
-        std::array<uint32, width>{0, 7, 3, 15, 5, 23, 7, 7, 195, 0};
-    const std::array<uint16, width> layers{0, 0x3c00, 0x3c00, 0x4000, 0x3c00, 0x3c00, 0x3c00, 0x3c00, 0x3c00, 0x3c00};
-    const std::array<uint8, width> meshReactive{0,255,255,255,255,255,255,255,255,255};
+        std::array<uint32, width>{0, 227, 195, 227, 225, 243, 227, 227, 227, 163, 483, 231, 227} :
+        std::array<uint32, width>{0, 7, 3, 15, 5, 23, 7, 7, 195, 0, 6, 0, 0};
+    std::array<uint16, width> layers;
+    layers.fill(0x3c00u);
+    layers[0] = 0;
+    layers[3] = 0x4000u;
+    layers[12] = 0x3e00u;
+    std::array<uint8, width> meshReactive;
+    meshReactive.fill(255);
+    meshReactive[0] = 0;
     std::array<float32, width> depths{};
     for (uint32 i = 0; i < width; ++i)
     {
         opaque[i * 2] = 0x3400;      // +0.25 in binary16
         opaque[i * 2 + 1] = 0xb400;  // -0.25
+        if (i >= 10) opaque[i * 2] = opaque[i * 2 + 1] = 0;
         reactive[i] = !rawCandidates || i == 0 || i == 8 ? 51 : 0;
         surface[i * 4] = 0x3800;    // +0.5
         surface[i * 4 + 1] = 0xb800;
@@ -195,16 +203,18 @@ inline void RunTransparentTemporalReference(RHIBackendType backend, bool allowHi
     ASSERT_NE(unchanged, nullptr);
     ASSERT_NE(temporalDepth, nullptr);
     const std::array<int, width> expectedReactive = rawCandidates ?
-        std::array<int, width>{51, 0, 255, 255, 255, 255, 128, 255, 255, 255} :
-        std::array<int, width>{51, 51, 255, 255, 255, 255, 128, 51, 255, 51};
+        std::array<int, width>{51, 0, 255, 255, 255, 255, 128, 255, 255, 255, 255, 255, 255} :
+        std::array<int, width>{51, 51, 255, 255, 255, 255, 128, 51, 255, 51, 255, 51, 51};
     for (uint32 i = 0; i < width; ++i)
     {
-        EXPECT_EQ(motion[i * 2], i == 1 && allowHistory ? 0x3800 : 0x3400) << i;
-        EXPECT_EQ(motion[i * 2 + 1], i == 1 && allowHistory ? 0xb800 : 0xb400) << i;
+        EXPECT_EQ(motion[i * 2], i == 1 && allowHistory ? 0x3800 : opaque[i * 2]) << i;
+        EXPECT_EQ(motion[i * 2 + 1], i == 1 && allowHistory ? 0xb800 : opaque[i * 2 + 1]) << i;
         EXPECT_NEAR(static_cast<int>(mask[i]), i == 1 && !allowHistory ? 255 : expectedReactive[i], 1) << i;
         EXPECT_EQ(unchanged[i * 2], opaque[i * 2]);
         EXPECT_EQ(unchanged[i * 2 + 1], opaque[i * 2 + 1]);
-        EXPECT_FLOAT_EQ(temporalDepth[i], (i == 1 || i == 2 || (rawCandidates && i == 9)) ? 2.0f : 10.0f) << i;
+        const bool invalidSurface = rawCandidates ? i >= 10 : (i == 8 || i == 10);
+        EXPECT_FLOAT_EQ(temporalDepth[i], invalidSurface ? 0.0f :
+            ((i == 1 || i == 2 || (rawCandidates && i == 9)) ? 2.0f : 10.0f)) << i;
     }
     for (auto& readback : readbacks) readback->Unmap();
     const auto validation = device->GetNativeValidationDiagnostics();

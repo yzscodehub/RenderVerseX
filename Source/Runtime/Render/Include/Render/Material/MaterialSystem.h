@@ -377,6 +377,8 @@ namespace RVX
         std::vector<RHITextureRef> textures;
         std::array<RHISamplerRef, RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT> samplers;
         MaterialBindingResult binding;
+        /** Own the exact default or custom table referenced by the descriptor. */
+        RHIBufferRef parameterTable;
 
         [[nodiscard]] bool IsDrawable() const noexcept
         {
@@ -427,6 +429,41 @@ namespace RVX
         MaterialBindingResult PrepareMaterialBinding(RenderResourceHandle material,
                                                      ResourceViewCache* viewCache,
                                                      MaterialBindingOptions options = {});
+
+        /** One render-thread recording's immutable material uploads and bindings. */
+        class BindingBatch final
+        {
+        public:
+            explicit BindingBatch(MaterialSystem& system, ResourceViewCache* viewCache = nullptr);
+            ~BindingBatch();
+
+            BindingBatch(const BindingBatch&) = delete;
+            BindingBatch& operator=(const BindingBatch&) = delete;
+
+            MaterialBindingResult Prepare(RenderResourceHandle material,
+                                          MaterialBindingOptions options = {});
+
+            /** Revalidate each draw. Equal results in this recording may share
+             * immutable ownership, including after the batch is destroyed. */
+            [[nodiscard]] std::shared_ptr<const MaterialBindingResult> PrepareShared(
+                RenderResourceHandle material, MaterialBindingOptions options = {});
+
+            /** Opt in only for a validated static draw sequence. The caller must
+             * retain the returned owner in each graph through its retirement.
+             * Resume does not replace per-draw PrepareShared readiness checks. */
+            [[nodiscard]] Ref<RefCounted> PinForReplay();
+            [[nodiscard]] Ref<RefCounted> ResumeForReplay(MaterialSystem& system);
+            /** False after any fresh allocation or fallback in a resumed batch. */
+            [[nodiscard]] bool UsesReplayOwner() const noexcept;
+
+        private:
+            struct Cache;
+            MaterialSystem& m_system;
+            ResourceViewCache* m_viewCache = nullptr;
+            uint64 m_epoch = 0;
+            std::unique_ptr<Cache> m_cache;
+            bool m_replayEligible = true;
+        };
 
         /**
          * @brief Resolve one material into recording-owned constants/descriptors.
@@ -519,6 +556,15 @@ namespace RVX
             MaterialParameterTableSnapshot& outSnapshot) const;
 
     private:
+        friend struct TransparentMaterialBindingSnapshot;
+        struct TransparentSnapshotCache;
+        std::unique_ptr<TransparentSnapshotCache> m_transparentSnapshots;
+        bool m_transparentRecordingActive = false;
+        bool BuildMaterialBindingSnapshot(RenderResourceHandle material,
+                                          ResourceViewCache* viewCache,
+                                          MaterialBindingOptions options,
+                                          MaterialBindingSnapshot& outSnapshot,
+                                          bool transparentRecording);
         void QueueMaterialDescriptorCacheRetirement();
         static uint64 AlignConstantBufferSize(uint64 size);
         static uint32 ToRHIConstantDynamicOffset(uint64 offset)
@@ -567,6 +613,7 @@ namespace RVX
             uint32 fallbackTextureFlags = 0;
             uint64 viewGeneration = 0;
             uint64 pageIdentity = 0;
+            bool usesDefaultViewCache = false;
             std::vector<MaterialBindingTextureEntry> textureEntries;
             std::vector<MaterialUploadTextureBinding> textureBindings;
             bool usedFallback = false;
@@ -644,13 +691,33 @@ namespace RVX
             }
         };
 
+        static MaterialDescriptorKey MakeDescriptorKey(const ResolvedMaterialTextures& textures);
+        bool CreateSnapshotResources(const ResolvedMaterialTextures& textures,
+                                     const MaterialGPUConstants& constants,
+                                     uint64 stride,
+                                     RHIBufferRef& constantBuffer,
+                                     RHIDescriptorSetRef& descriptorSet);
+
         struct MaterialDescriptorKeyHash
         {
             size_t operator()(const MaterialDescriptorKey& key) const;
         };
 
+        // Owning both the views and the resources they expose makes the raw
+        // pointer comparisons in MaterialDescriptorKey exact across recordings.
+        struct PageDescriptorOwners final : RefCounted
+        {
+            RHIBufferRef constantBuffer;
+            RHIDescriptorSetLayoutRef layout;
+            std::array<RHITextureRef, RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT> textures;
+            std::array<RHITextureViewRef, RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT> views;
+            uint64 registryRevision = 0;
+            uint64 lastRecording = 0;
+        };
+
         struct MaterialDescriptorCacheEntry
         {
+            Ref<PageDescriptorOwners> pageOwners;
             RHIDescriptorSetRef descriptorSet;
             std::array<RHISamplerRef, RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT> samplers;
             // A descriptor set only stores backend descriptor addresses. Keep
@@ -658,6 +725,17 @@ namespace RVX
             // cached descriptor can be reused.
             RHIBufferRef materialParameterTable;
         };
+
+        enum class PageDescriptorState : uint8
+        {
+            Standalone,
+            Recording,
+            Submitted,
+            Invalidated
+        };
+        void RetireDescriptorEntry(MaterialDescriptorCacheEntry& entry);
+        void PrunePageDescriptors(bool keepSubmitted);
+        void CapturePageOwners(MaterialDescriptorCacheEntry& entry, const RHIBufferRef& buffer);
 
         struct MaterialSetResolveResult
         {
@@ -719,7 +797,15 @@ namespace RVX
 
         RHIBufferRef m_materialConstantBuffer;
         RHIBufferRef m_defaultMaterialParameterTable;
+        // Render-owner only. No cached descriptor, upload buffer or graph handle.
+        struct ClassificationRows;
+        mutable std::unique_ptr<ClassificationRows> m_classificationRows;
         std::unique_ptr<FrameConstantUploadArena> m_materialConstantUploadArena;
+        PageDescriptorState m_pageDescriptorState = PageDescriptorState::Standalone;
+        bool m_hasMaterialTracker = false;
+        uint64 m_pageRecording = 0;
+        uint64 m_bindingBatchEpoch = 0;
+        uint64 m_lastSubmittedBatchEpoch = 0;
         uint64 m_materialConstantStride = 0;
         uint64 m_materialConstantCursor = 0;
         uint64 m_currentMaterialConstantOffset = 0;
@@ -748,6 +834,8 @@ namespace RVX
                            RenderResourceHandleHash>
             m_semanticDescriptorStates;
         MaterialBindingResult m_lastBindingResult;
+        // Identifies the immutable result already copied into m_lastBindingResult.
+        std::weak_ptr<const MaterialBindingResult> m_lastSharedBinding;
     };
 
 } // namespace RVX

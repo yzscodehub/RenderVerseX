@@ -1,4 +1,5 @@
 // Raw mesh temporal candidates, not admitted TransparentTemporalResolve inputs.
+#include "../Include/NormalMapEncoding.hlsli"
 #include "../Include/SurfaceMaterial.hlsli"
 
 cbuffer ViewConstants : register(b0, space0)

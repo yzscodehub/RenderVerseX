@@ -22,7 +22,9 @@ namespace
         std::string_view sampleId) noexcept
     {
         return sampleId == "render-quality-lab" || sampleId == "model-viewer" ||
-               sampleId == "pbr-materials" || sampleId == "transparent-materials";
+               sampleId == "pbr-materials" || sampleId == "transparent-materials" ||
+               sampleId == "authored-living-room" || sampleId == "roadside-station" ||
+               sampleId == "bistro-showcase" || sampleId == "rainfall-gorge";
     }
 
     [[nodiscard]] bool IsProductOverride(std::string_view argument) noexcept
@@ -55,12 +57,14 @@ int main(int argc, char* argv[])
 {
     std::string selectedSample(DefaultCookedSample);
     bool sampleSelected = false;
+    bool viewSelected = false;
     std::vector<std::string> ownedArguments;
     ownedArguments.reserve(static_cast<size_t>(argc) + 8u);
 
     for (int index = 1; index < argc; ++index)
     {
         const std::string_view argument = argv[index] != nullptr ? argv[index] : "";
+        viewSelected |= argument == "--view";
         if (argument == "--sample")
         {
             if (sampleSelected)
@@ -95,17 +99,30 @@ int main(int argc, char* argv[])
 
     const std::filesystem::path executableDirectory =
         ResolveExecutableDirectory(argc > 0 ? argv[0] : nullptr);
+    if (executableDirectory.empty())
+    {
+        std::cerr << "Cannot resolve the cooked Sample executable directory\n";
+        return 1;
+    }
     const std::filesystem::path assetRoot = executableDirectory / "Assets" /
-        "RenderQualityLabCooked";
+        (selectedSample == "authored-living-room" ? "AuthoredLivingRoomCooked" :
+         selectedSample == "bistro-showcase" ? "BistroCooked" :
+         selectedSample == "rainfall-gorge" ? "RainfallGorgeCooked" :
+         selectedSample == "roadside-station" ? "RoadsideStationCooked" : "RenderQualityLabCooked");
     const std::filesystem::path manifestPath =
         assetRoot / "renderverse-samples.json";
     const std::filesystem::path catalogPath = assetRoot / "catalog.json";
-    if (executableDirectory.empty() || !std::filesystem::is_regular_file(manifestPath) ||
-        !std::filesystem::is_regular_file(catalogPath))
+    for (const auto* required : {&manifestPath, &catalogPath})
     {
-        std::cerr << "Cooked Sample product assets are unavailable under '"
-                  << assetRoot.string() << "'\n";
-        return 1;
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(*required, error))
+        {
+            std::cerr << "Cooked Sample product file is unavailable: " << *required;
+            if (error)
+                std::cerr << " (" << error.message() << ')';
+            std::cerr << '\n';
+            return 1;
+        }
     }
 
     RVX::SampleManifestCatalog manifest;
@@ -122,11 +139,25 @@ int main(int argc, char* argv[])
         std::cerr << error << "\n";
         return 1;
     }
+    if (registry.Find(selectedSample) == nullptr)
+    {
+        std::cerr << "Cooked Sample '" << selectedSample
+                  << "' is unavailable in the staged manifest '" << manifestPath.string() << "'\n";
+        return 1;
+    }
 
     ownedArguments.insert(ownedArguments.begin(),
                           argc > 0 && argv[0] != nullptr ? argv[0] : "");
     ownedArguments.emplace_back("--sample");
     ownedArguments.emplace_back(selectedSample);
+    if (!viewSelected && (selectedSample == "roadside-station" ||
+                          selectedSample == "rainfall-gorge" ||
+                          selectedSample == "authored-living-room" ||
+                          selectedSample == "bistro-showcase"))
+    {
+        ownedArguments.emplace_back("--view");
+        ownedArguments.emplace_back("hero");
+    }
     ownedArguments.emplace_back("--catalog");
     ownedArguments.emplace_back(catalogPath.string());
     ownedArguments.emplace_back("--asset-root");

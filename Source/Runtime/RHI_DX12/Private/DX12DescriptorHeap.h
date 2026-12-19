@@ -4,14 +4,19 @@
 
 #include <array>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace RVX
 {
+    class DX12Sampler;
+
     // =========================================================================
     // Descriptor Handle
     // =========================================================================
@@ -254,15 +259,14 @@ namespace RVX
         bool FreeDSV(DX12DescriptorHandle handle) { return m_dsvHeap.Free(handle); }
 
         DX12DescriptorHandle AllocateGpuCbvSrvUavRange(uint32 count) { return m_cbvSrvUavHeap.AllocateRange(count); }
-        DX12DescriptorHandle AllocateGpuSamplerRange(uint32 count) { return m_samplerHeap.AllocateRange(count); }
         bool FreeGpuCbvSrvUavRange(DX12DescriptorHandle handle, uint32 count) { return m_cbvSrvUavHeap.FreeRange(handle, count); }
-        bool FreeGpuSamplerRange(DX12DescriptorHandle handle, uint32 count) { return m_samplerHeap.FreeRange(handle, count); }
+        DX12DescriptorHandle AcquireGpuSamplerTable(std::span<const DX12Sampler* const> samplers);
+        void ReleaseGpuSamplerTable(DX12DescriptorHandle handle);
 
         DX12DescriptorHandle AllocateTransientCbvSrvUav(uint32 count = 1);
         void ResetTransientHeaps();
 
         uint32 GetCbvSrvUavDescriptorSize() const { return m_cbvSrvUavHeap.GetDescriptorSize(); }
-        uint32 GetSamplerDescriptorSize() const { return m_samplerHeap.GetDescriptorSize(); }
         uint32 GetRTVDescriptorSize() const { return m_rtvHeap.GetDescriptorSize(); }
         uint32 GetDSVDescriptorSize() const { return m_dsvHeap.GetDescriptorSize(); }
 
@@ -272,12 +276,26 @@ namespace RVX
         DX12DescriptorAllocatorStats GetDSVStats() const { return m_dsvHeap.GetStats(); }
 
     private:
+        // The key is the ordered sequence of native sampler descriptor values,
+        // with float fields compared by their bit patterns.
+        using SamplerTableKey = std::vector<std::array<uint32, 13>>;
+        struct SamplerTableEntry
+        {
+            DX12DescriptorHandle handle;
+            size_t referenceCount = 0;
+        };
+        using SamplerTableCache = std::map<SamplerTableKey, SamplerTableEntry>;
+
         ID3D12Device* m_device = nullptr;
 
         DX12PagedDescriptorAllocator m_cpuCbvSrvUavHeap;
         DX12PagedDescriptorAllocator m_cpuSamplerHeap;
         DX12StaticDescriptorHeap m_cbvSrvUavHeap;
         DX12StaticDescriptorHeap m_samplerHeap;
+        std::mutex m_samplerTableMutex;
+        SamplerTableCache m_samplerTables;
+        std::array<std::optional<SamplerTableCache::iterator>, SHADER_VISIBLE_SAMPLER_DESCRIPTORS>
+            m_samplerTablesBySlot;
         DX12PagedDescriptorAllocator m_rtvHeap;
         DX12PagedDescriptorAllocator m_dsvHeap;
 

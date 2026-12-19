@@ -11,6 +11,11 @@
 #include "Include/AmbientOcclusion.hlsli"
 #include "Include/Exposure.hlsli"
 #include "Include/Lighting.hlsli"
+#include "Include/LayeredIndirectSpecular.hlsli"
+#include "Include/SpecularAntialiasing.hlsli"
+#include "Include/LeafLighting.hlsli"
+#include "Include/LocalIrradiance.hlsli"
+#include "Include/NormalMapEncoding.hlsli"
 #include "Include/SurfaceMaterial.hlsli"
 #include "Include/ToonLighting.hlsli"
 
@@ -18,7 +23,7 @@ cbuffer DeferredLightingConstants : register(b0, space0)
 {
     float4x4 InverseViewProjection;
     float4 OutputSize_InvSize;
-    // x = clear depth, y = comparison epsilon, z = reverse-Z flag.
+    // x = clear depth, y = comparison epsilon, z = reverse-Z, w = local irradiance.
     float4 DepthBackground_ReverseZ;
 };
 
@@ -37,7 +42,7 @@ cbuffer DeferredLightingViewConstants : register(b20, space0)
     float4 CameraForwardAndShadowCascadeCount;
     float4x4 DirectionalShadowViewProjections[4];
     float4 DirectionalShadowParams;
-    float4 DirectionalShadowReceiverParams;
+    float4 DirectionalShadowReceiverParams; // x: world normal bias, y: PCSS angle, z: specular AA, w: shadow texel size
     float4 DirectionalShadowCascadeSplits;
     float4 DirectionalShadowCascadeFadeDistances;
     float4 RayTracedShadowParams;
@@ -83,13 +88,21 @@ Texture2D<float> DeviceDepth : register(t5, space0);
 // RGBA16F scene-color view exactly. DXIL ignores this Vulkan-only annotation.
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> HDRSceneColor : register(u6, space0);
-// The two auxiliary UAVs form an all-or-none reflection-replacement bundle.
+// The three auxiliary UAVs form an all-or-none reflection-replacement bundle.
 // The baseline is pre-exposed scene-linear radiance; the response is
 // deliberately dimensionless so a replacement source is materialized once.
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> BaseIndirectSpecular : register(u24, space0);
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> SpecularResponse : register(u25, space0);
+[[vk::image_format("rgba16f")]]
+RWTexture2D<float4> ReflectionGuide : register(u26, space0);
+#if defined(RVX_DIFFUSE_GI_SURFACE_EXPORTS)
+[[vk::image_format("rgba16f")]]
+RWTexture2D<float4> BaseIndirectDiffuse : register(u27, space0);
+[[vk::image_format("rgba16f")]]
+RWTexture2D<float4> DiffuseResponse : register(u28, space0);
+#endif
 
 struct GPUCluster
 {
@@ -122,6 +135,7 @@ Texture2D<float> AmbientOcclusionTexture : register(t22, space0);
 // Full-capacity Texture2DArray paired with the existing point-clamp sampler
 // at s9. Depth comparison is explicit in LocalShadow.hlsli.
 Texture2DArray<float> LocalShadowAtlasTexture : register(t23, space0);
+Texture2D<float4> LocalIrradianceAtlas : register(t29, space0);
 #define LocalShadowAtlasSampler DirectionalShadowSampler
 
 static const uint RVX_INVALID_CLUSTER_INDEX = 0xffffffffu;
@@ -435,100 +449,92 @@ float3 EvaluateToonClusteredLocalLights(
 
 struct EnvironmentIBLResult
 {
+    float3 diffuseBaseline;
+    float3 diffuseResponse;
     float3 total;
-    float3 specular;
-    float3 specularResponse;
+    RVXLayeredIndirectSpecular specular;
 };
 
 EnvironmentIBLResult EvaluateEnvironmentIBL(
-    float3 normal, float3 viewDir, float3 baseColor, float metallic,
+    float3 worldPos, float3 normal, float3 viewDir, float3 baseColor, float metallic,
     float roughness, float indexOfRefraction, float specularFactor,
     float3 specularColor,
     float clearcoatFactor, float clearcoatRoughness,
     float materialOcclusion, float screenAmbientOcclusion)
 {
-    EnvironmentIBLResult result;
-    result.total = 0.0f;
-    result.specular = 0.0f;
-    result.specularResponse = 0.0f;
+    EnvironmentIBLResult result = (EnvironmentIBLResult)0;
     const float3 f0 = ComputeF0WithSpecular(
         baseColor, metallic, indexOfRefraction, specularFactor, specularColor);
     const float nDotV = max(dot(normal, viewDir), 0.001);
     const float3 specularF90 = ComputeSpecularF90(metallic, specularFactor);
     const float3 fresnel = F_SchlickRoughnessWithF90(
         nDotV, f0, specularF90, roughness);
-    const float3 clearcoatFresnel = EvaluateClearcoatFresnel(
+    const float3 clearcoatTransmission = 1.0 - EvaluateClearcoatFresnel(
         normal, viewDir, clearcoatFactor);
-    const float3 clearcoatTransmission = 1.0 - clearcoatFresnel;
+    const float3 diffuseEnergy = baseColor *
+        ((1.0 - max(fresnel.x, max(fresnel.y, fresnel.z))) *
+         (1.0 - metallic)) * clearcoatTransmission;
+    const bool textureIBL = IBLTextureParams.x > 0.5;
+    float3 baseRadiance = IBLSpecularAmbient.rgb * IBLSpecularAmbient.a;
+    float3 coatRadiance = baseRadiance;
+    float2 baseBrdf = 0.0;
+    float2 coatBrdf = 0.0;
     float3 diffuseAmbient;
-    if (IBLTextureParams.x > 0.5)
+    if (textureIBL)
     {
-        // Compute shaders have no implicit screen-space derivatives. Irradiance
-        // and the BRDF LUT are sampled at their authored base level; the
-        // prefiltered environment below still selects its roughness mip.
-        const float3 irradiance = IrradianceTexture.SampleLevel(
-            IBLLinearClampSampler, normal, 0.0).rgb * IBLTextureParams.z;
         const float3 reflectionDir = reflect(-viewDir, normal);
-        const float prefilteredMip = roughness * max(IBLTextureParams.y - 1.0, 0.0);
-        const float3 prefiltered = PrefilteredEnvironmentTexture.SampleLevel(
-            IBLLinearClampSampler, reflectionDir, prefilteredMip).rgb * IBLTextureParams.z;
-        const float2 brdf = BRDFLUTTexture.SampleLevel(
-            IBLLinearClampSampler, float2(nDotV, roughness), 0.0).rg;
-        diffuseAmbient = baseColor *
-            ((1.0 - max(fresnel.x, max(fresnel.y, fresnel.z))) *
-             (1.0 - metallic)) * clearcoatTransmission * irradiance *
+        float reflectedSkyVisibility = 1.0;
+        float3 irradiance = IrradianceTexture.SampleLevel(
+            IBLLinearClampSampler, normal, 0.0).rgb;
+        [branch] if (DepthBackground_ReverseZ.w > 0.5)
+            irradiance = RVX_LocalIrradiance(LocalIrradianceAtlas, worldPos, normal,
+                                             reflectionDir, irradiance, reflectedSkyVisibility);
+        irradiance *= IBLTextureParams.z;
+        diffuseAmbient = EvaluateLambertianIrradiance(irradiance, diffuseEnergy) *
             materialOcclusion;
-        const float3 baseResponse = RVX_ApplyIndirectSpecularAmbientOcclusion(
-            (fresnel * brdf.x + specularF90 * brdf.y) * materialOcclusion *
-                clearcoatTransmission,
-            screenAmbientOcclusion,
-            roughness,
-            nDotV);
-        const float clearcoatRoughnessClamped =
-            clamp(clearcoatRoughness, 0.04, 1.0);
-        const float clearcoatNdotV = max(dot(normal, viewDir), 0.001);
-        const float3 clearcoatPrefiltered = PrefilteredEnvironmentTexture.SampleLevel(
-            IBLLinearClampSampler,
-            reflectionDir,
-            clearcoatRoughnessClamped * max(IBLTextureParams.y - 1.0, 0.0)).rgb *
+        const float maximumMip = max(IBLTextureParams.y - 1.0, 0.0);
+        baseRadiance = PrefilteredEnvironmentTexture.SampleLevel(
+            IBLLinearClampSampler, reflectionDir, roughness * maximumMip).rgb *
             IBLTextureParams.z;
-        const float2 clearcoatBrdf = BRDFLUTTexture.SampleLevel(
-            IBLLinearClampSampler,
-            float2(clearcoatNdotV, clearcoatRoughnessClamped),
-            0.0).rg;
-        const float3 clearcoatResponse = RVX_ApplyIndirectSpecularAmbientOcclusion(
-            (clearcoatFresnel * clearcoatBrdf.x +
-             saturate(clearcoatFactor) * clearcoatBrdf.y) * materialOcclusion,
-            screenAmbientOcclusion,
-            clearcoatRoughnessClamped,
-            clearcoatNdotV);
-        result.specular = prefiltered * baseResponse +
-            clearcoatPrefiltered * clearcoatResponse;
-        result.specularResponse = baseResponse + clearcoatResponse;
+        baseBrdf = BRDFLUTTexture.SampleLevel(
+            IBLLinearClampSampler, float2(nDotV, roughness), 0.0).rg;
+        if (clearcoatFactor > 0.0)
+        {
+            coatRadiance = PrefilteredEnvironmentTexture.SampleLevel(
+                IBLLinearClampSampler, reflectionDir,
+                clearcoatRoughness * maximumMip).rgb * IBLTextureParams.z;
+            coatBrdf = BRDFLUTTexture.SampleLevel(
+                IBLLinearClampSampler, float2(nDotV, clearcoatRoughness), 0.0).rg;
+        }
+        [branch] if (DepthBackground_ReverseZ.w > 0.5)
+        {
+            // On an occluded ray use low-frequency incident light until a
+            // screen-space or local cubemap hit replaces this same lobe.
+            const float3 roomRadiance = irradiance * INV_PI;
+            baseRadiance = lerp(roomRadiance, baseRadiance, reflectedSkyVisibility);
+            coatRadiance = lerp(roomRadiance, coatRadiance, reflectedSkyVisibility);
+        }
     }
     else
     {
-        const float3 diffuse = IBLDiffuseAmbient.rgb * IBLDiffuseAmbient.a;
-        const float3 specular = IBLSpecularAmbient.rgb * IBLSpecularAmbient.a;
-        diffuseAmbient = baseColor *
-            ((1.0 - max(fresnel.x, max(fresnel.y, fresnel.z))) *
-             (1.0 - metallic)) * clearcoatTransmission * materialOcclusion *
-            diffuse;
-        result.specularResponse = RVX_ApplyIndirectSpecularAmbientOcclusion(
-            (f0 * clearcoatTransmission * (1.0 - roughness) +
-             clearcoatFresnel * (1.0 - clamp(clearcoatRoughness, 0.04, 1.0))) *
-                materialOcclusion,
-            screenAmbientOcclusion,
-            roughness,
-            nDotV);
-        result.specular = specular * result.specularResponse;
+        diffuseAmbient = diffuseEnergy * materialOcclusion *
+            IBLDiffuseAmbient.rgb * IBLDiffuseAmbient.a;
     }
+    // Textured clearcoat (including a distinct normal) is routed through
+    // ForwardSpecialOpaque. Factor-only Deferred uses its canonical normal.
+    result.specular = RVX_EvaluateLayeredIndirectSpecular(
+        normal, normal, viewDir, f0, specularF90, roughness,
+        clearcoatFactor, clearcoatRoughness, materialOcclusion,
+        screenAmbientOcclusion, textureIBL, baseBrdf, coatBrdf,
+        baseRadiance, coatRadiance);
     diffuseAmbient = RVX_ApplyIndirectDiffuseAmbientOcclusion(
         diffuseAmbient, screenAmbientOcclusion);
     const float3 ambientFloor = RVX_ApplyIndirectDiffuseAmbientOcclusion(
         baseColor * clearcoatTransmission * max(IBLTextureParams.w, 0.0),
         screenAmbientOcclusion);
-    result.total = diffuseAmbient + result.specular + ambientFloor;
+    result.total = diffuseAmbient + result.specular.total + ambientFloor;
+    result.diffuseBaseline = diffuseAmbient + ambientFloor;
+    result.diffuseResponse = diffuseEnergy;
     return result;
 }
 
@@ -542,6 +548,12 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         return;
     }
+    // Keep a neutral, explicitly non-receiving guide on every early return.
+    ReflectionGuide[pixel] = float4(0.5, 0.5, 1.0, 0.0);
+#if defined(RVX_DIFFUSE_GI_SURFACE_EXPORTS)
+    BaseIndirectDiffuse[pixel] = 0.0;
+    DiffuseResponse[pixel] = 0.0;
+#endif
 
     const RVXExposureState exposureState = ExposureStateBuffer[0];
     if (!RVXExposureStateIsValid(exposureState))
@@ -596,6 +608,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float4 emissiveReceiver = GBuffer2.Load(int3(pixel, 0));
     const float3 emissive = max(emissiveReceiver.rgb, 0.0);
     const bool receivesShadow = emissiveReceiver.a > 0.5f;
+    const bool thinLeaf = RVXDecodeLeafReceiver(emissiveReceiver.a);
     const float3 normal = DecodeOctahedralNormal(normalRoughnessMetallic.xy);
     const float roughness = clamp(normalRoughnessMetallic.z, 0.04, 1.0);
     const float metallic = saturate(normalRoughnessMetallic.w);
@@ -603,7 +616,12 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float3 specularColor = max(material.SpecularColor_Factor.xyz, 0.0);
     const float indexOfRefraction = max(material.ThinTransmissionParams.y, 1.0f);
     const float clearcoatFactor = saturate(material.ClearcoatParams.x);
-    const float clearcoatRoughness = clamp(material.ClearcoatParams.y, 0.04, 1.0);
+    const float coatRoughnessInput = DirectionalShadowReceiverParams.z > 0.5f
+        ? FilterSpecularRoughness(material.ClearcoatParams.y,
+                                  DecodeDeferredCoatVariance(emissiveReceiver.a -
+                                      (thinLeaf ? RVX_LEAF_RECEIVER_TAG : 0.0)))
+        : material.ClearcoatParams.y;
+    const float clearcoatRoughness = clamp(coatRoughnessInput, 0.04, 1.0);
     const float3 worldPos = ReconstructWorldPosition(pixel, deviceDepth);
     const float3 viewDir = SafeNormalize(CameraPosition - worldPos, float3(0.0, 0.0, 1.0));
     const float shadow = receivesShadow
@@ -636,6 +654,12 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             indexOfRefraction,
             specularFactor, specularColor, clearcoatFactor, clearcoatRoughness, normal,
             DirectionalLightColor * max(DirectionalLightIntensity, 0.0), shadow);
+        if (thinLeaf)
+        {
+            directional += RVXLeafTransmittance(albedoAO.rgb, normal, viewDir,
+                SafeNormalize(-LightDirection, float3(0.0, 1.0, 0.0)),
+                DirectionalLightColor * max(DirectionalLightIntensity, 0.0), shadow);
+        }
         local = EvaluateClusteredLocalLights(
             pixel, normal, viewDir, worldPos, albedoAO.rgb, metallic, roughness,
             indexOfRefraction,
@@ -645,7 +669,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float screenAmbientOcclusion = RVX_SaturateAmbientOcclusion(
         AmbientOcclusionTexture.Load(int3(pixel, 0)));
     const EnvironmentIBLResult ambient = EvaluateEnvironmentIBL(
-        normal, viewDir, albedoAO.rgb, metallic, roughness, indexOfRefraction,
+        worldPos, normal, viewDir, albedoAO.rgb, metallic, roughness, indexOfRefraction,
         specularFactor, specularColor, clearcoatFactor, clearcoatRoughness,
         saturate(albedoAO.a), screenAmbientOcclusion);
     const float3 clearcoatTransmission = 1.0 - EvaluateClearcoatFresnel(
@@ -655,6 +679,23 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             preExposure,
         1.0);
     BaseIndirectSpecular[pixel] = float4(
-        ambient.specular * preExposure, 1.0f);
-    SpecularResponse[pixel] = float4(ambient.specularResponse, 1.0f);
+        ambient.specular.selectedBaseline * preExposure, 1.0f);
+    SpecularResponse[pixel] = float4(ambient.specular.selectedResponse, 1.0f);
+#if defined(RVX_DIFFUSE_GI_SURFACE_EXPORTS)
+    // Keep the exact AO/floor term that HDR already contains separate from
+    // the material response. Traced visibility must not receive GTAO again.
+    if (material.ShadingModel == MATERIAL_SHADING_MODEL_STANDARD_LIT)
+    {
+        BaseIndirectDiffuse[pixel] = float4(ambient.diffuseBaseline * preExposure, 1.0);
+        DiffuseResponse[pixel] = float4(ambient.diffuseResponse, 1.0);
+    }
+#endif
+    if (ambient.specular.selectedLobe != 0u)
+    {
+        // Factor-only Deferred shares the base normal; preserve the original
+        // oct encoding instead of quantizing it again. GBuffer1 is unchanged.
+        ReflectionGuide[pixel] = float4(normalRoughnessMetallic.xy,
+            ambient.specular.selectedRoughness,
+            float(ambient.specular.selectedLobe));
+    }
 }

@@ -1,6 +1,7 @@
 #include "Render/Renderer/RenderDrawItem.h"
 #include "Render/Renderer/RenderDrawPlan.h"
 #include "Render/Renderer/RenderScene.h"
+#include "Renderer/SceneDrawPreparation.h"
 
 #include <algorithm>
 #include <bit>
@@ -75,6 +76,7 @@ namespace RVX
                            static_cast<uint32>(packet.arguments.vertexOffset));
                 AppendHash(hash, packet.arguments.firstInstance);
                 AppendHash(hash, static_cast<uint32>(packet.flags));
+                AppendHash(hash, static_cast<uint32>(packet.translucencySortPriority));
                 AppendHash(hash, entry.layerMask);
                 AppendHash(hash, static_cast<uint8>(entry.sceneVisible));
                 AppendHash(hash, static_cast<uint8>(entry.drawable));
@@ -411,6 +413,54 @@ bool BuildRenderSceneDrawClassification(
 {
     return BuildRenderSceneDrawClassification(
         scene, RenderSceneDrawClassificationSources{}, outClassification);
+}
+
+bool Detail::ProjectFrozenDraws(
+    PreparedSceneDraws& state, const Vec3& eye, const Vec3& forward,
+    std::span<const uint32> opaqueOrder, std::span<const uint32> maskedOrder,
+    std::span<const uint32> transparentIndices)
+{
+    const float32 lengthSquared = dot(forward, forward);
+    if (!std::isfinite(lengthSquared) || lengthSquared <= 0.0f)
+        return false;
+    const Vec3 direction = forward / std::sqrt(lengthSquared);
+    const auto& visibleMask = state.visibility.cpuVisibleObjectMask;
+    const auto projectRaster = [&](std::span<const uint32> indices,
+                                   std::vector<RenderDrawItem>& coarse,
+                                   std::vector<RenderDrawItem>& visible)
+    {
+        coarse.reserve(indices.size());
+        visible.reserve(indices.size());
+        for (uint32 index : indices)
+        {
+            const auto& entry = state.classification.entries[index];
+            // Raster sort keys and priorities were set at classification.
+            auto& item = coarse.emplace_back(entry.draw);
+            item.viewSpaceDepth = dot(entry.worldPosition - eye, direction);
+            if (item.objectIndex < visibleMask.size() && visibleMask[item.objectIndex])
+                visible.push_back(item);
+        }
+    };
+    projectRaster(opaqueOrder, state.coarseOpaqueDrawItems, state.opaqueDrawItems);
+    projectRaster(maskedOrder, state.coarseMaskedDrawItems, state.maskedDrawItems);
+
+    auto& transparent = state.transparentDrawItems;
+    auto& diagnostics = state.transparentDrawListDiagnostics;
+    transparent.reserve(transparentIndices.size());
+    for (uint32 index : transparentIndices)
+    {
+        const auto& entry = state.classification.entries[index];
+        if (entry.draw.objectIndex >= visibleMask.size() || !visibleMask[entry.draw.objectIndex])
+            continue;
+        RenderDrawItem item = entry.draw;
+        item.viewSpaceDepth = dot(entry.worldPosition - eye, direction);
+        AppendToMaterialList(std::move(item), state.opaqueDrawItems, state.maskedDrawItems,
+                             transparent, &diagnostics);
+    }
+    std::sort(transparent.begin(), transparent.end(), IsTransparentBefore);
+    diagnostics.orderValid = IsTransparentDrawListStrictlyOrdered(transparent);
+    diagnostics.orderHash = BuildTransparentDrawOrderHash(transparent);
+    return true;
 }
 
 bool ProjectRenderSceneDrawClassification(

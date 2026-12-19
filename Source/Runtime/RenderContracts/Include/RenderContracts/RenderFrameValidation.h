@@ -261,6 +261,13 @@ namespace RVX
     [[nodiscard]] inline bool IsValidRenderFrameSettings(
         const RenderFrameSettings& settings) noexcept
     {
+        if (settings.deferredDirectInstancing &&
+            (settings.pipelineRequest.recipe != RenderPipelineRecipe::DeferredQuality ||
+             settings.gpuCulling.mode != RenderGPUDrivenMode::ForceDisabled ||
+             settings.instancingMode != RenderInstancingMode::Auto))
+        {
+            return false;
+        }
         if (!IsValidRenderPipelineRequest(settings.pipelineRequest) ||
             !IsValidRenderAntiAliasingMode(
                 settings.postProcess.antiAliasingMode) ||
@@ -315,7 +322,11 @@ namespace RVX
              !std::isfinite(settings.shadows.normalBias) ||
              !std::isfinite(settings.shadows.cascadeBlendRatio) ||
              settings.shadows.cascadeBlendRatio < 0.0f ||
-             settings.shadows.cascadeBlendRatio > 1.0f))
+             settings.shadows.cascadeBlendRatio > 1.0f ||
+             (settings.shadows.softContactHardening &&
+              (!std::isfinite(settings.shadows.lightAngularRadiusRadians) ||
+               settings.shadows.lightAngularRadiusRadians <= 0.0f ||
+               settings.shadows.lightAngularRadiusRadians > 0.1f))))
         {
             return false;
         }
@@ -345,6 +356,20 @@ namespace RVX
         }
         if (settings.rayTracing.enabled)
         {
+            if (settings.rayTracing.enableLitReflections &&
+                (!settings.rayTracing.enableDiffuseGI || settings.rayTracing.enableReflections ||
+                 settings.postProcess.enableSSR ||
+                 settings.rayTracing.diffuseGIDiagnosticView != RenderDiffuseGIDiagnosticView::Beauty))
+                return false;
+            if (static_cast<uint32>(settings.rayTracing.diffuseGIDiagnosticView) > 6u ||
+                (!settings.rayTracing.enableDiffuseGI && settings.rayTracing.diffuseGIDiagnosticView != RenderDiffuseGIDiagnosticView::Beauty))
+                return false;
+            if (settings.rayTracing.enableDiffuseGI &&
+                (settings.rayTracing.maxRaysPerPixel > 16 || settings.rayTracing.budgetEnabled ||
+                 settings.pipelineRequest.recipe != RenderPipelineRecipe::DeferredQuality ||
+                 !settings.postProcess.enabled || !settings.postProcess.enableVelocityOutput ||
+                 settings.postProcess.antiAliasingMode != RenderAntiAliasingMode::TAA))
+                return false;
             return settings.rayTracing.maxInstances != 0 &&
                    settings.rayTracing.maxRaysPerPixel != 0 &&
                    std::isfinite(settings.rayTracing.maxMeasuredGpuMs) &&
@@ -358,7 +383,9 @@ namespace RVX
                    settings.rayTracing.gpuTimingAdjustmentFrameCount != 0;
         }
         return !settings.rayTracing.enableShadows &&
-               !settings.rayTracing.enableReflections;
+               !settings.rayTracing.enableReflections && !settings.rayTracing.enableDiffuseGI &&
+               !settings.rayTracing.enableLitReflections &&
+               settings.rayTracing.diffuseGIDiagnosticView == RenderDiffuseGIDiagnosticView::Beauty;
     }
 
     /** @brief Validate an empty or complete one-shot capture request value. */

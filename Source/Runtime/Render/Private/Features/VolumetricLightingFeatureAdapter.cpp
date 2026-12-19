@@ -366,7 +366,7 @@ bool VolumetricLightingFeatureAdapter::RequiresHistoryCommit() const noexcept
 bool VolumetricLightingFeatureAdapter::NotifyHistorySubmission(
     const RenderViewHistoryIdentity& identity) noexcept
 {
-    return !RequiresHistoryCommit() ||
+    return !m_froxelLighting.HasPendingResourceSubmission() ||
         (identity == m_pendingHistoryCandidate &&
          m_froxelLighting.NotifyHistorySubmission(
              identity, m_pendingPlanIdentity));
