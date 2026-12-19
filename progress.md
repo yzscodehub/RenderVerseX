@@ -1,10 +1,37 @@
 # Agent Work Progress
 
+2026-10-24 RTGI foundation resumed: DX12 returned 2176 native TLAS bytes;
+the backend now checked-aligns result allocation to 2304, preserving RHI's
+strict 256-byte contract. Transport/composite fixture passes 13 GPU scenarios
+(one CTest case); nine existing DX12 RT regressions pass. Exact diffuse
+replacement helper preserves other lighting and rejects invalid inputs.
+Room material extension metadata, strict hit-texture evaluation, separate
+raster diffuse exports and a composition-owned GI/history pass remain pending.
+No room GI effect or completed capability is claimed; no commit/push.
+Final full Debug passed 65/2177/775/86 with receipt
+BuildTruth.fea056f34b4d4f8aa380ecff2f422fa2; canonical Architecture receipt
+9f776627461d4af7abf6cc925e6b0bc7 binds the same source. Task remains active.
+
 `feature_list.json` is the authoritative current state. This file is a bounded
 decision and outcome log, not a second status ledger or a command transcript.
 Keep at most the ten most useful recent entries.
 
 ## Recent entries
+
+### 2026-10-24 - Authored scene reference checkpoint; RTGI chosen next
+
+- Pinned Tungsten reference; fixed Lambert normalization and missing clearcoat
+  reflection, added independent selected-lobe guides and bounded SSR spatial
+  denoising. High environment is explicitly cooked, not inferred from runtime
+  quality. Real room captures pass both raster paths but do not match reference.
+- Full Debug receipt 2fb7d257b41944b59c28c12e82233d27: 65 Architecture, 2177 Unit,
+  775 Integration, 86 DX12 Native. Canonical Architecture receipt
+  f3a12988d1514a1b97d601ff942bcfc3 matches the source. Exact records in gfx-24.
+- User chose real-time RTGI next: physically lit secondary hits, one diffuse
+  bounce/sky visibility, exact diffuse replacement and present-qualified
+  denoising; DX12 first, Vulkan parity next. RTGI is not implemented yet.
+- No commit/push/Golden promotion. Shipping, GFX26 visual temporal refresh,
+  performance and remote qualification remain pending; no threshold changes.
 
 ### 2026-10-22 — GFX26 strict local temporal closure
 
@@ -136,3 +163,77 @@ Keep at most the ten most useful recent entries.
   binds commit `fb609f50` and the current product digest.
 - Follow-up: GFX12 should implement physical exposure and pre-exposure. Real
   assets under `assets/` remain optional local/Nightly qualification inputs.
+
+### 2026-10-30 GI component diagnosis
+
+Six EV3 fixed-camera diagnostic captures isolate sparse/blotchy GI and bright indirect specular. LUT consumption discrepancy needs independent regression; formula unchanged. Current Debug 65/2184/776/86 and final Architecture 65 passed (receipts in gfx-24 evidence). Visual quality remains unacceptable; next step is independent LUT and sampling diagnosis. No commit/push or qualification promotion.
+
+### 2026-10-30 LUT correction and GI convergence iteration
+
+Corrected base/coat LUT basis after independent integration failure. Added progressive primary sampling with independently permuted later bounces and GI-only unclipped stochastic history; rejection remains tested. Final native 2560x1440 beauty plus 720p diagnostic endpoints are clean, but room darkness and environment reflection leakage remain unacceptable. Full Debug 65/2184/776/86 and final Architecture passed; exact receipts in gfx-24. No tolerance widening, Golden, performance/Shipping/remote claim or commit/push. Next: reflection visibility and GI light sampling/HDR energy.
+
+### 2026-10-30 SSR visibility audit
+
+Kept confirmed-hit distance invariance with guards; roughness coverage removal failed visual review at 1440p and was reverted. Focused 18 and full Debug 65/2184/776/86 plus Verify pass. Visual improvement limited. RT reflection hit shader is material-response-only; next work must implement incident-lit transport and closed-room radiometry before room use. Source/receipt identities in gfx-24; no commit/push or qualification promotion.
+
+### 2026-10-31 incident-lit room reflection
+
+Added opt-in environment/emissive selected-lobe scene transport sharing GI visibility/material paths; exact combined baseline replacement and material-ID-guided filtering. GPU dark-room/environment/emissive/composite cases and material-edge tests pass. Rejected the noisy motion-only long-history candidate; frozen canonical camera/scene/IBL proof stabilizes bounded progressive accumulation. Native 1440p EV3 control shows corrected wood/indoor reflection; EV1 is a separate display candidate, default unchanged. Final Debug 65/2184/776/87 and Verify pass; receipts and binary-bound captures recorded in gfx-24. No commit/push, Golden, Shipping/performance/remote or general dynamic-scene claim.
+
+### 2026-11-06 4K capture investigation
+
+Production unchanged. Requested3840x2160 became swapchain3840x2130; strict capture validation rejected it. Native diagnostics clean, no image produced. Recorded failure and next resolution-safe capture work in gfx-24. No new visual improvement or 4K qualification claim.
+
+### 2026-11-06 denoising/detail experiment
+
+Fine-only spatial candidate passed focused runtime checks but failed visual review; ceiling local display variation nearly doubled. Reverted candidate, rebuilt restored executables, refreshed Architecture receipt. No new retained renderer change. Next reduce source sampling variance before weakening denoising.
+
+### 2026-11-06 progressive reflection proposal
+
+Reused shared Sobol2D proposal for primary rough reflections; retained independent later-bounce permutations. Focused GPU tests, 1440p capture, full Debug and Verify passed. Single-image energy stable, large variance improvement unproven. Environment importance sampling/MIS remains next. No commit/push.
+
+- 2026-11-06T15:47:10.570517+00:00: User authorized renderer refactor stage 1 under active gfx-24: concrete adapter wiring/readiness/receipt ownership moves to Composition; no PipelineCache/shader/algorithm changes. Existing GI/4K follow-up retained; disjoint workers and focused/full verification registered.
+
+### 2026-11-07 composition wiring refactor stage 1
+
+Moved concrete adapter construction/wiring and readiness/pass-chain/receipt aggregation to the existing composition; preserved submission/presentation/history behavior. Added focused behavioral regressions and recursive ownership guards. Corrected two relocated source assertions without removing their ordering checks; focused, complete Debug/DX12 and final Verify passed. Immutable receipts and exact evidence recorded in gfx-24; PipelineCache infrastructure split remains the next planned batch, with earlier GI/4K work retained. No commit/push.
+
+- 2026-11-06T16:16:56.322879+00:00: Continued the full approved responsibility refactor after user status clarification; stage-1 completion is not whole-plan completion. Registered disjoint pipeline/scene/guard ownership and focused/full verification; prior GI/4K work retained.
+
+- Checkpoint 2: fixed UI push-stage hash drift, relocated lighting/reflection assertions and updated RHI holder inventory. Focused regression and Architecture passed; subsequent implementation in progress.
+
+- 2026-11-21T05:55:48.415777+00:00: Renderer responsibility refactor verified through Windows Debug, native DX12 and cooked-only Shipping; see gfx-24 receipts. Shared pipeline facade preserves caller entries; compatibility constructors live in Composition. Resume the separate GI/4K work.
+
+- 2026-11-21T13:53:37.278883+00:00: Environment MIS for the authored room is verified as an opt-in cook. Four paired seeds show window RMS -1.58%, floor RMS +0.44%, with nearly flat brightness. Default and opt-in seeded replays match corresponding references byte-for-byte. Debug/DX12 and Architecture receipts are registered under gfx-24.
+
+- 2026-11-22T11:20:22.624818+00:00: DX12 submitted-but-unpresented recovery exits cleanly. Exact 25-instance desktop A/B validated 360 timing rows; PBR High differs on 254692 pixels and Stress did not qualify. Addressed separate 0x0 source-surface shutdown. User paused before final native minimize replay and full Debug closure.
+
+- 2026-11-28T15:33:38.597083+00:00: Real desktop minimize recovery and complete Windows Debug/DX12 + Architecture passed. Isolated per-batch GPU depth descriptor ordering restores pixel-exact High PBR in the paired capture. See gfx-24 and session handoff.
+
+- 2026-11-29T09:42:20.832728+00:00: Production GPU-driven depth binds after every batch pipeline. Two-path, two-PSO regression red then green. DX12 High PBR hero tick 120 matched Direct byte-for-byte (0/921600). Windows Debug/DX12 and Architecture passed on 406f3430872e. Auto retained.
+
+- 2026-12-01 M0: gfx-24 reference/presentation focused runs passed (183 and 27 cases). Decorated native 4K capture reproduced 3840x2130. Explicit undecorated window recovered a 3840x2160 DX12 surface and full-size P6 at tick 360 with GI and native validation. Baseline audit and original references are in build/M0-recovery-20261201. gfx-24 remains active.
+
+- 2026-12-02 M0: 71/74 required evidence checks pass. Final Windows Debug/DX12 3140/3140, Shipping 5/5, hardware RT 3/3, native 4K, same-frame GI/SSR and PBR parity passed. Three historical room image comparisons remain unmatched. Golden manifest and fixed-driver qualification require separate inputs/review. gfx-24 blocked; see session-handoff.md and the recovery index.
+
+- 2026-12-02: New cooked service-bay scene passed Deferred and Forward+ hero captures, Deferred detail, registration compatibility and Architecture 136f7f93ca6b419fa26b8c40d82600bf. Native desktop package publication now inherits Assets ACL. Existing M0 historical controls remain open.
+
+- 2026-12-02: Bistro reached full residency and native Deferred presentation after DX12 sampler table reuse and sky depth boundary corrections; 7/7 focused tests and Architecture de7b8aba4ac94e778621f874ad5bc735 passed. Paused at user request after same-frame hero verification. See session-handoff.md.
+
+- 2026-12-12: Bistro native DX12 hero Forward+ and Deferred overview/interior passed at tick 120. Reproduced the street-wide 300 s deadline failure and measured a 312 s interval inside the longer successful replay. Added an explicit capture-runner timeout override and launch record. Focused frame-wait tests 7/7.
+
+- 2026-12-12: User chose 2560x1440 for new scene tests. Verified host and both script defaults, 106 CLI tests, native DX12 P6 and Architecture. Existing reference dimensions remain explicit.
+- 2026-12-12: Curated Bistro, Northline and the unchanged authored room. Removed duplicate car showcases while retaining shared staging inputs. Focused 27/27, Architecture 2666aeb494544d6e983213b155696a07, six QHD static captures. Walkthrough stopped at zero framebuffer extent before the switch. Further implementation paused for design review.
+- 2026-12-12: Resumed gfx-24. Added the four-scene launcher, CC0 Pine Forest assets in Rainfall Gorge, BC5 fixes, feature and history work, and Vulkan validation and timing. Northline replay and both QHD profiles on both backends passed native checks. See ledger receipts 9b538bddc42140bab0d8d95763338134 and cbe436a879804b7d814b6bcf02fafc46. Room timing missed 60 FPS. MIS remains optional, Direct and Golden policy unchanged.
+- 2026-12-12: Corrected the long-tour frame budget and revised the final camera turn after seeing the creek boundary. Verified the new shore shot and the downstream end shot at tick 3600. Final Build Truth 82aac57f45aa40a981e29c87fc27ec44 and Architecture ecfb36f926d84d928c94756dc99d6c6d share digest bb8cfbdfc40e. Keep gfx-24 active for quality, performance and qualification work.
+- 2026-12-12: Continued gfx-24 on DX12 first. Matched nine-frame windows narrowed Bistro flashes to glass and stationary coverage. Fixed wind binding selection and HDR fog transient reuse. Ordered Deferred batches matched the Bistro hero pixels but the first timed pair gave no frame benefit. Keep Auto unchanged and preserve the new lifetime regressions for integration.
+- 2026-12-12: Shared immutable draw objects, scoped velocity and transparent material reuse, and separated submitted raster statistics from presented counters. Resolved lifetime, fallback and ownership inventory findings. Architecture f1b791015305400ebb3f4663364f7d26 and full Debug 53dd1dbef001495aa9944099992bae4d share e1f920067a39. Continue scene and performance work in gfx-24.
+- 2026-12-13: gfx-24. Verified paired GI, SSR and GTAO work, added per-worker observations and failure-preserving timing diagnostics. Keep Auto and thread priority unchanged. Bistro retained a second GPU scene set in one run. Release focused tests passed 1439/1439. Fixed launcher catalog staging and verified Architecture 9f8e3f16eaef488b916ca4cb4f4161a7. Integrated Debug, native, Shipping and performance qualification remain open.
+- 2026-12-19: gfx-24. Bistro DX12 QHD Direct 19.28 to 31.70 FPS, P95 66.54 to 42.43 ms across 1,200 intervals per version. Twenty images matched. Keep Auto and Golden policy. Normal dedicated-thread priority for explicit Windows DX12 Realtime followed four balanced trials. Integrated Architecture, Debug Build Truth and Shipping share a372c8ac6be7. Further CPU work remains.
+- 2026-12-19: gfx-24 paused at user request. Release DX12 QHD Direct E9C1F54838BA matched 20 Bistro frames. Street met all four budgets at 70.43 FPS. Hero improved from 31.70 to 62.54 FPS but missed P95 in three runs. Tour averaged 37.24 FPS. Keep Auto and Golden unchanged. Release Architecture 121116ed82fd4f7cb8c28f87f41d1105 passed after recording both cache owners. Full-scene timing remains open.
+- 2026-12-19: gfx-24. Opened the requested interactive Bistro QHD preview using Release 64E2C733FC with live bookmark navigation. Finite Hero matched the prior host. Release Architecture 602c5fa4d21b4163a1bbd4af4498921b and 120 sample CLI tests passed. Performance work remains paused.
+- 2026-12-19: gfx-24 live Bistro 651CAA3DDE18. Fixed camera and mouse activation before readiness and bounded interactive publication. Native Hero matched, both live probes reached readiness, actual window showed moving street views. Sample CLI 120 passed. Release Architecture 596feb1da9f54e3cb20164850453556b passed. No broader performance work resumed.
+
+- 2026-12-19. gfx-24 paused by user. Bistro 4F8CC475C148, DX12 Release Direct 1440p. All 12 overlapped motion trials and 8 fixed trials passed, 74.52 FPS and P95 15.10 ms across 4,640 moving samples. 47 images matched and three other scene controls passed. Release Architecture 17e968e5aa354c8aba2e222515393f19 and Build Truth 68e7d8dbb81545388bc3176d8e8f794a share 184dee6380b4. No Auto submission or Golden change.
+
+- 2026-12-19. gfx-24 remains active and paused. Local renderer checkpoint 15add433e074, separate review 61a2c427040d. Release Architecture 89ee4b8d0db24a29b36998415ba7853d passed in an isolated checkout. Earlier Build Truth and DX12 results remain tied to the earlier source.
