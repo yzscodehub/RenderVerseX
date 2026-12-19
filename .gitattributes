@@ -56,3 +56,6 @@ Tests/RenderQuality/Goldens/**/*.raw filter=lfs diff=lfs merge=lfs -text
 # Golden and performance tools emit canonical UTF-8 LF JSON whose referenced
 # bytes are hashed. Preserve that representation in every checkout.
 Tests/RenderQuality/**/*.json text eol=lf
+
+# Verification receipts are hashed as raw bytes, including their original line endings.
+.agent-harness/receipts/*.json -text whitespace=trailing-space,space-before-tab,cr-at-eol
