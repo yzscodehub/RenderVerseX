@@ -3,6 +3,7 @@
 #include "ECS/Registry.h"
 
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -43,6 +44,8 @@ namespace RVX::ECS
             std::optional<EntityHandle> entity;
             SceneRuntimeId sceneRuntimeId;
             std::shared_ptr<CommandReceiptState> command;
+            // Owner-thread playback only. An index never establishes receipt identity.
+            size_t pendingIndex = std::numeric_limits<size_t>::max();
         };
     } // namespace Detail
 

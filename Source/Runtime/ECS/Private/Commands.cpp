@@ -1,6 +1,5 @@
 #include "ECS/Commands.h"
 
-#include <algorithm>
 #include <thread>
 
 namespace RVX::ECS
@@ -41,6 +40,7 @@ namespace RVX::ECS
                     }
 
                     pending.push_back({.state = entityState, .entity = entity});
+                    entityState->pendingIndex = pending.size() - 1u;
                     return true;
                 },
             });
@@ -393,11 +393,13 @@ namespace RVX::ECS
             return *target.receipt->entity;
         }
 
-        const auto found = std::find_if(pending.begin(), pending.end(), [&target](const PendingReceipt& candidate)
+        // Another buffer or an aborted transaction can have the same creation ordinal.
+        const size_t index = target.receipt->pendingIndex;
+        if (index >= pending.size() || pending[index].state != target.receipt)
         {
-            return candidate.state == target.receipt;
-        });
-        return found != pending.end() ? found->entity : EntityHandle::Invalid();
+            return EntityHandle::Invalid();
+        }
+        return pending[index].entity;
     }
 
     void EntityCommandBuffer::RejectRemaining(std::vector<RecordedCommand>& commands,
