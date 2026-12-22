@@ -3,6 +3,7 @@
 #include "Core/Types.h"
 #include <atomic>
 #include <type_traits>
+#include <utility>
 
 namespace RVX
 {
@@ -97,30 +98,20 @@ namespace RVX
 
         ~Ref()
         {
-            TryDelete();
+            ReplaceOwned(nullptr);
         }
 
         // Assignment operators
         Ref& operator=(const Ref& other)
         {
-            if (this != &other)
-            {
-                TryDelete();
-                m_ptr = other.m_ptr;
-                if (m_ptr)
-                    m_ptr->AddRef();
-            }
+            Reset(other.m_ptr);
             return *this;
         }
 
         Ref& operator=(Ref&& other) noexcept
         {
             if (this != &other)
-            {
-                TryDelete();
-                m_ptr = other.m_ptr;
-                other.m_ptr = nullptr;
-            }
+                ReplaceOwned(other.Detach());
             return *this;
         }
 
@@ -145,10 +136,11 @@ namespace RVX
         // Reset the pointer
         void Reset(T* ptr = nullptr)
         {
-            TryDelete();
-            m_ptr = ptr;
-            if (m_ptr)
-                m_ptr->AddRef();
+            if (ptr == m_ptr)
+                return;
+            if (ptr)
+                ptr->AddRef();
+            ReplaceOwned(ptr);
         }
 
         // Detach without releasing (transfers ownership)
@@ -160,13 +152,13 @@ namespace RVX
         }
 
     private:
-        void TryDelete()
+        // The incoming reference may come from a member of the old object.
+        // Take ownership and publish it before releasing that object.
+        void ReplaceOwned(T* ptr)
         {
-            if (m_ptr && m_ptr->Release())
-            {
-                delete m_ptr;
-                m_ptr = nullptr;
-            }
+            T* previous = std::exchange(m_ptr, ptr);
+            if (previous && previous->Release())
+                delete previous;
         }
 
         T* m_ptr = nullptr;

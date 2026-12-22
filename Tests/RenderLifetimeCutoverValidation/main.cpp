@@ -1,4 +1,5 @@
 #include "Core/Log.h"
+#include "Core/RefCounted.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Graph/TransientResourcePool.h"
 #include "Resources/RenderOwnerSnapshotRetirement.h"
@@ -12,9 +13,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <span>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace RVX::Tests
@@ -343,7 +346,107 @@ namespace RVX::Tests
         {
             return Ref<RefCounted>(new Probe(state));
         }
+
+        class ResetProbe final : public RefCounted
+        {
+        public:
+            explicit ResetProbe(uint32& destructions) : m_destructions(destructions) {}
+
+            ~ResetProbe() override
+            {
+                // Stop the child before a broken Reset can AddRef a dead object.
+                if (mustSurvive)
+                    std::_Exit(7);
+                ++m_destructions;
+            }
+
+            bool mustSurvive = true;
+            Ref<RefCounted> child;
+
+        private:
+            uint32& m_destructions;
+        };
     } // namespace
+
+    TEST(RenderLifetimeCutoverValidation, RefResetPreservesSharedAndSoleOwner)
+    {
+        EXPECT_EXIT(
+            {
+                uint32 destructions = 0;
+                auto owner = MakeRef<ResetProbe>(destructions);
+                auto* original = owner.Get();
+                auto copy = owner;
+                owner.Reset(owner.Get());
+                if (owner.Get() != original || original->GetRefCount() != 2)
+                    std::_Exit(1);
+                auto moved = std::move(copy);
+                if (copy || moved.Get() != original || original->GetRefCount() != 2)
+                    std::_Exit(2);
+                moved = nullptr;
+                if (moved || original->GetRefCount() != 1)
+                    std::_Exit(3);
+                owner.Reset(owner.Get());
+                if (owner.Get() != original || original->GetRefCount() != 1)
+                    std::_Exit(4);
+                owner->mustSurvive = false;
+                owner.Reset(nullptr);
+                std::_Exit(!owner && destructions == 1 ? 0 : 5);
+            },
+            ::testing::ExitedWithCode(0), "");
+    }
+
+    TEST(RenderLifetimeCutoverValidation, RefResetRetainsChildBeforeReleasingParent)
+    {
+        EXPECT_EXIT(
+            {
+                uint32 parentDestructions = 0;
+                uint32 childDestructions = 0;
+                auto* parent = new ResetProbe(parentDestructions);
+                Ref<RefCounted> owner(parent);
+                auto* child = new ResetProbe(childDestructions);
+                parent->child.Reset(child);
+                parent->mustSurvive = false;
+                owner.Reset(parent->child.Get());
+                if (parentDestructions != 1 || owner.Get() != child || child->GetRefCount() != 1)
+                    std::_Exit(1);
+                child->mustSurvive = false;
+                owner.Reset();
+                std::_Exit(!owner && childDestructions == 1 ? 0 : 2);
+            },
+            ::testing::ExitedWithCode(0), "");
+    }
+
+    TEST(RenderLifetimeCutoverValidation, RefAssignmentRetainsChildBeforeReleasingParent)
+    {
+        for (bool moveChild : {false, true})
+        {
+            SCOPED_TRACE(moveChild ? "move assignment" : "copy assignment");
+            EXPECT_EXIT(
+                {
+                    uint32 parentDestructions = 0;
+                    uint32 childDestructions = 0;
+                    auto* parent = new ResetProbe(parentDestructions);
+                    Ref<RefCounted> owner(parent);
+                    auto* child = new ResetProbe(childDestructions);
+                    parent->child.Reset(child);
+                    parent->mustSurvive = false;
+                    if (moveChild)
+                        owner = std::move(parent->child);
+                    else
+                        owner = parent->child;
+                    if (parentDestructions != 1 || owner.Get() != child || child->GetRefCount() != 1)
+                        std::_Exit(1);
+                    auto& alias = owner;
+                    owner = std::move(alias);
+                    if (owner.Get() != child || child->GetRefCount() != 1)
+                        std::_Exit(2);
+                    child->mustSurvive = false;
+                    owner.Reset();
+                    std::_Exit(!owner && childDestructions == 1 ? 0 : 3);
+                },
+                ::testing::ExitedWithCode(0), "");
+        }
+    }
 
     TEST(RenderLifetimeCutoverValidation, LifetimePolicyValuesAreStable)
     {
