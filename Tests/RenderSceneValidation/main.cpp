@@ -1418,6 +1418,35 @@ TEST(RenderSceneValidation, MovingCameraMatchesColdVisibilityDepthOrderAndDrawId
     EXPECT_TRUE(returned->drawPlan.IsValid());
     EXPECT_TRUE(original->drawPlan.IsValid());
 
+    // The cached view must be independent even when the edited copy has
+    // the same membership, allocation sizes and source packet ordering.
+    for (const auto lane : {0U, 1U, 2U})
+    {
+        SCOPED_TRACE(lane);
+        auto edited = movingAgain->drawPlan;
+        auto& pass = edited.passes[lane];
+        ASSERT_FALSE(pass.entries.empty());
+        auto& entry = pass.entries.front();
+        const auto& source = movingAgain->drawPlan.passes[lane].entries.front();
+        entry.cpuVisible = !source.cpuVisible;
+        EXPECT_FALSE(edited.passWitness.Matches(edited.passes));
+        EXPECT_FALSE(edited.IsValid());
+        entry = source;
+        entry.classificationIndex ^= 1U;
+        EXPECT_FALSE(edited.passWitness.Matches(edited.passes));
+        EXPECT_FALSE(edited.IsValid());
+        entry = source;
+        entry.viewDepth = std::bit_cast<float32>(
+            std::bit_cast<uint32>(source.viewDepth) ^ 0x80000000U);
+        EXPECT_FALSE(edited.passWitness.Matches(edited.passes));
+        EXPECT_FALSE(edited.IsValid());
+        entry = source;
+        ++pass.stats.uniqueMaterialCount;
+        EXPECT_FALSE(edited.passWitness.Matches(edited.passes));
+        EXPECT_FALSE(edited.IsValid());
+        EXPECT_TRUE(movingAgain->drawPlan.passWitness.Matches(movingAgain->drawPlan.passes));
+    }
+
     const auto partial = step(8, 2.25f, -1);
     ASSERT_TRUE(partial->reusedCameraIndependentPackets);
     ASSERT_EQ(partial->visibleObjectIndices.size(), 1U);

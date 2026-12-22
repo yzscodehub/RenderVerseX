@@ -1745,6 +1745,7 @@ namespace
         uploader.NotifySubmission(token);
         CompleteToken(device, token);
         const uint32 beforeGrowth = device.DefaultBufferCount();
+        const uint64 oldBytes = uploader.GetDiagnostics().gpuAllocationBytes;
 
         GPUSceneTransaction v2;
         v2.Add(MakeObject(2, 2.0F)).Add(MakeObject(3, 3.0F));
@@ -1757,6 +1758,7 @@ namespace
         RecordAndExecute(uploader, device, context);
         EXPECT_TRUE(uploader.GetDiagnostics().continuityLost);
         EXPECT_FALSE(uploader.GetDiagnostics().fullUpload);
+        EXPECT_FALSE(uploader.QueryExactVersionReadiness(database.GetCommittedVersion()).IsReady());
         EXPECT_GE(device.DefaultBufferCount(), beforeGrowth + 6U);
         for (const char* name : {"GPUScene.Primitives", "GPUScene.Bounds", "GPUScene.Transforms",
                                  "GPUScene.Materials", "GPUScene.Geometries", "GPUScene.Draws"})
@@ -1769,7 +1771,133 @@ namespace
         GPUCompletionToken fullRetryToken;
         ASSERT_TRUE(InsertGPUCompletionPoint(fullRetryToken, fullRetry));
         uploader.NotifySubmission(fullRetryToken);
+        const GPUSceneUploadDiagnostics grown = uploader.GetDiagnostics();
+        EXPECT_TRUE(grown.fullUpload);
+        EXPECT_TRUE(uploader.QueryExactVersionReadiness(database.GetCommittedVersion()).IsReady());
+        EXPECT_EQ(grown.bufferSetCount, 1U);
+        uint64 residentBytes = 0;
+        for (const GPUSceneTableDiagnostics& table : grown.tables)
+        {
+            EXPECT_TRUE(table.resident);
+            EXPECT_GE(table.residentCapacity, table.payloadRowCount);
+            residentBytes += table.residentBytes;
+        }
+        EXPECT_GT(residentBytes, oldBytes);
+        EXPECT_EQ(grown.gpuAllocationBytes, residentBytes);
+        EXPECT_EQ(grown.persistentBytes, residentBytes);
+    }
+
+    TEST(GPUSceneUploadValidation, UnsubmittedReadProtectsBothFittingAndUndersizedSets)
+    {
+        for (const bool grow : {false, true})
+        {
+            SCOPED_TRACE(grow);
+            FakeDevice device;
+            RenderSubmissionTracker tracker;
+            ASSERT_TRUE(tracker.Initialize(&device));
+            GPUSceneUploader uploader;
+            ASSERT_TRUE(uploader.Initialize(&device, &tracker));
+            GPUSceneDatabase database;
+            GPUSceneTransaction add;
+            add.Add(MakeObject(1, 1.0F));
+            ASSERT_TRUE(database.Commit(add).Succeeded());
+            uploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+            FakeCommandContext context;
+            RecordAndExecute(uploader, device, context);
+            GPUCompletionToken token;
+            ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&context)));
+            uploader.NotifySubmission(token);
+            CompleteToken(device, token);
+
+            // The previous upload is complete, but the current read has no token yet.
+            const uint64 readVersion = database.GetCommittedVersion();
+            RenderGraph graph;
+            RenderGraphValidationAccess::SetDevice(graph, &device);
+            ASSERT_TRUE(uploader.AcquireCurrentGraphLease(graph, nullptr, readVersion).has_value());
+            GPUSceneTransaction change;
+            change.Update(database.FindPrimitive(1).value(), MakeObject(1, 2.0F));
+            if (grow)
+            {
+                change.Add(MakeObject(2, 2.0F)).Add(MakeObject(3, 3.0F));
+            }
+            ASSERT_TRUE(database.Commit(change).Succeeded());
+            uploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+            uploader.BuildRenderGraph(graph, nullptr);
+            const GPUSceneUploadDiagnostics recorded = uploader.GetDiagnostics();
+            EXPECT_EQ(recorded.bufferSetCount, 2U);
+            EXPECT_EQ(recorded.pendingSetCount, 2U);
+            EXPECT_EQ(recorded.residentVersion, readVersion);
+            EXPECT_EQ(uploader.PollSafeReclaimVersion(), 0U);
+            uploader.ReleaseUnsubmittedFrame();
+        }
+    }
+
+    TEST(GPUSceneUploadValidation, FailedGrowthPreservesTheLastCompleteSet)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        GPUSceneUploader uploader;
+        ASSERT_TRUE(uploader.Initialize(&device, &tracker));
+        GPUSceneDatabase database;
+        GPUSceneTransaction add;
+        add.Add(MakeObject(1, 1.0F));
+        ASSERT_TRUE(database.Commit(add).Succeeded());
+        uploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+        FakeCommandContext context;
+        RecordAndExecute(uploader, device, context);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&context)));
+        uploader.NotifySubmission(token);
+        CompleteToken(device, token);
+        const GPUSceneUploadDiagnostics before = uploader.GetDiagnostics();
+        ASSERT_EQ(before.residentVersion, database.GetCommittedVersion());
+
+        GPUSceneTransaction grow;
+        grow.Add(MakeObject(2, 2.0F)).Add(MakeObject(3, 3.0F));
+        ASSERT_TRUE(database.Commit(grow).Succeeded());
+        uploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+        device.FailCreateAfter(3);
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        uploader.BuildRenderGraph(graph, nullptr);
+        const GPUSceneUploadDiagnostics failed = uploader.GetDiagnostics();
+        EXPECT_EQ(failed.failureReason, GPUSceneUploadFailureReason::BufferCreationFailed);
+        EXPECT_EQ(failed.bufferSetCount, 1U);
+        EXPECT_EQ(failed.pendingSetCount, 0U);
+        EXPECT_EQ(failed.residentVersion, before.residentVersion);
+        EXPECT_EQ(failed.gpuAllocationBytes, before.gpuAllocationBytes);
+        EXPECT_FALSE(uploader.QueryExactVersionReadiness(database.GetCommittedVersion()).IsReady());
+        for (uint32 i = 0; i < GPU_SCENE_RESIDENT_TABLE_COUNT; ++i)
+        {
+            EXPECT_TRUE(failed.tables[i].resident);
+            EXPECT_EQ(failed.tables[i].residentCapacity, before.tables[i].residentCapacity);
+        }
+
+        // With all six tables allocated the new slot owns capacity, but a
+        // staging failure must not publish either version as resident.
+        device.FailCreateAfter(6);
+        RenderGraph staging;
+        RenderGraphValidationAccess::SetDevice(staging, &device);
+        uploader.BuildRenderGraph(staging, nullptr);
+        const auto interrupted = uploader.GetDiagnostics();
+        EXPECT_EQ(GPUSceneUploadFailureReason::StagingCreationFailed, interrupted.failureReason);
+        EXPECT_EQ(1U, interrupted.bufferSetCount);
+        EXPECT_EQ(0U, interrupted.residentVersion);
+        EXPECT_GT(interrupted.gpuAllocationBytes, before.gpuAllocationBytes);
+        EXPECT_FALSE(uploader.QueryExactVersionReadiness(database.GetCommittedVersion()).IsReady());
+
+        RecordAndExecute(uploader, device, context);
+        uploader.ReleaseUnsubmittedFrame();
+        EXPECT_FALSE(uploader.QueryExactVersionReadiness(database.GetCommittedVersion()).IsReady());
+        RecordAndExecute(uploader, device, context);
+        GPUCompletionToken retry;
+        ASSERT_TRUE(InsertGPUCompletionPoint(retry, tracker.Submit(&context)));
+        uploader.NotifySubmission(retry);
         EXPECT_TRUE(uploader.GetDiagnostics().fullUpload);
+        EXPECT_EQ(1U, uploader.GetDiagnostics().bufferSetCount);
+        EXPECT_TRUE(uploader.QueryExactVersionReadiness(database.GetCommittedVersion()).IsReady());
+        CompleteToken(device, retry);
     }
 
     TEST(GPUSceneUploadValidation, MultiDomainCompletionAndFutureReadUseBlockReuseUntilAllDomainsComplete)

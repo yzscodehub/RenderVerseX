@@ -478,6 +478,33 @@ const RenderPassDrawPlan* RenderViewDrawPlan::FindPass(
     return found == passes.end() ? nullptr : &*found;
 }
 
+// A camera re-projection can only change depth, visibility and derived
+// statistics. Keep an independent, immutable source for every other field.
+// A lane references its source directly, never a chain of earlier views.
+struct Detail::ValidatedDrawPasses
+{
+    struct ViewRow
+    {
+        uint32 depthBits;
+        bool visible;
+    };
+
+    struct Lane
+    {
+        std::shared_ptr<const RenderPassDrawPlan> source;
+        std::vector<ViewRow> view;
+        RenderPassDrawPlanStats stats;
+
+        void Capture(const RenderPassDrawPlan& pass)
+        {
+            source = std::make_shared<const RenderPassDrawPlan>(pass);
+            stats = pass.stats;
+        }
+    };
+
+    std::array<Lane, 4> lanes;
+};
+
 void RenderDrawPlanPassWitness::CaptureIfAbsent(
     const std::array<RenderPassDrawPlan, 4>& passes)
 {
@@ -487,7 +514,10 @@ void RenderDrawPlanPassWitness::CaptureIfAbsent(
     }
     // Private to SceneDrawPreparation. Each caller just completed a validated
     // build or checked the prior value in ReissueStaticViewDrawPlan.
-    m_passes = std::make_shared<const std::array<RenderPassDrawPlan, 4>>(passes);
+    auto snapshot = std::make_shared<Detail::ValidatedDrawPasses>();
+    for (size_t i = 0; i < passes.size(); ++i)
+        snapshot->lanes[i].Capture(passes[i]);
+    m_passes = std::move(snapshot);
 }
 
 bool RenderDrawPlanPassWitness::Matches(
@@ -500,10 +530,11 @@ bool RenderDrawPlanPassWitness::Matches(
     for (size_t index = 0; index < passes.size(); ++index)
     {
         const auto& current = passes[index];
-        const auto& validated = (*m_passes)[index];
+        const auto& lane = m_passes->lanes[index];
+        const auto& validated = *lane.source;
         if (current.pass != validated.pass ||
             current.structurallyValid != validated.structurallyValid ||
-            current.stats != validated.stats ||
+            current.stats != lane.stats ||
             current.entries.size() != validated.entries.size())
         {
             return false;
@@ -513,8 +544,19 @@ bool RenderDrawPlanPassWitness::Matches(
             const auto& a = current.entries[row];
             const auto& b = validated.entries[row];
             // Integrity hashes distinguish +0 and -0 even though operator== does not.
-            if (std::bit_cast<uint32>(a.viewDepth) != std::bit_cast<uint32>(b.viewDepth) ||
-                a != b)
+            const uint32 depthBits = std::bit_cast<uint32>(a.viewDepth);
+            if (lane.view.empty())
+            {
+                if (depthBits != std::bit_cast<uint32>(b.viewDepth) || a != b)
+                    return false;
+            }
+            else if (depthBits != lane.view[row].depthBits ||
+                     a.cpuVisible != lane.view[row].visible ||
+                     a.sourcePacketIndex != b.sourcePacketIndex ||
+                     a.sourceOrdinal != b.sourceOrdinal ||
+                     a.classificationIndex != b.classificationIndex ||
+                     a.passRelevant != b.passRelevant ||
+                     a.packet != b.packet || a.semanticGroup != b.semanticGroup)
             {
                 return false;
             }
@@ -657,16 +699,22 @@ static void RefreshVisibleStats(const Detail::RasterProjectionIndex::Lane& lane,
         [&](uint32 i) { HashValue(stats.semanticGroupHash, lane.hashes[i][3]); });
 }
 
-static bool ReprojectPass(const RenderPassDrawPlan& prior,
+static bool ReprojectPass(const Detail::ValidatedDrawPasses::Lane& previous,
                           const MeshPassPacketStream& stream,
                           const RenderVisibilityResult& visibility,
                           const Detail::RasterProjectionIndex::Lane* lane,
-                          RenderPassDrawPlan& output)
+                          RenderPassDrawPlan& output,
+                          Detail::ValidatedDrawPasses::Lane& captured)
 {
+    const auto& prior = *previous.source;
     if (prior.entries.size() != stream.packets.size() ||
         (lane && lane->hashes.size() != prior.entries.size()))
         return false;
     output = prior;
+    output.stats = previous.stats;
+    std::vector<Detail::ValidatedDrawPasses::ViewRow> view;
+    if (lane)
+        view.resize(output.entries.size());
     bool visibilityChanged = false;
     uint64 hash = FNV_OFFSET;
     HashValue(hash, static_cast<uint8>(prior.pass));
@@ -684,9 +732,14 @@ static bool ReprojectPass(const RenderPassDrawPlan& prior,
         if (lane)
         {
             const bool selected = entry.passRelevant && visible;
-            visibilityChanged |= entry.cpuVisible != selected;
+            // Compare with the last validated view, whose statistics were
+            // copied above. The shared source may be many camera steps older.
+            const bool wasVisible = previous.view.empty()
+                ? entry.cpuVisible : previous.view[i].visible;
+            visibilityChanged |= wasVisible != selected;
             entry.cpuVisible = selected;
             entry.viewDepth = source.viewDepth;
+            view[i] = {std::bit_cast<uint32>(source.viewDepth), selected};
             HashEntry(hash, entry, PacketKeyHashes(lane->hashes[i]), lane->hashes[i][3]);
         }
     }
@@ -697,7 +750,12 @@ static bool ReprojectPass(const RenderPassDrawPlan& prior,
             RefreshVisibleStats(*lane, output);
         output.stats.integrityHash = FinishPassIntegrityHash(hash, output);
     }
-    return output.stats.integrityHash != 0;
+    if (output.stats.integrityHash == 0)
+        return false;
+    captured.source = previous.source;
+    captured.stats = output.stats;
+    captured.view = std::move(view);
+    return true;
 }
 
 static RenderViewDrawPlanBuildResult BuildViewPlan(
@@ -705,9 +763,9 @@ static RenderViewDrawPlanBuildResult BuildViewPlan(
     const RenderSceneDrawClassification& classification,
     const SceneMeshPassPreparation& preparation,
     const RenderVisibilityResult& visibility, bool parallel,
-    const std::array<RenderPassDrawPlan, 4>* prior,
+    const Detail::ValidatedDrawPasses* prior,
     const Detail::RasterProjectionIndex* projection,
-    std::array<RenderPassDrawPlan, 4>* witness)
+    Detail::ValidatedDrawPasses* witness)
 {
     RenderViewDrawPlanBuildResult result;
     if (frameSequence == 0)
@@ -736,13 +794,15 @@ static RenderViewDrawPlanBuildResult BuildViewPlan(
         const auto pass = CANONICAL_PASSES[index];
         const auto* stream = GetStream(preparation, pass);
         auto code = RenderDrawPlanBuildCode::InvalidPreparation;
-        if (prior && stream && pass != RenderPassKind::Transparent &&
-            (*prior)[index].pass == pass &&
-            projection &&
-            ReprojectPass((*prior)[index], *stream, visibility,
-                          index < projection->lanes.size() ? &projection->lanes[index] : nullptr,
-                          result.plan.passes[index]))
-            return RenderDrawPlanBuildCode::Built;
+        if (prior && witness && stream && pass != RenderPassKind::Transparent &&
+            prior->lanes[index].source->pass == pass && projection)
+        {
+            const auto* lane = index < projection->lanes.size()
+                ? &projection->lanes[index] : nullptr;
+            if (ReprojectPass(prior->lanes[index], *stream, visibility, lane,
+                              result.plan.passes[index], witness->lanes[index]))
+                return RenderDrawPlanBuildCode::Built;
+        }
         if (stream && BuildPassPlan(pass, *stream, classification, visibility,
                                    result.plan.passes[index], code))
             return RenderDrawPlanBuildCode::Built;
@@ -751,10 +811,10 @@ static RenderViewDrawPlanBuildResult BuildViewPlan(
     const auto build = [&](size_t index)
     {
         const auto code = buildPass(index);
-        // Capture this worker's validated rows while they are still hot.
-        // Every pass owns a separate destination, including on cold fallback.
-        if (witness && code == RenderDrawPlanBuildCode::Built)
-            (*witness)[index] = result.plan.passes[index];
+        // Transparent order and cold fallbacks always get independent rows.
+        if (witness && code == RenderDrawPlanBuildCode::Built &&
+            !witness->lanes[index].source)
+            witness->lanes[index].Capture(result.plan.passes[index]);
         return code;
     };
     if (parallel)
@@ -815,16 +875,15 @@ RenderViewDrawPlanBuildResult SceneDrawPreparation::BuildCameraDrawPlan(
     uint64 frameSequence, const RenderSceneDrawClassification& classification,
     const SceneMeshPassPreparation& preparation,
     const RenderVisibilityResult& visibility, bool parallel,
-    const std::array<RenderPassDrawPlan, 4>& prior,
+    const Detail::ValidatedDrawPasses& prior,
     const Detail::RasterProjectionIndex& projection)
 {
-    std::array<RenderPassDrawPlan, 4> witness;
+    auto witness = std::make_shared<Detail::ValidatedDrawPasses>();
     auto result = BuildViewPlan(frameSequence, 0, classification, preparation,
-                                visibility, parallel, &prior, &projection, &witness);
+                                visibility, parallel, &prior, &projection, witness.get());
     // Publish only after every worker has joined and the view hash is valid.
     if (result.code == RenderDrawPlanBuildCode::Built)
-        result.plan.passWitness.m_passes =
-            std::make_shared<const std::array<RenderPassDrawPlan, 4>>(std::move(witness));
+        result.plan.passWitness.m_passes = std::move(witness);
     return result;
 }
 

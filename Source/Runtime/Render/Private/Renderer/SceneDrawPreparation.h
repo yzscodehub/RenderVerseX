@@ -159,7 +159,7 @@ namespace RVX
             uint64 frameSequence, const RenderSceneDrawClassification& classification,
             const SceneMeshPassPreparation& preparation,
             const RenderVisibilityResult& visibility, bool parallel,
-            const std::array<RenderPassDrawPlan, 4>& prior,
+            const Detail::ValidatedDrawPasses& prior,
             const Detail::RasterProjectionIndex& projection);
         void EnsureWritable();
         struct StaticKey

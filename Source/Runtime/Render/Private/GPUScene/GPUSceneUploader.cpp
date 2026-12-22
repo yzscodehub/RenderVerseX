@@ -872,7 +872,9 @@ void GPUSceneUploader::BuildRenderGraph(
 
     const auto safeForWrite = [this](Impl::BufferSet& set)
     {
-        if (set.unusable)
+        // An acquired graph read has no completion token until submission.
+        // Completion of the previous submission cannot retire that read.
+        if (set.unusable || set.frameReadUse)
         {
             return false;
         }
@@ -925,6 +927,24 @@ void GPUSceneUploader::BuildRenderGraph(
 
     if (selectedSet == RVX_INVALID_INDEX)
     {
+        // Only a growth miss can replace an old slot. Keep other indices
+        // stable and never wait for an in-flight set to become available.
+        uint32 replaceIndex = RVX_INVALID_INDEX;
+        if (tooSmall != 0)
+        {
+            for (uint32 index = 0; index < m_impl->sets.size(); ++index)
+            {
+                auto& candidate = m_impl->sets[index];
+                if (!satisfiesCapacity(candidate) && safeForWrite(candidate))
+                {
+                    replaceIndex = index;
+                    break;
+                }
+                if (m_impl->deviceLost)
+                    return;
+            }
+        }
+
         try
         {
             Impl::BufferSet set;
@@ -958,15 +978,26 @@ void GPUSceneUploader::BuildRenderGraph(
                 // writes into an uninitialized set are never permitted.
                 table.fullDirty = true;
             }
-            m_impl->sets.push_back(std::move(set));
-            selectedSet = static_cast<uint32>(m_impl->sets.size() - 1U);
+            // Do not discard a complete older set until all six new tables
+            // exist. The fresh set has no resident version or inherited access.
+            if (replaceIndex != RVX_INVALID_INDEX)
+            {
+                m_impl->sets[replaceIndex] = std::move(set);
+                selectedSet = replaceIndex;
+            }
+            else
+            {
+                m_impl->sets.push_back(std::move(set));
+                selectedSet = static_cast<uint32>(m_impl->sets.size() - 1U);
+            }
             if (Log::GetCoreLogger())
             {
                 // Count the actual decisions above. Re-querying completion here
                 // could incorrectly report a newly completed set as writable.
                 RVX_CORE_DEBUG("GPUScene: allocated set={} version={} tooSmall={} "
-                               "unusable={} awaitingCompletion={}",
-                               selectedSet, mirror.version, tooSmall, unusable, awaitingCompletion);
+                               "unusable={} awaitingCompletion={} recycled={}",
+                               selectedSet, mirror.version, tooSmall, unusable, awaitingCompletion,
+                               replaceIndex != RVX_INVALID_INDEX);
             }
         }
         catch (const std::bad_alloc&)

@@ -158,6 +158,11 @@ namespace RVX
         [[nodiscard]] bool IsValid() const noexcept;
     };
 
+    namespace Detail
+    {
+        struct ValidatedDrawPasses;
+    }
+
     /** Independent validated pass values shared across static frames and editable copies. */
     class RenderDrawPlanPassWitness final
     {
@@ -169,7 +174,7 @@ namespace RVX
         friend class SceneDrawPreparation;
         void CaptureIfAbsent(const std::array<RenderPassDrawPlan, 4>& passes);
 
-        std::shared_ptr<const std::array<RenderPassDrawPlan, 4>> m_passes;
+        std::shared_ptr<const Detail::ValidatedDrawPasses> m_passes;
     };
 
     /** @brief Immutable per-frame/view draw intent consumed before policy selection. */
