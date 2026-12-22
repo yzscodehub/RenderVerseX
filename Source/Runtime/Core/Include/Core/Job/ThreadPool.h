@@ -7,6 +7,7 @@
 
 #include <vector>
 #include <queue>
+#include <stdexcept>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -105,6 +106,9 @@ namespace RVX
          */
         size_t GetThreadCount() const { return m_threads.size(); }
 
+        /// True only on a worker owned by this pool.
+        bool IsCurrentThreadWorker() const;
+
         /**
          * @brief Get the number of pending tasks
          */
@@ -169,6 +173,7 @@ namespace RVX
         }
 
         void WorkerLoop();
+        void StopAndJoin();
 
         std::vector<std::thread> m_threads;
         std::priority_queue<Task> m_tasks;

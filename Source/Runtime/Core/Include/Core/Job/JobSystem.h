@@ -7,8 +7,10 @@
 
 #include "Core/Job/ThreadPool.h"
 #include "Core/Types.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <functional>
 #include <future>
 #include <limits>
@@ -313,6 +315,8 @@ namespace RVX
          * @param end End index (exclusive)
          * @param func Function(index) to call for each item
          * @param batchSize Number of items per job (0 = auto)
+         * Same-pool workers run inline to avoid waiting for their own pool.
+         * All submitted batches finish before the first error in batch order is rethrown.
          */
         template<typename F>
         void ParallelFor(size_t start, size_t end, F&& func, size_t batchSize = 0)
@@ -320,7 +324,7 @@ namespace RVX
             if (start >= end)
                 return;
 
-            if (!m_threadPool || end - start == 1)
+            if (!m_threadPool || end - start == 1 || m_threadPool->IsCurrentThreadWorker())
             {
                 for (size_t i = start; i < end; ++i)
                 {
@@ -331,26 +335,50 @@ namespace RVX
 
             if (batchSize == 0)
             {
-                batchSize = std::max(size_t(1), (end - start) / (m_threadPool->GetThreadCount() * 4));
+                batchSize = std::max(size_t(1), (end - start) / m_threadPool->GetThreadCount() / 4);
             }
 
             std::vector<std::future<void>> futures;
-
-            for (size_t batchStart = start; batchStart < end; batchStart += batchSize)
+            // Allocate before any task borrows func so a future cannot be lost on insertion.
+            futures.reserve(1 + (end - start - 1) / batchSize);
+            std::exception_ptr submissionError;
+            try
             {
-                size_t batchEnd = std::min(batchStart + batchSize, end);
-
-                futures.push_back(m_threadPool->Submit([&func, batchStart, batchEnd]() {
-                    for (size_t i = batchStart; i < batchEnd; ++i)
-                    {
-                        func(i);
-                    }
-                }));
+                for (size_t batchStart = start; batchStart < end;)
+                {
+                    const size_t batchEnd = batchStart + std::min(batchSize, end - batchStart);
+                    futures.push_back(m_threadPool->Submit([&func, batchStart, batchEnd]() {
+                        for (size_t i = batchStart; i < batchEnd; ++i)
+                        {
+                            func(i);
+                        }
+                    }));
+                    batchStart = batchEnd;
+                }
+            }
+            catch (...)
+            {
+                submissionError = std::current_exception();
             }
 
+            std::exception_ptr firstError;
             for (auto& future : futures)
             {
-                future.wait();
+                try
+                {
+                    future.get();
+                }
+                catch (...)
+                {
+                    if (!firstError)
+                    {
+                        firstError = std::current_exception();
+                    }
+                }
+            }
+            if (firstError || submissionError)
+            {
+                std::rethrow_exception(firstError ? firstError : submissionError);
             }
         }
 
@@ -398,6 +426,11 @@ namespace RVX
         size_t GetWorkerCount() const
         {
             return m_threadPool ? m_threadPool->GetThreadCount() : 0;
+        }
+
+        bool IsCurrentThreadWorker() const
+        {
+            return m_threadPool && m_threadPool->IsCurrentThreadWorker();
         }
 
     private:

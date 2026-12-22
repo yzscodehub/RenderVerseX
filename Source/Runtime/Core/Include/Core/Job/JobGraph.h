@@ -10,7 +10,7 @@
 
 #include "Core/Job/JobSystem.h"
 #include <atomic>
-#include <condition_variable>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -21,6 +21,15 @@
 namespace RVX
 {
     class JobGraph;
+
+    enum class JobNodeStatus : uint8
+    {
+        Pending,
+        Running,
+        Succeeded,
+        Failed,
+        Cancelled
+    };
 
     /**
      * @brief A node in the job dependency graph
@@ -99,8 +108,15 @@ namespace RVX
         /// Check if ready to execute (all dependencies complete)
         bool IsReady() const;
 
-        /// Check if completed
-        bool IsComplete() const { return m_completed.load(); }
+        /// Status of the most recent use of this node, even across different graphs.
+        JobNodeStatus GetStatus() const { return m_status.load(); }
+
+        /// All terminal outcomes count as complete, including cancellation.
+        bool IsComplete() const
+        {
+            const auto status = GetStatus();
+            return status != JobNodeStatus::Pending && status != JobNodeStatus::Running;
+        }
 
         /// Get remaining dependency count
         int GetPendingDependencies() const { return m_pendingDependencies.load(); }
@@ -109,8 +125,7 @@ namespace RVX
         friend class JobGraph;
 
         void Reset();
-        void Execute();
-        void OnDependencyComplete();
+        std::exception_ptr Execute() noexcept;
 
         std::string m_name;
         WorkFunction m_work;
@@ -120,8 +135,8 @@ namespace RVX
         std::vector<JobNode*> m_successors;
 
         std::atomic<int> m_pendingDependencies{0};
-        std::atomic<bool> m_completed{false};
-        std::atomic<bool> m_scheduled{false};
+        std::atomic<JobNodeStatus> m_status{JobNodeStatus::Pending};
+        std::atomic<bool> m_inUse{false};
     };
 
     /**
@@ -148,7 +163,9 @@ namespace RVX
     {
     public:
         JobGraph() = default;
-        ~JobGraph() = default;
+        /// Drains work except on the executing pool or inline executor. On those threads
+        /// the run outlives the graph, so callbacks must own the data they access.
+        ~JobGraph();
 
         // Non-copyable
         JobGraph(const JobGraph&) = delete;
@@ -197,13 +214,16 @@ namespace RVX
         /**
          * @brief Execute the job graph
          * 
-         * Jobs are scheduled based on their dependencies.
-         * Returns immediately; use Wait() to block.
+         * Use a closed, acyclic graph. Keep nodes and edges unchanged during execution.
+         * Invalid topology or concurrent use of a node by another graph throws logic_error.
+         * Runs inline without a pool or when called by a worker of the same pool.
+         * Otherwise submits asynchronously. A completed graph can be executed again.
          */
         void Execute();
 
         /**
-         * @brief Wait for all jobs to complete
+         * @brief Wait for the run observed on entry, then rethrow its first failure in insertion order.
+         * Waiting on an unfinished graph from its pool or inline executor throws logic_error.
          */
         void Wait();
 
@@ -222,8 +242,7 @@ namespace RVX
         // =========================================================================
 
         /**
-         * @brief Validate the graph (check for cycles)
-         * @return True if valid, false if cycle detected
+         * @brief Check for duplicate nodes, missing dependencies and cycles.
          */
         bool Validate() const;
 
@@ -238,16 +257,15 @@ namespace RVX
         size_t GetCompletedJobCount() const;
 
     private:
-        void ScheduleReadyJobs();
-        void OnJobComplete(JobNode* node);
+        struct Run;
+        static void ClaimAndReset(const std::vector<JobNode::Ptr>& jobs);
+        static void Release(const std::vector<JobNode::Ptr>& jobs);
 
         std::vector<JobNode::Ptr> m_jobs;
         std::unordered_map<std::string, JobNode::Ptr> m_jobLookup;
 
-        std::mutex m_mutex;
-        std::condition_variable m_completionCondition;
-        std::atomic<size_t> m_completedCount{0};
-        std::atomic<bool> m_executing{false};
+        mutable std::mutex m_mutex;
+        std::shared_ptr<Run> m_run;
     };
 
     /**

@@ -7,6 +7,15 @@
 
 namespace RVX
 {
+namespace
+{
+    thread_local const ThreadPool* s_workerPool = nullptr;
+}
+
+bool ThreadPool::IsCurrentThreadWorker() const
+{
+    return s_workerPool == this;
+}
 
 ThreadPool::ThreadPool(size_t numThreads)
 {
@@ -20,13 +29,26 @@ ThreadPool::ThreadPool(size_t numThreads)
     }
 
     m_threads.reserve(numThreads);
-    for (size_t i = 0; i < numThreads; ++i)
+    try
     {
-        m_threads.emplace_back(&ThreadPool::WorkerLoop, this);
+        for (size_t i = 0; i < numThreads; ++i)
+        {
+            m_threads.emplace_back(&ThreadPool::WorkerLoop, this);
+        }
+    }
+    catch (...)
+    {
+        StopAndJoin();
+        throw;
     }
 }
 
 ThreadPool::~ThreadPool()
+{
+    StopAndJoin();
+}
+
+void ThreadPool::StopAndJoin()
 {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -59,6 +81,10 @@ void ThreadPool::SubmitDetached(std::function<void()> task)
 
 void ThreadPool::WaitAll()
 {
+    if (IsCurrentThreadWorker())
+    {
+        throw std::logic_error("A worker cannot wait for its own pool to become idle");
+    }
     std::unique_lock<std::mutex> lock(m_mutex);
     m_completionCondition.wait(lock, [this]() {
         return m_tasks.empty() && m_activeTasks == 0;
@@ -73,6 +99,7 @@ size_t ThreadPool::GetPendingCount() const
 
 void ThreadPool::WorkerLoop()
 {
+    s_workerPool = this;
     while (true)
     {
         Task taskWrapper;
@@ -85,6 +112,7 @@ void ThreadPool::WorkerLoop()
 
             if (m_stopping && m_tasks.empty())
             {
+                s_workerPool = nullptr;
                 return;
             }
 
