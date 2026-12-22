@@ -1,5 +1,27 @@
 # Multi-module and product-composition validation.
 if(TARGET RVXCook)
+    # The normal targets are optional. Exercise cache admission and rollback
+    # with a disposable two-program catalog, without touching published assets.
+    if(WIN32 OR RVX_ENABLE_GFX25_NATIVE_CANDIDATES)
+        foreach(_rvx_api IN ITEMS DX12 Vulkan)
+            string(TOUPPER "${_rvx_api}" _rvx_api_key)
+            if(RVX_ENABLE_${_rvx_api_key})
+                rvx_add_validation_test(
+                    LANE integration
+                    NAME ShowcaseShaderFixture${_rvx_api}Validation
+                    COMMAND ${Python3_EXECUTABLE} -B
+                        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_showcase_shader_fixture.py
+                        --script ${CMAKE_SOURCE_DIR}/Tests/CMake/ShowcaseShaderFixture.cmake
+                        --cook $<TARGET_FILE:RVXCook>
+                        --backend ${_rvx_api}
+                    BUILD_TARGETS RVXCook
+                    TAGS product.tools subsystem.render trait.contract
+                    TIMEOUT 240
+                    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+                )
+            endif()
+        endforeach()
+    endif()
     rvx_add_validation_test(
         LANE integration
         NAME EnvironmentCookProfileValidation

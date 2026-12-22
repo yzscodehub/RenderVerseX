@@ -2771,23 +2771,25 @@ function(rvx_add_gfx25_candidate_cooked_shaders _rvx_backend_name)
     set(_rvx_shader_target
         "RVXGfx25CandidateCookedShaders${_rvx_backend_name}")
     if(NOT TARGET ${_rvx_shader_target})
-        add_custom_command(
-            OUTPUT "${_rvx_shader_stamp}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${_rvx_shader_root}"
-            COMMAND $<TARGET_FILE:RVXCook>
-                --source "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Shaders"
-                --output "${_rvx_shader_root}"
-                --shader-catalog "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Shaders/Programs.rvxshadercatalog.json"
-                --shader-backend ${_rvx_backend_name}
-                --fail-on-errors
-            COMMAND ${CMAKE_COMMAND} -E touch "${_rvx_shader_stamp}"
+        # Always check content when this opt-in target is requested. A
+        # timestamp-only stamp cannot detect preserved mtimes or missing files.
+        add_custom_target(${_rvx_shader_target}
+            COMMAND "${CMAKE_COMMAND}"
+                "-DRVX_FIXTURE_MODE=Ensure"
+                "-DRVX_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+                "-DRVX_BUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DRVX_COOKER=$<TARGET_FILE:RVXCook>"
+                "-DRVX_BACKEND=${_rvx_backend_name}"
+                -P "${CMAKE_SOURCE_DIR}/Tests/CMake/ShowcaseShaderFixture.cmake"
             DEPENDS
                 RVXCook
+                "${CMAKE_SOURCE_DIR}/Tests/CMake/ShowcaseShaderFixture.cmake"
                 "${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Shaders/Programs.rvxshadercatalog.json"
                 ${RVX_GFX24_CANDIDATE_SHADER_SOURCE_DEPENDENCIES}
+            BYPRODUCTS
+                "${_rvx_shader_stamp}"
+                "${_rvx_shader_root}.sha256"
             VERBATIM)
-        add_custom_target(${_rvx_shader_target}
-            DEPENDS "${_rvx_shader_stamp}")
         rvx_register_module_target(
             TARGET ${_rvx_shader_target}
             MODULE Tests)

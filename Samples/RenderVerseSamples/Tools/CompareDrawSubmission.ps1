@@ -160,6 +160,7 @@ $products = [ordered]@{}
 if ($real) {
     $shaderFolder = if ($Backend -eq 'dx12') { 'DX12' } else { 'Vulkan' }
     $shaders = Join-Path $build "Tests/Fixtures/Gfx25CandidateShaders/$shaderFolder"
+    $fixtureDigest = Get-VerifiedShowcaseShaderDigest $root $build $Configuration $shaderFolder
     $shaderHash = Get-DrawShaderHash $shaders
     $sourceManifest = Join-Path $root 'Samples/RenderVerseSamples/Manifests/renderverse-samples.json'
     $source = Get-Content -LiteralPath $sourceManifest -Raw | ConvertFrom-Json
@@ -388,6 +389,7 @@ if ($real) {
     $summary.showcaseProfile = 'realtime'
     $summary.shaderRoot = $shaders
     $summary.shaderInventorySha256 = $shaderHash
+    $summary.shaderFixtureSha256 = $fixtureDigest
     $summary.products = $products
 }
 foreach ($scene in $Scenes) {
@@ -617,6 +619,9 @@ foreach ($scene in $Scenes) {
     }
 }
 
+if ($real -and (Get-VerifiedShowcaseShaderDigest $root $build $Configuration $shaderFolder) -cne $fixtureDigest) {
+    throw 'Shader inputs changed during submission comparison.'
+}
 $summaryPath = Join-Path $output 'summary.json'
 Write-Json $summaryPath $summary
 if (@($summary.workloads | Where-Object { $_.error }).Count -ne 0) {

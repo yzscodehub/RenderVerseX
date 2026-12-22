@@ -1,6 +1,26 @@
 # Shared proof for cooked captures, frame series and matched submission comparisons.
 # One count-buffer command can issue zero or one draw. Unknown counts must stay unknown.
 
+# Default cooked studies must bind both the installed bytes and the inputs
+# that generated them. Diagnostics with an explicit root have separate hashes.
+function Get-VerifiedShowcaseShaderDigest {
+    param([string]$SourceRoot, [string]$BuildRoot, [string]$Configuration,
+          [ValidateSet('DX12','Vulkan')][string]$ShaderBackend)
+    $checker = Join-Path $SourceRoot 'Tests/CMake/ShowcaseShaderFixture.cmake'
+    $cooker = Join-Path $BuildRoot "Source/Programs/RVXCook/$Configuration/RVXCook.exe"
+    $arguments = @('-DRVX_FIXTURE_MODE=Verify', "-DRVX_SOURCE_DIR=$SourceRoot",
+        "-DRVX_BUILD_DIR=$BuildRoot", "-DRVX_COOKER=$cooker", "-DRVX_BACKEND=$ShaderBackend",
+        '-P', $checker)
+    $log = & cmake @arguments 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unverified $ShaderBackend shader inputs. Build RVXGfx25CandidateCookedShaders$ShaderBackend in $Configuration. $log"
+    }
+    $match = [regex]::Match(($log -join [Environment]::NewLine),
+        '(?m)^-- RVX_SHADER_FIXTURE_SHA256=([0-9a-f]{64})\s*$')
+    if (!$match.Success) { throw "Missing verified shader digest for $ShaderBackend." }
+    return $match.Groups[1].Value
+}
+
 function Assert-DrawLane($D, [string]$Path) {
     if ($D.renderPolicySelectedTier -cne $D.renderPolicyExecutedTier -or
         $D.renderPolicyTierFallbackReason -cne 'None') {
