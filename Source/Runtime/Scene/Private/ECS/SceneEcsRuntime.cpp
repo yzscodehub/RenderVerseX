@@ -817,7 +817,7 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
 
     // Extraction processors consume only the frozen value snapshot, never live
     // Registry fragments. The renderer integration is intentionally deferred.
-    const std::shared_ptr<const FrozenSceneSnapshot> snapshot = FreezeAtPresentationBoundary();
+    const auto snapshot = FreezeAtPresentationBoundary(allowStaticReuse);
     result.sceneSnapshotRevision = snapshot != nullptr ? snapshot->revision : 0;
     if (snapshot == nullptr)
     {
@@ -855,7 +855,8 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
     return result;
 }
 
-std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentationBoundary()
+std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentationBoundary(
+    bool allowReturn)
 {
     if (!IsOwnerThread())
     {
@@ -867,14 +868,17 @@ std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentation
         {
             static_cast<void>(m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity}));
         }
-        FrozenSceneSnapshot frozen = m_sceneSnapshotBuilder.Build(m_registry);
+        auto pending = m_sceneSnapshotBuilder.BuildPending(m_registry, allowReturn);
+        auto& frozen = pending.snapshot;
         if (!m_featureSnapshotStore.FreezeInto(frozen) ||
             !m_skinningSnapshotStore.FreezeInto(frozen))
         {
             return {};
         }
-        std::shared_ptr<const FrozenSceneSnapshot> published =
-            std::make_shared<const FrozenSceneSnapshot>(std::move(frozen));
+        const bool reusedMeshes = pending.reusedMeshes;
+        auto published = std::move(pending).Publish();
+        if (reusedMeshes)
+            ++m_frozenMeshProjectionReuses;
         m_latestFrozenSnapshot = published;
         return published;
     }
@@ -2655,6 +2659,7 @@ SceneEcsDiagnosticsSnapshot SceneEcsRuntime::GetDiagnosticsSnapshot() const
             .previousSimulationTransformCopies = m_transformHierarchy.m_staticPreviousReuseCount,
             .renderTransformSynchronizations = m_transformHierarchy.m_staticRenderReuseCount,
             .spatialSynchronizations = m_spatialIndex.m_staticSynchronizeReuseCount,
+            .frozenMeshProjections = m_frozenMeshProjectionReuses,
         },
     };
 }

@@ -3,7 +3,9 @@
 #include "ECS/Query.h"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <new>
 #include <utility>
 
 namespace RVX::SceneECS
@@ -53,6 +55,82 @@ FrozenSceneObjectId MakeFrozenSceneObjectId(
     };
 }
 
+// Each slot belongs to exactly one proven mesh projection. A new signature
+// drops the slot, so late readers cannot return old values to a new generation.
+// Only the immutable publication path can put a vector back into this slot.
+struct SceneSnapshotBuilder::MeshReturnSlot
+{
+    using Meshes = std::vector<FrozenSceneMesh>;
+
+    [[nodiscard]] static bool Fits(const Meshes& meshes) noexcept
+    {
+        // Limit idle payload, including nested material storage. Small scenes
+        // keep the original publication path. Palettes have a separate clock.
+        constexpr size_t minimumRows = 256;
+        constexpr size_t maximumBytes = 4u * 1024u * 1024u;
+        if (meshes.size() < minimumRows ||
+            meshes.capacity() > maximumBytes / sizeof(FrozenSceneMesh))
+            return false;
+
+        size_t remaining = maximumBytes - meshes.capacity() * sizeof(FrozenSceneMesh);
+        for (const auto& mesh : meshes)
+        {
+            if (mesh.skinningBinding || mesh.skinningPalette ||
+                mesh.materialSlots.capacity() > remaining / sizeof(FrozenSceneMaterialSlot))
+                return false;
+            remaining -= mesh.materialSlots.capacity() * sizeof(FrozenSceneMaterialSlot);
+        }
+        return true;
+    }
+
+    // The producer takes into an empty vector. A final reader offers a full
+    // one. Neither side waits, and a contended or redundant return is freed
+    // by the caller outside the critical section.
+    bool TryExchange(Meshes& meshes) noexcept
+    {
+        if (m_busy.test_and_set(std::memory_order_acquire))
+            return false;
+        const bool exchanged = meshes.empty() != m_available.empty();
+        if (exchanged)
+            meshes.swap(m_available);
+        m_busy.clear(std::memory_order_release);
+        return exchanged;
+    }
+
+private:
+    std::atomic_flag m_busy{};
+    Meshes m_available;
+};
+
+std::shared_ptr<const FrozenSceneSnapshot> SceneSnapshotBuilder::PendingPublication::Publish() &&
+{
+    if (destination.expired())
+        return std::make_shared<const FrozenSceneSnapshot>(std::move(snapshot));
+
+    // A weak observer can outlive the reader and even the scene. Only the
+    // final strong release runs this destructor. The runtime is never called.
+    struct Publication
+    {
+        Publication(FrozenSceneSnapshot&& value, std::weak_ptr<MeshReturnSlot>&& slot)
+            : snapshot(std::move(value)), destination(std::move(slot))
+        {
+        }
+
+        ~Publication()
+        {
+            if (auto slot = destination.lock(); slot && MeshReturnSlot::Fits(snapshot.meshes))
+                slot->TryExchange(snapshot.meshes);
+        }
+
+        FrozenSceneSnapshot snapshot;
+        std::weak_ptr<MeshReturnSlot> destination;
+    };
+
+    auto owner = std::make_shared<Publication>(std::move(snapshot), std::move(destination));
+    const auto* value = &owner->snapshot;
+    return std::shared_ptr<const FrozenSceneSnapshot>(std::move(owner), value);
+}
+
 template<typename Value, std::size_t VersionCount, typename Project>
 void SceneSnapshotBuilder::BuildCategory(
     ProjectionCache<Value, VersionCount>& cache,
@@ -84,8 +162,15 @@ void SceneSnapshotBuilder::BuildCategory(
 
 FrozenSceneSnapshot SceneSnapshotBuilder::Build(ECS::Registry& registry)
 {
+    return BuildPending(registry, false).snapshot;
+}
+
+SceneSnapshotBuilder::PendingPublication SceneSnapshotBuilder::BuildPending(
+    ECS::Registry& registry, bool allowReturn)
+{
     m_lastProjectionStats = {};
-    FrozenSceneSnapshot snapshot;
+    PendingPublication pending;
+    auto& snapshot = pending.snapshot;
     snapshot.sceneRuntimeId = registry.GetSceneRuntimeId();
     snapshot.revision = ++m_lastRevision;
     snapshot.structuralJournalSequence =
@@ -166,7 +251,7 @@ FrozenSceneSnapshot SceneSnapshotBuilder::Build(ECS::Registry& registry)
                 m_meshes.lastVersions = meshVersions;
         }
     }
-    BuildCategory(m_meshes, meshVersions, snapshot.meshes, [&]
+    const auto projectMeshes = [&]
     {
         registry.Query<ECS::Read<Mesh>,
                        ECS::Read<MaterialSlots>,
@@ -228,7 +313,35 @@ FrozenSceneSnapshot SceneSnapshotBuilder::Build(ECS::Registry& registry)
                 }
                 snapshot.meshes.push_back(std::move(frozenMesh));
             });
-    });
+    };
+
+    const bool sameProjection = m_meshes.lastVersions == meshVersions && m_meshes.stableValues;
+    if (!sameProjection)
+        m_meshReturnSlot.reset();
+
+    if (allowReturn && m_meshReturnSlot && m_meshReturnSlot->TryExchange(snapshot.meshes))
+    {
+        pending.reusedMeshes = true;
+        ++m_lastProjectionStats.reusedCategories;
+    }
+    else
+    {
+        BuildCategory(m_meshes, meshVersions, snapshot.meshes, projectMeshes);
+        if (allowReturn && !sameProjection && m_meshes.stableValues &&
+            MeshReturnSlot::Fits(*m_meshes.stableValues))
+        {
+            try
+            {
+                m_meshReturnSlot = std::make_shared<MeshReturnSlot>();
+            }
+            catch (const std::bad_alloc&)
+            {
+                // Retention is optional. Current snapshot ownership is intact.
+            }
+        }
+    }
+    if (allowReturn)
+        pending.destination = m_meshReturnSlot;
 
     BuildCategory(m_lights,
                   std::array{registryId, structure, lifecycle, renderTransform, visibility,
@@ -338,6 +451,6 @@ FrozenSceneSnapshot SceneSnapshotBuilder::Build(ECS::Registry& registry)
         snapshot.selectedCamera = selected->id;
     }
 
-    return snapshot;
+    return pending;
 }
 } // namespace RVX::SceneECS

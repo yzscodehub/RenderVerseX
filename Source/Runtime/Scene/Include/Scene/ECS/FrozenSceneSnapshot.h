@@ -16,6 +16,7 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -308,6 +309,21 @@ namespace RVX::SceneECS
         }
 
     private:
+        friend class SceneEcsRuntime;
+
+        struct MeshReturnSlot;
+        struct PendingPublication
+        {
+            FrozenSceneSnapshot snapshot;
+            std::weak_ptr<MeshReturnSlot> destination;
+            bool reusedMeshes = false;
+
+            [[nodiscard]] std::shared_ptr<const FrozenSceneSnapshot> Publish() &&;
+        };
+
+        [[nodiscard]] PendingPublication BuildPending(ECS::Registry& registry, bool allowReturn);
+        std::shared_ptr<MeshReturnSlot> m_meshReturnSlot;
+
         template<typename Value, std::size_t VersionCount>
         struct ProjectionCache
         {

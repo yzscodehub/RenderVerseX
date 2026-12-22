@@ -474,6 +474,271 @@ TEST(EcsSceneOrchestrationValidation, FailedOwnerTickForcesStaticPhasesToRebuild
     EXPECT_EQ(recovered.spatialSynchronizations, failed.spatialSynchronizations);
 }
 
+namespace
+{
+    RVX::ECS::EntityHandle PopulateRigidMeshes(
+        RVX::SceneECS::SceneEcsRuntime& runtime, RVX::uint32 count, RVX::uint32 slots = 1)
+    {
+        using namespace RVX;
+        using namespace RVX::SceneECS;
+        auto spawn = runtime.BeginSpawnTransaction();
+        MaterialSlots materials;
+        materials.count = slots;
+        for (uint32 i = 0; i < slots; ++i)
+            materials.values[i].materialAssetId.value = 200 + i;
+        SceneSpawnEntityId first;
+        for (uint32 i = 0; i < count; ++i)
+        {
+            RuntimeEntityDesc desc;
+            desc.localTransform.translation.x = static_cast<float32>(i);
+            const auto id = spawn.Create(desc);
+            if (i == 0) first = id;
+            if (!id.IsValid() ||
+                !spawn.Add<Mesh>(id, {.meshAssetId = {.value = 100 + i}, .submeshCount = slots}) ||
+                !spawn.Add<MaterialSlots>(id, materials) || !spawn.Add<Visibility>(id, {}))
+                return ECS::EntityHandle::Invalid();
+        }
+        auto result = spawn.Commit();
+        if (!result.IsApplied()) return ECS::EntityHandle::Invalid();
+        return result.GetEntity(first);
+    }
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshReuseWaitsForLastReaderAndKeepsOldSnapshotsAlive)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    std::shared_ptr<const FrozenSceneSnapshot> surviving;
+    {
+        SceneEcsRuntime runtime;
+        ASSERT_TRUE(PopulateRigidMeshes(runtime, 320).IsValid());
+        const auto reuses = [&]() { return runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections; };
+        for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+        ASSERT_GT(reuses(), 0u);
+        std::array<std::shared_ptr<const FrozenSceneSnapshot>, 4> held;
+        for (auto& reader : held)
+        {
+            reader = runtime.GetLatestFrozenSnapshot();
+            ASSERT_EQ(reader->meshes.size(), 320u);
+            ASSERT_TRUE(runtime.Tick().succeeded);
+            EXPECT_NE(runtime.GetLatestFrozenSnapshot()->meshes.data(), reader->meshes.data());
+        }
+        const auto before = reuses();
+        const auto revision = held[2]->revision;
+        const auto* rows = held[2]->meshes.data();
+        const auto* slots = held[2]->meshes.front().materialSlots.data();
+        // A weak reference must not keep checked-out values alive. Releasing
+        // one of two strong references must not return the data prematurely.
+        const std::weak_ptr<const FrozenSceneSnapshot> weak = held[2];
+        auto otherReader = held[2];
+        held[2].reset();
+        auto previous = runtime.GetLatestFrozenSnapshot();
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        EXPECT_EQ(reuses(), before);
+        EXPECT_FALSE(weak.expired());
+        std::thread release([reader = std::move(otherReader)]() mutable { reader.reset(); });
+        release.join();
+        EXPECT_TRUE(weak.expired());
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        EXPECT_EQ(reuses(), before + 1u);
+        const auto next = runtime.GetLatestFrozenSnapshot();
+        EXPECT_EQ(next->meshes.data(), rows);
+        EXPECT_EQ(next->meshes.front().materialSlots.data(), slots);
+        EXPECT_GT(next->revision, revision);
+        EXPECT_EQ(previous->meshes.front().source.meshAssetId.value, 100u);
+        EXPECT_TRUE(weak.expired());
+        // This older, separately allocated projection was retained throughout.
+        ASSERT_NE(next->meshes.data(), held[0]->meshes.data());
+        for (size_t i = 0; i < next->meshes.size(); ++i)
+        {
+            const auto& a = held[0]->meshes[i];
+            const auto& b = next->meshes[i];
+            ASSERT_EQ(a.materialSlots.size(), b.materialSlots.size());
+            EXPECT_TRUE(a.id == b.id && a.sourceEntity == b.sourceEntity &&
+                        a.source.meshAssetId == b.source.meshAssetId &&
+                        a.transformSourceRevision == b.transformSourceRevision &&
+                        a.previousSimulationSourceRevision == b.previousSimulationSourceRevision &&
+                        a.worldTransform == b.worldTransform &&
+                        a.previousSimulationWorldTransform == b.previousSimulationWorldTransform &&
+                        a.bounds.extents == b.bounds.extents && a.bounds.center == b.bounds.center &&
+                        a.visibilityWriteVersion == b.visibilityWriteVersion &&
+                        a.visibility.layerMask == b.visibility.layerMask &&
+                        a.materialSlots.front().id == b.materialSlots.front().id &&
+                        a.materialSlots.front().source.materialAssetId == b.materialSlots.front().source.materialAssetId &&
+                        !b.skinningBinding && !b.skinningPalette) << i;
+        }
+        surviving = held[0];
+    }
+    ASSERT_EQ(surviving->meshes.size(), 320u);
+    EXPECT_EQ(surviving->meshes.front().materialSlots.front().source.materialAssetId.value, 200u);
+    std::thread afterShutdown([reader = std::move(surviving)]() mutable { reader.reset(); });
+    afterShutdown.join();
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshReuseInvalidatesOnWritesAndRejectsLateReturns)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    const auto first = PopulateRigidMeshes(runtime, 320);
+    ASSERT_TRUE(first.IsValid());
+    const auto camera = runtime.CreateEntity();
+    ASSERT_TRUE(runtime.AddFragment<Camera>(camera));
+    // Move after BeginSimulation copies the old transform into history.
+    bool moveMesh = false;
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "MoveFrozenMesh",
+        .phase = ECS::ProcessorPhase::Gameplay,
+        .run = [&runtime, first, &moveMesh](ECS::Registry&)
+        {
+            if (moveMesh)
+            {
+                EXPECT_TRUE(runtime.SetLocalTransform(first, {.translation = {32.0f, 0.0f, 0.0f}}));
+                moveMesh = false;
+            }
+        },
+    }));
+    for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+    auto earlier = runtime.GetLatestFrozenSnapshot();
+    const auto counter = runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections;
+    ASSERT_GT(counter, 0u);
+    ASSERT_TRUE(runtime.SetLocalTransform(camera, {.translation = {1.0f, 0.0f, 0.0f}}));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, counter + 1);
+    EXPECT_FLOAT_EQ(runtime.GetLatestFrozenSnapshot()->cameras.front().worldTransform[3].x, 1.0f);
+    MaterialSlots changed;
+    changed.count = 1;
+    changed.values.front().materialAssetId.value = 999;
+    ASSERT_TRUE(runtime.SetFragment<MaterialSlots>(first, changed));
+    moveMesh = true;
+    ASSERT_TRUE(runtime.SetFragment<Visibility>(first, {.layerMask = 0x02u}));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, counter + 1);
+    EXPECT_EQ(earlier->meshes.front().materialSlots.front().source.materialAssetId.value, 200u);
+    EXPECT_FLOAT_EQ(earlier->meshes.front().worldTransform[3].x, 0.0f);
+    const auto newFirst = runtime.GetLatestFrozenSnapshot();
+    ASSERT_EQ(newFirst->meshes.front().sourceEntity, first);
+    EXPECT_FLOAT_EQ(newFirst->meshes.front().previousSimulationWorldTransform[3].x, 0.0f);
+    EXPECT_FLOAT_EQ(newFirst->meshes.front().worldTransform[3].x, 32.0f);
+    std::thread late([reader = std::move(earlier)]() mutable { reader.reset(); });
+    late.join();
+    for (uint32 i = 0; i < 7; ++i)
+    {
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        const auto current = runtime.GetLatestFrozenSnapshot();
+        ASSERT_EQ(current->meshes.size(), 320u);
+        const auto& mesh = current->meshes.front();
+        EXPECT_EQ(mesh.sourceEntity, first);
+        EXPECT_EQ(mesh.visibility.layerMask, 2u);
+        EXPECT_EQ(mesh.materialSlots.front().source.materialAssetId.value, 999u);
+        EXPECT_FLOAT_EQ(mesh.worldTransform[3].x, 32.0f);
+        EXPECT_FLOAT_EQ(mesh.previousSimulationWorldTransform[3].x, 32.0f);
+    }
+    EXPECT_GT(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, counter + 1);
+    ASSERT_TRUE(runtime.SetFragmentEnabled<Mesh>(first, false));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(runtime.GetLatestFrozenSnapshot()->meshes.size(), 319u);
+    ASSERT_TRUE(runtime.RemoveFragment<Mesh>(first));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(runtime.GetLatestFrozenSnapshot()->meshes.size(), 319u);
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshReusePreservesFailedSkinningFreezeAndRetry)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    const auto first = PopulateRigidMeshes(runtime, 320);
+    ASSERT_TRUE(first.IsValid());
+    const auto pose = runtime.CreateEntity();
+    for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+    const auto previous = runtime.GetLatestFrozenSnapshot();
+    const auto count = runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections;
+    ASSERT_GT(count, 0u);
+    ASSERT_TRUE(runtime.AddFragment<SkinnedMeshBinding>(first,
+        {.poseEntity = pose, .sourceModelAssetValue = 100, .sourceSkinIndex = 0}));
+    for (uint32 i = 0; i < 5; ++i)
+    {
+        EXPECT_FALSE(runtime.Tick().succeeded);
+        EXPECT_EQ(runtime.GetLatestFrozenSnapshot(), previous);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, count);
+        EXPECT_FALSE(previous->meshes.front().skinningBinding);
+    }
+    ASSERT_TRUE(runtime.RemoveFragment<SkinnedMeshBinding>(first));
+    for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_GT(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, count);
+    EXPECT_FALSE(runtime.GetLatestFrozenSnapshot()->meshes.front().skinningPalette);
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshReuseSkipsSmallAndOverBudgetProjections)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    constexpr uint32 largeCount = 4096;
+    static_assert(largeCount * (sizeof(FrozenSceneMesh) +
+                  MaterialSlots::MaxSlotCount * sizeof(FrozenSceneMaterialSlot)) > 4u * 1024u * 1024u);
+    for (const uint32 count : {1u, largeCount})
+    {
+        SceneEcsRuntime runtime;
+        ASSERT_TRUE(PopulateRigidMeshes(runtime, count, MaterialSlots::MaxSlotCount).IsValid());
+        for (uint32 i = 0; i < 6; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, 0u);
+        const auto snapshot = runtime.GetLatestFrozenSnapshot();
+        ASSERT_EQ(snapshot->meshes.size(), count);
+        EXPECT_EQ(snapshot->meshes.back().materialSlots.back().source.materialAssetId.value, 215u);
+    }
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshConcurrentReturnsCannotCrossPublicationOrMaterialChanges)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    const auto first = PopulateRigidMeshes(runtime, 320);
+    ASSERT_TRUE(first.IsValid());
+    for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+
+    std::array<std::shared_ptr<const FrozenSceneSnapshot>, 8> leases;
+    for (auto& lease : leases)
+    {
+        lease = runtime.GetLatestFrozenSnapshot();
+        ASSERT_TRUE(runtime.Tick().succeeded);
+    }
+    // Build a replacement generation while old readers still have references.
+    MaterialSlots changed;
+    changed.count = 1;
+    changed.values[0].materialAssetId.value = 420;
+    ASSERT_TRUE(runtime.SetFragment<MaterialSlots>(first, changed));
+    for (size_t i = 0; i < leases.size() / 2; ++i)
+    {
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        leases[i] = runtime.GetLatestFrozenSnapshot();
+    }
+    std::atomic<bool> start = false;
+    const auto release = [&](size_t offset) {
+        start.wait(false);
+        for (size_t i = offset; i < leases.size(); i += 2)
+        {
+            const auto& slot = leases[i]->meshes.front().materialSlots.front();
+            EXPECT_EQ(slot.source.materialAssetId.value, i < leases.size() / 2 ? 420u : 200u);
+            leases[i].reset();
+        }
+    };
+    std::thread a(release, 0);
+    std::thread b(release, 1);
+    start.store(true);
+    start.notify_all();
+    const bool succeeded = runtime.Tick().succeeded;
+    a.join();
+    b.join();
+    ASSERT_TRUE(succeeded);
+    for (uint32 i = 0; i < 7; ++i)
+    {
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        EXPECT_EQ(runtime.GetLatestFrozenSnapshot()->meshes.front().materialSlots.front().source.materialAssetId.value, 420u);
+    }
+}
+
 TEST(EcsSceneOrchestrationValidation, FreezeCopiesPresentationResolvedTransformsAfterVariableMutation)
 {
     RVX::SceneECS::RuntimeEntityDesc desc;

@@ -672,6 +672,8 @@ namespace RVX::SceneECS
         uint64 previousSimulationTransformCopies = 0;
         uint64 renderTransformSynchronizations = 0;
         uint64 spatialSynchronizations = 0;
+        /** Successful publications using an already retired rigid mesh projection. */
+        uint64 frozenMeshProjections = 0;
     };
 
     /** @brief Point-in-time runtime counters and version diagnostics. */
@@ -1184,7 +1186,8 @@ namespace RVX::SceneECS
             std::string& outError) const;
         [[nodiscard]] bool RegisterProcessorInternal(ECS::ProcessorDescriptor descriptor);
         void ResetCommandBarrierExecution(SceneEcsTickResult& result) const;
-        [[nodiscard]] std::shared_ptr<const FrozenSceneSnapshot> FreezeAtPresentationBoundary();
+        [[nodiscard]] std::shared_ptr<const FrozenSceneSnapshot> FreezeAtPresentationBoundary(
+            bool allowReturn);
         /** @brief Narrow friend-only seam for atomic prepared-model adoption. */
         [[nodiscard]] ECS::Registry& GetMutableRegistryForPreparedModelAdoption()
         {
@@ -1217,6 +1220,7 @@ namespace RVX::SceneECS
         bool m_processorsCompiled = true;
         std::shared_ptr<Detail::SceneCommandSubmissionState> m_commandSubmissionState;
         SceneSnapshotBuilder m_sceneSnapshotBuilder;
+        uint64 m_frozenMeshProjectionReuses = 0;
         SceneFeatureSnapshotStore m_featureSnapshotStore;
         SceneSkinningSnapshotStore m_skinningSnapshotStore;
         std::shared_ptr<const FrozenSceneSnapshot> m_latestFrozenSnapshot;
