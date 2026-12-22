@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -83,6 +84,13 @@ namespace RVX
         SkinningPaletteBufferBinding m_objectDescriptorSkinningPalettes;
         RHIDescriptorSetRef m_objectDescriptorSet;
         std::unique_ptr<FrameConstantUploadArena> m_objectConstantUploadArena;
+
+        // Only empty CPU storage is reusable. GPU pages and bindings keep
+        // their own, independent completion and lifetime rules.
+        struct RigidUploadSlot;
+        std::mutex m_stagingMutex;
+        std::vector<RigidUploadSlot> m_rigidStaging;
+
         struct ObjectPageDescriptorKey
         {
             uint64 pageIdentity = 0;

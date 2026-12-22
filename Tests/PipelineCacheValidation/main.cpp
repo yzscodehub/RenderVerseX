@@ -14944,6 +14944,66 @@ TEST_F(PipelineCacheValidationFixture,
 }
 
 TEST_F(PipelineCacheValidationFixture,
+       RigidObjectBatchRebuildsEverySlotAcrossGrowthAndInvalidHistory)
+{
+    if (!HasShaderFixtures())
+        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
+
+    for (const auto backend : {RVX::RHIBackendType::DX12, RVX::RHIBackendType::Vulkan})
+    {
+        FakeDevice device(backend);
+        PipelineCacheForValidation cache;
+        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()));
+        std::vector<RVX::RigidObjectConstantInput> rows;
+        std::vector<RVX::ObjectConstantBinding> batch;
+        const auto bytes = [](const RVX::ObjectConstantBinding& binding)
+        {
+            return static_cast<const FakeBuffer*>(binding.constantBuffer.Get())->GetStorage().data() +
+                   binding.dynamicOffsets[0];
+        };
+
+        // Include a batch larger than one page. A failed call between two
+        // smaller ones must not leave a partially written, reusable CPU row.
+        RVX::Mat4 previous = RVX::Mat4Identity();
+        bool alternate = false;
+        for (size_t count : {3u, 3u, 64u, 7u, 8193u, 2u, 2u})
+        {
+            SCOPED_TRACE(count);
+            rows.resize(count);
+            alternate = !alternate;
+            previous[3][1] -= 0.75f;
+            for (size_t i = 0; i < count; ++i)
+            {
+                rows[i].worldMatrix[3][0] = static_cast<float>(count + i);
+                rows[i].previousWorldMatrix[3][1] = -static_cast<float>(i);
+                rows[i].receivesShadow = alternate != (i % 2u == 0);
+                rows[i].previousWorldViewProjectionValid = alternate != (i % 3u == 0);
+            }
+            if (count == 7u)
+            {
+                rows.back().worldMatrix[3][0] = std::numeric_limits<float>::infinity();
+                EXPECT_FALSE(cache.CreateRigidObjectConstantBindings(rows, previous, batch));
+                EXPECT_TRUE(batch.empty());
+                rows.back().worldMatrix[3][0] = 13.0f;
+            }
+            ASSERT_TRUE(cache.CreateRigidObjectConstantBindings(rows, previous, batch));
+            ASSERT_EQ(batch.size(), count);
+            for (const size_t index : {size_t{0}, count / 2, count - 1})
+            {
+                const auto& in = rows[index];
+                RVX::ObjectConstantBinding single;
+                ASSERT_TRUE(cache.CreateObjectConstantBinding(
+                    in.worldMatrix, in.normalMatrix, in.previousWorldMatrix, previous,
+                    in.previousWorldViewProjectionValid, in.receivesShadow,
+                    {}, {}, nullptr, single));
+                ASSERT_TRUE(batch[index].IsValid());
+                EXPECT_EQ(std::memcmp(bytes(single), bytes(batch[index]), 256u), 0);
+            }
+        }
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture,
        RigidObjectBatchRejectsInvalidInputsAndNeverPublishesPartialBindings)
 {
     if (!HasShaderFixtures())

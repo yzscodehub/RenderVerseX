@@ -4119,8 +4119,7 @@ bool OpaquePass::BuildPlannedDirectBatch(
             // Select and retain the current PSO generation, including its layout.
             auto request = planned.rasterSubmission.GetRequest();
             request.colorTargetFormat = colorTargetFormat;
-            planned.rasterSubmission = directPipelines.Resolve(request);
-            if (!planned.rasterSubmission.IsReady())
+            if (!directPipelines.ResolveInto(request, planned.rasterSubmission))
                 return false;
             continue;
         }

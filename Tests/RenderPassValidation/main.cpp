@@ -22343,6 +22343,62 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_EQ(0u, opaqueReport->materialFallbackTextureFlags);
 }
 
+TEST_F(RenderPassValidationFixture, OpaqueDirectBatchReplacementClearsStalePipelines)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
+    const OpaqueRasterPipelineSelector selector(pipelineCache);
+    OpaqueRasterPipelineRequest opaque;
+    opaque.colorTargetFormat = RHIFormat::RGBA16_FLOAT;
+    auto masked = opaque;
+    masked.materialVariant = MaterialPipelineVariant::Masked;
+    auto reused = selector.Prepare(opaque);
+    ASSERT_TRUE(reused.IsReady());
+
+    bool canPrepare = false;
+    bool canRetain = false;
+    uint32 preparations = 0;
+    uint32 retentions = 0;
+    const auto prepare = [&](const OpaqueRasterPipelineRequest& request)
+    {
+        ++preparations;
+        return canPrepare ? selector.Prepare(request) : OpaqueRasterPreparedSubmission{};
+    };
+    const auto retain = [&](const OpaqueRasterPreparedSubmission&)
+    {
+        ++retentions;
+        return canRetain;
+    };
+    DirectOpaquePipelineBatch batch(prepare, retain);
+    EXPECT_FALSE(batch.ResolveInto(masked, reused));
+    EXPECT_FALSE(reused.IsReady());
+    EXPECT_EQ(reused.GetPipeline(), nullptr);
+    EXPECT_EQ(retentions, 0u);
+
+    reused = selector.Prepare(opaque);
+    canPrepare = true;
+    EXPECT_FALSE(batch.ResolveInto(masked, reused));
+    EXPECT_FALSE(reused.IsReady());
+    EXPECT_EQ(reused.GetPipeline(), nullptr);
+    canRetain = true;
+    ASSERT_TRUE(batch.ResolveInto(masked, reused));
+    auto* const maskedPipeline = reused.GetPipeline();
+    ASSERT_NE(maskedPipeline, nullptr);
+    ASSERT_TRUE(batch.ResolveInto(opaque, reused));
+    EXPECT_EQ(reused.GetRequest().materialVariant, opaque.materialVariant);
+    ASSERT_TRUE(batch.ResolveInto(masked, reused));
+    EXPECT_EQ(reused.GetPipeline(), maskedPipeline);
+    EXPECT_EQ(reused.GetRequest().materialVariant, masked.materialVariant);
+    EXPECT_EQ(preparations, 4u);
+    EXPECT_EQ(retentions, 3u);
+
+    // A retained previous-frame submission is not proof for this recording.
+    DirectOpaquePipelineBatch nextRecording(prepare, retain);
+    canRetain = false;
+    EXPECT_FALSE(nextRecording.ResolveInto(masked, reused));
+    EXPECT_FALSE(reused.IsReady());
+    EXPECT_EQ(retentions, 4u);
+}
+
 TEST_F(RenderPassValidationFixture, OpaqueDirectBatchRetainsOnlyReadyVariantsPerRecording)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();

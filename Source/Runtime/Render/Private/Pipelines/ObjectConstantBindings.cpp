@@ -23,17 +23,6 @@ namespace
         return (size + RVX_CONSTANT_BUFFER_ALIGNMENT - 1) & ~(RVX_CONSTANT_BUFFER_ALIGNMENT - 1);
     }
 
-    // Stage the entire slot so the arena can copy each page in one write.
-    // Explicit padding preserves the zero tail of the scalar upload path.
-    struct RigidUploadSlot
-    {
-        explicit RigidUploadSlot(const ObjectConstants& payload) : constants(payload) {}
-
-        ObjectConstants constants;
-        std::array<uint8, AlignConstantBufferSize(sizeof(ObjectConstants)) - sizeof(ObjectConstants)> padding{};
-    };
-    static_assert(sizeof(RigidUploadSlot) == AlignConstantBufferSize(sizeof(ObjectConstants)));
-
     bool IsFiniteObjectMatrix(const Mat4& matrix) noexcept
     {
         for (int column = 0; column != 4; ++column)
@@ -62,6 +51,15 @@ namespace
     }
 }
 
+// Stage the complete slot, including the scalar path's zero-filled tail.
+struct ObjectConstantBindings::RigidUploadSlot
+{
+    explicit RigidUploadSlot(const ObjectConstants& payload) : constants(payload) {}
+
+    ObjectConstants constants;
+    std::array<uint8, AlignConstantBufferSize(sizeof(ObjectConstants)) - sizeof(ObjectConstants)> padding{};
+};
+
 ObjectConstantBindings::ObjectConstantBindings() = default;
 ObjectConstantBindings::~ObjectConstantBindings() { Shutdown(); }
 
@@ -69,6 +67,7 @@ void ObjectConstantBindings::Shutdown() noexcept
 {
     m_objectDescriptorSet.Reset();
     m_objectPageDescriptorCache.clear();
+    std::vector<RigidUploadSlot>{}.swap(m_rigidStaging);
     if (m_objectConstantUploadArena)
     {
         m_objectConstantUploadArena->Shutdown();
@@ -416,7 +415,17 @@ bool ObjectConstantBindings::CreateRigidObjectConstantBindings(
         RHIBuffer* const instance = requiresInstance ? m_objectInstanceFallbackBuffer.Get() : nullptr;
         const auto backend = m_device ? m_device->GetBackendType() : RHIBackendType::None;
         const Mat4 previousClip = ApplyBackendClipConvention(previousViewProjectionMatrix, backend);
+        static_assert(sizeof(RigidUploadSlot) == AlignConstantBufferSize(sizeof(ObjectConstants)));
+        const size_t pageSlots = m_objectConstantUploadArena->GetSlotsPerPage();
         std::vector<RigidUploadSlot> slots;
+        if (inputs.size() <= pageSlots)
+        {
+            // Contention and unusually large batches use local storage. Never
+            // hold this lock across matrix work, mapping or a backend call.
+            std::unique_lock lock(m_stagingMutex, std::try_to_lock);
+            if (lock)
+                slots.swap(m_rigidStaging);
+        }
         slots.reserve(inputs.size());
         for (const auto& input : inputs)
         {
@@ -445,6 +454,17 @@ bool ObjectConstantBindings::CreateRigidObjectConstantBindings(
                 allocations) || allocations.size() != inputs.size())
         {
             return false;
+        }
+
+        // AllocateBatch has synchronously copied every slot. Keep capacity
+        // for at most one page and rebuild the contents on every invocation.
+        // An earlier failure just discards the local staging storage.
+        if (slots.capacity() <= pageSlots)
+        {
+            slots.clear();
+            std::unique_lock lock(m_stagingMutex, std::try_to_lock);
+            if (lock && m_rigidStaging.capacity() < slots.capacity())
+                slots.swap(m_rigidStaging);
         }
 
         // Each page is contiguous. Keep published ranges reserved even if a

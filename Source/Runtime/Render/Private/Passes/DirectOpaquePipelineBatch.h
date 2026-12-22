@@ -21,18 +21,34 @@ namespace RVX
         [[nodiscard]] OpaqueRasterPreparedSubmission Resolve(
             const OpaqueRasterPipelineRequest& request)
         {
-            // A single route has only a handful of variants. Keep each binding
-            // intact, including the layout and shader generation it retained.
+            OpaqueRasterPreparedSubmission result;
+            static_cast<void>(ResolveInto(request, result));
+            return result;
+        }
+
+        [[nodiscard]] bool ResolveInto(const OpaqueRasterPipelineRequest& request,
+                                       OpaqueRasterPreparedSubmission& destination)
+        {
+            // A retained draw may already own space for these set layouts.
+            // Copy the complete current binding into that space. Reuse neither
+            // the previous graph's retain decision nor its pipeline identity.
             for (const auto& entry : m_entries)
             {
                 if (Key(entry.GetRequest()) == Key(request))
-                    return entry;
+                {
+                    destination = entry;
+                    return true;
+                }
             }
             auto prepared = m_prepare(request);
             if (!prepared.IsReady() || !m_retain(prepared))
-                return {};
+            {
+                destination = {};
+                return false;
+            }
             m_entries.push_back(prepared);
-            return prepared;
+            destination = std::move(prepared);
+            return true;
         }
 
     private:
