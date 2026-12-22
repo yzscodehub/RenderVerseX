@@ -11,6 +11,8 @@
 #include "Runtime/Window/WindowSubsystem.h"
 #include "World/World.h"
 
+#include "../Common/ShippingFrameProof.h"
+
 #include <charconv>
 #include <cctype>
 #include <chrono>
@@ -309,6 +311,30 @@ namespace
         return escaped;
     }
 
+    struct VerifiedFrames
+    {
+        RVX::uint32 count = 0;
+        RVX::RenderQualityTier quality = RVX::RenderQualityTier::Count;
+        RVX::GPUDrivenPolicyReason pathReason = RVX::GPUDrivenPolicyReason::InvalidMode;
+
+        [[nodiscard]] bool Record(
+            const RVX::RenderDiagnosticsSnapshot& snapshot, RVX::uint64 sequence)
+        {
+            if (!RVX::HasShippingFrameProof(snapshot, sequence))
+                return false;
+
+            const auto& frame = snapshot.frameFeatures;
+            const auto resolvedQuality = frame.executionReceipt.quality;
+            const auto reason = frame.gpuDrivenCulling.policyDecision.reason;
+            if (count != 0 && (quality != resolvedQuality || pathReason != reason))
+                return false;
+            quality = resolvedQuality;
+            pathReason = reason;
+            ++count;
+            return true;
+        }
+    };
+
     [[nodiscard]] bool WriteEvidence(
         const Options& options,
         std::string_view actualBackend,
@@ -318,11 +344,23 @@ namespace
         bool cookedLoadSucceeded,
         bool sourceLoadRejected,
         bool shutdownClean,
-        RVX::uint32 verifiedFrames,
+        const VerifiedFrames& verifiedFrames,
         std::string_view receiptSha256,
         std::string_view artifactPayloadHash,
         std::string& error)
     {
+        // v2 uses title case for the only accepted quality and submission path.
+        const std::string_view quality =
+            verifiedFrames.quality == RVX::RenderQualityTier::Low ? "Low" : "";
+        const std::string_view renderPath =
+            verifiedFrames.pathReason == RVX::GPUDrivenPolicyReason::ForcedDisabled
+                ? "Direct" : "";
+        if (verifiedFrames.count != RequiredFrames || quality.empty() || renderPath.empty())
+        {
+            error = "Shipping frame evidence is incomplete";
+            return false;
+        }
+
         std::error_code directoryError;
         const std::filesystem::path parent = options.report.parent_path();
         if (!parent.empty())
@@ -347,11 +385,11 @@ namespace
                << "  \"schemaVersion\": 2,\n"
                << "  \"commit\": \"" << JsonEscape(options.commit) << "\",\n"
                << "  \"preset\": \"" << JsonEscape(options.preset) << "\",\n"
-               << "  \"frames\": " << verifiedFrames << ",\n"
+               << "  \"frames\": " << verifiedFrames.count << ",\n"
                << "  \"width\": " << options.width << ",\n"
                << "  \"height\": " << options.height << ",\n"
-               << "  \"quality\": \"Low\",\n"
-               << "  \"renderPath\": \"Direct\",\n"
+               << "  \"quality\": \"" << quality << "\",\n"
+               << "  \"renderPath\": \"" << renderPath << "\",\n"
                << "  \"requestedBackend\": \""
                << JsonEscape(options.backendName) << "\",\n"
                << "  \"actualBackend\": \""
@@ -465,6 +503,8 @@ namespace
         const bool softwareAdapterAllowed =
             EnvironmentFlagEnabled("RVX_NATIVE_ALLOW_SOFTWARE_ADAPTER");
         engineConfig.renderRuntime.allowSoftwareAdapter = softwareAdapterAllowed;
+        engineConfig.initialRenderFrameSettings.pipelineRequest.quality =
+            RVX::RenderQualityTier::Low;
         engineConfig.initialRenderFrameSettings.gpuCulling.mode =
             RVX::RenderGPUDrivenMode::ForceDisabled;
         engineConfig.initialRenderFrameSettings.shadows.enabled = false;
@@ -572,7 +612,7 @@ namespace
             engineDiagnostics.requiredSceneFrameSequence;
         RVX::uint64 priorPresentedSequence =
             render->GetDiagnosticsSnapshot().lastPresentedFrameSequence;
-        RVX::uint32 verifiedFrames = 0;
+        VerifiedFrames verifiedFrames;
         for (RVX::uint32 frame = 0; frame < options.frames; ++frame)
         {
             engine.Tick(FixedDeltaSeconds);
@@ -597,10 +637,15 @@ namespace
                 render->GetDiagnosticsSnapshot();
             if (frameDiagnostics.lastPresentedFrameSequence <=
                     priorPresentedSequence ||
-                frameDiagnostics.lastPresentedFrameSequence <
-                    engineDiagnostics.requiredSceneFrameSequence)
+                !verifiedFrames.Record(
+                    frameDiagnostics, engineDiagnostics.requiredSceneFrameSequence))
             {
-                error = "Shipping Render presentation sequence did not advance exactly with the frame proof";
+                error = "Shipping expected a presented Low/Direct frame at sequence " +
+                    std::to_string(engineDiagnostics.requiredSceneFrameSequence) +
+                    ", received sequence " +
+                    std::to_string(frameDiagnostics.lastPresentedFrameSequence) +
+                    ", resolved quality " + RVX::GetRenderQualityTierName(
+                        frameDiagnostics.frameFeatures.executionReceipt.quality);
                 sourceProbe.Reset();
                 model.Reset();
                 static_cast<void>(DrainEngine(engine, "ShippingSmoke"));
@@ -610,7 +655,6 @@ namespace
                 engineDiagnostics.requiredSceneFrameSequence;
             priorPresentedSequence =
                 frameDiagnostics.lastPresentedFrameSequence;
-            ++verifiedFrames;
         }
 
         const RVX::RenderDiagnosticsSnapshot renderDiagnostics =

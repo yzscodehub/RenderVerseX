@@ -31,6 +31,7 @@
 #include "Common/DeterministicShaderProgramProvider.h"
 #include "Common/RenderGraphValidationAccess.h"
 #include "Common/RenderRuntimeTestHarness.h"
+#include "Common/ShippingFrameProof.h"
 #include "Render/Features/RenderFeatureRegistry.h"
 #include "Features/DefaultRenderComposition.h"
 #include "Features/DefaultRenderPassBundle.h"
@@ -5807,6 +5808,76 @@ namespace
         }
     };
 } // namespace
+
+TEST(ShippingFrameProofValidation, RequiresPresentedLowDirectEvidenceForTheExactFrame)
+{
+    RenderDiagnosticsSnapshot snapshot;
+    snapshot.backend = RHIBackendType::DX12;
+    snapshot.lastPresentedFrameSequence = 4;
+    auto& frame = snapshot.frameFeatures;
+    frame.available = true;
+    frame.rendered = true;
+    frame.frameSequence = 4;
+    auto& receipt = frame.executionReceipt;
+    receipt.schemaVersion = 2;
+    receipt.backend = snapshot.backend;
+    receipt.frameIdentity = {4, 1, 1, 1};
+    receipt.viewIdentity = {1, 1, 0, ViewRole::Main};
+    receipt.available = true;
+    receipt.graphComposed = true;
+    receipt.executionSucceeded = true;
+    receipt.presented = true;
+    receipt.succeeded = true;
+    auto& feature = receipt.features.emplace_back();
+    feature.featureId = BuiltinRenderFeatureIds::LegacyForwardMainChain;
+    feature.featureSchemaVersion = 1;
+    feature.selected = true;
+    feature.readiness = {true, true, true, true, true, true, {}};
+    feature.graphPassCount = 1;
+    feature.executedGraphPassCount = 1;
+    feature.graphPassNames = {"OpaquePass"};
+    auto& gpu = frame.gpuDrivenCulling;
+    gpu.policyDecisionAvailable = true;
+    gpu.policyDecision.requestedMode = RenderGPUDrivenMode::ForceDisabled;
+    gpu.policyDecision.reason = GPUDrivenPolicyReason::ForcedDisabled;
+    const auto setQuality = [&](RenderQualityTier quality)
+    {
+        receipt.quality = quality;
+        receipt.profileHash = ComputeRenderPipelineProfileHash(
+            receipt.resolvedRecipe, quality);
+    };
+
+    setQuality(RenderQualityTier::Low);
+    ASSERT_TRUE(HasShippingFrameProof(snapshot, 4));
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 3));
+    receipt.frameIdentity.frameSequence = 3;
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 4));
+    receipt.frameIdentity.frameSequence = 4;
+    receipt.presented = false;
+    receipt.succeeded = false;
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 4));
+    receipt.presented = true;
+    receipt.succeeded = true;
+    setQuality(RenderQualityTier::Medium);
+    ASSERT_TRUE(receipt.IsStructurallyValid());
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 4));
+    receipt.quality = RenderQualityTier::Low;
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 4));
+    setQuality(RenderQualityTier::Low);
+    gpu.policyDecisionAvailable = false;
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 4));
+    gpu.policyDecisionAvailable = true;
+    gpu.policyDecision.requestedMode = RenderGPUDrivenMode::Auto;
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 4));
+    gpu.policyDecision.requestedMode = RenderGPUDrivenMode::ForceDisabled;
+    gpu.opaqueIndirectSubmitted = true;
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 4));
+    gpu.opaqueIndirectSubmitted = false;
+    gpu.opaqueGpuDrivenIndirectBatchCount = 1;
+    EXPECT_FALSE(HasShippingFrameProof(snapshot, 4));
+    gpu.opaqueGpuDrivenIndirectBatchCount = 0;
+    EXPECT_TRUE(HasShippingFrameProof(snapshot, 4));
+}
 
 TEST(RenderPassValidation,
      MirroredAuthoritativeAndLegacyObjectsKeepShadowWindingParity)

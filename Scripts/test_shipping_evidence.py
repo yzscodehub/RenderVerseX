@@ -6,6 +6,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -119,6 +122,42 @@ class ShippingEvidenceTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def test_runner_revision_is_independent_of_configured_revision(self) -> None:
+        # A stale CTest tree can pass the same obsolete commit to the cook,
+        # consumer and checker. Only the runner knows which revision it ran.
+        (self.fixture.root / "CMakeLists.txt").write_text("", encoding="utf-8")
+        command = [
+            sys.executable, "-B", str(Path(__file__).with_name("check_shipping_evidence.py")),
+            "--root", str(self.fixture.root),
+            "--report", str(self.fixture.report_path),
+            "--receipt", str(self.fixture.receipt_path),
+            "--expected-commit", COMMIT,
+        ]
+        for revision, expected in (
+            (None, 0),
+            (COMMIT, 0),
+            ("e" * 40, 1),
+            ("", 2),
+            ("invalid", 2),
+            (COMMIT[:8], 2),
+        ):
+            with self.subTest(revision=revision):
+                env = os.environ.copy()
+                env.pop("RVX_VALIDATION_SOURCE_COMMIT", None)
+                if revision is not None:
+                    env["RVX_VALIDATION_SOURCE_COMMIT"] = revision
+                completed = subprocess.run(
+                    command, env=env, capture_output=True, text=True, timeout=15, check=False
+                )
+                output = completed.stdout + completed.stderr
+                self.assertEqual(completed.returncode, expected, output)
+                if expected == 1:
+                    self.assertIn(COMMIT, output)
+                    self.assertIn(revision, output)
+                    self.assertIn("reconfigure", output.lower())
+                if expected == 2:
+                    self.assertIn("RVX_VALIDATION_SOURCE_COMMIT", output)
+
     def validate(self) -> list[str]:
         return validate_shipping_evidence(
             self.fixture.report_path,
@@ -146,6 +185,11 @@ class ShippingEvidenceTests(unittest.TestCase):
         self.fixture.write_report()
         with self.assertRaisesRegex(GateInputError, "unknown=.*optionalFallback"):
             self.validate()
+
+    def test_rejects_medium_quality(self) -> None:
+        self.fixture.report["quality"] = "Medium"
+        self.fixture.write_report()
+        self.assertTrue(any("report.quality" in item for item in self.validate()))
 
     def test_rejects_wrong_scene_shape_and_unclean_shutdown(self) -> None:
         self.fixture.report["frames"] = 7

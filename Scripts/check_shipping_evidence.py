@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -272,6 +273,7 @@ def validate_shipping_evidence(
     expected_backend: str | None = None,
     expected_commit: str | None = None,
     expected_preset: str | None = None,
+    runner_commit: str | None = None,
 ) -> list[str]:
     receipt, _ = validate_receipt(receipt_path)
     report = _load_json(report_path, "Shipping evidence report")
@@ -388,6 +390,16 @@ def validate_shipping_evidence(
         findings.append(
             f"report commit {commit} does not match gate commit {expected_commit}"
         )
+    # CTest embeds the configured commit in the fixture, consumer and checker.
+    # All three may agree with each other after a checkout changes HEAD.
+    if runner_commit is not None:
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", runner_commit):
+            raise GateInputError("RVX_VALIDATION_SOURCE_COMMIT must be a full Git object ID")
+        if commit.lower() != runner_commit.lower():
+            findings.append(
+                f"Shipping report commit {commit} differs from the runner commit {runner_commit}. "
+                "Reconfigure the Shipping build without -SkipConfigure and rerun the suite."
+            )
     if expected_preset is not None and preset != expected_preset:
         findings.append(
             f"report preset {preset} does not match gate preset {expected_preset}"
@@ -418,6 +430,7 @@ def main() -> int:
         expected_backend=args.expected_backend,
         expected_commit=args.expected_commit,
         expected_preset=args.expected_preset,
+        runner_commit=os.environ.get("RVX_VALIDATION_SOURCE_COMMIT"),
     )
     if findings:
         print("Shipping evidence violations:")

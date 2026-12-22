@@ -85,6 +85,13 @@ counts, every artifact's size and SHA-256, and a deterministic hash of the
 sorted artifact set. The receipt and all cooked output are build evidence and
 must never be committed.
 
+The required-suite runner supplies the current Git commit through
+`RVX_VALIDATION_SOURCE_COMMIT`. The Shipping checker compares it with
+the report independently of the commit embedded in CTest at configuration.
+After changing HEAD, reconfigure the existing Shipping tree before using
+`-SkipConfigure`. For an offline check of archived evidence, omit the runner
+variable and supply the archived revision with `--expected-commit`.
+
 The Windows DX12 target uses the installed D3D12 Memory Allocator when
 available. For a shared package the Shipping test admits the exact target
 filename and requires the corresponding DLL beside the consumer. Static
@@ -103,6 +110,18 @@ empty reason, cooked loading must succeed, a Source-domain request must be
 rejected, and shutdown must be clean. Software adapters are recorded by name
 and are accepted only when `RVX_NATIVE_ALLOW_SOFTWARE_ADAPTER` was explicitly
 enabled by the validation environment.
+
+The consumer explicitly requests Low and disables GPU-driven submission.
+For every accepted ECS frame it matches the required sequence to the presented
+sequence, frame diagnostics and main-view execution receipt. The receipt must
+be structurally valid, successful and presented, with resolved Low quality and
+the matching pipeline profile hash. The same frame must report a
+ForceDisabled policy decision with GPU-driven execution disabled and no
+opaque indirect submission. The consumer writes the v2 values `Low` and
+`Direct` only after all eight frames agree. The fixture loads the cooked
+model without attaching it to the world, so Direct proves the submission
+policy and permits zero opaque draws. The JSON checker validates the summary.
+The consumer checks the per-frame evidence before writing it.
 
 ```text
 python Scripts/check_shipping_evidence.py \
