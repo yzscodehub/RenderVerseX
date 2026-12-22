@@ -17,7 +17,6 @@ product and is not a Runtime correctness dependency.
 Windows Debug from an empty build directory:
 
 ```powershell
-$env:RVX_NATIVE_ALLOW_SOFTWARE_ADAPTER = "1" # Optional local/CI opt-in.
 Scripts\run_build_truth.ps1 `
     -ConfigurePreset win_x64_debug `
     -BuildPreset win_x64_debug `
@@ -28,6 +27,13 @@ Scripts\run_build_truth.ps1 `
     -RequiredNativeBackend DX12 `
     -Fresh
 ```
+
+Build Truth requires hardware by default. An authorized software run must pass
+`-AllowSoftwareAdapter` to `run_build_truth.ps1`. The switch controls both the
+test environment and the recorded permission. An inherited
+`RVX_NATIVE_ALLOW_SOFTWARE_ADAPTER` alone grants no permission to Build Truth.
+Hosted Windows and Linux Debug jobs in CI and nightly pass the switch. Metal
+and dedicated hardware jobs require hardware.
 
 Linux and macOS use the matching four lane presets and build directories. The
 same script runs under PowerShell 7 (`pwsh`) on every CI host. Vulkan is the
@@ -96,6 +102,24 @@ dedicated DX11/OpenGL compatibility smokes, a hash-pinned external real-asset
 library, and the complete TSAN Integration lane. The scheduled repository must
 provide `RVX_EXTERNAL_ASSET_URL` and `RVX_EXTERNAL_ASSET_SHA256` secrets; a
 missing secret, bad hash, or incomplete archive fails the Nightly run.
+
+The Windows Nightly qualification preset excludes only `suite.rtgi-transport`.
+That suite requires native DXR and runs in the Windows hardware job after its
+regular ray-tracing step. The follow-up reuses the same configured Release
+tree and requires exactly one registered transport test. On a DXR machine
+with the hardware preset already configured, run the same check locally
+with a local comparison ref.
+
+```powershell
+./Scripts/run_required_suite.ps1 `
+    -ConfigurePreset win_x64_gfx24_hardware_rt_release `
+    -BuildPreset win_x64_gfx24_hardware_rt_release `
+    -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport `
+    -BuildDir build/win_x64_gfx24_hardware_rt_release `
+    -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport `
+    -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 `
+    -BaseRef master -SkipConfigure
+```
 
 Weekly uses a hermetic `R7Triangle` ModelViewer fixture and runs the
 `suite.weekly-soak` contract for DX12, Vulkan, and Metal. That contract requires

@@ -110,6 +110,8 @@ GFX24_CANDIDATE_LABEL = "suite.gfx24-candidate"
 
 GFX24_RASTER_BUILD_TARGET = "RVXValidationSuiteGfx24RasterCorrectness"
 GFX24_RASTER_LABEL = "suite.gfx24-raster-correctness"
+RTGI_TRANSPORT_PRESET = "win_x64_gfx24_hardware_rt_release_rtgi_transport"
+RTGI_TRANSPORT_LABEL_PATTERN = r"^suite\.rtgi-transport$"
 GFX24_INTERNAL_PRESET_VENDOR = {
     "renderversex.com/validation/1.0": {"visibility": "internal"}
 }
@@ -260,6 +262,44 @@ def _job_blocks(text: str) -> dict[str, str]:
     return blocks
 
 
+def _check_build_truth_adapters(filename: str, jobs: dict[str, str]) -> list[str]:
+    policies = {
+        "ci.yml": {"windows-debug": "DX12", "linux-debug": "Vulkan", "macos-arm64": "Metal"},
+        "nightly.yml": {"windows-qualification": "DX12", "linux-full": "Vulkan", "macos-full": "Metal"},
+    }
+    findings = []
+    for job, backend in policies.get(filename, {}).items():
+        # Inspect only the actual invocation. A job environment or another step
+        # cannot grant permission to Build Truth.
+        block = jobs.get(job, "")
+        runs = re.findall(r"^        run: (?:>-|\|)\n((?:          [^\n]*(?:\n|$))+)", block, re.M)
+        prefix = ["./Scripts/run_build_truth.ps1"]
+        if backend == "Vulkan":
+            prefix = ["xvfb-run", "-a", "pwsh", "-NoProfile", "-File", *prefix]
+        commands = []
+        for run in runs:
+            if backend == "Vulkan":
+                run = run.replace("\\\n", " ").strip().split("\n", 1)[0]
+            command = re.split(r"[#;&|]", run, maxsplit=1)[0].split()
+            if command[:len(prefix)] == prefix:
+                commands.append(command[len(prefix):])
+        args = commands[0] if len(commands) == 1 else []
+        # PowerShell accepts unique prefixes, including -AllowSoft. Require
+        # literal parameter names so an abbreviated switch cannot grant access.
+        parameters = {"-ConfigurePreset", "-BuildPreset", "-LaneTestPresets", "-BuildDir",
+                      "-Configuration", "-BaseRef", "-RequiredNativeBackend", "-Fresh",
+                      "-AllowSoftwareAdapter"}
+        allowed = backend != "Metal"
+        if (
+            ("-RequiredNativeBackend", backend) not in zip(args, args[1:])
+            or any(arg.startswith("-") and arg not in parameters for arg in args)
+            or args.count("-AllowSoftwareAdapter") != int(allowed)
+        ):
+            requirement = "requires" if allowed else "forbids"
+            findings.append(f"{filename} {job} Build Truth {backend} {requirement} -AllowSoftwareAdapter")
+    return findings
+
+
 def _preset_names(data: dict[str, object], category: str) -> set[str]:
     entries = data.get(category)
     if not isinstance(entries, list):
@@ -301,6 +341,7 @@ def validate(root: Path) -> list[str]:
             continue
         workflow_text[filename] = text
         workflow_jobs[filename] = jobs
+        findings.extend(_check_build_truth_adapters(filename, jobs))
         actual_jobs = set(jobs)
         if actual_jobs != required_jobs:
             findings.append(
@@ -615,6 +656,24 @@ def validate(root: Path) -> list[str]:
                 f"{label}: {job_name}"
             )
 
+    rtgi_configure = GFX24_HARDWARE_RT_CONTRACTS["windows-gfx24-hardware"]["configure"]
+    tests_by_name = {p["name"]: p for p in presets["testPresets"]} if test_names else {}
+    nightly_qualification = tests_by_name.get("win_x64_qualification_debug_qualification", {})
+    if nightly_qualification.get("filter") != {
+        "include": {"label": r"^lane\.qualification$"},
+        "exclude": {"label": RTGI_TRANSPORT_LABEL_PATTERN},
+    }:
+        findings.append("Nightly RTGI transport exclusion must preserve every other qualification test")
+    rtgi = tests_by_name.get(RTGI_TRANSPORT_PRESET, {})
+    if (
+        rtgi.get("configurePreset") != rtgi_configure
+        or rtgi.get("configuration") != "Release"
+        or rtgi.get("vendor") != GFX24_INTERNAL_PRESET_VENDOR
+        or rtgi.get("execution") != {"noTestsAction": "error"}
+        or rtgi.get("filter") != {"include": {"label": RTGI_TRANSPORT_LABEL_PATTERN}}
+    ):
+        findings.append("RTGI transport preset must require the exact internal DX12 Release suite")
+
     golden_configure = GFX24_APPROVED_GOLDEN_CONTRACT["configure"]
     golden_test = GFX24_APPROVED_GOLDEN_CONTRACT["test"]
     golden_target = GFX24_APPROVED_GOLDEN_CONTRACT["target"]
@@ -829,6 +888,40 @@ def validate(root: Path) -> list[str]:
 
     for job_name, contract in GFX24_HARDWARE_RT_CONTRACTS.items():
         hardware = ci_jobs.get(job_name, "")
+        if job_name == "windows-gfx24-hardware":
+            # Only this exact follow-up may reuse the freshly configured DXR tree.
+            transport = re.search(
+                r"^      - name: Run fail-closed DX12 RTGI transport\n"
+                r"(?P<body>.*?)(?=^      - |\Z)", hardware, re.MULTILINE | re.DOTALL,
+            )
+            expected = (
+                "shell: pwsh run: >- ./Scripts/run_required_suite.ps1 "
+                f"-ConfigurePreset {rtgi_configure} -BuildPreset {rtgi_configure} "
+                f"-TestPreset {RTGI_TRANSPORT_PRESET} -BuildDir {contract['build_dir']} "
+                "-Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport "
+                "-RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 "
+                "-BaseRef origin/master -SkipConfigure"
+            )
+            dxr = re.search(
+                r"^      - name: Run fail-closed DX12 hardware ray tracing\n"
+                r"(?P<body>.*?)(?=^      - |\Z)", hardware, re.MULTILINE | re.DOTALL,
+            )
+            expected_dxr = (
+                "shell: pwsh run: >- ./Scripts/run_required_suite.ps1 "
+                f"-ConfigurePreset {contract['configure']} -BuildPreset {contract['configure']} "
+                f"-TestPreset {contract['test']} -BuildDir {contract['build_dir']} "
+                f"-Configuration Release -BuildTarget {contract['target']} "
+                f"-RequiredLabel {contract['label']} -ExpectedTestCount {contract['count']} "
+                f"-RequiredEvidence '{contract['evidence'][0]}' -BaseRef origin/master -Fresh"
+            )
+            if (
+                not transport or transport["body"].split() != expected.split()
+                or not dxr or dxr.end() != transport.start()
+                or dxr["body"].split() != expected_dxr.split()
+            ):
+                findings.append("DX12 RTGI transport step must run one required test after fresh DXR validation")
+            else:
+                hardware = hardware[:transport.start()] + hardware[transport.end():]
         for token in (
             f"runs-on: {contract['runner']}",
             "Scripts/run_required_suite.ps1",
@@ -1260,6 +1353,15 @@ def validate(root: Path) -> list[str]:
         if token not in weekly:
             findings.append(f"weekly.yml is missing required soak token {token}")
     qualification = _read(root / "Tests" / "CMake" / "QualificationTests.cmake")
+    rtgi_registration = re.search(
+        r"rvx_add_gtest\(\s*NAME\s+RayTracedDiffuseGIValidationDX12\b([^)]*)\)",
+        re.sub(r"#[^\n]*", "", qualification),
+    )
+    if not rtgi_registration or not all(
+        re.search(pattern, rtgi_registration[1])
+        for pattern in (r"\bLANE\s+qualification\b", r"\bSUITE\s+rtgi-transport(?=\s|$)")
+    ):
+        findings.append("RTGI transport registration must build a dedicated qualification suite")
     test_support = _read(root / "Tests" / "CMake" / "TestSupport.cmake")
     unit = _read(root / "Tests" / "CMake" / "UnitTests.cmake")
     pass_timing = _read(

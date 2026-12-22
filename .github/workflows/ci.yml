@@ -98,7 +98,7 @@ jobs:
           -BuildDir build/win_x64_debug
           -Configuration Debug
           -BaseRef origin/master
-          -RequiredNativeBackend DX12
+          -RequiredNativeBackend DX12 -AllowSoftwareAdapter
           -Fresh
       - name: Run fail-closed fixed SceneLifecycle smoke
         shell: pwsh
@@ -172,7 +172,7 @@ jobs:
             -BuildDir build/linux_x64_debug \
             -Configuration Debug \
             -BaseRef origin/master \
-            -RequiredNativeBackend Vulkan \
+            -RequiredNativeBackend Vulkan -AllowSoftwareAdapter \
             -Fresh
       - name: Run fail-closed fixed SceneLifecycle smoke
         run: >-
@@ -546,6 +546,20 @@ jobs:
           -RequiredEvidence 'Tests/HybridRayTracingValidation/dx12-hybrid-ray-tracing-evidence.json'
           -BaseRef origin/master
           -Fresh
+      - name: Run fail-closed DX12 RTGI transport
+        shell: pwsh
+        run: >-
+          ./Scripts/run_required_suite.ps1
+          -ConfigurePreset win_x64_gfx24_hardware_rt_release
+          -BuildPreset win_x64_gfx24_hardware_rt_release
+          -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport
+          -BuildDir build/win_x64_gfx24_hardware_rt_release
+          -Configuration Release
+          -BuildTarget RVXValidationSuiteRtgiTransport
+          -RequiredLabel suite.rtgi-transport
+          -ExpectedTestCount 1
+          -BaseRef origin/master
+          -SkipConfigure
       - name: Upload DX12 performance and ray-tracing evidence
         if: always()
         uses: actions/upload-artifact@v4

@@ -39,7 +39,7 @@ jobs:
           -BuildDir build/win_x64_debug
           -Configuration Debug
           -BaseRef origin/master
-          -RequiredNativeBackend DX12
+          -RequiredNativeBackend DX12 -AllowSoftwareAdapter
           -Fresh
       - name: Run fail-closed DX11/OpenGL compatibility smoke
         shell: pwsh
@@ -235,7 +235,7 @@ jobs:
             -BuildDir build/linux_x64_debug \
             -Configuration Debug \
             -BaseRef origin/master \
-            -RequiredNativeBackend Vulkan \
+            -RequiredNativeBackend Vulkan -AllowSoftwareAdapter \
             -Fresh
       - name: Run fail-closed OpenGL compatibility smoke
         run: >-

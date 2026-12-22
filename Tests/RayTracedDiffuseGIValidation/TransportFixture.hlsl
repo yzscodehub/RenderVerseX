@@ -17,6 +17,8 @@ cbuffer FixtureConstants : register(b2)
     float4 CompositeScene; // rgb: pre-exposed scene, a: pre-exposure
     float4 CompositeBaseline;
     float4 CompositeReflectance;
+    float4 PointPosition;
+    float4 RadiantIntensity;
 };
 StructuredBuffer<float3> Vertices : register(t3);
 
@@ -30,20 +32,105 @@ struct Payload
     uint valid;
 };
 
-Payload Trace(float3 origin, float3 direction)
+Payload Trace(float3 origin, float3 direction, float maximumDistance = 100.0)
 {
     Payload payload = (Payload)0;
     payload.valid = 1u;
     RayDesc ray;
-    ray.Origin = origin; ray.Direction = direction; ray.TMin = 0.001; ray.TMax = 100.0;
+    ray.Origin = origin; ray.Direction = direction; ray.TMin = 0.001; ray.TMax = maximumDistance;
     TraceRay(Scene, RAY_FLAG_NONE, Options.z, 0, 1, 0, ray, payload);
     return payload;
+}
+
+// A controlled one-bounce point-light reference. Both the receiver ray
+// and the finite shadow segment originate in ray generation (depth one).
+Result TracePointBounce()
+{
+    Result result = (Result)0;
+    if (Options.x == 0u || Options.x > 1024u || !all(isfinite(PointPosition.xyz)) ||
+        !RVX_IsDiffuseGIRadiance(RadiantIntensity.rgb))
+    {
+        result.counters.z = 1;
+        return result;
+    }
+
+    float3 sum = 0;
+    for (uint i = 0; i < Options.x; ++i)
+    {
+        // Stratify radial area, retaining the transport sampler for azimuth.
+        float2 u = RVX_ProgressiveTransportSample(i, Options.y);
+        u.x = (i + 0.5) / Options.x;
+        const float3 direction = RVX_SampleCosineGI(float3(0, 0, 1), u);
+        const Payload first = Trace(float3(0, 0, 0), direction);
+        if (first.valid == 0 || first.hit == 0)
+        {
+            result.counters.z = 1;
+            return result;
+        }
+        ++result.counters.x;
+
+        const float3 delta = PointPosition.xyz - first.position;
+        const float distance2 = dot(delta, delta);
+        if (distance2 <= 1.0e-6 || !isfinite(distance2))
+        {
+            result.counters.z = 1;
+            return result;
+        }
+        const float cosine = saturate(dot(first.normal, delta * rsqrt(distance2)));
+        if (cosine <= 0 || !any(RadiantIntensity.rgb > 0))
+            continue;
+
+        const float3 start = first.position + first.normal * 0.002;
+        const float3 segment = PointPosition.xyz - start;
+        const float distanceToLight = length(segment);
+        if (distanceToLight <= 0.002)
+        {
+            result.counters.z = 1;
+            return result;
+        }
+        const Payload blocker = Trace(start, segment / distanceToLight, distanceToLight - 0.001);
+        ++result.counters.y;
+        if (blocker.valid == 0)
+        {
+            result.counters.z = 1;
+            return result;
+        }
+        if (blocker.hit != 0)
+        {
+            ++result.counters.w;
+            continue;
+        }
+
+        // The point light is sampled explicitly. Its irradiance at the
+        // diffuse hit is I*cos/r^2, multiplied by the Lambert BRDF here.
+        const float3 radiance = first.reflectance * RadiantIntensity.rgb *
+            (cosine / (RVX_DIFFUSE_GI_PI * distance2));
+        float3 sampleValue;
+        if (!RVX_TryDiffuseGIIrradianceSample(radiance, sampleValue))
+        {
+            result.counters.z = 1;
+            return result;
+        }
+        sum += sampleValue;
+        if (!RVX_IsDiffuseGIRadiance(sum))
+        {
+            result.counters.z = 1;
+            return result;
+        }
+    }
+    result.irradiance = float4(sum / Options.x, 1);
+    return result;
 }
 
 [shader("raygeneration")]
 void DiffuseGIRayGen()
 {
     Result result = (Result)0;
+    if ((Options.w & 32u) != 0u)
+    {
+        Output[0] = TracePointBounce();
+        return;
+    }
     if ((Options.w & 16u) != 0u)
     {
         const float4 guide = Options.z == 2u ? 0.0 : float4(24, 1, 8, 1);

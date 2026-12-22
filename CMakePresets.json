@@ -1093,7 +1093,10 @@
       "name": "win_x64_qualification_debug_qualification",
       "inherits": "win_x64_qualification_lane_base",
       "output": { "outputOnFailure": true },
-      "filter": { "include": { "label": "^lane\\.qualification$" } }
+      "filter": {
+        "include": { "label": "^lane\\.qualification$" },
+        "exclude": { "label": "^suite\\.rtgi-transport$" }
+      }
     },
     {
       "name": "win_x64_qualification_debug_gfx07_deferred",
@@ -1381,6 +1384,19 @@
       "execution": { "noTestsAction": "error" },
       "output": { "outputOnFailure": true },
       "filter": { "include": { "label": "^suite\\.gfx24-hardware-rt-dx12$" } }
+    },
+    {
+      "name": "win_x64_gfx24_hardware_rt_release_rtgi_transport",
+      "configurePreset": "win_x64_gfx24_hardware_rt_release",
+      "vendor": {
+        "renderversex.com/validation/1.0": {
+          "visibility": "internal"
+        }
+      },
+      "configuration": "Release",
+      "execution": { "noTestsAction": "error" },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^suite\\.rtgi-transport$" } }
     },
     {
       "name": "linux_x64_gfx24_hardware_rt_release_run",

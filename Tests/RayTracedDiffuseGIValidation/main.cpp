@@ -138,10 +138,40 @@ TEST(RayTracedDiffuseGIValidation, HardwareOneBouncePreservesEnergyAndVisibility
         std::array<float32, 4> compositeScene{10,20,30,2};
         std::array<float32, 4> compositeBaseline{2,3,4,0};
         std::array<float32, 4> compositeReflectance{0.5f,0.25f,0.125f,0};
+        std::array<float32, 4> pointPosition{};
+        std::array<float32, 4> radiantIntensity{};
     };
-    static_assert(sizeof(Constants) == 144);
+    static_assert(sizeof(Constants) == 176);
     struct Result { std::array<float32,4> irradiance{}; std::array<uint32,4> counters{}; };
     static_assert(sizeof(Result) == 32);
+    const auto dispatch = [&](const Constants& constants, Result& result)
+    {
+        RHIBufferDesc cbd; cbd.size = 256; cbd.usage = RHIBufferUsage::Constant; cbd.memoryType = RHIMemoryType::Upload;
+        auto cb = device->CreateBuffer(cbd); ASSERT_TRUE(cb);
+        mapped = cb->Map(); ASSERT_TRUE(mapped); std::memset(mapped,0,256);
+        std::memcpy(mapped,&constants,sizeof(constants)); cb->Unmap();
+        RHIBufferDesc od; od.size = sizeof(Result); od.stride = sizeof(Result);
+        od.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess | RHIBufferUsage::CopySrc;
+        auto output = device->CreateBuffer(od); ASSERT_TRUE(output);
+        RHIBufferDesc rd; rd.size = sizeof(Result); rd.usage = RHIBufferUsage::CopyDst; rd.memoryType = RHIMemoryType::Readback;
+        auto readback = device->CreateBuffer(rd); ASSERT_TRUE(readback);
+        RHIDescriptorSetDesc ds;
+        ds.SetLayout(layout.Get()).BindAccelerationStructure(0,tlas.Get()).BindBuffer(1,output.Get())
+            .BindBuffer(2,cb.Get(),0,256).BindBuffer(3,vertices.Get());
+        auto set = device->CreateDescriptorSet(ds); ASSERT_TRUE(set);
+        auto commands = device->CreateCommandContext(RHICommandQueueType::Graphics); ASSERT_TRUE(commands);
+        commands->Begin();
+        commands->BufferBarrier(output.Get(),RHIResourceState::Common,RHIResourceState::UnorderedAccess);
+        commands->SetPipeline(pipeline.Get()); commands->SetDescriptorSet(0,set.Get());
+        commands->DispatchRays({table.Get(),1,1,1});
+        commands->BufferBarrier(output.Get(),RHIResourceState::UnorderedAccess,RHIResourceState::CopySource);
+        commands->CopyBuffer(output.Get(),readback.Get(),0,0,sizeof(Result)); commands->End();
+        const auto submitted = device->SubmitCommandContext(commands.Get(),fence.Get()); ASSERT_NE(submitted,0u);
+        device->WaitForFence(fence.Get(),submitted); ASSERT_GE(fence->GetCompletedValue(),submitted);
+        mapped = readback->Map(); ASSERT_TRUE(mapped);
+        std::memcpy(&result,mapped,sizeof(result)); readback->Unmap();
+    };
+
     // Exact reference per case: constant illumination makes every cosine
     // sample identical. Geometry still controls whether the source is visible.
     const std::array<const char*, 21> names{
@@ -200,30 +230,8 @@ TEST(RayTracedDiffuseGIValidation, HardwareOneBouncePreservesEnergyAndVisibility
             constants.options[3] = 16;
             constants.options[2] = test - 18;
         }
-        RHIBufferDesc cbd; cbd.size = 256; cbd.usage = RHIBufferUsage::Constant; cbd.memoryType = RHIMemoryType::Upload;
-        auto cb = device->CreateBuffer(cbd); ASSERT_TRUE(cb);
-        mapped = cb->Map(); ASSERT_TRUE(mapped); std::memset(mapped,0,256);
-        std::memcpy(mapped,&constants,sizeof(constants)); cb->Unmap();
-        RHIBufferDesc od; od.size = sizeof(Result); od.stride = sizeof(Result);
-        od.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess | RHIBufferUsage::CopySrc;
-        auto output = device->CreateBuffer(od); ASSERT_TRUE(output);
-        RHIBufferDesc rd; rd.size = sizeof(Result); rd.usage = RHIBufferUsage::CopyDst; rd.memoryType = RHIMemoryType::Readback;
-        auto readback = device->CreateBuffer(rd); ASSERT_TRUE(readback);
-        RHIDescriptorSetDesc ds;
-        ds.SetLayout(layout.Get()).BindAccelerationStructure(0,tlas.Get()).BindBuffer(1,output.Get())
-            .BindBuffer(2,cb.Get(),0,256).BindBuffer(3,vertices.Get());
-        auto set = device->CreateDescriptorSet(ds); ASSERT_TRUE(set);
-        auto commands = device->CreateCommandContext(RHICommandQueueType::Graphics); ASSERT_TRUE(commands);
-        commands->Begin();
-        commands->BufferBarrier(output.Get(),RHIResourceState::Common,RHIResourceState::UnorderedAccess);
-        commands->SetPipeline(pipeline.Get()); commands->SetDescriptorSet(0,set.Get());
-        commands->DispatchRays({table.Get(),1,1,1});
-        commands->BufferBarrier(output.Get(),RHIResourceState::UnorderedAccess,RHIResourceState::CopySource);
-        commands->CopyBuffer(output.Get(),readback.Get(),0,0,sizeof(Result)); commands->End();
-        const auto submitted = device->SubmitCommandContext(commands.Get(),fence.Get()); ASSERT_NE(submitted,0u);
-        device->WaitForFence(fence.Get(),submitted); ASSERT_GE(fence->GetCompletedValue(),submitted);
-        Result result; mapped = readback->Map(); ASSERT_TRUE(mapped);
-        std::memcpy(&result,mapped,sizeof(result)); readback->Unmap();
+        Result result;
+        ASSERT_NO_FATAL_FAILURE(dispatch(constants, result));
         if (test >= 18)
         {
             // The bright sector spans pi/2 azimuth over the entire hemisphere.
@@ -262,6 +270,91 @@ TEST(RayTracedDiffuseGIValidation, HardwareOneBouncePreservesEnergyAndVisibility
                 EXPECT_NEAR(result.irradiance[c], expected, std::max(2.0e-5, expected*2.0e-5));
             }
         }
+    }
+
+    // A receiver at the origin looks along +Z at a diffuse plane at Z=1.
+    // The point light is on the Z axis. Only the bounced contribution is
+    // returned. The second instance at Z=-1 may shadow the light segment.
+    struct PointCase
+    {
+        const char* name;
+        float lightZ;
+        float power = 1.0f;
+        bool blocker = false;
+        bool cutout = false;
+        bool black = false;
+    };
+    constexpr PointCase cases[] = {
+        {"unit separation", 0.0f},
+        {"moving light farther away", -2.0f},
+        {"opaque blocker", -2.0f, 1.0f, true},
+        {"alpha cutout restores light", -2.0f, 1.0f, true, true},
+        {"blocker behind the light", -0.5f, 1.0f, true},
+        {"light behind bounce surface", 1.5f},
+        {"light switched off", -0.5f, 0.0f},
+        {"black bounce surface", -0.5f, 1.0f, false, false, true},
+        {"doubled source power", -0.5f, 2.0f},
+    };
+    for (const auto& sample : cases)
+    {
+        SCOPED_TRACE(sample.name);
+        constexpr uint32 sampleCount = 1024;
+        Constants constants;
+        constants.environment = {};
+        constants.pointPosition = {0, 0, sample.lightZ, 0};
+        constants.radiantIntensity = {3 * sample.power, 2 * sample.power, sample.power, 0};
+        constants.options = {sampleCount, 17, sample.blocker ? 3u : 1u,
+                             32u | (sample.cutout ? 1u : 0u)};
+        if (sample.cutout)
+            constants.reflectance[1][3] = 0;
+        if (sample.black)
+            constants.reflectance[0] = {0, 0, 0, 1};
+        Result result;
+        ASSERT_NO_FATAL_FAILURE(dispatch(constants, result));
+
+        const double height = 1.0 - sample.lightZ;
+        const bool traceShadow = height > 0.0 && sample.power > 0.0f;
+        const bool occluded = sample.blocker && sample.lightZ < -1.0f && !sample.cutout;
+        EXPECT_EQ(sampleCount, result.counters[0]);
+        EXPECT_EQ(traceShadow ? sampleCount : 0u, result.counters[1]);
+        EXPECT_EQ(0u, result.counters[2]);
+        EXPECT_EQ(occluded ? sampleCount : 0u, result.counters[3]);
+        EXPECT_FLOAT_EQ(1.0f, result.irradiance[3]);
+
+        // Independent quadrature in receiver cosine u. At the bounce point
+        // radius^2 = 1/u^2 - 1, so irradiance from the point source is I*h/d^3.
+        // The bounce BRDF divides by pi and azimuth integration contributes 2*pi.
+        double transfer = 0.0;
+        if (traceShadow && !occluded)
+        {
+            constexpr int steps = 16384;
+            for (int i = 0; i < steps; ++i)
+            {
+                const double u = (i + 0.5) / steps;
+                const double distanceSquared = 1.0 / (u * u) - 1.0 + height * height;
+                transfer += u / (distanceSquared * std::sqrt(distanceSquared));
+            }
+            transfer *= 2.0 * height / steps;
+            if (height == 1.0)
+                EXPECT_NEAR(transfer, 0.4, 1.0e-8);
+        }
+        for (size_t channel = 0; channel < 3; ++channel)
+        {
+            const double expected = transfer * constants.reflectance[0][channel] *
+                                    constants.radiantIntensity[channel];
+            EXPECT_NEAR(expected, result.irradiance[channel], std::max(2.0e-6, expected * 0.001));
+        }
+    }
+    {
+        // Finite samples can overflow their accumulated transport estimate.
+        Constants extreme;
+        extreme.options = {1024, 17, 1, 32};
+        extreme.radiantIntensity = {std::numeric_limits<float32>::max() / 2, 1, 1, 0};
+        Result rejected;
+        ASSERT_NO_FATAL_FAILURE(dispatch(extreme, rejected));
+        EXPECT_EQ(1u, rejected.counters[2]);
+        for (float value : rejected.irradiance)
+            EXPECT_FLOAT_EQ(value, 0);
     }
     EXPECT_EQ(device->QueryRuntimeStatus(),RHIDeviceRuntimeStatus::Ready);
     const auto diagnostics = device->GetNativeValidationDiagnostics();

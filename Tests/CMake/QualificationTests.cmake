@@ -10,7 +10,8 @@ if(WIN32 AND RVX_ENABLE_DX12 AND TARGET RVX_ShaderCompiler)
         LIBS RVX::Core RVX::RHI_BackendFactory RVX::ShaderCompiler ${RVX_ALL_BACKENDS}
         INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
         DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-        TAGS backend.dx12 trait.gpu subsystem.render suite.rtgi-transport
+        TAGS backend.dx12 trait.gpu subsystem.render
+        SUITE rtgi-transport
         TIMEOUT 60
     )
 endif()

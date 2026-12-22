@@ -208,6 +208,76 @@ class CIWorkflowPolicyTests(unittest.TestCase):
         findings = validate(self.root)
         self.assertTrue(any("--lifetime-min-duration-ms 300000" in item for item in findings))
 
+    def test_rtgi_transport_selects_only_the_hardware_suite(self) -> None:
+        path = self.root / "CMakePresets.json"
+        presets = {p["name"]: p for p in json.loads(path.read_text(encoding="utf-8"))["testPresets"]}
+        self.assertEqual(presets["win_x64_qualification_debug_qualification"]["filter"], {
+            "include": {"label": r"^lane\.qualification$"},
+            "exclude": {"label": r"^suite\.rtgi-transport$"},
+        })
+        name = "win_x64_gfx24_hardware_rt_release_rtgi_transport"
+        self.assertIn(name, presets)
+        self.assertEqual(presets[name]["filter"], {"include": {"label": r"^suite\.rtgi-transport$"}})
+        self.assertEqual(presets[name]["execution"]["noTestsAction"], "error")
+
+    def test_rtgi_transport_rejects_missing_or_overbroad_nightly_exclusion(self) -> None:
+        path = self.root / "CMakePresets.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        preset = next(p for p in data["testPresets"]
+                      if p["name"] == "win_x64_qualification_debug_qualification")
+        for exclusion in (None, r"^suite\..*$"):
+            with self.subTest(exclusion=exclusion):
+                preset["filter"].pop("exclude", None)
+                if exclusion:
+                    preset["filter"]["exclude"] = {"label": exclusion}
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assertTrue(any("RTGI transport exclusion" in item for item in validate(self.root)))
+
+    def test_rtgi_transport_requires_hardware_step_and_exact_count(self) -> None:
+        self.replace_windows_gfx24_hardware(
+            "-RequiredLabel suite.rtgi-transport\n          -ExpectedTestCount 1",
+            "-RequiredLabel suite.rtgi-transport\n          -ExpectedTestCount 0",
+        )
+        self.assertTrue(any("RTGI transport step" in item for item in validate(self.root)))
+
+    def test_rtgi_transport_rejects_empty_success(self) -> None:
+        path = self.root / "CMakePresets.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        preset = next(p for p in data["testPresets"]
+                      if p["name"] == "win_x64_gfx24_hardware_rt_release_rtgi_transport")
+        preset["execution"]["noTestsAction"] = "ignore"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertTrue(any("RTGI transport preset" in item for item in validate(self.root)))
+
+    def test_rtgi_transport_cannot_reuse_a_skipped_dxr_configuration(self) -> None:
+        self.replace_windows_gfx24_hardware(
+            "-Fresh\n      - name: Run fail-closed DX12 RTGI transport",
+            "-SkipConfigure\n      - name: Run fail-closed DX12 RTGI transport",
+        )
+        self.assertTrue(any("RTGI transport step" in item for item in validate(self.root)))
+
+    def test_rtgi_transport_cannot_reuse_a_conditionally_configured_tree(self) -> None:
+        self.replace_windows_gfx24_hardware(
+            "- name: Run fail-closed DX12 hardware ray tracing\n",
+            "- name: Run fail-closed DX12 hardware ray tracing\n        if: false\n",
+        )
+        self.assertTrue(any("RTGI transport step" in item for item in validate(self.root)))
+
+    def test_rtgi_transport_requires_an_active_suite_registration(self) -> None:
+        self.replace("Tests/CMake/QualificationTests.cmake", "SUITE rtgi-transport", "# SUITE rtgi-transport")
+        self.assertTrue(any("RTGI transport registration" in item for item in validate(self.root)))
+
+    def test_rtgi_transport_cannot_reuse_a_misconfigured_dxr_tree(self) -> None:
+        self.replace_windows_gfx24_hardware(
+            "-ConfigurePreset win_x64_gfx24_hardware_rt_release",
+            "-ConfigurePreset win_x64_release",
+        )
+        self.assertTrue(any("RTGI transport step" in item for item in validate(self.root)))
+
+    def test_rtgi_transport_requires_a_buildable_suite(self) -> None:
+        self.replace("Tests/CMake/QualificationTests.cmake", "SUITE rtgi-transport", "")
+        self.assertTrue(any("RTGI transport registration" in item for item in validate(self.root)))
+
     def test_gfx15_step_requires_exact_target_label_and_count(self) -> None:
         self.replace(
             ".github/workflows/nightly.yml",
@@ -706,6 +776,55 @@ class CIWorkflowPolicyTests(unittest.TestCase):
             "hardware ray-tracing configure/test presets must remain internal"
             in item for item in findings
         ))
+
+    def test_hosted_build_truth_requires_explicit_software_adapter_permission(self) -> None:
+        for workflow in ("ci", "nightly"):
+            path = self.root / ".github" / "workflows" / f"{workflow}.yml"
+            original = path.read_text(encoding="utf-8")
+            for backend in ("DX12", "Vulkan"):
+                with self.subTest(workflow=workflow, backend=backend):
+                    argument = f"-RequiredNativeBackend {backend}"
+                    missing = original.replace(f"{argument} -AllowSoftwareAdapter", argument, 1)
+                    path.write_text(missing, encoding="utf-8")
+                    self.assertTrue(any(
+                        backend in item and "-AllowSoftwareAdapter" in item
+                        for item in validate(self.root)
+                    ))
+                    self.assertNotEqual(original, missing)
+            path.write_text(original, encoding="utf-8")
+
+    def test_metal_build_truth_must_remain_hardware_only(self) -> None:
+        for workflow in ("ci", "nightly"):
+            with self.subTest(workflow=workflow):
+                self.replace(
+                    f".github/workflows/{workflow}.yml",
+                    "-RequiredNativeBackend Metal",
+                    "-RequiredNativeBackend Metal -AllowSoftwareAdapter",
+                )
+                self.assertTrue(any(
+                    workflow + ".yml" in item and "Metal" in item and "-AllowSoftwareAdapter" in item
+                    for item in validate(self.root)
+                ))
+
+    def test_metal_build_truth_rejects_abbreviated_software_opt_in(self) -> None:
+        for workflow in ("ci", "nightly"):
+            with self.subTest(workflow=workflow):
+                self.replace(f".github/workflows/{workflow}.yml",
+                             "-RequiredNativeBackend Metal",
+                             "-RequiredNativeBackend Metal -AllowSoft")
+                self.assertTrue(any("Metal" in item and "-AllowSoftwareAdapter" in item
+                                    for item in validate(self.root)))
+
+    def test_gfx24_hardware_jobs_reject_software_adapter_switch(self) -> None:
+        for backend in ("dx12", "vulkan"):
+            with self.subTest(backend=backend):
+                argument = f"-RequiredLabel suite.gfx24-hardware-rt-{backend}"
+                self.replace(".github/workflows/ci.yml", argument, argument + " -AllowSoftwareAdapter")
+                self.assertTrue(any(
+                    ("windows-gfx24-hardware" if backend == "dx12" else "linux-gfx24-vulkan-rt") in item
+                    and "must not permit software" in item and "-AllowSoftwareAdapter" in item
+                    for item in validate(self.root)
+                ))
 
     def test_gfx24_hardware_jobs_cannot_allow_software_adapter(self) -> None:
         self.replace(
