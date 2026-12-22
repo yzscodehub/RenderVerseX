@@ -532,6 +532,51 @@ namespace
         EXPECT_FALSE(IsValidRenderFrameSettings(settings));
     }
 
+    TEST(RenderContractsValidation, PointBounceRequiresRawDiffuseAndValidReceiverGeometry)
+    {
+        RenderFrameSettings settings;
+        auto& rt = settings.rayTracing;
+        EXPECT_FALSE(rt.pointBounceProbe.has_value());
+        EXPECT_FALSE(RenderDiffuseGIStats{}.pointBounce.has_value());
+        const RenderPointBounceProbe probe{
+            .center = Vec3(1.05f, 2.879f, -3.03f),
+            .halfExtent = Vec3(0.06f, 0.003f, 0.06f),
+            .normal = Vec3(0.0f, -1.0f, 0.0f)};
+        rt.pointBounceProbe = probe;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        settings.postProcess.enabled = true;
+        settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        settings.postProcess.enableVelocityOutput = true;
+        rt.enabled = rt.enableDiffuseGI = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::RawDiffuse;
+        ASSERT_TRUE(IsValidRenderFrameSettings(settings));
+        for (bool* incompatible : {&rt.enableLitReflections, &rt.enableReflections,
+                                   &rt.enableShadows, &settings.postProcess.enableSSR})
+        {
+            *incompatible = true;
+            EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+            *incompatible = false;
+        }
+        rt.pointBounceProbe->halfExtent.x = 0.0f;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.pointBounceProbe->halfExtent.x = -1.0f;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.pointBounceProbe->halfExtent.x = std::numeric_limits<float32>::infinity();
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.pointBounceProbe = probe;
+        rt.pointBounceProbe->normal.y = -1.1f;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.pointBounceProbe->normal.y = std::numeric_limits<float32>::quiet_NaN();
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.pointBounceProbe = probe;
+        rt.pointBounceProbe->center.x = std::numeric_limits<float32>::quiet_NaN();
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.pointBounceProbe.reset();
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+    }
+
     TEST(RenderContractsValidation, DiffuseGIRequiresDeferredTemporalInputsAndExplicitBudgetSupport)
     {
         RenderFrameSettings settings;

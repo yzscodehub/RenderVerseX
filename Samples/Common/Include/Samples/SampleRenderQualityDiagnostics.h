@@ -14,6 +14,7 @@
 
 namespace RVX
 {
+    struct SampleRoomPointBounce;
     struct SampleRenderDiagnostics;
     struct RenderExecutionReceipt;
     /** Normal presented graph execution, independent of the pixel-route qualification probe. */
@@ -49,6 +50,9 @@ namespace RVX
     };
     [[nodiscard]] SampleDiffuseGIEvidence ProjectSampleDiffuseGIEvidence(
         const SampleRenderDiagnostics& diagnostics) noexcept;
+    [[nodiscard]] bool HasSamplePointBounceCaptureEvidence(
+        const SampleRenderDiagnostics& diagnostics, const SampleRoomPointBounce& request,
+        uint64 targetFrame) noexcept;
     [[nodiscard]] bool HasSampleRoomGISsrWarmupEvidence(
         const SampleRenderDiagnostics& diagnostics) noexcept;
     [[nodiscard]] bool HasSampleRoomGISsrCaptureEvidence(

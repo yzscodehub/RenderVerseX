@@ -274,6 +274,7 @@ namespace RVX
         bool deterministicCameraOrbit = false;
         bool roomGISsr = false;
         bool roomGlobalIBL = false;
+        std::optional<SampleRoomPointBounce> roomPointBounce;
     };
 
     /**

@@ -354,6 +354,21 @@ namespace RVX
         {
             return false;
         }
+        const auto& ray = settings.rayTracing;
+        if (ray.pointBounceProbe)
+        {
+            const auto& probe = *ray.pointBounceProbe;
+            if (!ray.enabled || !ray.enableDiffuseGI || ray.enableLitReflections ||
+                ray.enableShadows || ray.enableReflections || settings.postProcess.enableSSR ||
+                ray.diffuseGIDiagnosticView != RenderDiffuseGIDiagnosticView::RawDiffuse ||
+                !IsFiniteRenderValue(probe.center) || !IsFiniteRenderValue(probe.halfExtent) ||
+                !IsFiniteRenderValue(probe.normal) || probe.halfExtent.x <= 0.0f ||
+                probe.halfExtent.y <= 0.0f || probe.halfExtent.z <= 0.0f ||
+                std::abs(glm::dot(probe.normal, probe.normal) - 1.0f) > 1.0e-4f)
+            {
+                return false;
+            }
+        }
         if (settings.rayTracing.enabled)
         {
             if (settings.rayTracing.enableLitReflections &&

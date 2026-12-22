@@ -1,6 +1,8 @@
 #include "Render/RayTracing/DiffuseGI.h"
 #include "Core/Log.h"
 
+#include "RayTracing/DiffuseGICompletion.h"
+#include "RayTracing/PointBounceDiagnostics.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Lighting/LightingFramePlan.h"
 #include "Render/PipelineCache.h"
@@ -11,6 +13,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 
 namespace RVX
@@ -24,6 +28,13 @@ namespace RVX
         bool presented = false;
         bool abandoned = false;
         bool litReflections = false;
+        PointBounce::Light pointLight{};
+        std::array<uint32, 4> extentSamplesSeed{};
+
+        [[nodiscard]] uint64 CounterBytes() const noexcept
+        {
+            return pointLight.lightId != 0 ? sizeof(PointBounce::Counters) : PointBounce::RVX_GI_BASE_BYTES;
+        }
         IRHIDevice* device = nullptr;
         RHIPipelineRef pipeline;
         RHIShaderTableRef table;
@@ -59,8 +70,10 @@ namespace RVX
             Vec4 cameraAndDistance{};
             std::array<uint32,4> extentSamplesSeed{};
             Vec4 environmentAndBias{};
+            PointBounce::Constants pointBounce{};
         };
-        static_assert(sizeof(GIConstants) == 112);
+        static_assert(offsetof(GIConstants, pointBounce) == 112);
+        static_assert(sizeof(GIConstants) == 224);
 
         RHIBufferRef Upload(IRHIDevice& device, const void* source, uint64 size,
             uint32 stride, RHIBufferUsage usage, const char* name)
@@ -117,7 +130,7 @@ namespace RVX
             !lighting.baseIndirectDiffuse.IsValid() || !lighting.diffuseResponse.IsValid() ||
             !lighting.worldNormal.IsValid() || !lighting.exposureState.IsValid())
             return fail("Required GI scene, diffuse surface, exposure or environment input is unavailable");
-        if (m_failed)
+        if (m_completed.invalidSamples != 0)
         {
             error="GI GPU transport failed: frame="+std::to_string(m_completed.frameSequence)+
                 ", rays="+std::to_string(m_completed.rays)+", invalid="+std::to_string(m_completed.invalidSamples);
@@ -139,6 +152,15 @@ namespace RVX
         auto frame=MakeRef<DiffuseGIFrame>();
         frame->device=m_device;
         frame->sequence=context.identity.frameSequence;
+        if (context.pointBounceProbe)
+        {
+            frame->pointLight = PointBounce::SelectLight(context);
+            if (m_device->GetBackendType() != RHIBackendType::DX12 || frame->pointLight.lightId == 0 ||
+                context.lightingPlan->GetIdentityHash() != context.lightingResources->lightingPlanIdentity)
+            {
+                return fail("Raw point bounce requires a matching DX12 plan with one unshadowed point");
+            }
+        }
         frame->width=context.view.viewportWidth; frame->height=context.view.viewportHeight;
         frame->pipeline=RHIPipelineRef(m_rtPipelines->GetDiffuseGIPipeline());
         frame->table=RHIShaderTableRef(m_rtPipelines->GetDiffuseGIShaderTable());
@@ -165,18 +187,33 @@ namespace RVX
         constants.cameraAndDistance=Vec4(context.view.cameraPosition,1000.0f);
         if(frame->width==0 || frame->height==0 || context.diffuseGISamplesPerPixel==0 ||
             context.diffuseGISamplesPerPixel>16 ||
-            uint64(frame->width)*frame->height*context.diffuseGISamplesPerPixel*64u>0xffffffffull)
+            uint64(frame->width)*frame->height > 0xffffffffu / (context.diffuseGISamplesPerPixel * 64u))
             return fail("GI extent/sample count exceeds the bounded diagnostic contract");
         constants.extentSamplesSeed={frame->width,frame->height,context.diffuseGISamplesPerPixel,
             static_cast<uint32>(context.effectTime.simulationTick) ^ (context.effectTime.deterministicSeed*0x9e3779b9u)};
+        if (context.pointBounceProbe)
+        {
+            // For a world-space point p, clip.x > clip.w is exactly
+            // dot(rightPlane, float4(p,1)) > 0 for this jittered DX12 view.
+            const Mat4 rows = glm::transpose(context.view.jitteredViewProjectionMatrix);
+            const Vec4 plane = rows[0] - rows[3];
+            const float32 length = glm::length(Vec3(plane));
+            if (!(length > 0.0f) || !std::isfinite(length) || !std::isfinite(plane.w))
+                return fail("Point bounce requires a finite camera right plane");
+            frame->extentSamplesSeed = constants.extentSamplesSeed;
+            constants.pointBounce = PointBounce::MakeConstants(
+                frame->pointLight, frame->sequence, *context.pointBounceProbe, plane / length);
+        }
         frame->litReflections=context.litReflections;
         constants.environmentAndBias=Vec4(context.view.textureIBLIntensity,0.002f,0.001f,context.litReflections?1.0f:0.0f);
         std::memcpy(constantsBytes.data(),&constants,sizeof(constants));
         frame->constants=Upload(*m_device,constantsBytes.data(),256,0,RHIBufferUsage::Constant,"GIConstants");
-        std::array<uint32,12> zero{};
-        frame->zero=Upload(*m_device,zero.data(),48,0,RHIBufferUsage::CopySrc,"GICounterZero");
+        constexpr PointBounce::Counters zero{};
+        frame->zero = Upload(*m_device, zero.data(), frame->CounterBytes(), 0,
+                             RHIBufferUsage::CopySrc, "GICounterZero");
         RHIBufferDesc counters;
-        counters.size=48; counters.usage=RHIBufferUsage::UnorderedAccess|RHIBufferUsage::CopyDst|RHIBufferUsage::CopySrc;
+        counters.size = frame->CounterBytes();
+        counters.usage = RHIBufferUsage::UnorderedAccess | RHIBufferUsage::CopyDst | RHIBufferUsage::CopySrc;
         counters.debugName="GICounters";
         frame->counters=m_device->CreateBuffer(counters);
         counters.memoryType=RHIMemoryType::Readback; counters.usage=RHIBufferUsage::CopyDst;
@@ -252,7 +289,10 @@ namespace RVX
             [frame](RenderGraphBuilder& b,PassData& d)
             { d.frame=frame; b.Read(frame->zeroHandle,RHIResourceState::CopySource); b.Write(frame->counterHandle,RHIResourceState::CopyDest); },
             [](const PassData& d,RenderGraphPassContext& c)
-            { c.Commands().CopyBuffer(d.frame->zero.Get(),d.frame->counters.Get(),0,0,48); })) return fail("GI counter clear could not be registered");
+            {
+                c.Commands().CopyBuffer(d.frame->zero.Get(), d.frame->counters.Get(),
+                                        0, 0, d.frame->CounterBytes());
+            })) return fail("GI counter clear could not be registered");
         if(!graph.AddPass<PassData>("RayTracedDiffuseGI",RenderGraphPassType::RayTracing,
             [frame](RenderGraphBuilder& b,PassData& d)
             {
@@ -492,7 +532,11 @@ namespace RVX
             [frame=resources.frame](RenderGraphBuilder& b,ReadbackData& d)
             { d.frame=frame; b.Read(frame->counterHandle,RHIResourceState::CopySource); b.Write(frame->readbackHandle,RHIResourceState::CopyDest); },
             [](const ReadbackData& d,RenderGraphPassContext& c)
-            { c.Commands().CopyBuffer(d.frame->counters.Get(),d.frame->readback.Get(),0,0,48); d.frame->readbackRecorded=true; });
+            {
+                c.Commands().CopyBuffer(d.frame->counters.Get(), d.frame->readback.Get(),
+                                        0, 0, d.frame->CounterBytes());
+                d.frame->readbackRecorded = true;
+            });
     }
 
     bool DiffuseGI::NotifySubmission(uint64 sequence,const GPUCompletionToken& completion)
@@ -526,25 +570,52 @@ namespace RVX
         {
             if(frame->completion.count==0) return false;
             const auto status=m_submissions->Query(frame->completion);
-            if(status==GPUCompletionStatus::Lost) {m_failed=true;return true;}
+            if (status == GPUCompletionStatus::Lost)
+            {
+                DiffuseGICompletion::Lost(m_completed, frame->sequence);
+                return true;
+            }
             if(status!=GPUCompletionStatus::Completed) return false;
             if(frame->abandoned) return true;
             if(!frame->presented) return false;
-            std::array<uint32,12> counts{};
-            const auto* bytes=frame->readback->Map();
-            if(bytes) { std::memcpy(counts.data(),bytes,48); frame->readback->Unmap(); }
-            else counts[1]=1;
-            m_failed=m_failed || counts[1]!=0;
+            PointBounce::Counters counts{};
+            const auto* bytes = frame->readback->Map();
+            if (bytes)
+            {
+                std::memcpy(counts.data(), bytes, static_cast<size_t>(frame->CounterBytes()));
+                frame->readback->Unmap();
+            }
+            else
+            {
+                counts[1] = 1;
+            }
+            std::optional<RenderPointBounceStats> pointBounce;
+            if (frame->pointLight.lightId != 0 && counts[1] == 0)
+            {
+                pointBounce = PointBounce::Decode(
+                    counts, frame->sequence, frame->pointLight, frame->extentSamplesSeed);
+                if (!pointBounce)
+                {
+                    counts[1] = 1;
+                    counts[4] |= 0x20000u;
+                    RVX_RENDER_ERROR("GI point bounce readback mismatch: frame={}, tag={}, expected={}, ROI={}, rays={}",
+                                     frame->sequence, counts[12], frame->pointLight.ShaderTag(), counts[16], counts[18]);
+                }
+            }
             float invalidValue=0; std::memcpy(&invalidValue,&counts[7],sizeof(invalidValue));
             if(!m_completed.completed || frame->sequence%64==0)
                 RVX_RENDER_INFO("GI receiver normals: frame={}, receivers={}, backfacing={}",frame->sequence,counts[8],counts[9]);
             if(counts[1]!=0) RVX_RENDER_ERROR("GI GPU validation: frame={}, rays={}, invalid={}, hits={}, transmission={}, categoryMask={}, firstPixel={}, instance={}, value={:.9g}",
                 frame->sequence,counts[0],counts[1],counts[2],counts[3],counts[4],counts[5],counts[6],invalidValue);
-            m_completed={frame->sequence,counts[0],counts[1],counts[2],counts[3],true,counts[4],counts[5]};
-            m_completed.reflectedRays=counts[10];
+            RenderDiffuseGIStats result{
+                frame->sequence, counts[0], counts[1], counts[2], counts[3], true, counts[4], counts[5]};
+            result.reflectedRays = counts[10];
+            if (pointBounce && pointBounce->receiverPixels)
+                result.pointBounce = pointBounce;
+            DiffuseGICompletion::Accept(m_completed, result);
             return true;
         });
     }
     void DiffuseGI::Shutdown()
-    { m_pending.clear(); m_completed={}; m_failed=false; m_device=nullptr; m_rtPipelines=nullptr; m_submissions=nullptr; }
+    { m_pending.clear(); m_completed={}; m_device=nullptr; m_rtPipelines=nullptr; m_submissions=nullptr; }
 }

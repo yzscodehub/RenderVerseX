@@ -113,7 +113,11 @@ bool LightingFrameOwner::PrepareLighting(
     request.lightCandidates.reserve(input.scene.GetLightCount());
     for (const RenderLight& light : input.scene.GetLights())
     {
-        if (!(light.intensity > 0.0f) ||
+        // Replaying the dark control must preserve the same point selection,
+        // IDs and lamp segments. Keep the normal lighting policy unchanged.
+        const bool darkControl = settings.rayTracing.pointBounceProbe &&
+            light.type == RenderLight::Type::Point && light.intensity == 0.0f;
+        if ((!(light.intensity > 0.0f) && !darkControl) ||
             !IsRenderLayerVisible(light.layerMask, input.view.cullingMask))
         {
             continue;

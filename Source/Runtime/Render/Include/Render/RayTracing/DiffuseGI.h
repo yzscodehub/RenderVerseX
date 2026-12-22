@@ -51,6 +51,5 @@ namespace RVX
         RenderSubmissionTracker* m_submissions = nullptr;
         std::vector<Ref<DiffuseGIFrame>> m_pending;
         RenderDiffuseGIStats m_completed{};
-        bool m_failed = false;
     };
 }

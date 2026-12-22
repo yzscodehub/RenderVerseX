@@ -4,6 +4,10 @@
 #include "../Include/Exposure.hlsli"
 #include "../Include/NormalMapEncoding.hlsli"
 
+#ifndef RVX_GI_POINT_BOUNCE_REFERENCE
+#define RVX_GI_POINT_BOUNCE_REFERENCE 0
+#endif
+
 RaytracingAccelerationStructure GIScene : register(t0);
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> GIOutput : register(u1);
@@ -17,6 +21,15 @@ cbuffer GIConstants : register(b6)
     float4 GICameraAndDistance;
     uint4 GIExtentSamplesSeed;
     float4 GIEnvironmentAndBias; // intensity, normal bias, ray min T, depth clear
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+    uint4 GIPointHeader; // magic, frame sequence low/high, fixed-point scale
+    float4 GIPointPositionRange;
+    float4 GIPointColorCandela;
+    float4 GIPointReceiverCenter;
+    float4 GIPointReceiverHalfExtent;
+    float4 GIPointReceiverNormalCos;
+    float4 GIPointRightPlane;
+#endif
 };
 StructuredBuffer<RVXExposureState> GIExposure : register(t7);
 StructuredBuffer<RayTracingInstanceMaterialMetadata> GIMaterials : register(t8);
@@ -325,7 +338,17 @@ float3 GISampleDiffuse(float3 normal, float4 guide, float2 u, out float weight)
 }
 #endif
 
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+#if RVX_GI_ENVIRONMENT_MIS
+#error Point bounce reference requires cosine sampling without environment MIS
+#endif
+#include "DiffuseGIPoint.hlsli"
+#endif
+
 float3 GITraceIncident(float3 position, float3 direction, uint sequenceIndex, uint seed,
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+    bool reusePointRay, inout GIPointSamples pointSamples,
+#endif
     inout bool valid, inout uint rayCount, inout uint hitCount, inout uint transmissionCount)
 {
     float3 radiance=0, throughput=1;
@@ -354,6 +377,18 @@ float3 GITraceIncident(float3 position, float3 direction, uint sequenceIndex, ui
             ++transmissionCount;
             continue;
         }
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+        // A transmission followed by a diffuse surface is not a first hit.
+        // Test visibility before the zero-throughput termination below.
+        if (reusePointRay && segment == 0u && hit.hit == GI_DIFFUSE)
+        {
+            ++pointSamples.diffuseFirstHits;
+            const float3 contribution = GIVisiblePointRadiance(
+                hit.position, hit.normal, hit.transport, pointSamples, valid);
+            if (!valid) break;
+            pointSamples.incoming += contribution;
+        }
+#endif
         if(diffuseBounces>=2u) { terminated=true; break; }
         throughput*=hit.transport;
         if(all(throughput==0)) { terminated=true; break; }
@@ -381,6 +416,29 @@ void DiffuseGIRayGen()
     uint2 pixel=DispatchRaysIndex().xy;
     if (any(pixel>=GIExtentSamplesSeed.xy)) return;
     GIOutput[pixel]=0;
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+    GIPointSamples pointSamples = (GIPointSamples)0;
+    const bool pointEnabled = GIPointHeader.x == GI_POINT_MAGIC;
+    if (pointEnabled)
+    {
+        if (all(pixel == 0)) GIWritePointHeader();
+        if (GIEnvironmentAndBias.w != 0 || GIPointHeader.w != GI_POINT_SCALE ||
+            !all(isfinite(GIPointPositionRange)) || GIPointPositionRange.w <= 1.0e-4 ||
+            !all(isfinite(GIPointColorCandela)) || any(GIPointColorCandela < 0) ||
+            !all(isfinite(GIPointReceiverCenter.xyz)) || !all(isfinite(GIPointReceiverHalfExtent.xyz)) ||
+            any(GIPointReceiverHalfExtent.xyz <= 0) || !all(isfinite(GIPointReceiverNormalCos)) ||
+            !all(isfinite(GIPointRightPlane)))
+        {
+            if (all(pixel == 0))
+            {
+                GIInvalid(GI_POINT_INVALID);
+                GIDiagnostics.InterlockedAdd(4, 1u);
+            }
+            GIOutput[pixel] = float4(0, 0, 0, -1);
+            return;
+        }
+    }
+#endif
     if (GIReceiverResponse.Load(int3(pixel,0)).a<0.5) return;
     float depth=GIDepth.Load(int3(pixel,0));
     float2 oct=GINormal.Load(int3(pixel,0)).xy*2-1;
@@ -398,6 +456,14 @@ void DiffuseGIRayGen()
 #endif
     float3 sum=0;
     uint rayCount=0,hitCount=0,transmissionCount=0;
+#if RVX_GI_POINT_BOUNCE_REFERENCE == 2
+    GIPointCone cone = (GIPointCone)0;
+    if (pointEnabled && valid)
+        cone = GIMakePointCone(origin, n, valid);
+    const bool reusePointRay = pointEnabled && cone.reuse;
+#elif RVX_GI_POINT_BOUNCE_REFERENCE == 1
+    const bool reusePointRay = pointEnabled;
+#endif
     for(uint sampleIndex=0;valid && sampleIndex<GIExtentSamplesSeed.z;++sampleIndex)
     {
         uint seed=GIHash(pixel.x+pixel.y*GIExtentSamplesSeed.x);
@@ -411,10 +477,25 @@ void DiffuseGIRayGen()
         sum += radiance * weight;
 #else
         const float3 direction = RVX_ProgressiveDiffuseGIDirection(n, sequenceIndex, seed, 0u);
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+        // Classify every reused first ray, even a miss or a transmissive hit.
+        if (reusePointRay)
+            ++pointSamples.reusedRays;
+#endif
         sum += GITraceIncident(origin, direction, sequenceIndex, seed,
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+            reusePointRay, pointSamples,
+#endif
             valid, rayCount, hitCount, transmissionCount);
+#if RVX_GI_POINT_BOUNCE_REFERENCE == 2
+        if (pointEnabled && !reusePointRay && valid)
+            GITracePointCone(cone, origin, n, sequenceIndex, seed, pointSamples, valid);
+#endif
 #endif
     }
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+    if (pointEnabled) sum += pointSamples.incoming;
+#endif
     uint reflectionRays=0;
     float3 irradiance=sum*(RVX_DIFFUSE_GI_PI/max(1u,GIExtentSamplesSeed.z));
     if (GIEnvironmentAndBias.w>0.5)
@@ -443,6 +524,9 @@ void DiffuseGIRayGen()
                 if (weight<=0 || dot(direction,n)<=0) continue;
                 uint before=rayCount;
                 float3 incoming=GITraceIncident(origin,direction,index,seed,
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+                    false, pointSamples,
+#endif
                     valid,rayCount,hitCount,transmissionCount);
                 reflectionRays+=rayCount-before;
                 reflected+=incoming*weight; weightSum+=weight;
@@ -451,6 +535,11 @@ void DiffuseGIRayGen()
         irradiance=GIReceiverResponse.Load(int3(pixel,0)).rgb*irradiance/RVX_DIFFUSE_GI_PI+
             response*(weightSum>0 ? reflected/weightSum : 0);
     }
+#if RVX_GI_POINT_BOUNCE_REFERENCE
+    if (pointEnabled && valid)
+        GIRecordPointSamples(world.xyz / world.w, n, GIReceiverResponse.Load(int3(pixel, 0)).rgb,
+            irradiance, pointSamples, valid);
+#endif
     irradiance*=RVXExposureProducerScale(GIExposure[0]);
     if(!RVX_IsDiffuseGIRadiance(irradiance) || any(irradiance>65504.0)) GIInvalid(128);
     valid=valid && RVX_IsDiffuseGIRadiance(irradiance) && all(irradiance<=65504.0);

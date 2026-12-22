@@ -111,6 +111,7 @@ namespace RVX
         bool roomGlobalIBL = false;
         uint32 captureWindow = 1;
         bool deferredDirectInstancing = false;
+        std::optional<SampleRoomPointBounce> roomPointBounce;
 
         [[nodiscard]] RenderInstancingMode ResolveInstancingMode(const SampleInfo& info) const noexcept
         {

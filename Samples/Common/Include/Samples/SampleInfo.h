@@ -57,6 +57,18 @@ namespace RVX
         Ultra
     };
 
+    // An absent request leaves the room unchanged. "off" still traces the zero-candela control.
+    struct SampleRoomPointBounce
+    {
+        std::string_view name;
+        float32 candela = 0.0f;
+        float32 positionX = 0.0f;
+        bool sampleLightCone = false;
+    };
+
+    inline constexpr SampleRoomPointBounce RVX_ROOM_POINT_BOUNCE_MODES[] = {
+        {"off", 0.0f, 1.05f}, {"20", 20.0f, 1.05f}, {"40", 40.0f, 1.05f}, {"moved", 20.0f, 2.05f}};
+
     /** @brief Scene presentation policy, independent of the renderer quality tier. */
     enum class SampleShowcaseProfile : uint8
     {

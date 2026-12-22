@@ -1121,6 +1121,7 @@ namespace RVX
         uint64 diffuseGIHistoryFrameSequence = 0;
         bool diffuseGIHistorySampled = false;
         bool diffuseGIHistoryCommitted = false;
+        std::optional<RenderPointBounceStats> pointBounce;
         SamplePresentedSSRTrace presentedSSRTrace{};
         bool available = false;
         bool renderAttempted = false;
@@ -1749,6 +1750,7 @@ namespace RVX
         std::optional<SamplePixelProbeReport> pixelProbe;
         bool pass = false;
         bool includeRoomGISsrDiagnostics = false;
+        std::optional<SampleRoomPointBounce> roomPointBounce;
         bool roomGlobalIBL = false;
     };
 

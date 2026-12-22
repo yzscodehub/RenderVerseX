@@ -664,6 +664,59 @@ namespace RVX
         float32 maxDrawDistance = 1000.0f;
     };
 
+    /** An opt-in, world-space receiver for the DX12 raw diffuse light-transport study. */
+    struct RenderPointBounceProbe
+    {
+        Vec3 center{0.0f};
+        Vec3 halfExtent{0.0f};
+        Vec3 normal{0.0f};
+        bool sampleLightCone = false; // Requires the dedicated solid-angle shader variant.
+    };
+
+    /** Presented GPU evidence. RGB means are scene-linear radiance before exposure,
+     * including the receiver diffuse response exactly once. Visibility rays run
+     * from the first opaque hit toward the point light. The direct reference
+     * at the receiver is separate and never contributes to meanTotalRadiance. */
+    struct RenderPointBounceStats
+    {
+        uint64 frameSequence = 0;
+        uint64 lightId = 0;
+        Vec3 lightPosition{0.0f};
+        Vec3 lightColor{0.0f};
+        float32 range = 0.0f;
+        float32 candela = 0.0f;
+        uint32 samplesPerPixel = 0;
+        uint32 receiverPixels = 0;
+        uint32 primaryRays = 0;
+        uint32 visibilityRays = 0;
+        uint32 blockedRays = 0;
+        uint32 unsupportedRays = 0;
+        uint32 directRays = 0;
+        uint32 outsideRightRays = 0; // Subset of visibilityRays starting beyond the right clip plane.
+        float32 lightRightDistance = 0.0f; // Signed metres, positive outside.
+        uint32 globalVisibilityRays = 0;
+        uint32 globalBlockedRays = 0;
+        uint32 globalUnsupportedRays = 0;
+        uint32 litSurfacePixels = 0;
+        uint32 receiverLitPixels = 0;
+        // Cone queries supplement the ordinary GI rays. Each primary
+        // sample traces one extra ray, reuses its first hit or contributes
+        // zero without a trace. The same partition is reported per frame.
+        bool sampleLightCone = false;
+        uint32 globalReceiverPixels = 0;
+        uint32 coneRays = 0;
+        uint32 reusedRays = 0;
+        uint32 zeroSamples = 0;
+        uint32 diffuseFirstHits = 0;
+        uint32 globalConeRays = 0;
+        uint32 globalReusedRays = 0;
+        uint32 globalZeroSamples = 0;
+        uint32 globalDiffuseFirstHits = 0;
+        Vec3 meanDirectRadiance{0.0f};
+        Vec3 meanIndirectRadiance{0.0f}; // Increment from the admitted point light.
+        Vec3 meanTotalRadiance{0.0f};    // Unfiltered total indirect diffuse.
+    };
+
     struct RenderDiffuseGIStats
     {
         uint64 frameSequence = 0;
@@ -678,6 +731,7 @@ namespace RVX
         bool historySampled = false;
         bool historyCommitted = false;
         uint32 reflectedRays = 0;
+        std::optional<RenderPointBounceStats> pointBounce;
     };
 
     enum class RenderDiffuseGIDiagnosticView : uint8
@@ -711,6 +765,7 @@ namespace RVX
         float32 maxShadowMeasuredGpuMs = 0.0f;
         float32 maxReflectionMeasuredGpuMs = 0.0f;
         uint32 gpuTimingAdjustmentFrameCount = 2;
+        std::optional<RenderPointBounceProbe> pointBounceProbe;
     };
 
     struct RenderTemporalSettings

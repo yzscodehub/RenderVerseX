@@ -2217,6 +2217,7 @@ namespace RVX
         bool litReflections = false;
         uint32 diffuseGISamplesPerPixel = 1;
         RenderDiffuseGIDiagnosticView diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::Beauty;
+        std::optional<RenderPointBounceProbe> pointBounceProbe;
         /**
          * A complete visual qualification bundle requires the Forward+
          * normal attachment even when no reflection or Toon consumer is

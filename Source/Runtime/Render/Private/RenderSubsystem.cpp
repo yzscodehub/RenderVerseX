@@ -10,6 +10,7 @@
 #include "Core/Hash/SHA256.h"
 #include "Core/Log.h"
 #include "Graph/RenderSetupRecorder.h"
+#include "RayTracing/DiffuseGICompletion.h"
 #include "Render/Context/RenderContext.h"
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/SceneRenderer.h"
@@ -1452,6 +1453,7 @@ namespace
                 // a post-fence receipt only when both snapshots name the
                 // exact same presented source; otherwise retain the public
                 // frame rather than relabel delayed evidence.
+                uint64 matchedSequence = 0;
                 if (completedReceipt.IsStructurallyValid() &&
                     completedReceipt.presented &&
                     publishedReceipt.IsStructurallyValid() &&
@@ -1465,14 +1467,11 @@ namespace
                 {
                     outDiagnostics.frameFeatures.executionReceipt =
                         completedReceipt;
-                    if(frame.diffuseGI.completed && frame.diffuseGI.historyCommitted &&
-                        frame.diffuseGI.frameSequence==completedReceipt.frameIdentity.frameSequence &&
-                        frame.diffuseGI.historyFrameSequence==frame.diffuseGI.frameSequence)
-                    {
-                        outDiagnostics.frameFeatures.diffuseGIRequested=true;
-                        outDiagnostics.frameFeatures.diffuseGI=frame.diffuseGI;
-                    }
+                    matchedSequence = completedReceipt.frameIdentity.frameSequence;
                 }
+                DiffuseGICompletion::Project(outDiagnostics.frameFeatures.diffuseGI,
+                                             outDiagnostics.frameFeatures.diffuseGIRequested,
+                                             frame.diffuseGI, matchedSequence);
                 // The SSR route mask resolves asynchronously.  Its source
                 // frame may be older than the ordinary latest-presented
                 // diagnostics, so project the frozen qualification pair into

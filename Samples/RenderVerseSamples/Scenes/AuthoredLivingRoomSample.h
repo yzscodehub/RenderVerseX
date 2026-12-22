@@ -29,6 +29,7 @@ namespace RVX
         std::string m_failure;
         bool m_roomGI = false;
         bool m_roomGISsr = false;
+        bool m_pointBounce = false;
         bool m_localIrradiancePreferred = false;
         bool m_localIrradianceEnabled = false;
         mutable bool m_localIrradianceVerified = false;

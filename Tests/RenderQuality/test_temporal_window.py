@@ -24,24 +24,27 @@ class WindowTests(unittest.TestCase):
         size = patch.object(temporal, "SIZE", (96, 64))
         size.start()
         self.addCleanup(size.stop)
-        self.stem = "bistro-showcase-deferred"
+        self.make_window()
+
+    def make_window(self, scene="bistro-showcase", profile="realtime", view="street"):
+        self.stem = scene + "-deferred"
         run = self.root.name + "-" + self.stem
-        self.result = dict(scene="bistro-showcase", pipeline="deferred", runId=run,
+        self.result = dict(scene=scene, pipeline="deferred", runId=run,
                            deterministicSeed=17, report=self.stem + ".json",
                            catalog="catalog.json", catalogSha256="B" * 64)
         self.study = dict(schema="RVX.RealSceneStudy", schemaVersion=1, runId=self.root.name,
                           probe="none", captureWindow=3, captureTick=24, backend="dx12",
-                          width=96, height=64, showcaseProfile="realtime", view="street",
+                          width=96, height=64, showcaseProfile=profile, view=view,
                           sourceCommit="d" * 40, preset="test", executableSha256="A" * 64,
                           results=[self.result])
         self.launch = dict(runId=run, executableSha256="a" * 64, exitCode=0,
-                           arguments=["--sample", "bistro-showcase", "--backend", "dx12",
-                                      "--view", "street", "--pipeline", "deferred",
+                           arguments=["--sample", scene, "--backend", "dx12",
+                                      "--view", view, "--pipeline", "deferred",
                                       "--render-path", "direct", "--quality", "high",
                                       "--width", "96", "--height", "64", "--frames", "24",
                                       "--capture-tick", "24", "--capture-window", "3",
                                       "--screenshot", self.stem + ".ppm", "--report", self.stem + ".json",
-                                      "--showcase-profile", "realtime"])
+                                      "--showcase-profile", profile])
         self.native = dict(schema="RVX.DX12DebugQueue", schemaVersion=1, debugLayerEnabled=True,
                            criticalMessagesVisible=True, passed=True, available=True, readComplete=True,
                            warningCount=0, errorCount=0, corruptionCount=0)
@@ -61,7 +64,7 @@ class WindowTests(unittest.TestCase):
                                                     fallbackUsed=False),
                               lighting=dict(iblExecutionReady=True), postProcess=self.post,
                               features=[dict(fallbackUsed=False)])
-        self.receipt = dict(satisfied=True, cameraBookmarkId="street", requestedPipeline="deferred",
+        self.receipt = dict(satisfied=True, cameraBookmarkId=view, requestedPipeline="deferred",
                             observedPipeline="deferred", quality="high", captureTick=24,
                             deterministicSeed=17, captureCarryingFrameSequence=44,
                             captureCameraEntityPacked=1, captureSceneRuntimeId=1, captureSceneRevision=3,
@@ -77,10 +80,10 @@ class WindowTests(unittest.TestCase):
                          nativeValidationEnabled=True, nativeValidationReadComplete=True,
                          nativeValidationWarningCount=0, nativeValidationErrorCount=0,
                          nativeValidationCorruptionCount=0)
-        self.report = dict(schemaId="RVX.SampleReport", sampleName="bistro-showcase", validationRunId=run,
+        self.report = dict(schemaId="RVX.SampleReport", sampleName=scene, validationRunId=run,
                            width=96, height=64, submittedFrameSequence=44, presentedFrameSequence=44,
                            requestedBackend="dx12", backend="dx12", requestedRenderPath="direct",
-                           actualRenderPath="direct", quality="high", showcaseProfile="realtime",
+                           actualRenderPath="direct", quality="high", showcaseProfile=profile,
                            fallbackReasons=[], visualContractReceipt=self.receipt,
                            renderDiagnostics=self.diag, screenshotPath=self.stem + ".ppm",
                            catalogPath="catalog.json")
@@ -139,6 +142,138 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(metrics[key], 1024)
         self.assertEqual(metrics["hotspots"], [dict(x=0, y=0, size=32, maxPair=0, peakMeanY8=100,
                                                     meanY8=[0, 100, 0], above64=1024)])
+
+    def make_history_window(self):
+        self.make_window("authored-living-room", "cinematic", "hero")
+        self.study.update(roomGI=True, roomGIView="history", roomGISeed=2603, roomExposureEV100=1,
+                          roomSettingsOverride=True, renderPath="direct")
+        self.receipt["deterministicSeed"] = 2603
+        self.result.update(roomGI=True, deterministicSeed=2603, submission=dict(
+            tier="Direct", directOpaqueDraws=3, indirectOpaqueBatches=0,
+            indirectOpaquePackets=0, executedOpaqueDraws=3))
+        self.diag.update(renderPolicySelectedTier="Direct", renderPolicyTierFallbackReason="None",
+                         renderPolicyExecutedTier="Direct", gpuDrivenOpaqueDirectDrawCount=3,
+                         gpuDrivenOpaqueIndirectBatchCount=0, gpuDrivenOpaqueSubmittedSourcePacketCount=0)
+        self.study["cookedShaderRoot"] = "C:/Shaders/DX12"
+        self.diag["instancingRequestedMode"] = "Auto"
+        self.execution["postProcess"].update(exposureMode="manual-ev100",
+                                             exposureRequested=True, exposureExecuted=True)
+        self.launch["readyTimeoutMs"] = 120000
+        self.launch["arguments"] += ["--room-gi", "--room-gi-view", "history",
+                                     "--smoke", "--wait-ready", "--diagnostics", "--validation",
+                                     "--cooked-shader-root", self.study["cookedShaderRoot"],
+                                     "--ready-max-frames", "2400",
+                                     "--ready-timeout-ms", 120000,
+                                     "--fixed-delta", "0.0166666666666667",
+                                     "--room-gi-seed", "2603", "--room-exposure-ev100", "1"]
+        passes = ["DiffuseGICounterClear", "RayTracedDiffuseGI", "DiffuseGISpatial1",
+                  "DiffuseGISpatial2", "DiffuseGITemporalResolve", "DiffuseGIReplacement",
+                  "DiffuseGIDiagnosticReadback"]
+        for row in self.frames:
+            row["submission"] = dict(selectedTier="Direct", executedTier="Direct", tierFallbackReason="None",
+                                     directOpaqueDraws=3, indirectOpaqueBatches=0, indirectSourcePackets=0)
+            row["diffuseGI"] = dict(view="history", requested=True, completed=True,
+                frameSequence=row["frameSequence"], historyFrameSequence=row["frameSequence"],
+                historySampled=True, historyCommitted=True, rays=100, hits=70, invalidSamples=0,
+                failureMask=0, reflectedRays=0, executedPasses=passes.copy())
+        self.diag.update(diffuseGIRequested=True, diffuseGICompleted=True, diffuseGIFrameSequence=44,
+                         diffuseGIHistoryFrameSequence=44, diffuseGIHistorySampled=True,
+                         diffuseGIHistoryCommitted=True, diffuseGIRays=100, diffuseGIHits=70,
+                         diffuseGIInvalidSamples=0, litReflectionRays=0)
+        self.report["resourceDiagnostics"] = [
+            "Opaque GI diagnostic display 3; common presentation/tone mapping retained; "
+            "SSR disabled; not a beauty qualification"]
+        self.execution["features"] = [dict(phase="reflection", selected=True, fallbackUsed=False,
+            readiness=dict(executed=True), graphPassCount=7, executedGraphPassCount=7,
+            graphPassNames=passes)]
+        self.seal()
+
+    def test_room_history_window_identifies_diagnostic(self):
+        self.make_history_window()
+        metrics = temporal.analyze(self.root)
+        self.assertEqual(metrics["roomGIView"], "history")
+        self.assertEqual(metrics["historyFrames"], 3)
+        del self.launch["arguments"][-4:]  # Cinematic defaults to seed 2603 and EV100 1.
+        self.seal()
+        self.assertEqual(temporal.read_window(self.root)[1], self.frames)
+        self.launch["arguments"] += ["--room-gi-seed", "4294967295", "--room-exposure-ev100", "-1.25"]
+        self.receipt["deterministicSeed"] = self.result["deterministicSeed"] = 4294967295
+        self.study.update(roomGISeed=4294967295, roomExposureEV100=-1.25)
+        self.seal()
+        self.assertEqual(temporal.analyze(self.root)["roomGISeed"], 4294967295)
+
+    def test_history_timeout_matches_powershell_launch_metadata(self):
+        self.make_history_window()
+        args = self.launch["arguments"]
+        index = args.index("--ready-timeout-ms") + 1
+        self.assertEqual(temporal.read_window(self.root)[1], self.frames)
+        self.reject(self.launch, "readyTimeoutMs", 1)
+        for invalid in (True, 0, 1, 120000.0, "120000.0", None):
+            forged = args.copy()
+            forged[index] = invalid
+            self.reject(self.launch, "arguments", forged)
+
+    def test_room_history_binds_shader_root_frame_limit_and_actual_execution(self):
+        self.make_history_window()
+        args = self.launch["arguments"]
+        for key, wrong in (("--cooked-shader-root", "C:/Other"),
+                           ("--ready-max-frames", "5"), ("--ready-timeout-ms", 0)):
+            offset = args.index(key)
+            self.reject(self.launch, "arguments", args[:offset] + args[offset + 2:])
+            changed = args.copy()
+            changed[offset + 1] = wrong
+            self.reject(self.launch, "arguments", changed)
+        exposure = args.index("--room-exposure-ev100") + 1
+        for invalid in ("+1", "0_1", " 1", "1 "):
+            forged = args.copy()
+            forged[exposure] = invalid
+            self.reject(self.launch, "arguments", forged)
+        self.reject(self.diag, "instancingRequestedMode", "Disabled")
+        self.reject(self.execution["postProcess"], "exposureMode", "histogram-auto")
+        self.reject(self.execution["postProcess"], "exposureExecuted", False)
+        for key, value in (("hits", 101), ("hits", 2**32), ("rays", 2**32)):
+            self.reject(self.frames[0]["diffuseGI"], key, value)
+
+    def test_room_history_resealed_frame_evidence(self):
+        self.make_history_window()
+        self.reject(self.frames[0], "diffuseGI", None)
+        gi = self.frames[1]["diffuseGI"]
+        passes = gi["executedPasses"]
+        for key, value in (("view", "raw"), ("requested", 1), ("completed", False),
+                           ("frameSequence", 42), ("historyFrameSequence", 44),
+                           ("historySampled", False), ("historyCommitted", False),
+                           ("rays", True), ("hits", 0), ("invalidSamples", 1), ("failureMask", 1),
+                           ("reflectedRays", 1), ("executedPasses", passes[:-1]),
+                           ("executedPasses", passes + passes[:1])):
+            self.reject(gi, key, value)
+
+    def test_room_history_resealed_launch_and_mode(self):
+        self.reject(self.frames[1], "diffuseGI", {})
+        self.reject(self.launch, "arguments", self.launch["arguments"] + ["--room-gi-view", "history"])
+        self.make_history_window()
+        self.reject(self.study, "roomGIView", "beauty")
+        self.reject(self.study, "roomGI", False)
+        self.reject(self.result, "roomGI", False)
+        args = self.launch["arguments"]
+        for forged in ([a for a in args if a != "--room-gi"], args + ["--room-gi-ssr"],
+                       args + ["--room-gi-view", "history"], args + ["--instancing", "disabled"],
+                       args + ["--exposure-qualification-probe"], args + ["--benchmark"],
+                       ["raw" if a == "history" else a for a in args],
+                       ["18" if a == "2603" else a for a in args],
+                       ["2" if a == "1" else a for a in args]):
+            self.reject(self.launch, "arguments", forged)
+
+    def test_room_history_resealed_final_report(self):
+        self.make_history_window()
+        for key, value in (("diffuseGIHits", 69), ("diffuseGIRays", 101),
+                           ("diffuseGIHistoryFrameSequence", 43), ("diffuseGIHistoryCommitted", 1),
+                           ("litReflectionRays", 1)):
+            self.reject(self.diag, key, value)
+        self.reject(self.report, "resourceDiagnostics", [])
+        feature = self.execution["features"][0]
+        self.reject(feature, "executedGraphPassCount", 6)
+        self.reject(feature["readiness"], "executed", False)
+        self.reject(feature, "graphPassNames", feature["graphPassNames"][:-1] + ["SSRTrace"])
 
     def test_batch_receipts_are_required_throughout_the_window(self):
         self.study["deferredInstancing"] = True

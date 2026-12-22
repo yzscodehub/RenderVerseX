@@ -50,6 +50,25 @@ bool AuthoredLivingRoomSample::Setup(SampleContext& context, std::string& error)
     options.smoke = context.options.smoke;
     if (!context.environments.RequestByAssetId(GetInfo().defaultEnvironmentId, options, m_environment, error))
     { static_cast<void>(context.models.Cancel(m_scene)); return false; }
+    m_pointBounce = context.options.roomPointBounce.has_value();
+    if (m_pointBounce)
+    {
+        const auto& mode = *context.options.roomPointBounce;
+        SampleShowcaseLight light;
+        light.kind = SampleShowcaseLightKind::Point;
+        light.position = Vec3(mode.positionX, 2.32f, -3.45f);
+        light.color = Vec3(1.0f);
+        light.intensity = mode.candela;
+        light.range = 0.34f;
+        light.castsShadows = false;
+        if (!CreateSampleShowcaseLight(context, light).IsValid())
+        {
+            static_cast<void>(context.models.Cancel(m_scene));
+            static_cast<void>(context.environments.Cancel(m_environment));
+            error = "Failed to create the room point-bounce reference light";
+            return false;
+        }
+    }
     // The room's original illumination comes from its environment.
     ApplySampleShowcaseStyle(context, style);
     auto& post = context.renderSettings.postProcess;
@@ -85,6 +104,17 @@ void AuthoredLivingRoomSample::Update(SampleContext& context, float)
         context.renderSettings.postProcess.enableSSR = m_diagnosticView == 0 && m_roomGISsr;
         context.renderSettings.rayTracing.diffuseGIDiagnosticView = context.options.roomGIView;
         context.renderSettings.rayTracing.maxRaysPerPixel = 4;
+        if (m_pointBounce)
+        {
+            auto& rt = context.renderSettings.rayTracing;
+            rt.enableShadows = false;
+            rt.enableReflections = false;
+            rt.pointBounceProbe = RenderPointBounceProbe{
+                .center = {1.05f, 2.879f, -3.03f},
+                .halfExtent = {0.06f, 0.003f, 0.06f},
+                .normal = {0.0f, -1.0f, 0.0f}};
+            rt.pointBounceProbe->sampleLightCone = context.options.roomPointBounce->sampleLightCone;
+        }
         context.renderSettings.temporal.resetHistory = true;
         context.renderSettingsDirty = true;
         m_giEnabled = true;
@@ -152,6 +182,12 @@ void AuthoredLivingRoomSample::AppendReport(SampleFeatureReporter& reporter) con
             ": " + std::to_string(m_giRays) + " rays; two diffuse bounces, thin straight-through transmission, no caustics");
     }
     reporter.ResourceDiagnostic("The Grey & White Room by Wig42, CC-BY-3.0; glTF adaptation by ErfanMo77");
+    if (m_pointBounce)
+    {
+        reporter.ResourceDiagnostic("Controlled room package and camera; one point light, raw diffuse reference");
+        if (!m_failure.empty()) reporter.Fallback(m_failure);
+        return;
+    }
     reporter.ResourceDiagnostic("Original geometry/layout preserved; authored camera selected from manifest");
     reporter.ResourceDiagnostic("PBRT equal-area environment reprojected with authored transform; raster IBL/SSR is not path-traced reference equivalence");
     if (!m_failure.empty()) reporter.Fallback(m_failure);

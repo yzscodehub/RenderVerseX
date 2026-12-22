@@ -94,6 +94,11 @@ def validate_launch(launch, study, result, report, stem):
     for key, value in expected.items():
         require(args.count(key) == 1 and args[args.index(key) + 1:args.index(key) + 2] == [str(value)],
                 f"Mismatched launch option {key}")
+    if study.get("roomGIView") == "history":
+        validate_history_launch(launch, expected, study)
+    else:
+        require(not any(isinstance(arg, str) and arg.startswith("--room-gi") for arg in args),
+                "Unexpected GI launch option")
     # Paths in the launch file are provenance only. Never open an external path.
     require(PureWindowsPath(result["report"]).name == stem + ".json" and
             PureWindowsPath(report["screenshotPath"]).name == stem + ".ppm" and
@@ -177,6 +182,119 @@ def validate_history(row, index):
     require(type(stationary) is bool and row["historyCommitted"] is True and
             sampled is (reset == 0) and (sampled or (index == 0 and not stationary)),
             f"Discontinuous TAA history at tick {row['tick']}")
+
+
+GI_PASSES = ("DiffuseGICounterClear", "RayTracedDiffuseGI", "DiffuseGISpatial1",
+             "DiffuseGISpatial2", "DiffuseGITemporalResolve", "DiffuseGIReplacement",
+             "DiffuseGIDiagnosticReadback")
+
+
+def validate_history_launch(launch, expected, study):
+    args = launch["arguments"]
+    timeout = unsigned(launch["readyTimeoutMs"], "ready timeout", 1, 3600000)
+    # Limit this diagnostic to the static capture producer's options. A new probe
+    # must not silently become admissible just because the host accepts it.
+    switches = {"--smoke", "--wait-ready", "--diagnostics", "--validation", "--room-gi"}
+    valued = set(expected) | {"--room-gi-view", "--room-gi-seed", "--room-exposure-ev100",
+                              "--fixed-delta", "--ready-max-frames", "--ready-timeout-ms",
+                              "--cooked-shader-root"}
+    options = {}
+    i = 0
+    while i < len(args):
+        key = args[i]
+        require(key in switches | valued | {"--borderless-window"} and key not in options,
+                f"Unexpected or duplicate history option {key}")
+        i += 1
+        options[key] = True
+        if key in valued:
+            require(i < len(args), f"Missing value for {key}")
+            if key == "--ready-timeout-ms":
+                # PowerShell writes this particular launch argument as an integer.
+                require(type(args[i]) in (str, int) and str(args[i]) == str(timeout),
+                        "Readiness deadline differs from launch")
+            else:
+                require(isinstance(args[i], str) and not args[i].startswith("--"),
+                        f"Missing value for {key}")
+            options[key] = args[i]
+            i += 1
+    require(switches <= options.keys() and "--ready-timeout-ms" in options and
+            options["--room-gi-view"] == "history" and
+            options["--fixed-delta"] == "0.0166666666666667", "Invalid GI history launch")
+    require(isinstance(study["cookedShaderRoot"], str) and study["cookedShaderRoot"] and
+            options.get("--cooked-shader-root") == study["cookedShaderRoot"] and
+            options.get("--ready-max-frames") == str(min(10000, max(2400, study["captureTick"] + 240))),
+            "GI shader root or readiness frame limit differs from launch")
+    seed = unsigned(study["roomGISeed"], "GI seed", 1, 2**32 - 1)
+    exposure = study["roomExposureEV100"]
+    text = options.get("--room-exposure-ev100", "1")
+    # Match the decimal syntax consumed by the native CLI. Python float()
+    # alone also accepts whitespace, underscores and a leading plus.
+    require(options.get("--room-gi-seed", "2603") == str(seed) and
+            type(exposure) in (int, float) and -16 <= exposure <= 16 and
+            re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text) and
+            float(text) == exposure,
+            "GI settings differ from launch")
+
+
+def validate_room_history(study, result, report, rows):
+    diagnostics = report["renderDiagnostics"]
+    if study.get("roomGIView", "beauty") == "beauty":
+        require(not any("diffuseGI" in row for row in rows) and
+                study.get("roomGI", False) is False and result.get("roomGI", False) is False and
+                diagnostics.get("diffuseGIRequested", False) is False and
+                not (result["scene"] == "authored-living-room" and study["showcaseProfile"] == "cinematic"),
+                "Unexpected GI window")
+        return
+    require(study["roomGIView"] == "history" and result["scene"] == "authored-living-room" and
+            study["showcaseProfile"] == "cinematic" and study["backend"] == "dx12" and
+            study["view"] == "hero" and study["renderPath"] == "direct" and result["pipeline"] == "deferred" and
+            all(study.get(key, False) is False for key in
+                ("roomGISsr", "roomGlobalIBL", "deferredInstancing", "instancingDisabled")) and
+            "presentedSSRTrace" not in diagnostics, "Invalid GI history configuration")
+    flags(study, True, "roomGI", "roomSettingsOverride")
+    flags(result, True, "roomGI")
+    post = report["visualContractReceipt"]["renderExecutionReceipt"]["postProcess"]
+    require(diagnostics["instancingRequestedMode"] == "Auto" and
+            post["exposureMode"] == "manual-ev100", "Invalid GI instancing or exposure mode")
+    flags(post, True, "exposureRequested", "exposureExecuted")
+    same_positive("GI seed", study["roomGISeed"], result["deterministicSeed"])
+    for row in rows:
+        gi = row["diffuseGI"]
+        flags(gi, True, "requested", "completed", "historySampled", "historyCommitted")
+        same_positive("GI frame", row["frameSequence"], gi["frameSequence"], gi["historyFrameSequence"])
+        rays = unsigned(gi["rays"], "rays", 1, 2**32 - 1)
+        unsigned(gi["hits"], "hits", 1, rays)
+        for key in ("invalidSamples", "failureMask", "reflectedRays"):
+            unsigned(gi[key], key, 0, 0)
+        passes = gi["executedPasses"]
+        require(gi["view"] == "history" and isinstance(passes, list) and
+                len(passes) == len(GI_PASSES) and set(passes) == set(GI_PASSES),
+                f"Incomplete GI execution at tick {row['tick']}")
+
+    final = rows[-1]["diffuseGI"]
+    for key in ("requested", "completed", "historySampled", "historyCommitted", "frameSequence",
+                "historyFrameSequence", "rays", "hits", "invalidSamples", "reflectedRays"):
+        field = "litReflectionRays" if key == "reflectedRays" else "diffuseGI" + key[0].upper() + key[1:]
+        require(type(diagnostics[field]) is type(final[key]) and diagnostics[field] == final[key],
+                f"Final GI report differs for {field}")
+    # AuthoredLivingRoomSample reports the diagnostic enum in ResourceDiagnostic.
+    messages = report["resourceDiagnostics"]
+    require(isinstance(messages, list) and all(isinstance(line, str) for line in messages),
+            "Invalid resource diagnostics")
+    displays = [line for line in messages if line.startswith("Opaque GI diagnostic display ")]
+    require(len(displays) == 1 and displays[0].startswith("Opaque GI diagnostic display 3;"),
+            "Missing presented GI history view")
+    features = report["visualContractReceipt"]["renderExecutionReceipt"]["features"]
+    reflection = [feature for feature in features if feature["phase"] == "reflection"]
+    require(len(reflection) == 1, "Expected one GI reflection feature")
+    feature = reflection[0]
+    flags(feature, True, "selected")
+    flags(feature["readiness"], True, "executed")
+    names = feature["graphPassNames"]
+    same_positive("GI pass count", feature["graphPassCount"], feature["executedGraphPassCount"],
+                  len(names), len(GI_PASSES))
+    require(isinstance(names, list) and all(isinstance(name, str) and not name.startswith("SSR") for name in names)
+            and all(names.count(name) == 1 for name in final["executedPasses"]), "Missing executed GI passes")
 
 
 def validate_instancing(study, result, launch, report, rows):
@@ -351,6 +469,7 @@ def _read_window(root):
             previous_revision == receipt["captureSceneRevision"], "Final window image differs")
     validate_instancing(study, result, launch, report, rows)
     validate_submission(study, report, rows)
+    validate_room_history(study, result, report, rows)
     validate_final_frame(rows, report)
     return study, rows
 
@@ -419,7 +538,10 @@ def analyze(root):
         values = [row[key] for row in rows]
         identities[key] = dict(available=all(v is not None for v in values),
                                distinct=len(set(values)), values=values)
-    return dict(schema="RVX.TemporalWindowMetrics", schemaVersion=1, runId=study["runId"],
+    diagnostic = {}
+    if study.get("roomGIView") == "history":
+        diagnostic = {key: study[key] for key in ("roomGIView", "roomGISeed", "roomExposureEV100")}
+    return dict(schema="RVX.TemporalWindowMetrics", schemaVersion=1, runId=study["runId"], **diagnostic,
                 scene=result["scene"], backend=study["backend"], view=study["view"],
                 renderPath=study.get("renderPath", "direct"),
                 executedTiers=[row.get("submission", {}).get("executedTier") for row in rows],

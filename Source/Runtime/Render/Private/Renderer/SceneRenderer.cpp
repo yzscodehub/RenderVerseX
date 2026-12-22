@@ -9,6 +9,7 @@
 #include "Render/Pipelines/RasterPipelines.h"
 #include "Render/Pipelines/PostProcessPipelines.h"
 #include "Render/Pipelines/ToneBloomPipelines.h"
+#include "RayTracing/DiffuseGICompletion.h"
 #include "Render/RayTracing/DiffuseGI.h"
 #include "Features/DiffuseGIHistory.h"
 #include "Graph/RenderSetupRecorder.h"
@@ -173,6 +174,17 @@ RenderPassRegistry* SceneRenderer::GetRenderPassRegistry() const noexcept
 
 namespace
 {
+    void MatchPointBouncePresentation(
+        SceneRendererFrameDiagnostics& frame, const RenderFrameSettings& settings) noexcept
+    {
+        if (!frame.diffuseGI.pointBounce)
+            return;
+        const auto& receipt = frame.presentedExecutionReceipt;
+        DiffuseGICompletion::MatchPresentation(
+            frame.diffuseGI, frame.diffuseGIRequested && settings.rayTracing.pointBounceProbe.has_value(),
+            receipt.presented ? receipt.frameIdentity.frameSequence : 0);
+    }
+
     [[nodiscard]] bool TryAccumulatePerformanceBytes(
         uint64& total,
         uint64 value) noexcept
@@ -1613,6 +1625,7 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
         diagnostics.diffuseGI.historyFrameSequence=history.historyIdentity.previousFrame.frameSequence;
         diagnostics.diffuseGI.historySampled=history.historySampled;
         diagnostics.diffuseGI.historyCommitted=history.historyCommitted;
+        MatchPointBouncePresentation(diagnostics, m_renderScene.GetSettings());
     }
 
     diagnostics.requestedPostProcessEffectCount = m_postProcessStats.stackStats.requestedEffectCount;
@@ -3156,6 +3169,7 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
         m_lastAttemptedRenderExecutionReceipt;
     m_frameDiagnostics.presentedExecutionReceipt =
         m_completedRenderExecutionReceipt;
+    MatchPointBouncePresentation(m_frameDiagnostics, m_renderScene.GetSettings());
     m_frameDiagnostics.hiZReflectionQualificationReceipt =
         m_completedHiZReflectionQualificationReceipt;
     m_frameDiagnostics.hiZReflectionQualification =
@@ -3178,6 +3192,7 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
             m_lastAttemptedRenderExecutionReceipt;
         m_toolDiagnosticsSnapshot.frame.presentedExecutionReceipt =
             m_completedRenderExecutionReceipt;
+        MatchPointBouncePresentation(m_toolDiagnosticsSnapshot.frame, m_renderScene.GetSettings());
         m_toolDiagnosticsSnapshot.frame.hiZReflectionQualificationReceipt =
             m_completedHiZReflectionQualificationReceipt;
         m_toolDiagnosticsSnapshot.frame.hiZReflectionQualification =
@@ -4672,10 +4687,12 @@ void SceneRenderer::FinalizeFramePresentation(
         m_lastAttemptedRenderExecutionReceipt;
     m_frameDiagnostics.presentedExecutionReceipt =
         m_completedRenderExecutionReceipt;
+    MatchPointBouncePresentation(m_frameDiagnostics, m_renderScene.GetSettings());
     m_toolDiagnosticsSnapshot.frame.attemptedExecutionReceipt =
         m_lastAttemptedRenderExecutionReceipt;
     m_toolDiagnosticsSnapshot.frame.presentedExecutionReceipt =
         m_completedRenderExecutionReceipt;
+    MatchPointBouncePresentation(m_toolDiagnosticsSnapshot.frame, m_renderScene.GetSettings());
 
     if (presentationAccepted)
     {
@@ -5594,6 +5611,13 @@ void SceneRenderer::PollDiffuseGICompletion()
     if(!transport || !historyOwner) return;
     transport->Poll();
     auto completed=transport->GetCompletedStats();
+    if (completed.invalidSamples)
+    {
+        m_frameDiagnostics.diffuseGI = completed;
+        if (m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable)
+            m_toolDiagnosticsSnapshot.frame.diffuseGI = completed;
+        return;
+    }
     const auto& history=historyOwner->GetStats();
     if(!completed.completed || !history.historyCommitted ||
         history.historyIdentity.previousFrame.frameSequence!=completed.frameSequence ||
@@ -5602,6 +5626,9 @@ void SceneRenderer::PollDiffuseGICompletion()
     completed.historyFrameSequence=history.historyIdentity.previousFrame.frameSequence;
     completed.historySampled=history.historySampled;
     completed.historyCommitted=history.historyCommitted;
+    DiffuseGICompletion::MatchPresentation(
+        completed, m_renderScene.GetSettings().rayTracing.pointBounceProbe.has_value(),
+        m_completedRenderExecutionReceipt.frameIdentity.frameSequence);
     m_frameDiagnostics.diffuseGI=completed;
     if(m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable &&
         m_toolDiagnosticsSnapshot.frame.presentedExecutionReceipt.frameIdentity.frameSequence==completed.frameSequence)
@@ -8325,6 +8352,7 @@ void SceneRenderer::BuildRenderGraph()
     passRecordContext.litReflections = m_litReflectionsEnabled && passRecordContext.requiresDiffuseSurfaceData;
     passRecordContext.diffuseGISamplesPerPixel = m_diffuseGISamplesPerPixel;
     passRecordContext.diffuseGIDiagnosticView = m_diffuseGIDiagnosticView;
+    passRecordContext.pointBounceProbe = m_renderScene.GetSettings().rayTracing.pointBounceProbe;
     passRecordContext.localShadowAtlasPlan = m_lightingFrameOwner->GetLocalShadowAtlasPlan();
     if (!m_defaultRenderComposition)
     {

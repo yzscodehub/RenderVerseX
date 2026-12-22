@@ -34,6 +34,7 @@ DiffuseGIReprojection SelectDiffuseGIReprojection(
         earlier.sceneRevision != later.sceneRevision ||
         earlier.configurationRevision != later.configurationRevision ||
         committed.materialized != candidate.materialized ||
+        committed.pointLight != candidate.pointLight ||
         committed.iblRevision != candidate.iblRevision ||
         committed.iblIntensity != candidate.iblIntensity)
     {
@@ -122,6 +123,15 @@ bool DiffuseGIHistory::Record(RenderFeatureGraphBuilder& builder,
         .iblIntensity = context.view.textureIBLIntensity,
         .materialized = context.litReflections,
     };
+    if (context.pointBounceProbe)
+    {
+        m_candidate.pointLight = PointBounce::SelectLight(context);
+        if (m_candidate.pointLight.lightId == 0)
+        {
+            failure = "Missing admitted light for the diffuse GI history";
+            return false;
+        }
+    }
     inputs.sceneColor = context.view.colorTarget;
     inputs.depth = context.view.depthTarget;
     inputs.temporalLinearDepth = {};

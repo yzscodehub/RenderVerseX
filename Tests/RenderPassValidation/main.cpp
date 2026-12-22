@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -44,6 +45,8 @@
 #include "Passes/RigidRasterTranscript.h"
 #include "Passes/ShadowCasterVisibility.h"
 #include "Passes/ShadowPipelineBatch.h"
+#include "RayTracing/DiffuseGICompletion.h"
+#include "RayTracing/PointBounceDiagnostics.h"
 #include "Render/Submission/RasterInstanceStream.h"
 #include "Render/Submission/RenderInstanceBatchPlan.h"
 #include "Render/Submission/RenderSubmissionStrategy.h"
@@ -18206,6 +18209,427 @@ TEST(DiffuseGIFrameRecorderValidation, ReceiptRequiresExactRecordedWork)
     stale = complete;
     stale.graphPassCount = stale.executedGraphPassCount = 5;
     EXPECT_FALSE(recording.MatchesExecution(stale));
+}
+
+TEST(DiffuseGIFrameRecorderValidation, PointBounceHistoryIsIsolatedAcrossLightingChanges)
+{
+    DiffuseGIHistoryFrame first{
+        .identity = {
+            .previousFrame = {10, 7, 3, 2},
+            .view = {5, 1},
+            .extent = {64, 64},
+            .familyId = 1,
+            .worldRevision = 1,
+            .temporalEpoch = 1,
+            .formatRevision = 1,
+            .surfaceGeneration = 3,
+            .cameraCutRevision = 1,
+        },
+    };
+    auto second = first;
+    ++second.identity.previousFrame.frameSequence;
+    PostProcessFrameInputs inputs;
+    inputs.historyIdentity = second.identity;
+    inputs.historyResetReasons = RenderHistoryResetReason::None;
+    inputs.historyAvailable = true;
+    const auto select = [&]() {
+        return SelectDiffuseGIReprojection(first, second, inputs, Mat4Identity()).mode;
+    };
+    using Mode = DiffuseGIReprojection::Mode;
+    ASSERT_EQ(select(), Mode::StaticGrid);
+    second.pointLight.lightId = 27;
+    EXPECT_EQ(select(), Mode::Disabled);
+    first.pointLight.lightId = 27;
+    EXPECT_EQ(select(), Mode::StaticGrid);
+    second.pointLight.positionRange.x = 0.5f;
+    EXPECT_EQ(select(), Mode::Disabled);
+    second.pointLight.positionRange.x = 0.0f;
+    second.pointLight.colorCandela.w = 20.0f;
+    EXPECT_EQ(select(), Mode::Disabled);
+    second.pointLight.colorCandela.w = 0.0f;
+    second.pointLight.sampleLightCone = true;
+    EXPECT_EQ(select(), Mode::Disabled);
+    second.pointLight.sampleLightCone = false;
+    EXPECT_EQ(select(), Mode::StaticGrid);
+    second.pointLight.lightId = 28;
+    EXPECT_EQ(select(), Mode::Disabled);
+    second.pointLight.lightId = 0;
+    EXPECT_EQ(select(), Mode::Disabled);
+}
+
+TEST(DiffuseGIFrameRecorderValidation, PointBounceAdmitsOnlyVisibleZeroCandelaControls)
+{
+    for (const bool probe : {false, true})
+    {
+        RenderSceneDatabase database;
+        const auto empty = SceneRendererTestAccess::MakeEmptyFrameForTesting(
+            database, 101, RenderPipelineRecipe::DeferredQuality, RenderAntiAliasingMode::TAA);
+        ASSERT_NE(empty, nullptr);
+        auto settings = empty->GetSettings();
+        settings.rayTracing.enabled = settings.rayTracing.enableDiffuseGI = true;
+        settings.rayTracing.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::RawDiffuse;
+        settings.postProcess.enableSSR = false;
+        if (probe)
+        {
+            settings.rayTracing.pointBounceProbe = RenderPointBounceProbe{
+                .center = Vec3(0.0f),
+                .halfExtent = Vec3(0.1f),
+                .normal = Vec3(0.0f, -1.0f, 0.0f)};
+        }
+        const auto packet = RenderFramePacketV5::Create(empty->GetHeader(), empty->GetView(),
+            settings, empty->GetCaptureRequest(), empty->GetExtractionDiagnostics());
+        ASSERT_NE(packet, nullptr);
+        RenderScene scene;
+        RenderResourceRegistry registry;
+        ASSERT_TRUE(scene.ApplyFrameV5(*packet, database, registry).IsApplied());
+        RenderLight point;
+        point.lightId = 79;
+        point.type = RenderLight::Type::Point;
+        point.intensityUnit = point.canonicalIntensityUnit = RenderLightIntensityUnit::Candela;
+        point.intensity = 0.0f;
+        point.layerMask = 1;
+        ASSERT_TRUE(scene.AddLight(point));
+        point.lightId = 80;
+        point.type = RenderLight::Type::Spot;
+        ASSERT_TRUE(scene.AddLight(point));
+        point.lightId = 81;
+        point.type = RenderLight::Type::Point;
+        point.layerMask = 2;
+        ASSERT_TRUE(scene.AddLight(point));
+        ViewData view;
+        view.cullingMask = 1;
+        ShadowPassConfig shadow;
+        LightingFrameOwner owner;
+        std::string diagnostic;
+        ASSERT_TRUE(owner.PrepareLighting({scene, view, shadow}, diagnostic)) << diagnostic;
+        ASSERT_TRUE(owner.GetLightingPlan());
+        const auto& lights = owner.GetLightingPlan()->GetLocalLights();
+        ASSERT_EQ(lights.size(), probe ? 1u : 0u);
+        if (probe)
+        {
+            EXPECT_EQ(lights.front().lightId, 79u);
+            EXPECT_FLOAT_EQ(lights.front().normalizedIntensity, 0.0f);
+            EXPECT_EQ(owner.GetLightingPlan()->GetCapacityEvidence().selectedPointLightCount, 1u);
+        }
+    }
+}
+
+TEST(DiffuseGIFrameRecorderValidation, PointBounceMatchesOnlyTheCommittedPresentedFrame)
+{
+    const auto make = [] {
+        RenderDiffuseGIStats stats;
+        stats.frameSequence = stats.historyFrameSequence = 17;
+        stats.completed = stats.historyCommitted = true;
+        stats.pointBounce.emplace().frameSequence = 17;
+        return stats;
+    };
+    auto active = make();
+    DiffuseGICompletion::MatchPresentation(active, true, 17);
+    EXPECT_TRUE(active.pointBounce);
+    for (uint32 bad = 0; bad < 7; ++bad)
+    {
+        auto stats = make();
+        if (bad == 0) ++stats.frameSequence;
+        if (bad == 1) ++stats.historyFrameSequence;
+        if (bad == 2) ++stats.pointBounce->frameSequence;
+        if (bad == 3) stats.historyCommitted = false;
+        if (bad == 4) stats.completed = false;
+        DiffuseGICompletion::MatchPresentation(stats, bad != 5, bad == 6 ? 18 : 17);
+        EXPECT_FALSE(stats.pointBounce) << bad;
+    }
+}
+
+TEST(DiffuseGIFrameRecorderValidation, PointBounceCompletionPumpForwardsFailuresWithoutRelabeling)
+{
+    RenderDiffuseGIStats presented;
+    bool requested = false;
+    RenderDiffuseGIStats success;
+    success.frameSequence = success.historyFrameSequence = 81;
+    success.completed = success.historyCommitted = true;
+    success.pointBounce.emplace().frameSequence = 81;
+    DiffuseGICompletion::Project(presented, requested, success, 82);
+    EXPECT_FALSE(requested);
+    EXPECT_FALSE(presented.pointBounce);
+    DiffuseGICompletion::Project(presented, requested, success, 81);
+    EXPECT_TRUE(requested);
+    ASSERT_TRUE(presented.pointBounce);
+
+    RenderDiffuseGIStats failed;
+    failed.frameSequence = 80;
+    failed.completed = true;
+    failed.invalidSamples = 1;
+    failed.failureMask = 0x20000u;
+    DiffuseGICompletion::Project(presented, requested, failed, 81);
+    EXPECT_EQ(presented.frameSequence, 80u);
+    EXPECT_EQ(presented.failureMask, failed.failureMask);
+    EXPECT_FALSE(presented.historyCommitted);
+    EXPECT_FALSE(presented.pointBounce);
+
+    RenderDiffuseGIStats lost;
+    DiffuseGICompletion::Lost(lost, 79);
+    requested = false;
+    presented = {};
+    DiffuseGICompletion::Project(presented, requested, lost, 0);
+    EXPECT_EQ(presented.frameSequence, 79u);
+    EXPECT_EQ(presented.failureMask, lost.failureMask);
+    EXPECT_FALSE(presented.completed);
+    EXPECT_FALSE(requested);
+    EXPECT_FALSE(presented.pointBounce);
+}
+
+TEST(DiffuseGIFrameRecorderValidation, PointBounceFailureCannotBeReplacedByLaterSuccess)
+{
+    RenderDiffuseGIStats latest;
+    RenderDiffuseGIStats success;
+    success.frameSequence = 8;
+    success.completed = true;
+    success.pointBounce.emplace().frameSequence = 8;
+    DiffuseGICompletion::Accept(latest, success);
+    ASSERT_TRUE(latest.pointBounce);
+    auto older = success;
+    older.frameSequence = 7;
+    older.pointBounce->frameSequence = 7;
+    DiffuseGICompletion::Accept(latest, older);
+    EXPECT_EQ(latest.frameSequence, 8u);
+    older.invalidSamples = 1;
+    older.failureMask = 0x20000u;
+    DiffuseGICompletion::Accept(latest, older);
+    DiffuseGICompletion::Accept(latest, success);
+    EXPECT_EQ(latest.frameSequence, 7u);
+    EXPECT_EQ(latest.invalidSamples, 1u);
+    EXPECT_EQ(latest.failureMask, 0x20000u);
+    EXPECT_FALSE(latest.pointBounce);
+    DiffuseGICompletion::Lost(latest, 9);
+    EXPECT_EQ(latest.frameSequence, 7u);
+
+    latest = success;
+    DiffuseGICompletion::Lost(latest, 10);
+    success.frameSequence = 11;
+    DiffuseGICompletion::Accept(latest, success);
+    EXPECT_EQ(latest.frameSequence, 10u);
+    EXPECT_NE(latest.invalidSamples, 0u);
+    EXPECT_NE(latest.failureMask, 0u);
+    EXPECT_FALSE(latest.completed);
+    EXPECT_FALSE(latest.pointBounce);
+}
+
+TEST(DiffuseGIFrameRecorderValidation, PointBounceChecksGpuIdentityBoundsAndLinearMeans)
+{
+    using namespace RVX::PointBounce;
+    const PointBounce::Light light{83, Vec4(0.5f, 1.0f, -0.5f, 0.25f), Vec4(1.0f, 0.0f, 0.0f, 20.0f)};
+    constexpr uint64 sequence = (uint64{23} << 32) + 5;
+    constexpr std::array<uint32, 4> dispatch{4, 4, 4, 7177};
+    Counters words{};
+    words[0] = 64;
+    words[2] = 20;
+    words[8] = 16;
+    words[12] = RVX_POINT_BOUNCE_TAG;
+    words[13] = 5;
+    words[14] = 23;
+    words[15] = 4;
+    words[16] = 2;
+    words[17] = 8;
+    words[18] = 3;
+    words[19] = 1;
+    words[21] = 8192;
+    words[28] = 15;
+    words[29] = 3;
+    words[30] = 1;
+    words[31] = 6;
+    words[32] = 32768;
+    words[35] = 2;
+    for (uint32 i = 0; i < 4; ++i)
+    {
+        words[36 + i] = std::bit_cast<uint32>(light.positionRange[i]);
+        words[40 + i] = std::bit_cast<uint32>(light.colorCandela[i]);
+        words[44 + i] = dispatch[i];
+    }
+    EXPECT_FALSE(Decode(words, sequence, light, dispatch)); // Legacy cook lacks a first-hit partition.
+    words[51] = 8;
+    words[53] = 6;
+    words[55] = 64;
+    words[57] = 20;
+    const auto stats = Decode(words, sequence, light, dispatch);
+    ASSERT_TRUE(stats);
+    EXPECT_EQ(stats->frameSequence, sequence);
+    EXPECT_EQ(stats->lightId, 83u);
+    EXPECT_EQ(stats->meanIndirectRadiance, Vec3(0.125f, 0.0f, 0.0f));
+    EXPECT_EQ(stats->meanTotalRadiance, Vec3(0.5f, 0.0f, 0.0f));
+    EXPECT_EQ(stats->meanDirectRadiance, Vec3(0.0f));
+    EXPECT_EQ(stats->globalUnsupportedRays, 1u);
+    EXPECT_FALSE(stats->sampleLightCone);
+    EXPECT_EQ(stats->reusedRays, 8u);
+    EXPECT_EQ(stats->globalReusedRays, 64u);
+
+    // The added rays do not belong to the ordinary GI hit counters.
+    auto cone = light;
+    cone.sampleLightCone = true;
+    auto alternative = words;
+    EXPECT_FALSE(Decode(alternative, sequence, cone, dispatch));
+    alternative[12] = RVX_POINT_CONE_TAG;
+    alternative[2] = 0;
+    alternative[50] = 8;
+    alternative[51] = 0;
+    alternative[54] = 48;
+    alternative[55] = 12;
+    alternative[56] = 4;
+    EXPECT_FALSE(Decode(alternative, sequence, light, dispatch));
+    const auto focused = Decode(alternative, sequence, cone, dispatch);
+    ASSERT_TRUE(focused);
+    EXPECT_TRUE(focused->sampleLightCone);
+    EXPECT_EQ(focused->globalReceiverPixels, 16u);
+    EXPECT_EQ(focused->coneRays, 8u);
+    EXPECT_EQ(focused->globalZeroSamples, 4u);
+    EXPECT_EQ(focused->globalReusedRays, 12u);
+    EXPECT_EQ(focused->globalDiffuseFirstHits, 20u);
+
+    auto bad = words;
+    bad[12] = 0x31425047u;
+    EXPECT_FALSE(Decode(bad, sequence, light, dispatch));
+    bad = alternative;
+    bad[55] = 10;
+    bad[56] = 6;
+    EXPECT_FALSE(Decode(bad, sequence, cone, dispatch)); // A partial pixel cannot reuse its rays.
+    bad = alternative;
+    bad[54] = 16;
+    bad[55] = 44; // No ordinary opaque hits to account for the remaining four first hits.
+    EXPECT_FALSE(Decode(bad, sequence, cone, dispatch));
+    bad = alternative;
+    bad[54] = 20;
+    bad[55] = 40; // The 2 spare region traces cannot cover the other 14 hits with only 12 rays.
+    EXPECT_FALSE(Decode(bad, sequence, cone, dispatch));
+    bad = alternative;
+    bad[57] = 16; // 12 segments outside the ROI from only 10 first hits.
+    EXPECT_FALSE(Decode(bad, sequence, cone, dispatch));
+    bad = alternative;
+    bad[50] = 7;
+    bad[52] = 1;
+    bad[56] = 0;
+    bad[55] = 16; // A zero in the ROI without a matching global zero.
+    EXPECT_FALSE(Decode(bad, sequence, cone, dispatch));
+    bad = alternative;
+    bad[53] = 2;
+    EXPECT_FALSE(Decode(bad, sequence, cone, dispatch));
+    bad = alternative;
+    --bad[54]; // A missing proposal in the full-frame total.
+    EXPECT_FALSE(Decode(bad, sequence, cone, dispatch));
+    bad = words;
+    --bad[55];
+    ++bad[56]; // A cosine dispatch cannot skip its first ray.
+    EXPECT_FALSE(Decode(bad, sequence, light, dispatch));
+
+    // The camera can still be outside the receiver during warmup.
+    auto empty = words;
+    for (uint32 i = 16; i <= 27; ++i) empty[i] = 0;
+    for (uint32 i = 32; i <= 35; ++i) empty[i] = 0;
+    empty[48] = 0;
+    empty[51] = empty[53] = 0;
+    const auto warmup = Decode(empty, sequence, light, dispatch);
+    ASSERT_TRUE(warmup);
+    EXPECT_EQ(warmup->receiverPixels, 0u);
+    EXPECT_EQ(warmup->meanTotalRadiance, Vec3(0.0f));
+    for (uint32 index : {12u, 17u, 18u, 21u, 24u, 27u, 32u, 35u, 48u})
+    {
+        auto corrupt = empty;
+        ++corrupt[index];
+        EXPECT_FALSE(Decode(corrupt, sequence, light, dispatch)) << index;
+    }
+    EXPECT_FALSE(Decode(words, 5, light, dispatch));
+    EXPECT_FALSE(Decode({}, sequence, light, dispatch));
+    for (uint32 index : {1u, 4u, 10u, 12u, 13u, 14u, 15u, 16u, 17u, 19u, 20u,
+                         24u, 28u, 29u, 31u, 35u, 36u, 40u, 43u, 44u, 47u, 48u, 49u,
+                         50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u})
+    {
+        auto corrupt = words;
+        corrupt[index] = 0xffffffffu;
+        EXPECT_FALSE(Decode(corrupt, sequence, light, dispatch)) << index;
+    }
+    auto impossible = words;
+    impossible[2] = 0; // No hit could have launched the recorded shadow rays.
+    EXPECT_FALSE(Decode(impossible, sequence, light, dispatch));
+    impossible = words;
+    impossible[28] = 5;
+    impossible[31] = impossible[35] = 1; // Region has more visible segments than the frame.
+    EXPECT_FALSE(Decode(impossible, sequence, light, dispatch));
+    impossible = words;
+    impossible[8] = 4; // Outside region has room for only 8 of the 12 recorded rays.
+    impossible[31] = 2;
+    EXPECT_FALSE(Decode(impossible, sequence, light, dispatch));
+    impossible = words;
+    impossible[28] = 8;
+    impossible[31] = 5; // Only two visible non-region segments for three lit pixels.
+    EXPECT_FALSE(Decode(impossible, sequence, light, dispatch));
+
+    auto dark = light;
+    dark.colorCandela.w = 0.0f;
+    words[43] = 0;
+    EXPECT_FALSE(Decode(words, sequence, dark, dispatch));
+    words[31] = words[35] = words[21] = 0;
+    EXPECT_TRUE(Decode(words, sequence, dark, dispatch));
+}
+
+TEST(DiffuseGIFrameRecorderValidation, PointBounceRequiresOneCurrentAdmittedLight)
+{
+    RenderPassRecordContext ctx;
+    ctx.identity.frameSequence = 17;
+    ctx.featureFrameIdentity = {17, 2, 1, 1};
+    ctx.featureViewIdentity = {1, 4, 0, ViewRole::Main};
+    ctx.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::RawDiffuse;
+    LightingFramePlanRequest request;
+    request.frameIdentity = ctx.featureFrameIdentity;
+    request.viewIdentity = ctx.featureViewIdentity;
+    request.sceneLightStateHash = 16;
+    request.lightingConfigurationRevision = 1;
+    request.qualityRevision = 1;
+    request.quality = RenderQualityTier::High;
+    request.pointLightCapacity = 2;
+    request.spotLightCapacity = 1;
+    const auto setPlan = [&]() {
+        auto result = LightingFramePlanBuilder{}.Build(request);
+        if (!result.Succeeded()) return false;
+        ctx.lightingPlan = std::make_shared<LightingFramePlan>(std::move(result.plan));
+        return true;
+    };
+    LightingLightCandidate candidate;
+    candidate.lightId = 19;
+    candidate.type = RenderLightType::Point;
+    candidate.position = Vec3(1.0f, 2.0f, 3.0f);
+    candidate.range = 0.34f;
+    candidate.normalizedIntensity = 20.0f;
+    request.lightCandidates.push_back(candidate);
+    ASSERT_TRUE(setPlan());
+    EXPECT_EQ(PointBounce::SelectLight(ctx).lightId, 0u);
+    ctx.pointBounceProbe = RenderPointBounceProbe{
+        .halfExtent = Vec3(0.1f), .normal = Vec3(0.0f, 1.0f, 0.0f)};
+    const auto light = PointBounce::SelectLight(ctx);
+    EXPECT_EQ(light.lightId, candidate.lightId);
+    EXPECT_EQ(light.positionRange, Vec4(candidate.position, candidate.range));
+    EXPECT_EQ(light.colorCandela, Vec4(candidate.color, 20.0f));
+    EXPECT_FALSE(light.sampleLightCone);
+    ctx.pointBounceProbe->sampleLightCone = true;
+    const auto cone = PointBounce::SelectLight(ctx);
+    EXPECT_TRUE(cone.sampleLightCone);
+    const auto cb = PointBounce::MakeConstants(cone, 17, *ctx.pointBounceProbe, Vec4(0.0f));
+    EXPECT_EQ(cb.header[0], PointBounce::RVX_POINT_CONE_TAG);
+    ctx.pointBounceProbe->sampleLightCone = false;
+    ++ctx.featureFrameIdentity.sceneRevision;
+    EXPECT_EQ(PointBounce::SelectLight(ctx).lightId, 0u);
+    ctx.featureFrameIdentity = request.frameIdentity;
+    ++ctx.featureViewIdentity.cameraEntityPacked;
+    EXPECT_EQ(PointBounce::SelectLight(ctx).lightId, 0u);
+    ctx.featureViewIdentity = request.viewIdentity;
+    ctx.litReflections = true;
+    EXPECT_EQ(PointBounce::SelectLight(ctx).lightId, 0u);
+    ctx.litReflections = false;
+    candidate.lightId = 20;
+    request.lightCandidates.push_back(candidate);
+    ASSERT_TRUE(setPlan());
+    EXPECT_EQ(PointBounce::SelectLight(ctx).lightId, 0u);
+    request.pointLightCapacity = 1;
+    request.allowLocalLightTruncation = true;
+    ASSERT_TRUE(setPlan());
+    ASSERT_EQ(ctx.lightingPlan->GetLocalLights().size(), 1u);
+    EXPECT_EQ(PointBounce::SelectLight(ctx).lightId, 0u);
 }
 
 TEST(DiffuseGIFrameRecorderValidation, CameraMotionRequiresCompatiblePresentedIrradiance)

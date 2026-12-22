@@ -1,5 +1,6 @@
 #pragma once
 
+#include "RayTracing/PointBounceDiagnostics.h"
 #include "Render/Features/RenderFeatureGraphBuilder.h"
 #include "Render/Passes/RenderPassRecordContext.h"
 #include "Render/PostProcess/TAA.h"
@@ -17,6 +18,7 @@ namespace RVX
         uint64 iblRevision = 0;
         float32 iblIntensity = 0;
         bool materialized = false;
+        PointBounce::Light pointLight{};
     };
 
     [[nodiscard]] DiffuseGIReprojection SelectDiffuseGIReprojection(

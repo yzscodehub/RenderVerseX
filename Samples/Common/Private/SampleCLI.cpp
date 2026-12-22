@@ -2956,6 +2956,68 @@ namespace RVX
         stream << "    \"diffuseGIHits\": " << renderDiagnostics.diffuseGIHits << ",\n";
         stream << "    \"diffuseGIInvalidSamples\": " << renderDiagnostics.diffuseGIInvalidSamples << ",\n";
         stream << "    \"litReflectionRays\": " << renderDiagnostics.litReflectionRays << ",\n";
+        if (report.roomPointBounce && renderDiagnostics.pointBounce &&
+            report.roomPointBounce->sampleLightCone == renderDiagnostics.pointBounce->sampleLightCone &&
+            report.schemaVersion >= RVX_SAMPLE_REPORT_SCHEMA_VERSION)
+        {
+            const auto& point = *renderDiagnostics.pointBounce;
+            std::ostringstream probe;
+            probe.imbue(std::locale::classic());
+            probe << std::setprecision(std::numeric_limits<float32>::max_digits10);
+            const auto scalar = [&](float32 value)
+            {
+                if (std::isfinite(value)) probe << value;
+                else probe << "null";
+            };
+            const auto vector = [&](const char* name, const Vec3& value)
+            {
+                probe << ", " << Diagnostics::JsonString(name) << ": [";
+                scalar(value.x);
+                probe << ", ";
+                scalar(value.y);
+                probe << ", ";
+                scalar(value.z);
+                probe << "]";
+            };
+            probe << "    \"pointBounce\": {\"requested\": " << Diagnostics::JsonString(report.roomPointBounce->name)
+                  << ", \"sampling\": " << Diagnostics::JsonString(point.sampleLightCone ? "cone" : "cosine")
+                  << ", \"frameSequence\": " << point.frameSequence
+                  << ", \"lightId\": " << Diagnostics::JsonString(std::to_string(point.lightId))
+                  << ", \"samplesPerPixel\": " << point.samplesPerPixel
+                  << ", \"receiverPixels\": " << point.receiverPixels
+                  << ", \"globalReceiverPixels\": " << point.globalReceiverPixels
+                  << ", \"coneRays\": " << point.coneRays
+                  << ", \"reusedRays\": " << point.reusedRays
+                  << ", \"zeroSamples\": " << point.zeroSamples
+                  << ", \"diffuseFirstHits\": " << point.diffuseFirstHits
+                  << ", \"globalConeRays\": " << point.globalConeRays
+                  << ", \"globalReusedRays\": " << point.globalReusedRays
+                  << ", \"globalZeroSamples\": " << point.globalZeroSamples
+                  << ", \"globalDiffuseFirstHits\": " << point.globalDiffuseFirstHits
+                  << ", \"primaryRays\": " << point.primaryRays
+                  << ", \"visibilityRays\": " << point.visibilityRays
+                  << ", \"blockedRays\": " << point.blockedRays
+                  << ", \"unsupportedRays\": " << point.unsupportedRays
+                  << ", \"directRays\": " << point.directRays
+                  << ", \"outsideRightRays\": " << point.outsideRightRays
+                  << ", \"globalVisibilityRays\": " << point.globalVisibilityRays
+                  << ", \"globalBlockedRays\": " << point.globalBlockedRays
+                  << ", \"globalUnsupportedRays\": " << point.globalUnsupportedRays
+                  << ", \"litSurfacePixels\": " << point.litSurfacePixels
+                  << ", \"receiverLitPixels\": " << point.receiverLitPixels;
+            probe << ", \"range\": ";
+            scalar(point.range);
+            probe << ", \"candela\": ";
+            scalar(point.candela);
+            probe << ", \"lightRightDistance\": ";
+            scalar(point.lightRightDistance);
+            vector("lightPosition", point.lightPosition);
+            vector("lightColor", point.lightColor);
+            vector("meanDirectRadiance", point.meanDirectRadiance);
+            vector("meanIndirectRadiance", point.meanIndirectRadiance);
+            vector("meanTotalRadiance", point.meanTotalRadiance);
+            stream << probe.str() << "},\n";
+        }
         if (report.includeRoomGISsrDiagnostics &&
             report.schemaVersion >= RVX_SAMPLE_REPORT_ROOM_GI_SSR_SCHEMA_VERSION)
         {

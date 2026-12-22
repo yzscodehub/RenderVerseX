@@ -2060,6 +2060,352 @@ namespace
         reject({"--deferred-instancing", "--render-path", "direct", "--deferred-instancing"});
     }
 
+    TEST(SampleCLIValidation, RoomGIPointBounceRequiresExplicitStaticRawExposureCapture)
+    {
+        using Args = std::vector<const char*>;
+        const Args recipe{
+            "samples", "--sample", "authored-living-room", "--backend", "dx12",
+            "--runtime-only-composition", "--cooked-shader-root", "Shaders",
+            "--pipeline", "deferred", "--render-path", "direct", "--quality", "high", "--view", "hero",
+            "--smoke", "--frames", "120", "--capture-tick", "120", "--fixed-delta", "0.0166666666666667",
+            "--wait-ready", "--width", "2560", "--height", "1440", "--screenshot", "raw.ppm",
+            "--report", "raw.json", "--diagnostics", "--validation", "--showcase-profile", "cinematic",
+            "--exposure-qualification-probe", "--room-gi", "--room-gi-seed", "2603",
+            "--room-gi-view", "raw", "--room-exposure-ev100", "1", "--room-gi-point", "20"};
+        const auto parse = [](const Args& args)
+        {
+            RVX::SampleRunnerCLIOptions options;
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), options, nullptr);
+        };
+        Args coneOnly(recipe.begin(), recipe.end() - 2);
+        coneOnly.push_back("--room-gi-point-cone");
+        EXPECT_FALSE(parse(coneOnly));
+        auto coneFirst = recipe;
+        coneFirst.insert(coneFirst.begin() + 1, "--room-gi-point-cone");
+        RVX::SampleRunnerCLIOptions withCone;
+        ASSERT_TRUE(RVX::ParseSampleRunnerCLI(static_cast<int>(coneFirst.size()), coneFirst.data(), withCone, nullptr));
+        ASSERT_TRUE(withCone.roomPointBounce);
+        EXPECT_TRUE(withCone.roomPointBounce->sampleLightCone);
+        coneFirst.push_back("--room-gi-point-cone");
+        EXPECT_FALSE(parse(coneFirst));
+        EXPECT_TRUE(parse(Args(recipe.begin(), recipe.end() - 2))); // Ordinary Raw capture.
+        for (const char* mode : {"off", "20", "40", "moved"})
+        {
+            auto args = recipe;
+            args.back() = mode;
+            for (bool cone : {false, true})
+            {
+                if (cone) args.push_back("--room-gi-point-cone");
+                RVX::SampleRunnerCLIOptions parsed;
+                ASSERT_TRUE(RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), parsed, nullptr)) << mode;
+                ASSERT_TRUE(parsed.roomPointBounce);
+                EXPECT_EQ(parsed.roomPointBounce->sampleLightCone, cone);
+                EXPECT_EQ(parsed.roomPointBounce->name, mode);
+            }
+        }
+        const auto change = [&](std::string_view key, const char* value, bool accepted = false)
+        {
+            auto args = recipe;
+            const auto it = std::find_if(args.begin(), args.end(),
+                [key](const char* arg) { return arg == key; });
+            ASSERT_NE(it, args.end());
+            if (value)
+                *(it + 1) = value;
+            else
+                args.erase(it, it + (std::string_view(*(it + 1)).starts_with("--") ? 1 : 2));
+            EXPECT_EQ(parse(args), accepted) << key << " " << (value ? value : "(omitted)");
+        };
+        change("--room-gi-seed", "42131", true);
+        for (const char* key : {"--room-gi", "--room-gi-seed", "--room-exposure-ev100", "--room-gi-view",
+                                "--render-path", "--exposure-qualification-probe", "--validation", "--diagnostics",
+                                "--showcase-profile", "--pipeline", "--quality", "--view", "--backend",
+                                "--smoke", "--wait-ready", "--frames", "--capture-tick", "--screenshot", "--report"})
+            change(key, nullptr);
+        for (const char* mode : {"", "0", "20.0", "020", "40cd", "Moved", "red", "-1"})
+            change("--room-gi-point", mode);
+        for (const char* view : {"beauty", "history", "spatial", "residual", "specular", "raster-diffuse"})
+            change("--room-gi-view", view);
+        change("--room-gi-seed", "0");
+        change("--room-exposure-ev100", "1.5");
+        change("--sample", "bistro-showcase");
+        change("--backend", "vulkan");
+        change("--backend", "auto");
+        change("--view", "play");
+        change("--pipeline", "forward-plus");
+        change("--showcase-profile", "realtime");
+        change("--quality", "ultra");
+        change("--render-path", "gpu-driven");
+        change("--width", "1280");
+        change("--height", "720");
+        change("--frames", "360");
+        change("--capture-tick", "360");
+        EXPECT_FALSE(parse(Args(recipe.begin(), recipe.end() - 1)));
+        const auto rejectExtra = [&](Args extra)
+        {
+            auto args = recipe;
+            args.insert(args.end(), extra.begin(), extra.end());
+            EXPECT_FALSE(parse(args)) << extra.front();
+        };
+        for (const char* flag : {"--showcase-tour", "--deterministic-orbit", "--room-gi-ssr",
+                                 "--room-global-ibl", "--deferred-instancing", "--no-validation",
+                                 "--gpu-scene-culling-qualification", "--direct-opaque-raster-readback-qualification",
+                                 "--ambient-occlusion-qualification-probe", "--hiz-reflection-qualification-probe",
+                                 "--toon-outline-qualification-probe", "--translucency-qualification-probe"})
+            rejectExtra({flag});
+        rejectExtra({"--room-gi"});
+        rejectExtra({"--room-gi-point", "20"});
+        rejectExtra({"--room-gi-point", "off"});
+        rejectExtra({"--room-gi-view", "raw"});
+        rejectExtra({"--pixel-probe", "2", "3"});
+        rejectExtra({"--capture-window", "8"});
+        rejectExtra({"--instancing", "disabled"});
+        rejectExtra({"--benchmark-frame-series", "bench.json"});
+        rejectExtra({"--qualification-bundle", "evidence"});
+    }
+
+    TEST(SampleCLIValidation, PointBounceRequiresMatchingLightHistoryAndExposureAfterDelayedReadback)
+    {
+        constexpr RVX::uint64 target = 149;
+        RVX::SampleRenderDiagnostics d;
+        d.lastPresentedFrameSequence = RVX::DiagnosticValue<RVX::uint64>::Available(target);
+        d.postProcessActualExecution = MakeQualifiedPostProcessActualExecution(target);
+        auto& post = d.postProcessActualExecution;
+        post.targetEV100 = post.adaptedEV100 = 1.0f;
+        d.diffuseGIRequested = d.diffuseGICompleted = true;
+        d.diffuseGIHistorySampled = d.diffuseGIHistoryCommitted = true;
+        d.diffuseGIFrameSequence = d.diffuseGIHistoryFrameSequence = target - 1;
+        d.diffuseGIRays = 160;
+        d.diffuseGIHits = 100;
+        d.localLightingAvailable = true;
+        d.renderSceneLightCount = d.renderSceneValueLightCount = 1;
+        d.pointLightRequestedCount = d.pointLightAdmittedCount = 1;
+        auto requested = RVX::RVX_ROOM_POINT_BOUNCE_MODES[0];
+        const auto accepted = [&]
+        {
+            return RVX::HasSamplePointBounceCaptureEvidence(d, requested, target);
+        };
+        auto& p = d.pointBounce.emplace();
+        p.frameSequence = target - 1;
+        p.lightId = 77;
+        p.lightPosition = RVX::Vec3(1.05f, 2.32f, -3.45f);
+        p.lightColor = RVX::Vec3(1.0f);
+        p.range = 0.34f;
+        p.receiverPixels = 10;
+        p.samplesPerPixel = 4;
+        p.primaryRays = 40;
+        p.visibilityRays = 2;
+        p.globalReceiverPixels = 40;
+        p.reusedRays = 40;
+        p.globalReusedRays = 160;
+        p.diffuseFirstHits = 2;
+        p.globalDiffuseFirstHits = 5;
+        p.globalVisibilityRays = 5;
+        p.globalUnsupportedRays = 1; // Only receiver paths must be fully supported.
+        EXPECT_FALSE(accepted());
+        d.diffuseGIFrameSequence = target;
+        p.frameSequence = target;
+        EXPECT_FALSE(accepted());
+        d.diffuseGIHistoryFrameSequence = target;
+        post.exposureProbeReady = false;
+        EXPECT_FALSE(accepted());
+        post.exposureProbeReady = true;
+        ASSERT_TRUE(accepted());
+        EXPECT_FALSE(RVX::HasSamplePointBounceCaptureEvidence(d, RVX::RVX_ROOM_POINT_BOUNCE_MODES[1], target));
+        p.frameSequence = target + 1;
+        EXPECT_FALSE(accepted());
+        p.frameSequence = target;
+        post.adaptedEV100 = 2.0f;
+        EXPECT_FALSE(accepted());
+        post.adaptedEV100 = 1.0f;
+        for (auto* count : {&p.directRays, &p.unsupportedRays, &p.litSurfacePixels,
+                            &d.diffuseGIInvalidSamples, &d.litReflectionRays, &d.pointLightOverflowCount})
+        {
+            *count = 1;
+            EXPECT_FALSE(accepted());
+            *count = 0;
+        }
+        p.meanDirectRadiance.x = 0.01f;
+        EXPECT_FALSE(accepted());
+        p.meanDirectRadiance.x = 0;
+        d.pointLightAdmittedCount = 0;
+        EXPECT_FALSE(accepted());
+        d.pointLightAdmittedCount = 1;
+        ASSERT_TRUE(accepted());
+        p.receiverPixels = p.primaryRays = p.visibilityRays = 0;
+        EXPECT_FALSE(accepted()); // An empty warmup cannot qualify a capture.
+        p.receiverPixels = 10;
+        p.primaryRays = 40;
+        p.visibilityRays = 2;
+        d.diffuseGIHits = 4;
+        EXPECT_FALSE(accepted());
+        d.diffuseGIHits = 100;
+        ASSERT_TRUE(accepted());
+        requested.sampleLightCone = true;
+        EXPECT_FALSE(accepted()); // Stale cosine readback on a cone request.
+        p.sampleLightCone = true;
+        EXPECT_FALSE(accepted()); // A mode bit alone cannot prove cone traces in this ROI.
+        p.coneRays = 40;
+        p.reusedRays = 0;
+        p.globalConeRays = 100;
+        p.globalReusedRays = 20;
+        p.globalZeroSamples = 40;
+        d.diffuseGIHits = 4; // Additional first hits can raise visibility above the base GI hit count.
+        ASSERT_TRUE(accepted());
+        --p.coneRays;
+        ++p.zeroSamples;
+        EXPECT_FALSE(accepted()); // The entire lamp is above the fixed receiver's tangent plane.
+        ++p.coneRays;
+        --p.zeroSamples;
+        p.frameSequence = target - 1;
+        EXPECT_FALSE(accepted());
+        p.frameSequence = target;
+        requested.sampleLightCone = false;
+        EXPECT_FALSE(accepted());
+        requested.sampleLightCone = true;
+        p.globalZeroSamples = 39;
+        EXPECT_FALSE(accepted());
+        p.globalZeroSamples = 41;
+        p.globalReusedRays = 19;
+        EXPECT_FALSE(accepted()); // Reuse selects all four rays at one receiver.
+        p.globalZeroSamples = 40;
+        p.globalReusedRays = 20;
+        p.diffuseFirstHits = 3; // Global and ROI bounds hold but 3 outside rays have only 2 hits.
+        EXPECT_FALSE(accepted());
+        p.diffuseFirstHits = 2;
+        p.globalConeRays = 40;
+        p.globalReusedRays = 80;
+        p.globalDiffuseFirstHits = 7; // Five outside hits must come from the four base hits.
+        EXPECT_FALSE(accepted());
+        p.globalDiffuseFirstHits = 5;
+        ASSERT_TRUE(accepted());
+        p.meanIndirectRadiance.x = 0.01f;
+        EXPECT_FALSE(accepted());
+        p.meanIndirectRadiance.x = 0;
+        p.globalReceiverPixels = 0;
+        EXPECT_FALSE(accepted());
+        p.globalReceiverPixels = 40;
+        ASSERT_TRUE(accepted());
+        d.pointBounce.reset();
+        EXPECT_FALSE(accepted());
+    }
+
+    TEST(SampleCLIValidation, PointBounceReportPreservesExplicitZeroControlAndNumericPrecision)
+    {
+        RVX::SampleReport report;
+        const auto serialize = [&]
+        {
+            std::ostringstream json;
+            RVX::WriteSampleReportJson(json, report);
+            return json.str();
+        };
+        auto& point = report.renderDiagnostics.pointBounce.emplace();
+        point.lightId = std::numeric_limits<RVX::uint64>::max();
+        point.meanTotalRadiance.x = 0.123456791f;
+        point.lightRightDistance = -0.25f;
+        EXPECT_EQ(serialize().find("\"pointBounce\""), std::string::npos);
+        report.roomPointBounce = RVX::RVX_ROOM_POINT_BOUNCE_MODES[0];
+        const auto json = serialize();
+        EXPECT_NE(json.find("\"pointBounce\": {\"requested\": \"off\""), std::string::npos);
+        EXPECT_NE(json.find("\"lightId\": \"18446744073709551615\""), std::string::npos);
+        EXPECT_NE(json.find("\"candela\": 0,"), std::string::npos);
+        EXPECT_NE(json.find("\"outsideRightRays\": 0,"), std::string::npos);
+        EXPECT_NE(json.find("\"lightRightDistance\": -0.25,"), std::string::npos);
+        EXPECT_NE(json.find("\"meanTotalRadiance\": [0.12345679"), std::string::npos);
+        EXPECT_NE(json.find("\"sampling\": \"cosine\""), std::string::npos);
+        report.roomPointBounce->sampleLightCone = true;
+        EXPECT_EQ(serialize().find("\"pointBounce\""), std::string::npos);
+        point.sampleLightCone = true;
+        point.globalReceiverPixels = 37;
+        point.coneRays = 16;
+        const auto cone = serialize();
+        EXPECT_NE(cone.find("\"sampling\": \"cone\""), std::string::npos);
+        EXPECT_NE(cone.find("\"globalReceiverPixels\": 37,"), std::string::npos);
+        EXPECT_NE(cone.find("\"coneRays\": 16,"), std::string::npos);
+        EXPECT_NE(cone.find("\"globalDiffuseFirstHits\": 0,"), std::string::npos);
+        report.renderDiagnostics.pointBounce.reset();
+        EXPECT_EQ(serialize().find("\"pointBounce\""), std::string::npos);
+    }
+
+    TEST(SampleCLIValidation, RoomGIHistoryWindowRequiresFixedNativeDX12Recipe)
+    {
+        const std::vector<const char*> recipe{
+            "samples", "--sample", "authored-living-room", "--backend", "dx12",
+            "--showcase-profile", "cinematic", "--view", "hero", "--pipeline", "deferred",
+            "--quality", "high", "--render-path", "direct", "--width", "2560", "--height", "1440",
+            "--smoke", "--wait-ready", "--frames", "120", "--capture-tick", "120",
+            "--screenshot", "history.ppm", "--room-gi", "--room-gi-view", "history"};
+        const auto parse = [](const std::vector<const char*>& args, RVX::SampleRunnerCLIOptions& options)
+        {
+            return RVX::ParseSampleRunnerCLI(static_cast<int>(args.size()), args.data(), options, nullptr);
+        };
+        RVX::SampleRunnerCLIOptions single;
+        EXPECT_TRUE(parse(recipe, single));
+        EXPECT_EQ(1u, single.captureWindow);
+        for (const char* count : {"2", "8", "32"})
+        {
+            auto args = recipe;
+            args.insert(args.end(), {"--capture-window", count});
+            if (std::string_view(count) == "8")
+                args.insert(args.end(), {"--room-gi-seed", "2603", "--room-exposure-ev100", "1"});
+            RVX::SampleRunnerCLIOptions options;
+            EXPECT_TRUE(parse(args, options)) << count;
+            EXPECT_EQ(std::to_string(options.captureWindow), count);
+            EXPECT_TRUE(options.roomGI);
+            EXPECT_FALSE(options.roomGISsr);
+            EXPECT_EQ(RVX::RenderDiffuseGIDiagnosticView::TemporalDiffuse, options.roomGIView);
+            EXPECT_EQ(2603u, options.roomGISeed.value_or(0));
+            EXPECT_FLOAT_EQ(1.0f, options.roomExposureEV100.value_or(0.0f));
+        }
+        const auto reject = [&](const char* key, const char* value = nullptr)
+        {
+            auto args = recipe;
+            args.insert(args.end(), {"--capture-window", "8"});
+            const auto option = std::find_if(args.begin(), args.end(),
+                [key](const char* arg) { return std::string_view(arg) == key; });
+            if (option != args.end())
+                *(option + 1) = value;
+            else
+            {
+                args.push_back(key);
+                if (value)
+                    args.push_back(value);
+            }
+            RVX::SampleRunnerCLIOptions options;
+            EXPECT_FALSE(parse(args, options)) << key << " " << (value ? value : "");
+        };
+        for (const char* view : {"beauty", "raw", "spatial", "raster-diffuse", "specular", "residual"})
+            reject("--room-gi-view", view);
+        reject("--sample", "bistro-showcase");
+        reject("--backend", "vulkan");
+        reject("--backend", "auto");
+        reject("--showcase-profile", "realtime");
+        reject("--view", "play");
+        reject("--pipeline", "forward-plus");
+        reject("--quality", "ultra");
+        reject("--render-path", "gpu-driven");
+        reject("--render-path", "auto");
+        reject("--width", "1280");
+        reject("--height", "720");
+        reject("--room-gi-ssr");
+        reject("--room-gi-seed", "0");
+        reject("--room-exposure-ev100", "nan");
+        auto secondSeed = recipe;
+        secondSeed.insert(secondSeed.end(), {"--capture-window", "8",
+            "--room-gi-seed", "2604", "--room-exposure-ev100", "1.5"});
+        RVX::SampleRunnerCLIOptions seeded;
+        ASSERT_TRUE(parse(secondSeed, seeded));
+        EXPECT_EQ(2604u, seeded.roomGISeed.value_or(0));
+        EXPECT_FLOAT_EQ(1.5f, seeded.roomExposureEV100.value_or(0.0f));
+        reject("--showcase-tour");
+        reject("--deterministic-orbit");
+        reject("--deferred-instancing");
+        reject("--instancing", "disabled");
+        reject("--instancing", "auto");
+        reject("--qualification-bundle", "evidence");
+        reject("--benchmark-frame-series", "perf.json");
+        reject("--exposure-qualification-probe");
+    }
+
     TEST(SampleCLIValidation, CaptureWindowRequiresExplicitConsecutiveShowcaseFrames)
     {
         const auto parse = [](std::initializer_list<const char*> extra, RVX::SampleRunnerCLIOptions& result)

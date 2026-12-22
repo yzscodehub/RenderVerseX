@@ -49,6 +49,7 @@ namespace RVX
             m_width = options.common.width;
             m_height = options.common.height;
             m_deferredInstancing = options.deferredDirectInstancing;
+            m_roomGIHistory = options.roomGI && options.roomGIView == RenderDiffuseGIDiagnosticView::TemporalDiffuse;
             m_finalImage = options.common.screenshotPath;
             m_manifest = Sibling("-window.json");
             std::vector<std::filesystem::path> paths{m_manifest, m_finalImage};
@@ -196,6 +197,59 @@ namespace RVX
                  !culling.opaqueGpuDrivenSubmittedSourcePacketCount))
                 return reject("missing indirect work for the selected submission tier");
 
+            nlohmann::json giEvidence;
+            if (m_roomGIHistory)
+            {
+                const auto& gi = feature.diffuseGI;
+                if (receipt.backend != RHIBackendType::DX12 ||
+                    policy.selectedPlan.viewPolicy.selectedTier != GPUDrivenTier::Direct ||
+                    report.executedTier != GPUDrivenTier::Direct ||
+                    feature.instancing.requestedMode != RenderInstancingMode::Auto ||
+                    receipt.postProcess.exposureMode != RenderExposureMode::ManualEV100 ||
+                    !receipt.postProcess.exposureRequested || !receipt.postProcess.exposureExecuted)
+                    return reject("GI history requires DX12 Direct, automatic instancing and manual exposure");
+                if (!feature.diffuseGIRequested || !gi.completed || gi.frameSequence != target ||
+                    gi.historyFrameSequence != target || !gi.historySampled || !gi.historyCommitted ||
+                    !gi.rays || !gi.hits || gi.hits > gi.rays ||
+                    gi.invalidSamples || gi.failureMask || gi.reflectedRays)
+                    return reject("missing or invalid same-frame diffuse GI history readback");
+
+                const RenderFeatureExecutionReceipt* reflection = nullptr;
+                for (const auto& entry : receipt.features)
+                {
+                    if (entry.phase != RenderFeaturePhase::Reflection)
+                        continue;
+                    if (reflection || !entry.selected || !entry.readiness.executed || entry.fallbackUsed ||
+                        entry.executedGraphPassCount != entry.graphPassCount ||
+                        entry.graphPassNames.size() != entry.graphPassCount)
+                        return reject("ambiguous or incomplete GI reflection feature execution");
+                    reflection = &entry;
+                }
+                if (!reflection)
+                    return reject("missing GI reflection feature");
+                const auto& names = reflection->graphPassNames;
+                nlohmann::json executed = nlohmann::json::array();
+                for (const std::string_view required : {"DiffuseGICounterClear", "RayTracedDiffuseGI",
+                    "DiffuseGISpatial1", "DiffuseGISpatial2", "DiffuseGITemporalResolve",
+                    "DiffuseGIReplacement", "DiffuseGIDiagnosticReadback"})
+                {
+                    const auto pass = std::find(names.begin(), names.end(), required);
+                    if (pass == names.end() || std::find(pass + 1, names.end(), required) != names.end())
+                        return reject("missing or duplicate diffuse GI graph pass");
+                    executed.push_back(*pass);
+                }
+                if (names.size() != executed.size())
+                    return reject("unexpected additional GI reflection work");
+                giEvidence = {
+                    {"view", "history"}, {"requested", feature.diffuseGIRequested},
+                    {"completed", gi.completed}, {"frameSequence", gi.frameSequence},
+                    {"historyFrameSequence", gi.historyFrameSequence}, {"historySampled", gi.historySampled},
+                    {"historyCommitted", gi.historyCommitted}, {"rays", gi.rays}, {"hits", gi.hits},
+                    {"invalidSamples", gi.invalidSamples}, {"failureMask", gi.failureMask},
+                    {"reflectedRays", gi.reflectedRays}, {"executedPasses", std::move(executed)}
+                };
+            }
+
             const auto image = ImagePath(tick);
             if (!WriteNew(image, [&](const auto& temporary)
                 { return WriteSampleScreenshotPPM(capture, temporary, &error); }, error))
@@ -249,6 +303,8 @@ namespace RVX
                 {"drawPlanHash", policy.measurement.drawPlanHash}});
             if (m_deferredInstancing)
                 m_frames.back()["deferredInstancing"] = SerializeDeferredDirectWork(work);
+            if (m_roomGIHistory)
+                m_frames.back()["diffuseGI"] = std::move(giEvidence);
             m_previousSequence = target;
             m_epoch = engine.temporalEpoch;
             m_surface = identity.surfaceGeneration;
@@ -365,6 +421,7 @@ namespace RVX
         uint32 m_width = 0;
         uint32 m_height = 0;
         bool m_deferredInstancing = false;
+        bool m_roomGIHistory = false;
         nlohmann::json m_frames = nlohmann::json::array();
     };
 } // namespace RVX

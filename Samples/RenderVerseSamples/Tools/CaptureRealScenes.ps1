@@ -19,6 +19,8 @@ param(
     [string[]]$Pipelines = @('forward-plus','deferred'),
     [ValidateSet('none','exposure','ao','gpu-culling')][string]$Probe = 'none',
     [switch]$RoomGI,
+    [switch]$RoomGIPointCone,
+    [ValidateSet('off','20','40','moved')][string]$RoomGIPoint,
     [Nullable[uint32]]$RoomGISeed = $null,
     [ValidateSet('beauty','raw','spatial','history','raster-diffuse','specular','residual')]
     [string]$RoomGIView = 'beauty',
@@ -92,16 +94,86 @@ if ($RoomGI -and ($Scenes.Count -ne 1 -or $Scenes[0] -ne 'authored-living-room' 
     throw 'RoomGI requires the single authored-living-room / deferred selection.'
 }
 $cinematicRoom = $ShowcaseProfile -eq 'cinematic' -and 'authored-living-room' -in $Scenes
+if ($RoomGIPointCone -and !$RoomGIPoint) {
+    throw 'RoomGIPointCone requires RoomGIPoint.'
+}
+if ($PSBoundParameters.ContainsKey('RoomGIPoint')) {
+    $RoomGIPoint = $RoomGIPoint.ToLowerInvariant()
+    if (!$RoomGI -or $RoomGIView -cne 'raw' -or $RoomGISsr -or !$CookedShaderRoot -or
+        !$cinematicRoom -or $ShowcaseTour -or $View -ne 'hero' -or $CaptureWindow -or
+        $Backend -ne 'dx12' -or $RenderPath -ne 'direct' -or $Probe -ne 'exposure' -or
+        $Width -ne 2560 -or $Height -ne 1440 -or $CaptureTick -ne 120 -or
+        $null -eq $RoomGISeed -or $RoomExposureEV100 -ne 1 -or $RoomGlobalIBL -or
+        $DisableInstancing -or $DeferredInstancing) {
+        throw 'RoomGIPoint requires the fixed 2K DX12 Cinematic room hero, Direct, raw GI, an explicit cook and seed, EV100 1 and the exposure probe at tick 120.'
+    }
+}
+$historyWindow = $CaptureWindow -and $RoomGI -and $RoomGIView -ceq 'history' -and $cinematicRoom -and
+    $Backend -ceq 'dx12' -and $View -ceq 'hero' -and $RenderPath -eq 'direct' -and
+    !$ShowcaseTour -and !$DeferredInstancing -and !$DisableInstancing -and !$RoomGlobalIBL
+if ($historyWindow -and $null -ne $RoomExposureEV100 -and
+    (![double]::IsFinite($RoomExposureEV100) -or [Math]::Abs($RoomExposureEV100) -gt 16)) {
+    throw 'Room history requires finite exposure in [-16, 16].'
+}
 if ($CaptureWindow -and (!$ShowcaseProfile -or $CaptureWindow -gt $CaptureTick -or
-    $Width -ne 2560 -or $Height -ne 1440 -or $RoomGI -or $RoomGISsr -or $cinematicRoom -or
-    $Probe -ne 'none' -or $null -ne $RoomGISeed -or $RoomGIView -ne 'beauty')) {
-    throw 'CaptureWindow requires native 2K, a showcase profile, enough ticks and no qualification or GI probe.'
+    $Width -ne 2560 -or $Height -ne 1440 -or $RoomGISsr -or $Probe -ne 'none' -or
+    (!$historyWindow -and ($RoomGI -or $cinematicRoom -or $null -ne $RoomGISeed -or $RoomGIView -ne 'beauty')))) {
+    throw 'CaptureWindow requires native 2K, a showcase profile, enough ticks and no probe. GI requires the static DX12 Direct Cinematic room hero with -RoomGI -RoomGIView history and no instancing override.'
 }
 if ($cinematicRoom -and $ShowcaseTour) { $RoomGISsr = $true }
 if ($cinematicRoom -and ($Pipelines.Count -ne 1 -or $Pipelines[0] -ne 'deferred')) {
     throw 'The cinematic authored-living-room profile requires -Pipelines deferred.'
 }
 Set-StrictMode -Version Latest
+
+function Assert-PointBounceSampling {
+    param($Diagnostics, [string]$Sampling)
+    $point = $Diagnostics.pointBounce
+    if ($point.sampling -isnot [string] -or $point.sampling -cne $Sampling -or
+        $Diagnostics.diffuseGIHits -isnot [long] -or $Diagnostics.diffuseGIHits -le 0 -or
+        $Diagnostics.diffuseGIRays -isnot [long] -or $point.outsideRightRays -isnot [long] -or
+        $point.outsideRightRays -lt 0 -or
+        $point.globalReceiverPixels -gt 2560 * 1440 -or $point.globalReceiverPixels * 4 -gt $Diagnostics.diffuseGIRays -or
+        $Diagnostics.diffuseGIHits -gt $Diagnostics.diffuseGIRays -or $point.visibilityRays -le 0 -or
+        $point.outsideRightRays -gt $point.visibilityRays -or
+        ($Sampling -ceq 'cone' -and $point.coneRays -ne $point.primaryRays) -or
+        ($Sampling -ceq 'cosine' -and ($point.globalConeRays -or $point.globalZeroSamples))) {
+        throw 'Point-light sampling does not match the requested estimator.'
+    }
+    $roi = @{}
+    $outside = @{}
+    foreach ($key in 'receiverPixels','coneRays','reusedRays','zeroSamples','diffuseFirstHits',
+                      'visibilityRays','blockedRays','unsupportedRays','receiverLitPixels') {
+        $globalKey = if ($key -eq 'receiverLitPixels') { 'litSurfacePixels' } else {
+            'global' + $key.Substring(0,1).ToUpperInvariant() + $key.Substring(1)
+        }
+        $localCount = $point.$key
+        $totalCount = $point.$globalKey
+        if ($localCount -isnot [long] -or $totalCount -isnot [long] -or
+            $localCount -lt 0 -or $totalCount -lt $localCount -or $totalCount -gt [uint32]::MaxValue) {
+            throw "Invalid point-light counter pair for $key"
+        }
+        $roi[$key] = $localCount
+        $outside[$key] = $totalCount - $localCount
+    }
+    $minimumReusedHits = 0L
+    foreach ($part in $roi, $outside) {
+        $traced = $part.coneRays + $part.reusedRays
+        if (($part.reusedRays % 4) -ne 0 -or $traced + $part.zeroSamples -ne 4 * $part.receiverPixels -or
+            $part.diffuseFirstHits -gt $traced -or $part.visibilityRays -gt $part.diffuseFirstHits -or
+            $part.receiverLitPixels -gt $part.receiverPixels -or
+            $part.blockedRays + $part.unsupportedRays + $part.receiverLitPixels -gt $part.visibilityRays) {
+            throw 'Inconsistent point-light sample counts in the receiver or its complement.'
+        }
+        $minimumReusedHits += [Math]::Max(0L, $part.diffuseFirstHits - $part.coneRays)
+    }
+    if ($minimumReusedHits -gt $Diagnostics.diffuseGIHits -or
+        $point.meanDirectRadiance.Count -ne 3 -or @($point.meanDirectRadiance -ne 0).Count -ne 0 -or
+        ($point.candela -eq 0 -and ($point.litSurfacePixels -or $point.meanIndirectRadiance.Count -ne 3 -or
+            @($point.meanIndirectRadiance -ne 0).Count -ne 0))) {
+        throw 'Point-light reuse or zero-power evidence is inconsistent.'
+    }
+}
 
 function Assert-DeferredBatch {
     param($Work, [long]$Sequence, [string]$Run)
@@ -114,8 +186,75 @@ function Assert-DeferredBatch {
     }
 }
 
+function Assert-RoomHistoryFrame {
+    param($Row, $FinalReport)
+    $gi = $Row.diffuseGI
+    $required = @('DiffuseGICounterClear','RayTracedDiffuseGI','DiffuseGISpatial1','DiffuseGISpatial2',
+                  'DiffuseGITemporalResolve','DiffuseGIReplacement','DiffuseGIDiagnosticReadback')
+    if ($gi.view -isnot [string] -or $gi.view -cne 'history' -or $gi.executedPasses -isnot [array] -or
+        $gi.executedPasses.Count -ne $required.Count -or $Row.frameSequence -isnot [long] -or
+        $gi.frameSequence -ne $Row.frameSequence -or $gi.historyFrameSequence -ne $Row.frameSequence -or
+        $gi.rays -le 0 -or $gi.rays -gt [uint32]::MaxValue -or
+        $gi.hits -le 0 -or $gi.hits -gt $gi.rays -or $gi.invalidSamples -ne 0 -or
+        $gi.failureMask -ne 0 -or $gi.reflectedRays -ne 0) {
+        throw "Invalid GI history evidence at tick $($Row.tick)"
+    }
+    foreach ($pass in $required) {
+        if (@($gi.executedPasses -ceq $pass).Count -ne 1) { throw "Missing or duplicate GI pass $pass" }
+    }
+    $flags = @('requested','completed','historySampled','historyCommitted')
+    foreach ($key in $flags + @('frameSequence','historyFrameSequence','rays','hits','invalidSamples','failureMask','reflectedRays')) {
+        $value = $gi.$key
+        if ($key -in $flags) {
+            if ($value -isnot [bool] -or !$value) { throw "Invalid GI flag $key" }
+        } elseif ($value -isnot [long]) { throw "Invalid GI counter $key" }
+        if ($null -ne $FinalReport -and $key -ne 'failureMask') {
+            $field = if ($key -eq 'reflectedRays') { 'litReflectionRays' } else { "diffuseGI$key" }
+            $actual = $FinalReport.renderDiagnostics.$field
+            if ($null -eq $actual -or $actual.GetType() -ne $value.GetType() -or $actual -ne $value) {
+                throw "Final GI report disagrees on $key"
+            }
+        }
+    }
+    if ($null -eq $FinalReport) { return }
+    $post = $FinalReport.visualContractReceipt.renderExecutionReceipt.postProcess
+    if ($FinalReport.renderDiagnostics.instancingRequestedMode -cne 'Auto' -or
+        $post.exposureMode -cne 'manual-ev100' -or
+        $post.exposureRequested -isnot [bool] -or !$post.exposureRequested -or
+        $post.exposureExecuted -isnot [bool] -or !$post.exposureExecuted) {
+        throw 'Unexpected room history instancing mode or manual exposure execution'
+    }
+    $seed = if ($null -eq $RoomGISeed) { 2603 } else { $RoomGISeed }
+    if ($FinalReport.visualContractReceipt.deterministicSeed -ne $seed -or
+        $FinalReport.submittedFrameSequence -ne $Row.frameSequence -or
+        ($FinalReport.PSObject.Properties['showcaseTour'] -and $FinalReport.showcaseTour) -or
+        $FinalReport.visualContractReceipt.observedPipeline -cne 'deferred') {
+        throw 'Final report disagrees with the static GI history request'
+    }
+    $displays = @($FinalReport.resourceDiagnostics -clike 'Opaque GI diagnostic display *')
+    $features = @($FinalReport.visualContractReceipt.renderExecutionReceipt.features | Where-Object phase -CEQ 'reflection')
+    if ($displays.Count -ne 1 -or $displays[0] -cnotlike 'Opaque GI diagnostic display 3;*' -or
+        $FinalReport.renderDiagnostics.PSObject.Properties['presentedSSRTrace'] -or $features.Count -ne 1) {
+        throw 'Missing or ambiguous room history display or reflection feature'
+    }
+    $feature = $features[0]
+    if ($feature.selected -isnot [bool] -or !$feature.selected -or
+        $feature.readiness.executed -isnot [bool] -or !$feature.readiness.executed -or
+        $feature.fallbackUsed -isnot [bool] -or $feature.fallbackUsed -or
+        $feature.graphPassCount -isnot [long] -or $feature.executedGraphPassCount -isnot [long] -or
+        $feature.graphPassNames -isnot [array] -or $feature.graphPassNames -clike 'SSR*' -or
+        $feature.graphPassCount -ne $feature.executedGraphPassCount -or
+        $feature.graphPassNames.Count -ne $feature.graphPassCount -or
+        $feature.graphPassCount -ne $required.Count) {
+        throw 'Incomplete GI reflection execution'
+    }
+    foreach ($pass in $required) {
+        if (@($feature.graphPassNames -ceq $pass).Count -ne 1) { throw "Final report missing or duplicating $pass" }
+    }
+}
+
 function Assert-TemporalCaptureWindow {
-    param([string]$Stem, [int]$Count, [int]$FinalTick, $Capture)
+    param([string]$Stem, [int]$Count, [int]$FinalTick, $Capture, $FinalReport)
     $manifest = Get-Content -LiteralPath "$Stem-window.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($manifest.schema -cne 'RVX.TemporalCaptureWindow' -or $manifest.schemaVersion -ne 1 -or
         $manifest.width -ne 2560 -or $manifest.height -ne 1440 -or $manifest.frames.Count -ne $Count) {
@@ -143,6 +282,12 @@ function Assert-TemporalCaptureWindow {
             $row.image -cne [IO.Path]::GetFileName($path) -or
             (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $row.imageSha256) {
             throw "Mismatched or incomplete $name capture window at tick $tick"
+        }
+        if ($historyWindow) {
+            $endReport = if (!$offset) { $FinalReport } else { $null }
+            Assert-RoomHistoryFrame -Row $row -FinalReport $endReport
+        } elseif ($row.PSObject.Properties['diffuseGI']) {
+            throw "Unexpected GI window evidence in $name at tick $tick"
         }
         if ($DeferredInstancing) {
             Assert-DeferredBatch -Work $row.deferredInstancing -Sequence $row.frameSequence -Run "$name tick $tick"
@@ -215,7 +360,22 @@ if ($CookedShaderRoot) {
     } else {
         Join-Path $root $CookedShaderRoot
     }
-    $shaders = (Resolve-Path -LiteralPath $shaderPath).Path
+    $resolved = [IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $shaderPath).Path)
+    if ($resolved -ieq [IO.Path]::GetFullPath($shaders)) {
+        if ($RoomGIPoint) { throw 'RoomGIPoint requires a separate diagnostic shader directory.' }
+        $CookedShaderRoot = ''
+    } else {
+        if ($RoomGIPoint) {
+            # Resolve-Path normalizes "." and ".." but can retain a junction
+            # spelling for the ordinary catalog. Do not qualify an alias.
+            for ($dir = [IO.DirectoryInfo]::new($resolved); $dir; $dir = $dir.Parent) {
+                if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw 'RoomGIPoint requires a physical shader directory.'
+                }
+            }
+        }
+        $shaders = $resolved
+    }
 }
 $output = Join-Path $build "RealScene/Captures/$RunId"
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
@@ -233,9 +393,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot bind source commit.' }
 $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
 # Record actual cooked byte inventory as well as HEAD: this worktree may be dirty.
 function Get-ShaderInventory {
+    if ($RoomGIPoint -and (Get-ChildItem -LiteralPath $shaders -Force -Recurse -Attributes ReparsePoint |
+            Select-Object -First 1)) {
+        throw 'RoomGIPoint requires physical shader files and backend directories.'
+    }
     @(Get-ChildItem -LiteralPath $shaders -File -Recurse | Sort-Object FullName |
     ForEach-Object { [ordered]@{ path = [IO.Path]::GetRelativePath($shaders, $_.FullName);
         sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash } })
+}
+if (!$CookedShaderRoot) {
+    $fixtureDigest = Get-VerifiedShowcaseShaderDigest $root $build $Configuration $shaderBackend
 }
 $shaderInventory = @(Get-ShaderInventory)
 New-Item -ItemType Directory -Path $output | Out-Null
@@ -279,6 +446,8 @@ try {
         if ($Probe -eq 'gpu-culling') { $arguments += '--gpu-scene-culling-qualification' }
         if ($RoomGlobalIBL) { $arguments += '--room-global-ibl' }
         if ($RoomGI) { $arguments += '--room-gi' }
+        if ($RoomGIPoint) { $arguments += @('--room-gi-point', $RoomGIPoint.ToLowerInvariant()) }
+        if ($RoomGIPointCone) { $arguments += '--room-gi-point-cone' }
         if ($RoomGISsr) { $arguments += '--room-gi-ssr' }
         if ($null -ne $RoomGISeed) {
             $arguments += @('--room-gi-seed', $RoomGISeed.ToString([Globalization.CultureInfo]::InvariantCulture))
@@ -291,13 +460,44 @@ try {
         # reprojection. It must not be compared as a fixed-camera beauty frame.
         if ($Probe -eq 'ao') { $arguments += '--ambient-occlusion-qualification-probe' }
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        & $exe @arguments *> "$stem.log"
+        $timedOut = $false
+        if ($RoomGIPoint) {
+            # The host deadline cannot guard a blocked driver or shutdown.
+            # Bound only this explicit study and only the process we start.
+            $start = [Diagnostics.ProcessStartInfo]::new($exe)
+            $start.WorkingDirectory = Split-Path -Parent $exe
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            foreach ($arg in $arguments) { $start.ArgumentList.Add([string]$arg) }
+            $sampleProcess = [Diagnostics.Process]::Start($start)
+            try {
+                $stdout = $sampleProcess.StandardOutput.ReadToEndAsync()
+                $stderr = $sampleProcess.StandardError.ReadToEndAsync()
+                if (!$sampleProcess.WaitForExit($readyTimeout + 120000)) {
+                    $timedOut = $true
+                    $sampleProcess.Kill()
+                    if (!$sampleProcess.WaitForExit(10000)) { throw "Capture process did not exit for $id" }
+                }
+                $exitCode = $sampleProcess.ExitCode
+                if (!$stdout.Wait(10000) -or !$stderr.Wait(10000)) { throw "Capture log drain timed out for $id" }
+                [IO.File]::WriteAllText("$stem.log", $stdout.Result + [Environment]::NewLine + $stderr.Result)
+            } finally {
+                $sampleProcess.Dispose()
+            }
+        } else {
+            & $exe @arguments *> "$stem.log"
+            $exitCode = $LASTEXITCODE
+        }
         $timer.Stop()
-        $exitCode = $LASTEXITCODE
-        [ordered]@{
+        $launch = [ordered]@{
             runId=$id; executableSha256=$exeHash; readyTimeoutMs=$readyTimeout
             processElapsedMs=$timer.ElapsedMilliseconds; exitCode=$exitCode; arguments=$arguments
-        } | ConvertTo-Json | Set-Content -LiteralPath "$stem-launch.json" -Encoding utf8NoBOM
+        }
+        if ($RoomGIPoint) { $launch['timedOut'] = $timedOut }
+        $launch | ConvertTo-Json | Set-Content -LiteralPath "$stem-launch.json" -Encoding utf8NoBOM
+        if ($timedOut) { throw "$id exceeded its process deadline; see $stem.log" }
         if ($exitCode -ne 0) { throw "$id exited $exitCode; see $stem.log" }
         # API debug layers do not observe commands rejected by the RHI before
         # submission. Such errors invalidate even an otherwise successful frame.
@@ -310,6 +510,12 @@ try {
         }
         $report = Get-Content -LiteralPath "$stem.json" -Raw | ConvertFrom-Json
         Assert-SceneValidationEvidence $Backend "$stem-native.json" $report.renderDiagnostics -RequireNoWarnings
+        if (!$report.runtimeComposition.cookedShaderProvider -or
+            $report.runtimeComposition.sourceShaderFallbackEnabled -or
+            [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($report.runtimeComposition.cookedShaderRoot)) -ine
+                [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($shaders))) {
+            throw "The capture did not use its recorded cooked shaders for $id"
+        }
         $expectsRoomGI = $RoomGI -or ($cinematicRoom -and $scene -eq 'authored-living-room')
         if ($expectsRoomGI -and (-not $report.renderDiagnostics.diffuseGIRequested -or
             -not $report.renderDiagnostics.diffuseGICompleted -or
@@ -344,6 +550,30 @@ try {
         if ($null -ne $RoomGISeed -and
             $report.visualContractReceipt.deterministicSeed -ne $RoomGISeed) {
             throw "Expected seed $RoomGISeed in executed capture receipt: $id"
+        }
+        if ($RoomGIPoint) {
+            $pointSampling = if ($RoomGIPointCone) { 'cone' } else { 'cosine' }
+            Assert-PointBounceSampling $report.renderDiagnostics $pointSampling
+            $point = $report.renderDiagnostics.pointBounce
+            $light = $receipt.lighting
+            $expectedPower = @{ 'off'=0; '20'=20; '40'=40; 'moved'=20 }[$RoomGIPoint]
+            $expectedX = if ($RoomGIPoint -eq 'moved') { 2.05 } else { 1.05 }
+            if (!$point -or $point.requested -cne $RoomGIPoint -or $point.frameSequence -ne $frame -or
+                $point.lightId -cnotmatch '^[1-9][0-9]*$' -or $point.lightPosition.Count -ne 3 -or
+                [Math]::Abs($point.lightPosition[0] - $expectedX) -gt 0.00001 -or
+                [Math]::Abs($point.lightPosition[1] - 2.32) -gt 0.00001 -or
+                [Math]::Abs($point.lightPosition[2] + 3.45) -gt 0.00001 -or
+                $point.candela -ne $expectedPower -or [Math]::Abs($point.range - 0.34) -gt 0.000001 -or
+                $point.samplesPerPixel -ne 4 -or $point.receiverPixels -le 0 -or
+                $point.primaryRays -ne (4 * $point.receiverPixels) -or $point.directRays -ne 0 -or
+                $point.unsupportedRays -ne 0 -or $point.globalVisibilityRays -le 0 -or
+                $light.pointLightRequestedCount -ne 1 -or $light.pointLightAdmittedCount -ne 1 -or
+                $light.pointLightOverflowCount -ne 0 -or $light.spotLightRequestedCount -ne 0 -or
+                $light.primaryDirectionalLightId -ne 0 -or $report.renderDiagnostics.litReflectionRays -ne 0 -or
+                !$receipt.postProcess.exposureProbeReady -or $receipt.postProcess.targetEV100 -ne 1 -or
+                $receipt.postProcess.adaptedEV100 -ne 1) {
+                throw "Incomplete point-light, exposure or ray evidence for $id"
+            }
         }
         if ($RoomGISsr) {
             $ssr = $report.renderDiagnostics.presentedSSRTrace
@@ -529,7 +759,7 @@ try {
             $result['localIrradiance'] = $report.renderDiagnostics.localIrradiance
         }
         if ($CaptureWindow) {
-            Assert-TemporalCaptureWindow -Stem $stem -Count $CaptureWindow -FinalTick $CaptureTick -Capture $capture
+            Assert-TemporalCaptureWindow -Stem $stem -Count $CaptureWindow -FinalTick $CaptureTick -Capture $capture -FinalReport $report
             $result['windowSha256'] = (Get-FileHash -LiteralPath "$stem-window.json" -Algorithm SHA256).Hash
         }
         if ($DeferredInstancing) { $result['deferredInstancing'] = $inst }
@@ -575,7 +805,18 @@ try {
         $study['roomGlobalIBL'] = [bool]$RoomGlobalIBL
     }
     if ($RoomGISsr) { $study['roomGISsr'] = $true }
-    if ($CookedShaderRoot) { $study['shaderRootOverride'] = $true }
+    if ($RoomGIPoint) {
+        $study['roomGIPoint'] = $RoomGIPoint.ToLowerInvariant()
+        $study['roomGIPointSampling'] = $pointSampling
+    }
+    if ($CookedShaderRoot) {
+        $study['shaderRootOverride'] = $true
+    } else {
+        if ((Get-VerifiedShowcaseShaderDigest $root $build $Configuration $shaderBackend) -cne $fixtureDigest) {
+            throw 'Shader inputs changed during capture.'
+        }
+        $study['shaderFixtureSha256'] = $fixtureDigest
+    }
     if ($RoomGI -or $RoomGISsr -or $RoomGIView -ne 'beauty' -or
         $null -ne $RoomGISeed -or $null -ne $RoomExposureEV100) {
         $study['roomSettingsOverride'] = $true
