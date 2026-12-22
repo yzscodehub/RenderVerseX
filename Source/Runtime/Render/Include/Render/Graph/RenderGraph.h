@@ -816,6 +816,11 @@ namespace RVX
             uint64 estimatedUsedTransientMemoryBytes = 0;
             uint64 estimatedImportedMemoryBytes = 0;
             uint64 estimatedUsedImportedMemoryBytes = 0;
+
+            // Serialize the captured definition without revisiting the live graph.
+            [[nodiscard]] std::string ExportText() const;
+            [[nodiscard]] std::string ExportJson() const;
+            [[nodiscard]] std::string ExportGraphviz() const;
         };
 
         const CompileStats& GetCompileStats() const;

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <span>
 #include <sstream>
 
 namespace RVX
@@ -413,10 +414,18 @@ namespace RVX
             return passDiagnostics;
         }
 
-        RenderGraph::SubmissionPlan BuildSubmissionPlan(
-            const std::vector<RenderGraph::PassDiagnostic>& passes,
-            const std::vector<uint32>& executionOrder)
+        RenderGraph::SubmissionPlan BuildSubmissionPlan(const RenderGraphImpl& graph)
         {
+            // Planning needs only scheduling data. Do not materialize pass
+            // names, resource usages or reverse edges for this path.
+            const auto& passes = graph.passes;
+            const auto& executionOrder = graph.executionOrder;
+            const auto dependencies = [&graph](uint32 index) -> std::span<const uint32>
+            {
+                if (index >= graph.passDependencies.size())
+                    return {};
+                return graph.passDependencies[index];
+            };
             RenderGraph::SubmissionPlan plan;
             std::vector<uint32> plannedDependencyLevels(passes.size(), 0);
             std::vector<uint8> plannedLevelResolved(passes.size(), 0);
@@ -425,12 +434,12 @@ namespace RVX
                 if (passIndex >= passes.size())
                     continue;
 
-                const RenderGraph::PassDiagnostic& pass = passes[passIndex];
+                const Pass& pass = passes[passIndex];
                 if (pass.culled)
                     continue;
 
                 uint32 dependencyLevel = 0;
-                for (uint32 dependencyIndex : pass.dependencies)
+                for (uint32 dependencyIndex : dependencies(passIndex))
                 {
                     if (dependencyIndex >= passes.size() ||
                         passes[dependencyIndex].culled ||
@@ -608,8 +617,7 @@ namespace RVX
                     if (targetPassIndex >= passes.size())
                         continue;
 
-                    const RenderGraph::PassDiagnostic& targetPass = passes[targetPassIndex];
-                    for (uint32 sourcePassIndex : targetPass.dependencies)
+                    for (uint32 sourcePassIndex : dependencies(targetPassIndex))
                     {
                         if (sourcePassIndex >= passes.size() ||
                             sourcePassIndex >= plannedBatchIndexByPass.size())
@@ -1010,20 +1018,9 @@ namespace RVX
         return BuildPassDiagnostics(graph);
     }
 
-    RenderGraph::SubmissionPlan BuildRenderGraphSubmissionPlan(
-        const std::vector<RenderGraph::PassDiagnostic>& passes,
-        const std::vector<uint32>& executionOrder)
-    {
-        return BuildSubmissionPlan(passes, executionOrder);
-    }
-
     RenderGraph::SubmissionPlan BuildRenderGraphSubmissionPlan(const RenderGraphImpl& graph)
     {
-        std::vector<RenderGraph::PassDiagnostic> passDiagnostics = BuildRenderGraphPassDiagnostics(graph);
-        return AddInitialQueueReleaseBatches(
-            graph,
-            BuildRenderGraphSubmissionPlan(
-                passDiagnostics, graph.executionOrder));
+        return AddInitialQueueReleaseBatches(graph, BuildSubmissionPlan(graph));
     }
 
     RGTextureHandle RGTextureHandle::Subresource(uint32 mipLevel, uint32 arraySlice) const
@@ -2898,8 +2895,7 @@ namespace RVX
         diagnostics.executionOrder = m_impl->executionOrder;
 
         diagnostics.passes = BuildRenderGraphPassDiagnostics(*m_impl);
-        SubmissionPlan submissionPlan = AddInitialQueueReleaseBatches(
-            *m_impl, BuildRenderGraphSubmissionPlan(diagnostics.passes, diagnostics.executionOrder));
+        SubmissionPlan submissionPlan = BuildRenderGraphSubmissionPlan(*m_impl);
         diagnostics.plannedQueueBatches = std::move(submissionPlan.queueBatches);
         diagnostics.plannedQueueSyncs = std::move(submissionPlan.queueSyncs);
         diagnostics.plannedQueueBatchCount = submissionPlan.queueBatchCount;
@@ -3182,7 +3178,12 @@ namespace RVX
 
     std::string RenderGraph::ExportDiagnosticsText() const
     {
-        Diagnostics diagnostics = GetDiagnostics();
+        return GetDiagnostics().ExportText();
+    }
+
+    std::string RenderGraph::Diagnostics::ExportText() const
+    {
+        const auto& diagnostics = *this;
         std::ostringstream ss;
 
         ss << "RenderGraph Diagnostics\n";
@@ -3459,7 +3460,12 @@ namespace RVX
 
     std::string RenderGraph::ExportDiagnosticsJson() const
     {
-        const Diagnostics diagnostics = GetDiagnostics();
+        return GetDiagnostics().ExportJson();
+    }
+
+    std::string RenderGraph::Diagnostics::ExportJson() const
+    {
+        const auto& diagnostics = *this;
         const CompileStats& stats = diagnostics.compileStats;
         std::ostringstream ss;
 
@@ -3931,11 +3937,31 @@ namespace RVX
 
     std::string RenderGraph::ExportGraphviz() const
     {
+        return GetDiagnostics().ExportGraphviz();
+    }
+
+    std::string RenderGraph::Diagnostics::ExportGraphviz() const
+    {
         std::ostringstream ss;
         ss << "digraph RenderGraph {\n";
         ss << "  rankdir=LR;\n";
         ss << "  node [fontname=\"Helvetica\", fontsize=10];\n";
         ss << "  edge [color=\"#666666\"];\n\n";
+
+        const auto appendLabel = [&ss](const std::string& name)
+        {
+            for (char c : name)
+            {
+                switch (c)
+                {
+                    case '"': ss << "\\\""; break;
+                    case '\\': ss << "\\\\"; break;
+                    case '\r': ss << "\\r"; break;
+                    case '\n': ss << "\\n"; break;
+                    default: ss << c; break;
+                }
+            }
+        };
 
         // Subgraph for resources
         ss << "  subgraph cluster_resources {\n";
@@ -3943,45 +3969,32 @@ namespace RVX
         ss << "    style=dashed;\n";
         ss << "    color=\"#cccccc\";\n\n";
 
-        // Texture nodes (ellipse)
-        for (size_t i = 0; i < m_impl->textures.size(); ++i)
+        for (const auto& resource : resources)
         {
-            const auto& tex = m_impl->textures[i];
-            std::string name = tex.desc.debugName ? tex.desc.debugName : ("Tex" + std::to_string(i));
-            std::string fillColor = tex.imported ? "#b3d9ff" : (tex.alias.isAliased ? "#ffffb3" : "#b3ffb3");
-
-            ss << "    tex" << i << " [shape=ellipse, style=filled, fillcolor=\"" << fillColor << "\", ";
-            ss << "label=\"" << name << "\\n" << tex.desc.width << "x" << tex.desc.height;
-            if (tex.alias.isAliased)
-            {
-                ss << "\\n(aliased H" << tex.alias.heapIndex << ")";
-            }
+            const bool texture = resource.type == DiagnosticResourceType::Texture;
+            const char* fillColor = resource.imported ? "#b3d9ff"
+                : (resource.aliased ? "#ffffb3" : "#b3ffb3");
+            ss << (texture ? "    tex" : "    buf") << resource.index
+               << (texture ? " [shape=ellipse, style=filled, fillcolor=\""
+                           : " [shape=box, style=\"filled,rounded\", fillcolor=\"")
+               << fillColor << "\", label=\"";
+            appendLabel(resource.name);
+            ss << "\\n";
+            if (texture)
+                ss << resource.width << "x" << resource.height;
+            else
+                ss << resource.bufferSize / 1024 << " KB";
+            if (resource.aliased)
+                ss << "\\n(aliased H" << resource.aliasHeapIndex << ")";
             ss << "\"];\n";
         }
-
-        // Buffer nodes (ellipse with different shape)
-        for (size_t i = 0; i < m_impl->buffers.size(); ++i)
-        {
-            const auto& buf = m_impl->buffers[i];
-            std::string name = buf.desc.debugName ? buf.desc.debugName : ("Buf" + std::to_string(i));
-            std::string fillColor = buf.imported ? "#b3d9ff" : (buf.alias.isAliased ? "#ffffb3" : "#b3ffb3");
-
-            ss << "    buf" << i << " [shape=box, style=\"filled,rounded\", fillcolor=\"" << fillColor << "\", ";
-            ss << "label=\"" << name << "\\n" << (buf.desc.size / 1024) << " KB";
-            if (buf.alias.isAliased)
-            {
-                ss << "\\n(aliased H" << buf.alias.heapIndex << ")";
-            }
-            ss << "\"];\n";
-        }
-
         ss << "  }\n\n";
 
         // Pass nodes (boxes)
         ss << "  // Passes\n";
-        for (size_t i = 0; i < m_impl->passes.size(); ++i)
+        for (size_t i = 0; i < passes.size(); ++i)
         {
-            const auto& pass = m_impl->passes[i];
+            const auto& pass = passes[i];
 
             std::string color;
             if (pass.culled)
@@ -3998,49 +4011,62 @@ namespace RVX
             std::string style = pass.culled ? "dashed" : "filled";
 
             ss << "  pass" << i << " [shape=box, style=\"" << style << "\", fillcolor=\"" << color << "\", ";
-            ss << "label=\"" << pass.name;
+            ss << "label=\"";
+            appendLabel(pass.name);
             if (pass.culled)
                 ss << "\\n(CULLED)";
             ss << "\"];\n";
         }
 
-        // Dependencies (resource -> pass for reads, pass -> resource for writes)
-        ss << "\n  // Read edges (resource -> pass)\n";
-        for (size_t i = 0; i < m_impl->passes.size(); ++i)
+        // A texture may appear once per subresource. The DOT graph has
+        // one edge of each applicable direction per pass and resource.
+        const size_t textureCount = static_cast<size_t>(std::count_if(
+            resources.begin(), resources.end(), [](const ResourceDiagnostic& resource)
+            {
+                return resource.type == DiagnosticResourceType::Texture;
+            }));
+        const size_t bufferCount = resources.size() - textureCount;
+        std::vector<uint32> emitted;
+        for (bool write : {false, true})
         {
-            const auto& pass = m_impl->passes[i];
-            for (uint32 texIdx : pass.readTextures)
+            ss << (write ? "\n  // Write edges (pass -> resource)\n"
+                         : "\n  // Read edges (resource -> pass)\n");
+            for (auto type : {DiagnosticResourceType::Texture, DiagnosticResourceType::Buffer})
             {
-                ss << "  tex" << texIdx << " -> pass" << i << " [color=\"#3366cc\"];\n";
-            }
-            for (uint32 bufIdx : pass.readBuffers)
-            {
-                ss << "  buf" << bufIdx << " -> pass" << i << " [color=\"#3366cc\"];\n";
-            }
-        }
-
-        ss << "\n  // Write edges (pass -> resource)\n";
-        for (size_t i = 0; i < m_impl->passes.size(); ++i)
-        {
-            const auto& pass = m_impl->passes[i];
-            for (uint32 texIdx : pass.writeTextures)
-            {
-                ss << "  pass" << i << " -> tex" << texIdx << " [color=\"#cc3333\", style=bold];\n";
-            }
-            for (uint32 bufIdx : pass.writeBuffers)
-            {
-                ss << "  pass" << i << " -> buf" << bufIdx << " [color=\"#cc3333\", style=bold];\n";
+                const bool texture = type == DiagnosticResourceType::Texture;
+                emitted.assign(texture ? textureCount : bufferCount, RVX_INVALID_INDEX);
+                const char* prefix = texture ? "tex" : "buf";
+                for (const PassDiagnostic& pass : passes)
+                {
+                    for (const auto& usage : pass.usages)
+                    {
+                        if (usage.type != type ||
+                            usage.access == (write ? DiagnosticAccessType::Read
+                                                   : DiagnosticAccessType::Write))
+                            continue;
+                        const uint32 index = usage.resourceIndex;
+                        if (index >= emitted.size() || emitted[index] == pass.index)
+                            continue;
+                        emitted[index] = pass.index;
+                        if (write)
+                            ss << "  pass" << pass.index << " -> " << prefix << index
+                               << " [color=\"#cc3333\", style=bold];\n";
+                        else
+                            ss << "  " << prefix << index << " -> pass" << pass.index
+                               << " [color=\"#3366cc\"];\n";
+                    }
+                }
             }
         }
 
         // Execution order edges
-        if (m_impl->executionOrder.size() > 1)
+        if (executionOrder.size() > 1)
         {
             ss << "\n  // Execution order (invisible edges for layout)\n";
             ss << "  edge [style=invis];\n";
-            for (size_t i = 1; i < m_impl->executionOrder.size(); ++i)
+            for (size_t i = 1; i < executionOrder.size(); ++i)
             {
-                ss << "  pass" << m_impl->executionOrder[i - 1] << " -> pass" << m_impl->executionOrder[i] << ";\n";
+                ss << "  pass" << executionOrder[i - 1] << " -> pass" << executionOrder[i] << ";\n";
             }
         }
 

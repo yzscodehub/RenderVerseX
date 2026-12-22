@@ -942,6 +942,8 @@ namespace RVX
                 std::make_unique<TransientResourcePool>();
             renderer.m_transientResourcePool->Initialize(&device);
             renderer.m_renderResourceRegistry = &registry;
+            renderer.m_lastAttemptedRenderExecutionReceipt.frameIdentity = frameIdentity;
+            renderer.RefreshFrameDiagnosticsForTesting(true);
             renderer.m_evidence->m_completedMutationEvidence = {};
             renderer.m_evidence->m_completedMutationEvidence.completion.available = true;
             renderer.m_evidence->m_completedMutationEvidence.completion.completedFrameSequence =
@@ -25414,6 +25416,79 @@ TEST(SceneRendererSubmissionValidation,
 }
 
 TEST(SceneRendererSubmissionValidation,
+     SubmissionRefinesTheRecordedSnapshotWithoutReobservingAnotherGraph)
+{
+    FakeDevice device;
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    RenderRetirementQueue retirement;
+    ASSERT_TRUE(retirement.Initialize(&tracker));
+    RecordingCommandContext commands;
+    SceneRenderer renderer;
+    renderer.SetRenderGraphForTesting(std::make_unique<RenderGraph>());
+    auto& graph = *renderer.GetRenderGraph();
+    const auto addPass = [&](const char* name)
+    {
+        struct PassData { RGTextureHandle output; };
+        auto desc = RHITextureDesc::RenderTarget(16, 8, RHIFormat::RGBA8_UNORM);
+        desc.debugName = name;
+        const auto target = graph.CreateTexture(desc);
+        graph.AddPass<PassData>(
+            name, RenderGraphPassType::Graphics,
+            [target](RenderGraphBuilder& builder, PassData& pass)
+            {
+                pass.output = builder.Write(target, RHIResourceState::RenderTarget);
+            },
+            [](const PassData&, RHICommandContext&) {});
+        graph.SetExportState(target, RHIResourceState::ShaderResource);
+        RenderGraphValidationAccess::Compile(graph);
+    };
+    addPass("Recorded");
+    renderer.RefreshFrameDiagnosticsForTesting(true);
+    const std::string recordedDot = renderer.ExportToolRenderGraphGraphviz();
+    const std::string recordedText = renderer.ExportToolRenderGraphDiagnosticsText();
+    const std::string recordedJson = renderer.ExportToolRenderGraphDiagnosticsJson();
+    EXPECT_NE(std::string::npos, recordedDot.find("pass0 -> tex0"));
+    const auto recorded = renderer.GetToolDiagnosticsSnapshot();
+    ASSERT_TRUE(recorded.renderGraphDiagnosticsAvailable);
+    ASSERT_EQ(1U, recorded.renderGraph.passes.size());
+    SceneRendererTestAccess::ConfigurePendingSubmissionForTesting(
+        renderer, tracker, retirement);
+    GPUCompletionToken token;
+    ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&commands)));
+
+    // Submission qualifies the frozen recording. Later definition changes
+    // belong to the next refresh, even if the live graph object is reused.
+    RenderGraphValidationAccess::Reset(graph);
+    addPass("Next");
+    ASSERT_TRUE(renderer.NotifySubmission(token));
+    const auto& qualified = renderer.GetToolDiagnosticsSnapshot();
+    ASSERT_TRUE(qualified.renderGraphDiagnosticsAvailable);
+    ASSERT_EQ(1U, qualified.renderGraph.passes.size());
+    EXPECT_EQ(recordedDot, renderer.ExportToolRenderGraphGraphviz());
+    EXPECT_EQ(recordedText, renderer.ExportToolRenderGraphDiagnosticsText());
+    EXPECT_EQ(recordedJson, renderer.ExportToolRenderGraphDiagnosticsJson());
+    EXPECT_TRUE(qualified.renderGraph.compileStats.compileValid);
+    ASSERT_EQ(1U, qualified.renderGraph.plannedQueueBatches.size());
+    EXPECT_EQ("Recorded", qualified.renderGraph.passes.front().name);
+    EXPECT_EQ(recorded.frame.frameCount, qualified.frame.frameCount);
+    EXPECT_EQ(qualified.frame.frameCount, renderer.GetFrameDiagnostics().frameCount);
+
+    renderer.RefreshFrameDiagnosticsForTesting(true);
+    const auto& next = renderer.GetToolDiagnosticsSnapshot();
+    ASSERT_EQ(1U, next.renderGraph.passes.size());
+    EXPECT_NE(std::string::npos, renderer.ExportToolRenderGraphGraphviz().find("Next"));
+    EXPECT_NE(std::string::npos, renderer.ExportToolRenderGraphDiagnosticsText().find("Next"));
+    EXPECT_NE(std::string::npos, renderer.ExportToolRenderGraphDiagnosticsJson().find("Next"));
+    EXPECT_EQ("Next", next.renderGraph.passes.front().name);
+    EXPECT_EQ(recorded.frame.frameCount + 1, next.frame.frameCount);
+    EXPECT_EQ("Recorded", recorded.renderGraph.passes.front().name);
+    renderer.RefreshFrameDiagnosticsForTesting(false);
+    EXPECT_FALSE(renderer.GetToolDiagnosticsSnapshot().renderGraphDiagnosticsAvailable);
+    EXPECT_TRUE(renderer.GetToolDiagnosticsSnapshot().renderGraph.passes.empty());
+}
+
+TEST(SceneRendererSubmissionValidation,
      RequiredFeatureReceiptFailureBlocksSubmissionAfterGraphExecution)
 {
     SceneRenderer renderer;
@@ -35927,6 +36002,9 @@ TEST_F(RenderPassValidationFixture,
         SceneRendererTestAccess::PreparePerformanceTelemetryProjectionForTesting(
             renderer, device, registry, frameIdentity));
 
+    // The recorded graph belongs to the sampled frame, even if the next
+    // graph definition has already replaced the live imports.
+    RenderGraphValidationAccess::Reset(*graph);
     RenderQualityPerformanceFrameTelemetry telemetry;
     ASSERT_TRUE(SceneRendererTestAccess::CollectPerformanceTelemetryForTesting(
         renderer, frameIdentity, telemetry));

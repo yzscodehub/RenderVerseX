@@ -2577,6 +2577,9 @@ TEST(RenderSceneValidation,
         renderer.ApplyFrameV5(*rejected.frame, rejected.database, resources.registry)
             .IsApplied());
     renderer.MarkAcceptedFramePresented(false);
+    // The image reached the platform, but the rejected submission cannot
+    // advance the scene mutation baseline used by a later qualified frame.
+    EXPECT_FALSE(renderer.GetFrameDiagnostics().mutationEvidence.presentedScene.IsValid());
     EXPECT_EQ(renderer.GetLastPresentedFrameSequence(), 702U);
     const Mat4* afterRejected =
         SceneRendererTestAccess::FindObjectMotionHistory(renderer, 42);

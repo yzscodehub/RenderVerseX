@@ -489,6 +489,40 @@ TEST(RenderGraphValidation, GraphCreation)
     // Just test construction/destruction
 }
 
+TEST(RenderGraphValidation, FrozenGraphvizEscapesNamesAndChecksEachResourceKind)
+{
+    RenderGraph::Diagnostics snapshot;
+    auto& texture = snapshot.resources.emplace_back();
+    texture.type = RenderGraph::DiagnosticResourceType::Texture;
+    texture.index = 0;
+    texture.name = "Tex\"A\\B\nC";
+    auto& buffer = snapshot.resources.emplace_back();
+    buffer.type = RenderGraph::DiagnosticResourceType::Buffer;
+    buffer.index = 0;
+    buffer.name = "Buf";
+    auto& pass = snapshot.passes.emplace_back();
+    pass.index = 0;
+    pass.name = "Pass\"D\\E\nF";
+    auto& valid = pass.usages.emplace_back();
+    valid.type = RenderGraph::DiagnosticResourceType::Texture;
+    valid.resourceIndex = 0;
+    valid.access = RenderGraph::DiagnosticAccessType::ReadWrite;
+    pass.usages.push_back(valid);
+    // Both kinds have only index 0, though the snapshot has two resources.
+    auto& invalid = pass.usages.emplace_back();
+    invalid.type = RenderGraph::DiagnosticResourceType::Texture;
+    invalid.resourceIndex = 1;
+
+    const auto dot = snapshot.ExportGraphviz();
+    EXPECT_NE(dot.find("Tex\\\"A\\\\B\\nC"), std::string::npos);
+    EXPECT_NE(dot.find("Pass\\\"D\\\\E\\nF"), std::string::npos);
+    EXPECT_EQ(dot.find("tex1 ->"), std::string::npos);
+    EXPECT_NE(dot.find("pass0 -> tex0"), std::string::npos);
+    const auto read = dot.find("tex0 -> pass0");
+    ASSERT_NE(read, std::string::npos);
+    EXPECT_EQ(dot.find("tex0 -> pass0", read + 1), std::string::npos);
+}
+
 TEST(RenderGraphValidation, SetupTimingSeparatesPassCallsFromInclusiveFeatureCosts)
 {
     struct Values {};
@@ -4234,6 +4268,76 @@ TEST(RenderGraphValidation, SubmissionPlanExposesReusableReadyListPlan)
 
 
 
+
+TEST(RenderGraphValidation, SubmissionPlanSharesOneSyncAcrossTwoPassPairsInTheSameBatches)
+{
+    FakeDevice device;
+    auto& capabilities = device.MutableCapabilities();
+    capabilities.supportsAsyncCompute = true;
+    capabilities.supportsDefaultQueueFenceSignal = true;
+    capabilities.supportsQueueSubmissionPlan = true;
+    capabilities.queueTopology.logicalQueueDomains = {
+        GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy};
+    capabilities.queueTopology.activeDomainCount = 3;
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+    ASSERT_TRUE(RenderGraphValidationAccess::SetQueueExecutionMode(
+        graph, RenderGraph::QueueExecutionMode::MultiQueue));
+
+    RHIBufferDesc desc;
+    desc.size = 1024;
+    desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess;
+    FakeBuffer first(desc);
+    FakeBuffer second(desc);
+    struct Data { RGBufferHandle buffer; };
+    const auto addBranch = [&](FakeBuffer& buffer, const char* producer, const char* consumer)
+    {
+        const RGBufferHandle resource = RenderGraphValidationAccess::ImportBuffer(
+            graph, &buffer, RHIResourceState::Common);
+        graph.AddPass<Data>(
+            producer, RenderGraphPassType::Graphics,
+            [resource](RenderGraphBuilder& builder, Data& data)
+            {
+                data.buffer = builder.Write(resource, RHIResourceState::UnorderedAccess);
+            },
+            [](const Data&, RHICommandContext&) {});
+        graph.AddPass<Data>(
+            consumer, RenderGraphPassType::Compute,
+            [resource](RenderGraphBuilder& builder, Data& data)
+            {
+                data.buffer = builder.ReadWrite(resource);
+            },
+            [](const Data&, RHICommandContext&) {});
+        graph.SetExportState(resource, RHIResourceState::ShaderResource);
+    };
+    addBranch(first, "ProduceA", "ConsumeA");
+    addBranch(second, "ProduceB", "ConsumeB");
+    RenderGraphValidationAccess::Compile(graph);
+    ASSERT_TRUE(graph.GetCompileStats().compileValid);
+
+    const auto plan = graph.GetSubmissionPlan();
+    ASSERT_EQ(plan.queueBatches.size(), 3u);
+    EXPECT_EQ(plan.queueBatches[0].passIndices, std::vector<uint32>({0u, 2u}));
+    EXPECT_EQ(plan.queueBatches[1].passIndices, std::vector<uint32>({1u, 3u}));
+    EXPECT_EQ(plan.queueBatches[1].prerequisiteBatchIndices, std::vector<uint32>({0u}));
+    EXPECT_EQ(plan.queueBatches[1].prerequisiteSyncIndices, std::vector<uint32>({0u}));
+    EXPECT_EQ(plan.crossQueueSyncCount, 1u);
+    ASSERT_EQ(plan.queueSyncs.size(), 2u);
+    const auto& dependency = plan.queueSyncs[0];
+    EXPECT_EQ(dependency.reason, RenderGraph::DiagnosticSyncReason::CrossQueueDependency);
+    EXPECT_EQ(dependency.sourceBatchIndex, 0u);
+    EXPECT_EQ(dependency.targetBatchIndex, 1u);
+    EXPECT_EQ(dependency.sourcePassIndex, 0u);
+    EXPECT_EQ(dependency.targetPassIndex, 1u);
+
+    EXPECT_EQ(plan.terminalGraphicsBatchIndex, 2u);
+    EXPECT_TRUE(plan.queueBatches[2].syntheticTerminal);
+    EXPECT_EQ(plan.queueBatches[2].prerequisiteBatchIndices, std::vector<uint32>({1u}));
+    EXPECT_EQ(plan.queueBatches[2].prerequisiteSyncIndices, std::vector<uint32>({1u}));
+    EXPECT_EQ(plan.queueSyncs[1].reason, RenderGraph::DiagnosticSyncReason::FinalQueueJoin);
+    EXPECT_EQ(plan.queueSyncs[1].sourceBatchIndex, 1u);
+    EXPECT_EQ(plan.queueSyncs[1].targetBatchIndex, 2u);
+}
 
 TEST(RenderGraphValidation, MultiQueueRecordsDistinctContextsForGraphicsComputeGraphics)
 {

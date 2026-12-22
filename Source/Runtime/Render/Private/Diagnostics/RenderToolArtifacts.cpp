@@ -828,12 +828,12 @@ bool SceneRenderer::SaveToolDiagnosticsText(const char* filename) const
 
 std::string SceneRenderer::ExportToolRenderGraphGraphviz() const
 {
-    if (!m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable || !m_renderGraph)
+    if (!m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable)
     {
         return {};
     }
 
-    return m_renderGraph->ExportGraphviz();
+    return m_toolDiagnosticsSnapshot.renderGraph.ExportGraphviz();
 }
 
 bool SceneRenderer::SaveToolRenderGraphGraphviz(const char* filename) const
@@ -861,12 +861,12 @@ bool SceneRenderer::SaveToolRenderGraphGraphviz(const char* filename) const
 
 std::string SceneRenderer::ExportToolRenderGraphDiagnosticsText() const
 {
-    if (!m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable || !m_renderGraph)
+    if (!m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable)
     {
         return {};
     }
 
-    return m_renderGraph->ExportDiagnosticsText();
+    return m_toolDiagnosticsSnapshot.renderGraph.ExportText();
 }
 
 bool SceneRenderer::SaveToolRenderGraphDiagnosticsText(const char* filename) const
@@ -894,12 +894,12 @@ bool SceneRenderer::SaveToolRenderGraphDiagnosticsText(const char* filename) con
 
 std::string SceneRenderer::ExportToolRenderGraphDiagnosticsJson() const
 {
-    if (!m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable || !m_renderGraph)
+    if (!m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable)
     {
         return {};
     }
 
-    return m_renderGraph->ExportDiagnosticsJson();
+    return m_toolDiagnosticsSnapshot.renderGraph.ExportJson();
 }
 
 bool SceneRenderer::SaveToolRenderGraphDiagnosticsJson(const char* filename) const

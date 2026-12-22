@@ -1312,10 +1312,17 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
                                             bool rendered,
                                             bool graphBuilt,
                                             bool graphCompiled,
-                                            const char* skippedReason)
+                                            const char* skippedReason,
+                                            DiagnosticsUpdate update)
 {
+    // Only NotifySubmission with the exact post-recording token can refine
+    // this snapshot. The live graph can already contain a different definition.
+    const bool refining = update == DiagnosticsUpdate::Submission;
+    const bool recordedGraph = refining && graphBuilt &&
+        m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable;
     SceneRendererFrameDiagnostics diagnostics;
-    diagnostics.frameCount = ++m_frameDiagnosticsCounter;
+    diagnostics.frameCount = refining
+        ? m_frameDiagnostics.frameCount : ++m_frameDiagnosticsCounter;
     diagnostics.renderAttempted = renderAttempted;
     diagnostics.rendered = rendered;
     diagnostics.graphBuilt = graphBuilt;
@@ -1635,9 +1642,11 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
     diagnostics.externalDepthImported = m_externalRenderTargetStats.importedDepth;
     diagnostics.externalTargetFallbackReason = m_externalRenderTargetStats.fallbackReason;
 
-    if (graphCompiled && m_renderGraph)
+    if (graphCompiled && (recordedGraph || m_renderGraph))
     {
-        const RenderGraph::CompileStats& stats = m_renderGraph->GetCompileStats();
+        const RenderGraph::CompileStats& stats = recordedGraph
+            ? m_toolDiagnosticsSnapshot.renderGraph.compileStats
+            : m_renderGraph->GetCompileStats();
         diagnostics.graphCompileValid = stats.compileValid;
         diagnostics.renderGraphTotalPasses = stats.totalPasses;
         diagnostics.renderGraphCulledPasses = stats.culledPasses;
@@ -1647,7 +1656,8 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
         diagnostics.renderGraphValidationWarningCount = stats.validationWarningCount;
         diagnostics.renderGraphValidationErrorCount = stats.validationErrorCount;
         diagnostics.renderGraphMemorySavingsPercent = stats.GetMemorySavingsPercent();
-        diagnostics.graphDiagnostics = m_renderGraph->GetCompileDiagnostics();
+        diagnostics.graphDiagnostics = recordedGraph
+            ? m_frameDiagnostics.graphDiagnostics : m_renderGraph->GetCompileDiagnostics();
 
         if (!diagnostics.graphCompileValid && diagnostics.skippedReason.empty())
         {
@@ -1664,7 +1674,8 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
 
     m_frameDiagnostics = std::move(diagnostics);
 
-    m_toolDiagnosticsSnapshot = {};
+    if (!refining)
+        m_toolDiagnosticsSnapshot = {};
     m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable = true;
     m_toolDiagnosticsSnapshot.frame = m_frameDiagnostics;
     const IRHIDevice* device = m_renderContext
@@ -1675,35 +1686,28 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
         m_toolDiagnosticsSnapshot.rhiCapabilityReportAvailable = true;
         m_toolDiagnosticsSnapshot.rhiCapabilityReport = device->GetCapabilityReport();
     }
-    if (graphBuilt && m_renderGraph)
+    else if (m_toolDiagnosticsSnapshot.rhiCapabilityReportAvailable)
+    {
+        m_toolDiagnosticsSnapshot.rhiCapabilityReportAvailable = false;
+        m_toolDiagnosticsSnapshot.rhiCapabilityReport = {};
+    }
+    if (graphBuilt && m_renderGraph && !recordedGraph)
     {
         m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable = true;
+        const ScopedRenderSetupMeasurement measure("Diagnostics.GraphSnapshot");
         m_toolDiagnosticsSnapshot.renderGraph = m_renderGraph->GetDiagnostics();
     }
 }
 
 void SceneRenderer::RefreshSubmissionQualifiedFrameDiagnostics()
 {
-    const bool renderAttempted = m_frameDiagnostics.renderAttempted;
-    const bool rendered = m_frameDiagnostics.rendered;
-    const bool graphBuilt = m_frameDiagnostics.graphBuilt;
-    const bool graphCompiled = m_frameDiagnostics.graphCompiled;
-    const std::string skippedReason = m_frameDiagnostics.skippedReason;
-    const uint64 frameCount = m_frameDiagnostics.frameCount;
-
-    RefreshFrameDiagnostics(renderAttempted,
-                            rendered,
-                            graphBuilt,
-                            graphCompiled,
-                            skippedReason.empty() ? nullptr : skippedReason.c_str());
-
-    // This is a refinement of the recorded frame, not a second render attempt.
-    m_frameDiagnosticsCounter = frameCount;
-    m_frameDiagnostics.frameCount = frameCount;
-    if (m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable)
-    {
-        m_toolDiagnosticsSnapshot.frame = m_frameDiagnostics;
-    }
+    const auto& frame = m_frameDiagnostics;
+    RefreshFrameDiagnostics(frame.renderAttempted,
+                            frame.rendered,
+                            frame.graphBuilt,
+                            frame.graphCompiled,
+                            frame.skippedReason.c_str(),
+                            DiagnosticsUpdate::Submission);
 }
 
 void SceneRenderer::UpdateLiveMutationEvidence()
@@ -1733,11 +1737,11 @@ void SceneRenderer::UpdateLiveMutationEvidence()
         direct);
 }
 
-void SceneRenderer::FreezeMutationEvidenceForPresentedFrame()
+void SceneRenderer::FreezeMutationEvidenceForPresentedFrame(bool sceneQualified)
 {
     UpdateLiveMutationEvidence();
     m_evidence->FreezeMutationEvidenceForPresentedFrame(
-        m_renderScene, m_frameDiagnostics, m_toolDiagnosticsSnapshot);
+        m_renderScene, m_frameDiagnostics, m_toolDiagnosticsSnapshot, sceneQualified);
 }
 
 void SceneRenderer::FreezePresentedMaterialBindingsForPresentedFrame()
@@ -2514,7 +2518,10 @@ bool SceneRenderer::CollectRenderQualityPerformanceTelemetry(
     RenderQualityPerformanceFrameTelemetry& outTelemetry) const noexcept
 {
     outTelemetry = {};
-    if (!frameIdentity.IsValid() || m_renderGraph == nullptr ||
+    if (!frameIdentity.IsValid() ||
+        !m_toolDiagnosticsSnapshot.renderGraphDiagnosticsAvailable ||
+        !m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable ||
+        m_toolDiagnosticsSnapshot.frame.attemptedExecutionReceipt.frameIdentity != frameIdentity ||
         m_transientResourcePool == nullptr ||
         m_renderResourceRegistry == nullptr ||
         !m_evidence->GetCompletedMutationEvidence().completion.available ||
@@ -2530,8 +2537,7 @@ bool SceneRenderer::CollectRenderQualityPerformanceTelemetry(
             m_transientResourcePool->GetStats();
         const RenderResourceRegistryStats registryStats =
             m_renderResourceRegistry->GetStats();
-        const RenderGraph::Diagnostics graphDiagnostics =
-            m_renderGraph->GetDiagnostics();
+        const auto& graphDiagnostics = m_toolDiagnosticsSnapshot.renderGraph;
         if (registryStats.residentMeshCount >
                 std::numeric_limits<uint32>::max() ||
             registryStats.residentTextureCount >
@@ -3676,7 +3682,10 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
     m_recordingGraphicsSubmissionBaseline = 0;
     m_recordingSubmissionTracker = nullptr;
     m_directOpaqueRasterReadbackSourceFrameSlot = RVX_INVALID_INDEX;
-    RefreshSubmissionQualifiedFrameDiagnostics();
+    {
+        const ScopedRenderSetupMeasurement measure("Diagnostics.Submission");
+        RefreshSubmissionQualifiedFrameDiagnostics();
+    }
     if (!submissionSemanticsAccepted &&
         m_pendingRenderExecutionReceipt.has_value())
     {
@@ -4670,7 +4679,7 @@ void SceneRenderer::FinalizeFramePresentation(
 
     if (presentationAccepted)
     {
-        FreezeMutationEvidenceForPresentedFrame();
+        FreezeMutationEvidenceForPresentedFrame(externalQualificationAccepted);
     }
     if (m_qualityPerformanceSession.RequiresFrameTelemetry(
             m_lastAttemptedRenderExecutionReceipt.frameIdentity))
@@ -6959,11 +6968,14 @@ void SceneRenderer::Render()
         }
     }
 
-    RefreshFrameDiagnostics(true,
-                            graphExecuted && graphCompileValid,
-                            true,
-                            true,
-                            executionSkippedReason);
+    {
+        const ScopedRenderSetupMeasurement measure("Diagnostics.Recording");
+        RefreshFrameDiagnostics(true,
+                                graphExecuted && graphCompileValid,
+                                true,
+                                true,
+                                executionSkippedReason);
+    }
 
     if (m_gpuDrivenFrameOwner->m_gpuDrivenFrameFailure)
     {

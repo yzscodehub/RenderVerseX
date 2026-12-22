@@ -489,9 +489,6 @@ namespace RVX
     void CompileRenderGraph(RenderGraphImpl& graph);
     bool RealizeRenderGraphResources(RenderGraphImpl& graph);
     std::vector<RenderGraph::PassDiagnostic> BuildRenderGraphPassDiagnostics(const RenderGraphImpl& graph);
-    RenderGraph::SubmissionPlan BuildRenderGraphSubmissionPlan(
-        const std::vector<RenderGraph::PassDiagnostic>& passes,
-        const std::vector<uint32>& executionOrder);
     RenderGraph::SubmissionPlan BuildRenderGraphSubmissionPlan(const RenderGraphImpl& graph);
     void ExecuteRenderGraph(RenderGraphImpl& graph, RHICommandContext& ctx);
     bool RecordRenderGraphQueueSubmission(

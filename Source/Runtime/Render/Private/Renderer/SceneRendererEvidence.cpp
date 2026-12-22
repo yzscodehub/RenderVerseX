@@ -222,7 +222,7 @@ void SceneRendererEvidence::UpdateLiveMutationEvidence(
 
 void SceneRendererEvidence::FreezeMutationEvidenceForPresentedFrame(
     RenderScene& scene, SceneRendererFrameDiagnostics& frameDiagnostics,
-    SceneRendererToolDiagnosticsSnapshot& toolDiagnostics)
+    SceneRendererToolDiagnosticsSnapshot& toolDiagnostics, bool sceneQualified)
 {
     m_completedMutationEvidence = m_liveMutationEvidence;
     AccumulateRenderCounter(m_completedPresentationCount,
@@ -244,7 +244,9 @@ void SceneRendererEvidence::FreezeMutationEvidenceForPresentedFrame(
 
     RenderPresentedSceneReceipt presentedScene =
         scene.GetPendingPresentedSceneReceipt();
-    if (presentedScene.IsStructurallyValid() &&
+    // A physical Present still counts above. Only a qualified submission
+    // may acknowledge the mutations needed by the next scene receipt.
+    if (sceneQualified && presentedScene.IsStructurallyValid() &&
         presentedScene.completedPresentedFrameSequence ==
             completion.completedFrameSequence &&
         presentedScene.requiredSceneRevision ==
@@ -269,7 +271,7 @@ void SceneRendererEvidence::FreezeMutationEvidenceForPresentedFrame(
     frameDiagnostics.mutationEvidence = m_completedMutationEvidence;
     if (toolDiagnostics.frameDiagnosticsAvailable)
     {
-        toolDiagnostics.frame = frameDiagnostics;
+        toolDiagnostics.frame.mutationEvidence = m_completedMutationEvidence;
     }
 }
 
@@ -365,7 +367,7 @@ void SceneRendererEvidence::FreezePresentedMaterialBindingsForPresentedFrame(
     ProjectPresentedBindings(frameDiagnostics);
     if (toolDiagnostics.frameDiagnosticsAvailable)
     {
-        toolDiagnostics.frame = frameDiagnostics;
+        ProjectPresentedBindings(toolDiagnostics.frame);
     }
 }
 } // namespace RVX

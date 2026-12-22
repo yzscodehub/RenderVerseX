@@ -809,15 +809,21 @@ namespace RVX
         void ResolveRenderTargetExtent(uint32& width, uint32& height) const;
         void RunPreGraphPrepareCallbacks();
         void EnsureDepthBuffer(uint32_t width, uint32_t height);
+        enum class DiagnosticsUpdate : uint8
+        {
+            Recording,
+            Submission
+        };
         void RefreshFrameDiagnostics(bool renderAttempted,
                                      bool rendered,
                                      bool graphBuilt,
                                      bool graphCompiled,
-                                     const char* skippedReason);
+                                     const char* skippedReason,
+                                     DiagnosticsUpdate update = DiagnosticsUpdate::Recording);
         /** Refresh one accepted frame after its exact submission token is verified. */
         void RefreshSubmissionQualifiedFrameDiagnostics();
         void UpdateLiveMutationEvidence();
-        void FreezeMutationEvidenceForPresentedFrame();
+        void FreezeMutationEvidenceForPresentedFrame(bool sceneQualified);
         [[nodiscard]] bool BuildRenderQualityPerformanceHardwareIdentity(
             RenderQualityPerformanceHardwareIdentity& outIdentity) const noexcept;
         [[nodiscard]] bool CollectRenderQualityPerformanceTelemetry(

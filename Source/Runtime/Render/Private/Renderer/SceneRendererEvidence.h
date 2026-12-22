@@ -22,7 +22,7 @@ namespace RVX
             const DirectRasterMutationSnapshot& direct);
         void FreezeMutationEvidenceForPresentedFrame(
             RenderScene& scene, SceneRendererFrameDiagnostics& frameDiagnostics,
-            SceneRendererToolDiagnosticsSnapshot& toolDiagnostics);
+            SceneRendererToolDiagnosticsSnapshot& toolDiagnostics, bool sceneQualified);
         void FreezePresentedMaterialBindingsForPresentedFrame(
             uint64 presentationSequence, bool submissionQualified,
             const RenderPassRecordResults* activeResults,
