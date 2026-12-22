@@ -5,6 +5,7 @@
 #include "ResourceRuntime/TextureSourceDecode.h"
 #include "ResourceSceneAdapters/ECS/EcsSceneAssetLoadCoordinator.h"
 #include "Scene/ECS/AnimationFragments.h"
+#include "Scene/ECS/RetirementFragments.h"
 
 #include <gtest/gtest.h>
 
@@ -563,6 +564,97 @@ namespace
         };
     }
 } // namespace
+
+TEST(EcsSceneAssetLoadCoordinatorValidation, R02OwnershipAdoptedMembersCannotLoseTheirRetirementOwner)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    using namespace RVX::SceneECS;
+    using OwnerTag = RVX::ECS::Tag<SpecializedRenderRetirement>;
+    SceneEcsRuntime runtime;
+    auto scope = runtime.BeginProcessorRegistrationScope();
+    ASSERT_TRUE(scope.has_value());
+    ASSERT_TRUE(runtime.CompileProcessors());
+    ASSERT_TRUE(runtime.CloseProcessorScopeWithCleanupConsumers(
+        *scope, ToCleanupDomainMask(CleanupDomain::Render)));
+    PreparedModelBatch batch;
+    batch.sourceModelAssetId = {.value = 9001};
+    PreparedModelNode root;
+    root.temporaryNodeId = 1;
+    root.sourceNodeIdentity = {.value = 1};
+    PreparedModelNode child;
+    child.temporaryNodeId = 2;
+    child.parentTemporaryNodeId = 1;
+    child.sourceNodeIdentity = {.value = 2};
+    batch.nodes = {root, child};
+    const auto adopted = AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId());
+    ASSERT_TRUE(adopted.IsApplied());
+    ASSERT_EQ(adopted.members.size(), 2u);
+    const auto entity = adopted.rootEntity;
+    ASSERT_TRUE(runtime.GetRegistry().HasTag<SpecializedRenderRetirement>(entity));
+    EXPECT_FALSE(runtime.RemoveFragment<OwnerTag>(entity));
+    EXPECT_FALSE(runtime.SetFragmentEnabled<OwnerTag>(entity, false));
+    auto commands = runtime.CreateCommandBuffer();
+    EXPECT_TRUE(commands.Remove<OwnerTag>(entity).IsRejected());
+    const auto direct = runtime.CreateEntity();
+    EXPECT_FALSE(runtime.AddFragment<OwnerTag>(direct));
+    EXPECT_TRUE(commands.Add<OwnerTag>(direct).IsRejected());
+    auto spawn = runtime.BeginSpawnTransaction();
+    const auto pending = spawn.Create();
+    EXPECT_FALSE(spawn.Add<OwnerTag>(pending));
+    EXPECT_TRUE(spawn.Commit().IsRejected());
+    EXPECT_TRUE(runtime.GetRegistry().HasTag<SpecializedRenderRetirement>(entity));
+    EXPECT_EQ(runtime.RequestDestroy(entity), DestroyRequestResult::MutationRejected);
+    const std::array members{adopted.members[0].entity, adopted.members[1].entity};
+    EXPECT_EQ(runtime.RequestDestroyBatch(members), DestroyRequestResult::MutationRejected);
+    const std::array mixed{direct, entity};
+    EXPECT_EQ(runtime.RequestDestroyBatch(mixed), DestroyRequestResult::MutationRejected);
+    EXPECT_TRUE(runtime.GetRegistry().IsEnabled(direct));
+    const auto asset = ToCleanupDomainMask(CleanupDomain::Render) |
+                       ToCleanupDomainMask(CleanupDomain::Resources);
+    EXPECT_EQ(runtime.RequestDestroyBatch(members, asset), DestroyRequestResult::Accepted);
+    for (const auto member : members)
+    {
+        const auto* state = runtime.GetRegistry().TryGet<EntityLifecycleState>(member);
+        ASSERT_NE(state, nullptr);
+        EXPECT_EQ(state->requiredCleanupDomains, asset);
+    }
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation, R02UnavailableAnimationRejectsOnlySkeletonAdoption)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    auto scope = runtime.BeginProcessorRegistrationScope();
+    ASSERT_TRUE(scope.has_value());
+    ASSERT_TRUE(runtime.CompileProcessors());
+    ASSERT_TRUE(runtime.CloseProcessorScopeWithCleanupConsumers(
+        *scope, ToCleanupDomainMask(CleanupDomain::Render)));
+
+    PreparedModelBatch batch;
+    batch.sourceModelAssetId = {.value = 9001};
+    PreparedModelNode node;
+    node.temporaryNodeId = 1;
+    node.sourceNodeIdentity = {.value = 1};
+    node.optionalPayload = {
+        .flags = PreparedModelOptionalPayload::SkeletonBinding,
+        .sourceSkinIndex = 0,
+        .animationAssetId = {.value = 301},
+        .boneCount = 24,
+    };
+    batch.nodes.push_back(node);
+    const auto rejected = AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId());
+    EXPECT_EQ(rejected.error, PreparedModelAdoptionError::InvalidOptionalPayloadPrerequisite);
+    EXPECT_EQ(rejected.sceneStructuralRevisionBefore, rejected.sceneStructuralRevisionAfter);
+    EXPECT_TRUE(rejected.members.empty());
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+
+    batch.nodes.front().optionalPayload = {};
+    EXPECT_TRUE(AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId()).IsApplied());
+    ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
+    batch.nodes.front().optionalPayload = node.optionalPayload;
+    EXPECT_TRUE(AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId()).IsApplied());
+}
 
 TEST(EcsSceneAssetLoadCoordinatorValidation, WorkerCannotMutateAndCancellationBeforeAdoptionLeavesNoEcsState)
 {

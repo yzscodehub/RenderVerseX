@@ -11,6 +11,7 @@
 #include "Scene/ECS/AnimationFragments.h"
 #include "Scene/ECS/FrozenSceneSnapshot.h"
 #include "Scene/ECS/Fragments.h"
+#include "Scene/ECS/RetirementFragments.h"
 #include "Scene/ECS/SceneFeatureSnapshotStore.h"
 #include "Scene/ECS/SceneSkinningSnapshotStore.h"
 #include "Scene/ECS/SceneSpatialIndex.h"
@@ -34,6 +35,18 @@ namespace RVX::SceneECS
 {
     class SceneEcsRuntime;
     class SceneSpawnTransaction;
+    struct AudioEmitter;
+    struct AudioPlaybackIntent;
+    struct AudioPlaybackState;
+    struct Collider;
+    struct Light;
+    struct Mesh;
+    struct PhysicsBodyState;
+    struct RigidBody;
+    struct ScriptBehaviour;
+    struct ScriptExecutionIntent;
+    struct ScriptExecutionState;
+    struct Skybox;
 }
 
 namespace RVX::ResourceSceneAdapters
@@ -69,6 +82,11 @@ namespace RVX::SceneECS
         Active active;
         Layer layer;
     };
+
+    // Reserved request value, resolved on the Scene owner thread at playback.
+    // It never appears in lifecycle state or published cleanup records.
+    inline constexpr CleanupDomainMask RVX_DEFAULT_CLEANUP_DOMAINS = 1u << 31u;
+    static_assert((RVX_DEFAULT_CLEANUP_DOMAINS & ToCleanupDomainMask(CleanupDomain::All)) == 0);
 
     /** @brief Outcome of asking the runtime to begin deferred entity retirement. */
     enum class DestroyRequestResult : uint8
@@ -162,8 +180,48 @@ namespace RVX::SceneECS
 
     namespace Detail
     {
+        // One list for fragment admission, pre-existing owners and retirement.
+        // Feature bridges and Render independently retire each frozen feature.
+        template<typename Visitor>
+        constexpr void VisitCleanupFragments(Visitor&& visit)
+        {
+            constexpr auto RVX_RENDER_DOMAIN = ToCleanupDomainMask(CleanupDomain::Render);
+            visit.template operator()<RigidBody, Collider, PhysicsBodyState>(
+                ToCleanupDomainMask(CleanupDomain::Physics));
+            visit.template operator()<AnimationSkeletonBinding, SkinnedMeshBinding,
+                                      Animator, AnimationPoseState, RootMotionIntent>(
+                ToCleanupDomainMask(CleanupDomain::Animation));
+            visit.template operator()<AudioEmitter, AudioPlaybackIntent, AudioPlaybackState>(
+                ToCleanupDomainMask(CleanupDomain::Audio));
+            visit.template operator()<ScriptBehaviour, ScriptExecutionIntent, ScriptExecutionState>(
+                ToCleanupDomainMask(CleanupDomain::Script));
+            visit.template operator()<ParticleRuntimeTag>(
+                ToCleanupDomainMask(CleanupDomain::ParticleFeature) | RVX_RENDER_DOMAIN);
+            visit.template operator()<WaterRuntimeTag>(
+                ToCleanupDomainMask(CleanupDomain::WaterFeature) | RVX_RENDER_DOMAIN);
+            visit.template operator()<TerrainRuntimeTag>(
+                ToCleanupDomainMask(CleanupDomain::TerrainFeature) | RVX_RENDER_DOMAIN);
+            visit.template operator()<Mesh, Light, Skybox>(RVX_RENDER_DOMAIN);
+        }
+
+        template<typename T>
+        consteval CleanupDomainMask FragmentCleanupDomains()
+        {
+            CleanupDomainMask result = 0;
+            VisitCleanupFragments([&]<typename... Fragments>(CleanupDomainMask domains)
+            {
+                if constexpr ((std::is_same_v<T, Fragments> || ...))
+                {
+                    result |= domains;
+                }
+            });
+            return result;
+        }
+
         template<typename T>
         inline constexpr bool IsSceneAuthorityFragment =
+            // Only the model and environment adoption transactions may publish this tag.
+            std::is_same_v<std::remove_cv_t<T>, ECS::Tag<SpecializedRenderRetirement>> ||
             std::is_same_v<T, ParentRelation> ||
             std::is_same_v<T, EntityLifecycleState> ||
             std::is_same_v<T, LocalTransform> ||
@@ -203,6 +261,11 @@ namespace RVX::SceneECS
 
         struct SceneEntityReceiptState
         {
+            explicit SceneEntityReceiptState(ECS::SceneRuntimeId runtimeId)
+                : originRuntimeId(runtimeId)
+            {
+            }
+
             [[nodiscard]] std::optional<ECS::EntityHandle> GetEntity() const
             {
                 std::lock_guard lock(m_mutex);
@@ -215,6 +278,7 @@ namespace RVX::SceneECS
                 entity = newEntity;
             }
 
+            const ECS::SceneRuntimeId originRuntimeId;
             std::shared_ptr<SceneCommandReceiptState> command =
                 std::make_shared<SceneCommandReceiptState>();
 
@@ -790,6 +854,14 @@ namespace RVX::SceneECS
         [[nodiscard]] bool CloseProcessorRegistrationScope(
             const ProcessorRegistrationScope& scope);
         /**
+         * @brief Close the unique scope supplying default direct-entity cleanup consumers.
+         *
+         * The mask must include Render and exclude specialized Resources ownership.
+         * Removing this scope restores All. Explicit destroy masks are unaffected.
+         */
+        [[nodiscard]] bool CloseProcessorScopeWithCleanupConsumers(
+            const ProcessorRegistrationScope& scope, CleanupDomainMask consumers);
+        /**
          * @brief Atomically remove and recompile exactly the processors tagged by one scope.
          *
          * On compilation or allocation failure the complete pre-removal
@@ -939,6 +1011,7 @@ namespace RVX::SceneECS
                 const EntityLifecycleState* lifecycle =
                     m_registry.TryGet<EntityLifecycleState>(entity);
                 return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
+                       SupportsCleanupDomains(Detail::FragmentCleanupDomains<T>()) &&
                        m_registry.Add<T>(entity, value);
             }
         }
@@ -993,20 +1066,24 @@ namespace RVX::SceneECS
             }
         }
 
+        /**
+         * @brief Omitted masks require all registered direct cleanup consumers, or All
+         * on a standalone Scene. A scoped default rejects specialized members and
+         * inferred domains without a consumer before any lifecycle write.
+         */
         [[nodiscard]] DestroyRequestResult RequestDestroy(
             ECS::EntityHandle entity,
-            CleanupDomainMask requiredCleanupDomains =
-                ToCleanupDomainMask(CleanupDomain::All));
+            CleanupDomainMask requiredCleanupDomains = RVX_DEFAULT_CLEANUP_DOMAINS);
         /**
          * @brief Atomically mark an exact entity set pending destroy.
          *
          * Validation and storage reservation happen before the first lifecycle
-         * write, so asset-instance teardown cannot publish only a prefix.
+         * write, so asset-instance teardown cannot publish only a prefix. The
+         * batch uses the union of all members' RequestDestroy requirements.
          */
         [[nodiscard]] DestroyRequestResult RequestDestroyBatch(
             std::span<const ECS::EntityHandle> entities,
-            CleanupDomainMask requiredCleanupDomains =
-                ToCleanupDomainMask(CleanupDomain::All));
+            CleanupDomainMask requiredCleanupDomains = RVX_DEFAULT_CLEANUP_DOMAINS);
         /**
          * @brief Atomically mark every currently Alive entity pending destroy.
          *
@@ -1077,9 +1154,16 @@ namespace RVX::SceneECS
         [[nodiscard]] static uint32 ToBarrierIndex(SceneCommandBarrier barrier);
         [[nodiscard]] static uint32 ToProcessorPhaseIndex(ECS::ProcessorPhase phase);
         [[nodiscard]] bool IsOwnerThread() const;
+        [[nodiscard]] bool SupportsCleanupDomains(CleanupDomainMask domains) const noexcept
+        {
+            return (domains & ~m_cleanupConsumers) == 0;
+        }
+        [[nodiscard]] bool HasUnsupportedCleanupOwners(CleanupDomainMask consumers);
         [[nodiscard]] CleanupDomainMask InferRequiredCleanupDomains(
             ECS::EntityHandle entity,
             CleanupDomainMask requestedDomains) const;
+        [[nodiscard]] std::optional<CleanupDomainMask> ResolveDestroyCleanupDomains(
+            ECS::EntityHandle entity, CleanupDomainMask requestedDomains) const;
         [[nodiscard]] SceneCommandBarrierExecution ExecuteCommandBarrier(SceneCommandBarrier barrier);
         void DiscardQueuedCommandBuffers();
         [[nodiscard]] bool RunProcessorPhase(ECS::ProcessorPhase phase,
@@ -1124,6 +1208,8 @@ namespace RVX::SceneECS
         std::vector<RegisteredProcessor> m_registeredProcessors;
         std::unordered_set<uint64> m_processorRegistrationScopes;
         std::optional<uint64> m_activeProcessorRegistrationScope;
+        uint64 m_cleanupConsumerScopeId = 0;
+        CleanupDomainMask m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
         uint64 m_nextProcessorRegistrationScopeId = 1;
         std::vector<ECS::ProcessorConflict> m_processorConflicts;
         std::string m_processorCompileError;
@@ -1170,6 +1256,7 @@ namespace RVX::SceneECS
             , m_originRuntimeId(std::exchange(other.m_originRuntimeId, {}))
             , m_entities(std::move(other.m_entities))
             , m_fragmentRecorders(std::move(other.m_fragmentRecorders))
+            , m_requiredCleanupDomains(other.m_requiredCleanupDomains)
             , m_recordingError(other.m_recordingError)
             , m_committed(std::exchange(other.m_committed, true))
         {
@@ -1185,6 +1272,7 @@ namespace RVX::SceneECS
                 m_originRuntimeId = std::exchange(other.m_originRuntimeId, {});
                 m_entities = std::move(other.m_entities);
                 m_fragmentRecorders = std::move(other.m_fragmentRecorders);
+                m_requiredCleanupDomains = other.m_requiredCleanupDomains;
                 m_recordingError = other.m_recordingError;
                 m_committed = std::exchange(other.m_committed, true);
                 other.m_recordingError = ECS::CommandError::InvalidTarget;
@@ -1232,6 +1320,7 @@ namespace RVX::SceneECS
                         {
                             return transaction.Add<T>(entities[entityIndex], value).IsQueued();
                         });
+                    m_requiredCleanupDomains |= Detail::FragmentCleanupDomains<T>();
                     return true;
                 }
                 catch (...)
@@ -1306,6 +1395,7 @@ namespace RVX::SceneECS
         ECS::SceneRuntimeId m_originRuntimeId;
         std::vector<PendingEntity> m_entities;
         std::vector<FragmentRecorder> m_fragmentRecorders;
+        CleanupDomainMask m_requiredCleanupDomains = 0;
         ECS::CommandError m_recordingError = ECS::CommandError::None;
         bool m_committed = false;
     };
@@ -1356,7 +1446,7 @@ namespace RVX::SceneECS
 
             try
             {
-                auto state = std::make_shared<Detail::SceneEntityReceiptState>();
+                auto state = std::make_shared<Detail::SceneEntityReceiptState>(m_originRuntimeId);
                 m_commands.push_back({
                     .receipt = state->command,
                     .apply = [desc, state](SceneEcsRuntime& runtime, ECS::CommandError& error)
@@ -1382,7 +1472,7 @@ namespace RVX::SceneECS
         /** @brief Begin cleanup-gated retirement rather than destroying an ECS slot. */
         [[nodiscard]] SceneCommandReceipt RequestDestroy(
             ECS::EntityHandle entity,
-            CleanupDomainMask requiredCleanupDomains = ToCleanupDomainMask(CleanupDomain::All))
+            CleanupDomainMask requiredCleanupDomains = RVX_DEFAULT_CLEANUP_DOMAINS)
         {
             return Record([entity, requiredCleanupDomains](SceneEcsRuntime& runtime,
                                                             ECS::CommandError& error)
@@ -1454,7 +1544,7 @@ namespace RVX::SceneECS
             {
                 return MakeRejectedReceipt(ECS::CommandError::OperationRejected);
             }
-            else if (entity.m_state == nullptr)
+            else if (entity.m_state == nullptr || !IsBoundTo(entity.m_state->originRuntimeId))
             {
                 return MakeRejectedReceipt(ECS::CommandError::InvalidTarget);
             }
@@ -1463,6 +1553,11 @@ namespace RVX::SceneECS
                 const std::shared_ptr<Detail::SceneEntityReceiptState> state = entity.m_state;
                 return Record([state, value](SceneEcsRuntime& runtime, ECS::CommandError& error)
                 {
+                    if (state->originRuntimeId != runtime.GetSceneRuntimeId())
+                    {
+                        error = ECS::CommandError::InvalidTarget;
+                        return false;
+                    }
                     const std::optional<ECS::EntityHandle> resolvedEntity = state->GetEntity();
                     if (!resolvedEntity.has_value() ||
                         !runtime.AddFragment<T>(*resolvedEntity, value))
@@ -1635,9 +1730,9 @@ namespace RVX::SceneECS
             return SceneCommandReceipt(std::move(state));
         }
 
-        [[nodiscard]] static SceneEntityReceipt MakeRejectedEntityReceipt(ECS::CommandError error)
+        [[nodiscard]] SceneEntityReceipt MakeRejectedEntityReceipt(ECS::CommandError error) const
         {
-            auto state = std::make_shared<Detail::SceneEntityReceiptState>();
+            auto state = std::make_shared<Detail::SceneEntityReceiptState>(m_originRuntimeId);
             state->command->SetOutcome(ECS::CommandStatus::Rejected, error);
             return SceneEntityReceipt(std::move(state));
         }

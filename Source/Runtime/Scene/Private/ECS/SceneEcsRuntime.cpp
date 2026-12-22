@@ -5,6 +5,7 @@
 #include "Scene/ECS/AudioFragments.h"
 #include "Scene/ECS/PhysicsFragments.h"
 #include "Scene/ECS/RenderFragments.h"
+#include "Scene/ECS/RetirementFragments.h"
 #include "Scene/ECS/ScriptFragments.h"
 
 #include <algorithm>
@@ -83,67 +84,41 @@ CleanupDomainMask SceneEcsRuntime::InferRequiredCleanupDomains(
     CleanupDomainMask domains =
         requestedDomains & ToCleanupDomainMask(CleanupDomain::All);
 
-    if (m_registry.TryGet<RigidBody>(entity) != nullptr ||
-        m_registry.TryGet<Collider>(entity) != nullptr ||
-        m_registry.TryGet<PhysicsBodyState>(entity) != nullptr)
+    Detail::VisitCleanupFragments([&]<typename... Fragments>(CleanupDomainMask required)
     {
-        domains |= ToCleanupDomainMask(CleanupDomain::Physics);
-    }
-
-    if (m_registry.TryGet<AnimationSkeletonBinding>(entity) != nullptr ||
-        m_registry.TryGet<SkinnedMeshBinding>(entity) != nullptr ||
-        m_registry.TryGet<Animator>(entity) != nullptr ||
-        m_registry.TryGet<AnimationPoseState>(entity) != nullptr ||
-        m_registry.TryGet<RootMotionIntent>(entity) != nullptr)
-    {
-        domains |= ToCleanupDomainMask(CleanupDomain::Animation);
-    }
-
-    if (m_registry.TryGet<AudioEmitter>(entity) != nullptr ||
-        m_registry.TryGet<AudioPlaybackIntent>(entity) != nullptr ||
-        m_registry.TryGet<AudioPlaybackState>(entity) != nullptr)
-    {
-        domains |= ToCleanupDomainMask(CleanupDomain::Audio);
-    }
-
-    if (m_registry.TryGet<ScriptBehaviour>(entity) != nullptr ||
-        m_registry.TryGet<ScriptExecutionIntent>(entity) != nullptr ||
-        m_registry.TryGet<ScriptExecutionState>(entity) != nullptr)
-    {
-        domains |= ToCleanupDomainMask(CleanupDomain::Script);
-    }
-
-    // Every feature side table is independently acknowledged.  Render still
-    // consumes the frozen value independently, so each feature tag also adds
-    // Render retirement before slot reuse.
-    if (m_registry.TryGet<ParticleRuntimeTag>(entity) != nullptr)
-    {
-        domains |= ToCleanupDomainMask(CleanupDomain::ParticleFeature) |
-                   ToCleanupDomainMask(CleanupDomain::Render);
-    }
-    if (m_registry.TryGet<WaterRuntimeTag>(entity) != nullptr)
-    {
-        domains |= ToCleanupDomainMask(CleanupDomain::WaterFeature) |
-                   ToCleanupDomainMask(CleanupDomain::Render);
-    }
+        if ((domains & required) != required &&
+            ((m_registry.TryGet<Fragments>(entity) != nullptr) || ...))
+        {
+            domains |= required;
+        }
+    });
     if (m_featureSnapshotStore.ContainsNature(entity))
     {
         // Hold the source handle until the Render coordinator confirms removal.
         domains |= ToCleanupDomainMask(CleanupDomain::Render);
     }
-    if (m_registry.TryGet<TerrainRuntimeTag>(entity) != nullptr)
+
+    return domains;
+}
+
+std::optional<CleanupDomainMask> SceneEcsRuntime::ResolveDestroyCleanupDomains(
+    ECS::EntityHandle entity, CleanupDomainMask requestedDomains) const
+{
+    // Only the exact reserved value selects the scoped default. Other masks
+    // retain the existing sanitization and mandatory fragment inference.
+    if (requestedDomains != RVX_DEFAULT_CLEANUP_DOMAINS)
     {
-        domains |= ToCleanupDomainMask(CleanupDomain::TerrainFeature) |
-                   ToCleanupDomainMask(CleanupDomain::Render);
+        return InferRequiredCleanupDomains(entity, requestedDomains);
     }
 
-    if (m_registry.TryGet<Mesh>(entity) != nullptr ||
-        m_registry.TryGet<Light>(entity) != nullptr ||
-        m_registry.TryGet<Skybox>(entity) != nullptr)
+    // An active bridge may still own a binding after fragment removal.
+    // Ask every registered consumer even if inference no longer sees it.
+    const CleanupDomainMask domains = InferRequiredCleanupDomains(entity, m_cleanupConsumers);
+    if (m_cleanupConsumerScopeId != 0 &&
+        (domains != m_cleanupConsumers || m_registry.HasTag<SpecializedRenderRetirement>(entity)))
     {
-        domains |= ToCleanupDomainMask(CleanupDomain::Render);
+        return std::nullopt;
     }
-
     return domains;
 }
 
@@ -380,6 +355,66 @@ bool SceneEcsRuntime::CloseProcessorRegistrationScope(
     return true;
 }
 
+bool SceneEcsRuntime::HasUnsupportedCleanupOwners(CleanupDomainMask consumers)
+{
+    // Previously requested retirements carry their own exact obligations.
+    // Resource and Render proofs remain with their original owners.
+    const CleanupDomainMask missingSimulation =
+        ToCleanupDomainMask(CleanupDomain::Simulation) & ~consumers;
+    const auto owesSimulation = [this, missingSimulation](ECS::EntityHandle entity)
+    {
+        const auto* state = m_registry.TryGet<EntityLifecycleState>(entity);
+        return state != nullptr &&
+               (state->phase == EntityLifecyclePhase::PendingDestroy ||
+                state->phase == EntityLifecyclePhase::CleanupRequired) &&
+               (state->requiredCleanupDomains & ~state->acknowledgedCleanupDomains &
+                missingSimulation) != 0;
+    };
+    if (missingSimulation != 0 &&
+        (std::any_of(m_pendingDestroyEntities.begin(), m_pendingDestroyEntities.end(), owesSimulation) ||
+         std::any_of(m_cleanupRequiredEntities.begin(), m_cleanupRequiredEntities.end(), owesSimulation)))
+    {
+        return true;
+    }
+
+    // Only at scope binding, inspect the fragment pools missing a consumer.
+    // Disabled owners still require cleanup when the World shuts down.
+    bool unsupported = false;
+    const auto check = [&]<typename T>()
+    {
+        m_registry.Query<ECS::Read<T>, ECS::Read<EntityLifecycleState>>()
+            .EachIncludingAllDisabled(
+                [&](ECS::EntityHandle, const T&, const EntityLifecycleState& lifecycle)
+                {
+                    unsupported |= lifecycle.phase == EntityLifecyclePhase::Alive;
+                });
+    };
+    Detail::VisitCleanupFragments([&]<typename... Fragments>(CleanupDomainMask required)
+    {
+        if (!unsupported && (required & ~consumers) != 0)
+        {
+            (check.template operator()<Fragments>(), ...);
+        }
+    });
+    return unsupported;
+}
+
+bool SceneEcsRuntime::CloseProcessorScopeWithCleanupConsumers(
+    const ProcessorRegistrationScope& scope, CleanupDomainMask consumers)
+{
+    constexpr CleanupDomainMask RVX_ALLOWED_DOMAINS =
+        ToCleanupDomainMask(CleanupDomain::Simulation) | ToCleanupDomainMask(CleanupDomain::Render);
+    if (!IsProcessorRegistrationSafe() || m_cleanupConsumerScopeId != 0 ||
+        (consumers & ~RVX_ALLOWED_DOMAINS) != 0 || (consumers & ToCleanupDomainMask(CleanupDomain::Render)) == 0 ||
+        HasUnsupportedCleanupOwners(consumers) || !CloseProcessorRegistrationScope(scope))
+    {
+        return false;
+    }
+    m_cleanupConsumerScopeId = scope.m_scopeId;
+    m_cleanupConsumers = consumers;
+    return true;
+}
+
 bool SceneEcsRuntime::RemoveProcessorRegistrationScope(
     ProcessorRegistrationScope& scope)
 {
@@ -433,6 +468,11 @@ bool SceneEcsRuntime::RemoveProcessorRegistrationScope(
             *m_activeProcessorRegistrationScope == scope.m_scopeId)
         {
             m_activeProcessorRegistrationScope.reset();
+        }
+        if (m_cleanupConsumerScopeId == scope.m_scopeId)
+        {
+            m_cleanupConsumerScopeId = 0;
+            m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
         }
         m_processorRegistrationScopes.erase(scope.m_scopeId);
         scope.m_sceneRuntimeId = {};
@@ -525,6 +565,8 @@ void SceneEcsRuntime::ClearProcessors()
     m_registeredProcessors.clear();
     m_processorRegistrationScopes.clear();
     m_activeProcessorRegistrationScope.reset();
+    m_cleanupConsumerScopeId = 0;
+    m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
     for (ECS::ProcessorScheduler& scheduler : m_variableSchedulers)
     {
         scheduler.Clear();
@@ -1570,7 +1612,9 @@ SceneSpawnCommitResult SceneSpawnTransaction::Commit()
 
     try
     {
-        if (!ValidateParentGraph())
+        // Recording may predate World registration. Validate the complete
+        // fragment set against the consumers bound at atomic publication.
+        if (!m_runtime->SupportsCleanupDomains(m_requiredCleanupDomains) || !ValidateParentGraph())
         {
             result.SetRejected(ECS::CommandError::OperationRejected);
             DiscardRecordedValues();
@@ -1944,11 +1988,14 @@ DestroyRequestResult SceneEcsRuntime::RequestDestroy(
         return DestroyRequestResult::MutationRejected;
     }
 
-    const CleanupDomainMask sanitizedDomains =
-        InferRequiredCleanupDomains(entity, requiredCleanupDomains);
+    const auto domains = ResolveDestroyCleanupDomains(entity, requiredCleanupDomains);
+    if (!domains.has_value())
+    {
+        return DestroyRequestResult::MutationRejected;
+    }
     if (!m_registry.Write<EntityLifecycleState>(
             entity,
-            [sanitizedDomains](EntityLifecycleState& state)
+            [sanitizedDomains = *domains](EntityLifecycleState& state)
             {
                 state.phase = EntityLifecyclePhase::PendingDestroy;
                 state.requiredCleanupDomains = sanitizedDomains;
@@ -2031,12 +2078,15 @@ DestroyRequestResult SceneEcsRuntime::RequestDestroyBatch(
         });
     }
 
-    CleanupDomainMask sanitizedDomains =
-        requiredCleanupDomains & ToCleanupDomainMask(CleanupDomain::All);
+    CleanupDomainMask sanitizedDomains = ToCleanupDomainMask(CleanupDomain::None);
     for (const OriginalState& original : originals)
     {
-        sanitizedDomains =
-            InferRequiredCleanupDomains(original.entity, sanitizedDomains);
+        const auto domains = ResolveDestroyCleanupDomains(original.entity, requiredCleanupDomains);
+        if (!domains.has_value())
+        {
+            return DestroyRequestResult::MutationRejected;
+        }
+        sanitizedDomains |= *domains;
     }
     size_t appliedCount = 0;
     for (; appliedCount < originals.size(); ++appliedCount)

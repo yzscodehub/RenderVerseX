@@ -593,6 +593,18 @@ PreparedModelAdoptionReceipt AdoptPreparedModelBatch(
     {
         return MakeRejectedReceipt(registry, sceneRuntimeId, validation);
     }
+    // Valid skinned primitives reference a skeleton owner in the same batch.
+    // Only skeleton payloads actually publish an Animator.
+    constexpr auto RVX_ANIMATION_DOMAIN = SceneECS::Detail::FragmentCleanupDomains<SceneECS::Animator>();
+    if (!runtime.SupportsCleanupDomains(RVX_ANIMATION_DOMAIN) &&
+        std::any_of(orderedNodes.begin(), orderedNodes.end(), [](const PreparedModelNode* node)
+        {
+            return (node->optionalPayload.flags & PreparedModelOptionalPayload::SkeletonBinding) != 0;
+        }))
+    {
+        return MakeRejectedReceipt(registry, sceneRuntimeId,
+                                   PreparedModelAdoptionError::InvalidOptionalPayloadPrerequisite);
+    }
 
     PreparedModelAdoptionReceipt result;
     result.sceneRuntimeId = runtime.GetSceneRuntimeId();

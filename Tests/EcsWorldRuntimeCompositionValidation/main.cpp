@@ -7,7 +7,9 @@
 #include "Resource/ResourceSubsystem.h"
 #include "Resource/Types/EnvironmentResource.h"
 #include "Resource/Types/TextureResource.h"
+#include "Scene/ECS/AudioFragments.h"
 #include "Scene/ECS/RenderFragments.h"
+#include "Scene/ECS/RetirementFragments.h"
 #include "../../Source/Runtime/Terrain/Include/Terrain/ECS/TerrainEcsBridge.h"
 #include "../../Source/Runtime/Water/Include/Water/ECS/WaterEcsBridge.h"
 
@@ -557,6 +559,16 @@ namespace
     private:
         bool m_alive = false;
     };
+
+    void ExpectStandaloneCleanupDefault(SceneECS::SceneEcsRuntime& runtime)
+    {
+        const auto entity = runtime.CreateEntity();
+        ASSERT_EQ(runtime.RequestDestroy(entity), SceneECS::DestroyRequestResult::Accepted);
+        const auto* state = runtime.GetRegistry().TryGet<SceneECS::EntityLifecycleState>(entity);
+        ASSERT_NE(state, nullptr);
+        EXPECT_EQ(state->requiredCleanupDomains,
+                  SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::All));
+    }
 } // namespace
 
 TEST(EcsWorldRuntimeCompositionValidation, InitializationRollsBackEveryRegisteredProcessor)
@@ -581,6 +593,7 @@ TEST(EcsWorldRuntimeCompositionValidation, InitializationRollsBackEveryRegistere
     EXPECT_TRUE(runtime.Tick().succeeded);
     EXPECT_EQ(callerProcessorRuns, 1u);
     EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
+    ExpectStandaloneCleanupDefault(runtime);
 }
 
 TEST(EcsWorldRuntimeCompositionValidation, ShutdownUnregistersOnlyCompositionProcessors)
@@ -603,6 +616,7 @@ TEST(EcsWorldRuntimeCompositionValidation, ShutdownUnregistersOnlyCompositionPro
     EXPECT_TRUE(runtime.Tick(TickRequest().sceneTick).succeeded);
     EXPECT_EQ(callerProcessorRuns, runsBeforePostShutdownTick + 1u);
     EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
+    ExpectStandaloneCleanupDefault(runtime);
 }
 
 TEST(EcsWorldRuntimeCompositionValidation, DisabledFeaturesKeepFixedStepsAndRenderPublication)
@@ -636,6 +650,280 @@ TEST(EcsWorldRuntimeCompositionValidation, DisabledFeaturesKeepFixedStepsAndRend
     EXPECT_TRUE(composition.IsShutdownComplete());
     EXPECT_EQ(composition.GetDiagnostics().scene.entityCount, 0u);
     EXPECT_FALSE(evaluator->IsShutdown());
+}
+
+TEST(EcsWorldRuntimeCompositionValidation, R02DefaultDestroyRetiresWithRegisteredWorldConsumers)
+{
+    SceneECS::SceneEcsRuntime runtime;
+    const auto camera = AddCamera(runtime);
+    const auto entity = runtime.CreateEntity();
+    AdvancingTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    WorldEcsRuntimeComposition composition(runtime, pipeline);
+    ASSERT_TRUE(composition.Initialize());
+    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+    PublishLatest(runtime, pipeline, 1);
+
+    ASSERT_EQ(runtime.RequestDestroy(entity), SceneECS::DestroyRequestResult::Accepted);
+    for (uint64 sequence = 2; sequence <= 12 && runtime.GetRegistry().IsAlive(entity); ++sequence)
+    {
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
+            << composition.GetDiagnostics().lastDiagnostic;
+        PublishLatest(runtime, pipeline, sequence);
+    }
+    const auto retirement = composition.GetDiagnostics().genericRetirement;
+    ASSERT_TRUE(retirement.has_value());
+    EXPECT_EQ(retirement->neverPublishedCount, 1u);
+    EXPECT_EQ(retirement->outstandingRetirementCount, 0u);
+    EXPECT_FALSE(runtime.GetRegistry().IsAlive(entity));
+
+    ASSERT_EQ(runtime.RequestDestroy(camera, SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
+              SceneECS::DestroyRequestResult::Accepted);
+    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()))
+        << composition.GetDiagnostics().lastDiagnostic;
+}
+
+TEST(EcsWorldRuntimeCompositionValidation, R02StandaloneAndSpecializedCleanupKeepTheirGates)
+{
+    using namespace SceneECS;
+    SceneEcsRuntime runtime;
+    const auto implicit = runtime.CreateEntity();
+    const auto explicitAll = runtime.CreateEntity();
+    const auto mixed = runtime.CreateEntity();
+    const ECS::EntityHandle members[] = {runtime.CreateEntity(), runtime.CreateEntity()};
+    const auto all = ToCleanupDomainMask(CleanupDomain::All);
+    const auto asset = ToCleanupDomainMask(CleanupDomain::Render) |
+                       ToCleanupDomainMask(CleanupDomain::Resources);
+    ASSERT_EQ(runtime.RequestDestroy(implicit), DestroyRequestResult::Accepted);
+    ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), 1u);
+    // The standalone host completes only Simulation. The outstanding Render
+    // and Resources gates remain intact across the scope change.
+    ASSERT_TRUE(runtime.AcknowledgeCleanup(implicit, ToCleanupDomainMask(CleanupDomain::Simulation)));
+    auto scope = runtime.BeginProcessorRegistrationScope();
+    ASSERT_TRUE(scope.has_value());
+    ASSERT_TRUE(runtime.CompileProcessors());
+    ASSERT_TRUE(runtime.CloseProcessorScopeWithCleanupConsumers(
+        *scope, ToCleanupDomainMask(CleanupDomain::Render)));
+    ASSERT_EQ(runtime.RequestDestroy(explicitAll, all), DestroyRequestResult::Accepted);
+    ASSERT_EQ(runtime.RequestDestroy(mixed, RVX_DEFAULT_CLEANUP_DOMAINS | asset),
+              DestroyRequestResult::Accepted);
+    ASSERT_EQ(runtime.RequestDestroyBatch(members, asset), DestroyRequestResult::Accepted);
+    ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), 4u);
+    for (const auto entity : {implicit, explicitAll, members[0], members[1], mixed})
+    {
+        const auto* state = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
+        ASSERT_NE(state, nullptr);
+        EXPECT_EQ(state->requiredCleanupDomains, entity == implicit || entity == explicitAll ? all : asset);
+    }
+    EXPECT_EQ(runtime.AdvanceRetirements(), 0u);
+    ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
+    ExpectStandaloneCleanupDefault(runtime);
+}
+
+TEST(EcsWorldRuntimeCompositionValidation, R02BatchAndCommandResolveConsumersAtExecution)
+{
+    using namespace SceneECS;
+    SceneEcsRuntime runtime;
+    const auto camera = AddCamera(runtime);
+    const ECS::EntityHandle members[] = {runtime.CreateEntity(), runtime.CreateEntity()};
+    const auto deferred = runtime.CreateEntity();
+    auto commands = runtime.CreateCommandBuffer();
+    const auto receipt = commands.RequestDestroy(deferred);
+    AdvancingTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    WorldEcsRuntimeCompositionOptions options;
+    options.enablePhysics = false;
+    options.enableAnimation = false;
+    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
+    ASSERT_TRUE(composition.Initialize());
+    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+    PublishLatest(runtime, pipeline, 1);
+
+    EXPECT_FALSE(runtime.AddFragment<ECS::Tag<SpecializedRenderRetirement>>(members[1]));
+    const ECS::EntityHandle duplicate[] = {members[0], members[1], members[0]};
+    EXPECT_EQ(runtime.RequestDestroyBatch(duplicate), DestroyRequestResult::MutationRejected);
+    for (const auto member : members)
+    {
+        EXPECT_TRUE(runtime.GetRegistry().IsEnabled(member));
+        const auto* state = runtime.GetRegistry().TryGet<EntityLifecycleState>(member);
+        ASSERT_NE(state, nullptr);
+        EXPECT_EQ(state->phase, EntityLifecyclePhase::Alive);
+    }
+    ASSERT_EQ(runtime.RequestDestroyBatch(members), DestroyRequestResult::Accepted);
+    ASSERT_TRUE(runtime.SubmitCommandBuffer(std::move(commands)).IsQueued());
+    for (uint64 sequence = 2; sequence <= 10; ++sequence)
+    {
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+        PublishLatest(runtime, pipeline, sequence);
+    }
+    EXPECT_TRUE(receipt.IsApplied());
+    for (const auto entity : {members[0], members[1], deferred})
+    {
+        EXPECT_FALSE(runtime.GetRegistry().IsAlive(entity));
+    }
+    const auto retirement = composition.GetDiagnostics().genericRetirement;
+    ASSERT_TRUE(retirement.has_value());
+    EXPECT_EQ(retirement->neverPublishedCount, 3u);
+    ASSERT_EQ(runtime.RequestDestroy(camera, ToCleanupDomainMask(CleanupDomain::None)),
+              DestroyRequestResult::Accepted);
+    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
+    ExpectStandaloneCleanupDefault(runtime);
+}
+
+TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocksWorldBinding)
+{
+    using namespace SceneECS;
+    for (const bool published : {false, true})
+    {
+        SCOPED_TRACE(published);
+        SceneEcsRuntime runtime;
+        const auto entity = runtime.CreateEntity();
+        ASSERT_TRUE(runtime.AddFragment<AudioEmitter>(entity));
+        ASSERT_EQ(runtime.RequestDestroy(entity, ToCleanupDomainMask(CleanupDomain::None)),
+                  DestroyRequestResult::Accepted);
+        if (published)
+        {
+            ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), 1u);
+        }
+        AdvancingTransport transport;
+        EcsRenderFramePipeline pipeline(transport);
+        WorldEcsRuntimeComposition composition(runtime, pipeline);
+        const bool initialized = composition.Initialize();
+        EXPECT_FALSE(initialized);
+        const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
+        ASSERT_NE(lifecycle, nullptr);
+        EXPECT_EQ(lifecycle->phase, published ? EntityLifecyclePhase::CleanupRequired :
+                                               EntityLifecyclePhase::PendingDestroy);
+        EXPECT_EQ(lifecycle->requiredCleanupDomains, ToCleanupDomainMask(CleanupDomain::Audio));
+        EXPECT_EQ(lifecycle->acknowledgedCleanupDomains, 0u);
+
+        // The original standalone owner can finish its exact outstanding obligation.
+        if (!published)
+        {
+            ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), 1u);
+        }
+        ASSERT_TRUE(runtime.AcknowledgeCleanup(entity, ToCleanupDomainMask(CleanupDomain::Audio)));
+        if (!initialized)
+        {
+            ASSERT_TRUE(composition.Initialize());
+        }
+        for (uint32 attempt = 0; attempt < 8 && !composition.IsShutdownComplete(); ++attempt)
+        {
+            static_cast<void>(composition.PrepareForShutdown(TickRequest()));
+        }
+        EXPECT_TRUE(composition.IsShutdownComplete()) << composition.GetDiagnostics().lastDiagnostic;
+        EXPECT_FALSE(runtime.GetRegistry().IsAlive(entity));
+    }
+}
+
+TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableConsumersRejectDirectDeferredAndAtomicAdds)
+{
+    using namespace SceneECS;
+    SceneEcsRuntime runtime;
+    const auto entity = runtime.CreateEntity();
+    auto commands = runtime.CreateCommandBuffer();
+    const auto deferred = commands.Add<ParticleRuntimeTag>(entity);
+    auto spawn = runtime.BeginSpawnTransaction();
+    const auto first = spawn.Create();
+    const auto second = spawn.Create();
+    ASSERT_TRUE(spawn.Add<AudioEmitter>(second));
+
+    AdvancingTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    WorldEcsRuntimeComposition composition(runtime, pipeline);
+    ASSERT_TRUE(composition.Initialize());
+    EXPECT_FALSE(runtime.AddFragment<AudioEmitter>(entity));
+    ASSERT_TRUE(runtime.SubmitCommandBuffer(std::move(commands)).IsQueued());
+    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+    EXPECT_TRUE(deferred.IsRejected());
+    const auto result = spawn.Commit();
+    EXPECT_TRUE(result.IsRejected());
+    EXPECT_FALSE(result.GetEntity(first).IsValid());
+    EXPECT_FALSE(result.GetEntity(second).IsValid());
+    EXPECT_EQ(runtime.GetDiagnosticsSnapshot().entityCount, 1u);
+    EXPECT_FALSE(runtime.GetRegistry().Has<AudioEmitter>(entity));
+    EXPECT_FALSE(runtime.GetRegistry().Has<ParticleRuntimeTag>(entity));
+    EXPECT_TRUE(runtime.GetRegistry().IsEnabled(entity));
+    const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
+    ASSERT_NE(lifecycle, nullptr);
+    EXPECT_EQ(lifecycle->phase, EntityLifecyclePhase::Alive);
+
+    for (uint32 attempt = 0; attempt < 8 && !composition.IsShutdownComplete(); ++attempt)
+    {
+        static_cast<void>(composition.PrepareForShutdown(TickRequest()));
+    }
+    EXPECT_TRUE(composition.IsShutdownComplete()) << composition.GetDiagnostics().lastDiagnostic;
+    EXPECT_EQ(runtime.GetDiagnosticsSnapshot().entityCount, 0u);
+}
+
+TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableExistingDisabledOwnerRejectsWorldBinding)
+{
+    using namespace SceneECS;
+    SceneEcsRuntime runtime;
+    const auto entity = runtime.CreateEntity();
+    ASSERT_TRUE(runtime.AddFragment<AudioEmitter>(entity));
+    ASSERT_TRUE(runtime.SetActive(entity, false));
+    AdvancingTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    WorldEcsRuntimeComposition composition(runtime, pipeline);
+    const bool initialized = composition.Initialize();
+    EXPECT_FALSE(initialized);
+    EXPECT_TRUE(runtime.GetRegistry().Has<AudioEmitter>(entity));
+    EXPECT_FALSE(runtime.GetRegistry().IsEnabled(entity));
+    const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
+    ASSERT_NE(lifecycle, nullptr);
+    EXPECT_EQ(lifecycle->phase, EntityLifecyclePhase::Alive);
+    ASSERT_TRUE(runtime.RemoveFragment<AudioEmitter>(entity));
+    if (!initialized)
+    {
+        EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
+        ASSERT_TRUE(composition.Initialize());
+    }
+    for (uint32 attempt = 0; attempt < 8 && !composition.IsShutdownComplete(); ++attempt)
+    {
+        static_cast<void>(composition.PrepareForShutdown(TickRequest()));
+    }
+    EXPECT_TRUE(composition.IsShutdownComplete()) << composition.GetDiagnostics().lastDiagnostic;
+}
+
+TEST(EcsWorldRuntimeCompositionValidation, R02RemovedTagStillRequiresItsLiveBridge)
+{
+    using namespace SceneECS;
+    SceneEcsRuntime runtime;
+    AdvancingTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    ParticleFeatureGateway gateway;
+    WorldEcsRuntimeCompositionOptions options;
+    options.particleGateway = &gateway;
+    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
+    ASSERT_TRUE(composition.Initialize());
+    const auto camera = AddCamera(runtime);
+    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+    PublishLatest(runtime, pipeline, 1);
+    const auto entity = runtime.CreateEntity();
+    ASSERT_TRUE(runtime.AddFragment<ParticleRuntimeTag>(entity));
+    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsConfig>(
+        entity, {.systemAssetId = AssetId{17}, .configurationRevision = 1, .maxParticleCount = 16}));
+    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsIntent>(entity));
+    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsState>(entity));
+    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+    ASSERT_EQ(composition.GetRuntimeDiagnostics().particleBindingSideTableEntryCount, 1u);
+    ASSERT_TRUE(runtime.RemoveFragment<ParticleRuntimeTag>(entity));
+    ASSERT_EQ(runtime.RequestDestroy(entity), DestroyRequestResult::Accepted);
+    const auto* state = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
+    ASSERT_NE(state, nullptr);
+    EXPECT_NE(state->requiredCleanupDomains & ToCleanupDomainMask(CleanupDomain::ParticleFeature), 0u);
+    EXPECT_NE(state->requiredCleanupDomains & ToCleanupDomainMask(CleanupDomain::Render), 0u);
+    for (uint32 tick = 0; tick < 10 && runtime.GetRegistry().IsAlive(entity); ++tick)
+    {
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+    }
+    EXPECT_FALSE(runtime.GetRegistry().IsAlive(entity));
+    EXPECT_EQ(composition.GetRuntimeDiagnostics().particleBindingSideTableEntryCount, 0u);
+    EXPECT_FALSE(gateway.IsAlive(Particle::ParticleEcsRuntimeHandle::Create(0, 1)));
+    ASSERT_EQ(runtime.RequestDestroy(camera, ToCleanupDomainMask(CleanupDomain::None)),
+              DestroyRequestResult::Accepted);
+    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
 }
 
 TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPhasesAsOneRuntime)

@@ -245,7 +245,7 @@ namespace RVX
             bool environmentUpdated = true;
         };
 
-        [[nodiscard]] bool RegisterProcessors();
+        [[nodiscard]] bool RegisterProcessors(SceneECS::CleanupDomainMask& consumers);
         void RollBackInitialization(std::string diagnostic) noexcept;
         [[nodiscard]] ResourceCoordinatorUpdateResult UpdateResourceCoordinators();
         [[nodiscard]] bool UpdateAnimationAssetService();

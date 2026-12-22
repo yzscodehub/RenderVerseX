@@ -230,9 +230,14 @@ bool WorldEcsRuntimeComposition::Initialize()
         }
         m_genericRetirement = std::make_unique<EcsRenderEntityRetirementCoordinator>(
             m_runtime, m_renderPipeline.GetAssetRetirementProofGateway());
-        if (!m_genericRetirement->GetDiagnostics().processorRegistered || !RegisterProcessors() ||
+        // Resource coordinators acknowledge only their own explicit member sets.
+        // Direct retirements must be answerable by this scope's actual processors.
+        using SceneECS::CleanupDomain;
+        SceneECS::CleanupDomainMask consumers = ToCleanupDomainMask(CleanupDomain::Render);
+        if (!m_genericRetirement->GetDiagnostics().processorRegistered ||
+            !RegisterProcessors(consumers) ||
             !m_runtime.CompileProcessors() ||
-            !m_runtime.CloseProcessorRegistrationScope(*m_processorRegistrationScope))
+            !m_runtime.CloseProcessorScopeWithCleanupConsumers(*m_processorRegistrationScope, consumers))
         {
             RollBackInitialization("ECS bridge processor registration or unified compilation failed.");
             return false;
@@ -933,8 +938,8 @@ bool WorldEcsRuntimeComposition::PrepareForShutdown(
             return false;
         }
         m_cameraDestroyRequested = true;
-        // RequestDestroy defaults to every cleanup domain for callers that do not know the
-        // entity's ownership. The captured presentation camera is exact and has no inferred
+        // RequestDestroy defaults to every registered direct cleanup consumer. The
+        // captured presentation camera is exact and has no inferred
         // cleanup owner, so use None and let Scene inference add only real fragment domains.
         // The next owner-thread Scene tick can therefore recycle it without asking the global
         // render pipeline to publish a camera-less frozen snapshot.
@@ -1010,28 +1015,26 @@ WorldEcsRuntimeCompositionDiagnostics WorldEcsRuntimeComposition::GetDiagnostics
     return diagnostics;
 }
 
-bool WorldEcsRuntimeComposition::RegisterProcessors()
+bool WorldEcsRuntimeComposition::RegisterProcessors(SceneECS::CleanupDomainMask& consumers)
 {
-    return (m_physicsBridge == nullptr ||
-            m_physicsBridge->RegisterProcessors() ==
-                PhysicsSceneAdapters::PhysicsEcsBridgeRegistrationResult::Registered) &&
-           (m_animationBridge == nullptr ||
-            m_animationBridge->RegisterProcessors() ==
-                AnimationSceneAdapters::AnimationEcsBridgeRegistrationResult::Registered) &&
-           (m_audioBridge == nullptr ||
-            m_audioBridge->RegisterProcessors() == Audio::AudioEcsBridgeRegistrationResult::Registered) &&
-           (m_scriptBridge == nullptr ||
-            m_scriptBridge->RegisterProcessors() ==
-                Scripting::ScriptEcsBridgeRegistrationResult::Registered) &&
-           (m_particleBridge == nullptr ||
-            m_particleBridge->RegisterProcessors() ==
-                Particle::ParticleEcsBridgeRegistrationResult::Registered) &&
-           (m_waterBridge == nullptr ||
-            m_waterBridge->RegisterProcessors() ==
-                Water::WaterEcsBridgeRegistrationResult::Registered) &&
-           (m_terrainBridge == nullptr ||
-            m_terrainBridge->RegisterProcessors() ==
-                Terrain::TerrainEcsBridgeRegistrationResult::Registered);
+    using SceneECS::CleanupDomain;
+    const auto registerBridge = [&consumers](auto& bridge, CleanupDomain domain)
+    {
+        if (!bridge)
+            return true;
+        using Registration = decltype(bridge->RegisterProcessors());
+        if (bridge->RegisterProcessors() != Registration::Registered)
+            return false;
+        consumers |= ToCleanupDomainMask(domain);
+        return true;
+    };
+    return registerBridge(m_physicsBridge, CleanupDomain::Physics) &&
+           registerBridge(m_animationBridge, CleanupDomain::Animation) &&
+           registerBridge(m_audioBridge, CleanupDomain::Audio) &&
+           registerBridge(m_scriptBridge, CleanupDomain::Script) &&
+           registerBridge(m_particleBridge, CleanupDomain::ParticleFeature) &&
+           registerBridge(m_waterBridge, CleanupDomain::WaterFeature) &&
+           registerBridge(m_terrainBridge, CleanupDomain::TerrainFeature);
 }
 
 void WorldEcsRuntimeComposition::RollBackInitialization(std::string diagnostic) noexcept

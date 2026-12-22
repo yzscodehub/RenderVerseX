@@ -1,5 +1,6 @@
 #include "EcsRenderEntityRetirementCoordinator.h"
 
+#include "ResourceSceneAdapters/ECS/PreparedModelBatch.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
 
@@ -241,8 +242,20 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     SceneEcsRuntime runtime;
     FakeProofGateway gateway(runtime);
     EcsRenderEntityRetirementCoordinator coordinator(runtime, gateway);
-    const ECS::EntityHandle entity = CreateDirectRenderable(runtime);
-    ASSERT_TRUE(runtime.AddFragment<ECS::Tag<SpecializedRenderRetirement>>(entity));
+    PreparedModelBatch batch;
+    batch.sourceModelAssetId = {.value = 9001};
+    PreparedModelNode root;
+    root.temporaryNodeId = 1;
+    root.sourceNodeIdentity = {.value = 1};
+    root.hasMesh = true;
+    root.mesh = {.meshAssetId = {.value = 111}, .submeshCount = 1};
+    root.materialSlots.count = 1;
+    root.materialSlots.values[0].materialAssetId = {.value = 211};
+    batch.nodes.push_back(root);
+    const auto adopted = AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId());
+    ASSERT_TRUE(adopted.IsApplied());
+    const auto entity = adopted.rootEntity;
+    ASSERT_TRUE(runtime.GetRegistry().HasTag<SpecializedRenderRetirement>(entity));
     RequestRenderRetirement(runtime, entity);
 
     TickSuccessfully(runtime);

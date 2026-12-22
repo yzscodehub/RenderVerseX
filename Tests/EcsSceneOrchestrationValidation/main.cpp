@@ -1113,6 +1113,68 @@ TEST(EcsSceneOrchestrationValidation, ProcessorsCannotBypassStructuralPlaybackGu
     EXPECT_TRUE(runtime.GetRegistry().Has<DeferredMutationProbe>(entity));
 }
 
+TEST(EcsSceneOrchestrationValidation, EntityReceiptAllowsDeferredCrossBufferAddOnlyInItsOriginScene)
+{
+    RVX::SceneECS::SceneEcsRuntime source;
+    RVX::SceneECS::SceneEcsRuntime target;
+    const RVX::ECS::EntityHandle local = target.CreateEntity();
+    ASSERT_TRUE(local.IsValid());
+
+    auto creation = source.CreateCommandBuffer();
+    const auto created = creation.Create();
+    auto consumer = source.CreateCommandBuffer();
+    const auto deferred = consumer.Add<SubmissionOrderProbe>(created, {.value = 7});
+    ASSERT_TRUE(created.IsQueued());
+    ASSERT_TRUE(deferred.IsQueued());
+    auto commands = target.CreateCommandBuffer();
+    const auto unresolvedForeign = commands.Add<SubmissionOrderProbe>(created, {.value = 8});
+    EXPECT_TRUE(unresolvedForeign.IsRejected());
+    EXPECT_EQ(unresolvedForeign.GetError(), RVX::ECS::CommandError::InvalidTarget);
+
+    const auto creationSubmission = source.SubmitCommandBuffer(std::move(creation));
+    const auto consumerSubmission = source.SubmitCommandBuffer(std::move(consumer));
+    ASSERT_TRUE(source.Tick().succeeded);
+    ASSERT_TRUE(created.IsResolved());
+    ASSERT_EQ(created.GetEntity(), local);
+    EXPECT_TRUE(creationSubmission.IsApplied());
+    EXPECT_TRUE(consumerSubmission.IsApplied());
+    EXPECT_TRUE(deferred.IsApplied());
+    ASSERT_NE(source.GetRegistry().TryGet<SubmissionOrderProbe>(local), nullptr);
+    EXPECT_EQ(source.GetRegistry().TryGet<SubmissionOrderProbe>(local)->value, 7u);
+
+    const auto foreign = commands.Add<SubmissionOrderProbe>(created, {.value = 9});
+    EXPECT_TRUE(foreign.IsRejected());
+    EXPECT_EQ(foreign.GetError(), RVX::ECS::CommandError::InvalidTarget);
+    const auto valid = commands.Create();
+    const auto submission = target.SubmitCommandBuffer(std::move(commands));
+    ASSERT_TRUE(target.Tick().succeeded);
+    EXPECT_TRUE(submission.IsApplied());
+    EXPECT_TRUE(valid.IsResolved());
+    EXPECT_TRUE(unresolvedForeign.IsRejected());
+    EXPECT_TRUE(foreign.IsRejected());
+    EXPECT_FALSE(target.GetRegistry().Has<SubmissionOrderProbe>(local));
+}
+
+TEST(EcsSceneOrchestrationValidation, EntityReceiptRejectsAddWhenConsumerPlaysBeforeCreation)
+{
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    auto creation = runtime.CreateCommandBuffer();
+    const auto created = creation.Create();
+    auto consumer = runtime.CreateCommandBuffer();
+    const auto early = consumer.Add<SubmissionOrderProbe>(created, {.value = 7});
+    ASSERT_TRUE(early.IsQueued());
+
+    const auto consumerSubmission = runtime.SubmitCommandBuffer(std::move(consumer));
+    const auto creationSubmission = runtime.SubmitCommandBuffer(std::move(creation));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_TRUE(consumerSubmission.IsRejected());
+    EXPECT_TRUE(early.IsRejected());
+    EXPECT_EQ(early.GetError(), RVX::ECS::CommandError::InvalidTarget);
+    EXPECT_TRUE(creationSubmission.IsApplied());
+    ASSERT_TRUE(created.IsResolved());
+    EXPECT_FALSE(runtime.GetRegistry().Has<SubmissionOrderProbe>(created.GetEntity()));
+}
+
 TEST(EcsSceneOrchestrationValidation, SceneCommandBufferBlocksAuthorityFragmentsAndRoutesLifecycleAndHierarchy)
 {
     struct OptionalProbe
