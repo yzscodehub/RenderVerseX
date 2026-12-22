@@ -133,6 +133,7 @@ if(RVX_ENABLE_VULKAN)
         NAME VulkanValidation
         LANE native
         SOURCES VulkanValidation/main.cpp
+                VulkanValidation/QueuePlanFailure.cpp
                 VulkanValidation/TransparentTemporalValidation.cpp
                 VulkanValidation/TransmissionDepthValidation.cpp
                 VulkanValidation/TransmissionFootprintValidation.cpp

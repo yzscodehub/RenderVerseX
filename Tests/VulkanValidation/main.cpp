@@ -32,6 +32,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1573,6 +1574,188 @@ TEST(VulkanValidation, RenderContextAbortFrameDoesNotStarveHeadlessFrameFence)
     EXPECT_EQ(messagesAfter.errors, messagesBefore.errors);
     EXPECT_EQ(messagesAfter.warnings, messagesBefore.warnings);
     context.Shutdown();
+}
+
+namespace
+{
+    struct UnconsumedAcquire
+    {
+        VkFence fallback = VK_NULL_HANDLE;
+        VkFence observed = VK_NULL_HANDLE;
+        uint32 failedSubmits = 0;
+        bool firstWaitFailed = false;
+        bool waited = false;
+    };
+    thread_local UnconsumedAcquire* s_acquire = nullptr;
+
+    VKAPI_ATTR VkResult VKAPI_CALL AcquireForRejectedSubmit(
+        VkDevice device, VkSwapchainKHR chain, uint64 timeout, VkSemaphore semaphore,
+        VkFence fence, uint32* index)
+    {
+        s_acquire->observed = fence;
+        // The pre-fix path has no acquire fence. Keep an independent guard so
+        // the regression is safe even when the driver has not signalled yet.
+        return vkAcquireNextImageKHR(device, chain, timeout, semaphore,
+                                     fence ? fence : s_acquire->fallback, index);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL RejectFirstGraphics(
+        VkQueue, uint32, const VkSubmitInfo2*, VkFence)
+    {
+        ++s_acquire->failedSubmits;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL ObserveAcquireWait(
+        VkDevice device, uint32 count, const VkFence* fences, VkBool32 all, uint64 timeout)
+    {
+        const bool containsAcquire = s_acquire && s_acquire->observed &&
+            std::find(fences, fences + count, s_acquire->observed) != fences + count;
+        if (containsAcquire && !s_acquire->firstWaitFailed)
+        {
+            s_acquire->firstWaitFailed = true;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        const auto result = vkWaitForFences(device, count, fences, all, timeout);
+        if (containsAcquire && result == VK_SUCCESS && (all || count == 1))
+            s_acquire->waited = true;
+        return result;
+    }
+}
+
+TEST(VulkanValidation, F3RawPresentThenIdleCanAcquireAgainWithoutAFrameSlot)
+{
+    HiddenVulkanPresentationWindow window;
+    if (!window.Initialize(64u, 64u))
+        GTEST_SKIP() << "A hidden Vulkan presentation surface is unavailable";
+    RHIDeviceDesc desc;
+    desc.initialSurface = window.Capture(1u);
+    desc.enableDebugLayer = true;
+    auto owner = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(owner, RHIBackendType::Vulkan);
+    RHISwapChainDesc swap;
+    swap.surface = desc.initialSurface;
+    auto chain = owner->CreateSwapChain(swap);
+    ASSERT_TRUE(chain);
+    auto completion = owner->CreateFence(0);
+    ASSERT_TRUE(completion);
+    for (uint32 iteration = 0; iteration < 3; ++iteration)
+    {
+        SCOPED_TRACE(iteration);
+        ASSERT_NE(chain->GetCurrentBackBuffer(), nullptr);
+        auto command = owner->CreateCommandContext(RHICommandQueueType::Graphics);
+        ASSERT_TRUE(command);
+        command->Begin();
+        ASSERT_TRUE(chain->RecordAbortPresentationImageRetirement(*command));
+        command->End();
+        const auto submitted = owner->SubmitCommandContext(command.Get(), completion.Get());
+        ASSERT_NE(submitted, 0u);
+        const auto presented = chain->Present();
+        ASSERT_TRUE(presented == RHIPresentResult::Presented ||
+                    presented == RHIPresentResult::PresentedSuboptimal);
+        owner->WaitIdle();
+        EXPECT_EQ(completion->GetCompletedValue(), submitted);
+        EXPECT_EQ(owner->QueryRuntimeStatus(), RHIDeviceRuntimeStatus::Ready);
+    }
+    chain.Reset();
+    const auto diagnostics = owner->GetNativeValidationDiagnostics();
+    if (diagnostics.enabled)
+    {
+        EXPECT_TRUE(diagnostics.readComplete);
+        EXPECT_EQ(diagnostics.warningCount, 0u);
+        EXPECT_EQ(diagnostics.errorCount, 0u);
+    }
+}
+
+TEST(VulkanValidation, F3InvalidDeviceCannotOpenANewRenderFrame)
+{
+    HiddenVulkanPresentationWindow window;
+    if (!window.Initialize(64u, 64u))
+        GTEST_SKIP() << "A hidden Vulkan presentation surface is unavailable";
+    RenderContextConfig config;
+    config.backendType = RHIBackendType::Vulkan;
+    config.enableValidation = true;
+    config.allowSoftwareAdapter = RVX::Test::NativeAllowsSoftwareAdapter();
+    const auto surface = window.Capture(1u);
+    RenderContext context;
+    ASSERT_TRUE(context.Initialize(config, surface));
+    ASSERT_TRUE(context.CreateSwapChain(surface));
+    auto* device = static_cast<VulkanDevice*>(context.GetDevice());
+    device->ReportRuntimeFailure(VK_ERROR_OUT_OF_HOST_MEMORY, RHIDeviceFaultOperation::FencePoll,
+                                 "Controlled terminal fault before a new frame");
+    ASSERT_EQ(device->QueryRuntimeStatus(), RHIDeviceRuntimeStatus::FatalError);
+    EXPECT_FALSE(context.BeginFrame());
+    EXPECT_FALSE(context.HasAcquiredPresentationImage());
+    context.Shutdown(false);
+}
+
+TEST(VulkanValidation, F3AcquireWithoutAcceptedGraphicsRetainsSignalUntilProven)
+{
+    HiddenVulkanPresentationWindow window;
+    if (!window.Initialize(64u, 64u))
+        GTEST_SKIP() << "A hidden Vulkan presentation surface is unavailable";
+
+    RHIDeviceDesc desc;
+    desc.initialSurface = window.Capture(1u);
+    desc.enableDebugLayer = true;
+    desc.allowSoftwareAdapter = RVX::Test::NativeAllowsSoftwareAdapter();
+    VulkanQueueDispatch dispatch;
+    dispatch.acquireNextImage = AcquireForRejectedSubmit;
+    dispatch.queueSubmit2 = RejectFirstGraphics;
+    dispatch.waitForFences = ObserveAcquireWait;
+    VulkanDevice device(desc, dispatch);
+    ASSERT_NE(device.GetDevice(), VK_NULL_HANDLE);
+    RHISwapChainDesc swap;
+    swap.surface = desc.initialSurface;
+    auto chain = device.CreateSwapChain(swap);
+    ASSERT_TRUE(chain);
+    auto ctx = device.CreateCommandContext(RHICommandQueueType::Graphics);
+    auto completion = device.CreateFence(0);
+    ASSERT_TRUE(ctx && completion);
+    ctx->Begin();
+    ctx->End();
+    RHIQueueSubmissionPlan plan;
+    RHIQueueSubmissionBatch batch;
+    batch.queueType = RHICommandQueueType::Graphics;
+    batch.contexts.push_back(ctx.Get());
+    plan.batches.push_back(std::move(batch));
+    plan.terminalGraphicsBatchIndex = 0;
+    ASSERT_TRUE(ValidateRHIQueueSubmissionPlan(plan));
+
+    UnconsumedAcquire probe;
+    VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    ASSERT_EQ(vkCreateFence(device.GetDevice(), &info, nullptr, &probe.fallback), VK_SUCCESS);
+    s_acquire = &probe;
+    device.BeginFrame();
+    const bool acquired = chain->GetCurrentBackBuffer() != nullptr;
+    const auto value = acquired ? device.SubmitQueuePlan(plan, completion.Get()) : 0;
+    s_acquire = nullptr;
+    const VkFence guard = probe.observed ? probe.observed : probe.fallback;
+    // A successful intercepted wait is already proof. Recycling may have
+    // reset the slot fence, so only guard paths that missed that wait.
+    if (acquired && !probe.waited &&
+        vkWaitForFences(device.GetDevice(), 1, &guard, VK_TRUE, 5'000'000'000ull) != VK_SUCCESS)
+        std::abort();
+    vkDestroyFence(device.GetDevice(), probe.fallback, nullptr);
+    ASSERT_TRUE(acquired);
+    EXPECT_EQ(probe.failedSubmits, 1u);
+    EXPECT_EQ(value, 0u);
+    EXPECT_NE(probe.observed, VK_NULL_HANDLE);
+    EXPECT_TRUE(probe.firstWaitFailed);
+    EXPECT_TRUE(probe.waited);
+    EXPECT_EQ(device.GetLastDeviceFault().operation, RHIDeviceFaultOperation::CommandSubmission);
+    EXPECT_EQ(device.QueryRuntimeStatus(), RHIDeviceRuntimeStatus::FatalError);
+    device.EndFrame();
+    ctx.Reset();
+    completion.Reset();
+    chain.Reset();
+    const auto diagnostics = device.GetNativeValidationDiagnostics();
+    if (diagnostics.enabled)
+    {
+        EXPECT_TRUE(diagnostics.readComplete);
+        EXPECT_EQ(diagnostics.warningCount, 0u);
+        EXPECT_EQ(diagnostics.errorCount, 0u);
+    }
 }
 
 TEST(VulkanValidation,

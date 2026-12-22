@@ -333,6 +333,10 @@ bool RenderContext::BeginFrame()
     // Begin device frame
     timing.emplace("Frame.DeviceBegin");
     m_device->BeginFrame();
+    // Fence waits and deferred retirement polling can fail during BeginFrame.
+    // Do not reset a command buffer or start a timing sample on a failed slot.
+    if (m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        return false;
 
     timing.emplace("Frame.ResetContext");
     // Reset and begin the command context for this frame

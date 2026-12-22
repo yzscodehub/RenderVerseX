@@ -9,6 +9,7 @@
 #include "RHI/RHITexture.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <unordered_map>
 #include <utility>
@@ -2803,6 +2804,8 @@ namespace RVX
         auto* vkContext = static_cast<VulkanCommandContext*>(context);
 
         std::lock_guard<std::mutex> lock(device->GetGraphicsQueueMutex());
+        if (device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+            return 0;
 
         VulkanCommandContext* const submittedContexts[] = {vkContext};
         if (!VulkanCommandContext::ValidateTimestampSubmission(submittedContexts))
@@ -2880,10 +2883,10 @@ namespace RVX
         submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
 
         const VkResult submitResult =
-            vkQueueSubmit(queue, 1, &submitInfo, fence);
+            device->GetQueueDispatch().queueSubmit(queue, 1, &submitInfo, fence);
         if (submitResult != VK_SUCCESS)
         {
-            device->ReportRuntimeFailure(
+            device->ReportRuntimeFailureLocked(
                 submitResult,
                 RHIDeviceFaultOperation::CommandSubmission,
                 "Vulkan command submission failed");
@@ -2907,6 +2910,8 @@ namespace RVX
             return 0;
 
         std::lock_guard<std::mutex> lock(device->GetGraphicsQueueMutex());
+        if (device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+            return 0;
 
         // Group contexts by queue type for batch submission
         std::vector<VkCommandBuffer> graphicsCmdBuffers;
@@ -2971,9 +2976,8 @@ namespace RVX
 
         VkSemaphoreCreateInfo semaphoreInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
 
-        // Same-queue submissions are ordered by Vulkan and need no binary
-        // semaphore. Compute and Copy currently alias Graphics, so keep the
-        // cross-queue lifetime path dormant until distinct queues are enabled.
+        // Same-queue submissions are ordered by Vulkan. Synchronize only
+        // boundaries between distinct physical queues.
         const VkQueue copyQueue = device->GetTransferQueue();
         const VkQueue computeQueue = device->GetComputeQueue();
         const VkQueue graphicsQueue = device->GetGraphicsQueue();
@@ -2990,16 +2994,24 @@ namespace RVX
         VulkanFence* vkSignalFence = signalFence ? static_cast<VulkanFence*>(signalFence) : nullptr;
         const uint64 signalFenceValue = vkSignalFence ? vkSignalFence->AllocateSignalValue() : 0;
 
+        // Allocate all host storage before any native semaphore or accepted
+        // batch. Do not rely on the contents of a failed creation's output.
+        std::vector<VkSemaphore> semaphores;
+        semaphores.reserve(size_t(needCopyToComputeSync) + size_t(needCopyToGraphicsSync) +
+                           size_t(needComputeToGraphicsSync));
         const auto createSemaphore =
-            [device, &semaphoreInfo](VkSemaphore& semaphore) -> bool
+            [device, &semaphoreInfo, &semaphores](VkSemaphore& semaphore) -> bool
         {
-            const VkResult result = vkCreateSemaphore(
-                device->GetDevice(), &semaphoreInfo, nullptr, &semaphore);
+            VkSemaphore created = VK_NULL_HANDLE;
+            const VkResult result = device->GetQueueDispatch().createSemaphore(
+                device->GetDevice(), &semaphoreInfo, nullptr, &created);
             if (result == VK_SUCCESS)
             {
+                semaphore = created;
+                semaphores.push_back(created);
                 return true;
             }
-            device->ReportRuntimeFailure(
+            device->ReportRuntimeFailureLocked(
                 result,
                 RHIDeviceFaultOperation::CommandSubmission,
                 "Vulkan cross-queue semaphore creation failed");
@@ -3012,45 +3024,25 @@ namespace RVX
                      VkFence fence,
                      const char* message) -> bool
         {
-            const VkResult result = vkQueueSubmit(queue, 1, &info, fence);
+            const VkResult result = device->GetQueueDispatch().queueSubmit(queue, 1, &info, fence);
             if (result == VK_SUCCESS)
             {
                 return true;
             }
-            device->ReportRuntimeFailure(
+            device->ReportRuntimeFailureLocked(
                 result,
                 RHIDeviceFaultOperation::CommandSubmission,
                 message);
             return false;
         };
 
-        bool submittedAnyBatch = false;
         VkQueue lastSubmittedQueue = VK_NULL_HANDLE;
-        const auto retireCrossQueueSemaphores = [&]()
+        const auto releaseAfterFailure = [&]()
         {
-            std::vector<VkSemaphore> semaphores;
-            if (copyToComputeSemaphore != VK_NULL_HANDLE)
-                semaphores.push_back(copyToComputeSemaphore);
-            if (copyToGraphicsSemaphore != VK_NULL_HANDLE)
-                semaphores.push_back(copyToGraphicsSemaphore);
-            if (computeToGraphicsSemaphore != VK_NULL_HANDLE)
-                semaphores.push_back(computeToGraphicsSemaphore);
-            if (submittedAnyBatch)
-            {
-                device->EnqueueDeferredSemaphoreDestroy(
-                    std::move(semaphores), lastSubmittedQueue);
-            }
-            else
-            {
-                for (VkSemaphore semaphore : semaphores)
-                {
-                    vkDestroySemaphore(device->GetDevice(),
-                                       semaphore, nullptr);
-                }
-            }
-            copyToComputeSemaphore = VK_NULL_HANDLE;
-            copyToGraphicsSemaphore = VK_NULL_HANDLE;
-            computeToGraphicsSemaphore = VK_NULL_HANDLE;
+            // ReportRuntimeFailureLocked has settled all earlier submissions.
+            for (VkSemaphore semaphore : semaphores)
+                device->GetQueueDispatch().destroySemaphore(device->GetDevice(), semaphore, nullptr);
+            discardPendingAccelerationStructureState();
         };
 
         // Create synchronization semaphores as needed
@@ -3066,8 +3058,7 @@ namespace RVX
         {
             if (!createSemaphore(copyToGraphicsSemaphore))
             {
-                retireCrossQueueSemaphores();
-                discardPendingAccelerationStructureState();
+                releaseAfterFailure();
                 return 0;
             }
         }
@@ -3075,8 +3066,7 @@ namespace RVX
         {
             if (!createSemaphore(computeToGraphicsSemaphore))
             {
-                retireCrossQueueSemaphores();
-                discardPendingAccelerationStructureState();
+                releaseAfterFailure();
                 return 0;
             }
         }
@@ -3084,43 +3074,42 @@ namespace RVX
         // Submit copy commands first
         if (!copyCmdBuffers.empty())
         {
-            std::vector<VkSemaphore> signalSemaphores;
-            std::vector<uint64> signalValues;
+            std::array<VkSemaphore, 2> signalSemaphores{};
+            std::array<uint64, 2> signalValues{};
+            uint32 signalCount = 0;
             if (copyToComputeSemaphore != VK_NULL_HANDLE)
             {
-                signalSemaphores.push_back(copyToComputeSemaphore);
-                signalValues.push_back(0);
+                signalSemaphores[signalCount] = copyToComputeSemaphore;
+                signalValues[signalCount++] = 0;
             }
             if (copyToGraphicsSemaphore != VK_NULL_HANDLE)
             {
-                signalSemaphores.push_back(copyToGraphicsSemaphore);
-                signalValues.push_back(0);
+                signalSemaphores[signalCount] = copyToGraphicsSemaphore;
+                signalValues[signalCount++] = 0;
             }
             if (vkSignalFence && computeCmdBuffers.empty() && graphicsCmdBuffers.empty())
             {
-                signalSemaphores.push_back(vkSignalFence->GetSemaphore());
-                signalValues.push_back(signalFenceValue);
+                signalSemaphores[signalCount] = vkSignalFence->GetSemaphore();
+                signalValues[signalCount++] = signalFenceValue;
             }
 
             VkTimelineSemaphoreSubmitInfo timelineInfo = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-            timelineInfo.signalSemaphoreValueCount = static_cast<uint32>(signalValues.size());
+            timelineInfo.signalSemaphoreValueCount = signalCount;
             timelineInfo.pSignalSemaphoreValues = signalValues.data();
 
             VkSubmitInfo submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submitInfo.pNext = (vkSignalFence && computeCmdBuffers.empty() && graphicsCmdBuffers.empty()) ? &timelineInfo : nullptr;
             submitInfo.commandBufferCount = static_cast<uint32>(copyCmdBuffers.size());
             submitInfo.pCommandBuffers = copyCmdBuffers.data();
-            submitInfo.signalSemaphoreCount = static_cast<uint32>(signalSemaphores.size());
-            submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
+            submitInfo.signalSemaphoreCount = signalCount;
+            submitInfo.pSignalSemaphores = signalSemaphores.data();
             if (!submit(device->GetTransferQueue(), submitInfo,
                         VK_NULL_HANDLE,
                         "Vulkan copy batch submission failed"))
             {
-                retireCrossQueueSemaphores();
-                discardPendingAccelerationStructureState();
+                releaseAfterFailure();
                 return 0;
             }
-            submittedAnyBatch = true;
             lastSubmittedQueue = device->GetTransferQueue();
             for (VulkanCommandContext* context : copyContexts)
             {
@@ -3132,53 +3121,53 @@ namespace RVX
         // Submit compute commands (wait for copy if needed)
         if (!computeCmdBuffers.empty())
         {
-            std::vector<VkSemaphore> waitSemaphores;
-            std::vector<VkPipelineStageFlags> waitStages;
-            std::vector<uint64> waitValues;
-            std::vector<VkSemaphore> signalSemaphores;
-            std::vector<uint64> signalValues;
+            std::array<VkSemaphore, 3> waitSemaphores{};
+            std::array<VkPipelineStageFlags, 3> waitStages{};
+            std::array<uint64, 3> waitValues{};
+            uint32 waitCount = 0;
+            std::array<VkSemaphore, 2> signalSemaphores{};
+            std::array<uint64, 2> signalValues{};
+            uint32 signalCount = 0;
 
             if (copyToComputeSemaphore != VK_NULL_HANDLE)
             {
-                waitSemaphores.push_back(copyToComputeSemaphore);
-                waitStages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-                waitValues.push_back(0);
+                waitSemaphores[waitCount] = copyToComputeSemaphore;
+                waitStages[waitCount] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                waitValues[waitCount++] = 0;
             }
             if (computeToGraphicsSemaphore != VK_NULL_HANDLE)
             {
-                signalSemaphores.push_back(computeToGraphicsSemaphore);
-                signalValues.push_back(0);
+                signalSemaphores[signalCount] = computeToGraphicsSemaphore;
+                signalValues[signalCount++] = 0;
             }
             if (vkSignalFence && graphicsCmdBuffers.empty())
             {
-                signalSemaphores.push_back(vkSignalFence->GetSemaphore());
-                signalValues.push_back(signalFenceValue);
+                signalSemaphores[signalCount] = vkSignalFence->GetSemaphore();
+                signalValues[signalCount++] = signalFenceValue;
             }
 
             VkTimelineSemaphoreSubmitInfo timelineInfo = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-            timelineInfo.waitSemaphoreValueCount = static_cast<uint32>(waitValues.size());
+            timelineInfo.waitSemaphoreValueCount = waitCount;
             timelineInfo.pWaitSemaphoreValues = waitValues.data();
-            timelineInfo.signalSemaphoreValueCount = static_cast<uint32>(signalValues.size());
+            timelineInfo.signalSemaphoreValueCount = signalCount;
             timelineInfo.pSignalSemaphoreValues = signalValues.data();
 
             VkSubmitInfo submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submitInfo.pNext = (vkSignalFence && graphicsCmdBuffers.empty()) ? &timelineInfo : nullptr;
-            submitInfo.waitSemaphoreCount = static_cast<uint32>(waitSemaphores.size());
-            submitInfo.pWaitSemaphores = waitSemaphores.empty() ? nullptr : waitSemaphores.data();
-            submitInfo.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
+            submitInfo.waitSemaphoreCount = waitCount;
+            submitInfo.pWaitSemaphores = waitSemaphores.data();
+            submitInfo.pWaitDstStageMask = waitStages.data();
             submitInfo.commandBufferCount = static_cast<uint32>(computeCmdBuffers.size());
             submitInfo.pCommandBuffers = computeCmdBuffers.data();
-            submitInfo.signalSemaphoreCount = static_cast<uint32>(signalSemaphores.size());
-            submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
+            submitInfo.signalSemaphoreCount = signalCount;
+            submitInfo.pSignalSemaphores = signalSemaphores.data();
             if (!submit(device->GetComputeQueue(), submitInfo,
                         VK_NULL_HANDLE,
                         "Vulkan compute batch submission failed"))
             {
-                retireCrossQueueSemaphores();
-                discardPendingAccelerationStructureState();
+                releaseAfterFailure();
                 return 0;
             }
-            submittedAnyBatch = true;
             lastSubmittedQueue = device->GetComputeQueue();
             for (VulkanCommandContext* context : computeContexts)
             {
@@ -3191,65 +3180,67 @@ namespace RVX
         // when the caller acquired an image for this frame.
         if (!graphicsCmdBuffers.empty())
         {
-            std::vector<VkSemaphore> waitSemaphores;
-            std::vector<VkPipelineStageFlags> waitStages;
-            std::vector<uint64> waitValues;
+            std::array<VkSemaphore, 3> waitSemaphores{};
+            std::array<VkPipelineStageFlags, 3> waitStages{};
+            std::array<uint64, 3> waitValues{};
+            uint32 waitCount = 0;
             VulkanSwapChain* swapChain = device->GetPrimarySwapChain();
             const bool hasAcquiredImage =
                 swapChain && swapChain->HasAcquiredImage();
 
             if (hasAcquiredImage)
             {
-                waitSemaphores.push_back(device->GetImageAvailableSemaphore());
-                waitStages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-                waitValues.push_back(0);  // Binary semaphore
+                waitSemaphores[waitCount] = device->GetImageAvailableSemaphore();
+                waitStages[waitCount] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                waitValues[waitCount++] = 0;  // Binary semaphore
             }
 
             // Wait for compute if needed
             if (computeToGraphicsSemaphore != VK_NULL_HANDLE)
             {
-                waitSemaphores.push_back(computeToGraphicsSemaphore);
-                waitStages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-                waitValues.push_back(0);  // Binary semaphore
+                waitSemaphores[waitCount] = computeToGraphicsSemaphore;
+                waitStages[waitCount] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                waitValues[waitCount++] = 0;  // Binary semaphore
             }
 
             // Wait for copy if needed (only if no compute)
             if (copyToGraphicsSemaphore != VK_NULL_HANDLE)
             {
-                waitSemaphores.push_back(copyToGraphicsSemaphore);
-                waitStages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-                waitValues.push_back(0);  // Binary semaphore
+                waitSemaphores[waitCount] = copyToGraphicsSemaphore;
+                waitStages[waitCount] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                waitValues[waitCount++] = 0;  // Binary semaphore
             }
 
-            std::vector<VkSemaphore> signalSemaphores;
-            std::vector<uint64> signalValues;
+            std::array<VkSemaphore, 2> signalSemaphores{};
+            std::array<uint64, 2> signalValues{};
+            uint32 signalCount = 0;
             if (hasAcquiredImage)
             {
-                signalSemaphores.push_back(device->GetRenderFinishedSemaphore());
-                signalValues.push_back(0);  // Binary semaphore
+                signalSemaphores[signalCount] = device->GetRenderFinishedSemaphore();
+                signalValues[signalCount++] = 0;  // Binary semaphore
             }
 
             if (vkSignalFence)
             {
-                signalSemaphores.push_back(vkSignalFence->GetSemaphore());
-                signalValues.push_back(signalFenceValue);
+                signalSemaphores[signalCount] = vkSignalFence->GetSemaphore();
+                signalValues[signalCount++] = signalFenceValue;
             }
 
             VkTimelineSemaphoreSubmitInfo timelineInfo = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-            timelineInfo.waitSemaphoreValueCount = static_cast<uint32>(waitValues.size());
+            timelineInfo.waitSemaphoreValueCount = waitCount;
             timelineInfo.pWaitSemaphoreValues = waitValues.data();
-            timelineInfo.signalSemaphoreValueCount = static_cast<uint32>(signalValues.size());
+            timelineInfo.signalSemaphoreValueCount = signalCount;
             timelineInfo.pSignalSemaphoreValues = signalValues.data();
 
             VkSubmitInfo submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submitInfo.pNext = vkSignalFence ? &timelineInfo : nullptr;
-            submitInfo.waitSemaphoreCount = static_cast<uint32>(waitSemaphores.size());
-            submitInfo.pWaitSemaphores = waitSemaphores.empty() ? nullptr : waitSemaphores.data();
-            submitInfo.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
+            submitInfo.waitSemaphoreCount = waitCount;
+            submitInfo.pWaitSemaphores = waitSemaphores.data();
+            submitInfo.pWaitDstStageMask = waitStages.data();
             submitInfo.commandBufferCount = static_cast<uint32>(graphicsCmdBuffers.size());
             submitInfo.pCommandBuffers = graphicsCmdBuffers.data();
-            submitInfo.signalSemaphoreCount = static_cast<uint32>(signalSemaphores.size());
-            submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
+            submitInfo.signalSemaphoreCount = signalCount;
+            submitInfo.pSignalSemaphores = signalSemaphores.data();
 
             const VkFence frameFence = device->GetArmedFrameFenceForSubmission();
             if (!submit(device->GetGraphicsQueue(),
@@ -3257,15 +3248,13 @@ namespace RVX
                         frameFence,
                         "Vulkan graphics batch submission failed"))
             {
-                retireCrossQueueSemaphores();
-                discardPendingAccelerationStructureState();
+                releaseAfterFailure();
                 return 0;
             }
             if (frameFence != VK_NULL_HANDLE)
             {
                 device->MarkArmedFrameFenceSubmitted(frameFence);
             }
-            submittedAnyBatch = true;
             lastSubmittedQueue = device->GetGraphicsQueue();
             for (VulkanCommandContext* context : graphicsContexts)
             {
@@ -3292,34 +3281,14 @@ namespace RVX
                         VK_NULL_HANDLE,
                         "Vulkan empty timeline submission failed"))
             {
-                retireCrossQueueSemaphores();
-                discardPendingAccelerationStructureState();
+                releaseAfterFailure();
                 return 0;
             }
-            submittedAnyBatch = true;
             lastSubmittedQueue = device->GetGraphicsQueue();
         }
 
-        if (copyToComputeSemaphore != VK_NULL_HANDLE ||
-            copyToGraphicsSemaphore != VK_NULL_HANDLE ||
-            computeToGraphicsSemaphore != VK_NULL_HANDLE)
-        {
-            std::vector<VkSemaphore> semaphoresToDestroy;
-            if (copyToComputeSemaphore != VK_NULL_HANDLE)
-                semaphoresToDestroy.push_back(copyToComputeSemaphore);
-            if (copyToGraphicsSemaphore != VK_NULL_HANDLE)
-                semaphoresToDestroy.push_back(copyToGraphicsSemaphore);
-            if (computeToGraphicsSemaphore != VK_NULL_HANDLE)
-                semaphoresToDestroy.push_back(computeToGraphicsSemaphore);
-
-            VkQueue finalQueue = device->GetTransferQueue();
-            if (!graphicsCmdBuffers.empty())
-                finalQueue = device->GetGraphicsQueue();
-            else if (!computeCmdBuffers.empty())
-                finalQueue = device->GetComputeQueue();
-
-            device->EnqueueDeferredSemaphoreDestroy(std::move(semaphoresToDestroy), finalQueue);
-        }
+        if (!semaphores.empty())
+            device->EnqueueDeferredSemaphoreDestroy(std::move(semaphores), lastSubmittedQueue);
         return signalFenceValue;
     }
 
@@ -3342,6 +3311,8 @@ namespace RVX
         }
 
         std::lock_guard<std::mutex> lock(device->GetGraphicsQueueMutex());
+        if (device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+            return 0;
 
         struct BatchState
         {
@@ -3384,12 +3355,14 @@ namespace RVX
         }
 
         std::vector<uint8> needsCrossQueueSignal(plan.batches.size(), 0);
+        size_t maximumWaitCount = 0;
         for (uint32 targetIndex = 0;
              targetIndex < static_cast<uint32>(plan.batches.size());
              ++targetIndex)
         {
-            for (uint32 sourceIndex :
-                 plan.batches[targetIndex].prerequisiteBatchIndices)
+            const auto& prerequisites = plan.batches[targetIndex].prerequisiteBatchIndices;
+            maximumWaitCount = std::max(maximumWaitCount, prerequisites.size());
+            for (uint32 sourceIndex : prerequisites)
             {
                 if (batches[sourceIndex].queue != batches[targetIndex].queue)
                 {
@@ -3398,13 +3371,20 @@ namespace RVX
             }
         }
 
+        // The plan borrows its contexts. Do all potentially allocating vector
+        // growth before the first native object is acquired or batch accepted.
+        std::vector<VkSemaphoreSubmitInfo> waits;
+        waits.reserve(maximumWaitCount + 1); // Includes a possible surface acquire.
+        std::vector<VkSemaphore> semaphoresToDestroy;
+        semaphoresToDestroy.reserve(
+            std::count(needsCrossQueueSignal.begin(), needsCrossQueueSignal.end(), uint8{1}));
         const auto destroySemaphores = [device, &batches]()
         {
             for (BatchState& batch : batches)
             {
                 if (batch.completionSemaphore != VK_NULL_HANDLE)
                 {
-                    vkDestroySemaphore(device->GetDevice(),
+                    device->GetQueueDispatch().destroySemaphore(device->GetDevice(),
                                        batch.completionSemaphore,
                                        nullptr);
                     batch.completionSemaphore = VK_NULL_HANDLE;
@@ -3447,14 +3427,15 @@ namespace RVX
             VkSemaphoreCreateInfo semaphoreInfo = {
                 VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             semaphoreInfo.pNext = &timelineInfo;
-            const VkResult createResult = vkCreateSemaphore(
+            VkSemaphore created = VK_NULL_HANDLE;
+            const VkResult createResult = device->GetQueueDispatch().createSemaphore(
                 device->GetDevice(),
                 &semaphoreInfo,
                 nullptr,
-                &batches[batchIndex].completionSemaphore);
+                &created);
             if (createResult != VK_SUCCESS)
             {
-                device->ReportRuntimeFailure(
+                device->ReportRuntimeFailureLocked(
                     createResult,
                     RHIDeviceFaultOperation::CommandSubmission,
                     "Vulkan queue-plan timeline semaphore creation failed");
@@ -3462,6 +3443,7 @@ namespace RVX
                 discardPendingAccelerationStructureState();
                 return 0;
             }
+            batches[batchIndex].completionSemaphore = created;
         }
 
         VulkanSwapChain* swapChain = device->GetPrimarySwapChain();
@@ -3486,7 +3468,6 @@ namespace RVX
         const uint64 terminalFenceValue = vkTerminalFence
             ? vkTerminalFence->AllocateSignalValue()
             : 0;
-        bool submittedAnyBatch = false;
 
         for (uint32 batchIndex = 0;
              batchIndex < static_cast<uint32>(plan.batches.size());
@@ -3494,8 +3475,10 @@ namespace RVX
         {
             const RHIQueueSubmissionBatch& source = plan.batches[batchIndex];
             BatchState& batch = batches[batchIndex];
-            std::vector<VkSemaphoreSubmitInfo> waits;
-            std::vector<VkSemaphoreSubmitInfo> signals;
+            waits.clear();
+            // Cross-queue, presentation and terminal fence signals.
+            std::array<VkSemaphoreSubmitInfo, 3> signals{};
+            uint32 signalCount = 0;
 
             for (uint32 prerequisiteIndex : source.prerequisiteBatchIndices)
             {
@@ -3506,13 +3489,9 @@ namespace RVX
                 }
                 if (prerequisite.completionSemaphore == VK_NULL_HANDLE)
                 {
-                    RVX_RHI_ERROR(
-                        "SubmitVulkanQueuePlan found a cross-queue dependency without a source signal");
-                    if (submittedAnyBatch &&
-                        device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
-                    {
-                        static_cast<void>(vkDeviceWaitIdle(device->GetDevice()));
-                    }
+                    device->ReportRuntimeFailureLocked(
+                        VK_ERROR_INITIALIZATION_FAILED, RHIDeviceFaultOperation::CommandSubmission,
+                        "Vulkan queue-plan dependency missing its source signal");
                     destroySemaphores();
                     discardPendingAccelerationStructureState();
                     return 0;
@@ -3547,7 +3526,7 @@ namespace RVX
                 signalInfo.value = 1;
                 signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                 signalInfo.deviceIndex = 0;
-                signals.push_back(signalInfo);
+                signals[signalCount++] = signalInfo;
             }
 
             const bool isTerminal =
@@ -3560,7 +3539,7 @@ namespace RVX
                 signalInfo.value = 0;
                 signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                 signalInfo.deviceIndex = 0;
-                signals.push_back(signalInfo);
+                signals[signalCount++] = signalInfo;
             }
             if (isTerminal && vkTerminalFence)
             {
@@ -3570,7 +3549,7 @@ namespace RVX
                 signalInfo.value = terminalFenceValue;
                 signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                 signalInfo.deviceIndex = 0;
-                signals.push_back(signalInfo);
+                signals[signalCount++] = signalInfo;
             }
 
             VkSubmitInfo2 submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
@@ -3579,32 +3558,24 @@ namespace RVX
             submitInfo.commandBufferInfoCount =
                 static_cast<uint32>(batch.commandBuffers.size());
             submitInfo.pCommandBufferInfos = batch.commandBuffers.data();
-            submitInfo.signalSemaphoreInfoCount =
-                static_cast<uint32>(signals.size());
-            submitInfo.pSignalSemaphoreInfos =
-                signals.empty() ? nullptr : signals.data();
+            submitInfo.signalSemaphoreInfoCount = signalCount;
+            submitInfo.pSignalSemaphoreInfos = signalCount ? signals.data() : nullptr;
 
             const VkFence frameFence = isTerminal
                 ? device->GetArmedFrameFenceForSubmission()
                 : VK_NULL_HANDLE;
-            const VkResult submitResult = vkQueueSubmit2(
+            const VkResult submitResult = device->GetQueueDispatch().queueSubmit2(
                 batch.queue, 1, &submitInfo, frameFence);
             if (submitResult != VK_SUCCESS)
             {
-                device->ReportRuntimeFailure(
+                device->ReportRuntimeFailureLocked(
                     submitResult,
                     RHIDeviceFaultOperation::CommandSubmission,
                     "Vulkan queue-plan batch submission failed");
-                if (submittedAnyBatch &&
-                    device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
-                {
-                    static_cast<void>(vkDeviceWaitIdle(device->GetDevice()));
-                }
                 destroySemaphores();
                 discardPendingAccelerationStructureState();
                 return 0;
             }
-            submittedAnyBatch = true;
             for (VulkanCommandContext* context : batch.contexts)
             {
                 context->CommitPendingAccelerationStructureBuilds();
@@ -3616,7 +3587,6 @@ namespace RVX
             }
         }
 
-        std::vector<VkSemaphore> semaphoresToDestroy;
         for (BatchState& batch : batches)
         {
             if (batch.completionSemaphore != VK_NULL_HANDLE)

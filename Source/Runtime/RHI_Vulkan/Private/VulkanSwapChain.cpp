@@ -231,10 +231,12 @@ namespace RVX
             (m_swapchain != VK_NULL_HANDLE ||
              !m_renderFinishedSemaphores.empty()))
         {
-            const VkResult idleResult = vkQueueWaitIdle(m_device->GetGraphicsQueue());
+            VkResult idleResult = m_device->GetQueueDispatch().queueWaitIdle(m_device->GetGraphicsQueue());
+            if (idleResult == VK_SUCCESS)
+                idleResult = m_device->WaitForAcquiresLocked();
             if (idleResult != VK_SUCCESS)
             {
-                m_device->ReportRuntimeFailure(
+                m_device->ReportRuntimeFailureLocked(
                     idleResult,
                     RHIDeviceFaultOperation::SurfaceResize,
                     "Vulkan present queue idle wait failed while retiring swap-chain generation");
@@ -242,9 +244,8 @@ namespace RVX
             }
         }
 
-        // Vulkan permits direct child destruction after device loss. Cleanup
-        // is therefore unconditional once the host owns the queue mutex; only
-        // creation of a replacement generation depends on successful idle.
+        // The queue is idle, or a terminal fault has already drained the
+        // device or confirmed loss. Only a healthy swap chain may be rebuilt.
         for (auto semaphore : m_renderFinishedSemaphores)
         {
             if (semaphore != VK_NULL_HANDLE)
@@ -368,8 +369,7 @@ namespace RVX
             return false;
         }
 
-        VkResult result = vkAcquireNextImageKHR(m_device->GetDevice(), m_swapchain, UINT64_MAX,
-            m_device->GetImageAvailableSemaphore(), VK_NULL_HANDLE, &m_currentImageIndex);
+        const VkResult result = m_device->AcquirePresentationImage(m_swapchain, m_currentImageIndex);
 
         if (result == VK_ERROR_OUT_OF_DATE_KHR)
         {
@@ -446,7 +446,14 @@ namespace RVX
         VkResult result = VK_SUCCESS;
         {
             std::lock_guard<std::mutex> lock(m_device->GetGraphicsQueueMutex());
+            if (m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+                return RHIPresentResult::Failed;
             result = vkQueuePresentKHR(m_device->GetGraphicsQueue(), &presentInfo);
+            if (ClassifyPresentResult(result) == RHIPresentResult::Failed)
+            {
+                m_device->ReportRuntimeFailureLocked(
+                    result, RHIDeviceFaultOperation::Present, "Vulkan queue present failed");
+            }
         }
 
         m_hasAcquiredImage = false;
@@ -456,14 +463,6 @@ namespace RVX
         const RHIPresentResult presentResult = ClassifyPresentResult(result);
         m_needsSurfaceRebuild = presentResult == RHIPresentResult::OutOfDate ||
                                 presentResult == RHIPresentResult::PresentedSuboptimal;
-        if (presentResult == RHIPresentResult::Failed)
-        {
-            RVX_RHI_ERROR("Failed to present: {}", VkResultToString(result));
-            m_device->ReportRuntimeFailure(
-                result,
-                RHIDeviceFaultOperation::Present,
-                "Vulkan queue present failed");
-        }
         return presentResult;
     }
 

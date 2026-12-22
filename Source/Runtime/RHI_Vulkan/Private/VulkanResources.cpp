@@ -1495,8 +1495,6 @@ namespace RVX
 
     void VulkanFence::SignalOnQueue(uint64 value, RHICommandQueueType queueType)
     {
-        TrackSubmittedValue(value);
-
         // Get the queue for the specified type
         VkQueue queue = nullptr;
         switch (queueType)
@@ -1518,11 +1516,14 @@ namespace RVX
         submitInfo.pSignalSemaphores = &m_semaphore;
 
         std::lock_guard<std::mutex> lock(m_device->GetGraphicsQueueMutex());
+        if (m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+            return;
+        TrackSubmittedValue(value);
         const VkResult result =
-            vkQueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
+            m_device->GetQueueDispatch().queueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
         if (result != VK_SUCCESS)
         {
-            m_device->ReportRuntimeFailure(
+            m_device->ReportRuntimeFailureLocked(
                 result,
                 RHIDeviceFaultOperation::CommandSubmission,
                 "Vulkan queue timeline signal failed");

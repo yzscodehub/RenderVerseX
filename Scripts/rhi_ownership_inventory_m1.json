@@ -3811,6 +3811,15 @@
     {
       "path": "Source/Runtime/RHI_Vulkan/Private/VulkanDevice.h",
       "owner": "VulkanDevice",
+      "symbol": "m_acquireFences",
+      "policy": "ShutdownAfterDrain",
+      "completionSource": "A successful slot fence wait includes the WSI acquire, or WaitForAcquiresLocked confirms the signal even if Graphics never accepted its wait.",
+      "normalRelease": "BeginFrame reuses the slot only after its acquisition fence completes. Device and swap-chain drains wait for outstanding acquisitions before destruction.",
+      "deviceLostRelease": "Confirmed VK_ERROR_DEVICE_LOST permits ordered teardown. Other failures retain the original owners until drain completes."
+    },
+    {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanDevice.h",
+      "owner": "VulkanDevice",
       "symbol": "m_computeCommandPool",
       "policy": "ShutdownAfterDrain",
       "completionSource": "Render Thread drain snapshot for every active queue",

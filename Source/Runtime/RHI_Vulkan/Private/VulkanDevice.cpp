@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 
 namespace RVX
 {
@@ -173,11 +175,11 @@ namespace RVX
     // =============================================================================
     // Constructor / Destructor
     // =============================================================================
-    VulkanDevice::VulkanDevice(const RHIDeviceDesc& desc)
+    VulkanDevice::VulkanDevice(const RHIDeviceDesc& desc, VulkanQueueDispatch dispatch)
+        : m_queueDispatch(dispatch)
     {
         m_runtimeStatus.store(RHIDeviceRuntimeStatus::Ready,
                               std::memory_order_release);
-        m_faultClaimed.store(false, std::memory_order_release);
         RVX_RHI_INFO("Initializing Vulkan Device...");
 
         if (!CreateInstance(desc))
@@ -249,27 +251,13 @@ namespace RVX
     {
         WaitIdle();
 
-        // Device-lost teardown cannot submit another cleanup fence. Vulkan
-        // permits child-object destruction after loss, so release retained
-        // deferred semaphore batches directly before destroying the device.
-        for (DeferredSemaphoreDestroy& pending :
-             m_deferredSemaphoreDestroys)
-        {
-            for (VkSemaphore semaphore : pending.semaphores)
-            {
-                if (semaphore != VK_NULL_HANDLE)
-                    vkDestroySemaphore(m_device, semaphore, nullptr);
-            }
-            if (pending.fence != VK_NULL_HANDLE)
-                vkDestroyFence(m_device, pending.fence, nullptr);
-        }
-        m_deferredSemaphoreDestroys.clear();
-
         // Destroy sync objects
         for (uint32 i = 0; i < RVX_MAX_FRAME_COUNT; ++i)
         {
             if (m_frameFences[i])
                 vkDestroyFence(m_device, m_frameFences[i], nullptr);
+            if (m_acquireFences[i])
+                vkDestroyFence(m_device, m_acquireFences[i], nullptr);
             if (m_imageAvailableSemaphores[i])
                 vkDestroySemaphore(m_device, m_imageAvailableSemaphores[i], nullptr);
             if (m_renderFinishedSemaphores[i])
@@ -301,7 +289,8 @@ namespace RVX
         m_transferCommandPool = VK_NULL_HANDLE;
 
         // Save and destroy pipeline cache
-        SavePipelineCache();
+        if (QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
+            SavePipelineCache();
         if (m_pipelineCache)
         {
             vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
@@ -1687,31 +1676,32 @@ namespace RVX
     // =============================================================================
     void VulkanDevice::BeginFrame()
     {
+        std::lock_guard<std::mutex> lock(m_graphicsQueueMutex);
         if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
         {
             return;
         }
-        std::lock_guard<std::mutex> lock(m_graphicsQueueMutex);
         const uint32 frameIndex = m_currentFrameIndex;
 
-        // Wait for the frame's fence before reusing resources
-        VkResult result = vkWaitForFences(
-            m_device, 1, &m_frameFences[frameIndex],
-            VK_TRUE, UINT64_MAX);
+        // Reuse the existing wait/reset calls for both slot fences. Headless
+        // frames and unsuccessful acquisitions have no WSI signal to await.
+        const VkFence fences[]{m_frameFences[frameIndex], m_acquireFences[frameIndex]};
+        const uint32 count = m_acquirePending[frameIndex] ? 2u : 1u;
+        VkResult result = m_queueDispatch.waitForFences(m_device, count, fences, VK_TRUE, UINT64_MAX);
         if (result != VK_SUCCESS)
         {
-            ReportRuntimeFailure(result,
-                                 RHIDeviceFaultOperation::FenceWait,
-                                 "Vulkan frame fence wait failed");
+            ReportRuntimeFailureLocked(
+                result, RHIDeviceFaultOperation::FenceWait, "Vulkan frame fence wait failed");
             return;
         }
-        result = vkResetFences(
-            m_device, 1, &m_frameFences[frameIndex]);
+        // A reset error cannot invalidate the completed wait. In particular,
+        // the failure drain must not wait again on a possibly reset fence.
+        m_acquirePending[frameIndex] = false;
+        result = vkResetFences(m_device, count, fences);
         if (result != VK_SUCCESS)
         {
-            ReportRuntimeFailure(result,
-                                 RHIDeviceFaultOperation::FenceWait,
-                                 "Vulkan frame fence reset failed");
+            ReportRuntimeFailureLocked(
+                result, RHIDeviceFaultOperation::FenceWait, "Vulkan frame fence reset failed");
             return;
         }
         m_frameFenceArmed[frameIndex] = true;
@@ -1720,28 +1710,26 @@ namespace RVX
 
     void VulkanDevice::EndFrame()
     {
+        std::lock_guard<std::mutex> lock(m_graphicsQueueMutex);
         if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
         {
             return;
         }
-
-        std::lock_guard<std::mutex> lock(m_graphicsQueueMutex);
         const uint32 frameIndex = m_currentFrameIndex;
         if (m_frameFenceArmed[frameIndex])
         {
             // AbortFrame and a frame with no graphics submission still need
             // completion evidence before this frame slot is reused.
             VkSubmitInfo submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            const VkResult result = vkQueueSubmit(
+            const VkResult result = m_queueDispatch.queueSubmit(
                 m_graphicsQueue,
                 1,
                 &submitInfo,
                 m_frameFences[frameIndex]);
             if (result != VK_SUCCESS)
             {
-                ReportRuntimeFailure(
-                    result,
-                    RHIDeviceFaultOperation::CommandSubmission,
+                ReportRuntimeFailureLocked(
+                    result, RHIDeviceFaultOperation::CommandSubmission,
                     "Vulkan empty frame-fence submission failed");
                 return;
             }
@@ -1779,27 +1767,108 @@ namespace RVX
         return m_renderFinishedSemaphores[m_currentFrameIndex];
     }
 
+    VkResult VulkanDevice::AcquirePresentationImage(VkSwapchainKHR chain, uint32& imageIndex)
+    {
+        std::lock_guard lock(m_graphicsQueueMutex);
+        const uint32 slot = m_currentFrameIndex;
+        if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready || m_acquirePending[slot])
+            return VK_ERROR_INITIALIZATION_FAILED;
+
+        if (!m_acquireFences[slot])
+        {
+            VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            VkFence created = VK_NULL_HANDLE;
+            const VkResult result = m_queueDispatch.createFence(m_device, &info, nullptr, &created);
+            if (result != VK_SUCCESS)
+                return result;
+            m_acquireFences[slot] = created;
+        }
+
+        const VkResult result = m_queueDispatch.acquireNextImage(
+            m_device, chain, UINT64_MAX, m_imageAvailableSemaphores[slot],
+            m_acquireFences[slot], &imageIndex);
+        m_acquirePending[slot] = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+        return result;
+    }
+
+    VkResult VulkanDevice::WaitForAcquiresLocked() noexcept
+    {
+        // vkDeviceWaitIdle only covers queues. A signalled acquire semaphore
+        // may have no consumer when submission failed before Graphics.
+        for (uint32 slot = 0; slot < RVX_MAX_FRAME_COUNT; ++slot)
+        {
+            if (!m_acquirePending[slot])
+                continue;
+            const VkResult result = m_queueDispatch.waitForFences(
+                m_device, 1, &m_acquireFences[slot], VK_TRUE, UINT64_MAX);
+            if (result != VK_SUCCESS)
+                return result;
+
+            // Raw swap-chain callers may wait idle and reacquire without a
+            // BeginFrame call. Retire each completed fence exactly once.
+            m_acquirePending[slot] = false;
+            const VkResult reset = vkResetFences(m_device, 1, &m_acquireFences[slot]);
+            if (reset != VK_SUCCESS)
+                return reset;
+        }
+        return VK_SUCCESS;
+    }
+
     void VulkanDevice::WaitIdle()
     {
-        if (m_device &&
-            QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
+        if (!m_device)
+            return;
+
+        // Exclude a submit between the idle proof and forced retirement.
+        std::lock_guard<std::mutex> lock(m_graphicsQueueMutex);
+        if (QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
         {
-            // vkDeviceWaitIdle externally synchronizes every queue owned by
-            // the device. Compute and Copy currently alias Graphics, so use
-            // the same host-operation mutex as submit, signal, and present.
-            const VkResult result = [&]()
-            {
-                std::lock_guard<std::mutex> lock(m_graphicsQueueMutex);
-                return vkDeviceWaitIdle(m_device);
-            }();
+            VkResult result = m_queueDispatch.deviceWaitIdle(m_device);
+            if (result == VK_SUCCESS)
+                result = WaitForAcquiresLocked();
             if (result != VK_SUCCESS)
             {
-                ReportRuntimeFailure(result,
-                                     RHIDeviceFaultOperation::Shutdown,
-                                     "Vulkan device idle wait failed");
-                return;
+                ReportRuntimeFailureLocked(result, RHIDeviceFaultOperation::Shutdown,
+                                           "Vulkan device idle wait failed");
             }
-            ProcessDeferredSemaphoreDestroys(true);
+        }
+        // A published terminal fault already settled every physical queue or
+        // confirmed device loss. No submission can enter after publication.
+        ProcessDeferredSemaphoreDestroys(true);
+    }
+
+    VkResult VulkanDevice::DrainFailedDeviceLocked() noexcept
+    {
+        // The caller still owns the borrowed command contexts, graph leases and
+        // older frames. Returning zero would relinquish that ownership. Never
+        // wait for the unsent terminal fence or treat OOM as device loss.
+        const std::array queues{m_graphicsQueue, m_computeQueue, m_transferQueue};
+        for (;;)
+        {
+            VkResult result = m_queueDispatch.deviceWaitIdle(m_device);
+            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+            {
+                // Logical queues may alias. A partial set of successful waits
+                // never substitutes for a device-wide completion proof.
+                for (size_t i = 0; i < queues.size(); ++i)
+                {
+                    const auto end = queues.begin() + i;
+                    if (!queues[i] || std::find(queues.begin(), end, queues[i]) != end)
+                        continue;
+                    result = m_queueDispatch.queueWaitIdle(queues[i]);
+                    if (result != VK_SUCCESS)
+                        break;
+                }
+            }
+            if (result == VK_SUCCESS)
+                result = WaitForAcquiresLocked();
+            if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST)
+                return result;
+
+            // Like WaitIdle, this terminal-only barrier can block. Retain the
+            // submit stack across transient wait failures. A timeout is never
+            // completion evidence and must not trigger unsafe stack unwinding.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     }
 
@@ -1830,16 +1899,25 @@ namespace RVX
         RHIDeviceFaultOperation operation,
         const char* message) noexcept
     {
-        const RHIDeviceRuntimeStatus terminalStatus =
-            result == VK_ERROR_DEVICE_LOST
-                ? RHIDeviceRuntimeStatus::DeviceLost
-                : RHIDeviceRuntimeStatus::FatalError;
-        bool expected = false;
-        if (!m_faultClaimed.compare_exchange_strong(
-                expected, true, std::memory_order_acq_rel))
-        {
+        std::lock_guard<std::mutex> lock(m_graphicsQueueMutex);
+        ReportRuntimeFailureLocked(result, operation, message);
+    }
+
+    void VulkanDevice::ReportRuntimeFailureLocked(
+        VkResult result,
+        RHIDeviceFaultOperation operation,
+        const char* message) noexcept
+    {
+        if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
             return;
-        }
+
+        const auto terminalStatus = result == VK_ERROR_DEVICE_LOST
+            ? RHIDeviceRuntimeStatus::DeviceLost
+            : RHIDeviceRuntimeStatus::FatalError;
+        // Even an error in the first batch can leave earlier frames live.
+        // Keep the first fault's identity if the subsequent drain reports loss.
+        const bool lostDuringDrain = m_device && result != VK_ERROR_DEVICE_LOST &&
+            DrainFailedDeviceLocked() == VK_ERROR_DEVICE_LOST;
         m_lastFaultNativeError.store(static_cast<uint32>(result),
                                      std::memory_order_release);
         m_lastFaultOperation.store(operation, std::memory_order_release);
@@ -1857,6 +1935,8 @@ namespace RVX
                                            : "Vulkan device reported a terminal runtime failure";
                 m_deviceFaultMessage += ": ";
                 m_deviceFaultMessage += VkResultToString(result);
+                if (lostDuringDrain)
+                    m_deviceFaultMessage += " | device lost during failure drain";
                 if (!deviceFault.empty())
                 {
                     m_deviceFaultMessage += " | ";
@@ -1935,102 +2015,75 @@ namespace RVX
         if (semaphores.empty())
             return;
 
-        const RHIDeviceRuntimeStatus runtimeStatus = QueryRuntimeStatus();
-        if (runtimeStatus == RHIDeviceRuntimeStatus::DeviceLost)
+        const auto release = [&](const std::vector<VkSemaphore>& pending)
         {
-            for (VkSemaphore semaphore : semaphores)
+            for (VkSemaphore semaphore : pending)
             {
-                if (semaphore != VK_NULL_HANDLE)
-                    vkDestroySemaphore(m_device, semaphore, nullptr);
+                if (semaphore)
+                    m_queueDispatch.destroySemaphore(m_device, semaphore, nullptr);
             }
+        };
+        if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        {
+            release(semaphores);
             return;
         }
-
-        if (runtimeStatus == RHIDeviceRuntimeStatus::FatalError)
-        {
-            if (signalQueue != VK_NULL_HANDLE)
-            {
-                static_cast<void>(vkQueueWaitIdle(signalQueue));
-            }
-            for (VkSemaphore semaphore : semaphores)
-            {
-                if (semaphore != VK_NULL_HANDLE)
-                    vkDestroySemaphore(m_device, semaphore, nullptr);
-            }
-            return;
-        }
-
         if (!signalQueue)
         {
-            RVX_RHI_WARN("Vulkan deferred semaphore destroy requested without a signal queue");
-            for (VkSemaphore semaphore : semaphores)
-            {
-                if (semaphore != VK_NULL_HANDLE)
-                    vkDestroySemaphore(m_device, semaphore, nullptr);
-            }
+            ReportRuntimeFailureLocked(VK_ERROR_INITIALIZATION_FAILED,
+                RHIDeviceFaultOperation::CommandSubmission,
+                "Vulkan semaphore retirement requires a terminal queue");
+            release(semaphores);
             return;
         }
 
         VkFenceCreateInfo fenceInfo = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkFence fence = VK_NULL_HANDLE;
-        VkResult result = vkCreateFence(m_device, &fenceInfo, nullptr, &fence);
+        VkResult result = m_queueDispatch.createFence(m_device, &fenceInfo, nullptr, &fence);
         if (result != VK_SUCCESS)
         {
-            RVX_RHI_ERROR("Failed to create deferred semaphore destroy fence: {}", static_cast<int>(result));
-            ReportRuntimeFailure(
-                result,
-                RHIDeviceFaultOperation::CommandSubmission,
-                "Vulkan deferred semaphore fence creation failed");
-            if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
-            {
-                for (VkSemaphore semaphore : semaphores)
-                {
-                    if (semaphore != VK_NULL_HANDLE)
-                        vkDestroySemaphore(m_device, semaphore, nullptr);
-                }
-                return;
-            }
-            vkQueueWaitIdle(signalQueue);
-            for (VkSemaphore semaphore : semaphores)
-            {
-                if (semaphore != VK_NULL_HANDLE)
-                    vkDestroySemaphore(m_device, semaphore, nullptr);
-            }
+            ReportRuntimeFailureLocked(result, RHIDeviceFaultOperation::CommandSubmission,
+                                       "Vulkan deferred semaphore fence creation failed");
+            release(semaphores);
             return;
         }
 
         VkSubmitInfo submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        result = vkQueueSubmit(signalQueue, 1, &submitInfo, fence);
+        result = m_queueDispatch.queueSubmit(signalQueue, 1, &submitInfo, fence);
         if (result != VK_SUCCESS)
         {
-            RVX_RHI_ERROR("Failed to queue deferred semaphore destroy fence: {}", static_cast<int>(result));
-            ReportRuntimeFailure(
-                result,
-                RHIDeviceFaultOperation::CommandSubmission,
-                "Vulkan deferred semaphore submission failed");
+            ReportRuntimeFailureLocked(result, RHIDeviceFaultOperation::CommandSubmission,
+                                       "Vulkan deferred semaphore submission failed");
             vkDestroyFence(m_device, fence, nullptr);
-            if (QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
-                vkQueueWaitIdle(signalQueue);
-            for (VkSemaphore semaphore : semaphores)
-            {
-                if (semaphore != VK_NULL_HANDLE)
-                    vkDestroySemaphore(m_device, semaphore, nullptr);
-            }
+            release(semaphores);
             return;
         }
 
-        std::lock_guard<std::mutex> lock(m_deferredSemaphoreMutex);
-        m_deferredSemaphoreDestroys.push_back({std::move(semaphores), fence});
+        DeferredSemaphoreDestroy pending{std::move(semaphores), fence};
+        try
+        {
+            m_deferredSemaphoreDestroys.push_back(std::move(pending));
+        }
+        catch (const std::bad_alloc&)
+        {
+            // The cleanup fence is already in flight. Retain the entire record
+            // until the same failure barrier used by a rejected submit.
+            ReportRuntimeFailureLocked(VK_ERROR_OUT_OF_HOST_MEMORY,
+                RHIDeviceFaultOperation::CommandSubmission,
+                "Vulkan deferred semaphore retirement allocation failed");
+            vkDestroyFence(m_device, fence, nullptr);
+            release(pending.semaphores);
+        }
     }
 
     void VulkanDevice::ProcessDeferredSemaphoreDestroys(bool force)
     {
-        std::lock_guard<std::mutex> lock(m_deferredSemaphoreMutex);
+        // Both callers hold the queue mutex through proof and destruction.
 
         auto it = m_deferredSemaphoreDestroys.begin();
         while (it != m_deferredSemaphoreDestroys.end())
         {
-            VkResult status = force ? VK_SUCCESS : vkGetFenceStatus(m_device, it->fence);
+            VkResult status = force ? VK_SUCCESS : m_queueDispatch.getFenceStatus(m_device, it->fence);
             if (status == VK_NOT_READY)
             {
                 ++it;
@@ -2039,17 +2092,15 @@ namespace RVX
 
             if (status != VK_SUCCESS)
             {
-                RVX_RHI_WARN("Deferred semaphore destroy fence returned status {}", static_cast<int>(status));
-                ReportRuntimeFailure(
-                    status,
-                    RHIDeviceFaultOperation::FencePoll,
-                    "Vulkan deferred semaphore fence poll failed");
+                ReportRuntimeFailureLocked(status, RHIDeviceFaultOperation::FencePoll,
+                                           "Vulkan deferred semaphore fence poll failed");
+                force = true;
             }
 
             for (VkSemaphore semaphore : it->semaphores)
             {
                 if (semaphore != VK_NULL_HANDLE)
-                    vkDestroySemaphore(m_device, semaphore, nullptr);
+                    m_queueDispatch.destroySemaphore(m_device, semaphore, nullptr);
             }
 
             if (it->fence != VK_NULL_HANDLE)

@@ -166,13 +166,28 @@ namespace RVX
         uint32 warnings = 0;
     };
 
+    /** Native queue entry points used together for submission and retirement. */
+    struct VulkanQueueDispatch
+    {
+        PFN_vkQueueSubmit2 queueSubmit2 = vkQueueSubmit2;
+        PFN_vkQueueSubmit queueSubmit = vkQueueSubmit;
+        PFN_vkDeviceWaitIdle deviceWaitIdle = vkDeviceWaitIdle;
+        PFN_vkQueueWaitIdle queueWaitIdle = vkQueueWaitIdle;
+        PFN_vkDestroySemaphore destroySemaphore = vkDestroySemaphore;
+        PFN_vkCreateSemaphore createSemaphore = vkCreateSemaphore;
+        PFN_vkCreateFence createFence = vkCreateFence;
+        PFN_vkGetFenceStatus getFenceStatus = vkGetFenceStatus;
+        PFN_vkAcquireNextImageKHR acquireNextImage = vkAcquireNextImageKHR;
+        PFN_vkWaitForFences waitForFences = vkWaitForFences;
+    };
+
     // =============================================================================
     // Vulkan Device Implementation
     // =============================================================================
     class VulkanDevice : public IRHIDevice
     {
     public:
-        VulkanDevice(const RHIDeviceDesc& desc);
+        explicit VulkanDevice(const RHIDeviceDesc& desc, VulkanQueueDispatch dispatch = {});
         ~VulkanDevice() override;
 
         // =========================================================================
@@ -342,8 +357,11 @@ namespace RVX
 
         VkSemaphore GetImageAvailableSemaphore() const { return m_imageAvailableSemaphores[m_currentFrameIndex]; }
         VkSemaphore GetRenderFinishedSemaphore() const;
+        VkResult AcquirePresentationImage(VkSwapchainKHR chain, uint32& imageIndex);
+        VkResult WaitForAcquiresLocked() noexcept;
         VkFence GetCurrentFrameFence() const { return m_frameFences[m_currentFrameIndex]; }
-        /** @brief Serializes host operations submitted to the graphics-aliased queue. */
+        const VulkanQueueDispatch& GetQueueDispatch() const noexcept { return m_queueDispatch; }
+        /** @brief Serializes submissions, presentation and draining across all queues. */
         std::mutex& GetGraphicsQueueMutex() { return m_graphicsQueueMutex; }
 
         /**
@@ -358,12 +376,18 @@ namespace RVX
         void MarkArmedFrameFenceSubmitted(VkFence fence);
 
         /**
-         * @brief Retire binary semaphores after the caller's queue submission.
+         * @brief Retire cross-queue semaphores after the terminal batch.
          *
          * Callers must hold GetGraphicsQueueMutex() because this method appends
-         * an internal submission to the graphics-aliased queue.
+         * an internal submission to the terminal queue.
          */
         void EnqueueDeferredSemaphoreDestroy(std::vector<VkSemaphore> semaphores, VkQueue signalQueue);
+        // A terminal status permits the caller to release every in-flight owner.
+        // Queue callers already hold GetGraphicsQueueMutex(). The unlocked entry
+        // point acquires it before settling the first fault.
+        void ReportRuntimeFailureLocked(VkResult result,
+                                        RHIDeviceFaultOperation operation,
+                                        const char* message) noexcept;
         void ReportRuntimeFailure(VkResult result,
                                   RHIDeviceFaultOperation operation,
                                   const char* message) noexcept;
@@ -403,12 +427,15 @@ namespace RVX
         bool CreatePipelineCache();
         bool LoadRayTracingFunctions();
         void SavePipelineCache();
+        VkResult DrainFailedDeviceLocked() noexcept;
         void ProcessDeferredSemaphoreDestroys(bool force);
 
         QueueFamilyIndices FindQueueFamilies(VkPhysicalDevice device);
         bool CheckDeviceExtensionSupport(VkPhysicalDevice device);
         void QueryDeviceCapabilities();
         [[nodiscard]] std::string CaptureDeviceFaultDescription() const;
+
+        const VulkanQueueDispatch m_queueDispatch;
 
         // Vulkan objects
         VkInstance m_instance = VK_NULL_HANDLE;
@@ -439,6 +466,9 @@ namespace RVX
         std::array<VkSemaphore, RVX_MAX_FRAME_COUNT> m_imageAvailableSemaphores = {};
         std::array<VkSemaphore, RVX_MAX_FRAME_COUNT> m_renderFinishedSemaphores = {};
         std::array<bool, RVX_MAX_FRAME_COUNT> m_frameFenceArmed = {};
+        // WSI can signal image availability even if no Graphics submit was accepted.
+        std::array<VkFence, RVX_MAX_FRAME_COUNT> m_acquireFences{};
+        std::array<bool, RVX_MAX_FRAME_COUNT> m_acquirePending{};
         uint32 m_currentFrameIndex = 0;
 
         // State
@@ -474,7 +504,6 @@ namespace RVX
         std::atomic<uint32> m_validationWarningCount{0};
         std::atomic<RHIDeviceRuntimeStatus> m_runtimeStatus{
             RHIDeviceRuntimeStatus::Ready};
-        std::atomic<bool> m_faultClaimed{false};
         std::atomic<uint32> m_lastFaultNativeError{0};
         std::atomic<RHIDeviceFaultOperation> m_lastFaultOperation{
             RHIDeviceFaultOperation::None};
@@ -492,7 +521,6 @@ namespace RVX
             VkFence fence = VK_NULL_HANDLE;
         };
         std::vector<DeferredSemaphoreDestroy> m_deferredSemaphoreDestroys;
-        std::mutex m_deferredSemaphoreMutex;
 
         // Optional primary swapchain for per-image sync
         VulkanSwapChain* m_primarySwapChain = nullptr;
