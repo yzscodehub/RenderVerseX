@@ -1,0 +1,93 @@
+{
+  "schema": "RVX.AgentHarness.RequiredSuiteReceipt",
+  "schemaVersion": 3,
+  "runId": "285f561f8c8848f18adbe2bb7367800e",
+  "immutableReceiptPath": ".agent-harness/receipts/RequiredSuite.285f561f8c8848f18adbe2bb7367800e.json",
+  "generatedAtUtc": "2026-09-12T08:13:49.9857237Z",
+  "request": {
+    "baseRef": "master",
+    "configurePreset": "win_x64_debug",
+    "buildPreset": "win_x64_debug",
+    "testPreset": "win_x64_debug_gfx25_candidate",
+    "buildDir": "build/win_x64_debug",
+    "configuration": "Debug",
+    "buildTargets": [
+      "RVXValidationSuiteGfx25Candidate"
+    ],
+    "requiredLabel": "suite.gfx25-candidate",
+    "expectedTestCount": 16,
+    "fresh": false,
+    "skipConfigure": true,
+    "runnerDigest": {
+      "algorithm": "sha256:path-content-v1",
+      "digest": "d27ca5b2b79d6d4c3441d23ec58601a244e77500a645b79df1eb4e207cd9a6d1",
+      "files": [
+        {
+          "path": "Scripts/BuildTruth/BuildTruthV3.psm1",
+          "sha256": "7c7f557b91d640464e5c9e0e288f22acef98dfb973f0731ebd767bde7eed8305",
+          "size": 52594
+        },
+        {
+          "path": "Scripts/BuildTruth/ValidationProcessEnvironment.psm1",
+          "sha256": "f013b8727c1c120c3f5f177deb17c36ef2c5a2db6e6db546e06363878df58fd7",
+          "size": 8967
+        },
+        {
+          "path": "Scripts/run_required_suite.ps1",
+          "sha256": "db6a9f855d39a91e99f3fc1df4be3eaed9bfde64c21db428ca1c91aa9295e0a3",
+          "size": 31142
+        }
+      ]
+    }
+  },
+  "source": {
+    "commit": "2f83c4ee0ec6851b85f72fc2739db84377bdc709",
+    "fingerprintBefore": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2454,
+      "digest": "66a43e39b3b7f4d9a0cc7a36561a5bbfd3cc13dab6a2027f8262e02464083859"
+    },
+    "fingerprintAfter": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2454,
+      "digest": "66a43e39b3b7f4d9a0cc7a36561a5bbfd3cc13dab6a2027f8262e02464083859"
+    }
+  },
+  "report": {
+    "path": "build/win_x64_debug/BuildTruth/RequiredSuite.suite.gfx25-candidate.json",
+    "sha256": "cb08705f3a68a9235a1e4efc9a2332a66435a2f620551e069fedb571c1c2670f",
+    "size": 3854
+  },
+  "junit": {
+    "path": "build/win_x64_debug/BuildTruth/JUnit.suite.gfx25-candidate.xml",
+    "sha256": "cfea2b6c9428276fdf5067211b334672a36e0c89bc09bb0baea5085cb940f331",
+    "outcome": {
+      "testCaseCount": 16,
+      "failureCount": 0,
+      "errorCount": 0,
+      "skippedCount": 0,
+      "notRunCount": 0,
+      "disabledSuiteCount": 0
+    }
+  },
+  "requiredLabel": "suite.gfx25-candidate",
+  "selectedTests": [
+    "RenderVerseSamplesCookedDX12Gfx25ModelViewerForwardPlusDirectProducer",
+    "RenderVerseSamplesCookedDX12Gfx25ModelViewerForwardPlusDirectSeriesValidation",
+    "RenderVerseSamplesCookedDX12Gfx25ModelViewerForwardPlusGPUDrivenProducer",
+    "RenderVerseSamplesCookedDX12Gfx25ModelViewerForwardPlusGPUDrivenSeriesValidation",
+    "RenderVerseSamplesCookedDX12Gfx25ModelViewerDeferredDirectProducer",
+    "RenderVerseSamplesCookedDX12Gfx25ModelViewerDeferredDirectSeriesValidation",
+    "RenderVerseSamplesCookedDX12Gfx25ModelViewerDeferredGPUDrivenProducer",
+    "RenderVerseSamplesCookedDX12Gfx25ModelViewerDeferredGPUDrivenSeriesValidation",
+    "RenderVerseSamplesCookedDX12Gfx25PBRMaterialsForwardPlusDirectProducer",
+    "RenderVerseSamplesCookedDX12Gfx25PBRMaterialsForwardPlusDirectSeriesValidation",
+    "RenderVerseSamplesCookedDX12Gfx25PBRMaterialsForwardPlusGPUDrivenProducer",
+    "RenderVerseSamplesCookedDX12Gfx25PBRMaterialsForwardPlusGPUDrivenSeriesValidation",
+    "RenderVerseSamplesCookedDX12Gfx25PBRMaterialsDeferredDirectProducer",
+    "RenderVerseSamplesCookedDX12Gfx25PBRMaterialsDeferredDirectSeriesValidation",
+    "RenderVerseSamplesCookedDX12Gfx25PBRMaterialsDeferredGPUDrivenProducer",
+    "RenderVerseSamplesCookedDX12Gfx25PBRMaterialsDeferredGPUDrivenSeriesValidation"
+  ],
+  "semanticArtifacts": []
+}

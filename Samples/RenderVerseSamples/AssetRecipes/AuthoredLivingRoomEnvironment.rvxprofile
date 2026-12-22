@@ -1,0 +1,4 @@
+RVX_COOK_PROFILE_V1
+# Authored-room environment only. Preserve source radiance and global defaults.
+# High: environment/prefilter 128px, irradiance 32px, LUT 128px, 256 samples.
+environment.quality=high

@@ -1,0 +1,191 @@
+{
+  "schema": "RVX.AgentHarness.BuildTruthReceipt",
+  "schemaVersion": 3,
+  "runId": "83350e06bfb3458f92a86607ee2d043a",
+  "immutableReceiptPath": ".agent-harness/receipts/BuildTruth.83350e06bfb3458f92a86607ee2d043a.json",
+  "generatedAtUtc": "2026-10-22T14:48:59.5439629Z",
+  "request": {
+    "baseRef": "master",
+    "configurePreset": "win_x64_debug",
+    "buildPreset": "win_x64_debug",
+    "laneTestPresets": [
+      "win_x64_debug_architecture",
+      "win_x64_debug_unit",
+      "win_x64_debug_integration",
+      "win_x64_debug_native"
+    ],
+    "buildDir": "build/win_x64_debug",
+    "configuration": "Debug",
+    "requiredNativeBackend": "DX12",
+    "softwareAdapterAllowed": false,
+    "fresh": false,
+    "runnerDigest": {
+      "algorithm": "sha256:path-content-v1",
+      "digest": "810a8390b0914cf9a2d7534e9cecf6847e16231a5525d804b35ba419e489abf5",
+      "files": [
+        {
+          "path": "Scripts/BuildTruth/BuildTruthV3.psm1",
+          "sha256": "7c7f557b91d640464e5c9e0e288f22acef98dfb973f0731ebd767bde7eed8305",
+          "size": 52594
+        },
+        {
+          "path": "Scripts/BuildTruth/ValidationProcessEnvironment.psm1",
+          "sha256": "f013b8727c1c120c3f5f177deb17c36ef2c5a2db6e6db546e06363878df58fd7",
+          "size": 8967
+        },
+        {
+          "path": "Scripts/run_build_truth.ps1",
+          "sha256": "6b9665a390bc482494995916ef8241f186e2467b6158ed7ab44390aa38d051c9",
+          "size": 30965
+        }
+      ]
+    }
+  },
+  "source": {
+    "commit": "31b28d0cdae6b833b5659aaed5f276e0313d7dcb",
+    "fingerprintBefore": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2492,
+      "digest": "5ef58e538affffc3c74ca42c8a614a3d99786f82a7da5ae79e4a46d13723638b"
+    },
+    "fingerprintAfter": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2492,
+      "digest": "5ef58e538affffc3c74ca42c8a614a3d99786f82a7da5ae79e4a46d13723638b"
+    }
+  },
+  "report": {
+    "path": "build/win_x64_debug/BuildTruth/BuildTruth.json",
+    "sha256": "d5a6fbc5939f81358ccbb6a41de5a55ad4468123b7d7b4cec32b45c8f1fc045f",
+    "size": 4782
+  },
+  "junit": {
+    "lanes": [
+      {
+        "lane": "architecture",
+        "testPreset": "win_x64_debug_architecture",
+        "selectedTestCount": 65,
+        "path": "build/win_x64_debug/BuildTruth/JUnit.architecture.xml",
+        "sha256": "a4a30c5b383c1bf74971afac9d81bea2f9f4dc48b6ca7db9699f8072faebd8e7",
+        "outcome": {
+          "testCaseCount": 65,
+          "failureCount": 0,
+          "errorCount": 0,
+          "skippedCount": 0,
+          "notRunCount": 0,
+          "disabledSuiteCount": 0
+        }
+      },
+      {
+        "lane": "unit",
+        "testPreset": "win_x64_debug_unit",
+        "selectedTestCount": 2172,
+        "path": "build/win_x64_debug/BuildTruth/JUnit.unit.xml",
+        "sha256": "a40529be81564806b362d85292953b308606c8e83690f01f1c75345a4cef6749",
+        "outcome": {
+          "testCaseCount": 2172,
+          "failureCount": 0,
+          "errorCount": 0,
+          "skippedCount": 0,
+          "notRunCount": 0,
+          "disabledSuiteCount": 0
+        }
+      },
+      {
+        "lane": "integration",
+        "testPreset": "win_x64_debug_integration",
+        "selectedTestCount": 771,
+        "path": "build/win_x64_debug/BuildTruth/JUnit.integration.xml",
+        "sha256": "97902f6293522dabd847ed71682d3857c6c522ca4cd66e7ba1b4f086b1c2747b",
+        "outcome": {
+          "testCaseCount": 771,
+          "failureCount": 0,
+          "errorCount": 0,
+          "skippedCount": 0,
+          "notRunCount": 0,
+          "disabledSuiteCount": 0
+        }
+      },
+      {
+        "lane": "native",
+        "testPreset": "win_x64_debug_native",
+        "selectedTestCount": 83,
+        "path": "build/win_x64_debug/BuildTruth/JUnit.native.xml",
+        "sha256": "59bea79e72f1fd4f973e8a7dfdbd84b520cee5e63fd5376f8a42fe946cedad67",
+        "outcome": {
+          "testCaseCount": 83,
+          "failureCount": 0,
+          "errorCount": 0,
+          "skippedCount": 0,
+          "notRunCount": 0,
+          "disabledSuiteCount": 0
+        }
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "lane": "architecture",
+      "testPreset": "win_x64_debug_architecture",
+      "selectedTestCount": 65,
+      "inventory": {
+        "path": "build/win_x64_debug/BuildTruth/CTestInventory.architecture.json",
+        "sha256": "02f447e52dfda1f05203e4867cbda47ef0d6993d5222f6fe40ed9b6ac12ffab7",
+        "size": 77285
+      },
+      "durationMs": 34538
+    },
+    {
+      "lane": "unit",
+      "testPreset": "win_x64_debug_unit",
+      "selectedTestCount": 2172,
+      "inventory": {
+        "path": "build/win_x64_debug/BuildTruth/CTestInventory.unit.json",
+        "sha256": "a0f179485dad439cfb87e1128c9661ec2158b0fff9340badf1cb3319e1088d9a",
+        "size": 2127454
+      },
+      "durationMs": 170828
+    },
+    {
+      "lane": "integration",
+      "testPreset": "win_x64_debug_integration",
+      "selectedTestCount": 771,
+      "inventory": {
+        "path": "build/win_x64_debug/BuildTruth/CTestInventory.integration.json",
+        "sha256": "b47a296c7284116fc368b3db8e56437b5753d8254e1ae6ad50876a95b4265440",
+        "size": 745365
+      },
+      "durationMs": 53788
+    },
+    {
+      "lane": "native",
+      "testPreset": "win_x64_debug_native",
+      "selectedTestCount": 83,
+      "inventory": {
+        "path": "build/win_x64_debug/BuildTruth/CTestInventory.native.json",
+        "sha256": "36d4eea06ee32bddbee7689c2d994186e864892a255d49b5c54f79b0c7a3ed27",
+        "size": 89682
+      },
+      "durationMs": 123501
+    }
+  ],
+  "nativeEvidence": {
+    "raw": {
+      "path": "build/win_x64_debug/BuildTruth/NativeRenderLifecycle.raw.json",
+      "sha256": "6d2ef76fb555e46bc2961aacfc5bec296f4a58e1feb69b5c054c6dae3e1b9322",
+      "size": 609
+    },
+    "normalized": {
+      "path": "build/win_x64_debug/BuildTruth/NativeEvidence.json",
+      "sha256": "8636ad89ba817b2e367683c47e8a83cbac6204e4a07500b18e71e3140565e21c",
+      "size": 1018
+    },
+    "requestedBackend": "DX12",
+    "actualBackend": "DX12",
+    "fallback": {
+      "backendFallback": false,
+      "softwareAdapter": false,
+      "softwareAdapterAllowed": false
+    }
+  }
+}

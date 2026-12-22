@@ -6,7 +6,6 @@
  */
 
 #include "Core/Math/AABB.h"
-#include "Engine/ECS/IWorldEcsRuntimeServices.h"
 #include "Resource/ResourceContentIdentity.h"
 #include "ResourceSceneAdapters/ECS/EcsSceneAssetLoadCoordinator.h"
 #include "Samples/SampleContext.h"
@@ -21,13 +20,20 @@
 
 namespace RVX
 {
+    class IWorldEcsRuntimeServices;
+
     /** @brief Value-only state retained by one sample model request. */
     struct LoadedSampleModel
     {
         ResourceSceneAdapters::EcsModelAssetLoadRef request;
         Resource::ResourceLoadRequestId resourceRequestId;
         ResourceSceneAdapters::EcsSceneAssetLoadStatus status;
+        /** @brief Exact logical path issued to the Resource runtime. */
+        std::string resourcePath;
+        /** @brief Physical catalog path retained solely for evidence/report lookup. */
         std::filesystem::path sourcePath;
+        /** @brief Exact Scene and generation used to acquire the cached status. */
+        ResourceSceneAdapters::EcsModelAssetLoadRef lastReadinessRequest;
 
         /** @brief Pointer-free root identity from the latest status snapshot. */
         [[nodiscard]] SceneECS::SceneEntityRef GetRootEntityRef() const noexcept
@@ -132,6 +138,9 @@ namespace RVX
         [[nodiscard]] ResourceSceneAdapters::EcsSceneAssetLoadStatus UpdateReadiness(
             LoadedSampleModel& model) const;
 
+        /** @brief Refresh model.status in place, reusing only a proven stable resident value. */
+        void PollReadiness(LoadedSampleModel& model) const;
+
         [[nodiscard]] bool Cancel(LoadedSampleModel& model) const;
 
         /** @brief Cancel while retaining only value retirement evidence. */
@@ -151,8 +160,11 @@ namespace RVX
         GetContentVerificationReceipt(const std::filesystem::path& path) const;
 
     private:
+        void RefreshReadiness(LoadedSampleModel& model) const;
+
         [[nodiscard]] bool RequestResolved(
-            const std::filesystem::path& path,
+            std::string resourcePath,
+            const std::filesystem::path& sourcePath,
             Resource::ResourceLoadOptions resourceOptions,
             LoadedSampleModel& outModel,
             std::string& outError) const;

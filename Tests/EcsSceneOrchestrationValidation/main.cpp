@@ -12,10 +12,19 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace
 {
+    // Existing callers can take the address of each no-argument entry point.
+    using RVX::SceneECS::SceneSpatialIndex;
+    using RVX::SceneECS::TransformHierarchy;
+    static_assert(std::is_member_function_pointer_v<decltype(&TransformHierarchy::BeginSimulationFrame)>);
+    static_assert(std::is_member_function_pointer_v<decltype(&TransformHierarchy::ResolveSimulationTransforms)>);
+    static_assert(std::is_member_function_pointer_v<decltype(&TransformHierarchy::SynchronizeRenderWorldTransforms)>);
+    static_assert(std::is_member_function_pointer_v<decltype(&SceneSpatialIndex::Synchronize)>);
+
     struct BeginBarrierProbe
     {
         RVX::uint32 value = 0;
@@ -254,6 +263,480 @@ TEST(EcsSceneOrchestrationValidation, TickRunsVariableAndFixedPhasesInTheDocumen
                   "RenderExtraction",
                   "EndFrameCleanup",
               }));
+}
+
+TEST(EcsSceneOrchestrationValidation, StaticPhaseReuseAtModelScalePreservesSingleEntityMotion)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+
+    constexpr uint32 entityCount = 6000;
+    SceneEcsRuntime runtime;
+    auto spawn = runtime.BeginSpawnTransaction();
+    RuntimeEntityDesc desc;
+    desc.bounds.extents = Vec3(0.5f);
+    const SceneSpawnEntityId movingId = spawn.Create(desc);
+    ASSERT_TRUE(movingId.IsValid());
+    for (uint32 index = 1; index < entityCount; ++index)
+    {
+        desc.localTransform.translation.x = static_cast<float32>(index * 2);
+        ASSERT_TRUE(spawn.Create(desc).IsValid());
+    }
+    const auto spawned = spawn.Commit();
+    ASSERT_TRUE(spawned.IsApplied());
+    const auto moving = spawned.GetEntity(movingId);
+    ASSERT_TRUE(moving.IsValid());
+
+    bool moveOnNextTick = false;
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "MoveOneStaticEntity",
+        .phase = ECS::ProcessorPhase::Gameplay,
+        .run = [moving, &moveOnNextTick](ECS::Registry& registry)
+        {
+            if (moveOnNextTick)
+            {
+                EXPECT_TRUE(registry.Write<LocalTransform>(moving, [](LocalTransform& local)
+                {
+                    local.translation.x = -5.0f;
+                }));
+                moveOnNextTick = false;
+            }
+        },
+    }));
+
+    const SceneEcsTickRequest request{
+        .fixedDeltaSeconds = 1.0 / 60.0,
+        .fixedStepCount = 1,
+    };
+    const auto cold = runtime.Tick(request);
+    ASSERT_TRUE(cold.succeeded);
+    EXPECT_EQ(cold.beginSimulationTransforms.entityCount, entityCount);
+    EXPECT_EQ(cold.beginSimulationTransforms.resolvedCount, entityCount);
+    EXPECT_EQ(cold.spatial.inserted, entityCount);
+    const auto coldStats = runtime.GetDiagnosticsSnapshot().staticPhaseReuse;
+
+    const auto warm = runtime.Tick(request);
+    ASSERT_TRUE(warm.succeeded);
+    EXPECT_EQ(warm.beginSimulationTransforms.unchangedCount, entityCount);
+    EXPECT_EQ(warm.presentationTransforms.unchangedCount, entityCount);
+    EXPECT_EQ(warm.synchronizedRenderTransformCount, 0u);
+    EXPECT_EQ(warm.spatial.indexed, entityCount);
+    EXPECT_EQ(warm.spatial.unchanged, entityCount);
+    const auto warmStats = runtime.GetDiagnosticsSnapshot().staticPhaseReuse;
+    EXPECT_EQ(warmStats.simulationTransformResolves, coldStats.simulationTransformResolves + 4);
+    EXPECT_EQ(warmStats.previousSimulationTransformCopies, coldStats.previousSimulationTransformCopies + 1);
+    EXPECT_EQ(warmStats.renderTransformSynchronizations, coldStats.renderTransformSynchronizations + 1);
+    EXPECT_EQ(warmStats.spatialSynchronizations, coldStats.spatialSynchronizations + 1);
+
+    moveOnNextTick = true;
+    const auto changed = runtime.Tick(request);
+    ASSERT_TRUE(changed.succeeded);
+    EXPECT_EQ(changed.prePhysicsFixedTransforms.resolvedCount, 1u);
+    EXPECT_EQ(changed.prePhysicsFixedTransforms.unchangedCount, entityCount - 1);
+    EXPECT_EQ(changed.synchronizedRenderTransformCount, 1u);
+    EXPECT_EQ(changed.spatial.updated, 1u);
+    EXPECT_EQ(changed.spatial.unchanged, entityCount - 1);
+    const auto changedStats = runtime.GetDiagnosticsSnapshot().staticPhaseReuse;
+    EXPECT_EQ(changedStats.simulationTransformResolves, warmStats.simulationTransformResolves + 3);
+    EXPECT_EQ(changedStats.previousSimulationTransformCopies, warmStats.previousSimulationTransformCopies + 1);
+    EXPECT_EQ(changedStats.renderTransformSynchronizations, warmStats.renderTransformSynchronizations);
+    EXPECT_EQ(changedStats.spatialSynchronizations, warmStats.spatialSynchronizations);
+
+    const auto& registry = runtime.GetRegistry();
+    const auto* render = registry.TryGet<RenderWorldTransform>(moving);
+    const auto* previous = registry.TryGet<PreviousSimulationWorldTransform>(moving);
+    ASSERT_NE(render, nullptr);
+    ASSERT_NE(previous, nullptr);
+    EXPECT_FLOAT_EQ(render->matrix[3].x, -5.0f);
+    EXPECT_FLOAT_EQ(previous->matrix[3].x, 0.0f);
+    EXPECT_TRUE(runtime.GetSpatialIndex().QueryPoint(Vec3(0.0f)).empty());
+    const auto moved = runtime.GetSpatialIndex().QueryPoint(Vec3(-5.0f, 0.0f, 0.0f));
+    ASSERT_EQ(moved.size(), 1u);
+    EXPECT_EQ(moved.front().id.entity, moving);
+
+    ASSERT_TRUE(runtime.Tick(request).succeeded);
+    EXPECT_FLOAT_EQ(registry.TryGet<PreviousSimulationWorldTransform>(moving)->matrix[3].x, -5.0f);
+    const auto finalStats = runtime.GetDiagnosticsSnapshot().staticPhaseReuse;
+    EXPECT_EQ(finalStats.previousSimulationTransformCopies,
+              changedStats.previousSimulationTransformCopies);
+}
+
+TEST(EcsSceneOrchestrationValidation, SparseCopiesKeepIndependentSimulationAndRenderBoundaries)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    const auto camera = runtime.CreateEntity();
+    const auto mesh = runtime.CreateEntity();
+    const auto other = runtime.CreateEntity();
+    ASSERT_TRUE(camera.IsValid() && mesh.IsValid() && other.IsValid());
+    bool moveMesh = false;
+    bool invalidateCopies = false;
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "MoveMeshAfterPreviousPose",
+        .phase = ECS::ProcessorPhase::Gameplay,
+        .run = [&](ECS::Registry& registry)
+        {
+            if (moveMesh)
+            {
+                ASSERT_TRUE(registry.Write<LocalTransform>(mesh, [](auto& local)
+                {
+                    local.translation.x = 7.0f;
+                }));
+                moveMesh = false;
+            }
+            if (invalidateCopies)
+            {
+                ASSERT_TRUE(registry.Write<RenderWorldTransform>(other, [](auto& value)
+                {
+                    value.sourceRevision = 0;
+                }));
+                ASSERT_TRUE(registry.Write<PreviousSimulationWorldTransform>(other, [](auto& value)
+                {
+                    value.sourceRevision = 0;
+                }));
+                invalidateCopies = false;
+            }
+        },
+    }));
+    const auto& registry = runtime.GetRegistry();
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    const auto stationaryVersion = registry.GetFragmentWriteVersion<RenderWorldTransform>(other);
+    ASSERT_TRUE(runtime.SetLocalTransform(camera, {.translation = {1.0f, 0.0f, 0.0f}}));
+    moveMesh = true;
+    const auto first = runtime.Tick();
+    ASSERT_TRUE(first.succeeded);
+    EXPECT_EQ(first.beginSimulationTransforms.resolvedCount, 1u);
+    EXPECT_EQ(first.presentationTransforms.resolvedCount, 1u);
+    EXPECT_EQ(first.synchronizedRenderTransformCount, 2u);
+    EXPECT_EQ(registry.GetFragmentWriteVersion<RenderWorldTransform>(other), stationaryVersion);
+    EXPECT_FLOAT_EQ(registry.TryGet<PreviousSimulationWorldTransform>(mesh)->matrix[3].x, 0.0f);
+    EXPECT_FLOAT_EQ(registry.TryGet<RenderWorldTransform>(mesh)->matrix[3].x, 7.0f);
+    EXPECT_FLOAT_EQ(registry.TryGet<PreviousSimulationWorldTransform>(camera)->matrix[3].x, 1.0f);
+
+    // The previous-pose copy must include the last gameplay write as well as
+    // the new camera write. Only the camera needs a new render transform.
+    ASSERT_TRUE(runtime.SetLocalTransform(camera, {.translation = {2.0f, 0.0f, 0.0f}}));
+    const auto second = runtime.Tick();
+    ASSERT_TRUE(second.succeeded);
+    EXPECT_EQ(second.synchronizedRenderTransformCount, 1u);
+    EXPECT_FLOAT_EQ(registry.TryGet<PreviousSimulationWorldTransform>(mesh)->matrix[3].x, 7.0f);
+    EXPECT_FLOAT_EQ(registry.TryGet<RenderWorldTransform>(camera)->matrix[3].x, 2.0f);
+
+    // A changed destination pool invalidates the corresponding source filter.
+    invalidateCopies = true;
+    ASSERT_TRUE(runtime.SetLocalTransform(camera, {.translation = {3.0f, 0.0f, 0.0f}}));
+    const auto third = runtime.Tick();
+    ASSERT_TRUE(third.succeeded);
+    EXPECT_EQ(third.synchronizedRenderTransformCount, 2u);
+    const auto revision = registry.TryGet<SimulationWorldTransform>(other)->revision;
+    EXPECT_EQ(registry.TryGet<RenderWorldTransform>(other)->sourceRevision, revision);
+    EXPECT_EQ(registry.TryGet<PreviousSimulationWorldTransform>(other)->sourceRevision, 0u);
+    ASSERT_TRUE(runtime.SetLocalTransform(camera, {.translation = {4.0f, 0.0f, 0.0f}}));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(registry.TryGet<PreviousSimulationWorldTransform>(other)->sourceRevision, revision);
+}
+
+TEST(EcsSceneOrchestrationValidation, FailedOwnerTickForcesStaticPhasesToRebuild)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+
+    SceneEcsRuntime runtime;
+    ASSERT_TRUE(runtime.CreateEntity().IsValid());
+    bool fail = false;
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "FailAfterStaticPhases",
+        .phase = ECS::ProcessorPhase::Feature,
+        .runWithContext = [&fail](ECS::ProcessorExecutionContext& ctx)
+        {
+            if (fail)
+            {
+                ctx.ReportFailure("Retry must rebuild static phases");
+            }
+        },
+    }));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    ASSERT_TRUE(runtime.Tick().succeeded);
+
+    fail = true;
+    EXPECT_FALSE(runtime.Tick().succeeded);
+    const auto failed = runtime.GetDiagnosticsSnapshot().staticPhaseReuse;
+    fail = false;
+    const auto retried = runtime.Tick();
+    ASSERT_TRUE(retried.succeeded);
+    EXPECT_EQ(retried.spatial.unchanged, 1u);
+
+    const auto recovered = runtime.GetDiagnosticsSnapshot().staticPhaseReuse;
+    EXPECT_EQ(recovered.simulationTransformResolves, failed.simulationTransformResolves + 1);
+    EXPECT_EQ(recovered.previousSimulationTransformCopies, failed.previousSimulationTransformCopies);
+    EXPECT_EQ(recovered.renderTransformSynchronizations, failed.renderTransformSynchronizations);
+    EXPECT_EQ(recovered.spatialSynchronizations, failed.spatialSynchronizations);
+}
+
+namespace
+{
+    RVX::ECS::EntityHandle PopulateRigidMeshes(
+        RVX::SceneECS::SceneEcsRuntime& runtime, RVX::uint32 count, RVX::uint32 slots = 1)
+    {
+        using namespace RVX;
+        using namespace RVX::SceneECS;
+        auto spawn = runtime.BeginSpawnTransaction();
+        MaterialSlots materials;
+        materials.count = slots;
+        for (uint32 i = 0; i < slots; ++i)
+            materials.values[i].materialAssetId.value = 200 + i;
+        SceneSpawnEntityId first;
+        for (uint32 i = 0; i < count; ++i)
+        {
+            RuntimeEntityDesc desc;
+            desc.localTransform.translation.x = static_cast<float32>(i);
+            const auto id = spawn.Create(desc);
+            if (i == 0) first = id;
+            if (!id.IsValid() ||
+                !spawn.Add<Mesh>(id, {.meshAssetId = {.value = 100 + i}, .submeshCount = slots}) ||
+                !spawn.Add<MaterialSlots>(id, materials) || !spawn.Add<Visibility>(id, {}))
+                return ECS::EntityHandle::Invalid();
+        }
+        auto result = spawn.Commit();
+        if (!result.IsApplied()) return ECS::EntityHandle::Invalid();
+        return result.GetEntity(first);
+    }
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshReuseWaitsForLastReaderAndKeepsOldSnapshotsAlive)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    std::shared_ptr<const FrozenSceneSnapshot> surviving;
+    {
+        SceneEcsRuntime runtime;
+        ASSERT_TRUE(PopulateRigidMeshes(runtime, 320).IsValid());
+        const auto reuses = [&]() { return runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections; };
+        for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+        ASSERT_GT(reuses(), 0u);
+        std::array<std::shared_ptr<const FrozenSceneSnapshot>, 4> held;
+        for (auto& reader : held)
+        {
+            reader = runtime.GetLatestFrozenSnapshot();
+            ASSERT_EQ(reader->meshes.size(), 320u);
+            ASSERT_TRUE(runtime.Tick().succeeded);
+            EXPECT_NE(runtime.GetLatestFrozenSnapshot()->meshes.data(), reader->meshes.data());
+        }
+        const auto before = reuses();
+        const auto revision = held[2]->revision;
+        const auto* rows = held[2]->meshes.data();
+        const auto* slots = held[2]->meshes.front().materialSlots.data();
+        // A weak reference must not keep checked-out values alive. Releasing
+        // one of two strong references must not return the data prematurely.
+        const std::weak_ptr<const FrozenSceneSnapshot> weak = held[2];
+        auto otherReader = held[2];
+        held[2].reset();
+        auto previous = runtime.GetLatestFrozenSnapshot();
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        EXPECT_EQ(reuses(), before);
+        EXPECT_FALSE(weak.expired());
+        std::thread release([reader = std::move(otherReader)]() mutable { reader.reset(); });
+        release.join();
+        EXPECT_TRUE(weak.expired());
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        EXPECT_EQ(reuses(), before + 1u);
+        const auto next = runtime.GetLatestFrozenSnapshot();
+        EXPECT_EQ(next->meshes.data(), rows);
+        EXPECT_EQ(next->meshes.front().materialSlots.data(), slots);
+        EXPECT_GT(next->revision, revision);
+        EXPECT_EQ(previous->meshes.front().source.meshAssetId.value, 100u);
+        EXPECT_TRUE(weak.expired());
+        // This older, separately allocated projection was retained throughout.
+        ASSERT_NE(next->meshes.data(), held[0]->meshes.data());
+        for (size_t i = 0; i < next->meshes.size(); ++i)
+        {
+            const auto& a = held[0]->meshes[i];
+            const auto& b = next->meshes[i];
+            ASSERT_EQ(a.materialSlots.size(), b.materialSlots.size());
+            EXPECT_TRUE(a.id == b.id && a.sourceEntity == b.sourceEntity &&
+                        a.source.meshAssetId == b.source.meshAssetId &&
+                        a.transformSourceRevision == b.transformSourceRevision &&
+                        a.previousSimulationSourceRevision == b.previousSimulationSourceRevision &&
+                        a.worldTransform == b.worldTransform &&
+                        a.previousSimulationWorldTransform == b.previousSimulationWorldTransform &&
+                        a.bounds.extents == b.bounds.extents && a.bounds.center == b.bounds.center &&
+                        a.visibilityWriteVersion == b.visibilityWriteVersion &&
+                        a.visibility.layerMask == b.visibility.layerMask &&
+                        a.materialSlots.front().id == b.materialSlots.front().id &&
+                        a.materialSlots.front().source.materialAssetId == b.materialSlots.front().source.materialAssetId &&
+                        !b.skinningBinding && !b.skinningPalette) << i;
+        }
+        surviving = held[0];
+    }
+    ASSERT_EQ(surviving->meshes.size(), 320u);
+    EXPECT_EQ(surviving->meshes.front().materialSlots.front().source.materialAssetId.value, 200u);
+    std::thread afterShutdown([reader = std::move(surviving)]() mutable { reader.reset(); });
+    afterShutdown.join();
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshReuseInvalidatesOnWritesAndRejectsLateReturns)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    const auto first = PopulateRigidMeshes(runtime, 320);
+    ASSERT_TRUE(first.IsValid());
+    const auto camera = runtime.CreateEntity();
+    ASSERT_TRUE(runtime.AddFragment<Camera>(camera));
+    // Move after BeginSimulation copies the old transform into history.
+    bool moveMesh = false;
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "MoveFrozenMesh",
+        .phase = ECS::ProcessorPhase::Gameplay,
+        .run = [&runtime, first, &moveMesh](ECS::Registry&)
+        {
+            if (moveMesh)
+            {
+                EXPECT_TRUE(runtime.SetLocalTransform(first, {.translation = {32.0f, 0.0f, 0.0f}}));
+                moveMesh = false;
+            }
+        },
+    }));
+    for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+    auto earlier = runtime.GetLatestFrozenSnapshot();
+    const auto counter = runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections;
+    ASSERT_GT(counter, 0u);
+    ASSERT_TRUE(runtime.SetLocalTransform(camera, {.translation = {1.0f, 0.0f, 0.0f}}));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, counter + 1);
+    EXPECT_FLOAT_EQ(runtime.GetLatestFrozenSnapshot()->cameras.front().worldTransform[3].x, 1.0f);
+    MaterialSlots changed;
+    changed.count = 1;
+    changed.values.front().materialAssetId.value = 999;
+    ASSERT_TRUE(runtime.SetFragment<MaterialSlots>(first, changed));
+    moveMesh = true;
+    ASSERT_TRUE(runtime.SetFragment<Visibility>(first, {.layerMask = 0x02u}));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, counter + 1);
+    EXPECT_EQ(earlier->meshes.front().materialSlots.front().source.materialAssetId.value, 200u);
+    EXPECT_FLOAT_EQ(earlier->meshes.front().worldTransform[3].x, 0.0f);
+    const auto newFirst = runtime.GetLatestFrozenSnapshot();
+    ASSERT_EQ(newFirst->meshes.front().sourceEntity, first);
+    EXPECT_FLOAT_EQ(newFirst->meshes.front().previousSimulationWorldTransform[3].x, 0.0f);
+    EXPECT_FLOAT_EQ(newFirst->meshes.front().worldTransform[3].x, 32.0f);
+    std::thread late([reader = std::move(earlier)]() mutable { reader.reset(); });
+    late.join();
+    for (uint32 i = 0; i < 7; ++i)
+    {
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        const auto current = runtime.GetLatestFrozenSnapshot();
+        ASSERT_EQ(current->meshes.size(), 320u);
+        const auto& mesh = current->meshes.front();
+        EXPECT_EQ(mesh.sourceEntity, first);
+        EXPECT_EQ(mesh.visibility.layerMask, 2u);
+        EXPECT_EQ(mesh.materialSlots.front().source.materialAssetId.value, 999u);
+        EXPECT_FLOAT_EQ(mesh.worldTransform[3].x, 32.0f);
+        EXPECT_FLOAT_EQ(mesh.previousSimulationWorldTransform[3].x, 32.0f);
+    }
+    EXPECT_GT(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, counter + 1);
+    ASSERT_TRUE(runtime.SetFragmentEnabled<Mesh>(first, false));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(runtime.GetLatestFrozenSnapshot()->meshes.size(), 319u);
+    ASSERT_TRUE(runtime.RemoveFragment<Mesh>(first));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(runtime.GetLatestFrozenSnapshot()->meshes.size(), 319u);
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshReusePreservesFailedSkinningFreezeAndRetry)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    const auto first = PopulateRigidMeshes(runtime, 320);
+    ASSERT_TRUE(first.IsValid());
+    const auto pose = runtime.CreateEntity();
+    for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+    const auto previous = runtime.GetLatestFrozenSnapshot();
+    const auto count = runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections;
+    ASSERT_GT(count, 0u);
+    ASSERT_TRUE(runtime.AddFragment<SkinnedMeshBinding>(first,
+        {.poseEntity = pose, .sourceModelAssetValue = 100, .sourceSkinIndex = 0}));
+    for (uint32 i = 0; i < 5; ++i)
+    {
+        EXPECT_FALSE(runtime.Tick().succeeded);
+        EXPECT_EQ(runtime.GetLatestFrozenSnapshot(), previous);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, count);
+        EXPECT_FALSE(previous->meshes.front().skinningBinding);
+    }
+    ASSERT_TRUE(runtime.RemoveFragment<SkinnedMeshBinding>(first));
+    for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_GT(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, count);
+    EXPECT_FALSE(runtime.GetLatestFrozenSnapshot()->meshes.front().skinningPalette);
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshReuseSkipsSmallAndOverBudgetProjections)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    constexpr uint32 largeCount = 4096;
+    static_assert(largeCount * (sizeof(FrozenSceneMesh) +
+                  MaterialSlots::MaxSlotCount * sizeof(FrozenSceneMaterialSlot)) > 4u * 1024u * 1024u);
+    for (const uint32 count : {1u, largeCount})
+    {
+        SceneEcsRuntime runtime;
+        ASSERT_TRUE(PopulateRigidMeshes(runtime, count, MaterialSlots::MaxSlotCount).IsValid());
+        for (uint32 i = 0; i < 6; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().staticPhaseReuse.frozenMeshProjections, 0u);
+        const auto snapshot = runtime.GetLatestFrozenSnapshot();
+        ASSERT_EQ(snapshot->meshes.size(), count);
+        EXPECT_EQ(snapshot->meshes.back().materialSlots.back().source.materialAssetId.value, 215u);
+    }
+}
+
+TEST(EcsSceneOrchestrationValidation, FrozenMeshConcurrentReturnsCannotCrossPublicationOrMaterialChanges)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    const auto first = PopulateRigidMeshes(runtime, 320);
+    ASSERT_TRUE(first.IsValid());
+    for (uint32 i = 0; i < 7; ++i) ASSERT_TRUE(runtime.Tick().succeeded);
+
+    std::array<std::shared_ptr<const FrozenSceneSnapshot>, 8> leases;
+    for (auto& lease : leases)
+    {
+        lease = runtime.GetLatestFrozenSnapshot();
+        ASSERT_TRUE(runtime.Tick().succeeded);
+    }
+    // Build a replacement generation while old readers still have references.
+    MaterialSlots changed;
+    changed.count = 1;
+    changed.values[0].materialAssetId.value = 420;
+    ASSERT_TRUE(runtime.SetFragment<MaterialSlots>(first, changed));
+    for (size_t i = 0; i < leases.size() / 2; ++i)
+    {
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        leases[i] = runtime.GetLatestFrozenSnapshot();
+    }
+    std::atomic<bool> start = false;
+    const auto release = [&](size_t offset) {
+        start.wait(false);
+        for (size_t i = offset; i < leases.size(); i += 2)
+        {
+            const auto& slot = leases[i]->meshes.front().materialSlots.front();
+            EXPECT_EQ(slot.source.materialAssetId.value, i < leases.size() / 2 ? 420u : 200u);
+            leases[i].reset();
+        }
+    };
+    std::thread a(release, 0);
+    std::thread b(release, 1);
+    start.store(true);
+    start.notify_all();
+    const bool succeeded = runtime.Tick().succeeded;
+    a.join();
+    b.join();
+    ASSERT_TRUE(succeeded);
+    for (uint32 i = 0; i < 7; ++i)
+    {
+        ASSERT_TRUE(runtime.Tick().succeeded);
+        EXPECT_EQ(runtime.GetLatestFrozenSnapshot()->meshes.front().materialSlots.front().source.materialAssetId.value, 420u);
+    }
 }
 
 TEST(EcsSceneOrchestrationValidation, FreezeCopiesPresentationResolvedTransformsAfterVariableMutation)
@@ -893,6 +1376,68 @@ TEST(EcsSceneOrchestrationValidation, ProcessorsCannotBypassStructuralPlaybackGu
     ASSERT_TRUE(runtime.Tick().succeeded);
     EXPECT_TRUE(deferredSubmission->IsApplied());
     EXPECT_TRUE(runtime.GetRegistry().Has<DeferredMutationProbe>(entity));
+}
+
+TEST(EcsSceneOrchestrationValidation, EntityReceiptAllowsDeferredCrossBufferAddOnlyInItsOriginScene)
+{
+    RVX::SceneECS::SceneEcsRuntime source;
+    RVX::SceneECS::SceneEcsRuntime target;
+    const RVX::ECS::EntityHandle local = target.CreateEntity();
+    ASSERT_TRUE(local.IsValid());
+
+    auto creation = source.CreateCommandBuffer();
+    const auto created = creation.Create();
+    auto consumer = source.CreateCommandBuffer();
+    const auto deferred = consumer.Add<SubmissionOrderProbe>(created, {.value = 7});
+    ASSERT_TRUE(created.IsQueued());
+    ASSERT_TRUE(deferred.IsQueued());
+    auto commands = target.CreateCommandBuffer();
+    const auto unresolvedForeign = commands.Add<SubmissionOrderProbe>(created, {.value = 8});
+    EXPECT_TRUE(unresolvedForeign.IsRejected());
+    EXPECT_EQ(unresolvedForeign.GetError(), RVX::ECS::CommandError::InvalidTarget);
+
+    const auto creationSubmission = source.SubmitCommandBuffer(std::move(creation));
+    const auto consumerSubmission = source.SubmitCommandBuffer(std::move(consumer));
+    ASSERT_TRUE(source.Tick().succeeded);
+    ASSERT_TRUE(created.IsResolved());
+    ASSERT_EQ(created.GetEntity(), local);
+    EXPECT_TRUE(creationSubmission.IsApplied());
+    EXPECT_TRUE(consumerSubmission.IsApplied());
+    EXPECT_TRUE(deferred.IsApplied());
+    ASSERT_NE(source.GetRegistry().TryGet<SubmissionOrderProbe>(local), nullptr);
+    EXPECT_EQ(source.GetRegistry().TryGet<SubmissionOrderProbe>(local)->value, 7u);
+
+    const auto foreign = commands.Add<SubmissionOrderProbe>(created, {.value = 9});
+    EXPECT_TRUE(foreign.IsRejected());
+    EXPECT_EQ(foreign.GetError(), RVX::ECS::CommandError::InvalidTarget);
+    const auto valid = commands.Create();
+    const auto submission = target.SubmitCommandBuffer(std::move(commands));
+    ASSERT_TRUE(target.Tick().succeeded);
+    EXPECT_TRUE(submission.IsApplied());
+    EXPECT_TRUE(valid.IsResolved());
+    EXPECT_TRUE(unresolvedForeign.IsRejected());
+    EXPECT_TRUE(foreign.IsRejected());
+    EXPECT_FALSE(target.GetRegistry().Has<SubmissionOrderProbe>(local));
+}
+
+TEST(EcsSceneOrchestrationValidation, EntityReceiptRejectsAddWhenConsumerPlaysBeforeCreation)
+{
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    auto creation = runtime.CreateCommandBuffer();
+    const auto created = creation.Create();
+    auto consumer = runtime.CreateCommandBuffer();
+    const auto early = consumer.Add<SubmissionOrderProbe>(created, {.value = 7});
+    ASSERT_TRUE(early.IsQueued());
+
+    const auto consumerSubmission = runtime.SubmitCommandBuffer(std::move(consumer));
+    const auto creationSubmission = runtime.SubmitCommandBuffer(std::move(creation));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_TRUE(consumerSubmission.IsRejected());
+    EXPECT_TRUE(early.IsRejected());
+    EXPECT_EQ(early.GetError(), RVX::ECS::CommandError::InvalidTarget);
+    EXPECT_TRUE(creationSubmission.IsApplied());
+    ASSERT_TRUE(created.IsResolved());
+    EXPECT_FALSE(runtime.GetRegistry().Has<SubmissionOrderProbe>(created.GetEntity()));
 }
 
 TEST(EcsSceneOrchestrationValidation, SceneCommandBufferBlocksAuthorityFragmentsAndRoutesLifecycleAndHierarchy)

@@ -1,0 +1,365 @@
+{
+  "schemaVersion": 1,
+  "profiles": {
+    "legacy": {
+      "exposureEV100": 1.35,
+      "bloom": true,
+      "bloomThreshold": 2.25,
+      "bloomIntensity": 0.15,
+      "shadowAtlasResolution": 2048,
+      "shadowCascadeCount": 3,
+      "shadowMaxDistance": 70,
+      "shadowBias": 0.0008,
+      "shadowFilterRadius": 1,
+      "cascadeBlendRatio": 0.05
+    },
+    "realtime": {
+      "exposureEV100": 1.35,
+      "bloom": false,
+      "bloomThreshold": 2.25,
+      "bloomIntensity": 0.15,
+      "shadowAtlasResolution": 2048,
+      "shadowCascadeCount": 3,
+      "shadowMaxDistance": 64,
+      "shadowBias": 0.0008,
+      "shadowFilterRadius": 1,
+      "cascadeBlendRatio": 0.05
+    },
+    "cinematic": {
+      "exposureEV100": 1.35,
+      "bloom": true,
+      "bloomThreshold": 1.95,
+      "bloomIntensity": 0.17,
+      "shadowAtlasResolution": 4096,
+      "shadowCascadeCount": 3,
+      "shadowMaxDistance": 70,
+      "shadowBias": 0.0008,
+      "shadowFilterRadius": 1.4,
+      "cascadeBlendRatio": 0.09,
+      "specularAntialiasing": true,
+      "softContactHardening": true
+    }
+  },
+  "lights": [
+    {
+      "kind": "directional",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": [
+        0.64,
+        0.75,
+        1
+      ],
+      "intensity": 6,
+      "range": 10,
+      "innerConeDegrees": 0,
+      "outerConeDegrees": 45,
+      "shadowBias": 0.0008,
+      "castsShadows": true,
+      "eulerDegrees": [
+        -55,
+        25,
+        0
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        -2.75,
+        3.63,
+        5.14
+      ],
+      "color": [
+        0.78,
+        0.86,
+        1.0
+      ],
+      "intensity": 25.0,
+      "range": 5.0,
+      "innerConeDegrees": 24.189998626708984,
+      "outerConeDegrees": 41.0,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "target": [
+        -2.55,
+        0.0,
+        5.5
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        0.31,
+        3.63,
+        5.14
+      ],
+      "color": [
+        0.78,
+        0.86,
+        1.0
+      ],
+      "intensity": 24.0,
+      "range": 5.0,
+      "innerConeDegrees": 23.599998474121094,
+      "outerConeDegrees": 40.0,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "target": [
+        0.52,
+        0.0,
+        5.6
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        6.07,
+        3.63,
+        5.14
+      ],
+      "color": [
+        0.84,
+        0.9,
+        1.0
+      ],
+      "intensity": 30.0,
+      "range": 5.5,
+      "innerConeDegrees": 25.369998931884766,
+      "outerConeDegrees": 43.0,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "target": [
+        5.8,
+        0.0,
+        5.5
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        6.32,
+        2.67,
+        1.47
+      ],
+      "color": [
+        1.0,
+        0.82,
+        0.66
+      ],
+      "intensity": 34.0,
+      "range": 4.8,
+      "innerConeDegrees": 29.499998092651367,
+      "outerConeDegrees": 50.0,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "target": [
+        6.5,
+        0.6,
+        -0.33
+      ]
+    },
+    {
+      "kind": "point",
+      "position": [
+        -0.6,
+        2.65,
+        -1.9
+      ],
+      "color": [
+        0.72,
+        0.82,
+        1.0
+      ],
+      "intensity": 10.0,
+      "range": 4.5,
+      "innerConeDegrees": 0.0,
+      "outerConeDegrees": 0,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "eulerDegrees": [
+        0,
+        0,
+        0
+      ]
+    }
+  ],
+  "inspectionLights": [
+    {
+      "kind": "spot",
+      "position": [
+        -1.9,
+        3.52,
+        1.7
+      ],
+      "color": [
+        1.0,
+        0.83,
+        0.64
+      ],
+      "intensity": 300.0,
+      "range": 7.0,
+      "innerConeDegrees": 20.649999618530273,
+      "outerConeDegrees": 35.0,
+      "shadowBias": 0.0008,
+      "castsShadows": true,
+      "target": [
+        0.0,
+        0.75,
+        0.7
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        1.85,
+        3.48,
+        -1.62
+      ],
+      "color": [
+        0.53,
+        0.76,
+        1.0
+      ],
+      "intensity": 290.0,
+      "range": 6.5,
+      "innerConeDegrees": 18.28999900817871,
+      "outerConeDegrees": 31.0,
+      "shadowBias": 0.0008,
+      "castsShadows": true,
+      "target": [
+        0.0,
+        0.9,
+        -0.6
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        -3.45,
+        1.45,
+        2.85
+      ],
+      "color": [
+        0.73,
+        0.87,
+        1.0
+      ],
+      "intensity": 210.0,
+      "range": 6.5,
+      "innerConeDegrees": 16.51999855041504,
+      "outerConeDegrees": 28.0,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "target": [
+        -0.62,
+        0.7,
+        0.38
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        1.04,
+        2.3,
+        -4.02
+      ],
+      "color": [
+        1.0,
+        0.73,
+        0.46
+      ],
+      "intensity": 7.0,
+      "range": 2.1,
+      "innerConeDegrees": 31.85999870300293,
+      "outerConeDegrees": 54.0,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "target": [
+        1.04,
+        1.72,
+        -4.65
+      ]
+    },
+    {
+      "kind": "spot",
+      "position": [
+        2.96,
+        2.3,
+        -4.02
+      ],
+      "color": [
+        1.0,
+        0.73,
+        0.46
+      ],
+      "intensity": 7.0,
+      "range": 2.1,
+      "innerConeDegrees": 31.85999870300293,
+      "outerConeDegrees": 54.0,
+      "shadowBias": 0.0008,
+      "castsShadows": false,
+      "target": [
+        2.96,
+        1.72,
+        -4.65
+      ]
+    }
+  ],
+  "tour": [
+    {
+      "tick": 0,
+      "cameraOffset": [
+        0,
+        0,
+        0
+      ],
+      "targetOffset": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "tick": 180,
+      "cameraOffset": [
+        0.24,
+        0.08,
+        0.2
+      ],
+      "targetOffset": [
+        0.02,
+        0.04,
+        -0.05
+      ]
+    },
+    {
+      "tick": 420,
+      "cameraOffset": [
+        0.55,
+        0.16,
+        0.43
+      ],
+      "targetOffset": [
+        0.02,
+        0.05,
+        -0.19
+      ]
+    },
+    {
+      "tick": 620,
+      "cameraOffset": [
+        0.66,
+        0.2,
+        0.54
+      ],
+      "targetOffset": [
+        -0.05,
+        0.07,
+        -0.3
+      ]
+    }
+  ]
+}

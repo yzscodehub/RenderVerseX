@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "profiles": {
+    "legacy": {
+      "exposureEV100": 3,
+      "bloom": false,
+      "bloomThreshold": 1,
+      "bloomIntensity": 1
+    },
+    "realtime": {
+      "localIrradiance": true,
+      "exposureEV100": 1,
+      "bloom": false,
+      "bloomThreshold": 1,
+      "bloomIntensity": 1
+    },
+    "cinematic": {
+      "exposureEV100": 1,
+      "bloom": false,
+      "bloomThreshold": 1,
+      "bloomIntensity": 1,
+      "specularAntialiasing": true
+    }
+  },
+  "lights": [],
+  "inspectionLights": [],
+  "tour": [
+    {
+      "tick": 0,
+      "cameraOffset": [
+        0,
+        0,
+        0
+      ],
+      "targetOffset": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "tick": 180,
+      "cameraOffset": [
+        0.18,
+        0.035,
+        0.08
+      ],
+      "targetOffset": [
+        0,
+        0.06,
+        0.04
+      ]
+    },
+    {
+      "tick": 420,
+      "cameraOffset": [
+        0.36,
+        0.08,
+        0.19
+      ],
+      "targetOffset": [
+        -0.04,
+        0.11,
+        0.1
+      ]
+    },
+    {
+      "tick": 620,
+      "cameraOffset": [
+        0.42,
+        0.1,
+        0.28
+      ],
+      "targetOffset": [
+        -0.08,
+        0.14,
+        0.17
+      ]
+    }
+  ]
+}

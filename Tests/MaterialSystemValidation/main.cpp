@@ -1,13 +1,18 @@
 #include "Core/Core.h"
 #include "Common/RenderRuntimeTestHarness.h"
+#include "Material/TransparentMaterialBindingSnapshot.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Material/MaterialBinder.h"
 #include "Render/Material/MaterialClassification.h"
+#include "Render/Material/MaterialGPUEncoding.h"
 #include "Render/Material/MaterialSystem.h"
-#include "Render/Material/MaterialTemplate.h"
 #include "Resources/FrameConstantUploadArena.h"
+#include "Resources/RecordingUploadCache.h"
+#include "Resources/RenderResourceRegistry.h"
+#include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderSubmissionTracker.h"
-#include "Resource/Loader/TextureLoader.h"
+#include "Resource/Loader/CookedTextureLoader.h"
+#include "Resource/ResourceManager.h"
 #include "Resource/Types/MaterialResource.h"
 #include "Resource/Types/ShaderResource.h"
 #include "Resource/Types/TextureResource.h"
@@ -21,19 +26,80 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 using namespace RVX;
 
 namespace
 {
+    float EvaluateToonDiffuseQuantizationReference(
+        float nDotL,
+        float authoredBandCount)
+    {
+        const float bandCount = std::clamp(
+            std::round(authoredBandCount), 1.0f, 64.0f);
+        const float lit = std::clamp(nDotL, 0.0f, 1.0f);
+        if (bandCount <= 1.0f)
+        {
+            return lit;
+        }
+
+        const float bandIndex = std::min(
+            std::floor(lit * bandCount), bandCount - 1.0f);
+        return bandIndex / (bandCount - 1.0f);
+    }
+
+    Resource::TextureHandle PrepareCookedTexture(
+        const std::filesystem::path& path,
+        std::string& outError)
+    {
+        Resource::CookedTextureLoader loader;
+        Resource::ResourceLoadPreparationContext context;
+        context.requestedPath = path.string();
+        context.resolvedPath = path.string();
+        context.assetKey = Resource::MakeAssetKey(
+            context.requestedPath, Resource::ResourceType::Texture);
+        context.resourceIdentityPath = context.assetKey.canonicalPath;
+        context.rootResourceId = Resource::GenerateResourceId(
+            context.resourceIdentityPath);
+
+        Resource::PreparedResourceBundle bundle;
+        Resource::ResourceLoadError error;
+        if (!loader.Prepare(context, bundle, error))
+        {
+            outError = error.message;
+            return {};
+        }
+
+        std::vector<Resource::IResource*> resources;
+        resources.reserve(bundle.GetEntries().size());
+        for (const Resource::PreparedResourceEntry& entry : bundle.GetEntries())
+            resources.push_back(entry.resource.Get());
+        Resource::ResourceCache publicationCache;
+        if (!publicationCache.StorePreparedBatch(resources))
+        {
+            outError = "Could not publish prepared cooked texture bundle.";
+            return {};
+        }
+
+        auto* texture = dynamic_cast<Resource::TextureResource*>(
+            bundle.GetRoot().Get());
+        if (!texture)
+            outError = "Cooked texture bundle root has the wrong type.";
+        return Resource::TextureHandle(texture);
+    }
+
     class FakeBuffer final : public RHIBuffer
     {
     public:
@@ -55,6 +121,7 @@ namespace
 
         void* Map() override
         {
+            ++m_mapCount;
             if (!m_mapSucceeds || m_storage.empty() || m_isMapped)
                 return nullptr;
 
@@ -93,10 +160,22 @@ namespace
         }
 
         const std::vector<uint8>& GetStorage() const { return m_storage; }
+        uint64 GetLastWriteOffset() const { return m_lastWriteOffset; }
+        uint64 GetLastWriteSize() const { return m_lastWriteSize; }
+        uint32 GetMapCount() const { return m_mapCount; }
         uint32 GetCommitMappedWriteCount() const { return m_commitMappedWriteCount; }
         void SetCommitSucceeds(bool succeeds) { m_commitSucceeds = succeeds; }
 
     private:
+        RHIHostWriteReceipt CommitMappedWriteRangeImpl(uint64 offset, uint64 size) override
+        {
+            m_lastWriteOffset = offset;
+            m_lastWriteSize = size;
+            return RHIBuffer::CommitMappedWriteRangeImpl(offset, size);
+        }
+
+        uint64 m_lastWriteOffset = 0;
+        uint64 m_lastWriteSize = 0;
         RHIBufferDesc m_desc;
         std::string m_debugName = m_desc.debugName ? m_desc.debugName : "";
         std::vector<uint8> m_storage;
@@ -104,6 +183,7 @@ namespace
         bool m_mapSucceeds = true;
         bool m_commitSucceeds = true;
         bool m_isMapped = false;
+        uint32 m_mapCount = 0;
         uint32 m_commitMappedWriteCount = 0;
     };
 
@@ -164,20 +244,40 @@ namespace
     class FakeDescriptorSetLayout final : public RHIDescriptorSetLayout
     {
     public:
-        FakeDescriptorSetLayout()
+        explicit FakeDescriptorSetLayout(bool completeMaterialABI = false)
         {
             m_entries.push_back({0, RHIBindingType::DynamicUniformBuffer, RHIShaderStage::All, 1, true});
+            if (completeMaterialABI)
+            {
+                for (uint32 index = 0; index < RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT; ++index)
+                {
+                    const auto slot = static_cast<MaterialUploadTextureSlot>(index);
+                    m_entries.push_back({GetMaterialTextureDescriptorBinding(slot),
+                        RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
+                    m_entries.push_back({GetMaterialSamplerDescriptorBinding(slot),
+                        RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
+                }
+                m_entries.push_back({RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING,
+                    RHIBindingType::ShaderResourceBuffer, RHIShaderStage::All, 1, false});
+                return;
+            }
             m_entries.push_back({1, RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
             m_entries.push_back({2, RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
             m_entries.push_back({3, RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
             m_entries.push_back({4, RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
             m_entries.push_back({5, RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
-            m_entries.push_back({6, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
-            m_entries.push_back({7, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
-            m_entries.push_back({8, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
+            m_entries.push_back({6, RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
+            m_entries.push_back({7, RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
+            m_entries.push_back({8, RHIBindingType::SampledTexture, RHIShaderStage::All, 1, false});
             m_entries.push_back({9, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
             m_entries.push_back({10, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
-            m_entries.push_back({11, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::All, 1, false});
+            m_entries.push_back({11, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
+            m_entries.push_back({12, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
+            m_entries.push_back({13, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
+            m_entries.push_back({14, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
+            m_entries.push_back({15, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
+            m_entries.push_back({16, RHIBindingType::Sampler, RHIShaderStage::All, 1, false});
+            m_entries.push_back({17, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::All, 1, false});
         }
 
         const std::vector<RHIBindingLayoutEntry>& GetEntries() const override { return m_entries; }
@@ -190,7 +290,7 @@ namespace
     {
     public:
         explicit FakeDescriptorSet(const RHIDescriptorSetDesc& desc)
-            : bindings(desc.bindings)
+            : RHIDescriptorSet(desc), bindings(desc.bindings)
         {
         }
 
@@ -323,13 +423,19 @@ namespace
         {
         }
 
-        uint64 GetCompletedValue() const override { return m_completedValue; }
+        uint64 GetCompletedValue() const override
+        {
+            ++m_queryCount;
+            return m_completedValue;
+        }
+        uint64 GetQueryCount() const { return m_queryCount; }
         void Signal(uint64 value) override { m_completedValue = value; }
         void SignalOnQueue(uint64 value, RHICommandQueueType) override { m_completedValue = value; }
         void Wait(uint64 value, uint64 = UINT64_MAX) override { m_completedValue = value; }
 
     private:
         uint64 m_completedValue = 0;
+        mutable uint64 m_queryCount = 0;
     };
 
     class FakeDevice final : public IRHIDevice
@@ -358,9 +464,17 @@ namespace
             capabilities.queueTopology.activeDomainCount = 3;
         }
 
+        RHIDeviceRuntimeStatus QueryRuntimeStatus() const noexcept override
+        {
+            ++runtimeQueries;
+            return runtimeStatus;
+        }
+
         RHIBufferRef CreateBuffer(const RHIBufferDesc& desc) override
         {
             ++createdBufferCount;
+            if (createdBufferCount == throwOnBufferCreation)
+                throw std::runtime_error("Simulated page creation failure");
             if (failBufferCreation)
                 return nullptr;
 
@@ -440,6 +554,9 @@ namespace
             return SubmitCommandContext(nullptr, signalFence);
         }
 
+        // A replacement tracker owns independent fences, even on one device.
+        void RestartSubmissionValuesForNewTracker() { m_nextFenceValue = 1; }
+
         RHISwapChainRef CreateSwapChain(const RHISwapChainDesc&) override { return nullptr; }
 
         RHIFenceRef CreateFence(uint64 initialValue = 0) override
@@ -488,7 +605,10 @@ namespace
             return nullptr;
         }
 
+        mutable uint32 runtimeQueries = 0;
+        RHIDeviceRuntimeStatus runtimeStatus = RHIDeviceRuntimeStatus::Ready;
         uint32 createdBufferCount = 0;
+        uint32 throwOnBufferCreation = 0;
         uint32 createdTextureCount = 0;
         uint32 createdTextureViewCount = 0;
         uint32 createdSamplerCount = 0;
@@ -828,6 +948,842 @@ namespace
     }
 
     TEST(FrameConstantUploadArenaValidation,
+         NonzeroRangeClearsOnlySlotPaddingAndPreservesAdjacentSlots)
+    {
+        FakeDevice device;
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 3, "RecordingPageRanges"));
+        std::array<uint8, 256> full;
+        full.fill(0xA5);
+        FrameConstantUploadAllocation allocation;
+        for (uint32 slot = 0; slot < 3; ++slot)
+        {
+            ASSERT_TRUE(arena.Allocate(full.data(), full.size(), allocation));
+        }
+        arena.ReleaseUnsubmittedFrame();
+        ASSERT_TRUE(arena.Allocate(full.data(), full.size(), allocation));
+        const uint32 marker = 0x12345678;
+        ASSERT_TRUE(arena.Allocate(&marker, sizeof(marker), allocation));
+        const auto* buffer = static_cast<const FakeBuffer*>(allocation.buffer.Get());
+        ASSERT_NE(nullptr, buffer);
+        EXPECT_EQ(256u, allocation.dynamicOffset);
+        EXPECT_EQ(256u, buffer->GetLastWriteOffset());
+        EXPECT_EQ(256u, buffer->GetLastWriteSize());
+        const auto& bytes = buffer->GetStorage();
+        ASSERT_EQ(768u, bytes.size());
+        EXPECT_EQ(0, std::memcmp(bytes.data(), full.data(), full.size()));
+        EXPECT_EQ(0, std::memcmp(bytes.data() + 256, &marker, sizeof(marker)));
+        EXPECT_TRUE(std::all_of(bytes.begin() + 256 + sizeof(marker), bytes.begin() + 512,
+                                [](uint8 value) { return value == 0; }));
+        EXPECT_EQ(0, std::memcmp(bytes.data() + 512, full.data(), full.size()));
+    }
+
+    TEST(FrameConstantUploadArenaValidation, BatchMatchesIndividualSlotsWithOnePublicationPerPage)
+    {
+        FakeDevice device;
+        FakeDevice referenceDevice;
+        FrameConstantUploadArena arena;
+        FrameConstantUploadArena reference;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 3, "BatchPages"));
+        ASSERT_TRUE(reference.Initialize(&referenceDevice, 256, 3, "IndividualPages"));
+        const uint32 marker = 0xBAADF00D;
+        FrameConstantUploadAllocation prefix;
+        FrameConstantUploadAllocation single;
+        ASSERT_TRUE(arena.Allocate(&marker, sizeof(marker), prefix));
+        ASSERT_TRUE(reference.Allocate(&marker, sizeof(marker), single));
+        const uint32 before = device.runtimeQueries;
+        const uint32 values[] = {11, 22, 33, 44, 55, 66, 77};
+        std::vector<FrameConstantUploadAllocation> batch;
+        ASSERT_TRUE(arena.AllocateBatch(values, sizeof(uint32), 7, batch));
+        ASSERT_EQ(7u, batch.size());
+        EXPECT_EQ(3u, device.runtimeQueries - before);
+        EXPECT_EQ(3u, arena.GetPageCount());
+        ASSERT_EQ(3u, device.retainedBuffers.size());
+        for (uint32 i = 0; i < batch.size(); ++i)
+        {
+            ASSERT_TRUE(reference.Allocate(&values[i], sizeof(uint32), single));
+            ASSERT_TRUE(batch[i].IsValid());
+            EXPECT_EQ(single.pageIdentity, batch[i].pageIdentity);
+            EXPECT_EQ(single.slot, batch[i].slot);
+            EXPECT_EQ(single.dynamicOffset, batch[i].dynamicOffset);
+            EXPECT_EQ(device.retainedBuffers[(i + 1) / 3].Get(), batch[i].buffer.Get());
+        }
+        ASSERT_EQ(3u, referenceDevice.retainedBuffers.size());
+        for (uint32 page = 0; page < 3; ++page)
+        {
+            const auto* actual = static_cast<const FakeBuffer*>(device.retainedBuffers[page].Get());
+            const auto* expected = static_cast<const FakeBuffer*>(referenceDevice.retainedBuffers[page].Get());
+            EXPECT_EQ(expected->GetStorage(), actual->GetStorage());
+            EXPECT_EQ(page == 0 ? 2u : 1u, actual->GetMapCount());
+            EXPECT_EQ(actual->GetMapCount(), actual->GetCommitMappedWriteCount());
+            EXPECT_EQ(page == 0 ? 256u : 0u, actual->GetLastWriteOffset());
+            EXPECT_EQ(page == 1 ? 768u : 512u, actual->GetLastWriteSize());
+        }
+        ASSERT_TRUE(arena.Allocate(&marker, sizeof(marker), single));
+        EXPECT_EQ(batch.back().pageIdentity, single.pageIdentity);
+        EXPECT_EQ(2u, single.slot);
+        EXPECT_EQ(prefix.buffer.Get(), batch.front().buffer.Get());
+    }
+
+    TEST(FrameConstantUploadArenaValidation, BatchClearsReusedPaddingAndRetainsPublishedBuffers)
+    {
+        FakeDevice device;
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 4, "BatchPadding"));
+        std::array<uint8, 1024> full;
+        full.fill(0xD7);
+        std::vector<FrameConstantUploadAllocation> batch;
+        ASSERT_TRUE(arena.AllocateBatch(full.data(), 256, 4, batch));
+        ASSERT_EQ(4u, batch.size());
+        const auto* buffer = static_cast<const FakeBuffer*>(batch.front().buffer.Get());
+        EXPECT_EQ(1u, buffer->GetMapCount());
+        EXPECT_EQ(1u, buffer->GetCommitMappedWriteCount());
+        EXPECT_EQ(0, std::memcmp(buffer->GetStorage().data(), full.data(), full.size()));
+        arena.ReleaseUnsubmittedFrame();
+        const uint8 records[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        ASSERT_TRUE(arena.AllocateBatch(records, 3, 3, batch));
+        ASSERT_EQ(3u, batch.size());
+        EXPECT_EQ(2u, buffer->GetMapCount());
+        EXPECT_EQ(2u, buffer->GetCommitMappedWriteCount());
+        EXPECT_EQ(768u, buffer->GetLastWriteSize());
+        ASSERT_EQ(buffer, batch.front().buffer.Get());
+        arena.Shutdown();
+        device.retainedBuffers.clear();
+        ASSERT_EQ(3u, buffer->GetRefCount());
+        const auto& bytes = buffer->GetStorage();
+        for (size_t i = 0; i < 3; ++i)
+        {
+            const uint8* slot = bytes.data() + i * 256;
+            EXPECT_EQ(0, std::memcmp(slot, records + i * 3, 3));
+            EXPECT_TRUE(std::all_of(slot + 3, slot + 256, [](uint8 b) { return b == 0; }));
+        }
+        EXPECT_EQ(0, std::memcmp(bytes.data() + 768, full.data(), 256));
+    }
+
+    TEST(RecordingUploadCacheValidation, WaitsForCompletionAndIndependentSnapshotRelease)
+    {
+        FakeDevice device;
+        device.deferFenceCompletion = true;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RecordingUploadCache cache;
+        cache.SetTracker(&tracker);
+        RHIBufferDesc desc;
+        desc.memoryType = RHIMemoryType::Upload;
+        desc.usage = RHIBufferUsage::Constant;
+        desc.size = 256;
+        desc.debugName = "RecordingTest";
+
+        auto first = cache.Acquire(device, desc);
+        auto held = cache.Acquire(device, desc);
+        ASSERT_TRUE(first && held);
+        const auto firstId = first->GetResourceInstanceId();
+        const auto heldId = held->GetResourceInstanceId();
+        ASSERT_NE(firstId, heldId);
+        FakeCommandContext context;
+        const auto point = tracker.Submit(&context);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
+        ASSERT_TRUE(cache.Submit(token));
+        first.Reset();
+        device.retainedBuffers.clear();
+        cache.Poll();
+        auto pending = cache.Acquire(device, desc);
+        ASSERT_TRUE(pending);
+        EXPECT_NE(firstId, pending->GetResourceInstanceId());
+        cache.Abort();
+        ASSERT_FALSE(device.retainedFences.empty());
+        static_cast<FakeFence*>(device.retainedFences.front().Get())->Signal(point.value);
+        cache.Poll();
+        auto recycled = cache.Acquire(device, desc);
+        ASSERT_TRUE(recycled);
+        EXPECT_EQ(firstId, recycled->GetResourceInstanceId());
+        auto extra = cache.Acquire(device, desc);
+        ASSERT_TRUE(extra);
+        EXPECT_NE(heldId, extra->GetResourceInstanceId());
+        held.Reset();
+        auto released = cache.Acquire(device, desc);
+        ASSERT_TRUE(released);
+        EXPECT_EQ(heldId, released->GetResourceInstanceId());
+        EXPECT_FALSE(cache.Submit(token)); // A prior submission cannot certify a new recording.
+        cache.Poll();
+        released.Reset();
+        recycled.Reset();
+        auto retry = cache.Acquire(device, desc);
+        ASSERT_TRUE(retry);
+        EXPECT_NE(firstId, retry->GetResourceInstanceId());
+        EXPECT_NE(heldId, retry->GetResourceInstanceId());
+    }
+
+    TEST(RecordingUploadCacheValidation, FailedCommitStaysQuarantinedWhenFallbackSubmits)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RecordingUploadCache cache;
+        cache.SetTracker(&tracker);
+        RHIBufferDesc desc;
+        desc.size = 256;
+        desc.memoryType = RHIMemoryType::Upload;
+        desc.usage = RHIBufferUsage::Constant;
+        desc.debugName = "CommitProbe";
+        auto failed = cache.Acquire(device, desc);
+        ASSERT_TRUE(failed);
+        const auto failedId = failed->GetResourceInstanceId();
+        static_cast<FakeBuffer*>(failed.Get())->SetCommitSucceeds(false);
+        ASSERT_NE(nullptr, failed->Map());
+        EXPECT_FALSE(cache.Commit(*failed));
+        failed.Reset();
+        device.retainedBuffers.clear();
+
+        auto fallback = cache.Acquire(device, desc);
+        ASSERT_TRUE(fallback);
+        const auto fallbackId = fallback->GetResourceInstanceId();
+        ASSERT_NE(failedId, fallbackId);
+        ASSERT_NE(nullptr, fallback->Map());
+        ASSERT_TRUE(cache.Commit(*fallback));
+        FakeCommandContext context;
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&context)));
+        ASSERT_TRUE(cache.Submit(token));
+        ASSERT_EQ(GPUCompletionStatus::Completed, tracker.Query(token));
+        fallback.Reset();
+        device.retainedBuffers.clear();
+        cache.Poll();
+        auto recycled = cache.Acquire(device, desc);
+        ASSERT_TRUE(recycled);
+        EXPECT_EQ(fallbackId, recycled->GetResourceInstanceId());
+        auto extra = cache.Acquire(device, desc);
+        ASSERT_TRUE(extra);
+        EXPECT_NE(failedId, extra->GetResourceInstanceId());
+        cache.Abort();
+    }
+
+    TEST(RecordingUploadCacheValidation, TrackerChangeCannotCompletePendingOrRecordingStorage)
+    {
+        FakeDevice device;
+        device.deferFenceCompletion = true;
+        RenderSubmissionTracker first, second;
+        ASSERT_TRUE(first.Initialize(&device));
+        ASSERT_TRUE(second.Initialize(&device));
+        RecordingUploadCache cache;
+        cache.SetTracker(&first);
+        RHIBufferDesc desc;
+        desc.size = 256;
+        desc.memoryType = RHIMemoryType::Upload;
+        desc.usage = RHIBufferUsage::Constant;
+        desc.debugName = "SwitchProbe";
+        auto inFlight = cache.Acquire(device, desc);
+        ASSERT_TRUE(inFlight);
+        FakeCommandContext context;
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, first.Submit(&context)));
+        ASSERT_TRUE(cache.Submit(token));
+        ASSERT_EQ(GPUCompletionStatus::Pending, first.Query(token));
+        auto recording = cache.Acquire(device, desc);
+        ASSERT_TRUE(recording);
+        auto pendingId = inFlight->GetResourceInstanceId();
+        auto recordingId = recording->GetResourceInstanceId();
+        inFlight.Reset();
+        recording.Reset();
+        device.retainedBuffers.clear();
+        device.RestartSubmissionValuesForNewTracker();
+        device.deferFenceCompletion = false;
+        ASSERT_EQ(token.points[0], second.Submit(&context));
+        ASSERT_EQ(GPUCompletionStatus::Completed, second.Query(token));
+        ASSERT_EQ(GPUCompletionStatus::Pending, first.Query(token));
+        cache.SetTracker(&second);
+        cache.Poll();
+        auto next = cache.Acquire(device, desc);
+        ASSERT_TRUE(next);
+        EXPECT_NE(pendingId, next->GetResourceInstanceId());
+        EXPECT_NE(recordingId, next->GetResourceInstanceId());
+        cache.Reset();
+    }
+
+    TEST(RecordingUploadCacheValidation, AbortedAndLostRecordingsCannotLeakIntoNewTimeline)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RecordingUploadCache cache;
+        cache.SetTracker(&tracker);
+        RHIBufferDesc desc;
+        desc.memoryType = RHIMemoryType::Upload;
+        desc.usage = RHIBufferUsage::Constant;
+        desc.size = 256;
+        desc.debugName = "TimelineProbe";
+        auto first = cache.Acquire(device, desc);
+        ASSERT_TRUE(first);
+        const auto id = first->GetResourceInstanceId();
+        cache.Abort();
+        first.Reset();
+        device.retainedBuffers.clear();
+        auto second = cache.Acquire(device, desc);
+        ASSERT_TRUE(second);
+        EXPECT_NE(id, second->GetResourceInstanceId());
+        const auto secondId = second->GetResourceInstanceId();
+        FakeCommandContext context;
+        const auto point = tracker.Submit(&context);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
+        ASSERT_TRUE(cache.Submit(token));
+        second.Reset();
+        device.retainedBuffers.clear();
+        tracker.MarkDeviceLost();
+        cache.Poll();
+        RenderSubmissionTracker next;
+        ASSERT_TRUE(next.Initialize(&device));
+        cache.SetTracker(&next);
+        cache.Poll();
+        auto current = cache.Acquire(device, desc);
+        ASSERT_TRUE(current);
+        EXPECT_NE(secondId, current->GetResourceInstanceId());
+        cache.Reset();
+    }
+
+    TEST(FrameConstantUploadArenaValidation, FrozenPageWaitsForBothCompletionAndReplayRetirement)
+    {
+        FakeDevice device;
+        device.deferFenceCompletion = true;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 2, "FrozenReplay"));
+        arena.SetSubmissionTracker(&tracker);
+        const uint32 values[] = {11, 22, 33};
+        FrameConstantUploadAllocation first, peer, other, next;
+        ASSERT_TRUE(arena.Allocate(values, sizeof(uint32), first));
+        auto cache = arena.PinRecordedPage(first.buffer.Get());
+        ASSERT_TRUE(cache);
+        auto graph = arena.PinRecordedPage(first.buffer.Get());
+        ASSERT_EQ(cache, graph);
+        EXPECT_FALSE(arena.IsRecordedPageReusable(first.buffer.Get(), cache));
+        ASSERT_TRUE(arena.Allocate(values + 1, sizeof(uint32), peer));
+        EXPECT_EQ(first.pageIdentity, peer.pageIdentity);
+        EXPECT_EQ(1u, peer.slot);
+        ASSERT_TRUE(arena.Allocate(values + 2, sizeof(uint32), other));
+        ASSERT_NE(first.pageIdentity, other.pageIdentity);
+        auto earlyRelease = arena.PinRecordedPage(other.buffer.Get());
+        ASSERT_TRUE(earlyRelease);
+        const auto original = static_cast<FakeBuffer*>(first.buffer.Get())->GetStorage();
+
+        FakeCommandContext context;
+        const auto point = tracker.Submit(&context);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
+        ASSERT_TRUE(arena.NotifySubmission(token));
+        EXPECT_FALSE(arena.PinRecordedPage(first.buffer.Get()));
+        ASSERT_EQ(GPUCompletionStatus::Pending, tracker.Query(token));
+        EXPECT_TRUE(arena.IsRecordedPageReusable(first.buffer.Get(), cache));
+        EXPECT_FALSE(arena.IsRecordedPageReusable(first.buffer.Get(), {}));
+        EXPECT_FALSE(arena.IsRecordedPageReusable(nullptr, graph));
+        EXPECT_FALSE(arena.IsRecordedPageReusable(other.buffer.Get(), graph));
+        EXPECT_FALSE(arena.IsRecordedPageReusable(first.buffer.Get(), earlyRelease));
+        {
+            FrameConstantUploadArena foreign;
+            ASSERT_TRUE(foreign.Initialize(&device, 256, 1, "ForeignArena"));
+            foreign.SetSubmissionTracker(&tracker);
+            EXPECT_FALSE(foreign.IsRecordedPageReusable(first.buffer.Get(), graph));
+            const std::shared_ptr<const void> wrongOwner(earlyRelease, graph.get());
+            const std::shared_ptr<const void> wrongAddress(graph, earlyRelease.get());
+            EXPECT_FALSE(arena.IsRecordedPageReusable(first.buffer.Get(), wrongOwner));
+            EXPECT_FALSE(arena.IsRecordedPageReusable(first.buffer.Get(), wrongAddress));
+        }
+        earlyRelease.reset();
+        cache.reset();
+        ASSERT_TRUE(arena.Allocate(values, sizeof(uint32), next));
+        EXPECT_NE(first.pageIdentity, next.pageIdentity);
+        EXPECT_NE(other.pageIdentity, next.pageIdentity);
+        arena.ReleaseUnsubmittedFrame();
+        ASSERT_FALSE(device.retainedFences.empty());
+        device.retainedFences.front()->Signal(point.value);
+        arena.PollCompletions();
+        EXPECT_FALSE(arena.PinRecordedPage(first.buffer.Get()));
+        EXPECT_TRUE(arena.IsRecordedPageReusable(first.buffer.Get(), graph));
+        ASSERT_TRUE(arena.Allocate(values, sizeof(uint32), next));
+        EXPECT_EQ(other.pageIdentity, next.pageIdentity);
+        EXPECT_EQ(original, static_cast<FakeBuffer*>(first.buffer.Get())->GetStorage());
+        arena.ReleaseUnsubmittedFrame();
+        graph.reset();
+        ASSERT_TRUE(arena.Allocate(values + 2, sizeof(uint32), next));
+        EXPECT_EQ(first.pageIdentity, next.pageIdentity);
+        EXPECT_EQ(0u, next.slot);
+    }
+
+    TEST(FrameConstantUploadArenaValidation, FrozenAbortRequiresLeaseReleaseAndExactRecordingOwner)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 2, "FrozenAbort"));
+        const uint32 value = 17;
+        FrameConstantUploadAllocation untracked, first, other;
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), untracked));
+        EXPECT_FALSE(arena.PinRecordedPage(untracked.buffer.Get()));
+        arena.ReleaseUnsubmittedFrame();
+        arena.SetSubmissionTracker(&tracker);
+        EXPECT_FALSE(arena.PinRecordedPage(nullptr));
+        EXPECT_FALSE(arena.PinRecordedPage(untracked.buffer.Get()));
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), first));
+        auto pin = arena.PinRecordedPage(first.buffer.Get());
+        ASSERT_TRUE(pin);
+        arena.ReleaseUnsubmittedFrame();
+        EXPECT_FALSE(arena.PinRecordedPage(first.buffer.Get()));
+        EXPECT_FALSE(arena.IsRecordedPageReusable(first.buffer.Get(), pin));
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), other));
+        EXPECT_NE(first.pageIdentity, other.pageIdentity);
+        FakeCommandContext context;
+        GPUCompletionToken unrelated;
+        ASSERT_TRUE(InsertGPUCompletionPoint(unrelated, tracker.Submit(&context)));
+        ASSERT_TRUE(arena.NotifySubmission(unrelated));
+        arena.PollCompletions();
+        EXPECT_FALSE(arena.IsRecordedPageReusable(first.buffer.Get(), pin));
+        pin.reset();
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), other));
+        EXPECT_EQ(first.pageIdentity, other.pageIdentity);
+        EXPECT_EQ(0u, other.slot);
+    }
+
+    TEST(FrameConstantUploadArenaValidation, FrozenPagesRejectStaleEvidenceTrackerSwitchAndLoss)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker first, second;
+        ASSERT_TRUE(first.Initialize(&device));
+        ASSERT_TRUE(second.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 1, "FrozenTimeline"));
+        arena.SetSubmissionTracker(&first);
+        FakeCommandContext context;
+        GPUCompletionToken stale;
+        ASSERT_TRUE(InsertGPUCompletionPoint(stale, first.Submit(&context)));
+        const uint32 value = 42;
+        FrameConstantUploadAllocation a, b, c;
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), a));
+        auto pin = arena.PinRecordedPage(a.buffer.Get());
+        ASSERT_TRUE(pin);
+        EXPECT_FALSE(arena.NotifySubmission(stale));
+        EXPECT_FALSE(arena.IsRecordedPageReusable(a.buffer.Get(), pin));
+        pin.reset();
+        EXPECT_FALSE(arena.PinRecordedPage(a.buffer.Get()));
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), b));
+        EXPECT_NE(a.pageIdentity, b.pageIdentity);
+        pin = arena.PinRecordedPage(b.buffer.Get());
+        ASSERT_TRUE(pin);
+        arena.ReleaseUnsubmittedFrame();
+        arena.SetSubmissionTracker(&second);
+        pin.reset();
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), c));
+        EXPECT_NE(b.pageIdentity, c.pageIdentity);
+        pin = arena.PinRecordedPage(c.buffer.Get());
+        ASSERT_TRUE(pin);
+        GPUCompletionToken submitted;
+        ASSERT_TRUE(InsertGPUCompletionPoint(submitted, second.Submit(&context)));
+        ASSERT_TRUE(arena.NotifySubmission(submitted));
+        EXPECT_TRUE(arena.IsRecordedPageReusable(c.buffer.Get(), pin));
+        second.MarkDeviceLost();
+        EXPECT_FALSE(arena.IsRecordedPageReusable(c.buffer.Get(), pin));
+        arena.PollCompletions();
+        pin.reset();
+        EXPECT_EQ(3u, arena.GetUnusablePageCount());
+        EXPECT_FALSE(arena.PinRecordedPage(c.buffer.Get()));
+    }
+
+    TEST(FrameConstantUploadArenaValidation, CompletedFrozenPageRejectsRepeatedReplayEvidence)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 1, "FrozenReplayEvidence"));
+        arena.SetSubmissionTracker(&tracker);
+        const uint32 value = 42;
+        FrameConstantUploadAllocation first, next;
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), first));
+        auto pin = arena.PinRecordedPage(first.buffer.Get());
+        ASSERT_TRUE(pin);
+        FakeCommandContext context;
+        GPUCompletionToken original, replay;
+        ASSERT_TRUE(InsertGPUCompletionPoint(original, tracker.Submit(&context)));
+        ASSERT_TRUE(arena.NotifySubmission(original));
+        arena.PollCompletions();
+        EXPECT_TRUE(arena.IsRecordedPageReusable(first.buffer.Get(), pin));
+        ASSERT_TRUE(InsertGPUCompletionPoint(replay, tracker.Submit(&context)));
+        ASSERT_TRUE(arena.NotifySubmission(replay));
+        EXPECT_TRUE(arena.IsRecordedPageReusable(first.buffer.Get(), pin));
+        EXPECT_FALSE(arena.NotifySubmission(replay));
+        EXPECT_FALSE(arena.IsRecordedPageReusable(first.buffer.Get(), pin));
+        pin.reset();
+        EXPECT_EQ(1u, arena.GetUnusablePageCount());
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), next));
+        EXPECT_NE(first.pageIdentity, next.pageIdentity);
+    }
+
+    TEST(FrameConstantUploadArenaValidation, FrozenReplayRequiresHealthyOriginalTimeline)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker first, second;
+        ASSERT_TRUE(first.Initialize(&device));
+        ASSERT_TRUE(second.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 1, "FrozenReplayTimeline"));
+        arena.SetSubmissionTracker(&first);
+        const uint32 value = 42;
+        FrameConstantUploadAllocation page;
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), page));
+        auto pin = arena.PinRecordedPage(page.buffer.Get());
+        ASSERT_TRUE(pin);
+        FakeCommandContext context;
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, first.Submit(&context)));
+        ASSERT_TRUE(arena.NotifySubmission(token));
+        arena.PollCompletions();
+        ASSERT_TRUE(arena.IsRecordedPageReusable(page.buffer.Get(), pin));
+        device.RestartSubmissionValuesForNewTracker();
+        ASSERT_EQ(token.points[0], second.Submit(&context));
+        arena.SetSubmissionTracker(&second);
+        EXPECT_FALSE(arena.IsRecordedPageReusable(page.buffer.Get(), pin));
+        arena.SetSubmissionTracker(&first);
+        EXPECT_FALSE(arena.IsRecordedPageReusable(page.buffer.Get(), pin));
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), page));
+        pin = arena.PinRecordedPage(page.buffer.Get());
+        ASSERT_TRUE(pin);
+        GPUCompletionToken current;
+        ASSERT_TRUE(InsertGPUCompletionPoint(current, first.Submit(&context)));
+        ASSERT_TRUE(arena.NotifySubmission(current));
+        ASSERT_TRUE(arena.IsRecordedPageReusable(page.buffer.Get(), pin));
+        device.runtimeStatus = RHIDeviceRuntimeStatus::DeviceLost;
+        EXPECT_FALSE(arena.IsRecordedPageReusable(page.buffer.Get(), pin));
+    }
+
+    TEST(FrameConstantUploadArenaValidation, BatchSubmissionProtectsEveryPageUntilExplicitPoll)
+    {
+        FakeDevice device;
+        device.deferFenceCompletion = true;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 3, "BatchSubmission"));
+        arena.SetSubmissionTracker(&tracker);
+        const uint32 values[] = {1, 2, 3, 4};
+        std::vector<FrameConstantUploadAllocation> submitted;
+        ASSERT_TRUE(arena.AllocateBatch(values, sizeof(uint32), 4, submitted));
+        ASSERT_EQ(4u, submitted.size());
+        ASSERT_NE(submitted.front().pageIdentity, submitted.back().pageIdentity);
+        FakeCommandContext context;
+        const GPUCompletionPoint point = tracker.Submit(&context);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
+        ASSERT_TRUE(arena.NotifySubmission(token));
+        std::vector<FrameConstantUploadAllocation> next;
+        ASSERT_TRUE(arena.AllocateBatch(values, sizeof(uint32), 2, next));
+        EXPECT_NE(submitted.front().pageIdentity, next.front().pageIdentity);
+        EXPECT_NE(submitted.back().pageIdentity, next.front().pageIdentity);
+        ASSERT_FALSE(device.retainedFences.empty());
+        static_cast<FakeFence*>(device.retainedFences.front().Get())->Signal(point.value);
+        arena.PollCompletions();
+        ASSERT_TRUE(arena.AllocateBatch(values, sizeof(uint32), 4, next));
+        ASSERT_EQ(submitted.size(), next.size());
+        for (size_t i = 0; i < next.size(); ++i)
+        {
+            EXPECT_EQ(submitted[i].pageIdentity, next[i].pageIdentity);
+            EXPECT_EQ(submitted[i].slot, next[i].slot);
+        }
+        EXPECT_EQ(3u, arena.GetPageCount());
+    }
+
+    TEST(FrameConstantUploadArenaValidation, TrackerSwitchRejectsEqualValuesFromIndependentTimelines)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker firstTracker;
+        RenderSubmissionTracker secondTracker;
+        ASSERT_TRUE(firstTracker.Initialize(&device));
+        ASSERT_TRUE(secondTracker.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 1, "TimelineCollision"));
+        arena.SetSubmissionTracker(&firstTracker);
+        const uint32 firstValue = 0x12345678U;
+        FrameConstantUploadAllocation first;
+        ASSERT_TRUE(arena.Allocate(&firstValue, sizeof(firstValue), first));
+        auto* firstBuffer = static_cast<FakeBuffer*>(first.buffer.Get());
+        const auto original = firstBuffer->GetStorage();
+        device.deferFenceCompletion = true;
+        FakeCommandContext context;
+        const auto a = firstTracker.Submit(&context);
+        ASSERT_EQ(a.domain, GPUQueueDomain::Graphics);
+        ASSERT_EQ(a.value, 1U);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, a));
+        ASSERT_TRUE(arena.NotifySubmission(token));
+        ASSERT_EQ(firstTracker.Query(token), GPUCompletionStatus::Pending);
+
+        arena.SetSubmissionTracker(&secondTracker);
+        device.RestartSubmissionValuesForNewTracker();
+        device.deferFenceCompletion = false;
+        const auto b = secondTracker.Submit(&context);
+        ASSERT_EQ(b.domain, a.domain);
+        ASSERT_EQ(b.value, a.value);
+        ASSERT_EQ(secondTracker.Query(token), GPUCompletionStatus::Completed);
+        arena.PollCompletions();
+        EXPECT_EQ(arena.GetUnusablePageCount(), 1U);
+        const uint32 nextValue = 0x87654321U;
+        FrameConstantUploadAllocation next;
+        ASSERT_TRUE(arena.Allocate(&nextValue, sizeof(nextValue), next));
+        EXPECT_NE(next.pageIdentity, first.pageIdentity);
+        EXPECT_NE(next.buffer.Get(), first.buffer.Get());
+        EXPECT_EQ(firstBuffer->GetStorage(), original);
+        EXPECT_EQ(firstTracker.Query(token), GPUCompletionStatus::Pending);
+        EXPECT_EQ(device.waitIdleCount, 0U);
+
+        arena.ReleaseUnsubmittedFrame();
+        ASSERT_FALSE(device.retainedFences.empty());
+        device.retainedFences.front()->Signal(a.value);
+        ASSERT_EQ(firstTracker.Query(token), GPUCompletionStatus::Completed);
+        arena.Shutdown();
+        EXPECT_EQ(arena.GetPageCount(), 0U);
+        ASSERT_TRUE(arena.Initialize(&device, 256, 1, "NewArena"));
+        EXPECT_EQ(arena.GetUnusablePageCount(), 0U);
+        arena.SetSubmissionTracker(&secondTracker);
+        FrameConstantUploadAllocation fresh;
+        ASSERT_TRUE(arena.Allocate(&nextValue, sizeof(nextValue), fresh));
+        EXPECT_NE(fresh.buffer.Get(), first.buffer.Get());
+    }
+
+    TEST(FrameConstantUploadArenaValidation, TrackerSwitchIsolatesOpenPagesButPreservesExplicitAborts)
+    {
+        FakeDevice device;
+        RenderSubmissionTracker firstTracker;
+        RenderSubmissionTracker secondTracker;
+        ASSERT_TRUE(firstTracker.Initialize(&device));
+        ASSERT_TRUE(secondTracker.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 2, "OpenTimelineChange"));
+        arena.SetSubmissionTracker(&firstTracker);
+        const uint32 values[] = {1U, 2U, 3U};
+        std::vector<FrameConstantUploadAllocation> recorded;
+        ASSERT_TRUE(arena.AllocateBatch(values, sizeof(uint32), 3, recorded));
+        ASSERT_EQ(arena.GetPageCount(), 2U);
+        arena.SetSubmissionTracker(nullptr);
+        arena.SetSubmissionTracker(&secondTracker);
+        EXPECT_EQ(arena.GetUnusablePageCount(), 2U);
+        FrameConstantUploadAllocation next;
+        ASSERT_TRUE(arena.Allocate(values, sizeof(uint32), next));
+        EXPECT_NE(next.pageIdentity, recorded.front().pageIdentity);
+        EXPECT_NE(next.pageIdentity, recorded.back().pageIdentity);
+        EXPECT_EQ(next.slot, 0U);
+        arena.ReleaseUnsubmittedFrame();
+        arena.SetSubmissionTracker(&firstTracker);
+        FrameConstantUploadAllocation reused;
+        ASSERT_TRUE(arena.Allocate(values, sizeof(uint32), reused));
+        EXPECT_EQ(reused.pageIdentity, next.pageIdentity);
+        EXPECT_EQ(reused.slot, 0U);
+        EXPECT_EQ(arena.GetUnusablePageCount(), 2U);
+    }
+
+    TEST(FrameConstantUploadArenaValidation, SameTrackerRebindPreservesRecordingAndCompletion)
+    {
+        FakeDevice device;
+        device.deferFenceCompletion = true;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 2, "SameTimeline"));
+        arena.SetSubmissionTracker(&tracker);
+        const uint32 value = 42U;
+        FrameConstantUploadAllocation first, peer;
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), first));
+        arena.SetSubmissionTracker(&tracker);
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), peer));
+        EXPECT_EQ(first.pageIdentity, peer.pageIdentity);
+        EXPECT_EQ(peer.slot, 1U);
+        FakeCommandContext context;
+        const auto point = tracker.Submit(&context);
+        GPUCompletionToken completion;
+        ASSERT_TRUE(InsertGPUCompletionPoint(completion, point));
+        ASSERT_TRUE(arena.NotifySubmission(completion));
+        arena.SetSubmissionTracker(&tracker);
+        arena.PollCompletions();
+        EXPECT_EQ(arena.GetUnusablePageCount(), 0U);
+        ASSERT_EQ(tracker.Query(completion), GPUCompletionStatus::Pending);
+        device.retainedFences.front()->Signal(point.value);
+        arena.PollCompletions();
+        arena.SetSubmissionTracker(nullptr);
+        tracker.Shutdown();
+        ASSERT_TRUE(tracker.Initialize(&device));
+        arena.SetSubmissionTracker(&tracker);
+        FrameConstantUploadAllocation completed;
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), completed));
+        EXPECT_EQ(completed.pageIdentity, first.pageIdentity);
+        EXPECT_EQ(completed.slot, 0U);
+        EXPECT_EQ(arena.GetUnusablePageCount(), 0U);
+        EXPECT_EQ(device.waitIdleCount, 0U);
+    }
+
+    TEST(FrameConstantUploadArenaValidation, BatchRejectsInvalidInputBeforeMapping)
+    {
+        FakeDevice device;
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 3, "BatchInvalid"));
+        std::vector<FrameConstantUploadAllocation> batch;
+        const uint32 value = 7;
+        const auto reject = [&](const void* source, uint64 size, uint32 count)
+        {
+            batch.resize(1);
+            EXPECT_FALSE(arena.AllocateBatch(source, size, count, batch));
+            EXPECT_TRUE(batch.empty());
+            EXPECT_EQ(0u, arena.GetPageCount());
+        };
+        reject(nullptr, sizeof(value), 1);
+        reject(&value, 0, 1);
+        reject(&value, sizeof(value), 0);
+        reject(&value, 257, 1);
+        reject(&value, std::numeric_limits<uint64>::max(), 2);
+        device.runtimeStatus = RHIDeviceRuntimeStatus::DeviceLost;
+        reject(&value, sizeof(value), 1);
+        device.runtimeStatus = RHIDeviceRuntimeStatus::Ready;
+        ASSERT_TRUE(arena.Initialize(&device, UINT32_MAX, 1, "BatchAddressOverflow"));
+        reject(&value, UINT32_MAX, UINT32_MAX);
+        EXPECT_EQ(0u, device.createdBufferCount);
+    }
+
+    TEST(FrameConstantUploadArenaValidation, BackendExceptionCannotPublishAPartialBatch)
+    {
+        FakeDevice device;
+        device.throwOnBufferCreation = 2;
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 2, "ThrowingBatch"));
+        const uint32 records[] = {11, 22, 33};
+        std::vector<FrameConstantUploadAllocation> bindings(1);
+        EXPECT_FALSE(arena.AllocateBatch(records, sizeof(uint32), 3, bindings));
+        EXPECT_TRUE(bindings.empty());
+        ASSERT_EQ(arena.GetPageCount(), 1u);
+        auto* first = device.lastCreatedBuffer;
+        ASSERT_NE(first, nullptr);
+        ASSERT_TRUE(arena.AllocateBatch(records, sizeof(uint32), 1, bindings));
+        EXPECT_NE(bindings.front().buffer.Get(), first);
+        EXPECT_EQ(0, std::memcmp(first->GetStorage().data() + 256, records + 1, sizeof(uint32)));
+        arena.ReleaseUnsubmittedFrame();
+        ASSERT_TRUE(arena.AllocateBatch(records, sizeof(uint32), 2, bindings));
+        EXPECT_EQ(bindings.front().buffer.Get(), first);
+    }
+
+    TEST(FrameConstantUploadArenaValidation, FailedSecondPageReturnsNoBatchAndPreservesEarlierSlots)
+    {
+        for (bool failMap : {true, false})
+        {
+            FakeDevice device;
+            FrameConstantUploadArena arena;
+            ASSERT_TRUE(arena.Initialize(&device, 256, 3, "BatchFailedPage"));
+            const uint32 marker = 0x12345678;
+            FrameConstantUploadAllocation prefix;
+            ASSERT_TRUE(arena.Allocate(&marker, sizeof(marker), prefix));
+            device.bufferMapSucceeds = !failMap;
+            device.bufferCommitSucceeds = failMap;
+            const uint32 values[] = {4, 5, 6, 7};
+            std::vector<FrameConstantUploadAllocation> batch(1);
+            EXPECT_FALSE(arena.AllocateBatch(values, sizeof(uint32), 4, batch));
+            EXPECT_TRUE(batch.empty());
+            ASSERT_EQ(2u, arena.GetPageCount());
+            EXPECT_EQ(1u, arena.GetUnusablePageCount());
+            const auto* first = static_cast<const FakeBuffer*>(prefix.buffer.Get());
+            EXPECT_EQ(0, std::memcmp(first->GetStorage().data(), &marker, sizeof(marker)));
+            EXPECT_EQ(2u, first->GetCommitMappedWriteCount());
+            auto* failed = device.lastCreatedBuffer;
+            EXPECT_EQ(1u, failed->GetMapCount());
+            EXPECT_EQ(failMap ? 0u : 1u, failed->GetCommitMappedWriteCount());
+            device.bufferMapSucceeds = true;
+            device.bufferCommitSucceeds = true;
+            ASSERT_TRUE(arena.AllocateBatch(values, sizeof(uint32), 2, batch));
+            EXPECT_NE(first, batch.front().buffer.Get());
+            EXPECT_NE(failed, batch.front().buffer.Get());
+            arena.ReleaseUnsubmittedFrame();
+            ASSERT_TRUE(arena.AllocateBatch(values, sizeof(uint32), 4, batch));
+            EXPECT_EQ(first, batch.front().buffer.Get());
+            EXPECT_NE(failed, batch.back().buffer.Get());
+        }
+    }
+
+    TEST(FrameConstantUploadArenaValidation,
+         RecordingPageSkipsFenceQueriesUntilRolloverOrExplicitPoll)
+    {
+        FakeDevice device;
+        device.deferFenceCompletion = true;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 4, "RecordingPageReuse"));
+        arena.SetSubmissionTracker(&tracker);
+        const uint32 value = 42;
+        FrameConstantUploadAllocation submitted;
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), submitted));
+        FakeCommandContext context;
+        const GPUCompletionPoint point = tracker.Submit(&context);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
+        ASSERT_TRUE(arena.NotifySubmission(token));
+        ASSERT_FALSE(device.retainedFences.empty());
+        auto* fence = static_cast<FakeFence*>(device.retainedFences.front().Get());
+        const uint64 before = fence->GetQueryCount();
+        FrameConstantUploadAllocation current;
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), current));
+        EXPECT_NE(submitted.pageIdentity, current.pageIdentity);
+        ASSERT_EQ(before + 1, fence->GetQueryCount());
+        FrameConstantUploadAllocation next;
+        for (uint32 slot = 1; slot < 4; ++slot)
+        {
+            ASSERT_TRUE(arena.Allocate(&value, sizeof(value), next));
+            EXPECT_EQ(current.pageIdentity, next.pageIdentity);
+            EXPECT_EQ(slot, next.slot);
+        }
+        EXPECT_EQ(before + 1, fence->GetQueryCount());
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), next));
+        EXPECT_EQ(before + 2, fence->GetQueryCount());
+        EXPECT_NE(current.pageIdentity, next.pageIdentity);
+        EXPECT_NE(submitted.pageIdentity, next.pageIdentity);
+        EXPECT_EQ(0u, next.slot);
+        fence->Signal(point.value);
+        arena.PollCompletions();
+        EXPECT_EQ(before + 3, fence->GetQueryCount());
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), next));
+        EXPECT_EQ(submitted.pageIdentity, next.pageIdentity);
+        EXPECT_EQ(0u, next.slot);
+        arena.ReleaseUnsubmittedFrame();
+        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), next));
+        EXPECT_EQ(submitted.pageIdentity, next.pageIdentity);
+        EXPECT_EQ(0u, next.slot);
+        EXPECT_EQ(before + 3, fence->GetQueryCount());
+    }
+
+    TEST(FrameConstantUploadArenaValidation, ConcurrentWritesPublishDistinctSlotsAcrossPageGrowth)
+    {
+        FakeDevice device;
+        FrameConstantUploadArena arena;
+        ASSERT_TRUE(arena.Initialize(&device, 256, 4, "ConcurrentRecording"));
+        std::array<FrameConstantUploadAllocation, 64> allocations{};
+        const auto write = [&](uint32 start)
+        {
+            for (uint32 index = start; index < allocations.size(); index += 2)
+            {
+                ASSERT_TRUE(arena.Allocate(&index, sizeof(index), allocations[index]));
+            }
+        };
+        std::thread writer(write, 1u);
+        write(0u);
+        writer.join();
+        EXPECT_EQ(16u, arena.GetPageCount());
+        for (uint32 index = 0; index < allocations.size(); ++index)
+        {
+            const auto& allocation = allocations[index];
+            ASSERT_TRUE(allocation.IsValid());
+            const auto* buffer = static_cast<const FakeBuffer*>(allocation.buffer.Get());
+            uint32 actual = 0;
+            std::memcpy(&actual, buffer->GetStorage().data() + allocation.dynamicOffset, sizeof(actual));
+            EXPECT_EQ(index, actual);
+        }
+    }
+
+    TEST(FrameConstantUploadArenaValidation,
          CompletionTrackedPagesRejectUnissuedAndStaleTokensAndReuseOnlyAfterCompletion)
     {
         FakeDevice device;
@@ -1144,52 +2100,297 @@ namespace
                   GetPipelineVariantForRenderMode(MaterialRenderMode::Transparent));
     }
 
-    TEST(MaterialSystemValidation, MaterialTemplateCompileFailuresAreSpecificAndVisible)
+    TEST(MaterialSystemValidation,
+         SurfacePipelinePolicyAcceptsTheGFX15RuntimeMaterialMatrix)
     {
+        FakeDevice device;
+        RenderRuntimeTestHarness gpuResources;
+        ASSERT_TRUE(gpuResources.Initialize(&device));
+        FakeDescriptorSetLayout materialLayout;
+        MaterialSystem materialSystem;
+        ASSERT_TRUE(materialSystem.Initialize(
+            &device, &materialLayout, &gpuResources.GetRegistry()));
+
+        const auto uploadDefinition = [&](uint64 id,
+                                          const char* name,
+                                          const MaterialDefinition& definition)
         {
-            MaterialTemplate materialTemplate("null-device");
-            materialTemplate.SetVertexShader("PBRLit.hlsl");
-            materialTemplate.SetPixelShader("PBRLit.hlsl");
-
-            EXPECT_FALSE(materialTemplate.Compile(nullptr));
-            EXPECT_FALSE(materialTemplate.IsCompiled());
-            EXPECT_EQ(materialTemplate.GetPipeline(), nullptr);
-            EXPECT_TRUE(Contains(materialTemplate.GetLastCompileError(), "RHI device"));
-        }
-
+            Resource::MaterialResource resource;
+            resource.SetId(id);
+            resource.SetName(name);
+            EXPECT_TRUE(resource.SetMaterialDefinition(definition));
+            return gpuResources.ResolveOrUpload(&resource);
+        };
+        const auto resolvePolicy = [&](RenderResourceHandle handle,
+                                       MaterialShadowPolicy& outShadow)
         {
-            FakeDevice device;
-            MaterialTemplate materialTemplate("missing-vertex");
-            materialTemplate.SetPixelShader("PBRLit.hlsl");
+            MaterialCullMode cull = MaterialCullMode::Back;
+            bool requiresUV1 = false;
+            return materialSystem.ResolveSurfacePipelinePolicy(
+                handle, cull, outShadow, requiresUV1);
+        };
 
-            EXPECT_FALSE(materialTemplate.Compile(&device));
-            EXPECT_FALSE(materialTemplate.IsCompiled());
-            EXPECT_EQ(materialTemplate.GetPipeline(), nullptr);
-            EXPECT_TRUE(Contains(materialTemplate.GetLastCompileError(), "vertex shader path"));
-        }
+        MaterialDefinition toon;
+        toon.descriptor.shadingModel = MaterialShadingModel::ToonLit;
+        toon.descriptor.programFamily =
+            std::string(GetMaterialProgramFamily(
+                MaterialShadingModel::ToonLit));
+        const RenderResourceHandle toonHandle = uploadDefinition(
+            9101, "DeferredToonMaterial", toon);
+        ASSERT_TRUE(toonHandle.IsValid());
+        MaterialShadowPolicy shadow =
+            MaterialShadowPolicy::CastAndReceive;
+        EXPECT_TRUE(resolvePolicy(toonHandle, shadow));
+        EXPECT_EQ(MaterialShadowPolicy::CastAndReceive, shadow);
 
+        MaterialDefinition thin;
+        thin.descriptor.shadingModel =
+            MaterialShadingModel::ThinTransmission;
+        thin.descriptor.programFamily =
+            std::string(GetMaterialProgramFamily(
+                MaterialShadingModel::ThinTransmission));
+        thin.descriptor.blendMode = MaterialBlendMode::AlphaBlend;
+        thin.descriptor.translucencyPhase =
+            MaterialTranslucencyPhase::Standard;
+        thin.descriptor.shadowPolicy = MaterialShadowPolicy::Receive;
+        thin.parameters.alphaMode = MaterialSourceAlphaMode::Blend;
+        thin.parameters.transmission = 1.0f;
+        // The immutable V2 descriptor owns the feature identity. Keep this
+        // focused policy fixture internally coherent rather than relying on a
+        // legacy runtime repair of the transmission bit.
+        thin.descriptor.featureMask = GetMaterialFeatureMaskV2(
+            thin.parameters, thin.textureSlots);
+        const RenderResourceHandle thinHandle = uploadDefinition(
+            9102, "DeferredThinTransmissionMaterial", thin);
+        ASSERT_TRUE(thinHandle.IsValid());
+        EXPECT_TRUE(resolvePolicy(thinHandle, shadow));
+        EXPECT_EQ(MaterialShadowPolicy::Receive, shadow);
+
+        MaterialDefinition premultiplied;
+        premultiplied.descriptor.blendMode =
+            MaterialBlendMode::Premultiplied;
+        premultiplied.descriptor.translucencyPhase =
+            MaterialTranslucencyPhase::Standard;
+        premultiplied.descriptor.shadowPolicy = MaterialShadowPolicy::Receive;
+        premultiplied.parameters.alphaMode =
+            MaterialSourceAlphaMode::Blend;
+        const RenderResourceHandle premultipliedHandle = uploadDefinition(
+            9103, "DeferredPremultipliedMaterial", premultiplied);
+        ASSERT_TRUE(premultipliedHandle.IsValid());
+        EXPECT_TRUE(resolvePolicy(premultipliedHandle, shadow));
+
+        MaterialDefinition unlit;
+        unlit.descriptor.shadingModel = MaterialShadingModel::Unlit;
+        unlit.descriptor.programFamily =
+            std::string(GetMaterialProgramFamily(
+                MaterialShadingModel::Unlit));
+        unlit.descriptor.shadowPolicy = MaterialShadowPolicy::Receive;
+        unlit.parameters.workflow = MaterialSourceWorkflow::Unlit;
+        const RenderResourceHandle unlitHandle = uploadDefinition(
+            9104, "ImplementedUnlitReceiveMaterial", unlit);
+        ASSERT_TRUE(unlitHandle.IsValid());
+        EXPECT_TRUE(resolvePolicy(unlitHandle, shadow));
+        EXPECT_EQ(MaterialShadowPolicy::Receive, shadow);
+
+        MaterialDefinition invalidAdditive;
+        invalidAdditive.descriptor.blendMode = MaterialBlendMode::Additive;
+        invalidAdditive.descriptor.translucencyPhase =
+            MaterialTranslucencyPhase::Standard;
+        invalidAdditive.parameters.alphaMode = MaterialSourceAlphaMode::Blend;
+        const RenderResourceHandle invalidAdditiveHandle = uploadDefinition(
+            9105, "RejectedStandardAdditive", invalidAdditive);
+        ASSERT_TRUE(invalidAdditiveHandle.IsValid());
+        EXPECT_FALSE(resolvePolicy(invalidAdditiveHandle, shadow));
+
+        materialSystem.Shutdown();
+        gpuResources.Shutdown();
+    }
+
+    TEST(MaterialSystemValidation,
+         SurfacePipelinePolicyFreezesDescriptorOwnedSurfacePathEligibility)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness gpuResources;
+        ASSERT_TRUE(gpuResources.Initialize(&device));
+        FakeDescriptorSetLayout materialLayout;
+        MaterialSystem materialSystem;
+        ASSERT_TRUE(materialSystem.Initialize(
+            &device, &materialLayout, &gpuResources.GetRegistry()));
+
+        const auto uploadDefinition = [&](uint64 id,
+                                          const char* name,
+                                          const MaterialDefinition& definition)
         {
-            FakeDevice device;
-            MaterialTemplate materialTemplate("missing-pixel");
-            materialTemplate.SetVertexShader("PBRLit.hlsl");
-
-            EXPECT_FALSE(materialTemplate.Compile(&device));
-            EXPECT_FALSE(materialTemplate.IsCompiled());
-            EXPECT_EQ(materialTemplate.GetPipeline(), nullptr);
-            EXPECT_TRUE(Contains(materialTemplate.GetLastCompileError(), "pixel shader path"));
-        }
-
+            Resource::MaterialResource resource;
+            resource.SetId(id);
+            resource.SetName(name);
+            EXPECT_TRUE(resource.SetMaterialDefinition(definition));
+            return gpuResources.ResolveOrUpload(&resource);
+        };
+        const auto resolvePath = [&](RenderResourceHandle handle,
+                                     SurfacePathEligibility& outPath)
         {
-            FakeDevice device;
-            MaterialTemplate materialTemplate("missing-pipeline");
-            materialTemplate.SetVertexShader("PBRLit.hlsl");
-            materialTemplate.SetPixelShader("PBRLit.hlsl");
+            MaterialCullMode cullMode = MaterialCullMode::Back;
+            MaterialShadowPolicy shadowPolicy =
+                MaterialShadowPolicy::CastAndReceive;
+            bool requiresUV1 = true;
+            return materialSystem.ResolveSurfacePipelinePolicy(
+                handle,
+                cullMode,
+                shadowPolicy,
+                requiresUV1,
+                outPath);
+        };
 
-            EXPECT_FALSE(materialTemplate.Compile(&device));
-            EXPECT_FALSE(materialTemplate.IsCompiled());
-            EXPECT_EQ(materialTemplate.GetPipeline(), nullptr);
-            EXPECT_TRUE(Contains(materialTemplate.GetLastCompileError(), "standalone material pipeline"));
-        }
+        MaterialDefinition standardOpaque;
+        const RenderResourceHandle standardOpaqueHandle = uploadDefinition(
+            9161, "StandardOpaque", standardOpaque);
+        ASSERT_TRUE(standardOpaqueHandle.IsValid());
+        SurfacePathEligibility path = SurfacePathEligibility::Unsupported;
+        EXPECT_TRUE(resolvePath(standardOpaqueHandle, path));
+        EXPECT_EQ(SurfacePathEligibility::DeferredOpaque, path);
+
+        MaterialDefinition standardMasked;
+        standardMasked.descriptor.blendMode = MaterialBlendMode::Masked;
+        standardMasked.parameters.alphaMode = MaterialSourceAlphaMode::Mask;
+        const RenderResourceHandle standardMaskedHandle = uploadDefinition(
+            9162, "StandardMasked", standardMasked);
+        ASSERT_TRUE(standardMaskedHandle.IsValid());
+        path = SurfacePathEligibility::Unsupported;
+        EXPECT_TRUE(resolvePath(standardMaskedHandle, path));
+        EXPECT_EQ(SurfacePathEligibility::DeferredOpaque, path);
+
+        MaterialDefinition unlitOpaque;
+        unlitOpaque.descriptor.shadingModel = MaterialShadingModel::Unlit;
+        unlitOpaque.descriptor.programFamily = std::string(
+            GetMaterialProgramFamily(MaterialShadingModel::Unlit));
+        unlitOpaque.parameters.workflow = MaterialSourceWorkflow::Unlit;
+        const RenderResourceHandle unlitOpaqueHandle = uploadDefinition(
+            9163, "UnlitOpaque", unlitOpaque);
+        ASSERT_TRUE(unlitOpaqueHandle.IsValid());
+        path = SurfacePathEligibility::Unsupported;
+        EXPECT_TRUE(resolvePath(unlitOpaqueHandle, path));
+        EXPECT_EQ(SurfacePathEligibility::ForwardSpecialOpaque, path);
+
+        MaterialDefinition standardTranslucent;
+        standardTranslucent.descriptor.blendMode =
+            MaterialBlendMode::AlphaBlend;
+        standardTranslucent.descriptor.translucencyPhase =
+            MaterialTranslucencyPhase::Standard;
+        standardTranslucent.descriptor.shadowPolicy =
+            MaterialShadowPolicy::Receive;
+        standardTranslucent.parameters.alphaMode =
+            MaterialSourceAlphaMode::Blend;
+        const RenderResourceHandle standardTranslucentHandle = uploadDefinition(
+            9164, "StandardTranslucent", standardTranslucent);
+        ASSERT_TRUE(standardTranslucentHandle.IsValid());
+        path = SurfacePathEligibility::Unsupported;
+        EXPECT_TRUE(resolvePath(standardTranslucentHandle, path));
+        EXPECT_EQ(SurfacePathEligibility::ForwardTranslucency, path);
+
+        MaterialDefinition toon;
+        toon.descriptor.shadingModel = MaterialShadingModel::ToonLit;
+        toon.descriptor.programFamily = std::string(
+            GetMaterialProgramFamily(MaterialShadingModel::ToonLit));
+        const RenderResourceHandle toonHandle = uploadDefinition(
+            9165, "DeferredToonMaterial", toon);
+        ASSERT_TRUE(toonHandle.IsValid());
+        path = SurfacePathEligibility::Unsupported;
+        EXPECT_TRUE(resolvePath(toonHandle, path));
+        EXPECT_EQ(SurfacePathEligibility::DeferredOpaque, path);
+
+        materialSystem.Shutdown();
+        gpuResources.Shutdown();
+    }
+
+    TEST(MaterialSystemValidation,
+         SurfacePipelinePolicyUsesOnlyImplementedAndSamplableMaterialState)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness gpuResources;
+        ASSERT_TRUE(gpuResources.Initialize(&device));
+        FakeDescriptorSetLayout materialLayout;
+        MaterialSystem materialSystem;
+        ASSERT_TRUE(materialSystem.Initialize(
+            &device, &materialLayout, &gpuResources.GetRegistry()));
+
+        const auto resolvePolicy = [&](RenderResourceHandle handle,
+                                       MaterialShadowPolicy& outShadow,
+                                       bool& outRequiresUV1)
+        {
+            MaterialCullMode cull = MaterialCullMode::Back;
+            return materialSystem.ResolveSurfacePipelinePolicy(
+                handle, cull, outShadow, outRequiresUV1);
+        };
+
+        auto specularGlossiness = std::make_shared<Material>(
+            "UnsupportedSpecularGlossiness");
+        specularGlossiness->SetWorkflow(MaterialWorkflow::SpecularGlossiness);
+        Resource::MaterialResource specularGlossinessResource;
+        specularGlossinessResource.SetId(9111);
+        ASSERT_TRUE(specularGlossinessResource.SetMaterialData(
+            specularGlossiness));
+        const RenderResourceHandle specularGlossinessHandle =
+            gpuResources.ResolveOrUpload(&specularGlossinessResource);
+        ASSERT_TRUE(specularGlossinessHandle.IsValid());
+        MaterialShadowPolicy shadow = MaterialShadowPolicy::CastAndReceive;
+        bool requiresUV1 = true;
+        EXPECT_FALSE(resolvePolicy(specularGlossinessHandle,
+                                   shadow,
+                                   requiresUV1));
+
+        auto transparent = std::make_shared<Material>(
+            "SourceTransparentReceiveOnly");
+        transparent->SetAlphaMode(Material::AlphaMode::Blend);
+        Resource::MaterialResource transparentResource;
+        transparentResource.SetId(9112);
+        ASSERT_TRUE(transparentResource.SetMaterialData(transparent));
+        EXPECT_EQ(MaterialShadowPolicy::Receive,
+                  transparentResource.GetMaterialDefinition()
+                      .descriptor.shadowPolicy);
+        const RenderResourceHandle transparentHandle =
+            gpuResources.ResolveOrUpload(&transparentResource);
+        ASSERT_TRUE(transparentHandle.IsValid());
+        requiresUV1 = true;
+        EXPECT_TRUE(resolvePolicy(transparentHandle, shadow, requiresUV1));
+        EXPECT_EQ(MaterialShadowPolicy::Receive, shadow);
+        EXPECT_FALSE(requiresUV1);
+
+        MaterialDefinition transparentCaster;
+        transparentCaster.descriptor.blendMode = MaterialBlendMode::AlphaBlend;
+        transparentCaster.descriptor.translucencyPhase =
+            MaterialTranslucencyPhase::Standard;
+        transparentCaster.parameters.alphaMode = MaterialSourceAlphaMode::Blend;
+        Resource::MaterialResource transparentCasterResource;
+        transparentCasterResource.SetId(9113);
+        ASSERT_TRUE(transparentCasterResource.SetMaterialDefinition(
+            transparentCaster));
+        const RenderResourceHandle transparentCasterHandle =
+            gpuResources.ResolveOrUpload(&transparentCasterResource);
+        ASSERT_TRUE(transparentCasterHandle.IsValid());
+        EXPECT_FALSE(resolvePolicy(transparentCasterHandle,
+                                   shadow,
+                                   requiresUV1));
+
+        auto fallbackUV1Material = std::make_shared<Material>(
+            "FallbackUV1Material");
+        fallbackUV1Material->SetBaseColorTexture(TextureInfo("fallback.png", 1));
+        Resource::MaterialResource fallbackUV1Resource;
+        fallbackUV1Resource.SetId(9114);
+        ASSERT_TRUE(fallbackUV1Resource.SetMaterialData(fallbackUV1Material));
+        const Resource::TextureHandle fallbackTexture = CreateTextureResource(9115);
+        fallbackTexture->MarkDefaultFallback("test fallback UV1");
+        ASSERT_TRUE(gpuResources.UploadImmediate(fallbackTexture.Get()));
+        ASSERT_TRUE(fallbackUV1Resource.SetTexture("albedo", fallbackTexture));
+        const RenderResourceHandle fallbackUV1Handle =
+            gpuResources.ResolveOrUpload(&fallbackUV1Resource);
+        ASSERT_TRUE(fallbackUV1Handle.IsValid());
+        requiresUV1 = true;
+        EXPECT_TRUE(resolvePolicy(fallbackUV1Handle, shadow, requiresUV1));
+        EXPECT_FALSE(requiresUV1);
+
+        materialSystem.Shutdown();
+        gpuResources.Shutdown();
     }
 
     TEST(MaterialSystemValidation, MaterialBinderConvertToGPUUsesMaterialProperties)
@@ -1225,6 +2426,271 @@ namespace
         EXPECT_EQ(constants.alphaMode, static_cast<uint32>(MaterialGPUAlphaMode::Blend));
         EXPECT_EQ(constants.workflow, static_cast<uint32>(MaterialGPUWorkflow::SpecularGlossiness));
         EXPECT_EQ(constants.doubleSided, 1u);
+    }
+
+    TEST(MaterialSystemValidation,
+         MaterialBinderEncodesDescriptorOwnedToonAndStableTableSlot)
+    {
+        MaterialStaticDescriptor descriptor;
+        descriptor.shadingModel = MaterialShadingModel::ToonLit;
+        descriptor.programFamily = std::string(
+            GetMaterialProgramFamily(MaterialShadingModel::ToonLit));
+
+        MaterialSourceData source;
+        source.toonBands = 7.0f;
+        source.toonSpecularThreshold = 0.61f;
+        source.toonRimStrength = 1.25f;
+        source.toonOutlineWidth = 2.5f;
+        source.toonShadowTint = {0.2f, 0.4f, 0.8f};
+
+        const MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
+            descriptor, source, {}, 37u);
+        EXPECT_EQ(constants.shadingModel, static_cast<uint32>(
+            MaterialGPUShadingModel::ToonLit));
+        EXPECT_EQ(constants.materialTableIndex, 37u);
+        EXPECT_FLOAT_EQ(constants.toonBands, source.toonBands);
+        EXPECT_FLOAT_EQ(constants.toonSpecularThreshold,
+                        source.toonSpecularThreshold);
+        EXPECT_FLOAT_EQ(constants.toonRimStrength, source.toonRimStrength);
+        EXPECT_FLOAT_EQ(constants.toonOutlineWidth, source.toonOutlineWidth);
+        EXPECT_EQ(constants.toonShadowTint,
+                  (Vec4{0.2f, 0.4f, 0.8f, 0.0f}));
+
+        const MaterialGPUConstants legacy =
+            MaterialBinder::ConvertToGPU(source);
+        EXPECT_EQ(legacy.shadingModel, static_cast<uint32>(
+            MaterialGPUShadingModel::StandardLit));
+        EXPECT_EQ(legacy.materialTableIndex, 0u);
+    }
+
+    TEST(MaterialSystemValidation, ToonDiffuseQuantizationBoundaryReferenceMatchesContract)
+    {
+        EXPECT_FLOAT_EQ(
+            0.0f, EvaluateToonDiffuseQuantizationReference(0.0f, 4.0f));
+        EXPECT_FLOAT_EQ(
+            0.0f, EvaluateToonDiffuseQuantizationReference(0.249f, 4.0f));
+        EXPECT_FLOAT_EQ(
+            1.0f / 3.0f,
+            EvaluateToonDiffuseQuantizationReference(0.25f, 4.0f));
+        EXPECT_FLOAT_EQ(
+            2.0f / 3.0f,
+            EvaluateToonDiffuseQuantizationReference(0.50f, 4.0f));
+        EXPECT_FLOAT_EQ(
+            1.0f, EvaluateToonDiffuseQuantizationReference(0.75f, 4.0f));
+        EXPECT_FLOAT_EQ(
+            1.0f, EvaluateToonDiffuseQuantizationReference(1.0f, 4.0f));
+
+        EXPECT_FLOAT_EQ(
+            0.0f, EvaluateToonDiffuseQuantizationReference(0.0f, 1.0f));
+        EXPECT_FLOAT_EQ(
+            0.73f, EvaluateToonDiffuseQuantizationReference(0.73f, 1.0f));
+
+        EXPECT_FLOAT_EQ(
+            0.5f, EvaluateToonDiffuseQuantizationReference(0.60f, 3.49f));
+        EXPECT_FLOAT_EQ(
+            2.0f / 3.0f,
+            EvaluateToonDiffuseQuantizationReference(0.60f, 3.5f));
+
+        EXPECT_FLOAT_EQ(
+            1.0f, EvaluateToonDiffuseQuantizationReference(1.0f, 65.0f));
+    }
+
+    TEST(MaterialSystemValidation,
+         MaterialBinderPacksPerSlotUVTransformsIntoTheSharedGPUABI)
+    {
+        MaterialSourceData source;
+        std::array<MaterialUploadTextureBinding, 2> bindings{};
+        bindings[0].slot = MaterialUploadTextureSlot::BaseColor;
+        bindings[0].uvSet = 0;
+        bindings[0].scale = Vec2(2.0f, 3.0f);
+        bindings[0].offset = Vec2(0.25f, 0.5f);
+        bindings[0].rotation = 0.0f;
+        bindings[1].slot = MaterialUploadTextureSlot::Normal;
+        bindings[1].uvSet = 1;
+        bindings[1].scale = Vec2(0.5f, 0.75f);
+        bindings[1].offset = Vec2(-0.25f, 0.125f);
+        bindings[1].rotation = 1.57079632679f;
+
+        const MaterialGPUConstants constants =
+            MaterialBinder::ConvertToGPU(source, bindings);
+        static_assert(sizeof(MaterialGPUConstants) == 592);
+        ASSERT_EQ(RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT,
+                  constants.uvTransforms.size());
+        EXPECT_FLOAT_EQ(2.0f, constants.uvTransforms[0].scaleOffset.x);
+        EXPECT_FLOAT_EQ(3.0f, constants.uvTransforms[0].scaleOffset.y);
+        EXPECT_FLOAT_EQ(0.25f, constants.uvTransforms[0].scaleOffset.z);
+        EXPECT_FLOAT_EQ(0.5f, constants.uvTransforms[0].scaleOffset.w);
+        EXPECT_NEAR(0.0f,
+                    constants.uvTransforms[1].rotationUVSet.x,
+                    0.00001f);
+        EXPECT_NEAR(1.0f,
+                    constants.uvTransforms[1].rotationUVSet.y,
+                    0.00001f);
+        EXPECT_FLOAT_EQ(1.0f,
+                        constants.uvTransforms[1].rotationUVSet.z);
+        EXPECT_FLOAT_EQ(1.0f, constants.uvTransforms[4].scaleOffset.x);
+        EXPECT_FLOAT_EQ(0.0f, constants.uvTransforms[4].rotationUVSet.z);
+    }
+
+    TEST(MaterialSystemValidation,
+         MaterialGPUEncodingPacksV2SpecularClearcoatParametersAndExtensionTransforms)
+    {
+        MaterialStaticDescriptor descriptor;
+        MaterialSourceData source;
+        source.specularFactor = 0.65f;
+        source.specularColor = {0.2f, 0.4f, 0.8f};
+        source.clearcoatFactor = 0.75f;
+        source.clearcoatRoughness = 0.3f;
+        source.clearcoatNormalScale = 0.5f;
+        source.textureFlags =
+            static_cast<uint32>(MaterialTextureFlags::HasSpecular) |
+            static_cast<uint32>(MaterialTextureFlags::HasSpecularColor) |
+            static_cast<uint32>(MaterialTextureFlags::HasClearcoat) |
+            static_cast<uint32>(MaterialTextureFlags::HasClearcoatRoughness) |
+            static_cast<uint32>(MaterialTextureFlags::HasClearcoatNormal);
+
+        std::array<MaterialUploadTextureBinding, 5> bindings{};
+        const std::array slots = {
+            MaterialUploadTextureSlot::Specular,
+            MaterialUploadTextureSlot::SpecularColor,
+            MaterialUploadTextureSlot::Clearcoat,
+            MaterialUploadTextureSlot::ClearcoatRoughness,
+            MaterialUploadTextureSlot::ClearcoatNormal};
+        for (uint32 index = 0; index < slots.size(); ++index)
+        {
+            bindings[index].slot = slots[index];
+            bindings[index].uvSet = static_cast<int32>(index % 2u);
+            bindings[index].offset = {
+                static_cast<float32>(index) * 0.1f,
+                static_cast<float32>(index) * 0.2f};
+        }
+
+        const MaterialGPUConstants constants = EncodeMaterialGPUConstants(
+            descriptor, source, bindings, 11u);
+        EXPECT_EQ(constants.specularColorFactor,
+                  (Vec4{0.2f, 0.4f, 0.8f, 0.65f}));
+        EXPECT_EQ(constants.clearcoatParams,
+                  (Vec4{0.75f, 0.3f, 0.5f, 0.0f}));
+        EXPECT_EQ(constants.textureFlags, source.textureFlags);
+        EXPECT_EQ(constants.uvTransforms[
+                      static_cast<uint32>(MaterialUploadTextureSlot::SpecularColor)]
+                      .rotationUVSet.z,
+                  1.0f);
+        EXPECT_EQ(constants.uvTransforms[
+                      static_cast<uint32>(MaterialUploadTextureSlot::ClearcoatNormal)]
+                      .scaleOffset.z,
+                  0.4f);
+        EXPECT_EQ(constants.uvTransforms.size(), 13u);
+    }
+
+    TEST(MaterialSystemValidation,
+         KhronosSpecularIorAndClearcoatReferencePreservesEnergyContracts)
+    {
+        const auto f0FromIor = [](float ior)
+        {
+            const float ratio = (ior - 1.0f) / (ior + 1.0f);
+            return ratio * ratio;
+        };
+        const auto dielectricF0 = [&f0FromIor](
+                                      float ior,
+                                      float color,
+                                      float specularFactor)
+        {
+            return std::min(
+                       f0FromIor(std::max(ior, 1.0f)) *
+                           std::max(color, 0.0f),
+                       1.0f) *
+                std::clamp(specularFactor, 0.0f, 1.0f);
+        };
+        const auto fresnel = [](float f0, float f90, float cosine)
+        {
+            const float oneMinusCosine = 1.0f - std::clamp(cosine, 0.0f, 1.0f);
+            return f0 + (f90 - f0) *
+                oneMinusCosine * oneMinusCosine * oneMinusCosine *
+                oneMinusCosine * oneMinusCosine;
+        };
+
+        EXPECT_FLOAT_EQ(dielectricF0(1.0f, 1.0f, 1.0f), 0.0f);
+        EXPECT_NEAR(dielectricF0(1.5f, 1.0f, 1.0f), 0.04f, 0.00001f);
+        EXPECT_NEAR(dielectricF0(2.42f, 1.0f, 1.0f), 0.1723f, 0.0002f);
+        // Color is not clamped before IOR multiplication: a high authored
+        // color may reach F0=1, after which the scalar factor applies.
+        EXPECT_FLOAT_EQ(dielectricF0(2.42f, 10.0f, 0.5f), 0.5f);
+
+        const float zeroSpecularF0 = dielectricF0(1.5f, 1.0f, 0.0f);
+        EXPECT_FLOAT_EQ(zeroSpecularF0, 0.0f);
+        EXPECT_FLOAT_EQ(fresnel(zeroSpecularF0, 0.0f, 0.0f), 0.0f);
+        EXPECT_FLOAT_EQ(1.0f - fresnel(zeroSpecularF0, 0.0f, 0.5f), 1.0f);
+        const float coloredTransmissionFresnel = fresnel(
+            dielectricF0(1.5f, 0.25f, 1.0f), 1.0f, 0.5f);
+        EXPECT_LT(coloredTransmissionFresnel, 1.0f);
+        EXPECT_GT(1.0f - coloredTransmissionFresnel, 0.0f);
+
+        const float metallic = 1.0f;
+        const float metalF0 = metallic * 0.8f + (1.0f - metallic) *
+            dielectricF0(1.5f, 0.1f, 0.0f);
+        const float metalF90 = metallic * 1.0f + (1.0f - metallic) * 0.0f;
+        EXPECT_FLOAT_EQ(metalF0, 0.8f);
+        EXPECT_FLOAT_EQ(metalF90, 1.0f);
+
+        const float clearcoatFactor = 0.0f;
+        const float clearcoatFresnel = fresnel(
+            0.04f * clearcoatFactor, clearcoatFactor, 0.2f);
+        EXPECT_FLOAT_EQ(clearcoatFresnel, 0.0f);
+        EXPECT_FLOAT_EQ(1.0f - clearcoatFresnel, 1.0f);
+        const float boundedLayerEnergy =
+            (1.0f - clearcoatFresnel) + clearcoatFresnel;
+        EXPECT_LE(boundedLayerEnergy, 1.0f);
+    }
+
+    TEST(MaterialSystemValidation,
+         MaterialGPUEncodingPreservesDescriptorAndThinTransmissionValues)
+    {
+        MaterialStaticDescriptor descriptor;
+        descriptor.shadingModel = MaterialShadingModel::ThinTransmission;
+        descriptor.blendMode = MaterialBlendMode::Premultiplied;
+        descriptor.programFamily = std::string(
+            GetMaterialProgramFamily(descriptor.shadingModel));
+        descriptor.translucencyPhase = MaterialTranslucencyPhase::Standard;
+        descriptor.shadowPolicy = MaterialShadowPolicy::Receive;
+
+        MaterialSourceData source;
+        source.alphaMode = MaterialSourceAlphaMode::Blend;
+        source.transmission = 0.75f;
+        source.indexOfRefraction = 1.33f;
+        source.thickness = 0.125f;
+        source.attenuationColor = {0.2f, 0.4f, 0.6f};
+        source.attenuationDistance = 5.0f;
+        source.textureFlags =
+            static_cast<uint32>(MaterialTextureFlags::HasTransmission) |
+            static_cast<uint32>(MaterialTextureFlags::HasThickness);
+
+        std::array<MaterialUploadTextureBinding, 2> bindings{};
+        bindings[0].slot = MaterialUploadTextureSlot::Transmission;
+        bindings[0].uvSet = 1;
+        bindings[0].scale = {0.5f, 0.75f};
+        bindings[1].slot = MaterialUploadTextureSlot::Thickness;
+        bindings[1].offset = {0.125f, 0.25f};
+
+        const MaterialGPUConstants constants = EncodeMaterialGPUConstants(
+            descriptor, source, bindings, 37u);
+        EXPECT_EQ(constants.shadingModel,
+                  static_cast<uint32>(MaterialGPUShadingModel::ThinTransmission));
+        EXPECT_EQ(constants.blendMode,
+                  static_cast<uint32>(MaterialGPUBlendMode::Premultiplied));
+        EXPECT_EQ(constants.materialTableIndex, 37u);
+        EXPECT_EQ(constants.thinTransmissionParams,
+                  (Vec4{0.75f, 1.33f, 0.125f, 5.0f}));
+        EXPECT_EQ(constants.attenuationColor,
+                  (Vec4{0.2f, 0.4f, 0.6f, 0.0f}));
+        EXPECT_EQ(constants.uvTransforms[
+                      static_cast<uint32>(MaterialUploadTextureSlot::Transmission)]
+                      .scaleOffset,
+                  (Vec4{0.5f, 0.75f, 0.0f, 0.0f}));
+        EXPECT_EQ(constants.uvTransforms[
+                      static_cast<uint32>(MaterialUploadTextureSlot::Thickness)]
+                      .scaleOffset,
+                  (Vec4{1.0f, 1.0f, 0.125f, 0.25f}));
     }
 
     TEST(MaterialSystemValidation, MaterialBinderConvertToGPUTextureFlagsReflectOptionalTextures)
@@ -1448,6 +2914,54 @@ namespace
         gpuResources.Shutdown();
     }
 
+    TEST(MaterialSystemValidation,
+         DefaultMaterialDescriptorBindsEveryFixedTextureAndSamplerSlot)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness gpuResources;
+        ASSERT_TRUE(gpuResources.Initialize(&device));
+
+        FakeDescriptorSetLayout materialLayout;
+        MaterialSystem materialSystem;
+        ASSERT_TRUE(materialSystem.Initialize(
+            &device, &materialLayout, &gpuResources.GetRegistry()));
+
+        auto* defaultSet = static_cast<FakeDescriptorSet*>(
+            materialSystem.GetDefaultMaterialSet());
+        ASSERT_NE(nullptr, defaultSet);
+        ASSERT_EQ(1u + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT * 2 + 1u,
+                  defaultSet->bindings.size());
+
+        const RHIDescriptorBinding* constants = defaultSet->FindBinding(0);
+        ASSERT_NE(nullptr, constants);
+        EXPECT_NE(nullptr, constants->buffer);
+        for (uint32 binding = 1;
+             binding <= RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT;
+             ++binding)
+        {
+            const RHIDescriptorBinding* texture = defaultSet->FindBinding(binding);
+            ASSERT_NE(nullptr, texture) << "Missing default texture slot " << binding;
+            EXPECT_NE(nullptr, texture->textureView)
+                << "Default texture slot " << binding << " is null";
+        }
+        for (uint32 binding = 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT;
+             binding <= RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT * 2;
+             ++binding)
+        {
+            const RHIDescriptorBinding* sampler = defaultSet->FindBinding(binding);
+            ASSERT_NE(nullptr, sampler) << "Missing default sampler slot " << binding;
+            EXPECT_NE(nullptr, sampler->sampler)
+                << "Default sampler slot " << binding << " is null";
+        }
+        const RHIDescriptorBinding* parameterTable = defaultSet->FindBinding(
+            1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT * 2);
+        ASSERT_NE(nullptr, parameterTable);
+        EXPECT_NE(nullptr, parameterTable->buffer);
+
+        materialSystem.Shutdown();
+        gpuResources.Shutdown();
+    }
+
     TEST(MaterialSystemValidation, MaterialBindingResidentTexturesAreReady)
     {
         FakeDevice device;
@@ -1482,6 +2996,12 @@ namespace
             static_cast<uint32>(MaterialTextureFlags::HasOcclusion) |
             static_cast<uint32>(MaterialTextureFlags::HasEmissive);
         EXPECT_EQ(expectedFlags, result.textureFlags);
+        EXPECT_EQ(result.parameterLayoutHash,
+                  GetMaterialParameterLayoutHashV2());
+        EXPECT_EQ(result.featureMask, static_cast<uint64>(expectedFlags));
+        EXPECT_EQ(result.shadingModel, MaterialShadingModel::StandardLit);
+        EXPECT_EQ(result.surfacePathEligibility,
+                  SurfacePathEligibility::DeferredOpaque);
         EXPECT_TRUE(Contains(result.materialName, "render-material["));
         EXPECT_EQ(expectedFlags, materialSystem.GetLastBindingResult().textureFlags);
         EXPECT_EQ(result.materialName,
@@ -1639,6 +3159,777 @@ namespace
         gpuResources.Shutdown();
     }
 
+    TEST(MaterialSystemValidation, SharedDrawBindingsPreserveRecordedRevisionsAcrossInvalidation)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache viewCache;
+        viewCache.Initialize(&device);
+        FakeDescriptorSetLayout layout(true);
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, &layout, &resources.GetRegistry(), &viewCache));
+        auto normal = CreateTextureResource(9243u);
+        ASSERT_TRUE(resources.UploadImmediate(normal.Get()));
+        Resource::MaterialResource source;
+        source.SetId(9244u);
+        source.SetMaterialData(std::make_shared<Material>());
+        ASSERT_TRUE(source.SetTexture("normal", normal));
+        const auto material = resources.ResolveOrUpload(&source);
+        ASSERT_TRUE(material.IsValid());
+        const auto texture = resources.GetHandle(normal.GetId());
+        ASSERT_TRUE(texture.IsValid());
+
+        std::shared_ptr<const MaterialBindingResult> first;
+        uint64 revision = 0;
+        {
+            MaterialSystem::BindingBatch batch(system);
+            first = batch.PrepareShared(material);
+            ASSERT_TRUE(first && first->IsDrawable());
+            ASSERT_EQ(MaterialBindingStatus::Ready, first->status);
+            revision = first->descriptorRevision;
+            ASSERT_NE(0u, revision);
+            EXPECT_EQ(first, batch.PrepareShared(material));
+            EXPECT_EQ(first->dynamicOffsets, batch.Prepare(material).dynamicOffsets);
+            const auto suppressed = batch.PrepareShared(material, {.allowNormalMap = false});
+            ASSERT_TRUE(suppressed && suppressed->IsDrawable());
+            EXPECT_NE(first, suppressed);
+            EXPECT_EQ(revision + 1, suppressed->descriptorRevision);
+            EXPECT_EQ(suppressed, batch.PrepareShared(material, {.allowNormalMap = false}));
+            const auto replay = batch.PrepareShared(material);
+            ASSERT_TRUE(replay && replay->IsDrawable());
+            EXPECT_NE(first, replay);
+            EXPECT_EQ(first->descriptorSet, replay->descriptorSet);
+            EXPECT_EQ(first->dynamicOffsets, replay->dynamicOffsets);
+            EXPECT_EQ(revision + 2, replay->descriptorRevision);
+            EXPECT_EQ(replay, batch.PrepareShared(material));
+            EXPECT_EQ(replay->descriptorRevision, system.GetLastBindingResult().descriptorRevision);
+
+            const auto before = resources.GetRegistry().GetContentRevision();
+            ASSERT_TRUE(resources.RequestRelease(texture));
+            ASSERT_EQ(before, resources.GetRegistry().GetContentRevision());
+            const auto evicting = batch.PrepareShared(material);
+            ASSERT_TRUE(evicting && evicting->IsDrawable());
+            EXPECT_EQ(MaterialBindingStatus::Fallback, evicting->status);
+            EXPECT_NE(replay, evicting);
+            EXPECT_NE(evicting, batch.PrepareShared(material));
+        }
+        EXPECT_TRUE(first->IsDrawable());
+        EXPECT_EQ(revision, first->descriptorRevision);
+        EXPECT_EQ(MaterialBindingStatus::Ready, first->status);
+        EXPECT_EQ(first->descriptorSet, first->descriptorSetRef.Get());
+    }
+
+    TEST(MaterialSystemValidation, BindingBatchReusesGpuSlotsAndReplaysSemanticRevisionInDrawOrder)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache viewCache;
+        viewCache.Initialize(&device);
+        FakeDescriptorSetLayout layout(true);
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, &layout, &resources.GetRegistry(), &viewCache));
+
+        auto normal = CreateTextureResource(9241u);
+        ASSERT_TRUE(resources.UploadImmediate(normal.Get()));
+        Resource::MaterialResource source;
+        source.SetId(9242u);
+        source.SetMaterialData(std::make_shared<Material>());
+        ASSERT_TRUE(source.SetTexture("normal", normal));
+        const auto material = resources.ResolveOrUpload(&source);
+        ASSERT_TRUE(material.IsValid());
+
+        MaterialSystem::BindingBatch batch(system);
+        const auto enabled = batch.Prepare(material);
+        ASSERT_TRUE(enabled.IsDrawable());
+        ASSERT_TRUE(enabled.descriptorSet->IsReadyForBinding(&layout));
+        const auto suppressed = batch.Prepare(material, {.allowNormalMap = false});
+        ASSERT_TRUE(suppressed.IsDrawable());
+        const auto enabledAgain = batch.Prepare(material);
+        const auto suppressedAgain = batch.Prepare(material, {.allowNormalMap = false});
+        EXPECT_EQ(enabled.status, MaterialBindingStatus::Ready);
+        EXPECT_EQ(suppressed.status, MaterialBindingStatus::Fallback);
+        EXPECT_EQ(enabled.descriptorSet, enabledAgain.descriptorSet);
+        EXPECT_EQ(enabled.constantBuffer.Get(), enabledAgain.constantBuffer.Get());
+        EXPECT_EQ(enabled.dynamicOffsets, enabledAgain.dynamicOffsets);
+        EXPECT_EQ(suppressed.descriptorSet, suppressedAgain.descriptorSet);
+        EXPECT_EQ(suppressed.dynamicOffsets, suppressedAgain.dynamicOffsets);
+        EXPECT_NE(enabled.dynamicOffsets, suppressed.dynamicOffsets);
+        EXPECT_NE(enabled.descriptorContentKey, suppressed.descriptorContentKey);
+        EXPECT_EQ(enabled.descriptorContentKey, enabledAgain.descriptorContentKey);
+        EXPECT_EQ(suppressed.descriptorRevision, enabled.descriptorRevision + 1u);
+        EXPECT_EQ(enabledAgain.descriptorRevision, suppressed.descriptorRevision + 1u);
+        EXPECT_EQ(suppressedAgain.descriptorRevision, enabledAgain.descriptorRevision + 1u);
+        EXPECT_EQ(system.GetLastBindingResult().descriptorRevision, suppressedAgain.descriptorRevision);
+        EXPECT_EQ(system.GetLastBindingResult().descriptorSet, suppressedAgain.descriptorSet);
+
+        RHIBufferDesc tableDesc;
+        tableDesc.size = sizeof(MaterialGPUConstants);
+        tableDesc.stride = sizeof(MaterialGPUConstants);
+        tableDesc.usage = RHIBufferUsage::ShaderResource | RHIBufferUsage::Structured;
+        tableDesc.memoryType = RHIMemoryType::Upload;
+        const auto table = device.CreateBuffer(tableDesc);
+        ASSERT_TRUE(table);
+        const MaterialBindingOptions tableOptions{.materialParameterTable = table.Get()};
+        const auto tableBinding = batch.Prepare(material, tableOptions);
+        const auto tableAgain = batch.Prepare(material, tableOptions);
+        ASSERT_TRUE(tableBinding.IsDrawable());
+        EXPECT_NE(tableBinding.descriptorSet, enabled.descriptorSet);
+        EXPECT_EQ(tableBinding.descriptorSet, tableAgain.descriptorSet);
+        EXPECT_EQ(tableBinding.dynamicOffsets, tableAgain.dynamicOffsets);
+        EXPECT_EQ(tableBinding.descriptorRevision, tableAgain.descriptorRevision);
+        EXPECT_EQ(tableBinding.descriptorContentKey, enabled.descriptorContentKey);
+        const auto* tableEntry = FindBinding(tableBinding.descriptorSet,
+            RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING);
+        ASSERT_NE(tableEntry, nullptr);
+        EXPECT_EQ(tableEntry->buffer, table.Get());
+
+        auto* uploaded = static_cast<FakeBuffer*>(enabled.constantBuffer.Get());
+        ASSERT_NE(uploaded, nullptr);
+        EXPECT_EQ(uploaded->GetCommitMappedWriteCount(), 3u);
+        const auto standalone = system.PrepareMaterialBinding(material, nullptr);
+        const auto standaloneAgain = system.PrepareMaterialBinding(material, nullptr);
+        ASSERT_TRUE(standalone.IsDrawable());
+        ASSERT_TRUE(standaloneAgain.IsDrawable());
+        EXPECT_NE(standalone.dynamicOffsets, standaloneAgain.dynamicOffsets);
+        EXPECT_EQ(uploaded->GetCommitMappedWriteCount(), 5u);
+    }
+
+    TEST(MaterialSystemValidation, PublicMaterialSnapshotsOwnTheBoundTableWithoutSharingRecordingPages)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache views;
+        views.Initialize(&device);
+        RHIDescriptorSetLayoutRef layout(new FakeDescriptorSetLayout(true));
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, layout.Get(), &resources.GetRegistry(), &views));
+        Resource::MaterialResource source;
+        source.SetId(9275U);
+        source.SetMaterialData(std::make_shared<Material>());
+        const auto material = resources.ResolveOrUpload(&source);
+        ASSERT_TRUE(material.IsValid());
+        system.BeginFrame();
+        MaterialBindingSnapshot first, second, custom;
+        ASSERT_TRUE(system.CreateMaterialBindingSnapshot(material, nullptr, {}, first));
+        ASSERT_TRUE(system.CreateMaterialBindingSnapshot(material, nullptr, {}, second));
+        ASSERT_TRUE(first.parameterTable);
+        EXPECT_EQ(first.parameterTable.Get(), second.parameterTable.Get());
+        EXPECT_NE(first.constantBuffer.Get(), second.constantBuffer.Get());
+        EXPECT_NE(first.descriptorSet.Get(), second.descriptorSet.Get());
+        RHIBufferDesc desc;
+        desc.size = desc.stride = sizeof(MaterialGPUConstants);
+        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+        desc.memoryType = RHIMemoryType::Upload;
+        auto table = device.CreateBuffer(desc);
+        ASSERT_TRUE(system.CreateMaterialBindingSnapshot(
+            material, nullptr, {.materialParameterTable = table.Get()}, custom));
+        ASSERT_EQ(custom.parameterTable.Get(), table.Get());
+        table.Reset();
+        device.retainedBuffers.clear();
+        system.ReleaseUnsubmittedMaterialConstants();
+        system.Shutdown();
+        for (const auto* snapshot : {&first, &custom})
+        {
+            const auto* set = static_cast<FakeDescriptorSet*>(snapshot->descriptorSet.Get());
+            const auto* bound = set->FindBinding(RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING);
+            ASSERT_NE(bound, nullptr);
+            ASSERT_EQ(bound->buffer, snapshot->parameterTable.Get());
+            EXPECT_EQ(snapshot->parameterTable->GetSize(), sizeof(MaterialGPUConstants));
+        }
+    }
+
+    class MaterialPageDescriptorValidation : public ::testing::Test
+    {
+    protected:
+        void SetUp() override
+        {
+            ASSERT_TRUE(resources.Initialize(&device));
+            views.Initialize(&device);
+            fenceIndex = device.retainedFences.size();
+            ASSERT_TRUE(tracker.Initialize(&device));
+            ASSERT_LT(fenceIndex, device.retainedFences.size());
+            ASSERT_TRUE(system.Initialize(&device, layout.Get(), &resources.GetRegistry(), &views));
+            system.SetMaterialConstantSubmissionTracker(&tracker);
+            auto normal = CreateTextureResource(9281u);
+            ASSERT_TRUE(resources.UploadImmediate(normal.Get()));
+            texture = resources.GetHandle(normal.GetId());
+            source.SetId(9282u);
+            source.SetMaterialData(std::make_shared<Material>());
+            ASSERT_TRUE(source.SetTexture("normal", normal));
+            material = resources.ResolveOrUpload(&source);
+            ASSERT_TRUE(material.IsValid() && texture.IsValid());
+        }
+
+        void TearDown() override
+        {
+            system.Shutdown();
+            tracker.Shutdown();
+        }
+
+        GPUCompletionToken Submit()
+        {
+            FakeCommandContext context;
+            GPUCompletionToken completion;
+            EXPECT_TRUE(InsertGPUCompletionPoint(completion, tracker.Submit(&context)));
+            EXPECT_TRUE(system.NotifyMaterialConstantSubmission(completion));
+            return completion;
+        }
+
+        MaterialBindingResult Bind(MaterialBindingOptions options = {})
+        {
+            return system.PrepareMaterialBinding(material, &views, options);
+        }
+
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ResourceViewCache views;
+        RHIDescriptorSetLayoutRef layout{new FakeDescriptorSetLayout(true)};
+        RenderSubmissionTracker tracker;
+        MaterialSystem system;
+        Resource::MaterialResource source;
+        RenderResourceHandle texture;
+        RenderResourceHandle material;
+        size_t fenceIndex = 0;
+    };
+
+    TEST_F(MaterialPageDescriptorValidation, StaticReplayKeepsOriginalSlotsThroughGraphRetirement)
+    {
+        device.deferFenceCompletion = true;
+        system.BeginFrame();
+        auto batch = std::make_unique<MaterialSystem::BindingBatch>(system);
+        const auto first = batch->PrepareShared(material);
+        ASSERT_TRUE(first->IsDrawable() && !first->usedFallback);
+        auto firstGraph = batch->PinForReplay();
+        ASSERT_TRUE(firstGraph);
+        EXPECT_FALSE(batch->ResumeForReplay(system));
+        auto* page = static_cast<FakeBuffer*>(first->constantBuffer.Get());
+        const auto writes = page->GetCommitMappedWriteCount();
+        const auto original = page->GetStorage();
+        const auto submitted = Submit();
+        views.NotifySubmission(submitted);
+        ASSERT_EQ(GPUCompletionStatus::Pending, tracker.Query(submitted));
+        system.BeginFrame();
+        auto replayGraph = batch->ResumeForReplay(system);
+        ASSERT_TRUE(replayGraph);
+        EXPECT_EQ(firstGraph.Get(), replayGraph.Get());
+        const auto hits = views.GetStats().cacheHits;
+        EXPECT_EQ(first, batch->PrepareShared(material));
+        EXPECT_EQ(first, batch->PrepareShared(material));
+        EXPECT_EQ(hits + 1, views.GetStats().cacheHits);
+        EXPECT_TRUE(batch->UsesReplayOwner());
+        EXPECT_EQ(writes, page->GetCommitMappedWriteCount());
+        EXPECT_EQ(first->descriptorRevision, system.GetLastBindingResult().descriptorRevision);
+        const auto replayed = Submit();
+        batch.reset();
+        firstGraph.Reset();
+        device.retainedFences[fenceIndex]->Signal(submitted.points[0].value);
+        ASSERT_EQ(GPUCompletionStatus::Pending, tracker.Query(replayed));
+        system.BeginFrame();
+        const auto another = Bind();
+        ASSERT_TRUE(another.IsDrawable());
+        EXPECT_NE(first->constantBuffer, another.constantBuffer);
+        EXPECT_EQ(original, page->GetStorage());
+        system.ReleaseUnsubmittedMaterialConstants();
+        device.retainedFences[fenceIndex]->Signal(replayed.points[0].value);
+        ASSERT_EQ(GPUCompletionStatus::Completed, tracker.Query(replayed));
+        replayGraph.Reset();
+        system.BeginFrame();
+        EXPECT_EQ(first->constantBuffer, Bind().constantBuffer);
+    }
+
+    TEST_F(MaterialPageDescriptorValidation, StaticReplayRechecksTextureAndPreservesOrderedEvidence)
+    {
+        system.BeginFrame();
+        MaterialSystem::BindingBatch batch(system);
+        const auto first = batch.PrepareShared(material);
+        ASSERT_TRUE(first->IsDrawable());
+        auto graph = batch.PinForReplay();
+        ASSERT_TRUE(graph);
+        Submit();
+        system.BeginFrame();
+        auto replay = batch.ResumeForReplay(system);
+        ASSERT_TRUE(replay);
+        const auto suppressed = Bind({.allowNormalMap = false});
+        ASSERT_TRUE(suppressed.IsDrawable() && suppressed.usedFallback);
+        const auto ordered = batch.PrepareShared(material);
+        ASSERT_TRUE(ordered->IsDrawable());
+        EXPECT_EQ(first->descriptorSet, ordered->descriptorSet);
+        EXPECT_EQ(first->dynamicOffsets, ordered->dynamicOffsets);
+        EXPECT_EQ(first->descriptorRevision + 2, ordered->descriptorRevision);
+        EXPECT_EQ(ordered->descriptorRevision, system.GetLastBindingResult().descriptorRevision);
+        EXPECT_TRUE(batch.UsesReplayOwner());
+        const auto revision = resources.GetRegistry().GetContentRevision();
+        ASSERT_TRUE(resources.RequestRelease(texture));
+        ASSERT_EQ(revision, resources.GetRegistry().GetContentRevision());
+        const auto unavailable = batch.PrepareShared(material);
+        EXPECT_NE(ordered, unavailable);
+        EXPECT_TRUE(unavailable->usedFallback);
+        EXPECT_FALSE(batch.UsesReplayOwner());
+        EXPECT_FALSE(batch.PinForReplay());
+        system.ReleaseUnsubmittedMaterialConstants();
+        system.BeginFrame();
+        EXPECT_FALSE(batch.ResumeForReplay(system));
+    }
+
+    TEST_F(MaterialPageDescriptorValidation, StaticReplayRejectsAbortsViewChangesAndTrackerReplacement)
+    {
+        const auto freeze = [&]()
+        {
+            system.BeginFrame();
+            auto batch = std::make_unique<MaterialSystem::BindingBatch>(system);
+            EXPECT_TRUE(batch->PrepareShared(material)->IsDrawable());
+            EXPECT_TRUE(batch->PinForReplay());
+            return batch;
+        };
+        auto aborted = freeze();
+        system.ReleaseUnsubmittedMaterialConstants();
+        system.BeginFrame();
+        EXPECT_FALSE(aborted->ResumeForReplay(system));
+        auto invalidated = freeze();
+        Submit();
+        views.InvalidateTexture(resources.GetRegistry().ResolveTextureObject(texture));
+        system.BeginFrame();
+        EXPECT_FALSE(invalidated->ResumeForReplay(system));
+        auto changed = freeze();
+        Submit();
+        system.SetMaterialConstantSubmissionTracker(nullptr);
+        system.SetMaterialConstantSubmissionTracker(&tracker);
+        system.BeginFrame();
+        EXPECT_FALSE(changed->ResumeForReplay(system));
+        auto lost = freeze();
+        Submit();
+        system.BeginFrame();
+        device.runtimeStatus = RHIDeviceRuntimeStatus::DeviceLost;
+        EXPECT_FALSE(lost->ResumeForReplay(system));
+        device.runtimeStatus = RHIDeviceRuntimeStatus::Ready;
+    }
+
+    TEST_F(MaterialPageDescriptorValidation, StaticReplayRejectsFallbackAndEvictingMaterials)
+    {
+        system.BeginFrame();
+        MaterialSystem::BindingBatch suppressed(system);
+        ASSERT_TRUE(suppressed.PrepareShared(material, {.allowNormalMap = false})->usedFallback);
+        EXPECT_FALSE(suppressed.PinForReplay());
+        MaterialSystem::BindingBatch batch(system);
+        const auto first = batch.PrepareShared(material);
+        ASSERT_TRUE(first->IsDrawable());
+        auto graph = batch.PinForReplay();
+        ASSERT_TRUE(graph);
+        Submit();
+        system.BeginFrame();
+        auto replay = batch.ResumeForReplay(system);
+        ASSERT_TRUE(replay);
+        const auto revision = resources.GetRegistry().GetContentRevision();
+        ASSERT_TRUE(resources.RequestRelease(material));
+        ASSERT_EQ(revision, resources.GetRegistry().GetContentRevision());
+        EXPECT_NE(first, batch.PrepareShared(material));
+        EXPECT_FALSE(batch.UsesReplayOwner());
+        EXPECT_FALSE(batch.PinForReplay());
+    }
+
+    TEST_F(MaterialPageDescriptorValidation, ReusesCompletedPhysicalPageAndPublishesFreshWrites)
+    {
+        device.deferFenceCompletion = true;
+        system.BeginFrame();
+        const auto first = Bind();
+        ASSERT_TRUE(first.IsDrawable());
+        ASSERT_FALSE(first.usedFallback);
+        const auto firstToken = Submit();
+        ASSERT_EQ(tracker.Query(firstToken), GPUCompletionStatus::Pending);
+
+        system.BeginFrame();
+        const auto second = Bind();
+        ASSERT_TRUE(second.IsDrawable());
+        EXPECT_NE(second.constantBuffer.Get(), first.constantBuffer.Get());
+        EXPECT_NE(second.descriptorSet, first.descriptorSet);
+        const auto secondToken = Submit();
+        device.retainedFences[fenceIndex]->Signal(firstToken.points[0].value);
+        ASSERT_EQ(tracker.Query(firstToken), GPUCompletionStatus::Completed);
+        ASSERT_EQ(tracker.Query(secondToken), GPUCompletionStatus::Pending);
+
+        system.BeginFrame();
+        const auto setsBefore = device.createdDescriptorSetCount;
+        const auto* page = static_cast<FakeBuffer*>(first.constantBuffer.Get());
+        const auto writesBefore = page->GetCommitMappedWriteCount();
+        const auto reused = Bind();
+        const auto another = Bind();
+        ASSERT_TRUE(reused.IsDrawable() && another.IsDrawable());
+        EXPECT_EQ(reused.constantBuffer.Get(), first.constantBuffer.Get());
+        EXPECT_EQ(reused.descriptorSet, first.descriptorSet);
+        EXPECT_EQ(another.descriptorSet, first.descriptorSet);
+        EXPECT_NE(reused.dynamicOffsets, another.dynamicOffsets);
+        EXPECT_EQ(reused.descriptorRevision, first.descriptorRevision);
+        EXPECT_EQ(reused.descriptorContentKey, first.descriptorContentKey);
+        EXPECT_EQ(page->GetCommitMappedWriteCount(), writesBefore + 2u);
+        EXPECT_EQ(device.createdDescriptorSetCount, setsBefore);
+        system.ReleaseUnsubmittedMaterialConstants();
+        system.BeginFrame();
+        const auto retry = Bind();
+        ASSERT_TRUE(retry.IsDrawable());
+        EXPECT_EQ(retry.constantBuffer.Get(), first.constantBuffer.Get());
+        EXPECT_NE(retry.descriptorSet, first.descriptorSet);
+        device.retainedFences[fenceIndex]->Signal(secondToken.points[0].value);
+        EXPECT_EQ(tracker.Query(secondToken), GPUCompletionStatus::Completed);
+    }
+
+    TEST_F(MaterialPageDescriptorValidation, ViewInvalidationRetiresOwnersBehindPendingToken)
+    {
+        device.deferFenceCompletion = true;
+        system.BeginFrame();
+        const auto first = Bind();
+        ASSERT_TRUE(first.IsDrawable());
+        const auto completion = Submit();
+        views.InvalidateTexture(resources.GetRegistry().ResolveTextureObject(texture));
+        system.BeginFrame();
+        RenderRetirementQueue retirement;
+        ASSERT_TRUE(retirement.Initialize(&tracker));
+        system.RetireOwnerSnapshots(completion, retirement);
+        const auto held = first.descriptorSet->GetRefCount();
+        EXPECT_EQ(retirement.Poll(), GPUCompletionStatus::Pending);
+        EXPECT_EQ(first.descriptorSet->GetRefCount(), held);
+        device.retainedFences[fenceIndex]->Signal(completion.points[0].value);
+        EXPECT_EQ(retirement.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_LT(first.descriptorSet->GetRefCount(), held);
+        const auto rebuilt = Bind();
+        ASSERT_TRUE(rebuilt.IsDrawable());
+        EXPECT_EQ(rebuilt.constantBuffer.Get(), first.constantBuffer.Get());
+        EXPECT_NE(rebuilt.descriptorSet, first.descriptorSet);
+        EXPECT_EQ(rebuilt.descriptorContentKey, first.descriptorContentKey);
+    }
+
+    TEST_F(MaterialPageDescriptorValidation, RequiresSubmittedRecordingAndUnchangedTracker)
+    {
+        system.BeginFrame();
+        const auto unsubmitted = Bind();
+        ASSERT_TRUE(unsubmitted.IsDrawable());
+        system.BeginFrame();
+        const auto tracked = Bind();
+        ASSERT_TRUE(tracked.IsDrawable());
+        EXPECT_NE(tracked.descriptorSet, unsubmitted.descriptorSet);
+        Submit();
+        const auto standalone = Bind();
+        ASSERT_TRUE(standalone.IsDrawable());
+        EXPECT_NE(standalone.descriptorSet, tracked.descriptorSet);
+        Submit();
+        system.BeginFrame();
+        const auto resumed = Bind();
+        ASSERT_TRUE(resumed.IsDrawable());
+        EXPECT_NE(resumed.descriptorSet, standalone.descriptorSet);
+        const auto completed = Submit();
+        ASSERT_EQ(tracker.Query(completed), GPUCompletionStatus::Completed);
+        // Poll on the original timeline before detaching. Only a page known
+        // to be free may return with the same physical buffer. Its descriptor
+        // must still be invalidated when the tracker changes.
+        system.BeginFrame();
+        system.SetMaterialConstantSubmissionTracker(nullptr);
+        system.SetMaterialConstantSubmissionTracker(&tracker);
+        system.BeginFrame();
+        const auto changed = Bind();
+        ASSERT_TRUE(changed.IsDrawable());
+        EXPECT_EQ(changed.constantBuffer.Get(), resumed.constantBuffer.Get());
+        EXPECT_NE(changed.descriptorSet, resumed.descriptorSet);
+        EXPECT_FALSE(system.NotifyMaterialConstantSubmission({}));
+        system.BeginFrame();
+        const auto rejected = Bind();
+        ASSERT_TRUE(rejected.IsDrawable());
+        EXPECT_NE(rejected.constantBuffer.Get(), changed.constantBuffer.Get());
+        EXPECT_NE(rejected.descriptorSet, changed.descriptorSet);
+    }
+
+    TEST_F(MaterialPageDescriptorValidation, ExpiresIdleDescriptorsWithoutReusingPendingPage)
+    {
+        device.deferFenceCompletion = true;
+        system.BeginFrame();
+        const auto first = Bind();
+        ASSERT_TRUE(first.IsDrawable());
+        const auto firstToken = Submit();
+        auto lastToken = firstToken;
+        for (uint32 frame = 0; frame < 5; ++frame)
+        {
+            system.BeginFrame();
+            lastToken = Submit();
+        }
+        EXPECT_EQ(tracker.Query(firstToken), GPUCompletionStatus::Pending);
+        RenderRetirementQueue retirement;
+        ASSERT_TRUE(retirement.Initialize(&tracker));
+        system.RetireOwnerSnapshots(lastToken, retirement);
+        const auto held = first.descriptorSet->GetRefCount();
+        EXPECT_EQ(retirement.Poll(), GPUCompletionStatus::Pending);
+        device.retainedFences[fenceIndex]->Signal(lastToken.points[0].value);
+        EXPECT_EQ(retirement.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_LT(first.descriptorSet->GetRefCount(), held);
+        system.BeginFrame();
+        const auto rebuilt = Bind();
+        ASSERT_TRUE(rebuilt.IsDrawable());
+        EXPECT_EQ(rebuilt.constantBuffer.Get(), first.constantBuffer.Get());
+        EXPECT_NE(rebuilt.descriptorSet, first.descriptorSet);
+    }
+
+    TEST_F(MaterialPageDescriptorValidation, ExcludesCustomTablesFallbackAndLostDevice)
+    {
+        RHIBufferDesc desc;
+        desc.size = desc.stride = sizeof(MaterialGPUConstants);
+        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+        desc.memoryType = RHIMemoryType::Upload;
+        const auto table = device.CreateBuffer(desc);
+        ASSERT_TRUE(table);
+        const MaterialBindingOptions custom{.materialParameterTable = table.Get()};
+        system.BeginFrame();
+        const auto original = Bind();
+        const auto customFirst = Bind(custom);
+        const auto fallback = Bind({.allowNormalMap = false});
+        ASSERT_TRUE(original.IsDrawable() && customFirst.IsDrawable() && fallback.IsDrawable());
+        ASSERT_TRUE(fallback.usedFallback);
+        Submit();
+        system.BeginFrame();
+        const auto customNext = Bind(custom);
+        const auto suppressed = Bind({.allowNormalMap = false});
+        ASSERT_TRUE(customNext.IsDrawable() && suppressed.IsDrawable());
+        EXPECT_NE(customNext.descriptorSet, customFirst.descriptorSet);
+        EXPECT_NE(suppressed.descriptorSet, fallback.descriptorSet);
+        device.runtimeStatus = RHIDeviceRuntimeStatus::DeviceLost;
+        EXPECT_FALSE(Bind().IsDrawable());
+        device.runtimeStatus = RHIDeviceRuntimeStatus::Ready;
+        const auto recovered = Bind();
+        ASSERT_TRUE(recovered.IsDrawable());
+        EXPECT_NE(recovered.descriptorSet, original.descriptorSet);
+        ASSERT_TRUE(resources.GetRegistry().Release(texture));
+        const auto missing = Bind();
+        ASSERT_TRUE(missing.IsDrawable());
+        EXPECT_TRUE(missing.usedFallback);
+        EXPECT_NE(missing.descriptorSet, recovered.descriptorSet);
+    }
+
+    TEST(MaterialSystemValidation, TransparentSnapshotsShareImmutableResourcesAndReplaySemanticOrder)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache views;
+        views.Initialize(&device);
+        RHIDescriptorSetLayoutRef layout(new FakeDescriptorSetLayout(true));
+        RenderSubmissionTracker tracker;
+        const size_t fenceIndex = device.retainedFences.size();
+        ASSERT_TRUE(tracker.Initialize(&device));
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, layout.Get(), &resources.GetRegistry(), &views));
+        system.SetMaterialConstantSubmissionTracker(&tracker);
+        auto normal = CreateTextureResource(9271u);
+        ASSERT_TRUE(resources.UploadImmediate(normal.Get()));
+        Resource::MaterialResource source;
+        source.SetId(9272u);
+        source.SetMaterialData(std::make_shared<Material>());
+        ASSERT_TRUE(source.SetTexture("normal", normal));
+        const auto material = resources.ResolveOrUpload(&source);
+        ASSERT_TRUE(material.IsValid());
+
+        system.BeginFrame();
+        TransparentMaterialBindingSnapshot first, suppressed, again;
+        ASSERT_TRUE(first.Prepare(system, material));
+        ASSERT_EQ(first.binding.status, MaterialBindingStatus::Ready);
+        ASSERT_TRUE(first.parameterTable);
+        const auto* buffer = static_cast<FakeBuffer*>(first.constantBuffer.Get());
+        const auto bytes = buffer->GetStorage();
+        ASSERT_TRUE(suppressed.Prepare(system, material, {.allowNormalMap = false}));
+        EXPECT_TRUE(suppressed.binding.usedFallback);
+        const auto buffers = device.createdBufferCount;
+        const auto descriptors = device.createdDescriptorSetCount;
+        ASSERT_TRUE(again.Prepare(system, material));
+        EXPECT_EQ(again.constantBuffer.Get(), first.constantBuffer.Get());
+        EXPECT_EQ(again.descriptorSet.Get(), first.descriptorSet.Get());
+        EXPECT_EQ(again.binding.descriptorContentKey, first.binding.descriptorContentKey);
+        EXPECT_EQ(suppressed.binding.descriptorRevision, first.binding.descriptorRevision + 1U);
+        EXPECT_EQ(again.binding.descriptorRevision, suppressed.binding.descriptorRevision + 1U);
+
+        device.deferFenceCompletion = true;
+        FakeCommandContext context;
+        const auto point = tracker.Submit(&context);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
+        ASSERT_TRUE(system.NotifyMaterialConstantSubmission(token));
+        system.BeginFrame();
+        TransparentMaterialBindingSnapshot next;
+        ASSERT_TRUE(next.Prepare(system, material));
+        EXPECT_EQ(tracker.Query(token), GPUCompletionStatus::Pending);
+        EXPECT_EQ(next.constantBuffer.Get(), first.constantBuffer.Get());
+        EXPECT_EQ(next.descriptorSet.Get(), first.descriptorSet.Get());
+        EXPECT_EQ(next.binding.descriptorRevision, again.binding.descriptorRevision);
+        EXPECT_EQ(device.createdBufferCount, buffers);
+        EXPECT_EQ(device.createdDescriptorSetCount, descriptors);
+        EXPECT_EQ(buffer->GetCommitMappedWriteCount(), 1U);
+
+        system.ReleaseUnsubmittedMaterialConstants();
+        system.BeginFrame();
+        TransparentMaterialBindingSnapshot recovered;
+        ASSERT_TRUE(recovered.Prepare(system, material));
+        EXPECT_NE(recovered.constantBuffer.Get(), first.constantBuffer.Get());
+        EXPECT_NE(recovered.descriptorSet.Get(), first.descriptorSet.Get());
+        EXPECT_EQ(recovered.binding.descriptorRevision, next.binding.descriptorRevision);
+        EXPECT_FALSE(system.NotifyMaterialConstantSubmission({}));
+        TransparentMaterialBindingSnapshot retry;
+        ASSERT_TRUE(retry.Prepare(system, material));
+        EXPECT_NE(retry.constantBuffer.Get(), recovered.constantBuffer.Get());
+        EXPECT_EQ(buffer->GetStorage(), bytes);
+        EXPECT_TRUE(first.descriptorSet->IsReadyForBinding(first.layout.Get()));
+        ASSERT_LT(fenceIndex, device.retainedFences.size());
+        device.retainedFences[fenceIndex]->Signal(point.value);
+        ASSERT_EQ(tracker.Query(token), GPUCompletionStatus::Completed);
+        system.Shutdown();
+        EXPECT_TRUE(first.IsDrawable());
+        EXPECT_TRUE(first.parameterTable);
+        tracker.Shutdown();
+    }
+
+    TEST(MaterialSystemValidation, TransparentSnapshotsInvalidateViewsTablesAndUnavailableTextures)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache views;
+        views.Initialize(&device);
+        RHIDescriptorSetLayoutRef layout(new FakeDescriptorSetLayout(true));
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, layout.Get(), &resources.GetRegistry(), &views));
+        auto texture = CreateTextureResource(9273u);
+        ASSERT_TRUE(resources.UploadImmediate(texture.Get()));
+        Resource::MaterialResource source;
+        source.SetId(9274u);
+        source.SetMaterialData(std::make_shared<Material>());
+        ASSERT_TRUE(source.SetTexture("albedo", texture));
+        const auto material = resources.ResolveOrUpload(&source);
+        const auto dependency = resources.GetHandle(texture.GetId());
+        ASSERT_TRUE(material.IsValid() && dependency.IsValid());
+        system.BeginFrame();
+        TransparentMaterialBindingSnapshot first, rebuilt;
+        ASSERT_TRUE(first.Prepare(system, material));
+        ASSERT_FALSE(first.binding.usedFallback);
+        views.InvalidateTexture(resources.GetRegistry().ResolveTextureObject(dependency));
+        device.bufferCommitSucceeds = false;
+        EXPECT_FALSE(rebuilt.Prepare(system, material));
+        EXPECT_FALSE(rebuilt.IsDrawable());
+        device.bufferCommitSucceeds = true;
+        ASSERT_TRUE(rebuilt.Prepare(system, material));
+        EXPECT_NE(first.descriptorSet.Get(), rebuilt.descriptorSet.Get());
+        EXPECT_NE(first.constantBuffer.Get(), rebuilt.constantBuffer.Get());
+        EXPECT_EQ(first.binding.descriptorRevision, rebuilt.binding.descriptorRevision);
+
+        RHIBufferDesc tableDesc;
+        tableDesc.size = tableDesc.stride = sizeof(MaterialGPUConstants);
+        tableDesc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+        tableDesc.memoryType = RHIMemoryType::Upload;
+        auto table = device.CreateBuffer(tableDesc);
+        const MaterialBindingOptions custom{.materialParameterTable = table.Get()};
+        TransparentMaterialBindingSnapshot customA, customB;
+        ASSERT_TRUE(customA.Prepare(system, material, custom));
+        ASSERT_TRUE(customB.Prepare(system, material, custom));
+        EXPECT_EQ(customA.parameterTable.Get(), table.Get());
+        EXPECT_NE(customA.descriptorSet.Get(), customB.descriptorSet.Get());
+        EXPECT_NE(customA.descriptorSet.Get(), rebuilt.descriptorSet.Get());
+
+        TransparentMaterialBindingSnapshot restored, lost, retry;
+        ASSERT_TRUE(restored.Prepare(system, material));
+        device.runtimeStatus = RHIDeviceRuntimeStatus::DeviceLost;
+        EXPECT_FALSE(lost.Prepare(system, material));
+        device.runtimeStatus = RHIDeviceRuntimeStatus::Ready;
+        ASSERT_TRUE(retry.Prepare(system, material));
+        EXPECT_NE(retry.constantBuffer.Get(), restored.constantBuffer.Get());
+        ASSERT_TRUE(resources.GetRegistry().Release(dependency));
+        TransparentMaterialBindingSnapshot fallback, fallbackAgain;
+        ASSERT_TRUE(fallback.Prepare(system, material));
+        ASSERT_TRUE(fallbackAgain.Prepare(system, material));
+        EXPECT_TRUE(fallback.binding.usedFallback);
+        EXPECT_NE(fallback.descriptorSet.Get(), fallbackAgain.descriptorSet.Get());
+        EXPECT_NE(fallback.binding.descriptorContentKey, retry.binding.descriptorContentKey);
+        EXPECT_EQ(fallback.binding.descriptorRevision, fallbackAgain.binding.descriptorRevision);
+        EXPECT_TRUE(first.IsDrawable());
+    }
+
+    TEST(MaterialSystemValidation, BindingBatchInvalidatesViewsDependenciesAndRetiredPageEpoch)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache viewCache;
+        viewCache.Initialize(&device);
+        FakeDescriptorSetLayout layout(true);
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, &layout, &resources.GetRegistry(), &viewCache));
+
+        auto texture = CreateTextureResource(9251u);
+        ASSERT_TRUE(resources.UploadImmediate(texture.Get()));
+        Resource::MaterialResource source;
+        source.SetId(9252u);
+        source.SetMaterialData(std::make_shared<Material>());
+        ASSERT_TRUE(source.SetTexture("albedo", texture));
+        const auto material = resources.ResolveOrUpload(&source);
+        ASSERT_TRUE(material.IsValid());
+        const auto textureHandle = resources.GetHandle(texture.GetId());
+        ASSERT_TRUE(textureHandle.IsValid());
+
+        MaterialSystem::BindingBatch batch(system);
+        const auto original = batch.Prepare(material);
+        ASSERT_TRUE(original.IsDrawable());
+        const auto initialHits = viewCache.GetStats().cacheHits;
+        EXPECT_EQ(original.dynamicOffsets, batch.Prepare(material).dynamicOffsets);
+        EXPECT_EQ(initialHits, viewCache.GetStats().cacheHits);
+
+        // A new submission needs a fresh view-use stamp even if the resource
+        // and descriptor are unchanged. Repeated draws need only one touch.
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, {GPUQueueDomain::Graphics, 1}));
+        viewCache.NotifySubmission(token);
+        EXPECT_EQ(original.dynamicOffsets, batch.Prepare(material).dynamicOffsets);
+        EXPECT_EQ(initialHits + 1, viewCache.GetStats().cacheHits);
+        EXPECT_EQ(original.dynamicOffsets, batch.Prepare(material).dynamicOffsets);
+        EXPECT_EQ(initialHits + 1, viewCache.GetStats().cacheHits);
+        auto* textureObject = resources.GetRegistry().ResolveTextureObject(textureHandle);
+        ASSERT_NE(textureObject, nullptr);
+        viewCache.InvalidateTexture(textureObject);
+        const auto rebuilt = batch.Prepare(material);
+        ASSERT_TRUE(rebuilt.IsDrawable());
+        EXPECT_NE(original.descriptorSet, rebuilt.descriptorSet);
+        EXPECT_NE(original.dynamicOffsets, rebuilt.dynamicOffsets);
+        EXPECT_EQ(original.descriptorContentKey, rebuilt.descriptorContentKey);
+        EXPECT_EQ(original.descriptorRevision, rebuilt.descriptorRevision);
+
+        const auto revision = resources.GetRegistry().GetContentRevision();
+        ASSERT_TRUE(resources.RequestRelease(textureHandle));
+        ASSERT_EQ(revision, resources.GetRegistry().GetContentRevision());
+        EXPECT_EQ(RenderResourcePublicState::Evicting, resources.GetResourceState(texture.GetId()));
+        EXPECT_EQ(MaterialBindingStatus::Fallback, batch.Prepare(material).status);
+        ASSERT_TRUE(resources.GetRegistry().Release(textureHandle));
+        const auto fallback = batch.Prepare(material);
+        const auto fallbackRetry = batch.Prepare(material);
+        ASSERT_TRUE(fallback.IsDrawable());
+        ASSERT_TRUE(fallbackRetry.IsDrawable());
+        EXPECT_EQ(fallback.status, MaterialBindingStatus::Fallback);
+        EXPECT_EQ(fallbackRetry.status, MaterialBindingStatus::Fallback);
+        EXPECT_NE(fallback.descriptorContentKey, original.descriptorContentKey);
+        EXPECT_NE(fallback.dynamicOffsets, fallbackRetry.dynamicOffsets);
+
+        Resource::MaterialResource noTextures;
+        noTextures.SetId(9253u);
+        noTextures.SetMaterialData(std::make_shared<Material>());
+        const auto plain = resources.ResolveOrUpload(&noTextures);
+        ASSERT_TRUE(plain.IsValid());
+        const auto preAbort = batch.Prepare(plain);
+        ASSERT_TRUE(preAbort.IsDrawable());
+        EXPECT_EQ(preAbort.dynamicOffsets, batch.Prepare(plain).dynamicOffsets);
+        system.ReleaseUnsubmittedMaterialConstants();
+        system.BeginFrame();
+        const auto postAbort = batch.Prepare(plain);
+        const auto postAbortAgain = batch.Prepare(plain);
+        ASSERT_TRUE(postAbort.IsDrawable());
+        ASSERT_TRUE(postAbortAgain.IsDrawable());
+        EXPECT_NE(postAbort.descriptorSet, preAbort.descriptorSet);
+        EXPECT_NE(postAbort.dynamicOffsets, postAbortAgain.dynamicOffsets);
+        EXPECT_EQ(original.descriptorSetRef.Get(), original.descriptorSet);
+        EXPECT_NE(original.constantBuffer.Get(), nullptr);
+    }
+
     TEST(MaterialSystemValidation,
          RasterMaterialSemanticKeyUsesActualResolvedTextureAndCanonicalConstants)
     {
@@ -1783,6 +4074,7 @@ namespace
         const auto makeNormalKey = [](
                                        Resource::ResourceId textureId,
                                        float32 normalScale,
+                                       float32 normalRotation,
                                        bool allowNormalMap) -> uint64
         {
             FakeDevice device;
@@ -1809,6 +4101,29 @@ namespace
             material.SetName("RasterNormalSemantic");
             material.SetMaterialData(materialData);
             material.SetTexture("normal", texture);
+            MaterialDefinition definition = material.GetMaterialDefinition();
+            const auto normalSlot = std::find_if(
+                definition.textureSlots.begin(),
+                definition.textureSlots.end(),
+                [](const MaterialTextureSlotDefinition& slot)
+                {
+                    return slot.slot == MaterialTextureSlot::Normal;
+                });
+            if (normalSlot == definition.textureSlots.end())
+            {
+                system.Shutdown();
+                viewCache.Shutdown();
+                resources.Shutdown();
+                return 0;
+            }
+            normalSlot->rotation = normalRotation;
+            if (!material.SetMaterialDefinition(definition))
+            {
+                system.Shutdown();
+                viewCache.Shutdown();
+                resources.Shutdown();
+                return 0;
+            }
             MaterialBindingOptions options;
             options.allowNormalMap = allowNormalMap;
             uint64 key = 0;
@@ -1829,10 +4144,14 @@ namespace
             return key;
         };
 
-        const uint64 disabledFirst = makeNormalKey(9302u, 0.25f, false);
-        const uint64 disabledChanged = makeNormalKey(9303u, 2.0f, false);
-        const uint64 enabledFirst = makeNormalKey(9302u, 0.25f, true);
-        const uint64 enabledChanged = makeNormalKey(9303u, 2.0f, true);
+        const uint64 disabledFirst =
+            makeNormalKey(9302u, 0.25f, 0.0f, false);
+        const uint64 disabledChanged =
+            makeNormalKey(9302u, 2.0f, 0.75f, false);
+        const uint64 enabledFirst =
+            makeNormalKey(9302u, 0.25f, 0.0f, true);
+        const uint64 enabledChanged =
+            makeNormalKey(9302u, 0.25f, 0.75f, true);
         ASSERT_NE(0u, disabledFirst);
         ASSERT_NE(0u, enabledFirst);
         EXPECT_EQ(disabledFirst, disabledChanged);
@@ -2206,19 +4525,26 @@ namespace
         ASSERT_NE(nullptr, descriptorSet);
         ASSERT_NE(materialSystem.GetDefaultMaterialSet(), descriptorSet);
 
-        const RHIDescriptorBinding* albedoBinding = FindBinding(descriptorSet, 1);
+        const RHIDescriptorBinding* albedoBinding = FindBinding(
+            descriptorSet,
+            GetMaterialTextureDescriptorBinding(MaterialUploadTextureSlot::BaseColor));
         ASSERT_NE(nullptr, albedoBinding);
         ASSERT_NE(nullptr, albedoBinding->textureView);
         EXPECT_EQ(gpuResources.GetTexture(albedo.GetId()), albedoBinding->textureView->GetTexture());
 
-        const RHIDescriptorBinding* normalBinding = FindBinding(descriptorSet, 2);
+        const RHIDescriptorBinding* normalBinding = FindBinding(
+            descriptorSet,
+            GetMaterialTextureDescriptorBinding(MaterialUploadTextureSlot::Normal));
         ASSERT_NE(nullptr, normalBinding);
         ASSERT_NE(nullptr, normalBinding->textureView);
         EXPECT_NE(albedoBinding->textureView, normalBinding->textureView);
 
-        const RHIDescriptorBinding* samplerBinding = FindBinding(descriptorSet, 6);
+        const RHIDescriptorBinding* samplerBinding = FindBinding(
+            descriptorSet,
+            GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::BaseColor));
         ASSERT_NE(nullptr, samplerBinding);
         EXPECT_NE(nullptr, samplerBinding->sampler);
+        EXPECT_EQ(nullptr, samplerBinding->textureView);
 
         materialSystem.Shutdown();
         viewCache.Shutdown();
@@ -2247,13 +4573,18 @@ namespace
             false,
             std::vector<uint8>(16, 0x33)));
 
-        Resource::TextureLoader loader(nullptr);
-        Resource::TextureHandle albedo(loader.LoadFromFile(albedoPath.string()));
-        ASSERT_TRUE(albedo) << loader.GetLastLoadError();
-        Resource::TextureHandle metallicRoughness(loader.LoadFromFile(metallicRoughnessPath.string()));
-        ASSERT_TRUE(metallicRoughness) << loader.GetLastLoadError();
-        Resource::TextureHandle normal(loader.LoadFromFile(normalPath.string()));
-        ASSERT_TRUE(normal) << loader.GetLastLoadError();
+        std::string loadError;
+        Resource::TextureHandle albedo =
+            PrepareCookedTexture(albedoPath, loadError);
+        ASSERT_TRUE(albedo) << loadError;
+        Resource::TextureHandle metallicRoughness =
+            PrepareCookedTexture(metallicRoughnessPath, loadError);
+        ASSERT_TRUE(metallicRoughness) << loadError;
+        Resource::TextureHandle normal =
+            PrepareCookedTexture(normalPath, loadError);
+        ASSERT_TRUE(normal) << loadError;
+        const Resource::TextureHandle clearcoatNormal = CreateTextureResource(
+            9123, Resource::TextureFormat::RGBA8, {128, 128, 255, 255});
 
         EXPECT_EQ(Resource::TextureFormat::BC1, albedo->GetFormat());
         EXPECT_TRUE(albedo->IsSRGB());
@@ -2276,39 +4607,57 @@ namespace
         gpuResources.UploadImmediate(albedo.Get());
         gpuResources.UploadImmediate(metallicRoughness.Get());
         gpuResources.UploadImmediate(normal.Get());
+        gpuResources.UploadImmediate(clearcoatNormal.Get());
         ASSERT_EQ(RenderResourcePublicState::GPUReady, gpuResources.GetResourceState(albedo.GetId()));
         ASSERT_EQ(RenderResourcePublicState::GPUReady, gpuResources.GetResourceState(metallicRoughness.GetId()));
         ASSERT_EQ(RenderResourcePublicState::GPUReady, gpuResources.GetResourceState(normal.GetId()));
+        ASSERT_EQ(RenderResourcePublicState::GPUReady,
+                  gpuResources.GetResourceState(clearcoatNormal.GetId()));
 
         Resource::MaterialResource materialResource;
         materialResource.SetId(223);
         materialResource.SetName("CookedBlockCompressedMaterialResource");
-        materialResource.SetMaterialData(std::make_shared<Material>("CookedBlockCompressedMaterialResource"));
+        auto material = std::make_shared<Material>("CookedBlockCompressedMaterialResource");
+        material->SetClearcoatFactor(1.0f);
+        materialResource.SetMaterialData(material);
         materialResource.SetTexture("albedo", albedo);
         materialResource.SetTexture("metallic_roughness", metallicRoughness);
         materialResource.SetTexture("normal", normal);
+        ASSERT_TRUE(materialResource.SetTexture("clearcoat_normal", clearcoatNormal));
 
-        const MaterialBindingResult result = materialSystem.PrepareMaterialBinding(gpuResources.ResolveOrUpload(&materialResource), &viewCache);
+        std::string definitionError;
+        ASSERT_TRUE(ValidateMaterialDefinition(
+            materialResource.GetMaterialDefinition(), definitionError)) << definitionError;
+        const RenderResourceHandle materialHandle = gpuResources.ResolveOrUpload(&materialResource);
+        ASSERT_TRUE(materialHandle.IsValid());
+        const MaterialBindingResult result =
+            materialSystem.PrepareMaterialBinding(materialHandle, &viewCache);
 
-        ASSERT_EQ(MaterialBindingStatus::Ready, result.status);
+        ASSERT_EQ(MaterialBindingStatus::Ready, result.status) << result.message;
         ASSERT_NE(nullptr, result.descriptorSet);
         EXPECT_FALSE(result.usedFallback);
         const uint32 expectedFlags =
             static_cast<uint32>(MaterialTextureFlags::HasBaseColor) |
             static_cast<uint32>(MaterialTextureFlags::HasNormal) |
-            static_cast<uint32>(MaterialTextureFlags::HasMetallicRoughness);
+            static_cast<uint32>(MaterialTextureFlags::HasMetallicRoughness) |
+            static_cast<uint32>(MaterialTextureFlags::HasClearcoatNormal);
         EXPECT_EQ(expectedFlags, result.textureFlags);
         EXPECT_EQ(0u, result.fallbackTextureFlags);
 
         const RHIDescriptorBinding* albedoBinding = FindBinding(result.descriptorSet, 1);
         const RHIDescriptorBinding* normalBinding = FindBinding(result.descriptorSet, 2);
         const RHIDescriptorBinding* metallicRoughnessBinding = FindBinding(result.descriptorSet, 3);
+        const RHIDescriptorBinding* clearcoatNormalBinding = FindBinding(
+            result.descriptorSet,
+            GetMaterialTextureDescriptorBinding(MaterialUploadTextureSlot::ClearcoatNormal));
         ASSERT_NE(nullptr, albedoBinding);
         ASSERT_NE(nullptr, normalBinding);
         ASSERT_NE(nullptr, metallicRoughnessBinding);
+        ASSERT_NE(nullptr, clearcoatNormalBinding);
         ASSERT_NE(nullptr, albedoBinding->textureView);
         ASSERT_NE(nullptr, normalBinding->textureView);
         ASSERT_NE(nullptr, metallicRoughnessBinding->textureView);
+        ASSERT_NE(nullptr, clearcoatNormalBinding->textureView);
 
         EXPECT_EQ(gpuResources.GetTexture(albedo.GetId()), albedoBinding->textureView->GetTexture());
         EXPECT_EQ(RHIFormat::BC1_UNORM_SRGB, albedoBinding->textureView->GetFormat());
@@ -2317,11 +4666,20 @@ namespace
         EXPECT_EQ(gpuResources.GetTexture(metallicRoughness.GetId()),
                   metallicRoughnessBinding->textureView->GetTexture());
         EXPECT_EQ(RHIFormat::BC3_UNORM, metallicRoughnessBinding->textureView->GetFormat());
+        EXPECT_EQ(gpuResources.GetTexture(clearcoatNormal.GetId()),
+                  clearcoatNormalBinding->textureView->GetTexture());
+        EXPECT_EQ(RHIFormat::RGBA8_UNORM, clearcoatNormalBinding->textureView->GetFormat());
 
         ASSERT_NE(result.constantBuffer, nullptr);
         const MaterialGPUConstants constants =
             ReadMaterialConstants(*static_cast<FakeBuffer*>(result.constantBuffer.Get()));
         EXPECT_EQ(expectedFlags, constants.textureFlags);
+        EXPECT_EQ(static_cast<float>(MaterialNormalMapEncoding::XYUnorm),
+                  constants.uvTransforms[static_cast<size_t>(MaterialUploadTextureSlot::Normal)]
+                      .rotationUVSet.w);
+        EXPECT_EQ(static_cast<float>(MaterialNormalMapEncoding::RGBUnorm),
+                  constants.uvTransforms[static_cast<size_t>(MaterialUploadTextureSlot::ClearcoatNormal)]
+                      .rotationUVSet.w);
 
         materialSystem.Shutdown();
         viewCache.Shutdown();
@@ -2420,7 +4778,8 @@ namespace
                 : nullptr;
         };
 
-        const FakeSampler* baseColorSampler = samplerAt(6);
+        const FakeSampler* baseColorSampler = samplerAt(
+            GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::BaseColor));
         ASSERT_NE(nullptr, baseColorSampler);
         const RHISamplerDesc& baseColorDesc = baseColorSampler->GetDesc();
         EXPECT_EQ(RHIFilterMode::Nearest, baseColorDesc.minFilter);
@@ -2430,14 +4789,17 @@ namespace
         EXPECT_EQ(RHIAddressMode::ClampToEdge, baseColorDesc.addressU);
         EXPECT_EQ(RHIAddressMode::MirrorRepeat, baseColorDesc.addressV);
 
-        const FakeSampler* normalSampler = samplerAt(7);
+        const FakeSampler* normalSampler = samplerAt(
+            GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::Normal));
         ASSERT_NE(nullptr, normalSampler);
         const RHISamplerDesc& normalDesc = normalSampler->GetDesc();
         EXPECT_EQ(RHIFilterMode::Linear, normalDesc.minFilter);
         EXPECT_EQ(RHIFilterMode::Nearest, normalDesc.mipFilter);
         EXPECT_FLOAT_EQ(0.0f, normalDesc.maxLod);
 
-        const FakeSampler* metallicRoughnessSampler = samplerAt(8);
+        const FakeSampler* metallicRoughnessSampler = samplerAt(
+            GetMaterialSamplerDescriptorBinding(
+                MaterialUploadTextureSlot::MetallicRoughness));
         ASSERT_NE(nullptr, metallicRoughnessSampler);
         const RHISamplerDesc& metallicRoughnessDesc =
             metallicRoughnessSampler->GetDesc();
@@ -2445,13 +4807,15 @@ namespace
         EXPECT_EQ(RHIFilterMode::Nearest, metallicRoughnessDesc.mipFilter);
         EXPECT_GT(metallicRoughnessDesc.maxLod, 0.0f);
 
-        const FakeSampler* occlusionSampler = samplerAt(9);
+        const FakeSampler* occlusionSampler = samplerAt(
+            GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::Occlusion));
         ASSERT_NE(nullptr, occlusionSampler);
         const RHISamplerDesc& occlusionDesc = occlusionSampler->GetDesc();
         EXPECT_EQ(RHIFilterMode::Nearest, occlusionDesc.minFilter);
         EXPECT_EQ(RHIFilterMode::Linear, occlusionDesc.mipFilter);
 
-        const FakeSampler* emissiveSampler = samplerAt(10);
+        const FakeSampler* emissiveSampler = samplerAt(
+            GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::Emissive));
         ASSERT_NE(nullptr, emissiveSampler);
         const RHISamplerDesc& emissiveDesc = emissiveSampler->GetDesc();
         EXPECT_EQ(RHIFilterMode::Linear, emissiveDesc.minFilter);
@@ -2478,23 +4842,29 @@ namespace
 
         RHIDescriptorSet* defaultSet = materialSystem.GetDefaultMaterialSet();
         ASSERT_NE(nullptr, defaultSet);
-        for (uint32 binding = 6; binding <= 10; ++binding)
+        for (uint32 slot = 0; slot < RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT; ++slot)
         {
-            const RHIDescriptorBinding* sampler = FindBinding(defaultSet, binding);
+            const auto textureSlot = static_cast<MaterialUploadTextureSlot>(slot);
+            const RHIDescriptorBinding* texture = FindBinding(
+                defaultSet, GetMaterialTextureDescriptorBinding(textureSlot));
+            ASSERT_NE(nullptr, texture);
+            EXPECT_NE(nullptr, texture->textureView);
+
+            const RHIDescriptorBinding* sampler = FindBinding(
+                defaultSet,
+                GetMaterialSamplerDescriptorBinding(textureSlot));
             ASSERT_NE(nullptr, sampler);
             EXPECT_NE(nullptr, sampler->sampler);
             EXPECT_EQ(nullptr, sampler->textureView);
         }
         const RHIDescriptorBinding* defaultParameterTable =
-            FindBinding(defaultSet, 11);
+            FindBinding(defaultSet, RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING);
         ASSERT_NE(nullptr, defaultParameterTable);
         ASSERT_NE(nullptr, defaultParameterTable->buffer);
         EXPECT_TRUE(HasFlag(defaultParameterTable->buffer->GetUsage(),
                             RHIBufferUsage::Structured));
         EXPECT_TRUE(HasFlag(defaultParameterTable->buffer->GetUsage(),
                             RHIBufferUsage::ShaderResource));
-        EXPECT_EQ(nullptr, FindBinding(defaultSet, 12));
-        EXPECT_EQ(nullptr, FindBinding(defaultSet, 13));
 
         Resource::MaterialResource materialResource;
         materialResource.SetId(501);
@@ -2505,20 +4875,27 @@ namespace
                 gpuResources.ResolveOrUpload(&materialResource),
                 &viewCache);
         ASSERT_TRUE(result.IsDrawable());
-        for (uint32 binding = 6; binding <= 10; ++binding)
+        for (uint32 slot = 0; slot < RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT; ++slot)
         {
-            const RHIDescriptorBinding* sampler =
-                FindBinding(result.descriptorSet, binding);
+            const auto textureSlot = static_cast<MaterialUploadTextureSlot>(slot);
+            const RHIDescriptorBinding* texture = FindBinding(
+                result.descriptorSet,
+                GetMaterialTextureDescriptorBinding(textureSlot));
+            ASSERT_NE(nullptr, texture);
+            EXPECT_NE(nullptr, texture->textureView);
+
+            const RHIDescriptorBinding* sampler = FindBinding(
+                result.descriptorSet,
+                GetMaterialSamplerDescriptorBinding(textureSlot));
             ASSERT_NE(nullptr, sampler);
             EXPECT_NE(nullptr, sampler->sampler);
             EXPECT_EQ(nullptr, sampler->textureView);
         }
         const RHIDescriptorBinding* parameterTable =
-            FindBinding(result.descriptorSet, 11);
+            FindBinding(result.descriptorSet,
+                        RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING);
         ASSERT_NE(nullptr, parameterTable);
         EXPECT_EQ(defaultParameterTable->buffer, parameterTable->buffer);
-        EXPECT_EQ(nullptr, FindBinding(result.descriptorSet, 12));
-        EXPECT_EQ(nullptr, FindBinding(result.descriptorSet, 13));
 
         materialSystem.Shutdown();
         viewCache.Shutdown();
@@ -2584,6 +4961,20 @@ namespace
         ASSERT_LT(second.slot, snapshot.rasterMaterialSemanticKeysBySlot.size());
         EXPECT_NE(0u, snapshot.rasterMaterialSemanticKeysBySlot[first.slot]);
         EXPECT_NE(0u, snapshot.rasterMaterialSemanticKeysBySlot[second.slot]);
+        EXPECT_TRUE(snapshot.containsResolvedRasterBindingEvidence);
+        ASSERT_EQ(2u, snapshot.resolvedRasterBindingEvidence.size());
+        EXPECT_EQ(first,
+                  snapshot.resolvedRasterBindingEvidence[0].material);
+        EXPECT_EQ(second,
+                  snapshot.resolvedRasterBindingEvidence[1].material);
+        for (const MaterialParameterTableBindingEvidence& evidence :
+             snapshot.resolvedRasterBindingEvidence)
+        {
+            EXPECT_TRUE(evidence.IsValid());
+            EXPECT_FALSE(evidence.fallbackUsed);
+            EXPECT_EQ(GetMaterialParameterLayoutHashV2(),
+                      evidence.parameterLayoutHash);
+        }
 
         auto* buffer = static_cast<FakeBuffer*>(snapshot.buffer.Get());
         const std::vector<uint8>& bytes = buffer->GetStorage();
@@ -2609,7 +5000,8 @@ namespace
         EXPECT_EQ(snapshot.rasterMaterialSemanticKeysBySlot[first.slot],
                   firstTableBinding.descriptorContentKey);
         const RHIDescriptorBinding* firstTableDescriptor =
-            FindBinding(firstTableBinding.descriptorSet, 11);
+            FindBinding(firstTableBinding.descriptorSet,
+                        RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING);
         ASSERT_NE(nullptr, firstTableDescriptor);
         EXPECT_EQ(snapshot.buffer.Get(), firstTableDescriptor->buffer);
 
@@ -2626,7 +5018,8 @@ namespace
                 first, &viewCache, nextFrameOptions);
         ASSERT_TRUE(nextFrameBinding.IsDrawable());
         const RHIDescriptorBinding* nextFrameTableDescriptor =
-            FindBinding(nextFrameBinding.descriptorSet, 11);
+            FindBinding(nextFrameBinding.descriptorSet,
+                        RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING);
         ASSERT_NE(nullptr, nextFrameTableDescriptor);
         EXPECT_EQ(nextFrameSnapshot.buffer.Get(),
                   nextFrameTableDescriptor->buffer);
@@ -2645,6 +5038,194 @@ namespace
         gpuResources.Shutdown();
     }
 
+
+    TEST(MaterialSystemValidation,
+         MaterialClassificationTableUsesStableSlotsWithoutTextureResolution)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness gpuResources;
+        ASSERT_TRUE(gpuResources.Initialize(&device));
+        FakeDescriptorSetLayout materialLayout;
+        MaterialSystem materialSystem;
+        ASSERT_TRUE(materialSystem.Initialize(
+            &device, &materialLayout, &gpuResources.GetRegistry()));
+
+        MaterialDefinition toon;
+        toon.descriptor.shadingModel = MaterialShadingModel::ToonLit;
+        toon.descriptor.programFamily = std::string(
+            GetMaterialProgramFamily(MaterialShadingModel::ToonLit));
+        toon.parameters.toonBands = 6.0f;
+        toon.parameters.toonSpecularThreshold = 0.55f;
+        toon.parameters.toonRimStrength = 1.5f;
+        toon.parameters.toonOutlineWidth = 3.0f;
+        toon.parameters.toonShadowTint = {0.25f, 0.5f, 0.75f};
+        Resource::MaterialResource resource;
+        resource.SetId(9901u);
+        resource.SetName("ToonClassificationMaterial");
+        ASSERT_TRUE(resource.SetMaterialDefinition(toon));
+        const RenderResourceHandle material =
+            gpuResources.ResolveOrUpload(&resource);
+        ASSERT_TRUE(material.IsValid());
+
+        const std::array handles = {material};
+        MaterialParameterTableSnapshot first;
+        ASSERT_TRUE(materialSystem.CreateMaterialClassificationTableSnapshot(
+            handles, first));
+        ASSERT_TRUE(first.IsValid());
+        EXPECT_EQ(first.schemaVersion,
+                  RVX_MATERIAL_PARAMETER_TABLE_SCHEMA_VERSION);
+        EXPECT_EQ(first.stride, sizeof(MaterialGPUConstants));
+        EXPECT_NE(first.contentHash, 0u);
+        ASSERT_LT(material.slot, first.slotCount);
+        ASSERT_LT(material.slot, first.rasterMaterialSemanticKeysBySlot.size());
+        EXPECT_NE(first.rasterMaterialSemanticKeysBySlot[material.slot], 0u);
+        ASSERT_EQ(first.valueOnlyRowEvidence.size(), first.slotCount);
+        const MaterialParameterTableRowEvidence& toonEvidence =
+            first.valueOnlyRowEvidence[material.slot];
+        EXPECT_EQ(toonEvidence.stableSlot, material.slot);
+        EXPECT_TRUE(toonEvidence.isAsset);
+        EXPECT_EQ(toonEvidence.shadingModel, MaterialShadingModel::ToonLit);
+        EXPECT_EQ(toonEvidence.programFamilyHash,
+                  GetMaterialProgramFamilyValueIdentity("toon-lit-v2"));
+        EXPECT_EQ(toonEvidence.parameterLayoutHash,
+                  GetMaterialParameterLayoutHashV2());
+        EXPECT_FLOAT_EQ(toonEvidence.toonBands, 6.0f);
+        EXPECT_FLOAT_EQ(toonEvidence.toonSpecularThreshold, 0.55f);
+        EXPECT_FLOAT_EQ(toonEvidence.toonRimStrength, 1.5f);
+        EXPECT_FLOAT_EQ(toonEvidence.toonOutlineWidth, 3.0f);
+        EXPECT_EQ(toonEvidence.toonShadowTint,
+                  (Vec3{0.25f, 0.5f, 0.75f}));
+        EXPECT_TRUE(toonEvidence.toonParametersValid);
+        EXPECT_TRUE(toonEvidence.IsStructurallyValid());
+
+        const auto* firstBuffer = static_cast<const FakeBuffer*>(first.buffer.Get());
+        const std::vector<uint8>& bytes = firstBuffer->GetStorage();
+        ASSERT_GE(bytes.size(),
+                  (static_cast<size_t>(material.slot) + 1U) *
+                      sizeof(MaterialGPUConstants));
+        MaterialGPUConstants constants{};
+        std::memcpy(&constants,
+                    bytes.data() +
+                        static_cast<size_t>(material.slot) *
+                            sizeof(MaterialGPUConstants),
+                    sizeof(constants));
+        EXPECT_EQ(constants.shadingModel, static_cast<uint32>(
+            MaterialGPUShadingModel::ToonLit));
+        EXPECT_EQ(constants.materialTableIndex, material.slot);
+        EXPECT_FLOAT_EQ(constants.toonBands, 6.0f);
+        EXPECT_FLOAT_EQ(constants.toonSpecularThreshold, 0.55f);
+        EXPECT_FLOAT_EQ(constants.toonRimStrength, 1.5f);
+        EXPECT_FLOAT_EQ(constants.toonOutlineWidth, 3.0f);
+        EXPECT_EQ(constants.toonShadowTint,
+                  (Vec4{0.25f, 0.5f, 0.75f, 0.0f}));
+
+        MaterialParameterTableSnapshot second;
+        ASSERT_TRUE(materialSystem.CreateMaterialClassificationTableSnapshot(
+            handles, second));
+        EXPECT_EQ(first.contentHash, second.contentHash);
+        EXPECT_EQ(first.rasterMaterialSemanticKeysBySlot,
+                  second.rasterMaterialSemanticKeysBySlot);
+        EXPECT_EQ(first.valueOnlyRowEvidence.size(),
+                  second.valueOnlyRowEvidence.size());
+        EXPECT_EQ(first.valueOnlyRowEvidence[material.slot].programFamilyHash,
+                  second.valueOnlyRowEvidence[material.slot].programFamilyHash);
+
+        EXPECT_NE(first.buffer.Get(), second.buffer.Get());
+        const auto hash = first.contentHash;
+        const auto key = first.rasterMaterialSemanticKeysBySlot[material.slot];
+        second.rasterMaterialSemanticKeysBySlot[material.slot] = 0;
+        const std::array duplicates = {material, material};
+        device.bufferCommitSucceeds = false;
+        EXPECT_FALSE(materialSystem.CreateMaterialClassificationTableSnapshot(duplicates, second));
+        EXPECT_FALSE(second.buffer);
+        device.bufferCommitSucceeds = true;
+        ASSERT_TRUE(materialSystem.CreateMaterialClassificationTableSnapshot(duplicates, second));
+        EXPECT_EQ(second.materialCount, 1u);
+        EXPECT_EQ(second.contentHash, hash);
+        EXPECT_EQ(second.rasterMaterialSemanticKeysBySlot[material.slot], key);
+        const std::array conflicting = {
+            material,
+            RenderResourceHandle{material.slot, material.generation + 1u}};
+        MaterialParameterTableSnapshot rejected;
+        EXPECT_FALSE(materialSystem.CreateMaterialClassificationTableSnapshot(
+            conflicting, rejected));
+        EXPECT_FALSE(rejected.IsValid());
+
+        const auto revision = gpuResources.GetRegistry().GetContentRevision();
+        ASSERT_TRUE(gpuResources.RequestRelease(material));
+        EXPECT_EQ(revision, gpuResources.GetRegistry().GetContentRevision());
+        EXPECT_FALSE(materialSystem.CreateMaterialClassificationTableSnapshot(handles, rejected));
+        EXPECT_FALSE(rejected.IsValid());
+        ASSERT_TRUE(gpuResources.GetRegistry().Release(material));
+        EXPECT_FALSE(materialSystem.CreateMaterialClassificationTableSnapshot(handles, rejected));
+        EXPECT_FALSE(rejected.IsValid());
+        EXPECT_TRUE(first.IsValid());
+        materialSystem.Shutdown();
+        gpuResources.Shutdown();
+    }
+
+    TEST(MaterialSystemValidation,
+         EmptyMaterialClassificationTablePublishesDefaultSentinel)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness gpuResources;
+        ASSERT_TRUE(gpuResources.Initialize(&device));
+        FakeDescriptorSetLayout materialLayout;
+        MaterialSystem materialSystem;
+        ASSERT_TRUE(materialSystem.Initialize(
+            &device, &materialLayout, &gpuResources.GetRegistry()));
+
+        MaterialParameterTableSnapshot first;
+        ASSERT_TRUE(materialSystem.CreateMaterialClassificationTableSnapshot(
+            {}, first));
+        ASSERT_TRUE(first.IsValid());
+        EXPECT_TRUE(first.usesDefaultClassificationSentinel);
+        EXPECT_EQ(first.slotCount, 1u);
+        EXPECT_EQ(first.materialCount, 1u);
+        EXPECT_EQ(first.schemaVersion,
+                  RVX_MATERIAL_PARAMETER_TABLE_SCHEMA_VERSION);
+        EXPECT_EQ(first.stride, sizeof(MaterialGPUConstants));
+        EXPECT_NE(first.contentHash, 0u);
+        ASSERT_EQ(first.rasterMaterialSemanticKeysBySlot.size(), 1u);
+        EXPECT_NE(first.rasterMaterialSemanticKeysBySlot[0], 0u);
+        ASSERT_EQ(first.valueOnlyRowEvidence.size(), 1u);
+        const MaterialParameterTableRowEvidence& sentinelEvidence =
+            first.valueOnlyRowEvidence.front();
+        EXPECT_EQ(sentinelEvidence.stableSlot, 0u);
+        EXPECT_FALSE(sentinelEvidence.isAsset);
+        EXPECT_EQ(sentinelEvidence.shadingModel,
+                  MaterialShadingModel::StandardLit);
+        EXPECT_EQ(sentinelEvidence.programFamilyHash,
+                  GetMaterialProgramFamilyValueIdentity("standard-lit-v2"));
+        EXPECT_EQ(sentinelEvidence.parameterLayoutHash,
+                  GetMaterialParameterLayoutHashV2());
+        EXPECT_FALSE(sentinelEvidence.toonParametersValid);
+        EXPECT_TRUE(sentinelEvidence.IsStructurallyValid());
+
+        const auto* firstBuffer =
+            static_cast<const FakeBuffer*>(first.buffer.Get());
+        ASSERT_NE(firstBuffer, nullptr);
+        ASSERT_EQ(firstBuffer->GetStorage().size(),
+                  sizeof(MaterialGPUConstants));
+        MaterialGPUConstants constants{};
+        std::memcpy(&constants,
+                    firstBuffer->GetStorage().data(),
+                    sizeof(constants));
+        EXPECT_EQ(constants.shadingModel,
+                  static_cast<uint32>(MaterialGPUShadingModel::StandardLit));
+        EXPECT_EQ(constants.materialTableIndex, 0u);
+
+        MaterialParameterTableSnapshot second;
+        ASSERT_TRUE(materialSystem.CreateMaterialClassificationTableSnapshot(
+            {}, second));
+        EXPECT_TRUE(second.usesDefaultClassificationSentinel);
+        EXPECT_EQ(first.contentHash, second.contentHash);
+        EXPECT_EQ(first.rasterMaterialSemanticKeysBySlot,
+                  second.rasterMaterialSemanticKeysBySlot);
+
+        materialSystem.Shutdown();
+        gpuResources.Shutdown();
+    }
 
     TEST(MaterialSystemValidation, MaterialSetFallsBackWhenTextureIsNotGPUReady)
     {

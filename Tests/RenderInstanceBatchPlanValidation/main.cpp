@@ -1,5 +1,6 @@
 #include "Render/Passes/MeshPassProcessor.h"
 #include "Render/Submission/RenderInstanceBatchPlan.h"
+#include "Submission/RenderInstanceBatchPlanInternal.h"
 
 #include <gtest/gtest.h>
 
@@ -25,6 +26,11 @@ namespace
         direct.packet.pass = pass;
         direct.packet.pipelineKey.materialVariant =
             RVX::MaterialPipelineVariant::Opaque;
+        direct.packet.pipelineKey.materialPolicyValid = true;
+        direct.packet.pipelineKey.shadowPolicy =
+            RVX::MaterialShadowPolicy::CastAndReceive;
+        direct.packet.pipelineKey.surfacePathEligibility =
+            RVX::SurfacePathEligibility::DeferredOpaque;
         direct.packet.pipelineKey.topology =
             RVX::MeshUploadPrimitiveTopology::Triangles;
         direct.packet.geometryKey.mesh = {3, 1};
@@ -97,6 +103,91 @@ TEST(RenderInstanceBatchPlanValidation, AutoMerges125ExactRigidOpaquePackets)
     EXPECT_EQ(plan.instancedBatchCount, 1u);
     EXPECT_EQ(plan.batches[0].key.layout.primitiveDataBinding,
               RVX::PrimitiveDataBinding::InstanceBuffer);
+}
+
+TEST(RenderInstanceBatchPlanValidation, DeferredKeepsInputOrderAndOneLongestRunPerKey)
+{
+    RVX::DirectDrawPacketBatch input;
+    input.pass = RVX::RenderPassKind::Opaque;
+    // Earlier A is shorter. Both B runs have the same length. The authored
+    // object IDs descend and have gaps to distinguish them from route indices.
+    for (const auto slot : {7u, 7u, 8u, 8u, 7u, 7u, 7u, 8u, 8u, 9u})
+        input.packets.push_back(MakePacket(40u - 3u * static_cast<RVX::uint32>(input.packets.size()), slot));
+    const auto plan = RVX::BuildOrderedDeferredInstanceBatchPlan(input, RVX::RenderInstancingMode::Auto);
+    ASSERT_TRUE(plan.IsComplete());
+    EXPECT_EQ(10u, plan.executedPacketCount);
+    EXPECT_EQ(10u, plan.submittedInstanceCount);
+    EXPECT_EQ(7u, plan.submittedDrawCount);
+    EXPECT_EQ(2u, plan.instancedBatchCount);
+    ASSERT_EQ(7u, plan.batches.size());
+    const std::vector<size_t> sizes{1, 1, 2, 3, 1, 1, 1};
+    RVX::uint32 next = 0;
+    for (size_t i = 0; i < plan.batches.size(); ++i)
+    {
+        const auto& batch = plan.batches[i];
+        EXPECT_EQ(sizes[i], batch.members.size());
+        EXPECT_EQ(sizes[i] > 1, batch.instanced);
+        EXPECT_EQ(batch.instanced ? RVX::RenderInstanceBatchReason::None
+                                  : RVX::RenderInstanceBatchReason::Singleton, batch.reason);
+        for (const auto& member : batch.members)
+        {
+            ASSERT_LT(next, input.packets.size());
+            const auto& source = input.packets[next];
+            EXPECT_EQ(next, member.directPacketIndex);
+            EXPECT_EQ(source.packetId, member.packetId);
+            EXPECT_EQ(RVX::MakeRenderInstanceBatchKey(source.packet, source.layout), batch.key);
+            ++next;
+        }
+    }
+    EXPECT_EQ(input.packets.size(), next);
+    EXPECT_EQ(0u, plan.batches[2].firstInstance);
+    EXPECT_EQ(2u, plan.batches[3].firstInstance);
+    EXPECT_EQ(plan, RVX::BuildOrderedDeferredInstanceBatchPlan(input, RVX::RenderInstancingMode::Auto));
+    const auto ordinary = RVX::BuildRenderInstanceBatchPlan(input, RVX::RenderInstancingMode::Auto);
+    EXPECT_EQ(3u, ordinary.submittedDrawCount);
+    EXPECT_EQ(2u, ordinary.instancedBatchCount);
+}
+
+TEST(RenderInstanceBatchPlanValidation, DeferredPreservesMaterialTableMembersAndIneligibleBoundaries)
+{
+    RVX::DirectDrawPacketBatch input;
+    input.pass = RVX::RenderPassKind::Opaque;
+    for (RVX::uint32 i = 0; i < 9; ++i)
+    {
+        auto packet = MakePacket(20 - i, 100 + i);
+        packet.packet.materialInstanceKey.parameterTableCompatible = true;
+        packet.packet.materialInstanceKey.textureBindingHash = 0xDA73u;
+        input.packets.push_back(packet);
+    }
+    input.packets[2].packet.arguments.firstInstance = 1;
+    input.packets[4].packet.pipelineKey.skinned = true;
+    input.packets[5].packet.pipelineKey.surfacePathEligibility =
+        RVX::SurfacePathEligibility::ForwardSpecialOpaque;
+    input.packets[6].packet.pipelineKey.materialPolicyValid = false;
+    input.packets[7].packet.flags = RVX::RenderDrawFlags::Masked;
+    input.packets[8].packet.materialInstanceKey.textureBindingHash = 0xDA74u;
+    const auto plan = RVX::BuildOrderedDeferredInstanceBatchPlan(input, RVX::RenderInstancingMode::Auto);
+    ASSERT_EQ(8u, plan.batches.size());
+    ASSERT_EQ(1u, plan.instancedBatchCount);
+    ASSERT_TRUE(plan.batches[0].instanced);
+    EXPECT_TRUE(plan.batches[0].key.usesMaterialParameterTable);
+    EXPECT_EQ(RVX::RenderInstanceBatchReason::InvalidDrawArguments, plan.batches[1].reason);
+    EXPECT_EQ(RVX::RenderInstanceBatchReason::Singleton, plan.batches[2].reason);
+    EXPECT_EQ(RVX::RenderInstanceBatchReason::Skinned, plan.batches[3].reason);
+    EXPECT_EQ(RVX::RenderInstanceBatchReason::UnsupportedPass, plan.batches[4].reason);
+    EXPECT_EQ(RVX::RenderInstanceBatchReason::UnsupportedPass, plan.batches[5].reason);
+    EXPECT_EQ(RVX::RenderInstanceBatchReason::SpecialMaterial, plan.batches[6].reason);
+    const auto disabled = RVX::BuildOrderedDeferredInstanceBatchPlan(input, RVX::RenderInstancingMode::Disabled);
+    ASSERT_EQ(input.packets.size(), disabled.batches.size());
+    EXPECT_EQ(0u, disabled.instancedBatchCount);
+    const auto ids = PacketIds(plan);
+    ASSERT_EQ(input.packets.size(), ids.size());
+    EXPECT_EQ(ids, PacketIds(disabled));
+    for (size_t i = 0; i < ids.size(); ++i)
+    {
+        EXPECT_EQ(input.packets[i].packetId, ids[i]);
+        EXPECT_EQ(RVX::RenderInstanceBatchReason::ModeDisabled, disabled.batches[i].reason);
+    }
 }
 
 TEST(RenderInstanceBatchPlanValidation,

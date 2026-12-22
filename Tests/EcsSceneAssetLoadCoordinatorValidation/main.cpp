@@ -2,15 +2,22 @@
 #include "Resource/PreparedResourceBundle.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Resource/Types/ModelResource.h"
+#include "ResourceRuntime/TextureSourceDecode.h"
 #include "ResourceSceneAdapters/ECS/EcsSceneAssetLoadCoordinator.h"
 #include "Scene/ECS/AnimationFragments.h"
+#include "Scene/ECS/RetirementFragments.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -50,6 +57,39 @@ namespace
         {
             return {.code = RVX::RenderResourceStatusCode::StaleGeneration,
                     .state = RVX::RenderResourcePublicState::Released};
+        }
+    };
+
+    /** @brief Deterministic source decoder injected by streaming-focused tests. */
+    class FixtureTextureSourceDecoder final
+        : public RVX::Resource::ITextureSourceDecoder
+    {
+    public:
+        bool Decode(
+            const RVX::Resource::TextureReference& reference,
+            const std::string& modelPath,
+            const RVX::Diagnostics::TraceContext&,
+            RVX::Resource::DecodedTextureData& outData,
+            std::string& outError,
+            const std::function<bool()>& isCancellationRequested) override
+        {
+            if (isCancellationRequested && isCancellationRequested())
+            {
+                outError = "Fixture texture decode was cancelled";
+                return false;
+            }
+
+            outData.bytes = std::make_shared<const std::vector<RVX::uint8>>(
+                std::vector<RVX::uint8>{0x7fu});
+            outData.metadata = {
+                .width = 1,
+                .height = 1,
+                .mipLevels = 1,
+                .format = RVX::Resource::TextureFormat::RGBA8,
+            };
+            outData.sourceKey = modelPath + "#fixture-" + reference.path;
+            outError.clear();
+            return true;
         }
     };
 
@@ -108,8 +148,12 @@ namespace
         }
 
         std::vector<std::string> GetSupportedExtensions() const override { return {".ecsmodel"}; }
-        RVX::Resource::IResource* Load(const std::string&) override { return nullptr; }
-        bool SupportsPreparedLoading() const override { return true; }
+        bool Supports(
+            const RVX::Resource::ResourceLoaderRequest& request) const noexcept override
+        {
+            return request.type == RVX::ResourceType::Model &&
+                request.resolvedPath.ends_with(".ecsmodel");
+        }
 
         bool Prepare(const RVX::Resource::ResourceLoadPreparationContext& context,
                      RVX::Resource::PreparedResourceBundle& bundle,
@@ -377,10 +421,16 @@ namespace
         {
             RVX::Resource::ResourceManagerConfig config;
             config.asyncThreadCount = asyncThreadCount;
-            m_resources.Initialize(config);
-            m_resources.RegisterLoader(
-                RVX::ResourceType::Model,
-                std::make_unique<PreparedRootOnlyModelLoader>());
+            RVX::Resource::ResourceManagerDependencies dependencies;
+            dependencies.textureSourceDecoder =
+                std::make_unique<FixtureTextureSourceDecoder>();
+            std::string loaderError;
+            if (!dependencies.loaderCatalog.Add(
+                    std::make_unique<PreparedRootOnlyModelLoader>(), loaderError))
+            {
+                throw std::runtime_error(loaderError);
+            }
+            m_resources.Initialize(config, std::move(dependencies));
         }
 
         ~ResourceSubsystemScope() { m_resources.Deinitialize(); }
@@ -515,6 +565,97 @@ namespace
     }
 } // namespace
 
+TEST(EcsSceneAssetLoadCoordinatorValidation, R02OwnershipAdoptedMembersCannotLoseTheirRetirementOwner)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    using namespace RVX::SceneECS;
+    using OwnerTag = RVX::ECS::Tag<SpecializedRenderRetirement>;
+    SceneEcsRuntime runtime;
+    auto scope = runtime.BeginProcessorRegistrationScope();
+    ASSERT_TRUE(scope.has_value());
+    ASSERT_TRUE(runtime.CompileProcessors());
+    ASSERT_TRUE(runtime.CloseProcessorScopeWithCleanupConsumers(
+        *scope, ToCleanupDomainMask(CleanupDomain::Render)));
+    PreparedModelBatch batch;
+    batch.sourceModelAssetId = {.value = 9001};
+    PreparedModelNode root;
+    root.temporaryNodeId = 1;
+    root.sourceNodeIdentity = {.value = 1};
+    PreparedModelNode child;
+    child.temporaryNodeId = 2;
+    child.parentTemporaryNodeId = 1;
+    child.sourceNodeIdentity = {.value = 2};
+    batch.nodes = {root, child};
+    const auto adopted = AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId());
+    ASSERT_TRUE(adopted.IsApplied());
+    ASSERT_EQ(adopted.members.size(), 2u);
+    const auto entity = adopted.rootEntity;
+    ASSERT_TRUE(runtime.GetRegistry().HasTag<SpecializedRenderRetirement>(entity));
+    EXPECT_FALSE(runtime.RemoveFragment<OwnerTag>(entity));
+    EXPECT_FALSE(runtime.SetFragmentEnabled<OwnerTag>(entity, false));
+    auto commands = runtime.CreateCommandBuffer();
+    EXPECT_TRUE(commands.Remove<OwnerTag>(entity).IsRejected());
+    const auto direct = runtime.CreateEntity();
+    EXPECT_FALSE(runtime.AddFragment<OwnerTag>(direct));
+    EXPECT_TRUE(commands.Add<OwnerTag>(direct).IsRejected());
+    auto spawn = runtime.BeginSpawnTransaction();
+    const auto pending = spawn.Create();
+    EXPECT_FALSE(spawn.Add<OwnerTag>(pending));
+    EXPECT_TRUE(spawn.Commit().IsRejected());
+    EXPECT_TRUE(runtime.GetRegistry().HasTag<SpecializedRenderRetirement>(entity));
+    EXPECT_EQ(runtime.RequestDestroy(entity), DestroyRequestResult::MutationRejected);
+    const std::array members{adopted.members[0].entity, adopted.members[1].entity};
+    EXPECT_EQ(runtime.RequestDestroyBatch(members), DestroyRequestResult::MutationRejected);
+    const std::array mixed{direct, entity};
+    EXPECT_EQ(runtime.RequestDestroyBatch(mixed), DestroyRequestResult::MutationRejected);
+    EXPECT_TRUE(runtime.GetRegistry().IsEnabled(direct));
+    const auto asset = ToCleanupDomainMask(CleanupDomain::Render) |
+                       ToCleanupDomainMask(CleanupDomain::Resources);
+    EXPECT_EQ(runtime.RequestDestroyBatch(members, asset), DestroyRequestResult::Accepted);
+    for (const auto member : members)
+    {
+        const auto* state = runtime.GetRegistry().TryGet<EntityLifecycleState>(member);
+        ASSERT_NE(state, nullptr);
+        EXPECT_EQ(state->requiredCleanupDomains, asset);
+    }
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation, R02UnavailableAnimationRejectsOnlySkeletonAdoption)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    auto scope = runtime.BeginProcessorRegistrationScope();
+    ASSERT_TRUE(scope.has_value());
+    ASSERT_TRUE(runtime.CompileProcessors());
+    ASSERT_TRUE(runtime.CloseProcessorScopeWithCleanupConsumers(
+        *scope, ToCleanupDomainMask(CleanupDomain::Render)));
+
+    PreparedModelBatch batch;
+    batch.sourceModelAssetId = {.value = 9001};
+    PreparedModelNode node;
+    node.temporaryNodeId = 1;
+    node.sourceNodeIdentity = {.value = 1};
+    node.optionalPayload = {
+        .flags = PreparedModelOptionalPayload::SkeletonBinding,
+        .sourceSkinIndex = 0,
+        .animationAssetId = {.value = 301},
+        .boneCount = 24,
+    };
+    batch.nodes.push_back(node);
+    const auto rejected = AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId());
+    EXPECT_EQ(rejected.error, PreparedModelAdoptionError::InvalidOptionalPayloadPrerequisite);
+    EXPECT_EQ(rejected.sceneStructuralRevisionBefore, rejected.sceneStructuralRevisionAfter);
+    EXPECT_TRUE(rejected.members.empty());
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+
+    batch.nodes.front().optionalPayload = {};
+    EXPECT_TRUE(AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId()).IsApplied());
+    ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
+    batch.nodes.front().optionalPayload = node.optionalPayload;
+    EXPECT_TRUE(AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId()).IsApplied());
+}
+
 TEST(EcsSceneAssetLoadCoordinatorValidation, WorkerCannotMutateAndCancellationBeforeAdoptionLeavesNoEcsState)
 {
     ResourceSubsystemScope resources;
@@ -525,29 +666,41 @@ TEST(EcsSceneAssetLoadCoordinatorValidation, WorkerCannotMutateAndCancellationBe
     std::string error;
     const auto handle = coordinator.RequestModel({.path = "worker.ecsmodel"}, error);
     ASSERT_TRUE(handle.IsValid()) << error;
+    const auto initial = coordinator.GetState(handle);
+    ASSERT_TRUE(initial.has_value());
+    EXPECT_EQ(initial->state, RVX::ResourceSceneAdapters::EcsSceneAssetLoadState::Requested);
+    EXPECT_EQ(initial->resourceRequestId, coordinator.GetResourceRequestId(handle));
+    EXPECT_FALSE(initial->canReuseResidentStatus);
     bool workerUpdate = true;
     bool workerIsValid = true;
     bool workerHasStatus = true;
+    bool workerHasState = true;
     bool workerHasRequestId = true;
     std::thread worker([&]()
     {
         workerUpdate = coordinator.Update();
         workerIsValid = coordinator.IsValid(handle);
         workerHasStatus = coordinator.GetStatus(handle).has_value();
+        workerHasState = coordinator.GetState(handle).has_value();
         workerHasRequestId = coordinator.GetResourceRequestId(handle).IsValid();
     });
     worker.join();
     EXPECT_FALSE(workerUpdate);
     EXPECT_FALSE(workerIsValid);
     EXPECT_FALSE(workerHasStatus);
+    EXPECT_FALSE(workerHasState);
     EXPECT_FALSE(workerHasRequestId);
     EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
 
     EXPECT_TRUE(coordinator.Cancel(handle));
     EXPECT_TRUE(coordinator.Cancel(handle));
+    ASSERT_TRUE(coordinator.GetState(handle));
+    EXPECT_EQ(coordinator.GetState(handle)->state,
+              RVX::ResourceSceneAdapters::EcsSceneAssetLoadState::Cancelled);
     EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
     EXPECT_TRUE(coordinator.Update());
     EXPECT_FALSE(coordinator.IsValid(handle));
+    EXPECT_FALSE(coordinator.GetState(handle));
 }
 
 TEST(EcsSceneAssetLoadCoordinatorValidation,
@@ -663,8 +816,10 @@ TEST(EcsSceneAssetLoadCoordinatorValidation,
     EXPECT_FLOAT_EQ(metadata.materials[0].baseColor.w, 0.75f);
     EXPECT_FLOAT_EQ(metadata.materials[0].metallicFactor, 0.7f);
     EXPECT_FLOAT_EQ(metadata.materials[0].roughnessFactor, 0.2f);
+    EXPECT_EQ(metadata.materials[0].featureMask, 0x3u);
     EXPECT_EQ(metadata.materials[1].workflow, RVX::Resource::MaterialWorkflowMode::Unlit);
     EXPECT_EQ(metadata.materials[1].alphaMode, RVX::Resource::MaterialAlphaMode::Mask);
+    EXPECT_EQ(metadata.materials[1].featureMask, 0u);
     ASSERT_EQ(metadata.materials[0].textureSlots.size(), 2u);
     EXPECT_EQ(metadata.materials[0].textureSlots[0].slot, "albedo");
     EXPECT_EQ(metadata.materials[0].textureSlots[0].textureAssetId.value, 7201u);
@@ -813,6 +968,12 @@ TEST(EcsSceneAssetLoadCoordinatorValidation,
     ASSERT_EQ(fullyResident->state,
               RVX::ResourceSceneAdapters::EcsSceneAssetLoadState::FullyResident);
     ASSERT_TRUE(fullyResident->fullyResidentTextureReceipt.has_value());
+    const auto residentState = coordinator.GetState(handle);
+    ASSERT_TRUE(residentState);
+    EXPECT_EQ(residentState->state, fullyResident->state);
+    EXPECT_EQ(residentState->subscriberCount, fullyResident->request.subscriberCount);
+    EXPECT_EQ(residentState->resourceRequestId, fullyResident->request.requestId);
+    EXPECT_TRUE(residentState->canReuseResidentStatus);
     const auto& receipt = *fullyResident->fullyResidentTextureReceipt;
     EXPECT_EQ(receipt.sourceModelAssetId,
               fullyResident->modelMetadata.sourceModelAssetId);
@@ -830,6 +991,9 @@ TEST(EcsSceneAssetLoadCoordinatorValidation,
     }
 
     ASSERT_TRUE(coordinator.Cancel(handle));
+    const auto retiring = coordinator.GetState(handle);
+    ASSERT_TRUE(retiring);
+    EXPECT_FALSE(retiring->canReuseResidentStatus);
     ASSERT_TRUE(coordinator.Update());
     resources.m_resources.Tick(0.0f);
     ASSERT_TRUE(coordinator.Update());

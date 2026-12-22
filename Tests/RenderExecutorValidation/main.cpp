@@ -1,7 +1,10 @@
 #include "Common/RenderRuntimeTestSupport.h"
+#include "Render/Graph/RenderSetupTiming.h"
+#include "Render/RenderRuntimeTypes.h"
 #include "Runtime/DedicatedRenderExecutor.h"
 #include "Runtime/IRenderExecutor.h"
 #include "Runtime/RenderThreadGuard.h"
+#include "Runtime/RenderThreadPlatform.h"
 
 #include <gtest/gtest.h>
 
@@ -572,6 +575,132 @@ namespace
 
         StopExecutorAndJoin(*executor, pump);
         EXPECT_EQ(pump.GetProbeDestructionThread(), pump.GetPumpThread());
+    }
+
+    TEST(RenderExecutorValidation, WorkerObservationOverridesHostPriorityPreference)
+    {
+        RenderRuntimeConfig config;
+        EXPECT_FALSE(config.RequestsNormalWorkerPriority());
+        EXPECT_FALSE(config.RequestsPerformanceCores());
+        config.preferNormalWorkerPriority = true;
+        config.performanceCoreBudgetNanoseconds = 16'670'000;
+        EXPECT_TRUE(config.RequestsNormalWorkerPriority());
+        EXPECT_TRUE(config.RequestsPerformanceCores());
+        config.workerObservation = RenderWorkerObservation::DefaultPriority;
+        EXPECT_FALSE(config.RequestsNormalWorkerPriority());
+        EXPECT_FALSE(config.RequestsPerformanceCores());
+        config.workerObservation = RenderWorkerObservation::NormalPriority;
+        EXPECT_TRUE(config.RequestsNormalWorkerPriority());
+        EXPECT_FALSE(config.RequestsPerformanceCores());
+        config.preferNormalWorkerPriority = false;
+        EXPECT_TRUE(config.RequestsNormalWorkerPriority());
+        config.performanceCoreBudgetNanoseconds = 0;
+        config.workerObservation = RenderWorkerObservation::PerformanceClass;
+        EXPECT_TRUE(config.RequestsNormalWorkerPriority());
+        EXPECT_TRUE(config.RequestsPerformanceCores());
+    }
+
+    TEST(RenderExecutorValidation, WorkerBudgetRequiresSustainedSlowLowerClassPresentations)
+    {
+        RenderWorkerBudget budget;
+        constexpr uint64 limit = 16'670'000;
+        constexpr uint64 slow = 23'910'000;
+        EXPECT_FALSE(budget.Enabled());
+        for (int i = 0; i < 4; ++i)
+            EXPECT_FALSE(budget.Observe(slow, true, true));
+
+        budget.Reset(limit);
+        for (int i = 0; i < 2; ++i)
+        {
+            EXPECT_FALSE(budget.Observe(slow, true, true));
+            EXPECT_FALSE(budget.Observe(slow, true, true));
+            // A fast core or an on-time frame resets the streak.
+            EXPECT_FALSE(budget.Observe(i == 0 ? slow : limit, true, i != 0));
+        }
+        EXPECT_TRUE(budget.Enabled());
+        EXPECT_FALSE(budget.Observe(slow, false, true));
+        EXPECT_FALSE(budget.Observe(slow, true, true));
+        // A gap or surface change starts again from the current presented frame.
+        EXPECT_FALSE(budget.Observe(slow, false, true));
+        EXPECT_FALSE(budget.Observe(slow, true, true));
+        EXPECT_TRUE(budget.Observe(slow, true, true));
+        EXPECT_FALSE(budget.Enabled());
+        for (int i = 0; i < 4; ++i)
+            EXPECT_FALSE(budget.Observe(slow, true, true));
+    }
+
+    TEST(RenderExecutorValidation, WorkerClassSamplingUsesGroupAndLogicalIndex)
+    {
+        std::array<RenderWorkerCpuSet, 3> sets{{
+            {71, 0, 0, 0, 2, true}, {73, 0, 1, 1, 1, true}, {89, 0, 2, 2, 1, true}}};
+        EXPECT_TRUE(IsLowerRenderWorkerClass(sets, 0, 1));
+        EXPECT_FALSE(IsLowerRenderWorkerClass(sets, 0, 0));
+        EXPECT_FALSE(IsLowerRenderWorkerClass(sets, 1, 1));
+        EXPECT_FALSE(IsLowerRenderWorkerClass(sets, 0, 73));
+        EXPECT_FALSE(IsLowerRenderWorkerClass({}, 0, 1));
+        sets[0].available = false;
+        EXPECT_FALSE(IsLowerRenderWorkerClass(sets, 0, 1));
+    }
+
+    TEST(RenderExecutorValidation, HybridCpuPreferenceRequiresDistinctAvailablePerformanceCores)
+    {
+        // CPU set IDs intentionally differ from logical processor numbers.
+        std::array<RenderWorkerCpuSet, 5> sets{{
+            {71, 0, 0, 0, 1, true}, {73, 0, 1, 0, 1, true},
+            {79, 0, 2, 1, 1, false}, {83, 0, 3, 2, 0, true},
+            {89, 0, 4, 3, 1, true}}};
+        EXPECT_EQ(SelectPerformanceCpuSets(sets), (std::vector<uint32>{71, 73, 89}));
+        sets[4].available = false;
+        EXPECT_TRUE(SelectPerformanceCpuSets(sets).empty());
+        sets[2].available = true;
+        sets[3].efficiencyClass = 1;
+        EXPECT_TRUE(SelectPerformanceCpuSets(sets).empty());
+        sets[3].efficiencyClass = 0;
+        sets[3].group = 1;
+        EXPECT_TRUE(SelectPerformanceCpuSets(sets).empty());
+        EXPECT_TRUE(SelectPerformanceCpuSets({}).empty());
+    }
+
+    TEST(RenderExecutorValidation,
+         WorkerDiagnosticsObserveTheDefaultAndExplicitNormalPriority)
+    {
+        static_assert(noexcept(CaptureRenderWorkerSample()));
+        static_assert(noexcept(TryUseNormalRenderWorkerPriority()));
+        RenderSetupWorkerSample before, after;
+        bool changed = false;
+        int observedPriority = 0;
+        std::thread worker([&]()
+        {
+            RenderThreadPlatformBootstrap bootstrap;
+            before = CaptureRenderWorkerSample();
+            changed = TryUseNormalRenderWorkerPriority();
+            after = CaptureRenderWorkerSample();
+            observedPriority = ObserveCurrentPlatformThread().schedulingValue;
+        });
+        worker.join();
+#if defined(_WIN32)
+        ASSERT_TRUE(before.available);
+        EXPECT_EQ(before.nativePriority, THREAD_PRIORITY_BELOW_NORMAL);
+        ASSERT_TRUE(changed);
+        ASSERT_TRUE(after.available);
+        EXPECT_EQ(after.nativePriority, THREAD_PRIORITY_NORMAL);
+        EXPECT_EQ(observedPriority, THREAD_PRIORITY_NORMAL);
+        EXPECT_GE(after.threadCycles, before.threadCycles);
+        for (const auto& sample : {before, after})
+        {
+            EXPECT_LT(sample.processorGroup, GetActiveProcessorGroupCount());
+            EXPECT_LT(sample.processorNumber, MAXIMUM_PROC_PER_GROUP);
+            EXPECT_GE(sample.efficiencyClass, -1);
+            EXPECT_LE(sample.efficiencyClass, 255);
+        }
+#else
+        EXPECT_FALSE(before.available);
+        EXPECT_FALSE(changed);
+        EXPECT_FALSE(after.available);
+        EXPECT_EQ(before.efficiencyClass, -1);
+        EXPECT_EQ(after.efficiencyClass, -1);
+        EXPECT_EQ(observedPriority, SCHED_OTHER);
+#endif
     }
 
     TEST(RenderExecutorValidation,

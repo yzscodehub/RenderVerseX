@@ -1,5 +1,10 @@
 #include "EcsRenderRuntimeComposition.h"
 
+#include "Core/Log.h"
+#include "Engine/FramePublicationGate.h"
+#include "Render/RenderSubsystem.h"
+#include "RenderContracts/IRenderResourceGateway.h"
+
 #include <gtest/gtest.h>
 
 #include <string>
@@ -8,8 +13,38 @@
 namespace
 {
 using namespace RVX;
+using namespace RVX::HAL;
 using namespace RVX::SceneECS;
 using namespace RVX::ResourceSceneAdapters;
+
+// A gateway implementing only the original full-status interface must keep
+// the same public availability rules as extraction.
+class StatusOnlyGateway final : public IRenderResourceGateway
+{
+public:
+    RenderResourceStatus status{};
+    mutable uint32 queries = 0;
+    mutable RenderResourceHandle queried{};
+
+    RenderResourceReserveResult ReserveResource(AssetId, RenderResourceKind) noexcept override
+    {
+        return {};
+    }
+    RenderUploadEnqueueResult TryEnqueueUpload(const ResourceUploadRequestRef&) noexcept override
+    {
+        return {};
+    }
+    RenderReleaseResult RequestRelease(RenderResourceHandle) noexcept override
+    {
+        return {};
+    }
+    RenderResourceStatus QueryResourceStatus(RenderResourceHandle handle) const noexcept override
+    {
+        ++queries;
+        queried = handle;
+        return status;
+    }
+};
 
 class FakeTransport final : public IEcsRenderFrameTransport
 {
@@ -90,9 +125,9 @@ public:
     {
         return completedProgress;
     }
-    RenderFrameCaptureResult ReadLastCaptureResult() const noexcept override
+    EcsRenderCaptureProgress ReadCaptureProgress() const noexcept override
     {
-        return captureResult;
+        return {captureResult.code, captureResult.requestId, captureResult.frameSequence};
     }
     RenderResourceHandle ResolveRenderAsset(AssetId assetId,
                                             RenderResourceKind) const noexcept override
@@ -126,6 +161,13 @@ public:
         return stopResult;
     }
     void DrainTerminalRenderRequests() override { shutdownOrder.emplace_back("drain"); }
+    bool ConfirmResourceBackendDrained() noexcept override
+    {
+        resourceBackendDrained = true;
+        return true;
+    }
+
+    bool resourceBackendDrained = false;
 };
 
 FrozenSceneObjectId Id(ECS::SceneRuntimeId runtime,
@@ -197,7 +239,100 @@ void Prepare(EcsRenderRuntimeComposition& composition)
     ASSERT_TRUE(composition.PrepareBeforeSubsystemInitialization());
     composition.BeforeRenderSubsystemInitialize();
 }
+
+class TestEffectFrameClock
+{
+public:
+    [[nodiscard]] std::optional<EcsRenderFramePipelineResult> Tick(
+        EcsRenderRuntimeComposition& composition,
+        const FrozenSceneSnapshot* snapshot,
+        float32 deltaTime,
+        float64 absoluteTime)
+    {
+        const EffectFrameTime effectTime{
+            .simulationTick = m_tick,
+            .fixedDeltaSeconds = deltaTime,
+            .simulationSeconds = m_seconds,
+            .deterministicSeed = DeterministicSeed,
+        };
+        auto result = composition.Tick(snapshot,
+                                       deltaTime,
+                                       absoluteTime,
+                                       effectTime.simulationTick,
+                                       effectTime.simulationSeconds,
+                                       effectTime.deterministicSeed);
+        ++m_tick;
+        m_seconds += static_cast<float64>(deltaTime);
+        return result;
+    }
+
+    static constexpr uint32 DeterministicSeed = 0x52565845u;
+
+private:
+    uint64 m_tick = 0;
+    float64 m_seconds = 0.0;
+};
 } // namespace
+
+TEST(EcsRenderRuntimeCompositionValidation,
+     AvailabilityRequiresCurrentGenerationAndPublicGpuReadyState)
+{
+    StatusOnlyGateway gateway;
+    const IRenderResourceGateway& api = gateway;
+    const RenderResourceHandle handle{7, 3};
+    static_assert(noexcept(api.IsAvailableForRendering(handle)));
+    gateway.status.code = RenderResourceStatusCode::Current;
+    gateway.status.state = RenderResourcePublicState::GPUReady;
+    EXPECT_FALSE(api.IsAvailableForRendering({0, 3}));
+    EXPECT_FALSE(api.IsAvailableForRendering({7, 0}));
+    EXPECT_EQ(gateway.queries, 0u);
+    EXPECT_TRUE(api.IsAvailableForRendering(handle));
+    EXPECT_EQ(gateway.queried, handle);
+    EXPECT_EQ(gateway.queries, 1u);
+
+    // Replacement activity and a failed replacement leave old contents usable.
+    gateway.status.replacementState = RenderResourceReplacementState::Queued;
+    EXPECT_TRUE(api.IsAvailableForRendering(handle));
+    gateway.status.replacementState = RenderResourceReplacementState::Uploading;
+    EXPECT_TRUE(api.IsAvailableForRendering(handle));
+    gateway.status.replacementState = RenderResourceReplacementState::None;
+    gateway.status.failure = RenderResourceFailureCode::ResourceCreationFailed;
+    EXPECT_TRUE(api.IsAvailableForRendering(handle));
+    gateway.status.code = RenderResourceStatusCode::StaleGeneration;
+    EXPECT_FALSE(api.IsAvailableForRendering(handle));
+    gateway.status.code = RenderResourceStatusCode::InvalidHandle;
+    EXPECT_FALSE(api.IsAvailableForRendering(handle));
+    gateway.status.code = RenderResourceStatusCode::Current;
+    for (const auto state : {RenderResourcePublicState::Reserved, RenderResourcePublicState::UploadQueued,
+                             RenderResourcePublicState::Uploading, RenderResourcePublicState::Evicting,
+                             RenderResourcePublicState::Released, RenderResourcePublicState::Failed,
+                             RenderResourcePublicState::ReplacementQueued, RenderResourcePublicState::Replacing})
+    {
+        gateway.status.state = state;
+        EXPECT_FALSE(api.IsAvailableForRendering(handle));
+    }
+
+    RenderSubsystem unconfigured;
+    EXPECT_FALSE(unconfigured.IsAvailableForRendering(handle));
+    EXPECT_EQ(unconfigured.QueryResourceStatus(handle).code, RenderResourceStatusCode::InvalidHandle);
+}
+
+TEST(EcsRenderRuntimeCompositionValidation,
+     PublicationDiagnosticsDoNotRequireGlobalLogger)
+{
+    ASSERT_FALSE(Log::GetCoreLogger());
+    FakeServices* services = nullptr;
+    auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
+    Prepare(*composition);
+
+    EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 1.0f / 60.0f, 1.0f));
+    services->renderReady = false;
+    const FrozenSceneSnapshot snapshot = MakeSnapshot(ECS::SceneRuntimeId{1001}, 1, 1);
+    EXPECT_FALSE(effectClock.Tick(*composition, &snapshot, 1.0f / 60.0f, 2.0f));
+    EXPECT_EQ(services->transport.publishCount, 0U);
+    EXPECT_TRUE(composition->TryShutdown());
+}
 
 TEST(EcsRenderRuntimeCompositionValidation,
      PreparesBeforeWindowButCapturesOnlyAtTheRenderInitializationHook)
@@ -222,13 +357,14 @@ TEST(EcsRenderRuntimeCompositionValidation,
 {
     FakeServices* services = nullptr;
     auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
     Prepare(*composition);
     ASSERT_EQ(services->injectedGatewayCount, 1U);
     ASSERT_EQ(services->configureCount, 1U);
 
     const FrozenSceneSnapshot snapshot = MakeSnapshot(ECS::SceneRuntimeId{1001}, 1, 1);
     services->assetsReady = false;
-    const auto missing = composition->Tick(&snapshot, 1.0f / 60.0f, 1.0f);
+    const auto missing = effectClock.Tick(*composition, &snapshot, 1.0f / 60.0f, 1.0f);
     ASSERT_TRUE(missing.has_value());
     EXPECT_EQ(missing->code, EcsRenderFramePipelineCode::ExtractionFailed);
     EXPECT_EQ(missing->extractionCode,
@@ -238,11 +374,56 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->assetsReady = true;
     services->transport.progress = {.appliedRenderSceneRevision = 1,
                                     .presentedFrameSequence = 1};
-    const auto published = composition->Tick(&snapshot, 1.0f / 60.0f, 2.0f);
+    const auto published = effectClock.Tick(*composition, &snapshot, 1.0f / 60.0f, 2.0f);
     ASSERT_TRUE(published.has_value());
     EXPECT_EQ(published->code, EcsRenderFramePipelineCode::Published);
     EXPECT_EQ(services->transport.publishCount, 1U);
+    EXPECT_EQ(services->transport.lastHeader.simulationTick, 1U);
+    EXPECT_FLOAT_EQ(services->transport.lastHeader.effectFixedDeltaSeconds,
+                    1.0f / 60.0f);
+    EXPECT_DOUBLE_EQ(services->transport.lastHeader.effectSimulationSeconds,
+                     static_cast<float64>(1.0f / 60.0f));
+    EXPECT_EQ(services->transport.lastHeader.deterministicSeed,
+              TestEffectFrameClock::DeterministicSeed);
     EXPECT_EQ(composition->GetStats().publicationAccepted, 1U);
+    EXPECT_TRUE(composition->TryShutdown());
+}
+
+TEST(EcsRenderRuntimeCompositionValidation, CaptureQueuedAfterExtractionWaitsForNextPacket)
+{
+    FakeServices* services = nullptr;
+    auto composition = MakeComposition(services);
+    Prepare(*composition);
+    struct Gate final : IFramePublicationGate
+    {
+        EcsRenderRuntimeComposition* owner = nullptr;
+        bool BeforePublish(uint64) noexcept override
+        {
+            return owner->QueueCapture({.requestId = 91, .kind = RenderFrameCaptureKind::Color,
+                                        .width = 64, .height = 64});
+        }
+    } gate;
+    gate.owner = composition.get();
+    const auto first = MakeSnapshot(ECS::SceneRuntimeId{1002}, 1, 1);
+    const auto result = composition->Tick(&first, 0.01f, 1.0, 0, 0.0,
+                                          TestEffectFrameClock::DeterministicSeed, &gate);
+    ASSERT_TRUE(result && result->IsPublished());
+    EXPECT_EQ(services->transport.lastCaptureRequest.requestId, 0u);
+    EXPECT_EQ(composition->GetStats().pendingCaptureFrameSequence, 0u);
+    const auto second = MakeSnapshot(ECS::SceneRuntimeId{1002}, 2, 1);
+    const auto next = composition->Tick(&second, 0.01f, 1.01, 1, 0.01,
+                                       TestEffectFrameClock::DeterministicSeed);
+    ASSERT_TRUE(next && next->IsPublished());
+    EXPECT_EQ(services->transport.lastCaptureRequest.requestId, 91u);
+    EXPECT_EQ(composition->GetStats().pendingCaptureFrameSequence,
+              services->transport.lastHeader.sequence);
+    services->captureResult = {.code = RenderFrameCaptureResultCode::Completed,
+        .requestId = 91, .frameSequence = services->transport.lastHeader.sequence,
+        .kind = RenderFrameCaptureKind::Color, .width = 64, .height = 64};
+    services->completedProgress = {.appliedRenderSceneRevision = 1,
+                                   .presentedFrameSequence = services->transport.lastHeader.sequence};
+    EXPECT_TRUE(composition->PollCompletedProgress());
+    EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 91u);
     EXPECT_TRUE(composition->TryShutdown());
 }
 
@@ -251,13 +432,15 @@ TEST(EcsRenderRuntimeCompositionValidation,
 {
     FakeServices* services = nullptr;
     auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
     Prepare(*composition);
     services->transport.progress = {.appliedRenderSceneRevision = 1,
                                     .presentedFrameSequence = 0};
 
     FrozenSceneSnapshot first = MakeSnapshot(ECS::SceneRuntimeId{1002}, 1, 1);
-    ASSERT_EQ(composition->Tick(&first, 0.01f, 1.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto firstResult = effectClock.Tick(*composition, &first, 0.01f, 1.0f);
+    ASSERT_TRUE(firstResult.has_value());
+    ASSERT_EQ(firstResult->code, EcsRenderFramePipelineCode::Published);
     EXPECT_EQ(composition->GetStats().worldRevision, 1U);
     EXPECT_EQ(composition->GetStats().temporalEpoch, 2U);
     EXPECT_TRUE(services->transport.lastHeader.explicitDiscontinuity);
@@ -276,7 +459,9 @@ TEST(EcsRenderRuntimeCompositionValidation,
                                     .presentedFrameSequence = 1};
     FrozenSceneSnapshot cut = MakeSnapshot(ECS::SceneRuntimeId{1002}, 2, 2);
     cut.meshes.front().worldTransform[3].x += 1.0f;
-    ASSERT_EQ(composition->Tick(&cut, 0.01f, 2.0f)->code,
+    const auto cutResult = effectClock.Tick(*composition, &cut, 0.01f, 2.0f);
+    ASSERT_TRUE(cutResult.has_value());
+    ASSERT_EQ(cutResult->code,
               EcsRenderFramePipelineCode::SceneUpdatePublishedWithoutFrame);
     EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 0U);
     EXPECT_EQ(composition->GetStats().temporalEpoch, 3U);
@@ -286,8 +471,10 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->transport.progress = {.appliedRenderSceneRevision = 3,
                                     .presentedFrameSequence = 3};
     FrozenSceneSnapshot accepted = MakeSnapshot(ECS::SceneRuntimeId{1002}, 3, 2);
-    ASSERT_EQ(composition->Tick(&accepted, 0.01f, 3.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto acceptedResult =
+        effectClock.Tick(*composition, &accepted, 0.01f, 3.0f);
+    ASSERT_TRUE(acceptedResult.has_value());
+    ASSERT_EQ(acceptedResult->code, EcsRenderFramePipelineCode::Published);
     EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 0U);
     services->completedProgress = services->transport.progress;
     services->captureResult = {
@@ -298,7 +485,7 @@ TEST(EcsRenderRuntimeCompositionValidation,
         .width = 64,
         .height = 64,
     };
-    EXPECT_FALSE(composition->Tick(nullptr, 0.01f, 3.5f).has_value());
+    EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 0.01f, 3.5f).has_value());
     EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 17U);
 
     ASSERT_TRUE(composition->RequestSurfaceResize(800, 600));
@@ -310,8 +497,10 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->transport.progress = {.appliedRenderSceneRevision = 4,
                                     .presentedFrameSequence = 4};
     FrozenSceneSnapshot swapped = MakeSnapshot(ECS::SceneRuntimeId{1003}, 1, 2);
-    ASSERT_EQ(composition->Tick(&swapped, 0.01f, 4.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto swappedResult =
+        effectClock.Tick(*composition, &swapped, 0.01f, 4.0f);
+    ASSERT_TRUE(swappedResult.has_value());
+    ASSERT_EQ(swappedResult->code, EcsRenderFramePipelineCode::Published);
     EXPECT_EQ(services->renderResizeRequestCount, 1U);
     EXPECT_EQ(services->lastRenderResizeSurface.generation, 2U);
     EXPECT_EQ(services->lastRenderResizeSurface.width, 800U);
@@ -328,13 +517,15 @@ TEST(EcsRenderRuntimeCompositionValidation,
 {
     FakeServices* services = nullptr;
     auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
     Prepare(*composition);
     services->transport.progress = {.appliedRenderSceneRevision = 1,
                                     .presentedFrameSequence = 0};
     const ECS::SceneRuntimeId runtime{1004};
     FrozenSceneSnapshot first = MakeSnapshot(runtime, 1, 1);
-    ASSERT_EQ(composition->Tick(&first, 0.01f, 1.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto firstResult = effectClock.Tick(*composition, &first, 0.01f, 1.0f);
+    ASSERT_TRUE(firstResult.has_value());
+    ASSERT_EQ(firstResult->code, EcsRenderFramePipelineCode::Published);
     services->completedProgress = services->transport.progress;
 
     IEcsSceneAssetRetirementProofGateway& proof =
@@ -349,18 +540,31 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->transport.progress = {.appliedRenderSceneRevision = 2,
                                     .presentedFrameSequence = 0};
     FrozenSceneSnapshot removed = MakeSnapshot(runtime, 2, 1, false);
-    ASSERT_EQ(composition->Tick(&removed, 0.01f, 2.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto removedResult =
+        effectClock.Tick(*composition, &removed, 0.01f, 2.0f);
+    ASSERT_TRUE(removedResult.has_value());
+    ASSERT_EQ(removedResult->code, EcsRenderFramePipelineCode::Published);
     EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
               EcsSceneAssetRetirementProofState::AppliedNotPresented);
 
+    // Frame 2 can be replaced. Publish frame 3 with the entity still absent
+    // before observing its presentation. Progress alone cannot prove a frame.
+    services->completedProgress = services->transport.progress;
+    FrozenSceneSnapshot successor = MakeSnapshot(runtime, 3, 1, false);
+    const auto successorResult = effectClock.Tick(*composition, &successor, 0.01f, 2.5f);
+    ASSERT_TRUE(successorResult.has_value());
+    ASSERT_EQ(successorResult->code, EcsRenderFramePipelineCode::Published);
+    ASSERT_EQ(services->transport.lastHeader.sequence, 3u);
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
+              EcsSceneAssetRetirementProofState::AppliedNotPresented);
     services->completedProgress = {.appliedRenderSceneRevision = 3,
                                    .presentedFrameSequence = 3};
-    EXPECT_FALSE(composition->Tick(nullptr, 0.01f, 3.0f).has_value());
+    EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 0.01f, 3.0f).has_value());
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).presentedFrameSequence, 3u);
     EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 3U);
     services->completedProgress = {.appliedRenderSceneRevision = 2,
                                    .presentedFrameSequence = 2};
-    EXPECT_FALSE(composition->Tick(nullptr, 0.01f, 4.0f).has_value());
+    EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 0.01f, 4.0f).has_value());
     EXPECT_EQ(composition->GetStats().completedProgressRejected, 1U);
 
     composition->BeginShutdown();
@@ -371,7 +575,7 @@ TEST(EcsRenderRuntimeCompositionValidation,
 
     services->completedProgress = {.appliedRenderSceneRevision = 2,
                                    .presentedFrameSequence = 2};
-    EXPECT_FALSE(composition->Tick(nullptr, 0.01f, 2.5f).has_value());
+    EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 0.01f, 2.5f).has_value());
     EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
               EcsSceneAssetRetirementProofState::Presented);
     EXPECT_TRUE(composition->HasOutstandingProofs());
@@ -385,10 +589,63 @@ TEST(EcsRenderRuntimeCompositionValidation,
 }
 
 TEST(EcsRenderRuntimeCompositionValidation,
-     CaptureAndTemporalResetAreResentUntilTheirLatestExactFramePresents)
+     ConsecutiveCapturesConsumeOnlyTheCompletedCarryingPresentation)
 {
     FakeServices* services = nullptr;
     auto composition = MakeComposition(services);
+    TestEffectFrameClock clock;
+    Prepare(*composition);
+    RenderFrameCaptureRequest request{
+        .requestId = 41, .kind = RenderFrameCaptureKind::Color, .width = 64, .height = 64};
+    ASSERT_TRUE(composition->QueueCapture(request));
+    ++request.requestId;
+    EXPECT_FALSE(composition->QueueCapture(request));
+    const ECS::SceneRuntimeId runtime{1062};
+    services->transport.progress = {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 0};
+    FrozenSceneSnapshot first = MakeSnapshot(runtime, 1, 1);
+    const auto frame = clock.Tick(*composition, &first, 0.01f, 1.0f);
+    ASSERT_TRUE(frame);
+    ASSERT_EQ(frame->code, EcsRenderFramePipelineCode::Published);
+    const auto sequence = services->transport.lastHeader.sequence;
+    ASSERT_EQ(services->transport.lastCaptureRequest.requestId, 41U);
+    services->completedProgress = services->transport.progress;
+    services->captureResult = {.code = RenderFrameCaptureResultCode::Completed,
+        .requestId = 41, .frameSequence = sequence, .kind = RenderFrameCaptureKind::Color,
+        .width = 64, .height = 64};
+    EXPECT_FALSE(composition->QueueCapture(request));
+    services->completedProgress.presentedFrameSequence = sequence;
+    services->captureResult.requestId = 40;
+    EXPECT_FALSE(composition->QueueCapture(request));
+    services->captureResult.requestId = 41;
+    services->captureResult.frameSequence = sequence + 1;
+    EXPECT_FALSE(composition->QueueCapture(request));
+    services->captureResult.frameSequence = sequence;
+    ASSERT_TRUE(composition->QueueCapture(request));
+    EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 41U);
+    EXPECT_EQ(services->transport.lastHeader.sequence, sequence);
+    EXPECT_FALSE(composition->QueueCapture(request));
+    services->transport.progress = {.appliedRenderSceneRevision = 2, .presentedFrameSequence = sequence};
+    FrozenSceneSnapshot second = MakeSnapshot(runtime, 2, 1);
+    const auto next = clock.Tick(*composition, &second, 0.01f, 2.0f);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->code, EcsRenderFramePipelineCode::Published);
+    EXPECT_EQ(services->transport.lastHeader.sequence, sequence + 1);
+    EXPECT_EQ(services->transport.lastCaptureRequest.requestId, 42U);
+    services->captureResult.requestId = 42;
+    services->captureResult.frameSequence = sequence + 1;
+    services->completedProgress = {.appliedRenderSceneRevision = 2, .presentedFrameSequence = sequence + 1};
+    ASSERT_TRUE(composition->PollCompletedProgress());
+    EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 42U);
+    EXPECT_FALSE(composition->QueueCapture(request));
+    EXPECT_TRUE(composition->TryShutdown());
+}
+
+TEST(EcsRenderRuntimeCompositionValidation,
+     EarlierPresentedFrameAcknowledgesCaptureAndTemporalReset)
+{
+    FakeServices* services = nullptr;
+    auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
     Prepare(*composition);
     ASSERT_TRUE(composition->QueueCapture({
         .requestId = 22,
@@ -401,9 +658,10 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->transport.progress = {.appliedRenderSceneRevision = 1,
                                     .presentedFrameSequence = 0};
     FrozenSceneSnapshot first = MakeSnapshot(runtime, 1, 1);
-    ASSERT_EQ(composition->Tick(&first, 0.01f, 1.0f)->code,
-              EcsRenderFramePipelineCode::Published);
-    const uint64 replacedCaptureSequence = services->transport.lastHeader.sequence;
+    const auto firstResult = effectClock.Tick(*composition, &first, 0.01f, 1.0f);
+    ASSERT_TRUE(firstResult.has_value());
+    ASSERT_EQ(firstResult->code, EcsRenderFramePipelineCode::Published);
+    const uint64 firstCaptureSequence = services->transport.lastHeader.sequence;
     EXPECT_TRUE(services->transport.lastTemporalReset);
     EXPECT_EQ(services->transport.lastCaptureRequest.requestId, 22U);
 
@@ -411,42 +669,114 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->transport.progress = {.appliedRenderSceneRevision = 2,
                                     .presentedFrameSequence = 0};
     FrozenSceneSnapshot replacement = MakeSnapshot(runtime, 2, 1);
-    ASSERT_EQ(composition->Tick(&replacement, 0.01f, 2.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto replacementResult =
+        effectClock.Tick(*composition, &replacement, 0.01f, 2.0f);
+    ASSERT_TRUE(replacementResult.has_value());
+    ASSERT_EQ(replacementResult->code, EcsRenderFramePipelineCode::Published);
     const uint64 carryingCaptureSequence = services->transport.lastHeader.sequence;
-    EXPECT_GT(carryingCaptureSequence, replacedCaptureSequence);
+    EXPECT_GT(carryingCaptureSequence, firstCaptureSequence);
     EXPECT_TRUE(services->transport.lastTemporalReset);
     EXPECT_EQ(composition->GetStats().pendingCaptureFrameSequence,
               carryingCaptureSequence);
+    EXPECT_EQ(composition->GetStats().pendingTemporalFrameSequence,
+              firstCaptureSequence);
 
     services->completedProgress = {.appliedRenderSceneRevision = 2,
-                                   .presentedFrameSequence = replacedCaptureSequence};
+                                   .presentedFrameSequence = 0};
     services->captureResult = {
         .code = RenderFrameCaptureResultCode::Completed,
         .requestId = 22,
-        .frameSequence = replacedCaptureSequence,
+        .frameSequence = firstCaptureSequence,
         .kind = RenderFrameCaptureKind::Color,
         .width = 64,
         .height = 64,
     };
-    EXPECT_FALSE(composition->Tick(nullptr, 0.01f, 2.5f).has_value());
+    EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 0.01f, 2.5f).has_value());
     EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 0U);
     EXPECT_NE(composition->GetStats().pendingTemporalFrameSequence, 0U);
 
-    services->completedProgress = {.appliedRenderSceneRevision = 2,
-                                   .presentedFrameSequence = carryingCaptureSequence};
-    services->captureResult.frameSequence = carryingCaptureSequence;
-    EXPECT_FALSE(composition->Tick(nullptr, 0.01f, 3.0f).has_value());
+    services->completedProgress.presentedFrameSequence = firstCaptureSequence;
+    EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 0.01f, 2.75f).has_value());
     EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 22U);
+    EXPECT_EQ(composition->GetStats().pendingCaptureFrameSequence, 0U);
     EXPECT_EQ(composition->GetStats().pendingTemporalFrameSequence, 0U);
 
     services->transport.progress = {.appliedRenderSceneRevision = 3,
-                                    .presentedFrameSequence = 3};
+                                    .presentedFrameSequence = firstCaptureSequence};
     FrozenSceneSnapshot afterPresentation = MakeSnapshot(runtime, 3, 1);
-    ASSERT_EQ(composition->Tick(&afterPresentation, 0.01f, 4.0f)->code,
+    const auto afterPresentationResult =
+        effectClock.Tick(*composition, &afterPresentation, 0.01f, 4.0f);
+    ASSERT_TRUE(afterPresentationResult.has_value());
+    ASSERT_EQ(afterPresentationResult->code,
               EcsRenderFramePipelineCode::Published);
     EXPECT_FALSE(services->transport.lastTemporalReset);
     EXPECT_EQ(services->transport.lastCaptureRequest.requestId, 0U);
+    EXPECT_TRUE(composition->TryShutdown());
+}
+
+TEST(EcsRenderRuntimeCompositionValidation,
+     UnpresentedCaptureAcknowledgesOnlyAnAcceptedFrameCarryingItsRequest)
+{
+    FakeServices* services = nullptr;
+    auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
+    Prepare(*composition);
+
+    const ECS::SceneRuntimeId runtime{1007};
+    FrozenSceneSnapshot initial = MakeSnapshot(runtime, 1, 1);
+    const auto initialResult = effectClock.Tick(*composition, &initial, 0.01f, 1.0f);
+    ASSERT_TRUE(initialResult.has_value());
+    ASSERT_EQ(initialResult->code, EcsRenderFramePipelineCode::Published);
+    const uint64 beforeCapture = services->transport.lastHeader.sequence;
+
+    ASSERT_TRUE(composition->QueueCapture({
+        .requestId = 31,
+        .kind = RenderFrameCaptureKind::Color,
+        .width = 64,
+        .height = 64,
+    }));
+    FrozenSceneSnapshot first = MakeSnapshot(runtime, 2, 1);
+    const auto firstResult = effectClock.Tick(*composition, &first, 0.01f, 2.0f);
+    ASSERT_TRUE(firstResult.has_value());
+    ASSERT_EQ(firstResult->code, EcsRenderFramePipelineCode::Published);
+    const uint64 firstCarrying = services->transport.lastHeader.sequence;
+
+    services->transport.disposition = EcsRenderFrameTransportDisposition::NotAccepted;
+    FrozenSceneSnapshot rejected = MakeSnapshot(runtime, 3, 1);
+    const auto rejectedResult = effectClock.Tick(*composition, &rejected, 0.01f, 3.0f);
+    ASSERT_TRUE(rejectedResult.has_value());
+    ASSERT_EQ(rejectedResult->code, EcsRenderFramePipelineCode::TransportNotAccepted);
+    const uint64 notCarrying = services->transport.lastHeader.sequence;
+
+    services->transport.disposition = EcsRenderFrameTransportDisposition::Accepted;
+    FrozenSceneSnapshot latest = MakeSnapshot(runtime, 4, 1);
+    const auto latestResult = effectClock.Tick(*composition, &latest, 0.01f, 4.0f);
+    ASSERT_TRUE(latestResult.has_value());
+    ASSERT_EQ(latestResult->code, EcsRenderFramePipelineCode::Published);
+    const uint64 latestCarrying = services->transport.lastHeader.sequence;
+    ASSERT_LT(beforeCapture, firstCarrying);
+    ASSERT_LT(firstCarrying, notCarrying);
+    ASSERT_LT(notCarrying, latestCarrying);
+
+    services->captureResult.code = RenderFrameCaptureResultCode::NotPresented;
+    services->captureResult.requestId = 31;
+    const uint64 foreignSequences[] = {0, beforeCapture, notCarrying, latestCarrying + 1};
+    for (const uint64 foreignSequence : foreignSequences)
+    {
+        services->captureResult.frameSequence = foreignSequence;
+        ASSERT_TRUE(composition->PollCompletedProgress());
+        EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 0U);
+    }
+    services->captureResult.frameSequence = firstCarrying;
+    services->captureResult.requestId = 32;
+    ASSERT_TRUE(composition->PollCompletedProgress());
+    EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 0U);
+
+    services->captureResult.requestId = 31;
+    ASSERT_TRUE(composition->PollCompletedProgress());
+    EXPECT_EQ(composition->GetStats().lastAcknowledgedCaptureRequestId, 31U);
+    EXPECT_EQ(composition->GetStats().pendingCaptureFrameSequence, 0U);
+    EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 0U);
     EXPECT_TRUE(composition->TryShutdown());
 }
 
@@ -455,14 +785,16 @@ TEST(EcsRenderRuntimeCompositionValidation,
 {
     FakeServices* services = nullptr;
     auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
     Prepare(*composition);
 
     const ECS::SceneRuntimeId firstRuntime{1006};
     services->transport.progress = {.appliedRenderSceneRevision = 1,
                                     .presentedFrameSequence = 1};
     FrozenSceneSnapshot first = MakeSnapshot(firstRuntime, 1, 7);
-    ASSERT_EQ(composition->Tick(&first, 0.01f, 1.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto firstResult = effectClock.Tick(*composition, &first, 0.01f, 1.0f);
+    ASSERT_TRUE(firstResult.has_value());
+    ASSERT_EQ(firstResult->code, EcsRenderFramePipelineCode::Published);
     ASSERT_TRUE(composition->GetStats().lastAcceptedFrame.has_value());
     const EcsRenderAcceptedFrameEvidence firstEvidence =
         *composition->GetStats().lastAcceptedFrame;
@@ -484,7 +816,10 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->transport.progress = {.appliedRenderSceneRevision = 1,
                                     .presentedFrameSequence = 1};
     FrozenSceneSnapshot rejected = MakeSnapshot(firstRuntime, 2, 8);
-    ASSERT_EQ(composition->Tick(&rejected, 0.01f, 2.0f)->code,
+    const auto rejectedResult =
+        effectClock.Tick(*composition, &rejected, 0.01f, 2.0f);
+    ASSERT_TRUE(rejectedResult.has_value());
+    ASSERT_EQ(rejectedResult->code,
               EcsRenderFramePipelineCode::TransportNotAccepted);
     ASSERT_TRUE(composition->GetStats().lastAcceptedFrame.has_value());
     EXPECT_EQ(composition->GetStats().lastAcceptedFrame->sceneRuntimeId,
@@ -500,7 +835,10 @@ TEST(EcsRenderRuntimeCompositionValidation,
                                     .presentedFrameSequence = 1};
     FrozenSceneSnapshot sceneOnly = MakeSnapshot(firstRuntime, 3, 9);
     sceneOnly.meshes.front().worldTransform[3].x += 1.0f;
-    ASSERT_EQ(composition->Tick(&sceneOnly, 0.01f, 3.0f)->code,
+    const auto sceneOnlyResult =
+        effectClock.Tick(*composition, &sceneOnly, 0.01f, 3.0f);
+    ASSERT_TRUE(sceneOnlyResult.has_value());
+    ASSERT_EQ(sceneOnlyResult->code,
               EcsRenderFramePipelineCode::SceneUpdatePublishedWithoutFrame);
     ASSERT_TRUE(composition->GetStats().lastSceneUpdatePublication.has_value());
     EXPECT_EQ(composition->GetStats().lastSceneUpdatePublication->
@@ -515,8 +853,10 @@ TEST(EcsRenderRuntimeCompositionValidation,
                                     .presentedFrameSequence = 3};
     const ECS::SceneRuntimeId secondRuntime{1007};
     FrozenSceneSnapshot worldSwap = MakeSnapshot(secondRuntime, 1, 11);
-    ASSERT_EQ(composition->Tick(&worldSwap, 0.01f, 4.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto worldSwapResult =
+        effectClock.Tick(*composition, &worldSwap, 0.01f, 4.0f);
+    ASSERT_TRUE(worldSwapResult.has_value());
+    ASSERT_EQ(worldSwapResult->code, EcsRenderFramePipelineCode::Published);
     ASSERT_TRUE(composition->GetStats().lastAcceptedFrame.has_value());
     EXPECT_EQ(composition->GetStats().lastAcceptedFrame->sceneRuntimeId,
               secondRuntime);
@@ -530,8 +870,10 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->transport.progress = {.appliedRenderSceneRevision = 4,
                                     .presentedFrameSequence = 4};
     FrozenSceneSnapshot cameraCut = MakeSnapshot(secondRuntime, 2, 12);
-    ASSERT_EQ(composition->Tick(&cameraCut, 0.01f, 5.0f)->code,
-              EcsRenderFramePipelineCode::Published);
+    const auto cameraCutResult =
+        effectClock.Tick(*composition, &cameraCut, 0.01f, 5.0f);
+    ASSERT_TRUE(cameraCutResult.has_value());
+    ASSERT_EQ(cameraCutResult->code, EcsRenderFramePipelineCode::Published);
     EXPECT_EQ(composition->GetStats().lastAcceptedFrame->sceneRuntimeId,
               secondRuntime);
     EXPECT_EQ(composition->GetStats().lastAcceptedFrame->frozenSnapshotRevision,
@@ -581,6 +923,112 @@ TEST(EcsRenderRuntimeCompositionValidation,
               (std::vector<std::string>{"resource", "render", "drain",
                                         "render", "drain", "render", "drain",
                                         "render", "drain"}));
+}
+
+TEST(EcsRenderRuntimeCompositionValidation,
+     UnavailablePresentationRetiresOnlyAfterNormalBackendDrain)
+{
+    FakeServices* services = nullptr;
+    auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
+    Prepare(*composition);
+    const ECS::SceneRuntimeId runtime{1040};
+    FrozenSceneSnapshot snapshot = MakeSnapshot(runtime, 1, 1);
+    services->transport.progress = {.appliedRenderSceneRevision = 1,
+                                    .presentedFrameSequence = 0};
+    ASSERT_TRUE(effectClock.Tick(*composition, &snapshot, 0.01f, 1.0f).has_value());
+    services->completedProgress = services->transport.progress;
+    auto& proof = composition->GetPipeline().GetAssetRetirementProofGateway();
+    const auto begin = proof.BeginRetirement({
+        .sceneRuntimeId = runtime,
+        .rootEntity = ECS::EntityHandle::Create(11, 1),
+        .members = {ECS::EntityHandle::Create(11, 1)},
+    });
+    ASSERT_TRUE(begin.IsAccepted());
+
+    EXPECT_FALSE(composition->TryShutdown());
+    EXPECT_TRUE(services->shutdownOrder.empty());
+    EXPECT_FALSE(proof.AcknowledgeRetirementProof(begin.token));
+
+    services->stopResult = {.code = RenderShutdownCode::TimedOut,
+                            .terminalCause = RenderTerminalCause::WatchdogTimeout,
+                            .teardownMode = RenderTeardownMode::FatalTimeout};
+    EXPECT_FALSE(composition->TryDrainUnavailablePresentation());
+    EXPECT_FALSE(services->resourceBackendDrained);
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
+              EcsSceneAssetRetirementProofState::Pending);
+    EXPECT_FALSE(proof.AcknowledgeRetirementProof(begin.token));
+
+    services->stopResult = {.code = RenderShutdownCode::Completed,
+                            .terminalCause = RenderTerminalCause::NormalStop,
+                            .teardownMode = RenderTeardownMode::NormalDrain};
+    ASSERT_TRUE(composition->TryDrainUnavailablePresentation());
+    EXPECT_TRUE(services->resourceBackendDrained);
+    EXPECT_EQ(services->shutdownOrder,
+              (std::vector<std::string>{"resource", "render", "drain", "render", "drain"}));
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
+              EcsSceneAssetRetirementProofState::BackendDrained);
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).appliedRenderSceneRevision, 0U);
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).presentedFrameSequence, 0U);
+    EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 0U);
+    EXPECT_TRUE(proof.AcknowledgeRetirementProof(begin.token));
+
+    const ECS::EntityHandle lateEntity = ECS::EntityHandle::Create(12, 1);
+    const auto late = proof.BeginRetirement({
+        .sceneRuntimeId = ECS::SceneRuntimeId{1041},
+        .rootEntity = lateEntity,
+        .members = {lateEntity},
+    });
+    ASSERT_TRUE(late.IsAccepted());
+    EXPECT_EQ(proof.QueryRetirementProof(late.token).state,
+              EcsSceneAssetRetirementProofState::BackendDrained);
+    EXPECT_TRUE(proof.AcknowledgeRetirementProof(late.token));
+    EXPECT_FALSE(composition->HasOutstandingProofs());
+}
+
+TEST(EcsRenderRuntimeCompositionValidation,
+     SuspendedSurfaceCanDrainAfterTheLastPublishedFramePresented)
+{
+    FakeServices* services = nullptr;
+    auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
+    Prepare(*composition);
+    EXPECT_FALSE(composition->IsPresentationSurfaceUnavailable());
+
+    const ECS::SceneRuntimeId runtime{1042};
+    FrozenSceneSnapshot snapshot = MakeSnapshot(runtime, 1, 1);
+    services->transport.progress = {.appliedRenderSceneRevision = 1,
+                                    .presentedFrameSequence = 1};
+    ASSERT_TRUE(effectClock.Tick(*composition, &snapshot, 0.01f, 1.0f).has_value());
+    services->completedProgress = services->transport.progress;
+
+    auto& proof = composition->GetPipeline().GetAssetRetirementProofGateway();
+    const ECS::EntityHandle entity = ECS::EntityHandle::Create(11, 1);
+    const auto begin = proof.BeginRetirement({
+        .sceneRuntimeId = runtime, .rootEntity = entity, .members = {entity},
+    });
+    ASSERT_TRUE(begin.IsAccepted());
+
+    ++services->surface.generation;
+    services->surface.width = 0;
+    services->surface.height = 0;
+    EXPECT_TRUE(composition->IsPresentationSurfaceUnavailable());
+    FrozenSceneSnapshot removed = MakeSnapshot(runtime, 2, 1, false);
+    EXPECT_FALSE(effectClock.Tick(*composition, &removed, 0.01f, 2.0f).has_value());
+    EXPECT_EQ(composition->GetStats().publicationAccepted, 1U);
+    EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 1U);
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
+              EcsSceneAssetRetirementProofState::Pending);
+
+    services->stopResult = {.code = RenderShutdownCode::Completed,
+                            .terminalCause = RenderTerminalCause::NormalStop,
+                            .teardownMode = RenderTeardownMode::NormalDrain,
+                            .lastSubmittedFrameSequence = 1};
+    ASSERT_TRUE(composition->TryDrainUnavailablePresentation());
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
+              EcsSceneAssetRetirementProofState::BackendDrained);
+    EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 1U);
+    EXPECT_TRUE(proof.AcknowledgeRetirementProof(begin.token));
 }
 
 TEST(EcsRenderRuntimeCompositionValidation,

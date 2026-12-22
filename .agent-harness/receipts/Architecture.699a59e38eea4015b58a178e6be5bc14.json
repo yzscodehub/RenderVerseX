@@ -1,0 +1,47 @@
+{
+  "schema": "RVX.AgentHarness.ArchitectureReceipt",
+  "schemaVersion": 2,
+  "generatedAtUtc": "2026-12-18T16:02:33.7503869Z",
+  "runId": "699a59e38eea4015b58a178e6be5bc14",
+  "immutableReceiptPath": ".agent-harness/receipts/Architecture.699a59e38eea4015b58a178e6be5bc14.json",
+  "request": {
+    "preset": "win_x64_debug",
+    "testPreset": "win_x64_debug_architecture",
+    "configuration": "Debug",
+    "buildDir": "build/win_x64_debug",
+    "baseRef": "master",
+    "buildTarget": "RVXValidationArchitecture",
+    "requiredLabel": "lane.architecture",
+    "allowConfigure": false
+  },
+  "source": {
+    "sourceCommit": "5bb6479a8c8a36f6ae6fd633d8a277ae1a4d6258",
+    "productFingerprint": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2684,
+      "digest": "a372c8ac6be798f106acc4bba2ae3db5e449fd2b9acd6f78f9379b3d6cbf5969"
+    },
+    "runnerFingerprint": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2684,
+      "digest": "a372c8ac6be798f106acc4bba2ae3db5e449fd2b9acd6f78f9379b3d6cbf5969"
+    }
+  },
+  "report": {
+    "path": "build/win_x64_debug/BuildTruth/RequiredSuite.lane.architecture.json",
+    "sha256": "3fa711ebe90c222b03fbc9ae061cb1b416473fbe62e7b1dbd1a4a9ab2e587726"
+  },
+  "junit": {
+    "path": "build/win_x64_debug/BuildTruth/JUnit.lane.architecture.xml",
+    "sha256": "403fe48299dcb856bf90a1e751d33b1bc44989fc9907b24d868cb9d808ea90e2",
+    "outcome": {
+      "testCaseCount": 65,
+      "failureCount": 0,
+      "errorCount": 0,
+      "skippedCount": 0,
+      "notRunCount": 0,
+      "disabledSuiteCount": 0
+    }
+  },
+  "selectedTestCount": 65
+}

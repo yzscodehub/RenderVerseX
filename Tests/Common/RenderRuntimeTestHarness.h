@@ -41,6 +41,8 @@ namespace RVX
         [[nodiscard]] RenderResourceHandle GetHandle(uint64 resourceId) const;
         [[nodiscard]] RenderResourcePublicState GetResourceState(
             uint64 resourceId) const;
+        // Enqueue eviction without consuming it, as when prior GPU use is still pending.
+        [[nodiscard]] bool RequestRelease(RenderResourceHandle handle);
         [[nodiscard]] bool IsGPUReady(uint64 resourceId) const;
         [[nodiscard]] RHITexture* GetTexture(uint64 resourceId) const;
         [[nodiscard]] MeshGPUBuffers GetMeshBuffers(uint64 resourceId) const;
