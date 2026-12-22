@@ -237,3 +237,25 @@ Moved concrete adapter construction/wiring and readiness/pass-chain/receipt aggr
 - 2026-12-19. gfx-24 paused by user. Bistro 4F8CC475C148, DX12 Release Direct 1440p. All 12 overlapped motion trials and 8 fixed trials passed, 74.52 FPS and P95 15.10 ms across 4,640 moving samples. 47 images matched and three other scene controls passed. Release Architecture 17e968e5aa354c8aba2e222515393f19 and Build Truth 68e7d8dbb81545388bc3176d8e8f794a share 184dee6380b4. No Auto submission or Golden change.
 
 - 2026-12-19. gfx-24 remains active and paused. Local renderer checkpoint 15add433e074, separate review 61a2c427040d. Release Architecture 89ee4b8d0db24a29b36998415ba7853d passed in an isolated checkout. Earlier Build Truth and DX12 results remain tied to the earlier source.
+
+- 2026-12-20. gfx-24 resumed. A–F snapshot 851b539f2b88, re-linked host 462DF97C30F2. Keep Direct and the existing preparation policy. Serial still misses one trial. F3 early-destroy intent reproduced in isolation. G1 and N1 remain experiments. Both master checks rejected committed line endings. Tracking-only receipts 9566af3a873b and fa6ae006cb1e are supplemental. See ../ArchitectureReview/RenderVerseX-MasterPlan-Progress.md. No new commit or push.
+
+- 2026-12-20. gfx-24. The authorized LF-only commit baa3afe5 cleared branch hygiene. Verified the pre-change worktree ddf061acd928 against master with accept20-arch, accept20-release2, accept20-debug, accept20-rt and reconfigured accept20-shipping2. Rejected the stale Shipping pair from the previous configuration. Release 367bcf631556 reproduced all 64 exact image pairs. See build/RenderAcceptance1220/accepted.json. The next work is B-stage correctness.
+
+- 2026-12-20. B accepted on baa3afe5 + 7dd8f66fd747. Closed F3 queue and acquire lifetime, R02/R05/R07/R09/R14 and Shipping revision guards. Owner inventory corrected. All b20-proven gates, explicit Vulkan checks and 64 same-backend replay pairs passed. See build/RenderAcceptance1220/B-acceptance.json. The diagnostic OOM and loss paths are controlled injection only. No commit or push.
+
+- 2026-12-20. C on 60bc7fc2 passed the c20-proven master gates and byte replay. C1 removes redundant pipeline lookup copies. C2 reuses only empty rigid CPU staging with a per-owner cap. Retain for measured allocation pressure, no broad frame-rate claim. See build/RenderAcceptance1220/C-acceptance.json and the matched studies. Policy unchanged.
+
+- 2026-12-20. C4 on 99e8bb3e9ba5 passed c4-proven and all replay pairs. Recycle one immutable rigid projection only after the last strong release. Keep Direct and Auto policies. C3 below threshold. N1 isolated 211 GBuffer gains did not improve ordinary tails consistently. See build/RenderAcceptance1220/C4-acceptance.json and c4-matched.json.
+
+- 2026-12-20. A2/D1 09ed8a63669a, Architecture 234f21fbba8f. Closed stale default Vulkan input, readiness identity, DX11 probe compilation and actual array bindings. Keep the SSR empty-footprint experiment opt-in due to the measured ordinary Bistro P95 guard. Compare Vulkan to the re-cooked C4 fixture only. No new commit or push.
+
+- 2026-12-20. G1 v2 on a82ee17d141d, host 8a86a290ce45. Controlled single-lamp RawDiffuse produced 224 verified observations. Only moved-light means exceeded the 5% bound. Keep the 8.37% error and all startup, deployment, pre-roll and zero-extent failures. See build/RenderAcceptance1220/g1-physics16.json. Continue with a separate solid-angle sampler. No default changes.
+
+- 2026-12-20. G1 opt-in candidate 18d100d2896c, host 4a32d6edf02c. All 224 same-root 16-seed pairs passed g1-compare-main and the new estimator met the optical bound. Legacy moved-light bias 8.37%, cone 0.20%. Keep separate location-drift and historical rejection evidence. Four blind seeds, isolated time and step runs and final qualification remain separate.
+
+- 2026-12-20. gfx-24 paused at user request, queue stopped. Snapshot b0a786b8fb39 on baa3afe5. Architecture c363546e279a43328b1fe8a83d2ed905, Release 0c982049836945a0a17309c4c871f9ea and already-running Debug d3173125aabf4027af092e8f208d1da3 verified. See build/RenderAcceptance1220/paused-20261220.json. Await user before g1-proven-rt. No new commit or push.
+
+- 2026-12-21. gfx-24 paused by request after G1 and C5. Current 21b077b2fd2c on baa3afe5, x64 SSE2 rigid matrix checks and scalar fallback. Architecture 57ddc72dfaca4e9d8a16479a965a2b16, Release ce263f54f7c54315ab2b750c8cabf89d, Debug f0c31ca40274480c8d90b04b98890643, DXR 92440cabadbe46088ccbb983526e6575 and Shipping da6bf02fd57e4d64968154081841a57c verified. Two interrupted series retained. See build/RenderAcceptance1220/paused-20261221-c5.json and ../ArchitectureReview/RenderVerseX-MasterPlan-Results.html. No new commit or push.
+
+- 2026-12-22. gfx-24 F1 review and module split through 4e5c0f2548e8. See ArchitectureReview/F1ReleaseReview.md. Architecture 8aa2756c70a44c30acdbb6d65a94a65a on local product c77ea86b143c and focused Release and Debug checks verified. Preserve the two interrupted C5 runs and two unexplained G1 room gaps. Default policies unchanged. The wider plan remains active.

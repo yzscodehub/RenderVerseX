@@ -1,0 +1,93 @@
+{
+  "schema": "RVX.AgentHarness.RequiredSuiteReceipt",
+  "schemaVersion": 3,
+  "runId": "f776c26e9fc746e09371c07544b60164",
+  "immutableReceiptPath": ".agent-harness/receipts/RequiredSuite.f776c26e9fc746e09371c07544b60164.json",
+  "generatedAtUtc": "2026-12-20T03:56:24.0526578Z",
+  "request": {
+    "baseRef": "master",
+    "configurePreset": "win_x64_shipping_release",
+    "buildPreset": "win_x64_shipping_release",
+    "testPreset": "win_x64_shipping_release_shipping",
+    "buildDir": "build/win_x64_shipping_release",
+    "configuration": "Release",
+    "buildTargets": [
+      "RVXValidationShipping"
+    ],
+    "requiredLabel": "lane.shipping",
+    "expectedTestCount": 5,
+    "fresh": false,
+    "skipConfigure": false,
+    "runnerDigest": {
+      "algorithm": "sha256:path-content-v1",
+      "digest": "d27ca5b2b79d6d4c3441d23ec58601a244e77500a645b79df1eb4e207cd9a6d1",
+      "files": [
+        {
+          "path": "Scripts/BuildTruth/BuildTruthV3.psm1",
+          "sha256": "7c7f557b91d640464e5c9e0e288f22acef98dfb973f0731ebd767bde7eed8305",
+          "size": 52594
+        },
+        {
+          "path": "Scripts/BuildTruth/ValidationProcessEnvironment.psm1",
+          "sha256": "f013b8727c1c120c3f5f177deb17c36ef2c5a2db6e6db546e06363878df58fd7",
+          "size": 8967
+        },
+        {
+          "path": "Scripts/run_required_suite.ps1",
+          "sha256": "db6a9f855d39a91e99f3fc1df4be3eaed9bfde64c21db428ca1c91aa9295e0a3",
+          "size": 31142
+        }
+      ]
+    }
+  },
+  "source": {
+    "commit": "baa3afe59912b457071e30a885e1f205d7405169",
+    "fingerprintBefore": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2709,
+      "digest": "7dd8f66fd7478d58bc8a733e86fb2cd561b15fcafb1f9c530ec84a9a4367a421"
+    },
+    "fingerprintAfter": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2709,
+      "digest": "7dd8f66fd7478d58bc8a733e86fb2cd561b15fcafb1f9c530ec84a9a4367a421"
+    }
+  },
+  "report": {
+    "path": "build/win_x64_shipping_release/BuildTruth/RequiredSuite.lane.shipping.json",
+    "sha256": "ab1991a130ef1d1eb56d6969d3e76d8fa14296ecd3b9b2c4894dfe2bf7bfb4c5",
+    "size": 3476
+  },
+  "junit": {
+    "path": "build/win_x64_shipping_release/BuildTruth/JUnit.lane.shipping.xml",
+    "sha256": "5ba0969360852f3f23bf924ca3b0789d52effb86f19bab170879aba67b92271e",
+    "outcome": {
+      "testCaseCount": 5,
+      "failureCount": 0,
+      "errorCount": 0,
+      "skippedCount": 0,
+      "notRunCount": 0,
+      "disabledSuiteCount": 0
+    }
+  },
+  "requiredLabel": "lane.shipping",
+  "selectedTests": [
+    "Shipping.TargetClosure",
+    "Shipping.HostCookFixture",
+    "Shipping.CookedOnlySmoke",
+    "Shipping.SmokeEvidence",
+    "Shipping.DynamicDependencies"
+  ],
+  "semanticArtifacts": [
+    {
+      "path": "build/win_x64_shipping_release/Tests/Shipping/ShippingFixtures/Release/shipping-fixture-receipt.json",
+      "sha256": "0cdb3bed8695e8e8b2727b95dcafe4f4fcf56c61145bec71098d4d31af1e9732",
+      "size": 22639
+    },
+    {
+      "path": "build/win_x64_shipping_release/Tests/Shipping/ShippingFixtures/Release/shipping-smoke.json",
+      "sha256": "fd959743cb4c3e90e40f9a48a8f1a26fdd0538e765cf61e81c266d7fa003ef08",
+      "size": 771
+    }
+  ]
+}
