@@ -1171,8 +1171,11 @@ TEST(ResourceRuntimePolicyValidation, PreparedAsyncPathStaysOnCoreJobSystemContr
     ASSERT_FALSE(managerSource.empty());
     ASSERT_FALSE(resourceSource.empty());
 
-    EXPECT_NE(managerHeader.find("ResourceLoadOperationOwner RequestPreparedLoad"),
+    // Admission returns an attached subscriber, so a cancelled generation
+    // cannot be handed back to a caller that must still subscribe on its own.
+    EXPECT_NE(managerHeader.find("ResourceLoadHandle<IResource> RequestPreparedLoad"),
               std::string::npos);
+    EXPECT_NE(managerSource.find("Subscribe<IResource>()"), std::string::npos);
     EXPECT_NE(managerSource.find("JobSubmissionDesc desc"), std::string::npos);
     EXPECT_NE(managerSource.find("desc.category = \"Resource.LoadAsync\""),
               std::string::npos);
@@ -1652,7 +1655,7 @@ namespace
             RenderResourceHandle handle) noexcept override
         {
             ++releaseAttempts;
-            if (shuttingDown)
+            if (shuttingDown || handle == rejectedRelease)
                 return {RenderReleaseCode::ShuttingDown};
             auto status = statuses.find(handle);
             if (status == statuses.end())
@@ -1712,6 +1715,7 @@ namespace
         uint32 enqueueAttempts = 0;
         uint32 acceptedCount = 0;
         uint32 releaseAttempts = 0;
+        RenderResourceHandle rejectedRelease{};
         bool shuttingDown = false;
         std::unordered_map<AssetId, RenderResourceHandle, AssetIdHash> assets;
         std::unordered_map<RenderResourceHandle,
@@ -2747,6 +2751,42 @@ TEST(ResourceRuntimePolicyValidation,
     gateway.PublishTerminal(meshResolved.handle,
                             RenderResourcePublicState::GPUReady);
     subsystem.DrainTerminalRenderRequests();
+
+    // Re-publish the same model while just its material and texture retire.
+    // Even a lagging GPUReady status cannot satisfy the new material.
+    ResourceClosureRetirementOutcome outcome;
+    outcome.rootAssetId = AssetId{modelHandle.GetId()};
+    outcome.closureGeneration = 1;
+    outcome.reason = ResourceClosureRetirementReason::SceneTeardown;
+    outcome.removedResourceIds = {materialHandle.GetId(), textureHandle.GetId()};
+    ASSERT_TRUE(subsystem.SubmitClosureRetirement(outcome).IsAccepted());
+    gateway.PublishTerminal(textureResolved.handle, RenderResourcePublicState::GPUReady);
+    EXPECT_TRUE(subsystem.PublishRenderResource(modelHandle));
+    subsystem.Tick(0.0f);
+    EXPECT_FALSE(subsystem.ResolveAvailableRenderHandle(
+        AssetId{textureHandle.GetId()}, RenderResourceKind::Texture).IsValid());
+    EXPECT_EQ(gateway.acceptedCount, 3U);
+    gateway.PublishTerminal(materialResolved.handle, RenderResourcePublicState::Released);
+    gateway.PublishTerminal(textureResolved.handle, RenderResourcePublicState::Released);
+    subsystem.Tick(0.0f);
+    const auto nextTexture = subsystem.ResolveRenderResource(
+        AssetId{textureHandle.GetId()}, RenderResourceKind::Texture);
+    const auto nextMaterial = subsystem.ResolveRenderResource(
+        AssetId{materialHandle.GetId()}, RenderResourceKind::Material);
+    ASSERT_TRUE(nextTexture.handle.IsValid() && nextMaterial.handle.IsValid());
+    EXPECT_NE(nextTexture.handle, textureResolved.handle);
+    EXPECT_NE(nextMaterial.handle, materialResolved.handle);
+    EXPECT_EQ(gateway.acceptedCount, 4U);
+    EXPECT_TRUE(gateway.GetAcceptedRequest(nextMaterial.handle).expired());
+    gateway.PublishTerminal(nextTexture.handle, RenderResourcePublicState::GPUReady);
+    subsystem.Tick(0.0f);
+    const auto rebuilt = gateway.GetAcceptedRequest(nextMaterial.handle).lock();
+    ASSERT_TRUE(rebuilt);
+    EXPECT_EQ(rebuilt->GetDependencies(),
+              std::vector<RenderResourceHandle>{nextTexture.handle});
+    EXPECT_EQ(gateway.acceptedCount, 5U);
+    gateway.PublishTerminal(nextMaterial.handle, RenderResourcePublicState::GPUReady);
+    subsystem.DrainTerminalRenderRequests();
     subsystem.BeginRenderShutdown();
     subsystem.Deinitialize();
 
@@ -2969,6 +3009,104 @@ TEST(ResourceRuntimePolicyValidation,
 }
 
 TEST(ResourceRuntimePolicyValidation,
+     SyncAndAsyncCacheReacquireSettleQueuedSceneClosure)
+{
+    for (const bool async : {false, true})
+    {
+        SCOPED_TRACE(async ? "RequestAsync" : "Load");
+        const fs::path root = MakeTempDirectory(
+            async ? "AsyncSceneReacquire" : "SyncSceneReacquire");
+        WriteTextFile(root / "textures" / "closure.png", "placeholder");
+        constexpr const char* path = "source://textures/closure.png";
+        FakeResourceGateway gateway;
+        ResourceSubsystem subsystem;
+        subsystem.SetRenderResourceGateway(&gateway);
+        subsystem.Initialize(MakeRenderResourceTestConfig(root),
+                             MakeLoaderDependencies<PreparedRenderTextureLoader>());
+        ResourceManager& manager = subsystem.GetManager();
+        const auto resource = subsystem.Load<TextureResource>(path);
+        ASSERT_TRUE(resource);
+        subsystem.Tick(0.0f);
+        const auto resolved = subsystem.ResolveRenderResource(
+            AssetId{resource.GetId()}, RenderResourceKind::Texture);
+        ASSERT_EQ(resolved.code, RenderResourceResolveCode::Resolved);
+        gateway.PublishTerminal(resolved.handle, RenderResourcePublicState::GPUReady);
+        subsystem.DrainTerminalRenderRequests();
+
+        const auto key = manager.FindPublishedAssetKey(resource.GetId());
+        ASSERT_TRUE(key.has_value());
+        const auto old = subsystem.BeginSceneAssetClosureRelease(
+            manager.AcquireAssetResidencyLease(*key));
+        ASSERT_TRUE(old.IsAccepted());
+        ASSERT_EQ(old.receipt.state, ResourceSceneClosureReleaseState::Queued);
+
+        const auto hit = async ? subsystem.RequestAsync<TextureResource>(path).TryGet()
+                               : subsystem.Load<TextureResource>(path);
+        ASSERT_EQ(hit.Get(), resource.Get());
+        // Supersede a second generation before the owner pumps either one.
+        const auto middle = subsystem.BeginSceneAssetClosureRelease(
+            manager.AcquireAssetResidencyLease(*key));
+        ASSERT_TRUE(middle.IsAccepted());
+        ASSERT_EQ(middle.receipt.state, ResourceSceneClosureReleaseState::Queued);
+        EXPECT_NE(middle.receipt.closureGeneration, old.receipt.closureGeneration);
+        ASSERT_EQ(subsystem.Load<TextureResource>(path).Get(), resource.Get());
+        auto successor = manager.AcquireAssetResidencyLease(*key);
+        ASSERT_TRUE(successor.IsValid());
+        subsystem.Tick(0.0f);
+        EXPECT_TRUE(successor.IsValid());
+        EXPECT_EQ(gateway.releaseAttempts, 0U);
+        const auto shared = subsystem.QuerySceneAssetClosureRelease(old.receipt.token);
+        ASSERT_TRUE(shared.has_value());
+        EXPECT_EQ(shared->state, ResourceSceneClosureReleaseState::CompletedShared);
+        EXPECT_EQ(shared->closureGeneration, old.receipt.closureGeneration);
+        EXPECT_FALSE(shared->renderRetirementToken.IsValid());
+        const auto second = subsystem.QuerySceneAssetClosureRelease(middle.receipt.token);
+        ASSERT_TRUE(second.has_value());
+        EXPECT_EQ(second->state, ResourceSceneClosureReleaseState::CompletedShared);
+        EXPECT_EQ(second->closureGeneration, middle.receipt.closureGeneration);
+        EXPECT_FALSE(second->renderRetirementToken.IsValid());
+        const auto middleAck = subsystem.AcknowledgeSceneAssetClosureRelease(
+            middle.receipt.token);
+        EXPECT_EQ(middleAck.code, ResourceSceneClosureReleaseAcknowledgeCode::Acknowledged);
+
+        const auto next = subsystem.BeginSceneAssetClosureRelease(std::move(successor));
+        ASSERT_TRUE(next.IsAccepted());
+        EXPECT_EQ(next.receipt.state, ResourceSceneClosureReleaseState::Queued);
+        EXPECT_NE(next.receipt.closureGeneration, old.receipt.closureGeneration);
+        EXPECT_NE(next.receipt.closureGeneration, middle.receipt.closureGeneration);
+        subsystem.Tick(0.0f);
+        EXPECT_EQ(gateway.releaseAttempts, 1U);
+        gateway.PublishTerminal(resolved.handle, RenderResourcePublicState::Released);
+        subsystem.DrainTerminalRenderRequests();
+        const auto completed = subsystem.QuerySceneAssetClosureRelease(next.receipt.token);
+        ASSERT_TRUE(completed.has_value());
+        EXPECT_EQ(completed->state, ResourceSceneClosureReleaseState::Completed);
+        EXPECT_EQ(completed->renderRetirementToken.generation, next.receipt.closureGeneration);
+        EXPECT_EQ(subsystem.AcknowledgeSceneAssetClosureRelease(next.receipt.token).code,
+                  ResourceSceneClosureReleaseAcknowledgeCode::Acknowledged);
+        const auto oldAck = subsystem.AcknowledgeSceneAssetClosureRelease(old.receipt.token);
+        EXPECT_EQ(oldAck.code, ResourceSceneClosureReleaseAcknowledgeCode::Acknowledged);
+
+        subsystem.BeginRenderShutdown();
+        if (oldAck.code == ResourceSceneClosureReleaseAcknowledgeCode::Acknowledged &&
+            middleAck.code == ResourceSceneClosureReleaseAcknowledgeCode::Acknowledged)
+        {
+            subsystem.Deinitialize();
+        }
+        else
+        {
+            // A stranded Queued receipt would assert in Deinitialize and hide
+            // the other cache-hit path. Detach callbacks before fixture teardown.
+            manager.SetLifecycleEventCallback({});
+            manager.SetClosureRetirementCallback({});
+            manager.Shutdown();
+        }
+        std::error_code removeError;
+        fs::remove_all(root, removeError);
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation,
      CpuOnlySceneClosureCompletesWithoutRenderGateway)
 {
     const fs::path root = MakeTempDirectory("CpuOnlySceneClosure");
@@ -3156,6 +3294,246 @@ TEST(ResourceRuntimePolicyValidation, ResourceSubsystemReclaimsEveryTerminalRequ
     subsystem.BeginRenderShutdown();
     subsystem.Deinitialize();
 
+    std::error_code removeError;
+    fs::remove_all(root, removeError);
+}
+
+TEST(ResourceRuntimePolicyValidation, DeferredCreateTracksLatestLivePublicationDuringRetirement)
+{
+    enum class Scenario : uint8
+    {
+        Reload, Cancel, Supersede, Shutdown, LegacyEvict, LegacyEvictAfterDrain
+    };
+    for (const auto scenario : {Scenario::Reload, Scenario::Cancel, Scenario::Supersede,
+                                Scenario::Shutdown, Scenario::LegacyEvict,
+                                Scenario::LegacyEvictAfterDrain})
+    {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        const fs::path root = MakeTempDirectory("DeferredCreate");
+        WriteTextFile(root / "textures" / "overlap.png", "placeholder");
+        constexpr const char* path = "source://textures/overlap.png";
+        FakeResourceGateway gateway;
+        ResourceSubsystem subsystem;
+        subsystem.SetRenderResourceGateway(&gateway);
+        subsystem.Initialize(MakeRenderResourceTestConfig(root),
+                             MakeLoaderDependencies<PreparedRenderTextureLoader>());
+
+        const auto first = subsystem.Load<TextureResource>(path);
+        ASSERT_TRUE(first);
+        const AssetId asset{first.GetId()};
+        subsystem.Tick(0.0f);
+        const auto original = subsystem.ResolveRenderResource(
+            asset, RenderResourceKind::Texture);
+        ASSERT_EQ(original.code, RenderResourceResolveCode::Resolved);
+        gateway.PublishTerminal(original.handle, RenderResourcePublicState::GPUReady);
+        subsystem.DrainTerminalRenderRequests();
+        ResourceSceneClosureReleaseToken sceneToken{};
+        if (scenario == Scenario::Reload)
+        {
+            auto& manager = subsystem.GetManager();
+            const auto key = manager.FindPublishedAssetKey(first.GetId());
+            ASSERT_TRUE(key.has_value());
+            const auto release = subsystem.BeginSceneAssetClosureRelease(
+                manager.AcquireAssetResidencyLease(*key));
+            ASSERT_TRUE(release.IsAccepted());
+            sceneToken = release.receipt.token;
+        }
+        else
+        {
+            subsystem.Unload(first.GetId());
+        }
+        subsystem.Tick(0.0f);
+        ASSERT_EQ(gateway.QueryResourceStatus(original.handle).state,
+                  RenderResourcePublicState::Evicting);
+        EXPECT_EQ(subsystem.ResolveRenderResource(asset, RenderResourceKind::Texture).handle,
+                  original.handle);
+
+        const auto second = subsystem.Load<TextureResource>(path);
+        ASSERT_TRUE(second);
+        EXPECT_NE(second.Get(), first.Get());
+        EXPECT_EQ(second.GetId(), first.GetId());
+        subsystem.Tick(0.0f);
+        const auto waiting = subsystem.ResolveRenderResource(asset, RenderResourceKind::Texture);
+        EXPECT_EQ(waiting.code, RenderResourceResolveCode::NotFound);
+        EXPECT_FALSE(waiting.handle.IsValid());
+        if (scenario == Scenario::Cancel || scenario == Scenario::Supersede)
+        {
+            subsystem.Unload(second.GetId());
+            subsystem.Tick(0.0f);
+            EXPECT_FALSE(subsystem.GetManager().GetCache().Contains(second.GetId()));
+            if (scenario == Scenario::Supersede)
+            {
+                const auto third = subsystem.Load<TextureResource>(path);
+                ASSERT_TRUE(third);
+                EXPECT_NE(third.Get(), second.Get());
+                subsystem.Tick(0.0f);
+            }
+        }
+        const bool drained = scenario == Scenario::LegacyEvictAfterDrain;
+        if (scenario == Scenario::LegacyEvict || drained)
+        {
+            auto& manager = subsystem.GetManager();
+            const auto key = manager.FindPublishedAssetKey(second.GetId());
+            ASSERT_TRUE(key.has_value());
+            ASSERT_EQ(manager.Evict(*key), AssetResidencyReleaseResult::Unloaded);
+            if (drained)
+            {
+                // A can complete while B is still queued. C must replace B
+                // even though the retiring handle is no longer tracked.
+                gateway.PublishTerminal(original.handle, RenderResourcePublicState::Released);
+                subsystem.DrainTerminalRenderRequests();
+            }
+            // Publish C before the owner dispatches B's tokenless BeforeUnload.
+            RenderTextureLoader loader;
+            loader.loadValue = 2;
+            ResourceHandle<TextureResource> third(loader.BuildTexture());
+            third->SetId(second.GetId());
+            ASSERT_TRUE(subsystem.PublishRenderResource(third));
+            if (!drained)
+                subsystem.Tick(0.0f);
+        }
+        if (scenario == Scenario::Shutdown)
+            subsystem.BeginRenderShutdown();
+        EXPECT_EQ(gateway.releaseAttempts, 1U);
+        EXPECT_EQ(gateway.reserveAttempts, 1U);
+        EXPECT_EQ(gateway.acceptedCount, 1U);
+        if (!drained)
+            gateway.PublishTerminal(original.handle, RenderResourcePublicState::Released);
+        if (scenario == Scenario::Reload)
+        {
+            const auto scene = subsystem.QuerySceneAssetClosureRelease(sceneToken);
+            ASSERT_TRUE(scene.has_value());
+            const auto token = scene->renderRetirementToken;
+            EXPECT_EQ(subsystem.PollClosureRetirement(token).receipt.state,
+                      ResourceClosureRetirementState::Completed);
+            EXPECT_EQ(subsystem.AcknowledgeClosureRetirement(token).code,
+                      ResourceClosureRetirementAcknowledgeCode::Acknowledged);
+            EXPECT_EQ(subsystem.AcknowledgeSceneAssetClosureRelease(sceneToken).code,
+                      ResourceSceneClosureReleaseAcknowledgeCode::Acknowledged);
+        }
+        for (uint32 tick = 0; tick < 4; ++tick)
+            subsystem.Tick(0.0f);
+
+        const bool create = scenario == Scenario::Reload || scenario == Scenario::Supersede ||
+                            scenario == Scenario::LegacyEvict || drained;
+        EXPECT_EQ(gateway.reserveAttempts, create ? 2U : 1U);
+        EXPECT_EQ(gateway.acceptedCount, create ? 2U : 1U);
+        EXPECT_EQ(gateway.releaseAttempts, 1U);
+        const auto current = subsystem.ResolveRenderResource(
+            asset, RenderResourceKind::Texture);
+        EXPECT_EQ(current.code, create ? RenderResourceResolveCode::Resolved
+                                       : RenderResourceResolveCode::NotFound);
+        if (create)
+        {
+            EXPECT_TRUE(current.handle.IsValid());
+            EXPECT_NE(current.handle, original.handle);
+        }
+        if (current.handle.IsValid() && current.handle != original.handle)
+        {
+            const auto request = gateway.GetAcceptedRequest(current.handle).lock();
+            EXPECT_TRUE(request);
+            if (request)
+            {
+                EXPECT_EQ(request->GetOperation(), RenderResourceContentOperation::Create);
+                const auto& payload = std::get<TextureUploadPayload>(request->GetPayload());
+                EXPECT_EQ(GetUploadPayloadBytes(payload).front(),
+                          scenario == Scenario::Reload ? 2U : 3U);
+            }
+            gateway.PublishTerminal(current.handle, RenderResourcePublicState::GPUReady);
+        }
+        subsystem.DrainTerminalRenderRequests();
+        subsystem.BeginRenderShutdown();
+        subsystem.Deinitialize();
+        std::error_code removeError;
+        fs::remove_all(root, removeError);
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, StaleBeforeAdmissionAllowsFreshCreate)
+{
+    const fs::path root = MakeTempDirectory("StaleBeforeAdmission");
+    FakeResourceGateway gateway;
+    ResourceSubsystem subsystem;
+    subsystem.SetRenderResourceGateway(&gateway);
+    subsystem.Initialize(MakeRenderResourceTestConfig(root), {});
+    RenderTextureLoader loader;
+    ResourceHandle<TextureResource> first(loader.BuildTexture());
+    first->SetId(301);
+    const AssetId asset{first.GetId()};
+    ASSERT_TRUE(subsystem.PublishRenderResource(first));
+    subsystem.Tick(0.0f);
+    const auto original = gateway.assets.at(asset);
+    gateway.PublishTerminal(original, RenderResourcePublicState::GPUReady);
+    subsystem.DrainTerminalRenderRequests();
+    gateway.statuses.erase(original);
+    gateway.assets.erase(asset);
+    ResourceClosureRetirementOutcome outcome;
+    outcome.rootAssetId = asset;
+    outcome.closureGeneration = 1;
+    outcome.reason = ResourceClosureRetirementReason::SceneTeardown;
+    outcome.removedResourceIds = {first.GetId()};
+    EXPECT_EQ(subsystem.SubmitClosureRetirement(outcome).code,
+              ResourceClosureRetirementSubmitCode::StaleBeforeAdmission);
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(gateway.releaseAttempts, 0U);
+    ResourceHandle<TextureResource> next(loader.BuildTexture());
+    next->SetId(first.GetId());
+    ASSERT_TRUE(subsystem.PublishRenderResource(next));
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(gateway.reserveAttempts, 2U);
+    EXPECT_EQ(gateway.acceptedCount, 2U);
+    if (gateway.assets.contains(asset))
+    {
+        const auto current = gateway.assets.at(asset);
+        EXPECT_NE(current, original);
+        gateway.PublishTerminal(current, RenderResourcePublicState::GPUReady);
+    }
+    subsystem.BeginRenderShutdown();
+    subsystem.Deinitialize();
+    std::error_code removeError;
+    fs::remove_all(root, removeError);
+}
+
+TEST(ResourceRuntimePolicyValidation, PartialRetirementPreservesUnadmittedHandle)
+{
+    const fs::path root = MakeTempDirectory("PartialRetirement");
+    WriteTextFile(root / "textures" / "a.png", "placeholder");
+    WriteTextFile(root / "textures" / "b.png", "placeholder");
+    FakeResourceGateway gateway;
+    ResourceSubsystem subsystem;
+    subsystem.SetRenderResourceGateway(&gateway);
+    subsystem.Initialize(MakeRenderResourceTestConfig(root),
+                         MakeLoaderDependencies<PreparedRenderTextureLoader>());
+    const auto first = subsystem.Load<TextureResource>("source://textures/a.png");
+    const auto second = subsystem.Load<TextureResource>("source://textures/b.png");
+    ASSERT_TRUE(first && second);
+    subsystem.Tick(0.0f);
+    const AssetId a{first.GetId()};
+    const AssetId b{second.GetId()};
+    const auto kind = RenderResourceKind::Texture;
+    const auto admitted = subsystem.ResolveRenderResource(a, kind).handle;
+    const auto rejected = subsystem.ResolveRenderResource(b, kind).handle;
+    ASSERT_TRUE(admitted.IsValid() && rejected.IsValid());
+    gateway.PublishTerminal(admitted, RenderResourcePublicState::GPUReady);
+    gateway.PublishTerminal(rejected, RenderResourcePublicState::GPUReady);
+    subsystem.DrainTerminalRenderRequests();
+
+    gateway.rejectedRelease = rejected;
+    ResourceClosureRetirementOutcome outcome;
+    outcome.rootAssetId = a;
+    outcome.closureGeneration = 1;
+    outcome.reason = ResourceClosureRetirementReason::SceneTeardown;
+    outcome.removedResourceIds = {first.GetId(), second.GetId()};
+    const auto submitted = subsystem.SubmitClosureRetirement(outcome);
+    EXPECT_EQ(submitted.code, ResourceClosureRetirementSubmitCode::GatewayRejected);
+    EXPECT_EQ(submitted.receipt.releaseAcceptedCount, 1U);
+    EXPECT_EQ(subsystem.ResolveAvailableRenderHandle(b, kind), rejected);
+    gateway.PublishTerminal(admitted, RenderResourcePublicState::Released);
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(subsystem.ResolveRenderResource(a, kind).code, RenderResourceResolveCode::NotFound);
+    EXPECT_EQ(subsystem.ResolveAvailableRenderHandle(b, kind), rejected);
+    subsystem.BeginRenderShutdown();
+    subsystem.Deinitialize();
     std::error_code removeError;
     fs::remove_all(root, removeError);
 }

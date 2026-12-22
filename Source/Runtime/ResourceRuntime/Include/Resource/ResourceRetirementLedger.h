@@ -290,6 +290,10 @@ namespace RVX::Resource
         [[nodiscard]] size_t GetOutstandingGpuRetirementCount() const noexcept;
 
     private:
+        friend class ResourceSubsystem;
+        [[nodiscard]] bool WasReleaseAdmitted(
+            ResourceRetirementToken token, size_t captureIndex) const noexcept;
+
         struct Entry
         {
             ResourceClosureRetirementReceipt receipt{};

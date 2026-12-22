@@ -2278,6 +2278,13 @@ std::optional<AssetKey> ResourceManager::FindPublishedAssetKey(
 AssetResidencyLeaseConsumeResult
 ResourceManager::ConsumeSceneAssetResidencyLease(AssetResidencyLease& lease)
 {
+    return ConsumeTrackedSceneLease(lease, {});
+}
+
+AssetResidencyLeaseConsumeResult ResourceManager::ConsumeTrackedSceneLease(
+    AssetResidencyLease& lease,
+    SceneReactivation reactivation)
+{
     AssetResidencyLeaseConsumeResult result;
     if (!m_initialized || !lease.IsValid() || !m_assetResidencyControl)
     {
@@ -2368,6 +2375,12 @@ ResourceManager::ConsumeSceneAssetResidencyLease(AssetResidencyLease& lease)
     {
         rollbackProvisionalAdmission();
     }
+    else
+    {
+        // Bind only after the exact final lease was consumed. A provisional
+        // or shared release must not disturb an earlier explicit unload.
+        root->second.sceneReactivation = std::move(reactivation);
+    }
 
     // The control has consumed this exact generation. Do not invoke Reset(),
     // which would try to decrement the same lease a second time.
@@ -2405,11 +2418,18 @@ bool ResourceManager::ReactivatePublishedRoot(
     {
         return false;
     }
-    found->second.ownership = RootOwnershipState::Active;
-    found->second.pendingClosureGeneration = 0;
+    PublishedRootRecord& root = found->second;
+    const uint64 generation = root.pendingClosureGeneration;
+    root.ownership = RootOwnershipState::Active;
+    root.pendingClosureGeneration = 0;
     if (m_assetResidencyControl)
     {
         m_assetResidencyControl->CancelExactUnload(assetKey);
+    }
+    if (root.sceneReactivation)
+    {
+        root.sceneReactivation->store(generation, std::memory_order_release);
+        root.sceneReactivation.reset();
     }
     return true;
 }
@@ -3290,7 +3310,7 @@ ResourceManager::GetModelTextureStreamingStats() const
                : ModelTextureStreamingStats{};
 }
 
-ResourceLoadOperationOwner ResourceManager::RequestPreparedLoad(
+ResourceLoadHandle<IResource> ResourceManager::RequestPreparedLoad(
     const std::string& path,
     ResourceLoadOptions options,
     ResourceType requestedType,
@@ -3333,6 +3353,8 @@ ResourceLoadOperationOwner ResourceManager::RequestPreparedLoad(
     std::shared_ptr<IResourceLoader> loader;
     ResourceLoadPreparationStateRef loaderState;
     ResourceLoadOperationOwner operation;
+    ResourceLoadHandle<IResource> subscription;
+    std::optional<PreparedResourceBundle> discarded;
     {
         std::lock_guard<std::recursive_mutex> lock(m_loadMutex);
         if (!m_initialized || !m_acceptAsyncRequests.load(std::memory_order_acquire) ||
@@ -3414,7 +3436,25 @@ ResourceLoadOperationOwner ResourceManager::RequestPreparedLoad(
         const auto inFlight = m_inFlightLoads.find(assetKey);
         if (inFlight != m_inFlightLoads.end())
         {
-            return inFlight->second;
+            // Subscribe under admission so a last cancellation either loses to
+            // this subscriber or leaves an irrevocably cancelled generation.
+            subscription = inFlight->second.Subscribe<IResource>();
+            if (subscription || !inFlight->second.IsCancellationRequested())
+                return subscription;
+
+            // Retain the completion for accounting, but take its cancelled
+            // payload out before preparing another generation of the same key.
+            std::lock_guard<std::mutex> queueLock(m_preparedCompletionMutex);
+            const size_t index = inFlight->second.GetCompletionIndex();
+            if (index < m_preparedCompletions.size())
+            {
+                auto& queued = m_preparedCompletions[index];
+                if (queued.operation.GetRequestId() == inFlight->second.GetRequestId() &&
+                    !queued.bundle.IsEmpty())
+                {
+                    discarded.emplace(std::move(queued.bundle));
+                }
+            }
         }
 
         // Cache and in-flight lookup share the same admission critical section
@@ -3448,13 +3488,6 @@ ResourceLoadOperationOwner ResourceManager::RequestPreparedLoad(
                         return {};
                     }
                 }
-                if (!ReactivatePublishedRoot(rootResourceId, assetKey))
-                {
-                    RVX_RESOURCE_ERROR(
-                        "ResourceManager rejected cached async resource {} because its root ownership claim could not be reactivated",
-                        rootResourceId);
-                    return {};
-                }
                 ResourceLoadOperationOwner cachedOperation =
                     ResourceLoadOperationOwner::Create(assetKey, std::move(options));
                 if (!cachedOperation || !cachedOperation.BeginLoading() ||
@@ -3466,7 +3499,16 @@ ResourceLoadOperationOwner ResourceManager::RequestPreparedLoad(
                         rootResourceId);
                     return {};
                 }
-                return cachedOperation;
+                // Only a completed cache hit can supersede an already queued
+                // closure. Creation or publication failure must leave it intact.
+                if (!ReactivatePublishedRoot(rootResourceId, assetKey))
+                {
+                    RVX_RESOURCE_ERROR(
+                        "ResourceManager rejected cached async resource {} because its root ownership claim could not be reactivated",
+                        rootResourceId);
+                    return {};
+                }
+                return cachedOperation.Subscribe<IResource>();
             }
         }
 
@@ -3475,8 +3517,13 @@ ResourceLoadOperationOwner ResourceManager::RequestPreparedLoad(
         {
             return {};
         }
-        m_inFlightLoads.emplace(assetKey, operation);
+        subscription = operation.Subscribe<IResource>();
+        if (!subscription)
+            return {};
+        // A superseded job still owns its completion. Removal checks request ID.
+        m_inFlightLoads.insert_or_assign(assetKey, operation);
     }
+    discarded.reset();
 
     ResourceLoadPreparationContext context;
     context.assetKey = assetKey;
@@ -3508,7 +3555,7 @@ ResourceLoadOperationOwner ResourceManager::RequestPreparedLoad(
             m_pendingAsyncJobCount.fetch_sub(1, std::memory_order_relaxed);
             operation.CompleteCancelled("ResourceManager stopped accepting requests.");
             RemoveInFlightLoad(assetKey, operation.GetRequestId());
-            return operation;
+            return {};
         }
         JobHandle job = JobSystem::Get().Submit(
             [this,
@@ -3525,7 +3572,7 @@ ResourceLoadOperationOwner ResourceManager::RequestPreparedLoad(
             desc);
         m_preparedJobs.push_back(std::move(job));
     }
-    return operation;
+    return subscription;
 }
 
 bool IResourceLoader::ValidatePreparationState(
@@ -3630,10 +3677,17 @@ void ResourceManager::ExecutePreparedLoad(ResourceLoadOperationOwner operation,
         }
     }
 
-    m_pendingAsyncCompletionCount.fetch_add(1, std::memory_order_relaxed);
+    std::optional<PreparedResourceBundle> discarded;
     {
         std::lock_guard<std::mutex> lock(m_preparedCompletionMutex);
+        // Pair with replacement under the same mutex. If the retry already
+        // missed this slot, the cancelled job must drop its own payload.
+        if (!completion.bundle.IsEmpty() && operation.IsCancellationRequested())
+            discarded.emplace(std::move(completion.bundle));
+        if (operation)
+            operation.SetCompletionIndex(m_preparedCompletions.size());
         m_preparedCompletions.push_back(std::move(completion));
+        m_pendingAsyncCompletionCount.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -3648,25 +3702,34 @@ void ResourceManager::DrainPreparedLoadCompletions(bool shutdownCancellation)
     for (PreparedLoadCompletion& completion : completions)
     {
         m_pendingAsyncCompletionCount.fetch_sub(1, std::memory_order_relaxed);
+        auto settleCancellation = [&](const char* reason)
+        {
+            // Shutdown may have already marked the operation terminal. Count
+            // its single completion here regardless of who won that race.
+            completion.operation.CompleteCancelled(reason);
+            m_cancelledLoadCount.fetch_add(1, std::memory_order_relaxed);
+        };
         try
         {
             if (shutdownCancellation || completion.cancelled ||
                 completion.error.code == ResourceLoadErrorCode::Cancelled ||
                 completion.operation.IsCancellationRequested())
             {
-                m_cancelledLoadCount.fetch_add(1, std::memory_order_relaxed);
-                completion.operation.CompleteCancelled(
+                settleCancellation(
                     shutdownCancellation ? "ResourceManager is shutting down."
                                           : "All resource-load subscribers cancelled their request.");
             }
             else if (completion.error.HasError())
             {
-                completion.operation.CompleteFailed(std::move(completion.error));
+                if (!completion.operation.CompleteFailed(std::move(completion.error)) &&
+                    completion.operation.IsCancellationRequested())
+                {
+                    settleCancellation("Resource preparation was cancelled.");
+                }
             }
             else if (!completion.operation.BeginOwnerPublication())
             {
-                completion.operation.CompleteCancelled(
-                    "Resource publication was cancelled before owner commit.");
+                settleCancellation("Resource publication was cancelled before owner commit.");
             }
             else
             {
@@ -4319,18 +4382,9 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
         return false;
     }
 
-    if (m_assetResidencyControl)
-    {
-        try
-        {
-            m_assetResidencyControl->CancelExactUnload(assetKey);
-        }
-        catch (...)
-        {
-            RVX_RESOURCE_ERROR("Committed resource {} could not cancel a stale residency unload",
-                               root.GetId());
-        }
-    }
+    // Re-publication after cache eviction also supersedes a pending closure.
+    // Signal only after commit so failed publications leave it untouched.
+    static_cast<void>(ReactivatePublishedRoot(rootResourceId, assetKey));
 
     // No rollback-capable work remains. Release admission serialization before
     // calling arbitrary observers so callbacks may safely enqueue another load

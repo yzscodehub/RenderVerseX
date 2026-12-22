@@ -129,7 +129,8 @@ namespace RVX::Resource
         /** @brief Inject Render's non-owning narrow gateway. */
         void SetRenderResourceGateway(IRenderResourceGateway* gateway);
 
-        /** @brief Resolve an AssetId to its exact current generational handle. */
+        /** @brief Resolve the current generation. A new publication waiting for
+         * an old handle to retire returns NotFound without exposing that handle. */
         RenderResourceResolveResult ResolveRenderResource(
             AssetId assetId,
             RenderResourceKind kind) const;
@@ -370,6 +371,15 @@ namespace RVX::Resource
         // =====================================================================
         // Update-side State
         // =====================================================================
+        // A delayed create can still be pending after the old GPU generation
+        // retires. Only cache-backed requests require a publication check.
+        enum class DeferredCreateSource : uint8
+        {
+            None,
+            Cache,
+            Explicit
+        };
+
         struct PendingResource
         {
             AssetId assetId{};
@@ -380,6 +390,7 @@ namespace RVX::Resource
             uint64 sourceRevision = 0;
             RenderResourceContentOperation operation =
                 RenderResourceContentOperation::Create;
+            DeferredCreateSource deferredSource = DeferredCreateSource::None;
         };
 
         struct PendingUpload
@@ -396,6 +407,7 @@ namespace RVX::Resource
         {
             RenderResourceKind kind = RenderResourceKind::Invalid;
             RenderResourceHandle handle{};
+            ResourceRetirementToken retirement{};
         };
 
         struct RetainedRequest
@@ -416,7 +428,8 @@ namespace RVX::Resource
             RenderResourceContentOperation operation);
         [[nodiscard]] bool QueueRenderResourceTree(
             ResourceHandle<IResource> resource,
-            RenderResourceContentOperation operation);
+            RenderResourceContentOperation operation,
+            bool publishedRoot = false);
         void ProcessPendingResources();
         void ProcessPendingUploads();
         void ProcessModelTextureStreaming();
@@ -431,7 +444,7 @@ namespace RVX::Resource
         RenderResourceHandle ResolveDependency(AssetId assetId,
                                                RenderResourceKind kind) const;
         void ReleaseAsset(AssetId assetId);
-        void RemovePendingAsset(AssetId assetId);
+        void RemovePendingAsset(AssetId assetId, const IResource* unloaded = nullptr);
         [[nodiscard]] ResourceClosureRetirementAdmission
             AdmitClosureRetirement(
                 const ResourceClosureRetirementOutcome& outcome);
@@ -446,8 +459,7 @@ namespace RVX::Resource
          * residency control.
          */
         void DrainTerminalSceneClosureReleasesForShutdown();
-        void RemoveTrackedRetirementCaptures(
-            ResourceRetirementToken token);
+        bool CompleteRetirement(const ResourceClosureRetirementReceipt& receipt);
         void UpdateSceneClosureReleaseFromAdmission(
             const ResourceClosureRetirementOutcome& outcome,
             const ResourceClosureRetirementAdmission& admission);
@@ -493,6 +505,8 @@ namespace RVX::Resource
         struct SceneClosureReleaseEntry
         {
             ResourceSceneClosureReleaseReceipt receipt{};
+            ResourceManager::SceneReactivation reactivation{};
+            bool renderAcknowledged = false;
             // A failed manager consumption never drops the original lease.
             // This preserves CPU residency and a retryable value-owned proof.
             AssetResidencyLease retainedLease{};

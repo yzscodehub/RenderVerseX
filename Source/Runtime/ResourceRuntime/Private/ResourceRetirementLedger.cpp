@@ -291,6 +291,15 @@ ResourceRetirementLedger::GetCaptures(ResourceRetirementToken token) const noexc
     return &found->second.captures;
 }
 
+bool ResourceRetirementLedger::WasReleaseAdmitted(
+    ResourceRetirementToken token, size_t captureIndex) const noexcept
+{
+    const auto found = m_entries.find(token.value);
+    return found != m_entries.end() && found->second.receipt.token == token &&
+           captureIndex < found->second.releaseAdmitted.size() &&
+           found->second.releaseAdmitted[captureIndex];
+}
+
 size_t ResourceRetirementLedger::GetOutstandingGpuRetirementCount() const noexcept
     {
         size_t count = 0;

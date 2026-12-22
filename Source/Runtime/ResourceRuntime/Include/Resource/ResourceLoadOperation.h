@@ -240,7 +240,10 @@ namespace RVX::Resource
         bool IsTerminalLocked() const;
 
         mutable std::mutex m_mutex;
-        ResourceLoadRequestId m_requestId;
+        const ResourceLoadRequestId m_requestId;
+        // Queue hint guarded by ResourceManager's completion mutex. A drain
+        // invalidates the slot, so the request ID must also match before use.
+        size_t m_completionIndex = 0;
         AssetKey m_assetKey;
         ResourceLoadState m_state = ResourceLoadState::Queued;
         ResourceLoadProgress m_progress;
@@ -299,6 +302,10 @@ namespace RVX::Resource
         }
 
         static ResourceLoadRequestId AllocateRequestId();
+
+        friend class ResourceManager;
+        size_t GetCompletionIndex() const { return m_operation->m_completionIndex; }
+        void SetCompletionIndex(size_t index) { m_operation->m_completionIndex = index; }
 
         std::shared_ptr<ResourceLoadOperation> m_operation;
     };
@@ -417,6 +424,7 @@ namespace RVX::Resource
         std::shared_ptr<ResourceLoadOperation> m_operation;
         uint64 m_subscriberId = 0;
 
+        friend class ResourceManager;
         friend class ResourceLoadOperationOwner;
     };
 

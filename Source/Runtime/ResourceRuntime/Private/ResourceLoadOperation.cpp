@@ -347,7 +347,7 @@ ResourceLoadOperationOwner ResourceLoadOperationOwner::Create(AssetKey assetKey,
 
 ResourceLoadRequestId ResourceLoadOperationOwner::GetRequestId() const
 {
-    return m_operation ? m_operation->GetSnapshot().requestId : ResourceLoadRequestId{};
+    return m_operation ? m_operation->m_requestId : ResourceLoadRequestId{};
 }
 
 ResourceLoadSnapshot ResourceLoadOperationOwner::GetSnapshot() const

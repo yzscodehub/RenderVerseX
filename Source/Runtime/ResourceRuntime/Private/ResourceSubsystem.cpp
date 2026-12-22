@@ -285,6 +285,15 @@ namespace
             return result;
         }
 
+        if (tracked->second.retirement.IsValid() &&
+            std::any_of(m_pendingResources.begin(), m_pendingResources.end(),
+                        [assetId](const PendingResource& pending)
+                        {
+                            return pending.assetId == assetId;
+                        }))
+        {
+            return result;
+        }
         result.handle = tracked->second.handle;
         if (m_gateway == nullptr)
             return result;
@@ -305,7 +314,8 @@ namespace
         if (!m_gateway || !assetId.IsValid())
             return {};
         const auto tracked = m_trackedResources.find(assetId);
-        if (tracked == m_trackedResources.end() || tracked->second.kind != kind)
+        if (tracked == m_trackedResources.end() || tracked->second.kind != kind ||
+            tracked->second.retirement.IsValid())
             return {};
         const RenderResourceHandle handle = tracked->second.handle;
         return handle.IsValid() && m_gateway->IsAvailableForRendering(handle)
@@ -483,6 +493,7 @@ namespace
                 const auto tracked =
                     m_trackedResources.find(request->second.assetId);
                 if (tracked != m_trackedResources.end() &&
+                    !tracked->second.retirement.IsValid() &&
                     tracked->second.handle == request->second.handle)
                 {
                     m_trackedResources.erase(tracked);
@@ -554,7 +565,8 @@ namespace
         for (ResourceId resourceId : outcome.removedResourceIds)
         {
             const auto tracked = m_trackedResources.find(AssetId{resourceId});
-            if (tracked != m_trackedResources.end())
+            if (tracked != m_trackedResources.end() &&
+                !tracked->second.retirement.IsValid())
             {
                 // Copy the complete Render generation before RequestRelease;
                 // the ledger never resolves from ResourceId after this point.
@@ -578,6 +590,41 @@ namespace
         result = m_retirementLedger.Begin(outcome, captures, m_gateway);
         if (result.receipt.token.IsValid())
         {
+            // A partially rejected batch still owns its admitted handles.
+            // Rejection alone does not invalidate any other mapping.
+            for (size_t index = 0; index < captures.size(); ++index)
+            {
+                const auto& capture = captures[index];
+                const auto tracked = m_trackedResources.find(AssetId{capture.resourceId});
+                if (tracked == m_trackedResources.end() ||
+                    tracked->second.handle != capture.handle ||
+                    tracked->second.retirement.IsValid())
+                    continue;
+                if (m_retirementLedger.WasReleaseAdmitted(result.receipt.token, index))
+                {
+                    tracked->second.retirement = result.receipt.token;
+                }
+                else if (ResourceRetirementLedger::HasStaleStatus(
+                             m_gateway->QueryResourceStatus(capture.handle)))
+                {
+                    // This generation is already invalid. Forget only that
+                    // mapping, without manufacturing a release or success.
+                    m_trackedResources.erase(tracked);
+                }
+            }
+            // These requests predate admission and were not accepted by
+            // Render. They cannot represent demand for a new publication.
+            if (result.receipt.releaseAcceptedCount != 0)
+            {
+                const auto retiring = [this, token = result.receipt.token](const auto& pending)
+                {
+                    const auto tracked = m_trackedResources.find(pending.assetId);
+                    return tracked != m_trackedResources.end() &&
+                           tracked->second.retirement == token;
+                };
+                std::erase_if(m_pendingResources, retiring);
+                std::erase_if(m_pendingUploads, retiring);
+            }
             const bool alreadyTracked = std::any_of(
                 m_activeClosureRetirements.begin(),
                 m_activeClosureRetirements.end(),
@@ -609,13 +656,17 @@ namespace
         }
         if (current->IsTerminal())
         {
+            CompleteRetirement(*current);
             return {ResourceClosureRetirementPollCode::Updated, *current};
         }
         if (m_gateway == nullptr)
         {
             return {};
         }
-        return m_retirementLedger.Poll(token, *m_gateway);
+        const auto polled = m_retirementLedger.Poll(token, *m_gateway);
+        if (polled.receipt.IsTerminal())
+            CompleteRetirement(polled.receipt);
+        return polled;
     }
 
     std::optional<ResourceClosureRetirementReceipt>
@@ -637,11 +688,21 @@ namespace
         {
             return {};
         }
+        // The public Poll/Acknowledge pair may run before the next Tick.
+        // Consume exact captures while the ledger still owns them.
+        const auto current = m_retirementLedger.Query(token);
+        if (current && current->IsTerminal())
+            CompleteRetirement(*current);
         ResourceClosureRetirementAcknowledgeResult result =
             m_retirementLedger.Acknowledge(token);
         if (result.code == ResourceClosureRetirementAcknowledgeCode::Acknowledged)
         {
             std::erase(m_activeClosureRetirements, token);
+            for (auto& scene : m_sceneClosureReleases)
+            {
+                if (scene.receipt.renderRetirementToken == token)
+                    scene.renderAcknowledged = true;
+            }
         }
         return result;
     }
@@ -700,6 +761,7 @@ namespace
             entry.receipt.assetKey = assetKey;
             entry.receipt.leaseGeneration = leaseGeneration;
             entry.receipt.state = ResourceSceneClosureReleaseState::Queued;
+            entry.reactivation = std::make_shared<std::atomic<uint64>>(0);
 
             // This intentionally copies the prepared receipt rather than
             // querying the persisted entry later. Query/result construction
@@ -748,8 +810,8 @@ namespace
             // catch nevertheless: this public service boundary is noexcept
             // and must expose unexpected Manager failure as retained evidence
             // rather than terminate an Engine shutdown path.
-            consumed = m_manager.ConsumeSceneAssetResidencyLease(
-                persisted.retainedLease);
+            consumed = m_manager.ConsumeTrackedSceneLease(
+                persisted.retainedLease, persisted.reactivation);
         }
         catch (...)
         {
@@ -838,7 +900,7 @@ namespace
             result.code = ResourceSceneClosureReleaseAcknowledgeCode::NotTerminal;
             return result;
         }
-        if (result.receipt.renderRetirementToken.IsValid())
+        if (result.receipt.renderRetirementToken.IsValid() && !found->renderAcknowledged)
         {
             const ResourceClosureRetirementAcknowledgeResult retired =
                 AcknowledgeClosureRetirement(
@@ -894,30 +956,74 @@ namespace
         return admission;
     }
 
-    void ResourceSubsystem::RemoveTrackedRetirementCaptures(
-        ResourceRetirementToken token)
+    bool ResourceSubsystem::CompleteRetirement(
+        const ResourceClosureRetirementReceipt& receipt)
     {
-        const std::vector<ResourceRetirementHandleCapture>* captures =
-            m_retirementLedger.GetCaptures(token);
-        if (captures == nullptr)
+        const auto token = receipt.token;
+        const auto* captures = m_retirementLedger.GetCaptures(token);
+        if (!captures)
+            return false;
+        for (const auto& capture : *captures)
         {
-            return;
-        }
-        for (const ResourceRetirementHandleCapture& capture : *captures)
-        {
-            const auto tracked = m_trackedResources.find(
-                AssetId{capture.resourceId});
+            const AssetId asset{capture.resourceId};
+            const auto tracked = m_trackedResources.find(asset);
             if (tracked != m_trackedResources.end() &&
+                tracked->second.retirement == token &&
                 tracked->second.handle == capture.handle)
             {
                 m_trackedResources.erase(tracked);
+                RetireModelTextureStreamingRequest(capture.handle);
+                if (receipt.state == ResourceClosureRetirementState::DeviceLost)
+                    RemovePendingAsset(asset);
             }
-            RetireModelTextureStreamingRequest(capture.handle);
         }
+
+        bool hasSceneConsumer = false;
+        for (SceneClosureReleaseEntry& scene : m_sceneClosureReleases)
+        {
+            if (scene.receipt.renderRetirementToken != token)
+            {
+                continue;
+            }
+            hasSceneConsumer = true;
+            switch (receipt.state)
+            {
+                case ResourceClosureRetirementState::Completed:
+                    scene.receipt.state =
+                        ResourceSceneClosureReleaseState::Completed;
+                    break;
+                case ResourceClosureRetirementState::DeviceLost:
+                    scene.receipt.state =
+                        ResourceSceneClosureReleaseState::DeviceLost;
+                    break;
+                case ResourceClosureRetirementState::Failed:
+                    scene.receipt.state =
+                        ResourceSceneClosureReleaseState::FailedRetained;
+                    break;
+                default:
+                    break;
+            }
+        }
+        return hasSceneConsumer;
     }
 
     void ResourceSubsystem::PollClosureRetirements()
     {
+        // Reactivation supersedes only the unadmitted Scene generation.
+        // No Render release was requested and no GPU terminal is implied.
+        for (SceneClosureReleaseEntry& scene : m_sceneClosureReleases)
+        {
+            auto& receipt = scene.receipt;
+            if (receipt.state == ResourceSceneClosureReleaseState::Queued &&
+                !receipt.renderRetirementToken.IsValid() &&
+                receipt.closureGeneration != 0 &&
+                scene.reactivation->load(std::memory_order_acquire) ==
+                    receipt.closureGeneration)
+            {
+                receipt.state = ResourceSceneClosureReleaseState::CompletedShared;
+            }
+        }
+
         for (auto token = m_activeClosureRetirements.begin();
              token != m_activeClosureRetirements.end();)
         {
@@ -954,33 +1060,7 @@ namespace
                 continue;
             }
 
-            RemoveTrackedRetirementCaptures(*token);
-            bool hasSceneConsumer = false;
-            for (SceneClosureReleaseEntry& scene : m_sceneClosureReleases)
-            {
-                if (scene.receipt.renderRetirementToken != *token)
-                {
-                    continue;
-                }
-                hasSceneConsumer = true;
-                switch (polled.receipt.state)
-                {
-                    case ResourceClosureRetirementState::Completed:
-                        scene.receipt.state =
-                            ResourceSceneClosureReleaseState::Completed;
-                        break;
-                    case ResourceClosureRetirementState::DeviceLost:
-                        scene.receipt.state =
-                            ResourceSceneClosureReleaseState::DeviceLost;
-                        break;
-                    case ResourceClosureRetirementState::Failed:
-                        scene.receipt.state =
-                            ResourceSceneClosureReleaseState::FailedRetained;
-                        break;
-                    default:
-                        break;
-                }
-            }
+            const bool hasSceneConsumer = CompleteRetirement(polled.receipt);
             if (hasSceneConsumer)
             {
                 ++token;
@@ -1015,7 +1095,7 @@ namespace
 
             const ResourceRetirementToken renderToken =
                 scene->receipt.renderRetirementToken;
-            if (renderToken.IsValid())
+            if (renderToken.IsValid() && !scene->renderAcknowledged)
             {
                 const ResourceClosureRetirementAcknowledgeResult retired =
                     m_retirementLedger.Acknowledge(renderToken);
@@ -1446,6 +1526,9 @@ namespace
                             return !value || value.GetId() == id;
                         });
                 }
+                // A delayed cache eviction and a closure event both name a
+                // specific CPU object. Preserve a later same-ID publication.
+                RemovePendingAsset(AssetId{event.resourceId}, event.resource.Get());
                 if (event.closureRetirementToken.IsValid())
                 {
                     // The pre-commit closure callback captured this exact
@@ -1453,7 +1536,6 @@ namespace
                     // ResourceCache erased the CPU resource. Preserve that
                     // single ownership path; a legacy ReleaseAsset here would
                     // either double-release or resolve a reused slot.
-                    RemovePendingAsset(AssetId{event.resourceId});
                     break;
                 }
                 ReleaseAsset(AssetId{event.resourceId});
@@ -1471,12 +1553,13 @@ namespace
             return;
         }
 
-        static_cast<void>(QueueRenderResourceTree(event.resource, operation));
+        static_cast<void>(QueueRenderResourceTree(event.resource, operation, true));
     }
 
     bool ResourceSubsystem::QueueRenderResourceTree(
         ResourceHandle<IResource> rootResource,
-        RenderResourceContentOperation operation)
+        RenderResourceContentOperation operation,
+        bool publishedRoot)
     {
         if (!rootResource ||
             rootResource.GetId() == InvalidResourceId)
@@ -1533,6 +1616,8 @@ namespace
 
             const AssetId assetId{resource.GetId()};
             const auto tracked = m_trackedResources.find(assetId);
+            const bool retiring = tracked != m_trackedResources.end() &&
+                                  tracked->second.retirement.IsValid();
             if (tracked != m_trackedResources.end())
             {
                 if (tracked->second.kind != kind)
@@ -1540,7 +1625,7 @@ namespace
                     ++m_renderStats.gatewayRejections;
                     continue;
                 }
-                if (resourceOperation !=
+                if (!retiring && resourceOperation !=
                     RenderResourceContentOperation::Replace)
                     continue;
             }
@@ -1551,9 +1636,34 @@ namespace
                 {
                     return value.assetId == assetId;
                 });
+            // Draining an old terminal handle and consuming the waiting
+            // create are separate operations. Coalesce across that gap too.
+            const bool deferred = retiring ||
+                (pending != m_pendingResources.end() &&
+                 pending->deferredSource != DeferredCreateSource::None);
+            const bool cached = publishedRoot || resource.GetId() != rootResourceId;
+            const auto source = !deferred ? DeferredCreateSource::None
+                : cached ? DeferredCreateSource::Cache : DeferredCreateSource::Explicit;
+            if (source == DeferredCreateSource::Cache &&
+                m_manager.GetCache().Get(resource.GetId()) != resource.Get())
+                continue;
             if (pending != m_pendingResources.end())
             {
-                if (resourceOperation ==
+                if (pending->kind != kind)
+                {
+                    ++m_renderStats.gatewayRejections;
+                    continue;
+                }
+                if (deferred)
+                {
+                    // A newer publication can supersede the waiting object
+                    // before its predecessor's BeforeUnload is dispatched.
+                    pending->resource = resource;
+                    pending->sourceRevision = sourceRevision;
+                    pending->operation = RenderResourceContentOperation::Create;
+                    pending->deferredSource = source;
+                }
+                else if (resourceOperation ==
                     RenderResourceContentOperation::Replace)
                 {
                     pending->resource = resource;
@@ -1576,7 +1686,7 @@ namespace
             }
 
             const RenderResourceContentOperation effectiveOperation =
-                tracked == m_trackedResources.end()
+                retiring || tracked == m_trackedResources.end()
                     ? RenderResourceContentOperation::Create
                     : resourceOperation;
             m_pendingResources.push_back(PendingResource{
@@ -1586,7 +1696,8 @@ namespace
                 GetUploadPriority(resource->GetType()),
                 m_nextFifoOrder++,
                 sourceRevision,
-                effectiveOperation});
+                effectiveOperation,
+                source});
             if (effectiveOperation ==
                 RenderResourceContentOperation::Replace)
             {
@@ -1933,6 +2044,14 @@ namespace
 
         RenderResourceReserveResult reserve;
         const auto tracked = m_trackedResources.find(pending.assetId);
+        if (tracked != m_trackedResources.end() && tracked->second.retirement.IsValid())
+            return false;
+        if (pending.deferredSource == DeferredCreateSource::Cache &&
+            m_manager.GetCache().Get(pending.assetId.value) != pending.resource.Get())
+        {
+            // Keep checking across gateway backpressure, until a handle is owned.
+            return true;
+        }
         if (tracked == m_trackedResources.end())
         {
             reserve = m_gateway->ReserveResource(pending.assetId,
@@ -1954,6 +2073,7 @@ namespace
                 ++m_renderStats.existingReservations;
             m_trackedResources[pending.assetId] =
                 TrackedResource{pending.kind, reserve.handle};
+            pending.deferredSource = DeferredCreateSource::None;
             pending.operation = RenderResourceContentOperation::Create;
         }
         else
@@ -2060,6 +2180,7 @@ namespace
     {
         const auto tracked = m_trackedResources.find(assetId);
         if (tracked == m_trackedResources.end() ||
+            tracked->second.retirement.IsValid() ||
             tracked->second.kind != kind)
         {
             return {};
@@ -2078,9 +2199,8 @@ namespace
 
     void ResourceSubsystem::ReleaseAsset(AssetId assetId)
     {
-        RemovePendingAsset(assetId);
         const auto tracked = m_trackedResources.find(assetId);
-        if (tracked == m_trackedResources.end())
+        if (tracked == m_trackedResources.end() || tracked->second.retirement.IsValid())
             return;
         if (m_gateway == nullptr)
         {
@@ -2106,12 +2226,13 @@ namespace
         }
     }
 
-    void ResourceSubsystem::RemovePendingAsset(AssetId assetId)
+    void ResourceSubsystem::RemovePendingAsset(AssetId assetId, const IResource* unloaded)
     {
         std::erase_if(m_pendingResources,
-                      [assetId](const PendingResource& pending)
+                      [assetId, unloaded](const PendingResource& pending)
                       {
-                          return pending.assetId == assetId;
+                          return pending.assetId == assetId &&
+                                 (!unloaded || pending.resource.Get() == unloaded);
                       });
         auto upload = m_pendingUploads.begin();
         while (upload != m_pendingUploads.end())

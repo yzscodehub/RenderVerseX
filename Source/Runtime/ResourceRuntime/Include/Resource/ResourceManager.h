@@ -29,6 +29,7 @@
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace RVX::Resource
@@ -560,6 +561,15 @@ namespace RVX::Resource
         std::string ResolvePath(const std::string& path) const;
 
     private:
+        friend class ResourceSubsystem;
+
+        // Each Scene receipt owns a distinct signal. Cache hits may run on a
+        // requester thread and must never mutate the owner's receipt vector.
+        using SceneReactivation = std::shared_ptr<std::atomic<uint64>>;
+        [[nodiscard]] AssetResidencyLeaseConsumeResult
+            ConsumeTrackedSceneLease(AssetResidencyLease& lease,
+                                     SceneReactivation reactivation);
+
         bool m_initialized = false;
         bool m_shuttingDown = false;
         ResourceManagerConfig m_config;
@@ -637,6 +647,7 @@ namespace RVX::Resource
             AssetKey assetKey;
             RootOwnershipState ownership = RootOwnershipState::Active;
             uint64 pendingClosureGeneration = 0;
+            SceneReactivation sceneReactivation{};
         };
 
         // Exact identity persists while an explicitly released root is
@@ -667,7 +678,7 @@ namespace RVX::Resource
             const AssetKey& assetKey,
             std::shared_ptr<IResourceLoader> loader,
             ResourceLoadPreparationStateRef loaderState);
-        ResourceLoadOperationOwner RequestPreparedLoad(
+        ResourceLoadHandle<IResource> RequestPreparedLoad(
             const std::string& path,
             ResourceLoadOptions options,
             ResourceType requestedType = ResourceType::Unknown,
@@ -776,10 +787,8 @@ namespace RVX::Resource
         static_assert(std::is_base_of_v<IResource, T>, "T must derive from IResource");
         auto promise = std::make_shared<std::promise<ResourceHandle<T>>>();
         std::future<ResourceHandle<T>> result = promise->get_future();
-        ResourceLoadOperationOwner operation =
+        auto subscription =
             RequestPreparedLoad(path, {}, GetResourceTypeHint<T>());
-        ResourceLoadHandle<IResource> subscription =
-            operation ? operation.Subscribe<IResource>() : ResourceLoadHandle<IResource>{};
         if (!subscription)
         {
             LegacyAsyncWaiter waiter;
@@ -811,10 +820,8 @@ namespace RVX::Resource
     void ResourceManager::LoadAsync(const std::string& path, std::function<void(ResourceHandle<T>)> callback)
     {
         static_assert(std::is_base_of_v<IResource, T>, "T must derive from IResource");
-        ResourceLoadOperationOwner operation =
+        auto subscription =
             RequestPreparedLoad(path, {}, GetResourceTypeHint<T>());
-        ResourceLoadHandle<IResource> subscription =
-            operation ? operation.Subscribe<IResource>() : ResourceLoadHandle<IResource>{};
         if (!subscription)
         {
             LegacyAsyncWaiter waiter;
@@ -851,12 +858,7 @@ namespace RVX::Resource
     ResourceLoadHandle<T> ResourceManager::RequestAsync(const std::string& path,
                                                          ResourceLoadOptions options)
     {
-        static_assert(std::is_base_of_v<IResource, T>, "T must derive from IResource");
-        ResourceLoadOperationOwner operation = RequestPreparedLoad(
-            path,
-            std::move(options),
-            GetResourceTypeHint<T>());
-        return operation ? operation.Subscribe<T>() : ResourceLoadHandle<T>{};
+        return RequestAsync<T>(path, std::move(options), {});
     }
 
     template<typename T>
@@ -866,12 +868,14 @@ namespace RVX::Resource
         ResourceLoadPreparationStateRef preparationState)
     {
         static_assert(std::is_base_of_v<IResource, T>, "T must derive from IResource");
-        ResourceLoadOperationOwner operation = RequestPreparedLoad(
+        auto subscription = RequestPreparedLoad(
             path,
             std::move(options),
             GetResourceTypeHint<T>(),
             std::move(preparationState));
-        return operation ? operation.Subscribe<T>() : ResourceLoadHandle<T>{};
+        // Preserve the admission-time subscription when applying the caller's type.
+        return ResourceLoadHandle<T>(std::move(subscription.m_operation),
+                                     std::exchange(subscription.m_subscriberId, 0));
     }
 
 } // namespace RVX::Resource

@@ -131,7 +131,7 @@ namespace
                      PreparedResourceBundle& outBundle,
                      ResourceLoadError& outError) override
         {
-            prepareCount.fetch_add(1, std::memory_order_relaxed);
+            const auto index = prepareCount.fetch_add(1, std::memory_order_relaxed);
             if (const auto profile =
                     std::dynamic_pointer_cast<const TestImportProfileState>(context.loaderState))
             {
@@ -144,6 +144,17 @@ namespace
             }
             m_enteredCondition.notify_all();
 
+            if (holdFirstPreparation && index == 0)
+            {
+                // Simulate non-interruptible I/O. Bound the wait even if an assertion fails.
+                std::unique_lock<std::mutex> lock(m_mutex);
+                if (!m_releaseCondition.wait_for(lock, std::chrono::seconds(10),
+                                                 [this] { return m_release; }))
+                {
+                    outError = {ResourceLoadErrorCode::LoaderFailure, "Preparation timed out."};
+                    return false;
+                }
+            }
             if (blockPreparation)
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
@@ -174,6 +185,8 @@ namespace
                                 : context.rootResourceId);
             resource->SetPath(context.requestedPath);
             resource->SetName(std::filesystem::path(context.requestedPath).stem().string());
+            if (onLoaded)
+                resource->SetOnLoaded(onLoaded);
             if (throwOnLoadedObserver)
             {
                 resource->SetOnLoaded(
@@ -234,6 +247,8 @@ namespace
         std::atomic<uint32> prepareCount{0};
         std::atomic<uint32> syncLoadCount{0};
         bool blockPreparation = false;
+        bool holdFirstPreparation = false;
+        IResource::LoadCallback onLoaded;
         bool failPreparation = false;
         bool failPublicationTransaction = false;
         bool rootRebindCollision = false;
@@ -334,6 +349,20 @@ namespace
         ResourceManagerDependencies m_dependencies;
         CountingChangeMonitor* m_changeMonitor = nullptr;
     };
+
+    template<typename Predicate>
+    bool PumpUntil(ResourceManager& manager, Predicate done)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do
+        {
+            manager.ProcessCompletedLoads();
+            if (done())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    }
 
     ResourceContentIdentity MakeContentIdentity(
         std::string digest = "f009e85dae4e41d6d1cc9ba534a5948090c986993523280fd7e513df87c40300",
@@ -555,6 +584,216 @@ TEST(ResourcePreparedLoadingValidation, DistinctAssetsCanPrepareConcurrentlyWith
     EXPECT_TRUE(first.TryGet());
     EXPECT_TRUE(second.TryGet());
     EXPECT_EQ(loaderPtr->prepareCount.load(std::memory_order_relaxed), 2u);
+}
+
+TEST(ResourcePreparedLoadingValidation, R14LastCancellationAllowsRetryBeforeOwnerPump)
+{
+    ManagerGuard guard(1);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    PreparedTestLoader* loaderPtr = loader.get();
+    loaderPtr->blockPreparation = true;
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto request = [&manager] { return manager.RequestAsync<PreparedTestResource>("retry.png"); };
+
+    auto first = request();
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(1));
+    const auto oldId = first.GetRequestId();
+    auto second = request();
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second.GetRequestId(), oldId);
+    ASSERT_TRUE(first.Cancel());
+    auto joined = request();
+    ASSERT_TRUE(joined);
+    EXPECT_EQ(joined.GetRequestId(), oldId);
+    ASSERT_TRUE(second.Cancel());
+    ASSERT_TRUE(joined.Cancel());
+
+    auto retry = request();
+    ASSERT_TRUE(retry);
+    EXPECT_NE(retry.GetRequestId(), oldId);
+    // The sole worker has staged the cancelled completion and is blocked on the retry.
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(2));
+    manager.ProcessCompletedLoads();
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().cancelledLoadCount, 1u);
+    EXPECT_FALSE(manager.IsLoaded("retry.png"));
+    auto peer = request();
+    ASSERT_TRUE(peer);
+    EXPECT_EQ(peer.GetRequestId(), retry.GetRequestId());
+
+    loaderPtr->Release();
+    ASSERT_TRUE(PumpUntil(manager, [&] { return retry.TryGet(); }));
+    EXPECT_EQ(peer.TryGet().Get(), retry.TryGet().Get());
+    EXPECT_EQ(loaderPtr->prepareCount.load(std::memory_order_relaxed), 2u);
+}
+
+TEST(ResourcePreparedLoadingValidation, R14InlineRetryAndCacheHitIgnoreCancelledPreparation)
+{
+    ManagerGuard guard(0);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto first = manager.RequestAsync<PreparedTestResource>("inline.png");
+    const auto oldId = first.GetRequestId();
+    ASSERT_TRUE(first.Cancel());
+    auto retry = manager.RequestAsync<PreparedTestResource>("inline.png");
+    ASSERT_TRUE(retry);
+    EXPECT_NE(retry.GetRequestId(), oldId);
+    const auto pending = manager.GetDiagnosticsSnapshot();
+    EXPECT_EQ(pending.activeOperations, 1u);
+    EXPECT_EQ(pending.activeSubscribers, 1u);
+    EXPECT_EQ(pending.pendingAsyncCompletions, 2u);
+    manager.ProcessCompletedLoads();
+    ASSERT_TRUE(retry.TryGet());
+
+    ResourceLoadOptions bypass;
+    bypass.allowCacheLookup = false;
+    auto refresh = manager.RequestAsync<PreparedTestResource>("inline.png", bypass);
+    ASSERT_TRUE(refresh.Cancel());
+    auto hit = manager.RequestAsync<PreparedTestResource>("inline.png");
+    EXPECT_EQ(hit.TryGet().Get(), retry.TryGet().Get());
+    manager.ProcessCompletedLoads();
+    EXPECT_EQ(loaderPtr->prepareCount.load(), 3u);
+    const auto drained = manager.GetDiagnosticsSnapshot();
+    EXPECT_EQ(drained.cancelledLoadCount, 2u);
+    EXPECT_EQ(drained.pendingAsyncCompletions, 0u);
+    EXPECT_EQ(drained.activeOperations, 0u);
+}
+
+TEST(ResourcePreparedLoadingValidation, R14BoundedInlinePayloadsBeforeOwnerPump)
+{
+    ManagerGuard guard(0);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    constexpr uint32 RVX_ATTEMPTS = 16;
+    std::vector<std::weak_ptr<int>> payloads;
+    for (uint32 i = 0; i < RVX_ATTEMPTS; ++i)
+    {
+        // Only the prepared resource retains this marker once the loader drops its copy.
+        auto marker = std::make_shared<int>(0);
+        payloads.emplace_back(marker);
+        loaderPtr->onLoaded = [marker](IResource*) { ++*marker; };
+        auto request = manager.RequestAsync<PreparedTestResource>("bounded.png");
+        loaderPtr->onLoaded = {};
+        marker.reset();
+        ASSERT_TRUE(request);
+        ASSERT_FALSE(payloads.back().expired());
+        ASSERT_TRUE(request.Cancel());
+    }
+
+    uint32 live = 0;
+    for (const auto& payload : payloads)
+        live += payload.expired() ? 0u : 1u;
+    EXPECT_LE(live, 1u);
+    manager.ProcessCompletedLoads();
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().cancelledLoadCount, RVX_ATTEMPTS);
+    EXPECT_FALSE(manager.IsLoaded("bounded.png"));
+    for (const auto& payload : payloads)
+        EXPECT_TRUE(payload.expired());
+}
+
+TEST(ResourcePreparedLoadingValidation, R14RetryDuringDrainPreservesReusedCompletionSlot)
+{
+    ManagerGuard guard(0);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    ResourceLoadHandle<PreparedTestResource> cancelled, replacement, other;
+    loaderPtr->onLoaded = [&](IResource*) {
+        // The owner swapped out the old queue. Reuse its slot 1 for a different ID.
+        replacement = manager.RequestAsync<PreparedTestResource>("replacement.png");
+        other = manager.RequestAsync<PreparedTestResource>("other.png");
+        EXPECT_TRUE(cancelled.Cancel());
+        cancelled = manager.RequestAsync<PreparedTestResource>("original.png");
+    };
+    auto trigger = manager.RequestAsync<PreparedTestResource>("trigger.png");
+    loaderPtr->onLoaded = {};
+    cancelled = manager.RequestAsync<PreparedTestResource>("original.png");
+    const auto originalId = cancelled.GetRequestId();
+    manager.ProcessCompletedLoads();
+    ASSERT_TRUE(trigger.TryGet());
+    ASSERT_TRUE(cancelled);
+    EXPECT_NE(cancelled.GetRequestId(), originalId);
+    manager.ProcessCompletedLoads();
+    EXPECT_TRUE(other.TryGet());
+    EXPECT_TRUE(replacement.TryGet());
+    EXPECT_TRUE(cancelled.TryGet());
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().cancelledLoadCount, 1u);
+}
+
+TEST(ResourcePreparedLoadingValidation, R14LateWorkerCannotReplacePublishedRetry)
+{
+    ManagerGuard guard(2);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    loaderPtr->holdFirstPreparation = true;
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto first = manager.RequestAsync<PreparedTestResource>("late.png");
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(1));
+    ASSERT_TRUE(first.Cancel());
+    auto retry = manager.RequestAsync<PreparedTestResource>("late.png");
+    ASSERT_TRUE(retry);
+    ASSERT_TRUE(PumpUntil(manager, [&] {
+        return retry.TryGet() && manager.GetDiagnosticsSnapshot().pendingAsyncJobs == 1;
+    }));
+    loaderPtr->Release();
+    ASSERT_TRUE(PumpUntil(manager, [&] {
+        const auto stats = manager.GetDiagnosticsSnapshot();
+        return stats.pendingAsyncJobs == 0 && stats.cancelledLoadCount == 1;
+    }));
+    auto hit = manager.RequestAsync<PreparedTestResource>("late.png");
+    EXPECT_EQ(hit.TryGet().Get(), retry.TryGet().Get());
+    EXPECT_EQ(loaderPtr->prepareCount.load(), 2u);
+}
+
+TEST(ResourcePreparedLoadingValidation, R14PublicationWinsCancellationInsideLoadedObserver)
+{
+    ManagerGuard guard(0);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    ResourceLoadHandle<PreparedTestResource> first;
+    ResourceLoadHandle<PreparedTestResource> joined;
+    loader->onLoaded = [&](IResource*) {
+        EXPECT_TRUE(first.Cancel());
+        joined = guard.GetManager().RequestAsync<PreparedTestResource>("committing.png");
+    };
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    first = manager.RequestAsync<PreparedTestResource>("committing.png");
+    ASSERT_TRUE(first);
+    const auto id = first.GetRequestId();
+    manager.ProcessCompletedLoads();
+    EXPECT_EQ(joined.GetRequestId(), id);
+    EXPECT_TRUE(joined.TryGet());
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().cancelledLoadCount, 0u);
+}
+
+TEST(ResourcePreparedLoadingValidation, R14ShutdownDrainsCancelledAndReplacementJobs)
+{
+    ManagerGuard guard(2);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    loaderPtr->blockPreparation = true;
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto first = manager.RequestAsync<PreparedTestResource>("stopping.png");
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(1));
+    ASSERT_TRUE(first.Cancel());
+    auto retry = manager.RequestAsync<PreparedTestResource>("stopping.png");
+    ASSERT_TRUE(retry);
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(2));
+    manager.Shutdown();
+    EXPECT_EQ(retry.GetSnapshot().state, ResourceLoadState::Cancelled);
+    const auto drained = manager.GetDiagnosticsSnapshot();
+    EXPECT_EQ(drained.activeOperations, 0u);
+    EXPECT_EQ(drained.pendingAsyncJobs, 0u);
+    EXPECT_EQ(drained.pendingAsyncCompletions, 0u);
+    EXPECT_EQ(drained.cancelledLoadCount, 2u);
 }
 
 TEST(ResourcePreparedLoadingValidation, CancellationAndPreparedFailureDoNotPublishPartialCacheState)
