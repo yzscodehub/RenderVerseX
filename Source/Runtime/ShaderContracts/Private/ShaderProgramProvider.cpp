@@ -1,5 +1,6 @@
 /** @file ShaderProgramProvider.cpp @brief Runtime shader reflection utilities */
 
+#include "ReflectedBindingRanges.h"
 #include "ShaderContracts/ShaderProgramProvider.h"
 
 #include <algorithm>
@@ -50,16 +51,11 @@ RHIShaderInterface BuildRHIShaderInterface(
     appendVariables(reflection.outputs, shaderInterface.outputs);
 
     shaderInterface.bindings.reserve(reflection.resources.size());
-    for (const ShaderReflection::ResourceBinding& resource :
-         reflection.resources)
+    ShaderDetail::ForEachBindingRange(reflection, [&](const RHIShaderInterfaceBinding& binding)
     {
-        shaderInterface.bindings.push_back({
-            resource.set,
-            resource.binding,
-            resource.type,
-            resource.count,
-        });
-    }
+        shaderInterface.bindings.push_back(binding);
+    });
+
     shaderInterface.pushConstants.reserve(
         reflection.pushConstants.size());
     for (const ShaderReflection::PushConstantRange& range :

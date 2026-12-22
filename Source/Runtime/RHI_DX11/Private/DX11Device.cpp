@@ -1,4 +1,5 @@
 #include "DX11Device.h"
+#include "DX11BindingRemapper.h"
 #include "DX11Resources.h"
 #include "DX11Pipeline.h"
 #include "DX11CommandContext.h"
@@ -6,6 +7,8 @@
 #include "DX11SwapChain.h"
 #include "DX11Upload.h"
 #include "RHI/RHIPipelineValidation.h"
+
+#include <array>
 
 namespace RVX
 {
@@ -726,12 +729,68 @@ namespace RVX
         return MakeRef<DX11DescriptorSetLayout>(this, desc);
     }
 
+    namespace
+    {
+        // FXC flattens SRV arrays into neighboring registers within a set.
+        // The shared layout validator accepts independent binding numbers, so
+        // check physical ranges here, where the set and remapper are known.
+        bool ValidateSampledArraySlots(const RHIPipelineLayoutDesc& desc)
+        {
+            bool hasArray = false;
+            for (const auto* layout : desc.setLayouts)
+                for (const auto& entry : layout->GetEntries())
+                    hasArray |= entry.type == RHIBindingType::SampledTexture && entry.count > 1;
+            if (!hasArray)
+                return true;
+
+            // A scalar outside its partition could otherwise fall back to
+            // an absolute register number in a different set's array.
+            const auto& remapper = DX11BindingRemapper::Get();
+            std::array<bool, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> used{};
+            for (uint32 set = 0; set < desc.setLayouts.size(); ++set)
+            {
+                const auto& range = remapper.GetSlotAssignment(set);
+                for (const auto& entry : desc.setLayouts[set]->GetEntries())
+                {
+                    if (entry.type != RHIBindingType::SampledTexture &&
+                        entry.type != RHIBindingType::ShaderResourceBuffer &&
+                        entry.type != RHIBindingType::CombinedTextureSampler &&
+                        entry.type != RHIBindingType::StorageBuffer &&
+                        entry.type != RHIBindingType::DynamicStorageBuffer)
+                        continue;
+
+                    const uint64 end = uint64{entry.binding} + entry.count;
+                    if (end > range.srvSlotCount || uint64{range.srvSlotBase} + end > used.size())
+                        return false;
+                    // Storage buffers normally bind a UAV. Only an actual
+                    // SRV fallback can collide with a texture in this set.
+                    if (entry.type == RHIBindingType::StorageBuffer ||
+                        entry.type == RHIBindingType::DynamicStorageBuffer)
+                        continue;
+                    for (uint32 i = 0; i < entry.count; ++i)
+                    {
+                        const uint32 slot = remapper.GetSRVSlot(set, entry.binding + i);
+                        if (slot >= used.size() || used[slot])
+                            return false;
+                        used[slot] = true;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
     RHIPipelineLayoutRef DX11Device::CreatePipelineLayout(const RHIPipelineLayoutDesc& desc)
     {
         auto validation = ValidateRHIPipelineLayoutDesc(desc);
         if (!validation)
         {
             RVX_RHI_ERROR("DX11 pipeline layout creation failed: {}", validation.message);
+            return nullptr;
+        }
+        if (!ValidateSampledArraySlots(desc))
+        {
+            RVX_RHI_ERROR("DX11: sampled texture array overlaps an SRV or exceeds its set range");
             return nullptr;
         }
         return MakeRef<DX11PipelineLayout>(this, desc);
@@ -781,6 +840,28 @@ namespace RVX
                           validation.message,
                           validation.binding);
             return nullptr;
+        }
+        for (const auto& entry : desc.layout->GetEntries())
+        {
+            if (entry.type != RHIBindingType::SampledTexture || entry.count <= 1)
+                continue;
+            const uint64 end = uint64{entry.binding} + entry.count;
+            for (const auto& binding : desc.bindings)
+            {
+                if (!binding.buffer || binding.binding < entry.binding || binding.binding >= end)
+                    continue;
+                const auto* bufferEntry = FindRHIBindingLayoutEntry(*desc.layout, binding.binding);
+                if (bufferEntry->type == RHIBindingType::StorageBuffer ||
+                    bufferEntry->type == RHIBindingType::DynamicStorageBuffer)
+                {
+                    const auto* buffer = dynamic_cast<const DX11Buffer*>(binding.buffer);
+                    if (!buffer || !buffer->GetUAV())
+                    {
+                        RVX_RHI_ERROR("DX11: storage fallback would overwrite a sampled texture array");
+                        return nullptr;
+                    }
+                }
+            }
         }
         return MakeRef<DX11DescriptorSet>(this, desc);
     }

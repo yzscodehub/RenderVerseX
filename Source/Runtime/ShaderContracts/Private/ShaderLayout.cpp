@@ -3,6 +3,7 @@
 #include "ShaderContracts/ShaderLayout.h"
 
 #include "Core/Log.h"
+#include "ReflectedBindingRanges.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -71,8 +72,7 @@ AutoPipelineLayout BuildAutoPipelineLayout(
 
     for (const ReflectedShader& shader : shaders)
     {
-        for (const ShaderReflection::ResourceBinding& resource :
-             shader.reflection.resources)
+        ShaderDetail::ForEachBindingRange(shader.reflection, [&](const RHIShaderInterfaceBinding& resource)
         {
             const BindingKey key{
                 resource.set,
@@ -101,7 +101,7 @@ AutoPipelineLayout BuildAutoPipelineLayout(
                 }
                 entry.visibility = entry.visibility | shader.stage;
             }
-        }
+        });
 
         for (const ShaderReflection::PushConstantRange& range :
              shader.reflection.pushConstants)

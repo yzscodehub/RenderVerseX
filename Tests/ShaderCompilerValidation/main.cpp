@@ -504,6 +504,10 @@ namespace
             {
                 EXPECT_TRUE(HasDXILContainerHeader(result.bytecode));
             }
+            else if (backend == RVX::RHIBackendType::DX11)
+            {
+                EXPECT_TRUE(HasDXBCContainerHeader(result.bytecode));
+            }
             else if (backend == RVX::RHIBackendType::Vulkan)
             {
                 EXPECT_TRUE(HasSPIRVHeader(result.bytecode));
@@ -551,12 +555,33 @@ namespace
             expectSampledTexture("NormalRoughness", 3u);
             expectSampledTexture("RawReflection", 5u);
             expectSampledTexture("ReflectionConfidence", 6u);
-            const auto localProbes = findResource("LocalProbes");
-            ASSERT_NE(localProbes, result.reflection.resources.end());
-            EXPECT_EQ(localProbes->set, 0u);
-            EXPECT_EQ(localProbes->binding, 7u);
-            EXPECT_EQ(localProbes->type, RVX::RHIBindingType::SampledTexture);
-            EXPECT_EQ(localProbes->count, 8u);
+            if (backend == RVX::RHIBackendType::DX11)
+            {
+                // SM5 reflection describes each literal probe register individually.
+                for (RVX::uint32 i = 0; i < 8u; ++i)
+                {
+                    const auto element = "LocalProbes[" + std::to_string(i) + "]";
+                    expectSampledTexture(element.c_str(), 7u + i);
+                }
+            }
+            else
+            {
+                const auto localProbes = findResource("LocalProbes");
+                ASSERT_NE(localProbes, result.reflection.resources.end());
+                EXPECT_EQ(localProbes->set, 0u);
+                EXPECT_EQ(localProbes->binding, 7u);
+                EXPECT_EQ(localProbes->type, RVX::RHIBindingType::SampledTexture);
+                EXPECT_EQ(localProbes->count, 8u);
+            }
+            const auto logical = RVX::BuildRHIShaderInterface(
+                RVX::RHIShaderStage::Pixel, result.reflection);
+            const auto probes = std::find_if(logical.bindings.begin(), logical.bindings.end(),
+                [](const auto& b) { return b.set == 0 && b.binding == 7; });
+            ASSERT_NE(probes, logical.bindings.end());
+            EXPECT_EQ(probes->count, 8u);
+            EXPECT_EQ(probes->type, RVX::RHIBindingType::SampledTexture);
+            EXPECT_EQ(std::count_if(logical.bindings.begin(), logical.bindings.end(),
+                [](const auto& b) { return b.set == 0 && b.binding >= 7 && b.binding < 15; }), 1);
 
             const auto baseIndirectSpecular = findResource("BaseIndirectSpecular");
             ASSERT_NE(baseIndirectSpecular, result.reflection.resources.end());
@@ -2613,6 +2638,14 @@ TEST_F(ShaderCompilerValidationFixture,
 }
 
 TEST_F(ShaderCompilerValidationFixture,
+       GFX19SSRShadersCompileAsDXBCWithProbeFallbackABI)
+{
+    auto compiler = RVX::CreateShaderCompiler();
+    ASSERT_NE(compiler, nullptr);
+    VerifyGFX19SSRShaderMatrix(*compiler, RVX::RHIBackendType::DX11);
+}
+
+TEST_F(ShaderCompilerValidationFixture,
        GFX22WeightedBlendedOITShadersCompileAsDXBC)
 {
     auto compiler = RVX::CreateShaderCompiler();
@@ -3489,6 +3522,65 @@ TEST_F(ShaderCompilerValidationFixture,
     EXPECT_FALSE(support.reason.empty());
 }
 #endif
+
+TEST(ShaderCompilerPolicyValidation, LogicalSampledTextureRangesRequireDenseNamedElements)
+{
+    using namespace RVX;
+    ShaderReflection split;
+    split.valid = true;
+    split.resources = {
+        {"Environment[0]", 0, 7, RHIBindingType::SampledTexture, 1},
+        {"Environment[1]", 0, 8, RHIBindingType::SampledTexture, 1},
+        {"Environment[2]", 0, 9, RHIBindingType::SampledTexture, 1},
+        {"Guide", 0, 10, RHIBindingType::SampledTexture, 1},
+    };
+    const auto project = [](const ShaderReflection& source) {
+        return BuildRHIShaderInterface(RHIShaderStage::Pixel, source);
+    };
+    ShaderReflection whole;
+    whole.valid = true;
+    whole.resources = {{"Environment", 0, 7, RHIBindingType::SampledTexture, 3}, split.resources.back()};
+    EXPECT_EQ(project(split).hash, project(whole).hash);
+    const auto automatic = BuildAutoPipelineLayout({{split, RHIShaderStage::Pixel}});
+    ASSERT_EQ(automatic.setLayouts.size(), 1u);
+    const auto& entries = automatic.setLayouts[0].entries;
+    ASSERT_EQ(entries.size(), 2u);
+    EXPECT_EQ(std::count_if(entries.begin(), entries.end(), [](const auto& entry)
+    {
+        return entry.binding == 7u && entry.count == 3u;
+    }), 1);
+    EXPECT_EQ(std::count_if(entries.begin(), entries.end(), [](const auto& entry)
+    {
+        return entry.binding == 10u && entry.count == 1u;
+    }), 1);
+    EXPECT_EQ(split.resources.size(), 4u);
+    EXPECT_EQ(split.resources.front().name, "Environment[0]");
+
+    // Avoid inferring an array from adjacent slots, mixed families or a
+    // partial prefix of a sparse or duplicate declaration.
+    for (const auto& invalid : std::array<ShaderReflection::ResourceBinding, 6>{
+        {{"Environment[1]", 0, 9, RHIBindingType::SampledTexture, 1},
+         {"Environment[3]", 0, 9, RHIBindingType::SampledTexture, 1},
+         {"Environment[2]", 1, 9, RHIBindingType::SampledTexture, 1},
+         {"Environment[2]", 0, 11, RHIBindingType::SampledTexture, 1},
+         {"Environment[2]", 0, 9, RHIBindingType::ShaderResourceBuffer, 1},
+         {"Environment[2]", 0, 9, RHIBindingType::SampledTexture, 2}}})
+    {
+        auto copy = split;
+        copy.resources[2] = invalid;
+        EXPECT_EQ(project(copy).bindings.size(), 4u);
+    }
+    auto sparse = split;
+    std::swap(sparse.resources[2], sparse.resources[3]);
+    EXPECT_EQ(project(sparse).bindings.size(), 4u);
+    auto separate = split;
+    for (auto& resource : separate.resources)
+        resource.name = "Texture" + std::to_string(resource.binding);
+    EXPECT_EQ(project(separate).bindings.size(), 4u);
+    auto original = split;
+    original.resources[0].count = 4;
+    EXPECT_EQ(project(original).bindings.size(), 4u);
+}
 
 TEST(ShaderCompilerPolicyValidation, DebugInformationDoesNotChangeOptimizationMode)
 {

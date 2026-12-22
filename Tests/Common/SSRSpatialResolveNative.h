@@ -19,9 +19,10 @@ namespace RVX::Test
     // Executes the production receiver-space filter, not a copied CPU shader.
     // Exact constant/mirror/edge identities and checkerboard attenuation do
     // not rely on duplicating the implementation's Gaussian coefficients.
-    inline void ValidateSSRSpatialResolveNative(
-        IRHIDevice& device, const std::filesystem::path& shaderDirectory)
+    inline void ValidateSSRSpatialResolveVariant(
+        IRHIDevice& device, const std::filesystem::path& shaderDirectory, bool skipEmpty)
     {
+        SCOPED_TRACE(skipEmpty);
         const auto path = shaderDirectory / "Reflection/HiZScreenSpaceReflection.hlsl";
         std::ifstream file(path);
         ASSERT_TRUE(file.is_open());
@@ -31,7 +32,26 @@ RWStructuredBuffer<float4> ProbeOutput : register(u20, space0);
 [numthreads(1, 1, 1)]
 void CSFilterProbe(uint3 id : SV_DispatchThreadID)
 {
-    const uint2 pixel = uint2(RenderSize.xy) / 2u + 1u;
+    // Check the actual gather decision against individual mip-zero loads.
+    // The CPU also knows where the only nonzero sample was uploaded.
+    const bool footprintCase = TraceControl.x != 0u;
+    if (footprintCase)
+    {
+        const int2 size = int2(SourceSize.xy);
+        const int radius = int(id.z) + 1;
+        const int2 lo = max(int2(0, 0), int2(id.xy) - radius);
+        const int2 hi = min(size - 1, int2(id.xy) + radius);
+        uint bits = 0u;
+        [loop] for (int y = lo.y; y <= hi.y; ++y)
+        [loop] for (int x = lo.x; x <= hi.x; ++x)
+            bits |= asuint(ReflectionConfidence.Load(int3(x, y, 0)));
+        const uint index = id.x + uint(size.x) * (id.y + uint(size.y) * id.z);
+        ProbeOutput[4 + index] = float4(
+            RVX_SSRFootprintIsEmpty(lo, hi) ? 1.0 : 0.0, bits == 0u ? 1.0 : 0.0,
+            ReflectionConfidence.Load(int3(id.xy, 0)), float(index + 1u));
+        if (index != 0u) return;
+    }
+    const uint2 pixel = uint2(RenderSize.xy) / 2u + (footprintCase ? 0u : 1u);
     const float2 uv = (float2(pixel) + 0.5) / RenderSize.xy;
     float3 radiance;
     float confidence;
@@ -64,6 +84,8 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
         options.sourcePath = sourcePath.c_str();
         options.targetProfile = "cs_6_0";
         options.targetBackend = device.GetBackendType();
+        if (skipEmpty)
+            options.defines.push_back({"RVX_SSR_EMPTY_FOOTPRINT", "1"});
         const auto compiled = compiler->Compile(options);
         ASSERT_TRUE(compiled.success) << compiled.errorMessage;
         RHIShaderDesc sd;
@@ -89,9 +111,22 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
         ASSERT_TRUE(pipeline);
         auto sampler = device.CreateSampler(RHISamplerDesc::LinearClamp());
         ASSERT_TRUE(sampler);
-        constexpr uint32 full = 16, pitch = 256;
+        struct FootprintCase
+        {
+            uint32 width, height; // Full resolution. The half-resolution trace rounds up.
+            int32 hitX, hitY;
+            bool nan = false;
+        };
+        constexpr FootprintCase footprints[] = {
+            {17, 13, -1, -1}, {17, 13, 4, 3}, {17, 13, 2, 5},
+            {17, 13, 0, 0}, {17, 13, 8, 0}, {17, 13, 0, 6}, {17, 13, 8, 6},
+            {1, 17, 0, 4}, {17, 1, 4, 0}, {1, 1, -1, -1}, {1, 1, 0, 0},
+            {17, 13, 4, 3, true},
+        };
+        constexpr uint32 pitch = 512; // Align the longest row of 17 RGBA32F texels.
+        constexpr uint32 filterCases = 10;
         for (bool half : {false, true})
-        for (uint32 test = 0; test < 10; ++test)
+        for (uint32 test = 0; test < filterCases + (half && skipEmpty ? std::size(footprints) : 0); ++test)
         {
             SCOPED_TRACE(half);
             SCOPED_TRACE(test);
@@ -99,8 +134,14 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
             // 3 no hits; 4 lobe edge; 5 normal edge; 6 depth edge;
             // 7 roughness edge; 8 receiver excluded by the trace cutoff;
             // 9 valid hits but the screen-space source was not requested.
-            const uint32 trace = half ? full / 2 : full;
+            const auto* footprint = test < filterCases ? nullptr : &footprints[test - filterCases];
+            const uint32 width = footprint ? footprint->width : 16;
+            const uint32 height = footprint ? footprint->height : 16;
+            const uint32 traceWidth = half ? (width + 1) / 2 : width;
+            const uint32 traceHeight = half ? (height + 1) / 2 : height;
             const uint32 traceCenter = half ? 4 : 9;
+            const uint32 extra = footprint ? 3 * traceWidth * traceHeight : 0;
+            const uint32 outputBytes = 16 * (4 + extra);
             auto commands = device.CreateCommandContext(RHICommandQueueType::Graphics);
             ASSERT_TRUE(commands); commands->Begin();
             std::array<RHITextureRef, 3> textures;
@@ -108,22 +149,43 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
             std::array<RHIBufferRef, 3> uploads;
             for (uint32 i = 0; i < 3; ++i)
             {
-                const uint32 extent = i == 0 ? full : trace;
+                const uint32 w = i == 0 ? width : traceWidth;
+                const uint32 h = i == 0 ? height : traceHeight;
                 const uint32 channels = i == 2 ? 1 : 4;
-                const auto format = i == 2 ? RHIFormat::R32_FLOAT : RHIFormat::RGBA32_FLOAT;
-                textures[i] = device.CreateTexture(RHITextureDesc::Texture2D(extent, extent,
+                const auto format = i != 2 ? RHIFormat::RGBA32_FLOAT :
+                    (footprint && !footprint->nan ? RHIFormat::R8_UNORM : RHIFormat::R32_FLOAT);
+                textures[i] = device.CreateTexture(RHITextureDesc::Texture2D(w, h,
                     format, RHITextureUsage::ShaderResource | RHITextureUsage::CopyDst));
                 ASSERT_TRUE(textures[i]);
                 RHITextureViewDesc vd; vd.type = RHITextureViewType::ShaderResource; vd.format = format;
                 views[i] = device.CreateTextureView(textures[i].Get(), vd); ASSERT_TRUE(views[i]);
-                RHIBufferDesc ud; ud.size = pitch * extent; ud.usage = RHIBufferUsage::CopySrc;
+                RHIBufferDesc ud; ud.size = pitch * h; ud.usage = RHIBufferUsage::CopySrc;
                 ud.memoryType = RHIMemoryType::Upload;
                 uploads[i] = device.CreateBuffer(ud); ASSERT_TRUE(uploads[i]);
                 auto* bytes = static_cast<uint8*>(uploads[i]->Map()); ASSERT_TRUE(bytes);
                 std::memset(bytes, 0, static_cast<size_t>(ud.size));
-                for (uint32 y = 0; y < extent; ++y)
-                for (uint32 x = 0; x < extent; ++x)
+                for (uint32 y = 0; y < h; ++y)
+                for (uint32 x = 0; x < w; ++x)
                 {
+                    if (footprint)
+                    {
+                        auto* row = bytes + y * pitch;
+                        if (i < 2)
+                        {
+                            constexpr float32 guide[] = {0.5f, 0.5f, 0.2f, 1.0f};
+                            constexpr float32 raw[] = {2.0f, 3.0f, 4.0f, 2.0f};
+                            std::memcpy(row + x * sizeof(guide), i == 0 ? guide : raw, sizeof(guide));
+                        }
+                        else if (int32(x) == footprint->hitX && int32(y) == footprint->hitY)
+                        {
+                            constexpr uint32 nan = 0x7fc00000u;
+                            if (footprint->nan)
+                                std::memcpy(row + x * sizeof(nan), &nan, sizeof(nan));
+                            else
+                                row[x] = 1; // Smallest positive R8_UNORM, against zeros.
+                        }
+                        continue;
+                    }
                     auto* p = reinterpret_cast<float32*>(bytes + y * pitch) + x * channels;
                     const bool center = x == (i == 0 ? 9u : traceCenter) &&
                                         y == (i == 0 ? 9u : traceCenter);
@@ -146,18 +208,21 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
                     }
                     else p[0] = test == 3 ? 0.0f : 1.0f;
                 }
-                uploads[i]->Unmap();
+                ASSERT_TRUE(uploads[i]->CommitMappedWrite());
                 RHIBufferTextureCopyDesc copy;
-                copy.bufferRowPitch = pitch; copy.textureRegion = {0, 0, extent, extent};
+                copy.bufferRowPitch = pitch; copy.textureRegion = {0, 0, w, h};
                 commands->TextureBarrier(textures[i].Get(), RHIResourceState::Undefined, RHIResourceState::CopyDest);
                 commands->CopyBufferToTexture(uploads[i].Get(), textures[i].Get(), copy);
                 commands->TextureBarrier(textures[i].Get(), RHIResourceState::CopyDest, RHIResourceState::ShaderResource);
             }
             std::array<float32, 1024> constants{};
-            constants[0] = constants[1] = full; constants[2] = constants[3] = 1.0f / full;
-            constants[4] = constants[5] = float32(trace); constants[6] = constants[7] = 1.0f / trace;
+            constants[0] = float32(width); constants[1] = float32(height);
+            constants[2] = 1.0f / width; constants[3] = 1.0f / height;
+            constants[4] = float32(traceWidth); constants[5] = float32(traceHeight);
+            constants[6] = 1.0f / traceWidth; constants[7] = 1.0f / traceHeight;
+            constants[12] = std::bit_cast<float32>(footprint ? 1u : 0u); // Probe selection only.
             constants[8] = 100; constants[9] = 0.1f; constants[10] = 0.65f; constants[11] = 0.08f;
-            // Match SSR.cpp's TraceControl.w. The last case deliberately
+            // Match SSR.cpp's TraceControl.w. Case nine deliberately
             // leaves the request bit clear while keeping valid guide data.
             constexpr uint32 normalSource = 1u << 1u;
             constexpr uint32 screenSpaceRequested = 1u << 10u;
@@ -168,11 +233,11 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
             RHIBufferDesc cbDesc; cbDesc.size = sizeof(constants); cbDesc.usage = RHIBufferUsage::Constant;
             cbDesc.memoryType = RHIMemoryType::Upload;
             auto cb = device.CreateBuffer(cbDesc); ASSERT_TRUE(cb);
-            void* ptr = cb->Map(); ASSERT_TRUE(ptr); std::memcpy(ptr, constants.data(), sizeof(constants)); cb->Unmap();
-            RHIBufferDesc outputDesc; outputDesc.size = 64; outputDesc.stride = 16;
+            void* ptr = cb->Map(); ASSERT_TRUE(ptr); std::memcpy(ptr, constants.data(), sizeof(constants)); ASSERT_TRUE(cb->CommitMappedWrite());
+            RHIBufferDesc outputDesc; outputDesc.size = outputBytes; outputDesc.stride = 16;
             outputDesc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess | RHIBufferUsage::CopySrc;
             auto output = device.CreateBuffer(outputDesc); ASSERT_TRUE(output);
-            RHIBufferDesc readDesc; readDesc.size = 64; readDesc.usage = RHIBufferUsage::CopyDst;
+            RHIBufferDesc readDesc; readDesc.size = outputBytes; readDesc.usage = RHIBufferUsage::CopyDst;
             readDesc.memoryType = RHIMemoryType::Readback;
             auto readback = device.CreateBuffer(readDesc); ASSERT_TRUE(readback);
             RHIDescriptorSetDesc ds;
@@ -183,21 +248,55 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
             auto descriptors = device.CreateDescriptorSet(ds); ASSERT_TRUE(descriptors);
             commands->BufferBarrier(output.Get(), RHIResourceState::Common, RHIResourceState::UnorderedAccess);
             commands->SetPipeline(pipeline.Get()); commands->SetDescriptorSet(0, descriptors.Get());
-            commands->Dispatch(1, 1, 1);
+            commands->Dispatch(footprint ? traceWidth : 1u, footprint ? traceHeight : 1u, footprint ? 3u : 1u);
             commands->BufferBarrier(output.Get(), RHIResourceState::UnorderedAccess, RHIResourceState::CopySource);
-            commands->CopyBuffer(output.Get(), readback.Get(), 0, 0, 64); commands->End();
+            commands->CopyBuffer(output.Get(), readback.Get(), 0, 0, outputBytes); commands->End();
             auto fence = device.CreateFence(0); ASSERT_TRUE(fence);
             const auto submitted = device.SubmitCommandContext(commands.Get(), fence.Get());
             ASSERT_NE(submitted, 0u); device.WaitForFence(fence.Get(), submitted);
             ASSERT_GE(fence->GetCompletedValue(), submitted);
-            std::array<float32, 16> result{};
-            ptr = readback->Map(); ASSERT_TRUE(ptr); std::memcpy(result.data(), ptr, sizeof(result)); readback->Unmap();
+            std::vector<float32> result(outputBytes / sizeof(float32));
+            ptr = readback->Map(); ASSERT_TRUE(ptr); std::memcpy(result.data(), ptr, outputBytes); readback->Unmap();
             EXPECT_FLOAT_EQ(result[4], 42); EXPECT_FLOAT_EQ(result[7], 45);
             EXPECT_GT(result[8], 0.9f); EXPECT_LE(result[8], 1.0f);
             EXPECT_FLOAT_EQ(result[8], result[9]);
             for (uint32 c = 10; c < 15; ++c) EXPECT_FLOAT_EQ(result[c], 0);
             EXPECT_FLOAT_EQ(result[15], 42);
             for (uint32 c = 0; c < 4; ++c) EXPECT_TRUE(std::isfinite(result[c]));
+            if (footprint)
+            {
+                for (uint32 i = 0; i < extra; ++i)
+                {
+                    const int32 x = int32(i % traceWidth);
+                    const int32 y = int32((i / traceWidth) % traceHeight);
+                    const int32 radius = 1 + int32(i / (traceWidth * traceHeight));
+                    const bool empty = footprint->hitX < 0 ||
+                        std::abs(x - footprint->hitX) > radius || std::abs(y - footprint->hitY) > radius;
+                    const auto* row = result.data() + 16 + i * 4;
+                    ASSERT_FLOAT_EQ(row[3], float32(i + 1));
+                    ASSERT_FLOAT_EQ(row[1], empty ? 1.0f : 0.0f) << "Load oracle at " << i;
+                    EXPECT_FLOAT_EQ(row[0], row[1]) << "Gather at " << x << "," << y << " radius " << radius;
+                    if (x != footprint->hitX || y != footprint->hitY)
+                        EXPECT_FLOAT_EQ(row[2], 0.0f);
+                    else if (footprint->nan)
+                        EXPECT_TRUE(std::isnan(row[2]));
+                    else
+                        EXPECT_NEAR(row[2], 1.0f / 255.0f, 1.0e-8f);
+                }
+                if (footprint->hitX < 0)
+                    for (uint32 c = 0; c < 4; ++c) EXPECT_FLOAT_EQ(result[c], 0.0f);
+                if (!footprint->nan && traceWidth == 9 && traceHeight == 7 &&
+                    footprint->hitX == 4 && footprint->hitY == 3)
+                {
+                    // At roughness 0.2, sigma clamps to 0.5. All eight
+                    // neighbors miss, but still contribute to the denominator.
+                    const float32 axis = 1.0f + 2.0f * std::exp(-2.0f);
+                    for (uint32 c = 0; c < 3; ++c)
+                        EXPECT_NEAR(result[c], float32(c + 2), 1.0e-5f);
+                    EXPECT_NEAR(result[3], (1.0f / 255.0f) / (axis * axis), 1.0e-6f);
+                }
+                continue;
+            }
             if (test == 3 || test == 8 || test == 9)
             {
                 for (uint32 c = 0; c < 4; ++c) EXPECT_FLOAT_EQ(result[c], 0);
@@ -213,5 +312,12 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
                 for (uint32 c = 0; c < 3; ++c) EXPECT_NEAR(result[c], 1.0f, 1.0e-5f);
             EXPECT_NEAR(result[3], 1.0f, 1.0e-5f);
         }
+    }
+
+    inline void ValidateSSRSpatialResolveNative(
+        IRHIDevice& device, const std::filesystem::path& shaderDirectory)
+    {
+        ASSERT_NO_FATAL_FAILURE(ValidateSSRSpatialResolveVariant(device, shaderDirectory, false));
+        ASSERT_NO_FATAL_FAILURE(ValidateSSRSpatialResolveVariant(device, shaderDirectory, true));
     }
 } // namespace RVX::Test

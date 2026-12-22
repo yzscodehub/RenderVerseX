@@ -11,6 +11,10 @@
 
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
 
 using namespace RVX;
@@ -165,6 +169,338 @@ VSOutput main(VSInput input)
 
     auto shader = device->CreateShader(shaderDesc);
     ASSERT_NE(nullptr, shader.Get());
+}
+
+TEST(DX11Validation, SSRResolveShaderIsRuntimeCompatible)
+{
+    RHIDeviceDesc desc;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX11, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX11);
+    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+    const auto path = root / "Source" / "Runtime" / "Render" / "Shaders" /
+        "Reflection" / "HiZScreenSpaceReflection.hlsl";
+    std::ifstream file(path);
+    ASSERT_TRUE(file.is_open()) << path.string();
+    const std::string source{std::istreambuf_iterator<char>(file), {}};
+    const std::string sourcePath = path.string();
+
+    auto compiler = CreateShaderCompiler();
+    ASSERT_TRUE(compiler);
+    ShaderCompileOptions options;
+    options.stage = RHIShaderStage::Pixel;
+    options.entryPoint = "PSResolve";
+    options.sourceCode = source.c_str();
+    options.sourcePath = sourcePath.c_str();
+    options.targetBackend = RHIBackendType::DX11;
+    options.enableOptimization = true;
+    const auto compiled = compiler->Compile(options);
+    ASSERT_TRUE(compiled.success) << compiled.errorMessage;
+    ASSERT_FALSE(compiled.bytecode.empty());
+
+    const auto shaderInterface = BuildRHIShaderInterface(options.stage, compiled.reflection);
+    ASSERT_TRUE(shaderInterface.available);
+    RHIShaderDesc shader;
+    shader.shaderInterface = &shaderInterface;
+    shader.stage = RHIShaderStage::Pixel;
+    shader.bytecode = compiled.bytecode.data();
+    shader.bytecodeSize = compiled.bytecode.size();
+    shader.entryPoint = options.entryPoint;
+    shader.debugName = "DX11SSRResolve";
+    auto result = device->CreateShader(shader);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->HasInterface());
+}
+
+TEST(DX11Validation, ReflectedTextureArrayAtT7DrawsEveryDescriptorElement)
+{
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX11, {});
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX11);
+    auto compiler = CreateShaderCompiler();
+    ASSERT_TRUE(compiler);
+
+    // Match the SM5 LocalProbes register range and constant-index switch.
+    // Load from 1x1 textures to isolate SRV selection from sampler remapping.
+    constexpr const char* source = R"(
+Texture2D<float4> LocalProbes[8] : register(t7, space0);
+float4 VSMain(uint id : SV_VertexID) : SV_Position
+{
+    return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0);
+}
+float4 PSMain(float4 position : SV_Position) : SV_Target0
+{
+    switch ((uint)position.x)
+    {
+        case 0: return LocalProbes[0].Load(int3(0, 0, 0));
+        case 1: return LocalProbes[1].Load(int3(0, 0, 0));
+        case 2: return LocalProbes[2].Load(int3(0, 0, 0));
+        case 3: return LocalProbes[3].Load(int3(0, 0, 0));
+        case 4: return LocalProbes[4].Load(int3(0, 0, 0));
+        case 5: return LocalProbes[5].Load(int3(0, 0, 0));
+        case 6: return LocalProbes[6].Load(int3(0, 0, 0));
+        case 7: return LocalProbes[7].Load(int3(0, 0, 0));
+        default: return 0;
+    }
+}
+)";
+    const auto makeShader = [&](RHIShaderStage stage, const char* entry, RHIShaderRef& shader)
+    {
+        ShaderCompileOptions options;
+        options.sourcePath = "DX11TextureArrayProbe.hlsl";
+        options.sourceCode = source;
+        options.entryPoint = entry;
+        options.stage = stage;
+        options.targetBackend = RHIBackendType::DX11;
+        options.enableOptimization = true;
+        const auto compiled = compiler->Compile(options);
+        ASSERT_TRUE(compiled.success) << entry << ": " << compiled.errorMessage;
+        ASSERT_FALSE(compiled.bytecode.empty());
+        const auto shaderInterface = BuildRHIShaderInterface(stage, compiled.reflection);
+        ASSERT_TRUE(shaderInterface.available) << entry;
+        if (stage == RHIShaderStage::Pixel)
+        {
+            EXPECT_EQ(shaderInterface.bindings.size(), 1u);
+            ASSERT_FALSE(shaderInterface.bindings.empty());
+            const auto& array = shaderInterface.bindings.front();
+            EXPECT_EQ(array.set, 0u);
+            EXPECT_EQ(array.binding, 7u);
+            EXPECT_EQ(array.type, RHIBindingType::SampledTexture);
+            EXPECT_EQ(array.count, 8u);
+        }
+        RHIShaderDesc desc;
+        desc.stage = stage;
+        desc.entryPoint = entry;
+        desc.bytecode = compiled.bytecode.data();
+        desc.bytecodeSize = compiled.bytecode.size();
+        desc.shaderInterface = &shaderInterface;
+        shader = device->CreateShader(desc);
+        ASSERT_TRUE(shader) << entry;
+        ASSERT_TRUE(shader->HasInterface());
+    };
+    RHIShaderRef vertex, pixel;
+    ASSERT_NO_FATAL_FAILURE(makeShader(RHIShaderStage::Vertex, "VSMain", vertex));
+    ASSERT_NO_FATAL_FAILURE(makeShader(RHIShaderStage::Pixel, "PSMain", pixel));
+
+    constexpr uint32 count = 8;
+    constexpr auto format = RHIFormat::RGBA8_UNORM;
+    RHIDescriptorSetLayoutDesc layoutDesc;
+    layoutDesc.AddBinding(7, RHIBindingType::SampledTexture, RHIShaderStage::Pixel, count);
+    auto layout = device->CreateDescriptorSetLayout(layoutDesc);
+    ASSERT_TRUE(layout);
+    RHIPipelineLayoutDesc pipelineLayoutDesc;
+    pipelineLayoutDesc.setLayouts = {layout.Get()};
+    auto pipelineLayout = device->CreatePipelineLayout(pipelineLayoutDesc);
+    ASSERT_TRUE(pipelineLayout);
+    RHIGraphicsPipelineDesc pipelineDesc;
+    pipelineDesc.vertexShader = vertex.Get();
+    pipelineDesc.pixelShader = pixel.Get();
+    pipelineDesc.pipelineLayout = pipelineLayout.Get();
+    pipelineDesc.rasterizerState = RHIRasterizerState::NoCull();
+    pipelineDesc.depthStencilState = RHIDepthStencilState::Disabled();
+    pipelineDesc.numRenderTargets = 1;
+    pipelineDesc.renderTargetFormats[0] = format;
+    pipelineDesc.depthStencilFormat = RHIFormat::Unknown;
+    pipelineDesc.primitiveTopology = RHIPrimitiveTopology::TriangleList;
+    auto pipeline = device->CreateGraphicsPipeline(pipelineDesc);
+    ASSERT_TRUE(pipeline);
+
+    RHITextureViewDesc rtv;
+    rtv.format = format;
+    rtv.type = RHITextureViewType::RenderTarget;
+    RHITextureViewDesc srv;
+    srv.format = format;
+    srv.type = RHITextureViewType::ShaderResource;
+    std::array<RHITextureRef, count> inputs;
+    std::array<RHITextureViewRef, count> targets, views;
+    RHIDescriptorSetDesc setDesc;
+    setDesc.SetLayout(layout.Get());
+    // Out-of-order writes must select arrayElement, not insertion order.
+    for (uint32 i : {6u, 1u, 4u, 0u, 3u, 7u, 2u, 5u})
+    {
+        inputs[i] = device->CreateTexture(RHITextureDesc::Texture2D(
+            1, 1, format, RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource));
+        ASSERT_TRUE(inputs[i]);
+        targets[i] = device->CreateTextureView(inputs[i].Get(), rtv);
+        views[i] = device->CreateTextureView(inputs[i].Get(), srv);
+        ASSERT_TRUE(targets[i]);
+        ASSERT_TRUE(views[i]);
+        setDesc.BindTexture(7, views[i].Get(), i);
+    }
+    auto set = device->CreateDescriptorSet(setDesc);
+    ASSERT_TRUE(set);
+    auto output = device->CreateTexture(RHITextureDesc::Texture2D(
+        count, 1, format, RHITextureUsage::RenderTarget | RHITextureUsage::CopySrc));
+    ASSERT_TRUE(output);
+    auto outputView = device->CreateTextureView(output.Get(), rtv);
+    ASSERT_TRUE(outputView);
+
+    // DX11 CopyTextureToBuffer writes its destination through a CPU map.
+    // Use read/write staging for that step, then copy into a read-only buffer.
+    RHIBufferDesc buffer;
+    buffer.size = count * 4;
+    buffer.usage = RHIBufferUsage::CopyDst | RHIBufferUsage::CopySrc;
+    buffer.memoryType = RHIMemoryType::Upload;
+    auto staging = device->CreateBuffer(buffer);
+    ASSERT_TRUE(staging);
+    buffer.usage = RHIBufferUsage::CopyDst;
+    buffer.memoryType = RHIMemoryType::Readback;
+    auto readback = device->CreateBuffer(buffer);
+    ASSERT_TRUE(readback);
+    auto context = device->CreateCommandContext(RHICommandQueueType::Graphics);
+    auto fence = device->CreateFence(0);
+    ASSERT_TRUE(context);
+    ASSERT_TRUE(fence);
+    context->Begin();
+    for (uint32 i = 0; i < count; ++i)
+    {
+        context->TextureBarrier({inputs[i].Get(), RHIResourceState::Undefined,
+                                 RHIResourceState::RenderTarget});
+        RHIRenderPassDesc clear;
+        clear.AddColorAttachment(targets[i].Get(), RHILoadOp::Clear, RHIStoreOp::Store,
+                                 {(16.0f + 32.0f * i) / 255.0f, 0.0f, 1.0f, 1.0f});
+        context->BeginRenderPass(clear);
+        context->EndRenderPass();
+        context->TextureBarrier({inputs[i].Get(), RHIResourceState::RenderTarget,
+                                 RHIResourceState::ShaderResource});
+    }
+    context->TextureBarrier({output.Get(), RHIResourceState::Undefined, RHIResourceState::RenderTarget});
+    RHIRenderPassDesc draw;
+    draw.AddColorAttachment(outputView.Get(), RHILoadOp::Clear, RHIStoreOp::Store,
+                            {0.0f, 1.0f, 0.0f, 1.0f});
+    context->BeginRenderPass(draw);
+    context->SetViewport({0.0f, 0.0f, 8.0f, 1.0f, 0.0f, 1.0f});
+    context->SetScissor({0, 0, count, 1});
+    context->SetPipeline(pipeline.Get());
+    context->SetDescriptorSet(0, set.Get());
+    context->Draw(3);
+    context->EndRenderPass();
+    context->TextureBarrier({output.Get(), RHIResourceState::RenderTarget, RHIResourceState::CopySource});
+    context->BufferBarrier({staging.Get(), RHIResourceState::Common, RHIResourceState::CopyDest});
+    RHIBufferTextureCopyDesc copy;
+    copy.bufferRowPitch = count * 4;
+    copy.textureRegion = {0, 0, count, 1};
+    context->CopyTextureToBuffer(output.Get(), staging.Get(), copy);
+    context->BufferBarrier({staging.Get(), RHIResourceState::CopyDest, RHIResourceState::CopySource});
+    context->BufferBarrier({readback.Get(), RHIResourceState::Common, RHIResourceState::CopyDest});
+    context->CopyBuffer(staging.Get(), readback.Get(), 0, 0, buffer.size);
+    context->BufferBarrier({readback.Get(), RHIResourceState::CopyDest, RHIResourceState::Common});
+    context->End();
+    const uint64 submitted = device->SubmitCommandContext(context.Get(), fence.Get());
+    ASSERT_NE(submitted, 0u);
+    device->WaitForFence(fence.Get(), submitted);
+    ASSERT_GE(fence->GetCompletedValue(), submitted);
+    const auto* bytes = static_cast<const uint8*>(readback->Map());
+    ASSERT_NE(bytes, nullptr);
+    for (uint32 i = 0; i < count; ++i)
+    {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(bytes[4 * i], 16u + 32u * i);
+        EXPECT_EQ(bytes[4 * i + 1], 0u);
+        EXPECT_EQ(bytes[4 * i + 2], 255u);
+        EXPECT_EQ(bytes[4 * i + 3], 255u);
+    }
+    readback->Unmap();
+}
+
+TEST(DX11Validation, SampledTextureArrayRejectsSlotOverlapAndOverflow)
+{
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX11, {});
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX11);
+    const auto accepts = [&](const RHIDescriptorSetLayoutDesc& desc) {
+        auto set = device->CreateDescriptorSetLayout(desc);
+        if (!set) return false;
+        RHIPipelineLayoutDesc layout;
+        layout.setLayouts.push_back(set.Get());
+        return device->CreatePipelineLayout(layout).Get() != nullptr;
+    };
+
+    RHIDescriptorSetLayoutDesc probes;
+    probes.AddBinding(7, RHIBindingType::SampledTexture, RHIShaderStage::Pixel, 8);
+    auto adjacent = probes;
+    adjacent.AddBinding(15, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);
+    adjacent.AddBinding(16, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Pixel);
+    adjacent.AddBinding(19, RHIBindingType::Sampler, RHIShaderStage::Pixel);
+    EXPECT_TRUE(accepts(adjacent));
+    auto overlap = probes;
+    overlap.AddBinding(14, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Pixel);
+    EXPECT_FALSE(accepts(overlap));
+    auto crossing = probes;
+    crossing.AddBinding(5, RHIBindingType::SampledTexture, RHIShaderStage::Pixel, 3);
+    EXPECT_FALSE(accepts(crossing));
+
+    RHIDescriptorSetLayoutDesc edge;
+    edge.AddBinding(30, RHIBindingType::SampledTexture, RHIShaderStage::Pixel, 2);
+    EXPECT_TRUE(accepts(edge));
+    edge.entries.front().binding = 31;
+    EXPECT_FALSE(accepts(edge));
+    edge.entries.front().binding = UINT32_MAX;
+    EXPECT_FALSE(accepts(edge));
+
+    // Set 1's logical t7[8] occupies physical t39..46. No out-of-range
+    // scalar in a later set may fall back to a physical slot in that range.
+    RHIDescriptorSetLayoutDesc frame;
+    frame.AddBinding(1, RHIBindingType::UniformBuffer);
+    auto frameSet = device->CreateDescriptorSetLayout(frame);
+    auto probeSet = device->CreateDescriptorSetLayout(probes);
+    ASSERT_TRUE(frameSet && probeSet);
+    for (const auto type : {RHIBindingType::SampledTexture, RHIBindingType::ShaderResourceBuffer})
+    {
+        RHIDescriptorSetLayoutDesc material;
+        material.AddBinding(40, type, RHIShaderStage::Pixel);
+        auto unsafe = device->CreateDescriptorSetLayout(material);
+        if (unsafe)
+        {
+            RHIPipelineLayoutDesc alias;
+            alias.setLayouts = {frameSet.Get(), probeSet.Get(), unsafe.Get()};
+            EXPECT_FALSE(device->CreatePipelineLayout(alias));
+        }
+        material.entries.front().binding = 7;
+        auto legal = device->CreateDescriptorSetLayout(material);
+        ASSERT_TRUE(legal);
+        RHIPipelineLayoutDesc separated;
+        separated.setLayouts = {frameSet.Get(), probeSet.Get(), legal.Get()};
+        EXPECT_TRUE(device->CreatePipelineLayout(separated));
+    }
+}
+
+TEST(DX11Validation, StorageUavMayShareAnIndexButSrvFallbackCannotAliasTextureArray)
+{
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX11, {});
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX11);
+    RHIDescriptorSetLayoutDesc entries;
+    entries.AddBinding(0, RHIBindingType::SampledTexture, RHIShaderStage::Compute, 2);
+    entries.AddBinding(1, RHIBindingType::StorageBuffer, RHIShaderStage::Compute);
+    auto layout = device->CreateDescriptorSetLayout(entries);
+    ASSERT_TRUE(layout);
+    RHIPipelineLayoutDesc pipeline;
+    pipeline.setLayouts.push_back(layout.Get());
+    EXPECT_TRUE(device->CreatePipelineLayout(pipeline));
+
+    const auto format = RHIFormat::RGBA8_UNORM;
+    auto texture = device->CreateTexture(RHITextureDesc::Texture2D(
+        1, 1, format, RHITextureUsage::ShaderResource));
+    ASSERT_TRUE(texture);
+    RHITextureViewDesc viewDesc;
+    viewDesc.type = RHITextureViewType::ShaderResource;
+    viewDesc.format = format;
+    auto view = device->CreateTextureView(texture.Get(), viewDesc);
+    ASSERT_TRUE(view);
+    RHIBufferDesc desc;
+    desc.size = 64;
+    desc.stride = 16;
+    desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+    auto readOnly = device->CreateBuffer(desc);
+    ASSERT_TRUE(readOnly);
+    desc.usage = desc.usage | RHIBufferUsage::UnorderedAccess;
+    auto writable = device->CreateBuffer(desc);
+    ASSERT_TRUE(writable);
+    RHIDescriptorSetDesc set;
+    set.SetLayout(layout.Get())
+        .BindTexture(0, view.Get(), 0)
+        .BindTexture(0, view.Get(), 1)
+        .BindBuffer(1, writable.Get());
+    EXPECT_TRUE(device->CreateDescriptorSet(set));
+    set.bindings.back().buffer = readOnly.Get();
+    EXPECT_FALSE(device->CreateDescriptorSet(set));
 }
 
 TEST(DX11Validation, SamplerABIRemapperIsLosslessAndFailClosed)

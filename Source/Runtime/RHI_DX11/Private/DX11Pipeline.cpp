@@ -341,14 +341,36 @@ namespace RVX
                     {
                         auto* dx11View = static_cast<DX11TextureView*>(binding.textureView);
                         ID3D11ShaderResourceView* srv = dx11View->GetSRV();
-                        UINT slot = remapper.GetSRVSlot(setIndex, binding.binding);
-                        if (slot == UINT32_MAX) slot = binding.binding;
+                        // Array ranges were checked against the physical SRV
+                        // partition when the pipeline layout was created.
+                        const uint32 logical = binding.binding + binding.arrayElement;
+                        UINT slot = remapper.GetSRVSlot(setIndex, logical);
+                        const auto visible = entry->count > 1 ? stages & entry->visibility : stages;
+                        if (entry->count > 1)
+                        {
+                            if (logical < binding.binding ||
+                                slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+                            {
+                                RVX_RHI_ERROR("DX11: invalid sampled array slot in set {}", setIndex);
+                                return;
+                            }
+                            if (HasFlag(visible, RHIShaderStage::Geometry))
+                                context->GSSetShaderResources(slot, 1, &srv);
+                            if (HasFlag(visible, RHIShaderStage::Hull))
+                                context->HSSetShaderResources(slot, 1, &srv);
+                            if (HasFlag(visible, RHIShaderStage::Domain))
+                                context->DSSetShaderResources(slot, 1, &srv);
+                        }
+                        else if (slot == UINT32_MAX)
+                        {
+                            slot = binding.binding;
+                        }
 
-                        if (HasFlag(stages, RHIShaderStage::Vertex))
+                        if (HasFlag(visible, RHIShaderStage::Vertex))
                             context->VSSetShaderResources(slot, 1, &srv);
-                        if (HasFlag(stages, RHIShaderStage::Pixel))
+                        if (HasFlag(visible, RHIShaderStage::Pixel))
                             context->PSSetShaderResources(slot, 1, &srv);
-                        if (HasFlag(stages, RHIShaderStage::Compute))
+                        if (HasFlag(visible, RHIShaderStage::Compute))
                             context->CSSetShaderResources(slot, 1, &srv);
                     }
                     break;

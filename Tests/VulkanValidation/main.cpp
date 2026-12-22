@@ -2,6 +2,7 @@
 #include "Common/MaterialCopyProbe.h"
 #include "Common/RenderGraphConstantRangeNative.h"
 #include "Common/RenderGraphValidationAccess.h"
+#include "Common/SSRSpatialResolveNative.h"
 #include "Core/Core.h"
 #include "Render/Context/RenderContext.h"
 #include "Render/Graph/RenderGraph.h"
@@ -1830,6 +1831,26 @@ TEST(VulkanValidation, PresentResultSeparatesSuboptimalFromOutOfDate)
               RHIPresentResult::Failed);
     EXPECT_EQ(VulkanSwapChain::ClassifyPresentResult(VK_ERROR_SURFACE_LOST_KHR),
               RHIPresentResult::Failed);
+}
+
+TEST(VulkanValidation, NativeRoughSSRSpatialResolvePreservesEdgesAndMisses)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    const auto root = FindRenderShaderDirectory();
+    ASSERT_FALSE(root.empty());
+    const auto before = device->GetNativeValidationDiagnostics();
+    RVX::Test::ValidateSSRSpatialResolveNative(*device, root);
+    const auto after = device->GetNativeValidationDiagnostics();
+    RecordProperty("validationLayer", after.enabled ? 1 : 0);
+    if (before.enabled)
+    {
+        EXPECT_TRUE(after.enabled && after.readComplete);
+        EXPECT_EQ(after.warningCount, before.warningCount);
+        EXPECT_EQ(after.errorCount, before.errorCount);
+    }
 }
 
 TEST(VulkanValidation, DeviceCreation)

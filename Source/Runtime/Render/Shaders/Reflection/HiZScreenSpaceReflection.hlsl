@@ -655,6 +655,38 @@ float3 RVX_LocalProbeDirection(float3 world,
         reflectionDirection);
 }
 
+// Experimental. Lower isolated GPU cost did not consistently reduce
+// presentation tails in the fixed-camera study.
+#ifndef RVX_SSR_EMPTY_FOOTPRINT
+#define RVX_SSR_EMPTY_FOOTPRINT 0
+#endif
+
+// A zero-confidence tap still contributes to the guide denominator in
+// a populated footprint. Skip work only when the entire clipped rectangle
+// is zero. The confidence target is single-mip R8_UNORM with clamp sampling.
+bool RVX_SSRFootprintIsEmpty(int2 lo, int2 hi)
+{
+    bool populated = false;
+    [loop]
+    for (int j = lo.y; j <= hi.y && !populated; j += 2)
+    {
+        [loop]
+        for (int i = lo.x; i <= hi.x; i += 2)
+        {
+            // Overlap odd tails. A one-texel axis clamps the outside tap.
+            const int2 tile = min(int2(i, j), hi - 1);
+            const float2 center = (float2(tile) + 1.0) * SourceSize.zw;
+            const float4 hits = ReflectionConfidence.GatherRed(LinearClampSampler, center);
+            if (any(asuint(hits) != 0u))
+            {
+                populated = true;
+                break;
+            }
+        }
+    }
+    return !populated;
+}
+
 void RVX_ResolveScreenSpaceSample(uint2 pixel,
                                   float2 uv,
                                   float3 receiverWorld,
@@ -715,6 +747,13 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
     const int lastOffset = filterRoughLobe ? filterRadius : 1;
     const int2 begin = max(int2(firstOffset, firstOffset), -origin);
     const int2 end = min(int2(lastOffset, lastOffset), int2(traceExtent) - 1 - origin);
+#if RVX_SSR_EMPTY_FOOTPRINT
+    if (filterRoughLobe)
+    {
+        if (RVX_SSRFootprintIsEmpty(origin + begin, origin + end))
+            return;
+    }
+#endif
     [loop]
     for (int offsetY = begin.y; offsetY <= end.y; ++offsetY)
     {
@@ -778,6 +817,25 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
     radiance = weightedRadiance / hitWeightSum;
     confidence = saturate(hitWeightSum / guideWeightSum);
 }
+
+#if defined(RVX_DX11_FLATTENED_REGISTER_SPACES)
+float3 RVX_SampleLocalProbe(uint index, float3 direction, float lod)
+{
+    // FXC requires a literal texture-array index even inside an unrolled loop.
+    switch (index)
+    {
+        case 0u: return LocalProbes[0].SampleLevel(LinearClampSampler, direction, lod).rgb;
+        case 1u: return LocalProbes[1].SampleLevel(LinearClampSampler, direction, lod).rgb;
+        case 2u: return LocalProbes[2].SampleLevel(LinearClampSampler, direction, lod).rgb;
+        case 3u: return LocalProbes[3].SampleLevel(LinearClampSampler, direction, lod).rgb;
+        case 4u: return LocalProbes[4].SampleLevel(LinearClampSampler, direction, lod).rgb;
+        case 5u: return LocalProbes[5].SampleLevel(LinearClampSampler, direction, lod).rgb;
+        case 6u: return LocalProbes[6].SampleLevel(LinearClampSampler, direction, lod).rgb;
+        case 7u: return LocalProbes[7].SampleLevel(LinearClampSampler, direction, lod).rgb;
+        default: return 0.0;
+    }
+}
+#endif
 
 SSRResolveOutput PSResolve(FullscreenInput input)
 {
@@ -857,20 +915,20 @@ SSRResolveOutput PSResolve(FullscreenInput input)
     const float lod = roughness * max(ProbeControl.w - 1.0, 0.0);
     int highestInfluencingPriority = -2147483647;
     [unroll]
-    for (uint probeIndex = 0u; probeIndex < 8u; ++probeIndex)
+    for (uint priorityIndex = 0u; priorityIndex < 8u; ++priorityIndex)
     {
         const uint readyFlag =
-            RVX_SSR_FLAG_FIRST_PROBE_READY << probeIndex;
+            RVX_SSR_FLAG_FIRST_PROBE_READY << priorityIndex;
         if ((TraceControl.w & readyFlag) == 0u)
         {
             continue;
         }
-        const float influence = RVX_ProbeInfluence(world, probeIndex);
+        const float influence = RVX_ProbeInfluence(world, priorityIndex);
         if (influence > RVX_SSR_EPSILON)
         {
             highestInfluencingPriority = max(
                 highestInfluencingPriority,
-                ProbePriorities[probeIndex / 4u][probeIndex % 4u]);
+                ProbePriorities[priorityIndex / 4u][priorityIndex % 4u]);
         }
     }
 
@@ -906,8 +964,12 @@ SSRResolveOutput PSResolve(FullscreenInput input)
             const float3 probeDirection = RVX_LocalProbeDirection(
                 world, reflectionDirection, probeIndex);
             const float3 rawLocalProbeRadiance =
+#if defined(RVX_DX11_FLATTENED_REGISTER_SPACES)
+                RVX_SampleLocalProbe(probeIndex, probeDirection, lod);
+#else
                 LocalProbes[probeIndex].SampleLevel(
                     LinearClampSampler, probeDirection, lod).rgb;
+#endif
             // Every contributing cubemap sample must remain finite before
             // clamping, otherwise it is invalid qualification evidence.
             if (qualificationRadianceRoute &&
