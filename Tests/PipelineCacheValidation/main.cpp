@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15001,6 +15002,77 @@ TEST_F(PipelineCacheValidationFixture,
             }
         }
     }
+}
+
+TEST_F(PipelineCacheValidationFixture,
+       RigidObjectBatchValidatesEveryMatrixLaneBeforePublishing)
+{
+    if (!HasShaderFixtures())
+        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
+
+    FakeDevice device;
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
+        << cache.GetLastError();
+
+    using Limits = std::numeric_limits<float>;
+    std::vector<RVX::RigidObjectConstantInput> rows(3);
+    std::vector<RVX::ObjectConstantBinding> bindings;
+    for (const float value : {Limits::infinity(), -Limits::infinity(), Limits::quiet_NaN(),
+                              -Limits::quiet_NaN(),
+                              Limits::has_signaling_NaN ? Limits::signaling_NaN() : Limits::infinity(),
+                              Limits::max(), Limits::lowest(),
+                              Limits::min(), Limits::denorm_min(), -Limits::denorm_min(), -0.0f})
+    {
+        const bool finite = std::isfinite(value);
+        for (int column = 0; column != 4; ++column)
+        {
+            for (int lane = 0; lane != 4; ++lane)
+            {
+                RVX::Mat4 previousView = RVX::Mat4Identity();
+                auto& middle = rows[1];
+                // Even unused history must be finite. Rejecting the middle
+                // row must not publish the already validated first row.
+                middle.previousWorldViewProjectionValid = false;
+                for (auto* matrix : {&middle.worldMatrix, &middle.normalMatrix,
+                                     &middle.previousWorldMatrix, &previousView})
+                {
+                    auto& element = (*matrix)[column][lane];
+                    const float saved = element;
+                    element = value;
+                    ASSERT_EQ(cache.CreateRigidObjectConstantBindings(rows, previousView, bindings), finite)
+                        << column << ", " << lane << ", value " << value;
+                    ASSERT_EQ(bindings.size(), finite ? rows.size() : 0u);
+                    element = saved;
+                    bindings.clear();
+                    cache.ReleaseUnsubmittedObjectConstants();
+                }
+            }
+        }
+    }
+
+    // OR-ing columns before comparing exponents would mistake this pair
+    // of finite values for a non-finite one.
+    rows[1].worldMatrix[0][0] = 0x1p+127f;
+    rows[1].worldMatrix[1][0] = Limits::min();
+    rows[1].previousWorldViewProjectionValid = true;
+    rows[1].previousWorldMatrix[0][0] = Limits::min();
+    RVX::Mat4 previousView = RVX::Mat4Identity();
+    previousView[0][0] = 0.5f;
+    ASSERT_TRUE(cache.CreateRigidObjectConstantBindings(rows, previousView, bindings));
+    ASSERT_EQ(bindings.size(), rows.size());
+
+    RVX::ObjectConstantBinding single;
+    const auto& row = rows[1];
+    ASSERT_TRUE(cache.CreateObjectConstantBinding(
+        row.worldMatrix, row.normalMatrix, row.previousWorldMatrix, previousView,
+        true, row.receivesShadow, {}, {}, nullptr, single));
+    const auto bytes = [](const RVX::ObjectConstantBinding& binding)
+    {
+        return static_cast<const FakeBuffer*>(binding.constantBuffer.Get())->GetStorage().data() +
+               binding.dynamicOffsets[0];
+    };
+    EXPECT_EQ(std::memcmp(bytes(single), bytes(bindings[1]), sizeof(RVX::ObjectConstants)), 0);
 }
 
 TEST_F(PipelineCacheValidationFixture,

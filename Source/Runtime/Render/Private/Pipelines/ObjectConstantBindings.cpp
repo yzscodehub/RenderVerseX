@@ -12,6 +12,13 @@
 #include <limits>
 #include <utility>
 
+// ARM64EC can also define _M_X64. Keep non-x64 targets on the scalar path.
+#if !defined(_M_ARM64EC) && !defined(__arm64ec__) && \
+    (defined(_M_X64) || (defined(__x86_64__) && defined(__SSE2__)))
+#define RVX_X64_MATRIX_SSE2 1
+#include <emmintrin.h>
+#endif
+
 namespace RVX
 {
 namespace
@@ -25,6 +32,22 @@ namespace
 
     bool IsFiniteObjectMatrix(const Mat4& matrix) noexcept
     {
+#if defined(RVX_X64_MATRIX_SSE2)
+        // Binary32 NaN and infinity share an all-ones exponent. Keep the
+        // four columns distinct until after testing their exponent fields.
+        static_assert(sizeof(matrix[0]) == sizeof(__m128i));
+        static_assert(sizeof(float32) == 4 && std::numeric_limits<float32>::is_iec559);
+        const __m128i exponent = _mm_set1_epi32(0x7f800000);
+        __m128i invalid = _mm_setzero_si128();
+        for (int column = 0; column != 4; ++column)
+        {
+            __m128i bits;
+            std::memcpy(&bits, &matrix[column], sizeof(bits));
+            const __m128i exceptional = _mm_cmpeq_epi32(_mm_and_si128(bits, exponent), exponent);
+            invalid = _mm_or_si128(invalid, exceptional);
+        }
+        return _mm_movemask_epi8(invalid) == 0;
+#else
         for (int column = 0; column != 4; ++column)
         {
             for (int row = 0; row != 4; ++row)
@@ -34,6 +57,7 @@ namespace
             }
         }
         return true;
+#endif
     }
 
     ObjectConstants MakeObjectConstants(
