@@ -20,6 +20,8 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw
 
+from showcase_asset_identity import asset_location
+
 
 STEM = "authored-living-room-deferred"
 # Fractions of the fixed hero image, with origin at the top left. These
@@ -142,6 +144,7 @@ def read_capture(directory: Path) -> Capture:
         "fixed_time": [receipt["fixedTimeNumerator"], receipt["fixedTimeDenominator"]],
         "quality": receipt["quality"], "backend": report["backend"], "submission": report["actualRenderPath"],
         "pipeline": execution["resolvedRecipe"], "catalog_sha256": result["catalogSha256"].lower(),
+        "asset_location": asset_location(report, result.get("catalog")),
         "scenario_manifest_sha256": receipt["manifestContentSha256"].lower(),
     }
     if study.get("roomGISamplesPerPixel") is not None:

@@ -60,7 +60,7 @@ def write_run(root, cpu):
                executedTier="Direct", device="test|1")
     inventory = [dict(path="shader.rvxshader", sha256="1" * 64)]
     inventory_hash = tool.digest(encode(inventory))
-    catalog = dict(root="assets", path="assets/catalog.json", sha256="2" * 64, manifestSha256="b" * 64)
+    catalog = dict(root="Q:/fixture/assets", path="Q:/fixture/assets/catalog.json", sha256="2" * 64, manifestSha256="b" * 64)
     summary = dict(schema="RVX.ShowcasePerformance" if cpu else "RVX.ShowcaseGpuPassStudy",
                    schemaVersion=1, passed=True, errors=[], pairs=1, traceSetup=cpu,
                    sourceCommit="c" * 40, preset="win_x64_release", configuration="Release",
@@ -85,16 +85,19 @@ def write_run(root, cpu):
     sample = dict(schemaId="RVX.SampleReport", sampleName=run["scene"], validationRunId=run_id,
                   requestedBackend="dx12", backend="dx12", requestedRenderPath="direct", actualRenderPath="direct",
                   width=2560, height=1440, quality="high", showcaseProfile="realtime", catalogPath=catalog["path"],
-                  readiness={"ready": True}, assessment={"pass": True}, fallbackReasons=[],
+                  assetRoot=catalog["root"], readiness={"ready": True}, assessment={"pass": True}, fallbackReasons=[],
                   presentedFrameSequence=800 if cpu else 1199,
                   runtimeComposition=dict(runtimeOnlyComposition=True, qualifiedCookedShaderProvider=True,
                                           cookedResourcePolicy=True, sourceShaderFallbackEnabled=False,
-                                          cookedShaderRoot="shaders", cookedResourceRoot="assets"),
+                                          cookedShaderRoot="shaders", cookedResourceRoot=catalog["root"]),
                   renderDiagnostics=dict(opaqueExecutionCompleted=True, renderPolicySelectedTier="Direct",
                                          renderPolicyExecutedTier="Direct", renderPolicyTierFallbackReason="None",
                                          gpuDrivenOpaqueDirectDrawCount=4, gpuDrivenOpaqueIndirectBatchCount=0,
                                          gpuDrivenOpaqueSubmittedSourcePacketCount=0))
     sample["pass"] = True
+    sample["assets"] = [dict(id="model", loaded=True, assetRoot=catalog["root"], catalogPath=catalog["path"],
+                             path=catalog["root"] + "/cooked/model/scene.rva",
+                             cook=dict(cookedRoot=catalog["root"] + "/cooked/model"))]
 
     def write(name, value, key):
         data = encode(value)
@@ -197,6 +200,96 @@ class DiagnosisTests(unittest.TestCase):
                     tool.diagnose(self.cpu, self.gpu)
             finally:
                 path.write_bytes(original)
+
+    def rewrite_gpu_location(self, path, *, asset_root=None, catalog_file="catalog.json"):
+        folder = self.gpu / LABEL
+        summary = json.loads((self.gpu / "summary.json").read_bytes())
+        report = json.loads((folder / "sample.json").read_bytes())
+        catalog = summary["catalogs"]["bistro-showcase"]
+        catalog["root"] = report["runtimeComposition"]["cookedResourceRoot"] = path
+        report["assetRoot"] = path if asset_root is None else asset_root
+        catalog["path"] = report["catalogPath"] = path + "/" + catalog_file
+        report["assets"] = [dict(id="model", loaded=True, assetRoot=path, catalogPath=catalog["path"],
+                                 path=path + "/cooked/model/scene.rva", cook=dict(cookedRoot=path + "/cooked/model"))]
+        data = encode(report)
+        (folder / "sample.json").write_bytes(data)
+        summary["runs"][0]["reportSha256"] = tool.digest(data)
+        (self.gpu / "summary.json").write_bytes(encode(summary))
+
+    def test_same_bytes_at_another_mount_are_not_a_pair(self):
+        for path in ("D:/fixture/assets", "Q:/fixture/Assets", "Q:/objects", "/data/assets"):
+            with self.subTest(path=path):
+                self.rewrite_gpu_location(path)
+                with self.assertRaisesRegex(ValueError, "assetLocation"):
+                    tool.diagnose(self.cpu, self.gpu)
+
+    def test_contradictory_or_relative_location_fails_inside_one_trace(self):
+        for path, declared, file in (("Q:/fixture/assets", "Q:/other", "catalog.json"),
+                                      ("Q:/fixture/assets", None, "other/catalog.json"),
+                                      ("assets", None, "catalog.json"),
+                                      ("Q:/other/../assets", None, "catalog.json")):
+            with self.subTest(path=path, declared=declared):
+                self.rewrite_gpu_location(path, asset_root=declared, catalog_file=file)
+                with self.assertRaisesRegex(ValueError, "asset location"):
+                    tool.study(self.gpu, False)
+
+    def test_archive_location_can_change_without_access_to_the_original_drive(self):
+        target = self.gpu.parent / "archive" / self.gpu.name
+        target.parent.mkdir()
+        self.gpu.rename(target)
+        self.gpu = target
+        self.rewrite_gpu_location(r"Q:\fixture\assets")
+        self.assertTrue(tool.diagnose(self.cpu, self.gpu)["diagnosticOnly"])
+
+    def test_archive_rejects_a_different_loaded_resource_tree(self):
+        folder = self.gpu / LABEL
+        summary = json.loads((self.gpu / "summary.json").read_bytes())
+        original = (folder / "sample.json").read_bytes()
+        for field in ("assetRoot", "catalogPath", "path", "cookedRoot", "manifest"):
+            report = json.loads(original)
+            record = report["assets"][0]
+            if field == "cookedRoot":
+                record["cook"]["cookedRoot"] = "Q:/fixture/assets-copy/cooked/model"
+            elif field == "manifest":
+                summary["catalogs"]["bistro-showcase"]["manifest"] = "Q:/other/renderverse-samples.json"
+            else:
+                record[field] = record[field].replace("/assets", "/assets-copy")
+            data = encode(report)
+            (folder / "sample.json").write_bytes(data)
+            summary["runs"][0]["reportSha256"] = tool.digest(data)
+            (self.gpu / "summary.json").write_bytes(encode(summary))
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "asset location"):
+                tool.study(self.gpu, False)
+
+    def test_manifest_path_and_asset_identity_stay_bound_to_the_loaded_package(self):
+        # Unlike the cooked file, a manifest may be a sibling of cookedRoot.
+        def update(root, report):
+            data = encode(report)
+            (root / LABEL / "sample.json").write_bytes(data)
+            summary = json.loads((root / "summary.json").read_bytes())
+            summary["runs"][0]["reportSha256"] = tool.digest(data)
+            (root / "summary.json").write_bytes(encode(summary))
+
+        for root in (self.cpu, self.gpu):
+            report = json.loads((root / LABEL / "sample.json").read_bytes())
+            report["assets"][0]["cook"]["manifestPath"] = "Q:/fixture/assets/manifests/model.rvxmanifest"
+            update(root, report)
+        self.assertTrue(tool.diagnose(self.cpu, self.gpu)["diagnosticOnly"])
+        data = (self.gpu / LABEL / "sample.json").read_bytes()
+        for change in ("outside", "substitute", "identifier", "missing"):
+            current = json.loads(data)
+            asset = current["assets"][0]
+            if change == "outside":
+                asset["cook"]["manifestPath"] = "Q:/fixture/assets-other/model.rvxmanifest"
+            elif change == "substitute":
+                asset["cook"]["manifestPath"] = "Q:/fixture/assets/manifests/other.rvxmanifest"
+            elif change == "identifier":
+                asset["id"] = "other"
+            else:
+                del asset["cook"]["manifestPath"]
+            update(self.gpu, current)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "asset location|assetLocation"):
+                tool.diagnose(self.cpu, self.gpu)
 
     def test_rehashed_different_executable_is_not_a_match(self):
         root = self.gpu

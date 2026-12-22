@@ -10,6 +10,7 @@ import statistics
 
 import summarize_render_setup as setup
 import summarize_showcase_gpu as gpu
+from showcase_asset_identity import asset_location
 from summarize_showcase_gpu import require, uint
 
 
@@ -47,6 +48,34 @@ def same_path(a, b):
 def option(args, key):
     require(args.count(key) == 1 and args.index(key) + 1 < len(args), f"Missing or repeated {key}")
     return args[args.index(key) + 1]
+
+
+def gpu_ready_limits(args, summary, readiness):
+    # Older captures did not persist a summary field. Derive their actual
+    # bounds from the hashed launch, or keep unrecorded limits distinct.
+    if "--ready-max-frames" not in args and "--ready-timeout-ms" not in args:
+        require("readyLimits" not in summary and
+                not any(k in readiness for k in ("maximumFrames", "timeoutMs")),
+                "Missing readiness launch arguments")
+        return None
+    maximum = option(args, "--ready-max-frames")
+    timeout = option(args, "--ready-timeout-ms")
+    require(all(type(x) is str and x.isascii() and x.isdecimal() and len(x) <= 7
+                for x in (maximum, timeout)), "Invalid readiness arguments")
+    limits = dict(maxFrames=int(maximum), timeoutMs=int(timeout))
+    require(512 <= limits["maxFrames"] <= 10000 and
+            30000 <= limits["timeoutMs"] <= 3600000, "Out-of-range readiness limits")
+    require(readiness.get("waitRequested") is True and
+            type(readiness.get("maximumFrames")) is int and
+            type(readiness.get("timeoutMs")) is int and
+            readiness["maximumFrames"] == limits["maxFrames"] and
+            readiness["timeoutMs"] == limits["timeoutMs"],
+            "Effective GPU readiness differs from launch")
+    if "readyLimits" in summary:
+        recorded = summary["readyLimits"]
+        require(type(recorded) is dict and all(type(x) is int for x in recorded.values())
+                and recorded == limits, "GPU readiness summary differs from launch")
+    return limits
 
 
 def lane(row, tier):
@@ -158,10 +187,14 @@ def study(root, cpu, *, motion=False):
                     renderPath=path, executedTier=tier, extent=summary["extent"], quality="high",
                     showcaseProfile=profile, sourceCommit=summary["sourceCommit"], preset=summary["preset"],
                     executableSha256=exe, manifestSha256=manifest, catalogSha256=catalog_hash,
+                    assetLocation=asset_location(report, catalog["path"], declared_root=catalog["root"],
+                                                 manifest=catalog.get("manifest")),
                     shaderInventorySha256=inventory_hash, deferredInstancing=summary["deferredInstancing"],
                     borderlessWindow="--borderless-window" in args)
     info = dict(runId=run_id, measuredTickRange=run["measuredTickRange"], warmupFrames=gpu.WARMUP,
                 measuredFrames=gpu.MEASURED, sha256=hashes)
+    if not cpu:
+        info["readyLimits"] = gpu_ready_limits(args, summary, report["readiness"])
     if cpu:
         raw = parse(read(directory, "frames.json", "frameSeriesSha256"))
         assessment = parse(read(directory, "assessment.json", "assessmentSha256"))

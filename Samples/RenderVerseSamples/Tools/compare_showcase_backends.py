@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from showcase_asset_identity import asset_location
 from stage_showcase_previews import read_study
 
 
@@ -34,6 +35,7 @@ def collect(directories, catalog):
                 "manifestContentSha256", "visualContractVersion", "deterministicSeed",
                 "fixedTimeNumerator", "fixedTimeDenominator", "captureTick", "quality")})
             identity["catalogSha256"] = row["catalogSha256"]
+            identity["assetLocation"] = asset_location(report, row.get("catalog"))
             images[key] = ppm, identity, evidence
     return images
 

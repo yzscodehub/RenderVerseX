@@ -28,7 +28,9 @@ param(
     [string]$DiagnosticShaderRoot = '',
     [switch]$BorderlessWindow,
     [switch]$DeferredInstancing,
-    [ValidateRange(30,3600)][int]$ReadySeconds = 600
+    [ValidateRange(30,3600)][int]$ReadySeconds = 600,
+    # The graphics-only diagnostic may need more pre-roll during asset loading.
+    [ValidateRange(512,10000)][int]$GpuReadyMaxFrames
 )
 
 Set-StrictMode -Version Latest
@@ -53,6 +55,9 @@ if ($TraceWorker) {
         $Backend[0] -ne 'dx12' -or $ShowcaseProfile -ne 'realtime')) {
         throw 'Performance-class worker diagnostics require the Windows DX12 realtime Bistro host.'
     }
+}
+if ($PSBoundParameters.ContainsKey('GpuReadyMaxFrames') -and !$TraceGpuPasses) {
+    throw 'GpuReadyMaxFrames requires an isolated -TraceGpuPasses run.'
 }
 if ($DiagnosticShaderRoot -and (!$TraceGpuPasses -or $Backend.Count -ne 1)) {
     throw 'DiagnosticShaderRoot requires one backend and an isolated -TraceGpuPasses run.'
@@ -402,6 +407,7 @@ $exeHash = Get-Hash $exe
 $shaderRoots = @{}
 $shaderHashes = [ordered]@{}
 $shaderInventoryHashes = [ordered]@{}
+$fixtureDigests = [ordered]@{}
 foreach ($api in $Backend) {
     $folder = if ($api -eq 'dx12') { 'DX12' } else { 'Vulkan' }
     $shaderRoots[$api] = if ($DiagnosticShaderRoot) {
@@ -411,6 +417,9 @@ foreach ($api in $Backend) {
     } else { Join-Path $build "Tests/Fixtures/Gfx25CandidateShaders/$folder" }
     if (-not (Test-Path -LiteralPath $shaderRoots[$api] -PathType Container)) {
         throw "Build RVXGfx25CandidateCookedShaders$folder first."
+    }
+    if (!$DiagnosticShaderRoot) {
+        $fixtureDigests[$api] = Get-VerifiedShowcaseShaderDigest $root $build 'Release' $folder
     }
     $shaderHashes[$api] = @(Get-ShaderHashes $shaderRoots[$api])
     if ($shaderHashes[$api].Count -eq 0) { throw "No cooked shaders for $api." }
@@ -451,7 +460,11 @@ if (Test-Path -LiteralPath $output) { throw "Evidence already exists: $output" }
 New-Item -ItemType Directory -Path $output | Out-Null
 $warmupFrames = 60
 $measuredFrames = $MotionEndTick - $warmupFrames
-$readyFrameLimit = [Math]::Max(2400, $measuredFrames)
+$readyFrameLimit = if ($PSBoundParameters.ContainsKey('GpuReadyMaxFrames')) {
+    $GpuReadyMaxFrames
+} else {
+    [Math]::Max(2400, $measuredFrames)
+}
 $pairs = if ($TraceSetup -or $TraceGpuPasses) { 1 } else { 4 }
 $summary = [ordered]@{
     schema = 'RVX.ShowcasePerformance'
@@ -490,11 +503,13 @@ $summary = [ordered]@{
     catalogs = $catalogHashes
 }
 
+if (!$DiagnosticShaderRoot) { $summary.shaderFixtureSha256 = $fixtureDigests }
 if ($TraceGpuPasses) {
     $summary.schema = 'RVX.ShowcaseGpuPassStudy'
     $summary.diagnosticOnly = $true
     $summary.shaderRootOverride = [bool]$DiagnosticShaderRoot
     $summary.queueMode = 'GraphicsOnly'
+    $summary.readyLimits = [ordered]@{ maxFrames = $readyFrameLimit; timeoutMs = $ReadySeconds * 1000 }
     $summary.sampleScope = 'GPU timestamps on an isolated graphics queue after each manifest start tick.'
     foreach ($key in @('measuredTickRange','presentClock','memoryScope','frameBudgetMs','minimumFps')) {
         $summary.Remove($key)
@@ -572,6 +587,14 @@ try {
                     }
                     $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
                     if ($TraceGpuPasses) {
+                        if ($report.readiness.waitRequested -isnot [bool] -or
+                            !$report.readiness.waitRequested -or
+                            $report.readiness.maximumFrames -isnot [long] -or
+                            $report.readiness.maximumFrames -ne $summary.readyLimits.maxFrames -or
+                            $report.readiness.timeoutMs -isnot [long] -or
+                            $report.readiness.timeoutMs -ne $summary.readyLimits.timeoutMs) {
+                            throw "Effective GPU readiness limits differ from the requested values for $id."
+                        }
                         $run = Read-ShowcaseGpuPassTrace -Directory $dir -Launch $launch -Report $report `
                             -Catalog $catalogHashes[$scene] -Manifest $traceContracts[$scene] `
                             -Python $PythonExe -Profile $ShowcaseProfile -PresetName $Preset
@@ -684,6 +707,12 @@ try {
     }
     if ((Get-Hash $exe) -cne $exeHash) { throw 'The Release executable changed during the study.' }
     foreach ($api in $Backend) {
+        if (!$DiagnosticShaderRoot) {
+            $folder = if ($api -eq 'dx12') { 'DX12' } else { 'Vulkan' }
+            if ((Get-VerifiedShowcaseShaderDigest $root $build 'Release' $folder) -cne $fixtureDigests[$api]) {
+                throw "Shader inputs changed for $api during the study."
+            }
+        }
         $before = ConvertTo-Json -InputObject $shaderHashes[$api] -Depth 4 -Compress
         $after = ConvertTo-Json -InputObject @(Get-ShaderHashes $shaderRoots[$api]) -Depth 4 -Compress
         if ($before -cne $after) { throw "The $api shaders changed during the study." }

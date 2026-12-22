@@ -44,6 +44,7 @@ def load_run(root):
     launch = parse(raw)
     start, end, clock = launch_window(launch)
     identity["chronology"] = clock
+    identity["readyLimits"] = info["readyLimits"]
     variant = identity.pop("shaderInventorySha256")
     identity.update({key: timing[key] for key in (
         "seed", "fixedNumerator", "fixedDenominator", "startTick", "capabilityHash",

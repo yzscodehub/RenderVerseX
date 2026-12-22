@@ -51,6 +51,72 @@ class VariantTests(unittest.TestCase):
         self.assertEqual(compare.launch_window(record),
                          (start + timedelta(seconds=2), end + timedelta(seconds=2), "process"))
 
+    def install_limits(self, folder, maximum=2400, timeout=600000):
+        path = folder / LABEL / "launch.json"
+        launch = json.loads(path.read_bytes())
+        summary = folder / "summary.json"
+        data = json.loads(summary.read_bytes())
+        launch["arguments"].extend(["--ready-max-frames", str(maximum), "--ready-timeout-ms", str(timeout)])
+        data["readyLimits"] = {"maxFrames": maximum, "timeoutMs": timeout}
+        sample = folder / LABEL / "sample.json"
+        report = json.loads(sample.read_bytes())
+        report["readiness"].update(waitRequested=True, maximumFrames=maximum, timeoutMs=timeout)
+        sample.write_bytes(encode(report))
+        data["runs"][0]["reportSha256"] = compare.digest(sample.read_bytes())
+        path.write_bytes(encode(launch))
+        data["runs"][0]["launchSha256"] = compare.digest(path.read_bytes())
+        summary.write_bytes(encode(data))
+
+    def test_recorded_readiness_is_part_of_the_gpu_comparison(self):
+        for pair in self.pairs:
+            for folder in pair:
+                self.install_limits(folder, maximum=10000)
+        result = compare.compare(self.pairs)
+        self.assertEqual(result["identity"]["readyLimits"], {"maxFrames": 10000, "timeoutMs": 600000})
+        summary = self.pairs[-1][-1] / "summary.json"
+        data = json.loads(summary.read_bytes())
+        data["readyLimits"]["maxFrames"] = 2400
+        summary.write_bytes(encode(data))
+        with self.assertRaisesRegex(ValueError, "readiness"):
+            compare.compare(self.pairs)
+
+    def test_unmatched_and_incomplete_readiness_limits_are_rejected(self):
+        for i, pair in enumerate(self.pairs):
+            for folder in pair:
+                self.install_limits(folder, timeout=300000 if i == 3 else 600000)
+        with self.assertRaisesRegex(ValueError, "Different"):
+            compare.compare(self.pairs)
+        folder = self.pairs[0][0]
+        path = folder / LABEL / "launch.json"
+        launch = json.loads(path.read_bytes())
+        launch["arguments"] = launch["arguments"][:-2]
+        path.write_bytes(encode(launch))
+        summary = folder / "summary.json"
+        data = json.loads(summary.read_bytes())
+        data["runs"][0]["launchSha256"] = compare.digest(path.read_bytes())
+        summary.write_bytes(encode(data))
+        with self.assertRaisesRegex(ValueError, "ready-timeout"):
+            compare.load_run(folder)
+
+    def test_readiness_matches_effective_host_budget_even_for_legacy_summary(self):
+        folder = self.pairs[0][0]
+        self.install_limits(folder)
+        path = folder / "summary.json"
+        summary = json.loads(path.read_bytes())
+        limits = summary.pop("readyLimits")
+        path.write_bytes(encode(summary))
+        self.assertEqual(compare.load_run(folder)["identity"]["readyLimits"], limits)
+        sample = folder / LABEL / "sample.json"
+        report = json.loads(sample.read_bytes())
+        for changed in ({"maximumFrames": 512}, {"waitRequested": False}, {"timeoutMs": None}):
+            with self.subTest(changed=changed):
+                revised = dict(report, readiness={**report["readiness"], **changed})
+                sample.write_bytes(encode(revised))
+                summary["runs"][0]["reportSha256"] = compare.digest(sample.read_bytes())
+                path.write_bytes(encode(summary))
+                with self.assertRaisesRegex(ValueError, "readiness"):
+                    compare.load_run(folder)
+
     def test_fixed_order_and_equal_values(self):
         data = compare.compare(self.pairs)
         self.assertEqual([r["order"] for r in data["pairs"]], ["AB", "BA", "AB", "BA"])
