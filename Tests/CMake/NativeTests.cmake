@@ -43,6 +43,28 @@ endif()
 
 if(RVX_NATIVE_LIFECYCLE_BACKEND)
     rvx_add_gtest(
+        NAME EngineWorldLifecycleValidation
+        LANE native
+        SOURCES EngineWorldLifecycleValidation/main.cpp
+        LIBS
+            RVX::EngineDevelopmentComposition
+            RVX::Engine
+            RVX::HAL
+            RVX::Render
+            RVX::RenderExtraction
+            RVX::RHI_BackendFactory
+            ${RVX_ALL_BACKENDS}
+        INCLUDES
+            ${CMAKE_CURRENT_SOURCE_DIR}
+        DEFINES
+            ${RVX_NATIVE_LIFECYCLE_DEFINE}
+        TAGS trait.gpu suite.primary-native
+        TIMEOUT 180
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        RESOURCE_LOCK rvx_gpu
+    )
+
+    rvx_add_gtest(
         NAME NativeRenderLifecycleValidation
         LANE native
         SOURCES NativeRenderLifecycleValidation/main.cpp

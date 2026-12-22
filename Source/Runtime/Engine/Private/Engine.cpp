@@ -20,8 +20,12 @@
 #include "World/World.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <exception>
 #include <limits>
+#include <optional>
+#include <thread>
 #include <utility>
 
 namespace RVX
@@ -83,18 +87,39 @@ Engine::Engine(EngineRuntimeDependencies dependencies)
 
 Engine::~Engine()
 {
-    if (m_initialized || m_initializationRollbackPending)
+    // Shutdown itself pumps the dependencies needed by Worlds and Render.
+    // Do not dispatch regular deferred events from a partially torn-down host.
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + m_config.renderRuntime.shutdownWatchdog;
+    auto delay = 1ms;
+    while (m_initialized || m_initializationRollbackPending)
     {
+        const auto remaining = m_worlds.size();
         Shutdown();
+        if ((!m_initialized && !m_initializationRollbackPending) || Clock::now() >= deadline)
+        {
+            break;
+        }
+        if (m_worlds.size() < remaining)
+        {
+            // The next publisher already owns the slot. Give it a turn immediately.
+            delay = 1ms;
+            continue;
+        }
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + delay));
+        delay = std::min(delay * 2, 16ms);
+        if (Clock::now() >= deadline)
+        {
+            break;
+        }
     }
 
-    // A failed initialization never publishes a World entry. A successful
-    // shutdown releases entries before this point; retaining them would mean
-    // a caller abandoned completion-owned ECS proof evidence.
-    RVX_ASSERT_MSG(m_worlds.empty(),
-                   "Engine destruction requires all ECS Worlds to finish shutdown");
-    RVX_ASSERT_MSG(!m_initializationRollbackPending,
-                   "Engine destruction requires a completed ECS initialization rollback");
+    // A timeout is never a substitute for World removal or backend confirmation.
+    RVX_ASSERT_MSG(!m_initialized && !m_initializationRollbackPending && m_worlds.empty(),
+                   "Engine shutdown watchdog expired: {} Worlds remain, rollback pending={}, render code={}",
+                   m_worlds.size(), m_initializationRollbackPending,
+                   static_cast<uint32>(m_lastShutdownDiagnostics.render.code));
     m_ecsRenderComposition.reset();
     if (s_instance == this)
     {
@@ -119,140 +144,97 @@ bool Engine::Initialize()
         startupSpan.SetAttribute("result", "already-initialized");
         return true;
     }
+    if (m_initializationRollbackPending && !RollbackFailedInitialization())
+    {
+        RVX_CORE_ERROR("Cannot initialize while the prior ECS render rollback remains incomplete");
+        startupSpan.SetAttribute("result", "rollback-pending");
+        return false;
+    }
+
+    m_lastRenderShutdownResult = {};
+    m_resourceSubsystemStarted = false;
+    const auto fail = [&](const char* reason)
+    {
+        static_cast<void>(RollbackFailedInitialization());
+        startupSpan.SetAttribute("result", reason);
+        return false;
+    };
+
     if (m_config.effectDeterministicSeed == 0)
     {
         RVX_CORE_ERROR("Engine requires a non-zero deterministic effect seed");
-        startupSpan.SetAttribute("result", "invalid-effect-seed");
-        return false;
+        return fail("invalid-effect-seed");
     }
-    if (m_initializationRollbackPending)
+    if (GetSubsystem<RenderSubsystem>() != nullptr &&
+        !IsValidRenderFrameSettings(m_config.initialRenderFrameSettings))
     {
-        if (!RollbackFailedInitialization())
-        {
-            RVX_CORE_ERROR(
-                "Cannot initialize while the prior ECS render rollback remains incomplete");
-            startupSpan.SetAttribute("result", "rollback-pending");
-            return false;
-        }
-        if (m_config.enableJobSystem)
-        {
-            JobSystem::Get().Shutdown();
-        }
-        m_initializationRollbackPending = false;
+        RVX_CORE_ERROR("Engine requires valid initial render frame settings");
+        return fail("invalid-render-frame-settings");
     }
 
-    RVX_CORE_INFO("=== RenderVerseX Engine Initializing ===");
-    Diagnostics::RecordTraceInstant(m_config.startupTraceContext, "Engine.Time.Initialize");
-    Time::Initialize();
-
-    if (m_config.enableJobSystem)
+    const char* stage = "runtime-initialization-failed";
+    try
     {
-        Diagnostics::RecordTraceInstant(
-            m_config.startupTraceContext,
-            "Engine.JobSystem.Initialize",
-            {{"workerCount", std::to_string(m_config.jobWorkerCount)}});
-        JobSystem::Get().Initialize(m_config.jobWorkerCount);
-    }
+        RVX_CORE_INFO("=== RenderVerseX Engine Initializing ===");
+        Diagnostics::RecordTraceInstant(m_config.startupTraceContext, "Engine.Time.Initialize");
+        Time::Initialize();
 
-    if (!InitializeSubsystems())
-    {
-        RVX_CORE_ERROR("=== RenderVerseX Engine Initialization Failed ===");
-        const bool rollbackComplete = RollbackFailedInitialization();
-        if (rollbackComplete && m_config.enableJobSystem)
+        if (m_config.enableJobSystem && !JobSystem::Get().IsInitialized())
         {
-            JobSystem::Get().Shutdown();
+            stage = "job-system-initialization-failed";
+            Diagnostics::RecordTraceInstant(
+                m_config.startupTraceContext,
+                "Engine.JobSystem.Initialize",
+                {{"workerCount", std::to_string(m_config.jobWorkerCount)}});
+            // Startup is serialized on the owner thread. Claim the cold pool before
+            // Initialize so an exception after pool creation also unwinds it.
+            m_ownsJobSystem = true;
+            JobSystem::Get().Initialize(m_config.jobWorkerCount);
         }
 
-        EngineShutdownDiagnostics shutdown;
-        shutdown.available = true;
-        shutdown.initializationAttempted = true;
-        shutdown.initializationSucceeded = false;
-        shutdown.frameNumber = m_frameNumber;
-        shutdown.subsystemCount = m_subsystems.GetCount();
-        shutdown.subsystemsStopped = rollbackComplete && !m_subsystems.IsInitialized();
-        shutdown.worldCountAfterShutdown = 0;
-        shutdown.activeWorldCleared = true;
-        shutdown.jobSystemStopped = rollbackComplete && !JobSystem::Get().IsInitialized();
-        shutdown.clean = shutdown.subsystemsStopped && shutdown.activeWorldCleared &&
-                         shutdown.jobSystemStopped && rollbackComplete;
-        m_lastShutdownDiagnostics = std::move(shutdown);
-        m_initializationRollbackPending = !rollbackComplete;
-        m_shouldShutdown = true;
-        startupSpan.SetAttribute("result", "subsystem-initialization-failed");
-        return false;
-    }
-
-    // ResourceSubsystem now owns an initialized update-thread ResourceManager. Construct one
-    // shared scene-qualified request owner and derive the one evaluator resolver from it before
-    // any World can be published. Neither object is a World service singleton.
-    Resource::ResourceSubsystem* resources = GetSubsystem<Resource::ResourceSubsystem>();
-    if (resources != nullptr)
-    {
-        try
+        stage = "subsystem-initialization-failed";
+        if (!InitializeSubsystems())
         {
+            RVX_CORE_ERROR("=== RenderVerseX Engine Initialization Failed ===");
+            return fail(stage);
+        }
+
+        // Both animation owners share the initialized Resource manager and must
+        // outlive all per-World bridges.
+        Resource::ResourceSubsystem* resources = GetSubsystem<Resource::ResourceSubsystem>();
+        if (resources != nullptr)
+        {
+            stage = "animation-service-construction-failed";
             m_ecsAnimationAssetService =
                 std::make_shared<AnimationSceneAdapters::EcsAnimationAssetService>(*resources);
             m_resourceAnimationEvaluator =
                 std::make_shared<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>(
                     m_ecsAnimationAssetService->CreateResolver());
         }
-        catch (const std::exception& exception)
-        {
-            RVX_CORE_ERROR("Engine could not construct ECS animation services: {}", exception.what());
-            static_cast<void>(RollbackFailedInitialization());
-            m_initializationRollbackPending = true;
-            m_shouldShutdown = true;
-            startupSpan.SetAttribute("result", "animation-service-construction-failed");
-            return false;
-        }
-        catch (...)
-        {
-            RVX_CORE_ERROR("Engine could not construct ECS animation services");
-            static_cast<void>(RollbackFailedInitialization());
-            m_initializationRollbackPending = true;
-            m_shouldShutdown = true;
-            startupSpan.SetAttribute("result", "animation-service-construction-failed");
-            return false;
-        }
-    }
 
-    // Feature bridges are per-World consumers, while the gateways own the only feature runtime
-    // side tables. Construct all three only after Resource's update-thread manager is live. A
-    // host without that seam remains valid for non-World use, but CreateWorld fails closed rather
-    // than constructing a partial feature runtime or falling back to legacy Components.
-    if (resources == nullptr || !resources->GetManager().IsInitialized())
-    {
-        RVX_CORE_WARN(
-            "ECS feature runtime gateways are unavailable because ResourceSubsystem is not active; World creation will fail closed.");
-    }
-    else
-    {
-        try
+        if (resources == nullptr || !resources->GetManager().IsInitialized())
         {
+            RVX_CORE_WARN(
+                "ECS feature runtime gateways are unavailable because ResourceSubsystem is not active; World creation will fail closed.");
+        }
+        else
+        {
+            stage = "feature-gateway-construction-failed";
             m_particleEcsGateway = std::make_unique<Particle::ParticleEcsRuntimeGateway>(
                 resources->GetManager(), resources);
             m_waterEcsGateway = std::make_unique<Water::WaterEcsRuntimeGateway>();
             m_terrainEcsGateway = std::make_unique<Terrain::TerrainEcsRuntimeGateway>();
         }
-        catch (const std::exception& exception)
-        {
-            RVX_CORE_ERROR(
-                "Engine could not construct ECS feature runtime gateways: {}", exception.what());
-            static_cast<void>(RollbackFailedInitialization());
-            m_initializationRollbackPending = true;
-            m_shouldShutdown = true;
-            startupSpan.SetAttribute("result", "feature-gateway-construction-failed");
-            return false;
-        }
-        catch (...)
-        {
-            RVX_CORE_ERROR("Engine could not construct ECS feature runtime gateways");
-            static_cast<void>(RollbackFailedInitialization());
-            m_initializationRollbackPending = true;
-            m_shouldShutdown = true;
-            startupSpan.SetAttribute("result", "feature-gateway-construction-failed");
-            return false;
-        }
+    }
+    catch (const std::exception& exception)
+    {
+        RVX_CORE_ERROR("Engine startup failed ({}): {}", stage, exception.what());
+        return fail(stage);
+    }
+    catch (...)
+    {
+        RVX_CORE_ERROR("Engine startup failed ({}) with an unknown exception", stage);
+        return fail(stage);
     }
 
     m_initialized = true;
@@ -374,12 +356,7 @@ void Engine::Shutdown()
     {
         if (m_initializationRollbackPending)
         {
-            const bool rollbackComplete = RollbackFailedInitialization();
-            if (rollbackComplete && m_config.enableJobSystem)
-            {
-                JobSystem::Get().Shutdown();
-            }
-            m_initializationRollbackPending = !rollbackComplete;
+            static_cast<void>(RollbackFailedInitialization());
         }
         return;
     }
@@ -472,27 +449,16 @@ void Engine::Shutdown()
 
     // No composition can outlive the subsystems it references.
     m_ecsRenderComposition.reset();
-    Resource::ResourceSubsystem* resources = GetSubsystem<Resource::ResourceSubsystem>();
-    ShutdownSubsystems();
-    shutdown.subsystemsStopped = !m_subsystems.IsInitialized();
-    if (resources != nullptr)
-    {
-        shutdown.resourceSubsystemObserved = true;
-        const Resource::ResourceShutdownDiagnostics& resourceShutdown =
-            resources->GetLastShutdownDiagnostics();
-        shutdown.resourceSubsystemClean = resourceShutdown.available && resourceShutdown.clean;
-    }
+    ShutdownSubsystems(shutdown);
 
-    if (m_config.enableJobSystem)
-    {
-        JobSystem::Get().Shutdown();
-    }
+    ReleaseOwnedJobSystem();
     shutdown.jobSystemStopped = !JobSystem::Get().IsInitialized();
     m_initialized = false;
     shutdown.clean = IsTerminalRenderShutdown(shutdown.render.code) &&
+                     !m_subsystems.HasDeinitializationFailure() &&
                      shutdown.subsystemsStopped && shutdown.resourceSubsystemClean &&
                      shutdown.worldCountAfterShutdown == 0 && shutdown.activeWorldCleared &&
-                     shutdown.jobSystemStopped;
+                     !m_ownsJobSystem;
     m_lastShutdownDiagnostics = std::move(shutdown);
     RVX_CORE_INFO("=== RenderVerseX Engine Shutdown Complete ===");
 }
@@ -633,44 +599,25 @@ void Engine::DestroyWorld(const std::string& name)
         RVX_CORE_WARN("World '{}' not found", name);
         return;
     }
-    World* const previouslyActive = m_activeWorld;
-    const bool wasDestroyRequested = found->second.destroyRequested;
-    if (!BeginWorldShutdown(found->second))
+    WorldEntry& requested = found->second;
+    if (requested.destroyRequested)
     {
-        RVX_CORE_ERROR("World '{}' could not begin ECS shutdown drain", name);
         return;
     }
 
-    if (!wasDestroyRequested && previouslyActive != found->second.world.get())
+    WorldEntry* current = FindWorldEntry(m_activeWorld);
+    const bool alreadyDraining = current != nullptr && current->destroyRequested;
+    requested.destroyRequested = true;
+    requested.resumeAfterDrain = false;
+    if (alreadyDraining)
     {
-        const WorldEntry* previousEntry = FindWorldEntry(previouslyActive);
-        if (previousEntry != nullptr && !previousEntry->destroyRequested)
-        {
-            found->second.resumeActiveWorld = previouslyActive;
-        }
+        return;
     }
-    else if (!wasDestroyRequested)
+    if (current != nullptr && current != &requested)
     {
-        // Active World destruction has no previous active World to restore.
-        // Capture a deterministic live successor now, before this entry is
-        // removed, so completion never leaves a live Engine with null active
-        // World state.
-        const auto successor = std::find_if(
-            m_worlds.begin(),
-            m_worlds.end(),
-            [&found](const auto& item)
-            {
-                return &item != &*found && !item.second.destroyRequested;
-            });
-        if (successor != m_worlds.end())
-        {
-            found->second.resumeActiveWorld = successor->second.world.get();
-        }
+        current->resumeAfterDrain = true;
     }
-
-    // Destruction is asynchronous: Tick keeps this World active until the
-    // global ECS owner publishes and observes its exact removal proof.
-    m_activeWorld = found->second.world.get();
+    SelectNextWorldForShutdown();
 }
 
 IWorldEcsRuntimeServices* Engine::GetWorldEcsRuntimeServices(World* world) noexcept
@@ -755,10 +702,8 @@ void Engine::ShutdownWorlds()
 {
     for (auto& [name, entry] : m_worlds)
     {
-        if (!entry.destroyRequested)
-        {
-            static_cast<void>(BeginWorldShutdown(entry));
-        }
+        entry.destroyRequested = true;
+        entry.resumeAfterDrain = false;
     }
     SelectNextWorldForShutdown();
 
@@ -806,30 +751,10 @@ void Engine::FinalizeDestroyRequestedWorlds(float deltaTime)
     {
         return;
     }
-    World* const resumeActiveWorld = completed->second.resumeActiveWorld;
     RVX_CORE_INFO("Destroyed ECS World: {}", completed->first);
-    m_worlds.erase(completed);
     m_activeWorld = nullptr;
-    const WorldEntry* resumeEntry = FindWorldEntry(resumeActiveWorld);
-    if (resumeEntry != nullptr && !resumeEntry->destroyRequested)
-    {
-        m_activeWorld = resumeActiveWorld;
-    }
+    m_worlds.erase(completed);
     SelectNextWorldForShutdown();
-}
-
-bool Engine::BeginWorldShutdown(WorldEntry& entry)
-{
-    if (entry.destroyRequested)
-    {
-        return true;
-    }
-    if (entry.ecsRuntime == nullptr || !entry.ecsRuntime->BeginShutdown())
-    {
-        return false;
-    }
-    entry.destroyRequested = true;
-    return true;
 }
 
 Engine::WorldEntry* Engine::FindWorldEntry(World* world) noexcept
@@ -860,36 +785,37 @@ const Engine::WorldEntry* Engine::FindWorldEntry(World* world) const noexcept
 
 void Engine::SelectNextWorldForShutdown()
 {
-    if (m_activeWorld != nullptr)
+    // Finish the current publisher first. BeginShutdown cancels tracked
+    // requests, so queued Worlds must wait for their turn to publish proofs.
+    WorldEntry* selected = FindWorldEntry(m_activeWorld);
+    if (selected == nullptr || !selected->destroyRequested)
     {
-        WorldEntry* active = FindWorldEntry(m_activeWorld);
-        if (active != nullptr)
+        const auto pending = std::find_if(
+            m_worlds.begin(), m_worlds.end(),
+            [](const auto& item) { return item.second.destroyRequested; });
+        if (pending == m_worlds.end())
         {
+            const auto resume = std::find_if(
+                m_worlds.begin(), m_worlds.end(),
+                [](const auto& item) { return item.second.resumeAfterDrain; });
+            const auto live = resume != m_worlds.end() ? resume : m_worlds.begin();
+            if (live != m_worlds.end())
+            {
+                live->second.resumeAfterDrain = false;
+                m_activeWorld = live->second.world.get();
+            }
             return;
         }
+        selected = &pending->second;
     }
 
-    const auto live = std::find_if(
-        m_worlds.begin(),
-        m_worlds.end(),
-        [](const auto& item) { return !item.second.destroyRequested; });
-    if (live != m_worlds.end())
+    m_activeWorld = selected->world.get();
+    if (!selected->ecsRuntime->BeginShutdown())
     {
-        m_activeWorld = live->second.world.get();
-        return;
-    }
-
-    const auto draining = std::find_if(
-        m_worlds.begin(),
-        m_worlds.end(),
-        [](const auto& item) { return item.second.destroyRequested; });
-    if (draining != m_worlds.end())
-    {
-        m_activeWorld = draining->second.world.get();
-    }
-    else if (m_activeWorld != nullptr && FindWorldEntry(m_activeWorld) == nullptr)
-    {
-        m_activeWorld = nullptr;
+        // PrepareForShutdown retries BeginShutdown. Keep the request and the
+        // publication slot until the owner can complete this exact drain.
+        RVX_CORE_ERROR("World '{}' could not begin ECS shutdown drain",
+                       selected->world->GetConfig().name);
     }
 }
 
@@ -945,15 +871,15 @@ bool Engine::InitializeSubsystems()
 
     if (resources != nullptr)
     {
-        if (!resources->Configure(
-                m_config.resourceManager,
-                std::move(*m_runtimeDependencies.resourceManager)))
+        // Configure consumes its argument even on failure. A retry must never
+        // treat a moved-from dependency bundle as a fresh composition.
+        auto dependencies = std::exchange(m_runtimeDependencies.resourceManager, std::nullopt);
+        if (!resources->Configure(m_config.resourceManager, std::move(*dependencies)))
         {
             RVX_CORE_ERROR("Failed to install Engine resource runtime dependencies");
             subsystemsSpan.SetAttribute("result", "resource-configuration-failed");
             return false;
         }
-        m_runtimeDependencies.resourceManager.reset();
     }
 
     if (render != nullptr)
@@ -990,8 +916,14 @@ bool Engine::InitializeSubsystems()
                 m_ecsRenderComposition->BeforeRenderSubsystemInitialize();
             }
         },
-        [this, &subsystemInitializationSpan](EngineSubsystem& subsystem)
+        [this, resources, &subsystemInitializationSpan](EngineSubsystem& subsystem)
         {
+            // A later failure may unwind Resource inside InitializeAll. Its
+            // last shutdown receipt survives an early rejection on retry.
+            if (&subsystem == resources)
+            {
+                m_resourceSubsystemStarted = true;
+            }
             subsystemInitializationSpan.SetAttribute("result", "initialized");
             subsystemInitializationSpan.End();
             if (&subsystem == GetSubsystem<WindowSubsystem>())
@@ -1014,12 +946,58 @@ void Engine::TickSubsystems(float deltaTime)
     m_subsystems.TickAll(deltaTime);
 }
 
-void Engine::ShutdownSubsystems()
+void Engine::ShutdownSubsystems(EngineShutdownDiagnostics& shutdown)
 {
     m_subsystems.DeinitializeAll();
+    shutdown.subsystemsStopped = !m_subsystems.IsInitialized();
+    if (m_resourceSubsystemStarted)
+    {
+        shutdown.resourceSubsystemObserved = true;
+        const auto& receipt = GetSubsystem<Resource::ResourceSubsystem>()->GetLastShutdownDiagnostics();
+        shutdown.resourceSubsystemClean = receipt.available && receipt.clean;
+    }
+}
+
+void Engine::ReleaseOwnedJobSystem()
+{
+    if (m_ownsJobSystem)
+    {
+        JobSystem::Get().Shutdown();
+        m_ownsJobSystem = false;
+    }
 }
 
 bool Engine::RollbackFailedInitialization()
+{
+    m_shouldShutdown = true;
+    m_initializationRollbackPending = true;
+    EngineShutdownDiagnostics shutdown;
+    shutdown.available = true;
+    shutdown.initializationAttempted = true;
+    shutdown.frameNumber = m_frameNumber;
+    shutdown.subsystemCount = m_subsystems.GetCount();
+
+    // Render may need another owner-thread attempt. Keep the pool and all
+    // remaining services alive until its terminal drain has completed.
+    const bool drained = DrainFailedInitialization(shutdown);
+    if (drained)
+    {
+        ReleaseOwnedJobSystem();
+        m_initializationRollbackPending = false;
+    }
+    shutdown.render = m_lastRenderShutdownResult;
+    shutdown.worldCountAfterShutdown = m_worlds.size();
+    shutdown.activeWorldCleared = m_activeWorld == nullptr;
+    shutdown.jobSystemStopped = !JobSystem::Get().IsInitialized();
+    shutdown.clean = drained && shutdown.subsystemsStopped && shutdown.resourceSubsystemClean &&
+                     shutdown.activeWorldCleared &&
+                     !m_subsystems.HasDeinitializationFailure() &&
+                     shutdown.worldCountAfterShutdown == 0 && !m_ownsJobSystem;
+    m_lastShutdownDiagnostics = std::move(shutdown);
+    return drained;
+}
+
+bool Engine::DrainFailedInitialization(EngineShutdownDiagnostics& shutdown)
 {
     // InitializeAll may already have unwound a failed subsystem sequence, but
     // the configured ECS render owner still holds the only proof/lifecycle
@@ -1072,7 +1050,7 @@ bool Engine::RollbackFailedInitialization()
     m_ecsRenderComposition.reset();
     m_activeWorld = nullptr;
     m_worlds.clear();
-    ShutdownSubsystems();
+    ShutdownSubsystems(shutdown);
     return true;
 }
 

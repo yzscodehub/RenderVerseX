@@ -291,6 +291,9 @@ namespace RVX
 
             std::vector<TBase*> initializedThisCall;
             initializedThisCall.reserve(m_ordered.size());
+            // Only a new lifecycle clears the previous failure. A redundant
+            // InitializeAll or an invalid dependency graph starts no lifecycle.
+            m_deinitializationFailed = false;
             for (auto* subsystem : m_ordered)
             {
                 try
@@ -347,27 +350,7 @@ namespace RVX
                 return true;
             }
 
-            bool succeeded = true;
-            RVX_CORE_DEBUG("Deinitializing subsystem: {}", subsystem->GetName());
-            try
-            {
-                subsystem->Deinitialize();
-            }
-            catch (const std::exception& e)
-            {
-                RVX_CORE_ERROR("Subsystem '{}' failed during deinitialize: {}",
-                               subsystem->GetName(),
-                               e.what());
-                succeeded = false;
-            }
-            catch (...)
-            {
-                RVX_CORE_ERROR("Subsystem '{}' failed during deinitialize with an unknown exception",
-                               subsystem->GetName());
-                succeeded = false;
-            }
-
-            subsystem->SetInitialized(false);
+            const bool succeeded = DeinitializeOne(*subsystem, "deinitialize");
             m_initialized = std::any_of(
                 m_subsystems.begin(),
                 m_subsystems.end(),
@@ -391,23 +374,7 @@ namespace RVX
                     continue;
                 }
 
-                RVX_CORE_DEBUG("Deinitializing subsystem: {}", (*it)->GetName());
-                try
-                {
-                    (*it)->Deinitialize();
-                }
-                catch (const std::exception& e)
-                {
-                    RVX_CORE_ERROR("Subsystem '{}' failed during deinitialize: {}",
-                                   (*it)->GetName(),
-                                   e.what());
-                }
-                catch (...)
-                {
-                    RVX_CORE_ERROR("Subsystem '{}' failed during deinitialize with an unknown exception",
-                                   (*it)->GetName());
-                }
-                (*it)->SetInitialized(false);
+                DeinitializeOne(**it, "deinitialize");
             }
 
             m_initialized = false;
@@ -486,6 +453,12 @@ namespace RVX
          * @brief Check if collection is initialized
          */
         bool IsInitialized() const { return m_initialized; }
+
+        /// Includes individual stops, reverse shutdown and startup unwind.
+        [[nodiscard]] bool HasDeinitializationFailure() const noexcept
+        {
+            return m_deinitializationFailed;
+        }
 
     private:
         struct DependencyGraph
@@ -780,6 +753,33 @@ namespace RVX
             return true;
         }
 
+        bool DeinitializeOne(TBase& subsystem, const char* phase)
+        {
+            RVX_CORE_DEBUG("Deinitializing subsystem: {}", subsystem.GetName());
+            bool succeeded = true;
+            try
+            {
+                subsystem.Deinitialize();
+            }
+            catch (const std::exception& e)
+            {
+                RVX_CORE_ERROR("Subsystem '{}' failed during {}: {}",
+                               subsystem.GetName(), phase, e.what());
+                succeeded = false;
+            }
+            catch (...)
+            {
+                RVX_CORE_ERROR("Subsystem '{}' failed during {} with an unknown exception",
+                               subsystem.GetName(), phase);
+                succeeded = false;
+            }
+            // Never repeat a partially executed callback. Keep its failure
+            // observable even after the remaining subsystems have stopped.
+            subsystem.SetInitialized(false);
+            m_deinitializationFailed = m_deinitializationFailed || !succeeded;
+            return succeeded;
+        }
+
         void UnwindInitialized(std::vector<TBase*>& initialized)
         {
             for (auto it = initialized.rbegin(); it != initialized.rend(); ++it)
@@ -790,23 +790,7 @@ namespace RVX
                     continue;
                 }
 
-                RVX_CORE_DEBUG("Unwinding subsystem: {}", subsystem->GetName());
-                try
-                {
-                    subsystem->Deinitialize();
-                }
-                catch (const std::exception& e)
-                {
-                    RVX_CORE_ERROR("Subsystem '{}' failed during initialization unwind: {}",
-                                   subsystem->GetName(),
-                                   e.what());
-                }
-                catch (...)
-                {
-                    RVX_CORE_ERROR("Subsystem '{}' failed during initialization unwind with an unknown exception",
-                                   subsystem->GetName());
-                }
-                subsystem->SetInitialized(false);
+                DeinitializeOne(*subsystem, "initialization unwind");
             }
 
             initialized.clear();
@@ -824,6 +808,7 @@ namespace RVX
         std::vector<TBase*> m_ordered;
         bool m_orderDirty = true;
         bool m_initialized = false;
+        bool m_deinitializationFailed = false;
     };
 
 } // namespace RVX

@@ -74,6 +74,7 @@ namespace RVX
         bool resourceSubsystemObserved = false;
         bool resourceSubsystemClean = true;
         bool activeWorldCleared = false;
+        // Observed global state. A host-owned pool may remain live after clean shutdown.
         bool jobSystemStopped = false;
         RenderShutdownResult render{};
         bool clean = false;
@@ -95,21 +96,29 @@ namespace RVX
      *
      * Usage:
      * @code
-     * Engine engine(EngineRuntimeDependencies{});
+     * // Supply the host's resource and shader dependencies.
+     * Engine engine(std::move(dependencies));
      * engine.SetConfig(config);
      *
      * // Add subsystems (order doesn't matter - dependencies are resolved automatically)
      * engine.AddSubsystem<WindowSubsystem>();
      * engine.AddSubsystem<InputSubsystem>();
+     * engine.AddSubsystem<Resource::ResourceSubsystem>();
      * engine.AddSubsystem<RenderSubsystem>();
      *
-     * engine.Initialize();
-     *
-     * while (!engine.ShouldShutdown()) {
-     *     engine.Tick();
+     * if (engine.Initialize()) {
+     *     while (!engine.ShouldShutdown()) {
+     *         engine.Tick();
+     *     }
+     *     // Keep the host's services alive through the entire drain.
+     *     const auto deadline = std::chrono::steady_clock::now() + config.renderRuntime.shutdownWatchdog;
+     *     do {
+     *         engine.Shutdown();
+     *         if (!engine.IsInitialized()) break;
+     *         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+     *     } while (std::chrono::steady_clock::now() < deadline);
+     *     // Check GetLastShutdownDiagnostics().clean before reporting success.
      * }
-     *
-     * engine.Shutdown();
      * @endcode
      */
     class Engine
@@ -196,7 +205,9 @@ namespace RVX
         World* GetWorld(const std::string& name = "Main") const;
 
         /**
-         * @brief Destroy a world by name
+         * @brief Request asynchronous destruction. One World at a time owns
+         * removal publication. Remaining requests drain in name order before
+         * the original active World resumes, if it still exists.
          * @param name Name of the world to destroy
          */
         void DestroyWorld(const std::string& name);
@@ -221,7 +232,9 @@ namespace RVX
         // Lifecycle
         // =====================================================================
 
-        /// Initialize the engine and all subsystems
+        /// Initialize the engine and all subsystems. Retry on this instance
+        /// requires that all required move-only runtime dependencies remain
+        /// available. Once consumed, construct a new Engine with a fresh bundle.
         bool Initialize();
 
         /// Process one frame (uses internal time tracking)
@@ -257,7 +270,10 @@ namespace RVX
          */
         void TickWithoutRender(float deltaTime);
 
-        /// Shutdown the engine
+        /// Advance shutdown once on the owner thread. Retry while initialized.
+        /// Retain host dependencies until the Engine leaves scope. Destruction
+        /// retries unfinished drains within the render shutdown watchdog and
+        /// fails closed if the required terminal proofs remain unavailable.
         void Shutdown();
 
         /// Request engine shutdown (sets shutdown flag)
@@ -327,7 +343,7 @@ namespace RVX
         void TickFrame(float32 deltaTime, float64 absoluteTimeSeconds,
                        IFramePublicationGate* gate = nullptr);
         void TickSubsystems(float deltaTime);
-        void ShutdownSubsystems();
+        void ShutdownSubsystems(EngineShutdownDiagnostics& shutdown);
         void TickWorlds(float deltaTime);
         void ShutdownWorlds();
         void RenderAfterWorlds(float32 deltaTime,
@@ -337,8 +353,9 @@ namespace RVX
                                uint32 deterministicSeed,
                                IFramePublicationGate* gate = nullptr);
         void FinalizeDestroyRequestedWorlds(float deltaTime);
+        void ReleaseOwnedJobSystem();
         [[nodiscard]] bool RollbackFailedInitialization();
-        [[nodiscard]] bool BeginWorldShutdown(WorldEntry& entry);
+        [[nodiscard]] bool DrainFailedInitialization(EngineShutdownDiagnostics& shutdown);
         [[nodiscard]] WorldEntry* FindWorldEntry(World* world) noexcept;
         [[nodiscard]] const WorldEntry* FindWorldEntry(World* world) const noexcept;
         void SelectNextWorldForShutdown();
@@ -348,9 +365,9 @@ namespace RVX
             std::unique_ptr<World> world;
             std::unique_ptr<WorldEcsRuntimeComposition> ecsRuntime;
             float64 fixedTimeAccumulatorSeconds = 0.0;
-            // The live World that was active when this entry began draining.
-            // It is restored only after this entry's removal proof completes.
-            World* resumeActiveWorld = nullptr;
+            // Mark the original entry itself so removal, including same-name
+            // recreation during a drain, cannot leave a stale resume target.
+            bool resumeAfterDrain = false;
             bool destroyRequested = false;
         };
 
@@ -381,6 +398,8 @@ namespace RVX
         EngineShutdownDiagnostics m_lastShutdownDiagnostics{};
 
         bool m_initialized = false;
+        bool m_ownsJobSystem = false;
+        bool m_resourceSubsystemStarted = false;
         bool m_initializationRollbackPending = false;
         bool m_shouldShutdown = false;
         uint64_t m_frameNumber = 0;
