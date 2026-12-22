@@ -94,12 +94,24 @@ namespace RVX
     }
 
     RuntimeFrameWaitResult RuntimeFrameDriver::WaitFor(
-        const RuntimeFrameWaitRequest& request)
+        const RuntimeFrameWaitRequest& initialRequest)
     {
+        auto request = initialRequest;
         RuntimeFrameWaitResult result;
+        const auto resolve = [&]()
+        {
+            // An Engine tick may consume an attempt ID without publishing.
+            // Bind before evaluating even the first mailbox snapshot, which
+            // can already contain a drop or presentation of the new frame.
+            if (request.bindNextLoadingFrame)
+            {
+                result.boundLoadingFrameSequence = BindLoadingFrame(
+                    request, result.diagnostics, m_engine.GetRenderRuntimeDiagnostics());
+            }
+            return ResolveWaitOutcome(request, result.diagnostics);
+        };
         result.diagnostics = m_render.GetDiagnosticsSnapshot();
-        if (const auto outcome =
-                ResolveWaitOutcome(request, result.diagnostics))
+        if (const auto outcome = resolve())
         {
             result.code = *outcome;
             return result;
@@ -151,7 +163,7 @@ namespace RVX
                     if (publication)
                     {
                         result.diagnostics = *publication;
-                        if (const auto outcome = ResolveWaitOutcome(request, result.diagnostics))
+                        if (const auto outcome = resolve())
                         {
                             result.code = *outcome;
                             return result;
@@ -175,8 +187,7 @@ namespace RVX
                     break;
             }
             ++result.ticks;
-            if (const auto outcome =
-                    ResolveWaitOutcome(request, result.diagnostics))
+            if (const auto outcome = resolve())
             {
                 result.code = *outcome;
                 return result;
@@ -196,7 +207,7 @@ namespace RVX
                     break;
                 }
                 result.diagnostics = *publication;
-                if (const auto outcome = ResolveWaitOutcome(request, result.diagnostics))
+                if (const auto outcome = resolve())
                 {
                     result.code = *outcome;
                     return result;
@@ -206,6 +217,32 @@ namespace RVX
 
         result.code = RuntimeFrameWaitCode::TickBudgetExceeded;
         return result;
+    }
+
+    uint64 RuntimeFrameDriver::BindLoadingFrame(
+        RuntimeFrameWaitRequest& request,
+        const RenderDiagnosticsSnapshot& diagnostics,
+        const EngineRenderRuntimeDiagnostics& producer) noexcept
+    {
+        const uint64 floor = request.minimumPublishedSequence;
+        if (!request.bindNextLoadingFrame || !request.CanAwaitLoadingSurface() ||
+            floor == 0 || request.minimumSubmittedSequence != floor ||
+            request.minimumPresentedSequence != floor)
+        {
+            return 0;
+        }
+        // The producer receipt is synchronous. Render's mailbox can lag it.
+        const uint64 accepted = producer.available && producer.requiredSceneFrameSequence >= floor
+            ? producer.requiredSceneFrameSequence : diagnostics.lastPublishedFrameSequence;
+        if (accepted < floor)
+        {
+            return 0;
+        }
+        request.bindNextLoadingFrame = false;
+        request.minimumPublishedSequence = accepted;
+        request.minimumSubmittedSequence = accepted;
+        request.minimumPresentedSequence = accepted;
+        return accepted;
     }
 
     RuntimeFrameDriver::TickAction RuntimeFrameDriver::SelectTickAction(
@@ -301,7 +338,15 @@ namespace RVX
         {
             return RuntimeFrameWaitCode::TargetPresentationSkipped;
         }
-        if (exactPresentation && diagnostics.lastPresentedFrameSequence > target)
+        // The diagnostics mailbox may coalesce consecutive surface drops.
+        // A later drop supersedes the target only once the owner also moved
+        // past it. A presented frame may still have a pending readback.
+        const bool missedDrop =
+            diagnostics.lastUnpresentedFrameSequence > target &&
+            diagnostics.lastPresentedFrameSequence < target &&
+            diagnostics.lastAcquiredFrameSequence > target;
+        if (exactPresentation &&
+            (diagnostics.lastPresentedFrameSequence > target || missedDrop))
         {
             return RuntimeFrameWaitCode::TargetPresentationSuperseded;
         }

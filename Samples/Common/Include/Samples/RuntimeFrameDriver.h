@@ -58,6 +58,9 @@ namespace RVX
         /** A loader may wait for a native surface before the fixed sequence
          * starts. The existing deadline still bounds this wait. */
         bool allowSurfaceWaitDuringLoading = false;
+        /** Before the first acceptance only, minimumPublishedSequence is
+         * a lower bound. Lock all three barriers to the first new frame. */
+        bool bindNextLoadingFrame = false;
 
         [[nodiscard]] bool CanAwaitLoadingSurface() const noexcept
         {
@@ -72,6 +75,7 @@ namespace RVX
             RuntimeFrameWaitCode::TickBudgetExceeded;
         uint32 ticks = 0;
         RenderDiagnosticsSnapshot diagnostics{};
+        uint64 boundLoadingFrameSequence = 0;
 
         [[nodiscard]] bool Reached() const noexcept
         {
@@ -107,6 +111,10 @@ namespace RVX
             ProgressPoll
         };
 
+        [[nodiscard]] static uint64 BindLoadingFrame(
+            RuntimeFrameWaitRequest& request,
+            const RenderDiagnosticsSnapshot& diagnostics,
+            const EngineRenderRuntimeDiagnostics& producer) noexcept;
         [[nodiscard]] static TickAction SelectTickAction(
             const RuntimeFrameWaitRequest& request,
             const RenderDiagnosticsSnapshot& diagnostics,

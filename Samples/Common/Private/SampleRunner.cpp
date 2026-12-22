@@ -594,6 +594,7 @@ namespace
 
             bool BeforePublish(uint64 candidate) noexcept override
             {
+                candidateSequence = candidate;
                 if (called || m_request.advanceEngine || !m_request.pumpRenderProgressOnly ||
                     !m_request.requireExactPresentation || m_request.captureRequestId ||
                     !m_request.minimumPresentedSequence ||
@@ -608,6 +609,7 @@ namespace
                 try
                 {
                     result = m_driver.WaitFor(m_request);
+                    waitReturned = true;
                 }
                 catch (...)
                 {
@@ -621,8 +623,10 @@ namespace
             }
 
             RuntimeFrameWaitResult result;
+            uint64 candidateSequence = 0;
             uint64 waitNs = 0;
             bool called = false;
+            bool waitReturned = false;
 
         private:
             RuntimeFrameDriver& m_driver;
@@ -8764,7 +8768,7 @@ namespace
                     if (options.common.frames > 0)
                     {
                         RuntimeFrameWaitRequest request;
-                        const uint64 targetSequence = ahead ? ahead->sequence :
+                        uint64 targetSequence = ahead ? ahead->sequence :
                             ResolveFrameWaitTargetSequence(
                                 publishedBeforeOuterTick,
                                 diagnostics.lastPublishedFrameSequence);
@@ -8835,6 +8839,10 @@ namespace
                             deterministicEpochActive,
                             sampleDeltaTime,
                             request);
+                        request.bindNextLoadingFrame = request.CanAwaitLoadingSurface() &&
+                            !ahead && !captureFrame && !captureQueued &&
+                            diagnostics.lastPublishedFrameSequence == publishedBeforeOuterTick &&
+                            targetSequence > publishedBeforeOuterTick;
                         const auto waitStart = hostNow();
                         const uint64 finalTick = benchmarkSeriesEnabled
                             ? BenchmarkWarmupFrames + options.common.frames
@@ -8881,8 +8889,29 @@ namespace
                                 accepted.temporalEpoch != presentedEngine->temporalEpoch ||
                                 accepted.cameraCutRevision != presentedEngine->cameraCutRevision)
                             {
-                                error = "Tour preparation lost exact presentation or continuity at " +
-                                    std::to_string(targetSequence);
+                                const auto surface = window->CaptureRenderSurface();
+                                const auto snapshot = render->AcquireDiagnosticsSnapshot();
+                                const auto& latest = snapshot ? *snapshot : diagnostics;
+                                std::ostringstream detail;
+                                detail << "Tour preparation lost exact presentation or continuity at "
+                                       << targetSequence << ", gate.called=" << gate.called
+                                       << ", gate.candidate=" << gate.candidateSequence
+                                       << ", gate.waitNs=" << gate.waitNs;
+                                if (gate.waitReturned)
+                                    detail << ", " << DescribeFrameWait(waitResult, targetSequence);
+                                else
+                                    detail << ", waitCode=unavailable";
+                                detail << ", accepted.available=" << accepted.available
+                                       << ", accepted=" << accepted.requiredSceneFrameSequence
+                                       << ", epoch=" << presentedEngine->temporalEpoch
+                                       << "->" << accepted.temporalEpoch
+                                       << ", cut=" << presentedEngine->cameraCutRevision
+                                       << "->" << accepted.cameraCutRevision
+                                       << ", renderSurface=" << latest.surfaceGeneration
+                                       << "/" << latest.surfaceWidth << "x" << latest.surfaceHeight
+                                       << ", nativeSurface=" << surface.generation
+                                       << "/" << surface.width << "x" << surface.height;
+                                error = detail.str();
                                 engine.RequestShutdown();
                                 break;
                             }
@@ -8893,6 +8922,8 @@ namespace
                         {
                             waitResult = frameDriver.WaitFor(request);
                             hostWaitNs = hostElapsed(waitStart);
+                            if (waitResult.boundLoadingFrameSequence != 0)
+                                targetSequence = waitResult.boundLoadingFrameSequence;
                         }
                         diagnostics = waitResult.diagnostics;
                         if (waitResult.Reached())

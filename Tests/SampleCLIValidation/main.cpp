@@ -29,6 +29,14 @@ namespace RVX
 {
     struct RuntimeFrameDriverTestAccess
     {
+        [[nodiscard]] static uint64 BindLoadingFrame(
+            RuntimeFrameWaitRequest& request,
+            const RenderDiagnosticsSnapshot& diagnostics,
+            const EngineRenderRuntimeDiagnostics& producer) noexcept
+        {
+            return RuntimeFrameDriver::BindLoadingFrame(request, diagnostics, producer);
+        }
+
         [[nodiscard]] static bool UsesFullTick(
             const RuntimeFrameWaitRequest& request,
             const RenderDiagnosticsSnapshot& diagnostics,
@@ -5081,6 +5089,134 @@ namespace
         diagnostics.lastCapture.frameSequence = target;
         EXPECT_TRUE(RVX::RuntimeFrameDriverTestAccess::HasReached(
             request, diagnostics));
+    }
+
+    TEST(SampleCLIValidation,
+         LoadingWaitBindsFirstAcceptedFrameAfterRejectedAttempts)
+    {
+        using Driver = RVX::RuntimeFrameDriverTestAccess;
+        using Runner = RVX::SampleRunnerTestAccess;
+        for (const RVX::uint64 previous : {0u, 1u})
+        {
+            SCOPED_TRACE(previous);
+            RVX::RenderDiagnosticsSnapshot diagnostics;
+            diagnostics.lifecycle = RVX::RenderLifecycleState::Running;
+            diagnostics.lastPublishedFrameSequence = previous;
+            diagnostics.lastSubmittedFrameSequence = previous;
+            diagnostics.lastPresentedFrameSequence = previous;
+            RVX::EngineRenderRuntimeDiagnostics producer;
+            producer.available = true;
+            producer.requiredSceneFrameSequence = previous;
+
+            RVX::RuntimeFrameWaitRequest request;
+            const auto target = Runner::ResolveFrameWaitTargetSequence(
+                previous, diagnostics.lastPublishedFrameSequence);
+            request.minimumPublishedSequence = target;
+            request.minimumSubmittedSequence = target;
+            request.minimumPresentedSequence = target;
+            request.requireExactPresentation = true;
+            request.allowSurfaceWaitDuringLoading = true;
+            request.bindNextLoadingFrame = true;
+            Runner::ConfigureFrameWaitPolicy(false, 1.0f / 60.0f, request);
+            EXPECT_EQ(Driver::BindLoadingFrame(request, diagnostics, producer), 0u);
+            ASSERT_TRUE(Driver::UsesFullTick(request, diagnostics, producer));
+
+            // Extraction consumed one or two attempt IDs. The producer
+            // accepts the next frame before Render updates its mailbox.
+            const auto accepted = previous + (previous == 0 ? 3u : 2u);
+            producer.requiredSceneFrameSequence = accepted;
+            ASSERT_EQ(Driver::BindLoadingFrame(request, diagnostics, producer), accepted);
+            EXPECT_EQ(request.minimumPublishedSequence, accepted);
+            EXPECT_EQ(request.minimumSubmittedSequence, accepted);
+            EXPECT_EQ(request.minimumPresentedSequence, accepted);
+            EXPECT_TRUE(Driver::UsesProgressPoll(request, diagnostics, producer));
+            diagnostics.lastPublishedFrameSequence = accepted;
+            diagnostics.lastAcquiredFrameSequence = accepted;
+            diagnostics.lastSubmittedFrameSequence = accepted;
+            EXPECT_FALSE(Driver::ResolveWaitOutcome(request, diagnostics).has_value());
+
+            auto dropped = diagnostics;
+            dropped.lastUnpresentedFrameSequence = accepted;
+            EXPECT_EQ(Driver::ResolveWaitOutcome(request, dropped),
+                      RVX::RuntimeFrameWaitCode::TargetPresentationSkipped);
+            diagnostics.lastPresentedFrameSequence = accepted;
+            EXPECT_EQ(Driver::ResolveWaitOutcome(request, diagnostics),
+                      RVX::RuntimeFrameWaitCode::Reached);
+
+            diagnostics.lastPublishedFrameSequence = accepted + 1;
+            diagnostics.lastSubmittedFrameSequence = accepted + 1;
+            diagnostics.lastPresentedFrameSequence = accepted + 1;
+            producer.requiredSceneFrameSequence = accepted + 1;
+            EXPECT_EQ(Driver::BindLoadingFrame(request, diagnostics, producer), 0u);
+            EXPECT_EQ(Driver::ResolveWaitOutcome(request, diagnostics),
+                      RVX::RuntimeFrameWaitCode::TargetPresentationSuperseded);
+        }
+    }
+
+    TEST(SampleCLIValidation,
+         LoadingWaitOnlyBindsUncommittedFramesAndPreservesExactBarriers)
+    {
+        using Driver = RVX::RuntimeFrameDriverTestAccess;
+        RVX::RuntimeFrameWaitRequest request;
+        request.requireExactPresentation = true;
+        request.allowSurfaceWaitDuringLoading = true;
+        request.minimumPublishedSequence = 2;
+        request.minimumSubmittedSequence = 2;
+        request.minimumPresentedSequence = 2;
+        RVX::RenderDiagnosticsSnapshot diagnostics;
+        diagnostics.lifecycle = RVX::RenderLifecycleState::Running;
+        diagnostics.lastPublishedFrameSequence = 3;
+        diagnostics.lastSubmittedFrameSequence = 3;
+        diagnostics.lastPresentedFrameSequence = 3;
+
+        // Surface recovery alone never authorizes replacement of a target.
+        EXPECT_EQ(Driver::BindLoadingFrame(request, diagnostics, {}), 0u);
+        request.bindNextLoadingFrame = true;
+        request.captureRequestId = 7;
+        EXPECT_EQ(Driver::BindLoadingFrame(request, diagnostics, {}), 0u);
+        request.captureRequestId = 0;
+        RVX::SampleRunnerTestAccess::ConfigureFrameWaitPolicy(true, 1.0f / 60.0f, request);
+        EXPECT_EQ(Driver::BindLoadingFrame(request, diagnostics, {}), 0u);
+        EXPECT_EQ(Driver::ResolveWaitOutcome(request, diagnostics),
+                  RVX::RuntimeFrameWaitCode::TargetPresentationSuperseded);
+
+        // The first mailbox snapshot may already include presentation.
+        RVX::SampleRunnerTestAccess::ConfigureFrameWaitPolicy(false, 1.0f / 60.0f, request);
+        EXPECT_EQ(Driver::BindLoadingFrame(request, diagnostics, {}), 3u);
+        EXPECT_EQ(Driver::ResolveWaitOutcome(request, diagnostics),
+                  RVX::RuntimeFrameWaitCode::Reached);
+    }
+
+    TEST(SampleCLIValidation,
+         ExactWaitDetectsMissedSurfaceDropsButStillWaitsForAPendingCapture)
+    {
+        RVX::RuntimeFrameWaitRequest request;
+        request.requireExactPresentation = true;
+        request.minimumPresentedSequence = 41;
+        request.captureRequestId = 8;
+        RVX::RenderDiagnosticsSnapshot diagnostics;
+        diagnostics.lifecycle = RVX::RenderLifecycleState::Running;
+        diagnostics.lastPublishedFrameSequence = 42;
+        diagnostics.lastAcquiredFrameSequence = 42;
+        diagnostics.lastUnpresentedFrameSequence = 42;
+        diagnostics.lastPresentedFrameSequence = 40;
+        diagnostics.lastSubmittedFrameSequence = 40;
+        EXPECT_EQ(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+                      request, diagnostics),
+                  RVX::RuntimeFrameWaitCode::TargetPresentationSuperseded);
+
+        diagnostics.lastAcquiredFrameSequence = 41; // older compatible carry
+        EXPECT_FALSE(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+            request, diagnostics).has_value());
+        diagnostics.lastAcquiredFrameSequence = 42;
+        diagnostics.lastPresentedFrameSequence = 41;
+        diagnostics.lastSubmittedFrameSequence = 41;
+        EXPECT_FALSE(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+            request, diagnostics).has_value());
+        diagnostics.lastPresentedFrameSequence = 40;
+        request.requireExactPresentation = false;
+        EXPECT_FALSE(RVX::RuntimeFrameDriverTestAccess::ResolveWaitOutcome(
+            request, diagnostics).has_value());
     }
 
     TEST(SampleCLIValidation,
