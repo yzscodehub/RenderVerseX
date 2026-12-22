@@ -250,8 +250,7 @@ namespace
 
     [[nodiscard]] NativeFrameSet MakePacket(
         uint64 sequence,
-        uint32 width,
-        uint32 height)
+        const NativeSurfaceDesc& surface)
     {
         RenderSceneMutationAccumulator accumulator;
         accumulator.Begin(0, true);
@@ -264,14 +263,14 @@ namespace
         header.worldRevision = 1;
         header.temporalEpoch = 1;
         header.viewFamilyId = 1;
-        header.surfaceGeneration = 1;
+        header.surfaceGeneration = surface.generation;
         header.configurationRevision = 1;
         header.formatRevision = 1;
         header.simulationTick = sequence - 1;
         header.deterministicSeed =
             (0x85ebca6bU ^ static_cast<uint32>(sequence)) | 1U;
-        header.outputWidth = width;
-        header.outputHeight = height;
+        header.outputWidth = surface.width;
+        header.outputHeight = surface.height;
         RenderViewSnapshot view;
         view.identity = {
             .sceneRuntimeId = 1,
@@ -279,8 +278,8 @@ namespace
             .subViewIndex = 0,
         };
         view.cameraCutRevision = 1;
-        view.viewportWidth = width;
-        view.viewportHeight = height;
+        view.viewportWidth = surface.width;
+        view.viewportHeight = surface.height;
         RenderExtractionDiagnostics extraction;
         extraction.complete = true;
         NativeFrameSet result;
@@ -452,7 +451,7 @@ namespace
         ASSERT_TRUE(render.IsReady());
 
         NativeFrameSet firstPacket =
-            MakePacket(1, initialSurface.width, initialSurface.height);
+            MakePacket(1, initialSurface);
         ASSERT_TRUE(firstPacket.IsComplete());
         ASSERT_EQ(render.TryPublishFrameSet(
                       std::move(firstPacket.sceneUpdate),
@@ -484,7 +483,7 @@ namespace
         }));
 
         NativeFrameSet secondPacket =
-            MakePacket(2, resizedSurface.width, resizedSurface.height);
+            MakePacket(2, resizedSurface);
         ASSERT_TRUE(secondPacket.IsComplete());
         ASSERT_EQ(render.TryPublishFrameSet(
                       std::move(secondPacket.sceneUpdate),

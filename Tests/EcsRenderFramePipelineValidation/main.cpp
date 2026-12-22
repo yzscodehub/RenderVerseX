@@ -38,6 +38,7 @@ public:
     EcsRenderFrameTransportDisposition nextDisposition =
         EcsRenderFrameTransportDisposition::Accepted;
     EcsSceneRenderPublicationProgress nextProgress;
+    bool requestCheckpoint = false;
     bool corruptReceipt = false;
     uint32 callCount = 0;
     bool lastCandidateHasSceneUpdate = false;
@@ -70,6 +71,7 @@ public:
         receipt.sourceSnapshotRevision = candidate.sourceSnapshotRevision;
         receipt.targetRenderSceneRevision = candidate.targetRenderSceneRevision;
         receipt.frameSequence = candidate.frameSequence;
+        receipt.sceneCheckpointRequested = requestCheckpoint;
         receipt.completedProgress = nextProgress;
         if (corruptReceipt)
         {
@@ -315,6 +317,35 @@ TEST(EcsRenderFramePipelineValidation,
     EXPECT_EQ(receipt->frozenSourceSnapshotRevision, 1U);
     EXPECT_EQ(receipt->renderSceneRevision, 1U);
     EXPECT_EQ(receipt->carryingPresentedFrameSequence, 1U);
+}
+
+TEST(EcsRenderFramePipelineValidation,
+     AcceptedViewCanRequestACheckpointAndRejectedCheckpointIsRetried)
+{
+    AssetResolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
+    FakeTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    const ECS::SceneRuntimeId runtime{1008};
+    const auto publish = [&](uint64 revision, uint64 frame)
+    {
+        return pipeline.Publish(MakeSnapshot(runtime, revision, 17), Input(resolver, frame));
+    };
+
+    ASSERT_TRUE(publish(1, 1).IsPublished());
+    transport.requestCheckpoint = true;
+    ASSERT_TRUE(publish(2, 2).IsPublished());
+    EXPECT_FALSE(transport.lastCandidateHasSceneUpdate);
+    transport.requestCheckpoint = false;
+    transport.nextDisposition = EcsRenderFrameTransportDisposition::NotAccepted;
+    EXPECT_FALSE(publish(3, 3).IsPublished());
+    EXPECT_TRUE(transport.lastSceneUpdateFullReset);
+
+    transport.nextDisposition = EcsRenderFrameTransportDisposition::Accepted;
+    ASSERT_TRUE(publish(3, 4).IsPublished());
+    EXPECT_TRUE(transport.lastSceneUpdateFullReset);
+    EXPECT_EQ(0U, transport.lastSceneUpdateBaseRevision);
+    ASSERT_TRUE(publish(4, 5).IsPublished());
+    EXPECT_FALSE(transport.lastCandidateHasSceneUpdate);
 }
 
 TEST(EcsRenderFramePipelineValidation,

@@ -801,6 +801,7 @@ namespace
                 }
 
                 const bool hasSceneUpdate = sceneUpdate != nullptr;
+                const bool publishesFullReset = hasSceneUpdate && sceneUpdate->fullReset;
                 RenderSceneUpdatePublishResult updateResult;
                 if (hasSceneUpdate)
                 {
@@ -810,6 +811,12 @@ namespace
                 if (!hasSceneUpdate || updateResult.IsAccepted())
                 {
                     result.sceneUpdateAccepted = updateResult.IsAccepted();
+                    if (publishesFullReset)
+                        m_lastPublishedFullResetRevision = result.sceneRevision;
+                    const uint64 gap =
+                        m_sceneHistoryGapRevision.load(std::memory_order_acquire);
+                    result.sceneCheckpointRequested =
+                        gap != 0 && m_lastPublishedFullResetRevision <= gap;
                     const RenderFrameMailboxPublishResult v5Result =
                         m_frameMailboxV5->TryPublish(std::move(frameV5));
                     const bool v5Accepted =
@@ -856,6 +863,14 @@ namespace
             NotifyExecutor();
         }
         return result;
+    }
+
+    void RenderThreadRuntime::RecordIncompatibleSurfaceDrop(uint64 sequence)
+    {
+        m_surfaceIncompatibleFrameDropCount.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard lock(m_stateMutex);
+        m_diagnosticsState.lastUnpresentedFrameSequence = std::max(
+            m_diagnosticsState.lastUnpresentedFrameSequence, sequence);
     }
 
     RenderResizeResult RenderThreadRuntime::RequestResize(
@@ -1654,9 +1669,9 @@ namespace
                     m_pendingFrameV5->GetHeader().sequence <=
                         m_surfaceFrameSequenceCutoff)
                 {
+                    RecordIncompatibleSurfaceDrop(
+                        m_pendingFrameV5->GetHeader().sequence);
                     m_pendingFrameV5.reset();
-                    m_surfaceIncompatibleFrameDropCount.fetch_add(
-                        1, std::memory_order_relaxed);
                 }
                 progressed = true;
             }
@@ -1675,6 +1690,10 @@ namespace
                     m_renderSceneDatabase.Apply(*update);
                 if (!apply.IsApplied())
                 {
+                    // Queue admission does not establish database validity.
+                    // Supersede even an already published, but rejected, reset.
+                    m_sceneHistoryGapRevision.store(
+                        update->targetSceneRevision, std::memory_order_release);
                     m_sceneCheckpointRequired = true;
                     sceneUpdatesValid = false;
                     RenderRuntimeResult updateFailure = MakeRuntimeResult(
@@ -1688,6 +1707,11 @@ namespace
                     RecordFailure(updateFailure);
                     continue;
                 }
+                // A missing journal prefix only invalidates presentation
+                // evidence. Continue to apply and display reliable deltas.
+                m_sceneHistoryGapRevision.store(
+                    m_renderSceneDatabase.GetChangeHistoryGapRevision(),
+                    std::memory_order_release);
                 if (update->fullReset)
                 {
                     m_sceneCheckpointRequired = false;
@@ -1705,13 +1729,19 @@ namespace
                 m_frameAcquireHook->BeforeFrameAcquire();
             }
             bool qualificationRequestBeforeFrameAcquire = false;
+            bool resizeBeforeAcquire = false;
             RenderFrameAcquireResultV5 acquiredFrameV5;
             {
                 std::lock_guard lock(m_publicationMutex);
                 qualificationRequestBeforeFrameAcquire =
                     m_gpuSceneCullingQualificationRequestPending.exchange(
                         false, std::memory_order_acq_rel);
-                acquiredFrameV5 = m_frameMailboxV5->AcquireLatest();
+                // Publication and Resize share this lock. If a new surface
+                // arrived after the control drain, leave the latest view in
+                // the mailbox until its resize (or a successor) is applied.
+                resizeBeforeAcquire = m_pendingResizeGeneration != 0;
+                if (!resizeBeforeAcquire)
+                    acquiredFrameV5 = m_frameMailboxV5->AcquireLatest();
             }
             if (qualificationRequestBeforeFrameAcquire)
             {
@@ -1785,11 +1815,15 @@ namespace
                 m_frameReplacementCount.fetch_add(
                     acquiredFrameV5.discardedCount,
                     std::memory_order_relaxed);
-                if (acquiredFrameV5.packet->GetHeader().sequence <=
-                    m_surfaceFrameSequenceCutoff)
+                const auto& header = acquiredFrameV5.packet->GetHeader();
+                // The surface is only applied by this render owner. A high
+                // sequence alone does not make a late old-generation view safe.
+                if (header.sequence <= m_surfaceFrameSequenceCutoff ||
+                    header.surfaceGeneration != m_currentSurface.generation ||
+                    header.outputWidth != m_currentSurface.width ||
+                    header.outputHeight != m_currentSurface.height)
                 {
-                    m_surfaceIncompatibleFrameDropCount.fetch_add(
-                        1, std::memory_order_relaxed);
+                    RecordIncompatibleSurfaceDrop(header.sequence);
                 }
                 else if (m_pendingFrameV5 == nullptr ||
                          acquiredFrameV5.packet->GetHeader().sequence >
@@ -1797,12 +1831,13 @@ namespace
                 {
                     m_pendingFrameV5 = std::move(acquiredFrameV5.packet);
                 }
-                if (m_pendingFrameV5 != nullptr)
-                {
-                    m_lastAcquiredFrameSequence.store(
-                        m_pendingFrameV5->GetHeader().sequence,
-                        std::memory_order_release);
-                }
+                // A dropped view is terminal for exact waiters. Do not skip
+                // over a compatible carry still awaiting its scene revision.
+                const uint64 acquiredSequence = m_pendingFrameV5 != nullptr
+                    ? m_pendingFrameV5->GetHeader().sequence
+                    : header.sequence;
+                m_lastAcquiredFrameSequence.store(
+                    acquiredSequence, std::memory_order_release);
                 progressed = true;
             }
 
@@ -1853,7 +1888,9 @@ namespace
                 return FailOnRenderThread(std::move(health));
             }
 
-            if (m_pendingFrameV5 != nullptr)
+            if (resizeBeforeAcquire)
+                progressed = true;
+            else if (m_pendingFrameV5 != nullptr)
             {
                 // A carry from a previous pump can become consumable without
                 // a new mailbox acquisition. Give the owner one final ordered
@@ -1997,12 +2034,11 @@ namespace
                         frameResult.code == RenderRuntimeCode::SurfaceNotReady)
                     {
                         std::lock_guard lock(m_stateMutex);
-                        m_diagnosticsState.lastUnpresentedFrameSequence = sequence;
+                        m_diagnosticsState.lastUnpresentedFrameSequence = std::max(
+                            m_diagnosticsState.lastUnpresentedFrameSequence, sequence);
                     }
                     if (frameConsumed || frameResult.submissionNotPresented)
                     {
-                        m_renderSceneDatabase.AcknowledgeChangesThrough(
-                            appliedSceneRevision);
                         m_lastAppliedFrameSequence.store(
                             sequence, std::memory_order_release);
                         m_lastSubmittedFrameSequence.store(
@@ -2010,6 +2046,7 @@ namespace
                     }
                     if (frameConsumed && !frameResult.submissionNotPresented)
                     {
+                        bool sceneReceiptConfirmed = false;
                         const uint32 objectCount = static_cast<uint32>(
                             m_renderSceneDatabase.GetPrimitiveCount());
                         const uint32 lightCount = static_cast<uint32>(
@@ -2022,6 +2059,18 @@ namespace
                             // must not overwrite that completed-frame value
                             // snapshot with mixed sequence/provenance.
                             m_consumer->PopulateDiagnostics(m_diagnosticsState);
+                            // A submission can outlive a rejected Present. Keep the
+                            // journal until this owner confirms the actual applied
+                            // revision, even when the packet required an older one.
+                            const auto& receipt =
+                                m_diagnosticsState.mutationEvidence.presentedScene;
+                            sceneReceiptConfirmed =
+                                receipt.IsValid() &&
+                                receipt.completedPresentedFrameSequence == sequence &&
+                                receipt.databaseInstanceId ==
+                                    m_renderSceneDatabase.GetInstanceId() &&
+                                receipt.requiredSceneRevision == requiredRevision &&
+                                receipt.appliedSceneRevision == appliedSceneRevision;
                             RenderCpuFrameTimingDiagnostics& cpuTiming =
                                 m_diagnosticsState.cpuFrameTiming;
                             if (cpuTiming.phases.IsAvailable())
@@ -2067,6 +2116,11 @@ namespace
                             m_diagnosticsState.frameFeatures.extraction =
                                 m_pendingFrameV5->GetExtractionDiagnostics();
                         }
+                        if (sceneReceiptConfirmed)
+                        {
+                            m_renderSceneDatabase.AcknowledgeChangesThrough(
+                                appliedSceneRevision);
+                        }
                         m_lastPresentedFrameSequence.store(
                             sequence, std::memory_order_release);
                     }
@@ -2095,6 +2149,15 @@ namespace
             m_consumer->RetireCompleted();
             {
                 std::lock_guard lock(m_stateMutex);
+                // A compatible carry can finish after a newer view was
+                // dropped. Once the carry is gone, exact waiters must see
+                // progress through the newer terminal sequence as well.
+                const auto skipped = m_diagnosticsState.lastUnpresentedFrameSequence;
+                if (!m_pendingFrameV5 && skipped >
+                    m_lastAcquiredFrameSequence.load(std::memory_order_relaxed))
+                {
+                    m_lastAcquiredFrameSequence.store(skipped, std::memory_order_release);
+                }
                 // Completion diagnostics are explicitly delayed data. Do not
                 // call PopulateDiagnostics here: that would project current
                 // frame values onto a previous GPU completion sample.

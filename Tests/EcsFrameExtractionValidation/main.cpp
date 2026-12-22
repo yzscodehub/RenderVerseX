@@ -279,6 +279,18 @@ void AddTypedFeatureSources(FrozenSceneSnapshot& snapshot)
     return output;
 }
 
+[[nodiscard]] EcsFrozenSceneBridgeOutput MakeSkyboxOutput(
+    ECS::SceneRuntimeId runtime, uint64 revision, ECS::EntityHandle entity)
+{
+    auto snapshot = MakeSnapshot(runtime, revision, false, true);
+    auto& sky = snapshot.skyboxes.front();
+    sky.sourceEntity = entity;
+    sky.id = MakeId(runtime, entity, FrozenSceneObjectType::Skybox);
+    EcsFrozenSceneBridgeOutput output;
+    EXPECT_TRUE(EcsFrozenSceneBridge{}.Build(snapshot, output));
+    return output;
+}
+
 [[nodiscard]] TestAssetResolver MakeResolver()
 {
     TestAssetResolver resolver;
@@ -1269,6 +1281,99 @@ TEST(EcsFrameExtractionValidation,
     EXPECT_EQ(resolution.bindings[0].correlation.value, 711U);
     EXPECT_EQ(resolution.bindings[0].targetSceneRevision, 2U);
     EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 2U);
+}
+
+TEST(EcsFrameExtractionValidation,
+     SkyboxReplacementRequiresAcceptedIdentityChangeToReleaseBarrier)
+{
+    TestAssetResolver resolver = MakeResolver();
+    EcsFrameExtractor extractor;
+    const ECS::SceneRuntimeId runtime{147};
+    const auto first = ECS::EntityHandle::Create(31, 1);
+    const auto second = ECS::EntityHandle::Create(31, 2);
+    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 1),
+                                  MakeSkyboxOutput(runtime, 1, first)).IsComplete());
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+    ASSERT_TRUE(extractor.SubmitRetirementBarrier(MakeBarrier(
+        runtime, 712, {{first, EcsRenderSceneRetainedMemberType::Skybox}})).IsAccepted());
+
+    auto changed = MakeSkyboxOutput(runtime, 2, second);
+    changed.skyboxes.front().exposure += 0.5f;
+    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 2), changed).IsComplete());
+    EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::NotAccepted).Empty());
+    EXPECT_EQ(extractor.GetAcceptedSceneRevision(), 1U);
+
+    auto edit = MakeSkyboxOutput(runtime, 2, first);
+    edit.skyboxes.front().exposure += 0.25f;
+    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 3), edit).IsComplete());
+    EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted).Empty());
+    auto unchanged = MakeSkyboxOutput(runtime, 3, first);
+    unchanged.skyboxes.front().exposure = edit.skyboxes.front().exposure;
+    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 4), unchanged).IsFrameOnly());
+    EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted).Empty());
+
+    auto replacement = MakeSkyboxOutput(runtime, 4, second);
+    replacement.skyboxes.front().exposure = changed.skyboxes.front().exposure;
+    const auto candidate = extractor.Extract(MakeInput(resolver, 5), replacement);
+    ASSERT_TRUE(candidate.IsComplete());
+    ASSERT_NE(candidate.sceneUpdate, nullptr);
+    EXPECT_FALSE(candidate.sceneUpdate->fullReset);
+    ASSERT_TRUE(candidate.sceneUpdate->sky.has_value());
+    EXPECT_EQ(candidate.sceneUpdate->sky->operation, RenderSceneMutationOperation::Upsert);
+    const auto result = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
+    ASSERT_EQ(result.bindingCount, 1U);
+    EXPECT_EQ(result.bindings[0].correlation.value, 712U);
+    EXPECT_EQ(result.bindings[0].targetSceneRevision, 3U);
+    EXPECT_EQ(result.bindings[0].minimumFrameSequence, 5U);
+}
+
+TEST(EcsFrameExtractionValidation,
+     SceneOnlySkyboxReplacementRearmsOnReappearanceAndWaitsForAcceptedFrame)
+{
+    TestAssetResolver resolver = MakeResolver();
+    EcsFrameExtractor extractor;
+    const ECS::SceneRuntimeId runtime{148};
+    const auto first = ECS::EntityHandle::Create(31, 1);
+    const auto second = ECS::EntityHandle::Create(32, 1);
+    const auto extract = [&](uint64 sequence, ECS::EntityHandle entity)
+    {
+        return extractor.Extract(MakeInput(resolver, sequence),
+                                 MakeSkyboxOutput(runtime, sequence, entity));
+    };
+    ASSERT_TRUE(extract(1, first).IsComplete());
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+    ASSERT_TRUE(extractor.SubmitRetirementBarrier(MakeBarrier(
+        runtime, 713, {{first, EcsRenderSceneRetainedMemberType::Skybox}})).IsAccepted());
+
+    for (uint64 sequence : {2u, 4u})
+    {
+        const auto replacement = extract(sequence, second);
+        ASSERT_TRUE(replacement.IsComplete());
+        ASSERT_NE(replacement.sceneUpdate, nullptr);
+        EXPECT_FALSE(replacement.sceneUpdate->fullReset);
+        const auto sceneOnly = extractor.ResolveLastPublication(
+            EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
+        ASSERT_TRUE(sceneOnly.resolvedCandidate);
+        EXPECT_TRUE(sceneOnly.Empty());
+
+        const bool reappears = sequence == 2;
+        const auto reset = extract(sequence + 1, reappears ? first : second);
+        ASSERT_TRUE(reset.IsComplete());
+        ASSERT_NE(reset.sceneUpdate, nullptr);
+        EXPECT_TRUE(reset.sceneUpdate->fullReset);
+        const auto result = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
+        if (reappears)
+        {
+            EXPECT_TRUE(result.Empty());
+            continue;
+        }
+        ASSERT_EQ(result.bindingCount, 1U);
+        EXPECT_EQ(result.bindings[0].correlation.value, 713U);
+        EXPECT_EQ(result.bindings[0].targetSceneRevision, 4U);
+        EXPECT_EQ(result.bindings[0].minimumFrameSequence, 5U);
+    }
+    ASSERT_TRUE(extract(6, second).IsFrameOnly());
+    EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted).Empty());
 }
 
 TEST(EcsFrameExtractionValidation,

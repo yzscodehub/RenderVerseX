@@ -51,6 +51,7 @@ namespace RVX
         uint64 targetRenderSceneRevision = 0;
         uint64 frameSequence = 0;
         EcsSceneRenderPublicationProgress completedProgress;
+        bool sceneCheckpointRequested = false;
     };
 
     /**

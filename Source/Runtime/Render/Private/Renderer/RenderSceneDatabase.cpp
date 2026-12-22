@@ -1246,81 +1246,76 @@ RenderSceneDatabase::BuildChangeJournalEntry(
     entry.environmentChanged =
         batch.fullReset || batch.environment.has_value();
 
-    AppendMutationIds(batch.primitives,
-                      entry.primitives,
-                      &RenderPrimitiveMutation::objectId);
+    // Full reset readers rebuild from the database and only use the
+    // summary and digest. Never retain a second list of all resident IDs.
+    if (!batch.fullReset)
+    {
+        AppendMutationIds(batch.primitives, entry.primitives,
+                          &RenderPrimitiveMutation::objectId);
+        AppendMutationIds(batch.lights, entry.lights,
+                          &RenderLightMutation::lightId);
+        AppendMutationIds(batch.decals, entry.decals,
+                          &RenderDecalMutation::decalId);
+        AppendMutationIds(batch.probes, entry.probes,
+                          &RenderProbeMutation::probeId);
+        AppendMutationIds(batch.particles, entry.particles,
+                          &RenderParticleMutation::instanceId);
+        AppendMutationIds(batch.water, entry.water,
+                          &RenderWaterMutation::componentId);
+        AppendMutationIds(batch.terrain, entry.terrain,
+                          &RenderTerrainMutation::componentId);
+        AppendMutationIds(batch.landscape, entry.landscape,
+                          &RenderLandscapeMutation::componentId);
+        AppendMutationIds(batch.vegetation, entry.vegetation,
+                          &RenderVegetationMutation::componentId);
+        AppendMutationIds(batch.rivers, entry.rivers,
+                          &RenderRiverMutation::componentId);
+    }
     AppendMutationEvidence(batch.primitives,
                            entry.mutationSummary.primitives,
                            MutationDigestKind::Primitive,
                            &RenderPrimitiveMutation::objectId,
                            digestTuples);
-    AppendMutationIds(batch.lights,
-                      entry.lights,
-                      &RenderLightMutation::lightId);
     AppendMutationEvidence(batch.lights,
                            entry.mutationSummary.lights,
                            MutationDigestKind::Light,
                            &RenderLightMutation::lightId,
                            digestTuples);
-    AppendMutationIds(batch.decals,
-                      entry.decals,
-                      &RenderDecalMutation::decalId);
     AppendMutationEvidence(batch.decals,
                            entry.mutationSummary.decals,
                            MutationDigestKind::Decal,
                            &RenderDecalMutation::decalId,
                            digestTuples);
-    AppendMutationIds(batch.probes,
-                      entry.probes,
-                      &RenderProbeMutation::probeId);
     AppendMutationEvidence(batch.probes,
                            entry.mutationSummary.probes,
                            MutationDigestKind::Probe,
                            &RenderProbeMutation::probeId,
                            digestTuples);
-    AppendMutationIds(batch.particles,
-                      entry.particles,
-                      &RenderParticleMutation::instanceId);
     AppendMutationEvidence(batch.particles,
                            entry.mutationSummary.particles,
                            MutationDigestKind::Particle,
                            &RenderParticleMutation::instanceId,
                            digestTuples);
-    AppendMutationIds(batch.water,
-                      entry.water,
-                      &RenderWaterMutation::componentId);
     AppendMutationEvidence(batch.water,
                            entry.mutationSummary.water,
                            MutationDigestKind::Water,
                            &RenderWaterMutation::componentId,
                            digestTuples);
-    AppendMutationIds(batch.terrain,
-                      entry.terrain,
-                      &RenderTerrainMutation::componentId);
     AppendMutationEvidence(batch.terrain,
                            entry.mutationSummary.terrain,
                            MutationDigestKind::Terrain,
                            &RenderTerrainMutation::componentId,
                            digestTuples);
-    AppendMutationIds(batch.landscape,
-                      entry.landscape,
-                      &RenderLandscapeMutation::componentId);
     AppendMutationEvidence(batch.landscape,
                            entry.mutationSummary.landscape,
                            MutationDigestKind::Landscape,
                            &RenderLandscapeMutation::componentId,
                            digestTuples);
-    AppendMutationIds(batch.vegetation,
-                      entry.vegetation,
-                      &RenderVegetationMutation::componentId);
     AppendMutationEvidence(batch.vegetation,
                            entry.mutationSummary.vegetation,
                            MutationDigestKind::Vegetation,
                            &RenderVegetationMutation::componentId,
                            digestTuples);
-    AppendMutationIds(batch.rivers,
-                      entry.rivers,
-                      &RenderRiverMutation::componentId);
     AppendMutationEvidence(batch.rivers,
                            entry.mutationSummary.rivers,
                            MutationDigestKind::River,
@@ -1337,6 +1332,48 @@ RenderSceneDatabase::BuildChangeJournalEntry(
     entry.canonicalMutationDigest = ComputeCanonicalMutationDigest(
         batch, std::move(digestTuples));
     return entry;
+}
+
+size_t RenderSceneDatabase::ChangeJournalEntry::IdStorageBytes() const noexcept
+{
+    return sizeof(uint64) * (
+        primitives.capacity() + lights.capacity() + decals.capacity() +
+        probes.capacity() + particles.capacity() + water.capacity() +
+        terrain.capacity() + landscape.capacity() + vegetation.capacity() +
+        rivers.capacity());
+}
+
+void RenderSceneDatabase::PopOldestChange() noexcept
+{
+    m_changeHistoryIdBytes -= m_changeHistory.front().IdStorageBytes();
+    m_changeHistory.pop_front();
+}
+
+void RenderSceneDatabase::AppendChangeJournalEntry(
+    const RenderSceneUpdateBatch& batch)
+{
+    // The sole potentially throwing operation precedes every modification.
+    m_changeHistory.push_back(BuildChangeJournalEntry(batch));
+    m_changeHistoryIdBytes += m_changeHistory.back().IdStorageBytes();
+    if (batch.fullReset)
+    {
+        while (m_changeHistory.size() > 1)
+            PopOldestChange();
+        m_changeHistoryGapRevision = 0;
+        return;
+    }
+
+    // Long occlusion must not retain an unbounded stream of updates. Bound
+    // both fixed-size batch metadata and the actual heap capacity of ID lists.
+    // A dropped prefix is a gap, not a full reset. Newer deltas remain usable.
+    constexpr size_t RVX_MAX_CHANGE_BATCHES = 256;
+    constexpr size_t RVX_MAX_CHANGE_ID_BYTES = 8U * 1024U * 1024U;
+    while (m_changeHistory.size() > RVX_MAX_CHANGE_BATCHES ||
+           m_changeHistoryIdBytes > RVX_MAX_CHANGE_ID_BYTES)
+    {
+        m_changeHistoryGapRevision = m_changeHistory.front().targetRevision;
+        PopOldestChange();
+    }
 }
 
 RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
@@ -1536,7 +1573,7 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
         ReserveIncrementalTarget(m_landscapeGenerations, landscapeGenerations);
         ReserveIncrementalTarget(m_vegetationGenerations, vegetationGenerations);
         ReserveIncrementalTarget(m_riversGenerations, riversGenerations);
-        m_changeHistory.push_back(BuildChangeJournalEntry(batch));
+        AppendChangeJournalEntry(batch);
 
         CommitIncrementalPlan(m_primitives, primitives);
         CommitIncrementalPlan(m_primitiveRevisions, primitiveRevisions);
@@ -1650,7 +1687,7 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
 
     // Allocate/copy history before the no-throw state swaps below. An
     // allocation failure therefore preserves both retained state and history.
-    m_changeHistory.push_back(BuildChangeJournalEntry(batch));
+    AppendChangeJournalEntry(batch);
 
     m_primitives.swap(primitives);
     m_primitiveRevisions.swap(primitiveRevisions);
@@ -1676,11 +1713,6 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
     m_sky.swap(sky);
     m_environment.swap(environment);
     m_revision = batch.targetSceneRevision;
-    if (batch.fullReset)
-    {
-        while (m_changeHistory.size() > 1)
-            m_changeHistory.pop_front();
-    }
 
     result.code = RenderSceneUpdateApplyCode::Applied;
     result.acceptedRevision = m_revision;
@@ -1715,6 +1747,8 @@ void RenderSceneDatabase::Clear()
     m_sky.reset();
     m_environment.reset();
     m_changeHistory.clear();
+    m_changeHistoryIdBytes = 0;
+    m_changeHistoryGapRevision = 0;
 }
 
 RenderSceneDatabaseChanges RenderSceneDatabase::CollectChangesSince(
@@ -1800,7 +1834,7 @@ void RenderSceneDatabase::AcknowledgeChangesThrough(uint64 revision) noexcept
     while (!m_changeHistory.empty() &&
            m_changeHistory.front().targetRevision <= revision)
     {
-        m_changeHistory.pop_front();
+        PopOldestChange();
     }
 }
 

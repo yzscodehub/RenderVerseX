@@ -160,6 +160,9 @@ namespace RVX
         uint64 replacedSequence = 0;
         uint64 sceneRevision = 0;
         bool sceneUpdateAccepted = false;
+        // Current publication stands. Send a fresh full scene next time when
+        // the owner's unpresented mutation journal has lost a required prefix.
+        bool sceneCheckpointRequested = false;
     };
 
     enum class RenderResizeCode : uint8

@@ -683,10 +683,13 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         : 0;
     const RenderSceneDatabaseChanges receiptChanges =
         scene.CollectChangesSince(receiptBaseRevision);
-    const RenderSceneDatabaseChanges appliedChanges =
-        sameSceneDatabase
-        ? scene.CollectChangesSince(m_appliedSceneRevision)
-        : RenderSceneDatabaseChanges{};
+    // Applied and presented normally share a baseline. Only a missed
+    // presentation needs a second range for incremental realization.
+    std::optional<RenderSceneDatabaseChanges> separateAppliedChanges;
+    if (sameSceneDatabase && m_appliedSceneRevision != receiptBaseRevision)
+        separateAppliedChanges.emplace(scene.CollectChangesSince(m_appliedSceneRevision));
+    const auto& appliedChanges =
+        separateAppliedChanges ? *separateAppliedChanges : receiptChanges;
     const bool retainedSceneFullReset = sameSceneDatabase &&
         scene.GetRevision() != m_appliedSceneRevision &&
         appliedChanges.available && appliedChanges.fullReset;
@@ -784,12 +787,10 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         scene.GetRevision() != m_appliedSceneRevision &&
         watchedResourcesCurrent)
     {
-        const RenderSceneDatabaseChanges changes =
-            scene.CollectChangesSince(m_appliedSceneRevision);
-        if (changes.available && !changes.fullReset)
+        if (appliedChanges.available && !appliedChanges.fullReset)
         {
             RenderFrameApplyResult incremental = ApplyIncrementalFrameState(
-                frame, scene, changes, registry);
+                frame, scene, appliedChanges, registry);
             if (incremental.IsApplied())
             {
                 ApplyContentOnlyTextureRefreshes(m_watchedResourceRevisions,

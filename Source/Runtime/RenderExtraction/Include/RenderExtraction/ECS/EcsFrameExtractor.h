@@ -138,9 +138,11 @@ namespace RVX
             const EcsFrameExtractionInput& input,
             const EcsFrozenSceneBridgeOutput& source);
 
-        /** @brief Accept or discard one candidate and return any released retirement proofs. */
+        /** Resolve the candidate and its retirement proofs. An accepted view
+         * can request a full checkpoint on the next successful publication. */
         [[nodiscard]] EcsRenderSceneRetirementResolution ResolveLastPublication(
-            EcsFramePublicationDisposition disposition) noexcept;
+            EcsFramePublicationDisposition disposition,
+            bool sceneCheckpointRequested = false) noexcept;
 
         /** @brief Admit an ECS-native removal barrier against the accepted baseline. */
         [[nodiscard]] EcsRenderSceneRetirementBarrierSubmitResult

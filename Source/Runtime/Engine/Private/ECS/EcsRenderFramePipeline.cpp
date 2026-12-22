@@ -70,6 +70,7 @@ EcsRenderFrameTransportReceipt EcsRenderSubsystemFrameTransport::TryPublish(
     if (result.code == RenderFramePublishCode::Accepted ||
         result.code == RenderFramePublishCode::ReplacedOlder)
     {
+        receipt.sceneCheckpointRequested = result.sceneCheckpointRequested;
         receipt.disposition = EcsRenderFrameTransportDisposition::Accepted;
     }
     else if (result.sceneUpdateAccepted)
@@ -241,7 +242,8 @@ EcsRenderFramePipelineResult EcsRenderFramePipeline::Publish(
     const EcsSceneRenderPublicationProgress trustedProgress =
         progressMonotonic ? transportReceipt.completedProgress : m_completedProgress;
     const EcsRenderSceneRetirementResolution retirementResolution =
-        m_extractor.ResolveLastPublication(disposition);
+        m_extractor.ResolveLastPublication(
+            disposition, transportReceipt.sceneCheckpointRequested);
     const bool proofResolved = m_proofGateway.ResolveObservedCandidate(
         disposition, retirementResolution, trustedProgress);
 

@@ -1270,6 +1270,53 @@ TEST(EcsSceneRenderProofGatewayValidation,
 }
 
 TEST(EcsSceneRenderProofGatewayValidation,
+     EqualSkyboxReplacementInBothDirectionsRequiresPresentedRetirementProof)
+{
+    Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
+    const ECS::SceneRuntimeId runtime{467};
+    EcsFrameExtractor extractor;
+    EcsSceneRenderProofGateway gateway(extractor);
+    const auto source = [runtime](uint64 revision, uint32 index)
+    {
+        return MakeOutput(runtime, revision, 0, false, 11, 0, 51, 4, true, 71, index);
+    };
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, source(1, 31), 1,
+        EcsFramePublicationDisposition::Accepted,
+        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+
+    for (uint64 sequence : {2u, 3u})
+    {
+        const auto previous = ECS::EntityHandle::Create(sequence == 2 ? 31u : 32u, 3);
+        const uint32 next = sequence == 2 ? 32u : 31u;
+        const auto begin = gateway.BeginRetirement(RetirementRequest(runtime, previous));
+        ASSERT_TRUE(begin.IsAccepted());
+        const auto output = source(sequence, next);
+        const auto candidate = extractor.Extract(Input(resolver, sequence), output);
+        ASSERT_TRUE(candidate.IsComplete());
+        ASSERT_FALSE(candidate.IsFrameOnly());
+        ASSERT_NE(candidate.sceneUpdate, nullptr);
+        EXPECT_FALSE(candidate.sceneUpdate->fullReset);
+        ASSERT_TRUE(candidate.sceneUpdate->sky.has_value());
+        EXPECT_EQ(candidate.sceneUpdate->sky->operation, RenderSceneMutationOperation::Upsert);
+        ASSERT_TRUE(gateway.ObserveExtractionCandidate(output, candidate));
+        const auto result = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
+        ASSERT_EQ(result.bindingCount, 1U);
+        EXPECT_EQ(result.bindings[0].targetSceneRevision, sequence);
+        EXPECT_EQ(result.bindings[0].minimumFrameSequence, sequence);
+        ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, result,
+            {.appliedRenderSceneRevision = sequence, .presentedFrameSequence = sequence - 1}));
+        EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
+                  EcsSceneAssetRetirementProofState::AppliedNotPresented);
+        EXPECT_FALSE(gateway.AcknowledgeRetirementProof(begin.token));
+        ASSERT_TRUE(gateway.ObservePublicationProgress(
+            {.appliedRenderSceneRevision = sequence, .presentedFrameSequence = sequence}));
+        EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
+                  EcsSceneAssetRetirementProofState::Presented);
+        EXPECT_TRUE(gateway.AcknowledgeRetirementProof(begin.token));
+    }
+}
+
+TEST(EcsSceneRenderProofGatewayValidation,
      EnvironmentReceiptRequiresTheLatestExactSkyboxCandidateToBePresented)
 {
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};

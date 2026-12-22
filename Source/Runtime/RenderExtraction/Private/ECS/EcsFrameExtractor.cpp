@@ -1547,6 +1547,7 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
         if (currentScene.sky.has_value())
         {
             if (!acceptedScene.sky.has_value() ||
+                acceptedScene.skySourceId != currentScene.skySourceId ||
                 !AreRenderSkySnapshotsEqual(*acceptedScene.sky,
                                              *currentScene.sky))
             {
@@ -1612,9 +1613,13 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
             addExplicitRemoval(EcsRenderSceneRetainedMemberType::Probe,
                                mutation.probeId);
     }
-    if (sceneUpdate.sky.has_value() &&
-        sceneUpdate.sky->operation == RenderSceneMutationOperation::Remove &&
-        m_acceptedScene.has_value() && m_acceptedScene->skySourceId != 0)
+    // An Upsert replaces the singleton, retiring its previous source even
+    // when both entities supplied the same sky values.
+    if (sceneUpdate.sky.has_value() && m_acceptedScene.has_value() &&
+        m_acceptedScene->skySourceId != 0 &&
+        (sceneUpdate.sky->operation == RenderSceneMutationOperation::Remove ||
+         (sceneUpdate.sky->operation == RenderSceneMutationOperation::Upsert &&
+          m_acceptedScene->skySourceId != currentScene.skySourceId)))
     {
         addExplicitRemoval(EcsRenderSceneRetainedMemberType::Skybox,
                            m_acceptedScene->skySourceId);
@@ -1835,7 +1840,7 @@ EcsFrameExtractor::SubmitRetirementBarrier(EcsRenderSceneRetirementBarrier barri
 }
 
 EcsRenderSceneRetirementResolution EcsFrameExtractor::ResolveLastPublication(
-    EcsFramePublicationDisposition disposition) noexcept
+    EcsFramePublicationDisposition disposition, bool sceneCheckpointRequested) noexcept
 {
     EcsRenderSceneRetirementResolution resolution;
     if (!m_candidateScene.has_value())
@@ -1925,7 +1930,7 @@ EcsRenderSceneRetirementResolution EcsFrameExtractor::ResolveLastPublication(
             }
         }
 
-        m_forceFullReset = !frameAccepted;
+        m_forceFullReset = !frameAccepted || sceneCheckpointRequested;
 
         // A scene-only acknowledgement proves removal from RenderScene but not
         // presentation of the paired frame.  Therefore only an accepted frame

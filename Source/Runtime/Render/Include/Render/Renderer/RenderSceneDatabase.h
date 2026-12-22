@@ -98,6 +98,12 @@ namespace RVX
             uint64 baseRevision) const;
         /** @brief Release history already consumed by the sole RenderScene reader. */
         void AcknowledgeChangesThrough(uint64 revision) noexcept;
+        /** Latest discarded, unacknowledged revision. A newer full reset
+         * restores continuity without manufacturing a presentation receipt. */
+        [[nodiscard]] uint64 GetChangeHistoryGapRevision() const noexcept
+        {
+            return m_changeHistoryGapRevision;
+        }
         [[nodiscard]] size_t GetPrimitiveCount() const noexcept
         {
             return m_primitives.size();
@@ -191,10 +197,15 @@ namespace RVX
             std::vector<uint64> landscape;
             std::vector<uint64> vegetation;
             std::vector<uint64> rivers;
+
+            [[nodiscard]] size_t IdStorageBytes() const noexcept;
         };
 
         [[nodiscard]] static ChangeJournalEntry BuildChangeJournalEntry(
             const RenderSceneUpdateBatch& batch);
+
+        void AppendChangeJournalEntry(const RenderSceneUpdateBatch& batch);
+        void PopOldestChange() noexcept;
 
         uint64 m_instanceId = 0;
         uint64 m_revision = 0;
@@ -222,5 +233,7 @@ namespace RVX
         std::optional<RenderSkySnapshot> m_sky;
         std::optional<RenderEnvironmentSnapshot> m_environment;
         std::deque<ChangeJournalEntry> m_changeHistory;
+        size_t m_changeHistoryIdBytes = 0;
+        uint64 m_changeHistoryGapRevision = 0;
     };
 } // namespace RVX

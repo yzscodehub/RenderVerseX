@@ -418,6 +418,7 @@ namespace RenderRuntimeDetail
                                       const char* message) noexcept;
 
         [[nodiscard]] bool IsConfigurationValid() const noexcept;
+        void RecordIncompatibleSurfaceDrop(uint64 sequence);
         [[nodiscard]] bool IsSurfaceValid(
             const HAL::NativeSurfaceDesc& surface) const noexcept;
         [[nodiscard]] bool IsRunningForPublication() const noexcept;
@@ -476,6 +477,10 @@ namespace RenderRuntimeDetail
         std::unique_ptr<const RenderFramePacketV5> m_pendingFrameV5;
         std::unique_ptr<RenderSceneUpdateQueue> m_sceneUpdateQueue;
         RenderSceneDatabase m_renderSceneDatabase;
+        // History loss requests a checkpoint without suspending the FIFO.
+        // Published reset progress is protected by m_publicationMutex.
+        std::atomic<uint64> m_sceneHistoryGapRevision{0};
+        uint64 m_lastPublishedFullResetRevision = 0;
         bool m_sceneCheckpointRequired = false;
         std::unique_ptr<SurfaceControlMailbox> m_controlMailbox;
         std::unique_ptr<RenderResourceGateway> m_resourceGateway;
