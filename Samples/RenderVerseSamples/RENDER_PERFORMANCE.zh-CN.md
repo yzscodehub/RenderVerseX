@@ -2,7 +2,64 @@
 
 本页细化 [实施计划](UPGRADE_PLAN.zh-CN.md) 的 M2、M3 和 M7。目标仍为 RTX 4070 Ti、Release、原生 2560 × 1440。主路径先在 DX12 验证。表中把已采集的成本、技术选择和启用条件分开，保留未达标和失败记录。
 
+## 诊断目录与单灯漫反射对照
+
+在已配置的 Release 树中，先显式构建场景宿主和需要的着色器目标。默认捕获、普通计时和提交对照会校验源输入、烘焙器和产物内容。缺失或不一致时，重新构建对应目标。启动脚本不负责重烘。重新发布会保留上一套目录，便于核对与恢复，磁盘占用会增加。
+
+```powershell
+cmake --build build/win_x64_release --config Release --parallel 6 --target RenderVerseSamplesCooked RVXGfx25CandidateCookedShadersDX12 RVXGfx25CandidateCookedShadersVulkan
+```
+
+在仓库根目录用 PowerShell 7 采一对固定机位。每次运行需选择未使用的编号，保留整套 `RealScene/ShaderVariants` 和 `RealScene/Captures` 记录。
+
+```powershell
+$tools = './Samples/RenderVerseSamples/Tools'
+$study = 'room-reference-01'
+& "$tools/CookDiagnosticShaders.ps1" -RunId $study -Variant RoomPointBounce
+$settings = @{
+    BuildDir = 'build/win_x64_release'
+    Preset = 'win_x64_release'
+    Configuration = 'Release'
+    CookedShaderRoot = "build/win_x64_release/RealScene/ShaderVariants/$study/Shaders"
+    Backend = 'dx12'
+    RenderPath = 'direct'
+    ShowcaseProfile = 'cinematic'
+    Scenes = 'authored-living-room'
+    Pipelines = 'deferred'
+    View = 'hero'
+    Width = 2560
+    Height = 1440
+    CaptureTick = 120
+    Probe = 'exposure'
+    RoomGI = $true
+    RoomGIView = 'raw'
+    RoomGISeed = 2603
+    RoomExposureEV100 = 1
+}
+foreach ($mode in 'off','20') {
+    & "$tools/CaptureRealScenes.ps1" @settings -RunId "$study-$mode" -RoomGIPoint $mode
+}
+```
+
+默认客厅不创建实验灯。`off` 保留一盏 0 cd 灯和遮挡查询，用于同种子相减。`20` 和 `40` 以坎德拉为单位，`moved` 在另一固定位置使用 20 cd。检查 `renderDiagnostics.pointBounce` 的帧号与呈现、历史和曝光一致。天花板接收区不应有灯光直射，比较同种子 `meanTotalRadiance` 的开关差值与 `meanIndirectRadiance`。这些量为显示映射前的线性辐亮度。单对截图只检查数据链路，不能判定光能误差、运动稳定性或实时帧率。
+
+若要单独评估小光源，使用另一个编号将烘焙参数改为 `-Variant RoomPointCone`，并在两次采集命令上都加 `-RoomGIPointCone`。使用新目录，每次更新着色器后重新烘焙。原方法复用主光路的余弦采样，锥采样只对点灯增量增加朝向灯球的首击。环境与自发光沿用原路径。灯球过近时复用已有首击，完全在接收面背后或采样方向落到下半球时贡献为零，不重抽。两种方法都只计算不透光首击上的一次漫反射，不能从中推断多次反弹或透射焦散。
+
+`pointBounce.sampling` 应对应 `cosine` 或 `cone`。接收区的 `coneRays + reusedRays + zeroSamples` 应等于 `primaryRays`，全屏对应字段带 `global` 前缀。此固定机位的接收区应完整看到灯球所在方向，锥采样组要求 `coneRays == primaryRays`。核算工作量时，将额外的 `globalConeRays` 和 `globalVisibilityRays` 与原有 `diffuseGIRays` 分列。重复采集时固定功率和种子组合，按逻辑 Tick 和抖动配对，每次以自己的呈现序号核对曝光与历史。
+
+单独研究 SSR 时，改用新编号运行 `CookDiagnosticShaders.ps1 -Variant SSRFootprint`。仅在 `MeasureShowcasePerformance.ps1 -TraceGpuPasses` 下使用 `-DiagnosticShaderRoot` 和可选的 `-GpuReadyMaxFrames`（512 至 10000）。同时保留默认着色器的同条件对照。图形队列上的独立计时只能支持该测量模式下的结论。
+
+## 2026-12-19　集成更新
+
+[优化实施与分组验收](../../ArchitectureReview/OptimizationProgress.md) · [本机逐帧实测](../../build/RenderQuality1219/OptimizationEvidence.html)
+
+本轮在 GPUScene 扩容前后分别验证。最终 Release 宿主 `AB825639D51E` 的 Bistro 2K DX12 提前准备全程两组共 8/8 轮达标，串行对照 2/4。保留各自的超预算帧、GPUScene 容量变化与此前未达标组。Direct、Auto 提交规则及原有画质设置不变。后文是此前的阶段数据。
+
+电影档客厅新增显式 `-RoomGI -RoomGIView history -CaptureWindow 8` 窗口，仅在静态 Hero、DX12、2560 × 1440、Deferred High Direct 下接受。完整命令与逐帧回执条件见实施记录。该路径输出经过显示映射的漫反射历史诊断，不作 beauty 或 FPS 验收。
+
 ## 测量规则
+
+配对时保持引擎实际加载的资产根目录及目录清单路径不变。即使包内容相同，改变加载位置也可能影响材质与网格的排序，进而改变局部像素或光线统计。比较工具读取原机报告记录的绝对路径，保留大小写，允许跨平台读取归档。只移动报告的存放位置不影响比较。替换诊断着色器仍遵循各自的实验约束。
 
 | 问题 | 使用的证据 | 不能从中推断的结论 |
 | --- | --- | --- |
