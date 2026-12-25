@@ -6,6 +6,10 @@
 #include "BayLayer.hlsli"
 #endif
 
+#if defined(RVX_BAY_SWEEP)
+#include "BaySweep.hlsli"
+#endif
+
 static const uint RVX_BAY_INVALID_SPOT_TRANSPORT = 0x02000000u;
 
 struct BayStats
@@ -18,6 +22,13 @@ struct BayStats
     uint missed;
     uint coat;
     uint transmission;
+#if defined(RVX_BAY_SWEEP)
+    bool watch;
+    bool touchesFirst;
+    uint affectedPrimary;
+    uint affectedLamp;
+    uint affectedBoth;
+#endif
 #if defined(RVX_BAY_LAYERS)
     bool collect;
     bool crossed;
@@ -74,6 +85,14 @@ float3 BayIncident(float3 position, float3 normal, float3 diffuse, float power,
     blocker.valid = 1;
     TraceRay(GIScene, RAY_FLAG_NONE, 255, 0, 1, 0, ray, blocker);
     ++stats.shadow;
+#if defined(RVX_BAY_SWEEP)
+    if (stats.watch && TouchesSweep(ray.Origin, blocker.hit == GI_MISS ?
+                                 ray.Origin+ray.TMax*ray.Direction : blocker.position))
+    {
+        ++stats.affectedLamp;
+        stats.affectedBoth += uint(stats.touchesFirst);
+    }
+#endif
     if (!blocker.valid)
     {
         valid = GIInvalid(RVX_BAY_INVALID_SPOT_TRANSPORT);
@@ -147,6 +166,15 @@ float3 BaySample(float3 position, float3 normal, float3 direction, float power,
 
     GIPayload hit = GITrace(position + normal * GIEnvironmentAndBias.y, direction);
     ++stats.primary;
+#if defined(RVX_BAY_SWEEP)
+    if (stats.watch)
+    {
+        const float3 start = position + normal*GIEnvironmentAndBias.y;
+        stats.touchesFirst = TouchesSweep(start, hit.hit == GI_MISS ?
+                                       start+direction*GICameraAndDistance.w : hit.position);
+        stats.affectedPrimary += uint(stats.touchesFirst);
+    }
+#endif
     if (!hit.valid)
     {
         valid = GIInvalid(RVX_BAY_INVALID_SPOT_TRANSPORT);

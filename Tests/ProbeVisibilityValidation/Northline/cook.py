@@ -58,10 +58,12 @@ def variant_defines(coverage, split, layout, motion, layers=None):
     return define
 
 
-def make_variant(source, includes, coverage=False, split=False, layout="uniform", motion=False, layers=None):
+def make_variant(source, includes, coverage=False, split=False, layout="uniform", motion=False, layers=None, sweep=False):
     ray = source / "RayTracing"
     diffuse = ray / "RayTracedDiffuseGI.hlsl"
     define = variant_defines(coverage, split, layout, motion, layers)
+    if sweep:
+        define += "#define RVX_BAY_SWEEP 1\n"
     ray_source = diffuse.read_text(encoding="utf-8-sig")
     if layers is not None:
         ray_source = descriptors.ray_source(ray_source, coverage=True, layers=True)
@@ -91,7 +93,9 @@ def make_variant(source, includes, coverage=False, split=False, layout="uniform"
             target.write(path.read_bytes())
 
 
-def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, layers=None):
+def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, layers=None, sweep=False):
+    if sweep and (not motion or spp != 128):
+        raise ValueError("--sweep requires the 128-sample --motion variant")
     variant_defines(coverage, split, layout, motion, layers)
     layered = layers is not None
     if os.name != "nt" or Path.cwd().resolve() != ROOT:
@@ -117,7 +121,7 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, 
     source = work / "source"
     shaders = work / "shaders"
     shutil.copytree(SHADERS, source)
-    make_variant(source, includes, coverage=coverage, split=split, layout=layout, motion=motion, layers=layers)
+    make_variant(source, includes, coverage=coverage, split=split, layout=layout, motion=motion, layers=layers, sweep=sweep)
     shader_layout = source / "RayTracing/BayLayout.hlsli"
     if spp != 128:
         text = descriptors.replace(shader_layout.read_text("utf8"), "BAY_REFERENCE_SPP = 128;",
@@ -162,6 +166,8 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, 
         evidence["layout"] = layout
     if layered:
         evidence["layerPolicy"] = layers
+    if sweep:
+        evidence["sweep"] = True
     with (work / "result.json").open("x", encoding="utf8", newline="\n") as output:
         json.dump(evidence, output, indent=2)
         output.write("\n")
@@ -175,9 +181,10 @@ if __name__ == "__main__":
     experiment.add_argument("--coverage", action="store_true", help="Cook the three-panel experiment under build/G291")
     experiment.add_argument("--motion", action="store_true", help="Cook the moving-cart experiment under build/G292")
     experiment.add_argument("--layers", choices=["stop", "single", "opacity"], help="Cook layer transport under build/G293")
+    parser.add_argument("--sweep", action="store_true", help="Measure both segment intersections with the cart sweep")
     parser.add_argument("--split", action="store_true", help="Divide the per-pixel reference into eight equal groups")
     parser.add_argument("--layout", choices=["uniform", "wide", "guard", "grazing"], default="uniform")
     parser.add_argument("--spp", type=int, choices=[128, 512], default=128)
     args = parser.parse_args()
     cook(args.tag, args.spp, coverage=args.coverage, split=args.split, layout=args.layout,
-         motion=args.motion, layers=args.layers)
+         motion=args.motion, layers=args.layers, sweep=args.sweep)

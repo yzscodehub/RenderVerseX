@@ -249,7 +249,8 @@ namespace RVX
         source = coverage_bindings(path, source)
     if motion:
         source = "#define RVX_BAY_CART 1\n" + source
-        source = replace(source, '#include "BayCache.h"', '#include "BayCache.h"\n#include "BayCart.h"')
+        source = replace(source, "Bay::session->Prepare(frame->bay,*m_device,context,selected,materials)",
+                         "Bay::session->Prepare(frame->bay,*m_device,context,selected,materials,*m_scene)")
         source = replace(source, "        constants.bay=frame->bay.constants;",
             """        if (!Bay::RecordCart(context,Bay::session->panel,*m_scene))
             return fail("Missing or stale Northline cart transform");

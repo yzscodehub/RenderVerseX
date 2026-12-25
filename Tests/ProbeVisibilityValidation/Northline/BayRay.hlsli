@@ -26,6 +26,8 @@ float3 IntegrateBay(float3 receiver, float3 normal, uint first, uint count,
     BayStats stats = (BayStats)0;
 #if defined(RVX_BAY_LAYERS)
     stats.collect = true;
+#elif defined(RVX_BAY_SWEEP)
+    stats.watch = address == 160;
 #endif
     float3 sum = 0;
     [loop] for (uint sampleIndex = 0; sampleIndex < count && valid; ++sampleIndex)
@@ -33,6 +35,9 @@ float3 IntegrateBay(float3 receiver, float3 normal, uint first, uint count,
         const float3 wi = RVX_ProgressiveDiffuseGIDirection(normal, first+sampleIndex, seed, 0u);
         sum += BaySample(receiver, normal, wi, power, stats, valid);
     }
+#if defined(RVX_BAY_SWEEP)
+    if (stats.watch) StoreSweepBatch(stats.affectedPrimary,stats.affectedLamp,stats.affectedBoth);
+#endif
     AccumulateBayStats(address, stats);
     return sum / float(count);
 }
@@ -133,6 +138,9 @@ void DiffuseGIRayGen()
 #endif
     if (index == 0)
     {
+#if defined(RVX_BAY_SWEEP)
+        StoreSweepHeader();
+#endif
         GIDiagnostics.Store4(48, BayMeta);
         GIDiagnostics.Store4(64, BayJob);
         GIDiagnostics.Store4(80, asuint(BayPositionRange));

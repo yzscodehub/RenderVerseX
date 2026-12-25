@@ -69,12 +69,12 @@ def capture(host, cook, tag, mode, variant, seed, frames, panel=None, motion=Fal
         or mode != "cycle" or variant != "reference" or seed not in (2603, 9457, 17389, 42131)
     ):
         raise ValueError("G293 requires layers stop, single or opacity, a wall or floor panel, cycle mode and reference capture")
-    if variant == "settled" and not motion:
+    if variant in ("settled", "restore", "reject") and not motion:
         raise ValueError("Settled scheduling is specific to moving receivers")
     if frames != 120 or (parked and (not motion or variant != "settled")):
         raise ValueError("Use the approved 120-tick capture with a matching motion profile")
     if motion and (panel not in MOTION_LAYOUTS or mode != "static" or
-                   variant not in ("reference", "cache", "settled")):
+                   variant not in ("reference", "cache", "settled", "restore", "reject")):
         raise ValueError("G292 requires a floor or seam panel, static lamp mode, a motion variant and a supported capture length")
     if coverage and not motion and (panel not in ("wall", "floor", "seam") or cook == "stock" or
                      variant not in ("reference", "cache", "lean", "baseline")):
@@ -193,7 +193,7 @@ if __name__ == "__main__":
     for key in ("host","cook","tag"):
         parser.add_argument(key)
     parser.add_argument("--mode", choices=["off","cycle","static"],default="static")
-    parser.add_argument("--variant", choices=["reference","cache","single","lean","baseline","settled"],default="reference")
+    parser.add_argument("--variant", choices=["reference","cache","single","lean","baseline","settled","restore","reject"],default="reference")
     parser.add_argument("--panel", choices=["wall", "floor", "seam"], help="Capture G291 coverage under build/G291")
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--motion", action="store_true", help="Capture G292 moving-cart results under build/G292")

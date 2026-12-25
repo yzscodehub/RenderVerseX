@@ -9,9 +9,13 @@
 #define RVX_BAY_RENDER_OWNER 1
 #include "BayLamp.h"
 #undef RVX_BAY_RENDER_OWNER
+#if defined(RVX_BAY_CART)
+#include "BayReturn.h"
+#endif
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -95,6 +99,17 @@ namespace RVX::Bay
         Constants constants{};
         Mat4 view{};
         std::array<uint64,12> audit{};
+#if defined(RVX_BAY_CART)
+        std::array<uint32,6> restoration{};
+        void EndInputCheck(std::chrono::steady_clock::time_point start)
+        {
+            const auto elapsed = std::chrono::steady_clock::now()-start;
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+            // Low byte contains the decision bits. Saturation is explicit
+            // and checked independently before reporting the measurements.
+            restoration[1] |= uint32(ns < 0 || ns >= 0xffffff ? 0xffffff : ns) << 8;
+        }
+#endif
         RHIQueryPoolRef timestamps;
         RHIBufferRef timing;
         uint32 storageBytes = RVX_PARTIAL_END;
@@ -220,6 +235,11 @@ namespace RVX::Bay
         bool requireStableGeometry=false;
         bool haveObservation=false;
         Key observed{};
+        bool reuseEndpoint=false;
+        bool rejectEndpoint=false;
+        std::shared_ptr<Generation> saved;
+        Key savedKey{};
+        ReturnInputs savedInputs;
 #endif
         bool keepPrevious=false;
         bool compactAudit=false;
@@ -251,7 +271,9 @@ namespace RVX::Bay
             fs::path dest=Setting(L"RVX_G28_OUTPUT");
             auto variant=Setting(L"RVX_G28_VARIANT");
 #if defined(RVX_BAY_CART)
-            requireStableGeometry = variant == L"settled";
+            rejectEndpoint = variant == L"reject";
+            reuseEndpoint = variant == L"restore" || rejectEndpoint;
+            requireStableGeometry = variant == L"settled" || reuseEndpoint;
             if (requireStableGeometry) variant = L"cache";
 #endif
             if ((variant!=L"cache" && variant!=L"reference" && variant!=L"single" &&
@@ -281,6 +303,9 @@ namespace RVX::Bay
                      const LightingLightCandidate& light
 #if defined(RVX_BAY_COVERAGE)
                      , const auto& materials
+#endif
+#if defined(RVX_BAY_CART)
+                     , const RayTracingSceneManager& manager
 #endif
                      )
         {
@@ -349,6 +374,38 @@ namespace RVX::Bay
                 haveObservation=true;
             }
 #endif
+#if defined(RVX_BAY_CART)
+            if (reuseEndpoint && schedule && !active && saved && saved->Ready())
+            {
+                // Only the object-revision hash is replaceable. The exact
+                // cart transform, everything else in the scene, light and
+                // camera identity must still match. No evidence is forged:
+                // reuse the original sealed generation and completion.
+                const auto start=std::chrono::steady_clock::now();
+                frame.restoration[1]=1;
+                Key candidate=requested;
+                candidate.objects=savedKey.objects;
+                if (candidate==savedKey)
+                {
+                    frame.restoration[1]|=2;
+                    const bool exact=savedInputs.Matches(ctx,manager,seed,light.normalizedIntensity,false);
+                    if (exact) frame.restoration[1]|=4;
+                    bool matches=exact;
+                    if (exact && rejectEndpoint)
+                    {
+                        matches=savedInputs.Matches(ctx,manager,seed,light.normalizedIntensity,true);
+                        if (!matches) frame.restoration[1]|=16;
+                    }
+                    if (matches)
+                    {
+                        frame.restoration[1]|=8;
+                        active=saved;
+                        key=requested;
+                    }
+                }
+                frame.EndInputCheck(start);
+            }
+#endif
             if (schedule)
             {
                 if ((!active || !key.Matches(requested) || active->failed) &&
@@ -377,6 +434,16 @@ namespace RVX::Bay
                     }
                     key=requested;
                     active=std::move(gen);
+#if defined(RVX_BAY_CART)
+                    if (reuseEndpoint && !saved)
+                    {
+                        const auto start=std::chrono::steady_clock::now();
+                        saved=active;
+                        savedKey=requested;
+                        savedInputs.Capture(ctx,manager,seed,light.normalizedIntensity);
+                        frame.EndInputCheck(start);
+                    }
+#endif
                 }
                 frame.generation=active;
                 uint32 count = active->scheduled < RVX_SIDE*RVX_SIDE &&
@@ -392,6 +459,17 @@ namespace RVX::Bay
                     graph.SetExportState(frame.resident,RHIResourceState::CopySource);
                 }
             }
+#if defined(RVX_BAY_CART)
+            if (reuseEndpoint && saved)
+            {
+                const uint64 resource=saved->field->GetResourceInstanceId().value;
+                frame.restoration[0]=0x47325231u;
+                frame.restoration[2]=saved->Ready() ? saved->serial : 0;
+                frame.restoration[3]=savedInputs.RetainedBytes();
+                frame.restoration[4]=uint32(resource);
+                frame.restoration[5]=uint32(resource>>32);
+            }
+#endif
             const auto seq=id.frameSequence;
 #if defined(RVX_BAY_LAYERS)
             // The shader indexes the same material snapshot by InstanceID.
@@ -479,7 +557,18 @@ namespace RVX::Bay
             out.write(reinterpret_cast<const char*>(&f.view),64);
 #if defined(RVX_BAY_COVERAGE)
             out.write(reinterpret_cast<const char*>(words.data()),RVX_HEADER);
-            out.write(static_cast<const char*>(bytes)+RVX_HEADER,f.readbackBytes-RVX_HEADER);
+#if defined(RVX_BAY_CART)
+            if (f.restoration[0] && f.readbackBytes>=RVX_FIELD_OFFSET)
+            {
+                // CPU provenance in the unused tail of the audit file only.
+                constexpr uint32 offset=RVX_FIELD_OFFSET-sizeof(f.restoration);
+                out.write(static_cast<const char*>(bytes)+RVX_HEADER,offset-RVX_HEADER);
+                out.write(reinterpret_cast<const char*>(f.restoration.data()),sizeof(f.restoration));
+                out.write(static_cast<const char*>(bytes)+RVX_FIELD_OFFSET,f.readbackBytes-RVX_FIELD_OFFSET);
+            }
+            else
+#endif
+                out.write(static_cast<const char*>(bytes)+RVX_HEADER,f.readbackBytes-RVX_HEADER);
 #else
             out.write(static_cast<const char*>(bytes),f.readbackBytes);
 #endif
