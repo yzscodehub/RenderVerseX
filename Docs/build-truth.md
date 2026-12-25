@@ -258,6 +258,26 @@ includes per-channel optical checks, generation reuse and GPU intervals.
 The test explicitly counts and omits transmission and unsupported clearcoat
 bounce paths. Do not infer full-scene GI or FPS from this diagnostic.
 
+**Opt-in G2.9.1 Northline receiver coverage**
+
+Use the G2.8 prerequisites above. Allow at least 15 GiB for a new run
+including the per-frame audit records. The command below prints the ordered
+commands. Append `--run` to execute the [coverage matrix](../Tests/ProbeVisibilityValidation/Northline/coverage_suite.py).
+
+```powershell
+python -B Tests/ProbeVisibilityValidation/Northline/coverage_suite.py multibay
+```
+
+Use a fresh prefix. The isolated 2K host, six DX12 shader packages and
+54 captures stay under `build/G291`. The replay writes
+`build/G291/multibay-results.json`. A passing run needs at least one
+acceptable layout per panel. Individual layouts may still fail. Read
+`eligible`, each panel's `layouts` and `highSample` before drawing conclusions.
+The [study](../ArchitectureReview/G291.md) covers static receivers, the
+selected lamp and 120 ticks. Report trace, reduction and composition times
+separately from end-to-end frame budgets. This optional study does not
+replace the RTGI transport or probe visibility suites.
+
 Weekly uses a hermetic `R7Triangle` ModelViewer fixture and runs the
 `suite.weekly-soak` contract for DX12, Vulkan, and Metal. That contract requires
 120 warm-up plus 9,880 observation frames and at least 300,000 ms.

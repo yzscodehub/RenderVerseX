@@ -14,7 +14,7 @@
 <nav><a href="#stages">总排程</a><a href="#perf">实测基线</a><a href="#labs">Lumen 与 Nanite</a><a href="#decisions">技术取舍</a><a href="#evidence">依据</a></nav></div></header>
 <main class="wrap">
 <div class="hero"><div class="intro"><div class="kicker" style="color:var(--light)">RENDERVERSEX　 /　 2026.12.25</div><h1>总体优化方案</h1>
-<p>F1.1 至 G2.8 已分组保存。Northline 小墙面通过彩色灯光验证。下一步核对大墙面、地面与接缝。下方保留 12 月 19 日的分阶段设计及预算试算。</p>
+<p>F1.1 至 G2.8 已分组保存。Northline 大墙面、地面与接缝已完成静态验证，下一步检验移动遮挡物。下方保留 12 月 19 日的分阶段设计及预算试算。</p>
 <div class="actions"><a href="#labs" class="button">试算光照与几何预算 ↓</a><a href="OptimizationPlan.md">完整技术方案 ↗</a></div></div>
 <svg viewBox="0 0 520 302" role="img" aria-label="两条独立技术路线，光照从单反弹到动态探针，几何从对象遮挡到常驻簇，最后组合验收">
 <defs><pattern id="dot" width="17" height="17" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#9fc2b9" opacity=".19"/></pattern></defs>
@@ -24,8 +24,8 @@
 <text x="215" y="56" class="lime">GI / LUMEN</text><text x="215" y="87" class="h">单反弹 → 动态探针</text>
 <text x="215" y="216" class="lime">GEO / NANITE</text><text x="215" y="247" class="h">对象遮挡 → 常驻簇</text><text x="250" y="155" text-anchor="middle">独立对照　/　组合验收</text>
 </svg></div>
-<section id="current"><div class="lineup"><div><div class="kicker">2026.12.25　/　IMPLEMENTATION</div><h2>从一块墙面到多种接收面</h2></div><p><a href="OptimizationProgress.md">查看实施记录 ↗</a>　<a href="G28.md">核对 G2.8 实测 ↗</a></p></div>
-<div class="panel"><div class="two pad"><article><h3>光照 · G2.9.1</h3><p>小墙面四种子最大通道均值误差 0.219%。局部光追派发均值 2.278 → 0.518 ms，整帧收益待测。</p><p>依次验证扩面、遮挡运动、复杂材质、局部更新和整帧预算。完成后再评审可选接入。</p></article>
+<section id="current"><div class="lineup"><div><div class="kicker">2026.12.25　/　IMPLEMENTATION</div><h2>接缝分区误差降至 7.60%</h2></div><p><a href="OptimizationProgress.md">查看实施记录 ↗</a>　<a href="G291.html">查看接缝对照 ↗</a></p></div>
+<div class="panel"><div class="two pad"><article><h3>光照 · G2.9.1</h3><p>接缝使用 32 × 8 布局。与 16 × 16 共同命中区的最差误差从 15.78% 降至 7.60%。接缝的逐像素参考与缓存三段 GPU 均值分别为 1.912 与 1.214 ms。</p><p>下一步按顺序验证遮挡运动、复杂材质、局部更新和整帧预算。完成后再评审可选接入。</p></article>
 <article><h3>框架与几何 · F3 / N0</h3><p>保留呈现诊断，分别验收物理队列与后端。几何先查雨后峡谷 211 号岩体的可见成本，随后比较普通 LOD 和保守 HZB。</p><p>默认渲染路径不变。下方参数用于容量试算。</p></article></div></div></section>
 <section id="stages"><div class="lineup"><div><div class="kicker">01　/　DELIVERY</div><h2>六阶段排程</h2></div><p>选择阶段查看交付与验收。18 项架构发现、7 个框架专题、21 个效果方向和 21 条清单动作分别映射到一个主阶段。编号有交叉，不按 67 个独立缺陷计数。</p></div>
 <div class="panel"><div class="road" id="road"></div><div class="two pad" id="work"></div><div class="callout"><b>第一轮</b>　先验证未呈现后重试、Resize 与取帧交错、回执来源和引用寿命。同步准备资源重获对照与 Vulkan 故障注入设计。保持 gfx-24 及默认渲染方式不变。</div></div></section>

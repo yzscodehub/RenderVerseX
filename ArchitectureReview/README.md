@@ -2,9 +2,9 @@
 
 **2026-12-19 审查基线 · 2026-12-25 实施进度**
 
-[当前路线图](OptimizationPlan.md) · [各阶段实测与取舍](OptimizationProgress.md) · [Northline RGB 单反弹](G28.md)
+[当前路线图](OptimizationPlan.md) · [各阶段实测与取舍](OptimizationProgress.md) · [Northline RGB 单反弹](G28.md) · [多接收面实测](G291.md) · [切换布局与误差分区](G291.html)
 
-已完成 F1.1 至 G2.8 本地分组收尾，下一步检验更大接收面和材质交界。光照原型保留独立开关与逐像素参考。虚拟几何先验证真实岩体的可见成本。
+已完成 F1.1 至 G2.8 本地分组收尾，G2.9.1 已验证大墙面、地坪和材质接缝，下一步检验真实移动遮挡物。光照原型保留独立开关与逐像素参考。虚拟几何先验证真实岩体的可见成本。
 
 [F1 版本收尾与异常复核](F1ReleaseReview.md) · [实施记录与逐轮结果](OptimizationProgress.md) · [本机交互实测页](../build/RenderQuality1219/OptimizationEvidence.html)
 
