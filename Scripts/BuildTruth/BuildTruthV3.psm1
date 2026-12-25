@@ -124,17 +124,51 @@ function Get-BuildTruthWorkingSourceFingerprint
         [Parameter(Mandatory)][string]$GitSafeDirectory
     )
 
-    # Disable Git's C-style quoting so non-ASCII repository paths are passed
-    # to the filesystem as their actual Unicode names rather than quoted
-    # escape sequences that are not valid Windows paths.
-    $paths = @(& git -c "safe.directory=$GitSafeDirectory" -c core.quotePath=false `
-        -c core.excludesFile=/dev/null -C $Root `
-        ls-files --cached --others --exclude-standard)
-    $exitCode = $LASTEXITCODE
+    # Git emits UTF-8 path bytes. Read the NUL-delimited stream without using
+    # the PowerShell host's console decoder or Git's path quoting.
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = (Get-Command git -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    foreach ($argument in @(
+        "-c", "safe.directory=$GitSafeDirectory", "-c", "core.excludesFile=/dev/null", "-C", $Root,
+        "ls-files", "--cached", "--others", "--exclude-standard", "-z"
+    ))
+    {
+        $startInfo.ArgumentList.Add($argument)
+    }
+
+    $stdout = [IO.MemoryStream]::new()
+    $process = $null
+    try
+    {
+        $process = [Diagnostics.Process]::Start($startInfo)
+        $process.StandardOutput.BaseStream.CopyTo($stdout)
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+        $pathBytes = $stdout.ToArray()
+    }
+    finally
+    {
+        if ($null -ne $process)
+        {
+            $process.Dispose()
+        }
+        $stdout.Dispose()
+    }
     if ($exitCode -ne 0)
     {
         Throw-BuildTruthFailure -Category "SourceFingerprint" -Message (
             "Unable to enumerate tracked and non-ignored untracked files (exit code $exitCode)")
+    }
+    try
+    {
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        $paths = $utf8.GetString($pathBytes).Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)
+    }
+    catch
+    {
+        Throw-BuildTruthFailure -Category "SourceFingerprint" -Message "Git returned invalid UTF-8 paths"
     }
     $comparison = Get-BuildTruthPathStringComparison
     $productPaths = @($paths | Where-Object {

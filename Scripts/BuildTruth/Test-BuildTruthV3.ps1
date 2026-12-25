@@ -116,9 +116,22 @@ try
     $fingerprintSafeDirectory = $fingerprintRoot.Replace(
         [IO.Path]::DirectorySeparatorChar,
         [IO.Path]::AltDirectorySeparatorChar)
-    $firstFingerprint = Get-BuildTruthWorkingSourceFingerprint `
-        -Root $fingerprintRoot `
-        -GitSafeDirectory $fingerprintSafeDirectory
+    $originalConsoleEncoding = [Console]::OutputEncoding
+    try
+    {
+        [Console]::OutputEncoding = [Text.Encoding]::ASCII
+        $firstFingerprint = Get-BuildTruthWorkingSourceFingerprint `
+            -Root $fingerprintRoot `
+            -GitSafeDirectory $fingerprintSafeDirectory
+        Assert-Equal -Actual ([Console]::OutputEncoding.CodePage) -Expected ([Text.Encoding]::ASCII.CodePage) `
+            -Message "working-source fingerprint leaves caller console encoding unchanged"
+    }
+    finally
+    {
+        [Console]::OutputEncoding = $originalConsoleEncoding
+    }
+    Assert-Equal -Actual $firstFingerprint.digest -Expected $orderedFingerprint.digest `
+        -Message "working-source fingerprint resolves Unicode Git paths independently of console encoding"
     Set-Content -LiteralPath (Join-Path $fingerprintRoot "untracked.txt") -Value "changed" -Encoding utf8
     $secondFingerprint = Get-BuildTruthWorkingSourceFingerprint `
         -Root $fingerprintRoot `
