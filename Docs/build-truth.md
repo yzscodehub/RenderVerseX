@@ -313,6 +313,28 @@ from the measured receiver paths. The [study](../ArchitectureReview/G293.md)
 documents which cases were actually hit. The capture never installs a
 shader, changes stock material handling or enables GI by default.
 
+**Opt-in G2.9.4 swept-volume and exact-pose checks**
+
+Use the moving Northline prerequisites, the repo root and a fresh prefix.
+Plan for at least 8 GiB free. This prints the commands. Append `--run` to
+build the standalone host, capture and validate.
+
+```powershell
+python -B Tests/ProbeVisibilityValidation/Northline/reuse_suite.py returntrial
+```
+
+The captures share G2.9.2's ABI and live in `build/G292/returntrial-*`.
+Reports are in `build/G294/returntrial-risk.json` and
+`build/G294/returntrial-returns.json`. The optional historical cross-check
+in the [study](../ArchitectureReview/G294.md) requires the same archived
+G2.9.2 host, its acceptance file and original motion evidence. On that
+checkout only, replay its diagnostic set to a new name with the command
+below. A fresh qualification does not need the historical baseline.
+
+```powershell
+python -B Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py sweep crosscheck --baseline study
+```
+
 Weekly uses a hermetic `R7Triangle` ModelViewer fixture and runs the
 `suite.weekly-soak` contract for DX12, Vulkan, and Metal. That contract requires
 120 warm-up plus 9,880 observation frames and at least 300,000 ms.
