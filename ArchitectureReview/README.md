@@ -1,8 +1,12 @@
 # RenderVerseX　架构审核
 
-**2026-12-19 · 审查基线与后续实施**
+**2026-12-19 审查基线 · 2026-12-25 实施进度**
 
-[F1 版本收尾与异常复核](F1ReleaseReview.md) · [首轮实施记录与逐轮结果](OptimizationProgress.md) · [本机交互实测页](../build/RenderQuality1219/OptimizationEvidence.html)
+[当前路线图](OptimizationPlan.md) · [各阶段实测与取舍](OptimizationProgress.md) · [Northline RGB 单反弹](G28.md)
+
+已完成 F1.1 至 G2.8 本地分组收尾，下一步检验更大接收面和材质交界。光照原型保留独立开关与逐像素参考。虚拟几何先验证真实岩体的可见成本。
+
+[F1 版本收尾与异常复核](F1ReleaseReview.md) · [实施记录与逐轮结果](OptimizationProgress.md) · [本机交互实测页](../build/RenderQuality1219/OptimizationEvidence.html)
 
 以下审查记录保留当时的反例、行号和状态。修正范围、对照组和未通过结果以实施记录为准。本机实测页随验证产物保存，离开本机可直接阅读 Markdown。
 
