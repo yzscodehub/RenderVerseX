@@ -121,6 +121,143 @@ with a local comparison ref.
     -BaseRef master -SkipConfigure
 ```
 
+The standalone probe experiment is registered only in the Windows DX12
+hardware ray-tracing configuration. It has its own internal test preset,
+label and target. It leaves the one-case transport selector unchanged.
+A clean checkout also needs the local, Git-ignored room inputs
+`assets/models/grey-white-room/living_room_extended.gltf` and
+`assets/models/grey-white-room/living_room.bin`. The fixture checks the
+[expected hashes](../Samples/RenderVerseSamples/Tools/analyze_probe_grid.py).
+The [pinned asset fetcher](../Scripts/Assets/fetch_grey_white_room.ps1) is a
+separate network operation. The qualification suite never downloads assets.
+On an existing configured tree, use the following command.
+
+```powershell
+./Scripts/run_required_suite.ps1 `
+    -ConfigurePreset win_x64_gfx24_hardware_rt_release `
+    -BuildPreset win_x64_gfx24_hardware_rt_release `
+    -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility `
+    -BuildDir build/win_x64_gfx24_hardware_rt_release -Configuration Release `
+    -BuildTarget RVXValidationSuiteProbeVisibility `
+    -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master
+```
+
+The fixture checks the pinned room inputs and builds its opaque triangle list
+locally. The hardware test requires DXR, GPU timestamps and the debug layer.
+It gates both exact visibility variants on quality and fallback behavior.
+The two sparse directional estimates and the GPU times are diagnostic.
+Set `RVX_PROBE_DUMP=1` only for a separate verbose CTest readback.
+The same selector also runs extended shelf, oblique and moving screen
+cases. The CPU reference uses logical ticks and injected
+presentation outcomes after fenced GPU completion. Set `RVX_PROBE_REVERSE=1` to swap
+the order of paired spatial and readback comparisons for a separate run.
+The receiver-space tests require the CPU/GPU reduction paths to select
+identical sites and enforce the numerical and temporal acceptance checks.
+The original lower-density candidates remain diagnostic in these new cases.
+See the [probe study](../ArchitectureReview/G21.md) and
+[extended measurements](../ArchitectureReview/G24.md) for their limits.
+
+The same test additionally requires a 2560x1440 Win32 swap chain and
+a native Graphics timeline. The [resident probe trial](../ArchitectureReview/G25.md)
+records DXR and compute passes through RenderGraph, presents a diagnostic
+receiver patch and compares the first and fourth qualified reads in each
+of 38 layouts. It checks abort, rejection, late presentation, intensity,
+invalidation and recovery from invalid GPU output. Only the test consumer
+reads full fields. The fixed path polls one four-byte result per solve.
+The [adaptive trial](../ArchitectureReview/G26.md) also measures classification,
+compaction and one guarded overlapping batch. Classification returns one
+four-byte status/count. Refinement requires one more four-byte status.
+A process records 532 edits across 19 layouts and four schedules, checking
+each receiver against a separately reduced reference. RVX_PROBE_REVERSE=1
+also reverses the rotating schedule order. Present-return and GPU times
+are diagnostic. The measurements include the qualification draw.
+This does not qualify interactive scene lighting or frame time.
+
+**Opt-in G2.7 Hero camera experiment**
+
+The [camera study](../ArchitectureReview/G27.md) is an isolated Windows DX12
+experiment. It reuses the local VS 2022 Release build logs, libraries and
+cooked-sample objects. It does not replace the ordinary executables, alter
+the installed shader package or register a new default CTest. The current
+scripts expect the existing win_x64_release tree, matching cooked room and
+manifest, RVXCook, Windows SDK DXC, and the pinned room.bin produced by the
+hardware probe suite above. Use Python 3.11+ with NumPy for the analysis.
+Use new output tags for every run under build/G27. Run from the repository root.
+
+```powershell
+$lab = "Tests/ProbeVisibilityValidation/RoomCamera"
+python -B "$lab/cook.py" shaders-a
+python -B "$lab/build.py" host-a
+foreach ($seed in 2603,9457,17389,42131) {
+    $arms = if ($seed -in 2603,17389) { 0,1 } else { 1,0 }
+    foreach ($apply in $arms) {
+        python -B "$lab/run.py" host-a shaders-a "paired-a-$seed-$apply" $seed 1 $apply
+        if ($LASTEXITCODE) { throw "Camera capture failed" }
+    }
+}
+python -B "$lab/analyze.py" results-a paired-a host-a shaders-a
+python -B "$lab/run.py" host-a shaders-a shadow-a1 2603 1 0 1
+python -B "$lab/run.py" host-a shaders-a shadow-a2 2603 1 1 1
+python -B "$lab/run.py" host-a shaders-a shadow-a3 2603 1 1 2
+python -B "$lab/wall.py" shadow-results-a host-a shaders-a shadow-a
+```
+
+The last three positional switches after the seed select ECS light changes,
+application of probe lighting, and optional partition mode. Mode 1 adds
+the shadow-only test divider. Mode 2 also rejects mixed black/lit cells.
+Omitting the partition argument uses the original room. A separate
+`cook.py` run with `--no-present-clamp` isolates display history clipping.
+Always pair the instrumented host with these isolated shader packages.
+The diagnostic buffer ABI differs from stock. Compare all 120 logical
+frames and the final matched capture. Unchanged optical counters alone
+do not prove the display consumed the replacement. The lookup does not
+eliminate the parallel G1 reference rays or qualify arbitrary views.
+
+**G2.7.1 local temporal qualification**
+
+The [temporal study](../ArchitectureReview/G271.md) uses the same prerequisites
+as G2.7. Use one new host for all three arms. This preserves the same physical
+camera cut and probe invalidation rules. The default invocation of
+`temporal_suite.py` prints the 31 capture commands and the offline check.
+Add `--run` to execute them serially. The output tags must be new.
+
+```powershell
+$lab = "Tests/ProbeVisibilityValidation/RoomCamera"
+python -B "$lab/cook.py" temporal-stock
+python -B "$lab/cook.py" temporal-local --temporal residual
+python -B "$lab/build.py" temporal-host
+python -B "$lab/temporal_suite.py" study temporal-host temporal-stock temporal-local --run
+```
+
+Results are written to build/G27/study-metrics.json. Captures use the
+ordinary single-frame recipe, or a separate exact presentation witness for
+each tick from 16 to 119. The latter includes frame identity, camera data,
+TAA history evidence and a 140 by 112 RGB crop. This mode is for quality
+comparisons only. The contact area and alpha convention are specific to
+the isolated RawDiffuse qualification. Do not deploy its shaders as a
+replacement for the sample or shipping packages.
+
+**Opt-in G2.8 Northline RGB spot qualification**
+
+The [Northline study](../ArchitectureReview/G28.md) requires the configured
+Windows Release tree and its current cooked sample objects, local SDK,
+RVXCook, the pinned RoadsideStationCooked package, a DXR hardware adapter
+and the debug layer. From the checkout root use Python 3.11+ with NumPy.
+The plan is read-only by default. With `--run`, a fresh prefix isolates
+the paired shader packages, test host and 13 captures under build/G28.
+
+```powershell
+python -B Tests/ProbeVisibilityValidation/Northline/suite.py baystudy --run
+```
+
+The test host links the regular graph compiler, and changes the selected
+sample, driver, diffuse GI and RT pipeline translation units in local copies.
+Its shader bindings differ from the stock host. Never install the
+experimental package in a stock build. The output baystudy-verified.json
+includes per-channel optical checks, generation reuse and GPU intervals.
+The test explicitly counts and omits transmission and unsupported clearcoat
+bounce paths. Do not infer full-scene GI or FPS from this diagnostic.
+
 Weekly uses a hermetic `R7Triangle` ModelViewer fixture and runs the
 `suite.weekly-soak` contract for DX12, Vulkan, and Metal. That contract requires
 120 warm-up plus 9,880 observation frames and at least 300,000 ms.
