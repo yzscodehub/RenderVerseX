@@ -2,7 +2,7 @@
   "$schema": "./feature_list.schema.json",
   "schema": "RVX.AgentFeatureList",
   "schemaVersion": 1,
-  "updatedAt": "2026-12-25T09:05:58.229128+00:00",
+  "updatedAt": "2026-12-25T10:06:23.908357+00:00",
   "activeFeature": "gfx-24",
   "features": [
     {
@@ -1176,7 +1176,14 @@
           "Tests/ProbeVisibilityValidation/Northline/test_coverage_metrics.py",
           "Tests/ProbeVisibilityValidation/Northline/coverage_taps.py",
           "Tests/ProbeVisibilityValidation/Northline/test_coverage_taps.py",
-          "ArchitectureReview/G291.html"
+          "ArchitectureReview/G291.html",
+          "Source/Runtime/Render/Private/RayTracing/RayTracingSceneManager.cpp",
+          "Source/Runtime/Render/Include/Render/RayTracing/RayTracingSceneManager.h",
+          "ArchitectureReview/G292.md",
+          "ArchitectureReview/G292.html",
+          "build/G292/**",
+          "Tests/ProbeVisibilityValidation/Northline/motion_geometry.py",
+          "Tests/ProbeVisibilityValidation/Northline/test_motion_geometry.py"
         ],
         "exclude": [
           "AGENTS.md",
@@ -1395,7 +1402,13 @@
         "Pilot 9457 seam warm dispatch remained close to the full reference despite 73% resident coverage. Compare equal 128-sample fallback partitioned into eight independent 16-sample groups against sequential evaluation. Both timing arms must count trace and composition, verify the same surfaces, counters, fallback and RGB. Only retain a useful alternative. Preserve the G28 command and default sample/shader behavior.",
         "Perform split reduction in an explicit RenderGraph UAV pass before spatial/temporal consumers, no incomplete RGB in history. Bind material generations and panel ID, raw mode, measure trace, reduction and composite separately. Compare serial vs split and run all four seeds on all three panels, plus high-sample and audit-size controls, legacy G28 raw validation.",
         "The 16x16 seam failed the four-seed 4x4 spatial gate. Keep this failure visible. Compare constant-budget 32x8 sampling across the joint and a conservative one-neighbor guard on the original 16x16 lattice. Use all four seeds, same reference, same exposure, exact fallback, fixed error limits. Quantify lost support and guarded bins separately from full-panel radiance.",
-        "Extended G291 quality check: four 512-spp reference captures for the seam. A single high-sample seed still disagreed locally with 32x8 cosine by 15.51%. Compare a matched uniform-hemisphere grid proposal with analytic 2*cos(theta) weights and identical sample/site budgets. Gate the choice on the original criteria, matched coverage, measured cross-seed variation and timings. Preserve all failures and avoid changing defaults."
+        "Extended G291 quality check: four 512-spp reference captures for the seam. A single high-sample seed still disagreed locally with 32x8 cosine by 15.51%. Compare a matched uniform-hemisphere grid proposal with analytic 2*cos(theta) weights and identical sample/site budgets. Gate the choice on the original criteria, matched coverage, measured cross-seed variation and timings. Preserve all failures and avoid changing defaults.",
+        "G2.9.2 prerequisite. While GPU frame A is pending, a same-sized instance pose and material/alpha change in B must preserve the three recorded inputs of A. Only completed or aborted inputs are writable. No global wait on the hot path. Verify failure, bounded reuse and existing accounting. Preserve the original public interface and exact BLAS/TLAS proof contracts.",
+        "G2.9.2. Move the authored cart through the actual Bay scene using the same GI lamp, geometry and jittered 2K camera as the control. Show an actual foreground, held occlusion and return. Prove exact submitted world transforms, current-pose raster and ray hits, zero stale-field use on changes, exact G1 fallback, recovery and bounded resident ownership. Preserve negative controls, opt-in lab and earlier G28/G291 evidence.",
+        "Independent review: test owner retirement before acceptance, reject the last already-accepted Graphics point on a later recording, retain the accepted completion across a stale outer retirement request, and keep aborted recording bytes intact when the host supplies an actual image-retirement submission point.",
+        "Paired four-seed moving-object profiles. Compare eager demand with one repeated geometry state before starting a replacement. For each changed pose the old cache must become inaccessible in that tick. Use real triangle and visibility-segment checks, identical moving fallback and at most one extra cold tick after stopping. Validate the full receiver masks and persistent light variation on matched samples, including negative inputs. Keep the static controls separate.",
+        "Reject non-finite visibility or exposure and independently verify the cause of invalid-sample failures. Re-run the overlap checks on archived bytes. Add one 64-tick hold capture per surface and compare it to the same frame in the 120-tick sequence before visualising it.",
+        "The Northline manifest explicitly refuses tick 64. Preserve that contract and the rejection log. A separate parked-host presentation study will hold B to official tick 120 on each trajectory. Assert identical pose, jitter, support, physical probes and raster inputs against measured tick 64. Keep the display controls outside performance statistics."
       ],
       "verification": [
         {
@@ -26315,6 +26328,642 @@
           "required": true,
           "layer": "focused",
           "expectedReceipt": null
+        },
+        {
+          "id": "g292-before",
+          "command": "cmake --build build/win_x64_release --config Release --target RenderPassValidation --parallel 6",
+          "expectedArtifact": "build/G292/g292-before.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-red",
+          "command": "ctest --test-dir build/win_x64_release -C Release --no-tests=error --output-on-failure -R \"^RenderPassValidationFixture[.]RayTracingSceneUploadsRemainImmutableUntilRetired$\" --output-junit E:/WorkSpace/RenderVerseX/build/G292/g292-red.xml",
+          "expectedArtifact": "build/G292/g292-red.xml",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-build",
+          "command": "cmake --build build/win_x64_release --config Release --target RenderPassValidation PipelineCacheValidation RayTracingSceneLifecycleValidation --parallel 6",
+          "expectedArtifact": "build/G292/g292-build.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-focus",
+          "command": "ctest --test-dir build/win_x64_release -C Release --no-tests=error --output-on-failure -R \"^(RenderPassValidationFixture[.]RayTracingScene|RayTracingSceneLifecycle|PipelineCacheValidation.*RayTracing)\" --output-junit E:/WorkSpace/RenderVerseX/build/G292/g292-focus.xml",
+          "expectedArtifact": "build/G292/g292-focus.xml",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_rtgi_transport",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteRtgiTransport"
+            ],
+            "requiredLabel": "suite.rtgi-transport",
+            "expectedTestCount": 1,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g292-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_probe_visibility",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteProbeVisibility"
+            ],
+            "requiredLabel": "suite.probe-visibility",
+            "expectedTestCount": 1,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g292-release",
+          "layer": "integration",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_build_truth.ps1 -ConfigurePreset win_x64_release -BuildPreset win_x64_release -LaneTestPresets \"win_x64_release_architecture,win_x64_release_unit,win_x64_release_integration,win_x64_release_native\" -BuildDir build\\win_x64_release -Configuration Release -BaseRef master -RequiredNativeBackend DX12",
+          "required": true,
+          "expectedArtifact": ".agent-harness/receipts/BuildTruth.{runId}.json",
+          "expectedReceipt": {
+            "kind": "BuildTruth",
+            "baseRef": "master",
+            "configurePreset": "win_x64_release",
+            "buildPreset": "win_x64_release",
+            "laneTestPresets": [
+              "win_x64_release_architecture",
+              "win_x64_release_unit",
+              "win_x64_release_integration",
+              "win_x64_release_native"
+            ],
+            "buildDir": "build/win_x64_release",
+            "configuration": "Release",
+            "requiredNativeBackend": "DX12",
+            "softwareAdapterAllowed": false,
+            "fresh": false
+          }
+        },
+        {
+          "id": "g292-arch",
+          "layer": "architecture",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "required": true,
+          "expectedArtifact": ".agent-harness/receipts/Architecture.{runId}.json",
+          "expectedReceipt": {
+            "kind": "Architecture",
+            "baseRef": "master",
+            "preset": "win_x64_release",
+            "testPreset": "win_x64_release_architecture",
+            "buildDir": "build/win_x64_release",
+            "configuration": "Release",
+            "buildTarget": "RVXValidationArchitecture",
+            "requiredLabel": "lane.architecture",
+            "allowConfigure": false
+          }
+        },
+        {
+          "id": "g292-geo-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_motion_geometry.py",
+          "expectedArtifact": "build/G292/g292-geo-tests.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-ownership",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Scripts/check_rhi_ownership_inventory.py --root . --phase final --manifest Docs/module-boundaries.json --module-inventory build/win_x64_release/Architecture/RVXModuleInventory-Release.json",
+          "expectedArtifact": "build/G292/g292-ownership.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-exact-build",
+          "command": "cmake --build build/win_x64_release --config Release --target RenderPassValidation PipelineCacheValidation RayTracingSceneLifecycleValidation --parallel 6",
+          "expectedArtifact": "build/G292/g292-exact-build.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-exact-focus",
+          "command": "ctest --test-dir build/win_x64_release -C Release --no-tests=error --output-on-failure -R \"^(RenderPassValidationFixture[.]RayTracingScene|RayTracingSceneLifecycle|PipelineCacheValidation.*RayTracing)\" --output-junit E:/WorkSpace/RenderVerseX/build/G292/g292-exact-focus.xml",
+          "expectedArtifact": "build/G292/g292-exact-focus.xml",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-exact-abort",
+          "command": "ctest --test-dir build/win_x64_release -C Release --no-tests=error --output-on-failure -R \"^RenderPassValidationFixture[.]RayTracingSceneUploadsHoldAnAbortedButSubmittedGraphicsList$\" --output-junit E:/WorkSpace/RenderVerseX/build/G292/g292-exact-abort.xml",
+          "expectedArtifact": "build/G292/g292-exact-abort.xml",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-stock",
+          "command": "cmake --build build/win_x64_release --config Release --target RenderVerseSamplesCooked --parallel 6",
+          "expectedArtifact": "build/G292/g292-stock.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-owner-arch",
+          "layer": "architecture",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "required": true,
+          "expectedArtifact": ".agent-harness/receipts/Architecture.{runId}.json",
+          "expectedReceipt": {
+            "kind": "Architecture",
+            "baseRef": "master",
+            "preset": "win_x64_release",
+            "testPreset": "win_x64_release_architecture",
+            "buildDir": "build/win_x64_release",
+            "configuration": "Release",
+            "buildTarget": "RVXValidationArchitecture",
+            "requiredLabel": "lane.architecture",
+            "allowConfigure": false
+          }
+        },
+        {
+          "id": "g292-owner-check",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Scripts/check_rhi_ownership_inventory.py --root . --phase final --manifest Docs/module-boundaries.json --module-inventory build/win_x64_release/Architecture/RVXModuleInventory-Release.json",
+          "expectedArtifact": "build/G292/g292-owner-check.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-pilot-floor-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py pilot-floor-shaders --motion --split --layout uniform",
+          "expectedArtifact": "build/G292/pilot-floor-shaders/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-pilot-floor-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py cart-host pilot-floor-shaders pilot-floor-reference --motion --panel floor --mode static --variant reference --seed 9457",
+          "expectedArtifact": "build/G292/pilot-floor-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-pilot-floor-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py cart-host pilot-floor-shaders pilot-floor-cache --motion --panel floor --mode static --variant cache --seed 9457",
+          "expectedArtifact": "build/G292/pilot-floor-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-pilot-seam-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py pilot-seam-shaders --motion --split --layout wide",
+          "expectedArtifact": "build/G292/pilot-seam-shaders/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-pilot-seam-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py cart-host pilot-seam-shaders pilot-seam-reference --motion --panel seam --mode static --variant reference --seed 9457",
+          "expectedArtifact": "build/G292/pilot-seam-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-pilot-seam-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py cart-host pilot-seam-shaders pilot-seam-cache --motion --panel seam --mode static --variant cache --seed 9457",
+          "expectedArtifact": "build/G292/pilot-seam-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-cart-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py cart-host --motion",
+          "expectedArtifact": "build/G292/cart-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py study-host --motion",
+          "expectedArtifact": "build/G292/study-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-reference-9457 --motion --panel floor --mode static --variant reference --seed 9457",
+          "expectedArtifact": "build/G292/study-floor-reference-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-cache-9457 --motion --panel floor --mode static --variant cache --seed 9457",
+          "expectedArtifact": "build/G292/study-floor-cache-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-settled-9457 --motion --panel floor --mode static --variant settled --seed 9457",
+          "expectedArtifact": "build/G292/study-floor-settled-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-settled-2603 --motion --panel floor --mode static --variant settled --seed 2603",
+          "expectedArtifact": "build/G292/study-floor-settled-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-cache-2603 --motion --panel floor --mode static --variant cache --seed 2603",
+          "expectedArtifact": "build/G292/study-floor-cache-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-reference-2603 --motion --panel floor --mode static --variant reference --seed 2603",
+          "expectedArtifact": "build/G292/study-floor-reference-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-cache-17389 --motion --panel floor --mode static --variant cache --seed 17389",
+          "expectedArtifact": "build/G292/study-floor-cache-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-reference-17389 --motion --panel floor --mode static --variant reference --seed 17389",
+          "expectedArtifact": "build/G292/study-floor-reference-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-settled-17389 --motion --panel floor --mode static --variant settled --seed 17389",
+          "expectedArtifact": "build/G292/study-floor-settled-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-settled-42131 --motion --panel floor --mode static --variant settled --seed 42131",
+          "expectedArtifact": "build/G292/study-floor-settled-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-reference-42131 --motion --panel floor --mode static --variant reference --seed 42131",
+          "expectedArtifact": "build/G292/study-floor-reference-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-cache-42131 --motion --panel floor --mode static --variant cache --seed 42131",
+          "expectedArtifact": "build/G292/study-floor-cache-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-reference-9457 --motion --panel seam --mode static --variant reference --seed 9457",
+          "expectedArtifact": "build/G292/study-seam-reference-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-cache-9457 --motion --panel seam --mode static --variant cache --seed 9457",
+          "expectedArtifact": "build/G292/study-seam-cache-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-settled-9457 --motion --panel seam --mode static --variant settled --seed 9457",
+          "expectedArtifact": "build/G292/study-seam-settled-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-settled-2603 --motion --panel seam --mode static --variant settled --seed 2603",
+          "expectedArtifact": "build/G292/study-seam-settled-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-cache-2603 --motion --panel seam --mode static --variant cache --seed 2603",
+          "expectedArtifact": "build/G292/study-seam-cache-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-reference-2603 --motion --panel seam --mode static --variant reference --seed 2603",
+          "expectedArtifact": "build/G292/study-seam-reference-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-cache-17389 --motion --panel seam --mode static --variant cache --seed 17389",
+          "expectedArtifact": "build/G292/study-seam-cache-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-reference-17389 --motion --panel seam --mode static --variant reference --seed 17389",
+          "expectedArtifact": "build/G292/study-seam-reference-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-settled-17389 --motion --panel seam --mode static --variant settled --seed 17389",
+          "expectedArtifact": "build/G292/study-seam-settled-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-settled-42131 --motion --panel seam --mode static --variant settled --seed 42131",
+          "expectedArtifact": "build/G292/study-seam-settled-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-reference-42131 --motion --panel seam --mode static --variant reference --seed 42131",
+          "expectedArtifact": "build/G292/study-seam-reference-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-cache-42131 --motion --panel seam --mode static --variant cache --seed 42131",
+          "expectedArtifact": "build/G292/study-seam-cache-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_suite.py study",
+          "expectedArtifact": "build/G292/g292-study-plan.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_compare.py study measured",
+          "expectedArtifact": "build/G292/measured.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_motion_audit.py study",
+          "expectedArtifact": "build/G292/g292-study-negative.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-motion-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py motion-high --motion --split --layout wide --spp 512",
+          "expectedArtifact": "build/G292/motion-high/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-high-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host motion-high study-seam-high-9457 --motion --panel seam --mode static --variant reference --seed 9457",
+          "expectedArtifact": "build/G292/study-seam-high-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-high-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host motion-high study-seam-high-2603 --motion --panel seam --mode static --variant reference --seed 2603",
+          "expectedArtifact": "build/G292/study-seam-high-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-high-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host motion-high study-seam-high-17389 --motion --panel seam --mode static --variant reference --seed 17389",
+          "expectedArtifact": "build/G292/study-seam-high-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-high-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host motion-high study-seam-high-42131 --motion --panel seam --mode static --variant reference --seed 42131",
+          "expectedArtifact": "build/G292/study-seam-high-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-static-replay",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/coverage_compare.py qual after-motion",
+          "expectedArtifact": "build/G291/after-motion.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-static-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_audit.py qual",
+          "expectedArtifact": "build/G292/g292-static-negative.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-hybrid",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_run -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteGfx24HardwareRtDx12 -RequiredLabel suite.gfx24-hardware-rt-dx12 -ExpectedTestCount 3 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_run",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteGfx24HardwareRtDx12"
+            ],
+            "requiredLabel": "suite.gfx24-hardware-rt-dx12",
+            "expectedTestCount": 3,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g292-recheck-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_motion_audit.py study",
+          "expectedArtifact": "build/G292/g292-recheck-negative.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-recheck-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_compare.py study accepted",
+          "expectedArtifact": "build/G292/accepted.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-floor-hold",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-hold --motion --panel floor --mode static --variant settled --seed 2603 --frames 64",
+          "expectedArtifact": "build/G292/study-floor-hold/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-study-seam-hold",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py parked-host pilot-seam-shaders study-seam-hold --motion --panel seam --mode static --variant settled --seed 2603 --parked",
+          "expectedArtifact": "build/G292/study-seam-hold/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-hold-check",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_stills.py study holds",
+          "expectedArtifact": "build/G292/holds.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-parked-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py parked-host --motion --parked",
+          "expectedArtifact": "build/G292/parked-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-floor-parked",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py parked-host pilot-floor-shaders study-floor-parked --motion --panel floor --mode static --variant settled --seed 2603 --parked",
+          "expectedArtifact": "build/G292/study-floor-parked/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-final-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_suite.py study --stills",
+          "expectedArtifact": "build/G292/g292-final-plan.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-pages",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G292/check_pages.cjs",
+          "expectedArtifact": "build/G292/g292-pages.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g292-pages-ready",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G292/check_pages.cjs",
+          "expectedArtifact": "build/G292/g292-pages-ready.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
         }
       ],
       "coordination": [
@@ -30075,6 +30724,51 @@
             "ArchitectureReview/G291.html"
           ],
           "verificationResponsibility": "Offline panel, hit mask and error grid inspection derived solely from verified GPU captures. Keep a textual link to protocol, limitations and data identities."
+        },
+        {
+          "owner": "primary-coordinator",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/**",
+            "Source/Runtime/Render/Private/RayTracing/RayTracingSceneManager.cpp",
+            "Source/Runtime/Render/Include/Render/RayTracing/RayTracingSceneManager.h",
+            "Tests/PipelineCacheValidation/main.cpp",
+            "ArchitectureReview/G292.md",
+            "ArchitectureReview/G292.html",
+            "Docs/build-truth.md",
+            "build/G292/**"
+          ],
+          "verificationResponsibility": "G2.9.2 real moving Northline occlusion and disocclusion depends on immutable TLAS instance uploads. Two independent audits found same-size Map/memcpy of in-flight instance, material and alpha buffers without a completion check. First demonstrate the bug with pending GPU points. Extend runtime and corresponding invariant tests only if confirmed. Existing static qualification, other user edits and default GI remain protected. All builds and verification run by Main."
+        },
+        {
+          "owner": "overlap-tests",
+          "scope": [
+            "Tests/RenderPassValidation/main.cpp"
+          ],
+          "verificationResponsibility": "Regression tests for manager upload isolation, exact queue retirement, failure and reuse. No production writes or build commands by the test author."
+        },
+        {
+          "owner": "motion-geometry",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/motion_geometry.py",
+            "Tests/ProbeVisibilityValidation/Northline/test_motion_geometry.py"
+          ],
+          "verificationResponsibility": "Independent projected cooked cart first hit reasoning on actual records. Interpolate A to B over 24 ticks and back. Compare against clear A matching jitter and the receiver foreground, held state and restoration. No host writes."
+        },
+        {
+          "owner": "primary-coordinator",
+          "scope": [
+            "Scripts/rhi_ownership_inventory_m1.json"
+          ],
+          "verificationResponsibility": "The canonical ownership checker now lists InstanceUploads.alpha, .instances and .materials instead of three manager fields. Update those exact three holder entries in lockstep with the private ownership move."
+        },
+        {
+          "owner": "motion-driver",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/build_bay.py",
+            "Tests/ProbeVisibilityValidation/Northline/run.py",
+            "Tests/ProbeVisibilityValidation/Northline/cook.py"
+          ],
+          "verificationResponsibility": "Provide --motion isolated G292 host/shader/launch paths. Exact schemas, lamp mode and frames. No loss of earlier G28/G291 controls."
         }
       ],
       "status": "active",
@@ -64608,11 +65302,797 @@
           "notes": "G2.9.1 static Bay coverage BuildTruth on Windows Release. Verified 3388 selected tests, exact command, source, report and JUnit identities. Preserved gate artifacts at build/G291/g291-release.",
           "sourceDigest": "0c47be8435aa5a58cf943d2128c7033e075579605365de95c72007641a8511c2",
           "runId": "b2089155bbb9484e9f0e0fb7db3f1b95"
+        },
+        {
+          "verificationId": "g291-arch",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:07:17.1993190Z",
+          "artifact": ".agent-harness/receipts/Architecture.150b8b877c504bffa175af6c950d1fa5.json",
+          "artifactSha256": "e3d13ff125866f033238d60dc059a8e4f3dff08c4fafea18706e93656131ece9",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "G2 validation: Architecture, 65 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G291/g291-arch.",
+          "sourceDigest": "0c47be8435aa5a58cf943d2128c7033e075579605365de95c72007641a8511c2",
+          "runId": "150b8b877c504bffa175af6c950d1fa5"
+        },
+        {
+          "verificationId": "g292-before",
+          "command": "cmake --build build/win_x64_release --config Release --target RenderPassValidation --parallel 6",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:11:23.1629518+00:00",
+          "artifact": "build/G292/g292-before.log",
+          "artifactSha256": "c3f3c1520d4f53e6c265a342d9bf3e6d6ebce54e5a99ecf3c06c3cfc07a9d4ae",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "Built the pending-input regression against unmodified runtime 2772e1e8 and test revision 2dec20f8ece7.",
+          "sourceDigest": "907a65d3e7e1959d641b447463168e6847179cf332fdac5a618af13706e8af29"
+        },
+        {
+          "verificationId": "g292-red",
+          "command": "ctest --test-dir build/win_x64_release -C Release --no-tests=error --output-on-failure -R \"^RenderPassValidationFixture[.]RayTracingSceneUploadsRemainImmutableUntilRetired$\" --output-junit E:/WorkSpace/RenderVerseX/build/G292/g292-red.xml",
+          "exitCode": 8,
+          "result": "failed",
+          "recordedAt": "2026-12-25T09:11:23.5969945+00:00",
+          "artifact": "build/G292/g292-red.xml",
+          "artifactSha256": "000bff6851079663d6d0f12f4892800d2feb98e8fa1e2fc9a05b5e1277dd1d24",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "Expected red regression. GPU submission A pending, B preparation aliased all three addresses, overwrote saved bytes and underreported two-batch memory. The diagnostic run exited 8. Use g292-focus for post-change acceptance.",
+          "sourceDigest": "907a65d3e7e1959d641b447463168e6847179cf332fdac5a618af13706e8af29"
+        },
+        {
+          "verificationId": "g292-build",
+          "command": "cmake --build build/win_x64_release --config Release --target RenderPassValidation PipelineCacheValidation RayTracingSceneLifecycleValidation --parallel 6",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:15:28.2628481+00:00",
+          "artifact": "build/G292/g292-build.log",
+          "artifactSha256": "af64cc2d45b60b6bd3b2b89b2fc7027d790493189bb8a94b996ae6a9b06fe2d0",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "Affected renderer, scene lifecycle and pipeline validation targets built after the upload change.",
+          "sourceDigest": "e4aa354a8791c9b9fc603510ea00d895535d7e8034a7eb542676b50a8cf13854"
+        },
+        {
+          "verificationId": "g292-focus",
+          "command": "ctest --test-dir build/win_x64_release -C Release --no-tests=error --output-on-failure -R \"^(RenderPassValidationFixture[.]RayTracingScene|RayTracingSceneLifecycle|PipelineCacheValidation.*RayTracing)\" --output-junit E:/WorkSpace/RenderVerseX/build/G292/g292-focus.xml",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:15:29.3948380+00:00",
+          "artifact": "build/G292/g292-focus.xml",
+          "artifactSha256": "53c060af63d580d85800f18c087c9b57df148107e3e7b82fc17b4a14d37177a2",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "All 24 focused tests passed. Pending A kept its instance, alpha and material bytes, abandoned B was reusable, only completing A left B pending and protected.",
+          "sourceDigest": "e4aa354a8791c9b9fc603510ea00d895535d7e8034a7eb542676b50a8cf13854"
+        },
+        {
+          "verificationId": "g292-ownership",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Scripts/check_rhi_ownership_inventory.py --root . --phase final --manifest Docs/module-boundaries.json --module-inventory build/win_x64_release/Architecture/RVXModuleInventory-Release.json",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:16:08.1156863+00:00",
+          "artifact": "build/G292/g292-ownership.log",
+          "artifactSha256": "218bcda086b3a0cdfc3e9521802276b88a272131f4c84085aa9c5fb88813df75",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "RHI inventory validated 928 exact holders after transferring the three input buffers to the private snapshot."
+        },
+        {
+          "verificationId": "g292-geo-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_motion_geometry.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:16:08.3725864+00:00",
+          "artifact": "build/G292/g292-geo-tests.log.stderr",
+          "artifactSha256": "46f838ab3db669651ed3b335c9d70a5279f0ad2abc5b51ae998ab4929f83573f",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "6 synthetic and cooked-geometry controls passed. Hardware cart data still required."
+        },
+        {
+          "verificationId": "g292-exact-build",
+          "command": "cmake --build build/win_x64_release --config Release --target RenderPassValidation PipelineCacheValidation RayTracingSceneLifecycleValidation --parallel 6",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:21:00.3606655+00:00",
+          "artifact": "build/G292/g292-exact-build.log",
+          "artifactSha256": "cfbba886ea58afc28e0393222c4c0dc544991a5de9fb798f74d97be5a7ae748c",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "Rebuilt the three affected validation targets.",
+          "sourceDigest": "b1bccbdba893439a439668c9340b481437c6e67c8195305826fa1911ccc18f4b"
+        },
+        {
+          "verificationId": "g292-exact-abort",
+          "command": "ctest --test-dir build/win_x64_release -C Release --no-tests=error --output-on-failure -R \"^RenderPassValidationFixture[.]RayTracingSceneUploadsHoldAnAbortedButSubmittedGraphicsList$\" --output-junit E:/WorkSpace/RenderVerseX/build/G292/g292-exact-abort.xml",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:21:00.8664223+00:00",
+          "artifact": "build/G292/g292-exact-abort.xml",
+          "artifactSha256": "b788d3ab77df555c9d90688fee8c325f2113fb6ed69dd92c423e6b9e5107f6e4",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "Explicit acquired-image abort graphics-list simulation. The submitted bytes remained immutable until the retirement point completed.",
+          "sourceDigest": "b1bccbdba893439a439668c9340b481437c6e67c8195305826fa1911ccc18f4b"
+        },
+        {
+          "verificationId": "g292-exact-focus",
+          "command": "ctest --test-dir build/win_x64_release -C Release --no-tests=error --output-on-failure -R \"^(RenderPassValidationFixture[.]RayTracingScene|RayTracingSceneLifecycle|PipelineCacheValidation.*RayTracing)\" --output-junit E:/WorkSpace/RenderVerseX/build/G292/g292-exact-focus.xml",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:21:01.7070556+00:00",
+          "artifact": "build/G292/g292-exact-focus.xml",
+          "artifactSha256": "4d8dd23572b1fdbda24b733e0ce3d564507d900d59c96e7055bbe2507a613089",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "25 passed. Includes early owner flush, incomplete points A and B, discarded work, a stale replacement token and a repeated accepted Graphics value.",
+          "sourceDigest": "b1bccbdba893439a439668c9340b481437c6e67c8195305826fa1911ccc18f4b"
+        },
+        {
+          "verificationId": "g292-stock",
+          "command": "cmake --build build/win_x64_release --config Release --target RenderVerseSamplesCooked --parallel 6",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:21:06.7688396+00:00",
+          "artifact": "build/G292/g292-stock.log",
+          "artifactSha256": "cc4eccdc0d890ce4581d48b6905dfc856cf2cadedd328ec8576e1fed1a6de8c8",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "Re-linked stock Release sample using the input snapshot pool. SHA-256 fe4e9ade907bc8bd2946d354b1b86f1ebe9f65748f9151a55a104fc3dd86cce5",
+          "sourceDigest": "b1bccbdba893439a439668c9340b481437c6e67c8195305826fa1911ccc18f4b"
+        },
+        {
+          "verificationId": "g292-owner-arch",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:22:43.5538067Z",
+          "artifact": ".agent-harness/receipts/Architecture.c00f1c9e02f44b9aa97d8d205474c645.json",
+          "artifactSha256": "23a067c56a6a4d4293e35b122b663aa7c5cc92aa0ee245e2b5f38dd68a832ffc",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "G2 validation: Architecture, 65 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G292/g292-owner-arch.",
+          "sourceDigest": "b1bccbdba893439a439668c9340b481437c6e67c8195305826fa1911ccc18f4b",
+          "runId": "c00f1c9e02f44b9aa97d8d205474c645"
+        },
+        {
+          "verificationId": "g292-owner-check",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Scripts/check_rhi_ownership_inventory.py --root . --phase final --manifest Docs/module-boundaries.json --module-inventory build/win_x64_release/Architecture/RVXModuleInventory-Release.json",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:21:49.5601781+00:00",
+          "artifact": "build/G292/g292-owner-check.log",
+          "artifactSha256": "218bcda086b3a0cdfc3e9521802276b88a272131f4c84085aa9c5fb88813df75",
+          "sourceCommit": "2772e1e89d44eb9ca1d7907caf557958b133d945",
+          "notes": "928 exact holders pass the ownership inventory in the final layout."
+        },
+        {
+          "verificationId": "g292-pilot-floor-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py pilot-floor-shaders --motion --split --layout uniform",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:26:33.4600748+00:00",
+          "artifact": "build/G292/pilot-floor-shaders/result.json",
+          "artifactSha256": "83b4bb90261c07b7b10fcd6b09685d1033eb0ea38f4d8b44b1f77a6bf7cc4b2f",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Initial 120-tick cart study. Floor actual occlusion 5121-5130 and seam 2243-2253, with exact per-pixel reference fallback. Cache built 70 batches, of which 46 could not reach a complete generation. See the final matched matrix for acceptance."
+        },
+        {
+          "verificationId": "g292-pilot-floor-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py cart-host pilot-floor-shaders pilot-floor-reference --motion --panel floor --mode static --variant reference --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:26:50.5656847+00:00",
+          "artifact": "build/G292/pilot-floor-reference/result.json",
+          "artifactSha256": "5a99a88abae975abdc7204feb6d84a11e73c814aa7b7cd3b00d5e993e12237d9",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Initial 120-tick cart study. Floor actual occlusion 5121-5130 and seam 2243-2253, with exact per-pixel reference fallback. Cache built 70 batches, of which 46 could not reach a complete generation. See the final matched matrix for acceptance."
+        },
+        {
+          "verificationId": "g292-pilot-floor-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py cart-host pilot-floor-shaders pilot-floor-cache --motion --panel floor --mode static --variant cache --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:27:00.1017227+00:00",
+          "artifact": "build/G292/pilot-floor-cache/result.json",
+          "artifactSha256": "277e4b1e08b570b81dda8ff4c14f13938d522ba4de918177952c4af519ee22c8",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Initial 120-tick cart study. Floor actual occlusion 5121-5130 and seam 2243-2253, with exact per-pixel reference fallback. Cache built 70 batches, of which 46 could not reach a complete generation. See the final matched matrix for acceptance."
+        },
+        {
+          "verificationId": "g292-pilot-seam-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py pilot-seam-shaders --motion --split --layout wide",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:26:40.3605753+00:00",
+          "artifact": "build/G292/pilot-seam-shaders/result.json",
+          "artifactSha256": "f071caf18ea7a11ae91360bda0c907c4029f9de4d153113ee5acd29c89ad225d",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Initial 120-tick cart study. Floor actual occlusion 5121-5130 and seam 2243-2253, with exact per-pixel reference fallback. Cache built 70 batches, of which 46 could not reach a complete generation. See the final matched matrix for acceptance."
+        },
+        {
+          "verificationId": "g292-pilot-seam-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py cart-host pilot-seam-shaders pilot-seam-reference --motion --panel seam --mode static --variant reference --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:27:09.9221960+00:00",
+          "artifact": "build/G292/pilot-seam-reference/result.json",
+          "artifactSha256": "724dcfd8130a691a869f44fceab2848a16ecad6d1c5010dc457ac6eabf6eee74",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Initial 120-tick cart study. Floor actual occlusion 5121-5130 and seam 2243-2253, with exact per-pixel reference fallback. Cache built 70 batches, of which 46 could not reach a complete generation. See the final matched matrix for acceptance."
+        },
+        {
+          "verificationId": "g292-pilot-seam-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py cart-host pilot-seam-shaders pilot-seam-cache --motion --panel seam --mode static --variant cache --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:27:19.6700162+00:00",
+          "artifact": "build/G292/pilot-seam-cache/result.json",
+          "artifactSha256": "1331147f4c185d4c0f0f482184cc19d335e982b2760bca850a778666b5cc267e",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Initial 120-tick cart study. Floor actual occlusion 5121-5130 and seam 2243-2253, with exact per-pixel reference fallback. Cache built 70 batches, of which 46 could not reach a complete generation. See the final matched matrix for acceptance."
+        },
+        {
+          "verificationId": "g292-cart-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py cart-host --motion",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:26:06.5503650+00:00",
+          "artifact": "build/G292/cart-host/result.json",
+          "artifactSha256": "389df47dd268d54d0aacab3ffd39a91973aca9c04be9060b6be2d0d414cfcda0",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Initial 120-tick cart study. Floor actual occlusion 5121-5130 and seam 2243-2253, with exact per-pixel reference fallback. Cache built 70 batches, of which 46 could not reach a complete generation. See the final matched matrix for acceptance."
+        },
+        {
+          "verificationId": "g292-study-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py study-host --motion",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:29:47.4483870+00:00",
+          "artifact": "build/G292/study-host/result.json",
+          "artifactSha256": "939ed71d8a20afcf5ce189095f15ef842d5e15a75655011cee5903778e57d5f2",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned G2.9.2 motion host and shader inputs. Uses the real frame graph and current stock renderer including upload retirement."
+        },
+        {
+          "verificationId": "g292-motion-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py motion-high --motion --split --layout wide --spp 512",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:35:11.0379639+00:00",
+          "artifact": "build/G292/motion-high/result.json",
+          "artifactSha256": "54df926f4d20a867ba1e44c627648238fb9852aea4910905b6e014e4cb250744",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned G2.9.2 motion host and shader inputs. Uses the real frame graph and current stock renderer including upload retirement."
+        },
+        {
+          "verificationId": "g292-study-floor-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-reference-9457 --motion --panel floor --mode static --variant reference --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:29:56.8339246+00:00",
+          "artifact": "build/G292/study-floor-reference-9457/result.json",
+          "artifactSha256": "3912dade9893b0365417af53f3e014c48a9e82ff50857a88d72f6a334a11a021",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-cache-9457 --motion --panel floor --mode static --variant cache --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:30:06.3315443+00:00",
+          "artifact": "build/G292/study-floor-cache-9457/result.json",
+          "artifactSha256": "f7ec9e45c307e26256c9e78d3efffad274966283769f5cd08c92fe4c70501274",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-settled-9457 --motion --panel floor --mode static --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:30:15.7753965+00:00",
+          "artifact": "build/G292/study-floor-settled-9457/result.json",
+          "artifactSha256": "89877a44a2576fdc8142e1eb80ecd957c75955f40481a17d522ceb663874e889",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-settled-2603 --motion --panel floor --mode static --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:30:25.2473444+00:00",
+          "artifact": "build/G292/study-floor-settled-2603/result.json",
+          "artifactSha256": "f23560e3ca6962f6d471c29342e230ea2b85c447dca2f1035fc4df4f6cb8fb82",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-cache-2603 --motion --panel floor --mode static --variant cache --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:30:34.6159053+00:00",
+          "artifact": "build/G292/study-floor-cache-2603/result.json",
+          "artifactSha256": "812eddf6634f932ddcb8ab9264eb811a4af364fc641ed8b7e592e630b76eb22a",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-reference-2603 --motion --panel floor --mode static --variant reference --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:30:43.9472563+00:00",
+          "artifact": "build/G292/study-floor-reference-2603/result.json",
+          "artifactSha256": "c794a93c71880c7b0e816c73bd7276ce846ca19b64b21620c73cca99513b4956",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-cache-17389 --motion --panel floor --mode static --variant cache --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:30:53.3278711+00:00",
+          "artifact": "build/G292/study-floor-cache-17389/result.json",
+          "artifactSha256": "a4841c03061e184ad4045da1dc8d1059b362561cb6e97d93fa8588cb549295ab",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-reference-17389 --motion --panel floor --mode static --variant reference --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:31:02.6729446+00:00",
+          "artifact": "build/G292/study-floor-reference-17389/result.json",
+          "artifactSha256": "ed5452d52f6995aada8a14c9d8c4fd3a24fabfc814c45dddb0553faf89c6fa79",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-settled-17389 --motion --panel floor --mode static --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:31:12.1414657+00:00",
+          "artifact": "build/G292/study-floor-settled-17389/result.json",
+          "artifactSha256": "5be43353b383418b83ba5e95660bbd791c4caab9dfe60921b1553699608da38a",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-settled-42131 --motion --panel floor --mode static --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:31:21.5314804+00:00",
+          "artifact": "build/G292/study-floor-settled-42131/result.json",
+          "artifactSha256": "261b8f489be6eff3dd2140dec49d49729c92a483bc15d77ad156ad0f0dcdb0d6",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-reference-42131 --motion --panel floor --mode static --variant reference --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:31:30.8059884+00:00",
+          "artifact": "build/G292/study-floor-reference-42131/result.json",
+          "artifactSha256": "d66a8f9a8c24ecca64bd76b1affa7bd421b1d3b4e46606fc75d73bdbb9f828d0",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-floor-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-cache-42131 --motion --panel floor --mode static --variant cache --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:31:40.1424686+00:00",
+          "artifact": "build/G292/study-floor-cache-42131/result.json",
+          "artifactSha256": "7c1149dd8fb2ff865d81bc9913bc12950bffea65f8d5024c951ede2aa754c134",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-reference-9457 --motion --panel seam --mode static --variant reference --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:31:55.9906640+00:00",
+          "artifact": "build/G292/study-seam-reference-9457/result.json",
+          "artifactSha256": "91a1cc9776b5956ae4f163efe3f6e029c7dc6ab65b6646bff123d4c3f68eaf39",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-cache-9457 --motion --panel seam --mode static --variant cache --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:32:05.2439577+00:00",
+          "artifact": "build/G292/study-seam-cache-9457/result.json",
+          "artifactSha256": "ff9ad7b7f4c7926a5e6346930f7ed5488d464c3530f463c3244f40f5287a03d3",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-settled-9457 --motion --panel seam --mode static --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:32:14.4375493+00:00",
+          "artifact": "build/G292/study-seam-settled-9457/result.json",
+          "artifactSha256": "35a7ac8795db34e57a581674c9ae6bc6297cf43d1ee55522becc5d2d3594633e",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-settled-2603 --motion --panel seam --mode static --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:32:23.7057608+00:00",
+          "artifact": "build/G292/study-seam-settled-2603/result.json",
+          "artifactSha256": "572f01a9c81f4b889abd2e6853e136be314c7775a2c2cb141c521830531bba72",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-cache-2603 --motion --panel seam --mode static --variant cache --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:32:33.0142811+00:00",
+          "artifact": "build/G292/study-seam-cache-2603/result.json",
+          "artifactSha256": "0683fd40bf4c8ac8da5fd81d5c821ec5a2882b4108069a8e7c15887ad6cd8c1e",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-reference-2603 --motion --panel seam --mode static --variant reference --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:32:42.3225721+00:00",
+          "artifact": "build/G292/study-seam-reference-2603/result.json",
+          "artifactSha256": "f11eef1ffc40a034cbb832ca1e46b9379a37263cfb42590f5545c6700a974d87",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-cache-17389 --motion --panel seam --mode static --variant cache --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:32:51.7244758+00:00",
+          "artifact": "build/G292/study-seam-cache-17389/result.json",
+          "artifactSha256": "5d377c126b02d8302c46378823205cc2dd9e44b935eb58b43c33075893159d0c",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-reference-17389 --motion --panel seam --mode static --variant reference --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:33:01.3691440+00:00",
+          "artifact": "build/G292/study-seam-reference-17389/result.json",
+          "artifactSha256": "ae07131a9c367786af742e9d14ae2f914526d0dd748345597191047b6c1747db",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-settled-17389 --motion --panel seam --mode static --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:33:10.7715649+00:00",
+          "artifact": "build/G292/study-seam-settled-17389/result.json",
+          "artifactSha256": "cf0a345caf6a7c84c224a2aa2abce65f4f6cf2c7e4d3b972ee814e610ae51a78",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-settled-42131 --motion --panel seam --mode static --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:33:20.1921326+00:00",
+          "artifact": "build/G292/study-seam-settled-42131/result.json",
+          "artifactSha256": "5549d08d8ba3ca7b51ae3bdabd753307e73a8ea9888d3ca298624c5be9cdd174",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-reference-42131 --motion --panel seam --mode static --variant reference --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:33:29.5958458+00:00",
+          "artifact": "build/G292/study-seam-reference-42131/result.json",
+          "artifactSha256": "9ad283da1d85ab5ecdc0fb39a3d2cb3606aba0fa6a86012bd8c85817e69d45c9",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-seam-shaders study-seam-cache-42131 --motion --panel seam --mode static --variant cache --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:33:38.9263989+00:00",
+          "artifact": "build/G292/study-seam-cache-42131/result.json",
+          "artifactSha256": "03a3d1046c8e8fec2e7caa2a6061c6d2bd9d96381fb140b4647667d7f56a8d19",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-high-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host motion-high study-seam-high-9457 --motion --panel seam --mode static --variant reference --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:35:20.9737265+00:00",
+          "artifact": "build/G292/study-seam-high-9457/result.json",
+          "artifactSha256": "f04039fa6ebe65b66213f955d00b74b4bad1777812a862984009df6ff87b9aae",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-high-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host motion-high study-seam-high-2603 --motion --panel seam --mode static --variant reference --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:35:30.3425354+00:00",
+          "artifact": "build/G292/study-seam-high-2603/result.json",
+          "artifactSha256": "188cf3f5e284d47aaeb9191511475e76c81d71a2542ed256e4b4a3a1dfb7f8bf",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-high-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host motion-high study-seam-high-17389 --motion --panel seam --mode static --variant reference --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:35:39.7380445+00:00",
+          "artifact": "build/G292/study-seam-high-17389/result.json",
+          "artifactSha256": "7788d5e84453737b0007c0655e85fc9b156952cd6d6731e0595f65435725302d",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-seam-high-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host motion-high study-seam-high-42131 --motion --panel seam --mode static --variant reference --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:35:49.0551117+00:00",
+          "artifact": "build/G292/study-seam-high-42131/result.json",
+          "artifactSha256": "fbaeb1df3cdfde890b1f3e525face38aa580cd632a6482b648590172a1a0613b",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Pinned 120-tick 2K Bay run with true ECS tool cart motion. Complete result manifest checked. Zero native messages. Per-tick pairing and thresholds are evaluated by motion_compare."
+        },
+        {
+          "verificationId": "g292-study-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_suite.py study",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:37:26.7583449+00:00",
+          "artifact": "build/G292/g292-study-plan.log",
+          "artifactSha256": "976dcb3c2697ffe886f85f938c5627de03a28f737185d0fa28bbead27f6b4484",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Preview of the complete moving-cart command matrix.",
+          "sourceDigest": "c2071df747645078137bf947190d89e94c60a337b3e37c9c30005851d7855d29"
+        },
+        {
+          "verificationId": "g292-study-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_motion_audit.py study",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:37:32.7059910+00:00",
+          "artifact": "build/G292/g292-study-negative.log",
+          "artifactSha256": "11244d4b37ef057b42758928afb8c9c3f222feef4f2bb9be064a5e3d7c22faf3",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "9 motion mutations rejected, including stale pose, incorrect geometry, light leaks and newly revealed pixels reading a stale field. Log-channel interruption reconstructed from verified timestamped writes only.",
+          "sourceDigest": "c2071df747645078137bf947190d89e94c60a337b3e37c9c30005851d7855d29"
+        },
+        {
+          "verificationId": "g292-study-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_compare.py study measured",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:40:04.8258992+00:00",
+          "artifact": "build/G292/measured.json",
+          "artifactSha256": "bdbab80a7c31a594168bc59cfa801f4d3667d590e5b5c0125c265edd02bd8ff7",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "28 captures, 3360 ticks. Static-floor and seam held occlusion and restoration pass. Each new pose invalidates, and requiring a repeated pose takes one additional tick after stopping.",
+          "sourceDigest": "c2071df747645078137bf947190d89e94c60a337b3e37c9c30005851d7855d29"
+        },
+        {
+          "verificationId": "g292-study-floor-hold",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host pilot-floor-shaders study-floor-hold --motion --panel floor --mode static --variant settled --seed 2603 --frames 64",
+          "exitCode": 1,
+          "result": "failed",
+          "recordedAt": "2026-12-25T09:40:43.8789405+00:00",
+          "artifact": "build/G292/study-floor-hold/stdout.log",
+          "artifactSha256": "8f3bbad52db8367899adb152d24b41d00a72df3eebebe703f67713588e06a5dc",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "The official station manifest rejects capture tick 64. No image or timing accepted. Replaced with an independently tagged pose held until tick 120."
+        },
+        {
+          "verificationId": "g292-static-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_audit.py qual",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:40:11.0808708+00:00",
+          "artifact": "build/G292/g292-static-negative.log",
+          "artifactSha256": "6e8723a75f2d2a97003b148a5a353cefb8dcb7f3e79eaf8b39c61ac3208910f7",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Original static motion-independent G291 failure controls and exposure tests passed after integration."
+        },
+        {
+          "verificationId": "g292-static-replay",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/coverage_compare.py qual after-motion",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:42:38.3415431+00:00",
+          "artifact": "build/G291/after-motion.json",
+          "artifactSha256": "d0ed0029f11784e89b7a239f77bf2281f8f6412dbfc4130f4e499002848c2220",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Replayed 54 static Bay captures. All panel measurements and eligibility decisions match G291 exactly. Only hashes of changed scripts differ."
+        },
+        {
+          "verificationId": "g292-parked-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py parked-host --motion --parked",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:43:06.9525035+00:00",
+          "artifact": "build/G292/parked-host/result.json",
+          "artifactSha256": "ca9bfdf8c42aa6b0908ab3f00a13d5186d21ddee97d04e3a415de03a75963e44",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Presentation-only host and manifest-approved tick 120 parked control. Excluded from the performance sample."
+        },
+        {
+          "verificationId": "g292-floor-parked",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py parked-host pilot-floor-shaders study-floor-parked --motion --panel floor --mode static --variant settled --seed 2603 --parked",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:43:16.7708557+00:00",
+          "artifact": "build/G292/study-floor-parked/result.json",
+          "artifactSha256": "9f3755ab95378897eca6cedacd2db27dab47274424727670f7b8a5d2f64b13cb",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Presentation-only host and manifest-approved tick 120 parked control. Excluded from the performance sample."
+        },
+        {
+          "verificationId": "g292-study-seam-hold",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py parked-host pilot-seam-shaders study-seam-hold --motion --panel seam --mode static --variant settled --seed 2603 --parked",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:43:26.3318226+00:00",
+          "artifact": "build/G292/study-seam-hold/result.json",
+          "artifactSha256": "1fc1834a9bde523b0ae6c8605e00524bffa183a794c609da21c92ac1ca2aed05",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Presentation-only host and manifest-approved tick 120 parked control. Excluded from the performance sample."
+        },
+        {
+          "verificationId": "g292-recheck-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_motion_audit.py study",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:44:39.2661761+00:00",
+          "artifact": "build/G292/g292-recheck-negative.log",
+          "artifactSha256": "372fdc55823c273603e68efbfe6a786b8cd19c541fade364288824c994b0ec34",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "12 failures rejected, including nonfinite shadow/primary coordinates and infinite exposure.",
+          "sourceDigest": "0ade291562cda308a3a31f0ae541816c3e98125bc206b0e8e3088813b37a5728"
+        },
+        {
+          "verificationId": "g292-recheck-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_compare.py study accepted",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:47:15.9614560+00:00",
+          "artifact": "build/G292/accepted.json",
+          "artifactSha256": "3fa154d8b43154951642ac268c2814638a16358e628c7a0525874f766755059e",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "28 motion captures, 3360 paired frames. CPU ray-triangle intersections, raster, ray witnesses and eligibility verified. Identical numeric results after tightening finite-value controls.",
+          "sourceDigest": "0ade291562cda308a3a31f0ae541816c3e98125bc206b0e8e3088813b37a5728"
+        },
+        {
+          "verificationId": "g292-hold-check",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_stills.py study holds",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:44:33.2522067+00:00",
+          "artifact": "build/G292/holds.json",
+          "artifactSha256": "7922873eb8e638f46d32702d5168a12494156c04b86fac35780b479bf0beb6b7",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Verified 120-tick parked display inputs against main motion tick 64. Same pose, jitter, receiver GBuffer and cached output. Sequential fallback uses its actual tick-specific samples.",
+          "sourceDigest": "0ade291562cda308a3a31f0ae541816c3e98125bc206b0e8e3088813b37a5728"
+        },
+        {
+          "verificationId": "g292-final-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/motion_suite.py study --stills",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:44:32.4045185+00:00",
+          "artifact": "build/G292/g292-final-plan.log",
+          "artifactSha256": "b3fa65b76eeea3ed9b509d70f01ed8ba0c6bbab9b4c1db8747027b6912403119",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Reproduction matrix including two optional display controls.",
+          "sourceDigest": "0ade291562cda308a3a31f0ae541816c3e98125bc206b0e8e3088813b37a5728"
+        },
+        {
+          "verificationId": "g292-pages",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G292/check_pages.cjs",
+          "exitCode": 1,
+          "result": "failed",
+          "recordedAt": "2026-12-25T09:48:22.5587248+00:00",
+          "artifact": "build/G292/g292-pages.log.stderr",
+          "artifactSha256": "0401ab3f37f2a547f4205d9e2b40badf74ee842ff3dec0b899e3686849afc787",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Preview check incorrectly waited for the first chart sample to be visible. Its true occlusion count is zero and so is the bar height. Require a populated chart and inspect actual occlusion instead."
+        },
+        {
+          "verificationId": "g292-pages-ready",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G292/check_pages.cjs",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:48:49.4852570+00:00",
+          "artifact": "build/G292/g292-pages-ready.log",
+          "artifactSha256": "79a940e953cb85d630640f448772fb92051e18ef2e902367a79ead996f57b5c1",
+          "sourceCommit": "456fb1e46dd8dc961d18053a4bffcae3e37edaf8",
+          "notes": "Offline report tested at 1360, 390, and 320 pixels: both panels and all 120 ticks (720 UI states), no script or network error."
+        },
+        {
+          "verificationId": "g292-hybrid",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_run -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteGfx24HardwareRtDx12 -RequiredLabel suite.gfx24-hardware-rt-dx12 -ExpectedTestCount 3 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:54:38.7018920Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.17cb972099b9489dad1cd56cdf32d9a9.json",
+          "artifactSha256": "22c4c1defd60d0e04383de70bf234e48b38bb8b858d4013cce405728d86ba5d9",
+          "sourceCommit": "45edc05f9f83e8a504465f3f3639b8c86908e1ed",
+          "notes": "G2 validation: RequiredSuite.suite.gfx24-hardware-rt-dx12, 3 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G292/g292-hybrid.",
+          "sourceDigest": "4ef5db37b0d8f95456f4d4d05ca595da5d080bf6c7c1089d915ce0a4d1989444",
+          "runId": "17cb972099b9489dad1cd56cdf32d9a9"
+        },
+        {
+          "verificationId": "g292-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:55:00.4522874Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.2d5738aad374404c822f1bbd47e4ae4b.json",
+          "artifactSha256": "91c503e4f3eeb5633706e1f92543b0822879d50f35cb17fab2ebef8368ca4189",
+          "sourceCommit": "45edc05f9f83e8a504465f3f3639b8c86908e1ed",
+          "notes": "G2 validation: RequiredSuite.suite.rtgi-transport, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G292/g292-rt.",
+          "sourceDigest": "4ef5db37b0d8f95456f4d4d05ca595da5d080bf6c7c1089d915ce0a4d1989444",
+          "runId": "2d5738aad374404c822f1bbd47e4ae4b"
+        },
+        {
+          "verificationId": "g292-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:55:30.0827809Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.0f32ee4dc084478d8f7902bf623c5a95.json",
+          "artifactSha256": "77967f9d442c4061fd4afcf4a68d173c4c3d77e802bf57fa3befcdf67c7340d4",
+          "sourceCommit": "45edc05f9f83e8a504465f3f3639b8c86908e1ed",
+          "notes": "G2 validation: RequiredSuite.suite.probe-visibility, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G292/g292-probes.",
+          "sourceDigest": "4ef5db37b0d8f95456f4d4d05ca595da5d080bf6c7c1089d915ce0a4d1989444",
+          "runId": "0f32ee4dc084478d8f7902bf623c5a95"
+        },
+        {
+          "verificationId": "g292-release",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_build_truth.ps1 -ConfigurePreset win_x64_release -BuildPreset win_x64_release -LaneTestPresets \"win_x64_release_architecture,win_x64_release_unit,win_x64_release_integration,win_x64_release_native\" -BuildDir build\\win_x64_release -Configuration Release -BaseRef master -RequiredNativeBackend DX12",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:06:07.7754574Z",
+          "artifact": ".agent-harness/receipts/BuildTruth.4930d372d1bd45588c76ab2a36142a1d.json",
+          "artifactSha256": "8340afe0a523984c7e814a062c1c99df0f3e67e1d27227c8e4255c083cd66509",
+          "sourceCommit": "45edc05f9f83e8a504465f3f3639b8c86908e1ed",
+          "notes": "G2.9.2 motion and TLAS upload retirement BuildTruth on Windows Release. Verified 3390 selected tests, exact command, source, report and JUnit identities. Preserved gate artifacts at build/G292/g292-release.",
+          "sourceDigest": "4ef5db37b0d8f95456f4d4d05ca595da5d080bf6c7c1089d915ce0a4d1989444",
+          "runId": "4930d372d1bd45588c76ab2a36142a1d"
         }
       ],
-      "nextStep": "Bind the final Architecture receipt after the local evidence commit, then reproduce the overlap of in-flight TLAS input snapshots before moving the Northline cart in G2.9.2.",
+      "nextStep": "Verify the local G2.9.2 evidence checkpoint. In the following isolated study, classify actual cooked material hits by segment, in particular the single thin layer and unsupported alpha/coat cases.",
       "blocker": null,
-      "updatedAt": "2026-12-25T09:05:58.229128+00:00"
+      "updatedAt": "2026-12-25T10:06:23.908357+00:00"
     }
   ]
 }

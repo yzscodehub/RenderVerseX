@@ -281,3 +281,5 @@ Moved concrete adapter construction/wiring and readiness/pass-chain/receipt aggr
 - 2026-12-25. gfx-24 Reviewed and checkpointed F1.1 through G2.8 in 11 local module commits ending at 2ed3b391. Hardened graph abort handling, probe upload and opaque-only material qualification. Gates g291-pre-* and close-* cover the updated worktree. Next update the plan and validate expanded receivers. No push.
 
 - 2026-12-25. gfx-24 G2.9.1 local checkpoints d7b43443, c02b4897, ba28dbc7. Isolated 2K DX12 static Bay accepted on wall and floor (16x16) and seam (32x8). Rejected the seam square and guard layouts. See ArchitectureReview/G291.md and g291-results for 54 captures. Hardware and full Release checks passed at 0c47be8435aa. No push or default GI change.
+
+- 2026-12-25. gfx-24 G2.9.2. Fixed overlapping TLAS input uploads in 456fb1e4. Actual ECS cart, visibility and occluded-area recovery in 5d983565 / 2fb8d703 / 45edc05f. Two consecutive stable build observations reduced updates 70 to 24, with one additional ready tick. Retained the stationary baseline, failed runs and corrected controls. Windows hardware and Release receipts are bound to 4ef5db37b0d8. No push.

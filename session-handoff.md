@@ -1,5 +1,25 @@
 <!-- harness-handoff: gfx-24 -->
 
+## G2.9.2 dynamic Bay occlusion · 2026-12-25
+
+- Read [study](ArchitectureReview/G292.md) and [measured masks](ArchitectureReview/G292.html).
+  Runtime ownership fix 456fb1e4 protects the three instance upload streams.
+  Only DX12 was exercised on hardware. The acquired-image abort case was
+  simulated. The private pool does not replace submission provenance checks.
+- Actual runs are archived under build/G292, including accepted.json,
+  holds.json, 28 measured captures and two optional parked stills. A
+  control at tick 64 was rejected by the manifest. The parked-B host uses
+  approved tick 120. Old static reports remain in build/G291.
+- The CPU overwrite red case became green on the corrected runtime. The
+  initially empty bar in the viewer is intentional. The revised test
+  exercised all 720 profile/width/tick states. Release and 5 hardware
+  checks at 45edc05f include pre-existing local checkout edits.
+- G2.9.3 starts by distinguishing alpha coverage from actual thin
+  transmission on the initial and lamp segments. Preserve all previous
+  steady and motion controls. Do not change GI defaults, push, or stage
+  AGENTS.md, CLAUDE.md, Docs/README.md or BACKEND_ANALYSIS.md.
+- Prior entries below are historical.
+
 ## G2.9.1 static receiving surfaces · 2026-12-25
 
 - Local commits d7b43443, c02b4897 and ba28dbc7 hold the isolated shader/host,
