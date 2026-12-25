@@ -4,7 +4,9 @@
 
 [当前路线图](OptimizationPlan.md) · [各阶段实测与取舍](OptimizationProgress.md) · [Northline RGB 单反弹](G28.md) · [多接收面实测](G291.md) · [切换布局与误差分区](G291.html)
 
-已完成 F1.1 至 G2.8 本地分组收尾，G2.9.1 已验证大墙面、地坪和材质接缝，下一步检验真实移动遮挡物。光照原型保留独立开关与逐像素参考。虚拟几何先验证真实岩体的可见成本。
+[G2.9.2 推车遮挡与显露](G292.md) · [逐帧检查命中区域与回退](G292.html)
+
+已完成 F1.1 至 G2.8 本地分组收尾，随后验证多接收面和真实推车遮挡。已修正光追上传数据的跨帧覆盖。下一步区分透明覆盖与薄透射。光照原型保留独立开关与逐像素参考。虚拟几何先验证真实岩体的可见成本。
 
 [F1 版本收尾与异常复核](F1ReleaseReview.md) · [实施记录与逐轮结果](OptimizationProgress.md) · [本机交互实测页](../build/RenderQuality1219/OptimizationEvidence.html)
 

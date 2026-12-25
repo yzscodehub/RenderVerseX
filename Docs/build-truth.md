@@ -278,6 +278,24 @@ selected lamp and 120 ticks. Report trace, reduction and composition times
 separately from end-to-end frame budgets. This optional study does not
 replace the RTGI transport or probe visibility suites.
 
+**Opt-in G2.9.2 moving occluder**
+
+The [tool-cart study](../ArchitectureReview/G292.md) uses the same DX12
+hardware and cooked assets as G2.9.1. Run from the checkout root. Leave
+10 GiB free for new output and choose a fresh prefix. This prints the plan.
+Append `--run` to execute it. Omit `--stills` to skip the two parked controls.
+
+```powershell
+python -B Tests/ProbeVisibilityValidation/Northline/motion_suite.py carttrial --stills
+```
+
+The 28 measured captures include four high-sample seam references. The
+independent B-pose controls respect the sample manifest's capture ticks.
+The replay writes `build/G292/carttrial-results.json`. Treat the measured
+occlusion, disocclusion, GPU intervals and probe delays as specific to
+these two rigid translations, camera and light. No Vulkan, full-frame FPS,
+default GI, or general camera motion claim follows from this run.
+
 Weekly uses a hermetic `R7Triangle` ModelViewer fixture and runs the
 `suite.weekly-soak` contract for DX12, Vulkan, and Metal. That contract requires
 120 warm-up plus 9,880 observation frames and at least 300,000 ms.
