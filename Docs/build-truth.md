@@ -335,6 +335,26 @@ below. A fresh qualification does not need the historical baseline.
 python -B Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py sweep crosscheck --baseline study
 ```
 
+**Opt-in G2.9.5 Northline frame budget**
+
+Use the G2.9.2 dependencies, ready Release inputs and a fresh prefix.
+This dry run prints both audit and timing commands. Append `--run`
+to produce six full-audit controls, six compact captures and the 32
+benchmarks. The new-prefix path does not require historical captures.
+
+```powershell
+python -B Tests/ProbeVisibilityValidation/Northline/budget_suite.py trial
+```
+
+The [measurement protocol](../ArchitectureReview/G295.md) binds 60 engine
+warmup frames and 120 measured frames to official benchmark series,
+per-run qualification and independent completion checks. Full-audit
+controls use `build/G292`. The compact controls and benchmark runs use
+`build/G295`. Inspect `trial-matched.json` and `trial-real.json`. A valid
+measurement may miss a budget. Check all individual runs before claiming
+qualification. The independent historical four-scene comparison in
+`budget_stock.py` requires the original pinned G28 stock archive.
+
 Weekly uses a hermetic `R7Triangle` ModelViewer fixture and runs the
 `suite.weekly-soak` contract for DX12, Vulkan, and Metal. That contract requires
 120 warm-up plus 9,880 observation frames and at least 300,000 ms.
