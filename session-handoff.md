@@ -1,5 +1,21 @@
 <!-- harness-handoff: gfx-24 -->
 
+## G2.9.4 conservative invalidation · 2026-12-25
+
+- [Study](ArchitectureReview/G294.md) and [site comparisons](ArchitectureReview/G294.html).
+  Eight GPU diagnostics against the G292 base did not establish a single
+  safe 64-sample block. Three captures used other slot numbers, with exact
+  semantic support and RGB equality. Keep the original raw negative log.
+- Final proof-host is distinct from the first exploratory sweep-host.
+  build/G294/returns.json covers 18 runs. The saved A field is valid only
+  in this pinned scene. It does not cover mutable textures, new camera
+  angles, other moving actors or arbitrary object updates.
+- G2.9.5 next: assess complete frame throughput at 2K with a quiet host.
+  First confirm image controls, document residual telemetry and distinguish
+  CPU, GPU critical path and Present intervals. Preserve stock versions and
+  previous isolated lab results. Leave the four pre-existing changes alone.
+- No publication. Earlier notes below are historical.
+
 ## G2.9.3 material boundary · 2026-12-25
 
 - [Study](ArchitectureReview/G293.md) and [finite segment controls](ArchitectureReview/G293.html).

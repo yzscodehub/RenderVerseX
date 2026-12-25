@@ -2,7 +2,7 @@
   "$schema": "./feature_list.schema.json",
   "schema": "RVX.AgentFeatureList",
   "schemaVersion": 1,
-  "updatedAt": "2026-12-25T13:15:32.109341+00:00",
+  "updatedAt": "2026-12-25T13:44:02.036675+00:00",
   "activeFeature": "gfx-24",
   "features": [
     {
@@ -1190,7 +1190,14 @@
           "Tests/ProbeVisibilityValidation/Northline/layer_materials.py",
           "Tests/ProbeVisibilityValidation/Northline/test_layer_materials.py",
           "Tests/ProbeVisibilityValidation/Northline/layer_witness.py",
-          "Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py"
+          "Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py",
+          "ArchitectureReview/G294.md",
+          "ArchitectureReview/G294.html",
+          "build/G294/**",
+          "build/G292/sweep-*",
+          "Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py",
+          "Tests/ProbeVisibilityValidation/Northline/test_sweep_analysis.py",
+          "build/G292/proof-*"
         ],
         "exclude": [
           "AGENTS.md",
@@ -1420,7 +1427,11 @@
         "Validate hardware against the cooked wall lamp, car and reception pane. A ray ending before a layer must stay clear. After one eligible layer, use the exact GIResolve throughput. A following opaque surface must block, a second transparent layer must remain unsupported. Validate oblique hits, triangle identity and the finite light endpoint with analytic and mutation tests. Hold the scene and samples equal in the control and candidate. Expose unsupported paths, zero-off energy, measured marginal recovery and costs. No global promotion.",
         "Initial physical thin hits occurred only on the controlled contacts. On the real paired surface samples also count evaluated Alpha Blend coverage as exact zero, fractional, one or invalid, separately on the initial and finite lamp legs. Preserve the stop control against the original static G1. Do not imply visibility benefits if the additional layer is never reached.",
         "G293 sensitivity control. No estimator path in the four-seed sample saw physical thin transmission, but many saw fractional Blend on the finite lamp segment. Test a separate, explicitly opt-in, one-surface shadow model using unoccluded fraction 1 minus effective alpha. Do not reinterpret Blend as glass. No transmission on the initial leg in this control. No recursion or automatic promotion. Quantify visible effect and costs. Enforce no-change budgets when no light paths cross.",
-        "A re-cook changed four single-layer program payloads after a local expression edit. Preserve the measured expression, verify executable identity for stop and single, and explicitly reject invalid sampled alpha and ambiguous masked Blend on the opacity GPU path. Repeat affected arms only. Keep both run identities."
+        "A re-cook changed four single-layer program payloads after a local expression edit. Preserve the measured expression, verify executable identity for stop and single, and explicitly reject invalid sampled alpha and ambiguous masked Blend on the opacity GPU path. Repeat affected arms only. Keep both run identities.",
+        "Use two G292 trajectories, four seed controls, 120 actual 2K ticks. Count primary and lamp swept AABB intersections per block and site with conservative margins based on the pinned cart mesh. Compare raw fields and receiver RGB against full rebuild on identical poses. Never trust support tags alone. No extrapolation to arbitrary movement or changing materials.",
+        "Only if proven: restore a previously completed immutable field on an exact A-B-A return. Require actual static object, material, TLAS, pose and camera equality in the pinned fixture, preserve fallback on every changing tick, and refuse mismatched snapshots with a negative control. Retain any failed evidence and enforce independent review.",
+        "The selective experiment remains a measurement if no entire old node avoids the conservative sweep. Evaluate the separate A/B/A endpoint policy only on unchanged, pinned, rigid inputs. Require both trajectories, full matched field and pixel comparisons, immediate invalidation, precision-sensitive forced mismatch, fresh token checks and no stale transfer. Report CPU storage and return latency independently of dispatch timing.",
+        "Use a common final match decision for the real and one-ULP negative arms. Time the stored input capture and both match attempts, and compare all restored lighting with the independently rebuilt field at equal jitter and every fallback with the same tick. No overall frame speed claim."
       ],
       "verification": [
         {
@@ -27562,6 +27573,544 @@
           "required": true,
           "layer": "focused",
           "expectedReceipt": null
+        },
+        {
+          "id": "g294-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_rtgi_transport",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteRtgiTransport"
+            ],
+            "requiredLabel": "suite.rtgi-transport",
+            "expectedTestCount": 1,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g294-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_probe_visibility",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteProbeVisibility"
+            ],
+            "requiredLabel": "suite.probe-visibility",
+            "expectedTestCount": 1,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g294-arch",
+          "layer": "architecture",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "required": true,
+          "expectedArtifact": ".agent-harness/receipts/Architecture.{runId}.json",
+          "expectedReceipt": {
+            "kind": "Architecture",
+            "baseRef": "master",
+            "preset": "win_x64_release",
+            "testPreset": "win_x64_release_architecture",
+            "buildDir": "build/win_x64_release",
+            "configuration": "Release",
+            "buildTarget": "RVXValidationArchitecture",
+            "requiredLabel": "lane.architecture",
+            "allowConfigure": false
+          }
+        },
+        {
+          "id": "g294-risk-floor-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py sweep-floor-audit --motion --split --layout uniform --sweep",
+          "expectedArtifact": "build/G292/sweep-floor-audit/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-floor-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-floor-audit sweep-floor-audit-9457 --motion --panel floor --mode static --variant settled --seed 9457",
+          "expectedArtifact": "build/G292/sweep-floor-audit-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-floor-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-floor-audit sweep-floor-audit-2603 --motion --panel floor --mode static --variant settled --seed 2603",
+          "expectedArtifact": "build/G292/sweep-floor-audit-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-floor-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-floor-audit sweep-floor-audit-17389 --motion --panel floor --mode static --variant settled --seed 17389",
+          "expectedArtifact": "build/G292/sweep-floor-audit-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-floor-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-floor-audit sweep-floor-audit-42131 --motion --panel floor --mode static --variant settled --seed 42131",
+          "expectedArtifact": "build/G292/sweep-floor-audit-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-seam-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py sweep-seam-audit --motion --split --layout wide --sweep",
+          "expectedArtifact": "build/G292/sweep-seam-audit/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-seam-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-seam-audit sweep-seam-audit-9457 --motion --panel seam --mode static --variant settled --seed 9457",
+          "expectedArtifact": "build/G292/sweep-seam-audit-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-seam-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-seam-audit sweep-seam-audit-2603 --motion --panel seam --mode static --variant settled --seed 2603",
+          "expectedArtifact": "build/G292/sweep-seam-audit-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-seam-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-seam-audit sweep-seam-audit-17389 --motion --panel seam --mode static --variant settled --seed 17389",
+          "expectedArtifact": "build/G292/sweep-seam-audit-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-seam-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-seam-audit sweep-seam-audit-42131 --motion --panel seam --mode static --variant settled --seed 42131",
+          "expectedArtifact": "build/G292/sweep-seam-audit-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_sweep_analysis.py",
+          "expectedArtifact": "build/G294/g294-risk-tests.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-risk-read",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py sweep risk --baseline study",
+          "expectedArtifact": "build/G294/risk.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-return-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py sweep-host --motion",
+          "expectedArtifact": "build/G292/sweep-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-clean-floor",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py sweep-floor-rgb --motion --split --layout uniform",
+          "expectedArtifact": "build/G292/sweep-floor-rgb/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-settled-9457 --motion --panel floor --mode static --variant settled --seed 9457",
+          "expectedArtifact": "build/G292/sweep-floor-settled-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-settled-2603 --motion --panel floor --mode static --variant settled --seed 2603",
+          "expectedArtifact": "build/G292/sweep-floor-settled-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-settled-17389 --motion --panel floor --mode static --variant settled --seed 17389",
+          "expectedArtifact": "build/G292/sweep-floor-settled-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-settled-42131 --motion --panel floor --mode static --variant settled --seed 42131",
+          "expectedArtifact": "build/G292/sweep-floor-settled-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-restore-9457 --motion --panel floor --mode static --variant restore --seed 9457",
+          "expectedArtifact": "build/G292/sweep-floor-restore-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-restore-2603 --motion --panel floor --mode static --variant restore --seed 2603",
+          "expectedArtifact": "build/G292/sweep-floor-restore-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-restore-17389 --motion --panel floor --mode static --variant restore --seed 17389",
+          "expectedArtifact": "build/G292/sweep-floor-restore-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-restore-42131 --motion --panel floor --mode static --variant restore --seed 42131",
+          "expectedArtifact": "build/G292/sweep-floor-restore-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-floor-reject-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-reject-2603 --motion --panel floor --mode static --variant reject --seed 2603",
+          "expectedArtifact": "build/G292/sweep-floor-reject-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-clean-seam",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py sweep-seam-rgb --motion --split --layout wide",
+          "expectedArtifact": "build/G292/sweep-seam-rgb/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-settled-9457 --motion --panel seam --mode static --variant settled --seed 9457",
+          "expectedArtifact": "build/G292/sweep-seam-settled-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-settled-2603 --motion --panel seam --mode static --variant settled --seed 2603",
+          "expectedArtifact": "build/G292/sweep-seam-settled-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-settled-17389 --motion --panel seam --mode static --variant settled --seed 17389",
+          "expectedArtifact": "build/G292/sweep-seam-settled-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-settled-42131 --motion --panel seam --mode static --variant settled --seed 42131",
+          "expectedArtifact": "build/G292/sweep-seam-settled-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-restore-9457 --motion --panel seam --mode static --variant restore --seed 9457",
+          "expectedArtifact": "build/G292/sweep-seam-restore-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-restore-2603 --motion --panel seam --mode static --variant restore --seed 2603",
+          "expectedArtifact": "build/G292/sweep-seam-restore-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-restore-17389 --motion --panel seam --mode static --variant restore --seed 17389",
+          "expectedArtifact": "build/G292/sweep-seam-restore-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-restore-42131 --motion --panel seam --mode static --variant restore --seed 42131",
+          "expectedArtifact": "build/G292/sweep-seam-restore-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-sweep-seam-reject-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-reject-2603 --motion --panel seam --mode static --variant reject --seed 2603",
+          "expectedArtifact": "build/G292/sweep-seam-reject-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-restore-results",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/return_study.py proof returns",
+          "expectedArtifact": "build/G294/returns.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-restore-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_return_study.py proof",
+          "expectedArtifact": "build/G294/g294-restore-negative.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-audit-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_sweep_analysis.py",
+          "expectedArtifact": "build/G294/g294-audit-tests.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-audit-proofs",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py sweep certificates --baseline study",
+          "expectedArtifact": "build/G294/certificates.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-audit-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/reuse_suite.py sweep",
+          "expectedArtifact": "build/G294/g294-audit-plan.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py proof-host --motion",
+          "expectedArtifact": "build/G292/proof-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-settled-9457 --motion --panel floor --mode static --variant settled --seed 9457",
+          "expectedArtifact": "build/G292/proof-floor-settled-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-settled-2603 --motion --panel floor --mode static --variant settled --seed 2603",
+          "expectedArtifact": "build/G292/proof-floor-settled-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-settled-17389 --motion --panel floor --mode static --variant settled --seed 17389",
+          "expectedArtifact": "build/G292/proof-floor-settled-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-settled-42131 --motion --panel floor --mode static --variant settled --seed 42131",
+          "expectedArtifact": "build/G292/proof-floor-settled-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-restore-9457 --motion --panel floor --mode static --variant restore --seed 9457",
+          "expectedArtifact": "build/G292/proof-floor-restore-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-restore-2603 --motion --panel floor --mode static --variant restore --seed 2603",
+          "expectedArtifact": "build/G292/proof-floor-restore-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-restore-17389 --motion --panel floor --mode static --variant restore --seed 17389",
+          "expectedArtifact": "build/G292/proof-floor-restore-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-restore-42131 --motion --panel floor --mode static --variant restore --seed 42131",
+          "expectedArtifact": "build/G292/proof-floor-restore-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-floor-reject-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-reject-2603 --motion --panel floor --mode static --variant reject --seed 2603",
+          "expectedArtifact": "build/G292/proof-floor-reject-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-settled-9457 --motion --panel seam --mode static --variant settled --seed 9457",
+          "expectedArtifact": "build/G292/proof-seam-settled-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-settled-2603 --motion --panel seam --mode static --variant settled --seed 2603",
+          "expectedArtifact": "build/G292/proof-seam-settled-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-settled-17389 --motion --panel seam --mode static --variant settled --seed 17389",
+          "expectedArtifact": "build/G292/proof-seam-settled-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-settled-42131 --motion --panel seam --mode static --variant settled --seed 42131",
+          "expectedArtifact": "build/G292/proof-seam-settled-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-restore-9457 --motion --panel seam --mode static --variant restore --seed 9457",
+          "expectedArtifact": "build/G292/proof-seam-restore-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-restore-2603 --motion --panel seam --mode static --variant restore --seed 2603",
+          "expectedArtifact": "build/G292/proof-seam-restore-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-restore-17389 --motion --panel seam --mode static --variant restore --seed 17389",
+          "expectedArtifact": "build/G292/proof-seam-restore-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-restore-42131 --motion --panel seam --mode static --variant restore --seed 42131",
+          "expectedArtifact": "build/G292/proof-seam-restore-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-proof-seam-reject-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-reject-2603 --motion --panel seam --mode static --variant reject --seed 2603",
+          "expectedArtifact": "build/G292/proof-seam-reject-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-g1",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 build/G294/verify_g1.py",
+          "expectedArtifact": "build/G294/g294-g1.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g294-ui",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G294/check_pages.cjs",
+          "expectedArtifact": "build/G294/g294-ui.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
         }
       ],
       "coordination": [
@@ -31403,6 +31952,33 @@
             "Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py"
           ],
           "verificationResponsibility": "Audit 12 actual finite segments with known triangle IDs, physical weights and negative controls. No native builds or state changes."
+        },
+        {
+          "owner": "primary-coordinator",
+          "scope": [
+            "ArchitectureReview/G294.md",
+            "ArchitectureReview/G294.html",
+            "build/G294/**",
+            "build/G292/sweep-*",
+            "Tests/ProbeVisibilityValidation/Northline/**",
+            "Docs/build-truth.md"
+          ],
+          "verificationResponsibility": "G2.9.4 local invalidation study. Replay the two G292 cart trajectories. Count possible affected finite paths in a separately cooked diagnostic shader. Do not enable partial reconstruction if no support can be proven. Consider exact-pose reuse only behind an isolated host mode and verify independent full generation equivalence. Main owns integration, code, ledger, native capture and final acceptance. No default GI, shipping or remote changes."
+        },
+        {
+          "owner": "sweep-evidence",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py",
+            "Tests/ProbeVisibilityValidation/Northline/test_sweep_analysis.py"
+          ],
+          "verificationResponsibility": "Validate the per-site/per-block two-segment diagnostic and compare actual A/B/A independent raw fields. Unit controls, no product execution. Main owns capture and full integration."
+        },
+        {
+          "owner": "primary-coordinator",
+          "scope": [
+            "build/G292/proof-*"
+          ],
+          "verificationResponsibility": "Same final return predicate for positive and one-ULP negative inputs. Add host timings for the proof, and preserve the complete exploratory results."
         }
       ],
       "status": "active",
@@ -67467,11 +68043,701 @@
           "notes": "G2 validation: RequiredSuite.suite.probe-visibility, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G293/g293-probes.",
           "sourceDigest": "edfaec1f17651e81d21332d12f7304406671c83a7fb7da106ea787abb0a9c647",
           "runId": "600bd781ddde415daf745a492ed13a0a"
+        },
+        {
+          "verificationId": "g293-arch",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:16:49.3083895Z",
+          "artifact": ".agent-harness/receipts/Architecture.9318000ce52440b58dd9fc5712542b3c.json",
+          "artifactSha256": "bf81836d878224d07f151320ec8bfb7a7a9afc7b1283f71766d30e9cf492f428",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G2 validation: Architecture, 65 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G293/g293-arch.",
+          "sourceDigest": "edfaec1f17651e81d21332d12f7304406671c83a7fb7da106ea787abb0a9c647",
+          "runId": "9318000ce52440b58dd9fc5712542b3c"
+        },
+        {
+          "verificationId": "g294-risk-floor-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py sweep-floor-audit --motion --split --layout uniform --sweep",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:20:54.5437637+00:00",
+          "artifact": "build/G292/sweep-floor-audit/result.json",
+          "artifactSha256": "f985e074cae4fef08fae294ee37ae2ad250e6748339e5bd18f9c5736025d0a6c",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-floor-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-floor-audit sweep-floor-audit-9457 --motion --panel floor --mode static --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:21:04.4915481+00:00",
+          "artifact": "build/G292/sweep-floor-audit-9457/result.json",
+          "artifactSha256": "76c960278c12cd5a876415bac5af186c2defad06c3236065aeb76de0cf7f5c80",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-floor-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-floor-audit sweep-floor-audit-2603 --motion --panel floor --mode static --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:21:13.8974734+00:00",
+          "artifact": "build/G292/sweep-floor-audit-2603/result.json",
+          "artifactSha256": "f57df596b4bd3a696778ac99ac41289141609233b33a456ba0fdfed9a11bbf4e",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-floor-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-floor-audit sweep-floor-audit-17389 --motion --panel floor --mode static --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:21:23.3641857+00:00",
+          "artifact": "build/G292/sweep-floor-audit-17389/result.json",
+          "artifactSha256": "f554e279d478989bae71b8883456a3149d37ae4e2f01343714dee0b6c4218d0e",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-floor-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-floor-audit sweep-floor-audit-42131 --motion --panel floor --mode static --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:21:32.6981408+00:00",
+          "artifact": "build/G292/sweep-floor-audit-42131/result.json",
+          "artifactSha256": "d6daf8c8df58adca0c50e91e280de2961f59011ccb4ef4a52d73e8ce6ef45061",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-seam-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py sweep-seam-audit --motion --split --layout wide --sweep",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:21:39.7099042+00:00",
+          "artifact": "build/G292/sweep-seam-audit/result.json",
+          "artifactSha256": "c2a48a1734367a838906e76d3c77f184bb067a307198563b0d402a1adb2a2919",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-seam-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-seam-audit sweep-seam-audit-9457 --motion --panel seam --mode static --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:21:49.4328649+00:00",
+          "artifact": "build/G292/sweep-seam-audit-9457/result.json",
+          "artifactSha256": "d90d2aa11c046acf0993895e36557d352dadbe6b845e29c97a970ed9a35f80f5",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-seam-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-seam-audit sweep-seam-audit-2603 --motion --panel seam --mode static --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:21:58.8059991+00:00",
+          "artifact": "build/G292/sweep-seam-audit-2603/result.json",
+          "artifactSha256": "b5c59818c0ba1b610599a52b773e6241c837e3169e7f18f72db0484e48b6f5e7",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-seam-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-seam-audit sweep-seam-audit-17389 --motion --panel seam --mode static --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:22:08.3525676+00:00",
+          "artifact": "build/G292/sweep-seam-audit-17389/result.json",
+          "artifactSha256": "295bd8704af5b8d9f365faa6b22dcb75c7202fccc44cf583792b0846b2ca2ade",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-seam-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py study-host sweep-seam-audit sweep-seam-audit-42131 --motion --panel seam --mode static --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:22:17.7753650+00:00",
+          "artifact": "build/G292/sweep-seam-audit-42131/result.json",
+          "artifactSha256": "78fe178daa1064a7c1d37ff2cd186d3edbfcc17fe639cc1a091580b15829af2f",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept intersection diagnostic. Original G292 motion host, actual world cart and 256-position lattice with instrumented DXR build segments. No change to stock shaders."
+        },
+        {
+          "verificationId": "g294-risk-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_sweep_analysis.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:24:08.5946735+00:00",
+          "artifact": "build/G294/g294-risk-tests.log.stderr",
+          "artifactSha256": "e5c3e3d5ce2dc32441a76d433a40cc1349b2f23ef2099b89177b61a27bf33dce",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Seven initial in-memory sweep controls passed. Additional role-remap and history controls are covered by g294-audit-tests."
+        },
+        {
+          "verificationId": "g294-risk-read",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py sweep risk --baseline study",
+          "exitCode": 1,
+          "result": "failed",
+          "recordedAt": "2026-12-25T13:24:42.1214681+00:00",
+          "artifact": "build/G294/g294-risk-read.log.stderr",
+          "artifactSha256": "9034fa92769a41ad4cae94034eb75de7a13f530b27d992229bc5dc0493ae1c96",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Raw cross-process tag equality correctly failed at floor 42131. Actual RGB equal, values 75 vs 78 represent different per-process slots. Recompute using per-frame role witnesses and reject unknown slots. Preserve raw comparisons within each process."
+        },
+        {
+          "verificationId": "g294-return-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py sweep-host --motion",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:25:57.6325709+00:00",
+          "artifact": "build/G292/sweep-host/result.json",
+          "artifactSha256": "b723c6163d3d8ffb33195035b5c87f410d0849b3b9637a456b0037f2703fe74a",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-clean-floor",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py sweep-floor-rgb --motion --split --layout uniform",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:26:04.6463235+00:00",
+          "artifact": "build/G292/sweep-floor-rgb/result.json",
+          "artifactSha256": "0921c0a0e51a9a51db6618c4d903222604ad1f81e30711eb38b77f7afc88a99d",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-settled-9457 --motion --panel floor --mode static --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:27:09.4016904+00:00",
+          "artifact": "build/G292/sweep-floor-settled-9457/result.json",
+          "artifactSha256": "77fabf6fc767c33072fa123c5dd40950dab09d80ded70246e5faf0330a7e14d7",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-settled-2603 --motion --panel floor --mode static --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:27:19.0830669+00:00",
+          "artifact": "build/G292/sweep-floor-settled-2603/result.json",
+          "artifactSha256": "684915bcfd17023451f1003a4c779797e60656efdb4e722acce2e295ffe6fdcb",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-settled-17389 --motion --panel floor --mode static --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:27:47.9724934+00:00",
+          "artifact": "build/G292/sweep-floor-settled-17389/result.json",
+          "artifactSha256": "1de5a9d762b1a08d1ded90b7b86c43996c9a2a455a9b752117bc637537d2087b",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-settled-42131 --motion --panel floor --mode static --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:27:57.6301533+00:00",
+          "artifact": "build/G292/sweep-floor-settled-42131/result.json",
+          "artifactSha256": "cdd2465739d100f3420fab534da45d950ad48474fe1879311961e7194c8a10d9",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-restore-9457 --motion --panel floor --mode static --variant restore --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:26:21.4373858+00:00",
+          "artifact": "build/G292/sweep-floor-restore-9457/result.json",
+          "artifactSha256": "86f7cf4d2a2d8fcf2dcd5750d278c81ec11245799ad0379d8bab6cc76766559b",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-restore-2603 --motion --panel floor --mode static --variant restore --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:27:28.7784780+00:00",
+          "artifact": "build/G292/sweep-floor-restore-2603/result.json",
+          "artifactSha256": "87390663969e912dda3f8861caa2450d689eb76a676d898dfa70f37766618a6a",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-restore-17389 --motion --panel floor --mode static --variant restore --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:27:38.2321674+00:00",
+          "artifact": "build/G292/sweep-floor-restore-17389/result.json",
+          "artifactSha256": "616d490190fcf052255a262f367aa4442d92461a76a829e187c1c59d360ca633",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-restore-42131 --motion --panel floor --mode static --variant restore --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:28:07.2603275+00:00",
+          "artifact": "build/G292/sweep-floor-restore-42131/result.json",
+          "artifactSha256": "f58746262a848c398eb5bab5a0d9498962fd739edd25ddc3ed24cdbfddf34c57",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-floor-reject-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-floor-rgb sweep-floor-reject-2603 --motion --panel floor --mode static --variant reject --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:26:30.9534068+00:00",
+          "artifact": "build/G292/sweep-floor-reject-2603/result.json",
+          "artifactSha256": "900bcf70ceb2fc654c10d082a80fa5f108108c1fd666eb5e06c2f7b6f9398cd1",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-clean-seam",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py sweep-seam-rgb --motion --split --layout wide",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:26:11.6147030+00:00",
+          "artifact": "build/G292/sweep-seam-rgb/result.json",
+          "artifactSha256": "25b0c00a8b2c97faad50ef3b87bce73cc0b9b3e4186487677333a3f7b8ea9d50",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-settled-9457 --motion --panel seam --mode static --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:28:32.6985081+00:00",
+          "artifact": "build/G292/sweep-seam-settled-9457/result.json",
+          "artifactSha256": "c5191b00fc5254cdf675b6c065ee3fe57d794431738bee3693481453164789df",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-settled-2603 --motion --panel seam --mode static --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:28:42.2647784+00:00",
+          "artifact": "build/G292/sweep-seam-settled-2603/result.json",
+          "artifactSha256": "65737f69e5ea89deee7d239d43ce2596e91def574a0811ee94539cd66a128a61",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-settled-17389 --motion --panel seam --mode static --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:29:10.3600306+00:00",
+          "artifact": "build/G292/sweep-seam-settled-17389/result.json",
+          "artifactSha256": "17357baf923ab51d8d9a43998e07d1a0332456109a2354e697ebf7481963f092",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-settled-42131 --motion --panel seam --mode static --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:29:19.6513766+00:00",
+          "artifact": "build/G292/sweep-seam-settled-42131/result.json",
+          "artifactSha256": "ba64ad5456bae10f2d90b166ebaa98432508d03b0efe7cffe924ef554cf74908",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-restore-9457 --motion --panel seam --mode static --variant restore --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:28:23.0805975+00:00",
+          "artifact": "build/G292/sweep-seam-restore-9457/result.json",
+          "artifactSha256": "8262b58589ab6696b080a9d6c0e760929f2e61b99c0b5a6726871689b8cf606e",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-restore-2603 --motion --panel seam --mode static --variant restore --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:28:51.6264890+00:00",
+          "artifact": "build/G292/sweep-seam-restore-2603/result.json",
+          "artifactSha256": "fe7f5d246c0f28981b28e367a8132b17edcc66df08d78f7a4ce0a784f7ece9cc",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-restore-17389 --motion --panel seam --mode static --variant restore --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:29:00.9255367+00:00",
+          "artifact": "build/G292/sweep-seam-restore-17389/result.json",
+          "artifactSha256": "3d0b9102753fac1ecf2c7805f41fab321da7972e00322433ef9849fd927df4e5",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-restore-42131 --motion --panel seam --mode static --variant restore --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:29:29.0871991+00:00",
+          "artifact": "build/G292/sweep-seam-restore-42131/result.json",
+          "artifactSha256": "f1863c060f5097bc983a1f244b65929f09dc89702db0bea9f302babe5a88e9f0",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-sweep-seam-reject-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py sweep-host sweep-seam-rgb sweep-seam-reject-2603 --motion --panel seam --mode static --variant reject --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:29:38.6650395+00:00",
+          "artifact": "build/G292/sweep-seam-reject-2603/result.json",
+          "artifactSha256": "4ee6ff0f172f5e358e2bf7be2a0d65e831988b9c924aeeb33be8107e0f1a3a8f",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Initial return-pose study, with recovered readiness at tick 97 vs 106. The first negative arm separately checked rejection. Recheck the actual selection predicate and CPU snapshot overhead in matched trials."
+        },
+        {
+          "verificationId": "g294-restore-results",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/return_study.py proof returns",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:36:35.3120235+00:00",
+          "artifact": "build/G294/returns.json",
+          "artifactSha256": "fc6913ccccf5d4685472487d0ccd99b2048f348282edd5155f8760283f0c195d",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 verified 18 return captures with strict geometry/timing/field evidence and paired rejection controls. All eight exact endpoint pairs reduced local GPU mean times. See build/G294/returns.json.",
+          "sourceDigest": "d9f204c31c8573e74f4213c6441f1c65736146e99b30f38373e389799a86db24"
+        },
+        {
+          "verificationId": "g294-restore-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_return_study.py proof",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:35:29.9206360+00:00",
+          "artifact": "build/G294/g294-restore-negative.log",
+          "artifactSha256": "be266e0c379a5f6ac66fc248b3ec8a832daa735eecc6930e75cd635df7c11091",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 verified 18 return captures with strict geometry/timing/field evidence and paired rejection controls. All eight exact endpoint pairs reduced local GPU mean times. See build/G294/returns.json.",
+          "sourceDigest": "d9f204c31c8573e74f4213c6441f1c65736146e99b30f38373e389799a86db24"
+        },
+        {
+          "verificationId": "g294-audit-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_sweep_analysis.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:30:53.7937814+00:00",
+          "artifact": "build/G294/g294-audit-tests.log.stderr",
+          "artifactSha256": "64ae3846eb62bb3975f2148f122b160a052bcefcd1b12c72733fcb21290392a4",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept whole-segment diagnostic. Nine targeting checks; accepted G292 replay verifies the same material roles, RGB and final images. No transferable block in the audited trajectories."
+        },
+        {
+          "verificationId": "g294-audit-proofs",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py sweep certificates --baseline study",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:31:50.9160093+00:00",
+          "artifact": "build/G294/certificates.json",
+          "artifactSha256": "2d6a59d25e8ac8a936276853c0b9633ed85c193281312d237981ca779b2f91e5",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept whole-segment diagnostic. Nine targeting checks; accepted G292 replay verifies the same material roles, RGB and final images. No transferable block in the audited trajectories."
+        },
+        {
+          "verificationId": "g294-audit-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/reuse_suite.py sweep",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:35:16.4385606+00:00",
+          "artifact": "build/G294/g294-audit-plan.log",
+          "artifactSha256": "f6071da740fe1da42682097b8b1bb9987dbf80ab5f3530fecd0d63aa93ddf76a",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Swept whole-segment diagnostic. Nine targeting checks; accepted G292 replay verifies the same material roles, RGB and final images. No transferable block in the audited trajectories."
+        },
+        {
+          "verificationId": "g294-proof-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py proof-host --motion",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:31:29.3878479+00:00",
+          "artifact": "build/G292/proof-host/result.json",
+          "artifactSha256": "7e9cb2cd87be1d3c0dd09fe0d6fbbe9dca798b44f2be74ff884616fce0fc7a22",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-settled-9457 --motion --panel floor --mode static --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:32:10.2983483+00:00",
+          "artifact": "build/G292/proof-floor-settled-9457/result.json",
+          "artifactSha256": "384b2f23ae64558d2937f03401e6793e062b9540521bbc6baffa504f159d360f",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-settled-2603 --motion --panel floor --mode static --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:32:38.4251215+00:00",
+          "artifact": "build/G292/proof-floor-settled-2603/result.json",
+          "artifactSha256": "a6c9479158cea0eff6b273424a9be70be4b4867a65ec782debee6fdceb04b399",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-settled-17389 --motion --panel floor --mode static --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:32:47.9902698+00:00",
+          "artifact": "build/G292/proof-floor-settled-17389/result.json",
+          "artifactSha256": "2c9a2433fbb3c387e7167aab94e162b76c64a3790e04e49cf95ebce2fece0a35",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-settled-42131 --motion --panel floor --mode static --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:33:16.6198494+00:00",
+          "artifact": "build/G292/proof-floor-settled-42131/result.json",
+          "artifactSha256": "c1ad5315884930bebda1848deb80fe7c5f813aa172ad1a8a6e8b05f2e604562b",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-restore-9457 --motion --panel floor --mode static --variant restore --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:32:19.6033306+00:00",
+          "artifact": "build/G292/proof-floor-restore-9457/result.json",
+          "artifactSha256": "ec094f5970707f31411006ffc82c01e7f1992411584d3210f1610f3775cf7f6b",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-restore-2603 --motion --panel floor --mode static --variant restore --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:32:29.0495405+00:00",
+          "artifact": "build/G292/proof-floor-restore-2603/result.json",
+          "artifactSha256": "bc6238824cbd56ec29b9fa457e195d9983837d1b0d12bd69698a6ce0eb14cb98",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-restore-17389 --motion --panel floor --mode static --variant restore --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:32:57.4366476+00:00",
+          "artifact": "build/G292/proof-floor-restore-17389/result.json",
+          "artifactSha256": "0d48b9c0da49e977d5098793784545a3b7900282971ca5371573cbe2f8efe085",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-restore-42131 --motion --panel floor --mode static --variant restore --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:33:07.0287480+00:00",
+          "artifact": "build/G292/proof-floor-restore-42131/result.json",
+          "artifactSha256": "c0e4324ee2d361a529b9c92760b325037ba1b297753ed819cd30ee9c07d65a01",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-floor-reject-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-floor-rgb proof-floor-reject-2603 --motion --panel floor --mode static --variant reject --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:33:26.0986222+00:00",
+          "artifact": "build/G292/proof-floor-reject-2603/result.json",
+          "artifactSha256": "f4a0b5e6b49dde232a9961abf41155c8ab87fc0ef281f73db2061cde4f81d608",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-settled-9457 --motion --panel seam --mode static --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:33:55.2304489+00:00",
+          "artifact": "build/G292/proof-seam-settled-9457/result.json",
+          "artifactSha256": "5616330d16acf0374745fc0332e4c4146ab38de152f62141de2b03e0811cc31d",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-settled-2603 --motion --panel seam --mode static --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:34:04.7531143+00:00",
+          "artifact": "build/G292/proof-seam-settled-2603/result.json",
+          "artifactSha256": "1080ddfb1a2c23b63ec3d35c157e14a5b2140675e10140f3dd5d93089dcc994a",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-settled-17389 --motion --panel seam --mode static --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:34:33.6035144+00:00",
+          "artifact": "build/G292/proof-seam-settled-17389/result.json",
+          "artifactSha256": "3c1456d27c6bb453c5815bc205cec10ce7072200870ec8498e172af98b8f33b0",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-settled-42131 --motion --panel seam --mode static --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:34:43.3068753+00:00",
+          "artifact": "build/G292/proof-seam-settled-42131/result.json",
+          "artifactSha256": "cacacad48ff9b5de4d03b7945d3d03162809b81c564df6e61eaaec1ef7a59839",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-restore-9457 --motion --panel seam --mode static --variant restore --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:33:45.7650674+00:00",
+          "artifact": "build/G292/proof-seam-restore-9457/result.json",
+          "artifactSha256": "7133a24d29ab685bce5905a54e7cc818f110f6e28a99e5589a12550a5744ea10",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-restore-2603 --motion --panel seam --mode static --variant restore --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:34:14.4711539+00:00",
+          "artifact": "build/G292/proof-seam-restore-2603/result.json",
+          "artifactSha256": "a09b3d0867cf9185014bc5f8483575ee1c78cae767cdf385cfd02679a3939195",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-restore-17389 --motion --panel seam --mode static --variant restore --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:34:23.9704106+00:00",
+          "artifact": "build/G292/proof-seam-restore-17389/result.json",
+          "artifactSha256": "8e60bfd9115134b0b00f76d94ed39e0d85d4614bb323e95486efd592241957c2",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-restore-42131 --motion --panel seam --mode static --variant restore --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:34:52.9102038+00:00",
+          "artifact": "build/G292/proof-seam-restore-42131/result.json",
+          "artifactSha256": "e6ef968866647c5f3e3a3471caee97b11af1aabb115708e99b170159662507d7",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-proof-seam-reject-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py proof-host sweep-seam-rgb proof-seam-reject-2603 --motion --panel seam --mode static --variant reject --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:35:02.6146414+00:00",
+          "artifact": "build/G292/proof-seam-reject-2603/result.json",
+          "artifactSha256": "6a08630c9bc3ba8196bc5baf7270ac7751a07e6b07b5f5daab7f3f223b848796",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "G294 final exact-pose arm with timing and common acceptance path for 1-ULP rejection. Every full readback compared by g294-restore-results."
+        },
+        {
+          "verificationId": "g294-g1",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 build/G294/verify_g1.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:38:00.7028583+00:00",
+          "artifact": "build/G294/g294-g1.log",
+          "artifactSha256": "9c256faede31c6093c213622fd0b3629b5c20b73f1fef0091be9bdebedd02dd0",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Independent historical G292 reference vs final return fixture over 16 captures. All 15,022,876 fallback pixel-frames and their GBuffer, exposure, view and lamp inputs matched."
+        },
+        {
+          "verificationId": "g294-ui",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G294/check_pages.cjs",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:40:07.4239952+00:00",
+          "artifact": "build/G294/g294-ui.log",
+          "artifactSha256": "f13d3c53c0c9a9ba1437df6b0585367791f61a335809f9404258fa88f324ec05",
+          "sourceCommit": "fb640dc5f0f43d4b3dbb089c4edca62aaa4c3163",
+          "notes": "Offline 3 widths x 2 panels x 4 seeds, all 256 sites and 17 plotted recovery ticks, no network or script errors."
+        },
+        {
+          "verificationId": "g294-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:42:40.8239267Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.917460f94ed94c36b2b6495c76ea4be3.json",
+          "artifactSha256": "ce89c6f0e3cb92e357257ee039b793cafdece2a43ec70ae9266d5cb873eb153d",
+          "sourceCommit": "79c6928bf691fcee73afa72dba92ca6ba0dfc9b0",
+          "notes": "G2 validation: RequiredSuite.suite.rtgi-transport, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G294/g294-rt.",
+          "sourceDigest": "cb9ab0fcd9454b048fb8c00e8f5424d3ac6332b7944cb12424df1344b9b1bb90",
+          "runId": "917460f94ed94c36b2b6495c76ea4be3"
+        },
+        {
+          "verificationId": "g294-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:43:07.3205505Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.1cfbd60eddb64473aa67ca8b03ad3dd9.json",
+          "artifactSha256": "b4b7a0228455c5c647e787b89e9698ec5b4011977f58a4fff901375d04219bba",
+          "sourceCommit": "79c6928bf691fcee73afa72dba92ca6ba0dfc9b0",
+          "notes": "G2 validation: RequiredSuite.suite.probe-visibility, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G294/g294-probes.",
+          "sourceDigest": "cb9ab0fcd9454b048fb8c00e8f5424d3ac6332b7944cb12424df1344b9b1bb90",
+          "runId": "1cfbd60eddb64473aa67ca8b03ad3dd9"
         }
       ],
-      "nextStep": "Bind Architecture to the material-study checkpoint. Quantify conservative invalidation using G292 A/B/A samples and unchanged trajectories before deciding whether to implement partial updates.",
+      "nextStep": "Bind the architecture receipt to the endpoint-study checkpoint, then measure whole-frame timing and resource tradeoffs on the existing Direct hardware lanes before any broader promotion.",
       "blocker": null,
-      "updatedAt": "2026-12-25T13:15:32.109341+00:00"
+      "updatedAt": "2026-12-25T13:44:02.036675+00:00"
     }
   ]
 }
