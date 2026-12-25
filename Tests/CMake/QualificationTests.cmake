@@ -15,6 +15,51 @@ if(WIN32 AND RVX_ENABLE_DX12 AND TARGET RVX_ShaderCompiler)
         TIMEOUT 60
     )
 endif()
+# Keep DXR-only experiments out of regular and software-adapter runs.
+if(WIN32 AND RVX_ENABLE_DX12 AND RVX_ENABLE_GFX24_HARDWARE_RT_QUALIFICATION
+   AND TARGET RVX_ShaderCompiler)
+    set(probe_fixture "${CMAKE_CURRENT_BINARY_DIR}/Fixtures/ProbeVisibility/room.bin")
+    set(probe_extra "${CMAKE_CURRENT_BINARY_DIR}/Fixtures/ProbeVisibility/extended.bin")
+    set(probe_generator "${CMAKE_CURRENT_SOURCE_DIR}/ProbeVisibilityValidation/generate_room.py")
+    add_custom_command(
+        OUTPUT "${probe_fixture}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${probe_generator}" --output "${probe_fixture}"
+        DEPENDS "${probe_generator}"
+            "${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/analyze_probe_grid.py"
+            "${CMAKE_SOURCE_DIR}/assets/models/grey-white-room/living_room_extended.gltf"
+            "${CMAKE_SOURCE_DIR}/assets/models/grey-white-room/living_room.bin"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${probe_extra}"
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/ProbeVisibilityValidation/extended_reference.py"
+            --output "${probe_extra}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/ProbeVisibilityValidation/extended_reference.py"
+            "${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/analyze_probe_grid.py"
+            "${probe_generator}"
+            "${CMAKE_SOURCE_DIR}/assets/models/grey-white-room/living_room_extended.gltf"
+            "${CMAKE_SOURCE_DIR}/assets/models/grey-white-room/living_room.bin"
+        VERBATIM
+    )
+    rvx_add_gtest(
+        NAME ProbeVisibilityValidationDX12
+        LANE qualification
+        SOURCES ProbeVisibilityValidation/main.cpp ProbeVisibilityValidation/ProbeDevice.cpp
+            ProbeVisibilityValidation/ExtendedProbes.cpp ProbeVisibilityValidation/ProbeDisplay.cpp
+            ProbeVisibilityValidation/ResidentTrial.cpp
+            "${probe_fixture}" "${probe_extra}"
+        LIBS RVX::RenderRayTracing RVX::Core RVX::RHI_BackendFactory RVX::ShaderCompiler ${RVX_ALL_BACKENDS}
+        INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
+        DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" RVX_PROBE_FIXTURE="${probe_fixture}" RVX_PROBE_EXTRA="${probe_extra}"
+        TAGS backend.dx12 trait.gpu subsystem.render
+        SUITE probe-visibility
+        RESOURCE_LOCK rvx_gpu
+        TIMEOUT 120
+    )
+endif()
+
 option(RVX_ENABLE_P0_QUALIFICATION_MATRIX
     "Register the strict DX12/Vulkan P0 sample qualification matrix" OFF)
 if(RVX_ENABLE_P0_QUALIFICATION_MATRIX)
