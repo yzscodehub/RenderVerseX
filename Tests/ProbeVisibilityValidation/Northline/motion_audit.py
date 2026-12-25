@@ -138,16 +138,38 @@ def check_witnesses(panel, words, instance, material):
     return dict(blockedEye=blocked_eye, blockedLamp=blocked_lamp, maxHitErrorM=worst,
                 openRGB=optical[0, 92:95].tolist(), minExpectedOpen=float(expected.min()))
 
+def check_restoration(meta, words, variant, first_ready):
+    assert (words[:, 122] == 0x47325231).all()
+    assert (words[:, 125] == words[0, 125]).all() and words[0, 125] > 0
+    retained = words[:, 126].astype("<u8") + (words[:, 127].astype("<u8") << 32)
+    assert (retained == meta[0, 7]).all(), "different saved GPU buffer"
+    assert np.array_equal(words[:, 124], (TICKS >= first_ready).astype("<u4")), "unconfirmed saved field"
+    # 1 candidate, 2 common key match, 4 exact input match,
+    # 8 actually restored, 16 one-ulp rejection in the negative arm.
+    attempts = np.zeros(120, dtype="<u4")
+    attempts[48] = 3
+    attempts[96] = 15 if variant == "restore" else 23
+    assert np.array_equal(words[:, 123] & 255, attempts), "unexpected return decision"
+    durations = words[:, 123] >> 8
+    assert (durations < 0xffffff).all() and not durations[~np.isin(TICKS, [1, 49, 97])].any()
+    if variant == "restore":
+        assert (meta[96:, 7] == meta[0, 7]).all(), "restoration changed field identity"
+        assert (words[96:, 18] == 1).all() and not words[96:, 17].any(), "late recovery"
+    else:
+        assert (meta[96:, 7] != meta[0, 7]).all() and (words[96:104, 17] == 32).all(), "negative control reused A"
+
+
 def check_generations(meta, words, grid, variant):
     raw = grid.reshape(120, 256, 4).view("<u4")
     if variant == "reference":
         assert not meta[:, 6:8].any() and not words[:, 16:19].any() and not raw.any()
         return []
-    assert variant in ("cache", "settled")
+    assert variant in ("cache", "settled", "restore", "reject")
     if variant == "cache":
         expected = 1 + np.cumsum(MOVING)
     else:
-        expected = np.where(MOVING, 0, np.where(TICKS <= 24, 1, np.where(TICKS <= 72, 2, 3)))
+        final = 1 if variant == "restore" else 3
+        expected = np.where(MOVING, 0, np.where(TICKS <= 24, 1, np.where(TICKS <= 72, 2, final)))
         assert not meta[MOVING, 7].any() and not words[MOVING, 16:18].any()
         assert not raw[MOVING].any()
     assert np.array_equal(expected, meta[:, 6]), "unexpected cart field generation"
@@ -186,6 +208,10 @@ def check_generations(meta, words, grid, variant):
         assert not raw[idx[8:first]].any()
         assert (raw[idx[first:]] == assembled).all(), "stale or unfinished field after cart stopped"
         starts.append(int(idx[first]+1))
+    if variant in ("restore", "reject"):
+        check_restoration(meta, words, variant, starts[0])
+    if variant == "restore":
+        starts.append(97)
     assert len(starts) == 3
     return starts
 
