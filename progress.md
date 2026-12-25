@@ -279,3 +279,5 @@ Moved concrete adapter construction/wiring and readiness/pass-chain/receipt aggr
 - 2026-12-25. gfx-24 G2.8 Bay RGB reference and two-pose cache verified in opt-in host. Fixed shared cross-queue reader ordering after failing regression. Stock four-scene pixels matched. See ArchitectureReview/G28.md and g28-* on b25d3f2519e9. No default GI, commit or push.
 
 - 2026-12-25. gfx-24 Reviewed and checkpointed F1.1 through G2.8 in 11 local module commits ending at 2ed3b391. Hardened graph abort handling, probe upload and opaque-only material qualification. Gates g291-pre-* and close-* cover the updated worktree. Next update the plan and validate expanded receivers. No push.
+
+- 2026-12-25. gfx-24 G2.9.1 local checkpoints d7b43443, c02b4897, ba28dbc7. Isolated 2K DX12 static Bay accepted on wall and floor (16x16) and seam (32x8). Rejected the seam square and guard layouts. See ArchitectureReview/G291.md and g291-results for 54 captures. Hardware and full Release checks passed at 0c47be8435aa. No push or default GI change.

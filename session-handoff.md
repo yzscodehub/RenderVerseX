@@ -1,5 +1,23 @@
 <!-- harness-handoff: gfx-24 -->
 
+## G2.9.1 static receiving surfaces · 2026-12-25
+
+- Local commits d7b43443, c02b4897 and ba28dbc7 hold the isolated shader/host,
+  numerical audits and [study](ArchitectureReview/G291.md). Use the
+  [offline viewer](ArchitectureReview/G291.html) for measured coverage.
+  Run "coverage_suite.py <fresh-prefix>" under the Northline lab to
+  print the matrix. Raw local results are in build/G291/results.json.
+- The static 32x8 cosine field passed the three-material seam. Preserve
+  G1 fallback and both negative controls. No promotion to default rendering.
+  G291 hardware suites and Release evidence are pinned to ba28dbc7,
+  product 0c47be8435aa, including the pre-existing checkout edits.
+- Next investigate TLAS instance/metadata upload reuse on an incomplete
+  Graphics point before G2.9.2. Use the independent cart model in the
+  floor and seam shots, hold the actual lamp fixed, validate visibility,
+  actual motion, fallback and rebuild. Keep the unrelated edits and all
+  unrelated receipt histories. No remote publication.
+- The earlier checkpoints below are historical.
+
 ## Local checkpoint after G2.8 · 2026-12-25
 
 - Local code and documentation commits 06a1b79c through 2ed3b391 split

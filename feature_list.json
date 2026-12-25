@@ -2,7 +2,7 @@
   "$schema": "./feature_list.schema.json",
   "schema": "RVX.AgentFeatureList",
   "schemaVersion": 1,
-  "updatedAt": "2026-12-25T08:04:16.924161+00:00",
+  "updatedAt": "2026-12-25T09:05:58.229128+00:00",
   "activeFeature": "gfx-24",
   "features": [
     {
@@ -1168,7 +1168,15 @@
           "ArchitectureReview/OptimizationPlan.md",
           "ArchitectureReview/OptimizationPlan.html",
           "ArchitectureReview/G291.md",
-          "Tests/ProbeVisibilityValidation/ResidentTrial.cpp"
+          "Tests/ProbeVisibilityValidation/ResidentTrial.cpp",
+          "Tests/ProbeVisibilityValidation/Northline/run.py",
+          "Tests/ProbeVisibilityValidation/Northline/coverage_projection.py",
+          "Tests/ProbeVisibilityValidation/Northline/test_coverage_projection.py",
+          "Tests/ProbeVisibilityValidation/Northline/coverage_metrics.py",
+          "Tests/ProbeVisibilityValidation/Northline/test_coverage_metrics.py",
+          "Tests/ProbeVisibilityValidation/Northline/coverage_taps.py",
+          "Tests/ProbeVisibilityValidation/Northline/test_coverage_taps.py",
+          "ArchitectureReview/G291.html"
         ],
         "exclude": [
           "AGENTS.md",
@@ -1382,7 +1390,12 @@
         "G28 follow-up: prove ownership ordering from actual batch prerequisites on texture and buffer with competing independent readers, including reverse ownership. Retain same-domain parallel work. Validate real unpinned Northline with required native and architecture evidence after any shared modification.",
         "Retain 4 x 4 world bins in the report. Enforce exact 2K compact readback parity, independently reject corrupt raw negative cases, require actual fallback values and preserve normal scheduler evidence.",
         "Shared compiler change: repeat default-off stock four-scene 2K comparisons against matched prior frame sequences, using the existing Bay control and original Hero/tour controls, compare all pixels and native evidence.",
-        "Checkpoint the reviewed module changes and immutable evidence for post-F1 work only. Preserve all unrelated files. Check branch diff and product hash, targeted Python, Build Truth and hardware probes. Repeat Release verification at final source. G2.9.1 must verify real geometry and full-screen membership across larger surfaces with different normals, actual RGB measurements, discontinuities and fallback. Do not promote GI or push."
+        "Checkpoint the reviewed module changes and immutable evidence for post-F1 work only. Preserve all unrelated files. Check branch diff and product hash, targeted Python, Build Truth and hardware probes. Repeat Release verification at final source. G2.9.1 must verify real geometry and full-screen membership across larger surfaces with different normals, actual RGB measurements, discontinuities and fallback. Do not promote GI or push.",
+        "G2.9.1 retains the previous G28 ABI as the default. Run 120 ticks at 2560x1440 for each wall, floor and seam with matched seed/camera, zero DX12 messages, exact zero during the off interval, identical fallback, correct four-tap support, no out-of-window receiver, and stable per-generation publication. Report per-region warm radiance, throughput and fallback. Target <=3% pooled lit phase per channel, <=5% individual and <=10% spatial bin relative error for signals clearly above the absolute floor. Do not promote a failed or noisy surface.",
+        "Pilot 9457 seam warm dispatch remained close to the full reference despite 73% resident coverage. Compare equal 128-sample fallback partitioned into eight independent 16-sample groups against sequential evaluation. Both timing arms must count trace and composition, verify the same surfaces, counters, fallback and RGB. Only retain a useful alternative. Preserve the G28 command and default sample/shader behavior.",
+        "Perform split reduction in an explicit RenderGraph UAV pass before spatial/temporal consumers, no incomplete RGB in history. Bind material generations and panel ID, raw mode, measure trace, reduction and composite separately. Compare serial vs split and run all four seeds on all three panels, plus high-sample and audit-size controls, legacy G28 raw validation.",
+        "The 16x16 seam failed the four-seed 4x4 spatial gate. Keep this failure visible. Compare constant-budget 32x8 sampling across the joint and a conservative one-neighbor guard on the original 16x16 lattice. Use all four seeds, same reference, same exposure, exact fallback, fixed error limits. Quantify lost support and guarded bins separately from full-panel radiance.",
+        "Extended G291 quality check: four 512-spp reference captures for the seam. A single high-sample seed still disagreed locally with 32x8 cosine by 15.51%. Compare a matched uniform-hemisphere grid proposal with analytic 2*cos(theta) weights and identical sample/site budgets. Gate the choice on the original criteria, matched coverage, measured cross-seed variation and timings. Preserve all failures and avoid changing defaults."
       ],
       "verification": [
         {
@@ -25462,6 +25475,846 @@
           "required": true,
           "layer": "focused",
           "expectedReceipt": null
+        },
+        {
+          "id": "g291-trial-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py pilot-shaders --coverage --spp 128",
+          "expectedArtifact": "build/G291/pilot-shaders/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-trial-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py pilot-host --coverage",
+          "expectedArtifact": "build/G291/pilot-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-pilot-wall-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-wall-reference --mode cycle --variant reference --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/pilot-wall-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-pilot-wall-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-wall-cache --mode cycle --variant cache --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/pilot-wall-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-pilot-floor-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-floor-reference --mode cycle --variant reference --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/pilot-floor-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-pilot-floor-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-floor-cache --mode cycle --variant cache --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/pilot-floor-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-pilot-seam-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-seam-reference --mode cycle --variant reference --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/pilot-seam-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-pilot-seam-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-seam-cache --mode cycle --variant cache --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/pilot-seam-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-projtests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_projection.py",
+          "expectedArtifact": "build/G291/g291-projtests.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-taptests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_taps.py",
+          "expectedArtifact": "build/G291/g291-taptests.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-metrictests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_metrics.py",
+          "expectedArtifact": "build/G291/g291-metrictests.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-serial",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bench-serial --coverage --spp 128",
+          "expectedArtifact": "build/G291/bench-serial/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-split",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bench-split --coverage --spp 128 --split",
+          "expectedArtifact": "build/G291/bench-split/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py bench-host --coverage",
+          "expectedArtifact": "build/G291/bench-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-seam-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-seam-serial-reference --mode cycle --variant reference --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/bench-seam-serial-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-seam-split-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-seam-split-cache --mode cycle --variant cache --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/bench-seam-split-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-seam-split-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-seam-split-reference --mode cycle --variant reference --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/bench-seam-split-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-seam-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-seam-serial-cache --mode cycle --variant cache --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/bench-seam-serial-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-wall-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-wall-serial-reference --mode cycle --variant reference --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/bench-wall-serial-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-wall-split-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-wall-split-cache --mode cycle --variant cache --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/bench-wall-split-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-wall-split-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-wall-split-reference --mode cycle --variant reference --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/bench-wall-split-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-wall-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-wall-serial-cache --mode cycle --variant cache --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/bench-wall-serial-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-floor-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-floor-serial-reference --mode cycle --variant reference --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/bench-floor-serial-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-floor-split-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-floor-split-cache --mode cycle --variant cache --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/bench-floor-split-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-floor-split-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-floor-split-reference --mode cycle --variant reference --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/bench-floor-split-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bench-floor-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-floor-serial-cache --mode cycle --variant cache --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/bench-floor-serial-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-serial",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-serial --coverage",
+          "expectedArtifact": "build/G291/qual-serial/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-split",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-split --coverage --split",
+          "expectedArtifact": "build/G291/qual-split/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-high --coverage --split --spp 512",
+          "expectedArtifact": "build/G291/qual-high/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py qual-host --coverage",
+          "expectedArtifact": "build/G291/qual-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-reference-9457 --mode cycle --variant reference --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/qual-seam-reference-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-cache-9457 --mode cycle --variant cache --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/qual-seam-cache-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-cache-2603 --mode cycle --variant cache --panel seam --seed 2603",
+          "expectedArtifact": "build/G291/qual-seam-cache-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-reference-2603 --mode cycle --variant reference --panel seam --seed 2603",
+          "expectedArtifact": "build/G291/qual-seam-reference-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-reference-17389 --mode cycle --variant reference --panel seam --seed 17389",
+          "expectedArtifact": "build/G291/qual-seam-reference-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-cache-17389 --mode cycle --variant cache --panel seam --seed 17389",
+          "expectedArtifact": "build/G291/qual-seam-cache-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-cache-42131 --mode cycle --variant cache --panel seam --seed 42131",
+          "expectedArtifact": "build/G291/qual-seam-cache-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-reference-42131 --mode cycle --variant reference --panel seam --seed 42131",
+          "expectedArtifact": "build/G291/qual-seam-reference-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-seam-serial-reference --mode cycle --variant reference --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/qual-seam-serial-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-seam-serial-cache --mode cycle --variant cache --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/qual-seam-serial-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-seam-high --mode cycle --variant reference --panel seam --seed 2603",
+          "expectedArtifact": "build/G291/qual-seam-high/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-lean",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-lean --mode cycle --variant lean --panel seam --seed 2603",
+          "expectedArtifact": "build/G291/qual-seam-lean/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-baseline",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-baseline --mode cycle --variant baseline --panel seam --seed 2603",
+          "expectedArtifact": "build/G291/qual-seam-baseline/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-reference-9457 --mode cycle --variant reference --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/qual-wall-reference-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-cache-9457 --mode cycle --variant cache --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/qual-wall-cache-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-cache-2603 --mode cycle --variant cache --panel wall --seed 2603",
+          "expectedArtifact": "build/G291/qual-wall-cache-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-reference-2603 --mode cycle --variant reference --panel wall --seed 2603",
+          "expectedArtifact": "build/G291/qual-wall-reference-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-reference-17389 --mode cycle --variant reference --panel wall --seed 17389",
+          "expectedArtifact": "build/G291/qual-wall-reference-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-cache-17389 --mode cycle --variant cache --panel wall --seed 17389",
+          "expectedArtifact": "build/G291/qual-wall-cache-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-cache-42131 --mode cycle --variant cache --panel wall --seed 42131",
+          "expectedArtifact": "build/G291/qual-wall-cache-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-reference-42131 --mode cycle --variant reference --panel wall --seed 42131",
+          "expectedArtifact": "build/G291/qual-wall-reference-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-wall-serial-reference --mode cycle --variant reference --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/qual-wall-serial-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-wall-serial-cache --mode cycle --variant cache --panel wall --seed 9457",
+          "expectedArtifact": "build/G291/qual-wall-serial-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-wall-high --mode cycle --variant reference --panel wall --seed 2603",
+          "expectedArtifact": "build/G291/qual-wall-high/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-lean",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-lean --mode cycle --variant lean --panel wall --seed 2603",
+          "expectedArtifact": "build/G291/qual-wall-lean/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wall-baseline",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-baseline --mode cycle --variant baseline --panel wall --seed 2603",
+          "expectedArtifact": "build/G291/qual-wall-baseline/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-reference-9457 --mode cycle --variant reference --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/qual-floor-reference-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-cache-9457 --mode cycle --variant cache --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/qual-floor-cache-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-cache-2603 --mode cycle --variant cache --panel floor --seed 2603",
+          "expectedArtifact": "build/G291/qual-floor-cache-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-reference-2603 --mode cycle --variant reference --panel floor --seed 2603",
+          "expectedArtifact": "build/G291/qual-floor-reference-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-reference-17389 --mode cycle --variant reference --panel floor --seed 17389",
+          "expectedArtifact": "build/G291/qual-floor-reference-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-cache-17389 --mode cycle --variant cache --panel floor --seed 17389",
+          "expectedArtifact": "build/G291/qual-floor-cache-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-cache-42131 --mode cycle --variant cache --panel floor --seed 42131",
+          "expectedArtifact": "build/G291/qual-floor-cache-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-reference-42131 --mode cycle --variant reference --panel floor --seed 42131",
+          "expectedArtifact": "build/G291/qual-floor-reference-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-floor-serial-reference --mode cycle --variant reference --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/qual-floor-serial-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-floor-serial-cache --mode cycle --variant cache --panel floor --seed 9457",
+          "expectedArtifact": "build/G291/qual-floor-serial-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-floor-high --mode cycle --variant reference --panel floor --seed 2603",
+          "expectedArtifact": "build/G291/qual-floor-high/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-lean",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-lean --mode cycle --variant lean --panel floor --seed 2603",
+          "expectedArtifact": "build/G291/qual-floor-lean/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-floor-baseline",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-baseline --mode cycle --variant baseline --panel floor --seed 2603",
+          "expectedArtifact": "build/G291/qual-floor-baseline/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-oldcook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py guard29-shaders",
+          "expectedArtifact": "build/G28/guard29-shaders/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-oldbuild",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py guard29",
+          "expectedArtifact": "build/G28/guard29/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-oldcache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py guard29 guard29-shaders guard29-cache --mode cycle --variant cache",
+          "expectedArtifact": "build/G28/guard29-cache/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-oldreplay",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/analyze.py main- guard29-verified",
+          "expectedArtifact": "build/G28/guard29-verified.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-oldmutations",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_audit.py main-",
+          "expectedArtifact": "build/G291/g291-oldmutations.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-matrix",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/coverage_suite.py qual",
+          "expectedArtifact": "build/G291/g291-matrix.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-results",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/coverage_compare.py qual results",
+          "expectedArtifact": "build/G291/results.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_audit.py qual",
+          "expectedArtifact": "build/G291/g291-negative.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-wide",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-wide --coverage --split --layout wide",
+          "expectedArtifact": "build/G291/qual-wide/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-wide-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-wide qual-seam-wide-9457 --mode cycle --variant cache --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/qual-seam-wide-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-wide-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-wide qual-seam-wide-2603 --mode cycle --variant cache --panel seam --seed 2603",
+          "expectedArtifact": "build/G291/qual-seam-wide-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-wide-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-wide qual-seam-wide-17389 --mode cycle --variant cache --panel seam --seed 17389",
+          "expectedArtifact": "build/G291/qual-seam-wide-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-wide-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-wide qual-seam-wide-42131 --mode cycle --variant cache --panel seam --seed 42131",
+          "expectedArtifact": "build/G291/qual-seam-wide-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-guard",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-guard --coverage --split --layout guard",
+          "expectedArtifact": "build/G291/qual-guard/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-guard-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-guard qual-seam-guard-9457 --mode cycle --variant cache --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/qual-seam-guard-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-guard-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-guard qual-seam-guard-2603 --mode cycle --variant cache --panel seam --seed 2603",
+          "expectedArtifact": "build/G291/qual-seam-guard-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-guard-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-guard qual-seam-guard-17389 --mode cycle --variant cache --panel seam --seed 17389",
+          "expectedArtifact": "build/G291/qual-seam-guard-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-guard-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-guard qual-seam-guard-42131 --mode cycle --variant cache --panel seam --seed 42131",
+          "expectedArtifact": "build/G291/qual-seam-guard-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-confirm-parallel",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py confirm-parallel --coverage --split",
+          "expectedArtifact": "build/G291/confirm-parallel/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-confirm-serial",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py confirm-serial --coverage",
+          "expectedArtifact": "build/G291/confirm-serial/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-confirm-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py confirm-high --coverage --split --spp 512",
+          "expectedArtifact": "build/G291/confirm-high/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-high-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-seam-high-9457 --mode cycle --variant reference --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/qual-seam-high-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-high-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-seam-high-17389 --mode cycle --variant reference --panel seam --seed 17389",
+          "expectedArtifact": "build/G291/qual-seam-high-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-high-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-seam-high-42131 --mode cycle --variant reference --panel seam --seed 42131",
+          "expectedArtifact": "build/G291/qual-seam-high-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-grazing",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-grazing --coverage --split --layout grazing",
+          "expectedArtifact": "build/G291/qual-grazing/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-grazing-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-grazing qual-seam-grazing-9457 --mode cycle --variant cache --panel seam --seed 9457",
+          "expectedArtifact": "build/G291/qual-seam-grazing-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-grazing-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-grazing qual-seam-grazing-2603 --mode cycle --variant cache --panel seam --seed 2603",
+          "expectedArtifact": "build/G291/qual-seam-grazing-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-grazing-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-grazing qual-seam-grazing-17389 --mode cycle --variant cache --panel seam --seed 17389",
+          "expectedArtifact": "build/G291/qual-seam-grazing-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-qual-seam-grazing-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-grazing qual-seam-grazing-42131 --mode cycle --variant cache --panel seam --seed 42131",
+          "expectedArtifact": "build/G291/qual-seam-grazing-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-negative-focused",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_audit.py qual",
+          "expectedArtifact": "build/G291/g291-negative-focused.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bind-uniform",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-uniform --coverage --split",
+          "expectedArtifact": "build/G291/bind-uniform/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bind-serial",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-serial --coverage",
+          "expectedArtifact": "build/G291/bind-serial/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bind-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-high --coverage --split --spp 512",
+          "expectedArtifact": "build/G291/bind-high/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bind-wide",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-wide --coverage --split --layout wide",
+          "expectedArtifact": "build/G291/bind-wide/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-bind-guard",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-guard --coverage --split --layout guard",
+          "expectedArtifact": "build/G291/bind-guard/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g291-pages",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G291/check_pages.cjs",
+          "expectedArtifact": "build/G291/g291-pages.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
         }
       ],
       "coordination": [
@@ -29182,6 +30035,46 @@
             "Docs/build-truth.md"
           ],
           "verificationResponsibility": "User requested local module commits for the reviewed F1.1 through G2.8 changes, roadmap refresh and G2.9.1 expanded coverage. Keep the previous user files and old snapshots outside the commits. No remote changes or push."
+        },
+        {
+          "owner": "close_labs",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/run.py",
+            "Tests/ProbeVisibilityValidation/Northline/cook.py",
+            "Tests/ProbeVisibilityValidation/Northline/build_bay.py"
+          ],
+          "verificationResponsibility": "Integrate optional --coverage cook and host, --panel captures with isolated G291 roots. No build or execution. Main serializes all native verification."
+        },
+        {
+          "owner": "next_geometry",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/coverage_projection.py",
+            "Tests/ProbeVisibilityValidation/Northline/test_coverage_projection.py"
+          ],
+          "verificationResponsibility": "Independent jittered camera, membership and material checks for three immutable Bay regions and their negative controls. No product or ledger writes. Main verifies measured records."
+        },
+        {
+          "owner": "g28_review",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/coverage_metrics.py",
+            "Tests/ProbeVisibilityValidation/Northline/test_coverage_metrics.py"
+          ],
+          "verificationResponsibility": "Compute paired pooled RGB by light phase, panel, spatial bins, support and seed, deterministic tests only. Main validates hardware."
+        },
+        {
+          "owner": "next_geometry",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/coverage_taps.py",
+            "Tests/ProbeVisibilityValidation/Northline/test_coverage_taps.py"
+          ],
+          "verificationResponsibility": "Validate resident taps, geometry remap and independent per-pixel CPU interpolation of recorded GPU fields. Test against existing pilot artifacts without writing to build."
+        },
+        {
+          "owner": "primary-coordinator",
+          "scope": [
+            "ArchitectureReview/G291.html"
+          ],
+          "verificationResponsibility": "Offline panel, hit mask and error grid inspection derived solely from verified GPU captures. Keep a textual link to protocol, limitations and data identities."
         }
       ],
       "status": "active",
@@ -62515,11 +63408,1211 @@
           "notes": "G2 validation: Architecture, 65 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G291/g291-pre-arch.",
           "sourceDigest": "b1403fdce6feeaf2e6541b9c87c4c3647760338901ede8b122232f56f9617817",
           "runId": "6bcaa289532246e7aac7647b11d29b4f"
+        },
+        {
+          "verificationId": "g291-trial-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py pilot-shaders --coverage --spp 128",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:14:27.9399540+00:00",
+          "artifact": "build/G291/pilot-shaders/result.json",
+          "artifactSha256": "55a93f2c8613138beef6681a9e615a27ca53d48c60ce5d77b9e7f9a42e7992f3",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "First G291 wall, floor and seam pilot. Host/shader source hashes are in the build receipt. Host warned about local id name shadowing, correct on final rebuild."
+        },
+        {
+          "verificationId": "g291-trial-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py pilot-host --coverage",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:14:53.9207647+00:00",
+          "artifact": "build/G291/pilot-host/result.json",
+          "artifactSha256": "035d7ce34bd7ea861e7fee5098ba889ac66c87378b9f555af97da0f5f9abbefd",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "First G291 wall, floor and seam pilot. Host/shader source hashes are in the build receipt. Host warned about local id name shadowing, correct on final rebuild."
+        },
+        {
+          "verificationId": "g291-pilot-wall-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-wall-reference --mode cycle --variant reference --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:15:51.0844754+00:00",
+          "artifact": "build/G291/pilot-wall-reference/result.json",
+          "artifactSha256": "d6d7127fac8be266778ba56826acc2e7b65557b702f63995f3b9dd7b5fc5d274",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Initial 120-frame coverage trial. DX12 2K hardware, 9457, full audit, no driver messages. Physical IDs and inputs pinned by launch and capture. For tuning only."
+        },
+        {
+          "verificationId": "g291-pilot-wall-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-wall-cache --mode cycle --variant cache --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:15:22.5043484+00:00",
+          "artifact": "build/G291/pilot-wall-cache/result.json",
+          "artifactSha256": "1570277cd9f0c01bdf7cb6f328123dd90d5aef59078fda63b6c2edec19cc6fc2",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Initial 120-frame coverage trial. DX12 2K hardware, 9457, full audit, no driver messages. Physical IDs and inputs pinned by launch and capture. For tuning only."
+        },
+        {
+          "verificationId": "g291-pilot-floor-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-floor-reference --mode cycle --variant reference --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:16:00.4267035+00:00",
+          "artifact": "build/G291/pilot-floor-reference/result.json",
+          "artifactSha256": "c8b1f884dae6c42ae15ce8653fed00a18ad00e19b0e6c96d22a520907ec5042b",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Initial 120-frame coverage trial. DX12 2K hardware, 9457, full audit, no driver messages. Physical IDs and inputs pinned by launch and capture. For tuning only."
+        },
+        {
+          "verificationId": "g291-pilot-floor-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-floor-cache --mode cycle --variant cache --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:15:32.0396772+00:00",
+          "artifact": "build/G291/pilot-floor-cache/result.json",
+          "artifactSha256": "9030ca4d8f580d4e8bc76bc946b201d93ed3d9891c51e8042c6f12c1c4fff98f",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Initial 120-frame coverage trial. DX12 2K hardware, 9457, full audit, no driver messages. Physical IDs and inputs pinned by launch and capture. For tuning only."
+        },
+        {
+          "verificationId": "g291-pilot-seam-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-seam-reference --mode cycle --variant reference --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:16:09.8206993+00:00",
+          "artifact": "build/G291/pilot-seam-reference/result.json",
+          "artifactSha256": "be6319a1628c92e57d50af6387092cb61f84a0c2e3b85f101e9ad05304bc7903",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Initial 120-frame coverage trial. DX12 2K hardware, 9457, full audit, no driver messages. Physical IDs and inputs pinned by launch and capture. For tuning only."
+        },
+        {
+          "verificationId": "g291-pilot-seam-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py pilot-host pilot-shaders pilot-seam-cache --mode cycle --variant cache --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:15:41.5323357+00:00",
+          "artifact": "build/G291/pilot-seam-cache/result.json",
+          "artifactSha256": "de287ebb62087542a6472a7efb5e7f17a45e2c377275995e910fb6ea70eb7f98",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Initial 120-frame coverage trial. DX12 2K hardware, 9457, full audit, no driver messages. Physical IDs and inputs pinned by launch and capture. For tuning only."
+        },
+        {
+          "verificationId": "g291-bench-serial",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bench-serial --coverage --spp 128",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:21:42.2024755+00:00",
+          "artifact": "build/G291/bench-serial/result.json",
+          "artifactSha256": "8d767ffa054d67878ecb51e270fcccd929564dbde6abb65112dcb19fb047299e",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-split",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bench-split --coverage --spp 128 --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:21:49.1536192+00:00",
+          "artifact": "build/G291/bench-split/result.json",
+          "artifactSha256": "64768413ce5edc0940d23ef65d7ffcc20de70815f24a2763c8ff4cc85b891d81",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py bench-host --coverage",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:20:53.2976365+00:00",
+          "artifact": "build/G291/bench-host/result.json",
+          "artifactSha256": "124763b3a7272abb359bc4ed0396604724530c7bd173205df1f6df5ac31f3503",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-seam-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-seam-serial-reference --mode cycle --variant reference --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:21:59.0916252+00:00",
+          "artifact": "build/G291/bench-seam-serial-reference/result.json",
+          "artifactSha256": "263fbce70d2f6a20ee5ec06d930462e30ff086fcd42082006dfc26566374861c",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-seam-split-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-seam-split-cache --mode cycle --variant cache --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:22:08.8090406+00:00",
+          "artifact": "build/G291/bench-seam-split-cache/result.json",
+          "artifactSha256": "c7f994afc044ee8361ab07abe5ff73fc158d59fc595cb05b3c1694eaae4768f6",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-seam-split-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-seam-split-reference --mode cycle --variant reference --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:22:18.2026106+00:00",
+          "artifact": "build/G291/bench-seam-split-reference/result.json",
+          "artifactSha256": "3d01456e10ad6f2c0c821f44117d38f6303c1212be56ac14be109e8d5a976b06",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-seam-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-seam-serial-cache --mode cycle --variant cache --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:22:27.6560966+00:00",
+          "artifact": "build/G291/bench-seam-serial-cache/result.json",
+          "artifactSha256": "f4b2e2261ee3005432fb03a95c1bcb05a27d2c8eff464ab41f1e1c38cc3859bf",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-wall-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-wall-serial-reference --mode cycle --variant reference --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:22:37.2237665+00:00",
+          "artifact": "build/G291/bench-wall-serial-reference/result.json",
+          "artifactSha256": "e5d07a3e113fd53d61623db643c5532537a545ab648ea16ec8e9dbc728d92cfc",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-wall-split-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-wall-split-cache --mode cycle --variant cache --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:22:46.7845353+00:00",
+          "artifact": "build/G291/bench-wall-split-cache/result.json",
+          "artifactSha256": "339e08d9a18237959ab365d1f8c444d1b95305c8e4de33d2186b6f0fdeb97b8a",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-wall-split-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-wall-split-reference --mode cycle --variant reference --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:22:56.3967653+00:00",
+          "artifact": "build/G291/bench-wall-split-reference/result.json",
+          "artifactSha256": "b5da199c5ebe3df40850bc26be563aaf7d6d5b3aaec3f1ccf11e432adff69cb2",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-wall-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-wall-serial-cache --mode cycle --variant cache --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:23:06.0853619+00:00",
+          "artifact": "build/G291/bench-wall-serial-cache/result.json",
+          "artifactSha256": "144331e6f955d95daf3eaa7b5e32900081c7090d6fe25949d2afa55f090dc520",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-floor-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-floor-serial-reference --mode cycle --variant reference --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:23:15.6395478+00:00",
+          "artifact": "build/G291/bench-floor-serial-reference/result.json",
+          "artifactSha256": "55f98a552867ee5e65942fdf1ba6bbaede56c91e447356a6f40f541ceaf8d547",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-floor-split-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-floor-split-cache --mode cycle --variant cache --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:23:25.3009644+00:00",
+          "artifact": "build/G291/bench-floor-split-cache/result.json",
+          "artifactSha256": "5324f7ea671e19cca151315cf08cc1cad5e90ff43f58cb6a4d7b332d203a13de",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-floor-split-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-split bench-floor-split-reference --mode cycle --variant reference --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:23:34.6375966+00:00",
+          "artifact": "build/G291/bench-floor-split-reference/result.json",
+          "artifactSha256": "5bfb42d1d35cca9547204353d46b9216d84fb8b6d6d450c726902cfe81937ee2",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-bench-floor-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py bench-host bench-serial bench-floor-serial-cache --mode cycle --variant cache --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:23:44.1141349+00:00",
+          "artifact": "build/G291/bench-floor-serial-cache/result.json",
+          "artifactSha256": "4215e01a493f3f7d15102cd0e8bb251217b24576eb40e383dd0b7cfbeb95c32a",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "G291 timing exploratory comparison with fixed 9457, debug validation. The first split variant reduced in RawDiffuse composite. Supersede for qualification so normal history and filters receive complete inputs as well."
+        },
+        {
+          "verificationId": "g291-oldcook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py guard29-shaders",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:38:01.9507122+00:00",
+          "artifact": "build/G28/guard29-shaders/result.json",
+          "artifactSha256": "067f147a222628d7f691b41e4a91f1377e6101b2179828d5f3b48a2e9db9cd99",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Original G28 mode reproduced after coverage changes. 120-frame image matches close28-cache byte for byte. Archived 13-capture numeric replay and mutation tests passed."
+        },
+        {
+          "verificationId": "g291-oldbuild",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py guard29",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:38:24.2784315+00:00",
+          "artifact": "build/G28/guard29/result.json",
+          "artifactSha256": "2b7c566603f583e034303b8de1266d0e3989efe0b30147c45079b424b6433443",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Original G28 mode reproduced after coverage changes. 120-frame image matches close28-cache byte for byte. Archived 13-capture numeric replay and mutation tests passed."
+        },
+        {
+          "verificationId": "g291-oldcache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py guard29 guard29-shaders guard29-cache --mode cycle --variant cache",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:38:33.7326497+00:00",
+          "artifact": "build/G28/guard29-cache/result.json",
+          "artifactSha256": "df1a1e0b4eedca54774d3db0f1e3906d14d975d745bbd80ff4cce381088b9237",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Original G28 mode reproduced after coverage changes. 120-frame image matches close28-cache byte for byte. Archived 13-capture numeric replay and mutation tests passed."
+        },
+        {
+          "verificationId": "g291-oldreplay",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/analyze.py main- guard29-verified",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:38:37.9210989+00:00",
+          "artifact": "build/G28/guard29-verified.json",
+          "artifactSha256": "093fbc98e898c247a25102606a68a966d86903215bba352bf29a183aebbc751a",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Original G28 mode reproduced after coverage changes. 120-frame image matches close28-cache byte for byte. Archived 13-capture numeric replay and mutation tests passed."
+        },
+        {
+          "verificationId": "g291-oldmutations",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_audit.py main-",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:38:38.9846068+00:00",
+          "artifact": "build/G291/g291-oldmutations.log",
+          "artifactSha256": "d41c44db9ced376747d437fb5104c974d272872f391344848efc6b776d6382b3",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Original G28 mode reproduced after coverage changes. 120-frame image matches close28-cache byte for byte. Archived 13-capture numeric replay and mutation tests passed."
+        },
+        {
+          "verificationId": "g291-projtests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_projection.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:41:52.1504223+00:00",
+          "artifact": "build/G291/g291-projtests.log.stderr",
+          "artifactSha256": "e6c33c72ac39f16bd57adcae166119592f1919f4d3a70df4d9ea6fc9f096fd94",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "6 focused Python cases passed. Includes controls for the non-square lattice and material boundaries where applicable.",
+          "sourceDigest": "11be90b0ba877d301cd18e944c6d5e91ececef7c8cfb28e4ce191b3ef3c395d2"
+        },
+        {
+          "verificationId": "g291-taptests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_taps.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:41:52.4103430+00:00",
+          "artifact": "build/G291/g291-taptests.log.stderr",
+          "artifactSha256": "38cd1ee92604705bdd8232db8f14760935cce798087c2a2709841423cdc75472",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "9 focused Python cases passed. Includes controls for the non-square lattice and material boundaries where applicable.",
+          "sourceDigest": "11be90b0ba877d301cd18e944c6d5e91ececef7c8cfb28e4ce191b3ef3c395d2"
+        },
+        {
+          "verificationId": "g291-metrictests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_metrics.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:41:53.1009892+00:00",
+          "artifact": "build/G291/g291-metrictests.log.stderr",
+          "artifactSha256": "acec38896e12d0b4227161f1b1e1e8522ab5b8b3b3abed450c230c9d4d2557f5",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "8 focused Python cases passed. Includes controls for the non-square lattice and material boundaries where applicable.",
+          "sourceDigest": "11be90b0ba877d301cd18e944c6d5e91ececef7c8cfb28e4ce191b3ef3c395d2"
+        },
+        {
+          "verificationId": "g291-matrix",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/coverage_suite.py qual",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:41:53.1550134+00:00",
+          "artifact": "build/G291/g291-matrix.log",
+          "artifactSha256": "87931ef26c74a9349701817b6e0e6c2b1db7451360252af7cdd50b47803ff1f2",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Dry-run command inventory. 54 native captures, isolated host and six shader variants.",
+          "sourceDigest": "11be90b0ba877d301cd18e944c6d5e91ececef7c8cfb28e4ce191b3ef3c395d2"
+        },
+        {
+          "verificationId": "g291-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_audit.py qual",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:41:59.4271458+00:00",
+          "artifact": "build/G291/g291-negative.log",
+          "artifactSha256": "bf5b6a4e35d599adb30d5e77a75aa0b64ec201fde2ba35179921903dee41557d",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Original 13 corruption cases rejected. Independent review found the synthetic lamp-off mutation also touched pixels outside the surface. Retest a selected pixel only.",
+          "sourceDigest": "11be90b0ba877d301cd18e944c6d5e91ececef7c8cfb28e4ce191b3ef3c395d2"
+        },
+        {
+          "verificationId": "g291-results",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/coverage_compare.py qual results",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:43:32.1011271+00:00",
+          "artifact": "build/G291/results.json",
+          "artifactSha256": "96d1fe9e4c235ed032d81f61981b88a12a85f673267a399bcdcb7129da842ba8",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "54 hardware captures, 6480 frames. All three locations have a passing profile. Retain the failed square grid and guard on the seam, prefer 32x8 cosine. See the complete report for all controls and error gates.",
+          "sourceDigest": "11be90b0ba877d301cd18e944c6d5e91ececef7c8cfb28e4ce191b3ef3c395d2"
+        },
+        {
+          "verificationId": "g291-confirm-parallel",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py confirm-parallel --coverage --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:37:41.4222731+00:00",
+          "artifact": "build/G291/confirm-parallel/result.json",
+          "artifactSha256": "240b37d9d90e69a65f7f977988b69259fc21708e08f3b765f54df7b1c7dce516",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "139 DX12 programs recooked. Compiled DXBC payloads agree with the earlier raw capture inputs. Repeat after adding the opt-in hemisphere control."
+        },
+        {
+          "verificationId": "g291-confirm-serial",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py confirm-serial --coverage",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:37:48.4044075+00:00",
+          "artifact": "build/G291/confirm-serial/result.json",
+          "artifactSha256": "e9b6dbb210439b78f1a7ed3fea3d120c649a9fda22b610d95d3540a7b72d4cee",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "139 DX12 programs recooked. Compiled DXBC payloads agree with the earlier raw capture inputs. Repeat after adding the opt-in hemisphere control."
+        },
+        {
+          "verificationId": "g291-confirm-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py confirm-high --coverage --split --spp 512",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:37:55.2207038+00:00",
+          "artifact": "build/G291/confirm-high/result.json",
+          "artifactSha256": "524e109b1ec6080e9cf5e5006cf9132d66120c0ad4e50bb5503df3570abb5190",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "139 DX12 programs recooked. Compiled DXBC payloads agree with the earlier raw capture inputs. Repeat after adding the opt-in hemisphere control."
+        },
+        {
+          "verificationId": "g291-negative-focused",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_coverage_audit.py qual",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:44:33.1484685+00:00",
+          "artifact": "build/G291/g291-negative-focused.log",
+          "artifactSha256": "6e8723a75f2d2a97003b148a5a353cefb8dcb7f3e79eaf8b39c61ac3208910f7",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "13 corruptions rejected. Lamp off now modifies just one eligible pixel and requires the explicit zero-radiance failure. Weighted hemisphere normalization and first moment checked."
+        },
+        {
+          "verificationId": "g291-qual-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py qual-host --coverage",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:27:50.7163005+00:00",
+          "artifact": "build/G291/qual-host/result.json",
+          "artifactSha256": "1f7ca84697f1919a75e327cb4a9cb0ccca5188ac017a18ab3595bb988a8964c6",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Isolated G291 binary and dependency hashes recorded in this build receipt. No replacement of the served sample or stock shaders."
+        },
+        {
+          "verificationId": "g291-qual-serial",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-serial --coverage",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:28:40.7865930+00:00",
+          "artifact": "build/G291/qual-serial/result.json",
+          "artifactSha256": "39978e1b51d1e88e51580dc959529db5ae0bf04715f5d90a025491722ac6137a",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Isolated G291 binary and dependency hashes recorded in this build receipt. No replacement of the served sample or stock shaders."
+        },
+        {
+          "verificationId": "g291-qual-split",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-split --coverage --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:28:14.1939290+00:00",
+          "artifact": "build/G291/qual-split/result.json",
+          "artifactSha256": "7d6868293baa0c6956b5f49c1a21631441d93b02c9627c637478bc74407d51f7",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Isolated G291 binary and dependency hashes recorded in this build receipt. No replacement of the served sample or stock shaders."
+        },
+        {
+          "verificationId": "g291-qual-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-high --coverage --split --spp 512",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:28:47.9921015+00:00",
+          "artifact": "build/G291/qual-high/result.json",
+          "artifactSha256": "259c1d947a1310220024b8c6b13dfe06bca0d9c969d971613978b2f4c9533e84",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Isolated G291 binary and dependency hashes recorded in this build receipt. No replacement of the served sample or stock shaders."
+        },
+        {
+          "verificationId": "g291-qual-seam-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-reference-9457 --mode cycle --variant reference --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:28:24.2523831+00:00",
+          "artifact": "build/G291/qual-seam-reference-9457/result.json",
+          "artifactSha256": "493b4e35286016f9e51537545cb0ee98030ddf07a570378c42574a28d80e00ed",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-cache-9457 --mode cycle --variant cache --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:28:33.7282741+00:00",
+          "artifact": "build/G291/qual-seam-cache-9457/result.json",
+          "artifactSha256": "e6bd592b6eefa5f8dd670147849afd8f4b7c453eeadbc8ca14f07dc4d5caa56b",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-cache-2603 --mode cycle --variant cache --panel seam --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:29:21.2043136+00:00",
+          "artifact": "build/G291/qual-seam-cache-2603/result.json",
+          "artifactSha256": "d0cdececc2c979f04da5f856a40b48f3437904d117835ee55d24043e4f439ec6",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-reference-2603 --mode cycle --variant reference --panel seam --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:29:30.7564292+00:00",
+          "artifact": "build/G291/qual-seam-reference-2603/result.json",
+          "artifactSha256": "f1ea6039e8c91b9d8f06f8d275b5a14e080fb5160f936b6cbbc62d00c2fc2a71",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-reference-17389 --mode cycle --variant reference --panel seam --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:29:40.4817405+00:00",
+          "artifact": "build/G291/qual-seam-reference-17389/result.json",
+          "artifactSha256": "af6b5fa6171a7f35b20406b791b4758c99094402337bcb5be5dfae1bbecf6263",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-cache-17389 --mode cycle --variant cache --panel seam --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:29:49.9541134+00:00",
+          "artifact": "build/G291/qual-seam-cache-17389/result.json",
+          "artifactSha256": "3228823ae914e0ec1f0014882ff1b57a0c22f0071e6b8c0115de15d8fc8c3e60",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-cache-42131 --mode cycle --variant cache --panel seam --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:29:59.5424870+00:00",
+          "artifact": "build/G291/qual-seam-cache-42131/result.json",
+          "artifactSha256": "1d28d8534ba336dc14bb25e6a77182cb6e7c9a6aa0527b015d37847a480f13e9",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-reference-42131 --mode cycle --variant reference --panel seam --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:30:08.9914989+00:00",
+          "artifact": "build/G291/qual-seam-reference-42131/result.json",
+          "artifactSha256": "14fee2e1f89295980803e40de9d232e14fa697b0c4a7d56ba250b4c0c5daf77c",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-seam-serial-reference --mode cycle --variant reference --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:30:18.9417896+00:00",
+          "artifact": "build/G291/qual-seam-serial-reference/result.json",
+          "artifactSha256": "c535c115b54413bdfa27e6c31dc93420df68f6b07c437855cfe91053f5c42c37",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-seam-serial-cache --mode cycle --variant cache --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:30:28.4318623+00:00",
+          "artifact": "build/G291/qual-seam-serial-cache/result.json",
+          "artifactSha256": "c1acc3a11b289cf96426708f0c911d6f17c49b436bc926cbd8ff4a2d81eddaaf",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-seam-high --mode cycle --variant reference --panel seam --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:30:38.4384609+00:00",
+          "artifact": "build/G291/qual-seam-high/result.json",
+          "artifactSha256": "2545c117c2ec2681bd996be835c67dd653041cc654b3556b0b3f69ac5a14dc1e",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-lean",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-lean --mode cycle --variant lean --panel seam --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:30:47.8137440+00:00",
+          "artifact": "build/G291/qual-seam-lean/result.json",
+          "artifactSha256": "3281f2476274606124ef6736b95fe75ba1c8e1a5b31e2b09fb8400fcff28d5dd",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-baseline",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-seam-baseline --mode cycle --variant baseline --panel seam --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:30:57.3798382+00:00",
+          "artifact": "build/G291/qual-seam-baseline/result.json",
+          "artifactSha256": "e2f704bea8712ff06e929c7906f25d89c7ac06fd090a4b2bff23b3d5d456cb8d",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-reference-9457 --mode cycle --variant reference --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:31:13.2369711+00:00",
+          "artifact": "build/G291/qual-wall-reference-9457/result.json",
+          "artifactSha256": "caf21662a091c82be5669e5aaeb3b2e1b952cfb8fe610f8c1f8b178f19d3835b",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-cache-9457 --mode cycle --variant cache --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:31:22.8143435+00:00",
+          "artifact": "build/G291/qual-wall-cache-9457/result.json",
+          "artifactSha256": "0b7b199908457f2776f16a1988aa39310cb17228435963619a3af4cff4e40153",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-cache-2603 --mode cycle --variant cache --panel wall --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:31:32.3295282+00:00",
+          "artifact": "build/G291/qual-wall-cache-2603/result.json",
+          "artifactSha256": "1002b938c4c4bd9e23794a417268247a70c9f430be910d65bc0ed90f123e643d",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-reference-2603 --mode cycle --variant reference --panel wall --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:31:41.9301781+00:00",
+          "artifact": "build/G291/qual-wall-reference-2603/result.json",
+          "artifactSha256": "abec18d3fa7e6c9c238b620e5398931692d659cfc226fbe280c674e83b74616f",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-reference-17389 --mode cycle --variant reference --panel wall --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:31:51.4690683+00:00",
+          "artifact": "build/G291/qual-wall-reference-17389/result.json",
+          "artifactSha256": "b3f4162912d3c151c96ac6da15121d4004007788f1dcd4f12aa5ea812e6af60e",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-cache-17389 --mode cycle --variant cache --panel wall --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:32:00.9678053+00:00",
+          "artifact": "build/G291/qual-wall-cache-17389/result.json",
+          "artifactSha256": "fdaf0b7b11179ef6569f7ad0b5431f629a9cc1416c24c6d2ad54ad4cb46d61fa",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-cache-42131 --mode cycle --variant cache --panel wall --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:32:10.6664505+00:00",
+          "artifact": "build/G291/qual-wall-cache-42131/result.json",
+          "artifactSha256": "1cd8a770c1bd1d5683f2f9da0d8cb0dbb2327d2d9dc7ac6ef2c95dcd38faf4db",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-reference-42131 --mode cycle --variant reference --panel wall --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:32:20.3879459+00:00",
+          "artifact": "build/G291/qual-wall-reference-42131/result.json",
+          "artifactSha256": "151798ad511a9aae300b8c1a8a810e7a0b34abf5b28c7374a466c75f9c74080c",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-wall-serial-reference --mode cycle --variant reference --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:32:29.9366573+00:00",
+          "artifact": "build/G291/qual-wall-serial-reference/result.json",
+          "artifactSha256": "a6485ffd51524e8f348a801b3f429d0d7ceb6ab897849fa4911722e30c791a35",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-wall-serial-cache --mode cycle --variant cache --panel wall --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:32:39.3557503+00:00",
+          "artifact": "build/G291/qual-wall-serial-cache/result.json",
+          "artifactSha256": "05281c9918af5dedf1c8dd807fe1758ca52d8b4f9778d14d6c4411d895694a14",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-wall-high --mode cycle --variant reference --panel wall --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:32:49.0564170+00:00",
+          "artifact": "build/G291/qual-wall-high/result.json",
+          "artifactSha256": "3878e109f5fb487a1215d5143b8c42a9309fed360ccf8924bfa0cc3141621a76",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-lean",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-lean --mode cycle --variant lean --panel wall --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:32:58.4385579+00:00",
+          "artifact": "build/G291/qual-wall-lean/result.json",
+          "artifactSha256": "71548cb29dd62c0278c8601a1d8078af22879b7df443f6041a176b4fcb9ba2c4",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wall-baseline",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-wall-baseline --mode cycle --variant baseline --panel wall --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:33:07.9570036+00:00",
+          "artifact": "build/G291/qual-wall-baseline/result.json",
+          "artifactSha256": "1cde36e14ac7e463e49bbcad1bf4385ff5dd2d5129d63596c72d3deebf580a6e",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-reference-9457 --mode cycle --variant reference --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:33:26.6191387+00:00",
+          "artifact": "build/G291/qual-floor-reference-9457/result.json",
+          "artifactSha256": "7b42a533acb97fe1067c303ed532b9841a796aad0050f5c9cca1a98b775ca378",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-cache-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-cache-9457 --mode cycle --variant cache --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:33:36.2855981+00:00",
+          "artifact": "build/G291/qual-floor-cache-9457/result.json",
+          "artifactSha256": "3f30edadfb41e0cf23feb3f701a8b5260fdf7cba8cb48fa95b387e546b1a25cc",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-cache-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-cache-2603 --mode cycle --variant cache --panel floor --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:33:45.7408256+00:00",
+          "artifact": "build/G291/qual-floor-cache-2603/result.json",
+          "artifactSha256": "6186ce1f2f31f561dd6dc09ca924ff85ed2680126cece5299fe125a5ec245123",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-reference-2603 --mode cycle --variant reference --panel floor --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:33:55.2463990+00:00",
+          "artifact": "build/G291/qual-floor-reference-2603/result.json",
+          "artifactSha256": "433391bc7fac0d32b671a7f312d52b1609e1530fcaa3143c6bd8b14cb714a414",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-reference-17389 --mode cycle --variant reference --panel floor --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:34:04.6775491+00:00",
+          "artifact": "build/G291/qual-floor-reference-17389/result.json",
+          "artifactSha256": "274cee96c96d0abdf4196378d03b0a11185465a1b059812cc356214e661afb3a",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-cache-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-cache-17389 --mode cycle --variant cache --panel floor --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:34:14.3467960+00:00",
+          "artifact": "build/G291/qual-floor-cache-17389/result.json",
+          "artifactSha256": "c9acd09372bb6bd9cd7531e637174da6253fd790b2e59c14c945aa37f1d14cd4",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-cache-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-cache-42131 --mode cycle --variant cache --panel floor --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:34:23.9374022+00:00",
+          "artifact": "build/G291/qual-floor-cache-42131/result.json",
+          "artifactSha256": "5ccbd45ac4c09264a3432992022550bf72e0189b436dcfe3f2816850f117263e",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-reference-42131 --mode cycle --variant reference --panel floor --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:34:33.3532424+00:00",
+          "artifact": "build/G291/qual-floor-reference-42131/result.json",
+          "artifactSha256": "ed8200b5ccde88d037bd4751f50d558c79dda51b72d9d5f3c7d738c70b69716b",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-serial-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-floor-serial-reference --mode cycle --variant reference --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:34:42.8143719+00:00",
+          "artifact": "build/G291/qual-floor-serial-reference/result.json",
+          "artifactSha256": "e3da3a8aaae59e5cae04713724b91e96c31368731e0c6cdf5f63d266a66f0c48",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-serial-cache",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-serial qual-floor-serial-cache --mode cycle --variant cache --panel floor --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:34:52.1554784+00:00",
+          "artifact": "build/G291/qual-floor-serial-cache/result.json",
+          "artifactSha256": "bb6512c45e508b6339980f7fe708d5e160469fc1341b794aac4b960a2533c854",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-floor-high --mode cycle --variant reference --panel floor --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:35:01.4312857+00:00",
+          "artifact": "build/G291/qual-floor-high/result.json",
+          "artifactSha256": "2e58dea139065f61ecb54515440d4ae0f6d5733ab261e06a3579a2afa922da36",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-lean",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-lean --mode cycle --variant lean --panel floor --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:35:10.6587838+00:00",
+          "artifact": "build/G291/qual-floor-lean/result.json",
+          "artifactSha256": "edec8a20e0fb54d295c744f19984c082246d143beaf475f68b573922b11aaa34",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-floor-baseline",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-split qual-floor-baseline --mode cycle --variant baseline --panel floor --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:35:20.1388505+00:00",
+          "artifact": "build/G291/qual-floor-baseline/result.json",
+          "artifactSha256": "9db90ba71b18303d7052d383e4b3f2e9a7d6e20c68a3fddc122037434f21b302",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-wide",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-wide --coverage --split --layout wide",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:35:45.8826321+00:00",
+          "artifact": "build/G291/qual-wide/result.json",
+          "artifactSha256": "e884d458d5e62b0260e30fdb8af4c342885ca533235b80311c8e2c1cb58e5cd5",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Isolated G291 binary and dependency hashes recorded in this build receipt. No replacement of the served sample or stock shaders."
+        },
+        {
+          "verificationId": "g291-qual-seam-wide-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-wide qual-seam-wide-9457 --mode cycle --variant cache --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:35:55.6301949+00:00",
+          "artifact": "build/G291/qual-seam-wide-9457/result.json",
+          "artifactSha256": "c25142d5d5ba082d95520953426158c678165da48ac71a61cd90dac02c0aa8dc",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-wide-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-wide qual-seam-wide-2603 --mode cycle --variant cache --panel seam --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:36:04.9875374+00:00",
+          "artifact": "build/G291/qual-seam-wide-2603/result.json",
+          "artifactSha256": "862713f134b439cab47fc8a0161f3567df14da2bb9e0bf261deddb01c6a29173",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-wide-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-wide qual-seam-wide-17389 --mode cycle --variant cache --panel seam --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:36:14.4897082+00:00",
+          "artifact": "build/G291/qual-seam-wide-17389/result.json",
+          "artifactSha256": "1e97799e84edb9eda2ef479215fb5b6aeeaa3e8ca58c1dfb3bc4470f30cb0789",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-wide-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-wide qual-seam-wide-42131 --mode cycle --variant cache --panel seam --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:36:24.0661371+00:00",
+          "artifact": "build/G291/qual-seam-wide-42131/result.json",
+          "artifactSha256": "21a60fc2cabb1958284aa88e476d8763574260b05ac02e3d7ed251ec9e9336fe",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-guard",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-guard --coverage --split --layout guard",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:36:31.0006516+00:00",
+          "artifact": "build/G291/qual-guard/result.json",
+          "artifactSha256": "e528cc4be5006c41aa37d0b181bfd31ce95a1eacd2eaba7bafa0941f7c2e5dc9",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Isolated G291 binary and dependency hashes recorded in this build receipt. No replacement of the served sample or stock shaders."
+        },
+        {
+          "verificationId": "g291-qual-seam-guard-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-guard qual-seam-guard-9457 --mode cycle --variant cache --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:36:41.2910779+00:00",
+          "artifact": "build/G291/qual-seam-guard-9457/result.json",
+          "artifactSha256": "c765fcc256d6811b83fa43132a8489752d5dc9930ad8cfb37a83b6d3385d0fe6",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-guard-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-guard qual-seam-guard-2603 --mode cycle --variant cache --panel seam --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:36:51.2666032+00:00",
+          "artifact": "build/G291/qual-seam-guard-2603/result.json",
+          "artifactSha256": "6bf818bba3f90f4873b4649d4959c5da17a88d2a0a3ccd03b5b50059bdcd7457",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-guard-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-guard qual-seam-guard-17389 --mode cycle --variant cache --panel seam --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:37:00.8774509+00:00",
+          "artifact": "build/G291/qual-seam-guard-17389/result.json",
+          "artifactSha256": "6b7c121bd07495b15d9112439062cafd9531a6ded530a262e8a9ea73466fcd97",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-guard-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-guard qual-seam-guard-42131 --mode cycle --variant cache --panel seam --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:37:10.2829394+00:00",
+          "artifact": "build/G291/qual-seam-guard-42131/result.json",
+          "artifactSha256": "0c4d8984aa4ae17b93f3d03143cf2b1775e8fe046ba21f10575da4bba067184a",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-high-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-seam-high-9457 --mode cycle --variant reference --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:39:52.3190710+00:00",
+          "artifact": "build/G291/qual-seam-high-9457/result.json",
+          "artifactSha256": "e426d689413f05401e920ac0291b525297e24e08e5619994f55482b7e6d36a0d",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-high-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-seam-high-17389 --mode cycle --variant reference --panel seam --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:40:01.8495889+00:00",
+          "artifact": "build/G291/qual-seam-high-17389/result.json",
+          "artifactSha256": "e25a6f9e79dda1642c0452a7797efb780c76326ecd67f24242d2fb2c25558f36",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-high-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-high qual-seam-high-42131 --mode cycle --variant reference --panel seam --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:40:11.4421333+00:00",
+          "artifact": "build/G291/qual-seam-high-42131/result.json",
+          "artifactSha256": "90c6a77f64322b9d86934ded18df3ce2e540ae44e56d0249a40bd86732038c8f",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-grazing",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py qual-grazing --coverage --split --layout grazing",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:40:47.0449165+00:00",
+          "artifact": "build/G291/qual-grazing/result.json",
+          "artifactSha256": "8d015c245365436ce31de227af2b0d1af22d7ff4afe2e505054e41e58552539a",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Isolated G291 binary and dependency hashes recorded in this build receipt. No replacement of the served sample or stock shaders."
+        },
+        {
+          "verificationId": "g291-qual-seam-grazing-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-grazing qual-seam-grazing-9457 --mode cycle --variant cache --panel seam --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:40:56.9046345+00:00",
+          "artifact": "build/G291/qual-seam-grazing-9457/result.json",
+          "artifactSha256": "c1a7c9347ce879b733db421fd8fdda2694c8d9a49d3e5d1740ee10845824f54c",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-grazing-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-grazing qual-seam-grazing-2603 --mode cycle --variant cache --panel seam --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:41:06.3291205+00:00",
+          "artifact": "build/G291/qual-seam-grazing-2603/result.json",
+          "artifactSha256": "7fcf271add70b4a5db043514120c18c9329fe8dff3af914420c737c663a4e1bf",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-grazing-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-grazing qual-seam-grazing-17389 --mode cycle --variant cache --panel seam --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:41:15.6944916+00:00",
+          "artifact": "build/G291/qual-seam-grazing-17389/result.json",
+          "artifactSha256": "253bc012db228e95460dd4e91b3e2c635bb5e3e470261c7fc1a5ccd79170c2c5",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-qual-seam-grazing-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py qual-host qual-grazing qual-seam-grazing-42131 --mode cycle --variant cache --panel seam --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:41:25.0850328+00:00",
+          "artifact": "build/G291/qual-seam-grazing-42131/result.json",
+          "artifactSha256": "d7b6f44b16aa2efe064c7b082a674d785e2d8164ae0d2eaa1c558082b16e672c",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "120-tick isolated DX12 2K capture with zero debug queue messages. Paired replay checks the result manifest and each file. Scientific outcomes, including rejected layouts, are recorded by g291-results."
+        },
+        {
+          "verificationId": "g291-bind-uniform",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-uniform --coverage --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:46:23.9357309+00:00",
+          "artifact": "build/G291/bind-uniform/result.json",
+          "artifactSha256": "ea98be1d4098d92e2a401edd9df6881ca537af0d8f97c832dc99def37476672a",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "All 139 RVXSHD2 DXBC containers agree with the measured split package. Sorted DXBC JSON SHA-256 ed29d51a0ffb9d27f49c3622c0448e476ca1b4b4954eec9cd5a4ef330a3c266e. Runtime metadata separately pinned by launch."
+        },
+        {
+          "verificationId": "g291-bind-serial",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-serial --coverage",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:46:30.7748283+00:00",
+          "artifact": "build/G291/bind-serial/result.json",
+          "artifactSha256": "1385904ab9ed086ad5dffa113f9def9b9f34b97c4601c69585a2d8974530d34e",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "All 139 RVXSHD2 DXBC containers agree with the measured serial package. Sorted DXBC JSON SHA-256 7645bb8612bbeb7ba21b40a7e159d5fde5fb82b31e8cdacd7e21e0758460f5b9. Runtime metadata separately pinned by launch."
+        },
+        {
+          "verificationId": "g291-bind-high",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-high --coverage --split --spp 512",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:46:37.5814487+00:00",
+          "artifact": "build/G291/bind-high/result.json",
+          "artifactSha256": "13c71fe58215d1619690dea73a4a119cb7a039d1df935cd4409f96c9be7832a9",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "All 139 RVXSHD2 DXBC containers agree with the measured high package. Sorted DXBC JSON SHA-256 72c295d07e08cc8e7286a5939ba499132073b3c92273aad1f81f88bb4c4979e3. Runtime metadata separately pinned by launch."
+        },
+        {
+          "verificationId": "g291-bind-wide",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-wide --coverage --split --layout wide",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:46:44.4197971+00:00",
+          "artifact": "build/G291/bind-wide/result.json",
+          "artifactSha256": "2576d43f388dafb4e8820369c104a2cf37e1f6d580499394fb37b5299a0addf6",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "All 139 RVXSHD2 DXBC containers agree with the measured wide package. Sorted DXBC JSON SHA-256 2df3aebb0518604519076ad52169b4816e6b3f36d25dc5a4a745e249cca327d3. Runtime metadata separately pinned by launch."
+        },
+        {
+          "verificationId": "g291-bind-guard",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py bind-guard --coverage --split --layout guard",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:46:51.4249994+00:00",
+          "artifact": "build/G291/bind-guard/result.json",
+          "artifactSha256": "30794255d58b4b5e816aabee02bd37df054868e653a526a715df83b19bbaaf9c",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "All 139 RVXSHD2 DXBC containers agree with the measured guard package. Sorted DXBC JSON SHA-256 f35f848fe6fa7e1c40b50f65eada0582d280999ceedf4aa8c45ef41bb401dadc. Runtime metadata separately pinned by launch."
+        },
+        {
+          "verificationId": "g291-pages",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G291/check_pages.cjs",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:52:51.8522692+00:00",
+          "artifact": "build/G291/g291-pages.log",
+          "artifactSha256": "8220586d62e57773c04ce7b19c545c12b8aac888c019004e91af3acd9a2552a5",
+          "sourceCommit": "c122381b4bfdfb04d7a5e966b40485d23ff3b9c6",
+          "notes": "Offline Chromium visited the standalone viewer on desktop and mobile. 18 panel/layout cases, no script or network errors, all six roadmap entries still switch."
+        },
+        {
+          "verificationId": "g291-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:55:19.4010170Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.7c9ba033dd5341b7815e1a2725e57cac.json",
+          "artifactSha256": "a757f9c545b6f27f6cd6ae63e210eb5c58c48a5fa84b0e19f3ffba71e8e3f635",
+          "sourceCommit": "ba28dbc75098184dcd85878067ce49938b7fb57f",
+          "notes": "G2 validation: RequiredSuite.suite.rtgi-transport, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G291/g291-rt.",
+          "sourceDigest": "0c47be8435aa5a58cf943d2128c7033e075579605365de95c72007641a8511c2",
+          "runId": "7c9ba033dd5341b7815e1a2725e57cac"
+        },
+        {
+          "verificationId": "g291-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T08:55:48.7210667Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.1b878bd53e01426296c0081db3266800.json",
+          "artifactSha256": "da7c7ce7f97263549a066ad14fde63f6537248c864663b9507c0bf6a74208fd2",
+          "sourceCommit": "ba28dbc75098184dcd85878067ce49938b7fb57f",
+          "notes": "G2 validation: RequiredSuite.suite.probe-visibility, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G291/g291-probes.",
+          "sourceDigest": "0c47be8435aa5a58cf943d2128c7033e075579605365de95c72007641a8511c2",
+          "runId": "1b878bd53e01426296c0081db3266800"
+        },
+        {
+          "verificationId": "g291-release",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_build_truth.ps1 -ConfigurePreset win_x64_release -BuildPreset win_x64_release -LaneTestPresets \"win_x64_release_architecture,win_x64_release_unit,win_x64_release_integration,win_x64_release_native\" -BuildDir build\\win_x64_release -Configuration Release -BaseRef master -RequiredNativeBackend DX12",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T09:05:42.0053768Z",
+          "artifact": ".agent-harness/receipts/BuildTruth.b2089155bbb9484e9f0e0fb7db3f1b95.json",
+          "artifactSha256": "3f6e6bf1adcef8a4198418fef77b82a9eedb19c145ec90f4ca7b1f51a4dbf8c1",
+          "sourceCommit": "ba28dbc75098184dcd85878067ce49938b7fb57f",
+          "notes": "G2.9.1 static Bay coverage BuildTruth on Windows Release. Verified 3388 selected tests, exact command, source, report and JUnit identities. Preserved gate artifacts at build/G291/g291-release.",
+          "sourceDigest": "0c47be8435aa5a58cf943d2128c7033e075579605365de95c72007641a8511c2",
+          "runId": "b2089155bbb9484e9f0e0fb7db3f1b95"
         }
       ],
-      "nextStep": "Checkpoint F1.1 through G2.8 local work, update the rendering plan and continue G2.9.1 multireceiver validation. Preserve unrelated files and G28 controls. No remote publication.",
+      "nextStep": "Bind the final Architecture receipt after the local evidence commit, then reproduce the overlap of in-flight TLAS input snapshots before moving the Northline cart in G2.9.2.",
       "blocker": null,
-      "updatedAt": "2026-12-25T08:04:16.924161+00:00"
+      "updatedAt": "2026-12-25T09:05:58.229128+00:00"
     }
   ]
 }
