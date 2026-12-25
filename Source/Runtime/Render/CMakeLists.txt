@@ -315,6 +315,8 @@ add_library(RVX::RenderNature ALIAS RVX_RenderNature)
 add_library(RVX_RenderRayTracing STATIC)
 target_sources(RVX_RenderRayTracing PRIVATE
     Private/RayTracing/DiffuseGI.cpp
+    Private/RayTracing/ResidentProbeCache.cpp
+    Private/RayTracing/ResidentProbePasses.cpp
     Private/Pipelines/RayTracingPipelines.cpp
     Private/RayTracing/HybridRayTracingFramePlan.cpp
     Private/RayTracing/RayTracingScene.cpp

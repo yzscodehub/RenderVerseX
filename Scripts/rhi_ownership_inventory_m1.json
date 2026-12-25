@@ -2,6 +2,177 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbeCache.h",
+      "owner": "ResidentProbeCache",
+      "symbol": "m_workList",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "After the anchor lookup, retain the list only for packed refinement. Release on early completion, fixed tail selection, final submission or invalidation. Recorded graph imports remain alive until retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "compact",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "scatter",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbeCache.h",
+      "owner": "ResidentProbeCache",
+      "symbol": "m_planned",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "Drop cache scratch on final slice submission or invalidation. Earlier and final graph executions retain their own references until retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbeCache.h",
+      "owner": "ResidentProbeCache",
+      "symbol": "m_radiance",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "Keep the field generation across frames and intensity edits. Replacing or invalidating it releases the cache reference independently of pending graph imports.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbeCache.h",
+      "owner": "ResidentProbeCache",
+      "symbol": "m_sites",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "Keep the field generation across frames and intensity edits. Replacing or invalidating it releases the cache reference independently of pending graph imports.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbeCache.h",
+      "owner": "ResidentProbeCache",
+      "symbol": "m_status",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "Map the status only after the exact final slice completes. On cancellation drop the cache reference and leave the pending copy owned by its graph.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbeCache.h",
+      "owner": "ResidentProbeCache",
+      "symbol": "m_tiles",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "Drop cache scratch on final slice submission or invalidation. Earlier and final graph executions retain their own references until retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "computeLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "computePipelineLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "plan",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "reduce",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "resolve",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "table",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "trace",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "traceLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeKernels",
+      "symbol": "tracePipelineLayout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "The caller and cache hold the device kernel snapshot. Each consuming compute or trace pass separately retains its bindings until execution retirement.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeScene",
+      "symbol": "bottomLevels",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "Scene input is captured during recording. ProbeTrace retains the acceleration structure for the submitted trace even if the scene is replaced.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbePasses.h",
+      "owner": "ResidentProbeScene",
+      "symbol": "tlas",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph execution owns each imported buffer or retained pass dependency through its Graphics submission token in RenderContext.",
+      "normalRelease": "Scene input is captured during recording. ProbeTrace retains the acceleration structure for the submitted trace even if the scene is replaced.",
+      "deviceLostRelease": "Discard the device-bound probe owner without reuse or publication. In-flight references follow RenderGraph execution device-lost teardown."
+    },
+    {
       "path": "Source/Runtime/Render/Private/Passes/OpaquePass.cpp",
       "owner": "Entry",
       "symbol": "layout",
