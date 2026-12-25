@@ -58,10 +58,12 @@ def variant_defines(coverage, split, layout, motion, layers=None):
     return define
 
 
-def make_variant(source, includes, coverage=False, split=False, layout="uniform", motion=False, layers=None, sweep=False):
+def make_variant(source, includes, coverage=False, split=False, layout="uniform", motion=False, layers=None, sweep=False, budget=False):
     ray = source / "RayTracing"
     diffuse = ray / "RayTracedDiffuseGI.hlsl"
     define = variant_defines(coverage, split, layout, motion, layers)
+    if budget:
+        define += "#define RVX_BAY_BUDGET 1\n"
     if sweep:
         define += "#define RVX_BAY_SWEEP 1\n"
     ray_source = diffuse.read_text(encoding="utf-8-sig")
@@ -93,14 +95,17 @@ def make_variant(source, includes, coverage=False, split=False, layout="uniform"
             target.write(path.read_bytes())
 
 
-def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, layers=None, sweep=False):
+def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, layers=None, sweep=False, budget=False):
+    if budget and (not motion or sweep or spp != 128):
+        raise ValueError("--budget requires the uninstrumented 128-sample motion variant")
     if sweep and (not motion or spp != 128):
         raise ValueError("--sweep requires the 128-sample --motion variant")
     variant_defines(coverage, split, layout, motion, layers)
     layered = layers is not None
     if os.name != "nt" or Path.cwd().resolve() != ROOT:
         raise RuntimeError("Run from the RenderVerseX repository root on Windows")
-    base = ROOT / "build" / ("G293" if layered else "G292" if motion else "G291" if coverage else "G28")
+    folder = "G295" if budget else "G293" if layered else "G292" if motion else "G291" if coverage else "G28"
+    base = ROOT / "build" / folder
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", tag):
         raise ValueError(f"Expected a new {base.name} directory tag")
     if (coverage or motion or layered) and base.resolve() == base:
@@ -121,7 +126,7 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, 
     source = work / "source"
     shaders = work / "shaders"
     shutil.copytree(SHADERS, source)
-    make_variant(source, includes, coverage=coverage, split=split, layout=layout, motion=motion, layers=layers, sweep=sweep)
+    make_variant(source, includes, coverage=coverage, split=split, layout=layout, motion=motion, layers=layers, sweep=sweep, budget=budget)
     shader_layout = source / "RayTracing/BayLayout.hlsli"
     if spp != 128:
         text = descriptors.replace(shader_layout.read_text("utf8"), "BAY_REFERENCE_SPP = 128;",
@@ -148,7 +153,7 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, 
         raise RuntimeError("Shader inputs changed during the cook")
     if any(digest(Path(path)) != value for path, value in inputs.items()):
         raise RuntimeError("Local shader dependencies changed during the cook")
-    schema = ("RVX.BayLayer" if layered else "RVX.BayMotion" if motion
+    schema = ("RVX.BayBudget" if budget else "RVX.BayLayer" if layered else "RVX.BayMotion" if motion
               else "RVX.BayCoverage" if coverage else "RVX.BayCamera")
     evidence = {
         "schema": schema + ".Cook.v1",
@@ -166,6 +171,8 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, 
         evidence["layout"] = layout
     if layered:
         evidence["layerPolicy"] = layers
+    if budget:
+        evidence["budget"] = True
     if sweep:
         evidence["sweep"] = True
     with (work / "result.json").open("x", encoding="utf8", newline="\n") as output:
@@ -181,10 +188,11 @@ if __name__ == "__main__":
     experiment.add_argument("--coverage", action="store_true", help="Cook the three-panel experiment under build/G291")
     experiment.add_argument("--motion", action="store_true", help="Cook the moving-cart experiment under build/G292")
     experiment.add_argument("--layers", choices=["stop", "single", "opacity"], help="Cook layer transport under build/G293")
+    parser.add_argument("--budget", action="store_true", help="Remove pixel audit stores and independent calibration rays")
     parser.add_argument("--sweep", action="store_true", help="Measure both segment intersections with the cart sweep")
     parser.add_argument("--split", action="store_true", help="Divide the per-pixel reference into eight equal groups")
     parser.add_argument("--layout", choices=["uniform", "wide", "guard", "grazing"], default="uniform")
     parser.add_argument("--spp", type=int, choices=[128, 512], default=128)
     args = parser.parse_args()
     cook(args.tag, args.spp, coverage=args.coverage, split=args.split, layout=args.layout,
-         motion=args.motion, layers=args.layers, sweep=args.sweep)
+         motion=args.motion, layers=args.layers, sweep=args.sweep, budget=args.budget)

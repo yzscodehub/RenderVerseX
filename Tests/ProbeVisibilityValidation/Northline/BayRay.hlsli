@@ -154,7 +154,9 @@ void DiffuseGIRayGen()
 #endif
         GIDiagnostics.Store(212, asuint(RVXExposureProducerScale(GIExposure[0])));
     }
-#if defined(RVX_BAY_CART)
+#if defined(RVX_BAY_BUDGET)
+    // Keep the actual integrator, omit only the four calibration rays.
+#elif defined(RVX_BAY_CART)
     if (index == 0) BayCartWitness(valid);
 #else
     if (index < 2 && (BayJob.z == 0 || BayJob.z == 3) && BayColorPower.w > 0)

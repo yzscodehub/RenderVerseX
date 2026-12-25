@@ -15,6 +15,10 @@ namespace RVX::Bay
 
     inline Vec3 CartCenter(uint32 panel, uint64 tick)
     {
+#if defined(RVX_BAY_BUDGET)
+        const auto warm=WarmupTicks();
+        tick=tick>warm ? tick-warm : 1;
+#endif
 #if defined(RVX_BAY_PARKED)
         // Display control only. The Northline manifest admits tick 120,
         // so hold position B after entry instead of recording a return.
@@ -36,7 +40,12 @@ namespace RVX::Bay
 
     inline bool MoveCart(SampleContext& context, uint64 tick)
     {
-        if (tick < 1 || tick > 120 || !s_root.IsValid() ||
+#if defined(RVX_BAY_BUDGET)
+        const uint32 limit=WarmupTicks()+120u;
+#else
+        const uint32 limit=120;
+#endif
+        if (tick < 1 || tick > limit || !s_root.IsValid() ||
             context.scene.GetEntityRef(s_root.entity) != s_root) return false;
         const auto* current = context.scene.GetRegistry().TryGet<SceneECS::LocalTransform>(s_root.entity);
         if (!current || current->rotation != s_authored.rotation || current->scale != s_authored.scale)
@@ -107,6 +116,7 @@ namespace RVX::Bay
         const Vec3 center=cart->bounds.GetCenter();
         const Vec3 floorCenter(center.x,cart->bounds.GetMin().y,center.z);
         const uint64 tick=uint64(context.effectTime.simulationTick)+1;
+#if !defined(RVX_BAY_BUDGET)
         const Vec3 translation(cart->worldMatrix[3]);
         std::printf("G292Pose %llu %llu %llu %llu %u %llu %.9g %.9g %.9g %.9g %.9g %.9g\n",
             static_cast<unsigned long long>(context.identity.frameSequence),
@@ -114,6 +124,7 @@ namespace RVX::Bay
             static_cast<unsigned long long>(cart->objectRevision),index,
             static_cast<unsigned long long>(records[index].materialId),
             floorCenter.x,floorCenter.y,floorCenter.z,translation.x,translation.y,translation.z);
+#endif
         return glm::length(floorCenter-CartCenter(panel,tick)) < 0.002f;
     }
 #endif

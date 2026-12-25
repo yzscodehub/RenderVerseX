@@ -36,7 +36,9 @@ void FinishBaySamples(uint linearId)
         return;
     }
     Output[pixel] = float4(exposed,1);
+#if !defined(RVX_BAY_BUDGET)
     Diagnostics.Store3(offset+48,asuint(incoming * DiffuseResponse.Load(int3(pixel,0)).rgb));
+#endif
 }
 #endif
 
@@ -112,7 +114,9 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             const uint offset = BAY_PIXELS + linearId*64;
             const float3 albedo = DiffuseResponse.Load(int3(id.xy,0)).rgb;
             float3 bounce = albedo * irradiance.rgb / RVX_DIFFUSE_GI_PI;
+#if !defined(RVX_BAY_BUDGET)
             Diagnostics.Store(offset + 60u, asuint(bounce.x));
+#endif
             if (Diagnostics.Load(72u) != 3u)
                 color += bounce;
         }

@@ -30,7 +30,9 @@ namespace RVX::Bay
     constexpr uint32 RVX_WINDOW_PIXELS = 30720; // 160x192, 320x96 or 240x128
     constexpr uint32 RVX_HEADER = 256;
     constexpr uint32 RVX_MAGIC = 0x47323931;
-#if defined(RVX_BAY_LAYERS)
+#if defined(RVX_BAY_BUDGET)
+    constexpr auto RVX_OUTPUT = "build/G295";
+#elif defined(RVX_BAY_LAYERS)
     constexpr auto RVX_OUTPUT = "build/G293";
 #elif defined(RVX_BAY_CART)
     constexpr auto RVX_OUTPUT = "build/G292";
@@ -113,7 +115,7 @@ namespace RVX::Bay
         RHIQueryPoolRef timestamps;
         RHIBufferRef timing;
         uint32 storageBytes = RVX_PARTIAL_END;
-        bool timed = false;
+        bool traceRecorded = false;
 #if defined(RVX_BAY_COVERAGE)
         bool composed = false;
         bool reductionPending = false;
@@ -128,7 +130,7 @@ namespace RVX::Bay
         bool Submit(const GPUCompletionToken& token)
         {
             if (!receipt || token.count!=1 || token.points[0].domain!=GPUQueueDomain::Graphics ||
-                token.points[0].value==0 || token.points[0]!=receipt->point || !timed)
+                token.points[0].value==0 || token.points[0]!=receipt->point || !traceRecorded)
                 return false;
 #if defined(RVX_BAY_COVERAGE)
             if (!composed || reduced != Split() || reductionPending) return false;
@@ -149,26 +151,35 @@ namespace RVX::Bay
 
         bool Dispatch(RHICommandContext& commands, RHIShaderTable* table, uint32 w, uint32 h)
         {
+#if defined(RVX_BAY_BUDGET)
+            commands.DispatchRays({table,w,h,1});
+            traceRecorded = true;
+#else
             if (!commands.TryWriteTimestamp(timestamps.Get(),0)) return false;
             commands.DispatchRays({table,w,h,1});
-            timed = commands.TryWriteTimestamp(timestamps.Get(),1) &&
-                    commands.TryResolveQueries(timestamps.Get(),0,2,timing.Get(),0);
-            return timed;
+            traceRecorded = commands.TryWriteTimestamp(timestamps.Get(),1) &&
+                            commands.TryResolveQueries(timestamps.Get(),0,2,timing.Get(),0);
+#endif
+            return traceRecorded;
         }
 
 #if defined(RVX_BAY_COVERAGE)
         bool Compute(RHICommandContext& commands, uint32 w, uint32 h, bool reduction)
         {
+            if (commands.GetQueueType()!=RHICommandQueueType::Graphics) return false;
+#if !defined(RVX_BAY_BUDGET)
             const uint32 first = reduction ? 2 : 4;
-            if (commands.GetQueueType()!=RHICommandQueueType::Graphics ||
-                !commands.TryWriteTimestamp(timestamps.Get(),first)) return false;
+            if (!commands.TryWriteTimestamp(timestamps.Get(),first)) return false;
+#endif
             if (reduction)
                 commands.Dispatch(30,16,1); // 240 x 128 threads, remapped to the audit window
             else
                 commands.Dispatch((w+7)/8,(h+7)/8,1);
+#if !defined(RVX_BAY_BUDGET)
             if (!commands.TryWriteTimestamp(timestamps.Get(),first+1) ||
                 !commands.TryResolveQueries(timestamps.Get(),first,2,timing.Get(),first*sizeof(uint64)))
                 return false;
+#endif
             if (reduction) reduced = true;
             else composed = true;
             return true;
@@ -250,6 +261,25 @@ namespace RVX::Bay
         Key previousKey{};
         std::shared_ptr<Generation> previous;
         std::ofstream out;
+#if defined(RVX_BAY_BUDGET)
+        struct Sample
+        {
+            std::array<uint64,12> meta{};
+            std::array<uint32,64> header{};
+            std::array<uint32,6> restoration{};
+        };
+        static_assert(sizeof(Sample)==376);
+        std::array<Sample,180> samples{};
+        uint32 completed=0;
+
+        ~Session()
+        {
+            // The sample's exit path is outside the benchmark window.
+            // A truncated or missing file will be rejected by the launcher.
+            if (out && completed==WarmupTicks()+120u)
+                out.write(reinterpret_cast<const char*>(samples.data()),completed*sizeof(Sample));
+        }
+#endif
 #if defined(RVX_BAY_LAYERS)
         std::ofstream table;
 #endif
@@ -270,6 +300,9 @@ namespace RVX::Bay
 #endif
             fs::path dest=Setting(L"RVX_G28_OUTPUT");
             auto variant=Setting(L"RVX_G28_VARIANT");
+#if defined(RVX_BAY_BUDGET)
+            if (WarmupTicks()>60 || !split || fs::exists(dest/"budget.bin")) return false;
+#endif
 #if defined(RVX_BAY_CART)
             rejectEndpoint = variant == L"reject";
             reuseEndpoint = variant == L"restore" || rejectEndpoint;
@@ -294,7 +327,11 @@ namespace RVX::Bay
             table.open(dest/"layers.bin",std::ios::binary);
             if (!table) return false;
 #endif
+#if defined(RVX_BAY_BUDGET)
+            out.open(dest/"budget.bin",std::ios::binary);
+#else
             out.open(dest/"frames.bin",std::ios::binary);
+#endif
             owner=renderer;
             return bool(out);
         }
@@ -356,12 +393,19 @@ namespace RVX::Bay
             RenderGraph& graph=*ctx.identity.graph;
             frame.receipt=std::make_shared<Receipt>();
             if (!graph.ObserveExecution(frame.receipt)) return false;
+#if defined(RVX_BAY_BUDGET)
+            // Keep all algorithms on the direct estimator during engine
+            // warmup. Start every measured run with an empty resident field.
+            frame.readbackBytes=RVX_HEADER;
+            bool schedule=useCache && ctx.effectTime.simulationTick>=WarmupTicks();
+#else
             bool schedule = useCache;
+#endif
 #if defined(RVX_BAY_CART)
             // Do not dispatch a new partial field on every changing pose.
             // Clear the old field immediately, including on the first change.
             // In-flight frames still own the generation they recorded.
-            if (requireStableGeometry)
+            if (requireStableGeometry && schedule)
             {
                 if (haveObservation && !observed.Matches(requested))
                 {
@@ -487,6 +531,16 @@ namespace RVX::Bay
                 requested.structure,rt.storageResourceId.value,current,
                 active ? active->field->GetResourceInstanceId().value : 0,0,0,requested.cut,requested.objects};
             frame.view=ctx.view.jitteredViewProjectionMatrix;
+#if defined(RVX_BAY_BUDGET)
+            // Plane and shutter identity can be compared without reading
+            // the full per-pixel audit or allocating per-pass timer queries.
+            uint64 digest=14695981039346656037ull;
+            for (uint32 col=0; col<4; ++col)
+                for (uint32 row=0; row<4; ++row)
+                    digest=(digest ^ std::bit_cast<uint32>(frame.view[col][row]))*1099511628211ull;
+            frame.audit[9]=digest;
+            return true;
+#else
             RHIQueryPoolDesc q;
             q.type=RHIQueryType::Timestamp;
             q.queueType=RHICommandQueueType::Graphics;
@@ -499,12 +553,14 @@ namespace RVX::Bay
             frame.timing=device.CreateBuffer(rb);
             return frame.timing && frame.timestamps && frame.timestamps->GetTimestampFrequency()!=0 &&
                    ValidateRHIQueryPoolMetadata(*frame.timestamps,q.type,q.queueType);
+#endif
         }
 
         bool Complete(Frame& f, const void* bytes)
         {
             std::array<uint32,RVX_HEADER/4> words{};
             std::memcpy(words.data(),bytes,sizeof(words));
+#if !defined(RVX_BAY_BUDGET)
             if (words[1] || words[4] || !words[8])
             {
                 // Preserve the raw rejected sample, never confirm the generation.
@@ -513,6 +569,7 @@ namespace RVX::Bay
                 out.write(static_cast<const char*>(bytes),f.readbackBytes);
                 out.flush();
             }
+#endif
             if (words[1] || words[4] || words[52]!=RVX_MAGIC || !words[8] ||
                 !std::equal(f.constants.meta.begin(),f.constants.meta.end(),words.begin()+12) ||
                 !std::equal(f.constants.job.begin(),f.constants.job.end(),words.begin()+16) ||
@@ -526,6 +583,10 @@ namespace RVX::Bay
 #else
             if (f.Warm() && (words[32] || words[40] || !f.generation->Ready())) return false;
 #endif
+#if defined(RVX_BAY_BUDGET)
+            if (completed>=samples.size() || completed!=f.audit[1]) return false;
+            samples[completed++]={f.audit,words,f.restoration};
+#else
             const void* mapped=f.timing->Map();
             if (!mapped) return false;
             uint64 times[RVX_QUERY_COUNT]{};
@@ -571,6 +632,7 @@ namespace RVX::Bay
                 out.write(static_cast<const char*>(bytes)+RVX_HEADER,f.readbackBytes-RVX_HEADER);
 #else
             out.write(static_cast<const char*>(bytes),f.readbackBytes);
+#endif
 #endif
             if (out && f.Updating() && !f.generation->failed)
                 f.generation->confirmed |= 1u << (f.constants.job[0]/RVX_ROW);

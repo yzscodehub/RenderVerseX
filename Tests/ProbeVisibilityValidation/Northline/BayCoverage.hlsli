@@ -237,7 +237,12 @@ void ResolveBayCoverage(uint2 pixel, uint index, inout bool valid)
         {
 #if defined(RVX_BAY_SPLIT)
             const uint count = BAY_REFERENCE_SPP / BAY_SLICES;
-            const float3 part = IntegrateBay(pos,n,BayMeta.w*BAY_REFERENCE_SPP+slice*count,
+            uint sampleTick = BayMeta.w;
+#if defined(RVX_BAY_BUDGET)
+            if (sampleTick >= GIExtentSamplesSeed.w)
+                sampleTick -= GIExtentSamplesSeed.w;
+#endif
+            const float3 part = IntegrateBay(pos,n,sampleTick*BAY_REFERENCE_SPP+slice*count,
                                             count,GIHash(index ^ BayJob.w),BayColorPower.w,128,valid);
             GIDiagnostics.Store4(BAY_SHARDS + (localId*BAY_SLICES+slice)*16,
                                  uint4(asuint(part),valid ? slice+1 : 0));
@@ -263,8 +268,13 @@ void ResolveBayCoverage(uint2 pixel, uint index, inout bool valid)
     }
     const uint addr = BAY_PIXELS + localId*64;
     const uint flags = (slot & 0x3fffffffu) | (inside ? 0x80000000u : 0) | (cached ? 0x40000000u : 0);
+#if defined(RVX_BAY_BUDGET)
+    // Only this receiver tag is consumed by the reduction shader.
+    GIDiagnostics.Store(addr+12,flags);
+#else
     GIDiagnostics.Store4(addr,uint4(asuint(pos),flags));
     GIDiagnostics.Store4(addr+16,asuint(float4(n,depth)));
     GIDiagnostics.Store4(addr+32,asuint(response));
     GIDiagnostics.Store4(addr+48,asuint(float4(incoming * response.rgb,0)));
+#endif
 }
