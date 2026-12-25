@@ -1,5 +1,20 @@
 <!-- harness-handoff: gfx-24 -->
 
+## G2.9.5 and G2.10 · 2026-12-25
+
+- Read [budget](ArchitectureReview/G295.md), [per-frame view](ArchitectureReview/G295.html)
+  and [decision](ArchitectureReview/G210.md). build/G295/accepted.json binds
+  3,840 frames in 32 runs. 19 images across four stock scenarios matched,
+  and six compact controls matched the earlier full audit. 2,880 active
+  frame completion values match GI. No attempt to ship this experiment.
+- The seed-2603 seam settled run has four single-frame outliers but met the
+  per-run FPS and P95 thresholds. Restore shortened the return GPU window
+  in all eight pairs but improved whole-run Present means only in four.
+- Next follow the geometry route N0. Verify the 211 and 212 outcroppings
+  on Rainfall Gorge before choosing any geometry optimization. Do not push,
+  alter unrelated inputs or enable new rendering defaults.
+- Earlier notes are historical.
+
 ## G2.9.4 conservative invalidation · 2026-12-25
 
 - [Study](ArchitectureReview/G294.md) and [site comparisons](ArchitectureReview/G294.html).

@@ -287,3 +287,5 @@ Moved concrete adapter construction/wiring and readiness/pass-chain/receipt aggr
 - 2026-12-25. gfx-24 G2.9.3. Three local Bay material commits e7b9cf6d through b8ee65ba. 24 DX12 runs and 12 controlled segments per frame. No natural thin hit on either sampled receiver, only the separate opacity sensitivity control changed any energy. Retain default renderer. Hardware suites verified at edfaec1f1765, no push.
 
 - 2026-12-25. gfx-24 G2.9.4. Swept segment risk excluded whole blocks on both trajectories. The input-checked exact-pose trial kept the completed A field and recovered at tick 97 vs 106. Final eight pairs were faster for three GPU intervals. Verified G1 fallbacks and one-ULP rejection, no production promotion. Local commits 2274d472 to 79c6928b, no push.
+
+- 2026-12-25. gfx-24 G2.9.5 and G2.10. Local commits c8b0be05 through a3e356f2. All 32 logged benchmark runs passed per-run thresholds, with four individual intervals over 16.67 ms. A shorter GPU window did not consistently improve complete frame throughput. Keep GI opt-in lab only. Native and image controls recorded, no push.

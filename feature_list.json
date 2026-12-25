@@ -2,7 +2,7 @@
   "$schema": "./feature_list.schema.json",
   "schema": "RVX.AgentFeatureList",
   "schemaVersion": 1,
-  "updatedAt": "2026-12-25T13:44:02.036675+00:00",
+  "updatedAt": "2026-12-25T14:14:56.249625+00:00",
   "activeFeature": "gfx-24",
   "features": [
     {
@@ -1197,7 +1197,15 @@
           "build/G292/sweep-*",
           "Tests/ProbeVisibilityValidation/Northline/sweep_analysis.py",
           "Tests/ProbeVisibilityValidation/Northline/test_sweep_analysis.py",
-          "build/G292/proof-*"
+          "build/G292/proof-*",
+          "ArchitectureReview/G295.md",
+          "ArchitectureReview/G295.html",
+          "build/G295/**",
+          "Tests/ProbeVisibilityValidation/Northline/budget_run.py",
+          "Tests/ProbeVisibilityValidation/Northline/budget_frames.py",
+          "Tests/ProbeVisibilityValidation/Northline/test_budget_frames.py",
+          "Tests/ProbeVisibilityValidation/Northline/budget_stock.py",
+          "ArchitectureReview/G210.md"
         ],
         "exclude": [
           "AGENTS.md",
@@ -1431,7 +1439,10 @@
         "Use two G292 trajectories, four seed controls, 120 actual 2K ticks. Count primary and lamp swept AABB intersections per block and site with conservative margins based on the pinned cart mesh. Compare raw fields and receiver RGB against full rebuild on identical poses. Never trust support tags alone. No extrapolation to arbitrary movement or changing materials.",
         "Only if proven: restore a previously completed immutable field on an exact A-B-A return. Require actual static object, material, TLAS, pose and camera equality in the pinned fixture, preserve fallback on every changing tick, and refuse mismatched snapshots with a negative control. Retain any failed evidence and enforce independent review.",
         "The selective experiment remains a measurement if no entire old node avoids the conservative sweep. Evaluate the separate A/B/A endpoint policy only on unchanged, pinned, rigid inputs. Require both trajectories, full matched field and pixel comparisons, immediate invalidation, precision-sensitive forced mismatch, fresh token checks and no stale transfer. Report CPU storage and return latency independently of dispatch timing.",
-        "Use a common final match decision for the real and one-ULP negative arms. Time the stored input capture and both match attempts, and compare all restored lighting with the independently rebuilt field at equal jitter and every fallback with the same tick. No overall frame speed claim."
+        "Use a common final match decision for the real and one-ULP negative arms. Time the stored input capture and both match attempts, and compare all restored lighting with the independently rebuilt field at equal jitter and every fallback with the same tick. No overall frame speed claim.",
+        "Whole-frame timing uses matched 2K DX12 Realtime High Direct inputs, 60 warmup plus 120 measured ticks. Keep moving cart and light identical in off / direct reference / settled / restore arms. Validate actual execution, no fallback, no extra diagnostic I/O in the timed interval, and preserve receipt headers used for cache safety. Use renderer warmup and a new field at the start of the measured interval.",
+        "Check exact image and optical/counter controls before timing. Recheck earlier disabled four-scene stock matches. Report per-run throughput, nearest-rank P95, 16.67 ms violations, CPU accepted time, GPU terminal path, allocations and sampled process memory separately. No automatic promotion, no unsupported claim of overall speed, pixel quality or hardware portability.",
+        "Verify the last physical Graphics signal in every active frame against its independent frame-series completion value. Revalidate each matched image receipt and archived benchmark control before aggregation. Compare P95 and FPS per run and retain all outliers regardless of whether the budget passes."
       ],
       "verification": [
         {
@@ -28111,6 +28122,496 @@
           "required": true,
           "layer": "focused",
           "expectedReceipt": null
+        },
+        {
+          "id": "g295-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_build.py budget-host",
+          "expectedArtifact": "build/G295/budget-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-cook-floor",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py budget-floor --motion --budget --split --layout uniform",
+          "expectedArtifact": "build/G295/budget-floor/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-control-floor-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor control-floor-reference --panel floor --variant reference --seed 2603 --capture",
+          "expectedArtifact": "build/G295/control-floor-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-control-floor-settled",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor control-floor-settled --panel floor --variant settled --seed 2603 --capture",
+          "expectedArtifact": "build/G295/control-floor-settled/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-control-floor-restore",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor control-floor-restore --panel floor --variant restore --seed 2603 --capture",
+          "expectedArtifact": "build/G295/control-floor-restore/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-cook-seam",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py budget-seam --motion --budget --split --layout wide",
+          "expectedArtifact": "build/G295/budget-seam/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-control-seam-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam control-seam-reference --panel seam --variant reference --seed 2603 --capture",
+          "expectedArtifact": "build/G295/control-seam-reference/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-control-seam-settled",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam control-seam-settled --panel seam --variant settled --seed 2603 --capture",
+          "expectedArtifact": "build/G295/control-seam-settled/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-control-seam-restore",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam control-seam-restore --panel seam --variant restore --seed 2603 --capture",
+          "expectedArtifact": "build/G295/control-seam-restore/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-stock",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_stock.py control",
+          "expectedArtifact": "build/G295/control/stock.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-series-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_budget_frames.py",
+          "expectedArtifact": "build/G295/g295-series-tests.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-arch",
+          "layer": "architecture",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "required": true,
+          "expectedArtifact": ".agent-harness/receipts/Architecture.{runId}.json",
+          "expectedReceipt": {
+            "kind": "Architecture",
+            "baseRef": "master",
+            "preset": "win_x64_release",
+            "testPreset": "win_x64_release_architecture",
+            "buildDir": "build/win_x64_release",
+            "configuration": "Release",
+            "buildTarget": "RVXValidationArchitecture",
+            "requiredLabel": "lane.architecture",
+            "allowConfigure": false
+          }
+        },
+        {
+          "id": "g295-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_rtgi_transport",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteRtgiTransport"
+            ],
+            "requiredLabel": "suite.rtgi-transport",
+            "expectedTestCount": 1,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g295-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_probe_visibility",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteProbeVisibility"
+            ],
+            "requiredLabel": "suite.probe-visibility",
+            "expectedTestCount": 1,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g295-pilot-floor-restore",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor pilot-floor-restore --panel floor --variant restore --seed 2603",
+          "expectedArtifact": "build/G295/pilot-floor-restore/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-pilot-floor-off",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor pilot-floor-off --panel floor --variant off --seed 2603",
+          "expectedArtifact": "build/G295/pilot-floor-off/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-off-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-off-9457 --panel floor --variant off --seed 9457",
+          "expectedArtifact": "build/G295/bench-floor-off-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-reference-9457 --panel floor --variant reference --seed 9457",
+          "expectedArtifact": "build/G295/bench-floor-reference-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-settled-9457 --panel floor --variant settled --seed 9457",
+          "expectedArtifact": "build/G295/bench-floor-settled-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-restore-9457 --panel floor --variant restore --seed 9457",
+          "expectedArtifact": "build/G295/bench-floor-restore-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-off-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-off-9457 --panel seam --variant off --seed 9457",
+          "expectedArtifact": "build/G295/bench-seam-off-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-reference-9457 --panel seam --variant reference --seed 9457",
+          "expectedArtifact": "build/G295/bench-seam-reference-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-settled-9457 --panel seam --variant settled --seed 9457",
+          "expectedArtifact": "build/G295/bench-seam-settled-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-restore-9457 --panel seam --variant restore --seed 9457",
+          "expectedArtifact": "build/G295/bench-seam-restore-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-reference-2603 --panel seam --variant reference --seed 2603",
+          "expectedArtifact": "build/G295/bench-seam-reference-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-restore-2603 --panel seam --variant restore --seed 2603",
+          "expectedArtifact": "build/G295/bench-seam-restore-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-off-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-off-2603 --panel seam --variant off --seed 2603",
+          "expectedArtifact": "build/G295/bench-seam-off-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-settled-2603 --panel seam --variant settled --seed 2603",
+          "expectedArtifact": "build/G295/bench-seam-settled-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-reference-2603 --panel floor --variant reference --seed 2603",
+          "expectedArtifact": "build/G295/bench-floor-reference-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-restore-2603 --panel floor --variant restore --seed 2603",
+          "expectedArtifact": "build/G295/bench-floor-restore-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-off-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-off-2603 --panel floor --variant off --seed 2603",
+          "expectedArtifact": "build/G295/bench-floor-off-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-settled-2603 --panel floor --variant settled --seed 2603",
+          "expectedArtifact": "build/G295/bench-floor-settled-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-settled-17389 --panel floor --variant settled --seed 17389",
+          "expectedArtifact": "build/G295/bench-floor-settled-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-off-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-off-17389 --panel floor --variant off --seed 17389",
+          "expectedArtifact": "build/G295/bench-floor-off-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-restore-17389 --panel floor --variant restore --seed 17389",
+          "expectedArtifact": "build/G295/bench-floor-restore-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-reference-17389 --panel floor --variant reference --seed 17389",
+          "expectedArtifact": "build/G295/bench-floor-reference-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-settled-17389 --panel seam --variant settled --seed 17389",
+          "expectedArtifact": "build/G295/bench-seam-settled-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-off-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-off-17389 --panel seam --variant off --seed 17389",
+          "expectedArtifact": "build/G295/bench-seam-off-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-restore-17389 --panel seam --variant restore --seed 17389",
+          "expectedArtifact": "build/G295/bench-seam-restore-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-reference-17389 --panel seam --variant reference --seed 17389",
+          "expectedArtifact": "build/G295/bench-seam-reference-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-restore-42131 --panel seam --variant restore --seed 42131",
+          "expectedArtifact": "build/G295/bench-seam-restore-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-settled-42131 --panel seam --variant settled --seed 42131",
+          "expectedArtifact": "build/G295/bench-seam-settled-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-reference-42131 --panel seam --variant reference --seed 42131",
+          "expectedArtifact": "build/G295/bench-seam-reference-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-seam-off-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-off-42131 --panel seam --variant off --seed 42131",
+          "expectedArtifact": "build/G295/bench-seam-off-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-restore-42131 --panel floor --variant restore --seed 42131",
+          "expectedArtifact": "build/G295/bench-floor-restore-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-settled-42131 --panel floor --variant settled --seed 42131",
+          "expectedArtifact": "build/G295/bench-floor-settled-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-reference-42131 --panel floor --variant reference --seed 42131",
+          "expectedArtifact": "build/G295/bench-floor-reference-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bench-floor-off-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-off-42131 --panel floor --variant off --seed 42131",
+          "expectedArtifact": "build/G295/bench-floor-off-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-controls",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_compare.py --controls",
+          "expectedArtifact": "build/G295/matched.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-paired",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_compare.py --measure",
+          "expectedArtifact": "build/G295/real.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-matrix",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_suite.py bench",
+          "expectedArtifact": "build/G295/g295-matrix.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-bind-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_budget_binding.py",
+          "expectedArtifact": "build/G295/g295-bind-tests.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-final-controls",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_compare.py --controls --output validated",
+          "expectedArtifact": "build/G295/validated.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-final-pair",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_compare.py --measure --controls-file validated --output accepted",
+          "expectedArtifact": "build/G295/accepted.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-matrix-final",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_suite.py trial",
+          "expectedArtifact": "build/G295/g295-matrix-final.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g295-ui",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G295/check_pages.cjs",
+          "expectedArtifact": "build/G295/g295-ui.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
         }
       ],
       "coordination": [
@@ -31979,6 +32480,46 @@
             "build/G292/proof-*"
           ],
           "verificationResponsibility": "Same final return predicate for positive and one-ULP negative inputs. Add host timings for the proof, and preserve the complete exploratory results."
+        },
+        {
+          "owner": "primary-coordinator",
+          "scope": [
+            "ArchitectureReview/G295.md",
+            "ArchitectureReview/G295.html",
+            "build/G295/**",
+            "Tests/ProbeVisibilityValidation/Northline/**",
+            "Docs/build-truth.md"
+          ],
+          "verificationResponsibility": "G2.9.5 whole-frame qualification. Isolated Direct 2K benchmark and matched validation captures. Preserve completion/retirement, reduce readback and logging, use official sample measurement windows. G2.10 is an evidence decision and not an automatic default promotion. Main serializes all builds and native runs."
+        },
+        {
+          "owner": "budget-driver",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/budget_run.py"
+          ],
+          "verificationResponsibility": "Launch the G295 host offline with pinned inputs, explicit modes and audit outputs. No product execution by worker."
+        },
+        {
+          "owner": "budget-series",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/budget_frames.py",
+            "Tests/ProbeVisibilityValidation/Northline/test_budget_frames.py"
+          ],
+          "verificationResponsibility": "Verify exact sample frame series and summarize intervals, critical path, CPU, and measured memory. CPU-only tests, no product or ledger writes."
+        },
+        {
+          "owner": "stock-control",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/budget_stock.py"
+          ],
+          "verificationResponsibility": "Replay four previously archived disabled stock controls and validate actual camera/ticks and native receipts. Main runs GPU."
+        },
+        {
+          "owner": "primary-coordinator",
+          "scope": [
+            "ArchitectureReview/G210.md"
+          ],
+          "verificationResponsibility": "Document the explicit G2.10 integration decision, measured gaps and boundaries. No stock opt-in or renderer promotion without complete evidence."
         }
       ],
       "status": "active",
@@ -68733,11 +69274,641 @@
           "notes": "G2 validation: RequiredSuite.suite.probe-visibility, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G294/g294-probes.",
           "sourceDigest": "cb9ab0fcd9454b048fb8c00e8f5424d3ac6332b7944cb12424df1344b9b1bb90",
           "runId": "1cfbd60eddb64473aa67ca8b03ad3dd9"
+        },
+        {
+          "verificationId": "g294-arch",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:45:18.7502625Z",
+          "artifact": ".agent-harness/receipts/Architecture.bfdbbccb3be24ee29cebacfd7f7348e8.json",
+          "artifactSha256": "843cb86b6aa545430af717ce68f76dad20a16896205a02513a2974bcbd1b5740",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G2 validation: Architecture, 65 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G294/g294-arch.",
+          "sourceDigest": "cb9ab0fcd9454b048fb8c00e8f5424d3ac6332b7944cb12424df1344b9b1bb90",
+          "runId": "bfdbbccb3be24ee29cebacfd7f7348e8"
+        },
+        {
+          "verificationId": "g295-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_build.py budget-host",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:50:19.8964602+00:00",
+          "artifact": "build/G295/budget-host/result.json",
+          "artifactSha256": "58b273d3b7da3fb01f44e4c6799a07c4270f472062b13e843ea5e4e7aff46b9a",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-cook-floor",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py budget-floor --motion --budget --split --layout uniform",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:51:19.7530100+00:00",
+          "artifact": "build/G295/budget-floor/result.json",
+          "artifactSha256": "a9a32354bc8995b2696fd6b98735fcf16097aed79d45815717b2a8fab9a03b3b",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-control-floor-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor control-floor-reference --panel floor --variant reference --seed 2603 --capture",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:51:36.5336595+00:00",
+          "artifact": "build/G295/control-floor-reference/result.json",
+          "artifactSha256": "50ae3cba835d4f9862c9be0d5f6f91ba43a6796d534dff1d7bb7e312c373ef89",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-control-floor-settled",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor control-floor-settled --panel floor --variant settled --seed 2603 --capture",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:51:46.4000395+00:00",
+          "artifact": "build/G295/control-floor-settled/result.json",
+          "artifactSha256": "a938c64336475c3939089d192eba5da23fca779a0e5c61b801c419b3b787388e",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-control-floor-restore",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor control-floor-restore --panel floor --variant restore --seed 2603 --capture",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:51:55.8650199+00:00",
+          "artifact": "build/G295/control-floor-restore/result.json",
+          "artifactSha256": "38b9e175074de9a92ce4f250635c8132eb55436fbef5dfc2e2db7a4b6356f6c0",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-cook-seam",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py budget-seam --motion --budget --split --layout wide",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:51:26.7556180+00:00",
+          "artifact": "build/G295/budget-seam/result.json",
+          "artifactSha256": "3fdde604e0e2616574722241e8e8b977e657246ec58c909f41791ba137928d41",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-control-seam-reference",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam control-seam-reference --panel seam --variant reference --seed 2603 --capture",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:52:05.3858700+00:00",
+          "artifact": "build/G295/control-seam-reference/result.json",
+          "artifactSha256": "78d8ca15e0417ce5c239691371c4c4b10f8c59b68d94a82259e94df84fd92f8d",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-control-seam-settled",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam control-seam-settled --panel seam --variant settled --seed 2603 --capture",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:52:14.6798709+00:00",
+          "artifact": "build/G295/control-seam-settled/result.json",
+          "artifactSha256": "35b72eb0feada87a9f1ae0b934e293ddc1068cc82f4ce0538e1e19bafe6d706c",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-control-seam-restore",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam control-seam-restore --panel seam --variant restore --seed 2603 --capture",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:52:24.2746340+00:00",
+          "artifact": "build/G295/control-seam-restore/result.json",
+          "artifactSha256": "961b9443ae4ec4f0ddf3bcae2ead7d479f20c28b44c68cb21af215ed3559f021",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-pilot-floor-restore",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor pilot-floor-restore --panel floor --variant restore --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:53:11.6282511+00:00",
+          "artifact": "build/G295/pilot-floor-restore/result.json",
+          "artifactSha256": "4f1993ee70efe4a028f1eeb962e57205cc5d33cd1a7730a9d5921f85a80c27de",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-pilot-floor-off",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor pilot-floor-off --panel floor --variant off --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:53:18.6456410+00:00",
+          "artifact": "build/G295/pilot-floor-off/result.json",
+          "artifactSha256": "0f94c8b1f189f726b524007914a39c059f0bb7245dad678242da96f09a33b0f5",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "G295 isolated timing build and optical preflight. Validation controls paired with original audit images separately. Initial two pilot benchmarks are excluded from final intervals."
+        },
+        {
+          "verificationId": "g295-stock",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_stock.py control",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:55:15.9853917+00:00",
+          "artifact": "build/G295/control/stock.json",
+          "artifactSha256": "67153d6ffa818cdf2ddcd0de74b7233703105234136a1d845184cd7841c14105",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Four original stock scene and capture windows. 19 exact 2K matches across the two pinned stock executables with native validation."
+        },
+        {
+          "verificationId": "g295-series-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_budget_frames.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:00:42.7387937+00:00",
+          "artifact": "build/G295/g295-series-tests.log.stderr",
+          "artifactSha256": "2651ed41efc027d20b6f577492c85049f2a57b1e79b846a072cbd3f0f3cad715",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Official frame series and matched optical-input controls verified. Original aggregate stored under build/G295 with script hashes.",
+          "sourceDigest": "3d168547be742f7c484b1567e53597b30822b394bf1c1f3db5450a496f61f86f"
+        },
+        {
+          "verificationId": "g295-bench-floor-off-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-off-9457 --panel floor --variant off --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:55:47.8392349+00:00",
+          "artifact": "build/G295/bench-floor-off-9457/result.json",
+          "artifactSha256": "29c646c32f9491b91f55bbe27159c7ae1c568d48984a28ea56118e61cfac4b87",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-reference-9457 --panel floor --variant reference --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:55:55.6161828+00:00",
+          "artifact": "build/G295/bench-floor-reference-9457/result.json",
+          "artifactSha256": "4c9962ca15dc5531ca8b6c908def2cb5208d32301e046c450689b82900a6218c",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-settled-9457 --panel floor --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:56:03.4729543+00:00",
+          "artifact": "build/G295/bench-floor-settled-9457/result.json",
+          "artifactSha256": "836f9ff0c5a91bda8f4210177a3157b65ab51f92997837f5415a4c00284e9ec4",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-restore-9457 --panel floor --variant restore --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:56:11.3283775+00:00",
+          "artifact": "build/G295/bench-floor-restore-9457/result.json",
+          "artifactSha256": "e8e91d05246fa05bc0a9ffe79741675b4d49861f1e5c8ef2311b7345098b1343",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-off-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-off-9457 --panel seam --variant off --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:56:18.3635409+00:00",
+          "artifact": "build/G295/bench-seam-off-9457/result.json",
+          "artifactSha256": "627cfeda9abba372a1790cb37790f0641ff70d888e79dc7eb1018516ed903bdc",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-reference-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-reference-9457 --panel seam --variant reference --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:56:26.3013210+00:00",
+          "artifact": "build/G295/bench-seam-reference-9457/result.json",
+          "artifactSha256": "3897996c07f399a259b7041ad8127da6eef4c0358e9b4e14f81cbc6ca5d9cc16",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-settled-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-settled-9457 --panel seam --variant settled --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:56:34.2506763+00:00",
+          "artifact": "build/G295/bench-seam-settled-9457/result.json",
+          "artifactSha256": "2a4df90302ca6aea2c66d810a5f0cc8898a40ddf1ff5d6f4cc08751aea42649a",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-restore-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-restore-9457 --panel seam --variant restore --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:56:42.0312365+00:00",
+          "artifact": "build/G295/bench-seam-restore-9457/result.json",
+          "artifactSha256": "ed706f4808677b8468ca13852ceaa9d844e999a25382e7697f3467ac38a9f361",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-reference-2603 --panel seam --variant reference --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:56:56.4136862+00:00",
+          "artifact": "build/G295/bench-seam-reference-2603/result.json",
+          "artifactSha256": "ab7e8001d98d21695fb4a884f2a2eb2f2721e5c8e80cfeda04a3c6476d9817d2",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-restore-2603 --panel seam --variant restore --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:57:04.0320379+00:00",
+          "artifact": "build/G295/bench-seam-restore-2603/result.json",
+          "artifactSha256": "76e75b40c2d4c3e81b5b322a8b79169ddeeee09bb7e0dbb3b0f9d6e7a6143c7f",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-off-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-off-2603 --panel seam --variant off --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:57:10.9829809+00:00",
+          "artifact": "build/G295/bench-seam-off-2603/result.json",
+          "artifactSha256": "194a634e9e6dc9899d844e994f122012e9d3d60325477de31b0bf7df51b9c5e5",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-settled-2603 --panel seam --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:57:19.0013656+00:00",
+          "artifact": "build/G295/bench-seam-settled-2603/result.json",
+          "artifactSha256": "a63f13e0ba29ee2e65bbb92857897def73451a5dba59cc4d73286edec57861d1",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-reference-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-reference-2603 --panel floor --variant reference --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:57:26.6608895+00:00",
+          "artifact": "build/G295/bench-floor-reference-2603/result.json",
+          "artifactSha256": "dddaa6b3254cb18562bfd220270909b1151f5dcac54b8dbb1c950c7f8b9995af",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-restore-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-restore-2603 --panel floor --variant restore --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:57:34.3369301+00:00",
+          "artifact": "build/G295/bench-floor-restore-2603/result.json",
+          "artifactSha256": "3e328f50d55807099d4872fd5b860c47ec42835a67e907ea6dec033aabda42f5",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-off-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-off-2603 --panel floor --variant off --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:57:41.2808206+00:00",
+          "artifact": "build/G295/bench-floor-off-2603/result.json",
+          "artifactSha256": "4bee4436561624eacb62d0329c954948d3917f11cb3a23fdd08878ded2ad3ca9",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-settled-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-settled-2603 --panel floor --variant settled --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:57:48.9770619+00:00",
+          "artifact": "build/G295/bench-floor-settled-2603/result.json",
+          "artifactSha256": "584cd5c8b03a4a9bec25281d885601b27eee5925d94a66f5ca14c0e37354ef64",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-settled-17389 --panel floor --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:58:02.8137122+00:00",
+          "artifact": "build/G295/bench-floor-settled-17389/result.json",
+          "artifactSha256": "8deb4719f17d69eeb4cfb99ea0b3fa01fe499ee5d0ea5e4e85233ac914386249",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-off-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-off-17389 --panel floor --variant off --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:58:09.8098371+00:00",
+          "artifact": "build/G295/bench-floor-off-17389/result.json",
+          "artifactSha256": "bc5f2c20bbb52b72fbfbbd2cadaedda2fd6f223ee78ea95300b4a89a05b790b5",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-restore-17389 --panel floor --variant restore --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:58:17.4256931+00:00",
+          "artifact": "build/G295/bench-floor-restore-17389/result.json",
+          "artifactSha256": "9d51e49008971ddabb55b5e50f84b05b4ea0420ba80c8260801630f6a40868b6",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-reference-17389 --panel floor --variant reference --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:58:25.3470292+00:00",
+          "artifact": "build/G295/bench-floor-reference-17389/result.json",
+          "artifactSha256": "6ab60f2fe09b2f2e484c2d67ff1549003c09c46f982d8c62f661df78f7c9590a",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-settled-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-settled-17389 --panel seam --variant settled --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:58:33.0415377+00:00",
+          "artifact": "build/G295/bench-seam-settled-17389/result.json",
+          "artifactSha256": "5b03d862938ca4058c1691843fe138de88569962e2e52bff9c9b4b77d73e0226",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-off-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-off-17389 --panel seam --variant off --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:58:39.8834378+00:00",
+          "artifact": "build/G295/bench-seam-off-17389/result.json",
+          "artifactSha256": "5101d0aabaea52ae6904a25da6cceeedd583387590abb173440ffcc2455d806f",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-restore-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-restore-17389 --panel seam --variant restore --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:58:47.6896732+00:00",
+          "artifact": "build/G295/bench-seam-restore-17389/result.json",
+          "artifactSha256": "5dd4a5f37e9b4094f07fb4338d695932c5a13e9381ab9665f878dab155ba3cbc",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-reference-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-reference-17389 --panel seam --variant reference --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:58:55.5563548+00:00",
+          "artifact": "build/G295/bench-seam-reference-17389/result.json",
+          "artifactSha256": "8be9928dcd1b38d66a4ae45e1b63b65595c78ad41f4397981267c80d4da18a3d",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-restore-42131 --panel seam --variant restore --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:59:10.0711563+00:00",
+          "artifact": "build/G295/bench-seam-restore-42131/result.json",
+          "artifactSha256": "0f228e845ebcf73abc229568edb96c354a54b73da8723a87cb4eace6f5be504a",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-settled-42131 --panel seam --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:59:17.8203720+00:00",
+          "artifact": "build/G295/bench-seam-settled-42131/result.json",
+          "artifactSha256": "b24f9b1967501f37197d9ad31feaae0bd81bc8906372f08dad066b4b479ff18f",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-reference-42131 --panel seam --variant reference --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:59:25.5907936+00:00",
+          "artifact": "build/G295/bench-seam-reference-42131/result.json",
+          "artifactSha256": "d7a599747d0bca419e4732721acf0c5e3fa5984f782860a88d5015ffb60fd0da",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-seam-off-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-seam bench-seam-off-42131 --panel seam --variant off --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:59:32.4695001+00:00",
+          "artifact": "build/G295/bench-seam-off-42131/result.json",
+          "artifactSha256": "07233cfc65499a8420ff0ef935f9f4f847852dbb401eed50b9ddaede2bcda4b2",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-restore-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-restore-42131 --panel floor --variant restore --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:59:40.2841086+00:00",
+          "artifact": "build/G295/bench-floor-restore-42131/result.json",
+          "artifactSha256": "1d9c3e1012f98094edb1433ff47008e0e7bd627edfe4d01d4b4fc984ef54391d",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-settled-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-settled-42131 --panel floor --variant settled --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:59:47.8253847+00:00",
+          "artifact": "build/G295/bench-floor-settled-42131/result.json",
+          "artifactSha256": "e1e21695ad212c52af155ef65d1f6aff3aa4e5e569de5f911a4720052bdedf9a",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-reference-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-reference-42131 --panel floor --variant reference --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:59:55.4350692+00:00",
+          "artifact": "build/G295/bench-floor-reference-42131/result.json",
+          "artifactSha256": "5c9a29f783cf28bc26bdc44466c0a5a4a83b8873e8b56a20b7c54bd5455857b7",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-bench-floor-off-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_run.py budget-host budget-floor bench-floor-off-42131 --panel floor --variant off --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:00:02.4533606+00:00",
+          "artifact": "build/G295/bench-floor-off-42131/result.json",
+          "artifactSha256": "cc22358d16e6a894c22fbd70db9e0ffd9b31b4a30a813269d0f80359b5e2b12f",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "DX12 Direct 2K Realtime. 60 warmup + 120 measured ticks with the selected mode and seed. No screenshot or validation layer while measuring. Official Present, CPU and terminal GPU values recorded."
+        },
+        {
+          "verificationId": "g295-controls",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_compare.py --controls",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:00:45.9797119+00:00",
+          "artifact": "build/G295/matched.json",
+          "artifactSha256": "401bc886674c9f7378607b531b322fabdd07cc7821cc5b892e999c1bdd2d840a",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Official frame series and matched optical-input controls verified. Original aggregate stored under build/G295 with script hashes.",
+          "sourceDigest": "3d168547be742f7c484b1567e53597b30822b394bf1c1f3db5450a496f61f86f"
+        },
+        {
+          "verificationId": "g295-paired",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_compare.py --measure",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:00:48.9815027+00:00",
+          "artifact": "build/G295/real.json",
+          "artifactSha256": "8f3f705310133a83325e1f91c2511c9e47d17fceb67dba133417a5848b25f3ba",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Official frame series and matched optical-input controls verified. Original aggregate stored under build/G295 with script hashes.",
+          "sourceDigest": "3d168547be742f7c484b1567e53597b30822b394bf1c1f3db5450a496f61f86f"
+        },
+        {
+          "verificationId": "g295-matrix",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_suite.py bench",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:00:42.8490142+00:00",
+          "artifact": "build/G295/g295-matrix.log",
+          "artifactSha256": "cb9c9f5f77f17b4f4b4c6cda9045fe95dbb388ff1c9444b1fb4207d602724c2e",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Official frame series and matched optical-input controls verified. Original aggregate stored under build/G295 with script hashes.",
+          "sourceDigest": "3d168547be742f7c484b1567e53597b30822b394bf1c1f3db5450a496f61f86f"
+        },
+        {
+          "verificationId": "g295-bind-tests",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_budget_binding.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:03:48.5321018+00:00",
+          "artifact": "build/G295/g295-bind-tests.log.stderr",
+          "artifactSha256": "383a12fba9b5b327054a24ce7e5739569c4f0b6621facd981f2d6a4271063b3c",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Final replay. Revalidated six exact image controls and all 2880 active per-frame graphics completion identities. 32 benchmark runs met the 60 FPS + 16.67 ms P95 thresholds. Four Present intervals still exceeded 16.67 ms.",
+          "sourceDigest": "4166664453e624575e48e940859751bc124ad25d205a49ee61920a1ebd457d28"
+        },
+        {
+          "verificationId": "g295-matrix-final",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_suite.py trial",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:03:48.6076034+00:00",
+          "artifact": "build/G295/g295-matrix-final.log",
+          "artifactSha256": "faceeea80132c220c91485fc6cde2520d88b71f130dbde8c06fb3e500de765c0",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Final replay. Revalidated six exact image controls and all 2880 active per-frame graphics completion identities. 32 benchmark runs met the 60 FPS + 16.67 ms P95 thresholds. Four Present intervals still exceeded 16.67 ms.",
+          "sourceDigest": "4166664453e624575e48e940859751bc124ad25d205a49ee61920a1ebd457d28"
+        },
+        {
+          "verificationId": "g295-final-controls",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_compare.py --controls --output validated",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:03:50.0047820+00:00",
+          "artifact": "build/G295/validated.json",
+          "artifactSha256": "2dbcdeb2ecc7652ea436c30dcbc502997076c9a4efd85eb70f9f9a8ab81c5bff",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Final replay. Revalidated six exact image controls and all 2880 active per-frame graphics completion identities. 32 benchmark runs met the 60 FPS + 16.67 ms P95 thresholds. Four Present intervals still exceeded 16.67 ms.",
+          "sourceDigest": "4166664453e624575e48e940859751bc124ad25d205a49ee61920a1ebd457d28"
+        },
+        {
+          "verificationId": "g295-final-pair",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/budget_compare.py --measure --controls-file validated --output accepted",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:03:53.5967409+00:00",
+          "artifact": "build/G295/accepted.json",
+          "artifactSha256": "ec9ace5acdfe764e7b0eba37f3a99ae7a0e2cf0a02fbdce3abf71d664a408a4f",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Final replay. Revalidated six exact image controls and all 2880 active per-frame graphics completion identities. 32 benchmark runs met the 60 FPS + 16.67 ms P95 thresholds. Four Present intervals still exceeded 16.67 ms.",
+          "sourceDigest": "4166664453e624575e48e940859751bc124ad25d205a49ee61920a1ebd457d28"
+        },
+        {
+          "verificationId": "g295-ui",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G295/check_pages.cjs",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:07:40.6105024+00:00",
+          "artifact": "build/G295/g295-ui.log",
+          "artifactSha256": "a45f69d46176b4ebc7d0586a30fca04e78b0981cd5adbe747f41940fce6d1553",
+          "sourceCommit": "d859070f6533714a27535690fabbf24fe43025ea",
+          "notes": "Verified 1296 sampled frame and timer views in offline Chromium, across two panels, all four seeds and three widths, plus the jump to the worst frame."
+        },
+        {
+          "verificationId": "g295-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:12:03.8556041Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.b227f7f6bf174db8ac0b0d18ab4432d9.json",
+          "artifactSha256": "a6d76ed9947386e19d75b361c3667bc278ad12b780ee458eb770ea96dc30b16f",
+          "sourceCommit": "a3e356f20f5e962ec821d60a409add31b644464b",
+          "notes": "G2 validation: RequiredSuite.suite.rtgi-transport, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G295/g295-rt.",
+          "sourceDigest": "7803796ae8017e89e3b4a60b4c0bf39928a0eef9554f81703b343accccd17680",
+          "runId": "b227f7f6bf174db8ac0b0d18ab4432d9"
+        },
+        {
+          "verificationId": "g295-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T14:12:36.1148486Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.c1fb47e834ff412080112b2841f7998a.json",
+          "artifactSha256": "f5c3c8dad668d610fb3f95ae525fd126366edde9613aaa5913914e08bbed2b3b",
+          "sourceCommit": "a3e356f20f5e962ec821d60a409add31b644464b",
+          "notes": "G2 validation: RequiredSuite.suite.probe-visibility, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G295/g295-probes.",
+          "sourceDigest": "7803796ae8017e89e3b4a60b4c0bf39928a0eef9554f81703b343accccd17680",
+          "runId": "c1fb47e834ff412080112b2841f7998a"
         }
       ],
-      "nextStep": "Bind the architecture receipt to the endpoint-study checkpoint, then measure whole-frame timing and resource tradeoffs on the existing Direct hardware lanes before any broader promotion.",
+      "nextStep": "Refresh the receipt at the G2.10 decision commit and start the N0 rock attribution control with real counters.",
       "blocker": null,
-      "updatedAt": "2026-12-25T13:44:02.036675+00:00"
+      "updatedAt": "2026-12-25T14:14:56.249625+00:00"
     }
   ]
 }
