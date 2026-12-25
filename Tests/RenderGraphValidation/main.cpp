@@ -3590,6 +3590,145 @@ TEST(RenderGraphValidation, BufferRanges)
     RenderGraphValidationAccess::Compile(graph);
 }
 
+TEST(RenderGraphValidation, RangeToWholeDepthKeepsReadTransitions)
+{
+    using State = RHIResourceState;
+    FakeDevice device;
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+
+    auto desc = RHITextureDesc::DepthStencil(64, 64, RHIFormat::D32_FLOAT);
+    desc.usage = desc.usage | RHITextureUsage::ShaderResource | RHITextureUsage::CopySrc;
+    FakeTexture texture(desc);
+    const auto depth = RenderGraphValidationAccess::ImportTexture(
+        graph, &texture, State::Common);
+    auto copyDepth = depth;
+    copyDepth.hasSubresourceRange = true;
+    copyDepth.subresourceRange = {0, 1, 0, 1, RHITextureAspect::Depth};
+
+    RHIBufferDesc orderDesc;
+    orderDesc.size = 16;
+    orderDesc.usage = RHIBufferUsage::UnorderedAccess;
+    FakeBuffer orderBuffer(orderDesc);
+    const auto order = RenderGraphValidationAccess::ImportBuffer(
+        graph, &orderBuffer, State::Common);
+
+    struct PassData {};
+    std::vector<std::string> executed;
+    const auto add = [&](const char* name, RGTextureHandle handle, State state)
+    {
+        graph.AddPass<PassData>(
+            name, RenderGraphPassType::Graphics,
+            [=](RenderGraphBuilder& builder, PassData&)
+            {
+                // Successive writes to an imported buffer pin and order the read passes.
+                builder.Write(order, State::UnorderedAccess);
+                if (state == State::DepthWrite)
+                    builder.Write(handle, state);
+                else
+                    builder.Read(handle, state, RHIShaderStage::Pixel);
+            },
+            [&, name](const PassData&, RHICommandContext&) { executed.emplace_back(name); });
+    };
+
+    add("WriteDepth", depth, State::DepthWrite);
+    add("CopyDepthRange", copyDepth, State::CopySource);
+    add("SampleDepth", depth, State::ShaderResource);
+    add("ReadDepth", depth, State::DepthRead);
+    add("SampleDepthAgain", depth, State::ShaderResource);
+
+    RenderGraphValidationAccess::Compile(graph);
+    ASSERT_TRUE(graph.GetCompileStats().compileValid);
+    FakeCommandContext commands;
+    RenderGraphValidationAccess::Execute(graph, commands);
+    EXPECT_EQ((std::vector<std::string>{"WriteDepth", "CopyDepthRange", "SampleDepth",
+                                       "ReadDepth", "SampleDepthAgain"}), executed);
+
+    const auto hasTransition = [&](State before, State after, uint32 mipCount, uint32 layerCount)
+    {
+        return std::any_of(commands.textureBarriers.begin(), commands.textureBarriers.end(),
+            [&](const RHITextureBarrier& barrier)
+            {
+                return barrier.texture == &texture && barrier.stateBefore == before &&
+                       barrier.stateAfter == after &&
+                       barrier.subresourceRange.aspect == RHITextureAspect::Depth &&
+                       barrier.subresourceRange.mipLevelCount == mipCount &&
+                       barrier.subresourceRange.arrayLayerCount == layerCount;
+            });
+    };
+    EXPECT_TRUE(hasTransition(State::DepthWrite, State::CopySource, 1, 1));
+    EXPECT_TRUE(hasTransition(State::CopySource, State::ShaderResource, 1, 1));
+    EXPECT_TRUE(hasTransition(State::ShaderResource, State::DepthRead, RVX_ALL_MIPS, RVX_ALL_LAYERS));
+    EXPECT_TRUE(hasTransition(State::DepthRead, State::ShaderResource, RVX_ALL_MIPS, RVX_ALL_LAYERS));
+}
+
+TEST(RenderGraphValidation, RangeToWholeBufferKeepsReadTransitions)
+{
+    using State = RHIResourceState;
+    FakeDevice device;
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+
+    RHIBufferDesc desc;
+    desc.size = 256;
+    desc.usage = RHIBufferUsage::CopyDst | RHIBufferUsage::CopySrc | RHIBufferUsage::ShaderResource;
+    FakeBuffer buffer(desc);
+    const auto input = RenderGraphValidationAccess::ImportBuffer(graph, &buffer, State::Common);
+
+    RHIBufferDesc orderDesc;
+    orderDesc.size = 16;
+    orderDesc.usage = RHIBufferUsage::UnorderedAccess;
+    FakeBuffer orderBuffer(orderDesc);
+    const auto order = RenderGraphValidationAccess::ImportBuffer(
+        graph, &orderBuffer, State::Common);
+
+    struct PassData {};
+    std::vector<std::string> executed;
+    const auto add = [&](const char* name, RGBufferHandle handle, State state)
+    {
+        graph.AddPass<PassData>(
+            name, RenderGraphPassType::Graphics,
+            [=](RenderGraphBuilder& builder, PassData&)
+            {
+                builder.Write(order, State::UnorderedAccess);
+                if (state == State::CopyDest)
+                    builder.Write(handle, state);
+                else
+                    builder.Read(handle, state, RHIShaderStage::Pixel);
+            },
+            [&, name](const PassData&, RHICommandContext&) { executed.emplace_back(name); });
+    };
+
+    add("WriteInput", input, State::CopyDest);
+    add("ReadInputRange", input.Range(0, 128), State::CopySource);
+    add("SampleInput", input, State::ShaderResource);
+    add("ReadInputWhole", input, State::CopySource);
+    add("SampleInputAgain", input, State::ShaderResource);
+
+    RenderGraphValidationAccess::Compile(graph);
+    ASSERT_TRUE(graph.GetCompileStats().compileValid);
+    ASSERT_TRUE(graph.GetCompileStats().bufferRangeBarriersSupported);
+    FakeCommandContext commands;
+    RenderGraphValidationAccess::Execute(graph, commands);
+    EXPECT_EQ((std::vector<std::string>{"WriteInput", "ReadInputRange", "SampleInput",
+                                       "ReadInputWhole", "SampleInputAgain"}), executed);
+
+    const auto hasTransition = [&](State before, State after, uint64 offset, uint64 size)
+    {
+        return std::any_of(commands.bufferBarriers.begin(), commands.bufferBarriers.end(),
+            [&](const RHIBufferBarrier& barrier)
+            {
+                return barrier.buffer == &buffer && barrier.stateBefore == before &&
+                       barrier.stateAfter == after && barrier.offset == offset && barrier.size == size;
+            });
+    };
+    EXPECT_TRUE(hasTransition(State::CopyDest, State::CopySource, 0, 128));
+    EXPECT_TRUE(hasTransition(State::CopySource, State::ShaderResource, 0, 128));
+    EXPECT_TRUE(hasTransition(State::CopyDest, State::ShaderResource, 128, 128));
+    EXPECT_TRUE(hasTransition(State::ShaderResource, State::CopySource, 0, RVX_WHOLE_SIZE));
+    EXPECT_TRUE(hasTransition(State::CopySource, State::ShaderResource, 0, RVX_WHOLE_SIZE));
+}
+
 TEST(RenderGraphValidation, CrossPassSubresourceBarriersAreNotDropped)
 {
     RenderGraph graph;

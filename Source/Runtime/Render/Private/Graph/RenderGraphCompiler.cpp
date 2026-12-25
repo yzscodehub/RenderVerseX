@@ -771,90 +771,6 @@ namespace RVX
             return beforeCount - static_cast<uint32>(barriers.size());
         }
 
-        uint32 RemoveRedundantTextureBarriers(
-            const std::unordered_map<uint32, RHIResourceState>& prevStates,
-            std::vector<PlannedTextureBarrier>& barriers)
-        {
-            if (barriers.empty() || prevStates.empty())
-                return 0;
-
-            auto beforeCount = static_cast<uint32>(barriers.size());
-            std::vector<PlannedTextureBarrier> filtered;
-            filtered.reserve(barriers.size());
-
-            for (const auto& barrier : barriers)
-            {
-                if (barrier.barrier.hasScopedAccess &&
-                    barrier.barrier.dependencyKind != RHIDependencyKind::Transition)
-                {
-                    filtered.push_back(barrier);
-                    continue;
-                }
-                if (!IsAllRange(barrier.barrier.subresourceRange))
-                {
-                    filtered.push_back(barrier);
-                    continue;
-                }
-
-                auto it = prevStates.find(barrier.resourceIndex);
-                if (it == prevStates.end())
-                {
-                    filtered.push_back(barrier);
-                    continue;
-                }
-
-                if (barrier.barrier.stateBefore == it->second)
-                {
-                    filtered.push_back(barrier);
-                }
-            }
-
-            barriers.swap(filtered);
-            return beforeCount - static_cast<uint32>(barriers.size());
-        }
-
-        uint32 RemoveRedundantBufferBarriers(
-            const std::unordered_map<uint32, RHIResourceState>& prevStates,
-            std::vector<PlannedBufferBarrier>& barriers)
-        {
-            if (barriers.empty() || prevStates.empty())
-                return 0;
-
-            auto beforeCount = static_cast<uint32>(barriers.size());
-            std::vector<PlannedBufferBarrier> filtered;
-            filtered.reserve(barriers.size());
-
-            for (const auto& barrier : barriers)
-            {
-                if (barrier.barrier.hasScopedAccess &&
-                    barrier.barrier.dependencyKind != RHIDependencyKind::Transition)
-                {
-                    filtered.push_back(barrier);
-                    continue;
-                }
-                if (!IsAllBufferRange(barrier.barrier))
-                {
-                    filtered.push_back(barrier);
-                    continue;
-                }
-
-                auto it = prevStates.find(barrier.resourceIndex);
-                if (it == prevStates.end())
-                {
-                    filtered.push_back(barrier);
-                    continue;
-                }
-
-                if (barrier.barrier.stateBefore == it->second)
-                {
-                    filtered.push_back(barrier);
-                }
-            }
-
-            barriers.swap(filtered);
-            return beforeCount - static_cast<uint32>(barriers.size());
-        }
-
         // Check if two lifetimes overlap
         bool LifetimesOverlap(const ResourceLifetime& a, const ResourceLifetime& b)
         {
@@ -3117,52 +3033,10 @@ namespace RVX
             graph.stats.mergedBarrierCount += mergedTexture + mergedBuffer;
         }
 
-        std::unordered_map<uint32, RHIResourceState> lastTextureState;
-        std::unordered_map<uint32, RHIResourceState> lastBufferState;
-        auto applyCrossPassBarrierFiltering = [&](Pass& pass)
-        {
-            if (pass.culled)
-                return;
-
-            graph.stats.crossPassMergedBarrierCount += RemoveRedundantTextureBarriers(lastTextureState, pass.textureBarriers);
-            graph.stats.crossPassMergedBarrierCount += RemoveRedundantBufferBarriers(lastBufferState, pass.bufferBarriers);
-
-            for (const auto& barrier : pass.textureBarriers)
-            {
-                if (IsAllRange(barrier.barrier.subresourceRange))
-                {
-                    lastTextureState[barrier.resourceIndex] =
-                        barrier.barrier.stateAfter;
-                }
-            }
-            for (const auto& barrier : pass.bufferBarriers)
-            {
-                if (IsAllBufferRange(barrier.barrier))
-                {
-                    lastBufferState[barrier.resourceIndex] =
-                        barrier.barrier.stateAfter;
-                }
-            }
-        };
-
-        if (!graph.executionOrder.empty())
-        {
-            for (uint32 passIndex : graph.executionOrder)
-            {
-                if (passIndex < graph.passes.size())
-                {
-                    applyCrossPassBarrierFiltering(graph.passes[passIndex]);
-                }
-            }
-        }
-        else
-        {
-            for (auto& pass : graph.passes)
-            {
-                applyCrossPassBarrierFiltering(pass);
-            }
-        }
-
+        // Dependency classification already follows execution order and tracks
+        // individual subresources and byte ranges. A whole-resource state cache
+        // here would miss partial transitions and drop required barriers when
+        // the next accesses cover the entire resource again.
         graph.stats.textureBarrierCount = 0;
         graph.stats.bufferBarrierCount = 0;
         for (const auto& pass : graph.passes)
