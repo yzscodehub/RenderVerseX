@@ -110,7 +110,7 @@ def cart_records(path):
     return data
 
 
-def read_capture(home, name, variant, seed, spp, record_bytes, panel=None, *, motion=False, parked=False):
+def read_capture(home, name, variant, seed, spp, record_bytes, panel=None, *, motion=False, parked=False, layers=False):
     if not re.fullmatch("[a-z0-9-]+",name):
         raise ValueError(name)
     directory=home/name
@@ -127,8 +127,12 @@ def read_capture(home, name, variant, seed, spp, record_bytes, panel=None, *, mo
     cook = Path(launch["args"][launch["args"].index("--cooked-shader-root")+1]).parent
     assert cook.parent==home and read(cook/"result.json")["samplesPerPixel"]==spp
     if panel is not None:
-        schema = "RVX.BayMotion" if motion else "RVX.BayCoverage"
-        prefix = "g292-" if motion else "g291-"
+        if layers:
+            assert not motion and not parked and "layers.bin" in pins
+            schema, prefix = "RVX.BayLayer", "g293-"
+        else:
+            schema = "RVX.BayMotion" if motion else "RVX.BayCoverage"
+            prefix = "g292-" if motion else "g291-"
         assert cfg["RVX_G291_PANEL"] == panel and cfg["RVX_VALIDATION_RUN_ID"] == prefix + name
         assert Path(cfg["RVX_G28_OUTPUT"]) == directory
         assert Path(launch["executable"]).parent.parent == home
