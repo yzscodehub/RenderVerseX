@@ -1,5 +1,18 @@
 <!-- harness-handoff: gfx-24 -->
 
+## G2.9.3 material boundary · 2026-12-25
+
+- [Study](ArchitectureReview/G293.md) and [finite segment controls](ArchitectureReview/G293.html).
+  The final 24 runs at build/G293/accepted.json bind alpha stop and single,
+  plus guard opacity. The direct reference matches the earlier G291 captures.
+  No single-layer or opacity experiment was enabled in the product. Preserve
+  the existing edits and unrelated receipt archives. No remote operations.
+- G2.9.4 next. Evaluate local invalidation conservatively using the actual
+  moving-cart scene and both the primary and lamp segments. A matching
+  material slot is insufficient. Retain fallback and the G292 reference.
+  Do not reuse partial generations or relax exact-submission checks.
+- Earlier entries below are historical.
+
 ## G2.9.2 dynamic Bay occlusion · 2026-12-25
 
 - Read [study](ArchitectureReview/G292.md) and [measured masks](ArchitectureReview/G292.html).

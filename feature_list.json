@@ -2,7 +2,7 @@
   "$schema": "./feature_list.schema.json",
   "schema": "RVX.AgentFeatureList",
   "schemaVersion": 1,
-  "updatedAt": "2026-12-25T10:06:23.908357+00:00",
+  "updatedAt": "2026-12-25T13:15:32.109341+00:00",
   "activeFeature": "gfx-24",
   "features": [
     {
@@ -1183,7 +1183,14 @@
           "ArchitectureReview/G292.html",
           "build/G292/**",
           "Tests/ProbeVisibilityValidation/Northline/motion_geometry.py",
-          "Tests/ProbeVisibilityValidation/Northline/test_motion_geometry.py"
+          "Tests/ProbeVisibilityValidation/Northline/test_motion_geometry.py",
+          "ArchitectureReview/G293.md",
+          "ArchitectureReview/G293.html",
+          "build/G293/**",
+          "Tests/ProbeVisibilityValidation/Northline/layer_materials.py",
+          "Tests/ProbeVisibilityValidation/Northline/test_layer_materials.py",
+          "Tests/ProbeVisibilityValidation/Northline/layer_witness.py",
+          "Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py"
         ],
         "exclude": [
           "AGENTS.md",
@@ -1408,7 +1415,12 @@
         "Independent review: test owner retirement before acceptance, reject the last already-accepted Graphics point on a later recording, retain the accepted completion across a stale outer retirement request, and keep aborted recording bytes intact when the host supplies an actual image-retirement submission point.",
         "Paired four-seed moving-object profiles. Compare eager demand with one repeated geometry state before starting a replacement. For each changed pose the old cache must become inaccessible in that tick. Use real triangle and visibility-segment checks, identical moving fallback and at most one extra cold tick after stopping. Validate the full receiver masks and persistent light variation on matched samples, including negative inputs. Keep the static controls separate.",
         "Reject non-finite visibility or exposure and independently verify the cause of invalid-sample failures. Re-run the overlap checks on archived bytes. Add one 64-tick hold capture per surface and compare it to the same frame in the 120-tick sequence before visualising it.",
-        "The Northline manifest explicitly refuses tick 64. Preserve that contract and the rejection log. A separate parked-host presentation study will hold B to official tick 120 on each trajectory. Assert identical pose, jitter, support, physical probes and raster inputs against measured tick 64. Keep the display controls outside performance statistics."
+        "The Northline manifest explicitly refuses tick 64. Preserve that contract and the rejection log. A separate parked-host presentation study will hold B to official tick 120 on each trajectory. Assert identical pose, jitter, support, physical probes and raster inputs against measured tick 64. Keep the display controls outside performance statistics.",
+        "G2.9.3: Pin the actual 58 Northline materials and distinguish ordinary Blend, true factor thin transmission, unsupported opaque coat, and mask coverage independent of alpha. Audit primary and finite lamp segments separately. Preserve all original input poses, lamp energies and the default renderer.",
+        "Validate hardware against the cooked wall lamp, car and reception pane. A ray ending before a layer must stay clear. After one eligible layer, use the exact GIResolve throughput. A following opaque surface must block, a second transparent layer must remain unsupported. Validate oblique hits, triangle identity and the finite light endpoint with analytic and mutation tests. Hold the scene and samples equal in the control and candidate. Expose unsupported paths, zero-off energy, measured marginal recovery and costs. No global promotion.",
+        "Initial physical thin hits occurred only on the controlled contacts. On the real paired surface samples also count evaluated Alpha Blend coverage as exact zero, fractional, one or invalid, separately on the initial and finite lamp legs. Preserve the stop control against the original static G1. Do not imply visibility benefits if the additional layer is never reached.",
+        "G293 sensitivity control. No estimator path in the four-seed sample saw physical thin transmission, but many saw fractional Blend on the finite lamp segment. Test a separate, explicitly opt-in, one-surface shadow model using unoccluded fraction 1 minus effective alpha. Do not reinterpret Blend as glass. No transmission on the initial leg in this control. No recursion or automatic promotion. Quantify visible effect and costs. Enforce no-change budgets when no light paths cross.",
+        "A re-cook changed four single-layer program payloads after a local expression edit. Preserve the measured expression, verify executable identity for stop and single, and explicitly reject invalid sampled alpha and ambiguous masked Blend on the opacity GPU path. Repeat affected arms only. Keep both run identities."
       ],
       "verification": [
         {
@@ -26964,6 +26976,592 @@
           "required": true,
           "layer": "focused",
           "expectedReceipt": null
+        },
+        {
+          "id": "g293-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py layer-host --layers",
+          "expectedArtifact": "build/G293/layer-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-cook-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py layer-stop --layers stop --split",
+          "expectedArtifact": "build/G293/layer-stop/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-pilot-wall-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py layer-host layer-stop pilot-wall-stop --layers stop --panel wall --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/pilot-wall-stop/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-pilot-floor-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py layer-host layer-stop pilot-floor-stop --layers stop --panel floor --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/pilot-floor-stop/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-cook-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py layer-single --layers single --split",
+          "expectedArtifact": "build/G293/layer-single/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-pilot-wall-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py layer-host layer-single pilot-wall-single --layers single --panel wall --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/pilot-wall-single/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-pilot-floor-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py layer-host layer-single pilot-floor-single --layers single --panel floor --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/pilot-floor-single/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-test-materials",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_materials.py",
+          "expectedArtifact": "build/G293/g293-test-materials.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-test-witness",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py",
+          "expectedArtifact": "build/G293/g293-test-witness.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_rtgi_transport",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteRtgiTransport"
+            ],
+            "requiredLabel": "suite.rtgi-transport",
+            "expectedTestCount": 1,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g293-hybrid",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_run -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteGfx24HardwareRtDx12 -RequiredLabel suite.gfx24-hardware-rt-dx12 -ExpectedTestCount 3 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_run",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteGfx24HardwareRtDx12"
+            ],
+            "requiredLabel": "suite.gfx24-hardware-rt-dx12",
+            "expectedTestCount": 3,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g293-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "expectedArtifact": ".agent-harness/receipts/RequiredSuite.{runId}.json",
+          "layer": "native",
+          "required": true,
+          "expectedReceipt": {
+            "kind": "RequiredSuite",
+            "baseRef": "master",
+            "configurePreset": "win_x64_gfx24_hardware_rt_release",
+            "buildPreset": "win_x64_gfx24_hardware_rt_release",
+            "testPreset": "win_x64_gfx24_hardware_rt_release_probe_visibility",
+            "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+            "configuration": "Release",
+            "buildTargets": [
+              "RVXValidationSuiteProbeVisibility"
+            ],
+            "requiredLabel": "suite.probe-visibility",
+            "expectedTestCount": 1,
+            "fresh": false,
+            "skipConfigure": false,
+            "requiredSemanticArtifacts": []
+          }
+        },
+        {
+          "id": "g293-arch",
+          "layer": "architecture",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "required": true,
+          "expectedArtifact": ".agent-harness/receipts/Architecture.{runId}.json",
+          "expectedReceipt": {
+            "kind": "Architecture",
+            "baseRef": "master",
+            "preset": "win_x64_release",
+            "testPreset": "win_x64_release_architecture",
+            "buildDir": "build/win_x64_release",
+            "configuration": "Release",
+            "buildTarget": "RVXValidationArchitecture",
+            "requiredLabel": "lane.architecture",
+            "allowConfigure": false
+          }
+        },
+        {
+          "id": "g293-alpha-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py alpha-host --layers",
+          "expectedArtifact": "build/G293/alpha-host/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-cook-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py alpha-stop --layers stop --split",
+          "expectedArtifact": "build/G293/alpha-stop/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-cook-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py alpha-single --layers single --split",
+          "expectedArtifact": "build/G293/alpha-single/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-stop-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-wall-stop-9457 --layers stop --panel wall --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/alpha-wall-stop-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-single-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-wall-single-9457 --layers single --panel wall --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/alpha-wall-single-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-stop-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-wall-stop-2603 --layers stop --panel wall --variant reference --mode cycle --seed 2603",
+          "expectedArtifact": "build/G293/alpha-wall-stop-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-single-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-wall-single-2603 --layers single --panel wall --variant reference --mode cycle --seed 2603",
+          "expectedArtifact": "build/G293/alpha-wall-single-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-stop-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-wall-stop-17389 --layers stop --panel wall --variant reference --mode cycle --seed 17389",
+          "expectedArtifact": "build/G293/alpha-wall-stop-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-single-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-wall-single-17389 --layers single --panel wall --variant reference --mode cycle --seed 17389",
+          "expectedArtifact": "build/G293/alpha-wall-single-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-stop-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-wall-stop-42131 --layers stop --panel wall --variant reference --mode cycle --seed 42131",
+          "expectedArtifact": "build/G293/alpha-wall-stop-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-single-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-wall-single-42131 --layers single --panel wall --variant reference --mode cycle --seed 42131",
+          "expectedArtifact": "build/G293/alpha-wall-single-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-stop-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-floor-stop-9457 --layers stop --panel floor --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/alpha-floor-stop-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-single-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-floor-single-9457 --layers single --panel floor --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/alpha-floor-single-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-stop-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-floor-stop-2603 --layers stop --panel floor --variant reference --mode cycle --seed 2603",
+          "expectedArtifact": "build/G293/alpha-floor-stop-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-single-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-floor-single-2603 --layers single --panel floor --variant reference --mode cycle --seed 2603",
+          "expectedArtifact": "build/G293/alpha-floor-single-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-stop-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-floor-stop-17389 --layers stop --panel floor --variant reference --mode cycle --seed 17389",
+          "expectedArtifact": "build/G293/alpha-floor-stop-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-single-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-floor-single-17389 --layers single --panel floor --variant reference --mode cycle --seed 17389",
+          "expectedArtifact": "build/G293/alpha-floor-single-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-stop-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-floor-stop-42131 --layers stop --panel floor --variant reference --mode cycle --seed 42131",
+          "expectedArtifact": "build/G293/alpha-floor-stop-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-single-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-floor-single-42131 --layers single --panel floor --variant reference --mode cycle --seed 42131",
+          "expectedArtifact": "build/G293/alpha-floor-single-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_suite.py alpha",
+          "expectedArtifact": "build/G293/g293-plan.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_compare.py alpha results",
+          "expectedArtifact": "build/G293/results.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_compare.py alpha",
+          "expectedArtifact": "build/G293/g293-negative.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-opacity-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py alpha-opacity --layers opacity --split",
+          "expectedArtifact": "build/G293/alpha-opacity/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-opacity-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-wall-opacity-9457 --layers opacity --panel wall --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/alpha-wall-opacity-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-opacity-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-wall-opacity-2603 --layers opacity --panel wall --variant reference --mode cycle --seed 2603",
+          "expectedArtifact": "build/G293/alpha-wall-opacity-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-opacity-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-wall-opacity-17389 --layers opacity --panel wall --variant reference --mode cycle --seed 17389",
+          "expectedArtifact": "build/G293/alpha-wall-opacity-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-wall-opacity-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-wall-opacity-42131 --layers opacity --panel wall --variant reference --mode cycle --seed 42131",
+          "expectedArtifact": "build/G293/alpha-wall-opacity-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-opacity-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-floor-opacity-9457 --layers opacity --panel floor --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/alpha-floor-opacity-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-opacity-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-floor-opacity-2603 --layers opacity --panel floor --variant reference --mode cycle --seed 2603",
+          "expectedArtifact": "build/G293/alpha-floor-opacity-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-opacity-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-floor-opacity-17389 --layers opacity --panel floor --variant reference --mode cycle --seed 17389",
+          "expectedArtifact": "build/G293/alpha-floor-opacity-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-alpha-floor-opacity-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-floor-opacity-42131 --layers opacity --panel floor --variant reference --mode cycle --seed 42131",
+          "expectedArtifact": "build/G293/alpha-floor-opacity-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-verify-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py verify-stop --layers stop --split",
+          "expectedArtifact": "build/G293/verify-stop/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-verify-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py verify-single --layers single --split",
+          "expectedArtifact": "build/G293/verify-single/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-extended-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_suite.py alpha",
+          "expectedArtifact": "build/G293/g293-extended-plan.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-extended-witness",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py",
+          "expectedArtifact": "build/G293/g293-extended-witness.log.stderr",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-extended-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_compare.py alpha",
+          "expectedArtifact": "build/G293/g293-extended-negative.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-extended-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_compare.py alpha extended",
+          "expectedArtifact": "build/G293/extended.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-identity-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py identity-stop --layers stop --split",
+          "expectedArtifact": "build/G293/identity-stop/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-identity-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py identity-single --layers single --split",
+          "expectedArtifact": "build/G293/identity-single/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-identity-opacity",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py identity-opacity --layers opacity --split",
+          "expectedArtifact": "build/G293/identity-opacity/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-wall-opacity-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-wall-opacity-9457 --layers opacity --panel wall --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/guard-wall-opacity-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-wall-opacity-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-wall-opacity-2603 --layers opacity --panel wall --variant reference --mode cycle --seed 2603",
+          "expectedArtifact": "build/G293/guard-wall-opacity-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-wall-opacity-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-wall-opacity-17389 --layers opacity --panel wall --variant reference --mode cycle --seed 17389",
+          "expectedArtifact": "build/G293/guard-wall-opacity-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-wall-opacity-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-wall-opacity-42131 --layers opacity --panel wall --variant reference --mode cycle --seed 42131",
+          "expectedArtifact": "build/G293/guard-wall-opacity-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-floor-opacity-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-floor-opacity-9457 --layers opacity --panel floor --variant reference --mode cycle --seed 9457",
+          "expectedArtifact": "build/G293/guard-floor-opacity-9457/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-floor-opacity-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-floor-opacity-2603 --layers opacity --panel floor --variant reference --mode cycle --seed 2603",
+          "expectedArtifact": "build/G293/guard-floor-opacity-2603/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-floor-opacity-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-floor-opacity-17389 --layers opacity --panel floor --variant reference --mode cycle --seed 17389",
+          "expectedArtifact": "build/G293/guard-floor-opacity-17389/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-floor-opacity-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-floor-opacity-42131 --layers opacity --panel floor --variant reference --mode cycle --seed 42131",
+          "expectedArtifact": "build/G293/guard-floor-opacity-42131/result.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_compare.py alpha --opacity-prefix guard",
+          "expectedArtifact": "build/G293/g293-guard-negative.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-guard-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_compare.py alpha accepted --opacity-prefix guard",
+          "expectedArtifact": "build/G293/accepted.json",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-controls",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 build/G293/check_controls.py",
+          "expectedArtifact": "build/G293/g293-controls.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-ui",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G293/check_pages.cjs",
+          "expectedArtifact": "build/G293/g293-ui.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
+        },
+        {
+          "id": "g293-ui-ready",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G293/check_pages.cjs",
+          "expectedArtifact": "build/G293/g293-ui-ready.log",
+          "required": true,
+          "layer": "focused",
+          "expectedReceipt": null
         }
       ],
       "coordination": [
@@ -30769,6 +31367,42 @@
             "Tests/ProbeVisibilityValidation/Northline/cook.py"
           ],
           "verificationResponsibility": "Provide --motion isolated G292 host/shader/launch paths. Exact schemas, lamp mode and frames. No loss of earlier G28/G291 controls."
+        },
+        {
+          "owner": "primary-coordinator",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/**",
+            "ArchitectureReview/G293.md",
+            "ArchitectureReview/G293.html",
+            "Docs/build-truth.md",
+            "build/G293/**"
+          ],
+          "verificationResponsibility": "G2.9.3 constrained static Bay optical trial after the G292 checkpoint. Split genuine thin layers, ordinary coverage and unsupported opaque coats on initial and lamp segments. Use real pinned cooked contacts and one finite-segment continuation only. No refraction, thick volumes, multi-layer propagation, stock shader or default-policy changes. Main owns the only native build tree and all GPU runs."
+        },
+        {
+          "owner": "layer-driver",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/build_bay.py",
+            "Tests/ProbeVisibilityValidation/Northline/run.py",
+            "Tests/ProbeVisibilityValidation/Northline/cook.py"
+          ],
+          "verificationResponsibility": "Isolate the G293 profile and receipts in one CLI extension. Keep previous application and lab ABIs. No shared state or toolchain writes."
+        },
+        {
+          "owner": "layer-materials",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/layer_materials.py",
+            "Tests/ProbeVisibilityValidation/Northline/test_layer_materials.py"
+          ],
+          "verificationResponsibility": "Read and verify cooked material and frozen host metadata against individual immutable inputs. Check classification and identities per process."
+        },
+        {
+          "owner": "layer-optics",
+          "scope": [
+            "Tests/ProbeVisibilityValidation/Northline/layer_witness.py",
+            "Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py"
+          ],
+          "verificationResponsibility": "Audit 12 actual finite segments with known triangle IDs, physical weights and negative controls. No native builds or state changes."
         }
       ],
       "status": "active",
@@ -66088,11 +66722,756 @@
           "notes": "G2.9.2 motion and TLAS upload retirement BuildTruth on Windows Release. Verified 3390 selected tests, exact command, source, report and JUnit identities. Preserved gate artifacts at build/G292/g292-release.",
           "sourceDigest": "4ef5db37b0d8f95456f4d4d05ca595da5d080bf6c7c1089d915ce0a4d1989444",
           "runId": "4930d372d1bd45588c76ab2a36142a1d"
+        },
+        {
+          "verificationId": "g292-arch",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\init.ps1 -Mode Verify -Preset win_x64_release -BuildDir build\\win_x64_release -Configuration Release",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:07:40.8460098Z",
+          "artifact": ".agent-harness/receipts/Architecture.e9997d0663be49c5aabc18932bac696d.json",
+          "artifactSha256": "9c5085aeda69afc91ac9831bc91e939f24fddcdf60aef1ebceb19d6591bf3b59",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G2 validation: Architecture, 65 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G292/g292-arch.",
+          "sourceDigest": "4ef5db37b0d8f95456f4d4d05ca595da5d080bf6c7c1089d915ce0a4d1989444",
+          "runId": "e9997d0663be49c5aabc18932bac696d"
+        },
+        {
+          "verificationId": "g293-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py layer-host --layers",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:09:53.0989912+00:00",
+          "artifact": "build/G293/layer-host/result.json",
+          "artifactSha256": "4461e9ee632a835365927580dde6bf5a2dfabfec437bcf7e554153903bc439c6",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Initial paired DX12 G2.9.3 audit at seed 9457, 120 ticks per capture, 160 records per frame. Verified the twelve finite probes. Natural wall and floor paths hit Blend but not physical thin surfaces. Follow-up captures separate sampled alpha endpoints."
+        },
+        {
+          "verificationId": "g293-cook-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py layer-stop --layers stop --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:10:39.4870717+00:00",
+          "artifact": "build/G293/layer-stop/result.json",
+          "artifactSha256": "5e61d2ab3a2c5b9102031227182602d73b9c4c35fd9ee6db22d801a049324809",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Initial paired DX12 G2.9.3 audit at seed 9457, 120 ticks per capture, 160 records per frame. Verified the twelve finite probes. Natural wall and floor paths hit Blend but not physical thin surfaces. Follow-up captures separate sampled alpha endpoints."
+        },
+        {
+          "verificationId": "g293-pilot-wall-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py layer-host layer-stop pilot-wall-stop --layers stop --panel wall --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:11:11.1002025+00:00",
+          "artifact": "build/G293/pilot-wall-stop/result.json",
+          "artifactSha256": "d50929cfe7ee7a468097bb9c0e88e8f8f58ff06bd4f63e9eb223bb4600cead70",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Initial paired DX12 G2.9.3 audit at seed 9457, 120 ticks per capture, 160 records per frame. Verified the twelve finite probes. Natural wall and floor paths hit Blend but not physical thin surfaces. Follow-up captures separate sampled alpha endpoints."
+        },
+        {
+          "verificationId": "g293-pilot-floor-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py layer-host layer-stop pilot-floor-stop --layers stop --panel floor --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:11:40.6249240+00:00",
+          "artifact": "build/G293/pilot-floor-stop/result.json",
+          "artifactSha256": "06472baf25edf3278348d1c86006bf43e51d15c45a3bc930c3ec46183f0058e7",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Initial paired DX12 G2.9.3 audit at seed 9457, 120 ticks per capture, 160 records per frame. Verified the twelve finite probes. Natural wall and floor paths hit Blend but not physical thin surfaces. Follow-up captures separate sampled alpha endpoints."
+        },
+        {
+          "verificationId": "g293-cook-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py layer-single --layers single --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:10:47.0214596+00:00",
+          "artifact": "build/G293/layer-single/result.json",
+          "artifactSha256": "02f06556fa3ca101ee46edf249fc98c2e972a3bd6dcde59ad257578f9fa3123d",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Initial paired DX12 G2.9.3 audit at seed 9457, 120 ticks per capture, 160 records per frame. Verified the twelve finite probes. Natural wall and floor paths hit Blend but not physical thin surfaces. Follow-up captures separate sampled alpha endpoints."
+        },
+        {
+          "verificationId": "g293-pilot-wall-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py layer-host layer-single pilot-wall-single --layers single --panel wall --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:11:21.7375899+00:00",
+          "artifact": "build/G293/pilot-wall-single/result.json",
+          "artifactSha256": "189532d5ee3eba2a6c90976416c3de8e56cce1b706a6a779c91b7b497f090948",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Initial paired DX12 G2.9.3 audit at seed 9457, 120 ticks per capture, 160 records per frame. Verified the twelve finite probes. Natural wall and floor paths hit Blend but not physical thin surfaces. Follow-up captures separate sampled alpha endpoints."
+        },
+        {
+          "verificationId": "g293-pilot-floor-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py layer-host layer-single pilot-floor-single --layers single --panel floor --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T10:11:31.1224011+00:00",
+          "artifact": "build/G293/pilot-floor-single/result.json",
+          "artifactSha256": "59c2cbc9ee00efb11360d97d216a0482df624ea29dc6dbb098ff069f5d2868c1",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Initial paired DX12 G2.9.3 audit at seed 9457, 120 ticks per capture, 160 records per frame. Verified the twelve finite probes. Natural wall and floor paths hit Blend but not physical thin surfaces. Follow-up captures separate sampled alpha endpoints."
+        },
+        {
+          "verificationId": "g293-test-materials",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_materials.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:56:44.9198891+00:00",
+          "artifact": "build/G293/g293-test-materials.log.stderr",
+          "artifactSha256": "5d3fe4e7fb394a275cff436284167d9b8caf9de1948fdfae27021d0bbcc4d70e",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Verified material or optical controls, mutations and ordered CLI. See exact artifact.",
+          "sourceDigest": "1de305cd3db782acc3cd92e42e7fcaa148ec6c5a9f448c1164dc41794e3be4c7"
+        },
+        {
+          "verificationId": "g293-test-witness",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:56:45.2241946+00:00",
+          "artifact": "build/G293/g293-test-witness.log.stderr",
+          "artifactSha256": "971e2944b4901effe7c1ca76da2589f886519df2397826796ffeb00cdfd115bc",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Verified material or optical controls, mutations and ordered CLI. See exact artifact.",
+          "sourceDigest": "1de305cd3db782acc3cd92e42e7fcaa148ec6c5a9f448c1164dc41794e3be4c7"
+        },
+        {
+          "verificationId": "g293-alpha-host",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/build_bay.py alpha-host --layers",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:52:34.6678142+00:00",
+          "artifact": "build/G293/alpha-host/result.json",
+          "artifactSha256": "95b31796ad4af8bd8b30c55a4c11b04ee40f99467db083adf730d53651996beb",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-cook-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py alpha-stop --layers stop --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:52:41.8549034+00:00",
+          "artifact": "build/G293/alpha-stop/result.json",
+          "artifactSha256": "e3cfd9b1ed7d440043424e5dcd5ec6f42dd62505f5796be1124d2551c325aef7",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-cook-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py alpha-single --layers single --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:52:49.0782431+00:00",
+          "artifact": "build/G293/alpha-single/result.json",
+          "artifactSha256": "24210c819ab628179295e9520e9ff7f1bd5339566726abf9db1f16f559191160",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-wall-stop-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-wall-stop-9457 --layers stop --panel wall --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:53:05.5655684+00:00",
+          "artifact": "build/G293/alpha-wall-stop-9457/result.json",
+          "artifactSha256": "ef2e8da718621515420284ccf0660f7bc64a6c9ef8012202ce30b30ed5511cf4",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-wall-single-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-wall-single-9457 --layers single --panel wall --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:53:15.9320482+00:00",
+          "artifact": "build/G293/alpha-wall-single-9457/result.json",
+          "artifactSha256": "c3142aa470ef4654ad0e2a79ad24c4a1eb59f214b430b7aec4a36ad042e40fef",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-wall-stop-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-wall-stop-2603 --layers stop --panel wall --variant reference --mode cycle --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:53:34.4932739+00:00",
+          "artifact": "build/G293/alpha-wall-stop-2603/result.json",
+          "artifactSha256": "b27f86583caf5fcd52bbc54ee0211b8f8ffa032a73b2a6fb0cde4118af9098cf",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-wall-single-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-wall-single-2603 --layers single --panel wall --variant reference --mode cycle --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:53:25.3476673+00:00",
+          "artifact": "build/G293/alpha-wall-single-2603/result.json",
+          "artifactSha256": "82321e13e24b3306cc2300eab3f8300ee0bff249ed76b2815949103fbcaedde2",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-wall-stop-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-wall-stop-17389 --layers stop --panel wall --variant reference --mode cycle --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:53:43.7078732+00:00",
+          "artifact": "build/G293/alpha-wall-stop-17389/result.json",
+          "artifactSha256": "4c22f5f0d0d8023cb1326ff160feaf5e0e54b0aa323166dac4594b6870873573",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-wall-single-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-wall-single-17389 --layers single --panel wall --variant reference --mode cycle --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:53:52.8757658+00:00",
+          "artifact": "build/G293/alpha-wall-single-17389/result.json",
+          "artifactSha256": "4880c2516b33429a55df31d019e0c628235e6922d4e66a67abb5889ec4631708",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-wall-stop-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-wall-stop-42131 --layers stop --panel wall --variant reference --mode cycle --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:54:11.1574290+00:00",
+          "artifact": "build/G293/alpha-wall-stop-42131/result.json",
+          "artifactSha256": "59e53282b143c266297dff4053d162c10d0650f0bc778424280c928802a788e7",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-wall-single-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-wall-single-42131 --layers single --panel wall --variant reference --mode cycle --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:54:02.0359362+00:00",
+          "artifact": "build/G293/alpha-wall-single-42131/result.json",
+          "artifactSha256": "d258c939d097e1b1d1ff59f70015f41280b4dada5c1abd3851b33d996ef0bc5f",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-floor-stop-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-floor-stop-9457 --layers stop --panel floor --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:54:28.5792075+00:00",
+          "artifact": "build/G293/alpha-floor-stop-9457/result.json",
+          "artifactSha256": "39dca0b6eb0838f3d93155c3a6fd13e8d91c81ed785ae81fbac0fc52ee81b5ca",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-floor-single-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-floor-single-9457 --layers single --panel floor --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:54:38.1005568+00:00",
+          "artifact": "build/G293/alpha-floor-single-9457/result.json",
+          "artifactSha256": "19552b8635dafc66f60cf54eed66cf893cc9b0fd79602285c71e74c8f30ae593",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-floor-stop-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-floor-stop-2603 --layers stop --panel floor --variant reference --mode cycle --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:54:56.7938051+00:00",
+          "artifact": "build/G293/alpha-floor-stop-2603/result.json",
+          "artifactSha256": "32fc9a40f3125ccc44f48a526247c882b0d1bc73c0f25f0f48165fb097cd6cad",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-floor-single-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-floor-single-2603 --layers single --panel floor --variant reference --mode cycle --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:54:47.4864682+00:00",
+          "artifact": "build/G293/alpha-floor-single-2603/result.json",
+          "artifactSha256": "ad1130b3fbd7e5a056d9e6480884ff777aed03e065153e4d0d830a3b89a7a367",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-floor-stop-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-floor-stop-17389 --layers stop --panel floor --variant reference --mode cycle --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:55:06.0686895+00:00",
+          "artifact": "build/G293/alpha-floor-stop-17389/result.json",
+          "artifactSha256": "24e581fd7409688f5b460b1d84ce8d59ba2a57dc97e54714b2ade058396cac99",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-floor-single-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-floor-single-17389 --layers single --panel floor --variant reference --mode cycle --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:55:15.5174127+00:00",
+          "artifact": "build/G293/alpha-floor-single-17389/result.json",
+          "artifactSha256": "e7d674219ace3d63c31f2b759c4ea798fc2aa9e7a02bd8fb3d9927d666d8a416",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-floor-stop-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-stop alpha-floor-stop-42131 --layers stop --panel floor --variant reference --mode cycle --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:55:34.9724794+00:00",
+          "artifact": "build/G293/alpha-floor-stop-42131/result.json",
+          "artifactSha256": "761550c4a34566c1bc2cf3116e6db86ef18ec01ebde2212bdb911f1c93ccd7de",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-alpha-floor-single-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-single alpha-floor-single-42131 --layers single --panel floor --variant reference --mode cycle --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:55:24.7794110+00:00",
+          "artifact": "build/G293/alpha-floor-single-42131/result.json",
+          "artifactSha256": "332b595c0cf687959a0f3c0b9d20c3881b81c7ca3d1e31a385b4898e6b787de1",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json."
+        },
+        {
+          "verificationId": "g293-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_suite.py alpha",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:56:45.2796520+00:00",
+          "artifact": "build/G293/g293-plan.log",
+          "artifactSha256": "ef5ea741a8764e5637bce7b48bbe911c26dbbdd6f103264c60160987e365d0dd",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Verified material or optical controls, mutations and ordered CLI. See exact artifact.",
+          "sourceDigest": "1de305cd3db782acc3cd92e42e7fcaa148ec6c5a9f448c1164dc41794e3be4c7"
+        },
+        {
+          "verificationId": "g293-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_compare.py alpha results",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:57:06.4225208+00:00",
+          "artifact": "build/G293/results.json",
+          "artifactSha256": "2706dd155680a6c09f9cc3cc29bb78ca3df29981e8edf1109c58f7ad2cf76259",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "G293 material reference pair. 160 RT instances, 58 pinned cooked material files, 120 physical frames per capture. Per-instance alpha counts and controls retained in build/G293/results.json.",
+          "sourceDigest": "1de305cd3db782acc3cd92e42e7fcaa148ec6c5a9f448c1164dc41794e3be4c7"
+        },
+        {
+          "verificationId": "g293-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_compare.py alpha",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T12:56:45.6030718+00:00",
+          "artifact": "build/G293/g293-negative.log",
+          "artifactSha256": "1a9e496c3a123902adad67407ca09637a493694e17c80b2114f8af8e55035c4c",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Verified material or optical controls, mutations and ordered CLI. See exact artifact.",
+          "sourceDigest": "1de305cd3db782acc3cd92e42e7fcaa148ec6c5a9f448c1164dc41794e3be4c7"
+        },
+        {
+          "verificationId": "g293-opacity-cook",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py alpha-opacity --layers opacity --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:00:10.0114796+00:00",
+          "artifact": "build/G293/alpha-opacity/result.json",
+          "artifactSha256": "5682fcd98044cd1d11048a40fce24064163cbfbe277b0c3a5f9ecdfd584b1c40",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-alpha-wall-opacity-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-wall-opacity-9457 --layers opacity --panel wall --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:00:20.1682634+00:00",
+          "artifact": "build/G293/alpha-wall-opacity-9457/result.json",
+          "artifactSha256": "9e2c8584c35d1e65e97c941536defb495202ec8a5223762e13a0c1e9bab22767",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-alpha-wall-opacity-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-wall-opacity-2603 --layers opacity --panel wall --variant reference --mode cycle --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:00:47.8424750+00:00",
+          "artifact": "build/G293/alpha-wall-opacity-2603/result.json",
+          "artifactSha256": "e840e8c072ff65777ecbbdaed26f15cdd615a2f434889b7dede59bba76047c94",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-alpha-wall-opacity-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-wall-opacity-17389 --layers opacity --panel wall --variant reference --mode cycle --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:00:57.1051288+00:00",
+          "artifact": "build/G293/alpha-wall-opacity-17389/result.json",
+          "artifactSha256": "953fa3c6a4fb9b332bee9caa7a34e7c4656e557535934f9d627f7784e278527f",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-alpha-wall-opacity-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-wall-opacity-42131 --layers opacity --panel wall --variant reference --mode cycle --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:01:24.9210022+00:00",
+          "artifact": "build/G293/alpha-wall-opacity-42131/result.json",
+          "artifactSha256": "5deb56dbc1af1a02b008502f4ee1780aca2dcbd15c94238a176a78f99399260b",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-alpha-floor-opacity-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-floor-opacity-9457 --layers opacity --panel floor --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:00:29.2821087+00:00",
+          "artifact": "build/G293/alpha-floor-opacity-9457/result.json",
+          "artifactSha256": "1a1fb265051df4f2cc68d25cc0efeddefec9abb62378deee37b591b33fcbbdef",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-alpha-floor-opacity-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-floor-opacity-2603 --layers opacity --panel floor --variant reference --mode cycle --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:00:38.4821957+00:00",
+          "artifact": "build/G293/alpha-floor-opacity-2603/result.json",
+          "artifactSha256": "d86e5f12a8f4cc09d00164c10971cb22996af07d8ac014ab1363bbcf9edb771d",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-alpha-floor-opacity-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-floor-opacity-17389 --layers opacity --panel floor --variant reference --mode cycle --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:01:06.2847665+00:00",
+          "artifact": "build/G293/alpha-floor-opacity-17389/result.json",
+          "artifactSha256": "1833abca2bdd5e56bccfc76a069a181df3fad0539edbe22888c4453f32784897",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-alpha-floor-opacity-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host alpha-opacity alpha-floor-opacity-42131 --layers opacity --panel floor --variant reference --mode cycle --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:01:15.5572609+00:00",
+          "artifact": "build/G293/alpha-floor-opacity-42131/result.json",
+          "artifactSha256": "bb236d0f938bc28b17f6f23e8925337d17e7adf90ca4eb3d1694965bf1037f92",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Eight matched opacity captures. Natural continuation on the lamp segment only. No default behavior changes."
+        },
+        {
+          "verificationId": "g293-verify-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py verify-stop --layers stop --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:01:32.0819885+00:00",
+          "artifact": "build/G293/verify-stop/result.json",
+          "artifactSha256": "88c7f7ac0b8440c6406d34233e25e06249692c74e18f2c36c1c78ea3263b331b",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Confirmed all 139 compiled shader containers match the paired stop version."
+        },
+        {
+          "verificationId": "g293-verify-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py verify-single --layers single --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:01:39.5276502+00:00",
+          "artifact": "build/G293/verify-single/result.json",
+          "artifactSha256": "b88eef1f3dc5fbdc50e917d03cf8d64d55d319a8bbefb7818322c84b1364ec55",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Cook succeeded. Four ray program containers changed when a local boolean was introduced. Preserve the original conditional and verify program identity again before final sign-off."
+        },
+        {
+          "verificationId": "g293-extended-plan",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_suite.py alpha",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:02:06.7569064+00:00",
+          "artifact": "build/G293/g293-extended-plan.log",
+          "artifactSha256": "3e7604a20fd43978c481a39d34a0d17a1ee85a83aa6ed0c6b7b797c424bbb0a3",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Three-arm replay with 24 complete captures and 12 physical controls per tick. See build/G293/extended.json for observed outcomes; this control assumes geometric alpha coverage.",
+          "sourceDigest": "e61bd667c6bce4965077c8bbae51b370e8e598ea130f7446be0d56d4427f8529"
+        },
+        {
+          "verificationId": "g293-extended-witness",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_witness.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:02:07.0961832+00:00",
+          "artifact": "build/G293/g293-extended-witness.log.stderr",
+          "artifactSha256": "4bb54abe1ff4bc88070bef44b6216a7cbf7af4a5f8e5870f39525508f0dd8e57",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Three-arm replay with 24 complete captures and 12 physical controls per tick. See build/G293/extended.json for observed outcomes; this control assumes geometric alpha coverage.",
+          "sourceDigest": "e61bd667c6bce4965077c8bbae51b370e8e598ea130f7446be0d56d4427f8529"
+        },
+        {
+          "verificationId": "g293-extended-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_compare.py alpha",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:02:07.5779622+00:00",
+          "artifact": "build/G293/g293-extended-negative.log",
+          "artifactSha256": "cacc8b4ed57768f761810583171eee8c5c699d9159553cf53fa6c5c18a3a48c7",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Three-arm replay with 24 complete captures and 12 physical controls per tick. See build/G293/extended.json for observed outcomes; this control assumes geometric alpha coverage.",
+          "sourceDigest": "e61bd667c6bce4965077c8bbae51b370e8e598ea130f7446be0d56d4427f8529"
+        },
+        {
+          "verificationId": "g293-extended-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_compare.py alpha extended",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:02:39.9579442+00:00",
+          "artifact": "build/G293/extended.json",
+          "artifactSha256": "e1a7628123f87141e78304addaee77d82975a5adf1ddf4a36c6fa1c50fde23a2",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Three-arm replay with 24 complete captures and 12 physical controls per tick. See build/G293/extended.json for observed outcomes; this control assumes geometric alpha coverage.",
+          "sourceDigest": "e61bd667c6bce4965077c8bbae51b370e8e598ea130f7446be0d56d4427f8529"
+        },
+        {
+          "verificationId": "g293-identity-stop",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py identity-stop --layers stop --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:04:22.3597158+00:00",
+          "artifact": "build/G293/identity-stop/result.json",
+          "artifactSha256": "41e56928152c6fd06e104bc440de6d67dfc705c452d6786cad4b38d601ae2f4b",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "All 139 compiled DXBC programs compared to the measured version. Matched, no re-capture. Sorted SHA-256 list hash 17edfc6158c2335c7d8ff7c98a8691bba18987cf37bf13f1829b1ec8ba5a74cd"
+        },
+        {
+          "verificationId": "g293-identity-single",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py identity-single --layers single --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:04:15.2395173+00:00",
+          "artifact": "build/G293/identity-single/result.json",
+          "artifactSha256": "d6b8b75ad92759c9e3a59349a6a8e257521e29a0a7462cc5f42cee4bd1e9531e",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "All 139 compiled DXBC programs compared to the measured version. Matched, no re-capture. Sorted SHA-256 list hash bb490ec9bb8a5761690580bed394ef9687a06e5ea88c80546dc2e750b7db753a"
+        },
+        {
+          "verificationId": "g293-identity-opacity",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/cook.py identity-opacity --layers opacity --split",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:04:29.6353953+00:00",
+          "artifact": "build/G293/identity-opacity/result.json",
+          "artifactSha256": "2eb744b58f8bd8fe261265b3f040a30c5b103121b7f62cedf48defdbbd5ab9d3",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "All 139 compiled DXBC programs compared to the measured version. Opacity now rejects invalid alpha and ambiguous cutout/Blend. Re-capture this arm. Sorted SHA-256 list hash e8b603edb4750035876f23b55b543f1d4df7f9d5ba49cc4f37b6761876d0bd46"
+        },
+        {
+          "verificationId": "g293-guard-wall-opacity-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-wall-opacity-9457 --layers opacity --panel wall --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:05:23.7534976+00:00",
+          "artifact": "build/G293/guard-wall-opacity-9457/result.json",
+          "artifactSha256": "f80f1bc74f5798582d04f4dc9ace6969aad051e8420bc501ab2f7dae979a9ff2",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Revised opacity policy on the same stock host and panel. Invalid alpha and dual mask/blend use fail closed in the isolated lamp query. No DX12 messages."
+        },
+        {
+          "verificationId": "g293-guard-wall-opacity-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-wall-opacity-2603 --layers opacity --panel wall --variant reference --mode cycle --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:05:51.5994296+00:00",
+          "artifact": "build/G293/guard-wall-opacity-2603/result.json",
+          "artifactSha256": "171f265cab90764ba56d4dec0daade31344d6e25bdbaa7be762e8c14d340b3b4",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Revised opacity policy on the same stock host and panel. Invalid alpha and dual mask/blend use fail closed in the isolated lamp query. No DX12 messages."
+        },
+        {
+          "verificationId": "g293-guard-wall-opacity-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-wall-opacity-17389 --layers opacity --panel wall --variant reference --mode cycle --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:06:00.8322831+00:00",
+          "artifact": "build/G293/guard-wall-opacity-17389/result.json",
+          "artifactSha256": "748aa26cbbe8f705d8db717300a13b7c5405ea90586e085fcd6160654a3f2727",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Revised opacity policy on the same stock host and panel. Invalid alpha and dual mask/blend use fail closed in the isolated lamp query. No DX12 messages."
+        },
+        {
+          "verificationId": "g293-guard-wall-opacity-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-wall-opacity-42131 --layers opacity --panel wall --variant reference --mode cycle --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:06:28.8342582+00:00",
+          "artifact": "build/G293/guard-wall-opacity-42131/result.json",
+          "artifactSha256": "e5babed5c099c060c5923be338bbd9bf90a461f048e58ee77cfe07abaeeeda85",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Revised opacity policy on the same stock host and panel. Invalid alpha and dual mask/blend use fail closed in the isolated lamp query. No DX12 messages."
+        },
+        {
+          "verificationId": "g293-guard-floor-opacity-9457",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-floor-opacity-9457 --layers opacity --panel floor --variant reference --mode cycle --seed 9457",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:05:32.9395344+00:00",
+          "artifact": "build/G293/guard-floor-opacity-9457/result.json",
+          "artifactSha256": "34d5ac5adf10a2667c52ca6636b9cd1c21eefe50cfd7f48d907da670be151b73",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Revised opacity policy on the same stock host and panel. Invalid alpha and dual mask/blend use fail closed in the isolated lamp query. No DX12 messages."
+        },
+        {
+          "verificationId": "g293-guard-floor-opacity-2603",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-floor-opacity-2603 --layers opacity --panel floor --variant reference --mode cycle --seed 2603",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:05:42.2977000+00:00",
+          "artifact": "build/G293/guard-floor-opacity-2603/result.json",
+          "artifactSha256": "d0a1e3c5e065da68539ed170d7afb224c6eb09a2de2adc235cf83addd396f1e9",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Revised opacity policy on the same stock host and panel. Invalid alpha and dual mask/blend use fail closed in the isolated lamp query. No DX12 messages."
+        },
+        {
+          "verificationId": "g293-guard-floor-opacity-17389",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-floor-opacity-17389 --layers opacity --panel floor --variant reference --mode cycle --seed 17389",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:06:10.2345537+00:00",
+          "artifact": "build/G293/guard-floor-opacity-17389/result.json",
+          "artifactSha256": "47432668fd06a605318f066396c1ca11f6218ae55ac1fc885e7bea3dfd6fca5c",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Revised opacity policy on the same stock host and panel. Invalid alpha and dual mask/blend use fail closed in the isolated lamp query. No DX12 messages."
+        },
+        {
+          "verificationId": "g293-guard-floor-opacity-42131",
+          "command": "& 'D:/Programs/Python/Python312/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/run.py alpha-host identity-opacity guard-floor-opacity-42131 --layers opacity --panel floor --variant reference --mode cycle --seed 42131",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:06:19.5500432+00:00",
+          "artifact": "build/G293/guard-floor-opacity-42131/result.json",
+          "artifactSha256": "40a478978bc1859b7695c7590d4ce2c6ea7905338e37d7fd93d7d0b054ead57a",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Revised opacity policy on the same stock host and panel. Invalid alpha and dual mask/blend use fail closed in the isolated lamp query. No DX12 messages."
+        },
+        {
+          "verificationId": "g293-guard-negative",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/test_layer_compare.py alpha --opacity-prefix guard",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:06:40.2217437+00:00",
+          "artifact": "build/G293/g293-guard-negative.log",
+          "artifactSha256": "cacc8b4ed57768f761810583171eee8c5c699d9159553cf53fa6c5c18a3a48c7",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Final replay and mutation controls. Measured 24 pinned captures (2880 frames), actual coverage alpha, per-instance contact and one-step extension. All thin control images equal, no claim of light recovery from naturally sampled thin glass.",
+          "sourceDigest": "9e1aeb30e7bc1b105fce3229868edda90fe45e01bbe49c8ca5a43d7e810bbe8b"
+        },
+        {
+          "verificationId": "g293-guard-compare",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 Tests/ProbeVisibilityValidation/Northline/layer_compare.py alpha accepted --opacity-prefix guard",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:07:11.3050631+00:00",
+          "artifact": "build/G293/accepted.json",
+          "artifactSha256": "273554168482f96157f42e75afa4aadb3195c22b7808847409ff85a846fd6777",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Final replay and mutation controls. Measured 24 pinned captures (2880 frames), actual coverage alpha, per-instance contact and one-step extension. All thin control images equal, no claim of light recovery from naturally sampled thin glass.",
+          "sourceDigest": "9e1aeb30e7bc1b105fce3229868edda90fe45e01bbe49c8ca5a43d7e810bbe8b"
+        },
+        {
+          "verificationId": "g293-ui",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G293/check_pages.cjs",
+          "exitCode": 1,
+          "result": "failed",
+          "recordedAt": "2026-12-25T13:10:01.3815109+00:00",
+          "artifact": "build/G293/g293-ui.log.stderr",
+          "artifactSha256": "64275320004a7692ff7498792885454f088f61552a290bb24fd9a214680c4059",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Offline check caught a scalar/list mismatch in the summary for the sensitivity test. Region and witness checks passed but the summary did not render. Correct the renderer and rerun."
+        },
+        {
+          "verificationId": "g293-ui-ready",
+          "command": "$env:NODE_PATH='C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'; node build/G293/check_pages.cjs",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:10:46.7723585+00:00",
+          "artifact": "build/G293/g293-ui-ready.log",
+          "artifactSha256": "56af28df3f4096230fb2de73a8ae7f38b75870e7d069cd3325c352d946422005",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "108 offline endpoint/strategy/width cases, all 12 zone/leg/width views and numerical asset totals. No script errors or network requests."
+        },
+        {
+          "verificationId": "g293-controls",
+          "command": "& 'C:/Users/yinzs/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' -B -X utf8 build/G293/check_controls.py",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:08:23.0001532+00:00",
+          "artifact": "build/G293/g293-controls.log",
+          "artifactSha256": "98af2d9bfa718fbdb9b4179cda1a0d5ac2347ce67a9e72300251a980ec5dd1a6",
+          "sourceCommit": "6a70fc8683832d08ce454004e4be0c8738169aa3",
+          "notes": "Paired G291 vs G293 stop: 8 equal camera arrays, ray-counter records, RGB and PPM images. Final DXBC payloads verified against all three captures."
+        },
+        {
+          "verificationId": "g293-hybrid",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_run -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteGfx24HardwareRtDx12 -RequiredLabel suite.gfx24-hardware-rt-dx12 -ExpectedTestCount 3 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:14:19.6399220Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.8a37153665ec405a9bd71c373f572d45.json",
+          "artifactSha256": "f30fe25e17ae465acb153b387d8e8f8643514eb80f6890f5c0fa95e1b7d7b73e",
+          "sourceCommit": "b8ee65ba755b8650bfe030785cc126796329025b",
+          "notes": "G2 validation: RequiredSuite.suite.gfx24-hardware-rt-dx12, 3 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G293/g293-hybrid.",
+          "sourceDigest": "edfaec1f17651e81d21332d12f7304406671c83a7fb7da106ea787abb0a9c647",
+          "runId": "8a37153665ec405a9bd71c373f572d45"
+        },
+        {
+          "verificationId": "g293-rt",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:14:41.1495367Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.39616e8305ba45858fa34a8143722abf.json",
+          "artifactSha256": "24eb3c78e52def221480de54bda94bc161a326ad93facf5af9e6244c35c23712",
+          "sourceCommit": "b8ee65ba755b8650bfe030785cc126796329025b",
+          "notes": "G2 validation: RequiredSuite.suite.rtgi-transport, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G293/g293-rt.",
+          "sourceDigest": "edfaec1f17651e81d21332d12f7304406671c83a7fb7da106ea787abb0a9c647",
+          "runId": "39616e8305ba45858fa34a8143722abf"
+        },
+        {
+          "verificationId": "g293-probes",
+          "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File .\\Scripts\\run_required_suite.ps1 -ConfigurePreset win_x64_gfx24_hardware_rt_release -BuildPreset win_x64_gfx24_hardware_rt_release -TestPreset win_x64_gfx24_hardware_rt_release_probe_visibility -BuildDir build\\win_x64_gfx24_hardware_rt_release -Configuration Release -BuildTarget RVXValidationSuiteProbeVisibility -RequiredLabel suite.probe-visibility -ExpectedTestCount 1 -BaseRef master",
+          "exitCode": 0,
+          "result": "passed",
+          "recordedAt": "2026-12-25T13:15:09.6948637Z",
+          "artifact": ".agent-harness/receipts/RequiredSuite.600bd781ddde415daf745a492ed13a0a.json",
+          "artifactSha256": "d370c293ecab47d218ce51e6a23fe43f0789b6f1336c9ee7791b4063b1a2c615",
+          "sourceCommit": "b8ee65ba755b8650bfe030785cc126796329025b",
+          "notes": "G2 validation: RequiredSuite.suite.probe-visibility, 1 selected and passed without skips. Verified command, source, request and report identities. Archived under build/G293/g293-probes.",
+          "sourceDigest": "edfaec1f17651e81d21332d12f7304406671c83a7fb7da106ea787abb0a9c647",
+          "runId": "600bd781ddde415daf745a492ed13a0a"
         }
       ],
-      "nextStep": "Verify the local G2.9.2 evidence checkpoint. In the following isolated study, classify actual cooked material hits by segment, in particular the single thin layer and unsupported alpha/coat cases.",
+      "nextStep": "Bind Architecture to the material-study checkpoint. Quantify conservative invalidation using G292 A/B/A samples and unchanged trajectories before deciding whether to implement partial updates.",
       "blocker": null,
-      "updatedAt": "2026-12-25T10:06:23.908357+00:00"
+      "updatedAt": "2026-12-25T13:15:32.109341+00:00"
     }
   ]
 }
