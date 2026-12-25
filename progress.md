@@ -259,3 +259,23 @@ Moved concrete adapter construction/wiring and readiness/pass-chain/receipt aggr
 - 2026-12-21. gfx-24 paused by request after G1 and C5. Current 21b077b2fd2c on baa3afe5, x64 SSE2 rigid matrix checks and scalar fallback. Architecture 57ddc72dfaca4e9d8a16479a965a2b16, Release ce263f54f7c54315ab2b750c8cabf89d, Debug f0c31ca40274480c8d90b04b98890643, DXR 92440cabadbe46088ccbb983526e6575 and Shipping da6bf02fd57e4d64968154081841a57c verified. Two interrupted series retained. See build/RenderAcceptance1220/paused-20261221-c5.json and ../ArchitectureReview/RenderVerseX-MasterPlan-Results.html. No new commit or push.
 
 - 2026-12-22. gfx-24 F1 review and module split through 4e5c0f2548e8. See ArchitectureReview/F1ReleaseReview.md. Architecture 8aa2756c70a44c30acdbb6d65a94a65a on local product c77ea86b143c and focused Release and Debug checks verified. Preserve the two interrupted C5 runs and two unexplained G1 room gaps. Default policies unchanged. The wider plan remains active.
+
+- 2026-12-24. gfx-24 F1.1 B+ and C6 measurement on 4860a5fd plus c39f93bbf773. Frame-tagged DX12 incidents, opt-in handoff timing, UTF-8 source identity and matched tail analysis. Build Truth 1cd51019fa454beea7c7b21a67e466e4 and Architecture 886078ff5f3d4e69aee2461c1a44c577. Keep the two distinct long frames and target camera-change recording next. See ArchitectureReview/F11.md. No commit or push.
+
+- 2026-12-24. gfx-24 C6 closed without promotion. D2 and G1.5 preserve prior defaults. Ideal G2 near-wall model reached a sampled 4.79% worst lit error at 0.25 m. Next validate real visibility. See ArchitectureReview/C6D2.md and build/C6D2. Architecture 1b7c0d6ef9514c99943b335b05131359 on ac44c6a52981. No commit or push.
+
+- 2026-12-25. gfx-24 G2.1 hardware near-wall prototype passed. G2.2 sparse moment estimates rejected. G2.3 reduced sampling retained only as a patch experiment. See ArchitectureReview/G21.md and g21-* evidence on c28061870bc4. No runtime defaults, commits or pushes changed.
+
+- 2026-12-25. gfx-24 G2.3 extended, G2.4 temporal prototype and GPU reduction comparison on 01a7fc7586f3. See ArchitectureReview/G24.md and g24-* evidence. Retain static fallback during motion and keep rendering defaults. Next isolate asynchronous RenderGraph ownership. No commit or push.
+
+- 2026-12-25. gfx-24 G2.5 integrated a resident DXR patch with RenderGraph. Keep it opt-in. See ArchitectureReview/G25.md, g25-* on 2581ade1d024 and build/G25/parity3. Northline identity varies despite pixel parity. Next measure anchor-only early completion. No commit or push.
+
+- 2026-12-25. gfx-24 G2.6 adaptive and compacted resident probe updates measured on DX12. Guarded overlap is the next camera candidate, dense regressions remain. G2.7 offline Hero coverage checked. See ArchitectureReview/G26.md and g26-* on 2bf4df4e1767. Rendering defaults unchanged. No commit or push.
+
+- 2026-12-25. gfx-24 G2.7 isolated Hero camera and shadow-only plane tested. Keep stock defaults due to presentation bias. Next test temporal handling of the residual. See ArchitectureReview/G27.md and g27-* evidence on 16963589ce19. No commit or push.
+
+- 2026-12-25. gfx-24 G2.7.1 isolated temporal fix passed matched Hero, motion, cut and partition checks. G2.8 Bay raster key response established. See ArchitectureReview/G271.md and g271-* on babf6d1ba0ec. No promotion, commit or push.
+
+- 2026-12-25. gfx-24 G2.8 Bay RGB reference and two-pose cache verified in opt-in host. Fixed shared cross-queue reader ordering after failing regression. Stock four-scene pixels matched. See ArchitectureReview/G28.md and g28-* on b25d3f2519e9. No default GI, commit or push.
+
+- 2026-12-25. gfx-24 Reviewed and checkpointed F1.1 through G2.8 in 11 local module commits ending at 2ed3b391. Hardened graph abort handling, probe upload and opaque-only material qualification. Gates g291-pre-* and close-* cover the updated worktree. Next update the plan and validate expanded receivers. No push.

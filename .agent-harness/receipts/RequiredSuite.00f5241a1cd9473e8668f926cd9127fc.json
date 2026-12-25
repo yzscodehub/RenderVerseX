@@ -1,0 +1,78 @@
+{
+  "schema": "RVX.AgentHarness.RequiredSuiteReceipt",
+  "schemaVersion": 3,
+  "runId": "00f5241a1cd9473e8668f926cd9127fc",
+  "immutableReceiptPath": ".agent-harness/receipts/RequiredSuite.00f5241a1cd9473e8668f926cd9127fc.json",
+  "generatedAtUtc": "2026-12-25T06:04:12.4403726Z",
+  "request": {
+    "baseRef": "master",
+    "configurePreset": "win_x64_gfx24_hardware_rt_release",
+    "buildPreset": "win_x64_gfx24_hardware_rt_release",
+    "testPreset": "win_x64_gfx24_hardware_rt_release_rtgi_transport",
+    "buildDir": "build/win_x64_gfx24_hardware_rt_release",
+    "configuration": "Release",
+    "buildTargets": [
+      "RVXValidationSuiteRtgiTransport"
+    ],
+    "requiredLabel": "suite.rtgi-transport",
+    "expectedTestCount": 1,
+    "fresh": false,
+    "skipConfigure": false,
+    "runnerDigest": {
+      "algorithm": "sha256:path-content-v1",
+      "digest": "7d75ac7f988718448de24e1486fde5d018fca462c83eefc28eb0479f6d91caea",
+      "files": [
+        {
+          "path": "Scripts/BuildTruth/BuildTruthV3.psm1",
+          "sha256": "d4789221d05ab90d512544c512853db5d084e8604c0ae8755f9037470406c0a5",
+          "size": 53574
+        },
+        {
+          "path": "Scripts/BuildTruth/ValidationProcessEnvironment.psm1",
+          "sha256": "f013b8727c1c120c3f5f177deb17c36ef2c5a2db6e6db546e06363878df58fd7",
+          "size": 8967
+        },
+        {
+          "path": "Scripts/run_required_suite.ps1",
+          "sha256": "db6a9f855d39a91e99f3fc1df4be3eaed9bfde64c21db428ca1c91aa9295e0a3",
+          "size": 31142
+        }
+      ]
+    }
+  },
+  "source": {
+    "commit": "4860a5fd5bbf927b404d98209f9cebb8b2e4e013",
+    "fingerprintBefore": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2766,
+      "digest": "16963589ce19551de3973efec54bd20a1d6497fcedf250e9e8e1b80d431867f6"
+    },
+    "fingerprintAfter": {
+      "algorithm": "sha256:path-state-content-v1",
+      "fileCount": 2766,
+      "digest": "16963589ce19551de3973efec54bd20a1d6497fcedf250e9e8e1b80d431867f6"
+    }
+  },
+  "report": {
+    "path": "build/win_x64_gfx24_hardware_rt_release/BuildTruth/RequiredSuite.suite.rtgi-transport.json",
+    "sha256": "bbc4d24f8b103b72f7631a1d1d8ec348187149deeea35a2662bf6538d3d1b97a",
+    "size": 2832
+  },
+  "junit": {
+    "path": "build/win_x64_gfx24_hardware_rt_release/BuildTruth/JUnit.suite.rtgi-transport.xml",
+    "sha256": "157b631d89bd6437561c43e137810b9bf900b67f4f2c0d15427a36bc80688f6a",
+    "outcome": {
+      "testCaseCount": 1,
+      "failureCount": 0,
+      "errorCount": 0,
+      "skippedCount": 0,
+      "notRunCount": 0,
+      "disabledSuiteCount": 0
+    }
+  },
+  "requiredLabel": "suite.rtgi-transport",
+  "selectedTests": [
+    "RayTracedDiffuseGIValidation.HardwareOneBouncePreservesEnergyAndVisibility"
+  ],
+  "semanticArtifacts": []
+}
