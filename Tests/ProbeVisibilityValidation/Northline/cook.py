@@ -30,31 +30,50 @@ def files_under(path):
             for item in sorted(path.rglob("*")) if item.is_file()}
 
 
-def make_variant(source, includes):
+def make_variant(source, includes, coverage=False, split=False, layout="uniform"):
     ray = source / "RayTracing"
     diffuse = ray / "RayTracedDiffuseGI.hlsl"
-    diffuse.write_text(descriptors.ray_source(diffuse.read_text(encoding="utf-8-sig")),
-                       encoding="utf8", newline="\n")
+    define = "#define RVX_BAY_COVERAGE 1\n" if coverage else ""
+    if split:
+        if not coverage:
+            raise ValueError("Split reference samples require the coverage variant")
+        define += "#define RVX_BAY_SPLIT 1\n"
+    if layout != "uniform":
+        if not split or layout not in ("wide", "guard", "grazing"):
+            raise ValueError("Alternative layouts require split coverage sampling")
+        define += f"#define RVX_BAY_{layout.upper()} 1\n"
+    ray_source = diffuse.read_text(encoding="utf-8-sig")
+    if coverage:
+        ray_source = descriptors.ray_source(ray_source, coverage=True)
+    else:
+        ray_source = descriptors.ray_source(ray_source)
+    diffuse.write_text(define + ray_source, encoding="utf8", newline="\n")
     composite = ray / "DiffuseGIComposite.hlsl"
     text = composite.read_text(encoding="utf-8-sig")
     marker = "[numthreads"
     if text.count(marker) != 1:
         raise ValueError("Cannot locate the start of the stock GI composite compute shader")
-    composite.write_text(text[:text.index(marker)] + '#include "BayCompose.hlsli"\n',
+    composite.write_text(define + text[:text.index(marker)] + '#include "BayCompose.hlsli"\n',
                          encoding="utf8", newline="\n")
     for path in includes:
         with (ray / path.name).open("xb") as target:
             target.write(path.read_bytes())
 
 
-def cook(tag, spp):
+def cook(tag, spp, coverage=False, split=False, layout="uniform"):
+    if layout != "uniform" and (not split or layout not in ("wide", "guard", "grazing")):
+        raise ValueError("Alternative layouts require split coverage sampling")
+    if split and not coverage:
+        raise ValueError("--split requires --coverage")
     if os.name != "nt" or Path.cwd().resolve() != ROOT:
         raise RuntimeError("Run from the RenderVerseX repository root on Windows")
+    base = ROOT / "build" / ("G291" if coverage else "G28")
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", tag):
-        raise ValueError("Expected a new build/G28 directory tag")
-    base = ROOT / "build/G28"
+        raise ValueError(f"Expected a new {base.name} directory tag")
+    if coverage and base.resolve() == base:
+        base.mkdir(exist_ok=True)
     if base.resolve(strict=True) != base:
-        raise ValueError("Expected a local build/G28 directory")
+        raise ValueError(f"Expected a local build/{base.name} directory")
     includes = sorted(path for path in HERE.glob("*.hlsli") if path.is_file())
     if not {"BayRay.hlsli", "BayCompose.hlsli"}.issubset(path.name for path in includes):
         raise ValueError("Missing Northline ray or compose input")
@@ -69,12 +88,12 @@ def cook(tag, spp):
     source = work / "source"
     shaders = work / "shaders"
     shutil.copytree(SHADERS, source)
-    make_variant(source, includes)
-    layout = source / "RayTracing/BayLayout.hlsli"
+    make_variant(source, includes, coverage=coverage, split=split, layout=layout)
+    shader_layout = source / "RayTracing/BayLayout.hlsli"
     if spp != 128:
-        text = descriptors.replace(layout.read_text("utf8"), "BAY_REFERENCE_SPP = 128;",
+        text = descriptors.replace(shader_layout.read_text("utf8"), "BAY_REFERENCE_SPP = 128;",
                                    f"BAY_REFERENCE_SPP = {spp};")
-        layout.write_text(text, encoding="utf8", newline="\n")
+        shader_layout.write_text(text, encoding="utf8", newline="\n")
     variant = files_under(source)
 
     argv = list(map(str, [COOKER, "--source", source, "--output", shaders,
@@ -97,7 +116,7 @@ def cook(tag, spp):
     if any(digest(Path(path)) != value for path, value in inputs.items()):
         raise RuntimeError("Local shader dependencies changed during the cook")
     evidence = {
-        "schema": "RVX.BayCamera.Cook.v1",
+        "schema": "RVX.BayCoverage.Cook.v1" if coverage else "RVX.BayCamera.Cook.v1",
         "inputs": inputs,
         "samplesPerPixel": spp,
         "shaderInputs": shader_inputs,
@@ -107,6 +126,9 @@ def cook(tag, spp):
         "files": packed,
         "artifactRoot": str(artifact_root),
     }
+    if coverage:
+        evidence["referenceSlices"] = 8 if split else 1
+        evidence["layout"] = layout
     with (work / "result.json").open("x", encoding="utf8", newline="\n") as output:
         json.dump(evidence, output, indent=2)
         output.write("\n")
@@ -115,7 +137,10 @@ def cook(tag, spp):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", help="New output directory under build/G28")
+    parser.add_argument("tag", help="New output directory tag")
+    parser.add_argument("--coverage", action="store_true", help="Cook the three-panel experiment under build/G291")
+    parser.add_argument("--split", action="store_true", help="Divide the per-pixel reference into eight equal groups")
+    parser.add_argument("--layout", choices=["uniform", "wide", "guard", "grazing"], default="uniform")
     parser.add_argument("--spp", type=int, choices=[128, 512], default=128)
     args = parser.parse_args()
-    cook(args.tag, args.spp)
+    cook(args.tag, args.spp, coverage=args.coverage, split=args.split, layout=args.layout)

@@ -58,7 +58,7 @@ def transform(path, source):
         "                for(uint32 t=0;t<4;++t) for(uint32 i=0;i<capacities[t];++i)")
 
 
-def ray_source(source):
+def ray_source(source, *, coverage=False):
     source = replace(source, "Texture2D<float4> GITextures[256] : register(t10);",
                      f"Texture2D<float4> GITextures[{TEXTURES}] : register(t10);")
     source = replace(source, "if (index >= 256 ||", f"if (index >= {TEXTURES} ||")
@@ -78,6 +78,14 @@ def ray_source(source):
     float4 BayCenterOuter;
     uint4 BayJob;
     uint4 BayMeta;""")
+    if coverage:
+        source = replace(source, "    uint4 BayMeta;", """    uint4 BayMeta;
+    float4 BayClipX;
+    float4 BayClipY;
+    float4 BayClipW;""")
+        source = replace(source, "Texture2D<float4> GIReceiverResponse : register(t779);",
+                         "Texture2D<float4> GIReceiverResponse : register(t779);\n"
+                         "Texture2D<uint> BayMaterial : register(t782);")
     source = replace(source, "static const uint GI_TRANSMISSION = 2u;",
         "static const uint GI_TRANSMISSION = 2u;\nstatic const uint GI_UNSUPPORTED = 3u;")
     source = replace(source, '[shader("anyhit")]', '''// The known out-of-contract material blocks a secondary ray without

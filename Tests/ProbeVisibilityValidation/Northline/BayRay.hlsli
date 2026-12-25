@@ -39,7 +39,8 @@ float3 IntegrateBay(float3 receiver, float3 normal, uint first, uint count,
 void BayWitness(uint lane, inout bool valid)
 {
     const float3 floorPoint = lane == 0 ? float3(-1.4, 0.0, 0.2) : float3(0, 0, -2.18);
-    const float3 origin = BayCenterOuter.xyz + float3(0, 0, GIEnvironmentAndBias.y);
+    // Both witnesses keep the original unobstructed and blocked wall-to-floor segments.
+    const float3 origin = float3(-.75,1.9,-4.8745) + float3(0, 0, GIEnvironmentAndBias.y);
     GIPayload hit = GITrace(origin, normalize(floorPoint-origin));
     if (!hit.valid || hit.hit != GI_DIFFUSE)
     {
@@ -56,6 +57,9 @@ void BayWitness(uint lane, inout bool valid)
     GIDiagnostics.Store4(addr+64, uint4(stats.shadow, stats.blocked, stats.unsupported, stats.lit));
 }
 
+#if defined(RVX_BAY_COVERAGE)
+#include "BayCoverage.hlsli"
+#else
 float3 ReadBay(float3 pos, inout bool valid)
 {
     float2 uv = saturate((pos.xy - BayCenterOuter.xy) / (2 * BAY_HALF) + 0.5);
@@ -79,6 +83,8 @@ float3 ReadBay(float3 pos, inout bool valid)
         * (BayColorPower.w / BAY_BASE_POWER);
 }
 
+#endif
+
 [shader("raygeneration")]
 void DiffuseGIRayGen()
 {
@@ -86,7 +92,9 @@ void DiffuseGIRayGen()
     const uint index = pixel.x + pixel.y * GIExtentSamplesSeed.x;
     uint bytes;
     GIDiagnostics.GetDimensions(bytes);
+#if !defined(RVX_BAY_SPLIT)
     GIOutput[pixel] = 0;
+#endif
     if (bytes != BAY_BYTES || any(GIExtentSamplesSeed.xy != uint2(2560,1440)) ||
         BayJob.y > BAY_BATCH || BayJob.x + BayJob.y > BAY_SITES ||
         BayJob.z > 3 || BayMeta.x == 0)
@@ -105,12 +113,19 @@ void DiffuseGIRayGen()
         GIDiagnostics.Store4(96, asuint(BayColorPower));
         GIDiagnostics.Store4(112, asuint(BayAxisInner));
         GIDiagnostics.Store4(192, asuint(BayCenterOuter));
+#if defined(RVX_BAY_COVERAGE)
+        GIDiagnostics.Store(208, 0x47323931u);
+#else
         GIDiagnostics.Store(208, 0x42323831u);
+#endif
         GIDiagnostics.Store(212, asuint(RVXExposureProducerScale(GIExposure[0])));
     }
     if (index < 2 && (BayJob.z == 0 || BayJob.z == 3) && BayColorPower.w > 0)
         BayWitness(index, valid);
 
+#if defined(RVX_BAY_COVERAGE)
+    ResolveBayCoverage(pixel,index,valid);
+#else
     if (index < BayJob.y * BAY_BLOCKS)
     {
         const uint node = BayJob.x + index / BAY_BLOCKS;
@@ -135,7 +150,7 @@ void DiffuseGIRayGen()
         float3 n = float3(oct,1-abs(oct.x)-abs(oct.y));
         if (n.z<0) n.xy = (1-abs(n.yx))*float2(n.x>=0?1:-1,n.y>=0?1:-1);
         n = normalize(n);
-        const uint addr = BAY_PIXELS + ((pixel.y-BAY_MIN.y)*BAY_EXTENT + pixel.x-BAY_MIN.x)*64;
+        const uint addr = BAY_PIXELS + ((pixel.y-BAY_MIN.y)*BAY_EXTENT.x + pixel.x-BAY_MIN.x)*64;
         const float3 delta = abs(pos - BayCenterOuter.xyz);
         const bool inside = response.a >= 0.5 && n.z > 0.995 &&
             all(delta.xy <= BAY_HALF) && delta.z <= 0.004;
@@ -159,6 +174,7 @@ void DiffuseGIRayGen()
         GIDiagnostics.Store4(addr+32, asuint(response));
         GIDiagnostics.Store4(addr+48, asuint(float4(incoming * response.rgb,0)));
     }
+#endif
     if (!valid)
     {
         uint unused;

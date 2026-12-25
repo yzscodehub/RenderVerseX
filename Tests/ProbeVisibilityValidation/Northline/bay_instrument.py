@@ -9,7 +9,75 @@ def replace(source, before, after):
     return source.replace(before, after)
 
 
-def transform(path, source):
+def coverage_bindings(path, source):
+    """Read the same frame's GBuffer material slot through a graph-owned view."""
+    if path.name == "RayTracingPipelines.cpp":
+        anchor = "bindings.AddBinding(781,RHIBindingType::SampledTexture,visibility);"
+        return replace(source, anchor, anchor + "\n    " + anchor.replace("781", "782"))
+    for before, after in (
+        ("RGTextureHandle output{}, depth{}", "RGTextureHandle material{}, output{}, depth{}"),
+        ("RGTextureViewHandle outputView{}", "RGTextureViewHandle materialView{}, outputView{}"),
+        ("!lighting.worldNormal.IsValid()", "!lighting.materialIdentity.IsValid() || !lighting.worldNormal.IsValid()"),
+        ("frame->normal=lighting.worldNormal;", "frame->normal=lighting.worldNormal; frame->material=lighting.materialIdentity;"),
+        ("frame->normalView=ReadTexture(b,frame->normal);", """frame->normalView=ReadTexture(b,frame->normal);
+                frame->materialView=ReadTexture(b,frame->material);"""),
+        ("if(!depth||!normal||!response", """auto* material=c.GetTextureView(f.materialView);
+                if(!material||!depth||!normal||!response"""),
+        (".BindTexture(781,specular);", ".BindTexture(781,specular).BindTexture(782,material);"),
+        ("sizeof(GIConstants) == 208", "sizeof(GIConstants) == 256"),
+        # Reuse the compute descriptor layout, but finish partials on a
+        # dedicated graph edge before any spatial or history consumer.
+        ("irradiance=frame->output; m_pending.push_back(frame); error.clear(); return true;",
+         """irradiance=frame->output;
+        m_pending.push_back(frame);
+        if (frame->bay.reductionPending)
+        {
+            RGTextureHandle reduced;
+            if (!Composite(graph,context,lighting,lighting.diffuseResponse,reduced,error))
+                return false;
+            frame->bay.reductionPending=false;
+            irradiance=reduced;
+        }
+        error.clear(); return true;"""),
+        ("struct GICompositeData\n        {", """struct GICompositeData
+        {
+            bool reduction=false;"""),
+        ("resources.frame=*pending;", """resources.frame=*pending;
+        resources.reduction=resources.frame->bay.reductionPending;"""),
+        ("context.litReflections?1u:0u,0,0}};", "context.litReflections?1u:0u,resources.reduction?1u:0u,0}};"),
+        ("output=graph.CreateTexture(desc);\n        if(!output.IsValid()) {error=\"GI replacement",
+         "output=resources.reduction ? resources.frame->output : graph.CreateTexture(desc);\n"
+         "        if(!output.IsValid()) {error=\"GI replacement"),
+        (" view.format=RHIFormat::RGBA16_FLOAT;\n                d.outputView=b.Write(b.CreateTextureView(output,view),MakeRGAccessDesc(RHIResourceState::UnorderedAccess,RHIShaderStage::Compute));",
+         """ view.format=RHIFormat::RGBA16_FLOAT;
+                const auto uav=b.CreateTextureView(output,view);
+                const auto access=MakeRGAccessDesc(RHIResourceState::UnorderedAccess,RHIShaderStage::Compute);
+                d.outputView=d.reduction ? b.ReadWrite(uav,access) : b.Write(uav,access);"""),
+        ('const bool composed=graph.AddPass<GICompositeData>("DiffuseGIReplacement",RenderGraphPassType::Compute,',
+         """const bool composed=graph.AddGraphCallback(resources.reduction ? "BayReduce" : "BayResolve", context, [&](RenderGraph& owner) {
+            owner.AddPass<GICompositeData>(resources.reduction ? "BayReduceSamples" : "DiffuseGIReplacement",RenderGraphPassType::Compute,
+                RenderGraphQueueAffinity::Graphics,"""),
+        ("""                c.Commands().Dispatch((d.width+7)/8,(d.height+7)/8,1);
+            });
+        if(!composed)""",
+         """                if (!d.frame->bay.Compute(c.Commands(),d.width,d.height,d.reduction))
+                    c.MarkExecutionFailed("Bay compose timestamp unavailable");
+            });
+        });
+        if(!composed)"""),
+        ("        struct ReadbackData { Ref<DiffuseGIFrame> frame; };",
+         """        if (resources.reduction) return true;
+        struct ReadbackData { Ref<DiffuseGIFrame> frame; };"""),
+        ("constants.bay=frame->bay.constants;", """constants.bay=frame->bay.constants;
+        constants.extentSamplesSeed[2]=Bay::session->panel;"""),
+        ("Bay::session->Prepare(frame->bay,*m_device,context,selected)",
+         "Bay::session->Prepare(frame->bay,*m_device,context,selected,materials)"),
+    ):
+        source = replace(source, before, after)
+    return "#define RVX_BAY_COVERAGE 1\n" + source
+
+
+def transform(path, source, *, coverage=False):
     if path.name == "RoadsideStationSample.cpp":
         return replace(lamp.scenario(source),
             "    if (!m_walkthrough)\n        return true;\n\n    m_position = ForecourtSpawn;",
@@ -37,7 +105,7 @@ def transform(path, source):
         return lamp.runner(source)
     source = descriptors.transform(path, source)
     if path.name == "RayTracingPipelines.cpp":
-        return source
+        return coverage_bindings(path, source) if coverage else source
     if path.name != "DiffuseGI.cpp":
         raise ValueError(path)
     source = replace(source, "namespace RVX\n{", """#include "BayCache.h"
@@ -80,7 +148,7 @@ namespace RVX
 """ + source[end:]
     source = replace(source, "constexpr PointBounce::Counters zero{};", "constexpr std::array<uint8,Bay::RVX_FIELD_OFFSET + Bay::RVX_FIELD_BYTES> zero{};")
     source = replace(source, "zero.data(), frame->CounterBytes()", "zero.data(), zero.size()")
-    source = replace(source, "counters.size = frame->CounterBytes();", "counters.size = Bay::RVX_TOTAL;")
+    source = replace(source, "counters.size = frame->CounterBytes();", "counters.size = frame->bay.storageBytes;")
     source = replace(source, "counters.memoryType=RHIMemoryType::Readback;", "counters.size=frame->CounterBytes(); counters.memoryType=RHIMemoryType::Readback;")
     source = replace(source, 'if(!graph.AddPass<PassData>("DiffuseGICounterClear",RenderGraphPassType::Copy,',
         '''if(!graph.AddGraphCallback("BayStage", context, [&](RenderGraph& owner) {
@@ -136,4 +204,4 @@ namespace RVX
     source = replace(source, "{ m_pending.clear(); m_completed={};", """{
         if (Bay::session && Bay::session->owner==this) Bay::session.reset();
         m_pending.clear(); m_completed={};""")
-    return source
+    return coverage_bindings(path, source) if coverage else source

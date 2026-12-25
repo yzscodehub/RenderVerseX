@@ -9,6 +9,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[3]
 HOME = ROOT / "build/G28"
+COVERAGE_HOME = ROOT / "build/G291"
 TREE = ROOT / "build/win_x64_release"
 RELEASE = TREE / "Samples/RenderVerseSamples/Release"
 STOCK = RELEASE / "RenderVerseSamplesCooked.exe"
@@ -30,13 +31,21 @@ def write(path, value):
         json.dump(value, file, indent=2)
 
 
-def capture(host, cook, tag, mode, variant, seed, frames):
+def capture(host, cook, tag, mode, variant, seed, frames, panel=None):
     if not __debug__ or not all(re.fullmatch("[a-z0-9-]{1,40}", x) for x in [host, cook, tag]):
         raise ValueError("Use assertions and fresh local tags")
-    assert ROOT == Path.cwd() and HOME.resolve(strict=True) == HOME
-    result = HOME / tag
-    exe = HOME / host / "BayCamera.exe"
-    meta = read(HOME / host / "result.json")
+    coverage = panel is not None
+    if coverage and (panel not in ("wall", "floor", "seam") or cook == "stock" or
+                     variant not in ("reference", "cache", "lean", "baseline")):
+        raise ValueError("Choose a G291 panel, coverage shader package, and coverage capture variant")
+    base = COVERAGE_HOME if coverage else HOME
+    assert ROOT == Path.cwd() and base.resolve(strict=True) == base
+    result = base / tag
+    exe = base / host / "BayCamera.exe"
+    host_receipt = base / host / "result.json"
+    meta = read(host_receipt)
+    schema_prefix = "RVX.BayCoverage" if coverage else "RVX.BayCamera"
+    assert meta["schema"] == schema_prefix + ".Host.v1", "Mismatched host schema"
     assert Path(meta["image"]) == exe == exe.resolve(strict=True)
     assert digest(exe) == meta["imageSHA256"] and digest(STOCK) == meta["stock"]
     pins = {
@@ -51,8 +60,16 @@ def capture(host, cook, tag, mode, variant, seed, frames):
         data = read(TREE / "ShowcasePerformance/f11-tour/summary.json")
         pins.update({root / row["path"]: row["sha256"].lower() for row in data["shaderHashes"]["dx12"]})
     else:
-        root = HOME / cook / "shaders"
-        package = read(HOME / cook / "result.json")
+        root = base / cook / "shaders"
+        cook_receipt = base / cook / "result.json"
+        package = read(cook_receipt)
+        assert package["schema"] == schema_prefix + ".Cook.v1", "Mismatched cook schema"
+        if coverage:
+            assert (root / "DX12").resolve(strict=True) == root / "DX12"
+            assert Path(package["artifactRoot"]) == root / "DX12"
+            assert package["samplesPerPixel"] in (128, 512)
+            pins[host_receipt] = digest(host_receipt)
+            pins[cook_receipt] = digest(cook_receipt)
         assert len(package["files"]) > 0
         pins.update({root / "DX12" / name: value for name, value in package["files"].items()})
     assert all(digest(p)==value for p,value in pins.items())
@@ -60,11 +77,16 @@ def capture(host, cook, tag, mode, variant, seed, frames):
     result.mkdir()
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith("RVX_")}
     env["PATH"] = os.pathsep.join([str(RELEASE), str(TREE / "vcpkg_installed/x64-windows/bin"), env["PATH"]])
+    run_prefix = "g291-" if coverage else "g28-"
     settings = dict(RVX_G28_MODE=mode, RVX_G28_VARIANT=variant, RVX_G28_SEED=str(seed),
-                    RVX_G28_OUTPUT=str(result), RVX_VALIDATION_RUN_ID="g28-"+tag,
+                    RVX_G28_OUTPUT=str(result), RVX_VALIDATION_RUN_ID=run_prefix+tag,
                     RVX_VALIDATION_PRESET="win_x64_release",
                     RVX_VALIDATION_SOURCE_COMMIT=subprocess.check_output(["git","rev-parse","HEAD"]).decode().strip(),
                     RVX_DX12_DEBUG_QUEUE_REPORT_PATH=str(result / "native.json"))
+    if coverage:
+        settings["RVX_G291_PANEL"] = panel
+        assert package["referenceSlices"] in (1, 8)
+        settings["RVX_G291_SLICES"] = str(package["referenceSlices"])
     args = [str(STOCK), "--sample","roadside-station","--backend","dx12","--cooked-shader-root",str(root),
             "--pipeline","deferred","--render-path","direct","--quality","high","--view","bay",
             "--smoke","--borderless-window","--frames",str(frames),"--capture-tick",str(frames),
@@ -95,7 +117,10 @@ def capture(host, cook, tag, mode, variant, seed, frames):
     assert not any(native[k] for k in ("messageCount","retrievalMessageCount","discardedMessageCount",
                                        "warningCount","errorCount","corruptionCount","messages"))
     assert (result/"bay.ppm").stat().st_size >= 2560*1440*3
-    record_bytes = 384 if variant == "lean" else 264112
+    if coverage:
+        record_bytes = 416 if variant == "lean" else 1970848
+    else:
+        record_bytes = 384 if variant == "lean" else 264112
     assert (result/"frames.bin").stat().st_size == frames * record_bytes
     assert sample["renderDiagnostics"]["diffuseGICompleted"]
     assert sample["renderDiagnostics"]["diffuseGIFrameSequence"] == sample["presentedFrameSequence"]
@@ -110,6 +135,7 @@ if __name__ == "__main__":
         parser.add_argument(key)
     parser.add_argument("--mode", choices=["off","cycle","static"],default="static")
     parser.add_argument("--variant", choices=["reference","cache","single","lean","baseline"],default="reference")
+    parser.add_argument("--panel", choices=["wall", "floor", "seam"], help="Capture G291 coverage under build/G291")
     parser.add_argument("--seed",type=int,choices=[2603,9457,17389,42131],default=2603)
     parser.add_argument("--frames",type=int,choices=[120],default=120)
     capture(**vars(parser.parse_args()))

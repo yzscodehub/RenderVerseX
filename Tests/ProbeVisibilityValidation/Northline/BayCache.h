@@ -20,20 +20,44 @@
 
 namespace RVX::Bay
 {
+#if defined(RVX_BAY_COVERAGE)
+    constexpr uint32 RVX_SIDE = 16;
+    constexpr uint32 RVX_ROW = 32;
+    constexpr uint32 RVX_WINDOW_PIXELS = 30720; // 160x192, 320x96 or 240x128
+    constexpr uint32 RVX_HEADER = 256;
+    constexpr uint32 RVX_MAGIC = 0x47323931;
+    constexpr auto RVX_OUTPUT = "build/G291";
+#else
     constexpr uint32 RVX_SIDE = 9;
     constexpr uint32 RVX_ROW = 9;
+    constexpr uint32 RVX_WINDOW_PIXELS = 64 * 64;
+    constexpr uint32 RVX_HEADER = 224;
+    constexpr uint32 RVX_MAGIC = 0x42323831;
+    constexpr auto RVX_OUTPUT = "build/G28";
+#endif
+    constexpr uint32 RVX_BATCHES = RVX_SIDE * RVX_SIDE / RVX_ROW;
+    static_assert(RVX_BATCHES < 32 && RVX_BATCHES * RVX_ROW == RVX_SIDE * RVX_SIDE);
     constexpr uint32 RVX_FIELD_OFFSET = 512;
     constexpr uint32 RVX_FIELD_BYTES = RVX_SIDE * RVX_SIDE * 16;
-    constexpr uint32 RVX_AUDIT = RVX_FIELD_OFFSET + RVX_FIELD_BYTES + 64 * 64 * 64;
-    constexpr uint32 RVX_TOTAL = RVX_AUDIT + RVX_ROW * 256 * 16;
-    static_assert(RVX_TOTAL == 300816);
+    constexpr uint32 RVX_AUDIT = RVX_FIELD_OFFSET + RVX_FIELD_BYTES + RVX_WINDOW_PIXELS * 64;
+    constexpr uint32 RVX_PARTIAL_END = RVX_AUDIT + RVX_ROW * 256 * 16;
+#if defined(RVX_BAY_COVERAGE)
+    constexpr uint32 RVX_QUERY_COUNT = 6;
+    constexpr uint32 RVX_SPLIT_BYTES = RVX_WINDOW_PIXELS * 8 * 16;
+    static_assert(RVX_AUDIT + 160 == 1970848);
+#else
+    constexpr uint32 RVX_QUERY_COUNT = 2;
+    static_assert(RVX_PARTIAL_END == 300816);
+#endif
 
     struct Constants
     {
         Vec4 positionRange{}, colorPower{}, axisInner{}, centerOuter{};
         std::array<uint32,4> job{}, meta{};
+#if defined(RVX_BAY_COVERAGE)
+        Vec4 clipX{}, clipY{}, clipW{};
+#endif
     };
-    static_assert(sizeof(Constants)==96);
 
     struct Generation
     {
@@ -42,7 +66,7 @@ namespace RVX::Bay
         uint32 scheduled = 0;
         uint32 confirmed = 0;
         bool failed = false;
-        bool Ready() const { return !failed && confirmed == (1u<<RVX_SIDE)-1; }
+        bool Ready() const { return !failed && confirmed == (1u<<RVX_BATCHES)-1; }
     };
 
     struct Receipt final : IRenderGraphExecutionTerminalObserver
@@ -67,7 +91,14 @@ namespace RVX::Bay
         std::array<uint64,12> audit{};
         RHIQueryPoolRef timestamps;
         RHIBufferRef timing;
+        uint32 storageBytes = RVX_PARTIAL_END;
         bool timed = false;
+#if defined(RVX_BAY_COVERAGE)
+        bool composed = false;
+        bool reductionPending = false;
+        bool reduced = false;
+        bool Split() const { return storageBytes != RVX_PARTIAL_END; }
+#endif
         uint32 readbackBytes = RVX_AUDIT;
 
         bool Updating() const { return constants.job[1]!=0; }
@@ -78,6 +109,9 @@ namespace RVX::Bay
             if (!receipt || token.count!=1 || token.points[0].domain!=GPUQueueDomain::Graphics ||
                 token.points[0].value==0 || token.points[0]!=receipt->point || !timed)
                 return false;
+#if defined(RVX_BAY_COVERAGE)
+            if (!composed || reduced != Split() || reductionPending) return false;
+#endif
             audit[8]=token.points[0].value;
             if (Updating())
             {
@@ -100,6 +134,25 @@ namespace RVX::Bay
                     commands.TryResolveQueries(timestamps.Get(),0,2,timing.Get(),0);
             return timed;
         }
+
+#if defined(RVX_BAY_COVERAGE)
+        bool Compute(RHICommandContext& commands, uint32 w, uint32 h, bool reduction)
+        {
+            const uint32 first = reduction ? 2 : 4;
+            if (commands.GetQueueType()!=RHICommandQueueType::Graphics ||
+                !commands.TryWriteTimestamp(timestamps.Get(),first)) return false;
+            if (reduction)
+                commands.Dispatch(30,16,1); // 240 x 128 threads, remapped to the audit window
+            else
+                commands.Dispatch((w+7)/8,(h+7)/8,1);
+            if (!commands.TryWriteTimestamp(timestamps.Get(),first+1) ||
+                !commands.TryResolveQueries(timestamps.Get(),first,2,timing.Get(),first*sizeof(uint64)))
+                return false;
+            if (reduction) reduced = true;
+            else composed = true;
+            return true;
+        }
+#endif
     };
 
     struct Key
@@ -107,6 +160,10 @@ namespace RVX::Bay
         uint64 scene{}, structure{}, surface{}, camera{}, cut{}, lamp{}, objects{};
         Vec3 position{}, direction{}, color{};
         float32 range{}, inner{}, outer{};
+#if defined(RVX_BAY_COVERAGE)
+        uint64 materials{};
+        uint32 panel{};
+#endif
         bool operator==(const Key&) const = default;
 
         bool Matches(const Key& other) const
@@ -148,6 +205,10 @@ namespace RVX::Bay
     {
         const void* owner=nullptr;
         uint32 seed=0;
+#if defined(RVX_BAY_COVERAGE)
+        uint32 panel=0;
+        bool split=false;
+#endif
         bool useCache=false;
         bool keepPrevious=false;
         bool compactAudit=false;
@@ -162,7 +223,17 @@ namespace RVX::Bay
         bool Begin(const void* renderer)
         {
             namespace fs=std::filesystem;
-            auto home=fs::canonical(fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path()/"build/G28");
+            auto home=fs::canonical(fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path()/RVX_OUTPUT);
+#if defined(RVX_BAY_COVERAGE)
+            const auto slices = Setting(L"RVX_G291_SLICES");
+            if (slices != L"8" && slices != L"1") return false;
+            split = slices == L"8";
+            const auto selected = Setting(L"RVX_G291_PANEL");
+            if (selected==L"wall") panel=1;
+            else if (selected==L"floor") panel=2;
+            else if (selected==L"seam") panel=3;
+            else return false;
+#endif
             fs::path dest=Setting(L"RVX_G28_OUTPUT");
             auto variant=Setting(L"RVX_G28_VARIANT");
             if ((variant!=L"cache" && variant!=L"reference" && variant!=L"single" &&
@@ -183,7 +254,11 @@ namespace RVX::Bay
         }
 
         bool Prepare(Frame& frame, IRHIDevice& device, const RenderPassRecordContext& ctx,
-                     const LightingLightCandidate& light)
+                     const LightingLightCandidate& light
+#if defined(RVX_BAY_COVERAGE)
+                     , const auto& materials
+#endif
+                     )
         {
             const auto& id=ctx.featureFrameIdentity;
             const auto& view=ctx.featureViewIdentity;
@@ -192,19 +267,43 @@ namespace RVX::Bay
                 ctx.litReflections || ctx.pointBounceProbe || !ctx.identity.graph ||
                 device.GetBackendType()!=RHIBackendType::DX12) return false;
             const auto& rt=ctx.rayTracingScene;
-            const Key requested{view.sceneRuntimeId,rt.structuralHash,id.surfaceGeneration,
+            Key requested{view.sceneRuntimeId,rt.structuralHash,id.surfaceGeneration,
                 view.cameraEntityPacked,ctx.renderScene->GetView().cameraCutRevision,
                 light.lightId,Geometry(*ctx.renderScene),light.position,light.direction,
                 light.color,light.range,light.innerConeRadians,light.outerConeRadians};
             if (!requested.objects || !requested.structure) return false;
+#if defined(RVX_BAY_COVERAGE)
+            // GBuffer3 holds a slot only. Anchor reuse to the full (slot,
+            // generation) list of this pinned, immutable scene as well.
+            if (ctx.diffuseGIDiagnosticView != RenderDiffuseGIDiagnosticView::RawDiffuse) return false;
+            if (split)
+            {
+                frame.storageBytes += RVX_SPLIT_BYTES;
+                frame.reductionPending = true;
+            }
+            requested.panel = panel;
+            requested.materials = 14695981039346656037ull;
+            for (const auto& material : materials)
+            {
+                const uint64 materialId = (uint64(material.materialIdHigh) << 32) | material.materialIdLow;
+                requested.materials = (requested.materials ^ materialId) * 1099511628211ull;
+            }
+#endif
 
             auto& c=frame.constants;
             c.positionRange=Vec4(light.position,light.range);
             c.colorPower=Vec4(light.color,light.normalizedIntensity);
             c.axisInner=Vec4(glm::normalize(light.direction),std::cos(light.innerConeRadians));
+#if defined(RVX_BAY_COVERAGE)
+            constexpr Vec3 centers[] = {{-0.77f,1.9f,-4.8745f},{-1.4f,0,-1.4f},{-2.125f,0,0.2f}};
+            c.centerOuter=Vec4(centers[panel-1],std::cos(light.outerConeRadians));
+            const Mat4 rows=glm::transpose(ctx.view.jitteredViewProjectionMatrix);
+            c.clipX=rows[0]; c.clipY=rows[1]; c.clipW=rows[3];
+#else
             c.centerOuter=Vec4(-0.75f,1.9f,-4.8745f,std::cos(light.outerConeRadians));
+#endif
             c.job={0,0,noAdd ? 3u : 0u,seed};
-            if (compactAudit) frame.readbackBytes=224;
+            if (compactAudit) frame.readbackBytes=RVX_HEADER;
             RenderGraph& graph=*ctx.identity.graph;
             frame.receipt=std::make_shared<Receipt>();
             if (!graph.ObserveExecution(frame.receipt)) return false;
@@ -261,12 +360,12 @@ namespace RVX::Bay
             RHIQueryPoolDesc q;
             q.type=RHIQueryType::Timestamp;
             q.queueType=RHICommandQueueType::Graphics;
-            q.count=2;
+            q.count=RVX_QUERY_COUNT;
             frame.timestamps=device.CreateQueryPool(q);
             RHIBufferDesc rb;
             rb.usage=RHIBufferUsage::CopyDst;
             rb.memoryType=RHIMemoryType::Readback;
-            rb.size=16;
+            rb.size=sizeof(uint64) * RVX_QUERY_COUNT;
             frame.timing=device.CreateBuffer(rb);
             return frame.timing && frame.timestamps && frame.timestamps->GetTimestampFrequency()!=0 &&
                    ValidateRHIQueryPoolMetadata(*frame.timestamps,q.type,q.queueType);
@@ -274,7 +373,7 @@ namespace RVX::Bay
 
         bool Complete(Frame& f, const void* bytes)
         {
-            std::array<uint32,56> words{};
+            std::array<uint32,RVX_HEADER/4> words{};
             std::memcpy(words.data(),bytes,sizeof(words));
             if (words[1] || words[4] || !words[8])
             {
@@ -284,23 +383,54 @@ namespace RVX::Bay
                 out.write(static_cast<const char*>(bytes),f.readbackBytes);
                 out.flush();
             }
-            if (words[1] || words[4] || words[52]!=0x42323831 || !words[8] ||
+            if (words[1] || words[4] || words[52]!=RVX_MAGIC || !words[8] ||
                 !std::equal(f.constants.meta.begin(),f.constants.meta.end(),words.begin()+12) ||
                 !std::equal(f.constants.job.begin(),f.constants.job.end(),words.begin()+16) ||
                 words[54]!=f.constants.job[1]) return false;
+#if defined(RVX_BAY_COVERAGE)
+            // Out-of-window candidates invalidate the entire capture.
+            if (words[11]!=(split ? 8u : 1u) || words[55] || words[56]!=panel || words[57]+words[58]!=words[8] ||
+                words[61]*words[62]!=RVX_WINDOW_PIXELS || words[63]>words[54] ||
+                (!f.Warm() && words[57]) || (f.Warm() && (!words[57] || words[40] ||
+                 !f.generation->Ready()))) return false;
+#else
             if (f.Warm() && (words[32] || words[40] || !f.generation->Ready())) return false;
+#endif
             const void* mapped=f.timing->Map();
             if (!mapped) return false;
-            uint64 times[2]{};
-            std::memcpy(times,mapped,sizeof(times));
+            uint64 times[RVX_QUERY_COUNT]{};
+            std::memcpy(times,mapped,2*sizeof(uint64));
+#if defined(RVX_BAY_COVERAGE)
+            auto ticksData=static_cast<const uint8*>(mapped);
+            if (split) std::memcpy(times+2,ticksData+16,16);
+            std::memcpy(times+4,ticksData+32,16);
+#endif
             f.timing->Unmap();
             const uint64 ticks=CalculateRHITimestampElapsedDelta(times[0],times[1],
                 f.timestamps->GetTimestampValidBits());
             if (!ticks) return false;
             f.audit[9]=uint64(1.e9*double(ticks)/double(f.timestamps->GetTimestampFrequency()));
+#if defined(RVX_BAY_COVERAGE)
+            // Only the on-disk envelope uses words 9/10 for compute timings.
+            // Do not alter the mapped diagnostic readback consumed by GI.
+            words[9]=0;
+            for (uint32 i = split ? 2u : 4u; i<6; i+=2)
+            {
+                const uint64 delta=CalculateRHITimestampElapsedDelta(times[i],times[i+1],
+                    f.timestamps->GetTimestampValidBits());
+                const double ns=1.e9*double(delta)/double(f.timestamps->GetTimestampFrequency());
+                if (!(ns >= 1.0 && ns < 4294967296.0)) return false;
+                words[8+i/2]=uint32(ns);
+            }
+#endif
             out.write(reinterpret_cast<const char*>(f.audit.data()),sizeof(f.audit));
             out.write(reinterpret_cast<const char*>(&f.view),64);
+#if defined(RVX_BAY_COVERAGE)
+            out.write(reinterpret_cast<const char*>(words.data()),RVX_HEADER);
+            out.write(static_cast<const char*>(bytes)+RVX_HEADER,f.readbackBytes-RVX_HEADER);
+#else
             out.write(static_cast<const char*>(bytes),f.readbackBytes);
+#endif
             if (out && f.Updating() && !f.generation->failed)
                 f.generation->confirmed |= 1u << (f.constants.job[0]/RVX_ROW);
             return bool(out);
