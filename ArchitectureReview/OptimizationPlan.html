@@ -14,7 +14,7 @@
 <nav><a href="#stages">总排程</a><a href="#perf">实测基线</a><a href="#labs">Lumen 与 Nanite</a><a href="#decisions">技术取舍</a><a href="#evidence">依据</a></nav></div></header>
 <main class="wrap">
 <div class="hero"><div class="intro"><div class="kicker" style="color:var(--light)">RENDERVERSEX　 /　 2026.12.25</div><h1>总体优化方案</h1>
-<p>F1.1 至 G2.8 已分组保存。Northline 已验证多接收面和推车运动。已区分真实薄透射和混合覆盖，整帧预算 32 轮达到门槛，产品接入暂缓。N0 已核对两镜头，暂不启用重排。下方保留 12 月 19 日的分阶段设计及预算试算。</p>
+<p>F1.1 至 G2.8 已分组保存。Northline 已验证多接收面和推车运动。已区分真实薄透射和混合覆盖，整帧预算 32 轮达到门槛，产品接入暂缓。N1 已完成普通 LOD、遮挡上限与漫游复核，产品保留原有路径。下方保留 12 月 19 日的分阶段设计及预算试算。</p>
 <div class="actions"><a href="#labs" class="button">试算光照与几何预算 ↓</a><a href="OptimizationPlan.md">完整技术方案 ↗</a></div></div>
 <svg viewBox="0 0 520 302" role="img" aria-label="两条独立技术路线，光照从单反弹到动态探针，几何从对象遮挡到常驻簇，最后组合验收">
 <defs><pattern id="dot" width="17" height="17" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#9fc2b9" opacity=".19"/></pattern></defs>
@@ -24,9 +24,9 @@
 <text x="215" y="56" class="lime">GI / LUMEN</text><text x="215" y="87" class="h">单反弹 → 动态探针</text>
 <text x="215" y="216" class="lime">GEO / NANITE</text><text x="215" y="247" class="h">对象遮挡 → 常驻簇</text><text x="250" y="155" text-anchor="middle">独立对照　/　组合验收</text>
 </svg></div>
-<section id="current"><div class="lineup"><div><div class="kicker">2026.12.25　/　IMPLEMENTATION</div><h2>回位 GPU 时间缩短，整帧收益并不一致</h2></div><p><a href="OptimizationProgress.md">查看实施记录 ↗</a>　<a href="G291.html">静态接缝 ↗</a>　<a href="G292.html">推车显露 ↗</a>　<a href="G293.html">材质分段 ↗</a>　<a href="G294.html">精确回位 ↗</a>　<a href="G295.html">整帧预算 ↗</a>　<a href="G210.md">接入评审 ↗</a>　<a href="N0.html">岩体逐帧 ↗</a>　<a href="N01.md">索引实测 ↗</a></p></div>
+<section id="current"><div class="lineup"><div><div class="kicker">2026.12.25　/　IMPLEMENTATION</div><h2>回位 GPU 时间缩短，整帧收益并不一致</h2></div><p><a href="OptimizationProgress.md">查看实施记录 ↗</a>　<a href="G291.html">静态接缝 ↗</a>　<a href="G292.html">推车显露 ↗</a>　<a href="G293.html">材质分段 ↗</a>　<a href="G294.html">精确回位 ↗</a>　<a href="G295.html">整帧预算 ↗</a>　<a href="G210.md">接入评审 ↗</a>　<a href="N0.html">岩体逐帧 ↗</a>　<a href="N01.md">索引实测 ↗</a>　<a href="N1.html">漫游复核 ↗</a></p></div>
 <div class="panel"><div class="two pad"><article><h3>光照 · G2.10</h3><p>接缝使用 32 × 8 布局。与 16 × 16 共同命中区的最差误差从 15.78% 降至 7.60%。接缝的逐像素参考与缓存三段 GPU 均值分别为 1.912 与 1.214 ms。</p><p>推车平移时，停稳后建场节省 15.66%–19.79% 的三段 GPU 时间，恢复多等一帧。薄透射见证通过，但两块接收面没有自然薄层命中。现有块不宜局部复用。精确回位时可恢复已完成的场。32 轮整帧测量达到实时门槛，8 对只在 4 对改善吞吐。保留独立实验。</p></article>
-<article><h3>框架与几何 · F3 / N0</h3><p>保留呈现诊断，分别验收物理队列与后端。岩体重排减少了顶点调用。阴影单独使用未证明整帧收益，继续比较普通 LOD 和保守 HZB。</p><p>默认渲染路径不变。下方参数用于容量试算。</p></article></div></div></section>
+<article><h3>框架与几何 · F3 / N1</h3><p>保留呈现诊断，分别验收物理队列与后端。方向边界每次漫游少画 601 个实例，整帧收益未稳定。暂缓 N2，先查速度通道的常量分配。</p><p>默认渲染路径不变。下方参数用于容量试算。</p></article></div></div></section>
 <section id="stages"><div class="lineup"><div><div class="kicker">01　/　DELIVERY</div><h2>六阶段排程</h2></div><p>选择阶段查看交付与验收。18 项架构发现、7 个框架专题、21 个效果方向和 21 条清单动作分别映射到一个主阶段。编号有交叉，不按 67 个独立缺陷计数。</p></div>
 <div class="panel"><div class="road" id="road"></div><div class="two pad" id="work"></div><div class="callout"><b>第一轮</b>　先验证未呈现后重试、Resize 与取帧交错、回执来源和引用寿命。同步准备资源重获对照与 Vulkan 故障注入设计。保持 gfx-24 及默认渲染方式不变。</div></div></section>
 <section id="perf"><div class="lineup"><div><div class="kicker">02　/　FRAME TIME</div><h2>Bistro 的实际余量</h2></div><div class="tabs" id="chartTabs"><button aria-pressed="true">最差轮 P95</button><button aria-pressed="false">合并 P95</button><button aria-pressed="false">GPU 终端均值</button></div></div>
