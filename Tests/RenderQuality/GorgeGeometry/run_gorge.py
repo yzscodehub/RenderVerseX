@@ -313,7 +313,7 @@ def run_gorge(tag, mode, view, host, diagnostic_shaders, stock_prefix="stock", *
     frames = validate_window(directory, settings, shader_root, view)
     # Preserve a diagnostic candidate that failed optical equivalence, but
     # never classify changed pixels as an accepted match.
-    compare_only = bool(changed) or (order is not None and order.variant == "morton")
+    compare_only = bool(changed) or (order is not None and order.variant in ("morton", "fine", "coarse"))
     comparisons = compare_frames(frames, baseline, compare_only) if reference else []
     names = {"launch.json", "native.json", "stdout.log", STEM + ".json", STEM + "-window.json",
              STEM + ".ppm", STEM + "-frame-22.ppm", STEM + "-frame-23.ppm"}

@@ -46,10 +46,12 @@ def read_guards(path):
     return guards
 
 
-def check_guards(guards, sequences, draws, view):
+def check_guards(guards, sequences, draws, view, *, wall_count=460416):
+    require(type(wall_count) is int and 0 < wall_count <= 460416 and wall_count % 3 == 0,
+            "Unexpected wall index count")
     wall, control = COUNTS[view]
     expected = dict(wall=wall, control=control, wallSlot=453, controlSlot=454,
-                    wallIndices=460416 * wall, controlIndices=60522 * control, valid=1)
+                    wallIndices=wall_count * wall, controlIndices=60522 * control, valid=1)
     for sequence, opaque in zip(sequences, draws, strict=True):
         require(opaque > 0 and guards.get(sequence) == dict(expected, opaque=opaque),
                 f"Missing or mismatched Gorge workload guard for measured frame {sequence}")
@@ -230,7 +232,8 @@ def run_profile(tag, host, view, kind, diagnostic_shaders, *, order=None):
         summary, physical, draws = check_bench(gorge.read(directory / "frames.json"), run_id, view, presented)
         files.update(("assessment.json", "frames.json"))
         first_tick = bench.WARMUP + 1
-    guard = check_guards(read_guards(directory / "guards.csv"), physical, draws, view)
+    guard = check_guards(read_guards(directory / "guards.csv"), physical, draws, view,
+                         wall_count=getattr(order, "wall_count", 460416))
     if order is not None:
         files.update(order.check(directory, view, physical))
     require({p.name for p in directory.iterdir() if p.is_file()} == files, "Unexpected Gorge profiling output")

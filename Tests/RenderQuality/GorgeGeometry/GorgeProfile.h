@@ -25,7 +25,7 @@ namespace RVX::GorgeLab
         bool valid = true;
 
         template <typename Packet>
-        void Record(const Packet& item, bool instanced)
+        void Record(const Packet& item, bool instanced, uint32 submittedCount)
         {
             ++opaque;
             const auto& p = item.packet;
@@ -34,7 +34,8 @@ namespace RVX::GorgeLab
             const uint64 asset = item.geometryAssetId.value;
             const bool isWall = asset == sources.wallAsset;
             const bool isControl = asset == sources.controlAsset;
-            valid &= !instanced && args.instanceCount == 1 &&
+            valid &= !instanced && args.instanceCount == 1 && submittedCount > 0 &&
+                     (isWall || submittedCount == args.indexCount) &&
                      isWall == (slot == 453) && isControl == (slot == 454);
             if (!isWall && !isControl)
                 return;
@@ -46,7 +47,7 @@ namespace RVX::GorgeLab
             {
                 ++wall;
                 wallSlot = slot;
-                wallIndices += args.indexCount;
+                wallIndices += submittedCount;
             }
             else
             {

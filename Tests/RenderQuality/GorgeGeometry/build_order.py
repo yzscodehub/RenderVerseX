@@ -10,18 +10,22 @@ import index_upload
 
 
 def opaque(source):
-    return base.replace(source, """        if (boundIndexBuffer != planned.buffers.indexBuffer)
+    source = base.replace(source, """        if (boundIndexBuffer != planned.buffers.indexBuffer)
         {
             ctx.SetIndexBuffer(planned.buffers.indexBuffer, RHIFormat::R32_UINT);
             boundIndexBuffer = planned.buffers.indexBuffer;
-        }""", """        auto* const rasterIndex = m_surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque
-            ? GorgeLab::SelectRasterIndex(planned.packet, planned.buffers.indexBuffer, 0, m_recordIdentity.frameSequence)
+        }""", """        uint32 submittedCount = planned.packet.packet.arguments.indexCount;
+        auto* const rasterIndex = m_surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque
+            ? GorgeLab::SelectRasterIndex(planned.packet, planned.buffers.indexBuffer, 0,
+                                          m_recordIdentity.frameSequence, &submittedCount)
             : planned.buffers.indexBuffer;
         if (boundIndexBuffer != rasterIndex)
         {
             ctx.SetIndexBuffer(rasterIndex, RHIFormat::R32_UINT);
             boundIndexBuffer = rasterIndex;
         }""")
+    return base.replace(source, "request.directIndexed = {\n            args.indexCount,",
+                        "request.directIndexed = {\n            submittedCount,")
 
 
 def shadow(source):

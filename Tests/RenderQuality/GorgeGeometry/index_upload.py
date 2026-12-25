@@ -26,6 +26,10 @@ def transform(path, source):
     buffer_copy = copy_start + buffer_copy
     buffer_copy = replace(buffer_copy, "bytes.data() + static_cast<size_t>(range.offset)",
                           "contents.data()")
+    # Both staging and the copy command must describe the actual IB length.
+    if buffer_copy.count("range.size") != 4:
+        raise ValueError("Unexpected staged mesh buffer copy shape")
+    buffer_copy = buffer_copy.replace("range.size", "contents.size()")
     buffer_copy = replace(buffer_copy, "                           buffer.Get(),", "                           destination,")
     buffer_copy = replace(buffer_copy, "MakeUploadFinalBarrier(m_device, buffer.Get());",
                           "MakeUploadFinalBarrier(m_device, destination);")
@@ -46,6 +50,7 @@ def transform(path, source):
                 if (!candidate.empty())
                 {
                     evidence.original = buffer;
+                    bufferDesc.size = candidate.size();
                     evidence.selected = m_device->CreateBuffer(bufferDesc);
                     if (!evidence.selected || evidence.selected.Get() == buffer.Get() ||
                         evidence.selected->GetMemoryType() != bufferDesc.memoryType ||

@@ -168,7 +168,7 @@ def query_values(raw, row, mode, query):
         require((row["end"]-row["start"]) % WRAP == row["drawTicks"] <= row["passTicks"], "invalid draw timestamp span")
 
 
-def draw_row(raw, mode, query, lookup):
+def draw_row(raw, mode, query, lookup, wall_count=460416):
     row = {name: csv_number(raw[name], name) for name in REQUIRED_INT}
     require(row["geometryAsset"] > 0 and row["object"] > 0 and row["instances"] == 1 and row["indexCount"] > 0 and
             row["meshSlot"] > 0 and row["meshGeneration"] > 0, "missing Direct indexed draw identity")
@@ -184,7 +184,8 @@ def draw_row(raw, mode, query, lookup):
     mesh = row["mesh"]
     require(mesh in lookup and row["layer"] in REQUIRED_LAYERS and
             fields(row, ("submesh", "firstIndex", "vertexOffset", "firstInstance")) == (0, 0, 0, 0) and
-            row["indexCount"] == 3*MESHES[mesh][0] and all(material), "invalid target draw identity or arguments")
+            row["indexCount"] == (wall_count if mesh == 211 and row["layer"] == 1 else 3*MESHES[mesh][0]) and
+            all(material), "invalid target draw identity or arguments")
     require(raw["reverse"] in ("0", "1") and all(FLOAT.fullmatch(raw[name]) for name in MATRIX), "missing target world matrix")
     reverse = int(raw["reverse"])
     matrix = tuple(float(raw[name]) for name in MATRIX)
@@ -198,7 +199,7 @@ def draw_row(raw, mode, query, lookup):
     return row
 
 
-def parse_groups(text, mode, lookup):
+def parse_groups(text, mode, lookup, wall_count=460416):
     reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     require(tuple(next(reader, ())) == HEADER, "unexpected query CSV header")
     groups, current, query = {}, None, 0
@@ -212,7 +213,7 @@ def parse_groups(text, mode, lookup):
             if key != current:
                 require(current is None or key > current, "disordered frame or layer group")
                 groups[key], current, query = [], key, 0
-            row = draw_row(raw, mode, query, lookup)
+            row = draw_row(raw, mode, query, lookup, wall_count)
             require(row["draw"] == len(groups[key]), "lost, repeated or unordered draw in layer")
             groups[key].append(row)
             query += row["mesh"] != 0
@@ -228,6 +229,7 @@ def stable(mapping, key, value, error):
 
 def bind_sources(groups):
     mesh_ids, nodes, runtime_nodes, objects = {}, {}, {}, {}
+    draw_ranges = {}
     for rows in groups.values():
         for row in rows:
             mesh, node = fields(row, ("mesh", "sourceNodeIndex"))
@@ -235,8 +237,11 @@ def bind_sources(groups):
                 continue
             geometry = fields(row, ("geometryAsset", "meshSlot", "meshGeneration"))
             material = fields(row, ("materialAsset", "materialSlot", "materialGeneration"))
-            stable(mesh_ids, mesh, (geometry, material, fields(row, ("indexCount", "firstIndex", "vertexOffset"))),
-                   "target mesh, draw arguments or material handle changed")
+            stable(mesh_ids, mesh, (geometry, material), "target mesh or material handle changed")
+            # Main-view LODs preserve the source asset and shadow buffer.
+            # draw_row validates each range against its exact expected length.
+            stable(draw_ranges, (mesh, row["layer"]), fields(row, ("indexCount", "firstIndex", "vertexOffset")),
+                   "target draw range changed within a layer")
             stable(nodes, node, (row["node"], row["object"]), "projected node acquired a different runtime identity")
             stable(runtime_nodes, row["node"], node, "runtime source node aliases two projected nodes")
             stable(objects, row["object"], node, "render object aliases two projected nodes")
@@ -253,7 +258,7 @@ def bind_sources(groups):
                         row["materialAsset"] not in material_assets and row["materialSlot"] not in material_slots and
                         row["object"] not in objects, "target geometry, object or material slot is shared by a non-target draw")
     return ({str(mesh): dict(geometryAsset=g[0], meshSlot=g[1], meshGeneration=g[2], materialAsset=m[0],
-                             materialSlot=m[1], materialGeneration=m[2]) for mesh, (g, m, _) in mesh_ids.items()},
+                             materialSlot=m[1], materialGeneration=m[2]) for mesh, (g, m) in mesh_ids.items()},
             [dict(nodeIndex=node, runtimeSourceNode=ident[0], renderObject=ident[1]) for node, ident in sorted(nodes.items())])
 
 
@@ -304,10 +309,12 @@ def group_summary(rows, mode, object_labels):
                 passTicks=duration if frequency else None, passMs=duration*1000/frequency if frequency else None)
 
 
-def summarize_capture(result, text, projection):
+def summarize_capture(result, text, projection, *, wall_count=460416):
+    require(type(wall_count) is int and 0 < wall_count <= 460416 and wall_count % 3 == 0,
+            "Invalid wall triangle count")
     frames = capture_frames(result, projection)
     mode, view = fields(result, ("mode", "view"))
-    groups = parse_groups(text, mode, projection_instances(projection, view))
+    groups = parse_groups(text, mode, projection_instances(projection, view), wall_count)
     require({sequence for sequence, _ in groups} == {frame["frameSequence"] for frame in frames},
             "query trace does not cover all captured physical frames")
     materials, nodes = bind_sources(groups)
@@ -345,7 +352,7 @@ def summarize_capture(result, text, projection):
                 drawSignature=signature([view, [f["drawSignature"] for f in summaries]]))
 
 
-def read_capture(directory: Path, projection: dict) -> dict:
+def read_capture(directory: Path, projection: dict, *, wall_count=460416) -> dict:
     """Read a hash-bound run_gorge receipt and validate its CSV against the stock CPU projection."""
     receipt_bytes = (directory/"result.json").read_bytes()
     try:
@@ -369,7 +376,7 @@ def read_capture(directory: Path, projection: dict) -> dict:
         require(window["schema"] == "RVX.TemporalCaptureWindow" and type(window["schemaVersion"]) is int and
                 window["schemaVersion"] == 1 and fields(window, ("width", "height")) == (2560, 1440) and
                 window["frames"] == result["frames"], "receipt frames do not match the pinned capture window")
-        report = summarize_capture(result, captured["queries.csv"].decode("ascii"), projection)
+        report = summarize_capture(result, captured["queries.csv"].decode("ascii"), projection, wall_count=wall_count)
         return dict(report, receiptSha256=content_digest(receipt_bytes), queriesSha256=files["queries.csv"],
                     changedPrograms=result["changedPrograms"])
     except (KeyError, TypeError, IndexError, csv.Error) as error:

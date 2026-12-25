@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <span>
@@ -27,6 +28,7 @@ namespace RVX::GorgeLab
             RenderResourceHandle mesh{};
             uint64 sourceRevision = 0;
             uint64 revision = 0;
+            uint64 selectedBytes = 0;
             GPUCompletionPoint completion{};
             RHIBufferRef original;
             RHIBufferRef selected;
@@ -111,13 +113,20 @@ namespace RVX::GorgeLab
 
             const auto path = AbsoluteEnvironmentPath(L"RVX_N0_INDEX_FILE");
             const auto filename = path.filename();
-            if (filename != L"original.bin" && filename != L"morton.bin")
+            const bool lod = filename == L"fine.bin" || filename == L"coarse.bin";
+            if (!lod && filename != L"original.bin" && filename != L"morton.bin")
             {
                 Reject("invalid absolute candidate index path");
                 return {};
             }
+            const auto count = std::filesystem::file_size(path);
+            if (count == 0 || count % 12 != 0 || (lod ? count >= Bytes : count != Bytes))
+            {
+                Reject("invalid triangle-list index byte length");
+                return {};
+            }
             std::ifstream input(path, std::ios::binary);
-            std::vector<uint8> bytes(Bytes);
+            std::vector<uint8> bytes(static_cast<size_t>(count));
             if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())) ||
                 input.peek() != std::char_traits<char>::eof() || input.bad())
             {
@@ -125,11 +134,31 @@ namespace RVX::GorgeLab
                 return {};
             }
             evidence.selectedSha = Hash::FormatSHA256Digest(Hash::ComputeSHA256(bytes.data(), bytes.size()));
-            if (evidence.selectedSha != (filename == L"original.bin" ? OriginalSha : MortonSha))
+            char approved[65]{};
+            size_t digestLength = 0;
+            if (lod && (getenv_s(&digestLength, approved, sizeof(approved), "RVX_N1_LOD_SHA") != 0 ||
+                        digestLength != sizeof(approved)))
+            {
+                Reject("missing generator-bound LOD digest");
+                return {};
+            }
+            if (evidence.selectedSha != (lod ? approved : filename == L"original.bin" ? OriginalSha : MortonSha))
             {
                 Reject("candidate index digest mismatch");
                 return {};
             }
+            for (size_t pos = 0; pos < bytes.size(); pos += 12)
+            {
+                uint32 tri[3]{};
+                std::memcpy(tri, bytes.data() + pos, sizeof(tri));
+                if (tri[0] >= 80238 || tri[1] >= 80238 || tri[2] >= 80238 ||
+                    tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0])
+                {
+                    Reject("invalid index triplet for the original vertex stream");
+                    return {};
+                }
+            }
+            evidence.selectedBytes = count;
             return bytes;
         }
 
@@ -199,7 +228,7 @@ namespace RVX::GorgeLab
                      << ",\"generation\":" << evidence.mesh.generation << "},\"sourceRevision\":"
                      << evidence.sourceRevision << ",\"revision\":" << evidence.revision
                      << ",\"sourceSha256\":\"" << evidence.sourceSha << "\",\"selectedSha256\":\""
-                     << evidence.selectedSha << "\",\"bytes\":" << Bytes
+                     << evidence.selectedSha << "\",\"bytes\":" << evidence.selectedBytes
                      << ",\"completion\":{\"domain\":" << static_cast<uint32>(evidence.completion.domain)
                      << ",\"value\":" << evidence.completion.value << "},\"originalBuffer\":\""
                      << static_cast<void*>(evidence.original.Get()) << "\",\"selectedBuffer\":\""

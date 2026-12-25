@@ -24,7 +24,7 @@ def transform(path, source):
 """ + anchor)
         anchor = "            recordedTableDraw |= planned.instanced && planned.usesMaterialParameterTable;"
         source = replace(source, anchor, """            if (gorge)
-                gorge->Record(planned.packet, planned.instanced);
+                gorge->Record(planned.packet, planned.instanced, request.directIndexed.indexCount);
 """ + anchor)
     else:
         raise ValueError(path)

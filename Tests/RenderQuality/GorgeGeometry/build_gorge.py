@@ -91,7 +91,7 @@ def direct(source, opaque):
         const RenderSubmissionResult submission = strategy.Submit(ctx, request);"""
     source = replace(source, anchor, """            args.firstInstance};
         if (GorgeLab::active)
-            GorgeLab::active->BeginDraw(ctx, planned.packet, *m_renderScene);
+            GorgeLab::active->BeginDraw(ctx, planned.packet, *m_renderScene, request.directIndexed.indexCount);
         const RenderSubmissionResult submission = strategy.Submit(ctx, request);
         if (GorgeLab::active)
             GorgeLab::active->EndDraw(ctx, submission.recorded);""")
@@ -108,7 +108,7 @@ def directional(source):
     start = source.index("        ctx.DrawIndexed(", source.index("void ShadowPass::RenderCascade("))
     end = source.index("        ++m_stats.drawCount;", start)
     source = source[:start] + """        if (GorgeLab::active)
-            GorgeLab::active->BeginDraw(ctx, planned.packet, *m_renderScene);
+            GorgeLab::active->BeginDraw(ctx, planned.packet, *m_renderScene, arguments.indexCount);
 """ + source[start:end] + """        if (GorgeLab::active)
             GorgeLab::active->EndDraw(ctx, true);
 """ + source[end:]

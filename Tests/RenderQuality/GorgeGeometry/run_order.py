@@ -64,10 +64,12 @@ def read_members(path, view, sequences, scope):
         return verify_members(rows, view, sequences, scope)
 
 
-def check_upload(proof, variant):
+def check_upload(proof, variant, *, expected_sha=None, expected_bytes=1841664):
+    if expected_sha is None:
+        expected_sha = HASHES[variant + ".bin"]
     require(proof["schema"] == "RVX.GorgeIndex.v1" and proof["valid"] is True and not proof["error"] and
-            proof["assetId"] == 8982253321145511132 and proof["bytes"] == 1841664 and
-            proof["sourceSha256"] == HASHES["original.bin"] and proof["selectedSha256"] == HASHES[variant + ".bin"] and
+            proof["assetId"] == 8982253321145511132 and proof["bytes"] == expected_bytes and
+            proof["sourceSha256"] == HASHES["original.bin"] and proof["selectedSha256"] == expected_sha and
             proof["distinctBuffers"] is True and proof["originalBuffer"] != proof["selectedBuffer"] and
             proof["handle"]["slot"] > 0 and proof["handle"]["generation"] > 0 and
             proof["revision"] > 0 and proof["sourceRevision"] > 0 and
@@ -103,10 +105,13 @@ class IndexTrial:
         settings.update(RVX_N0_INDEX_FILE=str(location / (self.variant + ".bin")),
                         RVX_N0_INDEX_REPORT=str(directory / "index.json"), RVX_N0_RASTER_SCOPE=self.scope)
 
+    def validate_upload(self, proof):
+        check_upload(proof, self.variant)
+
     def check(self, directory, view, sequences, frames=None):
         files = {"index.json", "members.csv"}
         proof = read(directory / "index.json")
-        check_upload(proof, self.variant)
+        self.validate_upload(proof)
         points = read_members(directory / "members.csv", view, sequences, self.scope)
         require(proof["completion"]["value"] < min(points.values()),
                 "Index upload did not precede the measured Graphics submissions")

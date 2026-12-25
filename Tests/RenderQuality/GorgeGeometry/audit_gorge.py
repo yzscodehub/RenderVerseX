@@ -44,7 +44,7 @@ def raw_pixels(directory, request):
     return planes
 
 
-def check_profile(directory, receipt):
+def check_profile(directory, receipt, *, wall_count=460416):
     kind, view, run = (receipt[k] for k in ("kind", "view", "runId"))
     launch = read(directory / "launch.json")
     shader_root = Path(launch["args"][launch["args"].index("--cooked-shader-root") + 1])
@@ -55,7 +55,8 @@ def check_profile(directory, receipt):
     else:
         require(kind == "bench", "Unexpected profile scope")
         data, physical, draws = profile.check_bench(read(directory / "frames.json"), run, view, presented)
-    guard = profile.check_guards(profile.read_guards(directory / "guards.csv"), physical, draws, view)
+    guard = profile.check_guards(profile.read_guards(directory / "guards.csv"), physical, draws, view,
+                                 wall_count=wall_count)
     require(guard == receipt["guard"] and data == receipt["timing"], "Guard or timing summary drift")
     return data
 

@@ -88,7 +88,8 @@ namespace RVX::GorgeLab
     // This runs at the existing index-buffer cache check. Never overwrite the
     // shared mesh or assume that the previous physical IB matches this one.
     template <typename Packet>
-    RHIBuffer* SelectRasterIndex(const Packet& item, RHIBuffer* original, uint32 layer, uint64 frame)
+    RHIBuffer* SelectRasterIndex(const Packet& item, RHIBuffer* original, uint32 layer, uint64 frame,
+                                 uint32* mainCount = nullptr)
     {
         OrderRow* const row = orderRow.load();
         if (!row)
@@ -117,6 +118,16 @@ namespace RVX::GorgeLab
 
         auto* const selected = SelectIndex(original, p.geometryKey.mesh, asset);
         Check(selected && selected != original, "No generation-qualified Gorge index buffer");
+        if (selected->GetSize() != original->GetSize())
+        {
+            // Only the isolated static Direct GBuffer may submit a shorter list.
+            // The original scene packet, identity and shadow ranges stay intact.
+            Check(layer == 0 && scope == RasterScope::Main && mainCount && lane.valid &&
+                      selected->GetSize() > 0 && selected->GetSize() % 12 == 0 &&
+                      selected->GetSize() < uint64{*mainCount} * sizeof(uint32),
+                  "Short index list escaped the main-view fixture");
+            *mainCount = static_cast<uint32>(selected->GetSize() / sizeof(uint32));
+        }
         lane.bindings |= bit;
         return selected;
     }
