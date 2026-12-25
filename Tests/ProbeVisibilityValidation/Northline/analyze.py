@@ -97,7 +97,20 @@ def check_transport(words):
     assert np.array_equal(words[:,2],words[:,32]+words[:,40]-words[:,37]-words[:,45])
 
 
-def read_capture(home, name, variant, seed, spp, record_bytes, panel=None):
+def cart_records(path):
+    # MSVCRT can flush printf's 4 KiB buffer in the middle of a tick or
+    # pose. Remove only complete timestamped logger writes. No missing
+    # sample, digit or line break is reconstructed here.
+    stamped = rb"\[\d\d:\d\d:\d\d\] \[[A-Za-z0-9_]+\] \[[a-z]+\] [^\r\n]*\r?\n"
+    data = re.sub(stamped, b"", path.read_bytes()).decode("utf8")
+    grammar = (r"G28Lamp \d+ \d+ \d+|G292Cart \d+ \d+ \d+|G28Tick \d+ \d+|"
+               r"G292Pose(?: \d+){6}(?: [-+0-9.eE]+){6}")
+    rows = data.splitlines()
+    assert len(rows) == 242 and all(re.fullmatch(grammar, row) for row in rows), "incomplete cart trace"
+    return data
+
+
+def read_capture(home, name, variant, seed, spp, record_bytes, panel=None, *, motion=False, parked=False):
     if not re.fullmatch("[a-z0-9-]+",name):
         raise ValueError(name)
     directory=home/name
@@ -107,17 +120,21 @@ def read_capture(home, name, variant, seed, spp, record_bytes, panel=None):
         assert Path(file).name==file and digest(directory/file)==value
     launch=read(directory/"launch.json")
     cfg=launch["settings"]
-    assert cfg["RVX_G28_VARIANT"]==variant and cfg["RVX_G28_MODE"]=="cycle"
+    assert cfg["RVX_G28_VARIANT"]==variant
+    assert cfg["RVX_G28_MODE"] == ("static" if motion else "cycle")
     assert int(cfg["RVX_G28_SEED"])==seed
     assert digest(launch["executable"])==launch["host"]
     cook = Path(launch["args"][launch["args"].index("--cooked-shader-root")+1]).parent
     assert cook.parent==home and read(cook/"result.json")["samplesPerPixel"]==spp
     if panel is not None:
-        assert cfg["RVX_G291_PANEL"] == panel and cfg["RVX_VALIDATION_RUN_ID"] == "g291-" + name
+        schema = "RVX.BayMotion" if motion else "RVX.BayCoverage"
+        prefix = "g292-" if motion else "g291-"
+        assert cfg["RVX_G291_PANEL"] == panel and cfg["RVX_VALIDATION_RUN_ID"] == prefix + name
         assert Path(cfg["RVX_G28_OUTPUT"]) == directory
         assert Path(launch["executable"]).parent.parent == home
-        for receipt, kind in ((cook, "Cook"), (Path(launch["executable"]).parent, "Host")):
-            assert read(receipt/"result.json")["schema"] == f"RVX.BayCoverage.{kind}.v1"
+        host_kind = "ParkedHost" if parked else "Host"
+        for receipt, kind in ((cook, "Cook"), (Path(launch["executable"]).parent, host_kind)):
+            assert read(receipt/"result.json")["schema"] == f"{schema}.{kind}.v1"
             assert launch["inputs"][str(receipt/"result.json")] == digest(receipt/"result.json")
     for path, value in launch["inputs"].items():
         # argv[0] anchors asset discovery. Only the explicitly launched
@@ -132,11 +149,12 @@ def read_capture(home, name, variant, seed, spp, record_bytes, panel=None):
     assert set(host["objects"]) == {"RoadsideStationSample","SampleRunner","DiffuseGI","RayTracingPipelines"}
     assert "G28Depth graphics pass=" not in log
     assert any(Path(path).name.lower()=="rvx_rendergraph.lib" for path in host["inputs"])
-    lights=re.findall(r"G28Lamp (\d+) (\d+) (\d+)",log)
+    records=cart_records(directory/"stdout.log") if motion else log
+    lights=re.findall(r"G28Lamp (\d+) (\d+) (\d+)",records)
     assert len(lights)==1
     scene,entity,light=map(int,lights[0])
     assert scene and entity and light
-    ticks=[(int(x),int(y)) for x,y in re.findall(r"G28Tick (\d+) (\d+)",log)]
+    ticks=[(int(x),int(y)) for x,y in re.findall(r"G28Tick (\d+) (\d+)",records)]
     assert [x for x,_ in ticks]==list(range(1,121))
     physical=np.array([y for _,y in ticks])
     assert np.all(np.diff(physical)==1)
@@ -155,7 +173,10 @@ def read_capture(home, name, variant, seed, spp, record_bytes, panel=None):
     words=data[:,160:min(record_bytes,672)].copy().view("<u4")
     assert np.array_equal(meta[:,0],physical) and np.array_equal(meta[:,1],np.arange(120))
     assert np.all(meta[:,2]==scene) and np.all(meta[:,3]==light)
-    assert all(np.all(meta[:,j]>0) and len(set(meta[:,j]))==1 for j in (4,5,10,11))
+    # A rigid cart changes world content but keeps the TLAS structure.
+    static_columns = (4,5,10) if motion else (4,5,10,11)
+    assert all(np.all(meta[:,j]>0) and len(set(meta[:,j]))==1 for j in static_columns)
+    assert np.all(meta[:,11] > 0)
     assert np.all(meta[:,8]>0) and np.all(meta[1:,8]>meta[:-1,8])
     assert np.all(meta[:,9]>0)
     assert np.array_equal(words[:,12].astype("u8")+(words[:,13].astype("u8")<<32),physical)

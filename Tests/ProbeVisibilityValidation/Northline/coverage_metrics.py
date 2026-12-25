@@ -276,7 +276,7 @@ def _evaluate(phases):
     return result
 
 
-def compare_quality(panel: str, pairs: list[tuple[dict, dict]]) -> dict:
+def compare_quality(panel: str, pairs: list[tuple[dict, dict]], *, lit_phases=LIT_PHASES) -> dict:
     """Compare scene-linear RGB only on ready, actually cached, paired pixels.
 
     Each pair contains a reference and a cache capture with pixels, words,
@@ -288,7 +288,9 @@ def compare_quality(panel: str, pairs: list[tuple[dict, dict]]) -> dict:
     if panel not in PANELS:
         raise ValueError(f"Unknown panel {panel!r}")
     _validate_pairs(pairs)
-    phases = [_compare_phase(PANELS[panel], pairs, start, end) for start, end in LIT_PHASES]
+    if not lit_phases or not all(1 <= start <= end <= 120 for start, end in lit_phases):
+        raise ValueError("A nonempty set of valid light phases is required")
+    phases = [_compare_phase(PANELS[panel], pairs, start, end) for start, end in lit_phases]
     return {
         "panel": panel,
         "seeds": [int(a["seed"]) for a, _ in pairs],

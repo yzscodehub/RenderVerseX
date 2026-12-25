@@ -7,7 +7,7 @@ from analyze import check_light, check_transport, read_capture, stats
 from coverage_projection import ACCEPTED, CACHED, PANELS, check_projection
 from coverage_taps import LAYOUTS, check_taps
 from optics import _witnesses
-from run import COVERAGE_HOME as HOME, digest, read
+from run import COVERAGE_HOME, MOTION_HOME, digest, read
 
 
 NO_SURFACE = 0xffffffff
@@ -101,13 +101,14 @@ def check_exposure(words, pixels):
     return maximum
 
 
-def capture(name, panel, variant, seed, *, slices=8, spp=128, layout="uniform"):
+def capture(name, panel, variant, seed, *, slices=8, spp=128, layout="uniform", motion=False):
     if not __debug__:
         raise RuntimeError("Capture validation requires assertions")
     lean = variant == "lean"
-    directory = HOME/name
+    home = MOTION_HOME if motion else COVERAGE_HOME
+    directory = home/name
     data, meta, view, words, launch, ids = read_capture(
-        HOME, name, variant, seed, spp, 416 if lean else RECORD_BYTES, panel)
+        home, name, variant, seed, spp, 416 if lean else RECORD_BYTES, panel, motion=motion)
     assert int(launch["settings"]["RVX_G291_SLICES"]) == slices
     args = launch["args"]
     cook = Path(args[args.index("--cooked-shader-root")+1]).parent
@@ -130,9 +131,16 @@ def capture(name, panel, variant, seed, *, slices=8, spp=128, layout="uniform"):
     columns = 32 if layout in ("wide", "grazing") else 16
     grid = None if lean else data[:, 672:4768].view("<f4").reshape(120,256//columns,columns,4)
     pixels = None if lean else data[:, 4768:].view("<f4").reshape(120,30720,16)
-    check_light(meta, words, PANELS[panel].center)
     check_counters(panel, words, spp, slices)
-    ready = check_schedule(meta, words, grid, variant)
+    extra = {}
+    if motion:
+        from motion_audit import check_motion
+        assert not lean
+        extra = check_motion(panel, directory, variant, meta, view, words, grid, pixels)
+        ready = extra.pop("ready")
+    else:
+        check_light(meta, words, PANELS[panel].center)
+        ready = check_schedule(meta, words, grid, variant)
     trace = meta[:, 9] * 1.e-6
     reduce_ms = words[:, 9] * 1.e-6
     composite = words[:, 10] * 1.e-6
@@ -149,7 +157,10 @@ def capture(name, panel, variant, seed, *, slices=8, spp=128, layout="uniform"):
                 fieldPrimary=int(words[:, 40].sum()), fieldUnsupported=int(words[:, 43].sum()))
     if pixels is not None:
         info.update(check_projection(panel, view, pixels))
-        info.update(_witnesses(words, words.view("<f4")))
+        if motion:
+            info.update(extra)
+        else:
+            info.update(_witnesses(words, words.view("<f4")))
         info.update(check_taps(panel, view, pixels, words, grid))
         info["maxCompositeHalfUlp"] = check_exposure(words, pixels)
     return dict(words=words, view=view, pixels=pixels, grid=grid, seed=seed, meta=meta,

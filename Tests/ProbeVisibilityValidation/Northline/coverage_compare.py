@@ -7,11 +7,11 @@ import re
 import numpy as np
 
 from analyze import stats
-from coverage_audit import HOME, capture
+from coverage_audit import capture
 from coverage_metrics import LIT_PHASES, compare_quality
 from coverage_projection import ACCEPTED, CACHED, PANELS, SLOT_MASK, _witness_slots
 from coverage_suite import SEEDS
-from run import digest
+from run import COVERAGE_HOME as HOME, digest
 
 
 def flags(block):
