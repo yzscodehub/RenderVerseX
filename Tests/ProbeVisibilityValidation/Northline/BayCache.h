@@ -26,7 +26,9 @@ namespace RVX::Bay
     constexpr uint32 RVX_WINDOW_PIXELS = 30720; // 160x192, 320x96 or 240x128
     constexpr uint32 RVX_HEADER = 256;
     constexpr uint32 RVX_MAGIC = 0x47323931;
-#if defined(RVX_BAY_CART)
+#if defined(RVX_BAY_LAYERS)
+    constexpr auto RVX_OUTPUT = "build/G293";
+#elif defined(RVX_BAY_CART)
     constexpr auto RVX_OUTPUT = "build/G292";
 #else
     constexpr auto RVX_OUTPUT = "build/G291";
@@ -228,6 +230,9 @@ namespace RVX::Bay
         Key previousKey{};
         std::shared_ptr<Generation> previous;
         std::ofstream out;
+#if defined(RVX_BAY_LAYERS)
+        std::ofstream table;
+#endif
 
         bool Begin(const void* renderer)
         {
@@ -261,6 +266,12 @@ namespace RVX::Bay
             for (uint32 s : {2603u,9457u,17389u,42131u})
                 if (std::to_wstring(s)==Setting(L"RVX_G28_SEED")) seed=s;
             if (!seed) return false;
+#if defined(RVX_BAY_LAYERS)
+            if (!split || variant!=L"reference" || fs::exists(dest/"layers.bin"))
+                return false;
+            table.open(dest/"layers.bin",std::ios::binary);
+            if (!table) return false;
+#endif
             out.open(dest/"frames.bin",std::ios::binary);
             owner=renderer;
             return bool(out);
@@ -382,6 +393,16 @@ namespace RVX::Bay
                 }
             }
             const auto seq=id.frameSequence;
+#if defined(RVX_BAY_LAYERS)
+            // The shader indexes the same material snapshot by InstanceID.
+            // Keep physical sequence numbers to detect gaps and stale tables.
+            static_assert(sizeof(seq)==8 && sizeof(materials[0])==288);
+            if (!seq || materials.size()!=160) return false;
+            table.write(reinterpret_cast<const char*>(&seq),sizeof(seq));
+            table.write(reinterpret_cast<const char*>(materials.data()),
+                        static_cast<std::streamsize>(sizeof(materials[0])*materials.size()));
+            if (!table) return false;
+#endif
             const uint32 current=active ? active->serial : 0;
             c.meta={uint32(seq),uint32(seq>>32),current,uint32(ctx.effectTime.simulationTick)};
             frame.audit={seq,ctx.effectTime.simulationTick,view.sceneRuntimeId,light.lightId,

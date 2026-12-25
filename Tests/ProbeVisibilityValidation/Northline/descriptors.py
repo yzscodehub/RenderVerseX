@@ -58,7 +58,9 @@ def transform(path, source):
         "                for(uint32 t=0;t<4;++t) for(uint32 i=0;i<capacities[t];++i)")
 
 
-def ray_source(source, *, coverage=False, motion=False):
+def ray_source(source, *, coverage=False, motion=False, layers=False):
+    if layers and (not coverage or motion):
+        raise ValueError("Layer contacts require stationary coverage")
     if motion and not coverage:
         raise ValueError("Cart witnesses require the coverage variant")
     source = replace(source, "Texture2D<float4> GITextures[256] : register(t10);",
@@ -134,6 +136,30 @@ bool GIBayUnsupportedMaterial()
         for assignment in ("payload.emission = 0;", "payload.emission = surface.emission;"):
             source = replace(source, assignment,
                 "payload.sourceIdentity = uint3(InstanceID(), GIMaterials[InstanceID()].MaterialId);")
+    if layers:
+        # The RGB spot estimator never reads emission. Keep the DXR payload
+        # at 56 bytes, using those words for instance/triangle, t and roughness.
+        source = replace(source, "    float3 emission;\n    uint hit;",
+                         "    uint3 contact;\n    uint hit;")
+        source = replace(source, "    float3 transmission;\n};",
+                         "    float3 transmission;\n    float hitRoughness;\n};")
+        source = replace(source, "    float3 view = -WorldRayDirection();",
+                         "    surface.hitRoughness = roughness;\n    float3 view = -WorldRayDirection();")
+        source = replace(source, '[shader("closesthit")]',
+            """uint BayContact(float alpha)
+{
+    // 160 pinned instances, fewer than 2^21 triangles in the whole scene.
+    // Keep the sampled alpha category only until accounting in raygen.
+    const uint band = !(alpha >= 0 && alpha <= 1) ? 3 : alpha == 0 ? 0 : alpha == 1 ? 2 : 1;
+    return InstanceID() | (uint(HitKind() == HIT_KIND_TRIANGLE_FRONT_FACE) << 8)
+                        | (PrimitiveIndex() << 9) | (band << 30);
+}
+
+[shader("closesthit")]""")
+        source = replace(source, "payload.emission = 0;",
+                         "payload.contact = uint3(BayContact(1.0),asuint(RayTCurrent()),0);")
+        source = replace(source, "payload.emission = surface.emission;",
+                         "payload.contact = uint3(BayContact(alpha),asuint(RayTCurrent()),asuint(surface.hitRoughness));")
     marker = "// Opt-in experiment cooked by CookRoomGIMIS"
     if source.count(marker) != 1:
         raise ValueError("Cannot locate the end of the stock diffuse-GI hit shaders")

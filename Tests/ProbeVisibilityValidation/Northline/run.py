@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[3]
 HOME = ROOT / "build/G28"
 COVERAGE_HOME = ROOT / "build/G291"
 MOTION_HOME = ROOT / "build/G292"
+LAYER_HOME = ROOT / "build/G293"
 TREE = ROOT / "build/win_x64_release"
 RELEASE = TREE / "Samples/RenderVerseSamples/Release"
 STOCK = RELEASE / "RenderVerseSamplesCooked.exe"
@@ -39,10 +40,35 @@ def write(path, value):
         json.dump(value, file, indent=2)
 
 
-def capture(host, cook, tag, mode, variant, seed, frames, panel=None, motion=False, parked=False):
+def layer_material_pins(catalog, expected):
+    """Use the pinned package catalog as the source of material identities."""
+    contents = catalog.read_bytes()
+    assert hashlib.sha256(contents).hexdigest() == expected, "Northline catalog changed"
+    materials = {}
+    for asset in json.loads(contents)["assets"]:
+        for row in asset["files"]:
+            relative = Path(row["path"])
+            if relative.suffix != ".rvmat":
+                continue
+            assert relative.parts[0] == "cooked" and ".." not in relative.parts
+            path = catalog.parent / relative
+            assert path not in materials and path.resolve(strict=True) == path
+            materials[path] = row["sha256"]
+    actual = set((catalog.parent / "cooked").rglob("*.rvmat"))
+    assert len(materials) == 58 and materials.keys() == actual, "Unexpected Northline material inventory"
+    return materials
+
+
+def capture(host, cook, tag, mode, variant, seed, frames, panel=None, motion=False, parked=False, layers=None):
     if not __debug__ or not all(re.fullmatch("[a-z0-9-]{1,40}", x) for x in [host, cook, tag]):
         raise ValueError("Use assertions and fresh local tags")
     coverage = panel is not None
+    layered = layers is not None
+    if layered and (
+        layers not in ("stop", "single", "opacity") or motion or parked or panel not in ("wall", "floor")
+        or mode != "cycle" or variant != "reference" or seed not in (2603, 9457, 17389, 42131)
+    ):
+        raise ValueError("G293 requires layers stop, single or opacity, a wall or floor panel, cycle mode and reference capture")
     if variant == "settled" and not motion:
         raise ValueError("Settled scheduling is specific to moving receivers")
     if frames != 120 or (parked and (not motion or variant != "settled")):
@@ -55,13 +81,14 @@ def capture(host, cook, tag, mode, variant, seed, frames, panel=None, motion=Fal
         raise ValueError("Choose a G291 panel, coverage shader package, and coverage capture variant")
     if motion and cook == "stock":
         raise ValueError("Motion requires a cooked motion package")
-    base = MOTION_HOME if motion else COVERAGE_HOME if coverage else HOME
+    base = LAYER_HOME if layered else MOTION_HOME if motion else COVERAGE_HOME if coverage else HOME
     assert ROOT == Path.cwd() and base.resolve(strict=True) == base
     result = base / tag
     exe = base / host / "BayCamera.exe"
     host_receipt = base / host / "result.json"
     meta = read(host_receipt)
-    schema_prefix = "RVX.BayMotion" if motion else "RVX.BayCoverage" if coverage else "RVX.BayCamera"
+    schema_prefix = ("RVX.BayLayer" if layered else "RVX.BayMotion" if motion
+                     else "RVX.BayCoverage" if coverage else "RVX.BayCamera")
     host_kind = "ParkedHost" if parked else "Host"
     assert meta["schema"] == f"{schema_prefix}.{host_kind}.v1", "Mismatched host schema"
     assert Path(meta["image"]) == exe == exe.resolve(strict=True)
@@ -92,14 +119,21 @@ def capture(host, cook, tag, mode, variant, seed, frames, panel=None, motion=Fal
             pins[cook_receipt] = digest(cook_receipt)
         if motion and (package["layout"] != MOTION_LAYOUTS[panel] or package["referenceSlices"] != 8):
             raise ValueError(f"G292 {panel} requires a split {MOTION_LAYOUTS[panel]} shader package")
+        if layered and (
+            package["layerPolicy"] != layers or package["layout"] != "uniform" or package["referenceSlices"] != 8
+        ):
+            raise ValueError(f"G293 requires a split uniform shader package for layer policy {layers}")
         assert len(package["files"]) > 0
         pins.update({root / "DX12" / name: value for name, value in package["files"].items()})
+    if layered:
+        catalog = PACKAGE / "catalog.json"
+        pins.update(layer_material_pins(catalog, pins[catalog]))
     assert all(digest(p)==value for p,value in pins.items())
     assert len(list((root / "DX12").glob("*.rvxshader"))) == 139
     result.mkdir()
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith("RVX_")}
     env["PATH"] = os.pathsep.join([str(RELEASE), str(TREE / "vcpkg_installed/x64-windows/bin"), env["PATH"]])
-    run_prefix = "g292-" if motion else "g291-" if coverage else "g28-"
+    run_prefix = "g293-" if layered else "g292-" if motion else "g291-" if coverage else "g28-"
     settings = dict(RVX_G28_MODE=mode, RVX_G28_VARIANT=variant, RVX_G28_SEED=str(seed),
                     RVX_G28_OUTPUT=str(result), RVX_VALIDATION_RUN_ID=run_prefix+tag,
                     RVX_VALIDATION_PRESET="win_x64_release",
@@ -144,6 +178,9 @@ def capture(host, cook, tag, mode, variant, seed, frames, panel=None, motion=Fal
     else:
         record_bytes = 384 if variant == "lean" else 264112
     assert (result/"frames.bin").stat().st_size == frames * record_bytes
+    if layered:
+        layer_record_bytes = 8 + 160 * 288  # Frame sequence and one row per fixed TLAS instance.
+        assert (result/"layers.bin").stat().st_size == frames * layer_record_bytes
     assert sample["renderDiagnostics"]["diffuseGICompleted"]
     assert sample["renderDiagnostics"]["diffuseGIFrameSequence"] == sample["presentedFrameSequence"]
     assert all(digest(p)==value for p,value in pins.items())
@@ -158,7 +195,9 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=["off","cycle","static"],default="static")
     parser.add_argument("--variant", choices=["reference","cache","single","lean","baseline","settled"],default="reference")
     parser.add_argument("--panel", choices=["wall", "floor", "seam"], help="Capture G291 coverage under build/G291")
-    parser.add_argument("--motion", action="store_true", help="Capture G292 moving-cart results under build/G292")
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--motion", action="store_true", help="Capture G292 moving-cart results under build/G292")
+    experiment.add_argument("--layers", choices=["stop", "single", "opacity"], help="Capture G293 layer transport under build/G293")
     parser.add_argument("--seed",type=int,choices=[2603,9457,17389,42131],default=2603)
     parser.add_argument("--parked", action="store_true", help="Capture B held to the manifest's final screenshot tick")
     parser.add_argument("--frames",type=int,choices=[120],default=120)

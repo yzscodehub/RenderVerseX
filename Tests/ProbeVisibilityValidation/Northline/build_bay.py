@@ -34,14 +34,17 @@ def main():
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--coverage", action="store_true", help="Build the three-panel host under build/G291")
     experiment.add_argument("--motion", action="store_true", help="Build the moving-cart host under build/G292")
+    experiment.add_argument("--layers", action="store_true", help="Build the layer-transport host under build/G293")
     parser.add_argument("--parked", action="store_true", help="Keep the cart at B for the final 120-tick image")
     args = parser.parse_args()
     if args.parked and not args.motion:
         parser.error("--parked requires --motion")
-    base = ROOT / "build" / ("G292" if args.motion else "G291" if args.coverage else "G28")
+    base = ROOT / "build" / (
+        "G293" if args.layers else "G292" if args.motion else "G291" if args.coverage else "G28"
+    )
     source_transform = transform
     schema = "RVX.BayCamera.Host.v1"
-    if args.coverage or args.motion:
+    if args.coverage or args.motion or args.layers:
         if os.name != "nt" or Path.cwd().resolve() != ROOT or base.resolve() != base:
             raise ValueError(f"Expected a local build/{base.name} directory in the Windows repository")
         base.mkdir(exist_ok=True)
@@ -50,6 +53,9 @@ def main():
     if args.motion:
         source_transform = partial(transform, coverage=True, motion=True, parked=args.parked)
         schema = "RVX.BayMotion.ParkedHost.v1" if args.parked else "RVX.BayMotion.Host.v1"
+    if args.layers:
+        source_transform = partial(transform, coverage=True, layers=True)
+        schema = "RVX.BayLayer.Host.v1"
     sources = [
         Path(__file__).resolve(), HERE / "bay_instrument.py", HERE / "lamp.py",
         HERE / "descriptors.py", ROOM_CAMERA / "build.py",

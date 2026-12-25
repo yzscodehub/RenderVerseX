@@ -77,7 +77,12 @@ def coverage_bindings(path, source):
     return "#define RVX_BAY_COVERAGE 1\n" + source
 
 
-def transform(path, source, *, coverage=False, motion=False, parked=False):
+def transform(path, source, *, coverage=False, motion=False, parked=False, layers=False):
+    if layers:
+        if not coverage or motion or parked:
+            raise ValueError("Layer qualification uses the stationary coverage host")
+        if path.name == "DiffuseGI.cpp":
+            source = "#define RVX_BAY_LAYERS 1\n" + source
     if parked:
         if not motion:
             raise ValueError("The parked image control requires cart motion")

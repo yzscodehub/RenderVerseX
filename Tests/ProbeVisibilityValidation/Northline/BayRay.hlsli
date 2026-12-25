@@ -24,6 +24,9 @@ float3 IntegrateBay(float3 receiver, float3 normal, uint first, uint count,
 {
     if (power == 0) return 0;
     BayStats stats = (BayStats)0;
+#if defined(RVX_BAY_LAYERS)
+    stats.collect = true;
+#endif
     float3 sum = 0;
     [loop] for (uint sampleIndex = 0; sampleIndex < count && valid; ++sampleIndex)
     {
@@ -34,8 +37,7 @@ float3 IntegrateBay(float3 receiver, float3 normal, uint first, uint count,
     return sum / float(count);
 }
 
-// Two calibration segments are outside the integration and its statistics.
-// These go to real geometry, not a synthetic expected radiance.
+// Calibration segments are independent of the integration counters.
 #if defined(RVX_BAY_CART)
 #include "BayCartRay.hlsli"
 #else
@@ -109,6 +111,26 @@ void DiffuseGIRayGen()
     // BayJob = first, count, path (0 reference / 1 ready / 2 warm-up / 3 no-add), seed.
     // BayMeta = physical sequence low/high, generation, simulation tick.
     bool valid = true;
+#if defined(RVX_BAY_LAYERS)
+    uint count, stride;
+    GIMaterials.GetDimensions(count,stride);
+    // Layer witnesses reuse the inactive G1 field. Cache writes are forbidden.
+    if (count != 160 || stride != 288 || any(BayJob.xyz != 0))
+    {
+        if (index == 0) GIInvalid(0x4000000u);
+        return;
+    }
+    if (index < 12) LayerWitness(index,valid);
+    if (index == 0)
+    {
+        GIDiagnostics.Store(416,0x47323934u); // sampled-alpha audit, revision 2
+#if defined(RVX_BAY_SINGLE_LAYER)
+        GIDiagnostics.Store(420,1u);
+#elif defined(RVX_BAY_OPACITY)
+        GIDiagnostics.Store(420,2u);
+#endif
+    }
+#endif
     if (index == 0)
     {
         GIDiagnostics.Store4(48, BayMeta);

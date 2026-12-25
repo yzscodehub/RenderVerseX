@@ -30,15 +30,26 @@ def files_under(path):
             for item in sorted(path.rglob("*")) if item.is_file()}
 
 
-def variant_defines(coverage, split, layout, motion):
+def variant_defines(coverage, split, layout, motion, layers=None):
+    if layers is not None and (
+        layers not in ("stop", "single", "opacity") or coverage or motion or not split or layout != "uniform"
+    ):
+        raise ValueError("--layers requires stop, single or opacity, --split, and the uniform layout")
     if motion and (coverage or not split or layout not in ("uniform", "wide")):
         raise ValueError("--motion requires --split with a uniform or wide layout, without --coverage")
-    define = "#define RVX_BAY_COVERAGE 1\n" if coverage or motion else ""
+    use_coverage = coverage or motion or layers is not None
+    define = "#define RVX_BAY_COVERAGE 1\n" if use_coverage else ""
     if motion:
         define += "#define RVX_BAY_CART 1\n"
+    if layers is not None:
+        define += "#define RVX_BAY_LAYERS 1\n"
+        if layers == "single":
+            define += "#define RVX_BAY_SINGLE_LAYER 1\n"
+        if layers == "opacity":
+            define += "#define RVX_BAY_OPACITY 1\n"
     if split:
-        if not (coverage or motion):
-            raise ValueError("--split requires --coverage or --motion")
+        if not use_coverage:
+            raise ValueError("--split requires --coverage, --motion, or --layers")
         define += "#define RVX_BAY_SPLIT 1\n"
     if layout != "uniform":
         if not split or layout not in ("wide", "guard", "grazing"):
@@ -47,12 +58,21 @@ def variant_defines(coverage, split, layout, motion):
     return define
 
 
-def make_variant(source, includes, coverage=False, split=False, layout="uniform", motion=False):
+def make_variant(source, includes, coverage=False, split=False, layout="uniform", motion=False, layers=None):
     ray = source / "RayTracing"
     diffuse = ray / "RayTracedDiffuseGI.hlsl"
-    define = variant_defines(coverage, split, layout, motion)
+    define = variant_defines(coverage, split, layout, motion, layers)
     ray_source = diffuse.read_text(encoding="utf-8-sig")
-    if motion:
+    if layers is not None:
+        ray_source = descriptors.ray_source(ray_source, coverage=True, layers=True)
+        if layers == "opacity":
+            # Keep physical thin throughput intact. Only the distinct
+            # coverage sensitivity arm carries uncovered fraction on blend.
+            bind = "payload.transport = transmissive ? surface.transmission : surface.diffuse;"
+            ray_source = descriptors.replace(ray_source, bind, bind + """
+    if (transmissive && GIMaterials[InstanceID()].ClearcoatAndTransmission.w == 0)
+        payload.transport = (1.0-alpha).xxx;""")
+    elif motion:
         ray_source = descriptors.ray_source(ray_source, coverage=True, motion=True)
     elif coverage:
         ray_source = descriptors.ray_source(ray_source, coverage=True)
@@ -71,14 +91,15 @@ def make_variant(source, includes, coverage=False, split=False, layout="uniform"
             target.write(path.read_bytes())
 
 
-def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False):
-    variant_defines(coverage, split, layout, motion)
+def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False, layers=None):
+    variant_defines(coverage, split, layout, motion, layers)
+    layered = layers is not None
     if os.name != "nt" or Path.cwd().resolve() != ROOT:
         raise RuntimeError("Run from the RenderVerseX repository root on Windows")
-    base = ROOT / "build" / ("G292" if motion else "G291" if coverage else "G28")
+    base = ROOT / "build" / ("G293" if layered else "G292" if motion else "G291" if coverage else "G28")
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", tag):
         raise ValueError(f"Expected a new {base.name} directory tag")
-    if (coverage or motion) and base.resolve() == base:
+    if (coverage or motion or layered) and base.resolve() == base:
         base.mkdir(exist_ok=True)
     if base.resolve(strict=True) != base:
         raise ValueError(f"Expected a local build/{base.name} directory")
@@ -96,7 +117,7 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False):
     source = work / "source"
     shaders = work / "shaders"
     shutil.copytree(SHADERS, source)
-    make_variant(source, includes, coverage=coverage, split=split, layout=layout, motion=motion)
+    make_variant(source, includes, coverage=coverage, split=split, layout=layout, motion=motion, layers=layers)
     shader_layout = source / "RayTracing/BayLayout.hlsli"
     if spp != 128:
         text = descriptors.replace(shader_layout.read_text("utf8"), "BAY_REFERENCE_SPP = 128;",
@@ -123,7 +144,8 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False):
         raise RuntimeError("Shader inputs changed during the cook")
     if any(digest(Path(path)) != value for path, value in inputs.items()):
         raise RuntimeError("Local shader dependencies changed during the cook")
-    schema = "RVX.BayMotion" if motion else "RVX.BayCoverage" if coverage else "RVX.BayCamera"
+    schema = ("RVX.BayLayer" if layered else "RVX.BayMotion" if motion
+              else "RVX.BayCoverage" if coverage else "RVX.BayCamera")
     evidence = {
         "schema": schema + ".Cook.v1",
         "inputs": inputs,
@@ -135,9 +157,11 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False):
         "files": packed,
         "artifactRoot": str(artifact_root),
     }
-    if coverage or motion:
+    if coverage or motion or layered:
         evidence["referenceSlices"] = 8 if split else 1
         evidence["layout"] = layout
+    if layered:
+        evidence["layerPolicy"] = layers
     with (work / "result.json").open("x", encoding="utf8", newline="\n") as output:
         json.dump(evidence, output, indent=2)
         output.write("\n")
@@ -150,8 +174,10 @@ if __name__ == "__main__":
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--coverage", action="store_true", help="Cook the three-panel experiment under build/G291")
     experiment.add_argument("--motion", action="store_true", help="Cook the moving-cart experiment under build/G292")
+    experiment.add_argument("--layers", choices=["stop", "single", "opacity"], help="Cook layer transport under build/G293")
     parser.add_argument("--split", action="store_true", help="Divide the per-pixel reference into eight equal groups")
     parser.add_argument("--layout", choices=["uniform", "wide", "guard", "grazing"], default="uniform")
     parser.add_argument("--spp", type=int, choices=[128, 512], default=128)
     args = parser.parse_args()
-    cook(args.tag, args.spp, coverage=args.coverage, split=args.split, layout=args.layout, motion=args.motion)
+    cook(args.tag, args.spp, coverage=args.coverage, split=args.split, layout=args.layout,
+         motion=args.motion, layers=args.layers)
