@@ -26,7 +26,11 @@ namespace RVX::Bay
     constexpr uint32 RVX_WINDOW_PIXELS = 30720; // 160x192, 320x96 or 240x128
     constexpr uint32 RVX_HEADER = 256;
     constexpr uint32 RVX_MAGIC = 0x47323931;
+#if defined(RVX_BAY_CART)
+    constexpr auto RVX_OUTPUT = "build/G292";
+#else
     constexpr auto RVX_OUTPUT = "build/G291";
+#endif
 #else
     constexpr uint32 RVX_SIDE = 9;
     constexpr uint32 RVX_ROW = 9;
@@ -210,6 +214,11 @@ namespace RVX::Bay
         bool split=false;
 #endif
         bool useCache=false;
+#if defined(RVX_BAY_CART)
+        bool requireStableGeometry=false;
+        bool haveObservation=false;
+        Key observed{};
+#endif
         bool keepPrevious=false;
         bool compactAudit=false;
         bool noAdd=false;
@@ -236,6 +245,10 @@ namespace RVX::Bay
 #endif
             fs::path dest=Setting(L"RVX_G28_OUTPUT");
             auto variant=Setting(L"RVX_G28_VARIANT");
+#if defined(RVX_BAY_CART)
+            requireStableGeometry = variant == L"settled";
+            if (requireStableGeometry) variant = L"cache";
+#endif
             if ((variant!=L"cache" && variant!=L"reference" && variant!=L"single" &&
                  variant!=L"lean" && variant!=L"baseline") ||
                 !dest.is_absolute() || fs::canonical(dest).parent_path()!=home ||
@@ -307,7 +320,25 @@ namespace RVX::Bay
             RenderGraph& graph=*ctx.identity.graph;
             frame.receipt=std::make_shared<Receipt>();
             if (!graph.ObserveExecution(frame.receipt)) return false;
-            if (useCache)
+            bool schedule = useCache;
+#if defined(RVX_BAY_CART)
+            // Do not dispatch a new partial field on every changing pose.
+            // Clear the old field immediately, including on the first change.
+            // In-flight frames still own the generation they recorded.
+            if (requireStableGeometry)
+            {
+                if (haveObservation && !observed.Matches(requested))
+                {
+                    schedule = false;
+                    active.reset();
+                    previous.reset();
+                    c.job={0,0,2,seed};
+                }
+                observed=requested;
+                haveObservation=true;
+            }
+#endif
+            if (schedule)
             {
                 if ((!active || !key.Matches(requested) || active->failed) &&
                     previous && previous->Ready() && previousKey.Matches(requested))

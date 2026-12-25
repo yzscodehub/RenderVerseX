@@ -31,17 +31,25 @@ REPLACEMENTS = (
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="New output directory tag")
-    parser.add_argument("--coverage", action="store_true", help="Build the three-panel host under build/G291")
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--coverage", action="store_true", help="Build the three-panel host under build/G291")
+    experiment.add_argument("--motion", action="store_true", help="Build the moving-cart host under build/G292")
+    parser.add_argument("--parked", action="store_true", help="Keep the cart at B for the final 120-tick image")
     args = parser.parse_args()
-    base = ROOT / "build" / ("G291" if args.coverage else "G28")
+    if args.parked and not args.motion:
+        parser.error("--parked requires --motion")
+    base = ROOT / "build" / ("G292" if args.motion else "G291" if args.coverage else "G28")
     source_transform = transform
     schema = "RVX.BayCamera.Host.v1"
-    if args.coverage:
+    if args.coverage or args.motion:
         if os.name != "nt" or Path.cwd().resolve() != ROOT or base.resolve() != base:
-            raise ValueError("Expected a local build/G291 directory in the Windows repository")
+            raise ValueError(f"Expected a local build/{base.name} directory in the Windows repository")
         base.mkdir(exist_ok=True)
         source_transform = partial(transform, coverage=True)
         schema = "RVX.BayCoverage.Host.v1"
+    if args.motion:
+        source_transform = partial(transform, coverage=True, motion=True, parked=args.parked)
+        schema = "RVX.BayMotion.ParkedHost.v1" if args.parked else "RVX.BayMotion.Host.v1"
     sources = [
         Path(__file__).resolve(), HERE / "bay_instrument.py", HERE / "lamp.py",
         HERE / "descriptors.py", ROOM_CAMERA / "build.py",

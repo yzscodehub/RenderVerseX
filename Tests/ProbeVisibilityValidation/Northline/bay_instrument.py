@@ -77,9 +77,15 @@ def coverage_bindings(path, source):
     return "#define RVX_BAY_COVERAGE 1\n" + source
 
 
-def transform(path, source, *, coverage=False):
+def transform(path, source, *, coverage=False, motion=False, parked=False):
+    if parked:
+        if not motion:
+            raise ValueError("The parked image control requires cart motion")
+        source = "#define RVX_BAY_PARKED 1\n" + source
+    if motion and not coverage:
+        raise ValueError("Cart instrumentation requires the coverage bindings")
     if path.name == "RoadsideStationSample.cpp":
-        return replace(lamp.scenario(source),
+        source = replace(lamp.scenario(source),
             "    if (!m_walkthrough)\n        return true;\n\n    m_position = ForecourtSpawn;",
             """    if (!m_walkthrough)
     {
@@ -101,8 +107,38 @@ def transform(path, source, *, coverage=False):
     }
 
     m_position = ForecourtSpawn;""")
+        if motion:
+            source = replace(source, "namespace RVX\n{", """#define RVX_BAY_CART_SAMPLE 1
+#include "BayCart.h"
+namespace RVX
+{""")
+            source = replace(source, "bool ApplyBayLampTick(SampleContext& context, uint64 tick)",
+                """bool ApplyBayCartTick(SampleContext& context, uint64 tick)
+{
+    return Bay::MoveCart(context,tick);
+}
+
+bool ApplyBayLampTick(SampleContext& context, uint64 tick)""")
+            source = replace(source, "        // Both the authored Bay camera",
+                """        if (s_keyMode!=Bay::LampMode::Static || m_models.size()!=StationProps.size()+2 ||
+            std::string_view(StationProps[0].assetId)!="workshop-tool-cart-cooked-v1" ||
+            !Bay::BindCart(context,m_models[2],StationProps[0].floorCenter))
+        {
+            outError = "Could not bind the authored Bay cart";
+            return false;
+        }
+        // Both the authored Bay camera""")
+        return source
     if path.name == "SampleRunner.cpp":
-        return lamp.runner(source)
+        source = lamp.runner(source)
+        if motion:
+            source = replace(source,"    bool ApplyBayLampTick(SampleContext&, uint64);",
+                """    bool ApplyBayLampTick(SampleContext&, uint64);
+    bool ApplyBayCartTick(SampleContext&, uint64);""")
+            source = replace(source, "ahead || !ApplyBayLampTick(context, deterministicTick + 1)",
+                """ahead || !ApplyBayCartTick(context, deterministicTick + 1) ||
+                         !ApplyBayLampTick(context, deterministicTick + 1)""")
+        return source
     source = descriptors.transform(path, source)
     if path.name == "RayTracingPipelines.cpp":
         return coverage_bindings(path, source) if coverage else source
@@ -204,4 +240,13 @@ namespace RVX
     source = replace(source, "{ m_pending.clear(); m_completed={};", """{
         if (Bay::session && Bay::session->owner==this) Bay::session.reset();
         m_pending.clear(); m_completed={};""")
-    return coverage_bindings(path, source) if coverage else source
+    if coverage:
+        source = coverage_bindings(path, source)
+    if motion:
+        source = "#define RVX_BAY_CART 1\n" + source
+        source = replace(source, '#include "BayCache.h"', '#include "BayCache.h"\n#include "BayCart.h"')
+        source = replace(source, "        constants.bay=frame->bay.constants;",
+            """        if (!Bay::RecordCart(context,Bay::session->panel,*m_scene))
+            return fail("Missing or stale Northline cart transform");
+        constants.bay=frame->bay.constants;""")
+    return source

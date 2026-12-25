@@ -30,20 +30,31 @@ def files_under(path):
             for item in sorted(path.rglob("*")) if item.is_file()}
 
 
-def make_variant(source, includes, coverage=False, split=False, layout="uniform"):
-    ray = source / "RayTracing"
-    diffuse = ray / "RayTracedDiffuseGI.hlsl"
-    define = "#define RVX_BAY_COVERAGE 1\n" if coverage else ""
+def variant_defines(coverage, split, layout, motion):
+    if motion and (coverage or not split or layout not in ("uniform", "wide")):
+        raise ValueError("--motion requires --split with a uniform or wide layout, without --coverage")
+    define = "#define RVX_BAY_COVERAGE 1\n" if coverage or motion else ""
+    if motion:
+        define += "#define RVX_BAY_CART 1\n"
     if split:
-        if not coverage:
-            raise ValueError("Split reference samples require the coverage variant")
+        if not (coverage or motion):
+            raise ValueError("--split requires --coverage or --motion")
         define += "#define RVX_BAY_SPLIT 1\n"
     if layout != "uniform":
         if not split or layout not in ("wide", "guard", "grazing"):
             raise ValueError("Alternative layouts require split coverage sampling")
         define += f"#define RVX_BAY_{layout.upper()} 1\n"
+    return define
+
+
+def make_variant(source, includes, coverage=False, split=False, layout="uniform", motion=False):
+    ray = source / "RayTracing"
+    diffuse = ray / "RayTracedDiffuseGI.hlsl"
+    define = variant_defines(coverage, split, layout, motion)
     ray_source = diffuse.read_text(encoding="utf-8-sig")
-    if coverage:
+    if motion:
+        ray_source = descriptors.ray_source(ray_source, coverage=True, motion=True)
+    elif coverage:
         ray_source = descriptors.ray_source(ray_source, coverage=True)
     else:
         ray_source = descriptors.ray_source(ray_source)
@@ -60,17 +71,14 @@ def make_variant(source, includes, coverage=False, split=False, layout="uniform"
             target.write(path.read_bytes())
 
 
-def cook(tag, spp, coverage=False, split=False, layout="uniform"):
-    if layout != "uniform" and (not split or layout not in ("wide", "guard", "grazing")):
-        raise ValueError("Alternative layouts require split coverage sampling")
-    if split and not coverage:
-        raise ValueError("--split requires --coverage")
+def cook(tag, spp, coverage=False, split=False, layout="uniform", motion=False):
+    variant_defines(coverage, split, layout, motion)
     if os.name != "nt" or Path.cwd().resolve() != ROOT:
         raise RuntimeError("Run from the RenderVerseX repository root on Windows")
-    base = ROOT / "build" / ("G291" if coverage else "G28")
+    base = ROOT / "build" / ("G292" if motion else "G291" if coverage else "G28")
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", tag):
         raise ValueError(f"Expected a new {base.name} directory tag")
-    if coverage and base.resolve() == base:
+    if (coverage or motion) and base.resolve() == base:
         base.mkdir(exist_ok=True)
     if base.resolve(strict=True) != base:
         raise ValueError(f"Expected a local build/{base.name} directory")
@@ -88,7 +96,7 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform"):
     source = work / "source"
     shaders = work / "shaders"
     shutil.copytree(SHADERS, source)
-    make_variant(source, includes, coverage=coverage, split=split, layout=layout)
+    make_variant(source, includes, coverage=coverage, split=split, layout=layout, motion=motion)
     shader_layout = source / "RayTracing/BayLayout.hlsli"
     if spp != 128:
         text = descriptors.replace(shader_layout.read_text("utf8"), "BAY_REFERENCE_SPP = 128;",
@@ -115,8 +123,9 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform"):
         raise RuntimeError("Shader inputs changed during the cook")
     if any(digest(Path(path)) != value for path, value in inputs.items()):
         raise RuntimeError("Local shader dependencies changed during the cook")
+    schema = "RVX.BayMotion" if motion else "RVX.BayCoverage" if coverage else "RVX.BayCamera"
     evidence = {
-        "schema": "RVX.BayCoverage.Cook.v1" if coverage else "RVX.BayCamera.Cook.v1",
+        "schema": schema + ".Cook.v1",
         "inputs": inputs,
         "samplesPerPixel": spp,
         "shaderInputs": shader_inputs,
@@ -126,7 +135,7 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform"):
         "files": packed,
         "artifactRoot": str(artifact_root),
     }
-    if coverage:
+    if coverage or motion:
         evidence["referenceSlices"] = 8 if split else 1
         evidence["layout"] = layout
     with (work / "result.json").open("x", encoding="utf8", newline="\n") as output:
@@ -138,9 +147,11 @@ def cook(tag, spp, coverage=False, split=False, layout="uniform"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="New output directory tag")
-    parser.add_argument("--coverage", action="store_true", help="Cook the three-panel experiment under build/G291")
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--coverage", action="store_true", help="Cook the three-panel experiment under build/G291")
+    experiment.add_argument("--motion", action="store_true", help="Cook the moving-cart experiment under build/G292")
     parser.add_argument("--split", action="store_true", help="Divide the per-pixel reference into eight equal groups")
     parser.add_argument("--layout", choices=["uniform", "wide", "guard", "grazing"], default="uniform")
     parser.add_argument("--spp", type=int, choices=[128, 512], default=128)
     args = parser.parse_args()
-    cook(args.tag, args.spp, coverage=args.coverage, split=args.split, layout=args.layout)
+    cook(args.tag, args.spp, coverage=args.coverage, split=args.split, layout=args.layout, motion=args.motion)

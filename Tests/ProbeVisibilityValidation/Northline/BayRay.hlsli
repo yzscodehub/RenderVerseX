@@ -36,6 +36,9 @@ float3 IntegrateBay(float3 receiver, float3 normal, uint first, uint count,
 
 // Two calibration segments are outside the integration and its statistics.
 // These go to real geometry, not a synthetic expected radiance.
+#if defined(RVX_BAY_CART)
+#include "BayCartRay.hlsli"
+#else
 void BayWitness(uint lane, inout bool valid)
 {
     const float3 floorPoint = lane == 0 ? float3(-1.4, 0.0, 0.2) : float3(0, 0, -2.18);
@@ -57,6 +60,7 @@ void BayWitness(uint lane, inout bool valid)
     GIDiagnostics.Store4(addr+64, uint4(stats.shadow, stats.blocked, stats.unsupported, stats.lit));
 }
 
+#endif
 #if defined(RVX_BAY_COVERAGE)
 #include "BayCoverage.hlsli"
 #else
@@ -120,8 +124,12 @@ void DiffuseGIRayGen()
 #endif
         GIDiagnostics.Store(212, asuint(RVXExposureProducerScale(GIExposure[0])));
     }
+#if defined(RVX_BAY_CART)
+    if (index == 0) BayCartWitness(valid);
+#else
     if (index < 2 && (BayJob.z == 0 || BayJob.z == 3) && BayColorPower.w > 0)
         BayWitness(index, valid);
+#endif
 
 #if defined(RVX_BAY_COVERAGE)
     ResolveBayCoverage(pixel,index,valid);

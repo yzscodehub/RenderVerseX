@@ -58,7 +58,9 @@ def transform(path, source):
         "                for(uint32 t=0;t<4;++t) for(uint32 i=0;i<capacities[t];++i)")
 
 
-def ray_source(source, *, coverage=False):
+def ray_source(source, *, coverage=False, motion=False):
+    if motion and not coverage:
+        raise ValueError("Cart witnesses require the coverage variant")
     source = replace(source, "Texture2D<float4> GITextures[256] : register(t10);",
                      f"Texture2D<float4> GITextures[{TEXTURES}] : register(t10);")
     source = replace(source, "if (index >= 256 ||", f"if (index >= {TEXTURES} ||")
@@ -123,6 +125,15 @@ bool GIBayUnsupportedMaterial()
     source = replace(source, "    const bool transmissive = any(surface.transmission > 0);",
         """    const bool transmissive = any(surface.transmission > 0) ||
         (GIMaterials[InstanceID()].Flags & RT_MATERIAL_TRANSPARENT) != 0;""")
+    if motion:
+        # Bay integrates only light from the selected inspection spot. Its
+        # hit payload has three unused emission components. Reuse exactly
+        # those 12 bytes for instance ID and full material identity.
+        source = replace(source, "    float3 emission;\n    uint hit;",
+                         "    uint3 sourceIdentity;\n    uint hit;")
+        for assignment in ("payload.emission = 0;", "payload.emission = surface.emission;"):
+            source = replace(source, assignment,
+                "payload.sourceIdentity = uint3(InstanceID(), GIMaterials[InstanceID()].MaterialId);")
     marker = "// Opt-in experiment cooked by CookRoomGIMIS"
     if source.count(marker) != 1:
         raise ValueError("Cannot locate the end of the stock diffuse-GI hit shaders")

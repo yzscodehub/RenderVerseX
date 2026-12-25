@@ -10,11 +10,19 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[3]
 HOME = ROOT / "build/G28"
 COVERAGE_HOME = ROOT / "build/G291"
+MOTION_HOME = ROOT / "build/G292"
 TREE = ROOT / "build/win_x64_release"
 RELEASE = TREE / "Samples/RenderVerseSamples/Release"
 STOCK = RELEASE / "RenderVerseSamplesCooked.exe"
 PACKAGE = RELEASE / "Assets/RoadsideStationCooked"
 SCENE = ROOT / "Samples/RenderVerseSamples/Showcases/Northline/Scene.json"
+# The model root and triangle stream match motion_geometry.cart_geometry().
+MOTION_CART = PACKAGE / "cooked/workshop-tool-cart-cooked-v1"
+MOTION_CART_FILES = {
+    MOTION_CART / "tool_cart_2k.rva": "8f531289068c45f35963a69b0d32e9799bf7cfca8ca5f66a2f1539bded1cda9e",
+    MOTION_CART / "tool_cart_2k.rvdeps/meshes.rva": "0651c1ff34684e505f79bae9f8488c81acd464186daa45b4b6bc8627fdd13e23",
+}
+MOTION_LAYOUTS = {"floor": "uniform", "seam": "wide"}
 
 
 def digest(path):
@@ -31,21 +39,31 @@ def write(path, value):
         json.dump(value, file, indent=2)
 
 
-def capture(host, cook, tag, mode, variant, seed, frames, panel=None):
+def capture(host, cook, tag, mode, variant, seed, frames, panel=None, motion=False, parked=False):
     if not __debug__ or not all(re.fullmatch("[a-z0-9-]{1,40}", x) for x in [host, cook, tag]):
         raise ValueError("Use assertions and fresh local tags")
     coverage = panel is not None
-    if coverage and (panel not in ("wall", "floor", "seam") or cook == "stock" or
+    if variant == "settled" and not motion:
+        raise ValueError("Settled scheduling is specific to moving receivers")
+    if frames != 120 or (parked and (not motion or variant != "settled")):
+        raise ValueError("Use the approved 120-tick capture with a matching motion profile")
+    if motion and (panel not in MOTION_LAYOUTS or mode != "static" or
+                   variant not in ("reference", "cache", "settled")):
+        raise ValueError("G292 requires a floor or seam panel, static lamp mode, a motion variant and a supported capture length")
+    if coverage and not motion and (panel not in ("wall", "floor", "seam") or cook == "stock" or
                      variant not in ("reference", "cache", "lean", "baseline")):
         raise ValueError("Choose a G291 panel, coverage shader package, and coverage capture variant")
-    base = COVERAGE_HOME if coverage else HOME
+    if motion and cook == "stock":
+        raise ValueError("Motion requires a cooked motion package")
+    base = MOTION_HOME if motion else COVERAGE_HOME if coverage else HOME
     assert ROOT == Path.cwd() and base.resolve(strict=True) == base
     result = base / tag
     exe = base / host / "BayCamera.exe"
     host_receipt = base / host / "result.json"
     meta = read(host_receipt)
-    schema_prefix = "RVX.BayCoverage" if coverage else "RVX.BayCamera"
-    assert meta["schema"] == schema_prefix + ".Host.v1", "Mismatched host schema"
+    schema_prefix = "RVX.BayMotion" if motion else "RVX.BayCoverage" if coverage else "RVX.BayCamera"
+    host_kind = "ParkedHost" if parked else "Host"
+    assert meta["schema"] == f"{schema_prefix}.{host_kind}.v1", "Mismatched host schema"
     assert Path(meta["image"]) == exe == exe.resolve(strict=True)
     assert digest(exe) == meta["imageSHA256"] and digest(STOCK) == meta["stock"]
     pins = {
@@ -55,6 +73,8 @@ def capture(host, cook, tag, mode, variant, seed, frames, panel=None):
         exe: meta["imageSHA256"],
         STOCK: meta["stock"],
     }
+    if motion:
+        pins.update(MOTION_CART_FILES)
     if cook == "stock":
         root = TREE / "Tests/Fixtures/Gfx25CandidateShaders/DX12"
         data = read(TREE / "ShowcasePerformance/f11-tour/summary.json")
@@ -70,6 +90,8 @@ def capture(host, cook, tag, mode, variant, seed, frames, panel=None):
             assert package["samplesPerPixel"] in (128, 512)
             pins[host_receipt] = digest(host_receipt)
             pins[cook_receipt] = digest(cook_receipt)
+        if motion and (package["layout"] != MOTION_LAYOUTS[panel] or package["referenceSlices"] != 8):
+            raise ValueError(f"G292 {panel} requires a split {MOTION_LAYOUTS[panel]} shader package")
         assert len(package["files"]) > 0
         pins.update({root / "DX12" / name: value for name, value in package["files"].items()})
     assert all(digest(p)==value for p,value in pins.items())
@@ -77,7 +99,7 @@ def capture(host, cook, tag, mode, variant, seed, frames, panel=None):
     result.mkdir()
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith("RVX_")}
     env["PATH"] = os.pathsep.join([str(RELEASE), str(TREE / "vcpkg_installed/x64-windows/bin"), env["PATH"]])
-    run_prefix = "g291-" if coverage else "g28-"
+    run_prefix = "g292-" if motion else "g291-" if coverage else "g28-"
     settings = dict(RVX_G28_MODE=mode, RVX_G28_VARIANT=variant, RVX_G28_SEED=str(seed),
                     RVX_G28_OUTPUT=str(result), RVX_VALIDATION_RUN_ID=run_prefix+tag,
                     RVX_VALIDATION_PRESET="win_x64_release",
@@ -134,8 +156,10 @@ if __name__ == "__main__":
     for key in ("host","cook","tag"):
         parser.add_argument(key)
     parser.add_argument("--mode", choices=["off","cycle","static"],default="static")
-    parser.add_argument("--variant", choices=["reference","cache","single","lean","baseline"],default="reference")
+    parser.add_argument("--variant", choices=["reference","cache","single","lean","baseline","settled"],default="reference")
     parser.add_argument("--panel", choices=["wall", "floor", "seam"], help="Capture G291 coverage under build/G291")
+    parser.add_argument("--motion", action="store_true", help="Capture G292 moving-cart results under build/G292")
     parser.add_argument("--seed",type=int,choices=[2603,9457,17389,42131],default=2603)
+    parser.add_argument("--parked", action="store_true", help="Capture B held to the manifest's final screenshot tick")
     parser.add_argument("--frames",type=int,choices=[120],default=120)
     capture(**vars(parser.parse_args()))
