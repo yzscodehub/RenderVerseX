@@ -1892,6 +1892,44 @@ namespace
         EXPECT_EQ(RenderShutdownCode::Completed, runtime.Stop().code);
     }
 
+    TEST(RenderThreadRuntimeValidation, TraceHandoffBelongsToTheLastPresentedPacket)
+    {
+        auto consumer = std::make_unique<TimingDiagnosticsFrameConsumer>();
+        auto* probe = consumer.get();
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX12;
+        config.captureGraphSetupTiming = true;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::InlineTest,
+                                    CreateInlineRenderExecutor(), std::move(consumer));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        probe->SetCpuTiming(1, 1);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(1)).code, RenderFramePublishCode::Accepted);
+        const auto first = runtime.GetDiagnosticsSnapshot().cpuFrameTiming;
+        ASSERT_TRUE(first.phases.IsAvailable());
+        ASSERT_TRUE(first.phases.GetValue()->handoff.has_value());
+
+        probe->SetCpuTiming(2, 2);
+        probe->SetFrameResult(RenderRuntimeCode::Running, true);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(2)).code, RenderFramePublishCode::Accepted);
+        const auto skipped = runtime.GetDiagnosticsSnapshot().cpuFrameTiming;
+        EXPECT_EQ(skipped.sourceFrameSequence, 1U);
+        ASSERT_TRUE(skipped.phases.IsAvailable());
+        ASSERT_TRUE(skipped.phases.GetValue()->handoff.has_value());
+        EXPECT_EQ(skipped.phases.GetValue()->handoff->publishToAcquireNs,
+                  first.phases.GetValue()->handoff->publishToAcquireNs);
+        EXPECT_EQ(skipped.phases.GetValue()->handoff->acquireToConsumeNs,
+                  first.phases.GetValue()->handoff->acquireToConsumeNs);
+
+        probe->SetCpuTiming(3, 3);
+        probe->SetFrameResult(RenderRuntimeCode::Running);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(3)).code, RenderFramePublishCode::Accepted);
+        const auto recovered = runtime.GetDiagnosticsSnapshot().cpuFrameTiming;
+        EXPECT_EQ(recovered.sourceFrameSequence, 3U);
+        ASSERT_TRUE(recovered.phases.IsAvailable());
+        EXPECT_TRUE(recovered.phases.GetValue()->handoff.has_value());
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+    }
+
     TEST(RenderThreadRuntimeValidation,
          CompletedFrameTimingSeparatesCpuSuccessFromDelayedGpuCompletion)
     {
@@ -1917,6 +1955,7 @@ namespace
         const RenderDiagnosticsSnapshot accepted =
             runtime.GetDiagnosticsSnapshot();
         ASSERT_TRUE(accepted.cpuFrameTiming.phases.IsAvailable());
+        EXPECT_FALSE(accepted.cpuFrameTiming.phases.GetValue()->handoff.has_value());
         EXPECT_EQ(accepted.cpuFrameTiming.sourceFrameSequence, 8101U);
         EXPECT_EQ(accepted.cpuFrameTiming.requiredSceneRevision, 8101U);
         EXPECT_EQ(accepted.cpuFrameTiming.appliedSceneRevision, 8101U);

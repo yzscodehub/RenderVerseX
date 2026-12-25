@@ -842,6 +842,13 @@ namespace
                     if (frame.graphSetup)
                     {
                         rows.back()["graphSetup"] = SerializeGraphSetup(*frame.graphSetup);
+                        if (frame.cpu.handoff)
+                        {
+                            rows.back()["handoffNs"] = {
+                                {"publishToAcquire", frame.cpu.handoff->publishToAcquireNs},
+                                {"acquireToConsume", frame.cpu.handoff->acquireToConsumeNs},
+                            };
+                        }
                         rows.back()["hostNs"] = {
                             {"sampleUpdate", frame.sampleUpdateNs}, {"engineTick", frame.engineTickNs},
                             {"frameWait", frame.frameWaitNs}, {"toMeasurement", frame.hostToSampleNs},
@@ -9960,7 +9967,8 @@ namespace
                                 break;
                             }
                             if (captureGraphSetup &&
-                                (!cpu.graphSetup || !cpu.graphSetup->complete ||
+                                (!cpu.phases.GetValue()->handoff || !cpu.graphSetup ||
+                                 !cpu.graphSetup->complete ||
                                  cpu.graphSetup->sourceFrameSequence != sequence ||
                                  cpu.graphSetup->measurements.empty()))
                             {

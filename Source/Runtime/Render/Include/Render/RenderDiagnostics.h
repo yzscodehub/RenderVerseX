@@ -26,6 +26,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -444,6 +445,15 @@ namespace RVX
         uint64 frameEndSubmit = 0;
         uint64 present = 0;
         uint64 acceptedFrameTotal = 0;
+
+        // TraceSetup only. Both intervals end before acceptedFrameTotal.
+        // The second includes any wait for the required scene revision.
+        struct Handoff
+        {
+            uint64 publishToAcquireNs = 0;
+            uint64 acquireToConsumeNs = 0;
+        };
+        std::optional<Handoff> handoff;
     };
 
     /**

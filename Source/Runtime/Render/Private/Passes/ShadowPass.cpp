@@ -1824,9 +1824,15 @@ bool ShadowPass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
     if (!direct.succeeded || device == nullptr || m_directInstanceStreamCache == nullptr)
         return false;
 
-    if (!TryReuseResidentShadowStream(*device, plan, direct.batch, *m_renderScene,
-                                      *m_directInstanceStreamCache, m_directInstanceStream))
+    bool reused = false;
     {
+        const ScopedRenderSetupMeasurement measure("Shadow.Direct.CheckResidentStream");
+        reused = TryReuseResidentShadowStream(*device, plan, direct.batch, *m_renderScene,
+                                              *m_directInstanceStreamCache, m_directInstanceStream);
+    }
+    if (!reused)
+    {
+        const ScopedRenderSetupMeasurement measure("Shadow.Direct.MaterializeStream");
         std::vector<GPUInstanceData> instances;
         std::vector<RasterInstanceStreamKey> instanceKeys;
         std::vector<RasterInstanceStreamBatch> instanceBatches;

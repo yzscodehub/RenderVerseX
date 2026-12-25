@@ -472,6 +472,15 @@ namespace RenderRuntimeDetail
         std::shared_ptr<IRenderMonotonicClock> m_clock;
         std::shared_ptr<IRenderFrameAcquireHook> m_frameAcquireHook;
         std::unique_ptr<RenderFrameMailboxV5> m_frameMailboxV5;
+        // Only the newest packet can be acquired. Its publication stamp is
+        // protected by m_publicationMutex until transferred to the render owner.
+        std::chrono::steady_clock::time_point m_latestPublishedAt{};
+        struct FrameHandoff
+        {
+            std::chrono::steady_clock::time_point published;
+            std::chrono::steady_clock::time_point acquired;
+        };
+        FrameHandoff m_pendingHandoff{};
         // Render-thread-only carry retained until its required scene revision
         // has been applied from the reliable update channel.
         std::unique_ptr<const RenderFramePacketV5> m_pendingFrameV5;

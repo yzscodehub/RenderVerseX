@@ -840,6 +840,8 @@ namespace
                             m_frameReplacementCount.fetch_add(
                                 1, std::memory_order_relaxed);
                         }
+                        if (m_config.captureGraphSetupTiming)
+                            m_latestPublishedAt = std::chrono::steady_clock::now();
                         m_lastPublishedFrameSequence.store(
                             result.sequence, std::memory_order_release);
                     }
@@ -1731,6 +1733,7 @@ namespace
             bool qualificationRequestBeforeFrameAcquire = false;
             bool resizeBeforeAcquire = false;
             RenderFrameAcquireResultV5 acquiredFrameV5;
+            FrameHandoff acquiredHandoff{};
             {
                 std::lock_guard lock(m_publicationMutex);
                 qualificationRequestBeforeFrameAcquire =
@@ -1741,7 +1744,11 @@ namespace
                 // the mailbox until its resize (or a successor) is applied.
                 resizeBeforeAcquire = m_pendingResizeGeneration != 0;
                 if (!resizeBeforeAcquire)
+                {
                     acquiredFrameV5 = m_frameMailboxV5->AcquireLatest();
+                    if (m_config.captureGraphSetupTiming && acquiredFrameV5.packet)
+                        acquiredHandoff = {m_latestPublishedAt, std::chrono::steady_clock::now()};
+                }
             }
             if (qualificationRequestBeforeFrameAcquire)
             {
@@ -1830,6 +1837,8 @@ namespace
                              m_pendingFrameV5->GetHeader().sequence)
                 {
                     m_pendingFrameV5 = std::move(acquiredFrameV5.packet);
+                    if (m_config.captureGraphSetupTiming)
+                        m_pendingHandoff = acquiredHandoff;
                 }
                 // A dropped view is terminal for exact waiters. Do not skip
                 // over a compatible carry still awaiting its scene revision.
@@ -2091,6 +2100,17 @@ namespace
                                                 std::chrono::nanoseconds>(
                                                 consumeEnd - consumeStart)
                                                 .count());
+                                    phases.handoff.reset();
+                                    if (m_config.captureGraphSetupTiming)
+                                    {
+                                        using namespace std::chrono;
+                                        const auto& stamp = m_pendingHandoff;
+                                        phases.handoff = RenderCpuFramePhaseDurations::Handoff{
+                                            static_cast<uint64>(duration_cast<nanoseconds>(
+                                                stamp.acquired - stamp.published).count()),
+                                            static_cast<uint64>(duration_cast<nanoseconds>(
+                                                consumeStart - stamp.acquired).count())};
+                                    }
                                     cpuTiming.phases =
                                         DiagnosticValue<
                                             RenderCpuFramePhaseDurations>::Available(

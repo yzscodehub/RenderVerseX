@@ -3820,11 +3820,15 @@ bool OpaquePass::BuildPlannedDirectBatch(
         static_cast<uint32>(selectedPackets.size());
     m_drawStats.compiledPacketCount = m_drawStats.plannedPacketCount;
 
-    if (!ValidateRetainedObjectIdentityIndex(*m_renderScene))
     {
-        RVX_RENDER_ERROR(
-            "OpaquePass: Direct packet batch failed retained object identity-index validation");
-        return false;
+        const ScopedRenderSetupMeasurement measure(
+            deferred ? "GBuffer.Direct.IdentityIndex" : "Opaque.Direct.IdentityIndex");
+        if (!ValidateRetainedObjectIdentityIndex(*m_renderScene))
+        {
+            RVX_RENDER_ERROR(
+                "OpaquePass: Direct packet batch failed retained object identity-index validation");
+            return false;
+        }
     }
 
     m_reusedRigidPages.Reset();

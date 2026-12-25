@@ -16,6 +16,7 @@ from summarize_showcase_gpu import require, uint
 
 CPU_PHASES = ("accepted", "frameApply", "frameBeginAcquire", "visibility", "prepare", "policy",
               "graphBuild", "graphCompile", "graphRecord", "submit", "present")
+HANDOFF = ("publishToAcquire", "acquireToConsume")
 HOST = ("engineTick", "extractionWithinTick", "frameWait", "sampleUpdate", "toMeasurement")
 LANE = ("directOpaqueDraws", "indirectOpaqueBatches", "indirectSourcePackets")
 DRAWS = ("visibleObjects", "directionalShadowDraws", "localShadowDraws")
@@ -258,6 +259,7 @@ def cpu_metrics(series, identity, report):
             uint(series, "surfaceGeneration", minimum=1) and
             rows[-1]["sourceFrameSequence"] <= report["presentedFrameSequence"], "Unbound CPU frame series")
     work = defaultdict(list)
+    traced_handoff = "handoffNs" in rows[0]
     previous_completion = 0
     for i, row in enumerate(rows):
         source = uint(row, "sourceFrameSequence", minimum=1)
@@ -265,6 +267,12 @@ def cpu_metrics(series, identity, report):
                 uint(row["graphSetup"], "sequence") == source, f"Wrong CPU identity at row {i}")
         for key in HOST:
             uint(row["hostNs"], key)
+        # Historical reports predate the handoff trace. Never fill gaps with zeroes.
+        require(("handoffNs" in row) == traced_handoff, f"Partial handoff trace at row {i}")
+        if traced_handoff:
+            require(isinstance(row["handoffNs"], dict), f"Invalid handoff trace at row {i}")
+            for key in HANDOFF:
+                uint(row["handoffNs"], key)
         for key in CPU_PHASES:
             uint(row["cpuNs"], key)
         require(uint(row, "presentIntervalNs", minimum=1) and row["cpuNs"]["accepted"] > 0 and
@@ -308,6 +316,7 @@ def cpu_metrics(series, identity, report):
                 firstSourceFrameSequence=rows[0]["sourceFrameSequence"],
                 lastSourceFrameSequence=rows[-1]["sourceFrameSequence"],
                 mainThread=metrics("hostNs", HOST), renderThread=metrics("cpuNs", CPU_PHASES),
+                handoff=metrics("handoffNs", HANDOFF) if traced_handoff else None,
                 presentInterval=gpu.distribution([r["presentIntervalNs"] / 1e6 for r in rows]),
                 work=counts)
 
@@ -382,7 +391,8 @@ def describe(result):
         print("  Mean work: " + ", ".join(f"{key}={part['work'][key]['mean']:.1f}"
                                          for key in (*LANE, *DRAWS)))
     print("Mean / P95 (ms)")
-    for label, metrics in (("Host", cpu["mainThread"]), ("Render", cpu["renderThread"])):
+    for label, metrics in (("Host", cpu["mainThread"]), ("Handoff", cpu.get("handoff") or {}),
+                           ("Render", cpu["renderThread"])):
         for name, timing in sorted(metrics.items(), key=lambda pair: -pair[1]["meanMs"]):
             print(f"  {label} {name}: {timing['meanMs']:.3f} / {timing['p95Ms']:.3f}")
     for scope in ("phase", "record"):

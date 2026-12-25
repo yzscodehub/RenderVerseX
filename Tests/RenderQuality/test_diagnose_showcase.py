@@ -147,6 +147,20 @@ class DiagnosisTests(unittest.TestCase):
         self.assertIn("Shadow", [item["name"] for item in result["checks"]])
         self.assertNotIn("fps", json.dumps(result).lower())
 
+    def test_handoff_is_optional_for_old_traces_and_complete_for_new_ones(self):
+        series = cpu_series("handoff")
+        identity = {"executedTier": "Direct", "deferredInstancing": False}
+        report = {"presentedFrameSequence": 800}
+        self.assertIsNone(tool.cpu_metrics(series, identity, report)["handoff"])
+        for row in series["rows"]:
+            row["handoffNs"] = dict(publishToAcquire=25_000, acquireToConsume=0)
+        result = tool.cpu_metrics(series, identity, report)["handoff"]
+        self.assertEqual(result["publishToAcquire"]["meanMs"], 0.025)
+        self.assertEqual(result["acquireToConsume"]["p95Ms"], 0)
+        del series["rows"][123]["handoffNs"]
+        with self.assertRaisesRegex(ValueError, "Partial handoff"):
+            tool.cpu_metrics(series, identity, report)
+
     def test_motion_is_explicit_and_requires_per_tick_proof(self):
         root = self.cpu
         summary = json.loads((root / "summary.json").read_bytes())
