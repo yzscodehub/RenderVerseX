@@ -19,9 +19,7 @@ def stats(values):
                 p95=float(np.quantile(a, .95, method="inverted_cdf")), total=float(a.sum()))
 
 
-def check_states(meta, words, variant, fields):
-    # The cursor is measured in sites. Only completed, presented records
-    # appear here, each carrying the exact graphics point and field identity.
+def check_light(meta, words, center):
     ticks = np.arange(1, 121)
     power = np.select([ticks < 20, ticks < 35, ticks < 50], [300, 0, 150], 300)
     values = words.view("<f4")
@@ -34,11 +32,18 @@ def check_states(meta, words, variant, fields):
     expected = np.where(((ticks >= 65) & (ticks < 90))[:, None], turned, d)
     assert np.allclose(values[:, 28:31], expected, rtol=0, atol=1e-5)
     assert np.allclose(values[:, 20:27], [-1.9,3.52,1.7,7,1,.83,.64], rtol=0, atol=1e-6)
-    assert np.allclose(values[:, 48:51], [-.75,1.9,-4.8745], rtol=0, atol=1e-6)
+    assert np.allclose(values[:, 48:51], center, rtol=0, atol=1e-6)
     assert np.allclose(values[:, [31,51]], np.cos(np.radians([20.65,35])), atol=1e-6)
     assert np.all(values[:, 53] > 0) and np.allclose(values[1:, 53], 1/(1.2 * 2**1.35), atol=1e-5)
     assert np.array_equal(words[:, 54], words[:, 17])
     assert np.array_equal(words[:, 14], meta[:, 6])
+    return ticks
+
+
+def check_states(meta, words, variant, fields):
+    # The cursor is measured in sites. Only completed, presented records
+    # appear here, each carrying the exact graphics point and field identity.
+    ticks = check_light(meta, words, [-.75,1.9,-4.8745])
     assert np.all(words[:, 52] == 0x42323831) and not np.any(words[:, [1,4]])
     assert np.all((words[:,8] > 0) & (words[:,8] <= 4096))
     if variant in ("reference","baseline"):
@@ -76,6 +81,13 @@ def check_rays(words, spp):
     reference = words[:, 18] != 1
     assert np.array_equal(words[:,32],np.where(active & reference,words[:,8]*spp,0))
     assert np.array_equal(words[:,40],words[:,17]*256*64)
+    check_transport(words)
+    assert not np.any(words[~active,0])
+    assert not np.any(words[~reference,0])
+    assert np.all(words[active & reference,36]>0)
+
+
+def check_transport(words):
     for offset in (32,40):
         primary,shadow,blocked,unsupported,lit,missed,coat,trans = words[:,offset:offset+8].T.astype(np.int64)
         assert np.all((shadow<=primary) & (blocked+lit<=shadow))
@@ -83,16 +95,14 @@ def check_rays(words, spp):
         assert np.all(missed+unsupported+lit+blocked<=primary)
     assert np.array_equal(words[:,0],words[:,32]+words[:,33]+words[:,40]+words[:,41])
     assert np.array_equal(words[:,2],words[:,32]+words[:,40]-words[:,37]-words[:,45])
-    assert not np.any(words[~active,0])
-    assert not np.any(words[~reference,0])
-    assert np.all(words[active & reference,36]>0)
 
 
-def capture(name, variant, seed, spp=128):
+def read_capture(home, name, variant, seed, spp, record_bytes, panel=None):
     if not re.fullmatch("[a-z0-9-]+",name):
         raise ValueError(name)
-    directory=HOME/name
+    directory=home/name
     pins=read(directory/"result.json")
+    assert set(pins) >= {"frames.bin","bay.ppm","bay.json","native.json","launch.json","stdout.log"}
     for file, value in pins.items():
         assert Path(file).name==file and digest(directory/file)==value
     launch=read(directory/"launch.json")
@@ -101,7 +111,14 @@ def capture(name, variant, seed, spp=128):
     assert int(cfg["RVX_G28_SEED"])==seed
     assert digest(launch["executable"])==launch["host"]
     cook = Path(launch["args"][launch["args"].index("--cooked-shader-root")+1]).parent
-    assert cook.parent==HOME and read(cook/"result.json")["samplesPerPixel"]==spp
+    assert cook.parent==home and read(cook/"result.json")["samplesPerPixel"]==spp
+    if panel is not None:
+        assert cfg["RVX_G291_PANEL"] == panel and cfg["RVX_VALIDATION_RUN_ID"] == "g291-" + name
+        assert Path(cfg["RVX_G28_OUTPUT"]) == directory
+        assert Path(launch["executable"]).parent.parent == home
+        for receipt, kind in ((cook, "Cook"), (Path(launch["executable"]).parent, "Host")):
+            assert read(receipt/"result.json")["schema"] == f"RVX.BayCoverage.{kind}.v1"
+            assert launch["inputs"][str(receipt/"result.json")] == digest(receipt/"result.json")
     for path, value in launch["inputs"].items():
         # argv[0] anchors asset discovery. Only the explicitly launched
         # instrumented image participates in this archived replay.
@@ -132,11 +149,10 @@ def capture(name, variant, seed, spp=128):
     assert sample["renderDiagnostics"]["diffuseGIFrameSequence"]==physical[-1]
     assert sample["visualContractReceipt"]["cameraBookmarkId"]=="bay"
     assert sample["visualContractReceipt"]["deterministicSeed"]==2611
-    slim=variant=="lean"
-    data=np.fromfile(directory/"frames.bin", "u1").reshape(120,384 if slim else 264112)
+    data=np.memmap(directory/"frames.bin", "u1", "r").reshape(120,record_bytes)
     meta=data[:,:96].copy().view("<u8")
     view=data[:,96:160].copy().view("<f4")
-    words=data[:,160:384 if slim else 672].copy().view("<u4")
+    words=data[:,160:min(record_bytes,672)].copy().view("<u4")
     assert np.array_equal(meta[:,0],physical) and np.array_equal(meta[:,1],np.arange(120))
     assert np.all(meta[:,2]==scene) and np.all(meta[:,3]==light)
     assert all(np.all(meta[:,j]>0) and len(set(meta[:,j]))==1 for j in (4,5,10,11))
@@ -150,6 +166,14 @@ def capture(name, variant, seed, spp=128):
     plans=[list(map(int,m)) for m in re.findall(signature,log)]
     assert len(plans)==120
     assert all(row==[int(s),light,int(p)] for row,s,p in zip(plans,physical,words[:,27].view("<f4"),strict=True))
+    return data, meta, view, words, launch, (scene,entity,light)
+
+
+def capture(name, variant, seed, spp=128):
+    slim = variant == "lean"
+    directory = HOME/name
+    data, meta, view, words, launch, (scene,entity,light) = read_capture(
+        HOME, name, variant, seed, spp, 384 if slim else 264112)
     pixels=None if slim else data[:,1968:].copy().view("<f4").reshape(120,4096,16)
     grid=None if slim else data[:,672:1968].copy().view("<f4").reshape(120,9,9,4)
     starts=check_states(meta,words,variant,grid)
