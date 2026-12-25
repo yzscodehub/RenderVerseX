@@ -35,6 +35,7 @@
 #include "ShaderCompiler/ShaderCompiler.h"
 
 #include <gtest/gtest.h>
+#include <spdlog/sinks/ostream_sink.h>
 
 #include <algorithm>
 #include <array>
@@ -45,6 +46,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2158,6 +2160,62 @@ TEST(DX12Validation, PresentResultRejectsOcclusionDespiteSuccessfulHRESULT)
               RHIPresentResult::Failed);
     EXPECT_EQ(DX12SwapChain::ClassifyPresentResult(DXGI_ERROR_DEVICE_RESET),
               RHIPresentResult::Failed);
+}
+
+TEST(DX12Validation, PresentIssueCorrelatesNativeStatusWithSubmittedFrame)
+{
+    std::ostringstream output;
+    spdlog::logger logger("present-test",
+        std::make_shared<spdlog::sinks::ostream_sink_mt>(output));
+    logger.set_pattern("%l %v");
+    const auto window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+                                        0, 0, 96, 64, nullptr, nullptr,
+                                        GetModuleHandleW(nullptr), nullptr);
+    ASSERT_NE(window, nullptr);
+    DX12SwapChain::LogPresentIssue(logger, window, DXGI_STATUS_OCCLUDED,
+                                   0, DXGI_PRESENT_ALLOW_TEARING,
+                                   0x100000273ULL, 0x100000002ULL, 2560, 1440);
+    EXPECT_TRUE(DestroyWindow(window));
+    const std::string first = output.str();
+    EXPECT_NE(first.find("warning DX12 Present occluded frame=4294967923 "
+                         "surfaceGeneration=4294967298 hr=0x087A0001"), std::string::npos);
+    EXPECT_NE(first.find("syncInterval=0 flags=0x00000200 buffers=2560x1440"),
+              std::string::npos);
+    EXPECT_NE(first.find("windowKnown=true styleVisible=0 minimized=0 client=96x64"),
+              std::string::npos);
+
+    DX12SwapChain::LogPresentIssue(logger, nullptr, DXGI_ERROR_DEVICE_REMOVED,
+                                   1, 0, 0, 3, 80, 64);
+    const std::string second = output.str().substr(first.size());
+    EXPECT_NE(second.find("error DX12 Present failed frame=0 surfaceGeneration=3 "
+                          "hr=0x887A0005"), std::string::npos);
+    EXPECT_NE(second.find("windowKnown=false styleVisible=-1 minimized=-1 client=-1x-1"),
+              std::string::npos);
+}
+
+TEST(DX12Validation, PresentTagPreservesLegacyBackendDisposition)
+{
+    class LegacyChain final : public RHISwapChain
+    {
+    public:
+        RHITexture* GetCurrentBackBuffer() override { return nullptr; }
+        RHITextureView* GetCurrentBackBufferView() override { return nullptr; }
+        uint32 GetCurrentBackBufferIndex() const override { return 0; }
+        RHIPresentResult Present() override
+        {
+            ++calls;
+            return RHIPresentResult::OutOfDate;
+        }
+        void Resize(uint32, uint32) override {}
+        uint32 GetWidth() const override { return 1; }
+        uint32 GetHeight() const override { return 1; }
+        RHIFormat GetFormat() const override { return RHIFormat::Unknown; }
+        uint32 GetBufferCount() const override { return 1; }
+        uint32 calls = 0;
+    } chain;
+
+    EXPECT_EQ(chain.PresentForFrame(627, 2), RHIPresentResult::OutOfDate);
+    EXPECT_EQ(chain.calls, 1U);
 }
 
 TEST(DX12Validation, DriverIdentityMatchesSelectedAdapter)

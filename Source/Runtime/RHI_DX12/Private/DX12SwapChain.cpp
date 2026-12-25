@@ -188,7 +188,35 @@ namespace RVX
         return RHIPresentResult::Failed;
     }
 
+    void DX12SwapChain::LogPresentIssue(
+        spdlog::logger& logger, HWND window, HRESULT result, UINT syncInterval,
+        UINT flags, uint64 frameSequence, uint64 surfaceGeneration,
+        uint32 width, uint32 height)
+    {
+        // A post-call snapshot, not proof that a window caused the disposition.
+        WINDOWINFO info{};
+        info.cbSize = sizeof(info);
+        const bool known = window && GetWindowInfo(window, &info);
+        const bool occluded = result == DXGI_STATUS_OCCLUDED;
+        logger.log(occluded ? spdlog::level::warn : spdlog::level::err,
+                   "DX12 Present {} frame={} surfaceGeneration={} hr=0x{:08X} "
+                   "syncInterval={} flags=0x{:08X} buffers={}x{} "
+                   "windowKnown={} styleVisible={} minimized={} client={}x{}",
+                   occluded ? "occluded" : "failed", frameSequence, surfaceGeneration,
+                   static_cast<uint32>(result), syncInterval, flags, width, height,
+                   known, known ? ((info.dwStyle & WS_VISIBLE) ? 1 : 0) : -1,
+                   known ? ((info.dwStyle & WS_MINIMIZE) ? 1 : 0) : -1,
+                   known ? info.rcClient.right - info.rcClient.left : -1L,
+                   known ? info.rcClient.bottom - info.rcClient.top : -1L);
+    }
+
     RHIPresentResult DX12SwapChain::Present()
+    {
+        return PresentForFrame(0, 0);
+    }
+
+    RHIPresentResult DX12SwapChain::PresentForFrame(
+        uint64 frameSequence, uint64 surfaceGeneration)
     {
         if (!m_swapChain)
         {
@@ -202,16 +230,30 @@ namespace RVX
         const HRESULT hr = m_swapChain->Present(syncInterval, presentFlags);
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
-        {
             m_device->HandleDeviceLost(hr, RHIDeviceFaultOperation::Present);
-            return RHIPresentResult::Failed;
+
+        if (hr != S_OK)
+        {
+            try
+            {
+                if (const auto logger = Log::GetRHILogger())
+                {
+                    HWND window = nullptr;
+                    if (FAILED(m_swapChain->GetHwnd(&window)))
+                        window = nullptr;
+                    LogPresentIssue(*logger, window, hr, syncInterval, presentFlags,
+                                    frameSequence, surfaceGeneration, m_width, m_height);
+                }
+            }
+            catch (...)
+            {
+                // Diagnostics must not change the native disposition or retirement.
+            }
         }
 
         const RHIPresentResult result = ClassifyPresentResult(hr);
         if (result == RHIPresentResult::Failed)
         {
-            RVX_RHI_ERROR("DX12 swap-chain present failed: 0x{:08X}",
-                          static_cast<uint32>(hr));
             return result;
         }
         m_currentBackBufferIndex = m_swapChain->GetCurrentBackBufferIndex();

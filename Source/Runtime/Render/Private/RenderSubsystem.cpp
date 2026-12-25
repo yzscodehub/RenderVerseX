@@ -2005,7 +2005,7 @@ namespace
                     "Submitted frame failed exact semantic qualification";
             }
             const auto presentStart = std::chrono::steady_clock::now();
-            const RHIPresentResult presentResult = m_context->Present();
+            const RHIPresentResult presentResult = m_context->PresentForFrame(frameSequence);
             presentReturned = std::chrono::steady_clock::now();
             phases.present = static_cast<uint64>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(

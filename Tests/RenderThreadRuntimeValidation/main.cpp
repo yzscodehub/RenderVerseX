@@ -5476,7 +5476,7 @@ namespace
         const size_t semanticFailureMessage = accepted.find(
             "Submitted frame failed exact semantic qualification",
             semanticQualification);
-        const size_t present = accepted.find("m_context->Present()");
+        const size_t present = accepted.find("m_context->PresentForFrame(frameSequence)");
         const size_t health = accepted.find("RenderRuntimeResult health", present);
         const size_t acceptance = accepted.find("IsRHIPresentAccepted(", present);
         const size_t rejected = accepted.find("if (!presentAccepted", acceptance);

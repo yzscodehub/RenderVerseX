@@ -754,6 +754,11 @@ bool RenderContext::HasAcquiredPresentationImage() const noexcept
 
 RHIPresentResult RenderContext::Present()
 {
+    return PresentForFrame(0);
+}
+
+RHIPresentResult RenderContext::PresentForFrame(uint64 frameSequence)
+{
     if (!m_frameReadyToPresent)
     {
         RVX_CORE_WARN("RenderContext: Present called without a completed frame submission");
@@ -761,7 +766,8 @@ RHIPresentResult RenderContext::Present()
     }
 
     const RHIPresentResult result =
-        m_swapChain ? m_swapChain->Present() : RHIPresentResult::NotPresented;
+        m_swapChain ? m_swapChain->PresentForFrame(frameSequence, m_surface.generation)
+                    : RHIPresentResult::NotPresented;
 
     // Advance frame index
     m_frameIndex = (m_frameIndex + 1) % m_frameSynchronizer.GetFrameCount();

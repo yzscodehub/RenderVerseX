@@ -33,6 +33,17 @@ namespace RVX
         // Submit the rendered image for presentation.
         virtual RHIPresentResult Present() = 0;
 
+        /**
+         * @brief Present with optional correlation for backend diagnostics.
+         * A zero sequence denotes a surface clear or an untagged caller.
+         * These values never qualify presentation or affect image ownership.
+         */
+        virtual RHIPresentResult PresentForFrame(uint64 /*frameSequence*/,
+                                                 uint64 /*surfaceGeneration*/)
+        {
+            return Present();
+        }
+
         /** @brief Whether the owning runtime must retire and rebuild this surface. */
         [[nodiscard]] virtual bool NeedsSurfaceRebuild() const noexcept
         {

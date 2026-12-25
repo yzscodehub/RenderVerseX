@@ -177,6 +177,9 @@ namespace RVX
          */
         RHIPresentResult Present();
 
+        /** @brief Tag the native presentation with the submitted packet sequence. */
+        RHIPresentResult PresentForFrame(uint64 frameSequence);
+
         /** @brief Whether the native surface needs a new set of back buffers. */
         [[nodiscard]] bool NeedsSwapChainRecreation() const noexcept;
 

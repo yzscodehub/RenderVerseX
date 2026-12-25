@@ -462,6 +462,23 @@ namespace
                        .lastPresentedFrameSequence >= 1U;
         }));
 
+#if defined(RVX_NATIVE_BACKEND_DX12)
+        // Opt-in desktop exercise. The host pauses publication while iconic.
+        // A hidden flip-model window need not return DXGI_STATUS_OCCLUDED.
+        if (IsEnabledEnvironmentFlag("RVX_NATIVE_TEST_MINIMIZE"))
+        {
+            const auto hwnd = reinterpret_cast<HWND>(initialSurface.nativeWindow);
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            ASSERT_TRUE(WaitUntil(window, [&]() { return IsIconic(hwnd) != FALSE; }, 5s));
+            EXPECT_EQ(render.GetDiagnosticsSnapshot().lastPresentedFrameSequence, 1U);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ASSERT_TRUE(WaitUntil(window, [&]() {
+                return !IsIconic(hwnd) && IsWindowVisible(hwnd);
+            }, 5s));
+            EXPECT_EQ(render.GetDiagnosticsSnapshot().lastPresentedFrameSequence, 1U);
+            RecordProperty("desktopMinimizeRestore", "observed");
+        }
+#endif
         window.Resize(resizedWidth, resizedHeight);
         NativeSurfaceDesc resizedSurface;
         ASSERT_TRUE(WaitUntil(window, [&]() {

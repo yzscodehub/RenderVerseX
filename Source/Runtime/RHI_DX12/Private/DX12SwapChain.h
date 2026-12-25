@@ -23,6 +23,8 @@ namespace RVX
         uint32 GetCurrentBackBufferIndex() const override { return m_currentBackBufferIndex; }
 
         RHIPresentResult Present() override;
+        RHIPresentResult PresentForFrame(uint64 frameSequence,
+                                         uint64 surfaceGeneration) override;
         void Resize(uint32 width, uint32 height) override;
 
         uint32 GetWidth() const override { return m_width; }
@@ -43,6 +45,10 @@ namespace RVX
         static UINT ResolvePresentFlags(bool vsync,
                                         bool tearingSupported) noexcept;
         static RHIPresentResult ClassifyPresentResult(HRESULT result) noexcept;
+        static void LogPresentIssue(spdlog::logger& logger, HWND window,
+                                    HRESULT result, UINT syncInterval, UINT flags,
+                                    uint64 frameSequence, uint64 surfaceGeneration,
+                                    uint32 width, uint32 height);
 
     private:
         void CreateBackBufferResources();
