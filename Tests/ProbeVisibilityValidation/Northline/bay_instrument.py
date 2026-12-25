@@ -1,0 +1,139 @@
+"""Northline Bay experiments run in a separate, locally linked DX12 host."""
+import lamp
+import descriptors
+
+
+def replace(source, before, after):
+    if source.count(before) != 1:
+        raise ValueError(f"Missing or ambiguous Bay hook: {before[:80]}")
+    return source.replace(before, after)
+
+
+def transform(path, source):
+    if path.name == "RoadsideStationSample.cpp":
+        return replace(lamp.scenario(source),
+            "    if (!m_walkthrough)\n        return true;\n\n    m_position = ForecourtSpawn;",
+            """    if (!m_walkthrough)
+    {
+        if (!m_placed || !m_environment.IsValid() ||
+            !std::ranges::all_of(m_models, &LoadedSampleModel::IsFullyResident))
+            return false;
+        // Both the authored Bay camera and placed transforms enter the
+        // first measured snapshot. Do not trace the loading view.
+        auto& rt = context.renderSettings.rayTracing;
+        rt.enabled = true;
+        rt.enableDiffuseGI = true;
+        rt.enableLitReflections = false;
+        rt.enableShadows = false;
+        rt.enableReflections = false;
+        rt.maxRaysPerPixel = 1;
+        rt.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::RawDiffuse;
+        context.renderSettingsDirty = true;
+        return true;
+    }
+
+    m_position = ForecourtSpawn;""")
+    if path.name == "SampleRunner.cpp":
+        return lamp.runner(source)
+    source = descriptors.transform(path, source)
+    if path.name == "RayTracingPipelines.cpp":
+        return source
+    if path.name != "DiffuseGI.cpp":
+        raise ValueError(path)
+    source = replace(source, "namespace RVX\n{", """#include "BayCache.h"
+namespace RVX
+{""")
+    source = replace(source, "        const auto& geometry=m_scene->GetGeometryRecords();",
+        """        const auto& geometry=m_scene->GetGeometryRecords();
+        LightingLightCandidate selected{};
+        const auto& stats = m_scene->GetStats();
+        const bool selectedOK = Bay::Select(context, selected);
+        const auto rejected = std::count_if(materials.begin(), materials.end(), [](const auto& m){
+            return m.sourceMaterialValid!=1 || (m.sourceTextureFlags & ~31u)!=0 ||
+                   m.shadingModel==1 || m.shadingModel>3;
+        });
+        RVX_RENDER_INFO("G28Tables seq={} instances={} skip={} materials={} rejected={} textures={} indices={} uvs={} normals={} tangents={} lamp={} cd={} selected={}",
+            frame->sequence, stats.instanceCount, stats.skippedCount, materials.size(), rejected,
+            stats.materialTextureCount, stats.alphaIndexBufferCount, stats.alphaUVBufferCount,
+            stats.alphaNormalBufferCount, stats.alphaTangentBufferCount,
+            selected.lightId, selected.normalizedIntensity, selectedOK);
+        if (!selectedOK) return fail("Missing exact Bay inspection lamp");""")
+    source = replace(source, "        uint64 sequence = 0;", """        Bay::Frame bay;
+        uint64 sequence = 0;""")
+    source = replace(source,
+        "return pointLight.lightId != 0 ? sizeof(PointBounce::Counters) : PointBounce::RVX_GI_BASE_BYTES;",
+        "return bay.readbackBytes;")
+    source = replace(source, "PointBounce::Constants pointBounce{};", "Bay::Constants bay{};")
+    source = replace(source, "offsetof(GIConstants, pointBounce)", "offsetof(GIConstants, bay)")
+    source = replace(source, "sizeof(GIConstants) == 224", "sizeof(GIConstants) == 208")
+    start = source.index("        if (context.pointBounceProbe)\n        {\n            // For a world-space point")
+    end = source.index("        frame->litReflections=", start)
+    source = source[:start]+"""        if (!Bay::session)
+        {
+            Bay::session=std::make_unique<Bay::Session>();
+            if (!Bay::session->Begin(this))
+                return fail("G28 session initialization failed");
+        }
+        if (Bay::session->owner != this || !Bay::session->Prepare(frame->bay,*m_device,context,selected))
+            return fail("G28 inputs or timestamp resources unavailable");
+        constants.bay=frame->bay.constants;
+""" + source[end:]
+    source = replace(source, "constexpr PointBounce::Counters zero{};", "constexpr std::array<uint8,Bay::RVX_FIELD_OFFSET + Bay::RVX_FIELD_BYTES> zero{};")
+    source = replace(source, "zero.data(), frame->CounterBytes()", "zero.data(), zero.size()")
+    source = replace(source, "counters.size = frame->CounterBytes();", "counters.size = Bay::RVX_TOTAL;")
+    source = replace(source, "counters.memoryType=RHIMemoryType::Readback;", "counters.size=frame->CounterBytes(); counters.memoryType=RHIMemoryType::Readback;")
+    source = replace(source, 'if(!graph.AddPass<PassData>("DiffuseGICounterClear",RenderGraphPassType::Copy,',
+        '''if(!graph.AddGraphCallback("BayStage", context, [&](RenderGraph& owner) {
+            owner.AddPass<PassData>("DiffuseGICounterClear",RenderGraphPassType::Copy,RenderGraphQueueAffinity::Graphics,''')
+    source = replace(source, "d.frame=frame; b.Read(frame->zeroHandle,", """d.frame=frame;
+              if (frame->bay.Warm()) b.Read(frame->bay.resident,RHIResourceState::CopySource);
+              b.Read(frame->zeroHandle,""")
+    source = replace(source, "0, 0, d.frame->CounterBytes());\n            })) return fail",
+        """0, 0, d.frame->bay.Warm() ? Bay::RVX_FIELD_OFFSET : Bay::RVX_FIELD_OFFSET + Bay::RVX_FIELD_BYTES);
+                if (d.frame->bay.Warm())
+                {
+                    auto* field = c.GetBuffer(d.frame->bay.resident);
+                    if (!field) { c.MarkExecutionFailed("Missing Bay field"); return; }
+                    c.Commands().CopyBuffer(field,d.frame->counters.Get(),0,Bay::RVX_FIELD_OFFSET,Bay::RVX_FIELD_BYTES);
+                }
+            });
+        })) return fail""")
+    source = replace(source, "c.Commands().DispatchRays({f.table.Get(),f.width,f.height,1}); f.dispatched=true;",
+        """f.dispatched=f.bay.Dispatch(c.Commands(),f.table.Get(),f.width,f.height);
+                if (!f.dispatched) c.MarkExecutionFailed("Bay trace timestamp unavailable");""")
+    source = replace(source, 'return graph.AddPass<ReadbackData>("DiffuseGIDiagnosticReadback",RenderGraphPassType::Copy,',
+        '''return graph.AddGraphCallback("BayPublish", context, [&](RenderGraph& owner) {
+            owner.AddPass<ReadbackData>("DiffuseGIDiagnosticReadback",RenderGraphPassType::Copy,RenderGraphQueueAffinity::Graphics,''')
+    source = replace(source, "d.frame=frame; b.Read(frame->counterHandle,", """d.frame=frame;
+              if (frame->bay.Updating()) b.Write(frame->bay.resident,RHIResourceState::CopyDest);
+              b.Read(frame->counterHandle,""")
+    source = replace(source, """                d.frame->readbackRecorded = true;
+            });""", """                if (d.frame->bay.Updating())
+                {
+                    auto* field=c.GetBuffer(d.frame->bay.resident);
+                    if (!field) { c.MarkExecutionFailed("Missing Bay update"); return; }
+                    const auto offset = d.frame->bay.constants.job[0] * 16;
+                    c.Commands().CopyBuffer(d.frame->counters.Get(),field,
+                        Bay::RVX_FIELD_OFFSET + offset, offset, Bay::RVX_ROW*16);
+                }
+                d.frame->readbackRecorded = true;
+            });
+        });""")
+    source = replace(source, "{ frame->completion=completion; return true; }", """{
+                if (!frame->bay.Submit(completion)) return false;
+                frame->completion=completion;
+                return true;
+            }""")
+    source = replace(source, "            frame->abandoned=true;", "        { frame->abandoned=true; frame->bay.Abandon(); }")
+    source = replace(source, "std::memcpy(counts.data(), bytes, static_cast<size_t>(frame->CounterBytes()));",
+        """std::memcpy(counts.data(),bytes,PointBounce::RVX_GI_BASE_BYTES);
+                if (!Bay::session->Complete(frame->bay,bytes))
+                {
+                    counts[1] |= 1;
+                    counts[4] |= 0x8000000;
+                    frame->bay.Abandon();
+                }""")
+    source = replace(source, "{ m_pending.clear(); m_completed={};", """{
+        if (Bay::session && Bay::session->owner==this) Bay::session.reset();
+        m_pending.clear(); m_completed={};""")
+    return source
