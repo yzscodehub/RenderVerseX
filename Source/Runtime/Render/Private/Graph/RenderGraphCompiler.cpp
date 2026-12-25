@@ -1911,55 +1911,40 @@ namespace RVX
         std::vector<int32> lastWriterBuf(graph.buffers.size(), -1);
         std::vector<std::vector<uint32>> lastReadersTex(graph.textures.size());
         std::vector<std::vector<uint32>> lastReadersBuf(graph.buffers.size());
-        std::vector<int32> lastUserTex(graph.textures.size(), -1);
-        std::vector<int32> lastUserBuf(graph.buffers.size(), -1);
-        std::vector<GPUQueueDomain> lastUserDomainTex(
-            graph.textures.size(), GPUQueueDomain::Graphics);
-        std::vector<GPUQueueDomain> lastUserDomainBuf(
-            graph.buffers.size(), GPUQueueDomain::Graphics);
+        // Writes are ordered against the previous writer and all readers
+        // below. For consecutive reads, track the start of the current
+        // physical queue's group in the existing reader list.
+        std::vector<uint32> textureReadStart(graph.textures.size(), 0);
+        std::vector<uint32> bufferReadStart(graph.buffers.size(), 0);
+        const auto addReader = [&](uint32 passIndex, std::vector<uint32>& readers, uint32& start)
+        {
+            if (readers.empty())
+            {
+                start = 0;
+            }
+            else if (graph.passes[readers.back()].plannedExecutionQueue !=
+                     graph.passes[passIndex].plannedExecutionQueue)
+            {
+                // The last declared reader need not be the last scheduled
+                // reader. The new owner must wait for the entire old group.
+                for (size_t i = start; i < readers.size(); ++i)
+                    AddDependencyEdge(adjacency, indegree, readers[i], passIndex);
+                start = static_cast<uint32>(readers.size());
+            }
+            else if (start != 0)
+            {
+                // Siblings must not overtake the acquire. They can still run
+                // together once the first pass has taken ownership.
+                AddDependencyEdge(adjacency, indegree, readers[start], passIndex);
+            }
+            readers.push_back(passIndex);
+        };
 
         for (uint32 passIndex = 0; passIndex < graph.passes.size(); ++passIndex)
         {
             if (!passNeeded.empty() && passNeeded[passIndex] == 0)
                 continue;
             const auto& pass = graph.passes[passIndex];
-
-            // Exclusive queue ownership is itself an ordering dependency,
-            // including read-to-read transfers that ordinary hazard analysis
-            // would otherwise consider independent.
-            for (const ResourceUsage& usage : pass.usages)
-            {
-                if (usage.type == ResourceType::Texture)
-                {
-                    const int32 previous = lastUserTex[usage.index];
-                    if (previous >= 0 &&
-                        previous != static_cast<int32>(passIndex) &&
-                        lastUserDomainTex[usage.index] != usage.desiredAccess.domain)
-                    {
-                        AddDependencyEdge(adjacency,
-                                          indegree,
-                                          static_cast<uint32>(previous),
-                                          passIndex);
-                    }
-                    lastUserTex[usage.index] = static_cast<int32>(passIndex);
-                    lastUserDomainTex[usage.index] = usage.desiredAccess.domain;
-                }
-                else
-                {
-                    const int32 previous = lastUserBuf[usage.index];
-                    if (previous >= 0 &&
-                        previous != static_cast<int32>(passIndex) &&
-                        lastUserDomainBuf[usage.index] != usage.desiredAccess.domain)
-                    {
-                        AddDependencyEdge(adjacency,
-                                          indegree,
-                                          static_cast<uint32>(previous),
-                                          passIndex);
-                    }
-                    lastUserBuf[usage.index] = static_cast<int32>(passIndex);
-                    lastUserDomainBuf[usage.index] = usage.desiredAccess.domain;
-                }
-            }
 
             for (uint32 texIndex : pass.readTextures)
             {
@@ -1969,11 +1954,8 @@ namespace RVX
                     AddDependencyEdge(adjacency, indegree, static_cast<uint32>(writer), passIndex);
                 }
 
-                if (!ContainsIndex(pass.writeTextures, texIndex) &&
-                    !ContainsIndex(lastReadersTex[texIndex], passIndex))
-                {
-                    lastReadersTex[texIndex].push_back(passIndex);
-                }
+                if (!ContainsIndex(pass.writeTextures, texIndex))
+                    addReader(passIndex, lastReadersTex[texIndex], textureReadStart[texIndex]);
             }
             for (uint32 bufIndex : pass.readBuffers)
             {
@@ -1983,11 +1965,8 @@ namespace RVX
                     AddDependencyEdge(adjacency, indegree, static_cast<uint32>(writer), passIndex);
                 }
 
-                if (!ContainsIndex(pass.writeBuffers, bufIndex) &&
-                    !ContainsIndex(lastReadersBuf[bufIndex], passIndex))
-                {
-                    lastReadersBuf[bufIndex].push_back(passIndex);
-                }
+                if (!ContainsIndex(pass.writeBuffers, bufIndex))
+                    addReader(passIndex, lastReadersBuf[bufIndex], bufferReadStart[bufIndex]);
             }
 
             for (uint32 texIndex : pass.writeTextures)

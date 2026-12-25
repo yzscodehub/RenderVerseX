@@ -4339,6 +4339,105 @@ TEST(RenderGraphValidation, SubmissionPlanSharesOneSyncAcrossTwoPassPairsInTheSa
     EXPECT_EQ(plan.queueSyncs[1].targetBatchIndex, 2u);
 }
 
+TEST(RenderGraphValidation, OwnershipOrdersAllReadersOnBothSidesOfTransfers)
+{
+    for (const bool texture : {true, false})
+    {
+        SCOPED_TRACE(texture ? "texture" : "buffer");
+        FakeDevice device;
+        auto& caps = device.MutableCapabilities();
+        caps.supportsAsyncCompute = true;
+        caps.supportsDefaultQueueFenceSignal = true;
+        caps.supportsQueueSubmissionPlan = true;
+        caps.queueTopology.logicalQueueDomains = {
+            GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy};
+        caps.queueTopology.activeDomainCount = 3;
+
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        ASSERT_TRUE(RenderGraphValidationAccess::SetQueueExecutionMode(
+            graph, RenderGraph::QueueExecutionMode::MultiQueue));
+        RHIBufferDesc desc;
+        desc.size = 256;
+        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource |
+                     RHIBufferUsage::UnorderedAccess;
+        const auto gate = graph.CreateBuffer(desc);
+        graph.AddPass<RGBufferHandle>(
+            "DelayFirstReader", RenderGraphPassType::Graphics,
+            [gate](RenderGraphBuilder& builder, RGBufferHandle& out)
+            {
+                out = builder.Write(gate, RHIResourceState::UnorderedAccess);
+            },
+            [](const RGBufferHandle&, RHICommandContext&) {});
+
+        const auto addReaders = [&](auto input)
+        {
+            // A later independent reader can reach the ready queue before
+            // the declared first reader. None of these access pairs is RAW.
+            for (uint32 i = 0; i < 6; ++i)
+            {
+                const bool compute = i == 2 || i == 3;
+                const auto output = graph.CreateBuffer(desc);
+                graph.AddPass<RGBufferHandle>(
+                    "ReadShared", compute ? RenderGraphPassType::Compute : RenderGraphPassType::Graphics,
+                    [=](RenderGraphBuilder& builder, RGBufferHandle& out)
+                    {
+                        if (i == 0)
+                            builder.Read(gate, RHIResourceState::ShaderResource, RHIShaderStage::Pixel);
+                        builder.Read(input, RHIResourceState::ShaderResource,
+                                     compute ? RHIShaderStage::Compute : RHIShaderStage::Pixel);
+                        out = builder.Write(output, RHIResourceState::UnorderedAccess);
+                    },
+                    [](const RGBufferHandle&, RHICommandContext&) {});
+                graph.SetExportState(output, RHIResourceState::ShaderResource);
+            }
+        };
+        const auto importedTexture = device.CreateTexture(
+            RHITextureDesc::Texture2D(32, 32, RHIFormat::RGBA16_FLOAT, RHITextureUsage::ShaderResource));
+        FakeBuffer importedBuffer(desc);
+        if (texture)
+            addReaders(RenderGraphValidationAccess::ImportTexture(
+                graph, importedTexture.Get(), RHIResourceState::ShaderResource));
+        else
+            addReaders(RenderGraphValidationAccess::ImportBuffer(
+                graph, &importedBuffer, RHIResourceState::ShaderResource));
+
+        RenderGraphValidationAccess::Compile(graph);
+        ASSERT_TRUE(graph.GetCompileStats().compileValid);
+        const auto plan = graph.GetSubmissionPlan();
+        std::array<uint32, 7> batch{};
+        batch.fill(RVX_INVALID_INDEX);
+        for (const auto& item : plan.queueBatches)
+            for (const uint32 pass : item.passIndices)
+                batch.at(pass) = item.batchIndex;
+        for (auto index : batch)
+            ASSERT_LT(index, plan.queueBatches.size());
+        const auto ordered = [&](uint32 earlier, uint32 later)
+        {
+            // Follow actual batch prerequisites, not just execution order.
+            std::vector<bool> reached(plan.queueBatches.size());
+            reached[batch[earlier]] = true;
+            for (const auto& item : plan.queueBatches)
+                for (const uint32 before : item.prerequisiteBatchIndices)
+                    if (reached.at(before))
+                        reached.at(item.batchIndex) = true;
+            return bool(reached.at(batch[later]));
+        };
+        // Independent readers before the first transfer stay independent.
+        const auto diagnostics = graph.GetDiagnostics();
+        ASSERT_EQ(diagnostics.passes.size(), 7u);
+        EXPECT_TRUE(diagnostics.passes[2].dependencies.empty());
+        for (const uint32 graphics : {1u, 2u})
+            for (const uint32 compute : {3u, 4u})
+            {
+                ASSERT_NE(plan.queueBatches[batch[graphics]].queue,
+                          plan.queueBatches[batch[compute]].queue);
+                EXPECT_TRUE(ordered(graphics, compute)) << graphics << " -> " << compute;
+                EXPECT_TRUE(ordered(compute, graphics + 4)) << compute << " -> " << graphics + 4;
+            }
+    }
+}
+
 TEST(RenderGraphValidation, MultiQueueRecordsDistinctContextsForGraphicsComputeGraphics)
 {
     FakeDevice device;
