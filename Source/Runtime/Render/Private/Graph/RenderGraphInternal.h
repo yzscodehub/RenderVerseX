@@ -432,6 +432,7 @@ namespace RVX
         std::deque<RHIBufferDesc> bufferDescSnapshots;
         std::vector<TextureViewResource> textureViews;
         std::vector<Ref<RefCounted>> executionResources;
+        std::vector<std::shared_ptr<IRenderGraphExecutionTerminalObserver>> executionObservers;
         std::mutex executionResourceMutex;
         // Index into executionResources so the execution remains the single
         // owner of each upload page. Never cache a raw buffer across frames.

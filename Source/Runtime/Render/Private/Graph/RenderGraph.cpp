@@ -1304,6 +1304,24 @@ namespace RVX
         return outcomes;
     }
 
+    bool RenderGraph::DidPassSucceed(size_t index, std::string_view name) const noexcept
+    {
+        if (index >= m_impl->passes.size())
+            return false;
+        const Pass& pass = m_impl->passes[index];
+        return pass.name == name && !pass.culled && pass.executedLastRun &&
+               pass.semanticExecutionSucceededLastRun;
+    }
+
+    bool RenderGraph::ObserveExecution(
+        std::shared_ptr<IRenderGraphExecutionTerminalObserver> observer)
+    {
+        if (!observer || !CanMutateDefinition(*m_impl, "execution observer"))
+            return false;
+        m_impl->executionObservers.push_back(std::move(observer));
+        return true;
+    }
+
     RGTextureHandle RenderGraph::CreateTexture(const RHITextureDesc& desc)
     {
         if (!CanMutateDefinition(*m_impl, "texture creation"))
@@ -2758,6 +2776,9 @@ namespace RVX
         }
 
         execution.Prepare();
+        for (auto& observer : m_impl->executionObservers)
+            execution.RetainTerminalObserver(std::move(observer));
+        m_impl->executionObservers.clear();
         if (m_impl->passTimestampRecorder != nullptr)
         {
             std::shared_ptr<IRenderGraphExecutionTerminalObserver> observer =
@@ -3885,6 +3906,7 @@ namespace RVX
 
     void RenderGraph::ResetDefinitionForValidation()
     {
+        m_impl->executionObservers.clear();
         // Views/descriptors must release before the physical textures they
         // reference when an unsubmitted graph is discarded.
         m_impl->textureViews.clear();

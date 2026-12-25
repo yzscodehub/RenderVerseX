@@ -427,6 +427,14 @@ namespace RVX
         };
         [[nodiscard]] std::vector<PassOutcome> GetPassOutcomes() const;
 
+        // Check one required pass without copying diagnostic strings for the full graph.
+        [[nodiscard]] bool DidPassSucceed(size_t index, std::string_view name) const noexcept;
+
+        // Observe the exact physical execution of this recording. A graph
+        // dropped before execution produces no submission notification.
+        [[nodiscard]] bool ObserveExecution(
+            std::shared_ptr<IRenderGraphExecutionTerminalObserver> observer);
+
         // Create transient resources
         RGTextureHandle CreateTexture(const RHITextureDesc& desc);
         RGBufferHandle CreateBuffer(const RHIBufferDesc& desc);

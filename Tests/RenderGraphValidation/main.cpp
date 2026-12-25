@@ -910,6 +910,83 @@ TEST(RenderGraphValidation, CompileIsIdempotentAndAllocationFree)
     EXPECT_EQ(device.createTextureCount, 1u);
 }
 
+TEST(RenderGraphValidation, ExecutionObserverFollowsOnlyItsPhysicalSubmission)
+{
+    struct Observer final : IRenderGraphExecutionTerminalObserver
+    {
+        uint32 submitted = 0;
+        uint32 retired = 0;
+        uint32 aborted = 0;
+        uint32 lost = 0;
+        GPUCompletionToken token{};
+        void OnRenderGraphSubmitted(const GPUCompletionToken& value) noexcept override
+        {
+            token = value;
+            ++submitted;
+        }
+        void OnRenderGraphAborted() noexcept override { ++aborted; }
+        void OnRenderGraphDeviceLost() noexcept override { ++lost; }
+        void OnRenderGraphRetired() noexcept override { ++retired; }
+    };
+    FakeDevice device;
+    FakeCommandContext context;
+    RenderGraph graph;
+    const auto prepare = [&](const std::shared_ptr<Observer>& observer)
+    {
+        struct Data { RGBufferHandle target; };
+        RHIBufferDesc desc;
+        desc.size = 256;
+        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess;
+        desc.stride = 16;
+        const auto buffer = graph.CreateBuffer(desc);
+        EXPECT_TRUE(graph.ObserveExecution(observer));
+        graph.AddPass<Data>("Observed", RenderGraphPassType::Compute,
+            [buffer](RenderGraphBuilder& builder, Data& data) { data.target = builder.Write(buffer); },
+            [](const Data&, RenderGraphPassContext&) {});
+        graph.SetExportState(buffer, RHIResourceState::UnorderedAccess);
+        RenderGraphCompileOptions options;
+        options.capabilities = device.MutableCapabilities();
+        options.hasCapabilitySnapshot = true;
+        auto plan = RenderGraphCompiler{}.Compile(graph, options);
+        EXPECT_TRUE(plan);
+        EXPECT_FALSE(graph.DidPassSucceed(0, "Observed"));
+        auto execution = RenderGraphExecutor{}.Prepare(plan, {&device, nullptr, &context});
+        EXPECT_TRUE(graph.DidPassSucceed(0, "Observed"));
+        EXPECT_FALSE(graph.DidPassSucceed(0, "Other"));
+        EXPECT_FALSE(graph.DidPassSucceed(1, "Observed"));
+        RenderGraphValidationAccess::Reset(graph);
+        return execution;
+    };
+    EXPECT_FALSE(graph.ObserveExecution(nullptr));
+    auto dropped = std::make_shared<Observer>();
+    ASSERT_TRUE(graph.ObserveExecution(dropped));
+    RenderGraphValidationAccess::Reset(graph);
+    auto first = std::make_shared<Observer>();
+    auto a = prepare(first);
+    auto second = std::make_shared<Observer>();
+    auto b = prepare(second);
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(b);
+    ASSERT_TRUE(a.AbortUnsubmitted());
+    EXPECT_EQ(first->aborted, 1U);
+    EXPECT_EQ(second->aborted, 0U);
+    GPUCompletionToken token;
+    ASSERT_TRUE(InsertGPUCompletionPoint(token, {GPUQueueDomain::Graphics, 57}));
+    ASSERT_TRUE(RenderGraphExecutionTestAccess::MarkAdopted(b));
+    ASSERT_TRUE(RenderGraphExecutionTestAccess::Commit(b, token));
+    EXPECT_EQ(second->submitted, 1U);
+    EXPECT_EQ(second->token.points[0], token.points[0]);
+    EXPECT_EQ(first->submitted + dropped->submitted, 0U);
+    EXPECT_EQ(dropped->aborted, 0U);
+    ASSERT_TRUE(b.Retire());
+    EXPECT_EQ(second->retired, 1U);
+    auto third = std::make_shared<Observer>();
+    auto c = prepare(third);
+    ASSERT_TRUE(c.MarkDeviceLost());
+    EXPECT_EQ(third->lost, 1U);
+    EXPECT_EQ(third->submitted, 0U);
+}
+
 TEST(RenderGraphValidation, PublicPlanIsOneShotAndFreezesDefinition)
 {
     FakeDevice device;
