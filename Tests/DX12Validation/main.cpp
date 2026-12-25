@@ -3216,6 +3216,192 @@ TEST(DX12Validation,
     readbackBuffer->Unmap();
 }
 
+TEST(DX12Validation, PipelineStatisticsAndOcclusionMeasureVisibleAndHiddenTriangles)
+{
+    constexpr const char* kGateName = "PipelineStatisticsAndOcclusionMeasureVisibleAndHiddenTriangles";
+    RHIDeviceDesc deviceDesc;
+    deviceDesc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, deviceDesc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX12);
+    auto* dx12Device = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(dx12Device, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*dx12Device, kGateName));
+
+    const RHICapabilities& capabilities = device->GetCapabilities();
+    ASSERT_TRUE(ValidateRHICapabilities(capabilities));
+    ASSERT_TRUE(capabilities.supportsPipelineStatisticsQueries);
+    ASSERT_TRUE(capabilities.supportsOcclusionQueries);
+
+    constexpr const char* kSource = R"(
+        float4 VSMain(float3 position : POSITION) : SV_Position
+        {
+            return float4(position, 1.0);
+        }
+
+        float4 PSMain() : SV_Target0
+        {
+            return float4(1.0, 0.0, 0.0, 1.0);
+        }
+    )";
+    const auto vertexShader = CompileInlineDX12GraphicsShader(
+        *device, RHIShaderStage::Vertex, "VSMain", kSource, "vs_6_0", "DX12QueryTriangleVS");
+    const auto pixelShader = CompileInlineDX12GraphicsShader(
+        *device, RHIShaderStage::Pixel, "PSMain", kSource, "ps_6_0", "DX12QueryTrianglePS");
+    const auto layout = device->CreatePipelineLayout(RHIPipelineLayoutDesc{});
+    ASSERT_TRUE(vertexShader && pixelShader && layout);
+
+    constexpr uint32 kExtent = 16;
+    constexpr auto kColorFormat = RHIFormat::RGBA8_UNORM;
+    constexpr auto kDepthFormat = RHIFormat::D32_FLOAT;
+    const auto color = device->CreateTexture(RHITextureDesc::RenderTarget(kExtent, kExtent, kColorFormat));
+    const auto depth = device->CreateTexture(RHITextureDesc::DepthStencil(kExtent, kExtent, kDepthFormat));
+    ASSERT_TRUE(color && depth);
+    const auto colorView = CreateTestTextureView(
+        *device, color.Get(), RHITextureViewType::RenderTarget, kColorFormat, "DX12QueryTriangleRTV");
+    const auto depthView = CreateTestTextureView(
+        *device, depth.Get(), RHITextureViewType::DepthStencil, kDepthFormat, "DX12QueryTriangleDSV");
+    ASSERT_TRUE(colorView && depthView);
+
+    constexpr std::array<float, 18> kPositions{
+        -0.5f, -0.5f, 0.25f,   0.5f, -0.5f, 0.25f,   0.0f, 0.5f, 0.25f,
+        -0.5f, -0.5f, 0.75f,   0.5f, -0.5f, 0.75f,   0.0f, 0.5f, 0.75f,
+    };
+    const auto vertices = CreateUploadBufferWithData(
+        *device, sizeof(kPositions), RHIBufferUsage::Vertex, 3 * sizeof(float),
+        kPositions.data(), sizeof(kPositions), "DX12QueryTrianglePositions");
+    RHIGraphicsPipelineDesc pipelineDesc;
+    pipelineDesc.vertexShader = vertexShader.Get();
+    pipelineDesc.pixelShader = pixelShader.Get();
+    pipelineDesc.pipelineLayout = layout.Get();
+    pipelineDesc.inputLayout.AddElement("POSITION", RHIFormat::RGB32_FLOAT, 0);
+    pipelineDesc.rasterizerState = RHIRasterizerState::NoCull();
+    pipelineDesc.depthStencilState = RHIDepthStencilState::Default();
+    pipelineDesc.numRenderTargets = 1;
+    pipelineDesc.renderTargetFormats[0] = kColorFormat;
+    pipelineDesc.depthStencilFormat = kDepthFormat;
+    pipelineDesc.primitiveTopology = RHIPrimitiveTopology::TriangleList;
+    const auto pipeline = device->CreateGraphicsPipeline(pipelineDesc);
+    ASSERT_TRUE(vertices && pipeline);
+
+    constexpr uint32 kVisible = 0, kHidden = 1, kEmpty = 2, kQueryCount = 3;
+    RHIQueryPoolDesc queryDesc;
+    queryDesc.queueType = RHICommandQueueType::Graphics;
+    queryDesc.count = kQueryCount;
+    queryDesc.type = RHIQueryType::PipelineStatistics;
+    const auto statistics = device->CreateQueryPool(queryDesc);
+    queryDesc.type = RHIQueryType::Occlusion;
+    const auto occlusion = device->CreateQueryPool(queryDesc);
+    ASSERT_TRUE(statistics && occlusion);
+
+    RHIQueryPoolRef timestamps;
+    if (capabilities.supportsTimestampQueries)
+    {
+        queryDesc.type = RHIQueryType::Timestamp;
+        queryDesc.count = 2;
+        timestamps = device->CreateQueryPool(queryDesc);
+        ASSERT_TRUE(timestamps);
+        ASSERT_GT(timestamps->GetTimestampFrequency(), 0u);
+        EXPECT_EQ(timestamps->GetTimestampFrequency(), capabilities.timestampFrequency);
+    }
+
+    std::array<RHIPipelineStatistics, kQueryCount> counters{};
+    std::array<uint64, kQueryCount> samples{};
+    std::array<uint64, 2> ticks{};
+    std::array<uint64, 2> reverseSamples{};
+    constexpr uint64 kSamplesOffset = sizeof(counters);
+    constexpr uint64 kTimestampOffset = kSamplesOffset + sizeof(samples);
+    constexpr uint64 kReverseSamplesOffset = kTimestampOffset + sizeof(ticks);
+    RHIBufferDesc readbackDesc;
+    readbackDesc.size = kReverseSamplesOffset + sizeof(reverseSamples);
+    readbackDesc.usage = RHIBufferUsage::CopyDst;
+    readbackDesc.memoryType = RHIMemoryType::Readback;
+    const auto readback = device->CreateBuffer(readbackDesc);
+    const auto context = device->CreateCommandContext(RHICommandQueueType::Graphics);
+    const auto fence = device->CreateFence(0);
+    ASSERT_TRUE(readback && context && fence);
+
+    context->Begin();
+    context->TextureBarrier(color.Get(), RHIResourceState::Common, RHIResourceState::RenderTarget);
+    context->TextureBarrier(depth.Get(), RHIResourceState::Common, RHIResourceState::DepthWrite);
+    RHIRenderPassDesc renderPass;
+    renderPass.AddColorAttachment(colorView.Get(), RHILoadOp::Clear, RHIStoreOp::Store, {});
+    renderPass.SetDepthStencil(depthView.Get(), RHILoadOp::Clear, RHIStoreOp::Store, 1.0f);
+    const auto beginTrianglePass = [&]()
+    {
+        context->BeginRenderPass(renderPass);
+        context->SetViewport({0.0f, 0.0f, kExtent, kExtent, 0.0f, 1.0f});
+        context->SetScissor({0, 0, kExtent, kExtent});
+        context->SetPipeline(pipeline.Get());
+        context->SetVertexBuffer(0, vertices.Get());
+    };
+
+    // Both slots must report samples when the far triangle draws first.
+    beginTrianglePass();
+    for (const uint32 query : {kHidden, kVisible})
+    {
+        context->BeginQuery(occlusion.Get(), query);
+        context->Draw(3, 1, query * 3, 0);
+        context->EndQuery(occlusion.Get(), query);
+    }
+    context->EndRenderPass();
+    ASSERT_TRUE(context->TryResolveQueries(occlusion.Get(), 0, 2, readback.Get(), kReverseSamplesOffset));
+
+    beginTrianglePass();
+    ASSERT_TRUE(!timestamps || context->TryWriteTimestamp(timestamps.Get(), 0));
+    for (uint32 query = 0; query < kQueryCount; ++query)
+    {
+        context->BeginQuery(statistics.Get(), query);
+        context->BeginQuery(occlusion.Get(), query);
+        // The near triangle writes depth over the far triangle's entire footprint.
+        if (query != kEmpty)
+            context->Draw(3, 1, query * 3, 0);
+        context->EndQuery(occlusion.Get(), query);
+        context->EndQuery(statistics.Get(), query);
+    }
+    ASSERT_TRUE(!timestamps || context->TryWriteTimestamp(timestamps.Get(), 1));
+    context->EndRenderPass();
+    ASSERT_TRUE(context->TryResolveQueries(statistics.Get(), 0, kQueryCount, readback.Get(), 0));
+    ASSERT_TRUE(context->TryResolveQueries(occlusion.Get(), 0, kQueryCount, readback.Get(), kSamplesOffset));
+    ASSERT_TRUE(!timestamps ||
+        context->TryResolveQueries(timestamps.Get(), 0, 2, readback.Get(), kTimestampOffset));
+    context->End();
+
+    const uint64 submitted = device->SubmitCommandContext(context.Get(), fence.Get());
+    ASSERT_GT(submitted, 0u);
+    device->WaitForFence(fence.Get(), submitted);
+    ASSERT_EQ(fence->GetCompletedValue(), submitted);
+    const auto* bytes = static_cast<const uint8*>(readback->Map());
+    ASSERT_NE(bytes, nullptr);
+    std::memcpy(counters.data(), bytes, sizeof(counters));
+    std::memcpy(samples.data(), bytes + kSamplesOffset, sizeof(samples));
+    std::memcpy(reverseSamples.data(), bytes + kReverseSamplesOffset, sizeof(reverseSamples));
+    if (timestamps)
+        std::memcpy(ticks.data(), bytes + kTimestampOffset, sizeof(ticks));
+    readback->Unmap();
+
+    for (const uint32 query : {kVisible, kHidden})
+    {
+        EXPECT_EQ(counters[query].inputAssemblerVertices, 3u);
+        EXPECT_EQ(counters[query].inputAssemblerPrimitives, 1u);
+        EXPECT_GT(counters[query].vertexShaderInvocations, 0u);
+    }
+    EXPECT_GT(counters[kVisible].pixelShaderInvocations, 0u);
+    EXPECT_GT(samples[kVisible], 0u);
+    EXPECT_EQ(samples[kHidden], 0u);
+    EXPECT_EQ(reverseSamples[kVisible], samples[kVisible]);
+    EXPECT_EQ(reverseSamples[kHidden], samples[kVisible]);
+    EXPECT_EQ(counters[kEmpty].inputAssemblerPrimitives, 0u);
+    EXPECT_EQ(counters[kEmpty].vertexShaderInvocations, 0u);
+    EXPECT_EQ(counters[kEmpty].pixelShaderInvocations, 0u);
+    EXPECT_EQ(samples[kEmpty], 0u);
+    if (timestamps)
+    {
+        EXPECT_NE(ticks[0], 0u);
+        EXPECT_GE(ticks[1], ticks[0]);
+    }
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*dx12Device, kGateName));
+}
+
 TEST(DX12Validation, ClosedQueryCommandsDoNotReachNativeCommandList)
 {
     constexpr const char* kGateName = "ClosedQueryCommandsDoNotReachNativeCommandList";
