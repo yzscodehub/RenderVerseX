@@ -2307,29 +2307,29 @@
     },
     {
       "path": "Source/Runtime/Render/Include/Render/RayTracing/RayTracingSceneManager.h",
-      "owner": "RayTracingSceneManager",
-      "symbol": "m_instanceAlphaMetadataBuffer",
+      "owner": "InstanceUploads",
+      "symbol": "alpha",
       "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "completionSource": "Render Thread retirement entry for the recorded instance upload set and its submitted GPU completion token",
+      "normalRelease": "recording abort drops the unsubmitted pin, submitted sets are reused only after retirement releases its reference",
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
       "path": "Source/Runtime/Render/Include/Render/RayTracing/RayTracingSceneManager.h",
-      "owner": "RayTracingSceneManager",
-      "symbol": "m_instanceBuffer",
+      "owner": "InstanceUploads",
+      "symbol": "instances",
       "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "completionSource": "Render Thread retirement entry for the recorded instance upload set and its submitted GPU completion token",
+      "normalRelease": "recording abort drops the unsubmitted pin, submitted sets are reused only after retirement releases its reference",
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
       "path": "Source/Runtime/Render/Include/Render/RayTracing/RayTracingSceneManager.h",
-      "owner": "RayTracingSceneManager",
-      "symbol": "m_instanceMaterialMetadataBuffer",
+      "owner": "InstanceUploads",
+      "symbol": "materials",
       "policy": "OwnerSnapshot",
-      "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-      "normalRelease": "owner replacement retires after the captured snapshot completes",
+      "completionSource": "Render Thread retirement entry for the recorded instance upload set and its submitted GPU completion token",
+      "normalRelease": "recording abort drops the unsubmitted pin, submitted sets are reused only after retirement releases its reference",
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {

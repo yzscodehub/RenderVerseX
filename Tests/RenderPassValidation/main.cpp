@@ -32575,6 +32575,222 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_TRUE(plan.blasBuilds.empty());
 }
 
+TEST_F(RenderPassValidationFixture, RayTracingSceneUploadsHoldAnAbortedButSubmittedGraphicsList)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE(true, true);
+    device.SetFenceAutoComplete(false);
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    RenderRetirementQueue retirement;
+    ASSERT_TRUE(retirement.Initialize(&tracker));
+
+    RayTracingSceneManager manager;
+    manager.Initialize(&device);
+    const std::array<uint32, 1> visible{0};
+    auto plan = BuildRayTracingSceneBuildPlan(scene, visible, gpuResources.GetRegistry());
+    ASSERT_TRUE(manager.Prepare(plan));
+    RHIBufferRef recorded(manager.GetInstanceBuffer());
+    const auto bytes = static_cast<FakeBuffer*>(recorded.Get())->GetStorage();
+    RecordingCommandContext commands(RHICommandQueueType::Graphics);
+    RayTracingSceneRecordingToken recording;
+    ASSERT_TRUE(manager.RecordBuildCommands(commands, recording));
+
+    // A swap chain can submit an already recorded graphics list to retire
+    // an acquired image, without accepting that frame as a scene build.
+    GPUCompletionToken completion;
+    ASSERT_TRUE(InsertGPUCompletionPoint(completion, tracker.Submit(&commands)));
+    auto* fence = device.FindFenceWithSignal(completion.points[0].value);
+    ASSERT_NE(nullptr, fence);
+    manager.ReleaseUnsubmitted(recording);
+    manager.RetireOwnerSnapshots(completion, retirement);
+    EXPECT_FALSE(manager.HasSubmittedCurrentTopLevelAS());
+    EXPECT_EQ(GPUCompletionStatus::Pending, retirement.Poll());
+    plan.instances.front().desc.transform[3] += 1.0f;
+    EXPECT_TRUE(manager.Prepare(plan));
+    EXPECT_NE(manager.GetInstanceBuffer(), recorded.Get());
+    EXPECT_EQ(bytes, static_cast<FakeBuffer*>(recorded.Get())->GetStorage());
+    fence->Complete(completion.points[0].value);
+    EXPECT_EQ(GPUCompletionStatus::Completed, retirement.Poll());
+}
+
+TEST_F(RenderPassValidationFixture, RayTracingSceneUploadsRemainImmutableUntilRetired)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE(true, true);
+    device.SetFenceAutoComplete(false);
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    RenderRetirementQueue retirement;
+    ASSERT_TRUE(retirement.Initialize(&tracker));
+
+    const std::array<uint32, 1> visibleObjects{0};
+    const RayTracingSceneBuildPlan planA = BuildRayTracingSceneBuildPlan(
+        scene, visibleObjects, gpuResources.GetRegistry());
+    ASSERT_TRUE(planA.HasWork());
+    ASSERT_EQ(1u, planA.instances.size());
+    RayTracingSceneBuildPlan planB = planA;
+    auto& instanceB = planB.instances.front();
+    instanceB.desc.transform[3] += 3.0f;
+    instanceB.material.baseColorFactor.x = 0.125f;
+    instanceB.alphaTest.alphaCutoff = 0.25f;
+    ASSERT_NE(planA.instances.front().desc.transform[3], instanceB.desc.transform[3]);
+    ASSERT_NE(planA.instances.front().material.baseColorFactor.x,
+              instanceB.material.baseColorFactor.x);
+    ASSERT_NE(planA.instances.front().alphaTest.alphaCutoff, instanceB.alphaTest.alphaCutoff);
+
+    RayTracingSceneManager manager;
+    manager.Initialize(&device);
+    using Uploads = std::array<RHIBufferRef, 3>;
+    const auto currentUploads = [&]() -> Uploads
+    {
+        return {RHIBufferRef(manager.GetInstanceBuffer()),
+                RHIBufferRef(manager.GetInstanceMaterialMetadataBuffer()),
+                RHIBufferRef(manager.GetInstanceAlphaMetadataBuffer())};
+    };
+    const auto storage = [](const RHIBufferRef& buffer) -> const std::vector<uint8>&
+    {
+        return static_cast<const FakeBuffer&>(*buffer.Get()).GetStorage();
+    };
+    const auto checkUploads = [&](const Uploads& uploads, uint64 instanceOffset,
+                                  const RayTracingTLASInstance& expected)
+    {
+        for (const auto& buffer : uploads)
+        {
+            ASSERT_NE(nullptr, buffer.Get());
+            EXPECT_EQ(RHIMemoryType::Upload, buffer->GetMemoryType());
+        }
+        RHIRayTracingInstanceRecord instance;
+        RayTracingInstanceMaterialMetadata material;
+        RayTracingInstanceAlphaMetadata alpha;
+        ASSERT_LE(instanceOffset + sizeof(instance), storage(uploads[0]).size());
+        ASSERT_GE(storage(uploads[1]).size(), sizeof(material));
+        ASSERT_GE(storage(uploads[2]).size(), sizeof(alpha));
+        std::memcpy(&instance, storage(uploads[0]).data() + instanceOffset, sizeof(instance));
+        std::memcpy(&material, storage(uploads[1]).data(), sizeof(material));
+        std::memcpy(&alpha, storage(uploads[2]).data(), sizeof(alpha));
+        EXPECT_FLOAT_EQ(expected.desc.transform[3], instance.transform[3]);
+        EXPECT_FLOAT_EQ(expected.material.baseColorFactor.x, material.baseColorFactor.x);
+        EXPECT_FLOAT_EQ(expected.alphaTest.alphaCutoff, alpha.alphaCutoff);
+    };
+
+    ASSERT_TRUE(manager.Prepare(planA)) << manager.GetStats().fallbackReason;
+    RecordingCommandContext commandsA(RHICommandQueueType::Graphics);
+    RayTracingSceneRecordingToken recordingA;
+    ASSERT_TRUE(manager.RecordBuildCommands(commandsA, recordingA));
+    // An early flush has no authority over the pending recording.
+    manager.RetireOwnerSnapshots({}, retirement);
+    const Uploads uploadsA = currentUploads();
+    ASSERT_EQ(uploadsA[0].Get(), commandsA.lastTopLevelDesc.instanceBuffer);
+    ASSERT_NO_FATAL_FAILURE(checkUploads(
+        uploadsA, commandsA.lastTopLevelDesc.instanceOffset, planA.instances.front()));
+    const std::array<std::vector<uint8>, 3> bytesA{
+        storage(uploadsA[0]), storage(uploadsA[1]), storage(uploadsA[2])};
+
+    GPUCompletionToken completionA;
+    ASSERT_TRUE(InsertGPUCompletionPoint(completionA, tracker.Submit(&commandsA)));
+    ASSERT_EQ(1u, completionA.count);
+    ASSERT_EQ(GPUQueueDomain::Graphics, completionA.points[0].domain);
+    FakeFence* const fence = device.FindFenceWithSignal(completionA.points[0].value);
+    ASSERT_NE(nullptr, fence);
+    ASSERT_EQ(GPUCompletionStatus::Pending, tracker.Query(completionA));
+    ASSERT_TRUE(manager.NotifySubmission(recordingA, completionA, tracker));
+    manager.RetireOwnerSnapshots(completionA, retirement);
+
+    using UploadBytes = std::array<std::vector<uint8>, 3>;
+    const auto checkPendingUploads = [&](const Uploads& uploads, const UploadBytes& bytes,
+                                         const GPUCompletionToken& completion)
+    {
+        for (size_t i = 0; i < uploads.size(); ++i)
+        {
+            EXPECT_EQ(bytes[i], storage(uploads[i])) << "upload " << i;
+        }
+        EXPECT_EQ(GPUCompletionStatus::Pending, tracker.Query(completion));
+    };
+    Uploads uploadsB;
+    UploadBytes bytesB;
+    GPUCompletionToken completionB;
+    const auto overlap = [&]()
+    {
+        ASSERT_TRUE(manager.Prepare(planB)) << manager.GetStats().fallbackReason;
+        RecordingCommandContext commandsB(RHICommandQueueType::Graphics);
+        RayTracingSceneRecordingToken recordingB;
+        ASSERT_TRUE(manager.RecordBuildCommands(commandsB, recordingB));
+        uploadsB = currentUploads();
+        EXPECT_EQ(uploadsB[0].Get(), commandsB.lastTopLevelDesc.instanceBuffer);
+        ASSERT_NO_FATAL_FAILURE(checkUploads(
+            uploadsB, commandsB.lastTopLevelDesc.instanceOffset, instanceB));
+        for (size_t i = 0; i < uploadsB.size(); ++i)
+        {
+            EXPECT_NE(uploadsA[i].Get(), uploadsB[i].Get()) << "upload " << i;
+        }
+
+        const auto& stats = manager.GetStats();
+        EXPECT_GE(stats.instanceBufferBytes, uploadsA[0]->GetSize() + uploadsB[0]->GetSize());
+        EXPECT_GE(stats.materialMetadataBufferBytes, uploadsA[1]->GetSize() + uploadsB[1]->GetSize());
+        EXPECT_GE(stats.alphaMetadataBufferBytes, uploadsA[2]->GetSize() + uploadsB[2]->GetSize());
+        EXPECT_GE(stats.totalTrackedResourceBytes, stats.instanceBufferBytes +
+            stats.materialMetadataBufferBytes + stats.alphaMetadataBufferBytes);
+
+        checkPendingUploads(uploadsA, bytesA, completionA);
+        manager.ReleaseUnsubmitted(recordingB);
+        EXPECT_EQ(GPUCompletionStatus::Pending, retirement.Poll());
+
+        ASSERT_TRUE(manager.Prepare(planB)) << manager.GetStats().fallbackReason;
+        EXPECT_EQ(uploadsB, currentUploads());
+        RecordingCommandContext retryCommands(RHICommandQueueType::Graphics);
+        RayTracingSceneRecordingToken retryRecording;
+        ASSERT_TRUE(manager.RecordBuildCommands(retryCommands, retryRecording));
+        ASSERT_NO_FATAL_FAILURE(checkUploads(
+            uploadsB, retryCommands.lastTopLevelDesc.instanceOffset, instanceB));
+        checkPendingUploads(uploadsA, bytesA, completionA);
+
+        EXPECT_FALSE(manager.NotifySubmission(retryRecording, completionA, tracker));
+        bytesB = {storage(uploadsB[0]), storage(uploadsB[1]), storage(uploadsB[2])};
+        ASSERT_TRUE(InsertGPUCompletionPoint(completionB, tracker.Submit(&retryCommands)));
+        EXPECT_EQ(GPUQueueDomain::Graphics, completionB.points[0].domain);
+        EXPECT_GT(completionB.points[0].value, completionA.points[0].value);
+        EXPECT_FALSE(manager.NotifySubmission(retryRecording, completionA, tracker));
+        ASSERT_TRUE(manager.NotifySubmission(retryRecording, completionB, tracker));
+        // A stale replacement snapshot must not retire B with A.
+        manager.RetireOwnerSnapshots(completionA, retirement);
+    };
+    overlap();
+
+    const auto reuseCompletedUploads = [&]()
+    {
+        EXPECT_EQ(GPUCompletionStatus::Pending, retirement.Poll());
+        checkPendingUploads(uploadsB, bytesB, completionB);
+        ASSERT_TRUE(manager.Prepare(planA)) << manager.GetStats().fallbackReason;
+        const Uploads reused = currentUploads();
+        EXPECT_EQ(uploadsA, reused);
+        ASSERT_NO_FATAL_FAILURE(checkUploads(
+            reused, manager.GetTopLevelBuildDesc().instanceOffset, planA.instances.front()));
+        checkPendingUploads(uploadsB, bytesB, completionB);
+    };
+
+    // Drain both queue points even when a scoped assertion returns early.
+    fence->Complete(completionA.points[0].value);
+    EXPECT_EQ(GPUCompletionStatus::Completed, tracker.Query(completionA));
+    if (completionB.count == 1)
+    {
+        reuseCompletedUploads();
+        fence->Complete(completionB.points[0].value);
+        EXPECT_EQ(GPUCompletionStatus::Completed, tracker.Query(completionB));
+    }
+    ASSERT_EQ(GPUCompletionStatus::Completed, retirement.Poll());
+    ASSERT_EQ(1u, completionB.count);
+
+    for (uint32 i = 0; i < 3; ++i)
+    {
+        ASSERT_TRUE(manager.Prepare(planB)) << manager.GetStats().fallbackReason;
+        const Uploads reused = currentUploads();
+        ASSERT_NO_FATAL_FAILURE(checkUploads(
+            reused, manager.GetTopLevelBuildDesc().instanceOffset, instanceB));
+        const bool reusedA = reused == uploadsA;
+        const bool reusedB = reused == uploadsB;
+        EXPECT_TRUE(reusedA || reusedB) << "iteration " << i;
+    }
+}
+
 TEST_F(RenderPassValidationFixture,
        RayTracingSceneManagerRejectsAnyASInputCommitFailureWithoutBuildAndCanRetry)
 {

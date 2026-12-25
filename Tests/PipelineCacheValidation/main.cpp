@@ -7797,12 +7797,10 @@ TEST_F(PipelineCacheValidationFixture, RayTracingSceneManagerInvalidatesFrameOut
     EXPECT_NE(invalidateBody.find("m_instanceMaterialTextureIds.clear();"), std::string::npos);
     EXPECT_NE(invalidateBody.find("m_instanceAlphaMetadataRecords.clear();"), std::string::npos);
     EXPECT_NE(invalidateBody.find("m_instanceAlphaTextureIds.clear();"), std::string::npos);
-    EXPECT_NE(invalidateBody.find("m_instanceBuffer, m_pendingOwnerRetirements"), std::string::npos);
-    EXPECT_NE(invalidateBody.find("m_instanceBufferSize = 0;"), std::string::npos);
-    EXPECT_NE(invalidateBody.find("m_instanceMaterialMetadataBuffer, m_pendingOwnerRetirements"), std::string::npos);
-    EXPECT_NE(invalidateBody.find("m_instanceMaterialMetadataBufferSize = 0;"), std::string::npos);
-    EXPECT_NE(invalidateBody.find("m_instanceAlphaMetadataBuffer, m_pendingOwnerRetirements"), std::string::npos);
-    EXPECT_NE(invalidateBody.find("m_instanceAlphaMetadataBufferSize = 0;"), std::string::npos);
+    EXPECT_NE(invalidateBody.find("m_currentUploads = nullptr;"), std::string::npos);
+    EXPECT_NE(invalidateBody.find("for (auto& slot : m_uploadSlots)"), std::string::npos);
+    EXPECT_NE(invalidateBody.find("QueueRenderOwnerRetirement(slot, m_pendingOwnerRetirements)"),
+              std::string::npos);
     EXPECT_NE(invalidateBody.find("m_topLevelAS, m_pendingOwnerRetirements"), std::string::npos);
     EXPECT_NE(invalidateBody.find("m_topLevelSizes = {};"), std::string::npos);
     EXPECT_NE(invalidateBody.find("m_topLevelScratchBuffer, m_pendingOwnerRetirements"), std::string::npos);

@@ -324,6 +324,12 @@ struct RayTracingSceneManager::BLASCacheEntry::BLASCompactionState
     uint64 compactedSize = 0;
 };
 
+struct RayTracingSceneManager::SubmittedInputs
+{
+    Ref<InstanceUploads> uploads;
+    GPUCompletionToken completion;
+};
+
 RayTracingSceneManager::RayTracingSceneManager() = default;
 
 RayTracingSceneManager::~RayTracingSceneManager()
@@ -354,12 +360,11 @@ void RayTracingSceneManager::Shutdown()
     m_instanceAlphaUVBuffers.clear();
     m_instanceAlphaNormalBuffers.clear();
     m_instanceAlphaTangentBuffers.clear();
-    m_instanceBuffer.Reset();
-    m_instanceBufferSize = 0;
-    m_instanceMaterialMetadataBuffer.Reset();
-    m_instanceMaterialMetadataBufferSize = 0;
-    m_instanceAlphaMetadataBuffer.Reset();
-    m_instanceAlphaMetadataBufferSize = 0;
+    m_currentUploads = nullptr;
+    m_recordingUploads.Reset();
+    m_submittedInputs.clear();
+    m_lastTrackedGraphicsValue = 0;
+    m_uploadSlots = {};
     m_topLevelAS.Reset();
     m_topLevelSizes = {};
     m_topLevelScratchBuffer.Reset();
@@ -384,6 +389,23 @@ void RayTracingSceneManager::RetireOwnerSnapshots(
     const GPUCompletionToken& completion,
     RenderRetirementQueue& retirement)
 {
+    // A general owner flush may describe an older submission. Never use
+    // it to shorten the lifetime of inputs already bound to a GPU point.
+    for (auto& submitted : m_submittedInputs)
+    {
+        RenderRetirementEntry entry{submitted.completion, std::move(submitted.uploads), 0};
+        RVX_ASSERT_MSG(retirement.Enqueue(std::move(entry)), "RT input retirement failed");
+    }
+    m_submittedInputs.clear();
+
+    // Aborting a frame with an acquired image can still submit its graphics
+    // list for image retirement. Cover that use with the actual last-submit
+    // snapshot. A flush before NotifySubmission must leave the recording
+    // reservation intact until its own acceptance or explicit abandonment.
+    if (m_recordingUploads && completion.count != 0)
+        m_pendingOwnerRetirements.emplace_back(m_recordingUploads);
+    if (!m_activeRecording.IsValid())
+        m_recordingUploads.Reset();
     FlushRenderOwnerRetirements(
         m_pendingOwnerRetirements, completion, retirement);
 }
@@ -401,6 +423,8 @@ bool RayTracingSceneManager::Prepare(const RayTracingSceneBuildPlan& plan)
     {
         ReleaseUnsubmitted(m_activeRecording);
     }
+    // A genuinely abandoned list had no retirement submission.
+    m_recordingUploads.Reset();
     ResetFrameState();
     ++m_frameCounter;
     ++m_preparationGeneration;
@@ -636,6 +660,7 @@ bool RayTracingSceneManager::Prepare(const RayTracingSceneBuildPlan& plan)
                 tangentBufferTableIndex));
     }
 
+    SelectWritableUploads();
     if (!EnsureInstanceBuffer(m_instanceRecords))
     {
         SetFallback(RayTracingSceneFallbackCode::InstanceBufferUpdateFailed,
@@ -659,7 +684,7 @@ bool RayTracingSceneManager::Prepare(const RayTracingSceneBuildPlan& plan)
 
     m_topLevelBuildDesc = cpuTopLevelDesc;
     m_topLevelBuildDesc.instances.clear();
-    m_topLevelBuildDesc.instanceBuffer = m_instanceBuffer.Get();
+    m_topLevelBuildDesc.instanceBuffer = GetInstanceBuffer();
     m_topLevelBuildDesc.instanceOffset = 0;
     m_topLevelBuildDesc.instanceCount = static_cast<uint32>(m_instanceRecords.size());
 
@@ -694,9 +719,9 @@ bool RayTracingSceneManager::Prepare(const RayTracingSceneBuildPlan& plan)
     m_stats.alphaNormalBufferCount = m_instanceAlphaNormalBuffers.size();
     m_stats.alphaTangentBufferCount = m_instanceAlphaTangentBuffers.size();
     m_stats.hasTopLevelAS = m_topLevelAS != nullptr;
-    m_stats.hasInstanceBuffer = m_instanceBuffer != nullptr;
-    m_stats.hasMaterialMetadataBuffer = m_instanceMaterialMetadataBuffer != nullptr;
-    m_stats.hasAlphaMetadataBuffer = m_instanceAlphaMetadataBuffer != nullptr;
+    m_stats.hasInstanceBuffer = GetInstanceBuffer() != nullptr;
+    m_stats.hasMaterialMetadataBuffer = GetInstanceMaterialMetadataBuffer() != nullptr;
+    m_stats.hasAlphaMetadataBuffer = GetInstanceAlphaMetadataBuffer() != nullptr;
     m_stats.prepared = m_stats.hasTopLevelAS &&
                        m_stats.hasInstanceBuffer &&
                        m_stats.hasMaterialMetadataBuffer &&
@@ -828,6 +853,8 @@ bool RayTracingSceneManager::RecordBuildCommands(
     {
         ++m_recordingGeneration;
     }
+    // Keep this reservation out of the generic prior-submit retirement list.
+    m_recordingUploads = Ref<InstanceUploads>(m_currentUploads);
     m_activeRecording = {m_preparationGeneration, m_recordingGeneration};
     outToken = m_activeRecording;
     UpdateResourceStats();
@@ -876,7 +903,8 @@ bool RayTracingSceneManager::NotifySubmission(
     if (!token.IsValid() ||
         token.preparationGeneration != m_activeRecording.preparationGeneration ||
         token.recordingGeneration != m_activeRecording.recordingGeneration ||
-        !IsExactCurrentGraphicsSubmissionToken(tracker, completion))
+        !IsExactCurrentGraphicsSubmissionToken(tracker, completion) ||
+        tracker.GetLastSubmittedValue(GPUQueueDomain::Graphics) <= m_lastTrackedGraphicsValue)
     {
         m_stats.fallbackCode = RayTracingSceneFallbackCode::InvalidRecordingToken;
         m_stats.fallbackReason =
@@ -884,10 +912,11 @@ bool RayTracingSceneManager::NotifySubmission(
         return false;
     }
 
-    if (!AcceptRecordingSubmission(token))
+    if (!AcceptRecordingSubmission(token, &completion))
     {
         return false;
     }
+    m_lastTrackedGraphicsValue = tracker.GetLastSubmittedValue(GPUQueueDomain::Graphics);
 
     for (BLASCacheEntry* entry : m_recordedCompactionQueries)
     {
@@ -916,8 +945,12 @@ bool RayTracingSceneManager::NotifySubmission(
 }
 
 bool RayTracingSceneManager::AcceptRecordingSubmission(
-    const RayTracingSceneRecordingToken& token)
+    const RayTracingSceneRecordingToken& token, const GPUCompletionToken* completion)
 {
+    if (completion)
+        m_submittedInputs.push_back({std::move(m_recordingUploads), *completion});
+    else
+        QueueRenderOwnerRetirement(m_recordingUploads, m_pendingOwnerRetirements);
 
     for (BLASCacheEntry* entry : m_recordedBLASBuilds)
     {
@@ -1536,120 +1569,102 @@ bool RayTracingSceneManager::EnsureScratchBuffer(RHIBufferRef& buffer, uint64 si
     return true;
 }
 
-bool RayTracingSceneManager::EnsureInstanceBuffer(const std::vector<RHIRayTracingInstanceRecord>& records)
+void RayTracingSceneManager::SelectWritableUploads()
 {
-    if (records.empty())
-        return false;
-
-    uint64 dataSize = 0;
-    if (!TryMultiplyUint64(static_cast<uint64>(records.size()), sizeof(RHIRayTracingInstanceRecord), dataSize))
-        return false;
-
-    uint64 requiredSize = 0;
-    if (!TryAlignUpUint64(dataSize, RVX_RAY_TRACING_INSTANCE_BUFFER_ALIGNMENT, requiredSize))
-        return false;
-    if (!m_instanceBuffer || m_instanceBufferSize < requiredSize)
+    // A build records GPU addresses. Graph references keep the buffers
+    // alive but cannot protect their mapped bytes from a subsequent CPU
+    // write. A set becomes writable when the retirement queue releases
+    // the last reference other than our own. Both paths run on the render
+    // thread. References to the individual buffers play no part here.
+    for (auto& slot : m_uploadSlots)
     {
-        RHIBufferDesc desc;
-        desc.size = requiredSize;
-        desc.usage = RHIBufferUsage::AccelerationStructureInput |
-                     RHIBufferUsage::DeviceAddress |
-                     RHIBufferUsage::ShaderResource;
-        desc.memoryType = RHIMemoryType::Upload;
-        desc.stride = sizeof(RHIRayTracingInstanceRecord);
-        desc.debugName = "RayTracingTLASInstances";
+        if (!slot)
+            slot = MakeRef<InstanceUploads>();
+        if (slot->GetRefCount() == 1)
+        {
+            m_currentUploads = slot.Get();
+            return;
+        }
+    }
+
+    // A delayed poll may leave every cached set in flight. The old set is
+    // still owned by its retirement entry. Keep the reuse cache bounded
+    // and allocate on overflow rather than waiting on a graphics fence.
+    m_uploadSlots.front() = MakeRef<InstanceUploads>();
+    m_currentUploads = m_uploadSlots.front().Get();
+}
+
+bool RayTracingSceneManager::WriteInstanceUpload(
+    RHIBufferRef& buffer, const RHIBufferDesc& desc, const void* records, uint64 dataSize)
+{
+    if (!buffer || buffer->GetSize() < desc.size)
+    {
         RHIBufferRef replacement = m_device->CreateBuffer(desc);
         if (!replacement)
             return false;
-        QueueRenderOwnerRetirement(
-            m_instanceBuffer, m_pendingOwnerRetirements);
-        m_instanceBuffer = std::move(replacement);
-        m_instanceBufferSize = requiredSize;
+        QueueRenderOwnerRetirement(buffer, m_pendingOwnerRetirements);
+        buffer = std::move(replacement);
     }
-
-    if (!m_instanceBuffer)
-        return false;
-
-    void* mapped = m_instanceBuffer->Map();
+    void* mapped = buffer->Map();
     if (!mapped)
         return false;
+    std::memcpy(mapped, records, static_cast<size_t>(dataSize));
+    return buffer->CommitMappedWrite();
+}
 
-    std::memcpy(mapped, records.data(), static_cast<size_t>(dataSize));
-    return m_instanceBuffer->CommitMappedWrite();
+bool RayTracingSceneManager::EnsureInstanceBuffer(const std::vector<RHIRayTracingInstanceRecord>& records)
+{
+    uint64 dataSize = 0;
+    if (records.empty() ||
+        !TryMultiplyUint64(static_cast<uint64>(records.size()), sizeof(RHIRayTracingInstanceRecord), dataSize))
+        return false;
+    uint64 requiredSize = 0;
+    if (!TryAlignUpUint64(dataSize, RVX_RAY_TRACING_INSTANCE_BUFFER_ALIGNMENT, requiredSize))
+        return false;
+
+    RHIBufferDesc desc;
+    desc.size = requiredSize;
+    desc.usage = RHIBufferUsage::AccelerationStructureInput |
+                 RHIBufferUsage::DeviceAddress |
+                 RHIBufferUsage::ShaderResource;
+    desc.memoryType = RHIMemoryType::Upload;
+    desc.stride = sizeof(RHIRayTracingInstanceRecord);
+    desc.debugName = "RayTracingTLASInstances";
+    return WriteInstanceUpload(m_currentUploads->instances, desc, records.data(), dataSize);
 }
 
 bool RayTracingSceneManager::EnsureInstanceMaterialMetadataBuffer(
     const std::vector<RayTracingInstanceMaterialMetadata>& records)
 {
-    if (records.empty())
-        return false;
-
     uint64 dataSize = 0;
-    if (!TryMultiplyUint64(static_cast<uint64>(records.size()), sizeof(RayTracingInstanceMaterialMetadata), dataSize))
-        return false;
-    if (!m_instanceMaterialMetadataBuffer || m_instanceMaterialMetadataBufferSize < dataSize)
-    {
-        RHIBufferDesc desc;
-        desc.size = dataSize;
-        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
-        desc.memoryType = RHIMemoryType::Upload;
-        desc.stride = sizeof(RayTracingInstanceMaterialMetadata);
-        desc.debugName = "RayTracingInstanceMaterialMetadata";
-        RHIBufferRef replacement = m_device->CreateBuffer(desc);
-        if (!replacement)
-            return false;
-        QueueRenderOwnerRetirement(
-            m_instanceMaterialMetadataBuffer, m_pendingOwnerRetirements);
-        m_instanceMaterialMetadataBuffer = std::move(replacement);
-        m_instanceMaterialMetadataBufferSize = dataSize;
-    }
-
-    if (!m_instanceMaterialMetadataBuffer)
+    if (records.empty() ||
+        !TryMultiplyUint64(static_cast<uint64>(records.size()), sizeof(RayTracingInstanceMaterialMetadata), dataSize))
         return false;
 
-    void* mapped = m_instanceMaterialMetadataBuffer->Map();
-    if (!mapped)
-        return false;
-
-    std::memcpy(mapped, records.data(), static_cast<size_t>(dataSize));
-    return m_instanceMaterialMetadataBuffer->CommitMappedWrite();
+    RHIBufferDesc desc;
+    desc.size = dataSize;
+    desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+    desc.memoryType = RHIMemoryType::Upload;
+    desc.stride = sizeof(RayTracingInstanceMaterialMetadata);
+    desc.debugName = "RayTracingInstanceMaterialMetadata";
+    return WriteInstanceUpload(m_currentUploads->materials, desc, records.data(), dataSize);
 }
 
 bool RayTracingSceneManager::EnsureInstanceAlphaMetadataBuffer(
     const std::vector<RayTracingInstanceAlphaMetadata>& records)
 {
-    if (records.empty())
-        return false;
-
     uint64 dataSize = 0;
-    if (!TryMultiplyUint64(static_cast<uint64>(records.size()), sizeof(RayTracingInstanceAlphaMetadata), dataSize))
-        return false;
-    if (!m_instanceAlphaMetadataBuffer || m_instanceAlphaMetadataBufferSize < dataSize)
-    {
-        RHIBufferDesc desc;
-        desc.size = dataSize;
-        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
-        desc.memoryType = RHIMemoryType::Upload;
-        desc.stride = sizeof(RayTracingInstanceAlphaMetadata);
-        desc.debugName = "RayTracingInstanceAlphaMetadata";
-        RHIBufferRef replacement = m_device->CreateBuffer(desc);
-        if (!replacement)
-            return false;
-        QueueRenderOwnerRetirement(
-            m_instanceAlphaMetadataBuffer, m_pendingOwnerRetirements);
-        m_instanceAlphaMetadataBuffer = std::move(replacement);
-        m_instanceAlphaMetadataBufferSize = dataSize;
-    }
-
-    if (!m_instanceAlphaMetadataBuffer)
+    if (records.empty() ||
+        !TryMultiplyUint64(static_cast<uint64>(records.size()), sizeof(RayTracingInstanceAlphaMetadata), dataSize))
         return false;
 
-    void* mapped = m_instanceAlphaMetadataBuffer->Map();
-    if (!mapped)
-        return false;
-
-    std::memcpy(mapped, records.data(), static_cast<size_t>(dataSize));
-    return m_instanceAlphaMetadataBuffer->CommitMappedWrite();
+    RHIBufferDesc desc;
+    desc.size = dataSize;
+    desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+    desc.memoryType = RHIMemoryType::Upload;
+    desc.stride = sizeof(RayTracingInstanceAlphaMetadata);
+    desc.debugName = "RayTracingInstanceAlphaMetadata";
+    return WriteInstanceUpload(m_currentUploads->alpha, desc, records.data(), dataSize);
 }
 
 bool RayTracingSceneManager::EnsureTopLevelAS(const RHITopLevelASDesc& desc, bool& outReplaced)
@@ -1734,11 +1749,22 @@ void RayTracingSceneManager::UpdateResourceStats()
     m_stats.cachedBLASScratchBytes = cachedBLASScratchBytes;
     m_stats.topLevelAccelerationStructureBytes = m_topLevelAS ? m_topLevelAS->GetSize() : 0;
     m_stats.topLevelScratchBytes = m_topLevelScratchBuffer ? m_topLevelScratchBuffer->GetSize() : 0;
-    m_stats.instanceBufferBytes = m_instanceBuffer ? m_instanceBuffer->GetSize() : 0;
-    m_stats.materialMetadataBufferBytes =
-        m_instanceMaterialMetadataBuffer ? m_instanceMaterialMetadataBuffer->GetSize() : 0;
-    m_stats.alphaMetadataBufferBytes =
-        m_instanceAlphaMetadataBuffer ? m_instanceAlphaMetadataBuffer->GetSize() : 0;
+    m_stats.instanceBufferBytes = 0;
+    m_stats.materialMetadataBufferBytes = 0;
+    m_stats.alphaMetadataBufferBytes = 0;
+    for (const auto& slot : m_uploadSlots)
+    {
+        if (!slot)
+            continue;
+        const auto addBuffer = [&](uint64& total, const RHIBufferRef& buffer)
+        {
+            if (buffer)
+                total = AddSaturatingUint64(total, buffer->GetSize(), trackedResourceByteAccountingOverflowed);
+        };
+        addBuffer(m_stats.instanceBufferBytes, slot->instances);
+        addBuffer(m_stats.materialMetadataBufferBytes, slot->materials);
+        addBuffer(m_stats.alphaMetadataBufferBytes, slot->alpha);
+    }
 
     uint64 totalTrackedResourceBytes = 0;
     totalTrackedResourceBytes = AddSaturatingUint64(
@@ -1817,15 +1843,9 @@ void RayTracingSceneManager::InvalidateFrameOutputs()
     m_instanceAlphaUVBuffers.clear();
     m_instanceAlphaNormalBuffers.clear();
     m_instanceAlphaTangentBuffers.clear();
-    QueueRenderOwnerRetirement(
-        m_instanceBuffer, m_pendingOwnerRetirements);
-    m_instanceBufferSize = 0;
-    QueueRenderOwnerRetirement(
-        m_instanceMaterialMetadataBuffer, m_pendingOwnerRetirements);
-    m_instanceMaterialMetadataBufferSize = 0;
-    QueueRenderOwnerRetirement(
-        m_instanceAlphaMetadataBuffer, m_pendingOwnerRetirements);
-    m_instanceAlphaMetadataBufferSize = 0;
+    m_currentUploads = nullptr;
+    for (auto& slot : m_uploadSlots)
+        QueueRenderOwnerRetirement(slot, m_pendingOwnerRetirements);
     QueueRenderOwnerRetirement(
         m_topLevelAS, m_pendingOwnerRetirements);
     m_topLevelSizes = {};

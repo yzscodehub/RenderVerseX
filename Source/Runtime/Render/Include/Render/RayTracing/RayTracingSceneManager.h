@@ -12,6 +12,7 @@
 #include "RHI/RHIDevice.h"
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <memory>
 #include <vector>
@@ -303,6 +304,9 @@ namespace RVX
         uint64 releasedBLASScratchBytes = 0;
         uint64 topLevelAccelerationStructureBytes = 0;
         uint64 topLevelScratchBytes = 0;
+        // Resident capacities across the reusable input sets, including
+        // sets retained for earlier, still-in-flight graphics submissions.
+        // Excludes evicted resources held only by the retirement queue.
         uint64 instanceBufferBytes = 0;
         uint64 materialMetadataBufferBytes = 0;
         uint64 alphaMetadataBufferBytes = 0;
@@ -392,7 +396,12 @@ namespace RVX
         bool PollCompletedBLASCompaction(const RenderSubmissionTracker& tracker);
         bool HasPendingBLASCompaction() const;
 
-        /** @brief Transfer replaced AS/buffer owners using prior-submit evidence. */
+        /**
+         * Transfer replaced owners and recorded uploads to the retirement queue.
+         * Tracked submissions carry their own completion token. For legacy
+         * submissions and image retirement after abort, pass the latest
+         * submitted snapshot before the next Prepare().
+         */
         void RetireOwnerSnapshots(const GPUCompletionToken& completion,
                                   RenderRetirementQueue& retirement);
 
@@ -403,9 +412,18 @@ namespace RVX
         RHIAccelerationStructure* GetTopLevelAS() const { return m_topLevelAS.Get(); }
         /** Whether this exact prepared TLAS has a previously accepted build. */
         [[nodiscard]] bool HasSubmittedCurrentTopLevelAS() const;
-        RHIBuffer* GetInstanceBuffer() const { return m_instanceBuffer.Get(); }
-        RHIBuffer* GetInstanceMaterialMetadataBuffer() const { return m_instanceMaterialMetadataBuffer.Get(); }
-        RHIBuffer* GetInstanceAlphaMetadataBuffer() const { return m_instanceAlphaMetadataBuffer.Get(); }
+        RHIBuffer* GetInstanceBuffer() const
+        {
+            return m_currentUploads ? m_currentUploads->instances.Get() : nullptr;
+        }
+        RHIBuffer* GetInstanceMaterialMetadataBuffer() const
+        {
+            return m_currentUploads ? m_currentUploads->materials.Get() : nullptr;
+        }
+        RHIBuffer* GetInstanceAlphaMetadataBuffer() const
+        {
+            return m_currentUploads ? m_currentUploads->alpha.Get() : nullptr;
+        }
         const std::vector<RayTracingInstanceMaterialMetadata>& GetMaterialRecords() const
         { return m_instanceMaterialMetadataRecords; }
         const std::vector<RayTracingInstanceAlphaMetadata>& GetGeometryRecords() const
@@ -490,13 +508,17 @@ namespace RVX
         void EvictUnusedBLAS(const std::vector<RayTracingBLASBuild>& requestedBuilds);
         void EvictUnusedBLASForResourceBudget(const std::vector<RayTracingBLASBuild>& requestedBuilds);
         bool EnsureScratchBuffer(RHIBufferRef& buffer, uint64 size, const char* debugName);
+        void SelectWritableUploads();
+        bool WriteInstanceUpload(RHIBufferRef& buffer, const RHIBufferDesc& desc,
+                                 const void* records, uint64 dataSize);
         bool EnsureInstanceBuffer(const std::vector<RHIRayTracingInstanceRecord>& records);
         bool EnsureInstanceMaterialMetadataBuffer(const std::vector<RayTracingInstanceMaterialMetadata>& records);
         bool EnsureInstanceAlphaMetadataBuffer(const std::vector<RayTracingInstanceAlphaMetadata>& records);
         bool EnsureTopLevelAS(const RHITopLevelASDesc& desc, bool& outReplaced);
         bool AreBLASDescriptionsEquivalent(const RHIBottomLevelASDesc& lhs,
                                            const RHIBottomLevelASDesc& rhs) const;
-        bool AcceptRecordingSubmission(const RayTracingSceneRecordingToken& token);
+        bool AcceptRecordingSubmission(const RayTracingSceneRecordingToken& token,
+                                       const GPUCompletionToken* completion = nullptr);
         void UpdateResourceStats();
         void ResetFrameState();
         void InvalidateFrameOutputs();
@@ -517,12 +539,20 @@ namespace RVX
         std::vector<RHIBuffer*> m_instanceAlphaUVBuffers;
         std::vector<RHIBuffer*> m_instanceAlphaNormalBuffers;
         std::vector<RHIBuffer*> m_instanceAlphaTangentBuffers;
-        RHIBufferRef m_instanceBuffer;
-        uint64 m_instanceBufferSize = 0;
-        RHIBufferRef m_instanceMaterialMetadataBuffer;
-        uint64 m_instanceMaterialMetadataBufferSize = 0;
-        RHIBufferRef m_instanceAlphaMetadataBuffer;
-        uint64 m_instanceAlphaMetadataBufferSize = 0;
+        // Only the manager and its completion-retirement path hold this
+        // private object. Public getters expose individual buffers only.
+        struct InstanceUploads final : RefCounted
+        {
+            RHIBufferRef instances;
+            RHIBufferRef materials;
+            RHIBufferRef alpha;
+        };
+        std::array<Ref<InstanceUploads>, RVX_MAX_FRAME_COUNT> m_uploadSlots{};
+        InstanceUploads* m_currentUploads = nullptr;
+        Ref<InstanceUploads> m_recordingUploads;
+        struct SubmittedInputs;
+        std::vector<SubmittedInputs> m_submittedInputs;
+        uint64 m_lastTrackedGraphicsValue = 0;
         RHIAccelerationStructureRef m_topLevelAS;
         RHIAccelerationStructureBuildSizes m_topLevelSizes;
         RHIBufferRef m_topLevelScratchBuffer;
