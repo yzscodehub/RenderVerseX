@@ -296,6 +296,23 @@ occlusion, disocclusion, GPU intervals and probe delays as specific to
 these two rigid translations, camera and light. No Vulkan, full-frame FPS,
 default GI, or general camera motion claim follows from this run.
 
+**Opt-in G2.9.3 finite-segment material qualification**
+
+Use the Northline DX12 prerequisites above, Python 3.11+ with NumPy, a
+fresh prefix and at least 8 GiB free. This prints the [ordered matrix](../Tests/ProbeVisibilityValidation/Northline/layer_suite.py).
+Append `--run` to execute the isolated static reference experiments.
+
+```powershell
+python -B Tests/ProbeVisibilityValidation/Northline/layer_suite.py thintrial
+```
+
+The three variants under `build/G293` stop at unsupported materials, allow
+one actual thin layer, or test one uncovered fraction on the lamp segment.
+The output `thintrial-results.json` separates 12 controlled rays per tick
+from the measured receiver paths. The [study](../ArchitectureReview/G293.md)
+documents which cases were actually hit. The capture never installs a
+shader, changes stock material handling or enables GI by default.
+
 Weekly uses a hermetic `R7Triangle` ModelViewer fixture and runs the
 `suite.weekly-soak` contract for DX12, Vulkan, and Metal. That contract requires
 120 warm-up plus 9,880 observation frames and at least 300,000 ms.

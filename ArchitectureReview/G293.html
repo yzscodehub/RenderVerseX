@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Northline · 薄层与覆盖验证 | RenderVerseX</title>
+<style>
+:root{color-scheme:light;--ink:#152c32;--muted:#485f67;--bg:#f3f5f3;--paper:#fff;--line:#d9e1de;--green:#086456;--mint:#d4f3e7;--bad:#a62c12;--peach:#ffded0;--hover:#e7efeb}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--ink:#eef6f2;--muted:#b5c6c6;--bg:#111a1c;--paper:#1a2629;--line:#36474a;--green:#84e9c7;--mint:#19463e;--bad:#ffb195;--peach:#592e28;--hover:#263b3d}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;margin:auto;padding:18px 28px 44px}a{color:var(--green);text-underline-offset:4px}nav,header,.line,.choices,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}nav{font-size:13px;padding:0 0 13px;border-bottom:1px solid var(--line)}.mono,small{font:600 12px/1.5 Consolas,monospace;letter-spacing:.08em;color:var(--muted)}header{margin:23px 0 18px}h1,h2,p{margin:0}h1{font-size:clamp(24px,3vw,34px);letter-spacing:-.025em;line-height:1.35}h2{font-size:18px;line-height:1.35}.muted,figcaption{color:var(--muted);font-size:13px}.summary{max-width:580px}.summary b{color:var(--green)}.hero,.study{display:grid;grid-template-columns:1.48fr 1fr;gap:16px;align-items:stretch}
+figure{margin:0;min-width:0}.plate,.sheet{background:var(--paper);border:1px solid var(--line);border-radius:14px;min-width:0;overflow:hidden}.scene{position:relative}.scene img{display:block;width:100%}figcaption{padding:12px 17px}.sheet{padding:18px 20px;display:flex;flex-direction:column;gap:13px}button,select{font:inherit;color:inherit;min-height:38px;background:var(--paper);border:1px solid var(--line);border-radius:7px;padding:5px 12px}button:hover,select:hover{background:var(--hover)}button[aria-pressed=true]{background:var(--ink);color:var(--paper)}button:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #df8f33;outline-offset:3px}
+.hot{position:absolute;min-height:0;border:1.8px solid #fff9;background:#fff1;padding:0;border-radius:2px;box-shadow:0 1px 4px #0006}.hot span{position:absolute;left:calc(100% + 6px);white-space:nowrap;top:50%;transform:translateY(-50%);padding:2px 7px;background:#0e1c23ed;color:#f0f7f6;font-size:13px;border-radius:4px}.hot[aria-pressed=true],.hot:hover{background:#46e1cb30;border-color:#81ffe8}.hot[aria-pressed=true] span{background:#a3f6df;color:#062f26;font-weight:700}.choices{gap:5px;justify-content:flex-start}.choices button{flex:1;white-space:nowrap}.crop{display:grid;place-items:center;background:#121b1f;border-radius:8px;min-height:142px;flex:1;overflow:hidden}.crop div{position:relative;max-width:100%}.crop img{display:block;width:100%;image-rendering:pixelated}.crop #mask{position:absolute;inset:0}.key{display:inline-block;vertical-align:middle;width:11px;height:11px;margin:0 5px 2px 0;border-radius:2px}.key.hit{background:#16bb9e}.key.miss{background:#ee9137}.legend{font-size:13px}
+.study{grid-template-columns:1fr 1.48fr;margin-top:16px}.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}.grid button{padding:0;min-height:46px;font-size:14px;border:0;border-radius:4px}.grid button.mark{box-shadow:inset 0 0 0 2px var(--ink);font-weight:700}.grid button.alert{color:var(--bad);font-weight:700;background:var(--peach)!important}.detail{border-top:1px solid var(--line);padding-top:10px;min-height:74px}.detail b{font-weight:600}#values{display:block;font-variant-numeric:tabular-nums}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap;font-size:14px}td,th{font-weight:400;vertical-align:middle;padding:10px 8px;border-bottom:1px solid var(--line)}th{font-size:12px;color:var(--muted)}td:first-child,th:first-child{text-align:left;padding-left:5px}tr[data-picked=true]{background:var(--hover)}td button{font-size:14px;padding:5px 8px}td.bad{color:var(--bad);font-weight:650}.note{font-size:14px;line-height:1.75}.bar{background:var(--hover);height:9px;border-radius:4px;overflow:hidden;display:block}.bar i{display:block;height:100%;background:var(--muted)}.bar .new{background:var(--green)}.time{display:grid;grid-template-columns:5em 1fr 6em;gap:9px;align-items:center;font-size:13px}.time b{font-weight:600;text-align:right}.metric{font-size:19px;font-weight:650;color:var(--green)}footer{margin-top:22px;color:var(--muted);font-size:13px}footer p{overflow-wrap:anywhere}
+@media(max-width:860px){main{padding:16px}.hero,.study{grid-template-columns:1fr}.sheet{padding:15px}.crop{min-height:162px}.summary{max-width:100%}.study{display:flex;flex-direction:column-reverse}}
+@media(max-width:460px){main{padding:12px}.sheet{padding:13px}.hot span{font-size:11px}.choices button{padding:6px 4px}button,select{min-height:44px;font-size:16px}table{font-size:13px}th,td{padding:8px 6px}.grid button{font-size:13px}#phase{max-width:100%;font-size:15px}}
+
+.sheet{gap:14px}.study{grid-template-columns:1.02fr 1.5fr;margin-top:0}.focus{color:var(--green);font-size:clamp(24px,3vw,32px);line-height:1.2}.dial{display:grid;gap:10px;grid-template-columns:auto 1fr;align-items:center}.dial select{width:100%;min-width:0}
+.ray{margin:10px 4px 4px;position:relative;height:90px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,var(--line) 1px,transparent 1px) 0 0/10% 100%}.ray i{display:block;position:absolute;height:3px;top:45px;left:0;background:var(--green)}.ray .end{position:absolute;width:2px;height:68px;top:10px;background:var(--muted)}.ray em{display:block;position:absolute;transform:translateX(-50%);background:var(--green);height:15px;width:15px;top:39px;border-radius:50%}.ray em.second{background:#d69031;top:42px;height:10px;width:10px}.ray span{white-space:nowrap;font-size:12px;position:absolute;top:9px;transform:translateX(-50%)}.ray span.second{top:60px}
+.hit{padding:12px;background:var(--hover);border-radius:8px;font-size:14px}.data{display:grid;gap:9px}.data section{padding:5px 0}.data .bar{margin-top:4px}.data .bar i{background:var(--green)}.alt{margin-top:16px}.legend{font-size:13px;color:var(--muted)}.labels{display:flex;justify-content:space-between;gap:10px;font-size:13px}.tally{display:flex;gap:8px;min-height:42px;flex-wrap:wrap;align-items:center}.tally strong{font-size:20px}
+@media(max-width:860px){.study{flex-direction:column}.sheet{padding:18px}}
+@media(max-width:490px){.dial{grid-template-columns:1fr;gap:4px}.choices button{white-space:normal;font-size:14px}.sheet{padding:13px}.labels{font-size:12px}.data .line{font-size:13px}.tally strong{font-size:18px}.tally{gap:5px}select{font-size:15px}}
+</style>
+</head><body><main>
+<nav><span class="mono">RENDERVERSEX　/　G2.9.3</span><div><a href="G292.html">移动遮挡</a>　<a href="G293.md">方法与证据</a>　<a href="OptimizationPlan.html">总方案</a></div></nav>
+<header><div><small>NORTHLINE　/　MATERIALS</small><h1>灯光穿过了哪种材质？</h1></div><p class="summary">固定射线验证了真实薄层的衰减。墙面与地坪的自然采样中，<b>符合条件的薄透射命中为零</b>。当前保留直接参考和默认策略。</p></header>
+<div class="study">
+<section class="sheet">
+<div class="line"><h2>有限射线校准</h2><small>01 / 12</small></div>
+<div class="dial"><label for="ray">射线和终点</label><select id="ray"></select></div>
+<div class="choices" id="modes" aria-label="校准策略"></div>
+<div id="segment" class="ray" role="img" aria-label="沿有限射线的位置分布"></div>
+<div class="labels"><span>起点 · 0 mm</span><span id="end"></span></div>
+<div id="response" aria-live="polite"></div>
+<div id="path" class="hit"></div>
+<p class="legend">纵线是终点，圆点标出实际命中。位置按本条射线的距离绘制。缩短射线到玻璃前方，或延长至后方外壳，可对照终点和第二层限制。</p>
+<p class="muted">每帧独立发出 12 条校准射线。表中权重由真实 DXR 命中读回。此处不表示自然采样的能量占比。</p>
+</section>
+<section class="sheet">
+<div class="line"><h2>真实采样的材质分布</h2><div id="areas" class="choices" aria-label="接收面"></div></div>
+<div id="legs" class="choices" aria-label="射线段"></div>
+<div id="scope"></div><div id="bars" class="data"></div>
+<p class="muted">按命中次数排序。仅统计最近的普通透明混合表面，分组使用基色与贴图相乘后的 Alpha。清漆作为不透明挡光体单独计数。</p>
+<div class="labels"><span>Alpha 为 0</span><span>介于 0 和 1</span><span>Alpha 为 1</span></div>
+<div class="labels" id="alpha"></div>
+<p class="hit" id="material"></p>
+</section>
+</div>
+<section class="sheet alt"><div class="line"><h2 id="title"></h2><small>4 SEEDS　/　120 TICKS</small></div>
+<div id="impact"></div><p class="muted">仅当到灯段首次命中普通混合材质时，把未覆盖部分按 1 − Alpha 继续一次。光照数值为该区域四个种子累计的线性 RGB 反弹量变化。没有测量镜面折射、厚玻璃或多层覆盖的物理真值。</p>
+</section><footer><p>RTX 4070 Ti · DX12 · 2560 × 1440 · 24 次采集 · 2,880 帧 · 0 条原生调试消息</p><span class="mono">2026.12.25</span><p>原始数据　build/G293/accepted.json　SHA-256　<span id="sha"></span></p></footer>
+</main>
+<script id="payload" type="application/json">{"sha":"273554168482f96157f42e75afa4aadb3195c22b7808847409ff85a846fd6777","panels":{"wall":{"primary":1238879232,"lamp":103801012,"hits":{"unsupportedCoat":[9235,35415],"alphaBlend":[77418577,2375151],"thin":[0,0],"other":[0,0]},"alpha":{"zero":[2226,24],"fractional":[75364923,2372124],"one":[2051428,3003],"invalid":[0,0]},"assets":{"roadside-station-v1/scene.rvdeps/material_21.rvmat":[33752418,0,0,9496],"courtyard-porsche-v1/scene.rvdeps/material_0.rvmat":[0,22694219,788092,0],"courtyard-porsche-v1/scene.rvdeps/material_10.rvmat":[2,14724496,193,1200934],"courtyard-porsche-v1/scene.rvdeps/material_7.rvmat":[0,4560576,23,294109],"courtyard-porsche-v1/scene.rvdeps/material_6.rvmat":[0,1439318,18,80720],"courtyard-porsche-v1/scene.rvdeps/material_2.rvmat":[0,247548,1426,140],"courtyard-porsche-v1/scene.rvdeps/material_9.rvmat":[4764,4471,30385,5030],"courtyard-porsche-v1/scene.rvdeps/material_12.rvmat":[0,0,0,0],"workshop-industrial-wall-lamp-cooked-v1/industrial_wall_lamp_2k.rvdeps/material_1.rvmat":[0,0,0,0]},"extra":2372148,"lit":279622,"delta":[0.2721664645186576,0.27351332143580687,0.2738882254330109],"changed":[81,88,76,91],"ms":[2.856104133333333,3.0197900666666664,3.0919113333333335]},"floor":{"primary":633966592,"lamp":6039618,"hits":{"unsupportedCoat":[35610,10493],"alphaBlend":[22288242,202554],"thin":[0,0],"other":[0,0]},"alpha":{"zero":[447,58],"fractional":[22278036,200781],"one":[9759,1715],"invalid":[0,0]},"assets":{"courtyard-porsche-v1/scene.rvdeps/material_10.rvmat":[47,16267970,1580,174934],"roadside-station-v1/scene.rvdeps/material_21.rvmat":[3300781,0,0,0],"courtyard-porsche-v1/scene.rvdeps/material_7.rvmat":[0,1466635,0,0],"courtyard-porsche-v1/scene.rvdeps/material_6.rvmat":[0,726496,52,20448],"courtyard-porsche-v1/scene.rvdeps/material_0.rvmat":[510486,0,148,0],"courtyard-porsche-v1/scene.rvdeps/material_9.rvmat":[8333,27277,7978,2515],"courtyard-porsche-v1/scene.rvdeps/material_2.rvmat":[6160,9667,5151,241],"courtyard-porsche-v1/scene.rvdeps/material_12.rvmat":[0,0,0,0],"workshop-industrial-wall-lamp-cooked-v1/industrial_wall_lamp_2k.rvdeps/material_1.rvmat":[0,0,0,0]},"extra":200839,"lit":6063,"delta":[0.035837319086571534,0.037136347913913036,0.03833927652610564],"changed":[0,0,0,0],"ms":[1.6200338,1.6463314,1.6549628666666665]}},"cases":{"stop":[{"limit":0.11500000208616257,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.125,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[562,null],"distances":[0.11999992281198502,0.0],"front":[1,1]},{"limit":0.2980000078678131,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[562,null],"distances":[0.11999992281198502,0.0],"front":[1,1]},{"limit":0.11500000208616257,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.125,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[545,null],"distances":[0.11999949812889099,0.0],"front":[1,1]},{"limit":0.2759999930858612,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[545,null],"distances":[0.11999949812889099,0.0],"front":[1,1]},{"limit":0.01899999938905239,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.023099999874830246,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[42,null],"distances":[0.02199787087738514,0.0],"front":[0,1]},{"limit":0.02800000086426735,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[42,null],"distances":[0.02199787087738514,0.0],"front":[0,1]},{"limit":0.3449999988079071,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.36000001430511475,"state":2,"weight":[0.0,0.0,0.0],"lens":[3,0],"tri":[7,null],"distances":[0.35000038146972656,0.0],"front":[1,1]},{"limit":0.36000001430511475,"state":1,"weight":[0.0,0.0,0.0],"lens":[2,0],"tri":[164,null],"distances":[0.3499997854232788,0.0],"front":[0,1]}],"single":[{"limit":0.11500000208616257,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.125,"state":0,"weight":[0.9599999785423279,0.9599999785423279,0.9599999785423279],"lens":[4,0],"tri":[562,null],"distances":[0.11999992281198502,0.0],"front":[1,1]},{"limit":0.2980000078678131,"state":1,"weight":[0.0,0.0,0.0],"lens":[4,1],"tri":[562,342],"distances":[0.11999992281198502,0.29490894079208374],"front":[1,1]},{"limit":0.11500000208616257,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.125,"state":0,"weight":[0.9552183151245117,0.9552183151245117,0.9552183151245117],"lens":[4,0],"tri":[545,null],"distances":[0.11999949812889099,0.0],"front":[1,1]},{"limit":0.2759999930858612,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,4],"tri":[545,533],"distances":[0.11999949812889099,0.27129927277565],"front":[1,0]},{"limit":0.01899999938905239,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.023099999874830246,"state":0,"weight":[0.584301233291626,0.584301233291626,0.584301233291626],"lens":[4,0],"tri":[42,null],"distances":[0.02199787087738514,0.0],"front":[0,1]},{"limit":0.02800000086426735,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,3],"tri":[42,53],"distances":[0.02199787087738514,0.024195441976189613],"front":[0,0]},{"limit":0.3449999988079071,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.36000001430511475,"state":2,"weight":[0.0,0.0,0.0],"lens":[3,0],"tri":[7,null],"distances":[0.35000038146972656,0.0],"front":[1,1]},{"limit":0.36000001430511475,"state":1,"weight":[0.0,0.0,0.0],"lens":[2,0],"tri":[164,null],"distances":[0.3499997854232788,0.0],"front":[0,1]}],"opacity":[{"limit":0.11500000208616257,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.125,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[562,null],"distances":[0.11999992281198502,0.0],"front":[1,1]},{"limit":0.2980000078678131,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[562,null],"distances":[0.11999992281198502,0.0],"front":[1,1]},{"limit":0.11500000208616257,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.125,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[545,null],"distances":[0.11999949812889099,0.0],"front":[1,1]},{"limit":0.2759999930858612,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[545,null],"distances":[0.11999949812889099,0.0],"front":[1,1]},{"limit":0.01899999938905239,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.023099999874830246,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[42,null],"distances":[0.02199787087738514,0.0],"front":[0,1]},{"limit":0.02800000086426735,"state":2,"weight":[0.0,0.0,0.0],"lens":[4,0],"tri":[42,null],"distances":[0.02199787087738514,0.0],"front":[0,1]},{"limit":0.3449999988079071,"state":0,"weight":[1.0,1.0,1.0],"lens":[0,0],"tri":[null,null],"distances":[0.0,0.0],"front":[1,1]},{"limit":0.36000001430511475,"state":0,"weight":[0.8400000333786011,0.8400000333786011,0.8400000333786011],"lens":[3,0],"tri":[7,null],"distances":[0.35000038146972656,0.0],"front":[1,1]},{"limit":0.36000001430511475,"state":1,"weight":[0.0,0.0,0.0],"lens":[2,0],"tri":[164,null],"distances":[0.3499997854232788,0.0],"front":[0,1]}]}}</script>
+<script>
+const $=id=>document.getElementById(id),D=JSON.parse($('payload').textContent),fmt=n=>n.toLocaleString('zh-CN');
+let area='wall',leg=1,mode='single';
+const names=['壁灯正射 · 玻璃前','壁灯正射 · 玻璃后','壁灯正射 · 外壳后','壁灯斜射 · 玻璃前','壁灯斜射 · 第一层后','壁灯斜射 · 第二层后','汽车薄透射件 · 薄层前','汽车薄透射件 · 薄层后','汽车薄透射件 · 混合材质后','接待窗 · 窗前','接待窗 · 窗后','车身 · 清漆'];
+const types=['无命中','不透明表面','不透明清漆','普通透明混合','薄透射','未支持'];
+const outcomes=['到达终点','不透明阻挡','超出支持范围'];
+const make=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;return e};
+function choices(id,labels,read,update){
+ for(const [k,label] of Object.entries(labels)){
+  const b=make('button',label);b.type='button';b.dataset.opt=k;b.setAttribute('aria-pressed',String(k===String(read())));b.onclick=()=>{
+   update(k);for(const sibling of $(id).children)sibling.setAttribute('aria-pressed',String(sibling===b));
+  };$(id).appendChild(b)
+ }
+}
+function draw(){
+ const i=$('ray').selectedIndex,row=D.cases[mode][i],view=$('segment');
+ const scale=v=>(100*v/(row.limit*1.04))+'%',mm=v=>(1000*v).toFixed(3).replace(/\.0+$/,'');
+ const line=make('i',''),end=make('div','');line.style.width=scale(row.limit);end.className='end';end.style.left=scale(row.limit);view.replaceChildren(line,end);
+ const hits=[];
+ row.lens.forEach((t,j)=>{
+  if(!t)return;
+  const dot=make('em',''),label=make('span',mm(row.distances[j])+' mm');if(j){dot.className='second';label.className='second'}
+  dot.style.left=scale(row.distances[j]);label.style.left=Math.min(85,Math.max(15,100*row.distances[j]/(row.limit*1.04)))+'%';
+  view.append(dot,label);
+  hits.push((j+1)+'　'+types[t]+' · 三角 '+row.tri[j]+' · '+(row.front[j]?'正面':'背面'));
+ });
+ $('segment').setAttribute('aria-label',hits.join('，')||'终点之前没有命中');
+ document.querySelector('.sheet small').textContent=String(i+1).padStart(2,'0')+' / 12';
+ $('end').textContent='终点 · '+mm(row.limit)+' mm';
+ const outcome=make('strong',outcomes[row.state]);outcome.className='focus';
+ const w=make('p','RGB 权重　'+row.weight.map(n=>n.toFixed(5)).join('　'));w.className='muted';
+ $('response').replaceChildren(outcome,w);$('path').replaceChildren(...(hits.length?hits:['终点之前无障碍物']).map(s=>make('p',s)));
+}
+function show(){
+ const a=D.panels[area],ix=leg*2,b=a.hits.alphaBlend[leg],n=leg?a.lamp:a.primary,title=area==='wall'?'搪瓷墙':'缎面地坪';
+ $('scope').replaceChildren(make('div',fmt(b)+' 次混合材质命中'),make('p','共 '+fmt(n)+' 条射线 · 占 '+(100*b/n).toFixed(3)+'%'));
+ $('scope').firstChild.className='focus';
+ const list=Object.entries(a.assets).map(([p,h])=>[p,h[ix]+h[ix+1]]).filter(([p,sum])=>sum>0&&!p.endsWith('/material_9.rvmat')).sort((l,r)=>r[1]-l[1]);
+ $('bars').replaceChildren();
+ for(const [path,sum]of list){
+  const shortName=path.startsWith('roadside')?'接待室窗玻璃':'Porsche 材质 '+path.split('material_').pop().split('.')[0];
+  const box=make('section',''),label=make('div',''),bar=make('span',''),mark=make('i','');
+  label.className='line';label.append(make('span',shortName),make('b',fmt(sum)+' · '+(100*sum/b).toFixed(1)+'%'));
+  mark.style.width=(100*sum/b)+'%';bar.className='bar';bar.append(mark);box.append(label,bar);$('bars').append(box);
+ }
+ $('alpha').replaceChildren(...['zero','fractional','one'].map(k=>make('b',fmt(a.alpha[k][leg]))));
+ $('material').textContent='薄透射 '+fmt(a.hits.thin[leg])+' 次　·　清漆 '+fmt(a.hits.unsupportedCoat[leg])+' 次　·　混合材质中 '+(100*a.alpha.fractional[leg]/b).toFixed(2)+'% 为部分覆盖。';
+ $('title').textContent=title+' · 一层覆盖假设的影响';
+ const img=Math.max(...a.changed)>0?Math.min(...a.changed)+'–'+Math.max(...a.changed)+' 个像素变化，峰值 1 级':'全部逐字节相同';
+ $('impact').textContent='新增 '+fmt(a.extra)+' 次到灯段追踪，恢复 '+fmt(a.lit)+' 个正贡献样本。累计反弹 RGB 变化分别为 '+a.delta.map(v=>'+'+v.toFixed(4)+'%').join('、')+'。四张末帧图与原参考相比，'+img+'。';
+}
+for(const name of names)$('ray').appendChild(make('option',name));
+$('ray').selectedIndex=1;$('ray').onchange=draw;$('sha').textContent=D.sha;
+choices('modes',{stop:'遇透射停止',single:'一层薄透射',opacity:'一层覆盖'},()=>mode,v=>{mode=v;draw()});
+choices('areas',{wall:'墙面',floor:'地坪'},()=>area,v=>{area=v;show()});
+choices('legs',{0:'接收面 → 首次命中',1:'反弹点 → 检修灯'},()=>leg,v=>{leg=Number(v);show()});
+draw();show();
+</script></body></html>
