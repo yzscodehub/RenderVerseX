@@ -157,7 +157,7 @@ def executable_for(host, pins):
     return exe
 
 
-def validate_window(directory, settings, shader_root, view):
+def validate_window(directory, settings, shader_root, view, *, ticks=TICKS):
     report = read(directory / (STEM + ".json"))
     runtime = report["runtimeComposition"]
     require(report["schemaId"] == "RVX.SampleReport" and report["pass"] is True and
@@ -172,7 +172,7 @@ def validate_window(directory, settings, shader_root, view):
             runtime["cookedResourcePolicy"] is True and runtime["sourceShaderFallbackEnabled"] is False,
             "The executed Gorge visual configuration differs from the request")
     visual = report["visualContractReceipt"]
-    require(visual["satisfied"] is True and visual["cameraBookmarkId"] == view and visual["captureTick"] == TICKS[-1] and
+    require(visual["satisfied"] is True and visual["cameraBookmarkId"] == view and visual["captureTick"] == ticks[-1] and
             visual["deterministicSeed"] == SEED and [visual["fixedTimeNumerator"], visual["fixedTimeDenominator"]] == [1, 60] and
             visual["requestedPipeline"] == visual["observedPipeline"] == "deferred" and
             visual["manifestContentSha256"] == ASSET_PINS[MANIFEST], "The Gorge visual contract receipt is incomplete")
@@ -190,10 +190,10 @@ def validate_window(directory, settings, shader_root, view):
     require(window["schema"] == "RVX.TemporalCaptureWindow" and window["schemaVersion"] == 1 and
             [window["width"], window["height"]] == [2560, 1440], "Wrong Gorge capture window schema or extent")
     frames = window["frames"]
-    require(len(frames) == len(TICKS) and frames[-1]["frameSequence"] == report["presentedFrameSequence"] and
+    require(len(frames) == len(ticks) and frames[-1]["frameSequence"] == report["presentedFrameSequence"] and
             frames[0]["frameSequence"] > 0 and frames[0]["surfaceGeneration"] > 0,
-            "The Gorge capture window lacks the full 22–24 sequence")
-    for i, (tick, frame) in enumerate(zip(TICKS, frames, strict=True)):
+            "The Gorge capture window lacks the expected frame sequence")
+    for i, (tick, frame) in enumerate(zip(ticks, frames, strict=True)):
         require(frame["tick"] == tick and frame["frameSequence"] == frames[0]["frameSequence"] + i and
                 frame["surfaceGeneration"] == frames[0]["surfaceGeneration"] and frame["sceneRuntimeId"] == scene and
                 frame["cameraIdentity"] == camera and frame["fallbackUsed"] is False and frame["taaExecuted"] is True and
@@ -201,7 +201,7 @@ def validate_window(directory, settings, shader_root, view):
                 frame["submission"] == {"selectedTier": "Direct", "executedTier": "Direct", "tierFallbackReason": "None",
                     "directOpaqueDraws": frame["opaqueDraws"], "indirectOpaqueBatches": 0, "indirectSourcePackets": 0},
                 f"Invalid Gorge frame provenance or Direct execution at tick {tick}")
-        name = STEM + (".ppm" if tick == TICKS[-1] else f"-frame-{tick}.ppm")
+        name = STEM + (".ppm" if tick == ticks[-1] else f"-frame-{tick}.ppm")
         path = directory / name
         header = stock_control.PPM_HEADER
         require(frame["image"] == name and path.stat().st_size == len(header) + 2560 * 1440 * 3,
@@ -209,7 +209,7 @@ def validate_window(directory, settings, shader_root, view):
         with path.open("rb") as stream:
             require(stream.read(len(header)) == header, f"Invalid Gorge PPM header at tick {tick}")
         require(digest(path) == frame["imageSha256"].lower(), f"Gorge image digest mismatch at tick {tick}")
-    require(len({(frame["jitterX"], frame["jitterY"]) for frame in frames}) == len(TICKS),
+    require(len({(frame["jitterX"], frame["jitterY"]) for frame in frames}) == len(ticks),
             "The Gorge temporal window lost its jitter progression")
     return frames
 
@@ -253,11 +253,18 @@ def reference_frames(mode, view, reference, pins, stock_prefix="stock"):
     return path, frames
 
 
-def compare_frames(frames, baseline, diagnostic):
+def compare_frames(frames, baseline, diagnostic, *, omit_wall=False):
     comparisons = []
     for old, new in zip(baseline, frames, strict=True):
         tick = new["tick"]
-        require(all(old[key] == new[key] for key in RENDER_REPLAY_FIELDS),
+        def expected(key):
+            if omit_wall and key in ("visibleObjects", "opaqueDraws"):
+                return old[key] - 1
+            if omit_wall and key == "submission":
+                return {**old[key], "directOpaqueDraws": old[key]["directOpaqueDraws"] - 1}
+            return old[key]
+
+        require(all(expected(key) == new[key] for key in RENDER_REPLAY_FIELDS),
                 f"Gorge camera, draw work, or render history differed at tick {tick}")
         equal = old["imageSha256"].lower() == new["imageSha256"].lower()
         require(diagnostic or equal, f"Gorge stock pixels changed at tick {tick}")
@@ -314,7 +321,10 @@ def run_gorge(tag, mode, view, host, diagnostic_shaders, stock_prefix="stock", *
     # Preserve a diagnostic candidate that failed optical equivalence, but
     # never classify changed pixels as an accepted match.
     compare_only = bool(changed) or (order is not None and order.variant in ("morton", "fine", "coarse"))
-    comparisons = compare_frames(frames, baseline, compare_only) if reference else []
+    omit_wall = getattr(order, "omit_wall", False)
+    require(not omit_wall or (view == "forest" and not compare_only),
+            "Only the Forest bound comparison may omit a wall with identical pixels")
+    comparisons = compare_frames(frames, baseline, compare_only, omit_wall=omit_wall) if reference else []
     names = {"launch.json", "native.json", "stdout.log", STEM + ".json", STEM + "-window.json",
              STEM + ".ppm", STEM + "-frame-22.ppm", STEM + "-frame-23.ppm"}
     if mode in ("stats", "time"):

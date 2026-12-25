@@ -76,13 +76,17 @@ def check_upload(proof, variant, *, expected_sha=None, expected_bytes=1841664):
             proof["completion"]["domain"] == 0 and proof["completion"]["value"] > 0, "Invalid index upload or handle")
 
 
-def cascades(path):
+def cascades(path, *, allow_clear_first=False):
     with path.open(encoding="ascii", newline="") as file:
         rows = list(csv.DictReader(file))
     require([r["layer"] for r in rows] == ["0", "1", "2"], "Missing or repeated shadow layer")
     for row in rows:
         size = int(row["width"])
-        require(int(row["height"]) == size and size > 0 and 0 < int(row["covered"]) <= size * size and
+        # The walkthrough looks past the first cascade at 1798-1800.
+        # Only accept its exact 2048² D32 1.0 clear. Never accept a null readback.
+        clear = (allow_clear_first and row["layer"] == "0" and size == 2048 and row["covered"] == "0" and
+                 row["sha256"] == "7752dc2b3cceb8f14367cd5b2000f47de812a3ac09843a82e2cd01a761ebaf38")
+        require(int(row["height"]) == size and size > 0 and (clear or 0 < int(row["covered"]) <= size * size) and
                 re.fullmatch("[0-9a-f]{64}", row["sha256"]), "Invalid cascade samples")
     return rows
 

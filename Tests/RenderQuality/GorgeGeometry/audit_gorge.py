@@ -44,7 +44,7 @@ def raw_pixels(directory, request):
     return planes
 
 
-def check_profile(directory, receipt, *, wall_count=460416):
+def check_profile(directory, receipt, *, wall_count=460416, omit_wall=False):
     kind, view, run = (receipt[k] for k in ("kind", "view", "runId"))
     launch = read(directory / "launch.json")
     shader_root = Path(launch["args"][launch["args"].index("--cooked-shader-root") + 1])
@@ -55,8 +55,13 @@ def check_profile(directory, receipt, *, wall_count=460416):
     else:
         require(kind == "bench", "Unexpected profile scope")
         data, physical, draws = profile.check_bench(read(directory / "frames.json"), run, view, presented)
+    setting = launch["settings"].get("RVX_N1_BOUNDS")
+    if setting is not None or omit_wall:
+        require(setting in ("base", "dop") and omit_wall == (setting == "dop" and view == "forest"),
+                "Bound profile receipt and omission scope disagree")
+        profile.check_bound_work(data, kind, view, omit_wall=omit_wall)
     guard = profile.check_guards(profile.read_guards(directory / "guards.csv"), physical, draws, view,
-                                 wall_count=wall_count)
+                                 wall_count=wall_count, omit_wall=omit_wall)
     require(guard == receipt["guard"] and data == receipt["timing"], "Guard or timing summary drift")
     return data
 

@@ -119,9 +119,11 @@ def projection_instances(projection, view):
     return lookup
 
 
-def capture_frames(result, projection):
+def capture_frames(result, projection, *, omit_wall=False):
     require(result["schema"] == "RVX.GorgeGeometry.Capture.v1" and result["passed"] is True and
             result["mode"] in ("stats", "time", "pass") and result["view"] in ("hero", "forest"), "wrong capture receipt")
+    require(type(omit_wall) is bool and (not omit_wall or result["view"] == "forest"),
+            "Only Forest may omit a wall packet")
     frames = result["frames"]
     require(tuple(frame["tick"] for frame in frames) == tuple(frame["tick"] for frame in projection["frames"]) == TICKS,
             "wrong capture tick window")
@@ -143,7 +145,8 @@ def capture_frames(result, projection):
                 "capture did not use the required Direct directional workload")
         jitter = fields(frame, ("jitterX", "jitterY"))
         require(all(finite(v) and abs(v) <= .5 for v in jitter) and list(jitter) == expected["jitterPixels"] and
-                expected["observedSceneDrawTotals"] == {"opaque": opaque, "shadow": shadow},
+                expected["observedSceneDrawTotals"] == {"opaque": opaque + int(omit_wall), "shadow": shadow} and
+                (not omit_wall or frame["visibleObjects"] == opaque == 424),
                 "capture jitter or workload differs from stock projection")
     require(sequences == list(range(sequences[0], sequences[0]+len(TICKS))) and len(set(requests)) == len(TICKS),
             "duplicate capture request or discontinuous frames")
@@ -309,10 +312,11 @@ def group_summary(rows, mode, object_labels):
                 passTicks=duration if frequency else None, passMs=duration*1000/frequency if frequency else None)
 
 
-def summarize_capture(result, text, projection, *, wall_count=460416):
+def summarize_capture(result, text, projection, *, wall_count=460416, omit_wall=False):
     require(type(wall_count) is int and 0 < wall_count <= 460416 and wall_count % 3 == 0,
             "Invalid wall triangle count")
-    frames = capture_frames(result, projection)
+    require(not omit_wall or wall_count == 460416, "The bound experiment must preserve the original index range")
+    frames = capture_frames(result, projection, omit_wall=omit_wall)
     mode, view = fields(result, ("mode", "view"))
     groups = parse_groups(text, mode, projection_instances(projection, view), wall_count)
     require({sequence for sequence, _ in groups} == {frame["frameSequence"] for frame in frames},
@@ -336,6 +340,12 @@ def summarize_capture(result, text, projection, *, wall_count=460416):
         require(sum(len(by_layer[layer]) for layer in (1, 5) if layer in by_layer) == frame["opaqueDraws"] and
                 sum(len(by_layer[layer]) for layer in (2, 3, 4)) == frame["shadowDraws"],
                 "recorded layers disagree with presented draw totals")
+        if omit_wall:
+            wall = {row["sourceNodeIndex"] for row in by_layer[1] if row["mesh"] == 211}
+            control = {row["sourceNodeIndex"] for row in by_layer[1] if row["mesh"] == 212}
+            require(len(wall) == 6 and 79 not in wall and len(control) == 14 and
+                    all(any(row["mesh"] == 211 and row["sourceNodeIndex"] == 79 for row in by_layer[layer])
+                        for layer in (3, 4)), "Wrong main-view omission or missing node 79 in the shadow layers")
         layers = {LAYERS[layer]: group_summary(rows, mode, object_labels) for layer, rows in by_layer.items()}
         frequencies.update(layer["timestampFrequency"] for layer in layers.values())
         stable_frame = [frame["tick"], frame["jitterX"], frame["jitterY"],
@@ -352,7 +362,7 @@ def summarize_capture(result, text, projection, *, wall_count=460416):
                 drawSignature=signature([view, [f["drawSignature"] for f in summaries]]))
 
 
-def read_capture(directory: Path, projection: dict, *, wall_count=460416) -> dict:
+def read_capture(directory: Path, projection: dict, *, wall_count=460416, omit_wall=False) -> dict:
     """Read a hash-bound run_gorge receipt and validate its CSV against the stock CPU projection."""
     receipt_bytes = (directory/"result.json").read_bytes()
     try:
@@ -370,13 +380,18 @@ def read_capture(directory: Path, projection: dict, *, wall_count=460416) -> dic
                 launch["executableSha256"] == result["executableSha256"] and
                 launch["changedPrograms"] == result["changedPrograms"] and
                 Path(settings["RVX_N0_OUTPUT"]).name == "queries.csv", "capture receipt and launch provenance disagree")
+        setting = settings.get("RVX_N1_BOUNDS")
+        if setting is not None or omit_wall:
+            require(setting in ("base", "dop") and omit_wall == (setting == "dop" and result["view"] == "forest"),
+                    "Bound capture receipt and omission scope disagree")
         inputs = projection["inputs"]
         require(input_pins[inputs["window"]] == inputs["windowSha256"], "projection is not bound to the pinned stock window")
         window = read_json(captured[WINDOW])
         require(window["schema"] == "RVX.TemporalCaptureWindow" and type(window["schemaVersion"]) is int and
                 window["schemaVersion"] == 1 and fields(window, ("width", "height")) == (2560, 1440) and
                 window["frames"] == result["frames"], "receipt frames do not match the pinned capture window")
-        report = summarize_capture(result, captured["queries.csv"].decode("ascii"), projection, wall_count=wall_count)
+        report = summarize_capture(result, captured["queries.csv"].decode("ascii"), projection,
+                                   wall_count=wall_count, omit_wall=omit_wall)
         return dict(report, receiptSha256=content_digest(receipt_bytes), queriesSha256=files["queries.csv"],
                     changedPrograms=result["changedPrograms"])
     except (KeyError, TypeError, IndexError, csv.Error) as error:

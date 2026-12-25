@@ -132,9 +132,9 @@ namespace RVX::GorgeLab
         return selected;
     }
 
-    inline void FlushOrder(bool healthy)
+    inline void FlushOrder(bool healthy, bool hasIndexUpload = true)
     {
-        const bool finished = FinishIndex(healthy);
+        const bool finished = !hasIndexUpload || FinishIndex(healthy);
         if (!healthy || !finished || orderRow.load() || !orderCount)
         {
             std::fprintf(stderr, "[RENDER] [error] Index trial did not retire with valid evidence\n");
@@ -142,7 +142,8 @@ namespace RVX::GorgeLab
         }
         wchar_t file[4096]{};
         size_t length = 0;
-        Check(_wgetenv_s(&length, file, std::size(file), L"RVX_N0_INDEX_REPORT") == 0 && length,
+        const auto* report = hasIndexUpload ? L"RVX_N0_INDEX_REPORT" : L"RVX_N0_OUTPUT";
+        Check(_wgetenv_s(&length, file, std::size(file), report) == 0 && length,
               "Missing Gorge index evidence path");
         const auto output = std::filesystem::path(file).parent_path() / "members.csv";
         Check(!std::filesystem::exists(output), "Preserve previous index evidence");

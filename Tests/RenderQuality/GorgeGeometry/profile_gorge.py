@@ -46,10 +46,28 @@ def read_guards(path):
     return guards
 
 
-def check_guards(guards, sequences, draws, view, *, wall_count=460416):
+def bound_draw_count(view, omit_wall):
+    require(view in COUNTS and type(omit_wall) is bool and (not omit_wall or view == "forest"),
+            "Only Forest may omit a wall packet")
+    return {"hero": 424, "forest": 425}[view] - int(omit_wall)
+
+
+def check_bound_work(summary, kind, view, *, omit_wall=False):
+    draw_count = bound_draw_count(view, omit_wall)
+    expected = {"visibleObjects": draw_count, "directionalShadowDraws": {"hero": 1101, "forest": 1082}[view],
+                "localShadowDraws": 0, "directOpaqueDraws" if kind == "passes" else "opaqueDraws": draw_count}
+    require(all(summary["work"][name]["min"] == summary["work"][name]["max"] == value
+                for name, value in expected.items()), "Unexpected Gorge bound profile visibility or shadow workload")
+
+
+def check_guards(guards, sequences, draws, view, *, wall_count=460416, omit_wall=False):
     require(type(wall_count) is int and 0 < wall_count <= 460416 and wall_count % 3 == 0,
             "Unexpected wall index count")
     wall, control = COUNTS[view]
+    if omit_wall:
+        require(wall_count == 460416 and all(draw == bound_draw_count(view, omit_wall) for draw in draws),
+                "Wrong Forest bound draw count or target index range")
+        wall -= 1
     expected = dict(wall=wall, control=control, wallSlot=453, controlSlot=454,
                     wallIndices=wall_count * wall, controlIndices=60522 * control, valid=1)
     for sequence, opaque in zip(sequences, draws, strict=True):
@@ -73,17 +91,18 @@ def check_passes(raw, source, run_id, view, presented):
     return summary, [f["sourceFrameSequence"] for f in report["frames"]], [f["directOpaqueDraws"] for f in report["frames"]]
 
 
-def check_bench(document, run_id, view, presented):
+def check_bench(document, run_id, view, presented, *, count=bench.FRAME_COUNT):
+    require(type(count) is int and 0 < count <= 10000, "Invalid measurement length")
     expected = {"schema": "RVX.SampleBenchmarkFrameSeries", "runId": run_id,
                 "sample": gorge.SCENE_ID, "view": view, "renderPath": "direct", "showcaseProfile": "realtime",
                 "presentIntervalClock": bench.CLOCK}
     require(all(document.get(key) == value for key, value in expected.items()), "Invalid Gorge benchmark identity")
-    for key, value in {"schemaVersion": 1, "warmupFrames": bench.WARMUP, "requestedMeasuredFrames": bench.FRAME_COUNT,
-                       "cpuSampleCount": bench.FRAME_COUNT, "gpuSampleCount": bench.FRAME_COUNT}.items():
+    for key, value in {"schemaVersion": 1, "warmupFrames": bench.WARMUP, "requestedMeasuredFrames": count,
+                       "cpuSampleCount": count, "gpuSampleCount": count}.items():
         require(bench.uint(document, key) == value, f"Invalid Gorge benchmark {key}")
     surface = bench.uint(document, "surfaceGeneration", minimum=1)
     rows = document["rows"]
-    require(isinstance(rows, list) and len(rows) == bench.FRAME_COUNT, "Invalid Gorge benchmark row count")
+    require(isinstance(rows, list) and len(rows) == count, "Invalid Gorge benchmark row count")
 
     physical, timings, work, vram = [], [], [], []
     frequency, previous_end, previous_completion = None, None, 0
@@ -109,7 +128,8 @@ def check_bench(document, run_id, view, presented):
             mem.pop("motionTick")
             vram.append(mem)
         timings.append((bench.uint(row, "presentIntervalNs", minimum=1), gpu_ms))
-    require(physical[-1] == presented and len(vram) == bench.FRAME_COUNT // bench.MEMORY_PERIOD,
+    require(physical[-1] == presented and len(vram) > 0 and len(vram) == sum(
+                seq % bench.MEMORY_PERIOD == 0 for seq in physical),
             "Gorge benchmark measurements did not reach the final presented frame or lack VRAM evidence")
     stride, remainder = divmod(work[0]["packetReferenceBytes"], work[0]["packetReferenceCount"])
     require(stride > 0 and remainder == 0 and
@@ -232,8 +252,11 @@ def run_profile(tag, host, view, kind, diagnostic_shaders, *, order=None):
         summary, physical, draws = check_bench(gorge.read(directory / "frames.json"), run_id, view, presented)
         files.update(("assessment.json", "frames.json"))
         first_tick = bench.WARMUP + 1
+    omit_wall = getattr(order, "omit_wall", False)
+    if "RVX_N1_BOUNDS" in settings:
+        check_bound_work(summary, kind, view, omit_wall=omit_wall)
     guard = check_guards(read_guards(directory / "guards.csv"), physical, draws, view,
-                         wall_count=getattr(order, "wall_count", 460416))
+                         wall_count=getattr(order, "wall_count", 460416), omit_wall=omit_wall)
     if order is not None:
         files.update(order.check(directory, view, physical))
     require({p.name for p in directory.iterdir() if p.is_file()} == files, "Unexpected Gorge profiling output")
