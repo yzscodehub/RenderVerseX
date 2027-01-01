@@ -228,6 +228,8 @@ static DirectDrawPacketBatchBuildResult MaterializeDirectStream(
                 reference.sourcePacketIndex,
                 reference.sourceOrdinal,
                 reference.packetId,
+                source.geometryRasterOrderKey,
+                source.materialRasterOrderKey,
             });
         }
     }

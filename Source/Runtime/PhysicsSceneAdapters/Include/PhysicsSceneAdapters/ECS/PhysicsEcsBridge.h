@@ -91,6 +91,10 @@ namespace RVX::PhysicsSceneAdapters
         /** @brief Snapshot all associations in stable EntityHandle order. */
         [[nodiscard]] PhysicsEcsBridgeDiagnosticsSnapshot GetDiagnosticsSnapshot() const;
 
+        /** Owner only. Preserve committed work after an attempted substep
+         * failed before simulation advanced. The next attempt uses a new ID. */
+        void RetainUnadvancedFixedStep(uint64 fixedStepSequence) noexcept;
+
     private:
         struct State;
         std::shared_ptr<State> m_state;

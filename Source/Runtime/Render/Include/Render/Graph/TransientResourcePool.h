@@ -10,6 +10,7 @@
  */
 
 #include "RHI/RHI.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include <memory>
 #include <unordered_map>
 namespace RVX
@@ -140,7 +141,9 @@ namespace RVX
      * @brief Pool for transient GPU resources
      * 
      * Caches textures and buffers created by RenderGraph for reuse across frames.
-     * Resources unused for a configurable number of frames are automatically evicted.
+     * Each pool checks for unused resources every 60 paired BeginFrame/EndFrame
+     * calls. An age of three frames makes a slot eligible for inspection.
+     * In-flight references still require completion or transfer to the retirement queue.
      * 
      * Usage:
      * @code
@@ -153,7 +156,6 @@ namespace RVX
      * // ... use texture in RenderGraph ...
      * pool.ReleaseTexture(tex);
      * pool.EndFrame();
-     * pool.EvictUnused(3);  // Evict resources unused for 3 frames
      * @endcode
      */
     class TransientResourcePool
@@ -174,11 +176,14 @@ namespace RVX
          * @brief Initialize the pool with a device
          * @param device The RHI device for resource creation
          * @param frameCapacity Maximum renderer frame slots that may overlap
+         * @param workBudget Optional shared device budget for physical pool slots.
+         *        Reinitialize the pool after invalidating the budget epoch.
          */
         void Initialize(IRHIDevice* device,
                         RenderSubmissionTracker* submissionTracker = nullptr,
                         RenderRetirementQueue* retirementQueue = nullptr,
-                        uint32 frameCapacity = 1U);
+                        uint32 frameCapacity = 1U,
+                        std::shared_ptr<RenderWorkBudget> workBudget = {});
 
         /**
          * @brief Shutdown and release all pooled resources
@@ -189,6 +194,7 @@ namespace RVX
          * @brief Check if the pool is initialized
          */
         bool IsInitialized() const;
+        [[nodiscard]] bool HasWorkBudget() const noexcept;
 
         /** @brief Publish the actual token for the most recently recorded pool use. */
         void NotifySubmission(const GPUCompletionToken& completion);
@@ -226,7 +232,8 @@ namespace RVX
         RHITexture* AcquireTexture(const RHITextureDesc& desc);
 
         /** @brief Acquire a texture together with its last realized access snapshot. */
-        TransientTextureLease AcquireTextureLease(const RHITextureDesc& desc);
+        TransientTextureLease AcquireTextureLease(
+            const RHITextureDesc& desc, RenderWorkClass workClass = RenderWorkClass::Texture);
 
         /**
          * @brief Acquire a fresh texture or one returned in Graphics/Common.
@@ -236,7 +243,7 @@ namespace RVX
          * available for uses that can honor their previous access state.
          */
         TransientTextureLease AcquireTextureLeaseFromGraphicsBoundary(
-            const RHITextureDesc& desc);
+            const RHITextureDesc& desc, RenderWorkClass workClass = RenderWorkClass::Texture);
 
         /**
          * @brief Acquire a buffer from the pool
@@ -246,7 +253,8 @@ namespace RVX
         RHIBuffer* AcquireBuffer(const RHIBufferDesc& desc);
 
         /** @brief Acquire a buffer together with its last realized access snapshot. */
-        TransientBufferLease AcquireBufferLease(const RHIBufferDesc& desc);
+        TransientBufferLease AcquireBufferLease(
+            const RHIBufferDesc& desc, RenderWorkClass workClass = RenderWorkClass::Texture);
 
         /**
          * @brief Release a texture back to the pool
@@ -306,6 +314,12 @@ namespace RVX
             uint32 textureViewHits = 0;
             uint32 textureViewMisses = 0;
             uint64 textureViewCreationFailureCount = 0;
+            // Current pool charges. RHI-reported requirements may themselves be
+            // backend estimates. Smaller or unavailable reports use the payload size.
+            uint64 budgetRequirementBytes = 0;
+            uint64 budgetEstimatedBytes = 0;
+            uint64 budgetRejections = 0;
+            uint64 budgetReserveSkips = 0; // Prewarm slots omitted for on-demand allocation.
         };
 
         /**
@@ -320,7 +334,7 @@ namespace RVX
 
     private:
         TransientTextureLease AcquireTextureLease(
-            const RHITextureDesc& desc, bool requireGraphicsBoundary);
+            const RHITextureDesc& desc, RenderWorkClass workClass, bool requireGraphicsBoundary);
 
         // Short-lived source compatibility for the legacy raw-pointer API.
         // The adapter owns the real generation-safe lease until Release*().

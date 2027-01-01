@@ -24,11 +24,9 @@ namespace RVX
         RHITexture* GetCurrentBackBuffer() override;
         RHITextureView* GetCurrentBackBufferView() override;
         // For FLIP model, we only have access to buffer 0 via GetBuffer(0)
-        // The internal m_currentBackBuffer tracks the logical rotation for Present timing
-        // but externally we always return 0 since that's the only accessible buffer
         uint32 GetCurrentBackBufferIndex() const override { return 0; }
         RHIPresentResult Present() override;
-        void Resize(uint32 width, uint32 height) override;
+        RHISwapChainResizeResult Resize(uint32 width, uint32 height) override;
         uint32 GetWidth() const override { return m_width; }
         uint32 GetHeight() const override { return m_height; }
         RHIFormat GetFormat() const override { return m_format; }
@@ -39,9 +37,10 @@ namespace RVX
 
     private:
         bool CreateSwapChain(const RHISwapChainDesc& desc);
-        void CreateBackBufferViews();
+        HRESULT CreateBackBufferViews(uint32 width, uint32 height);
         void ReleaseBackBuffers();
         bool CheckTearingSupport();
+        RHISwapChainResizeResult ClassifyResizeFailure(HRESULT error, const char* message);
 
         DX11Device* m_device = nullptr;
 
@@ -55,7 +54,6 @@ namespace RVX
         uint32 m_width = 0;
         uint32 m_height = 0;
         uint32 m_backBufferCount = 0;
-        uint32 m_currentBackBuffer = 0;
         RHIFormat m_format = RHIFormat::RGBA8_UNORM;
         RHIFormat m_requestedFormat = RHIFormat::RGBA8_UNORM;  // Original requested format (may be SRGB)
         bool m_vsyncEnabled = true;

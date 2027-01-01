@@ -112,7 +112,8 @@ namespace RVX
         void AddDiffuseGIToGraph(RenderGraph& graph,
                                  const PostProcessFrameInputs& frameInputs,
                                  RGTextureHandle output,
-                                 const DiffuseGIReprojection& reprojection);
+                                 const DiffuseGIReprojection& reprojection,
+                                 bool environmentHistory = false);
 
         // =========================================================================
         // Resources and configuration
@@ -151,10 +152,13 @@ namespace RVX
         void ResetHistory();
 
     private:
+        friend struct DiffuseGIHistoryTestAccess;
+
         void RecordResolve(RenderGraph& graph,
                            const PostProcessFrameInputs& frameInputs,
                            RGTextureHandle output,
-                           const DiffuseGIReprojection& reprojection);
+                           const DiffuseGIReprojection& reprojection,
+                           bool environmentHistory = false);
         bool EnsureRuntimeResources(uint32 width, uint32 height);
         bool HasPipelineResources() const noexcept;
         void ResetRuntimeResources();

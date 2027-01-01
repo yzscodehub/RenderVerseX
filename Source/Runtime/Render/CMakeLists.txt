@@ -207,6 +207,7 @@ add_library(RVX::RenderFoundation ALIAS RVX_RenderFoundation)
 add_library(RVX_RenderSurface STATIC)
 target_sources(RVX_RenderSurface PRIVATE
     Private/Passes/OpaquePass.cpp
+    Private/Passes/VirtualGeometryRaster.cpp
     Private/Pipelines/RasterPipelines.cpp
     Private/Submission/OpaqueRasterSubmission.cpp
     Private/Passes/DepthPrepass.cpp
@@ -235,6 +236,7 @@ target_sources(RVX_RenderLighting PRIVATE
     Private/Pipelines/LightingEffectPipelines.cpp
     Private/Lighting/FroxelVolumetricLighting.cpp
     Private/Lighting/GroundTruthAmbientOcclusion.cpp
+    Private/Lighting/StaticLocalShadowCache.cpp
     Private/Lighting/VolumetricLightingFramePlan.cpp
 )
 rvx_configure_render_component(RVX_RenderLighting)
@@ -314,7 +316,10 @@ add_library(RVX::RenderNature ALIAS RVX_RenderNature)
 
 add_library(RVX_RenderRayTracing STATIC)
 target_sources(RVX_RenderRayTracing PRIVATE
+    Private/RayTracing/CoatFilter.cpp
+    Private/RayTracing/CoatTrace.cpp
     Private/RayTracing/DiffuseGI.cpp
+    Private/RayTracing/IncidentTrace.cpp
     Private/RayTracing/ResidentProbeCache.cpp
     Private/RayTracing/ResidentProbePasses.cpp
     Private/Pipelines/RayTracingPipelines.cpp
@@ -338,8 +343,10 @@ add_library(RVX::RenderRayTracing ALIAS RVX_RenderRayTracing)
 # =============================================================================
 add_library(RVX_RenderComposition STATIC)
 target_sources(RVX_RenderComposition PRIVATE
+    Private/Features/CoatReflections.cpp
     Private/Features/DiffuseGIHistory.cpp
     Private/Features/DiffuseGIFrameRecorder.cpp
+    Private/Features/DiffuseGIFeatureAdapter.cpp
     Private/Renderer/RenderPassRegistry.cpp
     Private/Renderer/SceneRenderer.cpp
     Private/Pipelines/PipelineCacheCompatibility.cpp

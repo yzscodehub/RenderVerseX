@@ -136,7 +136,7 @@ namespace
             textureFlags |= GetMaterialTextureFlag(slot.slot);
         }
         definition.parameters.textureFlags = textureFlags;
-        definition.descriptor.featureMask = GetMaterialFeatureMaskV2(
+        definition.descriptor.featureMask = GetMaterialFeatureMask(
             definition.parameters, definition.textureSlots);
     }
 
@@ -408,7 +408,7 @@ namespace
         return std::nullopt;
     }
 
-    bool EnsureDefinitionTextureSlot(
+    void EnsureDefinitionTextureSlot(
         MaterialDefinition& definition,
         MaterialTextureSlot slot)
     {
@@ -419,10 +419,7 @@ namespace
                 return candidate.slot == slot;
             });
         if (found != definition.textureSlots.end())
-        {
-            SynchronizeTextureSlotMasks(definition);
-            return true;
-        }
+            return;
         MaterialTextureSlotDefinition definitionSlot;
         definitionSlot.slot = slot;
         definition.textureSlots.push_back(definitionSlot);
@@ -434,7 +431,6 @@ namespace
                 return left.slot < right.slot;
             });
         SynchronizeTextureSlotMasks(definition);
-        return true;
     }
 
     void PreserveBoundTextureSlots(
@@ -511,6 +507,12 @@ bool MaterialResource::SetMaterialData(std::shared_ptr<Material> material)
         return false;
     }
 
+    if (m_definition.parameters.transport.flags != 0u)
+    {
+        RVX_CORE_ERROR("Geometry material cannot replace transport data for resource {}. "
+                       "Supply a canonical MaterialDefinition.", GetId());
+        return false;
+    }
     MaterialDefinition definition = BuildMaterialDefinition(*material);
     PreserveBoundTextureSlots(definition, m_definition, m_textures);
     std::string error;
@@ -662,14 +664,31 @@ bool MaterialResource::SetTexture(const std::string& slot,
     }
     const std::optional<MaterialTextureSlot> canonicalSlot =
         FindMaterialTextureSlot(slot);
-    if (!canonicalSlot || !EnsureDefinitionTextureSlot(
-                             m_definition, *canonicalSlot))
+    if (!canonicalSlot)
     {
         RVX_CORE_ERROR("Rejected unknown material texture slot '{}' for resource {}.",
                        slot, GetId());
         return false;
     }
-    m_textures[slot] = std::move(texture);
+    MaterialDefinition candidate = m_definition;
+    EnsureDefinitionTextureSlot(candidate, *canonicalSlot);
+    std::string error;
+    if (!ValidateMaterialDefinition(candidate, error) ||
+        !IsDefinitionRoutingConsistent(candidate, error))
+    {
+        RVX_CORE_ERROR("Rejected material texture slot '{}' for resource {}: {}",
+                       slot, GetId(), error);
+        return false;
+    }
+
+    // An empty handle keeps the declaration for the upload boundary to check.
+    // Validate and prepare any new slot before replacing a live binding.
+    auto mirror = m_material;
+    if (mirror && candidate.textureSlots.size() != m_definition.textureSlots.size())
+        mirror = BuildCompatibilityMaterial(candidate, GetMaterialName());
+    m_textures.insert_or_assign(slot, std::move(texture));
+    m_definition = std::move(candidate);
+    m_material = std::move(mirror);
     return true;
 }
 
@@ -828,24 +847,26 @@ std::vector<ResourceId> MaterialResource::GetRequiredDependencies() const
     return deps;
 }
 
+std::shared_ptr<Material> MaterialResource::PrepareManagedMaterialState(
+    MaterialDefinition& definition,
+    const std::unordered_map<std::string, ResourceHandle<TextureResource>>& textures,
+    std::string& error) const
+{
+    PreserveBoundTextureSlots(definition, m_definition, textures);
+    if (!ValidateMaterialDefinition(definition, error) ||
+        !IsDefinitionRoutingConsistent(definition, error))
+        return {};
+    return BuildCompatibilityMaterial(definition, GetMaterialName());
+}
+
 void MaterialResource::CommitManagedMaterialState(
+    MaterialDefinition definition,
     std::shared_ptr<Material> material,
     std::unordered_map<std::string, ResourceHandle<TextureResource>> textures,
-    ResourceHandle<ShaderResource> shader)
+    ResourceHandle<ShaderResource> shader) noexcept
 {
-    if (material)
-    {
-        MaterialDefinition definition = BuildMaterialDefinition(*material);
-        PreserveBoundTextureSlots(definition, m_definition, textures);
-        const std::string compatibilityName = material->GetName();
-        m_definition = std::move(definition);
-        m_material = BuildCompatibilityMaterial(m_definition, compatibilityName);
-    }
-    else
-    {
-        m_definition = {};
-        m_material.reset();
-    }
+    m_definition = std::move(definition);
+    m_material = std::move(material);
     m_textures = std::move(textures);
     m_shader = std::move(shader);
 }

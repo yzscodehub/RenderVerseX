@@ -24,6 +24,9 @@
 
 namespace RVX
 {
+    class StaticLocalShadowCache;
+    struct StaticLocalShadowKey;
+    struct RenderPassExecutionData;
     class RenderResourceRegistry;
     class RenderScene;
     class MaterialSystem;
@@ -110,6 +113,9 @@ namespace RVX
                           MaterialSystem* materialSystem = nullptr);
         void SetResourceRegistry(const RenderResourceRegistry* registry);
         void SetConfig(const ShadowPassConfig& config);
+        /** Bind the renderer's retained atlas and synchronized RenderContext slot for graph definition.
+         *  Pass nullptr and RVX_INVALID_INDEX to detach. */
+        void SetStaticLocalShadowCache(StaticLocalShadowCache* cache, uint32 frameSlot) noexcept;
 
         /**
          * @brief Get cascade info for shader binding
@@ -150,6 +156,9 @@ namespace RVX
         struct CasterPreflight;
         struct PlannedShadowDraw;
 
+        [[nodiscard]] bool BuildStaticLocalShadowKey(const RenderPassExecutionData& execution,
+                                                     const CasterPreflight& preflight,
+                                                     StaticLocalShadowKey& output) const;
         void Setup(RenderGraphBuilder& builder, const ViewData& view) override;
         void Execute(RHICommandContext& ctx, const ViewData& view) override;
         void InitializeGraphRecorder(
@@ -204,6 +213,8 @@ namespace RVX
             RenderGraphBuilder& builder, const ViewData& view,
             bool localShadowPipelinesRequired, std::span<const ValidatedCaster> casters);
 
+        StaticLocalShadowCache* m_staticLocalShadowCache = nullptr;
+        uint32 m_staticLocalShadowFrameSlot = RVX_INVALID_INDEX;
         bool m_enabled = false;
         mutable std::string m_unsupportedReason = "ShadowPass has not been configured";
         const RenderResourceRegistry* m_resourceRegistry = nullptr;

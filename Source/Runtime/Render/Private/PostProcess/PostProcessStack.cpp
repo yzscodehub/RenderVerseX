@@ -1329,6 +1329,8 @@ bool PostProcessStack::ExecutePlan(RenderGraph& graph,
             ? sceneDesc
             : finalDesc;
         intermediateDesc.usage = RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource;
+        if (m_settings.captureDisplayInput)
+            intermediateDesc.usage = intermediateDesc.usage | RHITextureUsage::CopySrc;
         intermediateDesc.debugName = "PostProcessIntermediate";
         intermediates.push_back(graph.CreateTexture(intermediateDesc));
         m_lastExecuteStats.transientIntermediateFormat = intermediateDesc.format;

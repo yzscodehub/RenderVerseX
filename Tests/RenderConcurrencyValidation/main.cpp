@@ -111,6 +111,7 @@ namespace
     static_assert(static_cast<uint8>(RenderUploadEnqueueCode::StaleGeneration) == 4);
     static_assert(static_cast<uint8>(RenderUploadEnqueueCode::Cancelled) == 5);
     static_assert(static_cast<uint8>(RenderUploadEnqueueCode::ShuttingDown) == 6);
+    static_assert(static_cast<uint8>(RenderUploadEnqueueCode::PayloadTooLarge) == 7);
 
     static_assert(std::is_same_v<
                   std::underlying_type_t<RenderReleaseCode>, uint8>);
@@ -242,7 +243,8 @@ namespace
         RenderResourceHandle handle,
         AssetId assetId,
         uint64 sequence,
-        uint64 byteCount = 36)
+        uint64 byteCount = 36,
+        uint64 replacementRevision = 0)
     {
         MeshUploadPayload payload;
         payload.createInfo.vertexCount = byteCount / 12U;
@@ -256,6 +258,11 @@ namespace
         info.assetId = assetId;
         info.handle = handle;
         info.kind = RenderResourceKind::Mesh;
+        if (replacementRevision != 0)
+        {
+            info.operation = RenderResourceContentOperation::Replace;
+            info.sourceRevision = replacementRevision;
+        }
         info.payload = std::move(payload);
         info.declaredPayloadBytes = byteCount;
         const ResourceUploadRequestCreateResult result =
@@ -1203,6 +1210,46 @@ namespace
         EXPECT_EQ(current.pendingCount, 0U);
         EXPECT_EQ(current.oldestPendingGeneration, 0U);
         EXPECT_EQ(current.highWaterMark, 1U);
+    }
+
+    TEST(RenderConcurrencyValidation,
+         OversizedUploadIsTerminalWithoutWakeOrRevisionPublication)
+    {
+        RenderTransportConfig config;
+        config.uploadRequestCapacity = 1;
+        config.uploadByteCapacity = 36;
+        std::atomic<uint32> wakes = 0;
+        RenderResourceGateway gateway(config, &CountWake, &wakes);
+        const AssetId asset{1081};
+        const auto handle = gateway.ReserveResource(asset, RenderResourceKind::Mesh).handle;
+        const auto other = gateway.ReserveResource(AssetId{1082}, RenderResourceKind::Mesh).handle;
+        ASSERT_TRUE(handle.IsValid() && other.IsValid());
+        ASSERT_FALSE(gateway.PeekUpload());
+        const auto first = MakeMeshUploadRequest(other, AssetId{1082}, 1);
+        ASSERT_EQ(gateway.TryEnqueueUpload(first).code, RenderUploadEnqueueCode::Accepted);
+        // An impossible request is terminal even while count pressure also applies.
+        EXPECT_EQ(gateway.TryEnqueueUpload(MakeMeshUploadRequest(handle, asset, 2, 48)).code,
+                  RenderUploadEnqueueCode::PayloadTooLarge);
+        EXPECT_EQ(gateway.QueryResourceStatus(handle).state, RenderResourcePublicState::Reserved);
+        EXPECT_EQ(gateway.PeekUpload(), first);
+        EXPECT_EQ(gateway.PeekUpload(), first);
+        EXPECT_EQ(gateway.GetRetainedUploadCount(), 1U);
+        EXPECT_EQ(gateway.GetRetainedUploadBytes(), 36U);
+        EXPECT_EQ(gateway.TryDequeueUpload(), first);
+        EXPECT_FALSE(gateway.PeekUpload());
+
+        RenderResourceStatusTableTestAccess::Store(
+            gateway.GetStatusTable(), handle.slot,
+            MakePacked(handle.generation, RenderResourcePublicState::GPUReady));
+        EXPECT_EQ(gateway.TryEnqueueUpload(MakeMeshUploadRequest(handle, asset, 3, 48, 9)).code,
+                  RenderUploadEnqueueCode::PayloadTooLarge);
+        EXPECT_EQ(gateway.QueryResourceStatus(handle).pendingSourceRevision, 0U);
+        EXPECT_EQ(gateway.GetRetainedUploadBytes(), 0U);
+        EXPECT_EQ(wakes.load(), 1U);
+        EXPECT_EQ(gateway.TryEnqueueUpload(MakeMeshUploadRequest(handle, asset, 4, 36, 9)).code,
+                  RenderUploadEnqueueCode::Accepted);
+        EXPECT_EQ(gateway.QueryResourceStatus(handle).pendingSourceRevision, 9U);
+        EXPECT_EQ(wakes.load(), 2U);
     }
 
     TEST(RenderConcurrencyValidation,

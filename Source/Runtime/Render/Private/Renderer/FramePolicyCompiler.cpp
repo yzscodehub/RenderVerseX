@@ -168,8 +168,8 @@ namespace
         }
     }
 
-    // Compare the actual filtered order. Asset IDs participate in the canonical
-    // group order even though they are absent from the prepared packet signature.
+    // Compare the actual filtered order. Asset IDs and their order overrides
+    // participate in group ordering and are absent from the packet signature.
     bool SameDirectPacket(const DirectDrawPacket& previous, const DirectDrawPacket& current) noexcept
     {
         RenderDrawPacketId expected = previous.packetId;
@@ -179,6 +179,8 @@ namespace
                previous.sourceOrdinal == current.sourceOrdinal &&
                previous.geometryAssetId == current.geometryAssetId &&
                previous.materialAssetId == current.materialAssetId &&
+               previous.geometryRasterOrderKey == current.geometryRasterOrderKey &&
+               previous.materialRasterOrderKey == current.materialRasterOrderKey &&
                previous.layout == current.layout && previous.packet == current.packet;
     }
 
@@ -321,7 +323,9 @@ namespace
                     else
                     {
                         if (old.geometryAssetId != source.geometryAssetId ||
-                            old.materialAssetId != source.materialAssetId)
+                            old.materialAssetId != source.materialAssetId ||
+                            old.geometryRasterOrderKey != source.geometryRasterOrderKey ||
+                            old.materialRasterOrderKey != source.materialRasterOrderKey)
                             return false;
                         reference.sourceSignature.viewDepth = source.viewDepth;
                     }
@@ -428,7 +432,8 @@ void FrameInstanceBatchCache::Lane::Project(
     {
         const auto& source = stream.packets[ref.sourcePacketIndex];
         direct.packets.push_back({source.packet, source.directLayout, source.geometryAssetId,
-                                  source.materialAssetId, ref.sourcePacketIndex, ref.sourceOrdinal, ref.packetId});
+                                  source.materialAssetId, ref.sourcePacketIndex, ref.sourceOrdinal, ref.packetId,
+                                  source.geometryRasterOrderKey, source.materialRasterOrderKey});
     };
     const auto refs = std::span(plan.packetReferences).subspan(pass.directPackets.first, pass.directPackets.count);
     if (fullOrder.pass != pass.pass)
@@ -495,7 +500,8 @@ void FrameInstanceBatchCache::Lane::Project(
         const auto key = [&](const RenderInstanceBatch& batch)
         {
             const auto& first = direct.packets[batch.members.front().directPacketIndex];
-            return std::pair{MakeCanonicalRasterGroupOrderKey(batch.key, first.geometryAssetId, first.materialAssetId),
+            return std::pair{MakeCanonicalRasterGroupOrderKey(batch.key, first.geometryAssetId, first.materialAssetId,
+                                                              first.geometryRasterOrderKey, first.materialRasterOrderKey),
                              MakeCanonicalRasterPacketOrderKey(first.packet, first.sourceOrdinal, first.sourcePacketIndex)};
         };
         if (!std::is_sorted(output.batches.begin(), output.batches.end(),

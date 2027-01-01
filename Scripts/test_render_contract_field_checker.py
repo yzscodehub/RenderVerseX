@@ -393,6 +393,45 @@ class RenderContractFieldCheckerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("forbidden fields: 0", result.stdout)
 
+    def test_defaulted_equality_does_not_terminate_a_member_declaration(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            write_header(
+                root,
+                "Root.h",
+                """
+                struct Root {
+                    int value = 0;
+                    [[nodiscard]] bool operator==(const Root&) const noexcept = default;
+                    [[nodiscard]] bool operator!=(const Root&) const noexcept;
+                    Root& operator=(const Root&) = default;
+                    bool stable = (1 == 1);
+                };
+                """,
+            )
+            result = run_checker(root, "Root.h:Root")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("reachable instance fields: 2", result.stdout)
+
+    def test_equality_method_does_not_hide_adjacent_forbidden_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            write_header(
+                root,
+                "Root.h",
+                """
+                struct Root {
+                    int* ptr = nullptr;
+                    [[nodiscard]] bool operator==(const Root&) const noexcept = default;
+                    void (*callback)(int);
+                };
+                """,
+            )
+            result = run_checker(root, "Root.h:Root")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("forbidden raw pointer via Root.ptr", result.stdout + result.stderr)
+            self.assertIn("forbidden function pointer via Root.callback", result.stdout + result.stderr)
+
     def test_const_reference_accessor_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

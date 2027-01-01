@@ -37,16 +37,50 @@ EcsRenderSubsystemFrameTransport::ReadCompletedProgress() const noexcept
     // Acquire separately on each poll. Copying every material, texture
     // receipt and GPU probe just to read two progress counters is avoidable.
     const auto diagnostics = m_render.AcquireDiagnosticsSnapshot();
-    const RenderRuntimeResult runtime = m_render.GetLastRuntimeResult();
+    return ResolveCompletedProgress(m_render.GetLastRuntimeResult(), diagnostics.get());
+}
+
+bool EcsRenderSubsystemFrameTransport::IsDeviceLostTeardown(
+    const RenderShutdownResult& result) noexcept
+{
+    return result.code == RenderShutdownCode::DeviceLost &&
+           result.resultClass == RenderResultClass::RuntimeFatal &&
+           result.lifecycle == RenderLifecycleState::Failed &&
+           result.terminalCause == RenderTerminalCause::DeviceLost &&
+           result.teardownMode == RenderTeardownMode::DeviceLostTeardown;
+}
+
+EcsSceneRenderPublicationProgress EcsRenderSubsystemFrameTransport::ResolveCompletedProgress(
+    const RenderRuntimeResult& runtime, const RenderDiagnosticsSnapshot* diagnostics) noexcept
+{
+    const auto* failure = diagnostics && diagnostics->lastFailure.available
+        ? &diagnostics->lastFailure : nullptr;
+    // Native idle can discover device loss during teardown of an earlier
+    // fatal frame. Observe that typed result alongside the original failure.
+    // The owner must still stop and join Render before accepting drain proof.
     return {
         .appliedRenderSceneRevision = diagnostics && diagnostics->sceneValues.available
                                           ? diagnostics->sceneValues.appliedSceneRevision
                                           : 0,
         .presentedFrameSequence = diagnostics ? diagnostics->lastPresentedFrameSequence : 0,
         .deviceLost = runtime.code == RenderRuntimeCode::DeviceLost ||
-                      (diagnostics && diagnostics->lastFailure.available &&
-                       diagnostics->lastFailure.runtime.code == RenderRuntimeCode::DeviceLost),
+                      (failure && (failure->runtime.code == RenderRuntimeCode::DeviceLost ||
+                                   IsDeviceLostTeardown(failure->shutdown))),
     };
+}
+
+EcsRenderFrameTransportDisposition EcsRenderSubsystemFrameTransport::ResolveDisposition(
+    const RenderFramePublishResult& result) noexcept
+{
+    if (!result.viewDiscardedForSurface &&
+        (result.code == RenderFramePublishCode::Accepted ||
+         result.code == RenderFramePublishCode::ReplacedOlder))
+    {
+        return EcsRenderFrameTransportDisposition::Accepted;
+    }
+    return result.sceneUpdateAccepted
+        ? EcsRenderFrameTransportDisposition::SceneUpdateAcceptedWithoutFrame
+        : EcsRenderFrameTransportDisposition::NotAccepted;
 }
 
 EcsRenderFrameTransportReceipt EcsRenderSubsystemFrameTransport::TryPublish(
@@ -67,18 +101,10 @@ EcsRenderFrameTransportReceipt EcsRenderSubsystemFrameTransport::TryPublish(
 
     const RenderFramePublishResult result = m_render.TryPublishFrameSet(
         std::move(candidate.sceneUpdate), std::move(candidate.frameV5));
-    if (result.code == RenderFramePublishCode::Accepted ||
-        result.code == RenderFramePublishCode::ReplacedOlder)
+    receipt.disposition = ResolveDisposition(result);
+    if (receipt.disposition == EcsRenderFrameTransportDisposition::Accepted)
     {
         receipt.sceneCheckpointRequested = result.sceneCheckpointRequested;
-        receipt.disposition = EcsRenderFrameTransportDisposition::Accepted;
-    }
-    else if (result.sceneUpdateAccepted)
-    {
-        // The immutable Scene update is now Render-owned, but the paired frame
-        // was dropped. The extractor must force a full-reset frame next time.
-        receipt.disposition =
-            EcsRenderFrameTransportDisposition::SceneUpdateAcceptedWithoutFrame;
     }
     receipt.completedProgress = ReadCompletedProgress();
     return receipt;

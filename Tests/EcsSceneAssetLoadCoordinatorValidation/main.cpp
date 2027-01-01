@@ -60,6 +60,52 @@ namespace
         }
     };
 
+    /** Fixture mesh/material IDs 7001..7004 use one stable render slot each. */
+    class ModelGroupGateway final : public RVX::IRenderResourceGateway
+    {
+    public:
+        RVX::RenderResourceReserveResult ReserveResource(
+            RVX::AssetId id, RVX::RenderResourceKind) noexcept override
+        {
+            if (id.value < 7001 || id.value > 7004)
+                return {RVX::RenderResourceReserveCode::InvalidAsset};
+            const RVX::RenderResourceHandle handle{static_cast<RVX::uint32>(id.value - 7000), 1};
+            auto& status = m_statuses[handle.slot];
+            status = {.code = RVX::RenderResourceStatusCode::Current,
+                      .state = RVX::RenderResourcePublicState::Reserved};
+            return {RVX::RenderResourceReserveCode::Reserved, handle, status};
+        }
+
+        RVX::RenderUploadEnqueueResult TryEnqueueUpload(
+            const RVX::ResourceUploadRequestRef& request) noexcept override
+        {
+            auto& status = m_statuses[request->GetHandle().slot];
+            status.state = RVX::RenderResourcePublicState::GPUReady;
+            status.committedContentRevision = request->GetSourceRevision();
+            return {RVX::RenderUploadEnqueueCode::Accepted};
+        }
+
+        RVX::RenderReleaseResult RequestRelease(RVX::RenderResourceHandle handle) noexcept override
+        {
+            m_statuses[handle.slot].state = RVX::RenderResourcePublicState::Released;
+            return {RVX::RenderReleaseCode::Accepted};
+        }
+
+        RVX::RenderResourceStatus QueryResourceStatus(
+            RVX::RenderResourceHandle handle) const noexcept override
+        {
+            auto status = m_statuses[handle.slot];
+            if (holdFirstMesh && handle.slot == 1 && status.state == RVX::RenderResourcePublicState::GPUReady)
+                status.state = RVX::RenderResourcePublicState::Uploading;
+            return status;
+        }
+
+        bool holdFirstMesh = false;
+
+    private:
+        std::array<RVX::RenderResourceStatus, 5> m_statuses{};
+    };
+
     /** @brief Deterministic source decoder injected by streaming-focused tests. */
     class FixtureTextureSourceDecoder final
         : public RVX::Resource::ITextureSourceDecoder
@@ -176,13 +222,15 @@ namespace
                 root->AddChild(std::make_shared<RVX::Node>("\xE6\x9C\xBA\xE7\xBF\xBC"));
                 root->AddChild(std::make_shared<RVX::Node>(""));
             }
-            if (context.requestedPath == "gpu-pending.ecsmodel")
+            if (context.requestedPath == "gpu-pending.ecsmodel" ||
+                context.requestedPath == "gpu-second.ecsmodel")
             {
+                const auto meshId = context.requestedPath == "gpu-pending.ecsmodel" ? 7001u : 7003u;
                 auto* mesh = new RVX::Resource::MeshResource();
-                mesh->SetId(7001);
+                mesh->SetId(meshId);
                 mesh->SetMesh(RVX::MeshFactory::CreateTriangle());
                 auto* material = new RVX::Resource::MaterialResource();
-                material->SetId(7002);
+                material->SetId(meshId + 1);
                 if (!material->SetMaterialData(std::make_shared<RVX::Material>("GpuPending")))
                 {
                     error = {RVX::Resource::ResourceLoadErrorCode::LoaderFailure,
@@ -448,15 +496,18 @@ namespace
         }
 
         void SetPresented(bool presented) { m_presented = presented; }
+        std::function<void()> onBegin;
 
         [[nodiscard]] RVX::ResourceSceneAdapters::EcsSceneAssetRetirementBeginReceipt
         BeginRetirement(
             const RVX::ResourceSceneAdapters::EcsSceneAssetRetirementRequest& request) override
         {
-            m_request = request;
+            if (onBegin)
+                onBegin();
+            m_requests.push_back(request);
             return {
                 .code = RVX::ResourceSceneAdapters::EcsSceneAssetRetirementBeginCode::Accepted,
-                .token = {.value = 1, .generation = 1},
+                .token = {.value = m_requests.size(), .generation = 1},
                 .request = request,
             };
         }
@@ -469,7 +520,8 @@ namespace
                 .state = m_presented ?
                              RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Presented :
                              RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending,
-                .request = token.IsValid() ? m_request :
+                .request = token.IsValid() && token.value <= m_requests.size() ?
+                    m_requests[token.value - 1] :
                     RVX::ResourceSceneAdapters::EcsSceneAssetRetirementRequest{},
                 .appliedRenderSceneRevision = m_presented ? 1u : 0u,
                 .presentedFrameSequence = m_presented ? 1u : 0u,
@@ -483,7 +535,7 @@ namespace
         }
 
     private:
-        RVX::ResourceSceneAdapters::EcsSceneAssetRetirementRequest m_request;
+        std::vector<RVX::ResourceSceneAdapters::EcsSceneAssetRetirementRequest> m_requests;
         bool m_presented = true;
     };
 
@@ -654,6 +706,371 @@ TEST(EcsSceneAssetLoadCoordinatorValidation, R02UnavailableAnimationRejectsOnlyS
     ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
     batch.nodes.front().optionalPayload = node.optionalPayload;
     EXPECT_TRUE(AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId()).IsApplied());
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation,
+     GroupAdoptsAndActivatesInCallerOrderWithoutDelayingUnrelatedRequests)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    using State = EcsSceneAssetLoadState;
+    ModelGroupGateway gateway;
+    ResourceSubsystemScope resources;
+    resources.m_resources.SetRenderResourceGateway(&gateway);
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    PresentedRetirementProof proof;
+    EcsSceneAssetLoadCoordinator coordinator(runtime, resources.m_resources, &proof);
+    const auto scene = runtime.GetSceneRuntimeId();
+    std::string error;
+    const auto first = coordinator.RequestModel({.path = "gpu-pending.ecsmodel"}, error);
+    const auto other = coordinator.RequestModel({.path = "independent.ecsmodel"}, error);
+    const auto second = coordinator.RequestModel({.path = "gpu-second.ecsmodel"}, error);
+    const std::array group{EcsModelAssetLoadRef{scene, second}, EcsModelAssetLoadRef{scene, first}};
+    ASSERT_TRUE(coordinator.GroupModelActivation(group, error)) << error;
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetState(first)->state, State::PendingAdopt);
+    EXPECT_EQ(coordinator.GetState(second)->state, State::PendingAdopt);
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+    ASSERT_TRUE(coordinator.Update());
+    const auto a = coordinator.GetStatus(first);
+    const auto b = coordinator.GetStatus(second);
+    ASSERT_TRUE(a && b);
+    EXPECT_EQ(a->state, State::CPUReadyHidden);
+    EXPECT_EQ(b->state, State::CPUReadyHidden);
+    EXPECT_LT(b->adoptedStructuralRevision, a->adoptedStructuralRevision);
+    EXPECT_FALSE(coordinator.GroupModelActivation(group, error));
+    EXPECT_FALSE(error.empty());
+
+    ASSERT_TRUE(coordinator.Update()); // Both GPU-ready, still hidden for sample placement.
+    EXPECT_EQ(coordinator.GetState(other)->state, State::MinimumResidentPendingPresentation);
+    EXPECT_EQ(coordinator.GetState(second)->state, State::CPUReadyHidden);
+    gateway.holdFirstMesh = true;
+    ASSERT_TRUE(coordinator.Update());
+    for (const auto& ref : group)
+    {
+        const auto status = coordinator.GetStatus(ref.handle);
+        ASSERT_TRUE(status);
+        EXPECT_EQ(status->state, State::CPUReadyHidden);
+        EXPECT_TRUE(status->renderableVisibilityVersions.empty());
+        const auto* visibility = runtime.GetRegistry().TryGet<RVX::SceneECS::Visibility>(status->rootEntity);
+        ASSERT_NE(visibility, nullptr);
+        EXPECT_FALSE(visibility->visible);
+    }
+    gateway.holdFirstMesh = false;
+    ASSERT_TRUE(coordinator.Update());
+    const auto visibleA = coordinator.GetStatus(first);
+    const auto visibleB = coordinator.GetStatus(second);
+    ASSERT_TRUE(visibleA && visibleB);
+    EXPECT_EQ(visibleA->state, State::MinimumResidentPendingPresentation);
+    EXPECT_EQ(visibleB->state, State::MinimumResidentPendingPresentation);
+    ASSERT_EQ(visibleA->renderableVisibilityVersions.size(), 1u);
+    ASSERT_EQ(visibleB->renderableVisibilityVersions.size(), 1u);
+    EXPECT_TRUE(runtime.GetRegistry().TryGet<RVX::SceneECS::Visibility>(a->rootEntity)->visible);
+    EXPECT_TRUE(runtime.GetRegistry().TryGet<RVX::SceneECS::Visibility>(b->rootEntity)->visible);
+    EXPECT_LT(visibleB->renderableVisibilityVersions.front().entityVisibilityWriteVersion,
+              visibleA->renderableVisibilityVersions.front().entityVisibilityWriteVersion);
+    EXPECT_FALSE(coordinator.ConfirmMinimumResidentPresentation(
+        first, MakeMinimumResidentPresentationReceipt(*visibleB)));
+    EXPECT_TRUE(coordinator.ConfirmMinimumResidentPresentation(
+        first, MakeMinimumResidentPresentationReceipt(*visibleA)));
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetState(first)->state, State::Streaming);
+    EXPECT_EQ(coordinator.GetState(second)->state, State::MinimumResidentPendingPresentation);
+    ASSERT_TRUE(coordinator.Cancel(first));
+    EXPECT_EQ(coordinator.GetState(second)->state, State::MinimumResidentPendingPresentation);
+    ASSERT_TRUE(coordinator.Cancel(second));
+    ASSERT_TRUE(coordinator.Cancel(other));
+    for (int step = 0; step < 5; ++step)
+    {
+        PublishModel(resources.m_resources);
+        ASSERT_TRUE(coordinator.Update());
+    }
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation,
+     GroupRejectsInvalidMembersAtomicallyAndCancelsOnlyItsOwnSubscriptions)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    ResourceSubsystemScope resources;
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    RVX::SceneECS::SceneEcsRuntime foreign;
+    EcsSceneAssetLoadCoordinator coordinator(runtime, resources.m_resources);
+    const auto scene = runtime.GetSceneRuntimeId();
+    std::string error;
+    const EcsModelAssetLoadRef stale{scene, coordinator.RequestModel({.path = "old.ecsmodel"}, error)};
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Cancel(stale.handle));
+    ASSERT_TRUE(coordinator.Update());
+    const EcsModelAssetLoadRef a{scene, coordinator.RequestModel({.path = "a.ecsmodel"}, error)};
+    const EcsModelAssetLoadRef b{scene, coordinator.RequestModel({.path = "b.ecsmodel"}, error)};
+    const EcsModelAssetLoadRef alias{scene, coordinator.RequestModel({.path = "a.ecsmodel"}, error)};
+    ASSERT_EQ(coordinator.GetResourceRequestId(a.handle), coordinator.GetResourceRequestId(alias.handle));
+    const std::array valid{a, b};
+    bool accepted = true;
+    std::thread worker([&] { accepted = coordinator.GroupModelActivation(valid, error); });
+    worker.join();
+    EXPECT_FALSE(accepted);
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(coordinator.GroupModelActivation(std::array{a}, error));
+    for (const auto bad : {a, alias, stale, EcsModelAssetLoadRef{},
+                           EcsModelAssetLoadRef{foreign.GetSceneRuntimeId(), b.handle}})
+    {
+        EXPECT_FALSE(coordinator.GroupModelActivation(std::array{a, bad}, error));
+        EXPECT_FALSE(error.empty());
+    }
+    ASSERT_TRUE(coordinator.GroupModelActivation(valid, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_FALSE(coordinator.GroupModelActivation(valid, error));
+    const EcsModelAssetLoadRef cached{scene, coordinator.RequestModel({.path = "old.ecsmodel"}, error)};
+    ASSERT_EQ(coordinator.GetStatus(cached.handle)->request.state, RVX::Resource::ResourceLoadState::Ready);
+    EXPECT_FALSE(coordinator.GroupModelActivation(std::array{cached, alias}, error));
+    EXPECT_FALSE(error.empty());
+    ASSERT_TRUE(coordinator.Cancel(cached.handle));
+    ASSERT_TRUE(coordinator.Cancel(b.handle));
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_FALSE(coordinator.IsValid(a.handle));
+    EXPECT_FALSE(coordinator.IsValid(b.handle));
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetState(alias.handle)->state, EcsSceneAssetLoadState::PendingAdopt);
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+    ASSERT_TRUE(coordinator.PrepareForHostShutdown());
+    EXPECT_FALSE(coordinator.GroupModelActivation(valid, error));
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation, GroupFailurePreservesDiagnosticAndCancelsPendingPeer)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    ResourceSubsystemScope resources;
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    EcsSceneAssetLoadCoordinator coordinator(runtime, resources.m_resources);
+    const auto scene = runtime.GetSceneRuntimeId();
+    std::string error;
+    const EcsModelAssetLoadRef a{scene, coordinator.RequestModel({.path = "peer.ecsmodel"}, error)};
+    const EcsModelAssetLoadRef bad{scene, coordinator.RequestModel(
+        {.path = "missing-texture-inventory.ecsmodel"}, error)};
+    ASSERT_TRUE(coordinator.GroupModelActivation(std::array{a, bad}, error)) << error;
+    PublishModel(resources.m_resources);
+    EXPECT_FALSE(coordinator.Update());
+    ASSERT_TRUE(coordinator.GetStatus(bad.handle));
+    EXPECT_EQ(coordinator.GetState(bad.handle)->state, EcsSceneAssetLoadState::Failed);
+    EXPECT_FALSE(coordinator.GetStatus(bad.handle)->diagnostic.empty());
+    EXPECT_FALSE(coordinator.IsValid(a.handle));
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+    EXPECT_TRUE(coordinator.PrepareForHostShutdown());
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation,
+     CachedGroupMembersWaitForPendingPeerAndRetireTogetherOnHiddenCancellation)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    using State = EcsSceneAssetLoadState;
+    ResourceSubsystemScope resources;
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    PresentedRetirementProof proof(false);
+    EcsSceneAssetLoadCoordinator coordinator(runtime, resources.m_resources, &proof);
+    const auto scene = runtime.GetSceneRuntimeId();
+    std::string error;
+    const auto warm = resources.m_resources.RequestAsync<RVX::Resource::ModelResource>(
+        "cached.ecsmodel");
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(warm.TryGet());
+    const EcsModelAssetLoadRef a{scene, coordinator.RequestModel({.path = "cached.ecsmodel"}, error)};
+    const EcsModelAssetLoadRef b{scene, coordinator.RequestModel({.path = "new.ecsmodel"}, error)};
+    ASSERT_EQ(coordinator.GetStatus(a.handle)->request.state, RVX::Resource::ResourceLoadState::Ready);
+    ASSERT_TRUE(coordinator.GroupModelActivation(std::array{a, b}, error)) << error;
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetState(a.handle)->state, State::PendingAdopt);
+    EXPECT_EQ(coordinator.GetState(b.handle)->state, State::PreparedCPU);
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetState(a.handle)->state, State::CPUReadyHidden);
+    EXPECT_EQ(coordinator.GetState(b.handle)->state, State::CPUReadyHidden);
+    ASSERT_TRUE(coordinator.Cancel(b.handle));
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetState(a.handle)->state, State::AwaitingRenderProof);
+    EXPECT_EQ(coordinator.GetState(b.handle)->state, State::AwaitingRenderProof);
+    proof.SetPresented(true);
+    ASSERT_TRUE(coordinator.Update());
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_FALSE(coordinator.IsValid(a.handle));
+    EXPECT_FALSE(coordinator.IsValid(b.handle));
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation, GroupRejectsDuplicateCachedAssetKeys)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    ResourceSubsystemScope resources;
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    EcsSceneAssetLoadCoordinator coordinator(runtime, resources.m_resources);
+    const auto scene = runtime.GetSceneRuntimeId();
+    const auto warm = resources.m_resources.RequestAsync<RVX::Resource::ModelResource>(
+        "duplicate.ecsmodel");
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(warm.TryGet());
+    std::string error;
+    const EcsModelAssetLoadRef a{scene, coordinator.RequestModel({.path = "duplicate.ecsmodel"}, error)};
+    const EcsModelAssetLoadRef b{scene, coordinator.RequestModel({.path = "duplicate.ecsmodel"}, error)};
+    const auto first = coordinator.GetStatus(a.handle);
+    const auto second = coordinator.GetStatus(b.handle);
+    ASSERT_TRUE(first && second);
+    ASSERT_EQ(first->request.state, RVX::Resource::ResourceLoadState::Ready);
+    ASSERT_EQ(second->request.state, RVX::Resource::ResourceLoadState::Ready);
+    ASSERT_NE(first->request.requestId, second->request.requestId);
+    ASSERT_EQ(first->assetKey, second->assetKey);
+    EXPECT_FALSE(coordinator.GroupModelActivation(std::array{a, b}, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(resources.m_resources.GetManager().GetDiagnosticsSnapshot().activeLeaseCount, 0u);
+
+    const EcsModelAssetLoadRef variant{scene, coordinator.RequestModel(
+        {.path = "duplicate.ecsmodel", .resourceOptions = {.importOptionsHash = 77}}, error)};
+    ASSERT_TRUE(variant.IsValid()) << error;
+    EXPECT_TRUE(coordinator.GroupModelActivation(std::array{a, variant}, error)) << error;
+    EXPECT_TRUE(coordinator.Cancel(a.handle));
+    EXPECT_TRUE(coordinator.Update());
+    EXPECT_EQ(resources.m_resources.GetManager().GetDiagnosticsSnapshot().activeLeaseCount, 0u);
+    EXPECT_TRUE(coordinator.PrepareForHostShutdown());
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation, CachedActivationRetainsLeaseWhilePreviousInstanceRetires)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    using State = EcsSceneAssetLoadState;
+    ResourceSubsystemScope resources;
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    PresentedRetirementProof proof;
+    EcsSceneAssetLoadCoordinator coordinator(runtime, resources.m_resources, &proof);
+    const auto scene = runtime.GetSceneRuntimeId();
+    std::string error;
+    const auto old = coordinator.RequestModel({.path = "shared.ecsmodel"}, error);
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_EQ(coordinator.GetState(old)->state, State::CPUReadyHidden);
+    const auto oldRoot = coordinator.GetStatus(old)->rootEntity;
+
+    const EcsModelAssetLoadRef a{scene, coordinator.RequestModel({.path = "shared.ecsmodel"}, error)};
+    const EcsModelAssetLoadRef b{scene, coordinator.RequestModel({.path = "later.ecsmodel"}, error)};
+    ASSERT_EQ(coordinator.GetStatus(a.handle)->request.state, RVX::Resource::ResourceLoadState::Ready);
+    ASSERT_TRUE(coordinator.GroupModelActivation(std::array{a, b}, error)) << error;
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetState(a.handle)->state, State::PendingAdopt);
+    EXPECT_EQ(coordinator.GetState(b.handle)->state, State::PreparedCPU);
+    ASSERT_TRUE(coordinator.Cancel(old));
+    ASSERT_TRUE(coordinator.Update()); // Consume the previous instance's Scene lease.
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_FALSE(coordinator.IsValid(old));
+    EXPECT_FALSE(runtime.GetRegistry().IsAlive(oldRoot));
+    EXPECT_EQ(coordinator.GetState(b.handle)->state, State::PendingAdopt);
+    const bool adopted = coordinator.Update();
+    const auto status = coordinator.GetStatus(a.handle);
+    ASSERT_TRUE(adopted) << (status ? status->diagnostic : "Cached member disappeared.");
+    ASSERT_TRUE(status);
+    EXPECT_EQ(status->state, State::CPUReadyHidden);
+    EXPECT_EQ(resources.m_resources.GetManager().GetDiagnosticsSnapshot().activeLeaseCount, 2u);
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(coordinator.GetState(a.handle)->state, State::MinimumResidentPendingPresentation);
+    EXPECT_EQ(coordinator.GetState(b.handle)->state, State::MinimumResidentPendingPresentation);
+    ASSERT_TRUE(coordinator.Cancel(a.handle));
+    ASSERT_TRUE(coordinator.Cancel(b.handle));
+    ASSERT_TRUE(coordinator.Update());
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+    EXPECT_EQ(resources.m_resources.GetManager().GetDiagnosticsSnapshot().activeLeaseCount, 0u);
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation, GroupRetirementCallbackCannotReenterUpdateOrRegister)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    ResourceSubsystemScope resources;
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    PresentedRetirementProof proof;
+    EcsSceneAssetLoadCoordinator coordinator(runtime, resources.m_resources, &proof);
+    const auto scene = runtime.GetSceneRuntimeId();
+    std::string error;
+    const EcsModelAssetLoadRef a{scene, coordinator.RequestModel({.path = "a.ecsmodel"}, error)};
+    const EcsModelAssetLoadRef b{scene, coordinator.RequestModel({.path = "b.ecsmodel"}, error)};
+    ASSERT_TRUE(coordinator.GroupModelActivation(std::array{a, b}, error)) << error;
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_TRUE(coordinator.Update()); // Both can now be activated on the next update.
+    bool cancelled = false;
+    proof.onBegin = [&]
+    {
+        if (cancelled)
+            return;
+        cancelled = true;
+        EXPECT_FALSE(coordinator.Update());
+        EXPECT_FALSE(coordinator.PrepareForHostShutdown());
+        EXPECT_TRUE(coordinator.Cancel(b.handle)); // Same request is already retiring.
+    };
+    ASSERT_TRUE(coordinator.Cancel(b.handle));
+    ASSERT_TRUE(cancelled);
+    EXPECT_EQ(coordinator.GetState(a.handle)->state, EcsSceneAssetLoadState::CPUReadyHidden);
+    std::array<EcsModelAssetLoadRef, 2> next{};
+    bool invoked = false;
+    proof.onBegin = [&]
+    {
+        if (invoked)
+            return;
+        invoked = true;
+        next[0] = {scene, coordinator.RequestModel({.path = "c.ecsmodel"}, error)};
+        next[1] = {scene, coordinator.RequestModel({.path = "d.ecsmodel"}, error)};
+        EXPECT_TRUE(next[0].IsValid() && next[1].IsValid());
+        EXPECT_FALSE(coordinator.GroupModelActivation(next, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_FALSE(coordinator.Update());
+        EXPECT_FALSE(coordinator.PrepareForHostShutdown());
+    };
+    ASSERT_TRUE(coordinator.Update()); // Retiring a invokes the gateway during group traversal.
+    proof.onBegin = {};
+    ASSERT_TRUE(invoked);
+    ASSERT_TRUE(coordinator.GroupModelActivation(next, error)) << error;
+    ASSERT_TRUE(coordinator.Cancel(next.front().handle));
+    ASSERT_TRUE(coordinator.Update());
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
+    EXPECT_TRUE(coordinator.PrepareForHostShutdown());
+}
+
+TEST(EcsSceneAssetLoadCoordinatorValidation, ThrowingRetirementAdmissionRetainsInstanceForExplicitRetry)
+{
+    using namespace RVX::ResourceSceneAdapters;
+    ResourceSubsystemScope resources;
+    RVX::SceneECS::SceneEcsRuntime runtime;
+    PresentedRetirementProof proof;
+    EcsSceneAssetLoadCoordinator coordinator(runtime, resources.m_resources, &proof);
+    std::string error;
+    const auto request = coordinator.RequestModel({.path = "retirement-retry.ecsmodel"}, error);
+    ASSERT_TRUE(request.IsValid()) << error;
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    ASSERT_TRUE(coordinator.Update());
+    proof.onBegin = [] { throw std::runtime_error("retirement admission failed"); };
+    EXPECT_FALSE(coordinator.Cancel(request));
+    ASSERT_TRUE(coordinator.GetState(request));
+    EXPECT_EQ(coordinator.GetState(request)->state, EcsSceneAssetLoadState::FailedRetained);
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 1u);
+    proof.onBegin = {};
+    ASSERT_TRUE(coordinator.Cancel(request));
+    ASSERT_TRUE(coordinator.Update());
+    PublishModel(resources.m_resources);
+    ASSERT_TRUE(coordinator.Update());
+    EXPECT_FALSE(coordinator.IsValid(request));
+    EXPECT_EQ(runtime.GetRegistry().GetEntityCount(), 0u);
 }
 
 TEST(EcsSceneAssetLoadCoordinatorValidation, WorkerCannotMutateAndCancellationBeforeAdoptionLeavesNoEcsState)

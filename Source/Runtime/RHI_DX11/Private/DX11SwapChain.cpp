@@ -147,7 +147,12 @@ namespace RVX
         // Disable Alt+Enter fullscreen toggle (handle it ourselves)
         m_device->GetDXGIFactory()->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-        CreateBackBufferViews();
+        const HRESULT viewResult = CreateBackBufferViews(m_width, m_height);
+        if (FAILED(viewResult))
+        {
+            m_swapChain.Reset();
+            return false;
+        }
 
         RVX_RHI_INFO("DX11 SwapChain created: {}x{}, {} buffers, flip: {}", 
             m_width, m_height, m_backBufferCount, m_isFlipModel);
@@ -173,49 +178,55 @@ namespace RVX
         return false;
     }
 
-    void DX11SwapChain::CreateBackBufferViews()
+    HRESULT DX11SwapChain::CreateBackBufferViews(uint32 width, uint32 height)
     {
-        m_backBuffers.clear();
-        m_backBufferViews.clear();
-        
-        // For DX11 FLIP swap chains, we can only access buffer 0
-        // The buffer rotates automatically after Present
-        m_backBuffers.resize(1);
-        m_backBufferViews.resize(1);
-
+        // DX11 flip and discard models both expose the writable image at index 0.
         ComPtr<ID3D11Texture2D> backBuffer;
-        HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-
-        if (FAILED(hr))
+        const HRESULT result = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+        if (FAILED(result))
         {
-            RVX_RHI_ERROR("Failed to get back buffer: {}", HRESULTToString(hr));
-            return;
+            RVX_RHI_ERROR("Failed to get DX11 back buffer: {}", HRESULTToString(result));
+            return result;
+        }
+        if (!backBuffer)
+        {
+            return E_FAIL;
         }
 
-        // Get the actual buffer format from the swap chain
-        D3D11_TEXTURE2D_DESC texDesc2D;
-        backBuffer->GetDesc(&texDesc2D);
+        D3D11_TEXTURE2D_DESC nativeDesc{};
+        backBuffer->GetDesc(&nativeDesc);
+        if (nativeDesc.Width != width || nativeDesc.Height != height)
+        {
+            return E_UNEXPECTED;
+        }
 
-        RHITextureDesc texDesc = {};
-        texDesc.width = m_width;
-        texDesc.height = m_height;
-        texDesc.depth = 1;
-        texDesc.mipLevels = 1;
-        texDesc.arraySize = 1;
-        texDesc.format = m_format;  // Use the original format
-        texDesc.usage = RHITextureUsage::RenderTarget;
-        texDesc.dimension = RHITextureDimension::Texture2D;
-        texDesc.debugName = "SwapChainBackBuffer";
+        RHITextureDesc textureDesc{};
+        textureDesc.width = nativeDesc.Width;
+        textureDesc.height = nativeDesc.Height;
+        textureDesc.depth = 1;
+        textureDesc.mipLevels = 1;
+        textureDesc.arraySize = 1;
+        textureDesc.format = m_format;
+        textureDesc.usage = RHITextureUsage::RenderTarget;
+        textureDesc.dimension = RHITextureDimension::Texture2D;
+        textureDesc.debugName = "SwapChainBackBuffer";
+        auto buffer = MakeRef<DX11Texture>(m_device, backBuffer, textureDesc);
 
-        m_backBuffers[0] = MakeRef<DX11Texture>(m_device, backBuffer, texDesc);
-
-        // Create view with the originally requested format (may be SRGB)
-        // This allows SRGB gamma correction when rendering to the swap chain
-        RHITextureViewDesc viewDesc = {};
-        viewDesc.format = m_requestedFormat;  // Use requested format (SRGB if requested)
+        // Keep the requested sRGB RTV format when the flip-model texture is UNORM.
+        RHITextureViewDesc viewDesc{};
+        viewDesc.format = m_requestedFormat;
         viewDesc.type = RHITextureViewType::RenderTarget;
-        m_backBufferViews[0] = MakeRef<DX11TextureView>(
-            m_device, m_backBuffers[0].Get(), viewDesc);
+        auto view = MakeRef<DX11TextureView>(m_device, buffer.Get(), viewDesc);
+        if (!view->GetRTV())
+        {
+            return E_FAIL;
+        }
+
+        std::vector<RHITextureRef> buffers{buffer};
+        std::vector<RHITextureViewRef> views{view};
+        m_backBuffers.swap(buffers);
+        m_backBufferViews.swap(views);
+        return S_OK;
     }
 
     void DX11SwapChain::ReleaseBackBuffers()
@@ -224,44 +235,101 @@ namespace RVX
         m_backBuffers.clear();
     }
 
-    void DX11SwapChain::Resize(uint32 width, uint32 height)
+    RHISwapChainResizeResult DX11SwapChain::ClassifyResizeFailure(HRESULT error,
+                                                                 const char* message)
     {
-        if (width == 0 || height == 0) return;
-        if (width == m_width && height == m_height) return;
+        const HRESULT removedReason = m_device->GetD3DDevice()->GetDeviceRemovedReason();
+        if (FAILED(removedReason) || error == DXGI_ERROR_DEVICE_REMOVED ||
+            error == DXGI_ERROR_DEVICE_RESET || error == DXGI_ERROR_DEVICE_HUNG)
+        {
+            m_device->ReportRuntimeFailure(FAILED(removedReason) ? removedReason : error,
+                                           RHIDeviceFaultOperation::SurfaceResize, message);
+            DX11Debug::Get().DiagnoseDeviceRemoved(m_device->GetD3DDevice());
+            return RHISwapChainResizeResult::Failed;
+        }
 
-        RVX_RHI_INFO("DX11 SwapChain resize: {}x{} -> {}x{}",
-            m_width, m_height, width, height);
+        if (error == DXGI_ERROR_INVALID_CALL ||
+            error == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE ||
+            error == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS)
+        {
+            RVX_RHI_DEBUG("{}: {}", message, HRESULTToString(error));
+            return RHISwapChainResizeResult::Retry;
+        }
 
-        // Release back buffers before resize
+        RVX_RHI_ERROR("{}: {}", message, HRESULTToString(error));
+        return RHISwapChainResizeResult::Failed;
+    }
+
+    RHISwapChainResizeResult DX11SwapChain::Resize(uint32 width, uint32 height)
+    {
+        if (!m_swapChain || m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready ||
+            width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+
+        HWND window = nullptr;
+        if (FAILED(m_swapChain->GetHwnd(&window)) || !::IsWindow(window))
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+        if (width == 0 || height == 0 || ::IsIconic(window))
+        {
+            return RHISwapChainResizeResult::Retry;
+        }
+
+        DXGI_SWAP_CHAIN_DESC1 nativeDesc{};
+        const HRESULT descResult = m_swapChain->GetDesc1(&nativeDesc);
+        if (FAILED(descResult))
+        {
+            return ClassifyResizeFailure(descResult, "Could not query DX11 swap chain");
+        }
+        const bool nativeExtentMatches = width == nativeDesc.Width && height == nativeDesc.Height;
+        if (nativeExtentMatches && width == m_width && height == m_height &&
+            GetCurrentBackBuffer() && GetCurrentBackBufferView())
+        {
+            return RHISwapChainResizeResult::Applied;
+        }
+
         ReleaseBackBuffers();
-
-        // Preserve swap chain flags
-        UINT flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-        if (m_tearingSupported && m_isFlipModel)
+        if (!nativeExtentMatches)
         {
-            flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+            // RenderContext has waited for completion and retired cached RTVs.
+            // A separately retained image can still make DXGI reject this call.
+            const HRESULT resize = m_swapChain->ResizeBuffers(
+                0, width, height, DXGI_FORMAT_UNKNOWN, nativeDesc.Flags);
+            if (resize != S_OK)
+            {
+                const auto failure = ClassifyResizeFailure(resize, "Could not resize DX11 swap chain");
+                if (failure != RHISwapChainResizeResult::Retry)
+                {
+                    return failure;
+                }
+                if (nativeDesc.Width == m_width && nativeDesc.Height == m_height)
+                {
+                    // DXGI kept the previous buffers when ResizeBuffers failed.
+                    // Restore their wrappers so the old extent stays usable.
+                    const HRESULT restore = CreateBackBufferViews(m_width, m_height);
+                    if (FAILED(restore))
+                    {
+                        return ClassifyResizeFailure(restore, "Could not restore DX11 buffer views");
+                    }
+                }
+                return RHISwapChainResizeResult::Retry;
+            }
         }
 
-        // Resize swap chain (use 0 for buffer count to keep existing count)
-        HRESULT hr = m_swapChain->ResizeBuffers(
-            0,
-            width,
-            height,
-            DXGI_FORMAT_UNKNOWN,  // Keep existing format
-            flags
-        );
-
-        if (FAILED(hr))
+        // This also repairs a retry after native resize succeeded but wrapper
+        // creation failed, including a later request for the same dimensions.
+        const HRESULT views = CreateBackBufferViews(width, height);
+        if (FAILED(views))
         {
-            RVX_RHI_ERROR("Failed to resize swap chain: {}", HRESULTToString(hr));
-            return;
+            return ClassifyResizeFailure(views, "Could not create resized DX11 buffer views");
         }
-
         m_width = width;
         m_height = height;
-        m_currentBackBuffer = 0;
-
-        CreateBackBufferViews();
+        return RHISwapChainResizeResult::Applied;
     }
 
     RHITexture* DX11SwapChain::GetCurrentBackBuffer()
@@ -286,7 +354,7 @@ namespace RVX
 
     RHIPresentResult DX11SwapChain::Present()
     {
-        if (!m_swapChain)
+        if (!m_swapChain || !GetCurrentBackBufferView())
         {
             return RHIPresentResult::Failed;
         }
@@ -329,7 +397,6 @@ namespace RVX
 
         // Note: For DX11 FLIP model, we always access buffer 0 via GetBuffer(0).
         // The buffer rotation is handled internally by DXGI.
-        // m_currentBackBuffer is not used externally (GetCurrentBackBufferIndex always returns 0).
         return RHIPresentResult::Presented;
     }
 

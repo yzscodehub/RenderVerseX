@@ -3,6 +3,7 @@
 #include "Scenes/WaterSurfaceSample.h"
 
 #include "Core/MathTypes.h"
+#include "RenderContracts/RenderExposure.h"
 #include "Samples/SampleContext.h"
 #include "Samples/SampleFeatureReporter.h"
 #include "Samples/SampleRenderPathPolicy.h"
@@ -27,6 +28,17 @@ namespace
     constexpr uint32 WaterSurfaceAssetId = 18001u;
     constexpr uint32 WaterMaterialAssetId = 18002u;
     constexpr float64 GameplayQuerySeconds = 2.0;
+
+    // The reference palette was authored directly in pre-exposed HDR. Its
+    // old EV100 would need a scene-linear white above the packet limit of
+    // 64. Shift the scene lights and camera together by four stops so the
+    // main light and sky keep their ratios and white fits at about 54.31.
+    constexpr float32 ReferenceEv100 = 9.5f;
+    constexpr uint32 PhotometricShiftStops = 4;
+    constexpr float32 SceneLightScale = 1.0f / (1u << PhotometricShiftStops);
+    constexpr float32 WaterEv100 = ReferenceEv100 - PhotometricShiftStops;
+    const float32 WaterPaletteWhite =
+        RVX_RENDER_EXPOSURE_PHYSICAL_CALIBRATION * std::exp2(WaterEv100);
 
     const AssessmentCapability GerstnerWaterSurfaceCapability{
         AssessmentCode("RENDER.CAPABILITY.GERSTNER_WATER_SURFACE"),
@@ -98,6 +110,7 @@ namespace
             .zenithColor = Vec3(0.018f, 0.075f, 0.160f),
             .horizonColor = Vec3(0.135f, 0.295f, 0.410f),
             .groundColor = Vec3(0.012f, 0.022f, 0.028f),
+            .exposure = SceneLightScale,
             .scatteringIntensity = 0.42f,
             .contributesToLighting = false,
         };
@@ -124,7 +137,7 @@ namespace
         return {
             .type = SceneECS::LightType::Directional,
             .color = Vec3(1.0f, 0.90f, 0.72f),
-            .intensity = 950.0f,
+            .intensity = 950.0f * SceneLightScale,
             .intensityUnit = SceneECS::LightIntensityUnit::Lux,
             .shadowBias = 0.0008f,
             .castsShadows = true,
@@ -187,9 +200,9 @@ namespace
             .surfaceType = WaterRenderSnapshotSurfaceType::Lake,
             .simulationType = WaterRenderSnapshotSimulationType::Gerstner,
             .gerstnerWaves = waves,
-            .shallowColor = {0.015f, 0.31f, 0.38f},
-            .deepColor = {0.003f, 0.030f, 0.095f},
-            .foamColor = {0.92f, 0.98f, 1.0f},
+            .shallowColor = Vec3(0.015f, 0.31f, 0.38f) * WaterPaletteWhite,
+            .deepColor = Vec3(0.003f, 0.030f, 0.095f) * WaterPaletteWhite,
+            .foamColor = Vec3(0.92f, 0.98f, 1.0f) * WaterPaletteWhite,
             .absorptionCoefficient = {0.18f, 0.065f, 0.018f},
             .transparency = 0.72f,
             .reflectionStrength = 0.68f,
@@ -283,7 +296,7 @@ namespace
             RenderToneMappingOperator::ACES;
         context.renderSettings.postProcess.exposureSettings.mode =
             RenderExposureMode::ManualEV100;
-        context.renderSettings.postProcess.exposureSettings.manualEV100 = 9.5f;
+        context.renderSettings.postProcess.exposureSettings.manualEV100 = WaterEv100;
         context.renderSettings.postProcess.bloomThreshold = 1.0f;
         context.renderSettings.postProcess.bloomIntensity = 0.25f;
         context.renderSettings.postProcess.bloomRadius = 0.45f;

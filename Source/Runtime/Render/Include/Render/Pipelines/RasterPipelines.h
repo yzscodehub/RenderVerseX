@@ -64,6 +64,9 @@ namespace RVX
         const RHIDescriptorSetLayout* uiSetLayout = nullptr;
         RHIFormat weightedAccumulationFormat = RHIFormat::Unknown;
         RHIFormat weightedRevealageFormat = RHIFormat::Unknown;
+        // The direct transport PS reads a longer material constant block.
+        // Its pipeline domain stays distinct even for identical shader hashes.
+        bool materialTransport = false;
     };
 
     enum class ShadowDepthPipelineUsage : uint8

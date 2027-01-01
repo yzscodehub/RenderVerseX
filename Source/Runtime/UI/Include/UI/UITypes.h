@@ -257,6 +257,9 @@ struct UIEvent
     uint32 modifiers = 0;
     std::string text;
     bool handled = false;
+    // A canvas has already resolved this pointer event to an exact widget
+    // through hit testing or capture. Direct callers can still visit a subtree.
+    bool targetOnly = false;
 };
 
 /**

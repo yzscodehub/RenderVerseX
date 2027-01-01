@@ -23,6 +23,17 @@
 
 namespace RVX
 {
+    // Only the graph-bound velocity path participates in recording uploads.
+    // Standalone material snapshots keep their independent ownership contract.
+    struct VelocityMaterialBindingSnapshot final : MaterialBindingSnapshot
+    {
+        [[nodiscard]] bool Prepare(MaterialSystem& system, const PipelineCache& cache,
+                                   RenderResourceHandle material, MaterialBindingOptions options)
+        {
+            return system.BuildMaterialBindingSnapshot(material, nullptr, options, *this, false, &cache);
+        }
+    };
+
     namespace
     {
         [[nodiscard]] bool SamePaletteMetadata(
@@ -351,6 +362,48 @@ namespace RVX
             return true;
         }
 
+        [[nodiscard]] bool HasOnlyCameraMotion(const RenderObject& object, bool vegetationWind)
+        {
+            return !object.HasSkinningData() && !vegetationWind &&
+                   MatricesEqual(object.worldMatrix, object.previousWorldMatrix);
+        }
+
+        // For a static opaque list, no object shader will consume a view or
+        // object binding. Leave masked material reads, wind and deformation
+        // validation on the full path. Publish skip counts only on success.
+        struct CameraOnlyPrefix
+        {
+            uint32 count = 0;
+            uint32 noHistory = 0;
+
+            void Publish(ObjectVelocityPassStats& stats) const
+            {
+                stats.skippedNoHistoryCount = noHistory;
+                stats.skippedStaticRigidCount = count - noHistory;
+            }
+        };
+
+        [[nodiscard]] CameraOnlyPrefix FindCameraOnlyPrefix(const GraphPassData& data)
+        {
+            const auto& frame = *data.frameSnapshot;
+            if (!frame.maskedDrawItems.empty() ||
+                (data.execution.deformationResources && data.execution.deformationResources->GetMatrixCount() != 0))
+                return {};
+            CameraOnlyPrefix prefix;
+            for (const auto& item : frame.opaqueDrawItems)
+            {
+                if (item.objectIndex >= frame.scene.GetObjectCount())
+                    break;
+                const auto& object = frame.scene.GetObject(item.objectIndex);
+                if (!object.previousWorldMatrixValid)
+                    ++prefix.noHistory;
+                else if (!HasOnlyCameraMotion(object, false))
+                    break;
+                ++prefix.count;
+            }
+            return prefix;
+        }
+
         bool PrepareDrawRecord(GraphPassData& data,
                                const RenderDrawItem& item,
                                bool masked,
@@ -378,8 +431,7 @@ namespace RVX
                     : nullptr;
             const bool vegetationWind =
                 windMesh && windMesh->HasVegetationWindWeights(item.submeshIndex);
-            if (!skinned && !vegetationWind &&
-                MatricesEqual(object.worldMatrix, object.previousWorldMatrix))
+            if (HasOnlyCameraMotion(object, vegetationWind))
             {
                 // CameraVelocity owns camera-only motion for static rigid
                 // surfaces. Re-drawing them here would evaluate the same RG16F
@@ -452,9 +504,9 @@ namespace RVX
                 }
                 else
                 {
-                    auto snapshot = std::make_shared<MaterialBindingSnapshot>();
-                    if (!data.materialSystem->CreateMaterialBindingSnapshot(
-                            item.material, nullptr, materialOptions, *snapshot) ||
+                    auto snapshot = std::make_shared<VelocityMaterialBindingSnapshot>();
+                    if (!snapshot->Prepare(*data.materialSystem, *data.pipelineCache,
+                                           item.material, materialOptions) ||
                         !snapshot->IsDrawable())
                     {
                         ++stats.skippedMaterialBindingCount;
@@ -518,10 +570,20 @@ namespace RVX
                 !view.depthTarget.IsValid() ||
                 !HasCurrentGraphProvenance(view.depthTarget, data.identity) ||
                 !stats.MatchesVelocityTarget(view.velocityTarget, data.identity) ||
-                !stats.previousViewProjectionAvailable ||
-                !stats.drawItemsAvailable || view.viewportWidth == 0 ||
-                view.viewportHeight == 0)
+                view.viewportWidth == 0 || view.viewportHeight == 0)
             {
+                return false;
+            }
+            if (!stats.previousViewProjectionAvailable || !stats.drawItemsAvailable)
+            {
+                builder.DeclareNoWork();
+                return false;
+            }
+            const CameraOnlyPrefix prefix = FindCameraOnlyPrefix(data);
+            if (prefix.count == stats.drawItemCount)
+            {
+                prefix.Publish(stats);
+                builder.DeclareNoWork();
                 return false;
             }
 
@@ -605,10 +667,12 @@ namespace RVX
             // The registry, material system and view cache belong to this
             // synchronous preparation. No lookups survive the recording.
             VelocityMaterials materials;
-            data.draws.reserve(stats.drawItemCount);
-            for (const RenderDrawItem& item : data.frameSnapshot->opaqueDrawItems)
+            prefix.Publish(stats);
+            data.draws.reserve(stats.drawItemCount - prefix.count);
+            const auto& opaque = data.frameSnapshot->opaqueDrawItems;
+            for (size_t i = prefix.count; i < opaque.size(); ++i)
             {
-                PrepareDrawRecord(data, item, false, materials);
+                PrepareDrawRecord(data, opaque[i], false, materials);
             }
             for (const RenderDrawItem& item : data.frameSnapshot->maskedDrawItems)
             {

@@ -13,6 +13,9 @@
 #include "Passes/DirectOpaquePipelineBatch.h"
 #include "Passes/GPUResidentOpaqueOrder.h"
 #include "Passes/OpaqueMaterialPreparation.h"
+#include "Passes/VirtualGeometryCapture.h"
+#include "Passes/VirtualGeometryRaster.h"
+#include "Passes/VirtualGeometrySurfaceCapture.h"
 #include "Passes/RigidRasterTranscript.h"
 #include "Core/Log.h"
 #include "Graph/RenderSetupRecorder.h"
@@ -26,6 +29,7 @@
 #include "Render/PipelineCache.h"
 #include "Render/Passes/DirectDrawPacketBatch.h"
 #include "Render/Passes/RenderPassClearValues.h"
+#include "Render/RenderDiagnostics.h"
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/ViewData.h"
 #include "Render/Submission/RenderSubmissionStrategy.h"
@@ -39,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -403,7 +408,8 @@ namespace
         MaterialCullMode cullMode,
         bool reverseWinding,
         bool skinned,
-        bool usesMaterialParameterTable) noexcept
+        bool usesMaterialParameterTable,
+        bool materialTransport) noexcept
     {
         OpaqueRasterPipelineRequest request;
         request.outputFamily = outputFamily;
@@ -415,6 +421,7 @@ namespace
         request.reverseWinding = reverseWinding;
         request.skinned = skinned;
         request.usesMaterialParameterTable = usesMaterialParameterTable;
+        request.materialTransport = materialTransport;
         return request;
     }
 
@@ -748,7 +755,19 @@ namespace
         result.directObjectSequenceHash =
             (lhs.directObjectSequenceHash ^ rhs.directDrawCount) * 1099511628211ull ^
             rhs.directObjectSequenceHash;
+        // Preserve the existing route boundary, counting one submission per
+        // recorded source packet, including a fixed-count virtual batch.
+        const bool completeOrder =
+            (lhs.submittedDrawCount == 0 || lhs.recordedOpaqueSourceOrderHash != 0) &&
+            (rhs.submittedDrawCount == 0 || rhs.recordedOpaqueSourceOrderHash != 0);
+        result.recordedOpaqueSourceOrderHash = completeOrder
+            ? ((lhs.recordedOpaqueSourceOrderHash ^ rhs.submittedDrawCount) * 1099511628211ull ^
+               rhs.recordedOpaqueSourceOrderHash)
+            : 0;
         result.submittedDrawCount += rhs.submittedDrawCount;
+        result.recordedCookedOrderPackets += rhs.recordedCookedOrderPackets;
+        result.virtualGeometryBatchCount += rhs.virtualGeometryBatchCount;
+        result.virtualGeometryCommandCount += rhs.virtualGeometryCommandCount;
         result.submittedInstanceCount += rhs.submittedInstanceCount;
         result.instancedBatchCount += rhs.instancedBatchCount;
         result.instancingFallbackBatchCount += rhs.instancingFallbackBatchCount;
@@ -999,6 +1018,8 @@ namespace
             report.directLane.executedPacketCount =
                 aggregate.executedPacketCount;
             report.directLane.executedDrawCount = aggregate.directDrawCount;
+            report.virtualGeometryBatchCount = aggregate.virtualGeometryBatchCount;
+            report.virtualGeometryCommandCount = aggregate.virtualGeometryCommandCount;
             if (!completed)
             {
                 view.renderFrameExecutionReport->status =
@@ -1013,6 +1034,206 @@ namespace
     }
 
 } // namespace
+
+// A graph recording owns the selection. It never changes the L0 registry
+// streams shared by depth, shadows, motion and the ray tracing scene.
+struct OpaquePass::VirtualGeometryDraw
+{
+    DirectDrawPacket selected;
+    VirtualGeometryRasterOutput output;
+    VirtualGeometryEvidence identity;
+    std::shared_ptr<VirtualGeometryCapture> capture;
+    IRHIDevice* device = nullptr;
+    RHIBuffer* indices = nullptr;
+    RHIBuffer* arguments = nullptr;
+    uint64 materialRevision = 0;
+    bool captureScheduled = true;
+    bool retainedL0 = false;
+    bool recorded = false;
+};
+
+void OpaquePass::SetVirtualGeometryProvider(IShaderProgramProvider* provider)
+{
+    if (m_virtualProvider != provider)
+        m_virtualRaster.reset();
+    m_virtualProvider = provider;
+}
+
+bool OpaquePass::AddGeometrySurfaceReadback(
+    RenderGraph& graph, const std::array<RGTextureHandle, 6>& views,
+    uint64 frame, uint64 request, uint32 width, uint32 height)
+{
+    if (!m_virtualDevice || m_pendingGeometrySurfaces)
+        return false;
+    auto readback = std::make_shared<VirtualGeometrySurfaceCapture>();
+    if (!readback->AddReadback(graph, *m_virtualDevice, views, frame, request, width, height))
+        return false;
+    m_pendingGeometrySurfaces = std::move(readback);
+    return true;
+}
+
+bool OpaquePass::CompleteVirtualGeometryCapture(RenderFrameCaptureResult& result)
+{
+    const auto job = std::move(m_pendingVirtualCapture);
+    const auto surfaces = std::move(m_pendingGeometrySurfaces);
+    std::optional<VirtualGeometrySurfaces> resolved;
+    if (surfaces)
+    {
+        if (!result.IsComplete() || result.kind != RenderFrameCaptureKind::Color ||
+            !surfaces->ResolveAfterIdle(result.frameSequence, result.requestId, resolved.emplace()) ||
+            result.width != resolved->width || result.height != resolved->height)
+            return false;
+    }
+    if (!job)
+    {
+        result.geometrySurfaces = std::move(resolved);
+        return true;
+    }
+    if (!result.IsComplete() || result.frameSequence != job->identity.frameSequence ||
+        result.requestId != job->identity.requestId)
+        return false;
+    if (job->retainedL0)
+    {
+        if (job->recorded)
+            return false;
+        result.geometrySurfaces = std::move(resolved);
+        return true;
+    }
+    VirtualGeometryEvidence evidence;
+    if (!job->recorded || !job->capture ||
+        !job->capture->ResolveAfterIdle(result.frameSequence, result.requestId, evidence))
+        return false;
+    if (!job->identity.descriptorContentKey || !job->identity.descriptorRevision)
+        return false;
+    evidence.descriptorContentKey = job->identity.descriptorContentKey;
+    evidence.descriptorRevision = job->identity.descriptorRevision;
+    result.geometrySurfaces = std::move(resolved);
+    result.virtualGeometry = std::move(evidence);
+    return true;
+}
+
+std::shared_ptr<OpaquePass::VirtualGeometryDraw> OpaquePass::PrepareVirtualGeometry(
+    RenderGraph& graph, const RenderPassExecutionData& execution)
+{
+    const auto& view = execution.view;
+    const auto* snapshot = execution.frameSnapshot.get();
+    if (!snapshot || !m_resourceRegistry || !m_virtualProvider || !m_virtualDevice ||
+        !view.renderFrameExecutionPlan || !view.meshPassPreparation || view.deferredDirectInstancing ||
+        view.renderFrameExecutionPlan->viewPolicy.selectedTier != GPUDrivenTier::Direct)
+        return {};
+    const auto* frozen = snapshot->GetFrozenDirectBatch(RenderPassKind::Opaque, view);
+    const auto fallback = frozen ? DirectDrawPacketBatchBuildResult{} :
+        BuildDirectDrawPacketBatch(*view.renderFrameExecutionPlan, RenderPassKind::Opaque,
+                                   view.meshPassPreparation->opaque, view.renderVisibility);
+    const auto& source = frozen ? *frozen : fallback;
+    if (!source.succeeded)
+        return {};
+
+    // One mesh and one visible, unmerged packet per view. Repeated instances
+    // retain their original packet and attributes. A vertex or material
+    // fallback, skinning or a stale mesh revision must stay on L0.
+    const auto& scene = snapshot->scene;
+    for (const auto& draw : source.batch.packets)
+    {
+        const auto& packet = draw.packet;
+        const auto handle = packet.geometryKey.mesh;
+        if (!handle.IsValid() || packet.submeshIndex || packet.geometryKey.submeshIndex ||
+            !packet.pipelineKey.materialPolicyValid || !packet.materialKey.material.IsValid() ||
+            !draw.geometryAssetId.IsValid() || !draw.materialAssetId.IsValid() ||
+            packet.materialKey.materialMode != MaterialRenderMode::Opaque ||
+            packet.pipelineKey.materialVariant != MaterialPipelineVariant::Opaque ||
+            packet.geometryKey.indexType != MeshUploadIndexType::UInt32 ||
+            packet.pipelineKey.topology != MeshUploadPrimitiveTopology::Triangles ||
+            !IsPacketSelectedForSurfaceRoute(packet, OpaqueRasterSurfaceRoute::DeferredOpaque) ||
+            IsSkinnedPacket(packet) || IsMaskedPacket(packet) ||
+            HasDrawFlag(packet.flags, RenderDrawFlags::MissingMaterial) ||
+            HasDrawFlag(packet.flags, RenderDrawFlags::Transparent) ||
+            draw.layout.primitiveDataBinding != PrimitiveDataBinding::PerDrawConstants ||
+            packet.arguments.instanceCount != 1 || packet.arguments.firstInstance ||
+            packet.arguments.firstIndex || packet.arguments.vertexOffset)
+            continue;
+
+        const auto* mesh = m_resourceRegistry->ResolveMesh(handle);
+        if (!mesh || !mesh->virtualGeometry || mesh->HasVegetationWindWeights(0) ||
+            mesh->submeshes.size() != 1 || mesh->createInfo.indexCount != packet.arguments.indexCount ||
+            !packet.arguments.indexCount || packet.arguments.indexCount % 3u)
+            continue;
+        const auto* object = ResolveUniqueObject(scene, packet.objectId, packet.primitiveData);
+        if (!object || object->mesh != handle || !object->meshContentRevision ||
+            !VirtualGeometryRaster::SupportsWorld(object->worldMatrix) ||
+            object->meshContentRevision != m_resourceRegistry->GetContentRevision(handle) ||
+            object->HasSkinningData() || object->hasSkinningPaletteProvider)
+            continue;
+
+        const auto material = packet.materialKey.material;
+        const auto revision = m_resourceRegistry->GetContentRevision(material);
+        const auto* sourceMaterial = m_resourceRegistry->ResolveMaterial(material);
+        if (!revision || !sourceMaterial || !sourceMaterial->metadataValid ||
+            sourceMaterial->staticDescriptor.shadingModel != MaterialShadingModel::StandardLit ||
+            m_resourceRegistry->GetExactAssetId(material) != draw.materialAssetId ||
+            m_resourceRegistry->GetExactAssetId(handle) != draw.geometryAssetId)
+            continue;
+
+        if (!m_virtualRaster)
+            m_virtualRaster = std::make_shared<VirtualGeometryRaster>();
+        if (!m_virtualRaster->IsReady() && !m_virtualRaster->Initialize(*m_virtualDevice, *m_virtualProvider))
+            return {};
+        auto job = std::make_shared<VirtualGeometryDraw>();
+        job->device = m_virtualDevice;
+        job->materialRevision = revision;
+        job->selected = draw;
+        // Match the raster jitter choice. Its backend Y sign only exchanges
+        // the two symmetric frustum side planes, so retain the canonical rows.
+        const Mat4& viewProjection = IsValidRenderTemporalJitter(view.currentTemporalJitter)
+            ? view.jitteredViewProjectionMatrix : view.viewProjectionMatrix;
+        if (!m_virtualRaster->AddPasses(graph, *m_resourceRegistry, handle, object->meshContentRevision,
+                                        object->worldMatrix, viewProjection, job->output))
+            return {};
+
+        const auto& request = snapshot->captureRequest;
+        if (request.kind == RenderFrameCaptureKind::Color && request.requestId != 0)
+        {
+            const auto& vg = *mesh->virtualGeometry;
+            auto& id = job->identity;
+            id.frameSequence = execution.identity.frameSequence;
+            id.requestId = request.requestId;
+            id.objectId = packet.objectId;
+            id.meshAssetId = draw.geometryAssetId.value;
+            id.materialAssetId = draw.materialAssetId.value;
+            id.meshSlot = handle.slot;
+            id.meshGeneration = handle.generation;
+            id.materialSlot = material.slot;
+            id.materialGeneration = material.generation;
+            id.materialContentRevision = revision;
+            const Mat4 localToClip = viewProjection * object->worldMatrix;
+            for (uint32 row = 0; row < 4; ++row)
+                for (uint32 column = 0; column < 4; ++column)
+                {
+                    const uint32 element = row * 4 + column;
+                    id.localToClipBits[element] = std::bit_cast<uint32>(localToClip[column][row]);
+                    id.worldMatrixBits[element] = std::bit_cast<uint32>(object->worldMatrix[column][row]);
+                    id.viewProjectionBits[element] = std::bit_cast<uint32>(viewProjection[column][row]);
+                }
+            id.meshContentRevision = object->meshContentRevision;
+            id.meshSourceRevision = m_resourceRegistry->GetCommittedSourceRevision(handle);
+            id.streamGeneration = vg.streamGeneration;
+            id.meshIndex = vg.meshIndex;
+            id.materialId = vg.materialId;
+            id.firstPage = vg.firstPage;
+            id.pageCount = vg.pageCount;
+            id.leafCount = job->output.leafCount;
+            id.sourceTriangles = job->output.triangleCount;
+            id.vertexCount = static_cast<uint32>(mesh->createInfo.vertexCount);
+            id.submittedCommands = job->output.blockCount;
+            id.modelDigest = vg.modelDigest;
+            id.meshDigest = vg.meshDigest;
+            id.directoryDigest = vg.directoryDigest;
+            job->capture = std::make_shared<VirtualGeometryCapture>();
+        }
+        return job;
+    }
+    return {};
+}
 
 struct OpaquePass::PlannedOpaqueDraw
 {
@@ -1209,7 +1430,8 @@ OpaqueRasterPipelinePreflightResult OpaquePass::PreflightRasterPipelines(
                lhs.colorTargetFormat == rhs.colorTargetFormat &&
                lhs.reverseWinding == rhs.reverseWinding &&
                lhs.skinned == rhs.skinned &&
-               lhs.usesMaterialParameterTable == rhs.usesMaterialParameterTable;
+               lhs.usesMaterialParameterTable == rhs.usesMaterialParameterTable &&
+               lhs.materialTransport == rhs.materialTransport;
     };
     const auto preflightRequest = [this, &result, &requestsMatch](
                                       const OpaqueRasterPipelineRequest& request,
@@ -1382,7 +1604,7 @@ OpaqueRasterPipelinePreflightResult OpaquePass::PreflightRasterPipelines(
                                       packet.pipelineKey.reverseWinding,
                                       route == OpaqueRasterSubmissionRoute::Direct &&
                                           IsSkinnedPacket(packet),
-                                      false),
+                                      false, packet.pipelineKey.materialTransport),
                                   requests))
             {
                 return false;
@@ -1532,7 +1754,8 @@ OpaqueRasterPipelinePreflightResult OpaquePass::PreflightRasterPipelines(
                                           pipeline.cullMode,
                                           pipeline.reverseWinding,
                                           false,
-                                          group.batchKey.usesMaterialParameterTable),
+                                          group.batchKey.usesMaterialParameterTable,
+                                          pipeline.materialTransport),
                                       requests))
                 {
                     return result;
@@ -1663,12 +1886,18 @@ bool OpaquePass::CreateMaterialClassificationTableSnapshot(
 
 void OpaquePass::OnAdd(IRHIDevice* device)
 {
-    (void)device;
+    m_virtualDevice = device;
     RVX_CORE_DEBUG("OpaquePass added");
 }
 
 void OpaquePass::OnRemove()
 {
+    m_virtualRaster.reset();
+    m_virtualDraw.reset();
+    m_pendingVirtualCapture.reset();
+    m_virtualDevice = nullptr;
+    m_pendingGeometrySurfaces.reset();
+    m_virtualProvider = nullptr;
     RVX_CORE_DEBUG("OpaquePass removed");
     m_rigidCommands.reset();
     m_reusedRigidPages.Reset();
@@ -1838,6 +2067,8 @@ void OpaquePass::AddToGraphInternal(
         uint32 directReadbackSourceFrameSlot = RVX_INVALID_INDEX;
         std::unique_ptr<OpaquePass> recorder;
         bool contextValid = false;
+        RGBufferHandle selectedIndices{};
+        RGBufferHandle selectedArguments{};
     };
 
     const auto hasCurrentGraphAttachments = [
@@ -2060,6 +2291,27 @@ void OpaquePass::AddToGraphInternal(
     const std::shared_ptr<RenderPassRecordResults> results =
         resultOwnershipValid ? execution.results : nullptr;
 
+    std::shared_ptr<VirtualGeometryDraw> virtualDraw;
+    if (surfaceRoute != OpaqueRasterSurfaceRoute::ForwardSpecialOpaque)
+    {
+        m_pendingVirtualCapture.reset();
+        m_pendingGeometrySurfaces.reset();
+    }
+    if (contextValid && resultOwnershipValid && !gpuPlanned && renderScene &&
+        execution.frameSnapshot->enableVirtualGeometry &&
+        (!directReadbackQualification || !directReadbackQualification->IsArmed()) &&
+        outputFamily == OpaqueRasterOutputFamily::DeferredGBuffer &&
+        surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque)
+    {
+        virtualDraw = PrepareVirtualGeometry(graph, execution);
+        if (virtualDraw)
+        {
+            // A different command stream cannot use the pure Direct transcript.
+            rigidCommands.reset();
+            m_rigidCommands.reset();
+        }
+    }
+
     graph.AddPass<GraphPassData>(
         outputFamily == OpaqueRasterOutputFamily::DeferredGBuffer
             ? "GBufferPass"
@@ -2087,6 +2339,7 @@ void OpaquePass::AddToGraphInternal(
          gpuPlanned,
          directInstanceStreamCache,
          rigidCommands,
+         virtualDraw,
          directReadbackQualification,
          directReadbackSourceFrameSlot,
          outputFamily,
@@ -2120,6 +2373,14 @@ void OpaquePass::AddToGraphInternal(
             data.recorder = std::make_unique<OpaquePass>();
             data.recorder->m_recordingSnapshot = data.execution.frameSnapshot;
             data.recorder->m_rigidCommands = rigidCommands;
+            data.recorder->m_virtualDraw = virtualDraw;
+            if (virtualDraw)
+            {
+                data.selectedIndices = builder.Read(
+                    virtualDraw->output.indices, RHIResourceState::IndexBuffer);
+                data.selectedArguments = builder.Read(
+                    virtualDraw->output.arguments, RHIResourceState::IndirectArgument);
+            }
             data.recorder->SetResources(
                 pipelineCache,
                 materialSystem,
@@ -2192,6 +2453,17 @@ void OpaquePass::AddToGraphInternal(
                     "Opaque raster execution has no recording results owner");
                 return;
             }
+            if (const auto& selected = data.recorder->m_virtualDraw)
+            {
+                selected->indices = context.GetBuffer(data.selectedIndices);
+                selected->arguments = context.GetBuffer(data.selectedArguments);
+                if (!selected->captureScheduled || !selected->output.ReadyForDraw() ||
+                    !selected->indices || !selected->arguments)
+                {
+                    context.MarkExecutionFailed("Virtual geometry did not produce a complete draw");
+                    return;
+                }
+            }
             data.recorder->Execute(
                 context, data.execution.view, results.get());
             OpaquePassDrawStats drawStats = data.recorder->GetDrawStats();
@@ -2222,6 +2494,12 @@ void OpaquePass::AddToGraphInternal(
                     data.execution.view, *results);
             }
         });
+    if (virtualDraw && virtualDraw->capture)
+    {
+        m_pendingVirtualCapture = virtualDraw;
+        virtualDraw->captureScheduled = virtualDraw->capture->AddReadback(
+            graph, *virtualDraw->device, virtualDraw->output, virtualDraw->identity);
+    }
 }
 
 void OpaquePass::Setup(RenderGraphBuilder& builder, const ViewData& view)
@@ -3168,7 +3446,8 @@ bool OpaquePass::PrepareDirectInstanceStream(RenderGraphBuilder& builder,
             if (!selector.Prepare(MakeOpaquePipelineRequest(
                     m_outputFamily, m_surfaceRoute, OpaqueRasterSubmissionRoute::Instanced,
                     pipeline.materialVariant, RHIFormat::RGBA8_UNORM_SRGB, pipeline.cullMode,
-                    pipeline.reverseWinding, false, batch.key.usesMaterialParameterTable)).IsReady())
+                    pipeline.reverseWinding, false, batch.key.usesMaterialParameterTable,
+                    pipeline.materialTransport)).IsReady())
                 return false;
         }
         if (!batch.key.usesMaterialParameterTable)
@@ -4204,7 +4483,7 @@ bool OpaquePass::BuildPlannedDirectBatch(
                 packet.pipelineKey.cullMode,
                 packet.pipelineKey.reverseWinding,
                 planned.skinned,
-                false));
+                false, packet.pipelineKey.materialTransport));
         if (!planned.rasterSubmission.IsReady())
         {
             RVX_RENDER_ERROR(
@@ -4577,7 +4856,8 @@ void OpaquePass::ApplyDirectInstancePlan(
                 leader.packet.packet.pipelineKey.cullMode,
                 leader.packet.packet.pipelineKey.reverseWinding,
                 false,
-                batch.key.usesMaterialParameterTable));
+                batch.key.usesMaterialParameterTable,
+                leader.packet.packet.pipelineKey.materialTransport));
         if (!rasterSubmission.IsReady() || leader.skinned)
             return fallback("instance pipeline or skinned leader");
         if (!rasterSubmission.RetainForSubmission(context))
@@ -4714,22 +4994,70 @@ bool OpaquePass::TryDrawPlannedDirect(
         {
             bindVertexBuffer(6, planned.instanceIndexBuffer.Get());
         }
-        if (boundIndexBuffer != planned.buffers.indexBuffer)
+        bool clustered = m_virtualDraw &&
+            planned.packet.sourcePacketIndex == m_virtualDraw->selected.sourcePacketIndex;
+        if (clustered)
         {
-            ctx.SetIndexBuffer(planned.buffers.indexBuffer, RHIFormat::R32_UINT);
-            boundIndexBuffer = planned.buffers.indexBuffer;
+            if (m_virtualDraw->recorded || m_virtualDraw->retainedL0 || planned.instanced ||
+                planned.skinned || planned.representedPacketCount != 1u ||
+                planned.packet != m_virtualDraw->selected)
+                return false;
+            // A valid fallback can still be rendered on L0. It cannot
+            // establish a page draw using the source material's identity.
+            const auto material = planned.packet.packet.materialKey.material;
+            if (binding.status != MaterialBindingStatus::Ready || binding.usedFallback ||
+                binding.shadingModel != MaterialShadingModel::StandardLit ||
+                binding.material != material || binding.fallbackTextureFlags ||
+                binding.contentRevision != m_virtualDraw->materialRevision ||
+                !binding.descriptorContentKey || !binding.descriptorRevision ||
+                m_resourceRegistry->GetContentRevision(material) != binding.contentRevision ||
+                m_resourceRegistry->GetExactAssetId(material) != planned.packet.materialAssetId)
+            {
+                clustered = false;
+                m_virtualDraw->retainedL0 = true;
+            }
+        }
+        RHIBuffer* const indexBuffer = clustered ? m_virtualDraw->indices : planned.buffers.indexBuffer;
+        if (boundIndexBuffer != indexBuffer)
+        {
+            ctx.SetIndexBuffer(indexBuffer, RHIFormat::R32_UINT);
+            boundIndexBuffer = indexBuffer;
         }
 
         const RenderDrawArguments& args = planned.packet.packet.arguments;
         RenderSubmissionRequest request;
-        request.kind = RenderSubmissionKind::DirectIndexed;
-        request.directIndexed = {
-            args.indexCount,
-            args.instanceCount,
-            args.firstIndex,
-            args.vertexOffset,
-            args.firstInstance};
-        const RenderSubmissionResult submission = strategy.Submit(ctx, request);
+        RenderSubmissionResult submission;
+        if (clustered)
+        {
+            static const IndexedIndirectRenderSubmissionStrategy indirect;
+            request.kind = RenderSubmissionKind::IndexedIndirect;
+            request.capabilities = &m_virtualDraw->device->GetCapabilities();
+            request.indexedIndirect.mode = RHIIndirectExecutionMode::FixedCount;
+            request.indexedIndirect.argumentBuffer = m_virtualDraw->arguments;
+            request.indexedIndirect.commandStride = sizeof(IndirectDrawIndexedCommand);
+            request.indexedIndirect.maxDrawCount = m_virtualDraw->output.blockCount;
+            submission = indirect.Submit(ctx, request);
+            if (!submission.recorded || !submission.executedDrawCountAvailable ||
+                submission.executedDrawCount != m_virtualDraw->output.blockCount)
+                return false;
+            m_virtualDraw->recorded = true;
+            m_virtualDraw->identity.descriptorContentKey = binding.descriptorContentKey;
+            m_virtualDraw->identity.descriptorRevision = binding.descriptorRevision;
+            if (m_virtualDraw->capture && !m_virtualDraw->capture->MarkDrawRecorded(
+                    indexBuffer, m_virtualDraw->arguments, submission.executedDrawCount))
+                return false;
+        }
+        else
+        {
+            request.kind = RenderSubmissionKind::DirectIndexed;
+            request.directIndexed = {
+                args.indexCount,
+                args.instanceCount,
+                args.firstIndex,
+                args.vertexOffset,
+                args.firstInstance};
+            submission = strategy.Submit(ctx, request);
+        }
         if (submission.validationCode != RenderSubmissionValidationCode::Success)
         {
             return false;
@@ -4751,19 +5079,41 @@ bool OpaquePass::TryDrawPlannedDirect(
             if (!planned.instanced)
             {
                 const auto& recorded = planned.packet.packet;
-                uint64 hash = m_drawStats.directDrawCount == 0 ?
-                    14695981039346656037ull : m_drawStats.directObjectSequenceHash;
-                hash = (hash ^ recorded.objectId) * 1099511628211ull;
-                m_drawStats.directObjectSequenceHash =
-                    (hash ^ recorded.submeshIndex) * 1099511628211ull;
+                if (planned.packet.geometryRasterOrderKey && planned.packet.materialRasterOrderKey)
+                    ++m_drawStats.recordedCookedOrderPackets;
+                const auto appendObject = [&recorded](uint64 hash)
+                {
+                    hash = (hash ^ recorded.objectId) * 1099511628211ull;
+                    return (hash ^ recorded.submeshIndex) * 1099511628211ull;
+                };
+                constexpr uint64 offset = 14695981039346656037ull;
+                // Only successful recordings reach here. One paged source can
+                // emit many commands, some of which may contain no indices.
+                m_drawStats.recordedOpaqueSourceOrderHash = appendObject(
+                    m_drawStats.submittedDrawCount == 0 ? offset : m_drawStats.recordedOpaqueSourceOrderHash);
+                if (!clustered)
+                {
+                    m_drawStats.directObjectSequenceHash = m_drawStats.virtualGeometryBatchCount == 0
+                        ? m_drawStats.recordedOpaqueSourceOrderHash
+                        : appendObject(m_drawStats.directDrawCount == 0 ? offset : m_drawStats.directObjectSequenceHash);
+                }
             }
-            ++m_drawStats.directDrawCount;
+            if (clustered)
+            {
+                ++m_drawStats.virtualGeometryBatchCount;
+                m_drawStats.virtualGeometryCommandCount += submission.executedDrawCount;
+            }
+            else
+                ++m_drawStats.directDrawCount;
             ++m_drawStats.submittedDrawCount;
-            RecordSuccessfulToonDraw(
-                m_resourceRegistry,
-                binding,
-                1u,
-                m_drawStats);
+            if (!clustered)
+            {
+                RecordSuccessfulToonDraw(
+                    m_resourceRegistry,
+                    binding,
+                    1u,
+                    m_drawStats);
+            }
             m_drawStats.submittedInstanceCount += args.instanceCount;
             m_drawStats.executedPacketCount += planned.representedPacketCount;
             if (planned.instanced)
@@ -4795,6 +5145,8 @@ bool OpaquePass::TryDrawPlannedDirect(
                 results->RecordSuccessfulMaterialBinding(evidence));
         }
     }
+    if (m_virtualDraw && !m_virtualDraw->recorded && !m_virtualDraw->retainedL0)
+        return false;
     m_drawStats.directPacketPathUsed = true;
     return true;
 }
@@ -5390,10 +5742,13 @@ void OpaquePass::Execute(
             m_ambientOcclusionInput.fieldContentHash;
     }
     m_lightingBindingSnapshot = std::make_shared<LightingBindingSnapshot>();
+    RenderLightingSurfaceExecutionEvidence evidence;
     if (!m_pipelineCache->CreateLightingBindingSnapshot(
             drawView, lightingRequest, *m_lightingBindingSnapshot, &context) ||
         !m_lightingBindingSnapshot->MatchesLightingPlan(
             m_lightingPlan->GetIdentityHash()) ||
+        !evidence.CaptureLocalShadowBinding(
+            lightingRequest.localShadow, *m_lightingBindingSnapshot) ||
         !RetainLightingBindingSnapshot(context, *m_lightingBindingSnapshot))
     {
         RVX_RENDER_WARN("OpaquePass: could not create record-owned lighting bindings");
@@ -5609,7 +5964,8 @@ void OpaquePass::Execute(
                             group.batchKey.pipeline.cullMode,
                             group.batchKey.pipeline.reverseWinding,
                             false,
-                            group.batchKey.usesMaterialParameterTable));
+                            group.batchKey.usesMaterialParameterTable,
+                            group.batchKey.pipeline.materialTransport));
                     MaterialBindingOptions options;
                     options.allowNormalMap = buffers.HasNormalMapTangentBasis();
                     options.materialParameterTable =
@@ -5826,7 +6182,7 @@ void OpaquePass::Execute(
             // planned-draw sequence submitted above: regular DrawIndexed
             // entries stay in place and instanced draws expand through their
             // history-preserving slot-6 resident index stream.
-            if (directRecorded)
+            if (directRecorded && (!m_virtualDraw || m_virtualDraw->retainedL0))
             {
                 const ScopedRenderSetupMeasurement measure(
                     deferred ? "GBuffer.Direct.Transcript" : "Opaque.Direct.Transcript");
@@ -5903,7 +6259,6 @@ void OpaquePass::Execute(
 
         if (passRecorded && consumesSurfaceLighting && results != nullptr)
         {
-            RenderLightingSurfaceExecutionEvidence evidence;
             evidence.route = m_surfaceRoute == OpaqueRasterSurfaceRoute::ForwardSpecialOpaque
                 ? RenderLightingSurfaceRoute::ForwardSpecialOpaque
                 : RenderLightingSurfaceRoute::ForwardOpaque;
@@ -5914,18 +6269,6 @@ void OpaquePass::Execute(
                     m_lightingPlan->GetIdentityHash();
                 evidence.frozenBufferMask = 0x3fu;
                 evidence.directionalShadowBound = shadowResources.enabled;
-                evidence.localShadowBound = localShadowResources.enabled;
-                if (localShadowResources.enabled)
-                {
-                    evidence.localShadowPlanIdentity =
-                        m_localShadowInputs.localShadowPlanIdentity;
-                    evidence.localShadowAtlasPlanIdentity =
-                        m_localShadowInputs.atlasPlanIdentity;
-                    evidence.localShadowAtlasGeneration =
-                        m_localShadowInputs.atlasGeneration;
-                    evidence.localShadowPageCount =
-                        m_localShadowInputs.pageCount;
-                }
                 evidence.textureIBLBound =
                     m_lightingResources->textureIBLEnabled;
                 evidence.exactIBLViews = exactIBLViews;
@@ -6008,6 +6351,8 @@ void OpaquePass::Execute(
                         m_drawStats.executedPacketCount;
                     report.directLane.executedDrawCount =
                         m_drawStats.directDrawCount;
+                    report.virtualGeometryBatchCount = m_drawStats.virtualGeometryBatchCount;
+                    report.virtualGeometryCommandCount = m_drawStats.virtualGeometryCommandCount;
                     report.directLane.submissionCpuNanoseconds =
                         directLaneSubmissionCpuNanoseconds;
                     report.directLane.submissionCpuTimingAvailable =

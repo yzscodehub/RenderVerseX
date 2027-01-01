@@ -305,6 +305,7 @@ rvx_add_gtest(
         ${CMAKE_SOURCE_DIR}/Source/Runtime/ResourceRuntime/Include
         ${CMAKE_SOURCE_DIR}/Source/Developer/ShaderCompiler/Include
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Terrain/Private
+        ${CMAKE_SOURCE_DIR}/Source/Developer/AssetPipeline/Private
         ${CMAKE_SOURCE_DIR}/Source/Developer/AssetPipeline/Include
         ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI/Include
     TIMEOUT 120
@@ -342,6 +343,10 @@ rvx_add_gtest(
     LANE integration
     SOURCES
         RenderPassValidation/main.cpp
+        RenderPassValidation/SceneGILightTests.cpp
+        RenderPassValidation/SceneGICompletionTests.cpp
+        RenderPassValidation/SceneGIHistoryTests.cpp
+        RenderPassValidation/SceneGITablesTests.cpp
         Common/RenderRuntimeTestHarness.cpp
     LIBS
         RVX::Core

@@ -742,6 +742,24 @@ namespace
         EXPECT_FALSE(pass.GetCompleteDrawCount());
     }
 
+    TEST(RenderPolicyValidation, FixedVirtualBlocksNeverCountAsVisibleOrPureDirect)
+    {
+        RenderPassExecutionReport report;
+        report.status = RenderExecutionStatus::Completed;
+        report.directLane.status = RenderExecutionStatus::Completed;
+        report.directLane.executedCountsAvailable = true;
+        report.directLane.executedPacketCount = 3;
+        report.directLane.executedDrawCount = 2;
+        EXPECT_EQ(report.GetCompleteDrawCount(), 2u);
+        report.virtualGeometryBatchCount = 1;
+        EXPECT_FALSE(report.GetCompleteDrawCount().has_value());
+        report.virtualGeometryCommandCount = 600;
+        EXPECT_FALSE(report.GetCompleteDrawCount().has_value());
+        EXPECT_EQ(report.directLane.executedDrawCount, 2u);
+        report.virtualGeometryBatchCount = 0;
+        EXPECT_FALSE(report.GetCompleteDrawCount().has_value());
+    }
+
     TEST(RenderPolicyValidation, HybridPassReportPreservesIndependentLanes)
     {
         RenderPassExecutionReport report;
@@ -1765,6 +1783,76 @@ namespace
         EXPECT_FALSE(malformed.succeeded);
         EXPECT_TRUE(malformed.plan.passes.empty());
         EXPECT_TRUE(malformed.plan.packetReferences.empty());
+    }
+
+    TEST(RenderPolicyValidation,
+         FramePlanCompilerRejectsStaleRasterOrderInEitherCandidateCopy)
+    {
+        for (const bool cooked : {false, true})
+        {
+            SCOPED_TRACE(cooked);
+            SceneMeshPassPreparation preparation;
+            for (uint32 i = 0; i < 2; ++i)
+            {
+                auto source = MakePreparedPacket(
+                    RenderPassKind::Depth, MeshPassDisposition::GPUCandidate,
+                    MeshPassEligibilityReason::None, i, 11u + i);
+                source.packet.geometryKey.mesh = {41u + i, 3u};
+                source.groupKey.geometry = source.packet.geometryKey;
+                source.geometryAssetId = AssetId{101u + i};
+                source.materialAssetId = AssetId{201u + i};
+                source.geometryRasterOrderKey = cooked ? 302u - i : 0u;
+                source.materialRasterOrderKey = cooked ? 402u - i : 0u;
+                preparation.depth.Record(source);
+            }
+            preparation.depth.FinalizeGroups();
+            preparation.opaque.FinalizeGroups();
+            preparation.shadow.FinalizeGroups();
+            preparation.transparent.FinalizeGroups();
+            const auto& depth = preparation.depth;
+            ASSERT_TRUE(ValidateMeshPassPacketStream(depth));
+            ASSERT_EQ(2u, depth.sortedGPUCandidatePacketIndices.size());
+            ASSERT_EQ(2u, depth.sortedGPUCandidates.size());
+            const uint32 index = depth.sortedGPUCandidatePacketIndices.front();
+            ASSERT_EQ(cooked ? 1u : 0u, index);
+
+            for (const auto mode : {RenderGPUDrivenMode::ForceDisabled,
+                                    RenderGPUDrivenMode::ForceEnabled})
+            {
+                SCOPED_TRACE(static_cast<uint32>(mode));
+                const auto resolution = ResolvePreparation(
+                    preparation, 303, 0, RenderPolicyReadiness::Ready, true, mode);
+                ASSERT_TRUE(CompileRenderFrameExecutionPlan(resolution, preparation).succeeded);
+                const auto check = [&](const char* field, auto mutate)
+                {
+                    SCOPED_TRACE(field);
+                    for (const bool changeSorted : {false, true})
+                    {
+                        SCOPED_TRACE(changeSorted);
+                        auto changed = preparation;
+                        auto& stream = changed.depth;
+                        auto& row = changeSorted ? stream.sortedGPUCandidates.front() : stream.packets[index];
+                        const auto signature = BuildRenderPreparedDrawPacketSignature(row);
+                        mutate(row);
+                        EXPECT_EQ(signature, BuildRenderPreparedDrawPacketSignature(row));
+                        EXPECT_FALSE(ValidateMeshPassPacketStream(stream));
+                        const auto rejected = CompileRenderFrameExecutionPlan(resolution, changed);
+                        EXPECT_FALSE(rejected.succeeded);
+                        EXPECT_EQ(RenderPolicyReason::InconsistentFacts, rejected.reason);
+                        EXPECT_TRUE(rejected.plan.passes.empty());
+                        EXPECT_TRUE(rejected.plan.packetReferences.empty());
+
+                        stream.FinalizeGroups();
+                        EXPECT_TRUE(ValidateMeshPassPacketStream(stream));
+                        EXPECT_TRUE(CompileRenderFrameExecutionPlan(resolution, changed).succeeded);
+                    }
+                };
+                check("geometry asset", [](auto& row) { row.geometryAssetId = AssetId{999}; });
+                check("material asset", [](auto& row) { row.materialAssetId = AssetId{999}; });
+                check("geometry order", [](auto& row) { row.geometryRasterOrderKey = 999; });
+                check("material order", [](auto& row) { row.materialRasterOrderKey = 999; });
+            }
+        }
     }
 
     TEST(RenderPolicyValidation,

@@ -9,9 +9,11 @@
 #include "Render/Features/RenderFeatureTypes.h"
 #include "Render/RenderTransportTypes.h"
 #include "RenderContracts/RenderIdentity.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include "RHI/RHIPresentation.h"
 
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -163,6 +165,9 @@ namespace RVX
         // Current publication stands. Send a fresh full scene next time when
         // the owner's unpresented mutation journal has lost a required prefix.
         bool sceneCheckpointRequested = false;
+        // Transport owns this sequence, but the view was known incompatible
+        // before mailbox admission. A paired reliable update may still stand.
+        bool viewDiscardedForSurface = false;
     };
 
     enum class RenderResizeCode : uint8
@@ -307,6 +312,8 @@ namespace RVX
         /** Optional CPU work budget for a dedicated worker on hybrid Windows systems.
          * Zero leaves placement to the host. Diagnostic modes override this setting. */
         uint64 performanceCoreBudgetNanoseconds = 0;
+        /** Optional shared occupancy limits. No live service or RHI references cross this boundary. */
+        std::optional<RenderWorkBudgetLimits> workBudget{};
 
         [[nodiscard]] bool RequestsPerformanceCores() const noexcept
         {

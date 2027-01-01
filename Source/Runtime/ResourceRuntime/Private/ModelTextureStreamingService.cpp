@@ -9,11 +9,37 @@
 
 namespace RVX::Resource
 {
+namespace
+{
+    RenderWorkBytes DecodeCost(const ModelTextureStreamingSource& source)
+    {
+        // Count the captured source delivered to this decoder, not filesystem
+        // traffic or an estimate of driver memory. Unknown external IO is zero.
+        return {.io = static_cast<uint64>(source.reference.GetCapturedPayload().size()),
+                .decoded = source.estimatedDecodedBytes};
+    }
+
+    constexpr const char* RVX_STALE_DECODE = "Model texture work budget epoch expired";
+    constexpr const char* RVX_OVERSIZED_DECODE = "Model texture exceeds shared IO or decoded-byte budget";
+
+    uint64 NextTexturePublicationId() noexcept
+    {
+        // Old callbacks can outlive a manager shutdown and a subsequent Open.
+        static std::atomic<uint64> s_nextRequest{1};
+        auto value = s_nextRequest.load(std::memory_order_relaxed);
+        while (value && !s_nextRequest.compare_exchange_weak(value, value + 1, std::memory_order_relaxed))
+        {
+        }
+        return value; // Never recycle a request ID after exhaustion.
+    }
+}
+
 ModelTextureStreamingService::ModelTextureStreamingService(
     uint64 decodedByteBudget,
     uint32 maxConcurrentDecodes,
-    std::unique_ptr<ITextureSourceDecoder> sourceDecoder)
-    : m_sourceDecoder(std::move(sourceDecoder))
+    std::unique_ptr<ITextureSourceDecoder> sourceDecoder,
+    std::shared_ptr<RenderWorkBudget> budget)
+    : m_sourceDecoder(std::move(sourceDecoder)), m_budget(std::move(budget))
 {
     m_stats.decodedByteBudget = decodedByteBudget;
     const size_t workerCount = JobSystem::Get().GetWorkerCount();
@@ -27,6 +53,16 @@ ModelTextureStreamingService::ModelTextureStreamingService(
 ModelTextureStreamingService::~ModelTextureStreamingService()
 {
     Stop();
+}
+
+bool ModelTextureStreamingService::SetRenderWorkBudget(std::shared_ptr<RenderWorkBudget> budget)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_stopping || (m_started && budget != m_budget))
+        return false;
+    if (budget != m_budget)
+        m_budget = std::move(budget);
+    return true;
 }
 
 bool ModelTextureStreamingService::Start(
@@ -44,6 +80,7 @@ bool ModelTextureStreamingService::Start(
                snapshot.stage == ModelTextureStreamingStage::FullyResident ||
                snapshot.stage == ModelTextureStreamingStage::None;
 
+    const auto shared = m_budget ? m_budget->GetSnapshot() : RenderWorkBudgetSnapshot{};
     for (const ModelTextureStreamingSource& source : sources)
     {
         if (!source.texture || source.estimatedDecodedBytes == 0 ||
@@ -53,6 +90,14 @@ bool ModelTextureStreamingService::Start(
                 ? source.preflightError
                 : "Model texture exceeds the configured decoded-byte budget";
             model->MarkTextureStreamingFailed(reason);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ++m_stats.failedDecodes;
+            return false;
+        }
+        const auto cost = DecodeCost(source);
+        if (!shared.epoch || cost.io > shared.limits.io || cost.decoded > shared.limits.decoded)
+        {
+            model->MarkTextureStreamingFailed(shared.epoch ? RVX_OVERSIZED_DECODE : RVX_STALE_DECODE);
             std::lock_guard<std::mutex> lock(m_mutex);
             ++m_stats.failedDecodes;
             return false;
@@ -68,15 +113,34 @@ bool ModelTextureStreamingService::Start(
             model->CancelTextureStreaming();
             return false;
         }
+        m_started = true;
         m_liveModels[model.GetId()] = model;
         m_cancellationTokens[model.GetId()] = cancellationToken;
         for (ModelTextureStreamingSource& source : sources)
             m_pending.push_back(
-                {model, std::move(source), cancellationToken});
+                {model, std::move(source), cancellationToken, shared.epoch, {}});
         m_stats.queuedDecodes = static_cast<uint32>(m_pending.size());
     }
     Pump();
     return true;
+}
+
+bool ModelTextureStreamingService::ScheduledInput::Skip() noexcept
+{
+    auto expected = Phase::Queued;
+    if (!phase.compare_exchange_strong(expected, Phase::Skipped))
+        return false;
+    owner = nullptr;
+    task = {};
+    return true;
+}
+
+void ModelTextureStreamingService::ScheduledInput::Run(uint64 reservation)
+{
+    auto expected = Phase::Queued;
+    if (!phase.compare_exchange_strong(expected, Phase::Running))
+        return;
+    std::exchange(owner, nullptr)->Execute(std::move(task), reservation);
 }
 
 void ModelTextureStreamingService::Pump()
@@ -107,15 +171,41 @@ void ModelTextureStreamingService::Pump()
                 });
             m_stats.cancelledDecodes += beforePrune - m_pending.size();
 
-            auto selected = std::find_if(
-                m_pending.begin(),
-                m_pending.end(),
-                [this](const DecodeTask& value)
+            // A busy shared queue must not consume the request or block a
+            // smaller job which fits both the local and shared limits.
+            auto selected = m_pending.begin();
+            const char* failure = nullptr;
+            for (; selected != m_pending.end(); ++selected)
+            {
+                const auto cost = DecodeCost(selected->source);
+                if (m_budget && m_budget->GetSnapshot().epoch != selected->epoch)
                 {
-                    return value.source.estimatedDecodedBytes <=
-                           m_stats.decodedByteBudget -
-                               m_stats.reservedDecodedBytes;
-                });
+                    failure = RVX_STALE_DECODE;
+                    break;
+                }
+                if (cost.decoded > m_stats.decodedByteBudget - m_stats.reservedDecodedBytes)
+                    continue;
+                if (!m_budget)
+                    break;
+                const auto admission = m_budget->TryAcquire(
+                    RenderWorkClass::Texture, cost, selected->lease);
+                if (admission == RenderBudgetResult::Busy)
+                    continue;
+                if (admission == RenderBudgetResult::TooLarge)
+                    failure = RVX_OVERSIZED_DECODE;
+                else if (admission != RenderBudgetResult::Accepted ||
+                         m_budget->GetSnapshot().epoch != selected->epoch)
+                    failure = RVX_STALE_DECODE;
+                break;
+            }
+            if (failure)
+            {
+                selected->cancellationToken->store(true, std::memory_order_release);
+                selected->model->MarkTextureStreamingFailed(failure);
+                ++m_stats.failedDecodes;
+                m_pending.erase(selected);
+                continue;
+            }
             if (selected == m_pending.end())
             {
                 m_stats.queuedDecodes =
@@ -150,13 +240,24 @@ void ModelTextureStreamingService::Pump()
             task.source.texture;
         const std::shared_ptr<std::atomic_bool> failureToken =
             task.cancellationToken;
-        JobHandle job;
+        ScheduledDecode scheduled;
         try
         {
-            job = JobSystem::Get().Submit(
-                [this, task = std::move(task), reservation]() mutable
+            // Allocate before submission so Stop can always find a running job.
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_jobs.reserve(m_jobs.size() + 1);
+            }
+            scheduled.modelId = failureModel.GetId();
+            scheduled.cancellationToken = failureToken;
+            scheduled.reservedBytes = reservation;
+            scheduled.input = std::make_shared<ScheduledInput>();
+            scheduled.input->owner = this;
+            scheduled.input->task = std::move(task);
+            scheduled.job = JobSystem::Get().Submit(
+                [input = scheduled.input, reservation]()
                 {
-                    Execute(std::move(task), reservation);
+                    input->Run(reservation);
                 },
                 desc);
         }
@@ -188,7 +289,7 @@ void ModelTextureStreamingService::Pump()
             return;
         }
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_jobs.push_back(std::move(job));
+        m_jobs.push_back(std::move(scheduled));
     }
 }
 
@@ -200,7 +301,9 @@ void ModelTextureStreamingService::Execute(
     completion.model = task.model;
     completion.texture = task.source.texture;
     completion.reservedBytes = reservedBytes;
+    completion.epoch = m_budget ? task.epoch : 0;
     completion.cancellationToken = task.cancellationToken;
+    completion.lease = std::move(task.lease);
     try
     {
         if (!task.model || !task.cancellationToken ||
@@ -209,6 +312,10 @@ void ModelTextureStreamingService::Execute(
                 ModelTextureStreamingStage::Decoding)
         {
             completion.cancelled = true;
+        }
+        else if (m_budget && !completion.lease.IsValid())
+        {
+            completion.error = RVX_STALE_DECODE;
         }
         else
         {
@@ -243,11 +350,23 @@ void ModelTextureStreamingService::Execute(
                 completion.data = {};
                 completion.cancelled = true;
             }
+            else if (!completion.data.IsValid())
+            {
+                completion.error = "Model texture decode produced invalid data";
+            }
             else if (completion.data.bytes->size() > reservedBytes)
             {
                 completion.data = {};
                 completion.error =
                     "Decoded texture exceeded its header-derived budget reservation";
+            }
+            else if (m_budget)
+            {
+                const auto decoded = static_cast<uint64>(completion.data.bytes->size());
+                if (completion.lease.TryResize({.decoded = decoded}) != RenderBudgetResult::Accepted)
+                    completion.error = RVX_STALE_DECODE;
+                else
+                    completion.reservedBytes = decoded;
             }
         }
     }
@@ -265,45 +384,56 @@ void ModelTextureStreamingService::Execute(
             "Model texture decode raised an unknown exception";
     }
 
+    if (completion.cancelled || !completion.error.empty())
+    {
+        completion.data = {};
+        completion.lease.Reset();
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_stats.reservedDecodedBytes -= reservedBytes - completion.reservedBytes;
     m_completions.push_back(std::move(completion));
+}
+
+void ModelTextureStreamingService::FinishActive(ResourceId modelId)
+{
+    if (m_stats.activeDecodes != 0)
+        --m_stats.activeDecodes;
+    const auto active = m_activeDecodesByModel.find(modelId);
+    if (active != m_activeDecodesByModel.end() && --active->second == 0)
+        m_activeDecodesByModel.erase(active);
 }
 
 void ModelTextureStreamingService::DrainCompletions(
     const std::function<bool(TextureResource*)>& publishReplacement)
 {
     std::vector<DecodeCompletion> completions;
+    std::vector<ModelTexturePublication> stale;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         completions.swap(m_completions);
+        if (m_budget)
+        {
+            for (const auto& [id, publication] : m_pendingPublications)
+            {
+                if (!publication.lease.IsValid())
+                    stale.push_back(publication.ticket);
+            }
+        }
     }
+    for (const auto& ticket : stale)
+        CompletePublication(ticket, false, RVX_STALE_DECODE);
 
     for (DecodeCompletion& completion : completions)
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_stats.activeDecodes != 0)
-                --m_stats.activeDecodes;
-            if (completion.model)
-            {
-                const auto active =
-                    m_activeDecodesByModel.find(completion.model.GetId());
-                if (active != m_activeDecodesByModel.end())
-                {
-                    if (active->second > 1)
-                    {
-                        --active->second;
-                    }
-                    else
-                    {
-                        m_activeDecodesByModel.erase(active);
-                    }
-                }
-            }
+            FinishActive(completion.model.GetId());
         }
 
         const auto releaseReservation = [this, &completion]()
         {
+            completion.data = {};
+            completion.lease.Reset();
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stats.reservedDecodedBytes -=
                 std::min(m_stats.reservedDecodedBytes,
@@ -321,9 +451,12 @@ void ModelTextureStreamingService::DrainCompletions(
             ++m_stats.cancelledDecodes;
             continue;
         }
+        if (completion.error.empty() && m_budget && !completion.lease.IsValid())
+            completion.error = RVX_STALE_DECODE;
         if (!completion.error.empty() || !completion.data.IsValid() ||
             !completion.texture)
         {
+            completion.cancellationToken->store(true, std::memory_order_release);
             completion.model->MarkTextureStreamingFailed(
                 completion.error.empty()
                     ? "Model texture decode produced invalid data"
@@ -334,36 +467,38 @@ void ModelTextureStreamingService::DrainCompletions(
             continue;
         }
 
-        completion.texture->SetDataStorage(
-            completion.data.bytes,
-            completion.data.metadata);
-        if (!publishReplacement ||
-            !publishReplacement(completion.texture.Get()))
+        // Install the ticket before announcing a replacement. A duplicate
+        // must not overwrite or release the earlier ticket's CPU storage.
+        const ModelTexturePublication ticket{completion.texture, completion.epoch, NextTexturePublicationId()};
+        bool publicationInserted = false;
+        if (ticket.requestId)
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto [entry, inserted] = m_pendingPublications.try_emplace(completion.texture.GetId());
+            if (inserted)
+            {
+                completion.texture->SetDataStorage(completion.data.bytes, completion.data.metadata);
+                entry->second = {completion.model, ticket, completion.reservedBytes,
+                                 std::move(completion.lease), completion.cancellationToken};
+                publicationInserted = true;
+            }
+        }
+        if (!publicationInserted)
+        {
+            completion.cancellationToken->store(true, std::memory_order_release);
             completion.model->MarkTextureStreamingFailed(
-                "Decoded texture could not be published for GPU replacement");
-            completion.texture->ReleaseCPUData();
+                ticket.requestId ? "A model texture already has a pending GPU publication"
+                                 : "Model texture publication IDs exhausted");
             releaseReservation();
             std::lock_guard<std::mutex> lock(m_mutex);
             ++m_stats.failedDecodes;
             continue;
         }
-
-        bool publicationInserted = false;
+        if ((m_budget && m_budget->GetSnapshot().epoch != ticket.epoch) ||
+            !publishReplacement || !publishReplacement(completion.texture.Get()))
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            publicationInserted = m_pendingPublications.emplace(
-                completion.texture.GetId(),
-                PendingPublication{completion.model,
-                                   completion.texture,
-                                   completion.reservedBytes}).second;
-        }
-        if (!publicationInserted)
-        {
-            completion.model->MarkTextureStreamingFailed(
-                "A model texture already has a pending GPU publication");
-            completion.texture->ReleaseCPUData();
-            releaseReservation();
+            completion.data = {};
+            CompletePublication(ticket, false, "Decoded texture could not be published for GPU replacement");
             std::lock_guard<std::mutex> lock(m_mutex);
             ++m_stats.failedDecodes;
             continue;
@@ -404,14 +539,23 @@ void ModelTextureStreamingService::DrainCompletions(
 std::vector<ResourceHandle<TextureResource>>
 ModelTextureStreamingService::GetPendingPublications() const
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
     std::vector<ResourceHandle<TextureResource>> result;
+    for (auto& ticket : GetPendingPublicationTickets())
+        result.push_back(std::move(ticket.texture));
+    return result;
+}
+
+std::vector<ModelTexturePublication>
+ModelTextureStreamingService::GetPendingPublicationTickets() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<ModelTexturePublication> result;
     result.reserve(m_pendingPublications.size());
     for (const auto& [id, publication] : m_pendingPublications)
     {
         (void)id;
-        if (publication.texture)
-            result.push_back(publication.texture);
+        if (publication.ticket.texture && (!m_budget || publication.lease.IsValid()))
+            result.push_back(publication.ticket);
     }
     return result;
 }
@@ -421,11 +565,30 @@ bool ModelTextureStreamingService::CompletePublication(
     bool succeeded,
     std::string error)
 {
+    ModelTexturePublication ticket;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto found = m_pendingPublications.find(textureId);
+        if (m_budget || found == m_pendingPublications.end())
+            return false;
+        ticket = found->second.ticket;
+    }
+    return CompletePublication(ticket, succeeded, std::move(error));
+}
+
+bool ModelTextureStreamingService::CompletePublication(
+    const ModelTexturePublication& ticket,
+    bool succeeded,
+    std::string error)
+{
+    if (!ticket.texture || !ticket.requestId)
+        return false;
+    const auto textureId = ticket.texture.GetId();
     PendingPublication publication;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const auto found = m_pendingPublications.find(textureId);
-        if (found == m_pendingPublications.end())
+        if (found == m_pendingPublications.end() || found->second.ticket != ticket)
             return false;
         publication = std::move(found->second);
         m_pendingPublications.erase(found);
@@ -434,11 +597,17 @@ bool ModelTextureStreamingService::CompletePublication(
                      publication.reservedBytes);
     }
 
-    if (publication.texture)
+    const bool stale = m_budget && !publication.lease.IsValid();
+    if (stale)
+    {
+        succeeded = false;
+        error = RVX_STALE_DECODE;
+    }
+    if (publication.ticket.texture)
     {
         if (succeeded)
-            publication.texture->MarkStreamingPlaceholder(false);
-        publication.texture->ReleaseCPUData();
+            publication.ticket.texture->MarkStreamingPlaceholder(false);
+        publication.ticket.texture->ReleaseCPUData();
     }
     if (publication.model)
     {
@@ -448,6 +617,7 @@ bool ModelTextureStreamingService::CompletePublication(
         }
         else
         {
+            publication.cancellationToken->store(true, std::memory_order_release);
             publication.model->MarkTextureStreamingFailed(
                 error.empty()
                     ? "A streamed texture GPU publication failed"
@@ -466,8 +636,9 @@ bool ModelTextureStreamingService::CompletePublication(
         }
     }
 
+    publication.lease.Reset();
     Pump();
-    return true;
+    return !stale;
 }
 
 ModelTextureStreamingCancellationResult
@@ -475,7 +646,7 @@ ModelTextureStreamingService::CancelModel(ResourceId modelId)
 {
     ModelTextureStreamingCancellationResult result;
     ResourceHandle<ModelResource> model;
-    std::vector<ResourceHandle<TextureResource>> textures;
+    std::vector<PendingPublication> cancelled;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const auto live = m_liveModels.find(modelId);
@@ -512,6 +683,16 @@ ModelTextureStreamingService::CancelModel(ResourceId modelId)
             result.modelFound = true;
         }
 
+        for (auto& scheduled : m_jobs)
+        {
+            if (scheduled.modelId == modelId && scheduled.RequestCancellation())
+            {
+                m_stats.reservedDecodedBytes -= scheduled.reservedBytes;
+                result.releasedReservedBytes += scheduled.reservedBytes;
+                ++m_stats.cancelledDecodes;
+            }
+        }
+
         for (auto it = m_pendingPublications.begin();
              it != m_pendingPublications.end();)
         {
@@ -522,8 +703,7 @@ ModelTextureStreamingService::CancelModel(ResourceId modelId)
                     it->second.reservedBytes);
                 m_stats.reservedDecodedBytes -= released;
                 result.releasedReservedBytes += released;
-                if (it->second.texture)
-                    textures.push_back(it->second.texture);
+                cancelled.push_back(std::move(it->second));
                 it = m_pendingPublications.erase(it);
                 ++result.cancelledPendingPublications;
                 result.modelFound = true;
@@ -535,10 +715,11 @@ ModelTextureStreamingService::CancelModel(ResourceId modelId)
         }
     }
 
-    for (const ResourceHandle<TextureResource>& texture : textures)
+    for (auto& publication : cancelled)
     {
-        if (texture)
-            texture->ReleaseCPUData();
+        if (publication.ticket.texture)
+            publication.ticket.texture->ReleaseCPUData();
+        publication.lease.Reset();
     }
     Pump();
     return result;
@@ -547,13 +728,26 @@ ModelTextureStreamingService::CancelModel(ResourceId modelId)
 void ModelTextureStreamingService::PruneCompletedJobs()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    std::erase_if(m_jobs,
-                  [](const JobHandle& job) { return job.IsComplete(); });
+    std::erase_if(m_jobs, [this](const ScheduledDecode& item)
+    {
+        if (item.cancellationToken->load(std::memory_order_acquire) && item.input->Skip())
+        {
+            m_stats.reservedDecodedBytes -= item.reservedBytes;
+            ++m_stats.cancelledDecodes;
+        }
+        if (!item.job.IsComplete())
+            return false;
+        // A skipped callback never posts a decode completion. Keep its slot
+        // occupied until Core dequeues it to bound repeated submit/cancel.
+        if (item.input->phase.load() == ScheduledInput::Phase::Skipped)
+            FinishActive(item.modelId);
+        return true;
+    });
 }
 
 void ModelTextureStreamingService::Stop()
 {
-    std::vector<JobHandle> jobs;
+    std::vector<ScheduledDecode> jobs;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_stopping && m_jobs.empty())
@@ -575,10 +769,18 @@ void ModelTextureStreamingService::Stop()
         }
         m_stats.cancelledDecodes += m_pending.size();
         m_pending.clear();
-        jobs = m_jobs;
+        jobs.swap(m_jobs);
+        for (auto& item : jobs)
+        {
+            if (item.RequestCancellation())
+                ++m_stats.cancelledDecodes;
+        }
     }
-    for (const JobHandle& job : jobs)
-        job.Wait();
+    for (const auto& item : jobs)
+    {
+        if (item.input->phase.load() != ScheduledInput::Phase::Skipped)
+            item.job.Wait();
+    }
 
     std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -604,8 +806,13 @@ void ModelTextureStreamingService::Stop()
     }
     m_stats.cancelledDecodes += cancelledCompletions;
     m_stats.failedDecodes += failedCompletions;
-    m_jobs.clear();
     m_completions.clear();
+    for (const auto& [id, publication] : m_pendingPublications)
+    {
+        (void)id;
+        if (publication.ticket.texture)
+            publication.ticket.texture->ReleaseCPUData();
+    }
     m_pendingPublications.clear();
     m_liveModels.clear();
     m_activeDecodesByModel.clear();

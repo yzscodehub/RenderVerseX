@@ -113,6 +113,7 @@ namespace RVX::Resource
     private:
         struct PreparedState
         {
+            MaterialDefinition definition;
             std::shared_ptr<Material> material;
             std::unordered_map<std::string, ResourceHandle<TextureResource>> textures;
             ResourceHandle<ShaderResource> shader;

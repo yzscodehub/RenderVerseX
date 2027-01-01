@@ -20,7 +20,7 @@ namespace
         RenderResourceFailureCode failure) noexcept
     {
         return static_cast<uint16>(failure) <=
-               static_cast<uint16>(RenderResourceFailureCode::RuntimeFailure);
+               static_cast<uint16>(RenderResourceFailureCode::BudgetExceeded);
     }
 
     [[nodiscard]] uint64 Pack(PackedRenderResourceStatus status) noexcept

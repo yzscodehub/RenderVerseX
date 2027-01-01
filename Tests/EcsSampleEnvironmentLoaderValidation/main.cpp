@@ -1,3 +1,6 @@
+#include "Scenes/AuthoredLivingRoomSample.h"
+
+#include "Samples/SampleCLI.h"
 #include "Samples/SampleEnvironmentLoader.h"
 #include "Samples/SampleHostComposition.h"
 
@@ -6,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
 #include <vector>
 
 namespace
@@ -98,7 +102,7 @@ namespace
         }
     };
 
-    class RecordingRuntimeServices final : public IWorldEcsRuntimeServices
+    class RecordingRuntimeServices : public IWorldEcsRuntimeServices
     {
     public:
         ResourceSceneAdapters::EcsModelAssetLoadRef RequestModel(
@@ -496,3 +500,271 @@ TEST(EcsSampleEnvironmentLoaderValidation,
     EXPECT_FALSE(output.request.IsValid());
     EXPECT_TRUE(services.requests.empty());
 }
+
+namespace
+{
+    class RoomRuntimeServices final : public RecordingRuntimeServices
+    {
+    public:
+        std::optional<ResourceSceneAdapters::EcsEnvironmentLoadStatus> GetEnvironmentStatus(
+            ResourceSceneAdapters::EcsEnvironmentLoadRef request) const override
+        {
+            ++environmentPolls;
+            return RecordingRuntimeServices::GetEnvironmentStatus(request);
+        }
+
+        ResourceSceneAdapters::EcsModelAssetLoadRef RequestModel(
+            ResourceSceneAdapters::EcsModelAssetLoadDesc desc, std::string& error) override
+        {
+            ++modelRequests;
+            EXPECT_EQ(desc.path, "cooked://cooked/room/room.rva");
+            if (rejectModel)
+            {
+                error = "Room model rejected by runtime";
+                return {};
+            }
+            modelRequest = {.sceneRuntimeId = desc.expectedSceneRuntimeId,
+                            .handle = ResourceSceneAdapters::EcsSceneAssetLoadHandle::Create(modelRequests, 1u)};
+            modelStatus = {};
+            modelStatus.sceneRuntimeId = desc.expectedSceneRuntimeId;
+            return modelRequest;
+        }
+
+        std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStatus> GetModelStatus(
+            ResourceSceneAdapters::EcsModelAssetLoadRef request) const override
+        {
+            ++modelPolls;
+            if (!request.IsValid() || request != modelRequest) return std::nullopt;
+            return modelStatus;
+        }
+
+        bool CancelModel(ResourceSceneAdapters::EcsModelAssetLoadRef request) override
+        {
+            if (!request.IsValid() || request != modelRequest) return false;
+            ++modelCancels;
+            modelRequest = {};
+            return true;
+        }
+
+        ResourceSceneAdapters::EcsModelAssetLoadRef modelRequest;
+        ResourceSceneAdapters::EcsSceneAssetLoadStatus modelStatus;
+        mutable uint32 environmentPolls = 0;
+        mutable uint32 modelPolls = 0;
+        uint32 modelRequests = 0;
+        uint32 modelCancels = 0;
+        bool rejectModel = false;
+    };
+}
+
+namespace RVX
+{
+    // Exercise the sample's actual lifecycle through both catalog loaders.
+    // Only World services are scripted; no renderer or SampleRunner is needed.
+    class AuthoredLivingRoomLoadValidation : public ::testing::Test
+    {
+    protected:
+        using Status = ResourceSceneAdapters::EcsEnvironmentLoadStatus;
+        using State = ResourceSceneAdapters::EcsEnvironmentLoadState;
+
+        bool Start()
+        {
+            error.clear();
+            return room.PrepareLoading(error) &&
+                   room.RequestEnvironment(scene.GetSceneRuntimeId(), environments, {}, error);
+        }
+
+        bool Poll()
+        {
+            return room.PollLoading(scene.GetSceneRuntimeId(), environments, models);
+        }
+
+        void Stop() { room.StopLoading(environments, models); }
+        void TearDown() override { Stop(); }
+
+        void Publish(Status status) { services.Publish(room.m_environment.request, std::move(status)); }
+
+        Status Presented() const
+        {
+            Status status;
+            status.sceneRuntimeId = scene.GetSceneRuntimeId();
+            status.state = State::FullyResident;
+            status.contentVerificationReceipt = Resource::ResourceContentVerificationReceipt{
+                .status = Resource::ResourceContentVerificationStatus::Verified,
+                .expected = MakeCookedIdentity(),
+                .observed = MakeCookedIdentity()};
+            status.environmentResolution = status.prefilteredResolution = status.brdfLUTResolution = 64;
+            status.irradianceResolution = 16;
+            status.prefilteredMipLevels = 6;
+            status.skyboxEntity = ECS::EntityHandle::Create(7u, 1u);
+            status.presentedFrozenSourceSnapshotRevision = 31;
+            status.presentedRenderSceneRevision = 42;
+            status.presentedFrameSequence = 53;
+            return status;
+        }
+
+        SceneECS::SceneEcsRuntime scene;
+        RoomRuntimeServices services;
+        TestSampleHostComposition composition;
+        AuthoredLivingRoomSample room;
+        SampleEnvironmentLoader environments{
+            services, scene.GetSceneRuntimeId(),
+            SampleAssetRegistry({{.id = room.GetInfo().defaultEnvironmentId,
+                                  .kind = SampleAssetKind::Environment,
+                                  .resolvedPath = "cooked/room/environment.rva",
+                                  .resourcePath = "cooked://cooked/room/environment.rva",
+                                  .requiresCookedResourcePath = true,
+                                  .contentIdentity = MakeCookedIdentity(),
+                                  .packageOnly = true}}),
+            composition};
+        SampleModelLoader models{
+            services, scene,
+            SampleAssetRegistry({{.id = room.GetInfo().defaultAssetId,
+                                  .kind = SampleAssetKind::Model,
+                                  .resolvedPath = "cooked/room/room.rva",
+                                  .resourcePath = "cooked://cooked/room/room.rva",
+                                  .requiresCookedResourcePath = true,
+                                  .contentIdentity = MakeCookedIdentity(),
+                                  .packageOnly = true}})};
+        std::string error;
+    };
+
+    TEST_F(AuthoredLivingRoomLoadValidation, WaitsForPresentationThenRequestsExactlyOneModel)
+    {
+        ASSERT_TRUE(Start()) << error;
+        ASSERT_EQ(services.requests.size(), 1u);
+        EXPECT_FALSE(Start());
+        EXPECT_EQ(services.requests.size(), 1u);
+        EXPECT_EQ(services.modelRequests, 0u);
+        EXPECT_FALSE(Poll());
+        auto pending = Presented();
+        pending.state = State::PendingPresentation;
+        Publish(pending);
+        EXPECT_FALSE(Poll());
+        EXPECT_FALSE(Poll());
+        EXPECT_EQ(room.GetReadiness({}).state, SampleReadinessState::Pending);
+        EXPECT_EQ(services.modelRequests, 0u);
+        EXPECT_EQ(services.modelPolls, 0u);
+
+        Publish(Presented());
+        ASSERT_TRUE(Poll());
+        ASSERT_TRUE(Poll());
+        EXPECT_EQ(services.modelRequests, 1u);
+        EXPECT_EQ(services.modelRequest.sceneRuntimeId, scene.GetSceneRuntimeId());
+        EXPECT_GT(services.modelPolls, 0u);
+        EXPECT_FALSE(Start());
+        EXPECT_EQ(services.requests.size(), 1u);
+        Stop();
+        EXPECT_EQ(services.modelCancels, 1u);
+        EXPECT_EQ(services.cancelled.size(), 1u);
+        const uint32 skyPolls = services.environmentPolls;
+        const uint32 modelPolls = services.modelPolls;
+        EXPECT_FALSE(Poll());
+        Stop();
+        EXPECT_EQ(services.environmentPolls, skyPolls);
+        EXPECT_EQ(services.modelPolls, modelPolls);
+        EXPECT_EQ(services.modelCancels, 1u);
+        EXPECT_EQ(services.cancelled.size(), 1u);
+    }
+
+    TEST_F(AuthoredLivingRoomLoadValidation, RejectsIncompletePresentationWithoutRetry)
+    {
+        const auto reject = [&](Status invalid)
+        {
+            ASSERT_TRUE(Start()) << error;
+            Publish(std::move(invalid));
+            ASSERT_FALSE(Poll());
+            EXPECT_TRUE(room.GetReadiness({}).IsFailed());
+            const uint32 polls = services.environmentPolls;
+            Publish(Presented());
+            EXPECT_FALSE(Poll());
+            EXPECT_EQ(services.environmentPolls, polls);
+            EXPECT_EQ(services.modelRequests, 0u);
+            Stop();
+        };
+        for (auto field : {&Status::presentedFrozenSourceSnapshotRevision,
+                           &Status::presentedRenderSceneRevision, &Status::presentedFrameSequence})
+        {
+            auto status = Presented();
+            status.*field = 0;
+            reject(status);
+        }
+        auto status = Presented();
+        status.skyboxEntity = ECS::EntityHandle::Invalid();
+        reject(status);
+        status = Presented();
+        status.contentVerificationReceipt.reset();
+        reject(status);
+        status = Presented();
+        status.sceneRuntimeId = {};
+        reject(status);
+    }
+
+    TEST_F(AuthoredLivingRoomLoadValidation, EnvironmentFailureIsTerminalAndShutdownWhileWaitingStopsPolling)
+    {
+        ASSERT_TRUE(Start()) << error;
+        auto failed = Presented();
+        failed.state = State::Failed;
+        failed.diagnostic = "Sky failed";
+        Publish(failed);
+        EXPECT_FALSE(Poll());
+        EXPECT_EQ(room.GetReadiness({}).reason, "Authored environment failed: Sky failed");
+        Stop();
+        ASSERT_TRUE(Start()) << error;
+        EXPECT_FALSE(Poll());
+        EXPECT_EQ(room.GetReadiness({}).state, SampleReadinessState::Pending);
+        Stop();
+        const uint32 polls = services.environmentPolls;
+        EXPECT_FALSE(Poll());
+        EXPECT_EQ(services.environmentPolls, polls);
+        EXPECT_EQ(services.cancelled.size(), 2u);
+        EXPECT_EQ(services.modelRequests, 0u);
+    }
+
+    TEST_F(AuthoredLivingRoomLoadValidation, RejectedModelCancelsOnlyItsSkyAndNeverRetries)
+    {
+        services.rejectModel = true;
+        ASSERT_TRUE(Start()) << error;
+        Publish(Presented());
+        EXPECT_FALSE(Poll());
+        EXPECT_EQ(room.GetReadiness({}).reason, "Room model rejected by runtime");
+        ASSERT_EQ(services.cancelled.size(), 1u);
+        EXPECT_EQ(services.cancelled.front().handle, services.statuses.front().first);
+        EXPECT_EQ(services.cancelled.front().sceneRuntimeId, scene.GetSceneRuntimeId());
+        EXPECT_FALSE(Poll());
+        EXPECT_FALSE(Start());
+        Stop();
+        EXPECT_EQ(services.modelRequests, 1u);
+        EXPECT_EQ(services.modelPolls, 0u);
+        EXPECT_EQ(services.modelCancels, 0u);
+        EXPECT_EQ(services.cancelled.size(), 1u);
+    }
+
+    TEST_F(AuthoredLivingRoomLoadValidation, FailedCancellationKeepsOwnershipUntilShutdownSucceeds)
+    {
+        services.rejectModel = true;
+        services.cancelResult = false;
+        ASSERT_TRUE(Start()) << error;
+        Publish(Presented());
+        EXPECT_FALSE(Poll());
+        Stop();
+        EXPECT_FALSE(Start());
+        EXPECT_TRUE(services.cancelled.empty());
+        EXPECT_EQ(services.requests.size(), 1u);
+        services.cancelResult = true;
+        Stop();
+        ASSERT_EQ(services.cancelled.size(), 1u);
+        services.rejectModel = false;
+        ASSERT_TRUE(Start()) << error;
+        Publish(Presented());
+        ASSERT_TRUE(Poll());
+        services.modelStatus.state = ResourceSceneAdapters::EcsSceneAssetLoadState::Failed;
+        services.modelStatus.diagnostic = "Model failed";
+        EXPECT_FALSE(Poll());
+        EXPECT_EQ(room.GetReadiness({}).reason, "Authored scene model failed: Model failed");
+        EXPECT_FALSE(Poll());
+        Stop();
+        EXPECT_EQ(services.modelRequests, 2u);
+        EXPECT_EQ(services.modelCancels, 1u);
+        EXPECT_EQ(services.cancelled.size(), 2u);
+    }
+} // namespace RVX

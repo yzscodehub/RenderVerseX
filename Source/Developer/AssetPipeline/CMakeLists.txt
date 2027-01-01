@@ -6,6 +6,8 @@ add_library(RVX_AssetPipeline STATIC)
 target_sources(RVX_AssetPipeline PRIVATE
     Private/AssetPipeline.cpp
     Private/ShaderProgramCatalog.cpp
+    Private/VirtualGeometryBuilder.cpp
+    Private/VirtualGeometryPages.cpp
     Private/AssetDatabase.cpp
     Private/AnimationRootMotionDeriver.cpp
     Private/Importers/AudioImporter.cpp

@@ -14,6 +14,7 @@
 #include <compare>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -309,6 +310,11 @@ namespace RVX::ResourceSceneAdapters
     {
     public:
         virtual ~IEcsSceneAssetRetirementProofGateway() = default;
+        /** True after terminal Render stop and Resource backend drain are confirmed. */
+        [[nodiscard]] virtual bool HasConfirmedDeviceLostTeardown() const noexcept
+        {
+            return false;
+        }
         /** Capture exact Render-side removal ownership before Scene destruction is requested. */
         [[nodiscard]] virtual EcsSceneAssetRetirementBeginReceipt BeginRetirement(
             const EcsSceneAssetRetirementRequest& request) = 0;
@@ -429,6 +435,16 @@ namespace RVX::ResourceSceneAdapters
 
         [[nodiscard]] EcsSceneAssetLoadHandle RequestModel(
             EcsModelAssetLoadDesc desc, std::string& outError);
+        /**
+         * Group newly requested models with distinct AssetKeys from this Scene
+         * outside Update. Cache hits retain their exact lease while peers prepare.
+         * Preparation stays parallel. Adoption and later activation each run in
+         * caller order, with one intervening Update kept hidden for placement.
+         * A cancellation or failure before activation retires the other members.
+         * Presentation, streaming and subsequent retirement remain per request.
+         */
+        [[nodiscard]] bool GroupModelActivation(
+            std::span<const EcsModelAssetLoadRef> requests, std::string& outError);
         [[nodiscard]] bool Update();
         /** @brief Accept only exact per-member applied-and-presented activation evidence. */
         [[nodiscard]] bool ConfirmMinimumResidentPresentation(
@@ -447,13 +463,17 @@ namespace RVX::ResourceSceneAdapters
 
     private:
         struct Entry;
+        struct ActivationGroup;
+        enum class ActivationResult : uint8 { Waiting, Activated, Cancelled, Failed };
 
         [[nodiscard]] bool IsOwnerThread() const noexcept;
         [[nodiscard]] Entry* Resolve(EcsSceneAssetLoadHandle handle);
         [[nodiscard]] const Entry* Resolve(EcsSceneAssetLoadHandle handle) const;
         [[nodiscard]] EcsSceneAssetLoadHandle Allocate(std::unique_ptr<Entry> entry);
         [[nodiscard]] bool UpdateEntry(Entry& entry);
+        [[nodiscard]] ActivationResult UpdateActivationGroup(ActivationGroup& group);
         [[nodiscard]] bool AdoptHidden(Entry& entry);
+        [[nodiscard]] bool PrepareVisibilityWrites(Entry& entry);
         [[nodiscard]] bool EnableMinimumResident(Entry& entry);
         [[nodiscard]] bool CheckMinimumDependencies(Entry& entry);
         [[nodiscard]] bool BeginRetirement(Entry& entry);
@@ -470,6 +490,8 @@ namespace RVX::ResourceSceneAdapters
         std::thread::id m_ownerThread;
         HandlePool<EcsSceneAssetLoadHandle> m_handles;
         std::vector<std::unique_ptr<Entry>> m_entries;
+        std::vector<ActivationGroup> m_activationGroups;
+        bool m_updating = false;
         bool m_hostShutdown = false;
     };
 } // namespace RVX::ResourceSceneAdapters

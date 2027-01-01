@@ -3,16 +3,24 @@
 #include "Core/Hash/SHA256.h"
 #include "Core/Log.h"
 #include "Core/MathTypes.h"
+#include "Engine/ECS/IWorldEcsRuntimeServices.h"
 #include "Engine/Engine.h"
 #include "Engine/ShippingRuntimeComposition.h"
 #include "Render/RenderSubsystem.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Resource/Types/ModelResource.h"
 #include "Runtime/Window/WindowSubsystem.h"
+#include "Scene/ECS/Fragments.h"
+#include "Scene/ECS/RenderFragments.h"
+#include "Scene/ECS/SceneEcsRuntime.h"
+#include "ShaderContracts/ShaderProgramProvider.h"
 #include "World/World.h"
 
 #include "../Common/ShippingFrameProof.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <charconv>
 #include <cctype>
 #include <chrono>
@@ -20,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -54,6 +63,9 @@ namespace
         RVX::uint32 width = 0;
         RVX::uint32 height = 0;
         std::filesystem::path report;
+        std::string worldDraw;
+        std::filesystem::path executable;
+        std::string binarySha256;
     };
 
     class LogLifetime final
@@ -223,6 +235,15 @@ namespace
                     error = "--height must be an unsigned integer";
                     return false;
                 }
+            }
+            else if (option == "--world-draw")
+            {
+                if (!options.worldDraw.empty() || (value != "model" && value != "empty"))
+                {
+                    error = "--world-draw accepts one selection, model or empty";
+                    return false;
+                }
+                options.worldDraw = std::move(value);
             }
             else if (option == "--report")
                 options.report = std::move(value);
@@ -471,6 +492,12 @@ namespace
                engine.GetLastShutdownDiagnostics().clean;
     }
 
+} // namespace
+
+#include "WorldDraw.h"
+
+namespace
+{
     [[nodiscard]] int Run(const Options& options, std::string& error)
     {
         std::string receiptContents;
@@ -488,8 +515,16 @@ namespace
         }
 
         LogLifetime logLifetime;
-        RVX::Engine engine(RVX::CreateShippingEngineRuntimeDependencies(
-            options.shaderRoot));
+        auto dependencies = RVX::CreateShippingEngineRuntimeDependencies(options.shaderRoot);
+        std::shared_ptr<DrawProof::ShaderCounts> shaderCounts;
+        if (!options.worldDraw.empty())
+        {
+            if (!DrawProof::Preflight(options, receiptContents, error))
+                return 1;
+            shaderCounts = std::make_shared<DrawProof::ShaderCounts>();
+            DrawProof::ObserveShaders(dependencies, shaderCounts, options.backend);
+        }
+        RVX::Engine engine(std::move(dependencies));
         RVX::EngineConfig engineConfig;
         constexpr const char* ApplicationName = "RenderVerseX Shipping Smoke";
         engineConfig.appName = ApplicationName;
@@ -519,6 +554,7 @@ namespace
         windowConfig.width = options.width;
         windowConfig.height = options.height;
         windowConfig.resizable = false;
+        windowConfig.focusOnShow = false;
         windowConfig.graphicsApi = RVX::WindowGraphicsApi::None;
         window->SetConfig(windowConfig);
         auto* resources =
@@ -555,9 +591,15 @@ namespace
             !cameras.LookAt(camera, {0.0f, 0.0f, 0.0f}))
         {
             error = "Shipping camera setup failed";
-            static_cast<void>(DrainEngine(engine, "ShippingSmoke"));
+            if (!DrainEngine(engine, "ShippingSmoke") && shaderCounts)
+                error += " and Shipping world shutdown was not clean";
             return 1;
         }
+
+        if (shaderCounts)
+            return DrawProof::RunWorld(options, engine, *world, camera, *resources, *render,
+                                       *shaderCounts, softwareAdapterAllowed, receiptSha256,
+                                       *artifactPayloadHash, error);
 
         RVX::Resource::ResourceHandle<RVX::Resource::ModelResource> model =
             resources->Load<RVX::Resource::ModelResource>(options.model);
@@ -711,10 +753,39 @@ int main(int argc, char* argv[])
 
     try
     {
+        options.executable = std::filesystem::canonical(argv[0]);
+        if (!DrawProof::ReadBinary(options.executable, options.binarySha256, error))
+        {
+            std::cerr << "RVXShippingConsumer: " << error << '\n';
+            return 1;
+        }
+        if (!options.worldDraw.empty())
+        {
+            options.cookedRoot = std::filesystem::canonical(options.cookedRoot);
+            options.shaderRoot = std::filesystem::canonical(options.shaderRoot);
+            options.fixtureReceipt = std::filesystem::canonical(options.fixtureReceipt);
+            options.report = std::filesystem::absolute(options.report).lexically_normal();
+        }
         const int result = Run(options, error);
         if (result != 0)
+        {
             std::cerr << "RVXShippingConsumer: " << error << '\n';
-        return result;
+            return result;
+        }
+        if (options.worldDraw.empty())
+        {
+            std::string binaryAfter;
+            if (!DrawProof::ReadBinary(options.executable, binaryAfter, error) ||
+                binaryAfter != options.binarySha256)
+            {
+                std::cerr << "RVXShippingConsumer: Shipping smoke executable unreadable or changed during execution\n";
+                return 1;
+            }
+            // Preserve the marker when successful CTest output exceeds its default size limit.
+            std::cout << "CTEST_FULL_OUTPUT\nRVX_SHIPPING_CONSUMER_SHA256="
+                      << options.binarySha256 << '\n';
+        }
+        return 0;
     }
     catch (const std::exception& exception)
     {

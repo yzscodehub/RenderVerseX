@@ -18,6 +18,8 @@ param(
     [ValidateSet('forward-plus','deferred')]
     [string[]]$Pipelines = @('forward-plus','deferred'),
     [ValidateSet('none','exposure','ao','gpu-culling')][string]$Probe = 'none',
+    [ValidateSet('diffuse','lit')][string]$SceneGI,
+    [ValidatePattern('\A[1-8]\z')][string]$SceneGISamples = '1',
     [switch]$RoomGI,
     [switch]$RoomGIPointCone,
     [ValidateSet('off','20','40','moved')][string]$RoomGIPoint,
@@ -27,6 +29,7 @@ param(
     [Nullable[double]]$RoomExposureEV100 = $null,
     [ValidateRange(8, 10000)][int]$CaptureTick = 120,
     [ValidateRange(2, 32)][int]$CaptureWindow,
+    [ValidateRange(1L, 4294967295L)][uint32]$RenderBudgetMiB,
     [ValidateRange(320, 7680)][int]$Width = 2560,
     [ValidateRange(180, 4320)][int]$Height = 1440,
     [switch]$BorderlessWindow,
@@ -37,10 +40,115 @@ param(
     [string]$View = 'hero',
     # SampleRunner shares one deadline across pre-roll and all exact-frame waits.
     [ValidateRange(1, 3600000)][int]$ReadyTimeoutMs,
-    [switch]$RoomGlobalIBL
+    [switch]$RoomGlobalIBL,
+    [ValidateSet('alpha','compare')][string]$SceneGIMask,
+    [switch]$SceneGIProbes,
+    [switch]$SceneGIMaskAudit,
+    [ValidateSet('verify','trace')][string]$SceneGIScreen,
+    [switch]$SceneGIGather,
+    [ValidateSet('source','fill','verify','reuse')][string]$SceneGISurface,
+    [ValidateSet('source','fill','verify','reuse')][string]$SceneGIRadiance,
+    [ValidateSet('observe','reuse')][string]$SceneGIAdaptive
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'SceneGIEvidence.ps1')
 $RenderPath = $RenderPath.ToLowerInvariant()
+if ($SceneGI) {
+    $SceneGI = $SceneGI.ToLowerInvariant()
+    if (!$ShowcaseProfile) { $ShowcaseProfile = 'realtime' }
+    if (!$PSBoundParameters.ContainsKey('Pipelines')) { $Pipelines = @('deferred') }
+    if ($Pipelines.Count -ne 1 -or $Pipelines[0] -ne 'deferred' -or $Probe -ne 'none' -or
+        $RoomGI -or $RoomGISsr -or $RoomGlobalIBL -or $RoomGIPointCone -or $RoomGIPoint -or
+        $null -ne $RoomGISeed -or $null -ne $RoomExposureEV100 -or $PSBoundParameters.ContainsKey('RoomGIView')) {
+        throw 'SceneGI requires Deferred and no separate room settings or qualification probes.'
+    }
+    if ($CaptureTick -eq 8 -and $Scenes.Count -ne 1) {
+        throw 'The short SceneGI smoke diagnostic requires one scene.'
+    }
+} elseif ($PSBoundParameters.ContainsKey('SceneGISamples')) {
+    throw 'SceneGISamples requires SceneGI.'
+}
+if ($SceneGISurface) { $SceneGISurface = $SceneGISurface.ToLowerInvariant() }
+if ($SceneGIRadiance) {
+    $SceneGIRadiance = $SceneGIRadiance.ToLowerInvariant()
+    if ($Width -ne 2560 -or $Height -ne 1440) { throw 'SceneGI radiance requires native 2560x1440.' }
+}
+if ($SceneGIAdaptive) {
+    $SceneGIAdaptive = $SceneGIAdaptive.ToLowerInvariant()
+    if ($Width -ne 2560 -or $Height -ne 1440) { throw 'SceneGI adaptive requires native 2560x1440.' }
+}
+$samplingFlags = Resolve-SceneGISampling $SceneGI $SceneGISamples $ShowcaseProfile $SceneGIMask `
+    $SceneGIProbes.IsPresent $SceneGIMaskAudit.IsPresent $false $SceneGIScreen $RenderPath $SceneGIGather.IsPresent `
+    $SceneGISurface -RadianceMode $SceneGIRadiance -AdaptiveMode $SceneGIAdaptive
+$high09 = $RunId -cmatch '^high09-(gorge|bistro)-repeat[12]$'
+$high09c = $RunId -cmatch '^high09c-(gorge|bistro)-repeat[12]$'
+$highStress = $high09 -or $high09c
+if ($RunId -imatch '^(gallery56d|vk56d|high09c?)-') {
+    # Separate the registered recovery roles from user-supplied diagnostic
+    # captures. The ordinary capture contract still verifies the native evidence.
+    $roleScenes = 'bistro-showcase,authored-living-room,roadside-station,rainfall-gorge'
+    $roleBackend = $Backend
+    $roleProfile = 'cinematic'
+    $roleMode = 'lit'
+    $roleTick = 120
+    $roleWindow = 0
+    $roleTimeout = 0
+    $roleWidth = 2560
+    $roleHeight = 1440
+    $roleSamples = '2'
+    if ($RunId -cmatch '^gallery56d-capture-(?<profile>realtime|cinematic)-(?<api>dx12|vulkan)$') {
+        $roleProfile = $Matches.profile
+        $roleBackend = $Matches.api
+        if ($roleProfile -ceq 'realtime') { $roleMode = 'diffuse'; $roleSamples = '1' }
+    } elseif ($RunId -cmatch '^gallery56d-uhd-(?<role>pair|spp1|spp4)-(?<api>dx12|vulkan)$') {
+        $roleBackend = $Matches.api
+        $roleWidth = 3840
+        $roleHeight = 2160
+        $roleTimeout = 1200000
+        if ($Matches.role -cne 'pair') { $roleSamples = $Matches.role.Substring(3) }
+    } elseif ($RunId -cmatch '^gallery56d-history-(?<api>dx12|vulkan)$') {
+        $roleBackend = $Matches.api
+        $roleWindow = 8
+    } elseif ($RunId -cmatch '^vk56d-(?<scene>gorge|bistro)-(?<phase>short|repeat1|repeat2)$') {
+        $roleBackend = 'vulkan'
+        $roleScenes = if ($Matches.scene -ceq 'gorge') { 'rainfall-gorge' } else { 'bistro-showcase' }
+        if ($Matches.phase -ceq 'short') { $roleTick = 8 }
+        $roleWidth = 3840
+        $roleHeight = 2160
+        $roleSamples = '4'
+        $roleTimeout = 1200000
+    } elseif ($highStress) {
+        $roleBackend = 'vulkan'
+        $roleScenes = if ($RunId -cmatch '^high09c?-gorge-') {
+            'rainfall-gorge'
+        } else { 'bistro-showcase' }
+        $roleWidth = 3840
+        $roleHeight = 2160
+        $roleSamples = '4'
+        $roleTimeout = 1200000
+    } elseif ($RunId -ceq 'vk56d-recovery-window') {
+        $roleBackend = 'vulkan'
+        $roleScenes = 'authored-living-room'
+        $roleSamples = '8'
+        $roleWindow = 3
+    } else {
+        throw "Unknown registered recovery capture role: $RunId"
+    }
+    if (($Scenes -join ',') -cne $roleScenes -or $Backend -cne $roleBackend -or
+        $ShowcaseProfile -cne $roleProfile -or $SceneGI -cne $roleMode -or $SceneGISamples -cne $roleSamples -or
+        $CaptureTick -ne $roleTick -or $CaptureWindow -ne $roleWindow -or $ReadyTimeoutMs -ne $roleTimeout -or
+        $Width -ne $roleWidth -or $Height -ne $roleHeight -or $Configuration -cne 'Release' -or
+        $Preset -cne 'win_x64_release' -or $BuildDir -cne 'build/win_x64_release' -or
+        $samplingFlags -ne 0 -or $View -cne 'hero' -or $RenderPath -cne 'direct' -or
+        $CookedShaderRoot -or !$BorderlessWindow -or $DeferredInstancing -or $DisableInstancing -or
+        $ShowcaseTour -or $PSBoundParameters.ContainsKey('RenderBudgetMiB')) {
+        throw "Wrong settings for the registered recovery capture: $RunId"
+    }
+}
+if ($SceneGIScreen -or $SceneGIGather) {
+    $ShowcaseProfile = $ShowcaseProfile.ToLowerInvariant()
+    $Pipelines = @($Pipelines[0].ToLowerInvariant())
+}
 if ($Probe -eq 'gpu-culling' -and $RenderPath -ne 'gpu-driven') {
     throw 'The GPU culling readback requires -RenderPath gpu-driven.'
 }
@@ -79,8 +187,8 @@ if ($View -eq 'walkthrough' -and ($Scenes.Count -ne 1 -or
 }
 if ($View -eq 'walkthrough' -and $Scenes[0] -eq 'roadside-station') {
     if (-not $PSBoundParameters.ContainsKey('CaptureTick')) { $CaptureTick = 480 }
-    if ($CaptureTick -notin @(360, 480, 900)) {
-        throw 'The Northline walkthrough supports ticks 360 (off), 480 (on) and 900 (return).'
+    if ($CaptureTick -notin @(360, 401, 480, 551, 900)) {
+        throw 'The Northline walkthrough supports ticks 360 (off), 401 and 480 (on), 551 (off) and 900 (return).'
     }
 }
 if ($null -ne $RoomGISeed -and (-not $RoomGI -or $RoomGISeed -eq 0)) {
@@ -93,7 +201,7 @@ if ($RoomGI -and ($Scenes.Count -ne 1 -or $Scenes[0] -ne 'authored-living-room' 
     $Pipelines.Count -ne 1 -or $Pipelines[0] -ne 'deferred')) {
     throw 'RoomGI requires the single authored-living-room / deferred selection.'
 }
-$cinematicRoom = $ShowcaseProfile -eq 'cinematic' -and 'authored-living-room' -in $Scenes
+$cinematicRoom = !$SceneGI -and $ShowcaseProfile -eq 'cinematic' -and 'authored-living-room' -in $Scenes
 if ($RoomGIPointCone -and !$RoomGIPoint) {
     throw 'RoomGIPointCone requires RoomGIPoint.'
 }
@@ -109,7 +217,7 @@ if ($PSBoundParameters.ContainsKey('RoomGIPoint')) {
     }
 }
 $historyWindow = $CaptureWindow -and $RoomGI -and $RoomGIView -ceq 'history' -and $cinematicRoom -and
-    $Backend -ceq 'dx12' -and $View -ceq 'hero' -and $RenderPath -eq 'direct' -and
+    $Backend -cin @('dx12','vulkan') -and $View -ceq 'hero' -and $RenderPath -eq 'direct' -and
     !$ShowcaseTour -and !$DeferredInstancing -and !$DisableInstancing -and !$RoomGlobalIBL
 if ($historyWindow -and $null -ne $RoomExposureEV100 -and
     (![double]::IsFinite($RoomExposureEV100) -or [Math]::Abs($RoomExposureEV100) -gt 16)) {
@@ -118,7 +226,7 @@ if ($historyWindow -and $null -ne $RoomExposureEV100 -and
 if ($CaptureWindow -and (!$ShowcaseProfile -or $CaptureWindow -gt $CaptureTick -or
     $Width -ne 2560 -or $Height -ne 1440 -or $RoomGISsr -or $Probe -ne 'none' -or
     (!$historyWindow -and ($RoomGI -or $cinematicRoom -or $null -ne $RoomGISeed -or $RoomGIView -ne 'beauty')))) {
-    throw 'CaptureWindow requires native 2K, a showcase profile, enough ticks and no probe. GI requires the static DX12 Direct Cinematic room hero with -RoomGI -RoomGIView history and no instancing override.'
+    throw 'CaptureWindow requires native 2K, a showcase profile, enough ticks and no probe. GI requires the static DX12 or Vulkan Direct Cinematic room hero with -RoomGI -RoomGIView history and no instancing override.'
 }
 if ($cinematicRoom -and $ShowcaseTour) { $RoomGISsr = $true }
 if ($cinematicRoom -and ($Pipelines.Count -ne 1 -or $Pipelines[0] -ne 'deferred')) {
@@ -186,12 +294,157 @@ function Assert-DeferredBatch {
     }
 }
 
+function Test-SceneGIBandedCapture {
+    param([string]$Api, [string]$Mode, [int]$Flags, [int]$Width, [int]$Height, [int]$Samples)
+    if ($Api -ine 'vulkan' -or $Mode -cne 'lit' -or $Flags -ne 0 -or
+        $Width -le 0 -or $Height -le 0 -or $Samples -lt 1 -or $Samples -gt 8) {
+        return $false
+    }
+    # The runtime selects bands by the original combined-counter budget.
+    # Get-SceneGISegmentLimit returns the effective per-lobe limit for lit.
+    $combinedLimit = [Math]::Floor([double][uint32]::MaxValue / $Width / $Height / $Samples / 4)
+    return $combinedLimit -ge 32 -and $combinedLimit -lt 64
+}
+
+function Assert-SceneGIBandStream {
+    param([IO.TextReader]$Reader, [bool]$Required, [uint64[]]$Frame, [int]$Width, [int]$Height,
+          [int]$Samples, [string]$Run)
+    $marker = 'RVX_GI_BANDS'
+    $pixels = [long]$Width * $Height
+    $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($Required) {
+        if (!$Frame) { throw "Missing SceneGI capture frame identities: $Run" }
+        foreach ($sequence in $Frame) {
+            $record = "$marker frame=$sequence width=$Width height=$Height spp=$Samples count=8 mask=255 rows=$Height pixels=$pixels"
+            if ($sequence -eq 0 -or !$expected.Add($record)) {
+                throw "Invalid SceneGI capture frame identities: $Run"
+            }
+        }
+    }
+    while ($null -ne ($line = $Reader.ReadLine())) {
+        $offset = $line.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase)
+        if ($offset -lt 0) { continue }
+        if (($offset -gt 0 -and ![char]::IsWhiteSpace($line[$offset - 1])) -or
+            !$expected.Remove($line.Substring($offset))) {
+            throw "Unexpected or invalid SceneGI band completion: $Run"
+        }
+    }
+    if ($expected.Count) { throw "Missing SceneGI band completion for $($expected.Count) capture frame(s): $Run" }
+}
+
+function Assert-SceneGIBandLog {
+    param([string]$Path, [bool]$Required, [uint64[]]$Frame, [int]$Width, [int]$Height,
+          [int]$Samples, [string]$Run)
+    $reader = [IO.File]::OpenText($Path)
+    try {
+        Assert-SceneGIBandStream $reader $Required $Frame $Width $Height $Samples $Run
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+function Assert-ScenePassOwners {
+    param($Receipt, [bool]$GI, [bool]$Screen, [string]$Run, [bool]$Shared = $false, [bool]$Gather = $false,
+          [bool]$Banded = $false)
+    if ($Banded -and (!$GI -or $Screen -or $Shared -or $Gather)) { throw "Unexpected SceneGI band request: $Run" }
+    if ($Gather -and (!$GI -or $Shared)) { throw "Unexpected SceneGI gather request: $Run" }
+    if ($Shared -and !$GI) { throw "SceneGI probe selection without transport: $Run" }
+    if ($Receipt.schemaVersion -isnot [long] -or $Receipt.schemaVersion -ne 13 -or
+        $Receipt.features -isnot [array] -or $Receipt.diagnostic -isnot [string] -or
+        $Receipt.diagnostic.Length -ne 0) {
+        throw "Unexpected render execution receipt: $Run"
+    }
+    foreach ($flag in 'available','graphComposed','executionSucceeded','presented','succeeded') {
+        if ($Receipt.$flag -isnot [bool] -or !$Receipt.$flag) {
+            throw "Missing execution evidence for $flag in $Run"
+        }
+    }
+    $expectedGI = @()
+    if ($GI) {
+        $expectedGI = @('DiffuseGICounterClear','RayTracedDiffuseGI','DiffuseGISpatial1','DiffuseGISpatial2',
+                        'DiffuseGITemporalResolve','DiffuseGIReplacement','DiffuseGIDiagnosticReadback')
+        if ($Banded) {
+            $bands = @(1..7 | ForEach-Object { "RayTracedDiffuseGIBand$_" })
+            $expectedGI = $expectedGI[0..1] + $bands + $expectedGI[2..6]
+        } elseif ($Gather) {
+            $expectedGI = @('DiffuseGICounterClear','DiffuseGIProbePlan8','RayTracedDiffuseGI',
+                            'DiffuseGIProbeGather8') + $expectedGI[2..6]
+        } elseif ($Shared) {
+            $expectedGI = @('DiffuseGICounterClear','DiffuseGIProbeSelection') + $expectedGI[1..6]
+        }
+    }
+    $lighting = @($Receipt.features | Where-Object featureId -eq 13)
+    $reflection = @($Receipt.features | Where-Object featureId -eq 9)
+    if ($lighting.Count -ne 1 -or $reflection.Count -ne 1 -or
+        $lighting[0].phase -cne 'lighting' -or $reflection[0].phase -cne 'reflection' -or
+        @($Receipt.features | Where-Object phase -ceq 'reflection').Count -ne 1) {
+        throw "Missing or ambiguous GI or reflection owner: $Run"
+    }
+    foreach ($item in $Receipt.features) {
+        # Array-valued operands turn PowerShell comparisons into filters.
+        # Reject them before comparing the expected scalar pass sequence.
+        if ($item.featureId -isnot [long] -or $item.phase -isnot [string] -or
+            $item.requirement -isnot [string] -or $item.graphPassNames -isnot [array]) {
+            throw "Invalid feature fields: $Run"
+        }
+        foreach ($name in $item.graphPassNames) {
+            if ($name -isnot [string] -or [string]::IsNullOrWhiteSpace($name)) {
+                throw "Invalid graph pass name: $Run"
+            }
+        }
+        if (($item.featureId -ne 13 -and @($item.graphPassNames -cmatch '^(DiffuseGI|RayTracedDiffuseGI)').Count) -or
+            ($item.featureId -ne 9 -and @($item.graphPassNames -clike 'SSR*').Count)) {
+            throw "Misplaced GI or SSR work: $Run"
+        }
+    }
+    foreach ($item in @($lighting[0], $reflection[0])) {
+        foreach ($flag in 'compiled','hardwareSupported','implementationSupported','pipelineReady','inputsReady','executed') {
+            if ($item.readiness.$flag -isnot [bool] -or !$item.readiness.$flag) {
+                throw "Missing owner readiness for $flag in $Run"
+            }
+        }
+        if ($item.featureId -isnot [long] -or $item.featureSchemaVersion -isnot [long] -or
+            $item.featureSchemaVersion -ne 1 -or $item.requirement -cne 'required' -or
+            $item.selected -isnot [bool] -or !$item.selected -or
+            $item.diagnostic -isnot [string] -or $item.diagnostic.Length -ne 0 -or
+            $item.readiness.diagnostic -isnot [string] -or $item.readiness.diagnostic.Length -ne 0 -or
+            $item.selectedFallbackFeatureId -isnot [long] -or $item.selectedFallbackFeatureId -ne 0 -or
+            $item.fallbackForFeatureId -isnot [long] -or $item.fallbackForFeatureId -ne 0 -or
+            $item.fallbackUsed -isnot [bool] -or $item.fallbackUsed -or
+            $item.graphPassCount -isnot [long] -or $item.executedGraphPassCount -isnot [long] -or
+            $item.graphPassNames -isnot [array] -or $item.graphPassNames.Count -ne $item.graphPassCount -or
+            $item.graphPassCount -ne $item.executedGraphPassCount -or
+            $item.contractCompletedWithoutGraphWork -isnot [bool] -or
+            $item.contractCompletedWithoutGraphWork -ne ($item.graphPassCount -eq 0)) {
+            throw "Incomplete GI or reflection execution: $Run"
+        }
+    }
+    if ($lighting[0].graphPassCount -ne $expectedGI.Count -or
+        ($GI -and !$Screen -and $reflection[0].graphPassCount -ne 0)) {
+        throw "Unexpected GI or reflection work: $Run"
+    }
+    for ($i = 0; $i -lt $expectedGI.Count; ++$i) {
+        if ($lighting[0].graphPassNames[$i] -cne $expectedGI[$i]) { throw "Wrong GI pass order: $Run" }
+    }
+    if ($Screen) {
+        $passes = $reflection[0].graphPassNames
+        if ($passes.Count -lt 3 -or $passes.Count -gt 34 -or $passes[0] -cne 'SSRHiZBase' -or
+            $passes[-2] -cne 'SSRHiZTrace' -or $passes[-1] -cne 'SSRProbeIBLResolve') {
+            throw "Missing or unexpected SSR pass sequence: $Run"
+        }
+        for ($i = 1; $i -lt $passes.Count - 2; ++$i) {
+            if ($passes[$i] -cne 'SSRHiZReduce') { throw "Wrong SSR reduction order: $Run" }
+        }
+    }
+}
+
 function Assert-RoomHistoryFrame {
     param($Row, $FinalReport)
     $gi = $Row.diffuseGI
     $required = @('DiffuseGICounterClear','RayTracedDiffuseGI','DiffuseGISpatial1','DiffuseGISpatial2',
                   'DiffuseGITemporalResolve','DiffuseGIReplacement','DiffuseGIDiagnosticReadback')
-    if ($gi.view -isnot [string] -or $gi.view -cne 'history' -or $gi.executedPasses -isnot [array] -or
+    if ($gi.featureId -isnot [long] -or $gi.featureId -ne 13 -or
+        $gi.view -isnot [string] -or $gi.view -cne 'history' -or $gi.executedPasses -isnot [array] -or
         $gi.executedPasses.Count -ne $required.Count -or $Row.frameSequence -isnot [long] -or
         $gi.frameSequence -ne $Row.frameSequence -or $gi.historyFrameSequence -ne $Row.frameSequence -or
         $gi.rays -le 0 -or $gi.rays -gt [uint32]::MaxValue -or
@@ -199,8 +452,10 @@ function Assert-RoomHistoryFrame {
         $gi.failureMask -ne 0 -or $gi.reflectedRays -ne 0) {
         throw "Invalid GI history evidence at tick $($Row.tick)"
     }
-    foreach ($pass in $required) {
-        if (@($gi.executedPasses -ceq $pass).Count -ne 1) { throw "Missing or duplicate GI pass $pass" }
+    for ($i = 0; $i -lt $required.Count; ++$i) {
+        if ($gi.executedPasses[$i] -isnot [string] -or $gi.executedPasses[$i] -cne $required[$i]) {
+            throw "Wrong GI execution at tick $($Row.tick)"
+        }
     }
     $flags = @('requested','completed','historySampled','historyCommitted')
     foreach ($key in $flags + @('frameSequence','historyFrameSequence','rays','hits','invalidSamples','failureMask','reflectedRays')) {
@@ -232,29 +487,129 @@ function Assert-RoomHistoryFrame {
         throw 'Final report disagrees with the static GI history request'
     }
     $displays = @($FinalReport.resourceDiagnostics -clike 'Opaque GI diagnostic display *')
-    $features = @($FinalReport.visualContractReceipt.renderExecutionReceipt.features | Where-Object phase -CEQ 'reflection')
     if ($displays.Count -ne 1 -or $displays[0] -cnotlike 'Opaque GI diagnostic display 3;*' -or
-        $FinalReport.renderDiagnostics.PSObject.Properties['presentedSSRTrace'] -or $features.Count -ne 1) {
-        throw 'Missing or ambiguous room history display or reflection feature'
+        $FinalReport.renderDiagnostics.PSObject.Properties['presentedSSRTrace']) {
+        throw 'Missing or ambiguous room history display'
     }
-    $feature = $features[0]
-    if ($feature.selected -isnot [bool] -or !$feature.selected -or
-        $feature.readiness.executed -isnot [bool] -or !$feature.readiness.executed -or
-        $feature.fallbackUsed -isnot [bool] -or $feature.fallbackUsed -or
-        $feature.graphPassCount -isnot [long] -or $feature.executedGraphPassCount -isnot [long] -or
-        $feature.graphPassNames -isnot [array] -or $feature.graphPassNames -clike 'SSR*' -or
-        $feature.graphPassCount -ne $feature.executedGraphPassCount -or
-        $feature.graphPassNames.Count -ne $feature.graphPassCount -or
-        $feature.graphPassCount -ne $required.Count) {
-        throw 'Incomplete GI reflection execution'
+    Assert-ScenePassOwners $FinalReport.visualContractReceipt.renderExecutionReceipt $true $false 'history'
+}
+
+function Get-SceneGIReadback($Report) {
+    $d = $Report.renderDiagnostics
+    $gi = [ordered]@{
+        featureId = 13L
+        requested = $d.diffuseGIRequested
+        completed = $d.diffuseGICompleted
+        frameSequence = $d.diffuseGIFrameSequence
+        historyFrameSequence = $d.diffuseGIHistoryFrameSequence
+        historySampled = $d.diffuseGIHistorySampled
+        historyCommitted = $d.diffuseGIHistoryCommitted
+        rays = $d.diffuseGIRays
+        hits = $d.diffuseGIHits
+        invalidSamples = $d.diffuseGIInvalidSamples
+        reflectedRays = $d.litReflectionRays
+        failureMask = $d.diffuseGIFailureMask
+        exposureStateContentHash = $Report.visualContractReceipt.renderExecutionReceipt.postProcess.exposureStateContentHash
     }
-    foreach ($pass in $required) {
-        if (@($feature.graphPassNames -ceq $pass).Count -ne 1) { throw "Final report missing or duplicating $pass" }
+    $segments = Get-SceneGITransmissionSegments $d $samplingFlags
+    if (Test-SceneGIExtendedDiagnostics $samplingFlags) { $gi.transmissionSegments = $segments }
+    return [pscustomobject]$gi
+}
+
+function Assert-SceneGIReadback($Data, $GI, $Frame, $Run) {
+    $stats = $Data.sceneGI
+    if ($Data.sceneGIRequest -isnot [string] -or $Data.sceneGIRequest -cne $SceneGI -or
+        $Data.sceneGISamples -isnot [long] -or $Data.sceneGISamples -ne $SceneGISamples -or
+        $Frame -isnot [long] -or $Frame -le 0 -or $GI.featureId -isnot [long] -or $GI.featureId -ne 13 -or
+        $GI.frameSequence -isnot [long] -or $GI.frameSequence -ne $Frame -or
+        $GI.historyFrameSequence -isnot [long] -or $GI.historyFrameSequence -ne $Frame -or
+        $stats.tablesReused -isnot [bool] -or $stats.litReflections -isnot [bool] -or
+        $stats.litReflections -ne ($SceneGI -ceq 'lit')) {
+        throw "Wrong SceneGI mode, owner or frame: $Run"
+    }
+    foreach ($key in 'requested','completed','historyCommitted') {
+        if ($GI.$key -isnot [bool] -or !$GI.$key) { throw "Missing SceneGI $key on $Run" }
+    }
+    if ($GI.historySampled -isnot [bool]) { throw "Invalid history flag: $Run" }
+    foreach ($value in $stats.lightContentKey,$GI.exposureStateContentHash) {
+        if (($value -isnot [long] -and $value -isnot [bigint] -and $value -isnot [uint64]) -or
+            $value -le 0 -or $value -gt [uint64]::MaxValue) { throw "Invalid SceneGI light or exposure identity: $Run" }
+    }
+    foreach ($key in 'rays','hits','invalidSamples','reflectedRays','failureMask') {
+        if ($GI.$key -isnot [long] -or $GI.$key -lt 0 -or $GI.$key -gt [uint32]::MaxValue) {
+            throw "Invalid SceneGI $key on $Run"
+        }
+    }
+    foreach ($key in 'directionalCount','pointCount','spotCount','receivers','lightEvaluations',
+                      'shadowRays','shadowVisible','shadowTruncated','materials','textures',
+                      'indexBuffers','normalBuffers','tangentBuffers','uvBuffers') {
+        if ($stats.$key -isnot [long] -or $stats.$key -lt 0 -or $stats.$key -gt [uint32]::MaxValue) {
+            throw "Invalid SceneGI counter $key on $Run"
+        }
+    }
+    foreach ($key in 'textures','indexBuffers','normalBuffers','tangentBuffers','uvBuffers') {
+        if ($stats.$key -gt 640) { throw "SceneGI table overflow $key on $Run" }
+    }
+    $surfaceMode = if ($samplingFlags -band 128) { $SceneGISurface } else { '' }
+    $radianceMode = if ($samplingFlags -band 256) { $SceneGIRadiance } else { '' }
+    $adaptiveMode = if ($samplingFlags -band 512) { $SceneGIAdaptive } else { '' }
+    $traced = Get-SceneGITracedReceivers $Data $samplingFlags $Width $Height $surfaceMode $Frame $radianceMode $adaptiveMode
+    $segments = Get-SceneGITransmissionSegments $GI $samplingFlags -Window
+    Assert-SceneGIPathCounts $stats $GI.rays $GI.hits $GI.reflectedRays $SceneGISamples $Width $Height $traced $segments
+    $lightCount = $stats.directionalCount + $stats.pointCount + $stats.spotCount
+    if ($GI.hits -gt $GI.rays -or $GI.invalidSamples -or $GI.failureMask -or
+        $GI.reflectedRays -gt $GI.rays -or ($GI.reflectedRays -gt 0) -ne $stats.litReflections -or
+        !$stats.receivers -or $stats.receivers -gt $Width * $Height -or !$stats.materials -or
+        !$stats.indexBuffers -or !$stats.normalBuffers -or $stats.directionalCount -gt 1 -or
+        $stats.shadowTruncated -or $stats.shadowVisible -gt $stats.shadowRays -or $stats.shadowRays -gt $GI.rays -or
+        $stats.pointCount -gt 256 -or $stats.spotCount -gt 128 -or
+        (!$lightCount -and ($stats.lightEvaluations -or $stats.shadowRays)) -or
+        ($lightCount -and !$stats.lightEvaluations)) {
+        throw "Invalid SceneGI transport on $Run (rays=$($GI.rays), truncated=$($stats.shadowTruncated), mask=$($GI.failureMask))"
+    }
+}
+
+function Assert-SceneGIPresentation($Report, $Frame, $Run, [bool]$Screen) {
+    $d = $Report.renderDiagnostics
+    $gi = Get-SceneGIReadback $Report
+    Assert-SceneGIReadback $d $gi $Frame $Run
+    $receipt = $Report.visualContractReceipt.renderExecutionReceipt
+    $plan = $receipt.lighting
+    $stats = $d.sceneGI
+    if ($SceneGIAdaptive) { Assert-SceneGIAdaptiveHistory $stats $gi $receipt.postProcess }
+    if ($Report.submittedFrameSequence -ne $Frame -or $Report.presentedFrameSequence -ne $Frame -or
+        $d.completedPresentedFrameSequence -ne $Frame -or $d.engineRequiredSceneFrameSequence -ne $Frame -or
+        $d.renderSceneFrameSequence -ne $Frame -or $d.pointLightAdmittedCount -ne $stats.pointCount -or
+        $d.spotLightAdmittedCount -ne $stats.spotCount -or $plan.pointLightAdmittedCount -ne $stats.pointCount -or
+        $plan.spotLightAdmittedCount -ne $stats.spotCount -or $plan.pointLightRequestedCount -ne $stats.pointCount -or
+        $plan.spotLightRequestedCount -ne $stats.spotCount -or $plan.pointLightOverflowCount -or $plan.spotLightOverflowCount -or
+        $stats.directionalCount -ne [int]($plan.primaryDirectionalLightId -ne 0) -or
+        !$receipt.postProcess.exposureExecuted -or
+        $gi.exposureStateContentHash -ne $receipt.postProcess.taaExposureStateHash -or
+        $gi.exposureStateContentHash -ne $receipt.postProcess.toneMapExposureStateHash -or
+        !$receipt.postProcess.historyCommitted -or $receipt.postProcess.historyAbandoned -or
+        ($CaptureTick -eq 8 -and $Report.visualContractReceipt.deterministicQualification -ne $false)) {
+        throw "SceneGI presentation, lights, or exposure mismatch: $Run"
+    }
+    $trace = $d.PSObject.Properties['presentedSSRTrace']
+    if ($Screen -ne ($null -ne $trace)) { throw "Unexpected SceneGI SSR selection: $Run" }
+    if ($Screen) {
+        $ssr = $trace.Value
+        foreach ($key in 'presented','executed','graphExecutionFinalized','traceScheduled','hiZBuilt') {
+            if ($ssr.$key -isnot [bool] -or !$ssr.$key) { throw "Missing SSR $key on $Run" }
+        }
+        $owner = $receipt.features | Where-Object featureId -eq 9
+        $expectedLevels = [System.Numerics.BitOperations]::Log2([uint32][Math]::Max($Width,$Height)) + 1
+        if ($ssr.frameSequence -ne $Frame -or $ssr.hiZMipCount -ne $expectedLevels -or
+            $ssr.hiZPassCount -ne $ssr.hiZMipCount -or $ssr.tracePassCount -ne 1 -or
+            $ssr.resolvePassCount -ne 1 -or $owner.graphPassCount -ne $ssr.hiZMipCount + 2) {
+            throw "Missing same-frame SceneGI reflection trace: $Run"
+        }
     }
 }
 
 function Assert-TemporalCaptureWindow {
-    param([string]$Stem, [int]$Count, [int]$FinalTick, $Capture, $FinalReport)
+    param([string]$Stem, [int]$Count, [int]$FinalTick, $Capture, $FinalReport, [bool]$Banded = $false)
     $manifest = Get-Content -LiteralPath "$Stem-window.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($manifest.schema -cne 'RVX.TemporalCaptureWindow' -or $manifest.schemaVersion -ne 1 -or
         $manifest.width -ne 2560 -or $manifest.height -ne 1440 -or $manifest.frames.Count -ne $Count) {
@@ -262,12 +617,14 @@ function Assert-TemporalCaptureWindow {
     }
     $name = [IO.Path]::GetFileName($Stem)
     $epoch = $manifest.frames[0].temporalEpoch
+    $radianceFrames = @{}
     for ($i=0; $i -lt $Count; ++$i) {
         $row = $manifest.frames[$i]
         $offset = $Count - 1 - $i
         $tick = $FinalTick - $offset
         $path = if ($offset) { "$Stem-frame-$tick.ppm" } else { "$Stem.ppm" }
         if ($row.tick -ne $tick -or $row.requestId -ne $i + 1 -or
+            ($Banded -and $row.frameSequence -isnot [long]) -or
             $row.frameSequence -ne $Capture.captureCarryingFrameSequence - $offset -or
             $row.frameSequence -le 0 -or $row.temporalEpoch -le 0 -or $row.temporalEpoch -ne $epoch -or
             $row.cameraIdentity -ne $Capture.captureCameraEntityPacked -or
@@ -283,7 +640,51 @@ function Assert-TemporalCaptureWindow {
             (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $row.imageSha256) {
             throw "Mismatched or incomplete $name capture window at tick $tick"
         }
-        if ($historyWindow) {
+        if (!$SceneGI) { Assert-SceneGISamplingField $row 0 }
+        if ($SceneGI) {
+            Assert-SceneGIReadback $row $row.diffuseGI $row.frameSequence "$name tick $tick"
+            if ($SceneGIAdaptive) {
+                $prior = if ($i) { $manifest.frames[$i-1] }
+                Assert-SceneGIAdaptiveHistory $row.sceneGI $row.diffuseGI $row $prior
+            }
+            if ($samplingFlags -band 256) {
+                $cache = $row.sceneGI.sampling.radianceCache
+                if ($radianceFrames.ContainsKey($cache.sourceFrame)) {
+                    Assert-SceneGIRadianceSource $cache $radianceFrames[$cache.sourceFrame]
+                }
+                $radianceFrames[$row.frameSequence] = $cache
+            }
+            $final = $FinalReport.renderDiagnostics
+            if (!$ShowcaseTour -and $View -ne 'walkthrough' -and
+                $row.sceneGI.lightContentKey -ne $final.sceneGI.lightContentKey) {
+                throw "SceneGI light identity changed in static window at tick $tick"
+            }
+            if (!$offset) {
+                $observed = Get-SceneGIReadback $FinalReport
+                foreach ($field in $observed.PSObject.Properties.Name) {
+                    if ($row.diffuseGI.$field -ne $observed.$field) { throw "Final GI $field differs: $name" }
+                }
+                foreach ($field in $final.sceneGI.PSObject.Properties.Name) {
+                    if ($field -ceq 'sampling') {
+                        foreach ($key in $final.sceneGI.sampling.PSObject.Properties.Name) {
+                            if ($key -cin 'screen','gather','surfaceCache','radianceCache','adaptive') {
+                                foreach ($counter in $final.sceneGI.sampling.$key.PSObject.Properties.Name) {
+                                    if ($row.sceneGI.sampling.$key.$counter -ne $final.sceneGI.sampling.$key.$counter) {
+                                        throw "Final SceneGI $key counter $counter differs: $name"
+                                    }
+                                }
+                                continue
+                            }
+                            if ($row.sceneGI.sampling.$key -ne $final.sceneGI.sampling.$key) {
+                                throw "Final SceneGI sampling counter $key differs: $name"
+                            }
+                        }
+                        continue
+                    }
+                    if ($row.sceneGI.$field -ne $final.sceneGI.$field) { throw "Final SceneGI $field differs: $name" }
+                }
+            }
+        } elseif ($historyWindow) {
             $endReport = if (!$offset) { $FinalReport } else { $null }
             Assert-RoomHistoryFrame -Row $row -FinalReport $endReport
         } elseif ($row.PSObject.Properties['diffuseGI']) {
@@ -311,6 +712,10 @@ function Assert-TemporalCaptureWindow {
     }
     if ($manifest.frames[-1].sourceSceneRevision -ne $Capture.captureSceneRevision) {
         throw "Capture window disagrees with the final scene revision for $name"
+    }
+    Assert-SceneGIBandLog "$Stem.log" $Banded ($manifest.frames.frameSequence) $Width $Height $SceneGISamples $name
+    if ($SceneGIAdaptive) {
+        Assert-SceneGIAdaptiveLog "$Stem.log" $manifest.frames $Capture.deterministicSeed $SceneGIAdaptive
     }
 }
 
@@ -404,6 +809,96 @@ function Get-ShaderInventory {
 if (!$CookedShaderRoot) {
     $fixtureDigest = Get-VerifiedShowcaseShaderDigest $root $build $Configuration $shaderBackend
 }
+if ($high09) {
+    $high09Archive = Join-Path $root 'build/RVXBatch01/joint09b-inputs/index.json'
+    $high09ArchiveSha256 = (Get-FileHash -LiteralPath $high09Archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($high09ArchiveSha256 -cne '16f42c41839e78326b0c13f2728d1de0b0cf169a06c3b279d45992f7f3f5c1ed') {
+        throw 'High-load capture requires the pinned joint09b input archive.'
+    }
+    $high09Inputs = Get-Content -LiteralPath $high09Archive -Raw | ConvertFrom-Json -AsHashtable
+    if ($high09Inputs.prefix -cne 'joint09b' -or $high09Inputs.files.Count -ne 357 -or
+        $high09Inputs.files['Samples/RenderVerseSamples/Release/RenderVerseSamplesCooked.exe'] -cne $exeHash.ToLowerInvariant() -or
+        $high09Inputs.files['Tests/Fixtures/Gfx25CandidateShaders/Vulkan.sha256'] -cne $fixtureDigest.ToLowerInvariant()) {
+        throw 'High-load capture executable or shader publication differs from joint09b.'
+    }
+}
+if ($high09c) {
+    function Read-High09cReceipt($feature, [string]$label, [string]$relativePath) {
+        $spec = @($feature.verification | Where-Object { $_.id -ceq $label })
+        $proof = @($feature.evidence | Where-Object { $_.verificationId -ceq $label })
+        if ($spec.Count -ne 1 -or $proof.Count -ne 1 -or $spec[0].required -cne $true -or
+            $spec[0].expectedArtifact -cne $relativePath -or $proof[0].artifact -cne $relativePath -or
+            $proof[0].command -cne $spec[0].command -or $proof[0].result -cne 'passed' -or
+            $proof[0].exitCode -ne 0 -or $proof[0].artifactSha256 -notmatch '^[0-9a-f]{64}$') {
+            throw "Missing registered successful joint09c input: $label"
+        }
+        $path = Join-Path $root $relativePath
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -cne $proof[0].artifactSha256.ToLowerInvariant()) { throw "Changed joint09c evidence: $label" }
+        return @{ sha256 = $hash; data = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable) }
+    }
+    $ledger = Get-Content -LiteralPath (Join-Path $root 'feature_list.json') -Raw | ConvertFrom-Json -AsHashtable
+    $feature = @($ledger.features | Where-Object { $_.id -ceq 'gfx-24' })
+    if ($feature.Count -ne 1) { throw 'Missing or duplicated stress qualification feature.' }
+    $archive = Read-High09cReceipt $feature[0] 'joint09c-input-archive' 'build/RVXBatch01/joint09c-inputs/index.json'
+    $prepare = Read-High09cReceipt $feature[0] 'joint09c-prepare-r2' 'build/RVXBatch01/joint09c-prepare-r2.json'
+    $priorPath = Join-Path $root 'build/RVXBatch01/joint09b-inputs/index.json'
+    $priorPin = (Get-FileHash -LiteralPath $priorPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($priorPin -cne '16f42c41839e78326b0c13f2728d1de0b0cf169a06c3b279d45992f7f3f5c1ed') {
+        throw 'The joint09b predecessor was changed.'
+    }
+    $prior = Get-Content -LiteralPath $priorPath -Raw | ConvertFrom-Json -AsHashtable
+    $inputs = $archive.data
+    $prepared = $prepare.data
+    $hostPath = 'Samples/RenderVerseSamples/Release/RenderVerseSamplesCooked.exe'
+    $shaderPath = 'Tests/Fixtures/Gfx25CandidateShaders'
+    if ($inputs.schema -cne 'RVX.SceneTransportCostInputs.v1' -or
+        $inputs.prefix -cne 'joint09c' -or $inputs.files.Count -ne 357 -or
+        $inputs.files[$hostPath] -cne $exeHash.ToLowerInvariant() -or
+        $inputs.files[$hostPath] -ceq $prior.files[$hostPath] -or
+        $inputs.files["$shaderPath/Vulkan.sha256"] -cne $fixtureDigest.ToLowerInvariant() -or
+        $prepared.schema -cne 'RVX.JointSceneInputs.v1' -or $prepared.prefix -cne 'joint09c' -or
+        $prepared.reference -cne 'gallery56d' -or $prepared.commit -cne $commit -or
+        $prepared.passed -cne $true -or $prepared.evidenceComplete -cne $true -or $prepared.errors.Count -ne 0 -or
+        $prepared.host -cne $inputs.files[$hostPath] -or $prepared.indexSha256 -cne $archive.sha256 -or
+        $prepared.priorArchiveSha256 -cne $priorPin -or $prepared.priorExecutableSha256 -cne $prior.files[$hostPath] -or
+        $prepared.finalExactPerBackend -ne 172) {
+        throw 'Wrong joint09c stress host, predecessor or preparation identity.'
+    }
+    foreach ($api in @('DX12','Vulkan')) {
+        $programs = @($inputs.files.Keys | Where-Object { $_ -clike "$shaderPath/$api/*.rvxshader" })
+        if ($programs.Count -ne 172 -or $prepared.verifiedFixtures[$api.ToLowerInvariant()] -cne $inputs.files["$shaderPath/$api.sha256"]) {
+            throw "Wrong joint09c program inventory: $api"
+        }
+    }
+    # The new cooker changed the fixture receipts, not any shader. Bind
+    # both generations and their complete 172-program byte lists.
+    if ($archive.sha256 -cne '6747285cb453623f2e56bd609a51f7c38534aede36a904d355aaffadd674a049') {
+        throw 'Unexpected ordered publication.'
+    }
+    $republished = @("$shaderPath/DX12.sha256", "$shaderPath/Vulkan.sha256")
+    foreach ($api in @('DX12','Vulkan')) {
+        $oldReceipt = $prepared.cookerPublications.joint09b[$api]
+        $newReceipt = $prepared.cookerPublications.joint09c[$api]
+        if ($oldReceipt.programs -ne 172 -or $newReceipt.programs -ne 172 -or
+            $oldReceipt.publication -cne $prior.files["$shaderPath/$api.sha256"] -or
+            $newReceipt.publication -cne $inputs.files["$shaderPath/$api.sha256"] -or
+            $oldReceipt.programList -cnotmatch '^[0-9a-f]{64}$' -or
+            $oldReceipt.programList -cne $newReceipt.programList) {
+            throw "Wrong ordered shader publication: $api"
+        }
+    }
+    foreach ($path in $prior.files.Keys) {
+        if (!$inputs.files.Contains($path) -or
+            ($path -cne $hostPath -and $path -cnotin $republished -and $inputs.files[$path] -cne $prior.files[$path])) {
+            throw "joint09c changed an application input: $path"
+        }
+        $livePin = (Get-FileHash -LiteralPath (Join-Path $build $path) -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($livePin -cne $inputs.files[$path]) { throw "Changed live joint09c input: $path" }
+    }
+    $high09ArchiveSha256 = $archive.sha256
+    $high09cPrepareSha256 = $prepare.sha256
+}
 $shaderInventory = @(Get-ShaderInventory)
 New-Item -ItemType Directory -Path $output | Out-Null
 $environment = @{}
@@ -437,8 +932,11 @@ try {
             '--width',"$Width",'--height',"$Height",'--screenshot',"$stem.ppm",
             '--report',"$stem.json",'--diagnostics','--validation')
         if ($ShowcaseProfile) { $arguments += @('--showcase-profile',$ShowcaseProfile) }
+        if ($SceneGI) { $arguments += @('--scene-gi',$SceneGI,'--scene-gi-samples',"$SceneGISamples") }
+        if ($samplingFlags) { $arguments += @(Get-SceneGISamplingArguments $samplingFlags $SceneGISurface $SceneGIRadiance $SceneGIAdaptive) }
         if ($ShowcaseTour) { $arguments += '--showcase-tour' }
         if ($CaptureWindow) { $arguments += @('--capture-window', "$CaptureWindow") }
+        if ($RenderBudgetMiB) { $arguments += @('--render-budget-mib', "$RenderBudgetMiB") }
         if ($BorderlessWindow) { $arguments += '--borderless-window' }
         if ($DeferredInstancing) { $arguments += '--deferred-instancing' }
         if ($DisableInstancing) { $arguments += @('--instancing', 'disabled') }
@@ -487,8 +985,10 @@ try {
                 $sampleProcess.Dispose()
             }
         } else {
+            if ($highStress) { $invocationStarted = [DateTimeOffset]::UtcNow.ToString('o') }
             & $exe @arguments *> "$stem.log"
             $exitCode = $LASTEXITCODE
+            if ($highStress) { $invocationExited = [DateTimeOffset]::UtcNow.ToString('o') }
         }
         $timer.Stop()
         $launch = [ordered]@{
@@ -496,12 +996,24 @@ try {
             processElapsedMs=$timer.ElapsedMilliseconds; exitCode=$exitCode; arguments=$arguments
         }
         if ($RoomGIPoint) { $launch['timedOut'] = $timedOut }
+        if ($highStress) {
+            $launch['qualificationInputArchiveSha256'] = $high09ArchiveSha256
+            $launch['invocationStartedAtUtc'] = $invocationStarted
+            $launch['invocationExitedAtUtc'] = $invocationExited
+        }
+        if ($high09c) { $launch['qualificationPrepareSha256'] = $high09cPrepareSha256 }
+        if ($samplingFlags) { $launch['sceneGISamplingFlags'] = $samplingFlags }
+        if ($SceneGISurface) { $launch['sceneGISurfaceMode'] = $SceneGISurface }
+        if ($SceneGIRadiance) { $launch['sceneGIRadianceMode'] = $SceneGIRadiance }
+        if ($SceneGIAdaptive) { $launch['sceneGIAdaptiveMode'] = $SceneGIAdaptive }
         $launch | ConvertTo-Json | Set-Content -LiteralPath "$stem-launch.json" -Encoding utf8NoBOM
         if ($timedOut) { throw "$id exceeded its process deadline; see $stem.log" }
         if ($exitCode -ne 0) { throw "$id exited $exitCode; see $stem.log" }
         # API debug layers do not observe commands rejected by the RHI before
         # submission. Such errors invalidate even an otherwise successful frame.
-        if (Select-String -LiteralPath "$stem.log" -Pattern '\[(RHI|RENDER|CORE)\]\s+\[(error|critical)\]' -Quiet) {
+        # Adaptive capture logs are checked together with the tile stream below.
+        $errorPattern = '\[(RHI|RENDER|CORE)\]\s+\[(error|critical)\]|RVX_GI_(ADAPTIVE|QUAD)_'
+        if (!$SceneGIAdaptive -and (Select-String -LiteralPath "$stem.log" -Pattern $errorPattern -Quiet)) {
             throw "Engine error in $stem.log"
         }
         foreach ($path in @("$stem.json","$stem-native.json","$stem.ppm")) {
@@ -509,6 +1021,12 @@ try {
                 (Get-Item -LiteralPath $path).Length -eq 0) { throw "Missing evidence: $path" }
         }
         $report = Get-Content -LiteralPath "$stem.json" -Raw | ConvertFrom-Json
+        if ($SceneGI) {
+            $recorded = Get-Content -LiteralPath "$stem-launch.json" -Raw | ConvertFrom-Json
+            Assert-SceneGISamplingLaunch $recorded $samplingFlags $SceneGISurface $SceneGIRadiance $SceneGIAdaptive
+        } else {
+            Assert-SceneGISamplingField $report.renderDiagnostics 0
+        }
         Assert-SceneValidationEvidence $Backend "$stem-native.json" $report.renderDiagnostics -RequireNoWarnings
         if (!$report.runtimeComposition.cookedShaderProvider -or
             $report.runtimeComposition.sourceShaderFallbackEnabled -or
@@ -541,12 +1059,74 @@ try {
             foreach ($byte in $header) {
                 if ($image.ReadByte() -ne $byte) { throw "Unexpected P6 capture header: $id" }
             }
+            if ($ShowcaseTour -and $scene -eq 'authored-living-room' -and $Width -eq 2560 -and $Height -eq 1440 -and
+                $RoomGIView -eq 'beauty' -and ($null -eq $RoomExposureEV100 -or $RoomExposureEV100 -eq 1)) {
+                # The original route could render only the back of the wall.
+                # Sample one pixel per 16x16 tile from the actual 2K beauty.
+                $rgb = [IO.File]::ReadAllBytes("$stem.ppm")
+                $luma = [int[]]::new(($Width / 16) * ($Height / 16))
+                $sample = 0
+                for ($y = 8; $y -lt $Height; $y += 16) {
+                    for ($x = 8; $x -lt $Width; $x += 16) {
+                        $i = $header.Length + 3 * ($y * $Width + $x)
+                        $luma[$sample++] = (54 * $rgb[$i] + 183 * $rgb[$i + 1] + 19 * $rgb[$i + 2]) -shr 8
+                    }
+                }
+                [Array]::Sort($luma)
+                $p05 = [int][Math]::Ceiling($sample * 0.05) - 1
+                $p95 = [int][Math]::Ceiling($sample * 0.95) - 1
+                if ($sample -ne $luma.Length -or ($luma[$p95] - $luma[$p05]) -lt 16) {
+                    throw "Living room tour lacks visible scene contrast at tick $CaptureTick"
+                }
+            }
         } finally {
             $image.Dispose()
         }
         $capture = $report.visualContractReceipt
         $frame = $capture.captureCarryingFrameSequence
         $receipt = $capture.renderExecutionReceipt
+        $sceneScreen = $SceneGI -ceq 'diffuse' -and ($scene -ne 'rainfall-gorge' -or $ShowcaseProfile -eq 'cinematic')
+        $bandedGI = Test-SceneGIBandedCapture $Backend $SceneGI $samplingFlags $Width $Height $SceneGISamples
+        Assert-ScenePassOwners $receipt ($expectsRoomGI -or [bool]$SceneGI) ($RoomGISsr.IsPresent -or $sceneScreen) $id `
+            ([bool]($samplingFlags -band 2)) ([bool]($samplingFlags -band 64)) $bandedGI
+        if ($SceneGI) { Assert-SceneGIPresentation $report $frame $id $sceneScreen }
+        if (!$CaptureWindow) {
+            Assert-SceneGIBandLog "$stem.log" $bandedGI $report.presentedFrameSequence $Width $Height $SceneGISamples $id
+        }
+        if ($SceneGIAdaptive -and !$CaptureWindow) {
+            $single = @{frameSequence=$frame; requestId=1L; tick=$CaptureTick; sceneGI=$report.renderDiagnostics.sceneGI}
+            Assert-SceneGIAdaptiveLog "$stem.log" @($single) $capture.deterministicSeed $SceneGIAdaptive
+        }
+        if ($RenderBudgetMiB) {
+            $limit = [long]$RenderBudgetMiB * 1MB
+            foreach ($phase in 'workBudget','shutdownWorkBudget') {
+                $budget = $report.renderDiagnostics.$phase
+                if ($budget.enabled -isnot [bool] -or !$budget.enabled -or
+                    $budget.limits.device -ne $limit -or $budget.peakDevice -le 0 -or
+                    $budget.peakDevice -gt $limit -or $budget.deniedUploads -ne 0 -or
+                    $budget.poolRejections -ne 0) {
+                    throw "Invalid or exhausted render work budget in $phase for $id"
+                }
+            }
+            $last = $report.renderDiagnostics.shutdownWorkBudget.used
+            if ($last.staging -ne 0 -or $last.resident -ne 0 -or $last.retiring -ne 0) {
+                throw "Device reservations survived shutdown for $id"
+            }
+            $tables = $report.renderDiagnostics.gpuSceneBudget
+            $geometry = $report.renderDiagnostics.workBudget.byClass.geometry
+            foreach ($field in 'residentBytes','stagingBytes','estimatedResidentBytes','estimatedStagingBytes','rejections') {
+                if ($tables.$field -isnot [long] -or $tables.$field -lt 0) {
+                    throw "Invalid GPUScene $field in $id"
+                }
+            }
+            if ($tables.rejections -ne 0 -or $tables.residentBytes -eq 0 -or
+                $tables.residentBytes -lt $report.renderDiagnostics.gpuSceneAllocationBytes -or
+                $tables.residentBytes -gt $geometry.resident -or $tables.stagingBytes -gt $geometry.staging -or
+                $tables.estimatedResidentBytes -gt $tables.residentBytes -or
+                $tables.estimatedStagingBytes -gt $tables.stagingBytes) {
+                throw "Missing or inconsistent GPUScene accounting for $id"
+            }
+        }
         if ($null -ne $RoomGISeed -and
             $report.visualContractReceipt.deterministicSeed -ne $RoomGISeed) {
             throw "Expected seed $RoomGISeed in executed capture receipt: $id"
@@ -577,7 +1157,23 @@ try {
         }
         if ($RoomGISsr) {
             $ssr = $report.renderDiagnostics.presentedSSRTrace
+            if ($scene -eq 'authored-living-room' -and
+                ('RoomLocalSpecularOcclusion' -notin $report.enabledFeatures -or
+                 'LocalDiffuseIrradiance' -in $report.enabledFeatures -or
+                 -not $report.renderDiagnostics.localIrradiance.requested -or
+                 -not $report.renderDiagnostics.localIrradiance.inputsReady -or
+                 $report.renderDiagnostics.localIrradiance.executedFrame -ne $frame -or
+                 $report.renderDiagnostics.localIrradiance.presentedFrame -ne $frame)) {
+                throw "Missing indoor specular occlusion at the captured presentation for $id"
+            }
+            if ($cinematicRoom -and $ShowcaseTour -and
+                $report.renderDiagnostics.diffuseGIHits -lt [Math]::Ceiling($report.renderDiagnostics.diffuseGIRays / 100.0)) {
+                throw "Living room tour GI hit rate below 1% at tick $CaptureTick"
+            }
             if ($report.renderDiagnostics.diffuseGIFrameSequence -ne $frame -or
+                $report.renderDiagnostics.diffuseGIHits -isnot [long] -or
+                $report.renderDiagnostics.diffuseGIHits -le 0 -or
+                $report.renderDiagnostics.diffuseGIHits -gt $report.renderDiagnostics.diffuseGIRays -or
                 $report.renderDiagnostics.litReflectionRays -ne 0 -or
                 $ssr.frameSequence -ne $frame -or -not $ssr.presented -or
                 -not $ssr.graphExecutionFinalized -or -not $ssr.executed -or
@@ -586,22 +1182,12 @@ try {
                 $ssr.resolvePassCount -ne 1) {
                 throw "Missing same-frame GI and SSR trace execution: $id"
             }
-            $features = @($receipt.features | Where-Object phase -eq 'reflection')
-            if ($features.Count -ne 1) { throw "Expected one reflection feature: $id" }
-            $feature = $features[0]
-            if (-not $feature.selected -or -not $feature.readiness.executed -or $feature.fallbackUsed -or
-                $feature.executedGraphPassCount -ne $feature.graphPassCount -or
-                $feature.graphPassNames.Count -ne $feature.graphPassCount -or
-                $feature.graphPassNames -ccontains 'SSRNeutralReflectionInputs') {
-                throw "Incomplete reflection feature execution: $id"
-            }
-            foreach ($pass in @('RayTracedDiffuseGI','SSRHiZBase','SSRHiZTrace','SSRProbeIBLResolve')) {
-                if (@($feature.graphPassNames -ceq $pass).Count -ne 1) {
-                    throw "Missing or duplicate $pass in capture receipt: $id"
-                }
-            }
-            if (@($feature.graphPassNames -ceq 'SSRHiZReduce').Count -ne ($ssr.hiZMipCount - 1)) {
-                throw "Hi-Z mip chain does not match the capture receipt: $id"
+            $feature = $receipt.features | Where-Object featureId -eq 9
+            if ($ssr.hiZMipCount -isnot [long] -or $ssr.hiZMipCount -gt 32) { throw "Invalid Hi-Z chain: $id" }
+            $expected = @('SSRHiZBase') + @('SSRHiZReduce') * ($ssr.hiZMipCount - 1) + @('SSRHiZTrace','SSRProbeIBLResolve')
+            if ($feature.graphPassCount -ne $expected.Count) { throw "Incomplete SSR: $id" }
+            for ($i = 0; $i -lt $expected.Count; ++$i) {
+                if ($feature.graphPassNames[$i] -cne $expected[$i]) { throw "Wrong SSR execution: $id" }
             }
         }
         $ao = $receipt.ambientOcclusion
@@ -635,7 +1221,7 @@ try {
             Assert-DrawLane $report.renderDiagnostics $RenderPath
             Assert-DrawLighting $ao $receipt.postProcess
         }
-        $realtimeRoom = $scene -eq 'authored-living-room' -and $ShowcaseProfile -eq 'realtime' -and
+        $realtimeRoom = !$SceneGI -and $scene -eq 'authored-living-room' -and $ShowcaseProfile -eq 'realtime' -and
             $pipeline -eq 'deferred'
         if ($DisableInstancing -and $report.renderDiagnostics.instancingRequestedMode -cne 'Disabled') {
             throw "The instancing control was not honored: $id"
@@ -711,8 +1297,8 @@ try {
             if ($View -ne 'walkthrough' -and 'RoadsideStationInspectionLightsOn' -notin $report.enabledFeatures) {
                 throw "Expected the inspection lights for a static Northline view: $id"
             }
-            if ($View -eq 'walkthrough' -and $CaptureTick -in @(360,480,900)) {
-                $switchOn = $CaptureTick -eq 480
+            if ($View -eq 'walkthrough') {
+                $switchOn = $CaptureTick -ge 390 -and $CaptureTick -lt 540
                 $requiredState = if ($switchOn) { 'RoadsideStationInspectionLightsOn' } else { 'RoadsideStationInspectionLightsOff' }
                 if ($requiredState -notin $report.enabledFeatures -or
                     'RoadsideStationSwitchReached' -notin $report.enabledFeatures -or
@@ -728,7 +1314,7 @@ try {
                 $returned = $CaptureTick -eq 900
                 $x = if ($returned) { 6000 } else { 3080 }
                 $z = if ($returned) { 11000 } else { 20 }
-                $toggles = if ($returned) { 2 } elseif ($switchOn) { 1 } else { 0 }
+                $toggles = if ($CaptureTick -ge 540) { 2 } elseif ($switchOn) { 1 } else { 0 }
                 if ($observed.walkthrough_tick -ne $CaptureTick -or $observed.entered_office -ne 1 -or
                     $observed.entered_bay -ne 1 -or $observed.inspection_toggle_count -ne $toggles -or
                     !$observed.ContainsKey('position_x_mm') -or !$observed.ContainsKey('position_z_mm') -or
@@ -748,10 +1334,25 @@ try {
         }
         $result = [ordered]@{ scene=$scene; pipeline=$pipeline; runId=$id; roomGI=$expectsRoomGI;
             deterministicSeed=$report.visualContractReceipt.deterministicSeed;
+            launchSha256=(Get-FileHash -LiteralPath "$stem-launch.json" -Algorithm SHA256).Hash;
+            logSha256=(Get-FileHash -LiteralPath "$stem.log" -Algorithm SHA256).Hash;
             report="$stem.json"; reportSha256=(Get-FileHash "$stem.json" -Algorithm SHA256).Hash;
             catalog=$report.catalogPath; catalogSha256=(Get-FileHash $report.catalogPath -Algorithm SHA256).Hash;
             imageSha256=(Get-FileHash "$stem.ppm" -Algorithm SHA256).Hash;
             nativeSha256=(Get-FileHash "$stem-native.json" -Algorithm SHA256).Hash }
+        if ($expectsRoomGI) { $result['diffuseGIFeatureId'] = 13 }
+        if ($SceneGI) {
+            $result['diffuseGIFeatureId'] = 13
+            $result['sceneGIRequest'] = $SceneGI
+            $result['sceneGISamples'] = [int]$SceneGISamples
+            if ($samplingFlags) { $result['sceneGISamplingFlags'] = $samplingFlags }
+            if ($SceneGISurface) { $result['sceneGISurfaceMode'] = $SceneGISurface }
+            if ($SceneGIRadiance) { $result['sceneGIRadianceMode'] = $SceneGIRadiance }
+            if ($SceneGIAdaptive) { $result['sceneGIAdaptiveMode'] = $SceneGIAdaptive }
+            $result['sceneGI'] = $report.renderDiagnostics.sceneGI
+            $result['presentedFrameSequence'] = $frame
+            $result['screenSpaceReflections'] = $sceneScreen
+        }
         if ($realtimeRoom) {
             $result['roomGlobalIBL'] = [bool]$RoomGlobalIBL
             $result['presentedFrameSequence'] = $report.presentedFrameSequence
@@ -759,7 +1360,8 @@ try {
             $result['localIrradiance'] = $report.renderDiagnostics.localIrradiance
         }
         if ($CaptureWindow) {
-            Assert-TemporalCaptureWindow -Stem $stem -Count $CaptureWindow -FinalTick $CaptureTick -Capture $capture -FinalReport $report
+            Assert-TemporalCaptureWindow -Stem $stem -Count $CaptureWindow -FinalTick $CaptureTick `
+                -Capture $capture -FinalReport $report -Banded $bandedGI
             $result['windowSha256'] = (Get-FileHash -LiteralPath "$stem-window.json" -Algorithm SHA256).Hash
         }
         if ($DeferredInstancing) { $result['deferredInstancing'] = $inst }
@@ -801,9 +1403,19 @@ try {
         roomExposureEV100=$recordedExposure; cookedShaderRoot=$shaders;
         executableSha256=$exeHash; shaders=$shaderInventory; results=$results;
         visualApproval=$false; note='Local current-byte functional study, not immutable commit qualification or Golden approval.' }
-    if ($ShowcaseProfile -eq 'realtime' -and 'authored-living-room' -in $Scenes -and 'deferred' -in $Pipelines) {
+    if ($SceneGI) {
+        $study['sceneGI'] = $SceneGI
+        $study['sceneGISamples'] = [int]$SceneGISamples
+        if ($samplingFlags) { $study['sceneGISamplingFlags'] = $samplingFlags }
+        if ($SceneGISurface) { $study['sceneGISurfaceMode'] = $SceneGISurface }
+        if ($SceneGIRadiance) { $study['sceneGIRadianceMode'] = $SceneGIRadiance }
+        if ($SceneGIAdaptive) { $study['sceneGIAdaptiveMode'] = $SceneGIAdaptive }
+        $study['shortDiagnostic'] = $CaptureTick -eq 8
+    }
+    if (!$SceneGI -and $ShowcaseProfile -eq 'realtime' -and 'authored-living-room' -in $Scenes -and 'deferred' -in $Pipelines) {
         $study['roomGlobalIBL'] = [bool]$RoomGlobalIBL
     }
+    if ($RenderBudgetMiB) { $study['renderBudgetMiB'] = $RenderBudgetMiB }
     if ($RoomGISsr) { $study['roomGISsr'] = $true }
     if ($RoomGIPoint) {
         $study['roomGIPoint'] = $RoomGIPoint.ToLowerInvariant()

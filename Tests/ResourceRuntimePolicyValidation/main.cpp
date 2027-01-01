@@ -1,9 +1,14 @@
 #include "Common/FilesystemLinkTestSupport.h"
 #include "Core/Diagnostics/ContentHash.h"
+#include "Core/Hash/SHA256.h"
+#include "Core/Job/JobSystem.h"
 #include "Core/Log.h"
 #include "Geometry/Asset/Material.h"
 #include "Geometry/Asset/Mesh.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include "Resource/Cooked/CookedMaterialArtifact.h"
+#include "Resource/Cooked/CookedModelArtifact.h"
+#include "Resource/Loader/CookedModelLoader.h"
 #include "Resource/RenderUploadRequestBuilder.h"
 #include "Resource/ResourceManager.h"
 #include "Resource/ResourceSubsystem.h"
@@ -17,11 +22,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <memory>
@@ -79,6 +88,18 @@ namespace
         }
 
         ResourceType GetType() const override { return m_type; }
+        std::vector<ResourceId> GetRequiredDependencies() const override
+        {
+            std::vector<ResourceId> result;
+            if (requiredChild != InvalidResourceId)
+                result.push_back(requiredChild);
+            if (additionalChild != InvalidResourceId)
+                result.push_back(additionalChild);
+            return result;
+        }
+
+        ResourceId requiredChild = InvalidResourceId;
+        ResourceId additionalChild = InvalidResourceId;
 
         const char* GetTypeName() const override
         {
@@ -131,6 +152,52 @@ namespace
         ResourceType m_type = ResourceType::Unknown;
         uint32 loadCount = 0;
         std::string lastPath;
+    };
+
+    class ReloadFixtureLoader final : public IResourceLoader
+    {
+    public:
+        ResourceType GetResourceType() const override { return ResourceType::Texture; }
+        std::vector<std::string> GetSupportedExtensions() const override { return {".png"}; }
+        bool Supports(const ResourceLoaderRequest& request) const noexcept override
+        {
+            return request.type == GetResourceType() &&
+                   request.domain == ResourceLoadDomain::SourceAsset;
+        }
+        bool Prepare(const ResourceLoadPreparationContext& context,
+                     PreparedResourceBundle& bundle, ResourceLoadError& error) override
+        {
+            ++prepareCount;
+            const auto choice = mode;
+            if (beforeReturn)
+                beforeReturn();
+            if (choice == "parse-error")
+            {
+                error = {ResourceLoadErrorCode::LoaderFailure, "Injected source parse failure."};
+                return false;
+            }
+            auto resource = ResourceHandle<RecordingResource>(new RecordingResource(
+                choice == "validation-error" ? ResourceType::Mesh : ResourceType::Texture));
+            resource->SetId(context.rootResourceId);
+            resource->SetPath(context.requestedPath);
+            const std::string childPath = context.resourceIdentityPath + childSuffix;
+            child = sharedChild != InvalidResourceId ? sharedChild : GenerateResourceId(childPath);
+            resource->requiredChild = child;
+            resource->additionalChild = additionalChild;
+            auto dependency = ResourceHandle<IResource>(new RecordingResource(ResourceType::Texture));
+            dependency->SetId(child);
+            dependency->SetPath(childPath);
+            dependency->SetName(choice);
+            return bundle.AddDependency(dependency) &&
+                   bundle.SetRoot(ResourceHandle<IResource>(resource.Get()));
+        }
+        std::function<void()> beforeReturn;
+        std::string mode = "old";
+        ResourceId child = InvalidResourceId;
+        ResourceId sharedChild = InvalidResourceId;
+        ResourceId additionalChild = InvalidResourceId;
+        std::string childSuffix = "#reload-test";
+        uint32 prepareCount = 0;
     };
 
     class RecordingChangeMonitor final : public IResourceChangeMonitor
@@ -1402,6 +1469,225 @@ TEST(ResourceRuntimePolicyValidation, HotReloadRejectedByCookedRuntimePolicy)
     fs::remove_all(diagnosticRoot, removeError);
 }
 
+TEST(ResourceRuntimePolicyValidation, InvalidEditPreservesPublicationAndWatch)
+{
+    const fs::path root = MakeTempDirectory("InvalidSourceReload");
+    WriteTextFile(root / "albedo.png", "source");
+    ResourceManagerConfig config;
+    config.asyncThreadCount = 0;
+    config.enableHotReload = true;
+    config.runtimePolicy.mode = ResourceRuntimeMode::Editor;
+    config.runtimePolicy.allowSourceAssetReads = true;
+    config.runtimePolicy.sourceRoot = root.string();
+
+    ResourceManagerDependencies deps;
+    auto monitor = std::make_unique<RecordingChangeMonitor>();
+    auto* watch = monitor.get();
+    deps.changeMonitor = std::move(monitor);
+    auto loader = std::make_unique<ReloadFixtureLoader>();
+    auto* source = loader.get();
+    std::string loaderError;
+    ASSERT_TRUE(deps.loaderCatalog.Add(std::move(loader), loaderError)) << loaderError;
+    std::vector<ResourceLifecycleEventType> events;
+    ResourceManagerTestGuard guard(config, std::move(deps));
+    auto& manager = guard.GetManager();
+    constexpr auto path = "source://albedo.png";
+    const auto* original = manager.LoadResource(path);
+    ASSERT_NE(original, nullptr);
+    const ResourceId id = original->GetId();
+    const ResourceId childId = source->child;
+    const auto key = manager.FindPublishedAssetKey(id);
+    ASSERT_TRUE(key);
+    const auto oldRoot = manager.TryAcquireLoaded<RecordingResource>(id);
+    const auto oldChild = manager.TryAcquireLoaded<RecordingResource>(childId);
+    ASSERT_TRUE(oldChild);
+    EXPECT_EQ(oldChild->GetName(), "old");
+    manager.ProcessCompletedLoads();
+
+    manager.SetLifecycleEventCallback([&](const auto& event) { events.push_back(event.type); });
+    const auto edit = [&](std::string mode)
+    {
+        source->mode = std::move(mode);
+        watch->Queue(id);
+        manager.CheckForChanges();
+        manager.ProcessCompletedLoads();
+    };
+    for (const auto* failure : {"parse-error", "validation-error"})
+    {
+        edit(failure);
+        EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(id).Get(), oldRoot.Get());
+        EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(childId).Get(), oldChild.Get());
+        ASSERT_TRUE(watch->watched.contains(id));
+        EXPECT_TRUE(events.empty());
+    }
+
+    auto lease = manager.AcquireAssetResidencyLease(*key);
+    ASSERT_TRUE(lease.IsValid());
+    edit("blocked");
+    EXPECT_TRUE(manager.IsLoaded(*key));
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(childId).Get(), oldChild.Get());
+    EXPECT_TRUE(events.empty());
+    lease.Reset();
+    manager.ProcessCompletedLoads();
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(id).Get(), oldRoot.Get());
+    ASSERT_TRUE(watch->watched.contains(id));
+
+    ResourceLoadOptions options;
+    options.allowCacheLookup = false;
+    auto cancelled = manager.RequestAsync<IResource>(path, options);
+    ASSERT_TRUE(cancelled);
+    const auto cancelledBefore = manager.GetDiagnosticsSnapshot().cancelledLoadCount;
+    ASSERT_TRUE(cancelled.Cancel());
+    edit("cancelled");
+    EXPECT_FALSE(cancelled);
+    EXPECT_FALSE(cancelled.TryGet());
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().cancelledLoadCount, cancelledBefore + 1u);
+    EXPECT_EQ(manager.GetHotReloadDiagnostic().pendingReloadCount, 1u);
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(id).Get(), oldRoot.Get());
+    EXPECT_TRUE(events.empty());
+
+    edit("new");
+    const auto current = manager.TryAcquireLoaded<RecordingResource>(id);
+    const auto currentChild = manager.TryAcquireLoaded<RecordingResource>(childId);
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(currentChild);
+    EXPECT_NE(current.Get(), oldRoot.Get());
+    EXPECT_NE(currentChild.Get(), oldChild.Get());
+    EXPECT_EQ(currentChild->GetName(), "new");
+    EXPECT_EQ(oldChild->GetName(), "old");
+    EXPECT_EQ(manager.FindPublishedAssetKey(id), key);
+    EXPECT_TRUE(watch->watched.contains(id));
+    EXPECT_EQ(events, (std::vector<ResourceLifecycleEventType>{
+        ResourceLifecycleEventType::Reloaded, ResourceLifecycleEventType::Reloaded}));
+
+    // Acquire a lease while preparing. Publication must remember that it
+    // deferred this edit even after the lease has been released.
+    events.clear();
+    AssetResidencyLease lateLease;
+    source->beforeReturn = [&] { lateLease = manager.AcquireAssetResidencyLease(*key); };
+    edit("late-lease");
+    ASSERT_TRUE(lateLease.IsValid());
+    EXPECT_EQ(manager.GetHotReloadDiagnostic().pendingReloadCount, 1u);
+    EXPECT_TRUE(events.empty());
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(id).Get(), current.Get());
+    source->beforeReturn = {};
+    lateLease.Reset();
+    manager.CheckForChanges();
+    manager.ProcessCompletedLoads();
+    EXPECT_EQ(manager.GetHotReloadDiagnostic().pendingReloadCount, 0u);
+    const auto afterLease = manager.TryAcquireLoaded<RecordingResource>(childId);
+    ASSERT_TRUE(afterLease);
+    EXPECT_EQ(afterLease->GetName(), "late-lease");
+    EXPECT_NE(afterLease.Get(), currentChild.Get());
+
+    // A second active root holds the stable child identity. Replacing the
+    // first root cannot make a different child object canonical for that ID.
+    source->sharedChild = childId;
+    WriteTextFile(root / "second.png", "shared child");
+    ASSERT_NE(manager.LoadResource("source://second.png"), nullptr);
+    manager.ProcessCompletedLoads();
+    events.clear();
+    edit("shared-owner-must-keep-canonical-child");
+    EXPECT_NE(manager.TryAcquireLoaded<RecordingResource>(id).Get(), current.Get());
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(childId).Get(), afterLease.Get());
+    EXPECT_EQ(events, (std::vector<ResourceLifecycleEventType>{ResourceLifecycleEventType::Reloaded}));
+    manager.SetLifecycleEventCallback({});
+}
+
+TEST(ResourceRuntimePolicyValidation, SourceReloadRetiresOnlyRemovedOwnedChildren)
+{
+    const fs::path root = MakeTempDirectory("SourceReloadTopology");
+    WriteTextFile(root / "shared-owner.png", "shared owner");
+    WriteTextFile(root / "model.png", "editable root");
+    ResourceManagerConfig config;
+    config.asyncThreadCount = 0;
+    config.enableHotReload = true;
+    config.runtimePolicy.mode = ResourceRuntimeMode::Editor;
+    config.runtimePolicy.allowSourceAssetReads = true;
+    config.runtimePolicy.sourceRoot = root.string();
+
+    ResourceManagerDependencies deps;
+    auto monitor = std::make_unique<RecordingChangeMonitor>();
+    auto* watch = monitor.get();
+    deps.changeMonitor = std::move(monitor);
+    auto loader = std::make_unique<ReloadFixtureLoader>();
+    auto* source = loader.get();
+    std::string loaderError;
+    ASSERT_TRUE(deps.loaderCatalog.Add(std::move(loader), loaderError)) << loaderError;
+    std::vector<ResourceLifecycleEvent> events;
+    ResourceManagerTestGuard guard(config, std::move(deps));
+    auto& manager = guard.GetManager();
+
+    ASSERT_NE(manager.LoadResource("source://shared-owner.png"), nullptr);
+    const ResourceId sharedId = source->child;
+    source->additionalChild = sharedId;
+    const auto* rootResource = manager.LoadResource("source://model.png");
+    ASSERT_NE(rootResource, nullptr);
+    const ResourceId rootId = rootResource->GetId();
+    const ResourceId obsoleteId = source->child;
+    const auto oldRoot = manager.TryAcquireLoaded<RecordingResource>(rootId);
+    const auto oldChild = manager.TryAcquireLoaded<RecordingResource>(obsoleteId);
+    const auto shared = manager.TryAcquireLoaded<RecordingResource>(sharedId);
+    ASSERT_TRUE(oldRoot);
+    ASSERT_TRUE(oldChild);
+    ASSERT_TRUE(shared);
+    manager.ProcessCompletedLoads();
+    manager.SetLifecycleEventCallback([&](const auto& event) { events.push_back(event); });
+    const auto reload = [&]
+    {
+        watch->Queue(rootId);
+        manager.CheckForChanges();
+        manager.ProcessCompletedLoads();
+    };
+
+    source->childSuffix = "#different-child";
+    source->mode = "validation-error";
+    reload();
+    ASSERT_TRUE(watch->watched.contains(rootId));
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(rootId).Get(), oldRoot.Get());
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(obsoleteId).Get(), oldChild.Get());
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(sharedId).Get(), shared.Get());
+    EXPECT_FALSE(manager.IsLoaded(source->child));
+    EXPECT_TRUE(events.empty());
+
+    source->mode = "new topology";
+    reload();
+    const auto replacement = manager.TryAcquireLoaded<RecordingResource>(rootId);
+    const auto newChild = manager.TryAcquireLoaded<RecordingResource>(source->child);
+    ASSERT_TRUE(replacement);
+    ASSERT_TRUE(newChild);
+    EXPECT_NE(replacement.Get(), oldRoot.Get());
+    EXPECT_FALSE(manager.IsLoaded(obsoleteId));
+    EXPECT_FALSE(manager.TryAcquireLoaded<RecordingResource>(obsoleteId));
+    EXPECT_FALSE(manager.GetRegistry()->Contains(obsoleteId));
+    EXPECT_TRUE(manager.GetRegistry()->Contains(sharedId));
+    EXPECT_EQ(manager.TryAcquireLoaded<RecordingResource>(sharedId).Get(), shared.Get());
+    EXPECT_EQ(newChild->GetName(), "new topology");
+
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(events[0].type, ResourceLifecycleEventType::BeforeUnload);
+    EXPECT_EQ(events[0].resourceId, obsoleteId);
+    EXPECT_EQ(events[0].resource.Get(), oldChild.Get());
+    EXPECT_EQ(events[1].type, ResourceLifecycleEventType::Ready);
+    EXPECT_EQ(events[1].resourceId, newChild.GetId());
+    EXPECT_EQ(events[2].type, ResourceLifecycleEventType::Reloaded);
+    EXPECT_EQ(events[2].resourceId, rootId);
+    EXPECT_TRUE(watch->watched.contains(rootId));
+    const auto key = manager.FindPublishedAssetKey(rootId);
+    ASSERT_TRUE(key);
+    auto lease = manager.AcquireAssetResidencyLease(*key);
+    ASSERT_TRUE(lease.IsValid());
+    const auto& closure = lease.GetDependencyClosure();
+    const auto contains = [&closure](ResourceId id)
+    {
+        return std::find(closure.begin(), closure.end(), id) != closure.end();
+    };
+    EXPECT_TRUE(contains(newChild.GetId()));
+    EXPECT_TRUE(contains(sharedId));
+    EXPECT_FALSE(contains(obsoleteId));
+    manager.SetLifecycleEventCallback({});
+}
+
 TEST(ResourceRuntimePolicyValidation, EditorHotReloadTracksSourceResourceLoads)
 {
     const fs::path root = MakeTempDirectory("EditorHotReload");
@@ -1573,6 +1859,11 @@ namespace
             {
                 return {RenderResourceReserveCode::ShuttingDown, {}, {}};
             }
+            if (reservePressureCount != 0)
+            {
+                --reservePressureCount;
+                return {RenderResourceReserveCode::CapacityExceeded, {}, {}};
+            }
             const auto existing = assets.find(assetId);
             if (existing != assets.end())
             {
@@ -1604,8 +1895,12 @@ namespace
             ++enqueueAttempts;
             if (shuttingDown)
                 return {RenderUploadEnqueueCode::ShuttingDown};
-            if (pressureCount != 0)
+            const bool virtualUpload = request &&
+                request->GetSchemaVersion() == RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6;
+            if (pressureCount != 0 && (!pressureOnlyVirtual || virtualUpload))
             {
+                if (virtualUpload)
+                    pressuredVirtualRequest = request;
                 --pressureCount;
                 return {pressureCode};
             }
@@ -1708,7 +2003,10 @@ namespace
         }
 
         uint32 nextSlot = 1;
+        uint32 reservePressureCount = 0;
         uint32 pressureCount = 0;
+        bool pressureOnlyVirtual = false;
+        std::weak_ptr<const ResourceUploadRequest> pressuredVirtualRequest;
         RenderUploadEnqueueCode pressureCode =
             RenderUploadEnqueueCode::QueueFullByCount;
         uint32 reserveAttempts = 0;
@@ -1759,6 +2057,1417 @@ namespace
         return dependencies;
     }
 } // namespace
+
+namespace
+{
+    class HotReloadRetirementTexture final : public TextureResource
+    {
+    public:
+        std::vector<ResourceId> GetRequiredDependencies() const override
+        {
+            return dependencies;
+        }
+
+        std::vector<ResourceId> dependencies;
+    };
+
+    class HotReloadRetirementLoader final : public RenderTextureLoader
+    {
+    public:
+        bool Supports(const ResourceLoaderRequest& request) const noexcept override
+        {
+            return RenderTextureLoader::Supports(request) &&
+                   request.domain == ResourceLoadDomain::SourceAsset;
+        }
+
+        bool Prepare(const ResourceLoadPreparationContext& context,
+                     PreparedResourceBundle& bundle,
+                     ResourceLoadError& error) override
+        {
+            ResourceHandle<HotReloadRetirementTexture> root(new HotReloadRetirementTexture());
+            root->SetId(context.rootResourceId);
+            root->SetPath(context.requestedPath);
+            TextureMetadata metadata;
+            metadata.width = 2;
+            metadata.height = 2;
+            metadata.format = TextureFormat::RGBA8;
+            root->SetData(std::vector<uint8>(16, ++loadValue), metadata);
+
+            const auto addChild = [&](ResourceId id, const std::string& path)
+            {
+                ResourceHandle<TextureResource> child(BuildTexture());
+                child->SetId(id);
+                child->SetPath(path);
+                root->dependencies.push_back(id);
+                return bundle.AddDependency(ResourceHandle<IResource>(child.Get()));
+            };
+
+            // Both source roots own this child. Only the first root owns
+            // the versioned child whose GPU generation is being tested.
+            const std::string sharedPath = "a11-fixture-shared-child";
+            if (!addChild(sharedId, sharedPath))
+            {
+                error = {ResourceLoadErrorCode::LoaderFailure, "Could not stage the shared texture."};
+                return false;
+            }
+            if (std::filesystem::path(context.resolvedPath).filename() == "first.png")
+            {
+                const std::string childPath = context.resourceIdentityPath + "#obsolete-texture";
+                obsoleteId = GenerateResourceId(childPath);
+                if (includeObsolete && !addChild(obsoleteId, childPath))
+                {
+                    error = {ResourceLoadErrorCode::LoaderFailure, "Could not stage the obsolete texture."};
+                    return false;
+                }
+            }
+            if (!bundle.SetRoot(ResourceHandle<IResource>(root.Get())))
+            {
+                error = {ResourceLoadErrorCode::LoaderFailure, "Could not stage the root texture."};
+                return false;
+            }
+            return true;
+        }
+
+        const ResourceId sharedId = GenerateResourceId("a11-fixture-shared-child");
+        ResourceId obsoleteId = InvalidResourceId;
+        bool includeObsolete = true;
+    };
+
+    struct HotReloadRetirementFixture
+    {
+        fs::path root = MakeTempDirectory("SourceReloadGpuRetirement");
+        FakeResourceGateway gateway;
+        ResourceSubsystem subsystem;
+        bool initialized = false;
+
+        ~HotReloadRetirementFixture()
+        {
+            if (initialized)
+            {
+                FinishGpuUploads();
+                subsystem.BeginRenderShutdown();
+                subsystem.Deinitialize();
+            }
+            std::error_code ignored;
+            fs::remove(root / "first.png", ignored);
+            fs::remove(root / "second.png", ignored);
+            fs::remove(root, ignored);
+        }
+
+        void FinishGpuUploads(RenderResourceHandle failedReplacement = {})
+        {
+            while (!gateway.acceptedRequests.empty())
+            {
+                const auto handle = gateway.acceptedRequests.begin()->first;
+                const bool failed = handle == failedReplacement;
+                if (!failed)
+                {
+                    ++gateway.statuses.at(handle).committedContentRevision;
+                }
+                gateway.PublishTerminal(
+                    handle, RenderResourcePublicState::GPUReady,
+                    failed ? RenderResourceFailureCode::UploadSubmissionFailed
+                           : RenderResourceFailureCode::None);
+            }
+            subsystem.DrainTerminalRenderRequests();
+        }
+    };
+}
+
+TEST(ResourceRuntimePolicyValidation, SourceReloadRestartsFailedInitialGpuCreate)
+{
+    HotReloadRetirementFixture fixture;
+    WriteTextFile(fixture.root / "first.png", "source first");
+    auto config = MakeRenderResourceTestConfig(fixture.root);
+    config.enableHotReload = true;
+    auto dependencies = MakeLoaderDependencies<PreparedRenderTextureLoader>();
+    auto monitor = std::make_unique<RecordingChangeMonitor>();
+    auto* watch = monitor.get();
+    dependencies.changeMonitor = std::move(monitor);
+    auto& subsystem = fixture.subsystem;
+    auto& gateway = fixture.gateway;
+    subsystem.SetRenderResourceGateway(&gateway);
+    subsystem.Initialize(config, std::move(dependencies));
+    fixture.initialized = true;
+
+    const auto initial = subsystem.Load<TextureResource>("source://first.png");
+    ASSERT_TRUE(initial);
+    const AssetId asset{initial.GetId()};
+    subsystem.Tick(0.0f);
+    ASSERT_TRUE(gateway.assets.contains(asset));
+    const auto original = gateway.assets.at(asset);
+    ASSERT_TRUE(gateway.GetAcceptedRequest(original).lock());
+    gateway.PublishTerminal(original, RenderResourcePublicState::Failed,
+                            RenderResourceFailureCode::UploadSubmissionFailed);
+    subsystem.DrainTerminalRenderRequests();
+    watch->Queue(initial.GetId());
+    subsystem.Tick(0.0f);
+    const auto updated = subsystem.GetManager().TryAcquireLoaded<TextureResource>(initial.GetId());
+    ASSERT_TRUE(updated);
+    EXPECT_NE(updated.Get(), initial.Get());
+    ASSERT_EQ(gateway.releaseAttempts, 1u);
+    ASSERT_EQ(gateway.QueryResourceStatus(original).state, RenderResourcePublicState::Evicting);
+    gateway.PublishTerminal(original, RenderResourcePublicState::Released);
+    for (int i = 0; i < 4 && !gateway.assets.contains(asset); ++i)
+        subsystem.Tick(0.0f);
+    ASSERT_TRUE(gateway.assets.contains(asset));
+    const auto current = gateway.assets.at(asset);
+    ASSERT_NE(current, original);
+    const auto upload = gateway.GetAcceptedRequest(current).lock();
+    ASSERT_TRUE(upload);
+    EXPECT_EQ(upload->GetOperation(), RenderResourceContentOperation::Create);
+    fixture.FinishGpuUploads();
+    EXPECT_EQ(gateway.QueryResourceStatus(current).state, RenderResourcePublicState::GPUReady);
+    EXPECT_EQ(gateway.releaseAttempts, 1u);
+}
+
+TEST(ResourceRuntimePolicyValidation, SourceReloadReleasesOldGpuContentWhenChildIsRemoved)
+{
+    for (const bool reissueBeforeDelivery : {false, true})
+    {
+        SCOPED_TRACE(reissueBeforeDelivery);
+        HotReloadRetirementFixture fixture;
+        WriteTextFile(fixture.root / "first.png", "source first");
+        WriteTextFile(fixture.root / "second.png", "source second");
+        auto config = MakeRenderResourceTestConfig(fixture.root);
+        config.enableHotReload = true;
+        ResourceManagerDependencies dependencies;
+        auto monitor = std::make_unique<RecordingChangeMonitor>();
+        auto* watch = monitor.get();
+        dependencies.changeMonitor = std::move(monitor);
+        auto loader = std::make_unique<HotReloadRetirementLoader>();
+        auto* source = loader.get();
+        std::string error;
+        ASSERT_TRUE(dependencies.loaderCatalog.Add(std::move(loader), error)) << error;
+        fixture.subsystem.SetRenderResourceGateway(&fixture.gateway);
+        fixture.subsystem.Initialize(config, std::move(dependencies));
+        fixture.initialized = true;
+
+        auto& manager = fixture.subsystem.GetManager();
+        const auto first = fixture.subsystem.Load<TextureResource>("source://first.png");
+        const auto second = fixture.subsystem.Load<TextureResource>("source://second.png");
+        ASSERT_TRUE(first && second);
+        const ResourceId obsoleteId = source->obsoleteId;
+        const ResourceId sharedId = source->sharedId;
+        ASSERT_NE(obsoleteId, InvalidResourceId);
+        const auto oldChild = manager.TryAcquireLoaded<TextureResource>(obsoleteId);
+        const auto oldShared = manager.TryAcquireLoaded<TextureResource>(sharedId);
+        ASSERT_TRUE(oldChild && oldShared);
+        fixture.subsystem.Tick(0.0f);
+        ASSERT_TRUE(fixture.gateway.assets.contains(AssetId{obsoleteId}));
+        ASSERT_TRUE(fixture.gateway.assets.contains(AssetId{sharedId}));
+        const auto obsoleteHandle = fixture.gateway.assets.at(AssetId{obsoleteId});
+        const auto sharedHandle = fixture.gateway.assets.at(AssetId{sharedId});
+        ASSERT_TRUE(fixture.gateway.GetAcceptedRequest(obsoleteHandle).lock());
+        fixture.FinishGpuUploads();
+        const auto originalStatus = fixture.gateway.QueryResourceStatus(obsoleteHandle);
+        ASSERT_EQ(originalStatus.state, RenderResourcePublicState::GPUReady);
+        ASSERT_NE(originalStatus.committedContentRevision, 0u);
+
+        watch->Queue(first.GetId());
+        manager.CheckForChanges();
+        const auto replacement = manager.TryAcquireLoaded<TextureResource>(obsoleteId);
+        ASSERT_TRUE(replacement);
+        ASSERT_NE(replacement.Get(), oldChild.Get());
+        ASSERT_EQ(manager.TryAcquireLoaded<TextureResource>(sharedId).Get(), oldShared.Get());
+        fixture.subsystem.Tick(0.0f);
+        {
+            const auto upload = fixture.gateway.GetAcceptedRequest(obsoleteHandle).lock();
+            ASSERT_TRUE(upload);
+            EXPECT_EQ(upload->GetOperation(), RenderResourceContentOperation::Replace);
+        }
+
+        // CPU now owns M1, but the matching GPU handle still owns M0.
+        fixture.FinishGpuUploads(obsoleteHandle);
+        const auto afterFailure = fixture.gateway.QueryResourceStatus(obsoleteHandle);
+        ASSERT_EQ(afterFailure.state, RenderResourcePublicState::GPUReady);
+        ASSERT_EQ(afterFailure.failure, RenderResourceFailureCode::UploadSubmissionFailed);
+        ASSERT_EQ(afterFailure.committedContentRevision, originalStatus.committedContentRevision);
+        ASSERT_TRUE(fixture.gateway.GetAcceptedRequest(obsoleteHandle).expired());
+
+        const uint32 releaseAttempts = fixture.gateway.releaseAttempts;
+        source->includeObsolete = false;
+        watch->Queue(first.GetId());
+        manager.CheckForChanges();
+        ASSERT_FALSE(manager.TryAcquireLoaded<TextureResource>(obsoleteId));
+        ASSERT_EQ(manager.TryAcquireLoaded<TextureResource>(sharedId).Get(), oldShared.Get());
+
+        if (reissueBeforeDelivery)
+        {
+            // BeforeUnload for the absent generation was queued but has not
+            // reached ResourceSubsystem. Reuse the exact CPU ID before dispatch.
+            source->includeObsolete = true;
+            watch->Queue(first.GetId());
+            manager.CheckForChanges();
+            const auto current = manager.TryAcquireLoaded<TextureResource>(obsoleteId);
+            ASSERT_TRUE(current);
+            ASSERT_NE(current.Get(), replacement.Get());
+            fixture.subsystem.Tick(0.0f);
+            EXPECT_EQ(manager.TryAcquireLoaded<TextureResource>(obsoleteId).Get(), current.Get());
+            EXPECT_EQ(fixture.gateway.releaseAttempts, releaseAttempts);
+            EXPECT_EQ(fixture.gateway.QueryResourceStatus(obsoleteHandle).state,
+                      RenderResourcePublicState::GPUReady);
+            EXPECT_TRUE(fixture.gateway.assets.contains(AssetId{obsoleteId}));
+            const auto reissued = fixture.gateway.GetAcceptedRequest(obsoleteHandle).lock();
+            ASSERT_TRUE(reissued);
+            EXPECT_EQ(reissued->GetOperation(), RenderResourceContentOperation::Replace);
+            fixture.FinishGpuUploads();
+            EXPECT_GT(fixture.gateway.QueryResourceStatus(obsoleteHandle).committedContentRevision,
+                      originalStatus.committedContentRevision);
+        }
+        else
+        {
+            fixture.subsystem.Tick(0.0f);
+            EXPECT_EQ(fixture.gateway.releaseAttempts, releaseAttempts + 1u);
+            EXPECT_EQ(fixture.gateway.QueryResourceStatus(obsoleteHandle).state,
+                      RenderResourcePublicState::Evicting);
+            EXPECT_FALSE(fixture.gateway.assets.contains(AssetId{obsoleteId}));
+            if (fixture.gateway.QueryResourceStatus(obsoleteHandle).state ==
+                RenderResourcePublicState::Evicting)
+            {
+                fixture.gateway.PublishTerminal(obsoleteHandle, RenderResourcePublicState::Released);
+                fixture.subsystem.DrainTerminalRenderRequests();
+            }
+        }
+        EXPECT_EQ(manager.TryAcquireLoaded<TextureResource>(sharedId).Get(), oldShared.Get());
+        EXPECT_EQ(fixture.gateway.QueryResourceStatus(sharedHandle).state,
+                  RenderResourcePublicState::GPUReady);
+        EXPECT_TRUE(fixture.gateway.assets.contains(AssetId{sharedId}));
+    }
+}
+
+namespace
+{
+    // One real prepared model and its V2 companion. This target deliberately
+    // uses the runtime loader and gateway without linking an offline cooker.
+    struct VirtualGeometryProducerCase
+    {
+        enum class Data : uint8 { Valid, BadPayload, WrongIndices, WrongMaterial, MultiPage };
+        using Bytes = std::vector<uint8>;
+        fs::path root = MakeTempDirectory("VirtualGeometryProducer");
+        std::shared_ptr<RenderWorkBudget> budget = std::make_shared<RenderWorkBudget>();
+        FakeResourceGateway gateway;
+        ResourceSubsystem subsystem;
+        VirtualGeometryStreamDesc desc;
+        ResourceHandle<MeshResource> mesh;
+        bool initialized = false;
+        bool pool = false;
+        std::string error;
+
+        ~VirtualGeometryProducerCase()
+        {
+            if (initialized)
+            {
+                while (!gateway.acceptedRequests.empty())
+                    gateway.PublishTerminal(gateway.acceptedRequests.begin()->first, RenderResourcePublicState::GPUReady);
+                subsystem.DrainTerminalRenderRequests();
+                subsystem.BeginRenderShutdown();
+                subsystem.Deinitialize();
+            }
+            if (pool)
+                JobSystem::Get().Shutdown();
+            std::error_code ignored;
+            for (const auto* name : {"model.rva", "meshes.rva", "geometry.rvpages"})
+                fs::remove(root / name, ignored);
+            fs::remove(root, ignored);
+        }
+
+        static bool Write(const fs::path& path, const Bytes& bytes)
+        {
+            std::ofstream file(path, std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            file.close();
+            return static_cast<bool>(file);
+        }
+
+        void Prepare(Data variant = Data::Valid)
+        {
+            if (!JobSystem::Get().IsInitialized())
+            {
+                JobSystem::Get().Initialize(2);
+                pool = true;
+            }
+            std::string text =
+                "RVX_MESH_PREBAKE_V1\nmeshCount=1\nwrittenLODCount=1\nRVX_MESH_0_BEGIN\n"
+                "mesh.0.name=Static\nmesh.0.indexType=UInt32\nmesh.0.primitive=Triangles\n"
+                "mesh.0.vertexCount=3\nmesh.0.indexCount=3\nmesh.0.attributeCount=1\n"
+                "mesh.0.attribute.0.name=position\nmesh.0.attribute.0.components=3\n"
+                "mesh.0.attribute.0.type=Float\nmesh.0.attribute.0.normalized=0\nmesh.0.attribute.0.byteSize=36\n"
+                "mesh.0.subMeshCount=1\nmesh.0.writtenLODCount=1\nmesh.0.subMesh.0.indexOffset=0\n"
+                "mesh.0.subMesh.0.indexCount=3\nmesh.0.subMesh.0.baseVertex=0\nmesh.0.subMesh.0.materialId=7\n"
+                "mesh.0.indexDataSize=12\nRVX_MESH_0_INDEX_DATA_BEGIN\n";
+            constexpr uint32 pageFaces = VirtualGeometryPageFormat::RVX_MAX_PAGE_BYTES /
+                                         VirtualGeometryPageFormat::RVX_TRIANGLE_BYTES;
+            const uint32 faceCount = variant == Data::MultiPage ? pageFaces + 1u : 1u;
+            if (variant == Data::MultiPage)
+            {
+                desc.maxInFlight = 1;
+                desc.maxResidentPages = 1;
+                const auto replaceCount = [&](const std::string& name, uint32 value)
+                {
+                    const auto start = text.find(name) + name.size();
+                    text.replace(start, text.find('\n', start) - start, std::to_string(value));
+                };
+                replaceCount("mesh.0.indexCount=", faceCount * 3u);
+                replaceCount("mesh.0.subMesh.0.indexCount=", faceCount * 3u);
+                replaceCount("mesh.0.indexDataSize=", faceCount * 12u);
+            }
+            constexpr std::array<uint32, 3> indices{2, 0, 1};
+            constexpr std::array<float, 9> positions{0,0,0, 1,0,0, 0,1,0};
+            for (uint32 face = 0; face < faceCount; ++face)
+                text.append(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+            text += "\nRVX_MESH_0_INDEX_DATA_END\nRVX_MESH_0_ATTRIBUTE_0_DATA_BEGIN name=position\n";
+            text.append(reinterpret_cast<const char*>(positions.data()), sizeof(positions));
+            text += "\nRVX_MESH_0_ATTRIBUTE_0_DATA_END\nRVX_MESH_0_END\nRVX_MESH_PREBAKE_END\n";
+            ASSERT_TRUE(Write(root / "meshes.rva", Bytes(text.begin(), text.end())));
+
+            CookedModelArtifact model;
+            model.logicalAssetId = "Models/Static.gltf";
+            model.meshArtifactPath = "meshes.rva";
+            model.rootNode = std::make_shared<Node>("Root");
+            model.bounds = AABB(Vec3(0.0f), Vec3(1.0f));
+            Bytes modelBytes;
+            ASSERT_TRUE(SerializeCookedModelArtifact(model, modelBytes, error)) << error;
+            ASSERT_TRUE(Write(root / "model.rva", modelBytes));
+            ResourceLoadPreparationContext context;
+            context.requestedPath = context.resolvedPath = (root / "model.rva").string();
+            context.assetKey = MakeAssetKey(context.requestedPath, ResourceType::Model);
+            context.resourceIdentityPath = context.assetKey.canonicalPath;
+            context.rootResourceId = GenerateResourceId(context.resourceIdentityPath);
+            CookedModelLoader loader;
+            PreparedResourceBundle bundle;
+            ResourceLoadError failure;
+            ASSERT_TRUE(loader.Prepare(context, bundle, failure)) << failure.message;
+            const auto* prepared = dynamic_cast<const ModelResource*>(bundle.GetRoot().Get());
+            ASSERT_NE(prepared, nullptr);
+            mesh = prepared->GetMesh(0);
+            ASSERT_TRUE(mesh);
+            const auto identity = mesh->GetCookedSourceIdentity();
+            ASSERT_TRUE(identity);
+            desc.source = *identity;
+            ASSERT_EQ(desc.source.meshDigest, Hash::ComputeSHA256(text));
+            ASSERT_EQ(desc.source.modelDigest, Hash::ComputeSHA256(modelBytes.data(), modelBytes.size()));
+
+            namespace V2 = VirtualGeometryPageFormat;
+            constexpr uint32 page = V2::RVX_HEADER_BYTES;
+            const uint32 pages = (faceCount + pageFaces - 1u) / pageFaces;
+            const uint32 leaves = (faceCount + 127u) / 128u;
+            const uint32 leaf = page + pages * V2::RVX_PAGE_RECORD_BYTES;
+            const uint32 data = leaf + leaves * V2::RVX_CLUSTER_BYTES;
+            const uint32 size = data + faceCount * V2::RVX_TRIANGLE_BYTES;
+            Bytes bytes(size);
+            const auto word = [&](uint32 offset, uint32 value)
+            {
+                for (uint32 i = 0; i < 4; ++i)
+                    bytes.at(offset + i) = static_cast<uint8>(value >> (8u * i));
+            };
+            std::copy(V2::RVX_MAGIC.begin(), V2::RVX_MAGIC.end(), bytes.begin());
+            word(8, 2); word(12, page); word(16, V2::RVX_MAX_PAGE_BYTES); word(20, 128);
+            word(24, pages); word(28, leaves); word(32, faceCount); word(36, 1);
+            word(40, data); word(48, size);
+            std::copy(desc.source.meshDigest.begin(), desc.source.meshDigest.end(), bytes.begin() + 56);
+            const uint32 material = variant == Data::WrongMaterial ? 8u : 7u;
+            for (uint32 i = 0; i < leaves; ++i)
+            {
+                const uint32 at = leaf + i * V2::RVX_CLUSTER_BYTES;
+                word(at + 8, material);
+                word(at + 12, i * 128u);
+                word(at + 16, std::min(128u, faceCount - i * 128u));
+                word(at + 32, std::bit_cast<uint32>(1.0f)); word(at + 36, std::bit_cast<uint32>(1.0f));
+            }
+            for (uint32 i = 0; i < faceCount; ++i)
+            {
+                const uint32 at = data + i * V2::RVX_TRIANGLE_BYTES;
+                word(at, faceCount - i - 1u);
+                word(at + 4, 2);
+                word(at + 8, variant == Data::WrongIndices ? 1u : 0u);
+                word(at + 12, variant == Data::WrongIndices ? 0u : 1u);
+            }
+            for (uint32 i = 0; i < pages; ++i)
+            {
+                const uint32 at = page + i * V2::RVX_PAGE_RECORD_BYTES;
+                const uint32 first = i * pageFaces;
+                const uint32 count = std::min(pageFaces, faceCount - first);
+                const uint32 offset = data + first * V2::RVX_TRIANGLE_BYTES;
+                const uint32 length = count * V2::RVX_TRIANGLE_BYTES;
+                word(at + 8, material); word(at + 12, first / 128u);
+                word(at + 16, (count + 127u) / 128u); word(at + 20, 3);
+                word(at + 28, faceCount); word(at + 32, offset); word(at + 40, length); word(at + 44, count);
+                const auto digest = Hash::ComputeSHA256(bytes.data() + offset, length);
+                std::copy(digest.begin(), digest.end(), bytes.begin() + at + 48);
+            }
+            desc.directoryDigest = Hash::ComputeSHA256(bytes.data(), data);
+            std::copy(desc.directoryDigest.begin(), desc.directoryDigest.end(),
+                      bytes.begin() + V2::RVX_DIRECTORY_HASH_OFFSET);
+            if (variant == Data::BadPayload)
+                bytes.back() ^= 1u;
+            desc.path = root / "geometry.rvpages";
+            ASSERT_TRUE(Write(desc.path, bytes));
+
+            ASSERT_TRUE(subsystem.SetRenderWorkBudget(budget));
+            subsystem.SetRenderResourceGateway(&gateway);
+            subsystem.Initialize(MakeRenderResourceTestConfig(root), {});
+            initialized = true;
+        }
+
+        ResourceUploadRequestRef Wait()
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                subsystem.Tick(0.0f);
+                const auto resource = gateway.assets.find(AssetId{mesh.GetId()});
+                if (resource != gateway.assets.end())
+                {
+                    if (auto ready = gateway.GetAcceptedRequest(resource->second).lock())
+                        return ready;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return {};
+        }
+
+        bool WaitForFirstEnqueue()
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                subsystem.Tick(0.0f);
+                if (gateway.enqueueAttempts)
+                    return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        }
+    };
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerPageActivitySurvivesNormalRequestReclamation)
+{
+    VirtualGeometryProducerCase f;
+    EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+    ASSERT_NO_FATAL_FAILURE(f.Prepare(VirtualGeometryProducerCase::Data::MultiPage));
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    f.subsystem.Tick(0.0f);
+    EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+    auto request = f.Wait();
+    ASSERT_TRUE(request) << f.subsystem.GetVirtualGeometryDiagnostic();
+    const auto& payload = std::get<MeshUploadPayload>(request->GetPayload());
+    ASSERT_TRUE(payload.virtualGeometry);
+    const auto metadata = *payload.virtualGeometry;
+    ASSERT_EQ(metadata.pageCount, 2u);
+    ASSERT_EQ(metadata.triangles.size, 4097u * sizeof(VirtualGeometryUploadTriangle));
+    const auto handle = request->GetHandle();
+    const auto revision = request->GetSourceRevision();
+    const auto epoch = f.budget->GetSnapshot().epoch;
+    const auto check = [&](uint64 committed)
+    {
+        auto activity = f.subsystem.GetVirtualGeometryPageActivity();
+        ASSERT_TRUE(activity);
+        EXPECT_EQ(activity->assetId, AssetId{f.mesh.GetId()});
+        EXPECT_EQ(activity->epoch, epoch);
+        EXPECT_EQ(activity->sourceRevision, revision);
+        EXPECT_EQ(activity->handle, handle);
+        EXPECT_EQ(activity->committedContentRevision, committed);
+        activity->handle = {};
+        activity->committedContentRevision = 77;
+        EXPECT_EQ(activity->streamGeneration, metadata.streamGeneration);
+        EXPECT_EQ(activity->meshIndex, f.desc.source.meshIndex);
+        EXPECT_EQ(activity->firstPage, metadata.firstPage);
+        EXPECT_EQ(activity->pageCount, metadata.pageCount);
+        EXPECT_GE(activity->waitTicks, 3u);
+        EXPECT_TRUE(activity->copied);
+        EXPECT_EQ(activity->pages.submitted, 2u);
+        EXPECT_EQ(activity->pages.published, 2u);
+        EXPECT_EQ(activity->pages.evicted, 2u);
+        EXPECT_EQ(activity->pages.inFlight, 0u);
+        EXPECT_EQ(activity->pages.residentPages, 0u);
+        EXPECT_EQ(activity->pages.corrupt, 0u);
+        EXPECT_EQ(activity->pages.cancelled, 0u);
+        activity->pages.submitted = 99; // Queries return independent values.
+    };
+    ASSERT_EQ(f.gateway.statuses.at(handle).state, RenderResourcePublicState::UploadQueued);
+    ASSERT_EQ(f.gateway.statuses.at(handle).pendingSourceRevision, 0u);
+    ASSERT_NO_FATAL_FAILURE(check(0));
+    ASSERT_NO_FATAL_FAILURE(check(0));
+    auto& status = f.gateway.statuses.at(handle);
+    status.state = RenderResourcePublicState::Uploading;
+    ASSERT_NO_FATAL_FAILURE(check(0));
+    // A revision in isolation is not a ready-state publication.
+    status.committedContentRevision = 42;
+    ASSERT_NE(revision, 42u);
+    ASSERT_NO_FATAL_FAILURE(check(0));
+    const auto foreign = std::async(std::launch::async, [&f]
+    {
+        return f.subsystem.GetVirtualGeometryPageActivity();
+    }).get();
+    EXPECT_FALSE(foreign);
+
+    const auto observed = f.subsystem.GetVirtualGeometryPageActivity();
+    ASSERT_TRUE(observed);
+    const auto weak = f.gateway.GetAcceptedRequest(handle);
+    request.reset();
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    ASSERT_NO_FATAL_FAILURE(check(42));
+    f.subsystem.DrainTerminalRenderRequests();
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, 0u);
+    EXPECT_EQ(f.budget->GetSnapshot().used.decoded, 0u);
+    f.subsystem.Tick(0.0f);
+    ASSERT_NO_FATAL_FAILURE(check(42));
+    ASSERT_NO_FATAL_FAILURE(check(42));
+    EXPECT_EQ(observed->committedContentRevision, 0u);
+    const auto later = f.subsystem.GetVirtualGeometryPageActivity();
+    ASSERT_TRUE(later);
+    EXPECT_EQ(later->waitTicks, observed->waitTicks);
+    f.gateway.statuses.at(handle).committedContentRevision = 43;
+    EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+    f.subsystem.BeginRenderShutdown();
+    EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerPageActivityRejectsFailedOrExpiredGenerations)
+{
+    enum class Fault { Failed, Stale, Epoch, Shutdown };
+    for (auto fault : {Fault::Failed, Fault::Stale, Fault::Epoch, Fault::Shutdown})
+    {
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare());
+        ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+        const auto request = f.Wait();
+        ASSERT_TRUE(request);
+        const auto handle = request->GetHandle();
+        ASSERT_TRUE(f.subsystem.GetVirtualGeometryPageActivity());
+        if (fault == Fault::Failed)
+            f.gateway.PublishTerminal(handle, RenderResourcePublicState::Failed,
+                                      RenderResourceFailureCode::UploadSubmissionFailed);
+        else if (fault == Fault::Stale)
+            f.gateway.statuses.at(handle).code = RenderResourceStatusCode::StaleGeneration;
+        else if (fault == Fault::Epoch)
+            f.budget->Invalidate();
+        else
+            f.subsystem.BeginRenderShutdown();
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        f.subsystem.DrainTerminalRenderRequests();
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerRejectsInvalidFirstCommitOrReplacement)
+{
+    enum class Fault { Zero, PendingSame, PendingOther, Replacement, Superseded, WrongGeneration };
+    for (const auto fault : {Fault::Zero, Fault::PendingSame, Fault::PendingOther,
+                             Fault::Replacement, Fault::Superseded, Fault::WrongGeneration})
+    {
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare());
+        ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+        const auto request = f.Wait();
+        ASSERT_TRUE(request);
+        const auto handle = request->GetHandle();
+        const auto source = request->GetSourceRevision();
+        ASSERT_NE(source, 0u);
+        auto& status = f.gateway.statuses.at(handle);
+        ASSERT_EQ(status.pendingSourceRevision, 0u);
+        if (fault == Fault::Superseded)
+        {
+            ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh, RenderResourceContentOperation::Replace));
+            EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        }
+        status.committedContentRevision = fault == Fault::Zero ? 0u : 999u;
+        f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+        if (fault == Fault::PendingSame || fault == Fault::PendingOther)
+            status.pendingSourceRevision = fault == Fault::PendingSame ? source : source + 1u;
+        if (fault == Fault::Replacement)
+            status.replacementState = RenderResourceReplacementState::Queued;
+        if (fault == Fault::WrongGeneration)
+            status.code = RenderResourceStatusCode::StaleGeneration;
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        if (fault == Fault::Replacement)
+        {
+            status.replacementState = RenderResourceReplacementState::Uploading;
+            EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+            // A malformed terminal value must not leave the original receipt alive.
+            status.replacementState = RenderResourceReplacementState::None;
+            status.committedContentRevision = 0;
+        }
+        f.subsystem.DrainTerminalRenderRequests();
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        status.pendingSourceRevision = 0;
+        status.committedContentRevision = 1000;
+        status.code = RenderResourceStatusCode::Current;
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerOwnsVerifiedBytesAndNeverReplacesWithPages)
+{
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    const auto base = RenderUploadRequestBuilder::Build(*f.mesh, {1, 1}, 1, {});
+    ASSERT_TRUE(base.request);
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error)) << f.error;
+    EXPECT_FALSE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    EXPECT_FALSE(f.subsystem.SetRenderWorkBudget(std::make_shared<RenderWorkBudget>()));
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    f.subsystem.Tick(0.0f);
+    ASSERT_EQ(f.gateway.reserveAttempts, 1u);
+    ASSERT_EQ(f.gateway.enqueueAttempts, 0u);
+    const auto reserved = f.gateway.assets.at(AssetId{f.mesh.GetId()});
+    EXPECT_EQ(f.gateway.QueryResourceStatus(reserved).state, RenderResourcePublicState::Reserved);
+    const auto request = f.Wait();
+    ASSERT_TRUE(request) << f.subsystem.GetVirtualGeometryDiagnostic();
+    EXPECT_EQ(request->GetHandle(), reserved);
+    EXPECT_EQ(f.gateway.reserveAttempts, 1u);
+    ASSERT_EQ(request->GetSchemaVersion(), RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6);
+    EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Ready);
+    EXPECT_TRUE(f.subsystem.GetVirtualGeometryDiagnostic().empty());
+    const auto& original = std::get<MeshUploadPayload>(base.request->GetPayload());
+    const auto& payload = std::get<MeshUploadPayload>(request->GetPayload());
+    ASSERT_TRUE(payload.virtualGeometry);
+    const auto& meta = *payload.virtualGeometry;
+    EXPECT_EQ(meta.meshDigest, f.desc.source.meshDigest);
+    EXPECT_EQ(meta.materialId, 7u);
+    EXPECT_EQ(meta.leaves.offset, (original.bytes.size() + 3u) & ~uint64{3});
+    EXPECT_EQ(meta.leaves.size, sizeof(VirtualGeometryUploadLeaf));
+    EXPECT_EQ(meta.triangles.offset, meta.leaves.offset + meta.leaves.size);
+    ASSERT_EQ(meta.triangles.offset + sizeof(VirtualGeometryUploadTriangle), payload.bytes.size());
+    ASSERT_GE(payload.bytes.size(), original.bytes.size());
+    EXPECT_TRUE(std::equal(original.bytes.begin(), original.bytes.end(), payload.bytes.begin()));
+    EXPECT_EQ(request->GetDeclaredPayloadBytes(), payload.bytes.size() + sizeof(MeshUploadSubmesh));
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, request->GetDeclaredPayloadBytes());
+    EXPECT_EQ(f.budget->GetSnapshot().used.decoded, 0u);
+    constexpr uint64 committed = 2153;
+    f.gateway.statuses.at(request->GetHandle()).committedContentRevision = committed;
+    f.gateway.PublishTerminal(request->GetHandle(), RenderResourcePublicState::GPUReady);
+    f.subsystem.DrainTerminalRenderRequests();
+    const auto current = f.subsystem.GetVirtualGeometryPageActivity();
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->handle, request->GetHandle());
+    EXPECT_EQ(current->committedContentRevision, committed);
+    EXPECT_NE(current->sourceRevision, committed);
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh, RenderResourceContentOperation::Replace));
+    EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+    const auto replacement = f.Wait();
+    EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+    ASSERT_TRUE(replacement);
+    EXPECT_EQ(replacement->GetOperation(), RenderResourceContentOperation::Replace);
+    EXPECT_FALSE(std::get<MeshUploadPayload>(replacement->GetPayload()).virtualGeometry);
+    f.mesh->SetMesh(f.mesh->GetMesh());
+    VirtualGeometryUploadTriangle face{};
+    std::memcpy(&face, payload.bytes.data() + meta.triangles.offset, sizeof(face));
+    EXPECT_EQ(face.indices, (std::array<uint32, 3>{2, 0, 1}));
+    EXPECT_EQ(face.leafIndex, 0u);
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerDoesNotBlockAnUnrelatedMeshOrOutliveShutdown)
+{
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    ResourceHandle<MeshResource> other(new MeshResource());
+    other->SetId(GenerateResourceId("ordinary-unrelated-mesh"));
+    ASSERT_NE(other.GetId(), f.mesh.GetId());
+    other->SetMesh(f.mesh->GetMesh());
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(other));
+    f.subsystem.Tick(0.0f);
+    ASSERT_EQ(f.gateway.acceptedCount, 1u);
+    const auto id = AssetId{other.GetId()};
+    ASSERT_TRUE(f.gateway.assets.contains(id));
+    const auto handle = f.gateway.assets.at(id);
+    const auto selected = f.gateway.assets.find(AssetId{f.mesh.GetId()});
+    ASSERT_NE(selected, f.gateway.assets.end());
+    EXPECT_LT(selected->second.slot, handle.slot);
+    EXPECT_EQ(f.gateway.QueryResourceStatus(selected->second).state, RenderResourcePublicState::Reserved);
+    const auto request = f.gateway.GetAcceptedRequest(handle).lock();
+    ASSERT_TRUE(request);
+    EXPECT_FALSE(std::get<MeshUploadPayload>(request->GetPayload()).virtualGeometry);
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    f.subsystem.DrainTerminalRenderRequests();
+    f.subsystem.BeginRenderShutdown();
+    EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Closed);
+    EXPECT_EQ(f.budget->GetSnapshot().used.decoded, 0u);
+    EXPECT_EQ(f.budget->GetSnapshot().used.io, 0u);
+    EXPECT_EQ(f.gateway.acceptedCount, 1u);
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerWaitsForExactReservationBeforePumping)
+{
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    constexpr uint32 RVX_RESERVE_PRESSURE_TICKS = 121;
+    f.gateway.reservePressureCount = RVX_RESERVE_PRESSURE_TICKS;
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    for (uint32 tick = 0; tick < RVX_RESERVE_PRESSURE_TICKS; ++tick)
+        f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.reserveAttempts, RVX_RESERVE_PRESSURE_TICKS);
+    EXPECT_EQ(f.gateway.enqueueAttempts, 0u);
+    EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Streaming);
+    const auto waiting = f.budget->GetSnapshot();
+    EXPECT_EQ(waiting.peak.io, 0u);
+    EXPECT_EQ(waiting.peak.decoded, 0u);
+
+    f.subsystem.Tick(0.0f);
+    const auto handle = f.gateway.assets.at(AssetId{f.mesh.GetId()});
+    EXPECT_EQ(f.gateway.QueryResourceStatus(handle).state, RenderResourcePublicState::Reserved);
+    EXPECT_EQ(f.gateway.enqueueAttempts, 0u);
+    EXPECT_EQ(f.budget->GetSnapshot().peak.decoded, 0u);
+    const auto request = f.Wait();
+    ASSERT_TRUE(request) << f.subsystem.GetVirtualGeometryDiagnostic();
+    EXPECT_EQ(request->GetHandle(), handle);
+    EXPECT_EQ(request->GetSchemaVersion(), RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6);
+    EXPECT_EQ(f.gateway.reserveAttempts, RVX_RESERVE_PRESSURE_TICKS + 1u);
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerRetainsOrdinaryMeshOnBadInput)
+{
+    using Data = VirtualGeometryProducerCase::Data;
+    for (const auto variant : {Data::BadPayload, Data::WrongIndices, Data::WrongMaterial, Data::Valid})
+    {
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare(variant));
+        if (variant == Data::Valid)
+            f.desc.path += ".missing";
+        EXPECT_EQ(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error), variant != Data::Valid);
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+        const auto request = f.Wait();
+        ASSERT_TRUE(request);
+        EXPECT_FALSE(std::get<MeshUploadPayload>(request->GetPayload()).virtualGeometry);
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Fallback);
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryDiagnostic().empty());
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerDoesNotPromoteOtherGenerations)
+{
+    enum class Scenario { Disabled, WrongRoot, Reset, Replace, Superseded, Stale };
+    for (const auto scenario : {Scenario::Disabled, Scenario::WrongRoot, Scenario::Reset,
+                                Scenario::Replace, Scenario::Superseded, Scenario::Stale})
+    {
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare());
+        if (scenario == Scenario::WrongRoot)
+            f.desc.source.modelDigest[0] ^= 1u;
+        if (scenario != Scenario::Disabled)
+            ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error)) << f.error;
+        const auto create = RenderResourceContentOperation::Create;
+        const auto replace = RenderResourceContentOperation::Replace;
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh, scenario == Scenario::Replace ? replace : create));
+        EXPECT_FALSE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+        if (scenario == Scenario::Reset || scenario == Scenario::Superseded || scenario == Scenario::Stale)
+        {
+            f.subsystem.Tick(0.0f);
+            ASSERT_EQ(f.gateway.acceptedCount, 0u);
+            if (scenario == Scenario::Reset)
+                f.mesh->SetLODMeshes(f.mesh->GetLODMeshes());
+            else
+            {
+                if (scenario == Scenario::Stale)
+                    f.budget->Invalidate();
+                ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh,
+                    scenario == Scenario::Stale ? create : replace));
+            }
+        }
+        const auto request = f.Wait();
+        ASSERT_TRUE(request);
+        EXPECT_FALSE(std::get<MeshUploadPayload>(request->GetPayload()).virtualGeometry);
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        if (scenario == Scenario::Disabled)
+            EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Closed);
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerFallsBackUnderBudgetAndGatewayPressure)
+{
+    for (const int scenario : {0, 1, 2, 3})
+    {
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare());
+        const auto base = RenderUploadRequestBuilder::Build(*f.mesh, {1, 1}, 1, {});
+        ASSERT_TRUE(base.request);
+        if (scenario == 0)
+            f.budget->SetLimits({.queued = base.request->GetDeclaredPayloadBytes()});
+        else if (scenario == 1)
+            f.budget->SetLimits({.decoded = 1});
+        else
+        {
+            f.gateway.pressureCount = 1;
+            f.gateway.pressureCode = scenario == 2 ? RenderUploadEnqueueCode::PayloadTooLarge
+                                                   : RenderUploadEnqueueCode::QueueFullByBytes;
+        }
+        ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+        const auto request = f.Wait();
+        ASSERT_TRUE(request);
+        EXPECT_FALSE(std::get<MeshUploadPayload>(request->GetPayload()).virtualGeometry);
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        EXPECT_EQ(request->GetDeclaredPayloadBytes(), base.request->GetDeclaredPayloadBytes());
+        EXPECT_EQ(f.budget->GetSnapshot().used.queued, request->GetDeclaredPayloadBytes());
+        EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Fallback);
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryDiagnostic().empty());
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerRetriesWithoutBlockingSmallerUploads)
+{
+    for (const auto code : {RenderUploadEnqueueCode::QueueFullByCount,
+                            RenderUploadEnqueueCode::QueueFullByBytes})
+    {
+        SCOPED_TRACE(static_cast<uint32>(code));
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare());
+        f.desc.maxEnqueueRetries = 121;
+        ASSERT_FALSE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+        EXPECT_NE(f.error.find("120"), std::string::npos);
+        f.desc.maxEnqueueRetries = 2;
+        ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+        f.gateway.pressureCode = code;
+        f.gateway.pressureCount = 2;
+        f.gateway.pressureOnlyVirtual = true;
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+        ASSERT_TRUE(f.WaitForFirstEnqueue());
+        ASSERT_EQ(f.gateway.enqueueAttempts, 1u);
+        ASSERT_EQ(f.gateway.acceptedCount, 0u);
+        const auto retained = f.gateway.pressuredVirtualRequest.lock();
+        ASSERT_TRUE(retained);
+        ASSERT_EQ(retained->GetSchemaVersion(), RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6);
+        const auto handle = retained->GetHandle();
+        const auto first = f.subsystem.GetVirtualGeometryPageActivity();
+        ASSERT_TRUE(first);
+        ASSERT_EQ(first->handle, handle);
+        EXPECT_EQ(first->committedContentRevision, 0u);
+        EXPECT_EQ(first->enqueueRetries, 0u);
+        EXPECT_GT(first->waitTicks, 0u);
+        EXPECT_EQ(f.budget->GetSnapshot().used.queued, retained->GetDerivedPayloadBytes());
+
+        ResourceHandle<MeshResource> other(new MeshResource());
+        other->SetId(GenerateResourceId("vg-pressure-fifo-after"));
+        other->SetMesh(f.mesh->GetMesh());
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(other));
+        f.subsystem.Tick(0.0f);
+        EXPECT_EQ(f.gateway.enqueueAttempts, 3u);
+        EXPECT_EQ(f.gateway.acceptedCount, 1u);
+        const auto otherHandle = f.gateway.assets.at(AssetId{other.GetId()});
+        EXPECT_LT(handle.slot, otherHandle.slot);
+        const auto ordinary = f.gateway.GetAcceptedRequest(otherHandle).lock();
+        ASSERT_TRUE(ordinary);
+        EXPECT_FALSE(std::get<MeshUploadPayload>(ordinary->GetPayload()).virtualGeometry);
+        EXPECT_LT(ordinary->GetDerivedPayloadBytes(), retained->GetDerivedPayloadBytes());
+        EXPECT_EQ(f.budget->GetSnapshot().used.queued,
+                  ordinary->GetDerivedPayloadBytes() + retained->GetDerivedPayloadBytes());
+        EXPECT_EQ(f.gateway.pressuredVirtualRequest.lock(), retained);
+        const auto second = f.subsystem.GetVirtualGeometryPageActivity();
+        ASSERT_TRUE(second);
+        EXPECT_EQ(second->handle, handle);
+        EXPECT_EQ(second->enqueueRetries, 1u);
+        EXPECT_EQ(second->waitTicks, first->waitTicks);
+
+        f.subsystem.Tick(0.0f);
+        EXPECT_EQ(f.gateway.enqueueAttempts, 4u);
+        EXPECT_EQ(f.gateway.acceptedCount, 2u);
+        EXPECT_EQ(f.gateway.GetAcceptedRequest(handle).lock(), retained);
+        const auto accepted = f.subsystem.GetVirtualGeometryPageActivity();
+        ASSERT_TRUE(accepted);
+        EXPECT_EQ(accepted->enqueueRetries, 2u);
+        EXPECT_EQ(accepted->waitTicks, first->waitTicks);
+        EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Ready);
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerStopsOnRetryExhaustionOrHardRejection)
+{
+    for (const auto code : {RenderUploadEnqueueCode::QueueFullByCount,
+                            RenderUploadEnqueueCode::PayloadTooLarge, RenderUploadEnqueueCode::InvalidRequest})
+    {
+        SCOPED_TRACE(static_cast<uint32>(code));
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare());
+        f.desc.maxEnqueueRetries = 1;
+        ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+        const bool temporary = code == RenderUploadEnqueueCode::QueueFullByCount;
+        f.gateway.pressureCode = code;
+        f.gateway.pressureCount = temporary ? 2u : 1u;
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+        ASSERT_TRUE(f.WaitForFirstEnqueue());
+        const auto handle = f.gateway.assets.at(AssetId{f.mesh.GetId()});
+        if (temporary)
+        {
+            ASSERT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Ready);
+            ASSERT_FALSE(f.gateway.pressuredVirtualRequest.expired());
+            f.subsystem.Tick(0.0f);
+        }
+        EXPECT_EQ(f.gateway.enqueueAttempts, temporary ? 2u : 1u);
+        ASSERT_EQ(f.gateway.acceptedCount, 0u);
+        EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Fallback);
+        EXPECT_TRUE(f.gateway.pressuredVirtualRequest.expired());
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        EXPECT_EQ(f.budget->GetSnapshot().used.queued, 0u);
+        const char* reason = temporary ? "retry limit exhausted"
+            : code == RenderUploadEnqueueCode::PayloadTooLarge ? "payload limit" : "as invalid";
+        EXPECT_NE(f.subsystem.GetVirtualGeometryDiagnostic().find(reason), std::string::npos);
+
+        const auto ordinary = f.Wait();
+        ASSERT_TRUE(ordinary);
+        EXPECT_EQ(ordinary->GetHandle(), handle);
+        EXPECT_FALSE(std::get<MeshUploadPayload>(ordinary->GetPayload()).virtualGeometry);
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerDoesNotRetryExpiredOrReplacedUploads)
+{
+    enum class Invalidation { Budget, Source, Unload, Replacement, Shutdown };
+    for (const auto invalidation : {Invalidation::Budget, Invalidation::Source,
+                                    Invalidation::Unload, Invalidation::Replacement, Invalidation::Shutdown})
+    {
+        SCOPED_TRACE(static_cast<uint32>(invalidation));
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare());
+        f.desc.maxEnqueueRetries = 2;
+        ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+        f.gateway.pressureCount = 1;
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+        ASSERT_TRUE(f.WaitForFirstEnqueue());
+        auto original = f.gateway.pressuredVirtualRequest.lock();
+        ASSERT_TRUE(original);
+        const auto handle = original->GetHandle();
+        const auto revision = original->GetSourceRevision();
+        original.reset();
+        if (invalidation == Invalidation::Budget)
+            f.budget->Invalidate();
+        else if (invalidation == Invalidation::Source)
+            f.mesh->SetLODMeshes(f.mesh->GetLODMeshes());
+        else if (invalidation == Invalidation::Unload)
+        {
+            auto& cache = f.subsystem.GetManager().GetCache();
+            cache.Store(f.mesh.Get());
+            ASSERT_TRUE(cache.Remove(f.mesh.GetId()));
+        }
+        else if (invalidation == Invalidation::Replacement)
+            ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh, RenderResourceContentOperation::Replace));
+        else
+            f.subsystem.BeginRenderShutdown();
+        f.subsystem.Tick(0.0f);
+        f.subsystem.DrainTerminalRenderRequests();
+        EXPECT_TRUE(f.gateway.pressuredVirtualRequest.expired());
+        EXPECT_FALSE(f.subsystem.GetVirtualGeometryPageActivity());
+        if (invalidation == Invalidation::Source)
+        {
+            EXPECT_EQ(f.gateway.enqueueAttempts, 1u);
+            EXPECT_EQ(f.gateway.releaseAttempts, 0u);
+            EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Fallback);
+            const auto ordinary = f.Wait();
+            ASSERT_TRUE(ordinary);
+            EXPECT_EQ(ordinary->GetHandle(), handle);
+            EXPECT_EQ(ordinary->GetSourceRevision(), revision);
+            EXPECT_FALSE(std::get<MeshUploadPayload>(ordinary->GetPayload()).virtualGeometry);
+        }
+        else if (invalidation == Invalidation::Replacement)
+        {
+            ASSERT_EQ(f.gateway.enqueueAttempts, 2u);
+            ASSERT_EQ(f.gateway.acceptedCount, 1u);
+            const auto replacement = f.gateway.GetAcceptedRequest(handle).lock();
+            ASSERT_TRUE(replacement);
+            EXPECT_EQ(replacement->GetOperation(), RenderResourceContentOperation::Create);
+            EXPECT_GT(replacement->GetSourceRevision(), revision);
+            EXPECT_FALSE(std::get<MeshUploadPayload>(replacement->GetPayload()).virtualGeometry);
+        }
+        else
+        {
+            EXPECT_EQ(f.gateway.enqueueAttempts, 1u);
+            EXPECT_EQ(f.gateway.acceptedCount, 0u);
+            EXPECT_FALSE(f.gateway.GetAcceptedRequest(handle).lock());
+            if (invalidation != Invalidation::Shutdown)
+                EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Fallback);
+        }
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerKeepsUnacceptedReservationWithIssuingGateway)
+{
+    FakeResourceGateway successor;
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    f.desc.maxEnqueueRetries = 2;
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    f.gateway.pressureCount = 1;
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    ASSERT_TRUE(f.WaitForFirstEnqueue());
+    auto original = f.gateway.pressuredVirtualRequest.lock();
+    ASSERT_TRUE(original);
+    const auto handle = original->GetHandle();
+    const auto originalBytes = original->GetDerivedPayloadBytes();
+    original.reset();
+
+    ResourceHandle<MeshResource> otherMesh(new MeshResource());
+    otherMesh->SetId(GenerateResourceId("vg-other-gateway"));
+    otherMesh->SetMesh(f.mesh->GetMesh());
+    const auto other = successor.ReserveResource(AssetId{otherMesh.GetId()}, RenderResourceKind::Mesh);
+    ASSERT_EQ(other.code, RenderResourceReserveCode::Reserved);
+    ASSERT_EQ(other.handle, handle);
+
+    const auto rejections = f.subsystem.GetRenderResourceStats().gatewayRejections;
+    f.subsystem.SetRenderResourceGateway(&f.gateway);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejections);
+    f.subsystem.SetRenderResourceGateway(&successor);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejections + 1u);
+    EXPECT_EQ(f.subsystem.GetVirtualGeometryState(), VirtualGeometryMeshState::Ready);
+    EXPECT_TRUE(f.subsystem.GetVirtualGeometryPageActivity());
+    EXPECT_FALSE(f.gateway.pressuredVirtualRequest.expired());
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, originalBytes);
+
+    auto& cache = f.subsystem.GetManager().GetCache();
+    cache.Store(f.mesh.Get());
+    ASSERT_TRUE(cache.Remove(f.mesh.GetId()));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.enqueueAttempts, 1u);
+    EXPECT_EQ(f.gateway.releaseAttempts, 1u);
+    EXPECT_EQ(f.gateway.QueryResourceStatus(handle).state, RenderResourcePublicState::Evicting);
+    EXPECT_TRUE(f.gateway.pressuredVirtualRequest.expired());
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, 0u);
+
+    f.subsystem.SetRenderResourceGateway(&successor);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejections + 2u);
+    EXPECT_EQ(successor.enqueueAttempts, 0u);
+    EXPECT_EQ(successor.releaseAttempts, 0u);
+    EXPECT_EQ(successor.QueryResourceStatus(handle).state, RenderResourcePublicState::Reserved);
+
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::Released);
+    f.subsystem.SetRenderResourceGateway(&successor);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejections + 2u);
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(otherMesh));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.enqueueAttempts, 1u);
+    EXPECT_EQ(successor.acceptedCount, 1u);
+    ASSERT_FALSE(successor.GetAcceptedRequest(handle).expired());
+    EXPECT_GT(f.budget->GetSnapshot().used.queued, 0u);
+    successor.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    f.subsystem.DrainTerminalRenderRequests();
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, 0u);
+
+    cache.Store(otherMesh.Get());
+    ASSERT_TRUE(cache.Remove(otherMesh.GetId()));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.releaseAttempts, 1u);
+    EXPECT_EQ(successor.releaseAttempts, 1u);
+    EXPECT_EQ(successor.QueryResourceStatus(handle).state, RenderResourcePublicState::Evicting);
+    successor.PublishTerminal(handle, RenderResourcePublicState::Released);
+    f.subsystem.DrainTerminalRenderRequests();
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerKeepsAcceptedUploadWithIssuingGateway)
+{
+    FakeResourceGateway successor;
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    auto request = f.Wait();
+    ASSERT_TRUE(request) << f.subsystem.GetVirtualGeometryDiagnostic();
+    ASSERT_EQ(request->GetSchemaVersion(), RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6);
+    const auto handle = request->GetHandle();
+    const auto bytes = request->GetDerivedPayloadBytes();
+    const auto retained = f.gateway.GetAcceptedRequest(handle);
+    request.reset();
+
+    const auto other = successor.ReserveResource(AssetId{GenerateResourceId("vg-terminal-in-other-gateway")},
+                                                 RenderResourceKind::Mesh);
+    ASSERT_EQ(other.code, RenderResourceReserveCode::Reserved);
+    ASSERT_EQ(other.handle, handle);
+    successor.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+
+    const auto rejections = f.subsystem.GetRenderResourceStats().gatewayRejections;
+    f.subsystem.SetRenderResourceGateway(nullptr);
+    f.subsystem.SetRenderResourceGateway(&successor);
+    f.subsystem.DrainTerminalRenderRequests();
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejections + 2u);
+    EXPECT_FALSE(retained.expired());
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, bytes);
+    EXPECT_EQ(f.gateway.QueryResourceStatus(handle).state, RenderResourcePublicState::UploadQueued);
+    EXPECT_EQ(successor.releaseAttempts, 0u);
+
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    EXPECT_FALSE(retained.expired());
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, bytes);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().retainedRequestCount, 1u);
+    f.subsystem.DrainTerminalRenderRequests();
+    EXPECT_TRUE(retained.expired());
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, 0u);
+
+    // The upload lease has retired, but the live resource still belongs to the original gateway.
+    f.subsystem.SetRenderResourceGateway(&successor);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejections + 3u);
+    auto& cache = f.subsystem.GetManager().GetCache();
+    cache.Store(f.mesh.Get());
+    ASSERT_TRUE(cache.Remove(f.mesh.GetId()));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.releaseAttempts, 1u);
+    EXPECT_EQ(successor.releaseAttempts, 0u);
+    EXPECT_EQ(successor.QueryResourceStatus(handle).state, RenderResourcePublicState::GPUReady);
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::Released);
+    f.subsystem.SetRenderResourceGateway(&successor);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejections + 3u);
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerRequiresIssuingGatewayProofAfterInvalidStatus)
+{
+    FakeResourceGateway successor;
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    auto request = f.Wait();
+    ASSERT_TRUE(request);
+    const auto handle = request->GetHandle();
+    const auto bytes = request->GetDerivedPayloadBytes();
+    const auto retained = f.gateway.GetAcceptedRequest(handle);
+    request.reset();
+    // Only the subsystem now owns the upload lease. A missing status on the
+    // issuing gateway cannot turn the successor's equal handle into a receipt.
+    ASSERT_EQ(f.gateway.acceptedRequests.erase(handle), 1u);
+    const auto other = successor.ReserveResource(AssetId{GenerateResourceId("vg-alias")},
+                                                 RenderResourceKind::Mesh);
+    ASSERT_EQ(handle, other.handle);
+    successor.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    auto& status = f.gateway.statuses.at(handle);
+    const auto queued = status;
+    status = {};
+    const auto rejected = f.subsystem.GetRenderResourceStats().gatewayRejections;
+    f.subsystem.DrainTerminalRenderRequests();
+    f.subsystem.SetRenderResourceGateway(&successor);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejected + 1u);
+    EXPECT_FALSE(retained.expired());
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, bytes);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().retainedRequestCount, 1u);
+    status = queued;
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::Released);
+    f.subsystem.DrainTerminalRenderRequests();
+    EXPECT_TRUE(retained.expired());
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, 0u);
+    f.subsystem.SetRenderResourceGateway(&successor);
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, rejected + 1u);
+    EXPECT_EQ(successor.releaseAttempts, 0u);
+}
+
+TEST(ResourceRuntimePolicyValidation, OrdinaryGatewaySwitchRequiresRetirementAndPreservesTheNewMesh)
+{
+    FakeResourceGateway successor;
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    auto first = f.Wait();
+    ASSERT_TRUE(first);
+    const auto handle = first->GetHandle();
+    first.reset();
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    f.subsystem.DrainTerminalRenderRequests();
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(&successor));
+
+    auto& cache = f.subsystem.GetManager().GetCache();
+    cache.Store(f.mesh.Get());
+    ASSERT_TRUE(cache.Remove(f.mesh.GetId()));
+    f.subsystem.Tick(0.0f);
+    ASSERT_EQ(f.gateway.releaseAttempts, 1u);
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(nullptr));
+    auto& status = f.gateway.statuses.at(handle);
+    status = {};
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(&successor));
+    status.code = RenderResourceStatusCode::StaleGeneration;
+    ASSERT_TRUE(f.subsystem.TrySetRenderResourceGateway(&successor));
+
+    ResourceHandle<MeshResource> next(new MeshResource());
+    next->SetId(f.mesh.GetId());
+    next->SetMesh(f.mesh->GetMesh());
+    successor.pressureCount = 1;
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(next));
+    f.subsystem.Tick(0.0f);
+    ASSERT_EQ(successor.enqueueAttempts, 1u);
+    ASSERT_EQ(successor.QueryResourceStatus(handle).state, RenderResourcePublicState::Reserved);
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(&f.gateway));
+    // A delayed eviction of a previous CPU instance cannot cancel the
+    // successor's upload even if both the asset and numeric handle match.
+    cache.Store(f.mesh.Get());
+    ASSERT_TRUE(cache.Remove(f.mesh.GetId()));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(successor.acceptedCount, 1u);
+    EXPECT_EQ(successor.releaseAttempts, 0u);
+    successor.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    f.subsystem.DrainTerminalRenderRequests();
+    cache.Store(next.Get());
+    ASSERT_TRUE(cache.Remove(next.GetId()));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(successor.releaseAttempts, 1u);
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(nullptr));
+    successor.PublishTerminal(handle, RenderResourcePublicState::Released);
+    EXPECT_TRUE(f.subsystem.TrySetRenderResourceGateway(nullptr));
+}
+
+TEST(ResourceRuntimePolicyValidation, GatewayUnknownReservationRemainsReleasableOnUnload)
+{
+    FakeResourceGateway successor;
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    f.desc.maxEnqueueRetries = 2;
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    f.gateway.pressureCount = 1;
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    ASSERT_TRUE(f.WaitForFirstEnqueue());
+    const auto handle = f.gateway.assets.at(AssetId{f.mesh.GetId()});
+    auto& status = f.gateway.statuses.at(handle);
+    const auto reserved = status;
+    status = {};
+    f.subsystem.Tick(0.0f);
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(&successor));
+    EXPECT_EQ(f.gateway.enqueueAttempts, 1u);
+    status = reserved;
+    auto& cache = f.subsystem.GetManager().GetCache();
+    cache.Store(f.mesh.Get());
+    ASSERT_TRUE(cache.Remove(f.mesh.GetId()));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.releaseAttempts, 1u);
+    EXPECT_EQ(status.state, RenderResourcePublicState::Evicting);
+    EXPECT_EQ(f.budget->GetSnapshot().used.queued, 0u);
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(&successor));
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::Released);
+    EXPECT_TRUE(f.subsystem.TrySetRenderResourceGateway(&successor));
+}
+
+TEST(ResourceRuntimePolicyValidation, GatewayRejectedReplacementPreservesOriginalOwner)
+{
+    for (bool rejectedAfterAdmission : {false, true})
+    {
+        SCOPED_TRACE(rejectedAfterAdmission);
+        FakeResourceGateway successor;
+        VirtualGeometryProducerCase f;
+        ASSERT_NO_FATAL_FAILURE(f.Prepare());
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+        auto first = f.Wait();
+        ASSERT_TRUE(first);
+        const auto handle = first->GetHandle();
+        first.reset();
+        f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+        f.subsystem.DrainTerminalRenderRequests();
+
+        ResourceHandle<MeshResource> replacement(new MeshResource());
+        replacement->SetId(f.mesh.GetId());
+        replacement->SetMesh(f.mesh->GetMesh());
+        if (!rejectedAfterAdmission)
+        {
+            f.gateway.pressureCount = 1;
+            f.gateway.pressureCode = RenderUploadEnqueueCode::PayloadTooLarge;
+        }
+        ASSERT_TRUE(f.subsystem.PublishRenderResource(replacement, RenderResourceContentOperation::Replace));
+        f.subsystem.Tick(0.0f);
+        ASSERT_EQ(f.gateway.enqueueAttempts, 2u);
+        ASSERT_EQ(f.gateway.acceptedCount, rejectedAfterAdmission ? 2u : 1u);
+        if (rejectedAfterAdmission)
+            f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady,
+                                      RenderResourceFailureCode::ResourceCreationFailed);
+        auto& cache = f.subsystem.GetManager().GetCache();
+        // A failed replacement may be unloaded before Tick drains the gateway.
+        cache.Store(replacement.Get());
+        ASSERT_TRUE(cache.Remove(replacement.GetId()));
+        f.subsystem.Tick(0.0f);
+        EXPECT_EQ(f.gateway.releaseAttempts, 0u);
+        EXPECT_EQ(f.budget->GetSnapshot().used.queued, 0u);
+        EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(&successor));
+        cache.Store(f.mesh.Get());
+        ASSERT_TRUE(cache.Remove(f.mesh.GetId()));
+        f.subsystem.Tick(0.0f);
+        EXPECT_EQ(f.gateway.releaseAttempts, 1u);
+        EXPECT_EQ(f.gateway.QueryResourceStatus(handle).state, RenderResourcePublicState::Evicting);
+        f.gateway.PublishTerminal(handle, RenderResourcePublicState::Released);
+        EXPECT_TRUE(f.subsystem.TrySetRenderResourceGateway(&successor));
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, GatewaySuccessfulReplacementTransfersUnloadIdentityOnlyAfterCommit)
+{
+    FakeResourceGateway successor;
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    auto first = f.Wait();
+    ASSERT_TRUE(first);
+    const auto handle = first->GetHandle();
+    first.reset();
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    f.subsystem.DrainTerminalRenderRequests();
+    ResourceHandle<MeshResource> next(new MeshResource());
+    next->SetId(f.mesh.GetId());
+    next->SetMesh(f.mesh->GetMesh());
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(next, RenderResourceContentOperation::Replace));
+    f.subsystem.Tick(0.0f);
+    ASSERT_EQ(f.gateway.acceptedCount, 2u);
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(&successor));
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    // BeforeUnload can arrive before the next terminal drain.
+
+    auto& cache = f.subsystem.GetManager().GetCache();
+    cache.Store(f.mesh.Get());
+    ASSERT_TRUE(cache.Remove(f.mesh.GetId()));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.releaseAttempts, 0u);
+    cache.Store(next.Get());
+    ASSERT_TRUE(cache.Remove(next.GetId()));
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.releaseAttempts, 1u);
+    f.gateway.PublishTerminal(handle, RenderResourcePublicState::Released);
+    EXPECT_TRUE(f.subsystem.TrySetRenderResourceGateway(&successor));
+}
+
+TEST(ResourceRuntimePolicyValidation, GatewayShutdownRefusesEvenSamePointerAndAllowsEmptyDetach)
+{
+    FakeResourceGateway successor;
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    ASSERT_TRUE(f.subsystem.TrySetRenderResourceGateway(&f.gateway));
+    ASSERT_TRUE(f.subsystem.TrySetRenderResourceGateway(nullptr));
+    ASSERT_TRUE(f.subsystem.TrySetRenderResourceGateway(&f.gateway));
+    f.subsystem.BeginRenderShutdown();
+    const auto before = f.subsystem.GetRenderResourceStats().gatewayRejections;
+    f.subsystem.SetRenderResourceGateway(&f.gateway);
+    EXPECT_FALSE(f.subsystem.TrySetRenderResourceGateway(&successor));
+    EXPECT_EQ(f.subsystem.GetRenderResourceStats().gatewayRejections, before + 2u);
+    EXPECT_TRUE(f.subsystem.TrySetRenderResourceGateway(nullptr));
+    EXPECT_TRUE(f.subsystem.ConfirmRenderBackendDrained());
+}
+
+TEST(ResourceRuntimePolicyValidation, VirtualGeometryProducerIgnoresLateUnloadOfOlderSameIdMesh)
+{
+    VirtualGeometryProducerCase f;
+    ASSERT_NO_FATAL_FAILURE(f.Prepare());
+    f.desc.maxEnqueueRetries = 1;
+    ASSERT_TRUE(f.subsystem.ConfigureVirtualGeometry(f.desc, f.error));
+    f.gateway.pressureCount = 1;
+    ASSERT_TRUE(f.subsystem.PublishRenderResource(f.mesh));
+    ASSERT_TRUE(f.WaitForFirstEnqueue());
+    const auto exact = f.gateway.pressuredVirtualRequest.lock();
+    ASSERT_TRUE(exact);
+
+    ResourceHandle<MeshResource> old(new MeshResource());
+    old->SetId(f.mesh.GetId());
+    old->SetMesh(f.mesh->GetMesh());
+    auto& cache = f.subsystem.GetManager().GetCache();
+    cache.Store(old.Get());
+    ASSERT_EQ(cache.Get(old.GetId()), old.Get());
+    ASSERT_TRUE(cache.Remove(old.GetId()));
+
+    f.subsystem.Tick(0.0f);
+    EXPECT_EQ(f.gateway.releaseAttempts, 0u);
+    EXPECT_EQ(f.gateway.enqueueAttempts, 2u);
+    EXPECT_EQ(f.gateway.GetAcceptedRequest(exact->GetHandle()).lock(), exact);
+    const auto activity = f.subsystem.GetVirtualGeometryPageActivity();
+    ASSERT_TRUE(activity);
+    EXPECT_EQ(activity->handle, exact->GetHandle());
+    EXPECT_EQ(activity->enqueueRetries, 1u);
+}
 
 TEST(ResourceRuntimePolicyValidation, RenderUploadBuilderOwnsMeshAndTextureBytes)
 {
@@ -1901,6 +3610,7 @@ TEST(ResourceRuntimePolicyValidation,
         std::get<MeshUploadPayload>(missingUVBuild.request->GetPayload());
     const std::span<const uint8> missingUVBytes =
         GetUploadPayloadBytes(missingUVPayload);
+    EXPECT_FALSE(missingUVPayload.createInfo.hasAuthoredUV0);
     ASSERT_EQ(missingUVPayload.uvRange.stride, sizeof(Vec2));
     ASSERT_EQ(missingUVPayload.uvRange.size,
               positions.size() * sizeof(Vec2));
@@ -1956,6 +3666,7 @@ TEST(ResourceRuntimePolicyValidation,
         std::get<MeshUploadPayload>(authoredUVBuild.request->GetPayload());
     const std::span<const uint8> authoredUVBytes =
         GetUploadPayloadBytes(authoredUVPayload);
+    EXPECT_TRUE(authoredUVPayload.createInfo.hasAuthoredUV0);
     ASSERT_EQ(authoredUVPayload.uvRange.stride, sizeof(Vec2));
     ASSERT_EQ(authoredUVPayload.uvRange.size,
               authoredUVs.size() * sizeof(Vec2));
@@ -2669,6 +4380,8 @@ TEST(ResourceRuntimePolicyValidation,
     const fs::path root = MakeTempDirectory("CompositePublication");
     FakeResourceGateway gateway;
     ResourceSubsystem subsystem;
+    auto budget = std::make_shared<RenderWorkBudget>();
+    ASSERT_TRUE(subsystem.SetRenderWorkBudget(budget));
     subsystem.SetRenderResourceGateway(&gateway);
     subsystem.Initialize(MakeRenderResourceTestConfig(root), {});
 
@@ -2733,6 +4446,14 @@ TEST(ResourceRuntimePolicyValidation,
     ASSERT_EQ(materialResolved.code, RenderResourceResolveCode::Resolved);
     ASSERT_EQ(meshResolved.code, RenderResourceResolveCode::Resolved);
 
+    const auto queued = budget->GetSnapshot();
+    EXPECT_EQ(queued.activeLeases, 2U);
+    const auto textureClass = static_cast<size_t>(RenderWorkClass::Texture);
+    const auto geometryClass = static_cast<size_t>(RenderWorkClass::Geometry);
+    EXPECT_EQ(queued.byClass[geometryClass].queued,
+              gateway.acceptedRequests.at(meshResolved.handle)->GetDerivedPayloadBytes());
+    EXPECT_EQ(queued.byClass[textureClass].queued,
+              gateway.acceptedRequests.at(textureResolved.handle)->GetDerivedPayloadBytes());
     EXPECT_TRUE(gateway.GetAcceptedRequest(materialResolved.handle).expired());
     gateway.PublishTerminal(textureResolved.handle,
                             RenderResourcePublicState::GPUReady);
@@ -2743,6 +4464,9 @@ TEST(ResourceRuntimePolicyValidation,
     const auto materialRequest =
         gateway.GetAcceptedRequest(materialResolved.handle).lock();
     ASSERT_NE(materialRequest, nullptr);
+    EXPECT_GT(materialRequest->GetDerivedPayloadBytes(), 0U);
+    EXPECT_EQ(budget->GetSnapshot().byClass[textureClass].queued,
+              materialRequest->GetDerivedPayloadBytes());
     EXPECT_EQ(materialRequest->GetDependencies(),
               std::vector<RenderResourceHandle>{textureResolved.handle});
 
@@ -3152,6 +4876,369 @@ TEST(ResourceRuntimePolicyValidation,
     subsystem.Deinitialize();
     std::error_code removeError;
     fs::remove_all(root, removeError);
+}
+
+namespace
+{
+    struct UploadBudgetScenario
+    {
+        FakeResourceGateway gateway;
+        ResourceSubsystem subsystem;
+        std::shared_ptr<RenderWorkBudget> budget = std::make_shared<RenderWorkBudget>();
+        RenderTextureLoader loader;
+
+        UploadBudgetScenario()
+        {
+            subsystem.SetRenderResourceGateway(&gateway);
+        }
+
+        ~UploadBudgetScenario()
+        {
+            // Keep failed assertions from leaving fake in-flight requests.
+            if (subsystem.GetManager().IsInitialized())
+            {
+                for (const auto& [handle, status] : gateway.statuses)
+                {
+                    (void)status;
+                    gateway.PublishTerminal(handle, RenderResourcePublicState::Released);
+                }
+                subsystem.Deinitialize();
+            }
+        }
+
+        ResourceHandle<TextureResource> Texture(ResourceId id)
+        {
+            ResourceHandle<TextureResource> texture(loader.BuildTexture());
+            texture->SetId(id);
+            return texture;
+        }
+    };
+}
+
+TEST(ResourceRuntimePolicyValidation, UploadBudgetBindsOnOwnerBeforePublication)
+{
+    UploadBudgetScenario test;
+    auto& subsystem = test.subsystem;
+    const auto offThread = [&] { return subsystem.SetRenderWorkBudget(test.budget); };
+    EXPECT_FALSE(std::async(std::launch::async, offThread).get());
+    ASSERT_TRUE(subsystem.SetRenderWorkBudget(test.budget));
+    subsystem.Initialize(MakeRenderResourceTestConfig(fs::current_path()), {});
+    EXPECT_FALSE(std::async(std::launch::async, offThread).get());
+    ASSERT_TRUE(subsystem.SetRenderWorkBudget(nullptr));
+    ASSERT_TRUE(subsystem.SetRenderWorkBudget(test.budget));
+    ASSERT_TRUE(subsystem.PublishRenderResource(test.Texture(301)));
+    EXPECT_FALSE(subsystem.SetRenderWorkBudget(nullptr));
+    EXPECT_FALSE(subsystem.SetRenderWorkBudget(std::make_shared<RenderWorkBudget>()));
+
+    test.gateway.pressureCount = 1;
+    subsystem.Tick(0.0f);
+    const auto bytes = test.budget->GetSnapshot().used.queued;
+    EXPECT_GT(bytes, 16U); // Includes the subresource table.
+    EXPECT_EQ(test.budget->GetSnapshot().activeLeases, 1U);
+    subsystem.Tick(0.0f);
+    const auto handle = test.gateway.assets.at(AssetId{301});
+    auto weak = test.gateway.GetAcceptedRequest(handle);
+    auto retained = weak.lock();
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->GetDerivedPayloadBytes(), bytes);
+    EXPECT_EQ(test.budget->GetSnapshot().peak.queued, bytes);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().uploadBudgetAdmissions, 1U);
+    test.gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    subsystem.DrainTerminalRenderRequests();
+    EXPECT_EQ(subsystem.GetRenderResourceStats().retainedRequestCount, 0U);
+    EXPECT_FALSE(subsystem.SetRenderWorkBudget(nullptr));
+    subsystem.BeginRenderShutdown();
+    EXPECT_FALSE(subsystem.SetRenderWorkBudget(test.budget));
+    subsystem.Deinitialize();
+    EXPECT_EQ(test.budget->GetSnapshot().used.queued, bytes);
+    std::thread release([request = std::move(retained)]() mutable { request.reset(); });
+    release.join();
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(test.budget->GetSnapshot().used.queued, 0U);
+    EXPECT_EQ(test.budget->GetSnapshot().activeLeases, 0U);
+}
+
+TEST(ResourceRuntimePolicyValidation, UploadBudgetBusyRetriesOnlyUnbuiltResources)
+{
+    UploadBudgetScenario test;
+    auto& subsystem = test.subsystem;
+    auto& gateway = test.gateway;
+    ASSERT_TRUE(subsystem.SetRenderWorkBudget(test.budget));
+    subsystem.Initialize(MakeRenderResourceTestConfig(fs::current_path()), {});
+    auto first = test.Texture(311);
+    const auto probe = RenderUploadRequestBuilder::Build(*first, {1, 1}, 1, {});
+    ASSERT_TRUE(probe.request);
+    const auto bytes = probe.request->GetDerivedPayloadBytes();
+    test.budget->SetLimits({.queued = bytes});
+    ASSERT_TRUE(subsystem.PublishRenderResource(first));
+    ASSERT_TRUE(subsystem.PublishRenderResource(test.Texture(312)));
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(gateway.acceptedCount, 1U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().pendingResourceCount, 1U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().pendingUploadCount, 0U);
+    const auto handle = gateway.assets.at(AssetId{311});
+    auto pin = gateway.GetAcceptedRequest(handle).lock();
+    gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().uploadBudgetBusy, 2U);
+    EXPECT_EQ(gateway.acceptedCount, 1U);
+    pin.reset();
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(gateway.reserveAttempts, 2U);
+    EXPECT_EQ(gateway.acceptedCount, 2U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().pendingResourceCount, 0U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().uploadBudgetAdmissions, 2U);
+    EXPECT_EQ(test.budget->GetSnapshot().peak.queued, bytes);
+    EXPECT_EQ(test.budget->GetSnapshot().activeLeases, 1U);
+    gateway.PublishTerminal(gateway.assets.at(AssetId{312}), RenderResourcePublicState::Failed);
+    subsystem.DrainTerminalRenderRequests();
+    EXPECT_EQ(test.budget->GetSnapshot().used.queued, 0U);
+}
+
+TEST(ResourceRuntimePolicyValidation, UploadBudgetOversizeAndQueueRejectionPreserveReadyGeneration)
+{
+    UploadBudgetScenario test;
+    auto& subsystem = test.subsystem;
+    auto& gateway = test.gateway;
+    subsystem.Initialize(MakeRenderResourceTestConfig(fs::current_path()), {});
+    ASSERT_TRUE(subsystem.SetRenderWorkBudget(test.budget));
+    auto first = test.Texture(321);
+    auto second = test.Texture(322);
+    gateway.pressureCount = 1;
+    gateway.pressureCode = RenderUploadEnqueueCode::PayloadTooLarge;
+    ASSERT_TRUE(subsystem.PublishRenderResource(first));
+    ASSERT_TRUE(subsystem.PublishRenderResource(second));
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(gateway.enqueueAttempts, 2U);
+    EXPECT_EQ(gateway.acceptedCount, 1U);
+    EXPECT_EQ(gateway.releaseAttempts, 1U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().uploadQueueTooLarge, 1U);
+    EXPECT_EQ(subsystem.GetDiagnosticsSnapshot().pendingRollbackCount, 1U);
+    EXPECT_EQ(test.budget->GetSnapshot().activeLeases, 2U);
+    const AssetId asset{322};
+    const auto handle = gateway.assets.at(asset);
+    gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+    subsystem.DrainTerminalRenderRequests();
+    EXPECT_EQ(test.budget->GetSnapshot().used.queued, 0U);
+
+    test.budget->SetLimits({.queued = 1});
+    ASSERT_TRUE(subsystem.PublishRenderResource(second, RenderResourceContentOperation::Replace));
+    ASSERT_TRUE(subsystem.PublishRenderResource(test.Texture(323)));
+    ResourceHandle<MaterialResource> empty(new MaterialResource());
+    empty->SetId(324);
+    ASSERT_TRUE(empty->SetMaterialData(std::make_shared<Material>("NoBindings")));
+    ASSERT_TRUE(subsystem.PublishRenderResource(empty));
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().uploadBudgetTooLarge, 2U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().pendingResourceCount, 0U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().replacementFailures, 1U);
+    EXPECT_EQ(gateway.releaseAttempts, 2U);
+    EXPECT_EQ(gateway.acceptedCount, 2U);
+    EXPECT_EQ(subsystem.ResolveAvailableRenderHandle(asset, RenderResourceKind::Texture), handle);
+    EXPECT_EQ(test.budget->GetSnapshot().activeLeases, 0U);
+    const auto material = gateway.assets.at(AssetId{324});
+    EXPECT_EQ(gateway.acceptedRequests.at(material)->GetDerivedPayloadBytes(), 0U);
+    gateway.PublishTerminal(material, RenderResourcePublicState::GPUReady);
+
+    test.budget->SetLimits({});
+    gateway.pressureCount = 1;
+    ASSERT_TRUE(subsystem.PublishRenderResource(second, RenderResourceContentOperation::Replace));
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().replacementFailures, 2U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().uploadQueueTooLarge, 2U);
+    EXPECT_EQ(subsystem.ResolveAvailableRenderHandle(asset, RenderResourceKind::Texture), handle);
+    EXPECT_EQ(gateway.releaseAttempts, 2U);
+    subsystem.DrainTerminalRenderRequests();
+    EXPECT_EQ(test.budget->GetSnapshot().activeLeases, 0U);
+}
+
+TEST(ResourceRuntimePolicyValidation, UploadBudgetShutdownAndEpochCancelBlockedWork)
+{
+    UploadBudgetScenario test;
+    auto& subsystem = test.subsystem;
+    auto& gateway = test.gateway;
+    subsystem.Initialize(MakeRenderResourceTestConfig(fs::current_path()), {});
+    ASSERT_TRUE(subsystem.SetRenderWorkBudget(test.budget));
+    gateway.pressureCount = 3;
+    ASSERT_TRUE(subsystem.PublishRenderResource(test.Texture(331)));
+    subsystem.Tick(0.0f);
+    const auto bytes = test.budget->GetSnapshot().used.queued;
+    ASSERT_GT(bytes, 0U);
+    test.budget->SetLimits({.queued = bytes});
+    ASSERT_TRUE(subsystem.PublishRenderResource(test.Texture(332)));
+    subsystem.Tick(0.0f);
+    ASSERT_EQ(subsystem.GetRenderResourceStats().pendingResourceCount, 1U);
+    ASSERT_EQ(subsystem.GetRenderResourceStats().pendingUploadCount, 1U);
+    test.budget->Invalidate();
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(gateway.enqueueAttempts, 2U);
+    EXPECT_EQ(gateway.releaseAttempts, 2U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().uploadBudgetStale, 2U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().pendingResourceCount, 0U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().pendingUploadCount, 0U);
+    ASSERT_TRUE(subsystem.PublishRenderResource(test.Texture(333)));
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(test.budget->GetSnapshot().used.queued, bytes);
+    subsystem.BeginRenderShutdown();
+    EXPECT_EQ(subsystem.GetDiagnosticsSnapshot().pendingRollbackCount, 1U);
+    EXPECT_EQ(test.budget->GetSnapshot().used.queued, bytes);
+    subsystem.DrainTerminalRenderRequests();
+    EXPECT_EQ(test.budget->GetSnapshot().used.queued, 0U);
+    EXPECT_EQ(test.budget->GetSnapshot().activeLeases, 0U);
+}
+
+TEST(ResourceRuntimePolicyValidation, UploadBudgetUnloadCancelsBeforeGatewayAcceptance)
+{
+    const fs::path root = MakeTempDirectory("CancelBudgetedUpload");
+    WriteTextFile(root / "textures" / "cancel.png", "placeholder");
+    UploadBudgetScenario test;
+    auto& subsystem = test.subsystem;
+    ASSERT_TRUE(subsystem.SetRenderWorkBudget(test.budget));
+    subsystem.Initialize(MakeRenderResourceTestConfig(root), MakeLoaderDependencies<RenderTextureLoader>());
+    test.gateway.pressureCount = 1;
+    auto texture = subsystem.Load<TextureResource>("source://textures/cancel.png");
+    ASSERT_TRUE(texture);
+    subsystem.Tick(0.0f);
+    const auto handle = test.gateway.assets.at(AssetId{texture.GetId()});
+    ASSERT_EQ(test.budget->GetSnapshot().activeLeases, 1U);
+    subsystem.Unload(texture.GetId());
+    subsystem.Tick(0.0f);
+    EXPECT_EQ(test.gateway.enqueueAttempts, 1U);
+    EXPECT_EQ(test.gateway.acceptedCount, 0U);
+    EXPECT_EQ(test.gateway.releaseAttempts, 1U);
+    EXPECT_EQ(test.budget->GetSnapshot().used.queued, 0U);
+    EXPECT_EQ(subsystem.GetRenderResourceStats().pendingUploadCount, 0U);
+    test.gateway.PublishTerminal(handle, RenderResourcePublicState::Released);
+    subsystem.DrainTerminalRenderRequests();
+    subsystem.Deinitialize();
+    std::error_code removeError;
+    fs::remove_all(root, removeError);
+}
+
+TEST(ResourceRuntimePolicyValidation, UploadBudgetRepublishBeforeTickReplacesOnlyExpiredWork)
+{
+    for (bool replace : {false, true})
+    {
+        for (bool queueFull : {false, true})
+        {
+            SCOPED_TRACE(::testing::Message() << "replace=" << replace << " queueFull=" << queueFull);
+            UploadBudgetScenario test;
+            auto& subsystem = test.subsystem;
+            auto& gateway = test.gateway;
+            const AssetId asset{341};
+            ASSERT_TRUE(subsystem.SetRenderWorkBudget(test.budget));
+            subsystem.Initialize(MakeRenderResourceTestConfig(fs::current_path()), {});
+            if (replace)
+            {
+                ASSERT_TRUE(subsystem.PublishRenderResource(test.Texture(asset.value)));
+                subsystem.Tick(0.0f);
+                gateway.PublishTerminal(gateway.assets.at(asset), RenderResourcePublicState::GPUReady);
+                subsystem.DrainTerminalRenderRequests();
+            }
+
+            const auto operation = replace ? RenderResourceContentOperation::Replace
+                                           : RenderResourceContentOperation::Create;
+            RenderWorkLease blocker;
+            test.budget->SetLimits({.queued = 1024});
+            if (queueFull)
+                gateway.pressureCount = 1;
+            else
+                ASSERT_EQ(test.budget->TryAcquire(RenderWorkClass::Texture, {.queued = 1024}, blocker),
+                          RenderBudgetResult::Accepted);
+            ASSERT_TRUE(subsystem.PublishRenderResource(test.Texture(asset.value), operation));
+            subsystem.Tick(0.0f);
+            const auto handle = gateway.assets.at(asset);
+            const auto waiting = subsystem.GetRenderResourceStats();
+            ASSERT_EQ(waiting.pendingUploadCount, queueFull ? 1U : 0U);
+            ASSERT_EQ(waiting.pendingResourceCount, queueFull ? 0U : 1U);
+
+            test.budget->Invalidate();
+            auto latest = test.Texture(asset.value);
+            ASSERT_TRUE(subsystem.PublishRenderResource(latest, operation));
+            subsystem.Tick(0.0f);
+            const auto request = gateway.GetAcceptedRequest(handle).lock();
+            ASSERT_TRUE(request);
+            EXPECT_EQ(request->GetOperation(), operation);
+            EXPECT_EQ(request->GetSourceRevision(), replace ? 3U : 2U);
+            const auto& payload = std::get<TextureUploadPayload>(request->GetPayload());
+            EXPECT_EQ(GetUploadPayloadBytes(payload).front(), latest->GetData().front());
+            EXPECT_EQ(gateway.reserveAttempts, 1U);
+            EXPECT_EQ(gateway.releaseAttempts, 0U);
+            EXPECT_EQ(gateway.acceptedCount, replace ? 2U : 1U);
+            EXPECT_EQ(subsystem.GetRenderResourceStats().uploadBudgetStale, 1U);
+            EXPECT_EQ(subsystem.GetRenderResourceStats().replacementFailures, 0U);
+            EXPECT_EQ(test.budget->GetSnapshot().used.queued, request->GetDerivedPayloadBytes());
+            if (replace)
+                EXPECT_EQ(subsystem.ResolveAvailableRenderHandle(asset, RenderResourceKind::Texture), handle);
+            gateway.PublishTerminal(handle, RenderResourcePublicState::GPUReady);
+            subsystem.Tick(0.0f);
+            EXPECT_EQ(subsystem.GetRenderResourceStats().pendingResourceCount, 0U);
+            EXPECT_EQ(subsystem.GetRenderResourceStats().pendingUploadCount, 0U);
+        }
+    }
+}
+
+TEST(ResourceRuntimePolicyValidation, UploadBudgetPermanentTextureFailureEndsDependentMaterial)
+{
+    for (bool hardQueueLimit : {false, true})
+    {
+        SCOPED_TRACE(hardQueueLimit);
+        UploadBudgetScenario test;
+        auto& subsystem = test.subsystem;
+        auto& gateway = test.gateway;
+        ASSERT_TRUE(subsystem.SetRenderWorkBudget(test.budget));
+        subsystem.Initialize(MakeRenderResourceTestConfig(fs::current_path()), {});
+        if (hardQueueLimit)
+        {
+            gateway.pressureCode = RenderUploadEnqueueCode::PayloadTooLarge;
+            gateway.pressureCount = 1;
+        }
+        else
+        {
+            test.budget->SetLimits({.queued = 1});
+        }
+        auto texture = test.Texture(351);
+        subsystem.GetManager().GetCache().Store(texture.Get());
+        ResourceHandle<MaterialResource> material(new MaterialResource());
+        material->SetId(352);
+        ASSERT_TRUE(material->SetMaterialData(std::make_shared<Material>("Dependent")));
+        ASSERT_TRUE(material->SetTexture("albedo", texture));
+        ASSERT_TRUE(subsystem.PublishRenderResource(material));
+        subsystem.Tick(0.0f);
+        EXPECT_EQ(subsystem.GetRenderResourceStats().uploadDependencyFailures, 1U);
+        EXPECT_EQ(subsystem.GetRenderResourceStats().pendingResourceCount, 0U);
+        const auto reservations = gateway.reserveAttempts;
+        EXPECT_EQ(reservations, hardQueueLimit ? 2U : 1U);
+        EXPECT_EQ(gateway.releaseAttempts, reservations);
+        EXPECT_TRUE(gateway.assets.empty());
+        for (int i = 0; i < 3; ++i)
+            subsystem.Tick(0.0f);
+        EXPECT_EQ(subsystem.GetRenderResourceStats().pendingResourceCount, 0U);
+        EXPECT_EQ(subsystem.GetRenderResourceStats().pendingUploadCount, 0U);
+        EXPECT_EQ(test.budget->GetSnapshot().used.queued, 0U);
+        EXPECT_EQ(gateway.reserveAttempts, reservations);
+        EXPECT_EQ(gateway.releaseAttempts, reservations);
+        EXPECT_EQ(gateway.acceptedCount, 0U);
+
+        // The failure belongs to the refused publication. A new tree can retry.
+        test.budget->SetLimits({});
+        ASSERT_TRUE(subsystem.PublishRenderResource(material));
+        subsystem.Tick(0.0f);
+        const auto textureHandle = gateway.assets.at(AssetId{351});
+        gateway.PublishTerminal(textureHandle, RenderResourcePublicState::GPUReady);
+        subsystem.Tick(0.0f);
+        ASSERT_EQ(gateway.acceptedCount, 2U);
+        const auto materialHandle = gateway.assets.at(AssetId{352});
+        gateway.PublishTerminal(materialHandle, RenderResourcePublicState::GPUReady);
+        subsystem.DrainTerminalRenderRequests();
+        test.budget->SetLimits({.queued = 1});
+        ASSERT_TRUE(subsystem.PublishRenderResource(texture, RenderResourceContentOperation::Replace));
+        subsystem.Tick(0.0f);
+        EXPECT_EQ(subsystem.GetRenderResourceStats().uploadDependencyFailures, 1U);
+        EXPECT_EQ(subsystem.ResolveAvailableRenderHandle(AssetId{351}, RenderResourceKind::Texture), textureHandle);
+        EXPECT_EQ(subsystem.ResolveAvailableRenderHandle(AssetId{352}, RenderResourceKind::Material), materialHandle);
+        EXPECT_EQ(gateway.releaseAttempts, reservations);
+    }
 }
 
 TEST(ResourceRuntimePolicyValidation, AsyncWorkersNeverPublishRenderGatewayOperations)

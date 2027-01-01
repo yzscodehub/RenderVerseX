@@ -6,7 +6,9 @@
 #include "Render/PipelineCache.h"
 
 #include "Features/AmbientOcclusionFeatureAdapter.h"
+#include "Features/CoatReflections.h"
 #include "Features/DeferredRecipeFeatureAdapter.h"
+#include "Features/DiffuseGIFeatureAdapter.h"
 #include "Features/DiffuseGIHistory.h"
 #include "Features/LegacyForwardFeatureAdapter.h"
 #include "Features/OpaqueSceneColorHistory.h"
@@ -164,7 +166,8 @@ bool DefaultRenderComposition::InitializePostProcess(
     m_postProcessStack->SetExposureResources(pipelineCache);
     m_opaqueSceneColorHistory->Shutdown();
     m_opaqueSceneColorHistory->SetResources(pipelineCache, resourceViewCache);
-    m_diffuseGIHistory->Shutdown();
+    if (m_coat) m_coat->Shutdown();
+    m_diffuseGIHistory->ReleaseResources();
     m_diffuseGIHistory->SetResources(pipelineCache, resourceViewCache);
 
     BloomPass* const bloom = m_postProcessStack->AddEffect<BloomPass>();
@@ -240,6 +243,8 @@ DefaultRenderComposition::GetPostProcessStack() const noexcept
 void DefaultRenderComposition::Shutdown() noexcept
 {
     ResetFeatures();
+    if (m_coat) m_coat->Shutdown();
+    m_coat.reset();
     m_diffuseGI->Shutdown();
     m_diffuseGIHistory->Shutdown();
     m_opaqueSceneColorHistory->Shutdown();
@@ -283,6 +288,7 @@ bool DefaultRenderComposition::HasRecipeComposition(RenderPipelineRecipe recipe)
         FindFeature<LegacyForwardFeatureAdapter>() != nullptr &&
         FindFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
         FindFeature<ForwardLightingFeatureAdapter>() != nullptr &&
+        FindFeature<DiffuseGIFeatureAdapter>() != nullptr &&
         FindFeature<ReflectionFeatureAdapter>() != nullptr &&
         FindFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
         FindFeature<ForwardSpecialFeatureAdapter>() != nullptr &&
@@ -301,6 +307,13 @@ bool DefaultRenderComposition::HasFeatureRegistry() const noexcept
 
 void DefaultRenderComposition::SetFrameRecordInputs(RenderCompositionFrameInputs inputs)
 {
+    // Share the frozen view and exposure inputs, independent of whether the
+    // composition installs a post-process adapter.
+    m_diffuseGIHistory->Prepare(inputs.postProcess.frameIdentity,
+        inputs.postProcess.viewIdentity, inputs.postProcess.frameInputs);
+    if (m_coat)
+        m_coat->Prepare(inputs.postProcess.frameInputs);
+
     // Each adapter copies its exact record. No mutable facade input is retained.
     const auto setPassInput = [&inputs](auto* feature)
     {
@@ -311,6 +324,7 @@ void DefaultRenderComposition::SetFrameRecordInputs(RenderCompositionFrameInputs
     };
     setPassInput(FindFeature<LegacyForwardFeatureAdapter>());
     setPassInput(FindFeature<ForwardLightingFeatureAdapter>());
+    setPassInput(FindFeature<DiffuseGIFeatureAdapter>());
 
     if (auto* feature = FindFeature<ReflectionFeatureAdapter>())
     {
@@ -524,6 +538,7 @@ std::string DefaultRenderComposition::GetCompositionFailureDiagnostic(
             FindFeature<DeferredGeometryFeatureAdapter>()->ResolveReadiness(),
             FindFeature<AmbientOcclusionFeatureAdapter>()->ResolveReadiness(),
             FindFeature<DeferredLightingFeatureAdapter>()->ResolveReadiness(),
+            FindFeature<DiffuseGIFeatureAdapter>()->ResolveReadiness(),
             FindFeature<ReflectionFeatureAdapter>()->ResolveReadiness(),
             FindFeature<VolumetricLightingFeatureAdapter>()->ResolveReadiness(),
             FindFeature<DeferredForwardSpecialFeatureAdapter>()->ResolveReadiness(),
@@ -538,6 +553,8 @@ std::string DefaultRenderComposition::GetCompositionFailureDiagnostic(
             FindFeature<AmbientOcclusionFeatureAdapter>()->ResolveReadiness());
         readinessCandidates.push_back(
             FindFeature<ForwardLightingFeatureAdapter>()->ResolveReadiness());
+        readinessCandidates.push_back(
+            FindFeature<DiffuseGIFeatureAdapter>()->ResolveReadiness());
         readinessCandidates.push_back(
             FindFeature<ReflectionFeatureAdapter>()->ResolveReadiness());
         readinessCandidates.push_back(
@@ -872,14 +889,46 @@ const SSRComputeStats& DefaultRenderComposition::ReflectionGetFinalizedSSRComput
     static const SSRComputeStats empty{};
     return feature != nullptr ? feature->GetFinalizedSSRComputeStats() : empty;
 }
+bool RenderHistoryParticipants::MatchesIndirectWork(const RenderExecutionReceipt& receipt) const noexcept
+{
+    const auto find = [&receipt](RenderFeatureId id)
+    {
+        return std::find_if(receipt.features.begin(), receipt.features.end(),
+            [id](const auto& feature) { return feature.featureId == id; });
+    };
+    const auto matches = [](const RenderFeatureExecutionReceipt& feature,
+                            RenderFeaturePhase phase, bool physical)
+    {
+        return feature.phase == phase && feature.featureSchemaVersion == 1 &&
+               feature.requirement == RenderFeatureRequirement::Required &&
+               feature.selected && !feature.fallbackUsed && feature.diagnostic.empty() &&
+               feature.readiness.executed && feature.readiness.IsReadyToExecute() &&
+               feature.executedGraphPassCount == feature.graphPassCount &&
+               feature.contractCompletedWithoutGraphWork == !physical &&
+               (feature.graphPassCount != 0) == physical;
+    };
+    const auto gi = find(BuiltinRenderFeatureIds::DiffuseGI);
+    if (gi == receipt.features.end())
+        return !diffuseGI && !coat; // A standalone reflection or legacy receipt.
+    if (!matches(*gi, RenderFeaturePhase::Lighting, diffuseGI))
+        return false;
+    if (!coat)
+        return true;
+    const auto reflection = find(BuiltinRenderFeatureIds::ReflectionResolve);
+    return diffuseGI && reflection != receipt.features.end() &&
+           matches(*reflection, RenderFeaturePhase::Reflection, true);
+}
+
 RenderHistoryParticipants DefaultRenderComposition::GetHistoryParticipants(
     bool rayTracedReflectionRequired) const
 {
     return {
-        HasPostProcessPipeline() && PostProcessRequiresTemporalHistoryCommit(),
-        HasAmbientOcclusion() && AmbientOcclusionRequiresHistoryCommit(),
-        HasVolumetricLighting() && VolumetricLightingRequiresHistoryCommit(),
-        rayTracedReflectionRequired};
+        .postProcess = HasPostProcessPipeline() && PostProcessRequiresTemporalHistoryCommit(),
+        .ambientOcclusion = HasAmbientOcclusion() && AmbientOcclusionRequiresHistoryCommit(),
+        .volumetricLighting = HasVolumetricLighting() && VolumetricLightingRequiresHistoryCommit(),
+        .rayTracedReflection = rayTracedReflectionRequired,
+        .diffuseGI = m_diffuseGIHistory->RequiresCommit(),
+        .coat = m_coat && m_coat->RequiresCommit()};
 }
 
 bool DefaultRenderComposition::CanCommitPresentedHistory(
@@ -896,8 +945,67 @@ bool DefaultRenderComposition::CanCommitPresentedHistory(
     const bool rayTracedReflectionReady = !required.rayTracedReflection ||
         (reflection && reflection->RequiresHistoryCommit() &&
          reflection->CanCommitHistoryAfterPresent(identity));
+    const bool diffuseGIReady = !required.diffuseGI ||
+        (m_diffuseGIHistory->RequiresCommit() && m_diffuseGIHistory->CanCommit(identity));
+    const bool coatReady = !required.coat ||
+        (m_coat && m_coat->RequiresCommit() && m_coat->CanCommit(identity));
     return postProcessReady && ambientOcclusionReady &&
-           volumetricLightingReady && rayTracedReflectionReady;
+           volumetricLightingReady && rayTracedReflectionReady &&
+           diffuseGIReady && coatReady;
+}
+
+bool DefaultRenderComposition::ProjectPresentedHistory(
+    const RenderHistoryParticipants& required,
+    const RenderViewHistoryIdentity& identity,
+    RenderExecutionReceipt& receipt)
+{
+    // Every nonempty presentation plan produces exposure history. Older
+    // receipts with neither a plan nor a participant remain valid.
+    auto post = receipt.postProcess;
+    if (required.postProcess)
+    {
+        const auto* feature = FindFeature<PostProcessPipelineFeatureAdapter>();
+        if (!feature || !feature->ProjectTemporalHistoryAfterPresent(identity, post))
+            return false;
+    }
+    else if (!post.IsEmpty())
+    {
+        return false;
+    }
+
+    const auto& pending = receipt.ambientOcclusion;
+    const auto& owner = AmbientOcclusionGetLastExecutionReceipt();
+    if (required.ambientOcclusion != pending.executed ||
+        pending.executed != owner.executed ||
+        pending.requested != owner.requested ||
+        pending.planContentHash != owner.planContentHash ||
+        pending.settingsHash != owner.settingsHash ||
+        pending.aoFieldContentHash != owner.aoFieldContentHash ||
+        pending.velocityFieldIdentity != owner.velocityFieldIdentity ||
+        pending.historyCommitted || pending.historyAbandoned ||
+        !pending.IsStructurallyValid())
+    {
+        return false;
+    }
+    if (required.ambientOcclusion)
+    {
+        const auto* feature = FindFeature<AmbientOcclusionFeatureAdapter>();
+        if (!feature || !feature->RequiresHistoryCommit() ||
+            !feature->CanCommitHistoryAfterPresent(identity) ||
+            !owner.historyCandidateProduced || owner.historyCommitted || owner.historyAbandoned)
+        {
+            return false;
+        }
+        // GTAO only updates historyCommitted. Its plan hash excludes that
+        // bit, and lighting evidence belongs to the consuming pass.
+        auto projected = owner;
+        projected.lightingConsumerExecuted = pending.lightingConsumerExecuted;
+        projected.lightingAOFieldContentHash = pending.lightingAOFieldContentHash;
+        projected.historyCommitted = true;
+        receipt.ambientOcclusion = std::move(projected);
+    }
+    receipt.postProcess = post;
+    return true;
 }
 
 void DefaultRenderComposition::CommitPresentedHistory(
@@ -926,7 +1034,19 @@ void DefaultRenderComposition::CommitPresentedHistory(
         auto* reflection = FindPass<RayTracedReflectionPass>();
         pending.rayTracedReflection =
             !reflection || !reflection->CommitHistoryAfterPresent(identity);
+        if (pending.rayTracedReflection)
+            return;
     }
+    // The indirect owners notify their observers on commit. All owners have
+    // passed preflight, and no earlier failure may publish either observation.
+    if (pending.diffuseGI)
+    {
+        pending.diffuseGI = !m_diffuseGIHistory->Commit(identity);
+        if (pending.diffuseGI)
+            return;
+    }
+    if (pending.coat)
+        pending.coat = !m_coat || !m_coat->Commit(identity);
 }
 
 void DefaultRenderComposition::AbandonPresentedHistory(
@@ -951,16 +1071,31 @@ void DefaultRenderComposition::AbandonPresentedHistory(
             reflection->AbandonSubmittedHistory(*identity);
         }
     }
+    if (pending.diffuseGI)
+        m_diffuseGIHistory->Abandon();
+    if (pending.coat && m_coat)
+        m_coat->Abandon();
+}
+
+void DefaultRenderComposition::AbandonIndirectHistoryCandidates() noexcept
+{
+    m_diffuseGIHistory->Abandon();
+    if (m_coat)
+        m_coat->Abandon();
 }
 
 bool DefaultRenderComposition::NotifyLightingHistorySubmission(
     const RenderViewHistoryIdentity* identity)
 {
+    // Track every resource submitted to the GPU even if another owner
+    // rejects semantic history for this view.
+    bool accepted = true;
     if (HasAmbientOcclusion() && AmbientOcclusionRequiresHistoryCommit() &&
         (!identity || !AmbientOcclusionNotifyHistorySubmission(*identity)))
     {
         RVX_RENDER_ERROR(
             "SceneRenderer: ambient-occlusion history did not bind the exact submitted view");
+        accepted = false;
     }
     if (HasVolumetricLighting() &&
         (identity ? !VolumetricLightingNotifyHistorySubmission(*identity)
@@ -968,9 +1103,9 @@ bool DefaultRenderComposition::NotifyLightingHistorySubmission(
     {
         RVX_RENDER_ERROR(
             "SceneRenderer: volumetric-lighting history did not bind the exact submitted view");
-        return false;
+        accepted = false;
     }
-    return true;
+    return accepted;
 }
 
 bool DefaultRenderComposition::NotifyRayTracingPassSubmission(

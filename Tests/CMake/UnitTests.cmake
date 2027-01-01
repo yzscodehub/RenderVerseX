@@ -35,17 +35,66 @@ if(TARGET RVXShowcaseLauncher)
     )
     rvx_add_validation_test(
         LANE unit
+        NAME ShowcaseScenePassOwnersValidation
+        COMMAND pwsh -NoProfile -ExecutionPolicy Bypass -File
+            ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_scene_pass_owners.ps1
+        REQUIRED_FILES
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/MeasureShowcasePerformance.ps1
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/SceneGIEvidence.ps1
+        TAGS product.samples subsystem.render trait.contract
+        TIMEOUT 30
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    rvx_add_validation_test(
+        LANE unit
         NAME ShowcaseDrawSubmissionContract
         COMMAND pwsh -NoProfile -ExecutionPolicy Bypass -File
             ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_draw_submission_contract.ps1
         REQUIRED_FILES
             ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/CompareDrawSubmission.ps1
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/MeasureShowcasePerformance.ps1
             ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/ShowcaseSubmissionEvidence.ps1
         TAGS product.samples subsystem.render trait.contract
         TIMEOUT 30
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     )
 endif()
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseFrameTailsValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_frame_tails.py
+    REQUIRED_FILES
+        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/analyze_frame_tails.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseDeliveryMatrixValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Delivery/test_matrix.py
+    REQUIRED_FILES
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Delivery/matrix.py
+        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Tools/analyze_frame_tails.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+rvx_add_validation_test(
+    LANE unit
+    NAME ShowcaseHistoryParityValidation
+    COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Delivery/test_history_parity.py
+    REQUIRED_FILES
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Delivery/history_parity.py
+        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Delivery/matrix.py
+    TAGS product.samples subsystem.render trait.contract
+    TIMEOUT 30
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
 rvx_add_validation_test(
     LANE unit
     NAME ShowcaseGpuSummaryValidation
@@ -448,7 +497,11 @@ if(TARGET RVX_SampleCommon)
     rvx_add_gtest(
         NAME EcsSampleEnvironmentLoaderValidation
         LANE unit
-        SOURCES EcsSampleEnvironmentLoaderValidation/main.cpp
+        SOURCES
+            EcsSampleEnvironmentLoaderValidation/main.cpp
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/AuthoredLivingRoomSample.cpp
+        INCLUDES
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
         LIBS
             RVX::AssetImport
             RVX::Core
@@ -486,6 +539,33 @@ rvx_add_gtest(
     SOURCES EcsSharedDataValidation/main.cpp
     LIBS RVX::ECS
     TAGS subsystem.ecs suite.storage
+    TIMEOUT 30
+)
+
+rvx_add_gtest(
+    NAME RuntimeServicesValidation
+    LANE unit
+    SOURCES RuntimeServicesValidation/main.cpp
+    LIBS RVX::Core RVX::RuntimeServices
+    TIMEOUT 30
+)
+
+if(TARGET RVX::DebugTools)
+    rvx_add_gtest(
+        NAME MemoryTrackerValidation
+        LANE unit
+        SOURCES MemoryTrackerValidation/main.cpp
+                MemoryTrackerValidation/DualLink.cpp
+        LIBS RVX::Core RVX::DebugTools
+        TIMEOUT 30
+    )
+endif()
+
+rvx_add_gtest(
+    NAME BehaviorTreeValidation
+    LANE unit
+    SOURCES BehaviorTreeValidation/main.cpp
+    LIBS RVX::AI
     TIMEOUT 30
 )
 
@@ -530,6 +610,7 @@ rvx_add_gtest(
     NAME RenderContractsValidation
     LANE unit
     SOURCES RenderContractsValidation/main.cpp
+            RenderContractsValidation/RenderWorkBudgetTests.cpp
             RenderContractsValidation/TransparentTemporalPolicyTests.cpp
             RenderContractsValidation/TransmissionProjectionTests.cpp
             RenderContractsValidation/TransmissionFootprintTests.cpp
@@ -667,6 +748,16 @@ rvx_add_gtest(
     LIBS RVX::Core
     TIMEOUT 30
 )
+
+if(APPLE AND RVX_ENABLE_METAL)
+    rvx_add_gtest(
+        NAME MetalFrameSlotsValidation
+        LANE unit
+        SOURCES NativeRenderLifecycleValidation/MetalFrameSlots.cpp
+        INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI_Metal/Private
+        TIMEOUT 30
+    )
+endif()
 
 rvx_add_gtest(
     NAME RHIContractValidation
@@ -936,6 +1027,7 @@ rvx_add_gtest(
     NAME RenderResourceRuntimeValidation
     LANE unit
     SOURCES RenderResourceRuntimeValidation/main.cpp
+            RenderResourceRuntimeValidation/WorkRetirementTests.cpp
     LIBS
         RVX::Core
         RVX::RHI
@@ -1251,8 +1343,10 @@ rvx_add_gtest(
     NAME LocalShadowPassValidation
     LANE unit
     SOURCES LocalShadowPassValidation/main.cpp
+            LocalShadowPassValidation/StaticLocalShadowCache.cpp
     LIBS RVX::Core RVX::RenderLighting
     INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
+             ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
     TAGS subsystem.render subsystem.lighting suite.contract
     TIMEOUT 30
 )
@@ -1326,6 +1420,7 @@ rvx_add_gtest(
     NAME ResourceRuntimePolicyValidation
     LANE unit
     SOURCES ResourceRuntimePolicyValidation/main.cpp
+            ResourceRuntimePolicyValidation/TextureBudgetTests.cpp
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     LIBS
         RVX::Core
@@ -1441,6 +1536,8 @@ rvx_add_gtest(
     NAME CookedModelProductValidation
     LANE unit
     SOURCES CookedModelProductValidation/main.cpp
+            CookedModelProductValidation/VirtualGeometry.cpp
+            CookedModelProductValidation/VirtualGeometryMeshStream.cpp
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     LIBS RVX::AssetImport RVX::Core RVX::ResourceRuntime RVX::AssetPipeline
     DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"

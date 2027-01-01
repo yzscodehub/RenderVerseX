@@ -34,12 +34,14 @@ namespace RVX
         ~VulkanDescriptorSetLayout() override;
 
         VkDescriptorSetLayout GetLayout() const { return m_layout; }
+        bool NeedsLargePool() const noexcept { return m_needsLargePool; }
         const std::vector<RHIBindingLayoutEntry>& GetEntries() const override { return m_entries; }
         const RHIBindingLayoutEntry* FindEntry(uint32 binding) const;
 
     private:
         VulkanDevice* m_device;
         VkDescriptorSetLayout m_layout = VK_NULL_HANDLE;
+        bool m_needsLargePool = false;
         std::vector<RHIBindingLayoutEntry> m_entries;
     };
 
@@ -169,6 +171,7 @@ namespace RVX
         bool InitializeNativeSnapshot();
         VulkanDevice* m_device;
         VkDescriptorSet m_descriptorSet = VK_NULL_HANDLE;
+        VkDescriptorPool m_pool = VK_NULL_HANDLE;
         VkDescriptorSetLayout m_layout = VK_NULL_HANDLE;
         VulkanDescriptorSetLayout* m_layoutWrapper = nullptr;
     };

@@ -1,5 +1,6 @@
 #include "EcsRenderFramePipeline.h"
 #include "Engine/FramePublicationGate.h"
+#include "Render/RenderRuntimeTypes.h"
 
 #include <gtest/gtest.h>
 
@@ -194,6 +195,24 @@ public:
     return {.sceneRuntimeId = runtime, .rootEntity = member, .members = {member}};
 }
 } // namespace
+
+TEST(EcsRenderFramePipelineValidation, RepairSurfaceDroppedViewCannotCarryRetirement)
+{
+    using Disposition = EcsRenderFrameTransportDisposition;
+    using Transport = EcsRenderSubsystemFrameTransport;
+    RenderFramePublishResult result;
+    result.code = RenderFramePublishCode::Accepted;
+    EXPECT_EQ(Transport::ResolveDisposition(result), Disposition::Accepted);
+    result.viewDiscardedForSurface = true;
+    EXPECT_EQ(Transport::ResolveDisposition(result), Disposition::NotAccepted);
+    result.sceneUpdateAccepted = true;
+    EXPECT_EQ(Transport::ResolveDisposition(result), Disposition::SceneUpdateAcceptedWithoutFrame);
+    result.viewDiscardedForSurface = false;
+    result.code = RenderFramePublishCode::ReplacedOlder;
+    EXPECT_EQ(Transport::ResolveDisposition(result), Disposition::Accepted);
+    result.code = RenderFramePublishCode::InvalidPacket;
+    EXPECT_EQ(Transport::ResolveDisposition(result), Disposition::SceneUpdateAcceptedWithoutFrame);
+}
 
 TEST(EcsRenderFramePipelineValidation,
      GateRunsAfterExtractionBeforeTransportAndRejectsWithoutAdvancingProof)

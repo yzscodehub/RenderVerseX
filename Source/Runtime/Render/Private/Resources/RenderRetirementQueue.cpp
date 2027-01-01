@@ -54,16 +54,12 @@ namespace RVX
 
     bool RenderRetirementQueue::Enqueue(RenderRetirementEntry&& entry)
     {
-        // Preserve the single-entry contract: a caller that is not on the
-        // render thread retains ownership when retirement is rejected. The
-        // batch path owns its by-value staging vector, but this forwarding
-        // overload must not move from the caller before that precondition.
+        // AppendEntries only consumes ownership after successful admission.
         if (!m_tracker || !IsOnRenderThread())
         {
             return false;
         }
-        RenderRetirementEntry staged = std::move(entry);
-        return AppendEntries({&staged, 1});
+        return AppendEntries({&entry, 1});
     }
 
     bool RenderRetirementQueue::EnqueueBatch(
@@ -126,6 +122,7 @@ namespace RVX
             if (entry.completion.count == 0)
             {
                 entry.object.Reset();
+                entry.deviceLease.reset();
                 continue;
             }
             // Capacity was reserved above and RenderRetirementEntry is
@@ -163,6 +160,7 @@ namespace RVX
                     status == GPUCompletionStatus::CompatibilityWaitIdle;
                 // Release in query order, before inspecting the next token.
                 entry->object.Reset();
+                entry->deviceLease.reset();
                 continue;
             }
 
@@ -196,6 +194,13 @@ namespace RVX
             return GPUCompletionStatus::Lost;
         }
 
+        // Device loss bypasses normal polling. Drop each RHI reference before
+        // the final shared lease can return that payload's device capacity.
+        for (auto& entry : m_entries)
+        {
+            entry.object.Reset();
+            entry.deviceLease.reset();
+        }
         m_entries.clear();
         return GPUCompletionStatus::Lost;
     }

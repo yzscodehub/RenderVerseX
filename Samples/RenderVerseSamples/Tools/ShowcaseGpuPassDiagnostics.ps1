@@ -60,7 +60,7 @@ function Read-ShowcaseGpuPassTrace {
         $timing.passes.Count -ne $trace.frames[0].passes.Count) {
         throw "GPU pass summary could not be bound to the raw query data: $runId."
     }
-    [ordered]@{
+    $record = [ordered]@{
         runId = $runId
         scene = $Launch.scene
         backend = $Launch.backend
@@ -77,4 +77,41 @@ function Read-ShowcaseGpuPassTrace {
         passSummarySha256 = Get-Hash $summaryPath
         mostExpensivePasses = @($timing.passes | Select-Object -First 8)
     }
+    foreach ($source in $trace,$timing) {
+        # Both GPU documents carry an explicit zero for unsampled SceneGI.
+        # Bind the full flags and mode on both raw and summarized diagnostics.
+        if ($SceneGIRadiance -or $SceneGISurface -or $SceneGIAdaptive) {
+            Assert-SceneGISamplingField $source $samplingFlags $SceneGISurface $SceneGIRadiance $SceneGIAdaptive
+        } else {
+            Assert-SceneGICacheModes $samplingFlags $SceneGISurface $SceneGIRadiance $source
+        }
+    }
+    if ($Launch.Contains('sceneGI')) {
+        if (!(Test-SceneGISamplingFlags $samplingFlags -Timing)) {
+            throw "Invalid SceneGI sampling flags for a GPU timing report: $runId"
+        }
+        foreach ($source in $trace,$timing) {
+            if ($source.sceneGI -cne $Launch.sceneGI -or $source.sceneGI -cne 'diffuse') {
+                throw "Unmatched SceneGI request on the GPU pass report: $runId"
+            }
+            Assert-SceneGIUInt $source.sceneGISamples 'profiled samples' 1 1
+            Assert-SceneGIUInt $source.sceneGISamplingFlags 'profiled mode' $samplingFlags $samplingFlags
+        }
+        $gather = $timing.sceneGITimings.PSObject.Properties['gather']
+        if ($trace.frames.Count -ne 300 -or $trace.warmupFrames -ne 60 -or
+            !$timing.sceneGITimings.trace.measured -or !$timing.sceneGITimings.total.measured -or
+            $timing.sceneGITimings.selection.measured -isnot [bool] -or
+            $timing.sceneGITimings.selection.measured -ne [bool]($samplingFlags -band (2 -bor 64)) -or
+            ($null -ne $gather) -ne [bool]($samplingFlags -band 64) -or
+            ($null -ne $gather -and ($gather.Name -cne 'gather' -or
+                $gather.Value.measured -isnot [bool] -or !$gather.Value.measured))) {
+            throw "No matching SceneGI timestamps in the measured window: $runId"
+        }
+        $record.sceneGI = Read-SceneGITimingEvidence $Report $null $Launch $null -PassTrace $trace
+        $record.sceneGITimings = $timing.sceneGITimings
+    } elseif ($trace.PSObject.Properties['sceneGI'] -or $timing.PSObject.Properties['sceneGITimings'] -or
+              $diag.PSObject.Properties['sceneGIRequest']) {
+        throw "Unexpected SceneGI pass evidence: $runId"
+    }
+    return $record
 }

@@ -243,6 +243,69 @@ TEST(CookedMaterialLoaderValidation, SupportsOnlyTypedCookedMaterialProducts)
     EXPECT_FALSE(loader.Supports(request));
 }
 
+TEST(CookedMaterialLoaderValidation, TransportSurvivesCookedPreparationAndVersionedUpload)
+{
+    TemporaryDirectory temporary;
+    const auto materialPath = temporary.Get() / "Surface.rvmat";
+    const auto texturePath = temporary.Get() / "textures" / "albedo.rva";
+    ASSERT_TRUE(WriteTexture(texturePath, RVX::Resource::TextureUsage::Color, true));
+    auto artifact = MakeArtifact("textures/albedo.rva", HashFile(texturePath));
+    const auto dependency = [](RVX::AssetId, RVX::RenderResourceKind kind)
+    {
+        EXPECT_EQ(kind, RVX::RenderResourceKind::Texture);
+        return RVX::RenderResourceHandle{902u, 1u};
+    };
+    for (const bool extended : {false, true})
+    {
+        SCOPED_TRACE(extended);
+        if (extended)
+        {
+            auto& transport = artifact.material.parameters.transport;
+            transport.flags = RVX::RVX_MATERIAL_TRANSPORT_SHEEN | RVX::RVX_MATERIAL_TRANSPORT_ANISOTROPY;
+            transport.anisotropyStrength = 0.67f;
+            transport.anisotropyRotation = -0.3f;
+            transport.sheenColor = {0.11f, 0.4f, 0.75f};
+            transport.sheenRoughness = 0.37f;
+        }
+        std::string error;
+        ASSERT_TRUE(RVX::Resource::FinalizeCookedMaterialArtifact(artifact, error)) << error;
+        ASSERT_TRUE(WriteMaterial(materialPath, artifact));
+        RVX::Resource::CookedMaterialLoader loader;
+        RVX::Resource::PreparedResourceBundle bundle;
+        RVX::Resource::ResourceLoadError loadError;
+        ASSERT_TRUE(loader.Prepare(MakeContext(materialPath), bundle, loadError)) << loadError.message;
+        const auto* material = dynamic_cast<const RVX::Resource::MaterialResource*>(bundle.GetRoot().Get());
+        ASSERT_NE(material, nullptr);
+        EXPECT_EQ(material->GetMaterialSourceData().transport, artifact.material.parameters.transport);
+        EXPECT_EQ(material->GetMaterialDefinition().descriptor.featureMask, artifact.material.descriptor.featureMask);
+        const auto upload = RVX::Resource::RenderUploadRequestBuilder::Build(
+            *material, RVX::RenderResourceHandle{901u, 1u}, 7u, dependency);
+        ASSERT_EQ(upload.code, RVX::Resource::RenderUploadRequestBuildCode::Built);
+        ASSERT_NE(upload.request, nullptr);
+        EXPECT_EQ(upload.request->GetSchemaVersion(), extended ? 5u : 4u);
+        const auto expectedBytes = sizeof(RVX::MaterialUploadTextureBinding) +
+            sizeof(RVX::RenderResourceHandle) + (extended ? sizeof(RVX::MaterialTransportParameters) : 0u);
+        EXPECT_EQ(upload.request->GetDeclaredPayloadBytes(), expectedBytes);
+        EXPECT_EQ(upload.request->GetDerivedPayloadBytes(), expectedBytes);
+        const auto& payload = std::get<RVX::MaterialUploadPayload>(upload.request->GetPayload());
+        EXPECT_EQ(payload.sourceData.transport, artifact.material.parameters.transport);
+        EXPECT_EQ(payload.staticDescriptor.featureMask, artifact.material.descriptor.featureMask);
+        EXPECT_EQ(payload.staticDescriptor.parameterLayoutHash, extended
+            ? RVX::GetMaterialParameterLayoutHashV3() : RVX::GetMaterialParameterLayoutHashV2());
+        ASSERT_EQ(payload.textureBindings.size(), 1u);
+        EXPECT_EQ(payload.textureBindings.front().slot, RVX::MaterialUploadTextureSlot::BaseColor);
+    }
+
+    // A valid definition by itself cannot supply its missing dependency.
+    RVX::Resource::MaterialResource unbound;
+    unbound.SetId(17);
+    ASSERT_TRUE(unbound.SetMaterialDefinition(artifact.material));
+    const auto missing = RVX::Resource::RenderUploadRequestBuilder::Build(
+        unbound, RVX::RenderResourceHandle{901u, 1u}, 8u, dependency);
+    EXPECT_EQ(missing.code, RVX::Resource::RenderUploadRequestBuildCode::InvalidResource);
+    EXPECT_FALSE(missing.request);
+}
+
 TEST(CookedMaterialLoaderValidation, PreparesStandaloneMaterialAndStableDependencies)
 {
     TemporaryDirectory temporary;

@@ -63,6 +63,7 @@ FOUNDATION_TARGETS = (
 RENDERER_OWNER_SOURCES = {
     "Private/Nature/RiverRenderer.cpp": "RVX_RenderNature",
     "Private/Features/DiffuseGIFrameRecorder.cpp": "RVX_RenderComposition",
+    "Private/Features/DiffuseGIFeatureAdapter.cpp": "RVX_RenderComposition",
     "Private/Renderer/SceneDrawPreparation.cpp": "RVX_RenderFoundation",
     "Private/Renderer/GPUDrivenFrameOwner.cpp": "RVX_RenderComposition",
     "Private/Renderer/LightingFrameOwner.cpp": "RVX_RenderComposition",

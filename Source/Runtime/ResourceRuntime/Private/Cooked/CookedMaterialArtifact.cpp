@@ -19,6 +19,22 @@ namespace
     using CookedArtifactIO::Writer;
 
     constexpr uint32 MaxTextureBindingCount = 128;
+    static_assert((RVX_MATERIAL_FEATURE_MASK_V3 >> 48u) == 0u,
+                  "The cooked permutation has 48 bits for material features");
+
+    struct MaterialFormat
+    {
+        std::string_view magic;
+        uint32 version;
+        std::string_view writerAbi;
+    };
+
+    constexpr MaterialFormat BaseFormat{
+        RVX_MATERIAL_ARTIFACT_MAGIC, RVX_MATERIAL_ARTIFACT_SCHEMA_VERSION,
+        RVX_MATERIAL_ARTIFACT_WRITER_ABI};
+    constexpr MaterialFormat TransportFormat{
+        RVX_MATERIAL_ARTIFACT_MAGIC_V3, RVX_MATERIAL_ARTIFACT_SCHEMA_VERSION_V3,
+        RVX_MATERIAL_ARTIFACT_WRITER_ABI_V3};
 
     bool IsZeroDigest(const Hash::SHA256Digest& digest) noexcept
     {
@@ -158,13 +174,59 @@ namespace
             reader.Float(value.z) && reader.Float(value.w);
     }
 
+    // This block follows the canonical bindings and precedes the dependency
+    // digest. It contributes to the payload hash, never to the texture hash.
+    bool WriteTransport(Writer& writer, const MaterialTransportParameters& value)
+    {
+        writer.U32(RVX_MATERIAL_TRANSPORT_BLOCK_VERSION);
+        writer.U32(RVX_MATERIAL_TRANSPORT_BLOCK_BYTES);
+        writer.U64(GetMaterialParameterLayoutHashV3());
+        const size_t start = writer.Data().size();
+        writer.U32(value.flags);
+        writer.Float(value.anisotropyStrength);
+        writer.Float(value.anisotropyRotation);
+        WriteVec3(writer, value.sheenColor);
+        writer.Float(value.sheenRoughness);
+        WriteVec3(writer, value.leafColor);
+        writer.Float(value.leafWeight);
+        WriteVec3(writer, value.meanFreePathMeters);
+        writer.Float(value.subsurfaceWeight);
+        WriteVec3(writer, value.fiberAbsorption);
+        writer.Float(value.longitudinalRoughness);
+        writer.Float(value.azimuthalRoughness);
+        return writer.Data().size() - start == RVX_MATERIAL_TRANSPORT_BLOCK_BYTES;
+    }
+
+    bool ReadTransport(Reader& reader, MaterialTransportParameters& value)
+    {
+        uint32 version = 0;
+        uint32 length = 0;
+        uint64 layout = 0;
+        std::span<const uint8> bytes;
+        if (!reader.U32(version) || version != RVX_MATERIAL_TRANSPORT_BLOCK_VERSION ||
+            !reader.U32(length) || length != RVX_MATERIAL_TRANSPORT_BLOCK_BYTES ||
+            !reader.U64(layout) || layout != GetMaterialParameterLayoutHashV3() ||
+            !reader.Bytes(length, bytes))
+            return false;
+
+        Reader block(bytes);
+        return block.U32(value.flags) && value.flags != 0 &&
+            block.Float(value.anisotropyStrength) && block.Float(value.anisotropyRotation) &&
+            ReadVec3(block, value.sheenColor) && block.Float(value.sheenRoughness) &&
+            ReadVec3(block, value.leafColor) && block.Float(value.leafWeight) &&
+            ReadVec3(block, value.meanFreePathMeters) && block.Float(value.subsurfaceWeight) &&
+            ReadVec3(block, value.fiberAbsorption) && block.Float(value.longitudinalRoughness) &&
+            block.Float(value.azimuthalRoughness) && block.Remaining() == 0;
+    }
+
     bool WritePayload(
         const CookedMaterialArtifact& artifact,
+        const MaterialFormat& format,
         std::vector<uint8>& outPayload,
         std::string& outError)
     {
         Writer writer;
-        if (!writer.String(RVX_MATERIAL_ARTIFACT_WRITER_ABI, outError) ||
+        if (!writer.String(format.writerAbi, outError) ||
             !writer.String(artifact.logicalMaterialId, outError))
         {
             return false;
@@ -233,6 +295,11 @@ namespace
             writer.U8(static_cast<uint8>(slot.minFilter));
             writer.U8(static_cast<uint8>(slot.magFilter));
         }
+        if (format.version == TransportFormat.version && !WriteTransport(writer, value.transport))
+        {
+            outError = "Material transport block size disagrees with its declared layout";
+            return false;
+        }
         writer.Bytes(artifact.dependencyHash);
         outPayload = writer.Take();
         return true;
@@ -240,13 +307,14 @@ namespace
 
     bool ReadPayload(
         std::span<const uint8> payload,
+        const MaterialFormat& format,
         CookedMaterialArtifact& outArtifact,
         std::string& outError)
     {
         Reader reader(payload);
         std::string writerAbi;
         if (!reader.String(writerAbi) ||
-            writerAbi != RVX_MATERIAL_ARTIFACT_WRITER_ABI ||
+            writerAbi != format.writerAbi ||
             !reader.String(outArtifact.logicalMaterialId))
         {
             outError = "Material artifact identity or writer ABI is invalid";
@@ -369,6 +437,11 @@ namespace
             outArtifact.material.textureSlots.push_back(binding.definition);
             outArtifact.textureBindings.push_back(std::move(binding));
         }
+        if (format.version == TransportFormat.version && !ReadTransport(reader, value.transport))
+        {
+            outError = "Material transport block version, size, layout or fields are invalid";
+            return false;
+        }
         std::span<const uint8> dependencyHash;
         if (!reader.Bytes(Hash::RVX_SHA256_DIGEST_SIZE, dependencyHash) ||
             reader.Remaining() != 0)
@@ -395,7 +468,7 @@ bool FinalizeCookedMaterialArtifact(
     std::string& outError)
 {
     artifact.material.descriptor.parameterLayoutHash =
-        GetMaterialParameterLayoutHashV2();
+        GetMaterialParameterLayoutHash(artifact.material.parameters);
     std::sort(
         artifact.textureBindings.begin(), artifact.textureBindings.end(),
         [](const CookedMaterialTextureBinding& left,
@@ -415,7 +488,7 @@ bool FinalizeCookedMaterialArtifact(
                 1u << static_cast<uint8>(binding.definition.slot);
         }
     }
-    artifact.material.descriptor.featureMask = GetMaterialFeatureMaskV2(
+    artifact.material.descriptor.featureMask = GetMaterialFeatureMask(
         artifact.material.parameters, artifact.material.textureSlots);
     artifact.permutation = GetCookedMaterialPermutation(
         artifact.material.descriptor);
@@ -487,12 +560,13 @@ bool SerializeCookedMaterialArtifact(
     outBytes.clear();
     if (!ValidateCookedMaterialArtifact(artifact, outError))
         return false;
+    const auto& format = artifact.material.parameters.transport.flags != 0
+        ? TransportFormat : BaseFormat;
     std::vector<uint8> payload;
-    if (!WritePayload(artifact, payload, outError))
+    if (!WritePayload(artifact, format, payload, outError))
         return false;
     return CookedArtifactIO::WriteEnvelope(
-        RVX_MATERIAL_ARTIFACT_MAGIC,
-        RVX_MATERIAL_ARTIFACT_SCHEMA_VERSION,
+        format.magic, format.version,
         payload,
         outBytes,
         outError);
@@ -504,16 +578,19 @@ bool DeserializeCookedMaterialArtifact(
     std::string& outError)
 {
     outArtifact = {};
+    // Dispatch exactly once. A malformed V3 envelope cannot retry a V2 parse.
+    const bool transport = bytes.size() >= TransportFormat.magic.size() &&
+        std::equal(TransportFormat.magic.begin(), TransportFormat.magic.end(), bytes.begin());
+    const auto& format = transport ? TransportFormat : BaseFormat;
     std::span<const uint8> payload;
     Hash::SHA256Digest payloadHash{};
     if (!CookedArtifactIO::ReadEnvelope(
             bytes,
-            RVX_MATERIAL_ARTIFACT_MAGIC,
-            RVX_MATERIAL_ARTIFACT_SCHEMA_VERSION,
+            format.magic, format.version,
             payload,
             payloadHash,
             outError) ||
-        !ReadPayload(payload, outArtifact, outError) ||
+        !ReadPayload(payload, format, outArtifact, outError) ||
         !ValidateCookedMaterialArtifact(outArtifact, outError))
     {
         outArtifact = {};

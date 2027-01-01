@@ -5,8 +5,6 @@
 
 #include "Features/VolumetricLightingFeatureAdapter.h"
 
-#include "Core/Diagnostics/ContentHash.h"
-
 #include <utility>
 
 namespace RVX
@@ -20,43 +18,19 @@ namespace
         return (capabilities & ToMask(capability)) != 0;
     }
 
-    [[nodiscard]] uint64 BuildDirectionalShadowIdentity(
-        const DirectionalShadowRecordOutput& output) noexcept
+    // Identity forwards the view handoff. A real resolve may have rejected
+    // that history locally even when the view coordinator allowed it.
+    [[nodiscard]] constexpr RenderHistoryResetReason PublishedResetReasons(
+        bool identity, RenderHistoryResetReason view, RenderHistoryResetReason plan) noexcept
     {
-        if (!output.enabled || !output.shadowMap.IsValid())
-        {
-            return 0;
-        }
-        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
-        Diagnostics::MixContentHashString(
-            hash, "RVX.VolumetricDirectionalShadow.v1");
-        Diagnostics::MixContentHashValue(hash, output.lightingPlanIdentity);
-        Diagnostics::MixContentHashValue(hash, output.shadowMap.index);
-        Diagnostics::MixContentHashValue(
-            hash, output.shadowMap.recordingGeneration);
-        Diagnostics::MixContentHashValue(hash, output.shadowMapSize);
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(output.cascadeViewProjections.size()));
-        return hash == 0 ? 1 : hash;
+        return identity ? view : plan;
     }
 
-    [[nodiscard]] uint64 BuildLocalShadowIdentity(
-        const LocalShadowOutputs& output) noexcept
-    {
-        if (!output.requested || !output.depthAtlas.IsValid())
-        {
-            return 0;
-        }
-        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
-        Diagnostics::MixContentHashString(
-            hash, "RVX.VolumetricLocalShadow.v1");
-        Diagnostics::MixContentHashValue(hash, output.lightingPlanIdentity);
-        Diagnostics::MixContentHashValue(hash, output.localShadowPlanIdentity);
-        Diagnostics::MixContentHashValue(hash, output.atlasPlanIdentity);
-        Diagnostics::MixContentHashValue(hash, output.atlasGeneration);
-        Diagnostics::MixContentHashValue(hash, output.depthAtlas.index);
-        return hash == 0 ? 1 : hash;
-    }
+    static_assert(PublishedResetReasons(false, RenderHistoryResetReason::None,
+        RenderHistoryResetReason::HistoryUnavailable) == RenderHistoryResetReason::HistoryUnavailable);
+    static_assert(PublishedResetReasons(true, RenderHistoryResetReason::FirstFrame,
+        RenderHistoryResetReason::None) == RenderHistoryResetReason::FirstFrame);
+
 } // namespace
 
 VolumetricLightingFeatureAdapter::VolumetricLightingFeatureAdapter(
@@ -257,7 +231,8 @@ void VolumetricLightingFeatureAdapter::AddPasses(
     outputs.frameIdentity = reflection->frameIdentity;
     outputs.viewIdentity = reflection->viewIdentity;
     outputs.historyIdentity = m_recordContext.historyCandidate;
-    outputs.historyResetReasons = m_recordContext.historyResetReasons;
+    outputs.historyResetReasons = PublishedResetReasons(
+        plan.IsIdentityOutput(), m_recordContext.historyResetReasons, plan.GetHistoryResetReasons());
     outputs.lightingPlanIdentity = reflection->lightingPlanIdentity;
     outputs.volumetricPlanIdentity = plan.GetIdentityHash();
     outputs.settingsHash = plan.GetSettingsHash();
@@ -490,12 +465,6 @@ bool VolumetricLightingFeatureAdapter::BuildPlanAndInputs(
 
     const DirectionalShadowRecordOutput& directional =
         pass.results->directionalShadowOutput;
-    if (!directional.IsCompatibleWith(pass.identity, lightingPlanIdentity))
-    {
-        outDiagnostic =
-            "Froxel volumetric lighting directional-shadow output is incompatible";
-        return false;
-    }
 
     VolumetricLightingFramePlanRequest request;
     request.frameIdentity = m_preparedContext.frameIdentity;
@@ -534,15 +503,23 @@ bool VolumetricLightingFeatureAdapter::BuildPlanAndInputs(
     {
         request.historyResetReasons = RenderHistoryResetReason::None;
     }
-    request.directionalShadowReady = directional.enabled;
-    request.directionalShadowIdentityHash =
-        BuildDirectionalShadowIdentity(directional);
-    request.localShadowReady = localShadows.requested;
-    request.localShadowIdentityHash = BuildLocalShadowIdentity(localShadows);
+    if (!outInputs.BindShadowSources(*pass.lightingPlan, pass.identity, pass.view,
+                                     directional, localShadows, request))
+    {
+        outDiagnostic = "Froxel volumetric lighting cannot bind the required shadow sources";
+        return false;
+    }
 
-    const VolumetricLightingFramePlanBuildResult built =
-        VolumetricLightingFramePlanBuilder{}.Build(
-            *pass.lightingPlan, request);
+    auto built = VolumetricLightingFramePlanBuilder{}.Build(*pass.lightingPlan, request);
+    if (built.Succeeded() && built.plan.UsesTemporalHistory() &&
+        !m_froxelLighting.HasCompatibleHistoryPolicy(built.plan))
+    {
+        // An otherwise valid previous presentation may use different shadow
+        // branches. Re-seal a cold plan instead of sampling that medium.
+        request.historyIdentity = {};
+        request.historyResetReasons = RenderHistoryResetReason::HistoryUnavailable;
+        built = VolumetricLightingFramePlanBuilder{}.Build(*pass.lightingPlan, request);
+    }
     if (!built.Succeeded())
     {
         outDiagnostic = built.diagnostic.empty()
@@ -564,13 +541,17 @@ bool VolumetricLightingFeatureAdapter::BuildPlanAndInputs(
     outInputs.clusterConstants = resources.clusterConstants;
     outInputs.clusterData = resources.clusterData;
     outInputs.clusterLightIndices = resources.clusterLightIndices;
-    outInputs.directionalShadowEnabled = directional.enabled;
-    outInputs.directionalShadowMap = directional.shadowMap;
-    outInputs.localShadowEnabled = localShadows.requested;
-    outInputs.localShadowAtlas = localShadows.depthAtlas;
     outInputs.historyCandidate = m_recordContext.historyCandidate;
     outInputs.historyAvailable = built.plan.UsesTemporalHistory();
-    if (!outInputs.HasCompleteLightingResources())
+    // The HDR source was authored with the current view's committed state.
+    // The later post-process adaptation candidate would introduce a cycle.
+    if (!outInputs.BindProducerExposure(*pass.identity.graph, pass.view, built.plan))
+    {
+        outDiagnostic = "Froxel composition received a stale or incomplete HDR producer exposure";
+        return false;
+    }
+    if (!outInputs.HasCompleteLightingResources() ||
+        !outInputs.MatchesShadowPlan(*pass.identity.graph, built.plan))
     {
         outDiagnostic =
             "Froxel volumetric lighting graph resources are incomplete";

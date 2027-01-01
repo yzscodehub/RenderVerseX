@@ -7,6 +7,8 @@
 #include "ShaderCompiler/ShaderPermutation.h"
 #include "ShaderCompiler/ShaderHotReloader.h"
 #include "RHI/RHIShader.h"
+#include <future>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <mutex>
@@ -141,7 +143,13 @@ namespace RVX
             const std::string& source,
             LoadCallback onComplete);
 
-        /** @brief Wait for async load to complete */
+        /**
+         * Wait through the device creation step, then collect the compilation
+         * payload once. As before, the shader itself is delivered to the load
+         * callback. This wait does not wait for that user callback to return.
+         * Keep the borrowed device alive through the callback and the lifetime
+         * of every returned shader reference.
+         */
         ShaderLoadResult WaitForLoad(CompileHandle handle);
 
         /** @brief Check if async load is complete */
@@ -251,9 +259,9 @@ namespace RVX
         mutable std::mutex m_legacyCacheMutex;
         std::unordered_map<uint64, RHIShaderRef> m_legacyCache;
 
-        // Async load task mapping
+        // Record only creation completion/error, not a second GPU owner.
         mutable std::mutex m_loadTasksMutex;
-        std::unordered_map<CompileHandle, ShaderLoadDesc> m_loadTasks;
+        std::map<CompileHandle, std::shared_future<std::string>> m_loadTasks;
     };
 
 } // namespace RVX

@@ -212,8 +212,9 @@ namespace RVX
          * @brief Publish an event immediately
          * 
          * All subscribers are called synchronously in the current thread.
-         * Handlers are called in priority order (higher first).
-         * If a handler sets event.handled = true, propagation stops.
+         * Channel subscribers run first, followed by subscribers of the event
+         * type. Each group runs in priority order (higher first). Setting
+         * event.handled stops dispatch to all following subscribers.
          * 
          * @param event Event to publish
          */
@@ -233,8 +234,9 @@ namespace RVX
                 }
             }
 
-            // Also notify channel subscribers
             NotifyChannelSubscribers(event.GetChannel(), event);
+            if (event.handled)
+                return;
 
             // Dispatch to type-specific subscribers
             for (auto& subscriber : subscribersCopy)

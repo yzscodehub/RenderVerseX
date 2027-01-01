@@ -34,6 +34,9 @@ namespace
     constexpr uint32 RVX_PIPELINE_PURPOSE_SHADOW_DEPTH = 0x53484457u; // SHDW
     constexpr uint32 RVX_PIPELINE_PURPOSE_UI = 0x5549504Cu; // UIPL
     constexpr uint32 RVX_PIPELINE_PURPOSE_WEIGHTED_OIT_ACCUMULATION = 0x574F4143u; // WOAC
+    constexpr uint32 RVX_PIPELINE_PURPOSE_TRANSPORT_MAIN = 0x54563350u; // TV3P
+    constexpr uint32 RVX_PIPELINE_PURPOSE_TRANSPORT_SURFACE = 0x54563353u; // TV3S
+    constexpr uint32 RVX_PIPELINE_PURPOSE_TRANSPORT_MRT = 0x54563354u; // TV3T
 
     [[nodiscard]] bool IsProductionDeferredBackend(
         RHIBackendType backend) noexcept
@@ -815,6 +818,11 @@ RHIPipelineRef RasterPipelines::GetOrCreateDefaultLitPipeline(
     RHIShader* pixelShaderOverride,
     bool reactiveMaskMrt)
 {
+    if (inputs.materialTransport && !pixelShaderOverride)
+    {
+        SetError(feedback, "Direct material transport requires a dedicated pixel program");
+        return {};
+    }
     RHIGraphicsPipelineDesc pipelineDesc = BuildDefaultLitPipelineDesc(inputs, debugName,
                                                                        depthStencilState,
                                                                        blendState,
@@ -857,7 +865,10 @@ RHIPipelineRef RasterPipelines::GetOrCreateDefaultLitPipeline(
         return {};
     }
 
-    const uint64 stateHash = ComputePipelineStateHash(inputs, pipelineDesc, variant);
+    const uint32 purpose = inputs.materialTransport
+        ? (reactiveMaskMrt ? RVX_PIPELINE_PURPOSE_TRANSPORT_MRT : RVX_PIPELINE_PURPOSE_TRANSPORT_MAIN)
+        : RVX_PIPELINE_PURPOSE_DEFAULT;
+    const uint64 stateHash = ComputePipelineStateHash(inputs, pipelineDesc, variant, purpose);
     if (updatePrimaryStats)
     {
         feedback.primaryVariantUpdated = true;
@@ -1328,7 +1339,8 @@ RHIPipelineRef RasterPipelines::GetOrCreateForwardSurfaceDataPipeline(
         return {};
     }
 
-    const uint64 stateHash = ComputePipelineStateHash(inputs, pipelineDesc, variant, purposeSalt);
+    const uint64 stateHash = ComputePipelineStateHash(inputs, pipelineDesc, variant,
+        inputs.materialTransport ? RVX_PIPELINE_PURPOSE_TRANSPORT_SURFACE : purposeSalt);
     feedback.stateHash = stateHash;
     const RHIPipelineRef* const cached = stateStore.Find(stateHash);
     if (cached != nullptr)
@@ -1413,10 +1425,12 @@ RHIGraphicsPipelineDesc RasterPipelines::BuildShadowDepthPipelineDesc(
         inputMode == DefaultLitDirectVertexInputMode::Rigid
             ? BuildRigidDepthOnlyPipelineDesc(inputs, cullMode, reverseWinding)
             : BuildDepthOnlyPipelineDesc(inputs, cullMode, reverseWinding);
+    // Cascade and local light projections encode forward depth independently
+    // of the camera depth convention.
+    pipelineDesc.depthStencilState = BuildDepthStencilState(false, true);
     const ShadowDepthBiasState sanitizedBias = SanitizeRasterShadowDepthBias(biasState);
     if (usage == ShadowDepthPipelineUsage::LocalForwardZ)
     {
-        pipelineDesc.depthStencilState = BuildDepthStencilState(false, true);
         pipelineDesc.depthStencilState.depthCompareOp =
             RHICompareOp::LessEqual;
         pipelineDesc.depthStencilFormat = RHIFormat::D32_FLOAT;
@@ -1442,11 +1456,11 @@ RHIGraphicsPipelineDesc RasterPipelines::BuildMaskedShadowDepthPipelineDesc(
 {
     RHIGraphicsPipelineDesc pipelineDesc =
         BuildMaskedDepthOnlyPipelineDesc(inputs, inputMode, cullMode, reverseWinding);
+    pipelineDesc.depthStencilState = BuildDepthStencilState(false, true);
     const ShadowDepthBiasState sanitizedBias =
         SanitizeRasterShadowDepthBias(biasState);
     if (usage == ShadowDepthPipelineUsage::LocalForwardZ)
     {
-        pipelineDesc.depthStencilState = BuildDepthStencilState(false, true);
         pipelineDesc.depthStencilState.depthCompareOp =
             RHICompareOp::LessEqual;
         pipelineDesc.depthStencilFormat = RHIFormat::D32_FLOAT;
@@ -1472,11 +1486,11 @@ RHIGraphicsPipelineDesc RasterPipelines::BuildInstancedShadowDepthPipelineDesc(
 {
     RHIGraphicsPipelineDesc pipelineDesc =
         BuildGPUDrivenDepthOnlyPipelineDesc(inputs, cullMode, reverseWinding);
+    pipelineDesc.depthStencilState = BuildDepthStencilState(false, true);
     const ShadowDepthBiasState sanitizedBias =
         SanitizeRasterShadowDepthBias(biasState);
     if (usage == ShadowDepthPipelineUsage::LocalForwardZ)
     {
-        pipelineDesc.depthStencilState = BuildDepthStencilState(false, true);
         pipelineDesc.depthStencilState.depthCompareOp =
             RHICompareOp::LessEqual;
         pipelineDesc.depthStencilFormat = RHIFormat::D32_FLOAT;

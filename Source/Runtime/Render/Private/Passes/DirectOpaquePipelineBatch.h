@@ -56,9 +56,9 @@ namespace RVX
         {
             // Adding a selection input must force a review of the batch key.
             const auto& [family, surface, route, variant, cull, format,
-                         reversed, skinned, table] = request;
+                         reversed, skinned, table, transport] = request;
             return std::tie(family, surface, route, variant, cull, format,
-                            reversed, skinned, table);
+                            reversed, skinned, table, transport);
         }
 
         Prepare m_prepare;

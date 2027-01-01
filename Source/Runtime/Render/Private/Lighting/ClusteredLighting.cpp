@@ -146,6 +146,7 @@ bool ClusteredLighting::MatchesClusterProjection(const ClusteredLightingView& vi
     return m_screenWidth == view.screenWidth && m_screenHeight == view.screenHeight &&
            m_frameNearPlane == view.nearPlane && m_frameFarPlane == view.farPlane &&
            m_ndcDepthRange == view.ndcDepthRange && m_reverseZ == view.reverseZ &&
+           m_coverTemporalJitter == view.coverTemporalJitter &&
            std::memcmp(&m_projMatrix, &view.projectionMatrix, sizeof(Mat4)) == 0 &&
            std::memcmp(&m_invProjMatrix, &view.inverseProjectionMatrix, sizeof(Mat4)) == 0;
 }
@@ -201,6 +202,7 @@ bool ClusteredLighting::BeginFrame(const ClusteredLightingView& view)
     m_frameFarPlane = view.farPlane;
     m_ndcDepthRange = view.ndcDepthRange;
     m_reverseZ = view.reverseZ;
+    m_coverTemporalJitter = view.coverTemporalJitter;
 
     // Device depth represents the projection's near/far planes, not the
     // logarithmic view-space depth used for cluster slicing.  BuildClusterAABBs
@@ -445,6 +447,24 @@ bool ClusteredLighting::BuildClusterAABBs()
         ? (m_ndcDepthRange == ClusterNdcDepthRange::ZeroToOne ? 0.0f : -1.0f)
         : 1.0f;
 
+    // The eight phases share one unjittered grid. Half a pixel is 1/extent
+    // in NDC. Keep the exterior margins too, since geometry just outside
+    // the unjittered viewport can move into the first or last screen tile.
+    const double padX = 1.0 / m_screenWidth;
+    const double padY = 1.0 / m_screenHeight;
+    const auto expand = [](float edge, double delta)
+    {
+        // Round outward even when the margin is smaller than one float ULP.
+        const double target = edge + delta;
+        const float rounded = static_cast<float>(target);
+        if ((delta < 0 && rounded > target) || (delta > 0 && rounded < target))
+        {
+            return std::nextafter(rounded, delta < 0
+                ? std::numeric_limits<float>::lowest() : std::numeric_limits<float>::max());
+        }
+        return rounded;
+    };
+
     // Exponential depth slicing for better distribution
     float logNear = std::log(nearZ);
     float logFar = std::log(farZ);
@@ -459,17 +479,23 @@ bool ClusteredLighting::BuildClusterAABBs()
                 uint32 index = x + y * m_config.clusterCountX + 
                                z * m_config.clusterCountX * m_config.clusterCountY;
 
-                // Screen-space bounds
-                float minX = static_cast<float>(x) / m_config.clusterCountX;
-                float maxX = static_cast<float>(x + 1) / m_config.clusterCountX;
-                float minY = static_cast<float>(y) / m_config.clusterCountY;
-                float maxY = static_cast<float>(y + 1) / m_config.clusterCountY;
-
-                // Convert to clip space (-1 to 1)
-                minX = minX * 2.0f - 1.0f;
-                maxX = maxX * 2.0f - 1.0f;
-                minY = minY * 2.0f - 1.0f;
-                maxY = maxY * 2.0f - 1.0f;
+                // Shader lookup counts screen rows down from the top. The
+                // inverse projection takes canonical NDC, where Y points up.
+                float minX =
+                    2.0f * static_cast<float>(x) / m_config.clusterCountX - 1.0f;
+                float maxX =
+                    2.0f * static_cast<float>(x + 1) / m_config.clusterCountX - 1.0f;
+                float minY =
+                    1.0f - 2.0f * static_cast<float>(y + 1) / m_config.clusterCountY;
+                float maxY =
+                    1.0f - 2.0f * static_cast<float>(y) / m_config.clusterCountY;
+                if (m_coverTemporalJitter)
+                {
+                    minX = expand(minX, -padX);
+                    maxX = expand(maxX, padX);
+                    minY = expand(minY, -padY);
+                    maxY = expand(maxY, padY);
+                }
 
                 // Depth bounds (exponential distribution)
                 float t0 = static_cast<float>(z) / m_config.clusterCountZ;

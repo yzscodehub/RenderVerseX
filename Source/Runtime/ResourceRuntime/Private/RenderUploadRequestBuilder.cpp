@@ -1,13 +1,16 @@
 #include "Resource/RenderUploadRequestBuilder.h"
 
+#include "Resource/Cooked/VirtualGeometryMeshStream.h"
 #include "Resource/Types/MaterialResource.h"
 #include "Resource/Types/MeshResource.h"
 #include "Resource/Types/TextureResource.h"
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <iterator>
 #include <limits>
+#include <span>
 #include <utility>
 
 namespace RVX::Resource
@@ -204,7 +207,8 @@ namespace
         uint64 sequence,
         RenderUploadPriority priority,
         uint64 sourceRevision,
-        RenderResourceContentOperation operation)
+        RenderResourceContentOperation operation,
+        const VirtualGeometryPreparedMesh* geometry = nullptr)
     {
         const std::shared_ptr<Mesh> mesh = resource.GetMesh();
         const AABB bounds = resource.GetBounds();
@@ -218,6 +222,7 @@ namespace
         }
 
         MeshUploadPayload payload;
+        payload.cookedRasterOrderKey = resource.GetCookedRasterOrderKey();
         payload.createInfo.vertexCount = static_cast<uint64>(mesh->GetVertexCount());
         payload.createInfo.indexCount = static_cast<uint64>(mesh->GetIndexCount());
         payload.createInfo.indexType = ConvertIndexType(mesh->GetIndexType());
@@ -312,6 +317,7 @@ namespace
             tangent->GetStride() == sizeof(Vec4) &&
             tangent->GetTotalSize() != 0;
         payload.createInfo.hasTangentBasis = hasTangentBasis;
+        payload.createInfo.hasAuthoredUV0 = uv != nullptr;
 
         std::vector<Vec4> fallbackTangents;
         if (!hasTangentBasis)
@@ -381,6 +387,27 @@ namespace
             }
         }
 
+        if (geometry)
+        {
+            const auto leaves = std::as_bytes(std::span(geometry->leaves));
+            const auto triangles = std::as_bytes(std::span(geometry->triangles));
+            auto metadata = geometry->metadata;
+            const size_t padding = (4u - payload.bytes.size() % 4u) % 4u;
+            uint64 total = 0;
+            if (!CheckedAdd(payload.bytes.size(), padding, total) ||
+                !CheckedAdd(total, leaves.size(), total) || !CheckedAdd(total, triangles.size(), total) ||
+                total > payload.bytes.max_size())
+                return {RenderUploadRequestBuildCode::PayloadOverflow};
+            payload.bytes.reserve(static_cast<size_t>(total));
+            payload.bytes.resize(payload.bytes.size() + padding, 0u);
+            if (!AppendRange(payload.bytes, leaves.data(), leaves.size(),
+                             sizeof(VirtualGeometryUploadLeaf), metadata.leaves) ||
+                !AppendRange(payload.bytes, triangles.data(), triangles.size(),
+                             sizeof(VirtualGeometryUploadTriangle), metadata.triangles))
+                return {RenderUploadRequestBuildCode::PayloadOverflow};
+            payload.virtualGeometry = metadata;
+        }
+
         uint64 submeshBytes = 0;
         uint64 declaredBytes = 0;
         if (!CheckedMultiply(static_cast<uint64>(payload.submeshes.size()),
@@ -397,6 +424,8 @@ namespace
         info.assetId = AssetId{resource.GetId()};
         info.handle = handle;
         info.kind = RenderResourceKind::Mesh;
+        if (geometry)
+            info.schemaVersion = RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6;
         info.operation = operation;
         info.sourceRevision = sourceRevision;
         info.payload = std::move(payload);
@@ -535,18 +564,9 @@ namespace
             return {RenderUploadRequestBuildCode::InvalidResource};
         }
 
-        if ((definition.descriptor.featureMask &
-             ~RVX_MATERIAL_FEATURE_MASK_V2) != 0)
-        {
-            // The upload schema transports every declared V2 texture slot and
-            // extension feature identity. A definition outside that contract
-            // must never be partially published to Render.
-            return {RenderUploadRequestBuildCode::InvalidResource};
-        }
-
         MaterialUploadPayload payload;
+        payload.cookedRasterOrderKey = resource.GetCookedRasterOrderKey();
         payload.sourceData = definition.parameters;
-        payload.sourceData.textureFlags = 0;
         payload.staticDescriptor = definition.descriptor;
 
         struct UploadSlot
@@ -625,14 +645,15 @@ namespace
             binding.minFilter = ConvertFilter(metadata->minFilter);
             binding.magFilter = ConvertFilter(metadata->magFilter);
             payload.textureBindings.push_back(binding);
-            payload.sourceData.textureFlags |=
-                1U << static_cast<uint32>(slot.uploadSlot);
             if (std::find(dependencies.begin(), dependencies.end(), texture) ==
                 dependencies.end())
             {
                 dependencies.push_back(texture);
             }
         }
+
+        if (payload.textureBindings.size() != definition.textureSlots.size())
+            return {RenderUploadRequestBuildCode::InvalidResource};
 
         uint64 bindingBytes = 0;
         uint64 dependencyBytes = 0;
@@ -644,7 +665,9 @@ namespace
             !CheckedMultiply(static_cast<uint64>(dependencies.size()),
                              sizeof(RenderResourceHandle),
                              dependencyBytes) ||
-            !CheckedAdd(bindingBytes, dependencyBytes, declaredBytes))
+            !CheckedAdd(bindingBytes, dependencyBytes, declaredBytes) ||
+            (payload.sourceData.transport.flags != 0u &&
+             !CheckedAdd(declaredBytes, sizeof(MaterialTransportParameters), declaredBytes)))
         {
             return {RenderUploadRequestBuildCode::PayloadOverflow};
         }
@@ -657,6 +680,7 @@ namespace
         info.operation = operation;
         info.sourceRevision = sourceRevision;
         info.payload = std::move(payload);
+        info.schemaVersion = GetResourceUploadRequestSchemaVersion(info.payload);
         info.dependencies = std::move(dependencies);
         info.declaredPayloadBytes = declaredBytes;
         info.priority = priority;
@@ -665,6 +689,51 @@ namespace
         return FinishRequest(std::move(info));
     }
 } // namespace
+
+    RenderUploadRequestBuildResult RenderUploadRequestBuilder::BuildVirtualGeometry(
+        const MeshResource& resource, RenderResourceHandle handle, uint64 sequence,
+        const VirtualGeometryMeshStream& stream, std::string& diagnostic,
+        RenderUploadPriority priority, uint64 sourceRevision, RenderResourceContentOperation operation)
+    {
+        diagnostic.clear();
+        const auto ordinary = [&](const char* reason)
+        {
+            diagnostic = reason;
+            return Build(resource, handle, sequence, {}, priority, sourceRevision, operation);
+        };
+        if (operation != RenderResourceContentOperation::Create || !handle.IsValid() ||
+            !sequence || resource.GetId() == InvalidResourceId)
+            return ordinary("Virtual geometry requires an initial mesh creation");
+        const auto source = resource.GetCookedSourceIdentity();
+        const auto* prepared = source ? stream.GetReady(*source) : nullptr;
+        if (!prepared)
+            return ordinary("No ready pages matching this cooked mesh source");
+
+        const auto mesh = resource.GetLODMesh(0);
+        if (!mesh || mesh != resource.GetMesh() || mesh->GetIndexType() != IndexType::UInt32 ||
+            mesh->GetPrimitiveType() != PrimitiveType::Triangles || mesh->GetSubMeshes().size() != 1 ||
+            mesh->GetAttribute(VertexBufferNames::BoneIndices) || mesh->GetAttribute(VertexBufferNames::BoneWeights))
+            return ordinary("Virtual geometry requires a single unskinned UInt32 triangle section");
+        const auto& part = mesh->GetSubMeshes().front();
+        if (part.indexOffset || part.baseVertex || part.indexCount != mesh->GetIndexCount() ||
+            part.primitive.value_or(mesh->GetPrimitiveType()) != PrimitiveType::Triangles ||
+            part.materialId != prepared->metadata.materialId)
+            return ordinary("Virtual geometry does not match the LOD0 section or material");
+        try
+        {
+            auto result = BuildMesh(resource, handle, sequence, priority, sourceRevision, operation, prepared);
+            // The contract checks every index against LOD0 and every corner against
+            // its leaf bounds. Recheck the session after copying the borrowed arrays.
+            if (result.request && stream.GetReady(*source) == prepared &&
+                resource.GetCookedSourceIdentity() == source)
+                return result;
+        }
+        catch (const std::exception&)
+        {
+            return ordinary("Virtual geometry suffix allocation failed");
+        }
+        return ordinary("Virtual geometry V6 validation failed or the source expired");
+    }
 
     RenderUploadRequestBuildResult RenderUploadRequestBuilder::Build(
         const IResource& resource,

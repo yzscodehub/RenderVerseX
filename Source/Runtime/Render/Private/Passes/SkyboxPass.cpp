@@ -668,6 +668,18 @@ void SkyboxPass::AddToGraph(RenderGraph& graph,
             data.reverseZ = pipelineCache != nullptr &&
                 pipelineCache->GetConfig().reverseZ;
 
+            // These are the same intentional skips as ExecuteRecording.
+            // Leave incomplete recordings visible to the graph validator.
+            if (data.contextValid && data.frameSnapshot && data.requestedEnabled &&
+                data.supported && data.device && data.fallbackCubemap && data.sampler &&
+                IsValidRenderViewClearPolicy(data.execution.view.clearPolicy) &&
+                (data.frameSnapshot->sky.mode == RenderSkyMode::Disabled ||
+                 !data.execution.view.AllowsSkybox()))
+            {
+                builder.DeclareNoWork();
+                return;
+            }
+
             if (pipelineCache != nullptr && data.contextValid && data.frameSnapshot &&
                 data.finalHdrColorTarget.IsValid())
             {

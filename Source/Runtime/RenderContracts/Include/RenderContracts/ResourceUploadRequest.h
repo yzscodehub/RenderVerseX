@@ -5,12 +5,15 @@
  * @brief Immutable owned resource-upload values crossing into Render.
  */
 
+#include "Core/Hash/SHA256.h"
 #include "Core/MathTypes.h"
 #include "Core/Types.h"
 #include "RenderContracts/RenderIdentity.h"
 #include "RenderContracts/RenderMaterial.h"
 
+#include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <variant>
@@ -23,6 +26,10 @@ namespace RVX
     // extension feature identity. This prevents Render from silently dropping
     // optional PBR inputs at the Runtime boundary.
     inline constexpr uint32 RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION = 4;
+    // V5 is reserved for explicit transport materials. Ordinary payloads stay V4.
+    inline constexpr uint32 RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V5 = 5;
+    // Only meshes carrying the virtual geometry suffix opt in to V6.
+    inline constexpr uint32 RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6 = 6;
 
     enum class RenderResourceContentOperation : uint8
     {
@@ -105,6 +112,40 @@ namespace RVX
         uint32 stride = 0;
     };
 
+    // V6 appends these value records to the mesh's existing owned byte vector.
+    // Leaves follow V2 directory order. Page IDs are archive-global, while
+    // triangle records follow the source index stream and use mesh-local leaves.
+    struct VirtualGeometryUploadLeaf
+    {
+        std::array<float32, 3> boundsMin{};
+        uint32 triangleCount = 0;
+        std::array<float32, 3> boundsMax{};
+        uint32 pageIndex = RVX_INVALID_INDEX;
+    };
+
+    struct VirtualGeometryUploadTriangle
+    {
+        std::array<uint32, 3> indices{};
+        uint32 leafIndex = RVX_INVALID_INDEX;
+    };
+
+    static_assert(sizeof(VirtualGeometryUploadLeaf) == 32);
+    static_assert(sizeof(VirtualGeometryUploadTriangle) == 16);
+
+    struct VirtualGeometryUpload
+    {
+        RVX::Hash::SHA256Digest modelDigest{};
+        RVX::Hash::SHA256Digest meshDigest{};
+        RVX::Hash::SHA256Digest directoryDigest{};
+        uint64 streamGeneration = 0;
+        uint32 meshIndex = RVX_INVALID_INDEX;
+        uint32 materialId = RVX_INVALID_INDEX;
+        uint32 firstPage = RVX_INVALID_INDEX;
+        uint32 pageCount = 0;
+        UploadByteRange leaves{};
+        UploadByteRange triangles{};
+    };
+
     struct MeshUploadCreateInfo
     {
         uint64 vertexCount = 0;
@@ -117,6 +158,9 @@ namespace RVX
         // A tangent buffer may be synthesized for a stable vertex-input layout.
         // Only a real or generated asset basis may enable normal-map shading.
         bool hasTangentBasis = false;
+        // UV0 may be synthesized for the stable vertex layout. A cached
+        // alpha-tested shadow must prove a real, validated source channel.
+        bool hasAuthoredUV0 = false;
     };
 
     struct MeshUploadSubmesh
@@ -146,6 +190,9 @@ namespace RVX
         UploadByteRange boneIndexRange;
         UploadByteRange boneWeightRange;
         std::vector<MeshUploadSubmesh> submeshes;
+        std::optional<VirtualGeometryUpload> virtualGeometry{};
+        /** Optional cooked sort hint only. Never a cache, residency or binding identity. */
+        uint64 cookedRasterOrderKey = 0;
     };
 
     struct TextureUploadCreateInfo
@@ -206,6 +253,8 @@ namespace RVX
          * blending, shadow participation, or the program/layout contract.
          */
         MaterialStaticDescriptor staticDescriptor;
+        /** As for mesh uploads, zero preserves the existing asset-based sort. */
+        uint64 cookedRasterOrderKey = 0;
     };
 
     /**
@@ -223,6 +272,9 @@ namespace RVX
         MeshUploadPayload,
         TextureUploadPayload,
         MaterialUploadPayload>;
+
+    [[nodiscard]] uint32 GetResourceUploadRequestSchemaVersion(
+        const ResourceUploadPayload& payload) noexcept;
 
     /**
      * @brief Return the immutable request-owned byte source for an upload
@@ -259,6 +311,8 @@ namespace RVX
         std::vector<RenderResourceHandle> dependencies;
         RenderDependencyReadiness dependencyReadiness =
             RenderDependencyReadiness::RequireAll;
+        // Include the owned typed parameter block on V5 materials.
+        // Legacy materials retain the binding and dependency byte convention.
         uint64 declaredPayloadBytes = 0;
         RenderUploadPriority priority = RenderUploadPriority::Normal;
         ResourceUploadDiagnosticProvenance provenance;

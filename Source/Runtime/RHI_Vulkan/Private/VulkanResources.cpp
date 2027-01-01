@@ -1217,7 +1217,8 @@ namespace RVX
     // =============================================================================
     // Vulkan Texture View
     // =============================================================================
-    VulkanTextureView::VulkanTextureView(VulkanDevice* device, RHITexture* texture, const RHITextureViewDesc& desc)
+    VulkanTextureView::VulkanTextureView(VulkanDevice* device, RHITexture* texture,
+                                        const RHITextureViewDesc& desc, VkResult* outCreationResult)
         : RHITextureView(RHITextureRef(texture))
         , m_device(device)
         , m_texture(static_cast<VulkanTexture*>(texture))
@@ -1234,6 +1235,10 @@ namespace RVX
         viewInfo.format = ToVkFormat(m_format);
         if (viewInfo.format == VK_FORMAT_UNDEFINED)
         {
+            if (outCreationResult)
+            {
+                *outCreationResult = VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
             RVX_RHI_ERROR(
                 "Vulkan: Refusing to create texture view '{}' with unresolved format: requested={}, source={}, resolved={}",
                 desc.debugName ? desc.debugName : "<unnamed>",
@@ -1308,7 +1313,21 @@ namespace RVX
         viewInfo.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
         viewInfo.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
 
-        VK_CHECK(vkCreateImageView(device->GetDevice(), &viewInfo, nullptr, &m_imageView));
+        VkImageView imageView = VK_NULL_HANDLE;
+        const VkResult result = vkCreateImageView(device->GetDevice(), &viewInfo, nullptr, &imageView);
+        if (outCreationResult)
+        {
+            *outCreationResult = result;
+        }
+        else
+        {
+            VK_CHECK(result);
+        }
+        if (result != VK_SUCCESS)
+        {
+            return;
+        }
+        m_imageView = imageView;
 
         // Set debug name for RenderDoc/validation layers
         if (desc.debugName)
@@ -1409,15 +1428,28 @@ namespace RVX
             SetDebugName(desc.debugName);
         }
 
+        if (!desc.bytecode || !desc.bytecodeSize || desc.bytecodeSize % sizeof(uint32) != 0 ||
+            desc.bytecodeSize > m_bytecode.max_size())
+        {
+            RVX_RHI_ERROR("Vulkan shader module requires nonempty word-sized bytecode");
+            return;
+        }
         // Copy bytecode
         m_bytecode.resize(desc.bytecodeSize);
         std::memcpy(m_bytecode.data(), desc.bytecode, desc.bytecodeSize);
 
         VkShaderModuleCreateInfo createInfo = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         createInfo.codeSize = desc.bytecodeSize;
-        createInfo.pCode = reinterpret_cast<const uint32*>(desc.bytecode);
+        createInfo.pCode = reinterpret_cast<const uint32*>(m_bytecode.data());
 
-        VK_CHECK(vkCreateShaderModule(device->GetDevice(), &createInfo, nullptr, &m_shaderModule));
+        VkShaderModule module = VK_NULL_HANDLE;
+        const VkResult result = vkCreateShaderModule(device->GetDevice(), &createInfo, nullptr, &module);
+        if (result != VK_SUCCESS)
+        {
+            RVX_RHI_ERROR("Vulkan shader module creation failed: {}", static_cast<int>(result));
+            return;
+        }
+        m_shaderModule = module;
 
         // Set debug name for RenderDoc/validation layers
         if (desc.debugName)
@@ -1552,7 +1584,7 @@ namespace RVX
         waitInfo.semaphoreCount = 1;
         waitInfo.pSemaphores = &m_semaphore;
         waitInfo.pValues = &value;
-        const VkResult result = vkWaitSemaphores(
+        const VkResult result = m_device->GetQueueDispatch().waitSemaphores(
             m_device->GetDevice(), &waitInfo, timeoutNs);
         if (result != VK_SUCCESS && result != VK_TIMEOUT)
         {
@@ -1618,7 +1650,10 @@ namespace RVX
 
     RHIShaderRef CreateVulkanShader(VulkanDevice* device, const RHIShaderDesc& desc)
     {
-        return Ref<VulkanShader>(new VulkanShader(device, desc));
+        auto shader = Ref<VulkanShader>(new VulkanShader(device, desc));
+        if (!shader->GetShaderModule())
+            return nullptr;
+        return shader;
     }
 
     RHIAccelerationStructureRef CreateVulkanAccelerationStructure(

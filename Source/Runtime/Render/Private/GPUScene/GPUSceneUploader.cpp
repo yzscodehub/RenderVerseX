@@ -8,6 +8,7 @@
 #include "Core/Log.h"
 #include "Diagnostics/RenderMutationCounter.h"
 #include "Render/Graph/RenderGraph.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include "Resources/RenderSubmissionResourceBatch.h"
 #include "Resources/RenderSubmissionTracker.h"
 #include "RHI/RHIBuffer.h"
@@ -353,11 +354,47 @@ namespace
         return capacity;
     }
 
+    RHIBufferDesc ResidentDesc(const TableSource& source)
+    {
+        RHIBufferDesc desc;
+        desc.size = static_cast<uint64>(GrowCapacity(std::max(1U, source.rowCount))) * source.stride;
+        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource | RHIBufferUsage::CopyDst;
+        desc.memoryType = RHIMemoryType::Default;
+        desc.stride = source.stride;
+        desc.debugName = source.debugName;
+        return desc;
+    }
+
+    RHIBufferDesc StagingDesc(uint64 bytes)
+    {
+        RHIBufferDesc desc;
+        desc.size = bytes;
+        desc.usage = RHIBufferUsage::CopySrc;
+        desc.memoryType = RHIMemoryType::Upload;
+        desc.debugName = "GPUScene.UploadStaging";
+        return desc;
+    }
+
 } // namespace
 
 class GPUSceneUploader::Impl
 {
 public:
+    // One owner per allocation group, shared with the graph and submission
+    // batch. Release the buffers before the lease, including on device loss.
+    struct ChargedBuffers final : RefCounted
+    {
+        std::shared_ptr<RenderWorkLease> lease;
+        std::array<RHIBufferRef, GPU_SCENE_UPLOAD_TABLE_COUNT> buffers;
+        uint64 logicalBytes = 0;
+    };
+
+    struct ChargeObservation
+    {
+        std::weak_ptr<RenderWorkLease> lease;
+        uint64 estimatedBytes = 0;
+    };
+
     struct TableState
     {
         RHIBufferRef buffer;
@@ -374,6 +411,11 @@ public:
 
     struct BufferSet
     {
+        Ref<ChargedBuffers> resident;
+        // A later read can extend lastUse indefinitely. Only this upload's
+        // own completion token guards the upload buffers.
+        Ref<ChargedBuffers> submittedStaging;
+        GPUCompletionToken uploadCompletion;
         std::array<TableState, GPU_SCENE_UPLOAD_TABLE_COUNT> tables;
         /** Last committed CPU delta generation represented by dirty state. */
         uint64 coveredVersion = 0;
@@ -413,6 +455,7 @@ public:
 
     struct PendingUpload
     {
+        Ref<ChargedBuffers> staging;
         uint32 setIndex = RVX_INVALID_INDEX;
         uint64 version = 0;
         std::vector<TableUploadPlan> tables;
@@ -423,6 +466,10 @@ public:
 
     IRHIDevice* device = nullptr;
     RenderSubmissionTracker* tracker = nullptr;
+    std::shared_ptr<RenderWorkBudget> budget;
+    uint64 budgetEpoch = 0;
+    uint64 budgetRejections = 0;
+    std::vector<ChargeObservation> charges;
     const GPUSceneCommittedMirror* observedMirror = nullptr;
     uint64 observedVersion = 0;
     uint64 reclaimedThrough = 0;
@@ -437,6 +484,78 @@ public:
     bool deviceLost = false;
     GPUSceneUploadMutationTotals mutationTotals{};
     bool mutationTotalsSaturated = false;
+
+    bool HasCurrentBudget() const noexcept
+    {
+        return !budget || budget->GetSnapshot().epoch == budgetEpoch;
+    }
+
+    bool Reject(GPUSceneUploadDiagnostics& diagnostics, RenderBudgetResult result) noexcept
+    {
+        if (budgetRejections != (std::numeric_limits<uint64>::max)())
+            ++budgetRejections;
+        diagnostics.failureReason = result == RenderBudgetResult::Busy
+            ? GPUSceneUploadFailureReason::BudgetBusy
+            : result == RenderBudgetResult::TooLarge
+                ? GPUSceneUploadFailureReason::BudgetExceeded
+                : GPUSceneUploadFailureReason::BudgetInvalid;
+        return false;
+    }
+
+    // Preflight the whole group before creating the first buffer or touching
+    // the current set. Dirty ranges are already coalesced by Observe.
+    bool Reserve(const GPUSceneCommittedMirror& mirror, const BufferSet& set, bool staging,
+                 Ref<ChargedBuffers>& owner, GPUSceneUploadDiagnostics& diagnostics)
+    {
+        uint64 total = 0, estimated = 0, logical = 0;
+        constexpr auto limit = (std::numeric_limits<uint64>::max)();
+        for (uint32 i = 0; i < GPU_SCENE_UPLOAD_TABLE_COUNT; ++i)
+        {
+            const auto source = GetTableSource(mirror, static_cast<GPUSceneUploadTable>(i));
+            auto desc = ResidentDesc(source);
+            if (staging)
+            {
+                const auto& table = set.tables[i];
+                // A fresh group has no installed capacity until all charges fit.
+                uint64 rows = table.fullDirty
+                    ? (table.capacity ? table.capacity : desc.size / source.stride) : 0;
+                if (!table.fullDirty)
+                {
+                    for (const auto& range : table.dirtyRanges)
+                        if (range.firstRow < source.rowCount)
+                            rows += std::min(range.rowCount, source.rowCount - range.firstRow);
+                }
+                if (!rows)
+                    continue;
+                desc = StagingDesc(rows * source.stride);
+            }
+            const uint64 native = device->GetBufferMemoryRequirements(desc).size;
+            const uint64 bytes = std::max(native, desc.size);
+            if (!desc.size || native == limit || bytes > limit - total)
+                return Reject(diagnostics, RenderBudgetResult::Invalid);
+            total += bytes;
+            logical += desc.size;
+            if (native < desc.size)
+                estimated += desc.size;
+        }
+        if (!total)
+            return true;
+
+        auto lease = std::make_shared<RenderWorkLease>();
+        const auto result = budget->TryAcquire(RenderWorkClass::Geometry,
+            staging ? RenderWorkBytes{.staging = total} : RenderWorkBytes{.resident = total}, *lease);
+        if (result != RenderBudgetResult::Accepted)
+            return Reject(diagnostics, result);
+        if (!HasCurrentBudget())
+            return Reject(diagnostics, RenderBudgetResult::Stale);
+
+        owner = MakeRef<ChargedBuffers>();
+        owner->logicalBytes = logical;
+        owner->lease = lease;
+        std::erase_if(charges, [](const auto& charge) { return charge.lease.expired(); });
+        charges.push_back({lease, estimated});
+        return true;
+    }
 
     [[nodiscard]] bool HasOutstandingFrameReadUse() const noexcept
     {
@@ -523,6 +642,64 @@ const GPUSceneUploadDiagnostics& GPUSceneUploader::GetDiagnostics() const noexce
 {
     RefreshDiagnostics();
     return m_diagnostics;
+}
+
+GPUSceneBudgetDiagnostics GPUSceneUploader::GetBudgetDiagnostics() const noexcept
+{
+    GPUSceneBudgetDiagnostics result;
+    if (!m_impl || !m_impl->budget)
+        return result;
+    result.rejections = m_impl->budgetRejections;
+    // Include charges whose recording or retirement owner still lives after
+    // the uploader itself has relinquished its copy. Weak observers never pin.
+    for (const auto& charge : m_impl->charges)
+    {
+        if (const auto lease = charge.lease.lock())
+        {
+            const auto bytes = lease->GetBytes();
+            result.residentBytes += bytes.resident;
+            result.stagingBytes += bytes.staging;
+            if (bytes.resident)
+                result.estimatedResidentBytes += charge.estimatedBytes;
+            if (bytes.staging)
+                result.estimatedStagingBytes += charge.estimatedBytes;
+        }
+    }
+    return result;
+}
+
+bool GPUSceneUploader::HasPendingBudgetCompletion() const noexcept
+{
+    return m_impl && m_impl->budget && !m_impl->deviceLost &&
+        std::any_of(m_impl->sets.begin(), m_impl->sets.end(), [](const auto& set)
+        {
+            return set.submittedStaging != nullptr;
+        });
+}
+
+void GPUSceneUploader::PollBudgetCompletions() noexcept
+{
+    if (!m_impl || !m_impl->budget || !m_impl->tracker || m_impl->deviceLost)
+        return;
+    for (auto& set : m_impl->sets)
+    {
+        if (!set.submittedStaging)
+            continue;
+        const auto status = m_impl->tracker->Query(set.uploadCompletion);
+        if (status == GPUCompletionStatus::Lost)
+        {
+            set.unusable = true;
+            m_impl->deviceLost = true;
+            m_diagnostics.deviceLost = true;
+            m_diagnostics.failureReason = GPUSceneUploadFailureReason::DeviceLost;
+            return; // Keep charges until device-loss teardown.
+        }
+        if (status == GPUCompletionStatus::Completed || status == GPUCompletionStatus::CompatibilityWaitIdle)
+        {
+            set.submittedStaging.Reset();
+            set.uploadCompletion = {};
+        }
+    }
 }
 
 const GPUSceneUploadMutationTotals&
@@ -639,9 +816,11 @@ void GPUSceneUploader::RefreshDiagnostics() const noexcept
 
 bool GPUSceneUploader::Initialize(
     IRHIDevice* device,
-    RenderSubmissionTracker* submissionTracker) noexcept
+    RenderSubmissionTracker* submissionTracker,
+    std::shared_ptr<RenderWorkBudget> workBudget) noexcept
 {
-    if (!m_impl || !device || !submissionTracker)
+    if (!m_impl || !device || !submissionTracker ||
+        (m_impl->initialized && (workBudget || m_impl->budget)))
     {
         m_diagnostics.failureReason = GPUSceneUploadFailureReason::NotInitialized;
         return false;
@@ -649,6 +828,8 @@ bool GPUSceneUploader::Initialize(
 
     m_impl->device = device;
     m_impl->tracker = submissionTracker;
+    m_impl->budget = std::move(workBudget);
+    m_impl->budgetEpoch = m_impl->budget ? m_impl->budget->GetSnapshot().epoch : 0;
     m_impl->initialized = true;
     m_diagnostics = {};
     return true;
@@ -661,8 +842,25 @@ void GPUSceneUploader::Shutdown() noexcept
         return;
     }
 
+    // Production shutdown drains first. Standalone users without a submission
+    // batch still need the final completion before freeing budgeted buffers.
+    if (m_impl->budget && m_impl->tracker && !m_impl->deviceLost)
+    {
+        for (const auto& set : m_impl->sets)
+            if (set.hasLastUse)
+                static_cast<void>(m_impl->tracker->Wait(set.lastUse));
+        if (m_impl->hasRecordingSubmissionBoundary)
+            static_cast<void>(m_impl->tracker->Wait(m_impl->tracker->CaptureLastSubmittedToken()));
+    }
     m_impl->pending.reset();
     m_impl->sets.clear();
+    m_impl->charges.clear();
+    m_impl->budget.reset();
+    m_impl->budgetRejections = 0;
+    m_impl->observedVersion = 0;
+    m_impl->reclaimedThrough = 0;
+    m_impl->hasRecordingSubmissionBoundary = false;
+    m_impl->deviceLost = false;
     m_impl->observedMirror = nullptr;
     m_impl->device = nullptr;
     m_impl->tracker = nullptr;
@@ -820,6 +1018,14 @@ void GPUSceneUploader::BuildRenderGraph(
         return;
     }
     const GPUSceneCommittedMirror& mirror = *m_impl->observedMirror;
+    if (!m_impl->HasCurrentBudget())
+    {
+        m_impl->Reject(m_diagnostics, RenderBudgetResult::Stale);
+        return;
+    }
+    PollBudgetCompletions();
+    if (m_impl->deviceLost)
+        return;
     if (!HasValidTableSources(mirror))
     {
         // The public GPU-scene row index is uint32. Refuse a mirror that
@@ -925,6 +1131,7 @@ void GPUSceneUploader::BuildRenderGraph(
         return;
     }
 
+    Impl::PendingUpload pending;
     if (selectedSet == RVX_INVALID_INDEX)
     {
         // Only a growth miss can replace an old slot. Keep other indices
@@ -950,6 +1157,12 @@ void GPUSceneUploader::BuildRenderGraph(
             Impl::BufferSet set;
             set.coveredVersion = mirror.version;
             set.desiredVersion = mirror.version;
+            if (m_impl->budget)
+            {
+                if (!m_impl->Reserve(mirror, set, false, set.resident, m_diagnostics) ||
+                    !m_impl->Reserve(mirror, set, true, pending.staging, m_diagnostics))
+                    return;
+            }
             for (uint32 tableIndex = 0;
                  tableIndex < GPU_SCENE_UPLOAD_TABLE_COUNT;
                  ++tableIndex)
@@ -957,16 +1170,9 @@ void GPUSceneUploader::BuildRenderGraph(
                 Impl::TableState& table = set.tables[tableIndex];
                 const TableSource source = GetTableSource(
                     mirror, static_cast<GPUSceneUploadTable>(tableIndex));
-                table.capacity = GrowCapacity(std::max(1U, source.rowCount));
+                const auto desc = ResidentDesc(source);
+                table.capacity = static_cast<uint32>(desc.size / source.stride);
                 table.stride = source.stride;
-                RHIBufferDesc desc;
-                desc.size = static_cast<uint64>(table.capacity) * source.stride;
-                desc.usage = RHIBufferUsage::Structured |
-                             RHIBufferUsage::ShaderResource |
-                             RHIBufferUsage::CopyDst;
-                desc.memoryType = RHIMemoryType::Default;
-                desc.stride = source.stride;
-                desc.debugName = source.debugName;
                 table.buffer = m_impl->device->CreateBuffer(desc);
                 if (!table.buffer)
                 {
@@ -974,6 +1180,8 @@ void GPUSceneUploader::BuildRenderGraph(
                         GPUSceneUploadFailureReason::BufferCreationFailed;
                     return;
                 }
+                if (set.resident)
+                    set.resident->buffers[tableIndex] = table.buffer;
                 // Every newly allocated set is fully initialized; dirty-only
                 // writes into an uninitialized set are never permitted.
                 table.fullDirty = true;
@@ -982,7 +1190,8 @@ void GPUSceneUploader::BuildRenderGraph(
             // exist. The fresh set has no resident version or inherited access.
             if (replaceIndex != RVX_INVALID_INDEX)
             {
-                m_impl->sets[replaceIndex] = std::move(set);
+                // Destroy the replaced buffers before dropping their charge.
+                std::swap(m_impl->sets[replaceIndex], set);
                 selectedSet = replaceIndex;
             }
             else
@@ -1013,7 +1222,6 @@ void GPUSceneUploader::BuildRenderGraph(
     }
 
     Impl::BufferSet& set = m_impl->sets[selectedSet];
-    Impl::PendingUpload pending;
     pending.setIndex = selectedSet;
     pending.version = mirror.version;
     const auto invalidateSetForFullRetry = [&]() noexcept
@@ -1046,6 +1254,9 @@ void GPUSceneUploader::BuildRenderGraph(
     };
     try
     {
+        if (m_impl->budget && !pending.staging &&
+            !m_impl->Reserve(mirror, set, true, pending.staging, m_diagnostics))
+            return;
         for (uint32 tableIndex = 0;
              tableIndex < GPU_SCENE_UPLOAD_TABLE_COUNT;
              ++tableIndex)
@@ -1090,11 +1301,7 @@ void GPUSceneUploader::BuildRenderGraph(
             {
                 stagingSize += static_cast<uint64>(range.rowCount) * source.stride;
             }
-            RHIBufferDesc stagingDesc;
-            stagingDesc.size = stagingSize;
-            stagingDesc.usage = RHIBufferUsage::CopySrc;
-            stagingDesc.memoryType = RHIMemoryType::Upload;
-            stagingDesc.debugName = "GPUScene.UploadStaging";
+            const auto stagingDesc = StagingDesc(stagingSize);
             RHIBufferRef staging = m_impl->device->CreateBuffer(stagingDesc);
             if (!staging)
             {
@@ -1103,6 +1310,8 @@ void GPUSceneUploader::BuildRenderGraph(
                 return;
             }
 
+            if (pending.staging)
+                pending.staging->buffers[tableIndex] = staging;
             Impl::TableUploadPlan plan;
             plan.tableIndex = tableIndex;
             plan.target = table.buffer;
@@ -1178,86 +1387,115 @@ void GPUSceneUploader::BuildRenderGraph(
     // Do not retain any staging allocation until every host write has been
     // committed. A later commit failure leaves the table set dirty and no
     // resource from this incomplete transaction is attached to a submission.
-    for (const Impl::TableUploadPlan& plan : pending.tables)
-    {
-        const Impl::TableState& table = set.tables[plan.tableIndex];
-        const uint64 persistentBufferBytes =
-            static_cast<uint64>(table.capacity) * table.stride;
-        uint64 stagingSize = 0;
-        for (const Impl::CopyRange& copy : plan.copies)
-        {
-            stagingSize += copy.size;
-        }
-        if (!RetainRenderSubmissionResource(submissionBatch, plan.target,
-                                            persistentBufferBytes) ||
-            !RetainRenderSubmissionResource(submissionBatch, plan.staging,
-                                            stagingSize))
-        {
-            failPendingHostTransaction(
-                GPUSceneUploadFailureReason::SubmissionRetentionFailed);
-            return;
-        }
-    }
-
     try
     {
+        // Group retention keeps each charge and its buffers together even
+        // if the graph or the completion queue outlives this uploader.
+        if (pending.staging)
+        {
+            // The graph owns each imported binding independently of setup
+            // success. Register both owners before the very first import.
+            if (!RetainRenderSubmissionResource(submissionBatch, set.resident, set.resident->logicalBytes) ||
+                !RetainRenderSubmissionResource(submissionBatch, pending.staging, pending.staging->logicalBytes) ||
+                !graph.RetainImportedResourceOwner(set.resident) ||
+                !graph.RetainImportedResourceOwner(pending.staging))
+            {
+                failPendingHostTransaction(GPUSceneUploadFailureReason::SubmissionRetentionFailed);
+                return;
+            }
+        }
+        else
+        {
+            for (const Impl::TableUploadPlan& plan : pending.tables)
+            {
+                const Impl::TableState& table = set.tables[plan.tableIndex];
+                const uint64 persistentBufferBytes =
+                    static_cast<uint64>(table.capacity) * table.stride;
+                uint64 stagingSize = 0;
+                for (const Impl::CopyRange& copy : plan.copies)
+                    stagingSize += copy.size;
+                if (!RetainRenderSubmissionResource(submissionBatch, plan.target, persistentBufferBytes) ||
+                    !RetainRenderSubmissionResource(submissionBatch, plan.staging, stagingSize))
+                {
+                    failPendingHostTransaction(GPUSceneUploadFailureReason::SubmissionRetentionFailed);
+                    return;
+                }
+            }
+        }
+
+        // The graph definition may outlive its retired execution. Keep only
+        // handles and copy ranges here so it cannot pin a completed upload.
+        struct TableCopies
+        {
+            RGBufferHandle staging;
+            RGBufferHandle target;
+            std::vector<Impl::CopyRange> copies;
+        };
         struct UploadPassData
         {
-            std::vector<Impl::TableUploadPlan> tables;
-            std::vector<RGBufferHandle> stagingHandles;
+            std::vector<TableCopies> tables;
         };
 
         const GPUQueueDomain stagingDomain = ResolveCopyPassDomain(
             m_impl->device, queuePolicy);
-        std::vector<RGBufferHandle> stagingHandles;
-        stagingHandles.reserve(pending.tables.size());
+        std::vector<TableCopies> tables;
+        tables.reserve(pending.tables.size());
         for (Impl::TableUploadPlan& plan : pending.tables)
         {
             Impl::TableState& table = set.tables[plan.tableIndex];
             plan.targetHandle = graph.ImportBuffer(table.buffer, table.access);
-            stagingHandles.push_back(graph.ImportBuffer(
+            const auto staging = graph.ImportBuffer(
                 plan.staging,
                 MakeRHIBufferAccessSnapshot(
                     RHIResourceState::CopySource,
                     RHIShaderStage::None,
                     stagingDomain,
-                    RHIContentValidity::Valid)));
+                    RHIContentValidity::Valid));
+            if (!plan.targetHandle.IsValid() || !staging.IsValid())
+            {
+                failPendingHostTransaction(GPUSceneUploadFailureReason::SubmissionRetentionFailed);
+                return;
+            }
+            tables.push_back({staging, plan.targetHandle, plan.copies});
         }
 
         graph.AddPass<UploadPassData>(
             "GPUScene.Upload",
             RenderGraphPassType::Copy,
-            [plans = pending.tables, stagingHandles](
+            [tables = std::move(tables)](
                 RenderGraphBuilder& builder,
-                UploadPassData& data)
+                UploadPassData& data) mutable
             {
-                data.tables = plans;
-                data.stagingHandles = stagingHandles;
-                for (uint32 index = 0; index < data.tables.size(); ++index)
+                data.tables = std::move(tables);
+                for (const auto& plan : data.tables)
                 {
-                    const Impl::TableUploadPlan& plan = data.tables[index];
                     for (const Impl::CopyRange& copy : plan.copies)
                     {
                         static_cast<void>(builder.Read(
-                            data.stagingHandles[index].Range(copy.sourceOffset, copy.size),
+                            plan.staging.Range(copy.sourceOffset, copy.size),
                             RHIResourceState::CopySource,
                             RHIShaderStage::None));
                         static_cast<void>(builder.Write(
-                            plan.targetHandle.Range(copy.destinationOffset, copy.size),
+                            plan.target.Range(copy.destinationOffset, copy.size),
                             RHIResourceState::CopyDest));
                     }
                 }
             },
-            [](const UploadPassData& data, RHICommandContext& context)
+            [](const UploadPassData& data, RenderGraphPassContext& context)
             {
-                for (const Impl::TableUploadPlan& plan : data.tables)
+                for (const auto& plan : data.tables)
                 {
+                    auto* staging = context.GetBuffer(plan.staging);
+                    auto* target = context.GetBuffer(plan.target);
+                    if (!staging || !target)
+                    {
+                        context.MarkExecutionFailed("Missing GPUScene upload buffer");
+                        return;
+                    }
                     for (const Impl::CopyRange& copy : plan.copies)
                     {
-                        context.CopyBuffer(plan.staging.Get(), plan.target.Get(),
-                                           copy.sourceOffset,
-                                           copy.destinationOffset,
-                                           copy.size);
+                        context.Commands().CopyBuffer(staging, target, copy.sourceOffset,
+                                                      copy.destinationOffset, copy.size);
                     }
                 }
             });
@@ -1315,7 +1553,7 @@ GPUSceneResidentReadiness GPUSceneUploader::QueryExactVersionReadiness(
         readiness.observedVersion = m_impl->observedVersion;
         readiness.residentVersion = m_impl->GetHighestResidentVersion();
     }
-    if (!m_impl || !m_impl->initialized || m_impl->deviceLost ||
+    if (!m_impl || !m_impl->initialized || m_impl->deviceLost || !m_impl->HasCurrentBudget() ||
         !m_impl->device || !m_impl->tracker || requiredVersion == 0)
     {
         return readiness;
@@ -1381,13 +1619,25 @@ GPUSceneUploader::AcquireCurrentGraphLease(
     lease.m_bufferSetIndex = *selectedSetIndex;
     try
     {
+        if (set.resident)
+        {
+            lease.m_residentOwner = set.resident;
+            // Cancelling a read lease cannot undo imports already made by the
+            // graph. Its strong bindings can outlive both the lease and the set.
+            if (!RetainRenderSubmissionResource(submissionBatch, set.resident, set.resident->logicalBytes) ||
+                !graph.RetainImportedResourceOwner(set.resident))
+            {
+                m_diagnostics.failureReason = GPUSceneUploadFailureReason::SubmissionRetentionFailed;
+                return std::nullopt;
+            }
+        }
         for (uint32 tableIndex = 0;
              tableIndex < GPU_SCENE_UPLOAD_TABLE_COUNT;
              ++tableIndex)
         {
             const Impl::TableState& table = set.tables[tableIndex];
             const uint64 bytes = static_cast<uint64>(table.capacity) * table.stride;
-            if (!RetainRenderSubmissionResource(
+            if (!set.resident && !RetainRenderSubmissionResource(
                     submissionBatch, table.buffer, bytes))
             {
                 m_diagnostics.failureReason =
@@ -1545,6 +1795,9 @@ bool GPUSceneUploader::NotifySubmission(const GPUCompletionToken& completion) no
         return true;
     }
 
+    if (!m_impl->HasCurrentBudget())
+        return m_impl->Reject(m_diagnostics, RenderBudgetResult::Stale);
+
     GPUCompletionToken normalized;
     const bool validToken = m_impl->tracker &&
                             MergeGPUCompletionToken(normalized, completion) &&
@@ -1584,6 +1837,13 @@ bool GPUSceneUploader::NotifySubmission(const GPUCompletionToken& completion) no
     {
         pendingSetIndex = m_impl->pending->setIndex;
         Impl::BufferSet& set = m_impl->sets[pendingSetIndex];
+        if (m_impl->pending->staging)
+        {
+            // safeForWrite already proved completion of any preceding upload.
+            // This handoff must not allocate after GPU submission.
+            set.submittedStaging = std::move(m_impl->pending->staging);
+            set.uploadCompletion = normalized;
+        }
         set.residentVersion = m_impl->pending->version;
         // A failed multi-range transaction deliberately invalidates the
         // set's covered generation so it can only be retried as a full
@@ -1726,10 +1986,20 @@ void GPUSceneUploader::ReleaseUnsubmittedFrame() noexcept
             }
             else if (!table.fullDirty)
             {
-                table.dirtyRanges.insert(table.dirtyRanges.end(),
-                                         plan.consumedRanges.begin(),
-                                         plan.consumedRanges.end());
-                CoalesceRanges(table.dirtyRanges);
+                try
+                {
+                    table.dirtyRanges.insert(table.dirtyRanges.end(),
+                                             plan.consumedRanges.begin(),
+                                             plan.consumedRanges.end());
+                    CoalesceRanges(table.dirtyRanges);
+                }
+                catch (...)
+                {
+                    // Aborting is noexcept. Preserve the union via a full retry
+                    // if extending the dirty-range list itself runs out of space.
+                    table.fullDirty = true;
+                    table.dirtyRanges.clear();
+                }
             }
         }
     }
@@ -1757,6 +2027,7 @@ void GPUSceneUploader::ReleaseUnsubmittedFrame() noexcept
 
 uint64 GPUSceneUploader::PollSafeReclaimVersion() noexcept
 {
+    PollBudgetCompletions();
     if (!m_impl || !m_impl->initialized || !m_impl->tracker ||
         m_impl->deviceLost || m_impl->pending)
     {

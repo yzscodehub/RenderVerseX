@@ -151,7 +151,7 @@ def check_bench(document, run_id, view, presented, *, count=bench.FRAME_COUNT):
     return summary, physical, [row["opaqueDraws"] for row in work]
 
 
-def check_sample(directory, context):
+def check_sample(directory, context, *, packed=False):
     report = gorge.read(directory / "sample.json")
     runtime, diag = report["runtimeComposition"], report["renderDiagnostics"]
     require(report["schemaId"] == "RVX.SampleReport" and report["pass"] is True and
@@ -167,8 +167,16 @@ def check_sample(directory, context):
             runtime["qualifiedCookedShaderProvider"] is True and runtime["cookedResourcePolicy"] is True and
             runtime["sourceShaderFallbackEnabled"] is False,
             "The Gorge SampleReport did not confirm the requested native configuration")
-    require(diag["renderPolicyExecutedTier"] == "Direct" and not diag["diffuseGIRequested"],
+    require(type(packed) is bool and diag["renderPolicyExecutedTier"] == "Direct" and
+            diag["diffuseGIRequested"] is packed,
             "Unexpected render lane in the Gorge profiling run")
+    if packed:
+        require(context["kind"]=="bench" and diag["diffuseGICompleted"] and
+                not diag["diffuseGIInvalidSamples"] and not diag.get("pointLightsEnabled") and
+                not diag["litReflectionRays"] and 0<diag["diffuseGIHits"]<=diag["diffuseGIRays"]<=2560*1440*32 and
+                0<diag["diffuseGIFrameSequence"]<=report["presentedFrameSequence"] and
+                diag["diffuseGIHistoryCommitted"] and diag["diffuseGIHistorySampled"],
+                "Missing completed environment GI or temporal evidence in the packed benchmark")
     if context["kind"] == "bench":
         assessment = gorge.read(directory / "assessment.json")
         fingerprint = assessment["metadata"]["fingerprint"]

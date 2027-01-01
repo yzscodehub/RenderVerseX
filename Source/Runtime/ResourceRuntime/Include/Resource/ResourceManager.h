@@ -27,10 +27,17 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace RVX
+{
+    class RenderWorkBudget;
+}
 
 namespace RVX::Resource
 {
@@ -38,6 +45,17 @@ namespace RVX::Resource
     class ModelResource;
     class ModelTextureStreamingService;
     class TextureResource;
+
+    /** Exact replacement identity. Epoch zero denotes an unbudgeted stream.
+     * Retain this ticket from admission through the asynchronous callback. */
+    struct ModelTexturePublication
+    {
+        ResourceHandle<TextureResource> texture;
+        uint64 epoch = 0;
+        uint64 requestId = 0;
+
+        bool operator==(const ModelTexturePublication&) const = default;
+    };
 
     struct ModelTextureStreamingStats
     {
@@ -105,6 +123,8 @@ namespace RVX::Resource
         Diagnostics::TraceContext traceContext;
         ResourceLoadPreparationStateRef loaderState;
         std::function<bool()> isCancellationRequested;
+        /** Allow verified Cooked model preparation to attach raster order provenance. */
+        bool useCookedRasterOrder = false;
 
         [[nodiscard]] bool IsCancellationRequested() const
         {
@@ -141,6 +161,9 @@ namespace RVX::Resource
 
         /** @brief Optional correlated diagnostics context; disabled by default. */
         Diagnostics::TraceContext startupTraceContext{};
+
+        /** Opt in before loading any models in an admitted Cooked sample. */
+        bool useCookedRasterOrder = false;
     };
 
     inline ResourceManagerConfig MakeResourceManagerConfigForAppMode(AppMode mode)
@@ -168,6 +191,9 @@ namespace RVX::Resource
         // exact RenderResourceHandle before the cache releases CPU ownership.
         // The legacy per-resource callback must not request a second release.
         ResourceRetirementToken closureRetirementToken{};
+        // An old source dependency left the authoritative graph. The GPU
+        // may still own an earlier object if its last replacement failed.
+        bool sourceDependencyRemoved = false;
     };
 
     using ResourceLifecycleEventCallback =
@@ -274,6 +300,9 @@ namespace RVX::Resource
             ResourceManagerDependencies dependencies);
         void Shutdown();
         bool IsInitialized() const;
+        /** Optional shared admission. Configure before streaming starts.
+         * After Initialize, only the owner thread may change the binding. */
+        [[nodiscard]] bool SetRenderWorkBudget(std::shared_ptr<RenderWorkBudget> budget);
 
         /**
          * @brief Return the immutable startup correlation context configured
@@ -347,6 +376,17 @@ namespace RVX::Resource
             const std::string& path,
             ResourceLoadOptions options,
             ResourceLoadPreparationStateRef preparationState);
+
+        /**
+         * @brief Publish distinct in-flight operations in request order during one owner pump.
+         *
+         * Call on the owner thread outside publication, before pumping any member.
+         * Requires at least two ungrouped operations belonging to this manager.
+         * Rejection leaves all groups unchanged. Preparation stays parallel and
+         * unrelated loads can publish independently. Cancellation or preparation
+         * failure releases an incomplete group. Each publication commits separately.
+         */
+        [[nodiscard]] bool GroupPreparedPublications(std::span<const ResourceLoadRequestId> requests);
 
         /** @brief Owner-thread-pumped callback compatibility overload. */
         template<typename T>
@@ -495,7 +535,16 @@ namespace RVX::Resource
         [[nodiscard]] std::vector<ResourceHandle<TextureResource>>
             GetPendingModelTexturePublications() const;
 
-        /** @brief Retire one decoded-byte lease after render completion/failure. */
+        [[nodiscard]] std::vector<ModelTexturePublication>
+            GetPendingModelTexturePublicationTickets() const;
+
+        /** Retire only the specific texture, budget epoch and request observed by the caller. */
+        bool CompleteModelTexturePublication(const ModelTexturePublication& ticket,
+                                             bool succeeded,
+                                             std::string error = {});
+
+        /** Legacy synchronous owner polling only. ID-only completion is rejected
+         * whenever a shared work budget is bound, even for a matching ID. */
         bool CompleteModelTexturePublication(ResourceId textureId,
                                              bool succeeded,
                                              std::string error = {});
@@ -613,6 +662,10 @@ namespace RVX::Resource
 
         mutable std::mutex m_preparedCompletionMutex;
         std::vector<PreparedLoadCompletion> m_preparedCompletions;
+        // Owner-only. Retain operation identity across cancellation and same-key retries.
+        using PreparedPublicationGroup = std::vector<ResourceLoadOperationOwner>;
+        std::vector<PreparedPublicationGroup> m_preparedPublicationGroups;
+        bool m_drainingPreparedCompletions = false;
         mutable std::mutex m_preparedJobMutex;
         std::vector<JobHandle> m_preparedJobs;
         std::unordered_map<AssetKey, ResourceLoadOperationOwner, AssetKeyHash> m_inFlightLoads;
@@ -629,6 +682,7 @@ namespace RVX::Resource
         std::atomic<uint64> m_closureUnloadedResourceCount{0};
         std::atomic<uint64> m_closureRetainedResourceCount{0};
         std::atomic<uint64> m_closureUnloadRejectedCount{0};
+        std::shared_ptr<RenderWorkBudget> m_renderWorkBudget;
         std::unique_ptr<ModelTextureStreamingService>
             m_modelTextureStreaming;
 
@@ -666,7 +720,10 @@ namespace RVX::Resource
         std::unique_ptr<IResourceChangeMonitor> m_changeMonitor;
         std::unordered_map<ResourceId, std::string> m_hotReloadSourcePaths;
         std::unordered_map<ResourceId, std::string> m_hotReloadRequestPaths;
-        size_t m_pendingHotReloadCount = 0;
+        // Poll consumes file timestamps. Keep at most one dirty bit for
+        // each watched source until it is either applied or rejected.
+        std::unordered_set<ResourceId> m_dirtyHotReloads;
+        bool m_pollingHotReload = false; // owner thread only
         size_t m_totalHotReloadCount = 0;
         size_t m_successfulHotReloadCount = 0;
         size_t m_failedHotReloadCount = 0;
@@ -687,13 +744,21 @@ namespace RVX::Resource
                                  std::shared_ptr<IResourceLoader> loader,
                                  ResourceLoadPreparationContext context,
                                  ResourcePathResolution resolution);
+        void CollectGroupedCompletions(std::vector<PreparedLoadCompletion>& completions);
         void DrainPreparedLoadCompletions(bool shutdownCancellation = false);
         void DrainLegacyAsyncWaiters();
+        struct SourceReloadAttempt
+        {
+            ResourceHandle<IResource> previous;
+            bool deferred = false;
+        };
+
         bool PublishPreparedBundle(const ResourcePathResolution& resolution,
                                    const std::string& requestedPath,
                                    const AssetKey& assetKey,
                                    PreparedResourceBundle& bundle,
-                                   ResourceLoadError& outError);
+                                   ResourceLoadError& outError,
+                                   SourceReloadAttempt* reload = nullptr);
         bool ValidatePreparedBundle(const PreparedResourceBundle& bundle,
                                     ResourceLoadError& outError) const;
         void RemoveInFlightLoad(const AssetKey& assetKey,
@@ -732,7 +797,11 @@ namespace RVX::Resource
         void RegisterHotReloadResource(IResource* resource, const ResourcePathResolution& resolution);
         void UnregisterHotReloadResource(ResourceId resourceId) noexcept;
         void ClearHotReloadResources() noexcept;
-        bool ReloadChangedResource(const ResourceSourceChange& change);
+        enum class ReloadResult : uint8 { Applied, Deferred, Rejected };
+        ReloadResult ReloadChangedResource(const ResourceSourceChange& change);
+        [[nodiscard]] bool IsReloadBlockedLocked(const AssetKey& key, const IResource& current) const;
+        [[nodiscard]] bool IsCurrentStreamingModel(const ModelResource& model);
+        [[nodiscard]] ResourceHandle<IResource> AcquireReloadSuccessor(ResourceId id);
         void QueueLifecycleEvent(ResourceLifecycleEventType type,
                                  IResource* resource);
         void DrainLifecycleEvents();
@@ -891,6 +960,7 @@ namespace RVX
     using Resource::ResourceLifecycleEvent;
     using Resource::ResourceLifecycleEventCallback;
     using Resource::ResourceLifecycleEventType;
+    using Resource::ModelTexturePublication;
     using Resource::ResourceManager;
     using Resource::ResourceManagerConfig;
     using Resource::MakeResourceManagerConfigForAppMode;

@@ -31,6 +31,7 @@ namespace RVX
             SceneRendererToolDiagnosticsSnapshot& toolDiagnostics);
 
         void ClearPresentedBindings();
+        void ResetDeviceEvidence() noexcept;
         void ProjectPresentedBindings(SceneRendererFrameDiagnostics& diagnostics) const;
         [[nodiscard]] const RenderMutationEvidenceDiagnostics&
         GetCompletedMutationEvidence() const noexcept
@@ -40,6 +41,8 @@ namespace RVX
 
     private:
         friend class SceneRendererTestAccess;
+
+        void AdvanceMutationEpoch() noexcept;
 
         RenderMutationEvidenceDiagnostics m_liveMutationEvidence{};
         RenderMutationEvidenceDiagnostics m_lastObservedMutationEvidence{};

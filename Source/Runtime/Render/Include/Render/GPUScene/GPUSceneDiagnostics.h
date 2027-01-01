@@ -46,6 +46,9 @@ namespace RVX
         InvalidCompletionToken,
         DeviceLost,
         UnexpectedFailure,
+        BudgetBusy,
+        BudgetExceeded,
+        BudgetInvalid,
     };
 
     enum class GPUSceneDiagnosticsTable : uint8
@@ -113,6 +116,19 @@ namespace RVX
         float64 delayedGpuMilliseconds = 0.0;
     };
 
+    /** Live charges for the six GPU-scene tables and their upload buffers only.
+     * Estimated bytes are subsets of the respective totals. Allocation bytes
+     * elsewhere in the snapshot remain the logical table capacities.
+     */
+    struct GPUSceneBudgetDiagnostics
+    {
+        uint64 residentBytes = 0;
+        uint64 stagingBytes = 0;
+        uint64 estimatedResidentBytes = 0;
+        uint64 estimatedStagingBytes = 0;
+        uint64 rejections = 0;
+    };
+
     /**
      * @brief Complete value-only GPU-scene snapshot for one render frame.
      *
@@ -173,5 +189,6 @@ namespace RVX
                    GPU_SCENE_DIAGNOSTICS_TABLE_COUNT> tables{};
         GPUSceneSlotLifecycleDiagnostics slots{};
         GPUSceneTimingDiagnostics timing{};
+        GPUSceneBudgetDiagnostics budget{};
     };
 } // namespace RVX

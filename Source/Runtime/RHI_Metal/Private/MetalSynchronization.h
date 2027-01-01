@@ -1,11 +1,23 @@
 #pragma once
 
 #include "MetalCommon.h"
+#include "RHI/RHIDeviceStatus.h"
 #include "RHI/RHISynchronization.h"
+
 #include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 
 namespace RVX
 {
+    struct MetalFenceWaitState
+    {
+        std::atomic<RHIDeviceRuntimeStatus> status{RHIDeviceRuntimeStatus::Ready};
+        std::mutex mutex;
+        std::condition_variable changed;
+    };
+
     // =============================================================================
     // Metal Fence
     // Uses MTLSharedEvent for timeline semaphore functionality
@@ -14,7 +26,9 @@ namespace RVX
     class MetalFence : public RHIFence
     {
     public:
-        MetalFence(id<MTLDevice> device, uint64 initialValue);
+        MetalFence(id<MTLDevice> device,
+                   uint64 initialValue,
+                   std::shared_ptr<MetalFenceWaitState> waitState);
         ~MetalFence() override;
 
         uint64 GetCompletedValue() const override;
@@ -30,8 +44,16 @@ namespace RVX
 
         id<MTLSharedEvent> GetMTLSharedEvent() const { return m_event; }
 
+        [[nodiscard]] bool HasActiveWait() const
+        {
+            std::lock_guard lock(m_waitState->mutex);
+            return m_waiters != 0;
+        }
+
     private:
+        std::shared_ptr<MetalFenceWaitState> m_waitState;
         id<MTLSharedEvent> m_event = nil;
+        uint32 m_waiters = 0; // Protected by the device's fence wait mutex.
         std::atomic<uint64> m_currentValue{0};
     };
 

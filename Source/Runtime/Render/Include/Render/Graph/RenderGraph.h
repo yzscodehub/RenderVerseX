@@ -10,6 +10,7 @@
 
 #include "RHI/RHI.h"
 #include "Render/Graph/RenderGraphExecution.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -254,11 +255,21 @@ namespace RVX
          */
         void MarkExecutionFailed(const char* diagnostic = nullptr) const noexcept;
 
+        /**
+         * Require a native completion boundary after this pass, including its
+         * outgoing barriers and timestamp. Recording stays transactional. The
+         * external frame completion signal still belongs to the final submit.
+         * Subsequent passes must bind all pipeline state again.
+         */
+        void RequireSubmissionSegment() noexcept { m_finishSegment = true; }
+        [[nodiscard]] bool RequiresSubmissionSegment() const noexcept { return m_finishSegment; }
+
     private:
         RenderGraph* m_graph = nullptr;
         RHICommandContext* m_commands = nullptr;
         bool* m_semanticExecutionSucceeded = nullptr;
         std::string* m_semanticExecutionDiagnostic = nullptr;
+        bool m_finishSegment = false;
     };
 
     // =============================================================================
@@ -267,8 +278,10 @@ namespace RVX
     class RenderGraphBuilder
     {
     public:
-        RGTextureHandle CreateTexture(const RHITextureDesc& desc);
-        RGBufferHandle CreateBuffer(const RHIBufferDesc& desc);
+        RGTextureHandle CreateTexture(const RHITextureDesc& desc,
+                                      RenderWorkClass workClass = RenderWorkClass::Texture);
+        RGBufferHandle CreateBuffer(const RHIBufferDesc& desc,
+                                    RenderWorkClass workClass = RenderWorkClass::Texture);
         /** @brief Import a strongly-owned texture binding for this execution. */
         RGTextureHandle ImportTexture(
             RHITextureRef texture,
@@ -364,6 +377,13 @@ namespace RVX
             RGTextureHandle texture,
             const RHITextureViewDesc& desc);
 
+        /**
+         * Declare an intentionally inactive pass after checking its inputs.
+         * Its slot and culling rules are unchanged. Declaring resource access
+         * on the same pass is a compile error.
+         */
+        void DeclareNoWork();
+
         /** @brief Retain a setup-created resource until this graph execution completes. */
         [[nodiscard]] bool RetainSubmissionResource(
             Ref<RefCounted> resource);
@@ -436,8 +456,10 @@ namespace RVX
             std::shared_ptr<IRenderGraphExecutionTerminalObserver> observer);
 
         // Create transient resources
-        RGTextureHandle CreateTexture(const RHITextureDesc& desc);
-        RGBufferHandle CreateBuffer(const RHIBufferDesc& desc);
+        RGTextureHandle CreateTexture(const RHITextureDesc& desc,
+                                      RenderWorkClass workClass = RenderWorkClass::Texture);
+        RGBufferHandle CreateBuffer(const RHIBufferDesc& desc,
+                                    RenderWorkClass workClass = RenderWorkClass::Texture);
 
         /** @brief Declare a graph-owned texture view. No RHI object is created here. */
         RGTextureViewHandle CreateTextureView(
@@ -445,6 +467,11 @@ namespace RVX
             const RHITextureViewDesc& desc);
 
         // Import external resources
+        /** Retain an allocation owner before importing its physical resources.
+         * A discarded definition releases it after the imported bindings. A
+         * recorded graph transfers it to the execution alongside those bindings.
+         */
+        [[nodiscard]] bool RetainImportedResourceOwner(Ref<RefCounted> owner);
         RGTextureHandle ImportTexture(
             RHITextureRef texture,
             RHIResourceState initialState,
@@ -471,6 +498,11 @@ namespace RVX
         /** @brief Get the realized snapshot after Execute, or the supplied initial snapshot otherwise. */
         RHITextureAccessSnapshot GetRealizedAccess(RGTextureHandle texture) const;
         RHIBufferAccessSnapshot GetRealizedAccess(RGBufferHandle buffer) const;
+
+        /** Identity only while this recording owns the complete imported texture.
+         * Borrowed, transient, partial and stale handles have no such identity. */
+        [[nodiscard]] RHIResourceInstanceId GetImportedTextureInstanceId(
+            RGTextureHandle handle) const noexcept;
 
         // Get resource descriptions
         /** @brief Pointer remains stable for the lifetime of this definition. */

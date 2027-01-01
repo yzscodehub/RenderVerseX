@@ -15,8 +15,10 @@
 #include "Render/Pipelines/PostProcessPipelines.h"
 #include "Render/Pipelines/RasterPipelines.h"
 #include "Render/Pipelines/RayTracingPipelines.h"
+#include "Render/Pipelines/RenderShaderProgramLoader.h"
 #include "Render/Pipelines/ToneBloomPipelines.h"
 #include "Render/PostProcess/Exposure.h"
+#include "Render/RayTracing/SceneGIRequirements.h"
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/SceneRendererTypes.h"
 #include "Render/Renderer/ViewData.h"
@@ -387,10 +389,164 @@ namespace
             const RVX::ShaderProgramRequest& request) override
         {
             requests.push_back(request);
+            if (request.logicalAssetId == rejectedAsset &&
+                (rejectedEntryPoint.empty() || request.entryPoint == rejectedEntryPoint))
+            {
+                RVX::ShaderProgramResult result;
+                result.status = RVX::ShaderProgramStatus::NotFound;
+                result.diagnostic = "Shader program not found: " + request.logicalAssetId;
+                return result;
+            }
             return DeterministicShaderProgramProvider::Load(device, request);
         }
 
+        std::string rejectedAsset;
+        std::string rejectedEntryPoint;
         std::vector<RVX::ShaderProgramRequest> requests;
+    };
+
+    class SceneGIProgramProvider final : public RVX::Tests::DeterministicShaderProgramProvider
+    {
+    public:
+        enum class Fault : RVX::uint8
+        {
+            None, MissingProgram, MissingSlot, WrongType, ShortArray, Duplicate, Extra,
+            WrongEntry, MissingReflection, ChangedReflection, MissingGBuffer, WrongLUT,
+            WrongFrameCount, LUTOnlyOnHit, ExtraFrame, InvalidClosestHit,
+            MissingRayGenPrevious, MissingRayGenCurrent, MissingHitPrevious, MissingHitCurrent,
+            WrongPreviousType, WrongCurrentType, CacheOnClosestHit, CacheOnAnyHit, CacheOnMiss,
+            PlanOnlyOnHit, MissingPreviousGuide, MissingNextGuide, WrongGuideRead, WrongGuideWrite, ExtraGuides
+        };
+
+        Fault fault = Fault::None;
+        std::vector<RVX::ShaderProgramRequest> requests;
+
+        RVX::ShaderProgramResult Load(RVX::IRHIDevice& device,
+                                      const RVX::ShaderProgramRequest& request) override
+        {
+            using namespace RVX;
+            const bool screen = request.logicalAssetId == "RayTracing/ScreenDiffuseGI.hlsl";
+            const bool surface = request.logicalAssetId == "RayTracing/SurfaceDiffuseGI.hlsl";
+            const bool radiance = request.logicalAssetId == "RayTracing/RadianceDiffuseGI.hlsl";
+            const bool adaptivePlan = request.logicalAssetId == "RayTracing/SceneGIAdaptivePlan8.hlsl";
+            const bool plan = adaptivePlan || request.logicalAssetId == "RayTracing/SceneGIProbePlan8.hlsl";
+            const bool gather = request.logicalAssetId == "RayTracing/SceneGIProbeGather8.hlsl";
+            if (!screen && !surface && !radiance && !plan && !gather &&
+                request.logicalAssetId != "RayTracing/AdaptiveDiffuseGI.hlsl" &&
+                request.logicalAssetId != "RayTracing/SceneDiffuseGI.hlsl" &&
+                request.logicalAssetId != "RayTracing/GatherDiffuseGI.hlsl")
+                return DeterministicShaderProgramProvider::Load(device, request);
+            requests.push_back(request);
+            ShaderProgramResult result;
+            if (fault == Fault::MissingProgram && (plan || gather || request.stage == RHIShaderStage::AnyHit))
+            {
+                result.status = ShaderProgramStatus::NotFound;
+                result.diagnostic = "missing Scene GI program";
+                return result;
+            }
+            using Type = RHIBindingType;
+            auto& reflection = result.reflection;
+            reflection.valid = true;
+            const auto add = [&](uint32 set, uint32 binding, Type type, uint32 count = 1)
+            {
+                reflection.resources.push_back({"SceneGI", set, binding, type, count});
+            };
+            if (plan || gather)
+            {
+                for (uint32 binding = 0; binding < 5; ++binding)
+                    add(0, binding, Type::SampledTexture);
+                add(0, 5, plan != (fault == Fault::WrongType) ? Type::ShaderResourceBuffer : Type::SampledTexture);
+                add(0, 6, Type::UniformBuffer);
+                add(0, 7, Type::StorageTexture, fault == Fault::WrongFrameCount ? 2u : 1u);
+                if (fault != Fault::MissingSlot)
+                    add(0, 8, Type::StorageBuffer);
+                if (adaptivePlan || fault == Fault::ExtraGuides)
+                {
+                    if (fault != Fault::MissingPreviousGuide)
+                        add(0, 9, fault == Fault::WrongGuideRead ? Type::ShaderResourceBuffer : Type::SampledTexture);
+                    if (fault != Fault::MissingNextGuide)
+                        add(0, 10, fault == Fault::WrongGuideWrite ? Type::StorageBuffer : Type::StorageTexture);
+                }
+                if (fault == Fault::Duplicate)
+                    add(0, 5, Type::SampledTexture);
+                if (fault == Fault::Extra)
+                    add(1, 0, Type::SampledTexture);
+            }
+            else if (request.stage == RHIShaderStage::RayGeneration)
+            {
+                add(0, 0, Type::AccelerationStructure);
+                add(0, 1, Type::StorageTexture);
+                for (uint32 binding : {2u, 3u, 4u, 11u, 12u, 13u})
+                    if (binding != 12u || fault != Fault::PlanOnlyOnHit)
+                        add(0, binding, Type::SampledTexture);
+                add(0, 5, Type::Sampler);
+                for (uint32 binding : {6u, 14u})
+                    add(0, binding, Type::UniformBuffer);
+                for (uint32 binding : {7u, 15u, 16u})
+                    add(0, binding, Type::ShaderResourceBuffer);
+                add(0, 10, Type::StorageBuffer);
+                if (screen)
+                {
+                    add(0, 18, Type::SampledTexture);
+                    if (fault != Fault::MissingGBuffer)
+                        add(0, 19, Type::SampledTexture);
+                    add(0, 20, Type::SampledTexture, fault == Fault::WrongFrameCount ? 2u : 1u);
+                    if (fault != Fault::LUTOnlyOnHit)
+                        add(0, 21, fault == Fault::WrongLUT ? Type::StorageBuffer : Type::ShaderResourceBuffer);
+                }
+                if (fault == Fault::ExtraFrame)
+                    add(0, 18, Type::SampledTexture);
+            }
+            else if (request.stage != RHIShaderStage::Miss)
+            {
+                add(0, 8, Type::ShaderResourceBuffer);
+                add(0, 9, Type::ShaderResourceBuffer);
+                add(0, 10, Type::StorageBuffer);
+                if (fault != Fault::MissingSlot)
+                    add(0, 17, Type::ShaderResourceBuffer);
+                add(1, 0, Type::SampledTexture, fault == Fault::ShortArray ? 639u : 640u);
+                for (uint32 binding : {0u, 640u, 1280u, 1920u})
+                    add(2, binding, fault == Fault::WrongType ? Type::StorageBuffer : Type::ShaderResourceBuffer, 640);
+                if (fault == Fault::Duplicate)
+                    add(0, 9, Type::ShaderResourceBuffer);
+                if (fault == Fault::Extra)
+                    add(3, 0, Type::SampledTexture);
+                if (fault == Fault::LUTOnlyOnHit)
+                    add(0, 21, Type::ShaderResourceBuffer);
+                if (fault == Fault::InvalidClosestHit && request.stage == RHIShaderStage::ClosestHit)
+                    add(0, 21, Type::SampledTexture);
+                if (fault == Fault::PlanOnlyOnHit && request.stage == RHIShaderStage::ClosestHit)
+                    add(0, 12, Type::SampledTexture);
+            }
+            const bool rayGen = request.stage == RHIShaderStage::RayGeneration;
+            const bool wrongStage = (fault == Fault::CacheOnClosestHit && request.stage == RHIShaderStage::ClosestHit) ||
+                                    (fault == Fault::CacheOnAnyHit && request.stage == RHIShaderStage::AnyHit) ||
+                                    (fault == Fault::CacheOnMiss && request.stage == RHIShaderStage::Miss);
+            if ((surface && (rayGen || request.stage == RHIShaderStage::ClosestHit)) ||
+                (radiance && (rayGen || wrongStage)))
+            {
+                if (fault != (rayGen ? Fault::MissingRayGenPrevious : Fault::MissingHitPrevious))
+                    add(0, 18, fault == Fault::WrongPreviousType ? Type::SampledTexture : Type::ShaderResourceBuffer);
+                if (fault != (rayGen ? Fault::MissingRayGenCurrent : Fault::MissingHitCurrent))
+                    add(0, 19, fault == Fault::WrongCurrentType ? Type::ShaderResourceBuffer : Type::StorageBuffer,
+                        fault == Fault::WrongFrameCount ? 2u : 1u);
+            }
+            if (request.backend == RHIBackendType::DX12)
+                std::reverse(reflection.resources.begin(), reflection.resources.end());
+            const auto iface = BuildRHIShaderInterface(request.stage, reflection);
+            result.contentHash = 1;
+            RHIShaderDesc desc;
+            desc.stage = request.stage;
+            desc.bytecode = &result.contentHash;
+            desc.bytecodeSize = sizeof(result.contentHash);
+            desc.entryPoint = fault == Fault::WrongEntry ? "Wrong" : request.entryPoint.c_str();
+            desc.shaderInterface = fault == Fault::MissingReflection ? nullptr : &iface;
+            result.shader = device.CreateShader(desc);
+            result.status = result.shader ? ShaderProgramStatus::Success : ShaderProgramStatus::DeviceCreationFailed;
+            if (fault == Fault::ChangedReflection && (plan || gather || request.stage == RHIShaderStage::RayGeneration))
+                reflection.resources.pop_back();
+            return result;
+        }
     };
 
     class GPUSceneDepthPermutationRejectingPipelineCache final : public RVX::PipelineCache
@@ -410,10 +566,62 @@ namespace
         {
         }
 
+        explicit FakePipeline(const RVX::RHIRayTracingPipelineDesc& desc)
+        {
+            for (const auto& group : desc.shaderGroups)
+            {
+                m_rayGroups.push_back(group.generalShader ? group.generalShader->GetStage() : RVX::RHIShaderStage::None);
+            }
+        }
+
         bool IsCompute() const override { return m_compute; }
+        bool IsRayTracing() const override { return !m_rayGroups.empty(); }
+        RVX::uint32 GetRayTracingShaderGroupCount() const override
+        {
+            return static_cast<RVX::uint32>(m_rayGroups.size());
+        }
+        RVX::RHIShaderStage GetRayTracingShaderGroupStage(RVX::uint32 groupIndex) const override
+        {
+            return groupIndex < m_rayGroups.size() ? m_rayGroups[groupIndex] : RVX::RHIShaderStage::None;
+        }
+        bool IsRayTracingHitGroup(RVX::uint32 groupIndex) const override
+        {
+            return groupIndex < m_rayGroups.size() && m_rayGroups[groupIndex] == RVX::RHIShaderStage::None;
+        }
 
     private:
         bool m_compute = false;
+        std::vector<RVX::RHIShaderStage> m_rayGroups;
+    };
+
+    class FakeShaderTable final : public RVX::RHIShaderTable
+    {
+    public:
+        explicit FakeShaderTable(const RVX::RHIShaderTableDesc& desc)
+            : m_desc(desc)
+        {
+        }
+
+        RVX::uint32 GetRayGenerationRecordCount() const override
+        {
+            return static_cast<RVX::uint32>(m_desc.rayGenerationRecords.size());
+        }
+        RVX::uint32 GetMissRecordCount() const override
+        {
+            return static_cast<RVX::uint32>(m_desc.missRecords.size());
+        }
+        RVX::uint32 GetHitGroupRecordCount() const override
+        {
+            return static_cast<RVX::uint32>(m_desc.hitGroupRecords.size());
+        }
+        RVX::uint32 GetCallableRecordCount() const override
+        {
+            return static_cast<RVX::uint32>(m_desc.callableRecords.size());
+        }
+        RVX::RHIPipeline* GetRayTracingPipeline() const override { return m_desc.GetRayTracingPipeline(); }
+
+    private:
+        RVX::RHIShaderTableDesc m_desc;
     };
 
     class FakeDescriptorSet final : public RVX::RHIDescriptorSet
@@ -538,6 +746,8 @@ namespace
         RVX::RHIDescriptorSetLayoutRef CreateDescriptorSetLayout(const RVX::RHIDescriptorSetLayoutDesc& desc) override
         {
             capturedSetLayouts.push_back(desc);
+            if (!failSceneLayout.empty() && desc.debugName && failSceneLayout == desc.debugName)
+                return {};
             if (failDeferredLightingSetLayoutCreation && desc.debugName &&
                 std::string_view(desc.debugName) == "DeferredLightingSetLayout")
             {
@@ -583,6 +793,42 @@ namespace
             }
             return RVX::MakeRef<FakePipeline>(true);
         }
+
+        RVX::RHIPipelineRef CreateRayTracingPipeline(const RVX::RHIRayTracingPipelineDesc& desc) override
+        {
+            ++rayTracingPipelineCreateCount;
+            if (desc.debugName && (std::string_view(desc.debugName) == "SceneDiffuseGIPipeline" ||
+                                   std::string_view(desc.debugName) == "SurfaceDiffuseGIPipeline" ||
+                                   std::string_view(desc.debugName) == "RadianceDiffuseGIPipeline" ||
+                                   std::string_view(desc.debugName) == "AdaptiveDiffuseGIPipeline" ||
+                                   std::string_view(desc.debugName) == "GatherDiffuseGIPipeline" ||
+                                   std::string_view(desc.debugName) == "ScreenDiffuseGIPipeline"))
+            {
+                scenePayloadSize = desc.maxPayloadSize;
+                sceneAttributeSize = desc.maxAttributeSize;
+                sceneRecursionDepth = desc.maxRecursionDepth;
+                if (failScenePipeline)
+                    return {};
+            }
+            if (!m_capabilities.supportsRaytracingPipeline || !RVX::ValidateRHIRayTracingPipelineDesc(desc))
+                return {};
+            return RVX::MakeRef<FakePipeline>(desc);
+        }
+
+        RVX::RHIShaderTableRef CreateShaderTable(const RVX::RHIShaderTableDesc& desc) override
+        {
+            ++shaderTableCreateCount;
+            if (failShaderTableCreation || !RVX::ValidateRHIShaderTableDesc(desc))
+                return {};
+            if (wrongShaderTableOwner)
+            {
+                auto copy = desc;
+                copy.rayTracingPipelineOwner = RVX::MakeRef<FakePipeline>();
+                return RVX::MakeRef<FakeShaderTable>(copy);
+            }
+            return RVX::MakeRef<FakeShaderTable>(desc);
+        }
+
         RVX::RHIDescriptorSetRef CreateDescriptorSet(const RVX::RHIDescriptorSetDesc& desc) override
         {
             capturedDescriptorSetDescs.push_back(desc);
@@ -627,6 +873,58 @@ namespace
         void EndResourceGroup() override {}
         const RVX::RHICapabilities& GetCapabilities() const override { return m_capabilities; }
         RVX::RHIBackendType GetBackendType() const override { return m_backend; }
+
+        void EnableRayTracing()
+        {
+            m_capabilities.supportsRaytracing = true;
+            m_capabilities.supportsRaytracingPipeline = true;
+        }
+
+        RVX::RHICapabilities& EnableSceneGI()
+        {
+            EnableRayTracing();
+            auto& caps = m_capabilities;
+            caps.backendType = m_backend;
+            caps.supportsDescriptorSets = true;
+            caps.maxDescriptorSets = 3;
+            caps.dx12.resourceBindingTier = 2;
+            caps.dx12.maxResourceDescriptors = 3215;
+            caps.dx12.maxSamplers = 1;
+            caps.dx12.maxUnorderedAccessViews = 2;
+            caps.dx12.maxUniformBuffers = 2;
+            caps.vulkan.supportsDescriptorIndexing = true;
+            caps.vulkan.sampledImageNonUniformIndexing = true;
+            caps.vulkan.storageBufferNonUniformIndexing = true;
+            caps.vulkan.maxSampledImages = 646;
+            caps.vulkan.maxStorageBuffers = 2567;
+            caps.vulkan.maxStorageImages = 1;
+            caps.vulkan.maxUniformBuffers = 2;
+            caps.vulkan.maxSamplers = 1;
+            caps.vulkan.maxAccelerationStructures = 1;
+            caps.vulkan.maxStageResources = 3218;
+            return caps;
+        }
+
+        RVX::RHICapabilities& EnableScreenSceneGI()
+        {
+            auto& caps = EnableSceneGI();
+            caps.dx12.maxResourceDescriptors = 3219;
+            caps.vulkan.maxSampledImages = 649;
+            caps.vulkan.maxStorageBuffers = 2568;
+            caps.vulkan.maxStageResources = 3222;
+            return caps;
+        }
+
+        RVX::RHICapabilities& EnableSurfaceSceneGI()
+        {
+            auto& caps = EnableSceneGI();
+            caps.supportsComputePipeline = true;
+            caps.dx12.maxResourceDescriptors = 3217;
+            caps.dx12.maxUnorderedAccessViews = 3;
+            caps.vulkan.maxStorageBuffers = 2569;
+            caps.vulkan.maxStageResources = 3220;
+            return caps;
+        }
 
         void EnableNativeTimelineCompletion()
         {
@@ -674,11 +972,20 @@ namespace
         bool failPipelineLayoutCreation = false;
         bool failPipelineCreation = false;
         bool failComputePipelineCreation = false;
+        bool failShaderTableCreation = false;
+        bool wrongShaderTableOwner = false;
+        bool failScenePipeline = false;
+        std::string failSceneLayout;
+        RVX::uint32 scenePayloadSize = 0;
+        RVX::uint32 sceneAttributeSize = 0;
+        RVX::uint32 sceneRecursionDepth = 0;
         bool failDescriptorSetCreation = false;
         bool failDeferredLightingSetLayoutCreation = false;
         bool rejectGPUSceneRasterObjectSetLayout = false;
         std::string failGraphicsPipelineDebugName;
         RVX::uint32 shaderCreateCount = 0;
+        RVX::uint32 rayTracingPipelineCreateCount = 0;
+        RVX::uint32 shaderTableCreateCount = 0;
         RVX::uint32 capturedPipelineLayoutSetCount = 0;
         bool trackNextTextureViewDestruction = false;
         int trackedTextureViewDestructionCount = 0;
@@ -2066,6 +2373,1580 @@ TEST_F(PipelineCacheValidationFixture, PipelineStateStoreReplacementPreservesCap
     EXPECT_EQ(store.Find(303), nullptr);
     ASSERT_TRUE(recorded);
     EXPECT_FALSE(recorded->IsCompute());
+}
+
+TEST_F(PipelineCacheValidationFixture, AdaptiveDiffuseGIRequiresAnIndependentPlannerUAVBudget)
+{
+    using namespace RVX;
+    for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        auto& caps = device.EnableSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+        pipelines->SetReady();
+        const auto reject = [&]
+        {
+            EXPECT_FALSE(SupportsAdaptiveSceneGI(caps));
+            EXPECT_FALSE(pipelines->GetAdaptiveDiffuseGIPipeline());
+            EXPECT_FALSE(pipelines->GetSceneGIAdaptivePlan8Pipeline());
+            EXPECT_TRUE(provider.requests.empty());
+            EXPECT_TRUE(device.capturedSetLayouts.empty());
+        };
+        caps.supportsComputePipeline = true;
+        ASSERT_TRUE(SupportsSceneGIProbe8(caps));
+        reject();
+        if (backend == RHIBackendType::DX12)
+            caps.dx12.maxUnorderedAccessViews = 3;
+        else
+            caps.vulkan.maxStorageImages = 2;
+        caps.supportsComputePipeline = false;
+        reject();
+        caps.supportsComputePipeline = true;
+        caps.supportsRaytracingPipeline = false;
+        reject();
+        caps.supportsRaytracingPipeline = true;
+        caps.maxDescriptorSets = 2;
+        reject();
+        caps.maxDescriptorSets = 3;
+        ASSERT_TRUE(SupportsAdaptiveSceneGI(caps));
+        EXPECT_FALSE(SupportsSurfaceSceneGI(caps));
+        EXPECT_FALSE(SupportsRadianceSceneGI(caps));
+        ASSERT_TRUE(pipelines->GetSceneGIAdaptivePlan8Pipeline());
+        EXPECT_FALSE(pipelines->GetAdaptiveDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetSceneGIProbePlan8SetLayout());
+        ASSERT_TRUE(pipelines->GetAdaptiveDiffuseGIPipeline());
+        EXPECT_FALSE(pipelines->GetGatherDiffuseGIShaderTable());
+        EXPECT_EQ(provider.requests.size(), 5u);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, AdaptiveDiffuseGIKeepsDistinctPlanTraceAndSubmissionDependencies)
+{
+    using namespace RVX;
+    using Kind = RayTracingPipelineKind;
+    using Type = RHIBindingType;
+    for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        auto& caps = device.EnableSceneGI();
+        caps.supportsComputePipeline = true;
+        caps.dx12.maxUnorderedAccessViews = 3;
+        caps.vulkan.maxStorageImages = 2;
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        const auto configure = [&]
+        {
+            pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+            pipelines->SetReady();
+        };
+        configure();
+        RHIPipelineRef trace(pipelines->GetAdaptiveDiffuseGIPipeline());
+        ASSERT_TRUE(trace);
+        EXPECT_EQ(device.scenePayloadSize, 128u);
+        EXPECT_EQ(device.sceneAttributeSize, 8u);
+        EXPECT_EQ(device.sceneRecursionDepth, 1u);
+        ASSERT_TRUE(pipelines->GetAdaptiveDiffuseGIShaderTable());
+        EXPECT_EQ(pipelines->GetAdaptiveDiffuseGIShaderTable()->GetRayTracingPipeline(), trace.Get());
+        EXPECT_FALSE(pipelines->GetSceneGIAdaptivePlan8SetLayout());
+        RHIPipelineRef plan(pipelines->GetSceneGIAdaptivePlan8Pipeline());
+        ASSERT_TRUE(plan);
+        EXPECT_TRUE(plan->IsCompute());
+        ASSERT_EQ(provider.requests.size(), 5u);
+        EXPECT_EQ(provider.requests[4].logicalAssetId, "RayTracing/SceneGIAdaptivePlan8.hlsl");
+        EXPECT_EQ(provider.requests[4].entryPoint, "CSMain");
+        EXPECT_EQ(provider.requests[4].stage, RHIShaderStage::Compute);
+        EXPECT_EQ(provider.requests[4].backend, backend);
+        const auto traceDeps = pipelines->GetDependencies(Kind::AdaptiveDiffuseGI);
+        const auto planDeps = pipelines->GetDependencies(Kind::SceneGIAdaptivePlan8);
+        ASSERT_TRUE(traceDeps.layout);
+        ASSERT_EQ(traceDeps.layout->GetDescriptorSetLayouts().size(), 3u);
+        ASSERT_TRUE(planDeps.layout);
+        ASSERT_EQ(planDeps.layout->GetDescriptorSetLayouts().size(), 1u);
+        ASSERT_EQ(device.capturedComputePipelines.size(), 1u);
+        ASSERT_TRUE(planDeps.shaders[0]);
+        EXPECT_EQ(planDeps.shaders[0].Get(), device.capturedComputePipelines[0].computeShader);
+        EXPECT_EQ(planDeps.layout.Get(), device.capturedComputePipelines[0].pipelineLayout);
+        auto* set = pipelines->GetSceneGIAdaptivePlan8SetLayout();
+        ASSERT_TRUE(set);
+        EXPECT_EQ(set, planDeps.setLayouts[0].Get());
+        EXPECT_EQ(set, planDeps.layout->GetDescriptorSetLayouts()[0]);
+        const std::array expected{
+            Type::SampledTexture, Type::SampledTexture, Type::SampledTexture, Type::SampledTexture,
+            Type::SampledTexture, Type::ShaderResourceBuffer, Type::UniformBuffer, Type::StorageTexture,
+            Type::StorageBuffer, Type::SampledTexture, Type::StorageTexture};
+        const auto& bindings = set->GetEntries();
+        ASSERT_EQ(bindings.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            EXPECT_EQ(bindings[i].binding, i);
+            EXPECT_EQ(bindings[i].type, expected[i]);
+            EXPECT_EQ(bindings[i].count, 1u);
+            EXPECT_EQ(bindings[i].visibility, RHIShaderStage::Compute);
+        }
+
+        auto* gather = pipelines->GetGatherDiffuseGIPipeline();
+        auto* basePlan = pipelines->GetSceneGIProbePlan8Pipeline();
+        ASSERT_TRUE(gather);
+        ASSERT_TRUE(basePlan);
+        EXPECT_NE(trace.Get(), gather);
+        EXPECT_NE(plan.Get(), basePlan);
+        EXPECT_NE(pipelines->GetAdaptiveDiffuseGIShaderTable(), pipelines->GetGatherDiffuseGIShaderTable());
+        ASSERT_TRUE(pipelines->GetSceneGIProbePlan8SetLayout());
+        EXPECT_NE(pipelines->GetSceneGIProbePlan8SetLayout(), set);
+        EXPECT_EQ(pipelines->GetSceneGIProbePlan8SetLayout()->GetEntries().size(), 9u);
+        const auto original = pipelines->GetDependencies(Kind::GatherDiffuseGI);
+        EXPECT_NE(original.layout.Get(), traceDeps.layout.Get());
+        for (size_t i = 0; i < traceDeps.shaders.size(); ++i)
+        {
+            ASSERT_TRUE(traceDeps.shaders[i]);
+            ASSERT_TRUE(original.shaders[i]);
+            EXPECT_NE(traceDeps.shaders[i].Get(), original.shaders[i].Get());
+            EXPECT_EQ(provider.requests[i].logicalAssetId, "RayTracing/AdaptiveDiffuseGI.hlsl");
+            EXPECT_EQ(provider.requests[i].backend, backend);
+            EXPECT_EQ(traceDeps.shaders[i]->GetEntryPoint(), original.shaders[i]->GetEntryPoint());
+            EXPECT_EQ(traceDeps.shaders[i]->GetStage(), original.shaders[i]->GetStage());
+        }
+        EXPECT_FALSE(pipelines->GetAdaptiveDiffuseGISetLayout(3));
+        for (uint32 i = 0; i < 3; ++i)
+        {
+            auto* layout = pipelines->GetAdaptiveDiffuseGISetLayout(i);
+            ASSERT_TRUE(layout);
+            ASSERT_TRUE(original.setLayouts[i]);
+            EXPECT_NE(layout, original.setLayouts[i].Get());
+            EXPECT_EQ(layout, traceDeps.setLayouts[i].Get());
+            EXPECT_EQ(layout, traceDeps.layout->GetDescriptorSetLayouts()[i]);
+            const auto& actual = layout->GetEntries();
+            const auto& base = original.setLayouts[i]->GetEntries();
+            ASSERT_EQ(actual.size(), i == 0 ? 18u : i == 1 ? 1u : 4u);
+            ASSERT_EQ(actual.size(), base.size());
+            for (size_t j = 0; j < actual.size(); ++j)
+            {
+                EXPECT_EQ(actual[j].binding, base[j].binding);
+                EXPECT_EQ(actual[j].type, base[j].type);
+                EXPECT_EQ(actual[j].count, base[j].count);
+                EXPECT_EQ(actual[j].visibility, RHIShaderStage::AllRayTracing);
+            }
+        }
+        EXPECT_EQ(pipelines->GetAdaptiveDiffuseGIPipeline(), trace.Get());
+        EXPECT_EQ(pipelines->GetSceneGIAdaptivePlan8Pipeline(), plan.Get());
+        EXPECT_EQ(device.rayTracingPipelineCreateCount, 2u);
+        EXPECT_EQ(device.shaderTableCreateCount, 2u);
+        EXPECT_EQ(device.capturedComputePipelines.size(), 2u);
+        EXPECT_EQ(provider.requests.size(), 10u);
+        pipelines->Reset();
+        EXPECT_FALSE(pipelines->GetAdaptiveDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetSceneGIAdaptivePlan8SetLayout());
+        EXPECT_FALSE(pipelines->GetDependencies(Kind::AdaptiveDiffuseGI).layout);
+        EXPECT_FALSE(pipelines->GetDependencies(Kind::SceneGIAdaptivePlan8).layout);
+        for (uint32 i = 0; i < 3; ++i)
+            EXPECT_FALSE(pipelines->GetAdaptiveDiffuseGISetLayout(i));
+        configure();
+        ASSERT_TRUE(pipelines->GetAdaptiveDiffuseGIPipeline());
+        ASSERT_TRUE(pipelines->GetSceneGIAdaptivePlan8Pipeline());
+        EXPECT_NE(trace.Get(), pipelines->GetAdaptiveDiffuseGIPipeline());
+        EXPECT_NE(plan.Get(), pipelines->GetSceneGIAdaptivePlan8Pipeline());
+        EXPECT_NE(traceDeps.setLayouts[0].Get(), pipelines->GetAdaptiveDiffuseGISetLayout(0));
+        EXPECT_NE(planDeps.setLayouts[0].Get(), pipelines->GetSceneGIAdaptivePlan8SetLayout());
+        EXPECT_EQ(provider.requests.size(), 15u);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, AdaptiveDiffuseGIRejectsMixedLayoutsAndRetriesWithoutPartialState)
+{
+    using namespace RVX;
+    using Kind = RayTracingPipelineKind;
+    using Fault = SceneGIProgramProvider::Fault;
+    for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        auto& caps = device.EnableSceneGI();
+        caps.supportsComputePipeline = true;
+        caps.dx12.maxUnorderedAccessViews = 3;
+        caps.vulkan.maxStorageImages = 2;
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        std::string error;
+        auto pipelines = CreateRayTracingPipelines();
+        pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT,
+                             [&](std::string message) { error = std::move(message); }, {});
+        pipelines->SetReady();
+        auto* gather = pipelines->GetGatherDiffuseGIPipeline();
+        ASSERT_TRUE(gather);
+        provider.fault = Fault::ExtraGuides;
+        EXPECT_FALSE(pipelines->GetSceneGIProbePlan8Pipeline());
+        EXPECT_FALSE(pipelines->GetSceneGIProbePlan8SetLayout());
+        provider.fault = Fault::None;
+        auto* oldPlan = pipelines->GetSceneGIProbePlan8Pipeline();
+        ASSERT_TRUE(oldPlan);
+        const auto reject = [&](Kind kind, Fault fault, std::string_view reason)
+        {
+            provider.fault = fault;
+            error.clear();
+            if (kind == Kind::AdaptiveDiffuseGI)
+            {
+                EXPECT_FALSE(pipelines->GetAdaptiveDiffuseGIPipeline());
+                EXPECT_FALSE(pipelines->GetAdaptiveDiffuseGIShaderTable());
+                for (uint32 i = 0; i < 3; ++i)
+                    EXPECT_FALSE(pipelines->GetAdaptiveDiffuseGISetLayout(i));
+            }
+            else
+            {
+                EXPECT_FALSE(pipelines->GetSceneGIAdaptivePlan8Pipeline());
+                EXPECT_FALSE(pipelines->GetSceneGIAdaptivePlan8SetLayout());
+            }
+            EXPECT_NE(error.find(reason), std::string::npos) << error;
+            const auto deps = pipelines->GetDependencies(kind);
+            EXPECT_FALSE(deps.layout);
+            for (const auto& shader : deps.shaders)
+                EXPECT_FALSE(shader);
+            for (const auto& set : deps.setLayouts)
+                EXPECT_FALSE(set);
+            EXPECT_EQ(pipelines->GetGatherDiffuseGIPipeline(), gather);
+            EXPECT_EQ(pipelines->GetSceneGIProbePlan8Pipeline(), oldPlan);
+        };
+        const auto layoutCount = device.capturedSetLayouts.size();
+        constexpr auto trace = Kind::AdaptiveDiffuseGI;
+        constexpr auto plan = Kind::SceneGIAdaptivePlan8;
+        reject(trace, Fault::PlanOnlyOnHit, "DiffuseGIRayGen missing set 0 binding 12");
+        reject(trace, Fault::ExtraFrame, "unexpected set 0 binding 18");
+        reject(trace, Fault::MissingProgram, "DiffuseGIAnyHit");
+        reject(trace, Fault::ShortArray, "set 1 binding 0 count mismatch");
+        reject(trace, Fault::ChangedReflection, "provider reflection");
+        reject(plan, Fault::MissingProgram, "CSMain");
+        reject(plan, Fault::MissingPreviousGuide, "missing set 0 binding 9");
+        reject(plan, Fault::MissingNextGuide, "missing set 0 binding 10");
+        reject(plan, Fault::WrongGuideRead, "set 0 binding 9 type mismatch");
+        reject(plan, Fault::WrongGuideWrite, "set 0 binding 10 type mismatch");
+        reject(plan, Fault::WrongType, "set 0 binding 5 type mismatch");
+        reject(plan, Fault::Extra, "unexpected set 1 binding 0");
+        reject(plan, Fault::ChangedReflection, "provider reflection");
+        EXPECT_EQ(device.capturedSetLayouts.size(), layoutCount);
+        device.failSceneLayout = "AdaptiveGIFrameLayout";
+        reject(trace, Fault::None, "failed to create set 0");
+        device.failSceneLayout = "SceneGIAdaptivePlan8SetLayout";
+        reject(plan, Fault::None, "compute layout");
+        device.failSceneLayout.clear();
+        device.failPipelineLayoutCreation = true;
+        reject(trace, Fault::None, "pipeline layout");
+        reject(plan, Fault::None, "compute layout");
+        device.failPipelineLayoutCreation = false;
+        device.wrongShaderTableOwner = true;
+        reject(trace, Fault::None, "pipeline or matching shader table");
+        device.wrongShaderTableOwner = false;
+        ASSERT_TRUE(pipelines->GetAdaptiveDiffuseGIPipeline());
+        device.failComputePipelineCreation = true;
+        reject(plan, Fault::None, "compute layout");
+        device.failComputePipelineCreation = false;
+        ASSERT_TRUE(pipelines->GetSceneGIAdaptivePlan8Pipeline());
+        EXPECT_EQ(pipelines->GetGatherDiffuseGIPipeline(), gather);
+        EXPECT_EQ(pipelines->GetSceneGIProbePlan8Pipeline(), oldPlan);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, SurfaceDiffuseGIRequiresOnlyTheTwoExtraBuffersAndGatherCompute)
+{
+    using namespace RVX;
+    for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        auto& caps = device.EnableSurfaceSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+        pipelines->SetReady();
+        const auto reject = [&]
+        {
+            EXPECT_FALSE(SupportsSurfaceSceneGI(caps));
+            EXPECT_FALSE(pipelines->GetSurfaceDiffuseGIPipeline());
+            EXPECT_FALSE(SupportsRadianceSceneGI(caps));
+            EXPECT_FALSE(pipelines->GetRadianceDiffuseGIPipeline());
+            EXPECT_TRUE(provider.requests.empty());
+            EXPECT_TRUE(device.capturedSetLayouts.empty());
+        };
+        caps.supportsComputePipeline = false;
+        reject();
+        caps.supportsComputePipeline = true;
+        caps.supportsRaytracingPipeline = false;
+        reject();
+        caps.supportsRaytracingPipeline = true;
+        const auto checkLimit = [&](uint32& limit)
+        {
+            --limit;
+            EXPECT_TRUE(SupportsSceneGIProbe8(caps));
+            reject();
+            ++limit;
+        };
+        if (backend == RHIBackendType::DX12)
+        {
+            checkLimit(caps.dx12.maxResourceDescriptors);
+            checkLimit(caps.dx12.maxUnorderedAccessViews);
+        }
+        else
+        {
+            checkLimit(caps.vulkan.maxStorageBuffers);
+            checkLimit(caps.vulkan.maxStageResources);
+        }
+        EXPECT_FALSE(SupportsScreenSceneGI(caps));
+        ASSERT_TRUE(SupportsSurfaceSceneGI(caps));
+        ASSERT_TRUE(SupportsRadianceSceneGI(caps));
+        ASSERT_TRUE(pipelines->GetSurfaceDiffuseGIPipeline());
+        EXPECT_EQ(provider.requests.size(), 4u);
+        EXPECT_FALSE(pipelines->GetRadianceDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetScreenDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetGatherDiffuseGIShaderTable());
+        EXPECT_TRUE(device.capturedComputePipelines.empty());
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, RadianceDiffuseGIUsesIndependentCacheProgramsAndOnlyRayGenTables)
+{
+    using namespace RVX;
+    using Kind = RayTracingPipelineKind;
+    for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        device.EnableSurfaceSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        const auto configure = [&]
+        {
+            pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+            pipelines->SetReady();
+        };
+        configure();
+        RHIPipelineRef radiance(pipelines->GetRadianceDiffuseGIPipeline());
+        ASSERT_TRUE(radiance);
+        EXPECT_EQ(device.scenePayloadSize, 128u);
+        EXPECT_EQ(device.sceneAttributeSize, 8u);
+        EXPECT_EQ(device.sceneRecursionDepth, 1u);
+        ASSERT_TRUE(pipelines->GetRadianceDiffuseGIShaderTable());
+        EXPECT_EQ(pipelines->GetRadianceDiffuseGIShaderTable()->GetRayTracingPipeline(), radiance.Get());
+        EXPECT_FALSE(pipelines->GetSurfaceDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetGatherDiffuseGIShaderTable());
+        EXPECT_TRUE(device.capturedComputePipelines.empty());
+        const auto deps = pipelines->GetDependencies(Kind::RadianceDiffuseGI);
+        ASSERT_TRUE(deps.layout);
+        ASSERT_EQ(deps.layout->GetDescriptorSetLayouts().size(), 3u);
+        ASSERT_EQ(provider.requests.size(), 4u);
+        auto* surface = pipelines->GetSurfaceDiffuseGIPipeline();
+        ASSERT_TRUE(surface);
+        EXPECT_NE(surface, radiance.Get());
+        EXPECT_EQ(pipelines->GetRadianceDiffuseGIPipeline(), radiance.Get());
+        EXPECT_EQ(pipelines->GetSurfaceDiffuseGIPipeline(), surface);
+        EXPECT_NE(pipelines->GetRadianceDiffuseGIShaderTable(), pipelines->GetSurfaceDiffuseGIShaderTable());
+        EXPECT_EQ(provider.requests.size(), 8u);
+        EXPECT_EQ(device.rayTracingPipelineCreateCount, 2u);
+        EXPECT_EQ(device.shaderTableCreateCount, 2u);
+        const auto other = pipelines->GetDependencies(Kind::SurfaceDiffuseGI);
+        EXPECT_NE(deps.layout.Get(), other.layout.Get());
+        for (size_t i = 0; i < deps.shaders.size(); ++i)
+        {
+            ASSERT_TRUE(deps.shaders[i]);
+            ASSERT_TRUE(other.shaders[i]);
+            EXPECT_EQ(provider.requests[i].logicalAssetId, "RayTracing/RadianceDiffuseGI.hlsl");
+            EXPECT_EQ(provider.requests[i].backend, backend);
+            EXPECT_NE(deps.shaders[i].Get(), other.shaders[i].Get());
+            EXPECT_EQ(deps.shaders[i]->GetEntryPoint(), other.shaders[i]->GetEntryPoint());
+            EXPECT_EQ(deps.shaders[i]->GetStage(), other.shaders[i]->GetStage());
+            const auto& bindings = deps.shaders[i]->GetInterface().bindings;
+            EXPECT_EQ(std::count_if(bindings.begin(), bindings.end(), [](const auto& row)
+                { return row.set == 0u && (row.binding == 18u || row.binding == 19u); }),
+                deps.shaders[i]->GetStage() == RHIShaderStage::RayGeneration ? 2 : 0);
+        }
+        EXPECT_FALSE(pipelines->GetRadianceDiffuseGISetLayout(3));
+        for (uint32 set = 0; set < 3; ++set)
+        {
+            auto* layout = pipelines->GetRadianceDiffuseGISetLayout(set);
+            ASSERT_TRUE(layout);
+            ASSERT_TRUE(other.setLayouts[set]);
+            EXPECT_NE(layout, other.setLayouts[set].Get());
+            EXPECT_EQ(layout, deps.setLayouts[set].Get());
+            EXPECT_EQ(layout, deps.layout->GetDescriptorSetLayouts()[set]);
+            const auto& actual = layout->GetEntries();
+            const auto& expected = other.setLayouts[set]->GetEntries();
+            ASSERT_EQ(actual.size(), set == 0 ? 20u : set == 1 ? 1u : 4u);
+            ASSERT_EQ(actual.size(), expected.size());
+            for (size_t i = 0; i < actual.size(); ++i)
+            {
+                EXPECT_EQ(actual[i].binding, expected[i].binding);
+                EXPECT_EQ(actual[i].type, expected[i].type);
+                EXPECT_EQ(actual[i].count, expected[i].count);
+                EXPECT_EQ(actual[i].visibility, expected[i].visibility);
+            }
+        }
+        pipelines->Reset();
+        EXPECT_FALSE(pipelines->GetRadianceDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetDependencies(Kind::RadianceDiffuseGI).layout);
+        for (uint32 set = 0; set < 3; ++set)
+            EXPECT_FALSE(pipelines->GetRadianceDiffuseGISetLayout(set));
+        configure();
+        auto* replacement = pipelines->GetRadianceDiffuseGIPipeline();
+        ASSERT_TRUE(replacement);
+        EXPECT_NE(replacement, radiance.Get());
+        EXPECT_NE(pipelines->GetRadianceDiffuseGISetLayout(0), deps.setLayouts[0].Get());
+        EXPECT_EQ(provider.requests.size(), 12u);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, SurfaceDiffuseGIExtendsGatherWithAnIndependentTraceAndReusesCompute)
+{
+    using namespace RVX;
+    using Kind = RayTracingPipelineKind;
+    for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        device.EnableSurfaceSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        const auto configure = [&]
+        {
+            pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+            pipelines->SetReady();
+        };
+        configure();
+        auto* plan = pipelines->GetSceneGIProbePlan8Pipeline();
+        auto* resolve = pipelines->GetSceneGIProbeGather8Pipeline();
+        ASSERT_TRUE(plan);
+        ASSERT_TRUE(resolve);
+        RHIPipelineRef surface(pipelines->GetSurfaceDiffuseGIPipeline());
+        ASSERT_TRUE(surface);
+        EXPECT_EQ(device.scenePayloadSize, 128u);
+        EXPECT_EQ(device.sceneAttributeSize, 8u);
+        EXPECT_EQ(device.sceneRecursionDepth, 1u);
+        ASSERT_TRUE(pipelines->GetSurfaceDiffuseGIShaderTable());
+        EXPECT_EQ(pipelines->GetSurfaceDiffuseGIShaderTable()->GetRayTracingPipeline(), surface.Get());
+        auto* gather = pipelines->GetGatherDiffuseGIPipeline();
+        ASSERT_TRUE(gather);
+        EXPECT_NE(surface.Get(), gather);
+        EXPECT_NE(pipelines->GetSurfaceDiffuseGIShaderTable(), pipelines->GetGatherDiffuseGIShaderTable());
+        EXPECT_EQ(pipelines->GetSurfaceDiffuseGIPipeline(), surface.Get());
+        EXPECT_EQ(pipelines->GetSceneGIProbePlan8Pipeline(), plan);
+        EXPECT_EQ(pipelines->GetSceneGIProbeGather8Pipeline(), resolve);
+        EXPECT_EQ(device.rayTracingPipelineCreateCount, 2u);
+        EXPECT_EQ(device.shaderTableCreateCount, 2u);
+        EXPECT_EQ(device.capturedComputePipelines.size(), 2u);
+        ASSERT_EQ(provider.requests.size(), 10u);
+        const auto deps = pipelines->GetDependencies(Kind::SurfaceDiffuseGI);
+        const auto original = pipelines->GetDependencies(Kind::GatherDiffuseGI);
+        ASSERT_TRUE(deps.layout);
+        EXPECT_NE(deps.layout.Get(), original.layout.Get());
+        ASSERT_EQ(deps.layout->GetDescriptorSetLayouts().size(), 3u);
+        for (size_t i = 0; i < deps.shaders.size(); ++i)
+        {
+            ASSERT_TRUE(deps.shaders[i]);
+            ASSERT_TRUE(original.shaders[i]);
+            EXPECT_NE(deps.shaders[i].Get(), original.shaders[i].Get());
+            EXPECT_EQ(provider.requests[2 + i].logicalAssetId, "RayTracing/SurfaceDiffuseGI.hlsl");
+            EXPECT_EQ(provider.requests[2 + i].backend, backend);
+            EXPECT_EQ(deps.shaders[i]->GetStage(), original.shaders[i]->GetStage());
+            EXPECT_EQ(deps.shaders[i]->GetEntryPoint(), original.shaders[i]->GetEntryPoint());
+        }
+        EXPECT_FALSE(pipelines->GetSurfaceDiffuseGISetLayout(3));
+        for (uint32 set = 0; set < 3; ++set)
+        {
+            auto* layout = pipelines->GetSurfaceDiffuseGISetLayout(set);
+            ASSERT_TRUE(layout);
+            ASSERT_TRUE(original.setLayouts[set]);
+            EXPECT_NE(layout, original.setLayouts[set].Get());
+            EXPECT_EQ(layout, deps.setLayouts[set].Get());
+            EXPECT_EQ(layout, deps.layout->GetDescriptorSetLayouts()[set]);
+            const auto& base = original.setLayouts[set]->GetEntries();
+            const auto& actual = layout->GetEntries();
+            ASSERT_EQ(actual.size(), set == 0 ? 20u : set == 1 ? 1u : 4u);
+            ASSERT_EQ(actual.size(), base.size() + (set == 0 ? 2u : 0u));
+            for (size_t i = 0; i < actual.size(); ++i)
+            {
+                EXPECT_EQ(actual[i].visibility, RHIShaderStage::AllRayTracing);
+                if (i < base.size())
+                {
+                    EXPECT_EQ(actual[i].binding, base[i].binding);
+                    EXPECT_EQ(actual[i].type, base[i].type);
+                    EXPECT_EQ(actual[i].count, base[i].count);
+                }
+                else
+                {
+                    EXPECT_EQ(actual[i].binding, i);
+                    EXPECT_EQ(actual[i].type, i == 18 ? RHIBindingType::ShaderResourceBuffer :
+                                                        RHIBindingType::StorageBuffer);
+                    EXPECT_EQ(actual[i].count, 1u);
+                }
+            }
+        }
+        pipelines->Reset();
+        EXPECT_FALSE(pipelines->GetSurfaceDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetDependencies(Kind::SurfaceDiffuseGI).layout);
+        for (uint32 set = 0; set < 3; ++set)
+            EXPECT_FALSE(pipelines->GetSurfaceDiffuseGISetLayout(set));
+        configure();
+        auto* replacement = pipelines->GetSurfaceDiffuseGIPipeline();
+        ASSERT_TRUE(replacement);
+        EXPECT_NE(surface.Get(), replacement);
+        EXPECT_NE(pipelines->GetSurfaceDiffuseGISetLayout(0), deps.setLayouts[0].Get());
+        EXPECT_EQ(provider.requests.size(), 14u);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, RadianceDiffuseGIRejectsMixedStagesWithoutPublishingPartialState)
+{
+    using namespace RVX;
+    using Fault = SceneGIProgramProvider::Fault;
+    for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        device.EnableSurfaceSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        std::string error;
+        auto pipelines = CreateRayTracingPipelines();
+        pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT,
+                             [&](std::string message) { error = std::move(message); }, {});
+        pipelines->SetReady();
+        auto* surface = pipelines->GetSurfaceDiffuseGIPipeline();
+        ASSERT_TRUE(surface);
+        const auto reject = [&](Fault fault, std::string_view reason)
+        {
+            provider.fault = fault;
+            error.clear();
+            EXPECT_FALSE(pipelines->GetRadianceDiffuseGIPipeline());
+            EXPECT_TRUE(error.starts_with("RadianceDiffuseGI: ")) << error;
+            EXPECT_NE(error.find(reason), std::string::npos) << error;
+            EXPECT_FALSE(pipelines->GetRadianceDiffuseGIShaderTable());
+            const auto deps = pipelines->GetDependencies(RayTracingPipelineKind::RadianceDiffuseGI);
+            EXPECT_FALSE(deps.layout);
+            for (const auto& shader : deps.shaders)
+                EXPECT_FALSE(shader);
+            for (uint32 set = 0; set < 3; ++set)
+            {
+                EXPECT_FALSE(deps.setLayouts[set]);
+                EXPECT_FALSE(pipelines->GetRadianceDiffuseGISetLayout(set));
+            }
+            EXPECT_EQ(pipelines->GetSurfaceDiffuseGIPipeline(), surface);
+        };
+        const auto layoutCount = device.capturedSetLayouts.size();
+        reject(Fault::MissingRayGenPrevious, "DiffuseGIRayGen missing set 0 binding 18");
+        reject(Fault::MissingRayGenCurrent, "DiffuseGIRayGen missing set 0 binding 19");
+        reject(Fault::WrongPreviousType, "set 0 binding 18 type mismatch");
+        reject(Fault::WrongCurrentType, "set 0 binding 19 type mismatch");
+        reject(Fault::WrongFrameCount, "set 0 binding 19 count mismatch");
+        reject(Fault::CacheOnMiss, "DiffuseGIMiss unexpected set 0 binding");
+        reject(Fault::CacheOnAnyHit, "DiffuseGIAnyHit unexpected set 0 binding");
+        reject(Fault::CacheOnClosestHit, "DiffuseGIClosestHit unexpected set 0 binding");
+        reject(Fault::MissingProgram, "DiffuseGIAnyHit");
+        reject(Fault::ChangedReflection, "provider reflection");
+        EXPECT_EQ(device.capturedSetLayouts.size(), layoutCount);
+        device.failSceneLayout = "RadianceGIFrameLayout";
+        reject(Fault::None, "failed to create set 0");
+        device.failSceneLayout.clear();
+        device.failScenePipeline = true;
+        reject(Fault::None, "pipeline or matching shader table");
+        device.failScenePipeline = false;
+        device.wrongShaderTableOwner = true;
+        reject(Fault::None, "pipeline or matching shader table");
+        device.wrongShaderTableOwner = false;
+        ASSERT_TRUE(pipelines->GetRadianceDiffuseGIPipeline());
+        EXPECT_EQ(pipelines->GetSurfaceDiffuseGIPipeline(), surface);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, SurfaceDiffuseGIRequiresBothTablesInRayGenerationAndClosestHit)
+{
+    using namespace RVX;
+    using Fault = SceneGIProgramProvider::Fault;
+    for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        device.EnableSurfaceSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        std::string error;
+        auto pipelines = CreateRayTracingPipelines();
+        pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT,
+                             [&](std::string message) { error = std::move(message); }, {});
+        pipelines->SetReady();
+        auto* gather = pipelines->GetGatherDiffuseGIPipeline();
+        ASSERT_TRUE(gather);
+        const auto reject = [&](Fault fault, std::string_view reason)
+        {
+            provider.fault = fault;
+            error.clear();
+            EXPECT_FALSE(pipelines->GetSurfaceDiffuseGIPipeline());
+            EXPECT_NE(error.find(reason), std::string::npos) << error;
+            EXPECT_FALSE(pipelines->GetSurfaceDiffuseGIShaderTable());
+            const auto deps = pipelines->GetDependencies(RayTracingPipelineKind::SurfaceDiffuseGI);
+            EXPECT_FALSE(deps.layout);
+            for (const auto& shader : deps.shaders)
+                EXPECT_FALSE(shader);
+            for (uint32 set = 0; set < 3; ++set)
+            {
+                EXPECT_FALSE(deps.setLayouts[set]);
+                EXPECT_FALSE(pipelines->GetSurfaceDiffuseGISetLayout(set));
+            }
+            EXPECT_EQ(pipelines->GetGatherDiffuseGIPipeline(), gather);
+        };
+        const auto layoutCount = device.capturedSetLayouts.size();
+        reject(Fault::MissingRayGenPrevious, "DiffuseGIRayGen missing set 0 binding 18");
+        reject(Fault::MissingRayGenCurrent, "DiffuseGIRayGen missing set 0 binding 19");
+        reject(Fault::MissingHitPrevious, "DiffuseGIClosestHit missing set 0 binding 18");
+        reject(Fault::MissingHitCurrent, "DiffuseGIClosestHit missing set 0 binding 19");
+        reject(Fault::WrongPreviousType, "set 0 binding 18 type mismatch");
+        reject(Fault::WrongCurrentType, "set 0 binding 19 type mismatch");
+        reject(Fault::WrongFrameCount, "set 0 binding 19 count mismatch");
+        reject(Fault::InvalidClosestHit, "unexpected set 0 binding 21");
+        reject(Fault::MissingProgram, "DiffuseGIAnyHit");
+        reject(Fault::ChangedReflection, "provider reflection");
+        EXPECT_EQ(device.capturedSetLayouts.size(), layoutCount);
+        device.failSceneLayout = "SurfaceGIFrameLayout";
+        reject(Fault::None, "failed to create set 0");
+        device.failSceneLayout.clear();
+        device.wrongShaderTableOwner = true;
+        reject(Fault::None, "pipeline or matching shader table");
+        device.wrongShaderTableOwner = false;
+        ASSERT_TRUE(pipelines->GetSurfaceDiffuseGIPipeline());
+        EXPECT_EQ(pipelines->GetGatherDiffuseGIPipeline(), gather);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, GatherDiffuseGIUsesBaseTablesAndIndependentTraceState)
+{
+    using namespace RVX;
+    using Kind = RayTracingPipelineKind;
+    for (const auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        auto& caps = device.EnableSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        const auto configure = [&]
+        {
+            pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+            pipelines->SetReady();
+        };
+        configure();
+        caps.maxDescriptorSets = 2;
+        EXPECT_FALSE(pipelines->GetGatherDiffuseGIPipeline());
+        EXPECT_TRUE(provider.requests.empty());
+        caps.maxDescriptorSets = 3;
+        ASSERT_TRUE(SupportsSceneGI(caps));
+        ASSERT_FALSE(SupportsScreenSceneGI(caps));
+        RHIPipelineRef gather(pipelines->GetGatherDiffuseGIPipeline());
+        ASSERT_TRUE(gather);
+        EXPECT_EQ(device.scenePayloadSize, 128u);
+        EXPECT_EQ(device.sceneAttributeSize, 8u);
+        EXPECT_EQ(device.sceneRecursionDepth, 1u);
+        ASSERT_TRUE(pipelines->GetGatherDiffuseGIShaderTable());
+        EXPECT_EQ(pipelines->GetGatherDiffuseGIShaderTable()->GetRayTracingPipeline(), gather.Get());
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetScreenDiffuseGIShaderTable());
+        EXPECT_TRUE(device.capturedComputePipelines.empty());
+        const auto deps = pipelines->GetDependencies(Kind::GatherDiffuseGI);
+        ASSERT_TRUE(deps.layout);
+        ASSERT_EQ(deps.layout->GetDescriptorSetLayouts().size(), 3u);
+        constexpr std::array<const char*, 4> entries{
+            "DiffuseGIRayGen", "DiffuseGIMiss", "DiffuseGIAnyHit", "DiffuseGIClosestHit"};
+        ASSERT_EQ(provider.requests.size(), entries.size());
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            ASSERT_TRUE(deps.shaders[i]);
+            EXPECT_EQ(provider.requests[i].logicalAssetId, "RayTracing/GatherDiffuseGI.hlsl");
+            EXPECT_EQ(provider.requests[i].backend, backend);
+            EXPECT_EQ(deps.shaders[i]->GetEntryPoint(), entries[i]);
+            EXPECT_EQ(deps.shaders[i]->GetStage(), provider.requests[i].stage);
+        }
+
+        device.EnableScreenSceneGI();
+        auto* scene = pipelines->GetSceneDiffuseGIPipeline();
+        auto* screen = pipelines->GetScreenDiffuseGIPipeline();
+        ASSERT_TRUE(scene);
+        ASSERT_TRUE(screen);
+        EXPECT_NE(gather.Get(), scene);
+        EXPECT_NE(gather.Get(), screen);
+        EXPECT_NE(pipelines->GetGatherDiffuseGIShaderTable(), pipelines->GetSceneDiffuseGIShaderTable());
+        EXPECT_NE(pipelines->GetGatherDiffuseGIShaderTable(), pipelines->GetScreenDiffuseGIShaderTable());
+        EXPECT_EQ(pipelines->GetGatherDiffuseGIPipeline(), gather.Get());
+        EXPECT_EQ(device.rayTracingPipelineCreateCount, 3u);
+        EXPECT_EQ(device.shaderTableCreateCount, 3u);
+        EXPECT_EQ(provider.requests.size(), 12u);
+        EXPECT_FALSE(pipelines->GetGatherDiffuseGISetLayout(3));
+        for (uint32 set = 0; set < 3; ++set)
+        {
+            auto* layout = pipelines->GetGatherDiffuseGISetLayout(set);
+            ASSERT_TRUE(layout);
+            EXPECT_EQ(layout, deps.setLayouts[set].Get());
+            EXPECT_EQ(layout, deps.layout->GetDescriptorSetLayouts()[set]);
+            auto* original = pipelines->GetSceneDiffuseGISetLayout(set);
+            ASSERT_TRUE(original);
+            EXPECT_NE(layout, original);
+            const auto& base = original->GetEntries();
+            const auto& actual = layout->GetEntries();
+            ASSERT_EQ(base.size(), set == 0 ? 18u : set == 1 ? 1u : 4u);
+            ASSERT_EQ(actual.size(), base.size());
+            for (size_t i = 0; i < actual.size(); ++i)
+            {
+                EXPECT_EQ(actual[i].binding, base[i].binding);
+                EXPECT_EQ(actual[i].type, base[i].type);
+                EXPECT_EQ(actual[i].count, base[i].count);
+                EXPECT_EQ(actual[i].visibility, RHIShaderStage::AllRayTracing);
+            }
+        }
+        pipelines->Reset();
+        EXPECT_FALSE(pipelines->GetGatherDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetDependencies(Kind::GatherDiffuseGI).layout);
+        for (uint32 set = 0; set < 3; ++set)
+            EXPECT_FALSE(pipelines->GetGatherDiffuseGISetLayout(set));
+        configure();
+        auto* replacement = pipelines->GetGatherDiffuseGIPipeline();
+        ASSERT_TRUE(replacement);
+        EXPECT_NE(replacement, gather.Get());
+        EXPECT_NE(pipelines->GetGatherDiffuseGISetLayout(0), deps.setLayouts[0].Get());
+        EXPECT_EQ(provider.requests.size(), 16u);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, SceneGIProbe8ValidatesBothComputeLayoutsAndRetainsDependencies)
+{
+    using namespace RVX;
+    using Kind = RayTracingPipelineKind;
+    using Type = RHIBindingType;
+    for (const auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        auto& caps = device.EnableSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        const auto configure = [&]
+        {
+            pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+            pipelines->SetReady();
+        };
+        configure();
+        caps.supportsComputePipeline = false;
+        EXPECT_FALSE(pipelines->GetSceneGIProbePlan8Pipeline());
+        EXPECT_FALSE(pipelines->GetSceneGIProbeGather8Pipeline());
+        caps.supportsComputePipeline = true;
+        caps.supportsRaytracingPipeline = false;
+        EXPECT_FALSE(pipelines->GetSceneGIProbePlan8Pipeline());
+        EXPECT_FALSE(pipelines->GetSceneGIProbeGather8Pipeline());
+        EXPECT_TRUE(provider.requests.empty());
+        caps.supportsRaytracingPipeline = true;
+        RHIPipelineRef plan(pipelines->GetSceneGIProbePlan8Pipeline());
+        ASSERT_TRUE(plan);
+        EXPECT_FALSE(pipelines->GetSceneGIProbeGather8SetLayout());
+        EXPECT_EQ(provider.requests.size(), 1u);
+        RHIPipelineRef gather(pipelines->GetSceneGIProbeGather8Pipeline());
+        ASSERT_TRUE(gather);
+        EXPECT_NE(plan.Get(), gather.Get());
+        EXPECT_EQ(pipelines->GetSceneGIProbePlan8Pipeline(), plan.Get());
+        EXPECT_EQ(pipelines->GetSceneGIProbeGather8Pipeline(), gather.Get());
+        EXPECT_EQ(device.rayTracingPipelineCreateCount, 0u);
+        ASSERT_EQ(provider.requests.size(), 2u);
+        ASSERT_EQ(device.capturedComputePipelines.size(), 2u);
+        EXPECT_EQ(provider.requests[0].logicalAssetId, "RayTracing/SceneGIProbePlan8.hlsl");
+        EXPECT_EQ(provider.requests[1].logicalAssetId, "RayTracing/SceneGIProbeGather8.hlsl");
+        const std::array deps{pipelines->GetDependencies(Kind::SceneGIProbePlan8),
+                              pipelines->GetDependencies(Kind::SceneGIProbeGather8)};
+        EXPECT_NE(deps[0].layout.Get(), deps[1].layout.Get());
+        EXPECT_NE(deps[0].shaders[0].Get(), deps[1].shaders[0].Get());
+        for (size_t i = 0; i < deps.size(); ++i)
+        {
+            const auto& request = provider.requests[i];
+            EXPECT_EQ(request.backend, backend);
+            EXPECT_EQ(request.stage, RHIShaderStage::Compute);
+            EXPECT_EQ(request.entryPoint, "CSMain");
+            ASSERT_TRUE(deps[i].shaders[0]);
+            ASSERT_TRUE(deps[i].layout);
+            EXPECT_EQ(deps[i].shaders[0].Get(), device.capturedComputePipelines[i].computeShader);
+            EXPECT_EQ(deps[i].layout.Get(), device.capturedComputePipelines[i].pipelineLayout);
+            ASSERT_EQ(deps[i].layout->GetDescriptorSetLayouts().size(), 1u);
+            auto* set = i == 0 ? pipelines->GetSceneGIProbePlan8SetLayout() :
+                                 pipelines->GetSceneGIProbeGather8SetLayout();
+            ASSERT_TRUE(set);
+            EXPECT_EQ(set, deps[i].setLayouts[0].Get());
+            EXPECT_EQ(set, deps[i].layout->GetDescriptorSetLayouts()[0]);
+            const std::array expected{
+                Type::SampledTexture, Type::SampledTexture, Type::SampledTexture,
+                Type::SampledTexture, Type::SampledTexture,
+                i == 0 ? Type::ShaderResourceBuffer : Type::SampledTexture,
+                Type::UniformBuffer, Type::StorageTexture, Type::StorageBuffer};
+            const auto& bindings = set->GetEntries();
+            ASSERT_EQ(bindings.size(), expected.size());
+            for (size_t j = 0; j < expected.size(); ++j)
+            {
+                EXPECT_EQ(bindings[j].binding, j);
+                EXPECT_EQ(bindings[j].visibility, RHIShaderStage::Compute);
+                EXPECT_EQ(bindings[j].type, expected[j]);
+                EXPECT_EQ(bindings[j].count, 1u);
+            }
+        }
+        pipelines->Reset();
+        EXPECT_FALSE(pipelines->GetSceneGIProbePlan8SetLayout());
+        EXPECT_FALSE(pipelines->GetSceneGIProbeGather8SetLayout());
+        EXPECT_FALSE(pipelines->GetDependencies(Kind::SceneGIProbePlan8).layout);
+        EXPECT_FALSE(pipelines->GetDependencies(Kind::SceneGIProbeGather8).layout);
+        configure();
+        ASSERT_TRUE(pipelines->GetSceneGIProbePlan8Pipeline());
+        ASSERT_TRUE(pipelines->GetSceneGIProbeGather8Pipeline());
+        EXPECT_NE(pipelines->GetSceneGIProbePlan8Pipeline(), plan.Get());
+        EXPECT_NE(pipelines->GetSceneGIProbeGather8Pipeline(), gather.Get());
+        EXPECT_NE(pipelines->GetSceneGIProbePlan8SetLayout(), deps[0].setLayouts[0].Get());
+        EXPECT_NE(pipelines->GetSceneGIProbeGather8SetLayout(), deps[1].setLayouts[0].Get());
+        EXPECT_EQ(provider.requests.size(), 4u);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, GatherDiffuseGIRejectsMixedProgramsAndRetriesEachFailedStage)
+{
+    using namespace RVX;
+    using Kind = RayTracingPipelineKind;
+    using Fault = SceneGIProgramProvider::Fault;
+    FakeDevice device;
+    device.EnableScreenSceneGI().supportsComputePipeline = true;
+    SceneGIProgramProvider provider;
+    RenderShaderProgramLoader loader(provider, "Shaders");
+    PipelineStateStore store;
+    std::string error;
+    auto pipelines = CreateRayTracingPipelines();
+    pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT,
+                         [&](std::string message) { error = std::move(message); }, {});
+    pipelines->SetReady();
+    auto* scene = pipelines->GetSceneDiffuseGIPipeline();
+    auto* screen = pipelines->GetScreenDiffuseGIPipeline();
+    ASSERT_TRUE(scene);
+    ASSERT_TRUE(screen);
+    const auto empty = [&](Kind kind)
+    {
+        const auto deps = pipelines->GetDependencies(kind);
+        EXPECT_FALSE(deps.layout);
+        for (const auto& shader : deps.shaders)
+            EXPECT_FALSE(shader);
+        for (const auto& layout : deps.setLayouts)
+            EXPECT_FALSE(layout);
+        EXPECT_EQ(pipelines->GetSceneDiffuseGIPipeline(), scene);
+        EXPECT_EQ(pipelines->GetScreenDiffuseGIPipeline(), screen);
+    };
+    const auto rejectTrace = [&](Fault fault)
+    {
+        provider.fault = fault;
+        error.clear();
+        EXPECT_FALSE(pipelines->GetGatherDiffuseGIPipeline());
+        EXPECT_TRUE(error.starts_with("GatherDiffuseGI: ")) << error;
+        EXPECT_FALSE(pipelines->GetGatherDiffuseGIShaderTable());
+        for (uint32 set = 0; set < 3; ++set)
+            EXPECT_FALSE(pipelines->GetGatherDiffuseGISetLayout(set));
+        empty(Kind::GatherDiffuseGI);
+    };
+    for (auto fault : {Fault::MissingProgram, Fault::ExtraFrame, Fault::ShortArray, Fault::MissingSlot})
+        rejectTrace(fault);
+    device.wrongShaderTableOwner = true;
+    rejectTrace(Fault::None);
+    device.wrongShaderTableOwner = false;
+    auto* trace = pipelines->GetGatherDiffuseGIPipeline();
+    ASSERT_TRUE(trace);
+
+    for (bool plan : {true, false})
+    {
+        const auto get = [&]
+        {
+            return plan ? pipelines->GetSceneGIProbePlan8Pipeline() : pipelines->GetSceneGIProbeGather8Pipeline();
+        };
+        const auto reject = [&](Fault fault)
+        {
+            provider.fault = fault;
+            error.clear();
+            EXPECT_FALSE(get());
+            EXPECT_TRUE(error.starts_with(plan ? "SceneGIProbePlan8: " : "SceneGIProbeGather8: ")) << error;
+            if (fault == Fault::WrongType)
+                EXPECT_NE(error.find("binding 5 type mismatch"), std::string::npos) << error;
+            EXPECT_FALSE(plan ? pipelines->GetSceneGIProbePlan8SetLayout() : pipelines->GetSceneGIProbeGather8SetLayout());
+            empty(plan ? Kind::SceneGIProbePlan8 : Kind::SceneGIProbeGather8);
+            EXPECT_EQ(pipelines->GetGatherDiffuseGIPipeline(), trace);
+        };
+        const auto layoutCount = device.capturedSetLayouts.size();
+        for (auto fault : {Fault::MissingProgram, Fault::MissingSlot, Fault::WrongType, Fault::Duplicate,
+                           Fault::Extra, Fault::WrongFrameCount, Fault::WrongEntry, Fault::MissingReflection,
+                           Fault::ChangedReflection})
+            reject(fault);
+        EXPECT_EQ(device.capturedSetLayouts.size(), layoutCount);
+        device.failSceneLayout = plan ? "SceneGIProbePlan8SetLayout" : "SceneGIProbeGather8SetLayout";
+        reject(Fault::None);
+        device.failSceneLayout.clear();
+        device.failPipelineLayoutCreation = true;
+        reject(Fault::None);
+        device.failPipelineLayoutCreation = false;
+        device.failComputePipelineCreation = true;
+        reject(Fault::None);
+        device.failComputePipelineCreation = false;
+        ASSERT_TRUE(get());
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, ScreenDiffuseGIRequiresAdditionalFrameCapacityBeforeLoad)
+{
+    using namespace RVX;
+    for (const auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        auto& caps = device.EnableSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+        pipelines->SetReady();
+        const auto insufficient = [&]
+        {
+            EXPECT_TRUE(SupportsSceneGI(caps));
+            EXPECT_FALSE(SupportsScreenSceneGI(caps));
+            EXPECT_FALSE(pipelines->GetScreenDiffuseGIPipeline());
+            EXPECT_TRUE(provider.requests.empty());
+            EXPECT_TRUE(device.capturedSetLayouts.empty());
+        };
+        insufficient();
+        device.EnableScreenSceneGI();
+        const auto checkLimit = [&](uint32& limit)
+        {
+            --limit;
+            insufficient();
+            ++limit;
+        };
+        if (backend == RHIBackendType::DX12)
+            checkLimit(caps.dx12.maxResourceDescriptors);
+        else
+        {
+            checkLimit(caps.vulkan.maxSampledImages);
+            checkLimit(caps.vulkan.maxStorageBuffers);
+            checkLimit(caps.vulkan.maxStageResources);
+        }
+        caps.supportsRaytracingPipeline = false;
+        EXPECT_FALSE(pipelines->GetScreenDiffuseGIPipeline());
+        caps.supportsRaytracingPipeline = true;
+        EXPECT_TRUE(provider.requests.empty());
+        ASSERT_TRUE(SupportsScreenSceneGI(caps));
+        ASSERT_TRUE(pipelines->GetScreenDiffuseGIPipeline());
+        EXPECT_EQ(provider.requests.size(), 4u);
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetDependencies(RayTracingPipelineKind::SceneDiffuseGI).layout);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, ScreenDiffuseGIKeepsIndependentThreeSetProgramsAcrossReset)
+{
+    using namespace RVX;
+    for (const auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        device.EnableScreenSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        const auto configure = [&]
+        {
+            pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+            pipelines->SetReady();
+        };
+        configure();
+        ASSERT_FALSE(pipelines->GetScreenDiffuseGIShaderTable());
+        RHIPipelineRef screen(pipelines->GetScreenDiffuseGIPipeline());
+        ASSERT_TRUE(screen);
+        EXPECT_EQ(device.scenePayloadSize, 128u);
+        EXPECT_EQ(device.sceneAttributeSize, 8u);
+        EXPECT_EQ(device.sceneRecursionDepth, 1u);
+        const auto deps = pipelines->GetDependencies(RayTracingPipelineKind::ScreenDiffuseGI);
+        ASSERT_TRUE(deps.layout);
+        ASSERT_EQ(deps.layout->GetDescriptorSetLayouts().size(), 3u);
+        ASSERT_TRUE(pipelines->GetScreenDiffuseGIShaderTable());
+        EXPECT_EQ(pipelines->GetScreenDiffuseGIShaderTable()->GetRayTracingPipeline(), screen.Get());
+        ASSERT_EQ(provider.requests.size(), 4u);
+        constexpr std::array<const char*, 4> entries{
+            "DiffuseGIRayGen", "DiffuseGIMiss", "DiffuseGIAnyHit", "DiffuseGIClosestHit"};
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            ASSERT_TRUE(deps.shaders[i]);
+            EXPECT_EQ(provider.requests[i].logicalAssetId, "RayTracing/ScreenDiffuseGI.hlsl");
+            EXPECT_EQ(provider.requests[i].backend, backend);
+            EXPECT_EQ(deps.shaders[i]->GetEntryPoint(), entries[i]);
+            EXPECT_EQ(deps.shaders[i]->GetStage(), provider.requests[i].stage);
+        }
+        auto* scene = pipelines->GetSceneDiffuseGIPipeline();
+        ASSERT_TRUE(scene);
+        EXPECT_NE(screen.Get(), scene);
+        EXPECT_EQ(pipelines->GetScreenDiffuseGIPipeline(), screen.Get());
+        EXPECT_EQ(pipelines->GetSceneDiffuseGIPipeline(), scene);
+        EXPECT_EQ(device.rayTracingPipelineCreateCount, 2u);
+        EXPECT_EQ(device.shaderTableCreateCount, 2u);
+        EXPECT_EQ(provider.requests.size(), 8u);
+        EXPECT_FALSE(pipelines->GetScreenDiffuseGISetLayout(3));
+        for (uint32 set = 0; set < 3; ++set)
+        {
+            auto* layout = pipelines->GetScreenDiffuseGISetLayout(set);
+            ASSERT_TRUE(layout);
+            EXPECT_EQ(layout, deps.setLayouts[set].Get());
+            EXPECT_EQ(layout, deps.layout->GetDescriptorSetLayouts()[set]);
+            auto* original = pipelines->GetSceneDiffuseGISetLayout(set);
+            ASSERT_TRUE(original);
+            const auto& base = original->GetEntries();
+            const auto& extended = layout->GetEntries();
+            ASSERT_EQ(base.size(), set == 0 ? 18u : set == 1 ? 1u : 4u);
+            ASSERT_EQ(extended.size(), base.size() + (set == 0 ? 4u : 0u));
+            for (size_t i = 0; i < extended.size(); ++i)
+            {
+                EXPECT_EQ(extended[i].visibility, RHIShaderStage::AllRayTracing);
+                if (i < base.size())
+                {
+                    EXPECT_EQ(extended[i].binding, base[i].binding);
+                    EXPECT_EQ(extended[i].type, base[i].type);
+                    EXPECT_EQ(extended[i].count, base[i].count);
+                }
+                else
+                {
+                    EXPECT_EQ(extended[i].binding, i);
+                    EXPECT_EQ(extended[i].type, i == 21 ? RHIBindingType::ShaderResourceBuffer :
+                                                         RHIBindingType::SampledTexture);
+                    EXPECT_EQ(extended[i].count, 1u);
+                }
+            }
+        }
+        pipelines->Reset();
+        EXPECT_FALSE(pipelines->GetScreenDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetDependencies(RayTracingPipelineKind::ScreenDiffuseGI).layout);
+        for (uint32 set = 0; set < 3; ++set)
+            EXPECT_FALSE(pipelines->GetScreenDiffuseGISetLayout(set));
+        configure();
+        auto* replacement = pipelines->GetScreenDiffuseGIPipeline();
+        ASSERT_TRUE(replacement);
+        EXPECT_NE(replacement, screen.Get());
+        EXPECT_NE(pipelines->GetScreenDiffuseGISetLayout(0), deps.setLayouts[0].Get());
+        EXPECT_EQ(provider.requests.size(), 12u);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, ScreenDiffuseGIRejectsMixedInterfacesWithoutPoisoningSceneGI)
+{
+    using namespace RVX;
+    using Fault = SceneGIProgramProvider::Fault;
+    FakeDevice device;
+    device.EnableScreenSceneGI();
+    SceneGIProgramProvider provider;
+    RenderShaderProgramLoader loader(provider, "Shaders");
+    PipelineStateStore store;
+    auto pipelines = CreateRayTracingPipelines();
+    std::string error;
+    pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT,
+                         [&](std::string message) { error = std::move(message); }, {});
+    pipelines->SetReady();
+    provider.fault = Fault::ExtraFrame;
+    EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+    EXPECT_NE(error.find("unexpected set 0 binding 18"), std::string::npos) << error;
+    provider.fault = Fault::None;
+    auto* scene = pipelines->GetSceneDiffuseGIPipeline();
+    ASSERT_TRUE(scene);
+    const auto reject = [&](Fault fault, std::string_view diagnostic)
+    {
+        provider.fault = fault;
+        error.clear();
+        EXPECT_FALSE(pipelines->GetScreenDiffuseGIPipeline());
+        EXPECT_NE(error.find(diagnostic), std::string::npos) << error;
+        EXPECT_FALSE(pipelines->GetScreenDiffuseGIShaderTable());
+        const auto deps = pipelines->GetDependencies(RayTracingPipelineKind::ScreenDiffuseGI);
+        EXPECT_FALSE(deps.layout);
+        for (const auto& shader : deps.shaders) EXPECT_FALSE(shader);
+        for (uint32 set = 0; set < 3; ++set)
+        {
+            EXPECT_FALSE(deps.setLayouts[set]);
+            EXPECT_FALSE(pipelines->GetScreenDiffuseGISetLayout(set));
+        }
+        EXPECT_EQ(pipelines->GetSceneDiffuseGIPipeline(), scene);
+    };
+    reject(Fault::MissingGBuffer, "missing set 0 binding 19");
+    reject(Fault::WrongFrameCount, "set 0 binding 20 count mismatch");
+    reject(Fault::WrongLUT, "set 0 binding 21 type mismatch");
+    reject(Fault::LUTOnlyOnHit, "missing set 0 binding 21");
+    reject(Fault::InvalidClosestHit, "DiffuseGIClosestHit set 0 binding 21 type mismatch");
+    reject(Fault::ChangedReflection, "provider reflection");
+    reject(Fault::MissingProgram, "DiffuseGIAnyHit");
+    EXPECT_EQ(device.capturedSetLayouts.size(), 3u);
+    device.failSceneLayout = "ScreenGIFrameLayout";
+    reject(Fault::None, "failed to create set 0");
+    device.failSceneLayout.clear();
+    device.wrongShaderTableOwner = true;
+    reject(Fault::None, "pipeline or matching shader table");
+    device.wrongShaderTableOwner = false;
+    EXPECT_TRUE(pipelines->GetScreenDiffuseGIPipeline());
+    EXPECT_EQ(pipelines->GetSceneDiffuseGIPipeline(), scene);
+}
+
+TEST_F(PipelineCacheValidationFixture, SceneDiffuseGIRequiresTheCompleteDeviceContractBeforeLoad)
+{
+    using namespace RVX;
+    for (const auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        auto& caps = device.EnableSceneGI();
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+        pipelines->SetReady();
+        caps.supportsRaytracingPipeline = false;
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+        caps.supportsRaytracingPipeline = true;
+        caps.maxDescriptorSets = 2;
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+        caps.maxDescriptorSets = 3;
+        if (backend == RHIBackendType::DX12)
+        {
+            caps.dx12.resourceBindingTier = 1;
+            EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+            caps.dx12.resourceBindingTier = 2;
+            --caps.dx12.maxResourceDescriptors;
+            EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+        }
+        else
+        {
+            caps.vulkan.storageBufferNonUniformIndexing = false;
+            EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+            caps.vulkan.storageBufferNonUniformIndexing = true;
+            --caps.vulkan.maxStorageBuffers;
+            EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+            ++caps.vulkan.maxStorageBuffers;
+            --caps.vulkan.maxStageResources;
+            EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+        }
+        EXPECT_TRUE(provider.requests.empty());
+        EXPECT_TRUE(device.capturedSetLayouts.empty());
+        EXPECT_EQ(device.rayTracingPipelineCreateCount, 0u);
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIShaderTable());
+        EXPECT_TRUE(pipelines->GetDiffuseGIPipeline());
+        EXPECT_TRUE(pipelines->GetLayeredDiffuseGIPipeline());
+        EXPECT_TRUE(provider.requests.empty());
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, SceneDiffuseGICachesOnlyTheMatchingProgramAndThreeLayouts)
+{
+    using namespace RVX;
+    for (const auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        FakeDevice device(backend);
+        ASSERT_TRUE(SupportsSceneGI(device.EnableSceneGI()));
+        SceneGIProgramProvider provider;
+        RenderShaderProgramLoader loader(provider, "Shaders");
+        PipelineStateStore store;
+        auto pipelines = CreateRayTracingPipelines();
+        std::string error;
+        std::vector<RayTracingLookupOutcome> events;
+        const auto configure = [&]
+        {
+            pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT,
+                [&](std::string message) { error = std::move(message); },
+                [&](const RayTracingLookupEvent& event) { events.push_back(event.outcome); });
+            pipelines->SetReady();
+        };
+        configure();
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGISetLayout(0));
+        RHIPipelineRef scene(pipelines->GetSceneDiffuseGIPipeline());
+        ASSERT_TRUE(scene) << error;
+        EXPECT_EQ(pipelines->GetSceneDiffuseGIPipeline(), scene.Get());
+        EXPECT_EQ(events, (std::vector<RayTracingLookupOutcome>{
+            RayTracingLookupOutcome::Created, RayTracingLookupOutcome::Hit}));
+        EXPECT_FALSE(pipelines->GetDiffuseGISetLayout());
+        EXPECT_FALSE(pipelines->GetLayeredDiffuseGISetLayout());
+        EXPECT_EQ(device.scenePayloadSize, 128u);
+        EXPECT_EQ(device.sceneAttributeSize, 8u);
+        EXPECT_EQ(device.sceneRecursionDepth, 1u);
+        EXPECT_EQ(device.rayTracingPipelineCreateCount, 1u);
+        EXPECT_EQ(device.shaderTableCreateCount, 1u);
+        ASSERT_TRUE(pipelines->GetSceneDiffuseGIShaderTable());
+        EXPECT_EQ(pipelines->GetSceneDiffuseGIShaderTable()->GetRayTracingPipeline(), scene.Get());
+        const auto deps = pipelines->GetDependencies(RayTracingPipelineKind::SceneDiffuseGI);
+        ASSERT_TRUE(deps.layout);
+        ASSERT_EQ(deps.layout->GetDescriptorSetLayouts().size(), 3u);
+        using Type = RHIBindingType;
+        constexpr std::array<Type,18> dynamicTypes{
+            Type::AccelerationStructure, Type::StorageTexture, Type::SampledTexture, Type::SampledTexture,
+            Type::SampledTexture, Type::Sampler, Type::UniformBuffer, Type::ShaderResourceBuffer,
+            Type::ShaderResourceBuffer, Type::ShaderResourceBuffer, Type::StorageBuffer, Type::SampledTexture,
+            Type::SampledTexture, Type::SampledTexture, Type::UniformBuffer, Type::ShaderResourceBuffer,
+            Type::ShaderResourceBuffer, Type::ShaderResourceBuffer};
+        for (uint32 set = 0; set < 3; ++set)
+        {
+            auto* layout = pipelines->GetSceneDiffuseGISetLayout(set);
+            ASSERT_TRUE(layout);
+            EXPECT_EQ(deps.setLayouts[set].Get(), layout);
+            EXPECT_EQ(deps.layout->GetDescriptorSetLayouts()[set], layout);
+            const auto& entries = layout->GetEntries();
+            ASSERT_EQ(entries.size(), set == 0 ? 18u : set == 1 ? 1u : 4u);
+            for (uint32 i = 0; i < entries.size(); ++i)
+            {
+                EXPECT_EQ(entries[i].binding, set == 0 ? i : i * 640u);
+                EXPECT_EQ(entries[i].count, set == 0 ? 1u : 640u);
+                EXPECT_EQ(entries[i].type, set == 0 ? dynamicTypes[i] :
+                          set == 1 ? Type::SampledTexture : Type::ShaderResourceBuffer);
+                EXPECT_EQ(entries[i].visibility, RHIShaderStage::AllRayTracing);
+            }
+        }
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGISetLayout(3));
+        ASSERT_EQ(provider.requests.size(), 4u);
+        constexpr std::array<const char*, 4> names{
+            "DiffuseGIRayGen", "DiffuseGIMiss", "DiffuseGIAnyHit", "DiffuseGIClosestHit"};
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            ASSERT_TRUE(deps.shaders[i]);
+            EXPECT_EQ(provider.requests[i].backend, backend);
+            EXPECT_EQ(provider.requests[i].logicalAssetId, "RayTracing/SceneDiffuseGI.hlsl");
+            EXPECT_EQ(deps.shaders[i]->GetEntryPoint(), names[i]);
+            EXPECT_EQ(deps.shaders[i]->GetStage(), provider.requests[i].stage);
+        }
+        ASSERT_NE(pipelines->GetDiffuseGIPipeline(), nullptr);
+        ASSERT_NE(pipelines->GetLayeredDiffuseGIPipeline(), nullptr);
+        EXPECT_NE(pipelines->GetDiffuseGISetLayout(), deps.setLayouts[0].Get());
+        EXPECT_NE(pipelines->GetLayeredDiffuseGISetLayout(), deps.setLayouts[0].Get());
+        EXPECT_EQ(pipelines->GetSceneDiffuseGIPipeline(), scene.Get());
+        pipelines->Reset();
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIShaderTable());
+        EXPECT_FALSE(pipelines->GetDependencies(RayTracingPipelineKind::SceneDiffuseGI).layout);
+        for (uint32 set = 0; set < 3; ++set)
+            EXPECT_FALSE(pipelines->GetSceneDiffuseGISetLayout(set));
+        configure();
+        auto* replacement = pipelines->GetSceneDiffuseGIPipeline();
+        ASSERT_TRUE(replacement);
+        EXPECT_NE(replacement, scene.Get());
+        EXPECT_EQ(provider.requests.size(), 8u);
+        EXPECT_NE(pipelines->GetSceneDiffuseGISetLayout(2), deps.setLayouts[2].Get());
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, SceneDiffuseGIFailuresPublishNoPartialOrFallbackState)
+{
+    using namespace RVX;
+    using Fault = SceneGIProgramProvider::Fault;
+    FakeDevice device;
+    device.EnableSceneGI();
+    SceneGIProgramProvider provider;
+    RenderShaderProgramLoader loader(provider, "Shaders");
+    PipelineStateStore store;
+    auto pipelines = CreateRayTracingPipelines();
+    std::string error;
+    pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT,
+                         [&](std::string message) { error = std::move(message); }, {});
+    pipelines->SetReady();
+    auto* legacy = pipelines->GetDiffuseGIPipeline();
+    ASSERT_TRUE(legacy);
+    const auto reject = [&](std::string_view diagnostic)
+    {
+        error.clear();
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIPipeline());
+        EXPECT_NE(error.find(diagnostic), std::string::npos) << error;
+        EXPECT_FALSE(pipelines->GetSceneDiffuseGIShaderTable());
+        const auto deps = pipelines->GetDependencies(RayTracingPipelineKind::SceneDiffuseGI);
+        EXPECT_FALSE(deps.layout);
+        for (const auto& shader : deps.shaders)
+            EXPECT_FALSE(shader);
+        for (uint32 set = 0; set < 3; ++set)
+        {
+            EXPECT_FALSE(deps.setLayouts[set]);
+            EXPECT_FALSE(pipelines->GetSceneDiffuseGISetLayout(set));
+        }
+        EXPECT_EQ(pipelines->GetDiffuseGIPipeline(), legacy);
+    };
+    provider.fault = Fault::MissingProgram;
+    reject("DiffuseGIAnyHit");
+    provider.fault = Fault::MissingSlot;
+    reject("missing set 0 binding 17");
+    provider.fault = Fault::ShortArray;
+    reject("set 1 binding 0 count mismatch");
+    provider.fault = Fault::WrongType;
+    reject("set 2 binding 0 type mismatch");
+    provider.fault = Fault::Duplicate;
+    reject("duplicate set 0 binding 9");
+    provider.fault = Fault::Extra;
+    reject("unexpected set 3 binding 0");
+    provider.fault = Fault::WrongEntry;
+    reject("entry point");
+    provider.fault = Fault::MissingReflection;
+    reject("shader interface");
+    provider.fault = Fault::ChangedReflection;
+    reject("provider reflection");
+    EXPECT_EQ(device.capturedSetLayouts.size(), 1u);
+    provider.fault = Fault::None;
+    device.failSceneLayout = "SceneGIGeometryLayout";
+    reject("failed to create set 2");
+    device.failSceneLayout.clear();
+    device.failPipelineLayoutCreation = true;
+    reject("pipeline layout");
+    device.failPipelineLayoutCreation = false;
+    device.failScenePipeline = true;
+    reject("pipeline or matching shader table");
+    device.failScenePipeline = false;
+    device.failShaderTableCreation = true;
+    reject("pipeline or matching shader table");
+    device.failShaderTableCreation = false;
+    device.wrongShaderTableOwner = true;
+    reject("pipeline or matching shader table");
+    device.wrongShaderTableOwner = false;
+    EXPECT_TRUE(pipelines->GetSceneDiffuseGIPipeline());
+    EXPECT_EQ(pipelines->GetDiffuseGIPipeline(), legacy);
+}
+
+TEST_F(PipelineCacheValidationFixture, SceneDiffuseGIGraphRetainsEveryLayoutAndShaderAcrossReset)
+{
+    using namespace RVX;
+    FakeDevice device;
+    device.EnableSceneGI();
+    SceneGIProgramProvider provider;
+    RenderShaderProgramLoader loader(provider, "Shaders");
+    PipelineStateStore store;
+    auto pipelines = CreateRayTracingPipelines();
+    pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+    pipelines->SetReady();
+    ASSERT_TRUE(pipelines->GetSceneDiffuseGIPipeline());
+    const auto deps = pipelines->GetDependencies(RayTracingPipelineKind::SceneDiffuseGI);
+    pipelines->Reset();
+    const auto checkRefs = [&](uint32 expected)
+    {
+        EXPECT_EQ(deps.layout->GetRefCount(), expected);
+        for (const auto& layout : deps.setLayouts)
+            EXPECT_EQ(layout->GetRefCount(), expected);
+        for (const auto& shader : deps.shaders)
+            EXPECT_EQ(shader->GetRefCount(), expected);
+    };
+    checkRefs(1);
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+    struct Data { RGTextureHandle target; };
+    const auto target = graph.CreateTexture(RHITextureDesc::RenderTarget(16, 16, RHIFormat::RGBA8_UNORM));
+    graph.AddPass<Data>("SceneGIOwners", RenderGraphPassType::Graphics,
+        [&](RenderGraphBuilder& builder, Data& data)
+        {
+            data.target = builder.Write(target, RHIResourceState::RenderTarget);
+            EXPECT_TRUE(deps.RetainForSubmission(builder));
+        },
+        [&](const Data&, RenderGraphPassContext& context)
+        {
+            EXPECT_TRUE(deps.RetainForSubmission(context));
+        });
+    graph.SetExportState(target, RHIResourceState::ShaderResource);
+    checkRefs(2);
+    RenderGraphValidationAccess::Compile(graph);
+    ASSERT_TRUE(graph.GetCompileStats().compileValid);
+    DeferredLightingRecordingCommandContext commands;
+    RenderGraphValidationAccess::Execute(graph, commands);
+    auto execution = RenderGraphValidationAccess::TakeExecution(graph);
+    ASSERT_TRUE(execution);
+    RenderGraphValidationAccess::Reset(graph);
+    checkRefs(3);
+    EXPECT_TRUE(execution.AbortUnsubmitted());
+    checkRefs(1);
+}
+
+TEST_F(PipelineCacheValidationFixture, LayeredDiffuseGIPipelinesKeepSeparateBindingsAndDependencies)
+{
+    using namespace RVX;
+    FakeDevice device;
+    device.EnableRayTracing();
+    RecordingShaderProgramProvider provider;
+    RenderShaderProgramLoader loader(provider, "Shaders");
+    PipelineStateStore store;
+    auto pipelines = CreateRayTracingPipelines();
+    const auto configure = [&]
+    {
+        pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT, {}, {});
+    };
+    configure();
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIPipeline(), nullptr);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGICompositePipeline(), nullptr);
+    EXPECT_TRUE(provider.requests.empty());
+    pipelines->SetReady();
+
+    auto* layeredTrace = pipelines->GetLayeredDiffuseGIPipeline();
+    auto* layeredComposite = pipelines->GetLayeredDiffuseGICompositePipeline();
+    ASSERT_NE(layeredTrace, nullptr);
+    ASSERT_NE(layeredComposite, nullptr);
+    EXPECT_EQ(pipelines->GetDiffuseGISetLayout(), nullptr);
+    EXPECT_EQ(pipelines->GetDiffuseGICompositeSetLayout(), nullptr);
+
+    auto* singleTrace = pipelines->GetDiffuseGIPipeline();
+    auto* singleComposite = pipelines->GetDiffuseGICompositePipeline();
+    ASSERT_NE(singleTrace, nullptr);
+    ASSERT_NE(singleComposite, nullptr);
+    EXPECT_NE(singleTrace, layeredTrace);
+    EXPECT_NE(singleComposite, layeredComposite);
+    ASSERT_NE(pipelines->GetLayeredDiffuseGIShaderTable(), nullptr);
+    ASSERT_NE(pipelines->GetDiffuseGIShaderTable(), nullptr);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIShaderTable()->GetRayTracingPipeline(), layeredTrace);
+    EXPECT_EQ(pipelines->GetDiffuseGIShaderTable()->GetRayTracingPipeline(), singleTrace);
+    EXPECT_NE(pipelines->GetLayeredDiffuseGIShaderTable(), pipelines->GetDiffuseGIShaderTable());
+
+    const auto compareLayouts = [](RHIDescriptorSetLayout* single, RHIDescriptorSetLayout* layered,
+                                   uint32 slot, RHIBindingType type, RHIShaderStage visibility)
+    {
+        ASSERT_NE(single, nullptr);
+        ASSERT_NE(layered, nullptr);
+        EXPECT_NE(single, layered);
+        const auto& baseline = single->GetEntries();
+        const auto& extension = layered->GetEntries();
+        ASSERT_EQ(extension.size(), baseline.size() + 1);
+        for (size_t i = 0; i < baseline.size(); ++i)
+        {
+            EXPECT_EQ(extension[i].binding, baseline[i].binding);
+            EXPECT_EQ(extension[i].type, baseline[i].type);
+            EXPECT_EQ(extension[i].visibility, baseline[i].visibility);
+            EXPECT_EQ(extension[i].count, baseline[i].count);
+        }
+        EXPECT_EQ(extension.back().binding, slot);
+        EXPECT_EQ(extension.back().type, type);
+        EXPECT_EQ(extension.back().visibility, visibility);
+        EXPECT_EQ(extension.back().count, 1u);
+    };
+    compareLayouts(pipelines->GetDiffuseGISetLayout(), pipelines->GetLayeredDiffuseGISetLayout(),
+                   782, RHIBindingType::StorageTexture, RHIShaderStage::AllRayTracing);
+    compareLayouts(pipelines->GetDiffuseGICompositeSetLayout(), pipelines->GetLayeredDiffuseGICompositeSetLayout(),
+                   9, RHIBindingType::SampledTexture, RHIShaderStage::Compute);
+
+    const auto layeredTraceDeps = pipelines->GetDependencies(RayTracingPipelineKind::LayeredDiffuseGI);
+    const auto layeredCompositeDeps = pipelines->GetDependencies(RayTracingPipelineKind::LayeredDiffuseGIComposite);
+    const auto singleTraceDeps = pipelines->GetDependencies(RayTracingPipelineKind::DiffuseGI);
+    const auto singleCompositeDeps = pipelines->GetDependencies(RayTracingPipelineKind::DiffuseGIComposite);
+    ASSERT_TRUE(layeredTraceDeps.layout && singleTraceDeps.layout);
+    ASSERT_TRUE(layeredCompositeDeps.layout && singleCompositeDeps.layout);
+    EXPECT_NE(layeredTraceDeps.layout.Get(), singleTraceDeps.layout.Get());
+    EXPECT_NE(layeredCompositeDeps.layout.Get(), singleCompositeDeps.layout.Get());
+    ASSERT_EQ(layeredTraceDeps.layout->GetDescriptorSetLayouts().size(), 1u);
+    ASSERT_EQ(layeredCompositeDeps.layout->GetDescriptorSetLayouts().size(), 1u);
+    EXPECT_EQ(layeredTraceDeps.layout->GetDescriptorSetLayouts()[0], pipelines->GetLayeredDiffuseGISetLayout());
+    EXPECT_EQ(layeredCompositeDeps.layout->GetDescriptorSetLayouts()[0], pipelines->GetLayeredDiffuseGICompositeSetLayout());
+
+    constexpr std::array stages{RHIShaderStage::RayGeneration, RHIShaderStage::Miss,
+                                RHIShaderStage::AnyHit, RHIShaderStage::ClosestHit};
+    constexpr std::array<const char*, 4> entries{
+        "DiffuseGIRayGen", "DiffuseGIMiss", "DiffuseGIAnyHit", "DiffuseGIClosestHit"};
+    ASSERT_EQ(provider.requests.size(), 10u);
+    for (size_t i = 0; i < stages.size(); ++i)
+    {
+        ASSERT_TRUE(layeredTraceDeps.shaders[i] && singleTraceDeps.shaders[i]);
+        EXPECT_NE(layeredTraceDeps.shaders[i].Get(), singleTraceDeps.shaders[i].Get());
+        EXPECT_EQ(layeredTraceDeps.shaders[i]->GetStage(), stages[i]);
+        EXPECT_EQ(provider.requests[i].logicalAssetId, "RayTracing/LayeredDiffuseGI.hlsl");
+        EXPECT_EQ(provider.requests[i].entryPoint, entries[i]);
+        EXPECT_EQ(provider.requests[i + 5].logicalAssetId, "RayTracing/RayTracedDiffuseGI.hlsl");
+    }
+    ASSERT_TRUE(layeredCompositeDeps.shaders[0] && singleCompositeDeps.shaders[0]);
+    EXPECT_NE(layeredCompositeDeps.shaders[0].Get(), singleCompositeDeps.shaders[0].Get());
+    EXPECT_EQ(layeredCompositeDeps.shaders[0]->GetStage(), RHIShaderStage::Compute);
+    EXPECT_EQ(provider.requests[4].logicalAssetId, "RayTracing/LayeredDiffuseGIComposite.hlsl");
+    EXPECT_EQ(provider.requests[4].entryPoint, "CSMain");
+    EXPECT_EQ(provider.requests[9].logicalAssetId, "RayTracing/DiffuseGIComposite.hlsl");
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIPipeline(), layeredTrace);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGICompositePipeline(), layeredComposite);
+    EXPECT_EQ(pipelines->GetDiffuseGIPipeline(), singleTrace);
+    EXPECT_EQ(pipelines->GetDiffuseGICompositePipeline(), singleComposite);
+    EXPECT_EQ(provider.requests.size(), 10u);
+
+    const RHIPipelineRef retainedLayeredTrace(layeredTrace);
+    const RHIPipelineRef retainedLayeredComposite(layeredComposite);
+    configure();
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGISetLayout(), nullptr);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIShaderTable(), nullptr);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGICompositeSetLayout(), nullptr);
+    EXPECT_EQ(pipelines->GetDependencies(RayTracingPipelineKind::LayeredDiffuseGI).layout.Get(), nullptr);
+    EXPECT_EQ(pipelines->GetDependencies(RayTracingPipelineKind::LayeredDiffuseGIComposite).shaders[0].Get(), nullptr);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIPipeline(), nullptr);
+    pipelines->SetReady();
+    EXPECT_NE(pipelines->GetLayeredDiffuseGIPipeline(), nullptr);
+    EXPECT_NE(pipelines->GetLayeredDiffuseGICompositePipeline(), nullptr);
+    EXPECT_NE(pipelines->GetLayeredDiffuseGIPipeline(), retainedLayeredTrace.Get());
+    EXPECT_NE(pipelines->GetLayeredDiffuseGICompositePipeline(), retainedLayeredComposite.Get());
+    EXPECT_NE(pipelines->GetDependencies(RayTracingPipelineKind::LayeredDiffuseGI).layout.Get(),
+              layeredTraceDeps.layout.Get());
+    EXPECT_EQ(provider.requests.size(), 15u);
+}
+
+TEST_F(PipelineCacheValidationFixture, MissingLayeredDiffuseGIProgramsDoNotPublishFallbackOrPartialState)
+{
+    using namespace RVX;
+    FakeDevice device;
+    device.EnableRayTracing();
+    RecordingShaderProgramProvider provider;
+    RenderShaderProgramLoader loader(provider, "Shaders");
+    PipelineStateStore store;
+    auto pipelines = CreateRayTracingPipelines();
+    std::string error;
+    pipelines->Configure(device, loader, store, "Shaders", RHIFormat::RGBA16_FLOAT,
+                         [&](std::string message) { error = std::move(message); }, {});
+    pipelines->SetReady();
+    auto* singleTrace = pipelines->GetDiffuseGIPipeline();
+    auto* singleComposite = pipelines->GetDiffuseGICompositePipeline();
+    ASSERT_NE(singleTrace, nullptr);
+    ASSERT_NE(singleComposite, nullptr);
+
+    provider.rejectedAsset = "RayTracing/LayeredDiffuseGI.hlsl";
+    provider.rejectedEntryPoint = "DiffuseGIAnyHit";
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIPipeline(), nullptr);
+    EXPECT_NE(error.find(provider.rejectedAsset), std::string::npos);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGISetLayout(), nullptr);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIShaderTable(), nullptr);
+    EXPECT_EQ(pipelines->GetDependencies(RayTracingPipelineKind::LayeredDiffuseGI).shaders[0].Get(), nullptr);
+    EXPECT_EQ(device.rayTracingPipelineCreateCount, 1u);
+
+    provider.rejectedAsset = "RayTracing/LayeredDiffuseGIComposite.hlsl";
+    provider.rejectedEntryPoint.clear();
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGICompositePipeline(), nullptr);
+    EXPECT_NE(error.find(provider.rejectedAsset), std::string::npos);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGICompositeSetLayout(), nullptr);
+    EXPECT_EQ(pipelines->GetDependencies(RayTracingPipelineKind::LayeredDiffuseGIComposite).layout.Get(), nullptr);
+    EXPECT_EQ(device.capturedComputePipelines.size(), 1u);
+
+    provider.rejectedAsset.clear();
+    device.failShaderTableCreation = true;
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIPipeline(), nullptr);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGISetLayout(), nullptr);
+    EXPECT_EQ(pipelines->GetLayeredDiffuseGIShaderTable(), nullptr);
+    EXPECT_EQ(pipelines->GetDependencies(RayTracingPipelineKind::LayeredDiffuseGI).layout.Get(), nullptr);
+    device.failShaderTableCreation = false;
+    EXPECT_NE(pipelines->GetLayeredDiffuseGIPipeline(), nullptr);
+    EXPECT_NE(pipelines->GetLayeredDiffuseGICompositePipeline(), nullptr);
+    EXPECT_EQ(pipelines->GetDiffuseGIPipeline(), singleTrace);
+    EXPECT_EQ(pipelines->GetDiffuseGICompositePipeline(), singleComposite);
+    EXPECT_EQ(device.rayTracingPipelineCreateCount, 3u);
+    EXPECT_EQ(device.shaderTableCreateCount, 3u);
+    EXPECT_EQ(device.capturedComputePipelines.size(), 2u);
 }
 
 TEST_F(PipelineCacheValidationFixture, NullDeviceFailsWithVisibleError)
@@ -5425,6 +7306,62 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDirectionalShad
     ASSERT_NE(reverseZViewBuffer, nullptr);
     std::memcpy(&uploaded, reverseZViewBuffer->GetStorage().data(), sizeof(uploaded));
     EXPECT_FLOAT_EQ(uploaded.directionalShadowParams.x, 0.0f);
+}
+
+TEST_F(PipelineCacheValidationFixture, LocalShadowEvidenceChecksTheBoundPhysicalAtlas)
+{
+    FakeDevice device;
+    auto desc = RVX::RHITextureDesc::DepthStencil(64, 64, RVX::RHIFormat::D32_FLOAT);
+    desc.arraySize = 2;
+    auto first = device.CreateTexture(desc);
+    auto other = device.CreateTexture(desc);
+    ASSERT_TRUE(first && other);
+    RVX::RHITextureViewDesc view;
+    view.format = desc.format;
+    view.dimension = first->GetDimension();
+    view.type = RVX::RHITextureViewType::ShaderResource;
+    view.subresourceRange = RVX::RHISubresourceRange::All();
+    view.subresourceRange.aspect = RVX::RHITextureAspect::Depth;
+    auto declared = device.CreateTextureView(first.Get(), view);
+    auto equivalent = device.CreateTextureView(first.Get(), view);
+    auto unrelated = device.CreateTextureView(other.Get(), view);
+    ASSERT_TRUE(declared && equivalent && unrelated);
+    ASSERT_NE(first->GetResourceInstanceId(), other->GetResourceInstanceId());
+
+    RVX::RenderLightingSurfaceExecutionEvidence evidence;
+    evidence.route = RVX::RenderLightingSurfaceRoute::Transparent;
+    evidence.lightingPlanIdentity = 3;
+    evidence.frozenBufferMask = 0x3fu;
+    evidence.workCount = 1;
+    evidence.executed = true;
+    RVX::LightingBindingSnapshot snapshot;
+    snapshot.localShadowAtlasView = unrelated;
+    EXPECT_TRUE(evidence.CaptureLocalShadowBinding({}, snapshot));
+    EXPECT_TRUE(evidence.IsValid());
+    EXPECT_EQ(0u, evidence.localShadowAtlasResourceInstanceId);
+    EXPECT_FALSE(evidence.MatchesLocalShadowAtlas(0));
+
+    RVX::LocalShadowFrameResources request;
+    request.enabled = true;
+    request.depthAtlasView = declared.Get();
+    request.localShadowPlanIdentity = 11;
+    request.atlasPlanIdentity = 12;
+    request.atlasGeneration = 13;
+    request.pageCount = request.pageCapacity = 2;
+    request.pageResolution = 64;
+    ASSERT_TRUE(request.IsValid());
+    EXPECT_FALSE(evidence.CaptureLocalShadowBinding(request, snapshot));
+    snapshot.localShadowEnabled = true;
+    EXPECT_FALSE(evidence.CaptureLocalShadowBinding({}, snapshot));
+    EXPECT_FALSE(evidence.CaptureLocalShadowBinding(request, snapshot));
+    snapshot.localShadowAtlasView.Reset();
+    EXPECT_FALSE(evidence.CaptureLocalShadowBinding(request, snapshot));
+    snapshot.localShadowAtlasView = equivalent;
+    ASSERT_TRUE(evidence.CaptureLocalShadowBinding(request, snapshot));
+    EXPECT_TRUE(evidence.MatchesLocalShadowAtlas(first->GetResourceInstanceId().value));
+    EXPECT_FALSE(evidence.MatchesLocalShadowAtlas(other->GetResourceInstanceId().value));
+    evidence.executed = false;
+    EXPECT_FALSE(evidence.MatchesLocalShadowAtlas(first->GetResourceInstanceId().value));
 }
 
 TEST_F(PipelineCacheValidationFixture, DirectionalShadowFrameResourcesReportFallbackReasons)
@@ -11765,7 +13702,10 @@ TEST_F(PipelineCacheValidationFixture, MaskedObjectVelocityAlphaTestContracts)
     EXPECT_NE(passSource.find("GetMaskedObjectVelocityPipeline("), std::string::npos);
     EXPECT_NE(passSource.find("DefaultLitDirectVertexInputMode::Skinned"), std::string::npos);
     EXPECT_NE(passSource.find("DefaultLitDirectVertexInputMode::Rigid"), std::string::npos);
-    EXPECT_NE(passSource.find("CreateMaterialBindingSnapshot"), std::string::npos);
+    EXPECT_NE(passSource.find("std::make_shared<VelocityMaterialBindingSnapshot>()"), std::string::npos);
+    EXPECT_NE(passSource.find("snapshot->Prepare(*data.materialSystem, *data.pipelineCache,"), std::string::npos);
+    EXPECT_NE(passSource.find("system.BuildMaterialBindingSnapshot(material, nullptr, options, *this, false, &cache)"),
+              std::string::npos);
     EXPECT_NE(passSource.find("ObjectVelocityPassStats& stats = data.results->objectVelocityStats"),
               std::string::npos);
     EXPECT_NE(passSource.find("++stats.skippedMissingUVCount"), std::string::npos);
@@ -12874,9 +14814,9 @@ TEST_F(PipelineCacheValidationFixture,
     ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
         << cache.GetLastError();
 
-    // Main-view and directional depth keep their configured reverse-Z
-    // convention. The local atlas is an intentionally separate producer /
-    // clear / receiver ABI and must remain forward-Z.
+    // The camera stays reverse-Z. Directional and local shadow casters
+    // use their own forward projections, with distinct depth comparisons.
+    // This does not enable reverse-camera directional shadow sampling.
     EXPECT_FLOAT_EQ(0.0f, cache.GetDepthClearValue());
     EXPECT_FLOAT_EQ(1.0f, RVX::RVX_LOCAL_SHADOW_CLEAR_DEPTH);
     EXPECT_FLOAT_EQ(0.0f, RVX::RVX_LOCAL_SHADOW_NEAR_DEVICE_DEPTH);
@@ -12901,7 +14841,7 @@ TEST_F(PipelineCacheValidationFixture,
     EXPECT_STREQ("ShadowDepthPipeline", directionalDesc.debugName);
     EXPECT_EQ(RVX::RHIFormat::D24_UNORM_S8_UINT,
               directionalDesc.depthStencilFormat);
-    EXPECT_EQ(RVX::RHICompareOp::GreaterEqual,
+    EXPECT_EQ(RVX::RHICompareOp::Less,
               directionalDesc.depthStencilState.depthCompareOp);
     EXPECT_TRUE(directionalDesc.depthStencilState.depthWriteEnable);
 
@@ -12956,6 +14896,20 @@ TEST_F(PipelineCacheValidationFixture,
     EXPECT_EQ(RVX::RHICompareOp::LessEqual,
               instancedLocalDesc.depthStencilState.depthCompareOp);
     EXPECT_TRUE(instancedLocalDesc.depthStencilState.depthWriteEnable);
+
+    const auto checkDirectional = [&](RVX::RHIPipeline* pipeline, size_t expected)
+    {
+        ASSERT_NE(nullptr, pipeline);
+        ASSERT_EQ(initialPipelineCount + expected, device.capturedGraphicsPipelines.size());
+        const auto& desc = device.capturedGraphicsPipelines.back();
+        EXPECT_EQ(RVX::RHIFormat::D24_UNORM_S8_UINT, desc.depthStencilFormat);
+        EXPECT_EQ(RVX::RHICompareOp::Less, desc.depthStencilState.depthCompareOp);
+        EXPECT_TRUE(desc.depthStencilState.depthWriteEnable);
+    };
+    checkDirectional(cache.GetMaskedShadowDepthPipeline(
+        bias, RVX::DefaultLitDirectVertexInputMode::Rigid, RVX::MaterialCullMode::Back), 5u);
+    checkDirectional(cache.GetInstancedShadowDepthPipeline(bias, RVX::MaterialCullMode::Back), 6u);
+    EXPECT_FLOAT_EQ(0.0f, cache.GetDepthClearValue());
 
     const std::string receiverSource = ReadTextFile(
         FindShaderDirectory() / "Include" / "LocalShadow.hlsli");
@@ -14182,6 +16136,229 @@ TEST_F(PipelineCacheValidationFixture, UIPipelineCreationFailureIsVisible)
     EXPECT_NE(cache.GetLastError().find("UI pipeline"), std::string::npos);
 }
 
+namespace
+{
+    enum class TransportRoute : RVX::uint8 { Lit, Surface, Guarded };
+    constexpr std::array<TransportRoute, 3> RVX_TRANSPORT_ROUTES{
+        TransportRoute::Lit, TransportRoute::Surface, TransportRoute::Guarded};
+    constexpr std::array<const char*, 3> RVX_TRANSPORT_ENTRIES{
+        "PSMain", "PSForwardSurfaceData", "PSForwardTranslucencyGuarded"};
+
+    RVX::RHIPipeline* RequestTransportRoute(
+        RVX::PipelineCache& cache, TransportRoute route, bool enabled,
+        RVX::DefaultLitDirectVertexInputMode input = RVX::DefaultLitDirectVertexInputMode::Rigid,
+        RVX::MaterialPipelineVariant variant = RVX::MaterialPipelineVariant::Opaque)
+    {
+        constexpr auto target = RVX::RHIFormat::RGBA16_FLOAT;
+        constexpr auto cull = RVX::MaterialCullMode::Back;
+        if (route == TransportRoute::Surface)
+            return cache.GetForwardSurfaceDataPipelineForVariant(variant, target, input, cull, false, enabled);
+        if (route == TransportRoute::Guarded)
+            return cache.GetTransparentMrtPipeline(target, input, cull, false,
+                                                    RVX::MaterialBlendMode::AlphaBlend, enabled);
+        return cache.GetPipelineForVariant(variant, target, input, cull, false, enabled);
+    }
+
+    // Simulate a provider reporting the same content and reflection for
+    // both ABIs. A purpose key must still prevent sharing physical PSOs.
+    class TransportIdentityProvider final : public RVX::Tests::DeterministicShaderProgramProvider
+    {
+    public:
+        RVX::ShaderProgramResult Load(
+            RVX::IRHIDevice& device, const RVX::ShaderProgramRequest& request) override
+        {
+            if (request.logicalAssetId != "DefaultLitTransport.hlsl")
+                return DeterministicShaderProgramProvider::Load(device, request);
+            auto legacy = request;
+            legacy.logicalAssetId = "DefaultLit.hlsl";
+            auto result = DeterministicShaderProgramProvider::Load(device, legacy);
+            result.contentHash ^= revision;
+            return result;
+        }
+
+        RVX::uint64 revision = 0;
+    };
+}
+
+TEST_F(PipelineCacheValidationFixture, DirectMaterialTransportLoadsOnlyRequestedPixelProgramAndRetainsBindings)
+{
+    for (const auto backend : {RVX::RHIBackendType::DX12, RVX::RHIBackendType::Vulkan})
+    {
+        SCOPED_TRACE(static_cast<int>(backend));
+        RecordingShaderProgramProvider provider;
+        FakeDevice device(backend);
+        PipelineCacheForValidation cache(provider);
+        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+        const auto count = [&]()
+        {
+            return std::count_if(provider.requests.begin(), provider.requests.end(),
+                [](const auto& request) { return request.logicalAssetId == "DefaultLitTransport.hlsl"; });
+        };
+        ASSERT_EQ(count(), 0);
+        const auto primary = cache.GetPipelineStateHashForVariant(RVX::MaterialPipelineVariant::Opaque);
+        std::array<RVX::RasterPipelineBinding, 3> retained;
+        for (auto route : RVX_TRANSPORT_ROUTES)
+        {
+            const auto i = static_cast<size_t>(route);
+            SCOPED_TRACE(RVX_TRANSPORT_ENTRIES[i]);
+            auto* legacy = RequestTransportRoute(cache, route, false);
+            ASSERT_NE(legacy, nullptr) << cache.GetLastError();
+            const auto legacyHash = cache.GetStats().lastPipelineStateHash;
+            const auto prior = cache.GetRasterPipelineBinding(legacy);
+            ASSERT_TRUE(prior.vertexShader && prior.pixelShader && prior.layout);
+            const auto before = device.capturedGraphicsPipelines.size();
+            auto* selected = RequestTransportRoute(cache, route, true);
+            ASSERT_NE(selected, nullptr) << cache.GetLastError();
+            EXPECT_NE(selected, legacy);
+            const auto transportHash = cache.GetStats().lastPipelineStateHash;
+            EXPECT_NE(transportHash, legacyHash);
+            ASSERT_EQ(count(), i + 1);
+            const auto& request = provider.requests.back();
+            EXPECT_EQ(request.logicalAssetId, "DefaultLitTransport.hlsl");
+            EXPECT_EQ(request.entryPoint, RVX_TRANSPORT_ENTRIES[i]);
+            EXPECT_EQ(request.backend, backend);
+            EXPECT_EQ(request.stage, RVX::RHIShaderStage::Pixel);
+            EXPECT_TRUE(request.defines.empty());
+            ASSERT_EQ(device.capturedGraphicsPipelines.size(), before + 1);
+            const auto& desc = device.capturedGraphicsPipelines.back();
+            const auto binding = cache.GetRasterPipelineBinding(selected);
+            EXPECT_EQ(binding.pipeline.Get(), selected);
+            EXPECT_EQ(binding.layout.Get(), prior.layout.Get());
+            EXPECT_EQ(binding.vertexShader.Get(), prior.vertexShader.Get());
+            ASSERT_TRUE(binding.pixelShader);
+            EXPECT_NE(binding.pixelShader.Get(), prior.pixelShader.Get());
+            EXPECT_EQ(desc.pixelShader, binding.pixelShader.Get());
+            EXPECT_EQ(desc.vertexShader, binding.vertexShader.Get());
+            EXPECT_EQ(desc.pipelineLayout, binding.layout.Get());
+            EXPECT_EQ(desc.numRenderTargets, route == TransportRoute::Guarded ? 2u :
+                      route == TransportRoute::Surface ? 6u : 1u);
+            ASSERT_EQ(binding.setLayouts.size(), prior.setLayouts.size());
+            ASSERT_GE(binding.setLayouts.size(), 3u);
+            for (size_t index = 0; index < binding.setLayouts.size(); ++index)
+                EXPECT_EQ(binding.setLayouts[index].Get(), prior.setLayouts[index].Get());
+            retained[i] = binding;
+            EXPECT_EQ(RequestTransportRoute(cache, route, true), selected);
+            EXPECT_EQ(cache.GetStats().lastPipelineStateHash, transportHash);
+            EXPECT_EQ(RequestTransportRoute(cache, route, false), legacy);
+            EXPECT_EQ(cache.GetStats().lastPipelineStateHash, legacyHash);
+            EXPECT_EQ(device.capturedGraphicsPipelines.size(), before + 1);
+            auto* skinned = RequestTransportRoute(cache, route, true,
+                RVX::DefaultLitDirectVertexInputMode::Skinned, RVX::MaterialPipelineVariant::Masked);
+            ASSERT_NE(skinned, nullptr) << cache.GetLastError();
+            EXPECT_NE(skinned, selected);
+            const auto other = cache.GetRasterPipelineBinding(skinned);
+            EXPECT_EQ(other.pixelShader.Get(), binding.pixelShader.Get());
+            EXPECT_NE(other.vertexShader.Get(), binding.vertexShader.Get());
+            EXPECT_EQ(count(), i + 1);
+        }
+        EXPECT_EQ(cache.GetPipelineStateHashForVariant(RVX::MaterialPipelineVariant::Opaque), primary);
+        cache.Shutdown();
+        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+        ASSERT_EQ(count(), 3);
+        for (auto route : RVX_TRANSPORT_ROUTES)
+        {
+            const auto& old = retained[static_cast<size_t>(route)];
+            ASSERT_TRUE(old.pixelShader && old.vertexShader && old.pipeline && old.layout);
+            EXPECT_EQ(old.pixelShader->GetStage(), RVX::RHIShaderStage::Pixel);
+            auto* fresh = RequestTransportRoute(cache, route, true);
+            ASSERT_NE(fresh, nullptr);
+            EXPECT_NE(cache.GetRasterPipelineBinding(fresh).pixelShader.Get(), old.pixelShader.Get());
+        }
+        EXPECT_EQ(count(), 6);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, DirectMaterialTransportKeysSeparateAbiAndTrackPixelMetadata)
+{
+    TransportIdentityProvider provider;
+    FakeDevice device;
+    PipelineCacheForValidation cache(provider);
+    std::array<RVX::uint64, 3> hashes{};
+    for (RVX::uint64 revision : {0u, 1u})
+    {
+        provider.revision = revision;
+        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+        for (auto route : RVX_TRANSPORT_ROUTES)
+        {
+            const auto i = static_cast<size_t>(route);
+            SCOPED_TRACE(RVX_TRANSPORT_ENTRIES[i]);
+            auto* original = RequestTransportRoute(cache, route, false);
+            ASSERT_NE(original, nullptr);
+            auto* selected = RequestTransportRoute(cache, route, true);
+            ASSERT_NE(selected, nullptr);
+            EXPECT_NE(selected, original);
+            const auto hash = cache.GetStats().lastPipelineStateHash;
+            EXPECT_NE(hash, 0u);
+            if (revision)
+                EXPECT_NE(hash, hashes[i]) << "Pixel metadata changes must invalidate the PSO";
+            hashes[i] = hash;
+        }
+        cache.Shutdown();
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, DirectMaterialTransportRejectsMissingProgramOrFailedCreationWithoutLegacyFallback)
+{
+    RecordingShaderProgramProvider provider;
+    FakeDevice device;
+    PipelineCacheForValidation cache(provider);
+    provider.rejectedAsset = "DefaultLitTransport.hlsl";
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    for (auto route : RVX_TRANSPORT_ROUTES)
+    {
+        const auto* entry = RVX_TRANSPORT_ENTRIES[static_cast<size_t>(route)];
+        SCOPED_TRACE(entry);
+        auto* original = RequestTransportRoute(cache, route, false);
+        ASSERT_NE(original, nullptr);
+        provider.rejectedAsset = "DefaultLitTransport.hlsl";
+        provider.rejectedEntryPoint = entry;
+        const auto before = device.capturedGraphicsPipelines.size();
+        EXPECT_EQ(RequestTransportRoute(cache, route, true), nullptr);
+        EXPECT_NE(cache.GetLastError().find(entry), std::string::npos);
+        EXPECT_EQ(device.capturedGraphicsPipelines.size(), before);
+        EXPECT_EQ(RequestTransportRoute(cache, route, false), original);
+        provider.rejectedAsset.clear();
+        device.failShaderCreation = true;
+        EXPECT_EQ(RequestTransportRoute(cache, route, true), nullptr);
+        device.failShaderCreation = false;
+        EXPECT_EQ(device.capturedGraphicsPipelines.size(), before);
+        device.failPipelineCreation = true;
+        EXPECT_EQ(RequestTransportRoute(cache, route, true), nullptr);
+        device.failPipelineCreation = false;
+        ASSERT_NE(RequestTransportRoute(cache, route, true), nullptr) << cache.GetLastError();
+        EXPECT_EQ(RequestTransportRoute(cache, route, false), original);
+    }
+}
+
+TEST_F(PipelineCacheValidationFixture, DirectMaterialTransportRejectsUnsupportedRoutesBeforeLoadingShaders)
+{
+    for (const auto backend : {RVX::RHIBackendType::DX11, RVX::RHIBackendType::OpenGL, RVX::RHIBackendType::Metal})
+    {
+        RecordingShaderProgramProvider provider;
+        FakeDevice device(backend);
+        PipelineCacheForValidation cache(provider);
+        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+        const auto before = provider.requests.size();
+        for (auto route : RVX_TRANSPORT_ROUTES)
+        {
+            EXPECT_EQ(RequestTransportRoute(cache, route, true), nullptr);
+            EXPECT_NE(cache.GetLastError().find("DX12 or Vulkan"), std::string::npos);
+        }
+        EXPECT_EQ(provider.requests.size(), before);
+    }
+    RecordingShaderProgramProvider provider;
+    FakeDevice device;
+    PipelineCacheForValidation cache(provider);
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+    const auto before = provider.requests.size();
+    for (auto route : {TransportRoute::Lit, TransportRoute::Surface})
+        for (const auto variant : {RVX::MaterialPipelineVariant::Transparent,
+                                   static_cast<RVX::MaterialPipelineVariant>(255)})
+            EXPECT_EQ(RequestTransportRoute(cache, route, true,
+                RVX::DefaultLitDirectVertexInputMode::Rigid, variant), nullptr);
+    EXPECT_EQ(provider.requests.size(), before);
+}
+
 TEST_F(PipelineCacheValidationFixture, DefaultLitDirectVertexInputModesUseDistinctShadersLayoutsAndFormatPipelines)
 {
     EXPECT_EQ(static_cast<RVX::uint8>(
@@ -14764,8 +16941,12 @@ TEST_F(PipelineCacheValidationFixture,
         "data->recorder->SetEnabled(requestedEnabled);");
     const size_t primaryLight = shadowSource.find(
         "const PrimaryDirectionalLightRecordInput primaryLight = execution.frameSnapshot");
+    const size_t eligibleLight = shadowSource.find(
+        "const bool recordDirectional = primaryLight.IsShadowEligible() &&");
+    const size_t rangeGate = shadowSource.find(
+        "!IsDirectionalShadowRangeEmpty(execution.view.nearPlane, config.maxDistance)", eligibleLight);
     const size_t eligibleGate = shadowSource.find(
-        "if (results != nullptr && !primaryLight.IsShadowEligible() &&");
+        "if (results != nullptr && !recordDirectional &&", rangeGate);
     const size_t localShadowWorkDefinition = shadowSource.find(
         "const bool localShadowWorkRequested = localShadowRequested &&");
     const size_t localShadowGate = shadowSource.find(
@@ -14776,6 +16957,8 @@ TEST_F(PipelineCacheValidationFixture,
         "MakeDirectionalShadowRecordOutput(", setup);
     ASSERT_NE(setEnabled, std::string::npos);
     ASSERT_NE(primaryLight, std::string::npos);
+    ASSERT_NE(eligibleLight, std::string::npos);
+    ASSERT_NE(rangeGate, std::string::npos);
     ASSERT_NE(eligibleGate, std::string::npos);
     ASSERT_NE(localShadowWorkDefinition, std::string::npos);
     ASSERT_NE(localShadowGate, std::string::npos);

@@ -5,7 +5,9 @@
 
 #include "Features/ReflectionFeatureAdapter.h"
 
+#include "Features/CoatReflections.h"
 #include "Features/DefaultRenderPassBundle.h"
+#include "Features/IndirectLighting.h"
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
@@ -31,10 +33,9 @@ namespace
 
 ReflectionFeatureAdapter::ReflectionFeatureAdapter(
     DefaultRenderPassBundle* passBundle,
-    PipelineCache* pipelineCache, DiffuseGI* diffuseGI,
-    DiffuseGIHistory* diffuseHistory) noexcept
+    PipelineCache* pipelineCache, CoatReflections* coat) noexcept
     : m_passBundle(passBundle)
-    , m_diffuseGIRecorder(diffuseGI, diffuseHistory)
+    , m_coat(coat)
 {
     m_ssr.SetResources(pipelineCache);
 }
@@ -144,7 +145,9 @@ RenderFeatureDescriptor ReflectionFeatureAdapter::Describe() const
     descriptor.phase = RenderFeaturePhase::Reflection;
     descriptor.consumedResources = {
         {RenderBlackboardResourceId::LightingOutputs,
-         LightingOutputs::SchemaVersion}};
+         LightingOutputs::SchemaVersion},
+        {RenderBlackboardResourceId::IndirectLightingOutputs,
+         IndirectLightingOutputs::SchemaVersion}};
     descriptor.producedResources = {
         {RenderBlackboardResourceId::ReflectionOutputs,
          ReflectionOutputs::SchemaVersion}};
@@ -159,6 +162,7 @@ RenderFeatureDescriptor ReflectionFeatureAdapter::Describe() const
     // When the current profile does not request SSR and no admitted probe GPU
     // work is needed, the boundary is still a valid typed identity resolve.
     descriptor.allowsDataOnlyCompletion = true;
+    descriptor.requiresAllRecordedPasses = true;
     return descriptor;
 }
 
@@ -220,7 +224,6 @@ void ReflectionFeatureAdapter::AddPasses(
     m_finalizedSSRComputeStats = {};
     m_rayTracedReflectionScheduled = false;
     m_outputPublished = false;
-    m_diffuseGIRecorder.BeginRecording();
     if (!m_readiness.IsReadyToExecute())
     {
         return;
@@ -234,7 +237,7 @@ void ReflectionFeatureAdapter::AddPasses(
     }
 
     RenderGraphBlackboardCode code = RenderGraphBlackboardCode::Success;
-    const LightingOutputs* lighting = blackboard.Require<LightingOutputs>(
+    const LightingOutputs* const lighting = blackboard.Require<LightingOutputs>(
         BuiltinRenderFeatureIds::ReflectionResolve, Describe(), &code);
     const uint64 expectedLightingPlanIdentity =
         m_recordContext.lightingPlan != nullptr
@@ -268,6 +271,8 @@ void ReflectionFeatureAdapter::AddPasses(
     const bool reflectionSurfaceDataRequired =
         m_recordContext.requiresReflectionSurfaceData;
     if (lighting == nullptr || code != RenderGraphBlackboardCode::Success ||
+        !MatchesIndirectLightingSource(builder, blackboard, m_recordContext,
+                                       m_preparedContext.resolvedRecipe) ||
         lighting->frameIdentity != m_preparedContext.frameIdentity ||
         lighting->viewIdentity != m_preparedContext.viewIdentity ||
         !lighting->IsCompatibleWithLightingPlan(
@@ -279,33 +284,31 @@ void ReflectionFeatureAdapter::AddPasses(
         (reflectionSurfaceDataRequired && !hasCompleteReflectionSurfaceData))
     {
         SetCompositionFailure(
-            "Reflection identity resolve requires the exact typed LightingOutputs v6");
+            "Reflection identity resolve requires the exact typed LightingOutputs v7");
         return;
     }
 
-    LightingOutputs giLighting;
-    if (m_recordContext.requiresDiffuseSurfaceData)
+    const auto* indirect = blackboard.Require<IndirectLightingOutputs>(
+        BuiltinRenderFeatureIds::ReflectionResolve, Describe(), &code);
+    const auto replacement = ResolveIndirectLightingReplacement(m_recordContext);
+    if (!indirect || code != RenderGraphBlackboardCode::Success ||
+        blackboard.GetProducer(IndirectLightingOutputs::ResourceId) != BuiltinRenderFeatureIds::DiffuseGI ||
+        !indirect->IsCompatibleWith(*lighting) ||
+        indirect->replacement != replacement ||
+        (replacement != IndirectLightingReplacement::None &&
+         m_preparedContext.resolvedRecipe != RenderPipelineRecipe::DeferredQuality))
     {
-        std::string failure;
-        RGTextureHandle resolved;
-        if (!m_diffuseGIRecorder.Record(builder, m_recordContext,
-                                        m_preparedContext.resolvedRecipe,
-                                        *lighting, resolved, failure))
-        {
-            SetCompositionFailure(std::move(failure));
-            return;
-        }
-        giLighting = *lighting;
-        giLighting.hdrSceneColor = resolved;
-        lighting = &giLighting;
+        SetCompositionFailure(
+            "Reflection resolve requires matching IndirectLightingOutputs v1");
+        return;
     }
     ReflectionOutputs outputs;
     outputs.provenance = builder.GetProvenance();
     outputs.frameIdentity = lighting->frameIdentity;
     outputs.viewIdentity = lighting->viewIdentity;
     outputs.lightingPlanIdentity = lighting->lightingPlanIdentity;
-    outputs.resolvedSceneColor = lighting->hdrSceneColor;
-    outputs.resolvedSceneColorMetadata = lighting->hdrSceneColorMetadata;
+    outputs.resolvedSceneColor = indirect->resolvedSceneColor;
+    outputs.resolvedSceneColorMetadata = indirect->resolvedSceneColorMetadata;
     outputs.worldNormal = lighting->worldNormal;
     outputs.worldNormalMetadata = lighting->worldNormalMetadata;
     outputs.materialIdentity = lighting->materialIdentity;
@@ -322,6 +325,8 @@ void ReflectionFeatureAdapter::AddPasses(
     }
     outputs.imageBasedLightingPreserved = true;
 
+    // Only lit reflections have replaced the specular baseline. A diagnostic
+    // view can still explicitly request SSR or have eligible local probes.
     const bool scheduleScreenSpaceReflection =
         !m_recordContext.litReflections &&
         !UsesHybridRayTracedReflectionRoute() &&
@@ -368,10 +373,10 @@ void ReflectionFeatureAdapter::AddPasses(
         // preserves typed IBL; admitted local probes can still resolve.
         inputs.screenSpaceRequested = ssrIdentity.requested;
         inputs.screenSpaceTraceInputsReady = ssrIdentity.inputsReady;
-        inputs.sceneColor = lighting->hdrSceneColor;
+        inputs.sceneColor = indirect->resolvedSceneColor;
         inputs.deviceDepth = m_recordContext.view.depthTarget;
         inputs.normalRoughness = lighting->reflectionGuide;
-        // The v6 lighting producer owns the selected-lobe IBL baseline,
+        // The v7 lighting producer owns the selected-lobe IBL baseline,
         // material response, guide, and exposure state. SSR consumes this whole
         // bundle so its replacement route cannot subtract a different
         // environment source or apply response/exposure twice.
@@ -452,6 +457,16 @@ void ReflectionFeatureAdapter::AddPasses(
         if (outputMatchesPlan)
         {
             outputs.resolvedSceneColor = ssrOutput.resolvedSceneColor;
+            if (m_coat && m_recordContext.requiresDiffuseSurfaceData)
+            {
+                std::string error;
+                if (!m_coat->Record(builder, m_recordContext, *lighting, ssrOutput,
+                                    outputs.resolvedSceneColor, error))
+                {
+                    SetCompositionFailure(std::move(error));
+                    return;
+                }
+            }
             outputs.rawReflection = ssrOutput.rawReflection;
             outputs.confidence = ssrOutput.confidence;
             // Graph composition only proves that ReflectionOutputs owns these
@@ -466,6 +481,11 @@ void ReflectionFeatureAdapter::AddPasses(
         // LightingOutputs identity, which already preserves the resolved IBL
         // contribution. It must never invalidate the required Reflection
         // feature merely because an optional enhancement was unavailable.
+    }
+    if (m_coat && m_recordContext.requiresDiffuseSurfaceData && !m_ssrScheduled)
+    {
+        SetCompositionFailure("Coat transport requires a completed screen-space recording");
+        return;
     }
     if (UsesHybridScreenSpaceReflectionRoute() && !m_ssrScheduled)
     {
@@ -535,21 +555,26 @@ void ReflectionFeatureAdapter::AddPasses(
 void ReflectionFeatureAdapter::OnGraphExecutionFinalized(
     const RenderFeatureGraphExecutionEvidence& evidence)
 {
-    m_diffuseGIRecorder.FinalizeGraphExecution(evidence);
     const bool identityMatches =
         evidence.featureId == BuiltinRenderFeatureIds::ReflectionResolve &&
+        evidence.graphIdentity == m_recordContext.identity.graphIdentity &&
+        evidence.recordingGeneration == m_recordContext.identity.graphRecordingGeneration &&
         evidence.frameIdentity == m_preparedContext.frameIdentity &&
         evidence.viewIdentity == m_preparedContext.viewIdentity;
     const bool dataOnlyFallbackAccepted =
         !m_ssrScheduled && !m_rayTracedReflectionScheduled &&
         evidence.contractCompletedWithoutGraphWork &&
+        evidence.graphPassCount == 0 && evidence.executedGraphPassCount == 0 &&
         evidence.diagnostic.empty();
     const bool accepted = m_outputPublished && identityMatches &&
-        (evidence.HasExactExecution() || dataOnlyFallbackAccepted);
+        ((!evidence.contractCompletedWithoutGraphWork && evidence.HasExactExecution()) ||
+         dataOnlyFallbackAccepted);
     if (m_ssrScheduled)
     {
         m_ssr.FinalizeGraphExecution(accepted);
     }
+    if (m_coat)
+        m_coat->Finalize(evidence, accepted && m_ssrScheduled && m_ssr.GetLastComputeStats().executed);
     if (m_ssrStatsObserved)
     {
         m_finalizedSSRComputeStats = m_ssr.GetLastComputeStats();

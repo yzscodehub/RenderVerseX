@@ -23,27 +23,27 @@ void WindowSubsystem::Initialize()
     desc.graphicsApi = m_config.graphicsApi;
     desc.decorated = m_config.decorated;
     desc.focusOnShow = m_config.focusOnShow;
+    desc.publishFramebufferResizeEvents = false;
 
     m_window = HAL::CreateWindow(desc);
 
     if (!m_window)
     {
+        m_renderSurface = {};
         RVX_CORE_ERROR("Failed to create window");
         return;
     }
 
-    uint32 w, h;
-    m_window->GetFramebufferSize(w, h);
-    m_lastWidth = w;
-    m_lastHeight = h;
-    m_surfaceGeneration = 1;
-    
-    RVX_CORE_INFO("WindowSubsystem initialized: {}x{}", m_lastWidth, m_lastHeight);
+    m_renderSurface = ReadNativeRenderSurface();
+    m_renderSurface.generation = 1;
+
+    RVX_CORE_INFO("WindowSubsystem initialized: {}x{}", m_renderSurface.width, m_renderSurface.height);
 }
 
 void WindowSubsystem::Deinitialize()
 {
     RVX_CORE_DEBUG("WindowSubsystem deinitializing...");
+    m_renderSurface = {};
     m_window.reset();
     RVX_CORE_INFO("WindowSubsystem deinitialized");
 }
@@ -56,19 +56,29 @@ void WindowSubsystem::Tick(float deltaTime)
         return;
 
     m_window->PollEvents();
+    if (!m_window)
+        return;
 
-    // Check for resize
-    uint32 currentWidth, currentHeight;
-    m_window->GetFramebufferSize(currentWidth, currentHeight);
-
-    if (currentWidth != m_lastWidth || currentHeight != m_lastHeight)
+    auto observed = ReadNativeRenderSurface();
+    const bool resized = observed.width != m_renderSurface.width ||
+                         observed.height != m_renderSurface.height;
+    if (HAL::HasSameNativeSurfaceProperties(observed, m_renderSurface))
     {
-        m_lastWidth = currentWidth;
-        m_lastHeight = currentHeight;
-        ++m_surfaceGeneration;
+        return;
+    }
 
-        // Publish resize event
-        EventBus::Get().Publish(HAL::WindowResizedEvent(currentWidth, currentHeight));
+    const bool scaleChanged = observed.contentScale != m_renderSurface.contentScale;
+    observed.generation = m_renderSurface.generation + 1;
+    m_renderSurface = observed;
+
+    if (resized)
+    {
+        EventBus::Get().Publish(HAL::WindowResizedEvent(observed.width, observed.height));
+    }
+    else if (scaleChanged)
+    {
+        EventBus::Get().Publish(HAL::WindowContentScaleChangedEvent(
+            observed.backendWindow, observed.generation, observed.contentScale));
     }
 }
 
@@ -112,7 +122,7 @@ bool WindowSubsystem::RequestResize(uint32 width, uint32 height)
 
 float WindowSubsystem::GetDpiScale() const
 {
-    return m_window ? m_window->GetDpiScale() : 1.0f;
+    return m_renderSurface.contentScale;
 }
 
 void* WindowSubsystem::GetNativeHandle() const
@@ -126,6 +136,11 @@ void* WindowSubsystem::GetInternalHandle() const
 }
 
 HAL::NativeSurfaceDesc WindowSubsystem::CaptureRenderSurface() const
+{
+    return m_renderSurface;
+}
+
+HAL::NativeSurfaceDesc WindowSubsystem::ReadNativeRenderSurface() const
 {
     HAL::NativeSurfaceDesc surface;
     if (!m_window)
@@ -149,7 +164,6 @@ HAL::NativeSurfaceDesc WindowSubsystem::CaptureRenderSurface() const
     surface.width = handles.width;
     surface.height = handles.height;
     surface.contentScale = handles.contentScale;
-    surface.generation = m_surfaceGeneration;
     return surface;
 }
 

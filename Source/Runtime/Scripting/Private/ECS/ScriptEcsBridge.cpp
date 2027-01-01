@@ -14,6 +14,25 @@ namespace RVX::Scripting
 {
 namespace
 {
+    class ScopedOperation
+    {
+    public:
+        explicit ScopedOperation(bool& active) noexcept
+            : m_active(active)
+            , m_previous(std::exchange(active, true))
+        {
+        }
+
+        ~ScopedOperation() noexcept { m_active = m_previous; }
+
+        ScopedOperation(const ScopedOperation&) = delete;
+        ScopedOperation& operator=(const ScopedOperation&) = delete;
+
+    private:
+        bool& m_active;
+        bool m_previous;
+    };
+
     [[nodiscard]] bool IsKnownCommand(SceneECS::ScriptExecutionCommand command)
     {
         return command >= SceneECS::ScriptExecutionCommand::None &&
@@ -187,18 +206,8 @@ bool ScriptEcsEngineGateway::Retire(ScriptEcsInstanceHandle instance)
         return false;
     }
 
-    try
-    {
-        if (m_freeEntries.size() == m_freeEntries.capacity())
-        {
-            m_freeEntries.reserve(m_freeEntries.size() + 1u);
-        }
-    }
-    catch (...)
-    {
-        return false;
-    }
-
+    // Create reserves room for every slot, so retiring this instance cannot
+    // allocate after its OnDestroy callback has already succeeded.
     entry->instance = sol::table();
     entry->program = Program{};
     entry->entity = ECS::EntityHandle::Invalid();
@@ -216,61 +225,67 @@ bool ScriptEcsEngineGateway::Retire(ScriptEcsInstanceHandle instance)
 
 ScriptEcsInstanceHandle ScriptEcsEngineGateway::Create(const ScriptEcsProgramRequest& request)
 {
-    if (!IsOwnerThread() || request.configurationRevision == 0)
+    if (!IsOwnerThread() || m_operationActive || request.configurationRevision == 0)
     {
         return ScriptEcsInstanceHandle::Invalid();
     }
+    const ScopedOperation operation(m_operationActive);
 
-    const std::optional<Program> program = ResolveProgram(request.scriptAssetId, true);
-    if (!program.has_value())
-    {
-        return ScriptEcsInstanceHandle::Invalid();
-    }
-
-    sol::table instance = m_subsystem->GetState().create_table();
-    sol::table metatable = m_subsystem->GetState().create_table();
-    metatable["__index"] = program->classTable;
-    instance[sol::metatable_key] = metatable;
-
-    uint32 index = RVX_INVALID_INDEX;
     try
     {
+        auto program = ResolveProgram(request.scriptAssetId, true);
+        if (!program.has_value())
+        {
+            return ScriptEcsInstanceHandle::Invalid();
+        }
+
+        Entry prepared;
+        prepared.program = std::move(*program);
+        prepared.instance = m_subsystem->GetState().create_table();
+        sol::table metatable = m_subsystem->GetState().create_table();
+        metatable["__index"] = prepared.program.classTable;
+        prepared.instance[sol::metatable_key] = metatable;
+
+        uint32 index = RVX_INVALID_INDEX;
         if (m_freeEntries.empty())
         {
-            if (m_entries.size() == m_entries.capacity())
+            const size_t slotCount = m_entries.size() + 1u;
+            if (m_freeEntries.capacity() < slotCount)
             {
-                m_entries.reserve(m_entries.size() + 1u);
+                const size_t capacity = m_freeEntries.capacity();
+                m_freeEntries.reserve(std::max(slotCount, capacity + capacity / 2u));
             }
             index = static_cast<uint32>(m_entries.size());
-            m_entries.push_back({});
+            m_entries.push_back(std::move(prepared));
         }
         else
         {
             index = m_freeEntries.back();
+            prepared.generation = m_entries[index].generation;
+            m_entries[index] = std::move(prepared);
             m_freeEntries.pop_back();
         }
+
+        // No allocation or script code follows publication of this handle.
+        Entry& entry = m_entries[index];
+        entry.allocated = true;
+        return ScriptEcsInstanceHandle::Create(index, entry.generation);
     }
     catch (...)
     {
         return ScriptEcsInstanceHandle::Invalid();
     }
-
-    Entry& entry = m_entries[index];
-    entry.allocated = true;
-    entry.started = false;
-    entry.program = *program;
-    entry.instance = instance;
-    return ScriptEcsInstanceHandle::Create(index, entry.generation);
 }
 
 bool ScriptEcsEngineGateway::Start(ScriptEcsInstanceHandle instance,
                                    ECS::SceneRuntimeId sceneRuntimeId,
                                    ECS::EntityHandle entity)
 {
-    if (!IsOwnerThread() || !sceneRuntimeId.IsValid() || !entity.IsValid())
+    if (!IsOwnerThread() || m_operationActive || !sceneRuntimeId.IsValid() || !entity.IsValid())
     {
         return false;
     }
+    const ScopedOperation operation(m_operationActive);
 
     Entry* entry = FindEntry(instance);
     if (entry == nullptr || !entry->instance.valid())
@@ -296,10 +311,11 @@ bool ScriptEcsEngineGateway::Start(ScriptEcsInstanceHandle instance,
 
 bool ScriptEcsEngineGateway::Update(ScriptEcsInstanceHandle instance, float deltaTime)
 {
-    if (!IsOwnerThread() || !std::isfinite(deltaTime))
+    if (!IsOwnerThread() || m_operationActive || !std::isfinite(deltaTime))
     {
         return false;
     }
+    const ScopedOperation operation(m_operationActive);
 
     Entry* entry = FindEntry(instance);
     return entry != nullptr && entry->started && entry->instance.valid() &&
@@ -308,10 +324,11 @@ bool ScriptEcsEngineGateway::Update(ScriptEcsInstanceHandle instance, float delt
 
 ScriptEcsStopResult ScriptEcsEngineGateway::Stop(ScriptEcsInstanceHandle instance)
 {
-    if (!IsOwnerThread())
+    if (!IsOwnerThread() || m_operationActive)
     {
         return ScriptEcsStopResult::Failed;
     }
+    const ScopedOperation operation(m_operationActive);
 
     Entry* entry = FindEntry(instance);
     if (entry == nullptr)
@@ -327,10 +344,11 @@ ScriptEcsStopResult ScriptEcsEngineGateway::Stop(ScriptEcsInstanceHandle instanc
 
 bool ScriptEcsEngineGateway::Reload(ScriptEcsInstanceHandle instance)
 {
-    if (!IsOwnerThread())
+    if (!IsOwnerThread() || m_operationActive)
     {
         return false;
     }
+    const ScopedOperation operation(m_operationActive);
 
     Entry* entry = FindEntry(instance);
     if (entry == nullptr)
@@ -382,7 +400,7 @@ bool ScriptEcsEngineGateway::IsInstanceAlive(ScriptEcsInstanceHandle instance) c
 
 bool ScriptEcsEngineGateway::PrepareForShutdown()
 {
-    if (!IsOwnerThread())
+    if (!IsOwnerThread() || m_operationActive)
     {
         return false;
     }
@@ -419,6 +437,8 @@ struct ScriptEcsBridge::State
     {
         ECS::EntityHandle entity = ECS::EntityHandle::Invalid();
         ScriptEcsInstanceHandle instance = ScriptEcsInstanceHandle::Invalid();
+        // One candidate remains owned until Stop confirms its release.
+        ScriptEcsInstanceHandle pendingRetirement = ScriptEcsInstanceHandle::Invalid();
         AssetId scriptAssetId{};
         uint64 configurationRevision = 0;
         bool started = false;
@@ -521,13 +541,13 @@ struct ScriptEcsBridge::State
             });
     }
 
-    [[nodiscard]] bool StopInstance(Binding& binding)
+    [[nodiscard]] bool StopTrackedInstance(ScriptEcsInstanceHandle& instance)
     {
-        if (!binding.instance.IsValid())
+        if (!instance.IsValid())
         {
             return true;
         }
-        const ScriptEcsStopResult result = gateway->Stop(binding.instance);
+        const ScriptEcsStopResult result = gateway->Stop(instance);
         if (result == ScriptEcsStopResult::Failed)
         {
             ++releaseFailureCount;
@@ -537,9 +557,23 @@ struct ScriptEcsBridge::State
         {
             ++stopCount;
         }
-        binding.instance = ScriptEcsInstanceHandle::Invalid();
+        instance = ScriptEcsInstanceHandle::Invalid();
+        return true;
+    }
+
+    [[nodiscard]] bool StopInstance(Binding& binding)
+    {
+        if (!StopTrackedInstance(binding.instance))
+        {
+            return false;
+        }
         binding.started = false;
         return true;
+    }
+
+    [[nodiscard]] bool StopOwnedInstances(Binding& binding)
+    {
+        return StopTrackedInstance(binding.pendingRetirement) && StopInstance(binding);
     }
 
     [[nodiscard]] bool ReleaseBinding(ECS::Registry& registry,
@@ -553,7 +587,7 @@ struct ScriptEcsBridge::State
             return true;
         }
         Binding& binding = bindings[index];
-        if (!StopInstance(binding))
+        if (!StopOwnedInstances(binding))
         {
             return false;
         }
@@ -574,22 +608,21 @@ struct ScriptEcsBridge::State
                                       Binding& binding,
                                       const SceneECS::ScriptBehaviour& behaviour)
     {
-        const ScriptEcsInstanceHandle instance = gateway->Create({
+        binding.pendingRetirement = gateway->Create({
             .scriptAssetId = behaviour.scriptAssetId,
             .configurationRevision = behaviour.configurationRevision,
         });
-        if (!instance.IsValid() || !gateway->IsInstanceAlive(instance))
+        if (!binding.pendingRetirement.IsValid() ||
+            !gateway->IsInstanceAlive(binding.pendingRetirement))
         {
-            if (instance.IsValid() && gateway->Stop(instance) == ScriptEcsStopResult::Failed)
-            {
-                ++releaseFailureCount;
-            }
+            static_cast<void>(StopTrackedInstance(binding.pendingRetirement));
             ++rejectedConfigurationCount;
             binding.status = SceneECS::ScriptBindingStatus::ProgramRejected;
             WriteState(registry, entity, binding.status);
             return false;
         }
-        binding.instance = instance;
+        binding.instance = std::exchange(
+            binding.pendingRetirement, ScriptEcsInstanceHandle::Invalid());
         binding.scriptAssetId = behaviour.scriptAssetId;
         binding.configurationRevision = behaviour.configurationRevision;
         binding.started = false;
@@ -634,16 +667,14 @@ struct ScriptEcsBridge::State
                                                Binding& binding,
                                                const SceneECS::ScriptBehaviour& behaviour)
     {
-        const ScriptEcsInstanceHandle candidate = gateway->Create({
+        binding.pendingRetirement = gateway->Create({
             .scriptAssetId = behaviour.scriptAssetId,
             .configurationRevision = behaviour.configurationRevision,
         });
+        const ScriptEcsInstanceHandle candidate = binding.pendingRetirement;
         if (!candidate.IsValid() || !gateway->IsInstanceAlive(candidate))
         {
-            if (candidate.IsValid())
-            {
-                static_cast<void>(gateway->Stop(candidate));
-            }
+            static_cast<void>(StopTrackedInstance(binding.pendingRetirement));
             ++rejectedConfigurationCount;
             binding.status = SceneECS::ScriptBindingStatus::ProgramRejected;
             WriteState(context.registry, entity, binding.status);
@@ -653,7 +684,7 @@ struct ScriptEcsBridge::State
         const bool shouldStart = binding.started || behaviour.startOnLoad;
         if (shouldStart && !gateway->Start(candidate, sceneRuntimeId, entity))
         {
-            static_cast<void>(gateway->Stop(candidate));
+            static_cast<void>(StopTrackedInstance(binding.pendingRetirement));
             ++invocationFailureCount;
             binding.status = SceneECS::ScriptBindingStatus::InvocationFailed;
             WriteState(context.registry, entity, binding.status);
@@ -661,12 +692,13 @@ struct ScriptEcsBridge::State
         }
         if (!StopInstance(binding))
         {
-            static_cast<void>(gateway->Stop(candidate));
+            static_cast<void>(StopTrackedInstance(binding.pendingRetirement));
             context.ReportFailure("Script instance release failed during configuration replacement.");
             return false;
         }
 
-        binding.instance = candidate;
+        binding.instance = std::exchange(
+            binding.pendingRetirement, ScriptEcsInstanceHandle::Invalid());
         binding.scriptAssetId = behaviour.scriptAssetId;
         binding.configurationRevision = behaviour.configurationRevision;
         binding.started = shouldStart;
@@ -847,6 +879,10 @@ struct ScriptEcsBridge::State
             context.ReportFailure("Script ECS bridge called from a non-owner thread.");
             return;
         }
+        if (shutdownRequested)
+        {
+            return;
+        }
         const ECS::StructuralJournalRead read =
             context.registry.ReadStructuralChanges(structuralCursor);
         if (read.continuity == ECS::StructuralJournalContinuity::Lost)
@@ -877,6 +913,14 @@ struct ScriptEcsBridge::State
             if (hasScript && lifecycle != nullptr &&
                 lifecycle->phase == SceneECS::EntityLifecyclePhase::Alive)
             {
+                // Retire candidates even while the entity is paused or its
+                // newest configuration is invalid. Keep the applied instance.
+                const uint32 index = FindBindingIndex(entity);
+                if (!StopTrackedInstance(bindings[index].pendingRetirement))
+                {
+                    context.ReportFailure("Script candidate release failed during ECS reconciliation.");
+                    return;
+                }
                 continue;
             }
             if (!ReleaseBinding(context.registry, entity, retainCleanup,
@@ -1021,10 +1065,12 @@ struct ScriptEcsBridge::State
 
     [[nodiscard]] bool PrepareForShutdown()
     {
-        if (!IsOwnerThread() || gateway == nullptr)
+        if (!IsOwnerThread() || gateway == nullptr || operationActive)
         {
             return false;
         }
+        const ScopedOperation operation(operationActive);
+        shutdownRequested = true;
         ++shutdownPreparationCount;
         std::vector<ECS::EntityHandle> entities;
         entities.reserve(bindings.size());
@@ -1041,7 +1087,7 @@ struct ScriptEcsBridge::State
             {
                 continue;
             }
-            if (!StopInstance(bindings[index]))
+            if (!StopOwnedInstances(bindings[index]))
             {
                 ++shutdownFailureCount;
                 drained = false;
@@ -1049,14 +1095,12 @@ struct ScriptEcsBridge::State
             }
             EraseBinding(index);
         }
-        if (!gateway->PrepareForShutdown())
+        // Keep EndFrameCleanup registered for the Scene's final acknowledgements.
+        // A failed exact stop must remain owned by this bridge for a later retry.
+        if (drained && !gateway->PrepareForShutdown())
         {
             ++shutdownFailureCount;
             drained = false;
-        }
-        if (drained)
-        {
-            processorsEnabled = false;
         }
         return drained;
     }
@@ -1085,7 +1129,9 @@ struct ScriptEcsBridge::State
     uint64 shutdownPreparationCount = 0;
     uint64 shutdownFailureCount = 0;
     bool initialReconcileComplete = false;
+    bool shutdownRequested = false;
     bool processorsEnabled = false;
+    bool operationActive = false;
 };
 
 ScriptEcsBridge::ScriptEcsBridge(SceneECS::SceneEcsRuntime& runtime,
@@ -1134,8 +1180,14 @@ ScriptEcsBridgeRegistrationResult ScriptEcsBridge::RegisterProcessors()
         {
             if (const std::shared_ptr<State> state = weakState.lock())
             {
+                if (!state->IsOwnerThread() || state->operationActive)
+                {
+                    context.ReportFailure("Script ECS processor entered during another bridge operation.");
+                    return;
+                }
                 if (state->processorsEnabled)
                 {
+                    const ScopedOperation operation(state->operationActive);
                     run(*state, context);
                 }
             }
@@ -1214,6 +1266,7 @@ ScriptEcsInstanceHandle ScriptEcsBridge::FindInstance(ECS::SceneRuntimeId sceneR
         return ScriptEcsInstanceHandle::Invalid();
     }
     const ScriptEcsInstanceHandle instance = m_state->bindings[index].instance;
+    const ScopedOperation operation(m_state->operationActive);
     return instance.IsValid() && m_state->gateway->IsInstanceAlive(instance) ?
                instance :
                ScriptEcsInstanceHandle::Invalid();
@@ -1230,6 +1283,7 @@ ScriptEcsBridgeDiagnosticsSnapshot ScriptEcsBridge::GetDiagnosticsSnapshot() con
     {
         return snapshot;
     }
+    const ScopedOperation operation(m_state->operationActive);
     snapshot.sceneRuntimeId = m_state->sceneRuntimeId;
     snapshot.registration = m_state->registration;
     snapshot.structuralContinuityLossCount = m_state->structuralContinuityLossCount;
@@ -1267,6 +1321,10 @@ ScriptEcsBridgeDiagnosticsSnapshot ScriptEcsBridge::GetDiagnosticsSnapshot() con
             ++snapshot.activeInstanceCount;
         }
         if (binding.instance.IsValid())
+        {
+            ++snapshot.outstandingInstanceCount;
+        }
+        if (binding.pendingRetirement.IsValid())
         {
             ++snapshot.outstandingInstanceCount;
         }

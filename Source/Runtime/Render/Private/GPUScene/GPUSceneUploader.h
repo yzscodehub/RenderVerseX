@@ -21,6 +21,7 @@ namespace RVX
     class RenderGraph;
     class RenderSubmissionResourceBatch;
     class RenderSubmissionTracker;
+    class RenderWorkBudget;
     struct GPUCompletionToken;
 
     /** @brief Renderer-private fixed ordering of one GPU-scene resident table set. */
@@ -75,6 +76,10 @@ namespace RVX
      */
     struct GPUSceneResidentGraphLease
     {
+    private:
+        Ref<RefCounted> m_residentOwner;
+
+    public:
         uint64 version = 0;
         std::array<RHIBufferRef, GPU_SCENE_RESIDENT_TABLE_COUNT> buffers;
         std::array<RGBufferHandle, GPU_SCENE_RESIDENT_TABLE_COUNT> handles;
@@ -118,7 +123,9 @@ namespace RVX
 
         [[nodiscard]] bool Initialize(
             IRHIDevice* device,
-            RenderSubmissionTracker* submissionTracker) noexcept;
+            RenderSubmissionTracker* submissionTracker,
+            std::shared_ptr<RenderWorkBudget> workBudget = {}) noexcept;
+        /** Call after the submission drain or explicit device loss. */
         void Shutdown() noexcept;
 
         /** @brief Observe one committed mirror generation and its exact delta. */
@@ -191,6 +198,10 @@ namespace RVX
 
         [[nodiscard]] const GPUSceneUploadDiagnostics&
             GetDiagnostics() const noexcept;
+        [[nodiscard]] GPUSceneBudgetDiagnostics GetBudgetDiagnostics() const noexcept;
+        /** Submitted upload tokens still awaiting the idle completion pump. */
+        [[nodiscard]] bool HasPendingBudgetCompletion() const noexcept;
+        void PollBudgetCompletions() noexcept;
         [[nodiscard]] const GPUSceneUploadMutationTotals&
             GetMutationTotals() const noexcept;
         [[nodiscard]] bool IsMutationTotalsSaturated() const noexcept;

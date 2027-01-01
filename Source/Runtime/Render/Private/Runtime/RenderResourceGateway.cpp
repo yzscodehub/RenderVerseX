@@ -299,6 +299,11 @@ namespace RVX
         return cancelled;
     }
 
+    ResourceUploadRequestRef RenderResourceGateway::PeekUpload() const noexcept
+    {
+        return m_uploadQueue.Peek();
+    }
+
     ResourceUploadRequestRef RenderResourceGateway::TryDequeueUpload() noexcept
     {
         return m_uploadQueue.TryDequeue();

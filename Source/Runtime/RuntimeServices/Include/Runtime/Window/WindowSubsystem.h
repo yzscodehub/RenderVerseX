@@ -69,13 +69,13 @@ namespace RVX
         /// Check if window should close
         bool ShouldClose() const;
 
-        /// Get framebuffer size
+        /// Query the live framebuffer size. Use CaptureRenderSurface for a committed snapshot.
         void GetFramebufferSize(uint32_t& width, uint32_t& height) const;
 
         /// Request a native resize; Tick publishes the observed framebuffer generation.
         bool RequestResize(uint32 width, uint32 height);
 
-        /// Get DPI scale
+        /// Get the scale from the last committed surface snapshot.
         float GetDpiScale() const;
 
         /// Get native window handle
@@ -84,24 +84,26 @@ namespace RVX
         /// Get backend implementation handle (for APIs that need the windowing object)
         void* GetInternalHandle() const;
 
-        /// Capture and tag the current non-owning rendering surface value.
+        /// Return the surface snapshot committed by Initialize or the last Tick.
         HAL::NativeSurfaceDesc CaptureRenderSurface() const;
 
         /** @brief Current monotonically increasing native-surface generation. */
         [[nodiscard]] uint64 GetRenderSurfaceGeneration() const noexcept
         {
-            return m_surfaceGeneration;
+            return m_renderSurface.generation;
         }
 
         /// Release an OpenGL context from the main/update thread before Render claims it.
         void ReleaseGraphicsContextFromCurrentThread();
 
     private:
+        friend struct WindowSubsystemTestAccess;
+
+        HAL::NativeSurfaceDesc ReadNativeRenderSurface() const;
+
         WindowConfig m_config;
         std::unique_ptr<HAL::IWindow> m_window;
-        uint32_t m_lastWidth = 0;
-        uint32_t m_lastHeight = 0;
-        uint64 m_surfaceGeneration = 0;
+        HAL::NativeSurfaceDesc m_renderSurface{};
     };
 
 } // namespace RVX

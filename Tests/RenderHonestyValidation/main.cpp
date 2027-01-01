@@ -1,8 +1,11 @@
 #include "Common/DeterministicShaderCompiler.h"
 #include "Common/RenderGraphValidationAccess.h"
+#include "CookPublication.h"
 #include "Core/Log.h"
 #include "Core/Serialization/Serialization.h"
+#include "Render/Context/RenderContext.h"
 #include "Render/Debug/GPUProfiler.h"
+#include "Render/SwapChainManager.h"
 #include "Render/Material/MaterialBinder.h"
 #include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/RayTracedShadowPass.h"
@@ -54,12 +57,34 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+namespace RVX
+{
+    struct RenderGraphExecutionTestAccess
+    {
+        static void AttachSurface(RenderContext& context, std::unique_ptr<IRHIDevice> device,
+                                  RHISwapChainRef chain, const HAL::NativeSurfaceDesc& surface)
+        {
+            context.m_device = std::move(device);
+            context.m_swapChain = std::move(chain);
+            context.m_surface = surface;
+        }
+
+        static void MarkUnpresentedResize(RenderContext& context)
+        {
+            context.m_deferredResize = context.m_surface;
+        }
+    };
+}
 
 namespace
 {
@@ -817,15 +842,256 @@ namespace
         }
     };
 
+    std::vector<fs::path> FindCookTransactionResidue(const fs::path& parent)
+    {
+        std::vector<fs::path> paths;
+        for (const fs::directory_entry& entry : fs::directory_iterator(parent))
+        {
+            if (entry.path().filename().string().starts_with(".rvx-"))
+            {
+                paths.push_back(entry.path());
+            }
+        }
+        std::sort(paths.begin(), paths.end());
+        return paths;
+    }
+
     void ExpectNoCookTransactionResidue(const fs::path& outputRoot)
     {
-        const std::string prefix = "." + outputRoot.filename().string() + ".rvx-cook-";
-        for (const fs::directory_entry& entry : fs::directory_iterator(outputRoot.parent_path()))
-        {
-            EXPECT_EQ(entry.path().filename().string().find(prefix), std::string::npos)
-                << "stale cook transaction path: " << entry.path();
-        }
+        EXPECT_TRUE(FindCookTransactionResidue(outputRoot.parent_path()).empty());
     }
+
+    using RVX::Tools::Detail::CookPublicationHooks;
+    using RVX::Tools::Detail::CookPublicationStep;
+    using CookWarnings = std::vector<std::pair<fs::path, std::string>>;
+
+    struct CookPublicationTestFiles
+    {
+        explicit CookPublicationTestFiles(bool externalManifest = true)
+            : manifest(externalManifest ? manifests / "Published.rvxmanifest"
+                                        : output / "Published.rvxmanifest")
+        {
+            fs::create_directories(output.parent_path());
+            fs::create_directories(manifests);
+            WriteTextFile(oldSource / "OldA.ok", "old source A");
+            WriteTextFile(oldSource / "OldB.ok", "old source B");
+            WriteTextFile(newSource / "New.ok", "new source");
+            pipeline.RegisterImporter(std::make_unique<TransactionTestImporter>());
+        }
+
+        ~CookPublicationTestFiles()
+        {
+            std::error_code error;
+            fs::remove_all(dir, error);
+        }
+
+        RVX::Tools::CookManifest CookOld()
+        {
+            return pipeline.CookDirectory(oldSource, output, true, manifest);
+        }
+
+        RVX::Tools::CookManifest CookNew(const CookPublicationHooks& hooks = {})
+        {
+            return RVX::Tools::Detail::CookDirectory(
+                pipeline, newSource, output, true, manifest, hooks);
+        }
+
+        void ExpectResidue(const std::vector<fs::path>& directories = {},
+                           const std::vector<fs::path>& manifestFiles = {}) const
+        {
+            EXPECT_EQ(FindCookTransactionResidue(output.parent_path()), directories);
+            EXPECT_EQ(FindCookTransactionResidue(manifests), manifestFiles);
+        }
+
+        fs::path dir = fs::canonical(MakeTempDir("rvx_cook_publication"));
+        fs::path oldSource = dir / "OldSource";
+        fs::path newSource = dir / "NewSource";
+        fs::path output = dir / "Output" / "Cooked";
+        fs::path manifests = dir / "Manifests";
+        fs::path manifest;
+        RVX::Tools::AssetPipeline pipeline;
+    };
+
+    void ExpectCookedGeneration(const fs::path& source,
+                                const fs::path& output,
+                                const fs::path& manifest,
+                                std::initializer_list<std::string_view> stems)
+    {
+        RVX::Resource::CookManifest parsed;
+        std::string error;
+        ASSERT_TRUE(RVX::Resource::LoadCookManifest(manifest, parsed, error)) << error;
+        ASSERT_EQ(parsed.entries.size(), stems.size());
+
+        std::vector<fs::path> expected;
+        for (const std::string_view stem : stems)
+        {
+            const std::string sourceName = std::string(stem) + ".ok";
+            const std::string outputName = std::string(stem) + ".rva";
+            expected.push_back(output / outputName);
+            EXPECT_EQ(ReadBinaryFile(output / outputName), "transaction-cooked=" + sourceName);
+
+            RVX::Resource::CookManifestExpectation expectation;
+            expectation.selector = {sourceName, outputName, RVX::Resource::CookAssetType::Texture};
+            const auto receipt =
+                RVX::Resource::VerifyCookedAssetAdmission(parsed, source, output, expectation);
+            EXPECT_TRUE(receipt.IsAccepted()) << receipt.detail;
+        }
+        if (manifest.parent_path() == output)
+        {
+            expected.push_back(manifest);
+        }
+        std::sort(expected.begin(), expected.end());
+        std::vector<fs::path> actual;
+        for (const fs::directory_entry& entry : fs::recursive_directory_iterator(output))
+        {
+            if (!entry.is_directory())
+            {
+                actual.push_back(entry.path());
+            }
+        }
+        std::sort(actual.begin(), actual.end());
+        EXPECT_EQ(actual, expected);
+    }
+
+    void ExpectSuccessfulPublication(const RVX::Tools::CookManifest& manifest, size_t count)
+    {
+        EXPECT_TRUE(manifest.manifestWritten) << manifest.manifestError;
+        EXPECT_TRUE(manifest.manifestError.empty()) << manifest.manifestError;
+        EXPECT_EQ(manifest.GetSuccessCount(), count);
+        EXPECT_EQ(manifest.GetFailureCount(), 0u);
+    }
+}
+
+TEST_F(RenderHonestyValidationFixture, RepairSurfaceReadyDeviceAloneCannotCommitNewGeneration)
+{
+    using namespace RVX;
+    class Device final : public NullDevice
+    {
+    public:
+        RHIBackendType GetBackendType() const override { return RHIBackendType::DX11; }
+    };
+    class Chain final : public RHISwapChain
+    {
+    public:
+        RHITexture* GetCurrentBackBuffer() override { ++acquires; return nullptr; }
+        RHITextureView* GetCurrentBackBufferView() override { ++acquires; return nullptr; }
+        uint32 GetCurrentBackBufferIndex() const override { return 0u; }
+        RHIPresentResult Present() override { return RHIPresentResult::NotPresented; }
+        RHISwapChainResizeResult Resize(uint32 requestedWidth, uint32 requestedHeight) override
+        {
+            ++resizeCalls;
+            if (apply)
+            {
+                width = requestedWidth;
+                height = requestedHeight;
+            }
+            return outcome;
+        }
+        bool NeedsSurfaceRebuild() const noexcept override { return unavailable; }
+        uint32 GetWidth() const override { return width; }
+        uint32 GetHeight() const override { return height; }
+        RHIFormat GetFormat() const override { return RHIFormat::RGBA8_UNORM; }
+        uint32 GetBufferCount() const override { return 2; }
+        RHISwapChainResizeResult outcome = RHISwapChainResizeResult::Retry;
+        bool apply = false;
+        bool unavailable = true;
+        uint32 width = 320;
+        uint32 height = 180;
+        uint32 acquires = 0;
+        uint32 resizeCalls = 0;
+    };
+
+    RenderContext context;
+    auto chain = MakeRef<Chain>();
+    HAL::NativeSurfaceDesc surface;
+    surface.platform = HAL::NativeSurfacePlatform::Win32;
+    surface.nativeWindow = 1;
+    surface.width = 320;
+    surface.height = 180;
+    surface.generation = 1;
+    RenderGraphExecutionTestAccess::AttachSurface(context, std::make_unique<Device>(), chain, surface);
+    auto requested = surface;
+    requested.width = 640;
+    requested.height = 360;
+    ++requested.generation;
+    EXPECT_EQ(context.TryResizeSwapChain(requested), RHISwapChainResizeResult::Retry);
+    EXPECT_EQ(context.GetSurface().generation, surface.generation);
+    EXPECT_EQ(context.GetSurface().width, surface.width);
+
+    SwapChainManager adapter;
+    adapter.Initialize(context.GetDevice(), chain.Get());
+    adapter.Resize(requested.width, requested.height);
+    EXPECT_FALSE(adapter.GetLastDiagnostics().initialized);
+    EXPECT_FALSE(adapter.GetLastDiagnostics().reason.empty());
+
+    chain->unavailable = false;
+    chain->outcome = RHISwapChainResizeResult::Failed;
+    EXPECT_EQ(context.TryResizeSwapChain(requested), RHISwapChainResizeResult::Failed);
+    EXPECT_EQ(context.GetSurface().generation, surface.generation);
+    chain->outcome = RHISwapChainResizeResult::Applied;
+    EXPECT_EQ(context.TryResizeSwapChain(requested), RHISwapChainResizeResult::Retry);
+    EXPECT_EQ(context.GetSurface().height, surface.height);
+    chain->apply = true;
+    chain->unavailable = true;
+    EXPECT_FALSE(context.ResizeSwapChain(requested));
+    EXPECT_EQ(context.GetSurface().generation, surface.generation);
+    chain->unavailable = false;
+    ASSERT_TRUE(context.ResizeSwapChain(requested));
+    EXPECT_EQ(context.GetSurface().generation, requested.generation);
+    EXPECT_EQ(context.GetSurface().width, requested.width);
+    EXPECT_EQ(context.GetSurface().height, requested.height);
+    EXPECT_FALSE(context.ResizeSwapChain(requested));
+
+    // A stale same-size generation without an intervening pending resize
+    // still follows the original native rebind policy.
+    auto restored = requested;
+    restored.generation = 4;
+    EXPECT_EQ(context.ClassifyNativeSurfaceUpdate(restored), HAL::NativeSurfaceUpdateKind::Replace);
+    auto transient = surface;
+    transient.generation = 3;
+    chain->outcome = RHISwapChainResizeResult::Retry;
+    chain->apply = false;
+    EXPECT_EQ(context.TryResizeSwapChain(transient), RHISwapChainResizeResult::Retry);
+    EXPECT_EQ(context.TryResizeSwapChain(restored), RHISwapChainResizeResult::Retry);
+    auto conflicting = restored;
+    ++conflicting.nativeWindow;
+    EXPECT_EQ(context.TryResizeSwapChain(conflicting), RHISwapChainResizeResult::Failed);
+    chain->outcome = RHISwapChainResizeResult::Applied;
+    EXPECT_EQ(context.TryResizeSwapChain(restored), RHISwapChainResizeResult::Applied);
+    EXPECT_EQ(context.GetSurface().generation, restored.generation);
+    auto sameSize = restored;
+    ++sameSize.generation;
+    EXPECT_EQ(context.ClassifyNativeSurfaceUpdate(sameSize), HAL::NativeSurfaceUpdateKind::Replace);
+    RenderGraphExecutionTestAccess::MarkUnpresentedResize(context);
+    EXPECT_EQ(context.TryResizeSwapChain(sameSize), RHISwapChainResizeResult::Applied);
+    EXPECT_EQ(context.GetSurface().generation, sameSize.generation);
+
+    auto scaled = sameSize;
+    ++scaled.generation;
+    scaled.contentScale = 1.5f;
+    const uint32 beforeScale = chain->resizeCalls;
+    EXPECT_EQ(context.ClassifyNativeSurfaceUpdate(scaled), HAL::NativeSurfaceUpdateKind::MetadataOnly);
+    EXPECT_TRUE(context.UpdateSurfaceMetadata(scaled));
+    EXPECT_FLOAT_EQ(context.GetSurface().contentScale, scaled.contentScale);
+    EXPECT_EQ(context.GetSurface().generation, scaled.generation);
+    EXPECT_FALSE(context.UpdateSurfaceMetadata(scaled));
+    EXPECT_EQ(chain->resizeCalls, beforeScale);
+
+    auto next = scaled;
+    ++next.generation;
+    next.contentScale = 2.0f;
+    chain->unavailable = true;
+    EXPECT_FALSE(context.UpdateSurfaceMetadata(next));
+    EXPECT_EQ(context.ClassifyNativeSurfaceUpdate(next), HAL::NativeSurfaceUpdateKind::Resize);
+    chain->unavailable = false;
+    RenderGraphExecutionTestAccess::MarkUnpresentedResize(context);
+    EXPECT_FALSE(context.UpdateSurfaceMetadata(next));
+    EXPECT_EQ(context.ClassifyNativeSurfaceUpdate(next), HAL::NativeSurfaceUpdateKind::Resize);
+    EXPECT_EQ(context.GetSurface().generation, scaled.generation);
+    EXPECT_EQ(chain->resizeCalls, beforeScale);
+    EXPECT_EQ(context.TryResizeSwapChain(next), RHISwapChainResizeResult::Applied);
+    EXPECT_EQ(chain->resizeCalls, beforeScale + 1u);
+    EXPECT_EQ(chain->acquires, 0u);
 }
 
 TEST_F(RenderHonestyValidationFixture, JsonArchiveRejectsInvalidJson)
@@ -1127,41 +1393,39 @@ TEST_F(RenderHonestyValidationFixture,
 TEST_F(RenderHonestyValidationFixture,
        CookDirectoryIdentityAndStagingTamperFailuresPreserveExistingPackage)
 {
-    const auto runFailure = [](const char* testName,
-                               const std::string& sourceFile,
+    const auto runFailure = [](const std::string& sourceFile,
                                RVX::Tools::AssetPipeline::StagingMutator stagingMutator)
     {
-        const fs::path dir = MakeTempDir(testName);
-        const fs::path sourceRoot = dir / "Source";
-        const fs::path outputRoot = dir / "Cooked";
-        const fs::path manifestPath = outputRoot / "CookManifest.rvxmanifest";
-        WriteTextFile(sourceRoot / sourceFile, "transaction source");
-        WriteTextFile(outputRoot / "Existing" / "legacy.rva", "old package artifact");
-        WriteTextFile(manifestPath, "old package manifest");
-        const std::string oldArtifact = ReadBinaryFile(outputRoot / "Existing" / "legacy.rva");
-        const std::string oldManifest = ReadBinaryFile(manifestPath);
+        CookPublicationTestFiles files;
+        ExpectSuccessfulPublication(files.CookOld(), 2u);
+        ASSERT_NO_FATAL_FAILURE(ExpectCookedGeneration(files.oldSource, files.output,
+                                                       files.manifest, {"OldA", "OldB"}));
+        const bool hasStagingMutator = static_cast<bool>(stagingMutator);
+        const std::string oldManifest = ReadBinaryFile(files.manifest);
+        fs::remove(files.newSource / "New.ok");
+        WriteTextFile(files.newSource / sourceFile, "transaction source");
 
-        RVX::Tools::AssetPipeline pipeline;
-        pipeline.RegisterImporter(std::make_unique<TransactionTestImporter>());
-        const RVX::Tools::CookManifest manifest = pipeline.CookDirectory(
-            sourceRoot, outputRoot, true, manifestPath, nullptr, nullptr, std::move(stagingMutator));
+        const RVX::Tools::CookManifest manifest = files.pipeline.CookDirectory(
+            files.newSource, files.output, true, files.manifest, nullptr, nullptr,
+            std::move(stagingMutator));
 
-        EXPECT_FALSE(manifest.manifestWritten) << manifest.manifestError;
-        EXPECT_EQ(ReadBinaryFile(outputRoot / "Existing" / "legacy.rva"), oldArtifact);
-        EXPECT_EQ(ReadBinaryFile(manifestPath), oldManifest);
-        EXPECT_FALSE(fs::exists(outputRoot / fs::path(sourceFile).replace_extension(".rva")));
-        ExpectNoCookTransactionResidue(outputRoot);
-        fs::remove_all(dir);
+        EXPECT_FALSE(manifest.manifestWritten);
+        EXPECT_NE(manifest.manifestError.find(hasStagingMutator
+                                                 ? "manifest validation failed"
+                                                 : "one or more entries failed"),
+                  std::string::npos);
+        EXPECT_EQ(ReadBinaryFile(files.manifest), oldManifest);
+        ExpectCookedGeneration(files.oldSource, files.output, files.manifest, {"OldA", "OldB"});
+        files.ExpectResidue();
     };
 
     // The importer reports a product that does not exist, so identity capture
     // fails after a primary staged artifact has already been written.
-    runFailure("rvx_cook_transaction_identity_failure", "Asset.missing", {});
+    runFailure("Asset.missing", {});
 
     // This models a post-import/tamper race: Save re-hashes staged artifacts
     // immediately before publication and must fail rather than publish.
-    runFailure("rvx_cook_transaction_tamper_failure",
-               "Asset.ok",
+    runFailure("Asset.ok",
                [](RVX::Tools::CookManifest&,
                   const fs::path& stagingOutputRoot,
                   std::string& outError)
@@ -1178,30 +1442,288 @@ TEST_F(RenderHonestyValidationFixture,
                });
 }
 
+TEST_F(RenderHonestyValidationFixture, CookDirectoryRuntimeReaderRejectsDuplicateBeforePublication)
+{
+    CookPublicationTestFiles files;
+    ExpectSuccessfulPublication(files.CookOld(), 2u);
+    const std::string previous = ReadBinaryFile(files.manifest);
+    const auto result = files.pipeline.CookDirectory(
+        files.newSource, files.output, true, files.manifest, nullptr, nullptr,
+        [](RVX::Tools::CookManifest& manifest, const fs::path&, std::string&)
+        {
+            // Each entry re-hashes successfully. Only the reader's strict order
+            // check rejects this staged manifest as a whole.
+            if (manifest.entries.size() != 1u)
+            {
+                return false;
+            }
+            manifest.entries.push_back(manifest.entries.front());
+            return true;
+        });
+
+    EXPECT_FALSE(result.manifestWritten);
+    EXPECT_NE(result.manifestError.find("Runtime rejected the generated cook manifest"),
+              std::string::npos) << result.manifestError;
+    EXPECT_NE(result.manifestError.find("strict canonical order"), std::string::npos);
+    EXPECT_EQ(ReadBinaryFile(files.manifest), previous);
+    ExpectCookedGeneration(files.oldSource, files.output, files.manifest, {"OldA", "OldB"});
+    files.ExpectResidue();
+}
+
 TEST_F(RenderHonestyValidationFixture, CookDirectorySuccessReplacesWholePackageAndExternalManifest)
 {
-    const fs::path dir = MakeTempDir("rvx_cook_transaction_success");
-    const fs::path sourceRoot = dir / "Source";
-    const fs::path outputRoot = dir / "Cooked";
-    const fs::path manifestPath = dir / "PublishedManifest.rvxmanifest";
-    WriteTextFile(sourceRoot / "New.ok", "new source");
-    WriteTextFile(outputRoot / "Obsolete" / "old.rva", "old package artifact");
-    WriteTextFile(manifestPath, "old external manifest");
+    for (const bool externalManifest : {false, true})
+    {
+        SCOPED_TRACE(externalManifest);
+        CookPublicationTestFiles files(externalManifest);
+        ExpectSuccessfulPublication(files.CookOld(), 2u);
+        ASSERT_NO_FATAL_FAILURE(ExpectCookedGeneration(files.oldSource, files.output,
+                                                       files.manifest, {"OldA", "OldB"}));
+        ExpectSuccessfulPublication(files.CookNew(), 1u);
+        ExpectCookedGeneration(files.newSource, files.output, files.manifest, {"New"});
+        EXPECT_NE(ReadBinaryFile(files.manifest).find("sourceRoot=.\n"), std::string::npos);
+        EXPECT_NE(ReadBinaryFile(files.manifest).find("outputRoot=.\n"), std::string::npos);
+        files.ExpectResidue();
+    }
+}
 
-    RVX::Tools::AssetPipeline pipeline;
-    pipeline.RegisterImporter(std::make_unique<TransactionTestImporter>());
-    const RVX::Tools::CookManifest manifest =
-        pipeline.CookDirectory(sourceRoot, outputRoot, true, manifestPath);
+TEST_F(RenderHonestyValidationFixture, CookDirectoryExternalManifestPublicationFailureRollsBack)
+{
+    for (const bool hasPreviousGeneration : {false, true})
+    {
+        SCOPED_TRACE(hasPreviousGeneration);
+        CookPublicationTestFiles files;
+        std::string oldManifest;
+        if (hasPreviousGeneration)
+        {
+            ExpectSuccessfulPublication(files.CookOld(), 2u);
+            ASSERT_NO_FATAL_FAILURE(ExpectCookedGeneration(files.oldSource, files.output,
+                                                           files.manifest, {"OldA", "OldB"}));
+            oldManifest = ReadBinaryFile(files.manifest);
+        }
 
-    ASSERT_TRUE(manifest.manifestWritten) << manifest.manifestError;
-    EXPECT_TRUE(fs::exists(outputRoot / "New.rva"));
-    EXPECT_FALSE(fs::exists(outputRoot / "Obsolete" / "old.rva"));
-    EXPECT_NE(ReadBinaryFile(manifestPath).find("successCount=1"), std::string::npos);
-    EXPECT_NE(ReadBinaryFile(manifestPath).find("sourceRoot=.\n"), std::string::npos);
-    EXPECT_NE(ReadBinaryFile(manifestPath).find("outputRoot=.\n"), std::string::npos);
-    ExpectNoCookTransactionResidue(outputRoot);
+        bool publicationAttempted = false;
+        CookPublicationHooks hooks;
+        hooks.before = [&](CookPublicationStep step, const fs::path& path) -> std::error_code
+        {
+            if (step != CookPublicationStep::PublishExternalManifest)
+            {
+                return {};
+            }
+            publicationAttempted = true;
+            EXPECT_EQ(path, files.manifest);
+            EXPECT_TRUE(fs::exists(files.output / "New.rva"));
+            return std::make_error_code(std::errc::permission_denied);
+        };
+        const auto result = files.CookNew(hooks);
 
-    fs::remove_all(dir);
+        EXPECT_TRUE(publicationAttempted);
+        EXPECT_FALSE(result.manifestWritten);
+        EXPECT_NE(result.manifestError.find("Cook transaction publication failed"), std::string::npos);
+        EXPECT_NE(result.manifestError.find(files.manifest.filename().string()), std::string::npos);
+        EXPECT_EQ(result.manifestError.find("rollback incomplete"), std::string::npos);
+        if (hasPreviousGeneration)
+        {
+            EXPECT_EQ(ReadBinaryFile(files.manifest), oldManifest);
+            ExpectCookedGeneration(files.oldSource, files.output, files.manifest, {"OldA", "OldB"});
+        }
+        else
+        {
+            EXPECT_FALSE(fs::exists(files.output));
+            EXPECT_FALSE(fs::exists(files.manifest));
+        }
+        files.ExpectResidue();
+    }
+}
+
+TEST_F(RenderHonestyValidationFixture, CookDirectoryCleanupFailureKeepsPublishedGeneration)
+{
+    CookPublicationTestFiles files;
+    ExpectSuccessfulPublication(files.CookOld(), 2u);
+    ASSERT_NO_FATAL_FAILURE(ExpectCookedGeneration(files.oldSource, files.output,
+                                                   files.manifest, {"OldA", "OldB"}));
+    const std::string oldManifest = ReadBinaryFile(files.manifest);
+    fs::path oldOutputBackup;
+    fs::path oldManifestBackup;
+    CookWarnings warnings;
+    CookPublicationHooks hooks;
+    hooks.before = [&](CookPublicationStep step, const fs::path& path) -> std::error_code
+    {
+        if (step == CookPublicationStep::RemoveOutputBackup)
+        {
+            oldOutputBackup = path;
+            EXPECT_TRUE(fs::exists(path / "OldA.rva"));
+        }
+        if (step == CookPublicationStep::RemoveManifestBackup)
+        {
+            oldManifestBackup = path;
+            EXPECT_FALSE(oldOutputBackup.empty());
+            EXPECT_FALSE(fs::exists(oldOutputBackup));
+            return std::make_error_code(std::errc::permission_denied);
+        }
+        return {};
+    };
+    hooks.warning = [&](const fs::path& path, std::string_view message)
+    {
+        warnings.emplace_back(path, std::string(message));
+    };
+    const auto result = files.CookNew(hooks);
+
+    ExpectSuccessfulPublication(result, 1u);
+    ASSERT_FALSE(oldManifestBackup.empty());
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_EQ(warnings[0].first, oldManifestBackup);
+    EXPECT_FALSE(warnings[0].second.empty());
+    EXPECT_EQ(ReadBinaryFile(oldManifestBackup), oldManifest);
+    ExpectCookedGeneration(files.newSource, files.output, files.manifest, {"New"});
+    files.ExpectResidue({}, {oldManifestBackup});
+}
+
+TEST_F(RenderHonestyValidationFixture, CookDirectoryPartialBackupCleanupContinuesAfterCommit)
+{
+    for (const bool externalManifest : {false, true})
+    {
+        SCOPED_TRACE(externalManifest);
+        CookPublicationTestFiles files(externalManifest);
+        ExpectSuccessfulPublication(files.CookOld(), 2u);
+        ASSERT_NO_FATAL_FAILURE(ExpectCookedGeneration(files.oldSource, files.output,
+                                                       files.manifest, {"OldA", "OldB"}));
+        fs::path oldOutputBackup;
+        fs::path oldManifestBackup;
+        CookWarnings warnings;
+        CookPublicationHooks hooks;
+        hooks.before = [&](CookPublicationStep step, const fs::path& path) -> std::error_code
+        {
+            if (step == CookPublicationStep::RemoveOutputBackup)
+            {
+                oldOutputBackup = path;
+                EXPECT_TRUE(fs::remove(path / "OldA.rva"));
+                return std::make_error_code(std::errc::permission_denied);
+            }
+            if (step == CookPublicationStep::RemoveManifestBackup)
+            {
+                oldManifestBackup = path;
+            }
+            return {};
+        };
+        hooks.warning = [&](const fs::path& path, std::string_view message)
+        {
+            warnings.emplace_back(path, std::string(message));
+        };
+        const auto result = files.CookNew(hooks);
+
+        ExpectSuccessfulPublication(result, 1u);
+        ASSERT_FALSE(oldOutputBackup.empty());
+        ASSERT_EQ(warnings.size(), 1u);
+        EXPECT_EQ(warnings[0].first, oldOutputBackup);
+        EXPECT_FALSE(warnings[0].second.empty());
+        EXPECT_FALSE(fs::exists(oldOutputBackup / "OldA.rva"));
+        EXPECT_TRUE(fs::exists(oldOutputBackup / "OldB.rva"));
+        EXPECT_EQ(!oldManifestBackup.empty(), externalManifest);
+        if (externalManifest)
+        {
+            EXPECT_FALSE(fs::exists(oldManifestBackup));
+        }
+        ExpectCookedGeneration(files.newSource, files.output, files.manifest, {"New"});
+        files.ExpectResidue({oldOutputBackup});
+    }
+}
+
+TEST_F(RenderHonestyValidationFixture, CookDirectoryCleanupFailuresAndExceptionsRemainIndependent)
+{
+    for (const bool throwDuringCleanup : {false, true})
+    {
+        SCOPED_TRACE(throwDuringCleanup);
+        CookPublicationTestFiles files;
+        ExpectSuccessfulPublication(files.CookOld(), 2u);
+        ASSERT_NO_FATAL_FAILURE(ExpectCookedGeneration(files.oldSource, files.output,
+                                                       files.manifest, {"OldA", "OldB"}));
+        fs::path oldOutputBackup;
+        fs::path oldManifestBackup;
+        CookWarnings warnings;
+        CookPublicationHooks hooks;
+        hooks.before = [&](CookPublicationStep step, const fs::path& path) -> std::error_code
+        {
+            if (step == CookPublicationStep::RemoveOutputBackup)
+            {
+                oldOutputBackup = path;
+                if (throwDuringCleanup)
+                {
+                    throw std::runtime_error("injected output backup cleanup exception");
+                }
+                return std::make_error_code(std::errc::permission_denied);
+            }
+            if (step == CookPublicationStep::RemoveManifestBackup)
+            {
+                oldManifestBackup = path;
+                return std::make_error_code(std::errc::permission_denied);
+            }
+            return {};
+        };
+        hooks.warning = [&](const fs::path& path, std::string_view message)
+        {
+            warnings.emplace_back(path, std::string(message));
+            if (path == oldOutputBackup && throwDuringCleanup)
+            {
+                throw std::runtime_error("injected warning exception");
+            }
+        };
+        const auto result = files.CookNew(hooks);
+
+        ExpectSuccessfulPublication(result, 1u);
+        ASSERT_FALSE(oldOutputBackup.empty());
+        ASSERT_FALSE(oldManifestBackup.empty());
+        ASSERT_EQ(warnings.size(), 2u);
+        EXPECT_EQ(warnings[0].first, oldOutputBackup);
+        EXPECT_EQ(warnings[1].first, oldManifestBackup);
+        EXPECT_FALSE(warnings[0].second.empty());
+        EXPECT_FALSE(warnings[1].second.empty());
+        if (throwDuringCleanup)
+        {
+            EXPECT_NE(warnings[0].second.find("injected output backup cleanup exception"),
+                      std::string::npos);
+        }
+        ExpectCookedGeneration(files.newSource, files.output, files.manifest, {"New"});
+        ExpectCookedGeneration(files.oldSource, oldOutputBackup, oldManifestBackup,
+                               {"OldA", "OldB"});
+        files.ExpectResidue({oldOutputBackup}, {oldManifestBackup});
+    }
+}
+
+TEST_F(RenderHonestyValidationFixture, CookDirectoryIncompleteRollbackRetainsRecoverableBackup)
+{
+    CookPublicationTestFiles files;
+    ExpectSuccessfulPublication(files.CookOld(), 2u);
+    ASSERT_NO_FATAL_FAILURE(ExpectCookedGeneration(files.oldSource, files.output,
+                                                   files.manifest, {"OldA", "OldB"}));
+    const std::string oldManifest = ReadBinaryFile(files.manifest);
+    fs::path oldOutputBackup;
+    CookPublicationHooks hooks;
+    hooks.before = [&](CookPublicationStep step, const fs::path& path) -> std::error_code
+    {
+        if (step == CookPublicationStep::PublishExternalManifest)
+        {
+            return std::make_error_code(std::errc::permission_denied);
+        }
+        if (step == CookPublicationStep::RestoreOutput)
+        {
+            oldOutputBackup = path;
+            return std::make_error_code(std::errc::permission_denied);
+        }
+        return {};
+    };
+    const auto result = files.CookNew(hooks);
+
+    EXPECT_FALSE(result.manifestWritten);
+    EXPECT_NE(result.manifestError.find("Cook transaction publication failed"), std::string::npos);
+    EXPECT_NE(result.manifestError.find(files.manifest.filename().string()), std::string::npos);
+    EXPECT_NE(result.manifestError.find("rollback incomplete"), std::string::npos);
+    ASSERT_FALSE(oldOutputBackup.empty());
+    EXPECT_NE(result.manifestError.find(oldOutputBackup.filename().string()), std::string::npos);
+    EXPECT_FALSE(fs::exists(files.output));
+    EXPECT_EQ(ReadBinaryFile(files.manifest), oldManifest);
+    ExpectCookedGeneration(files.oldSource, oldOutputBackup, files.manifest, {"OldA", "OldB"});
+    files.ExpectResidue({oldOutputBackup});
 }
 
 TEST_F(RenderHonestyValidationFixture, CookManifestV2IsContentHashStableAcrossEquivalentCooks)

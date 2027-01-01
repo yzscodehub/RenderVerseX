@@ -163,16 +163,6 @@ bool RoadsideStationSample::Setup(SampleContext& context, std::string& outError)
         outError = "Northline requires its fixed cooked models in placement order";
         return false;
     }
-    m_models.resize(expectedIds.size());
-    for (size_t i = 0; i < expectedIds.size(); ++i)
-    {
-        if (!context.models.RequestByAssetId(expectedIds[i], m_models[i], outError))
-        {
-            Shutdown(context);
-            return false;
-        }
-    }
-
     SampleEnvironmentLoadOptions environmentOptions;
     environmentOptions.quality = context.options.quality;
     environmentOptions.smoke = context.options.smoke;
@@ -445,28 +435,43 @@ void RoadsideStationSample::Update(SampleContext& context, float deltaTime)
     if (!m_error.empty())
         return;
 
-    bool modelsReady = true;
-    for (auto& model : m_models)
-    {
-        const auto status = context.models.UpdateReadiness(model);
-        if (status.IsTerminal())
-        {
-            m_error = "Northline model load failed: " + status.diagnostic;
-            return;
-        }
-        modelsReady &= model.IsCPUReady();
-    }
     const auto environment = context.environments.UpdateReadiness(m_environment);
     if (environment.IsTerminal())
     {
         m_error = "Northline environment load failed: " + environment.diagnostic;
         return;
     }
+    // Keep the skybox in its own presented revision. The nine authored models
+    // prepare concurrently, then acquire identities in placement order.
+    if (m_models.empty() && m_environment.IsValid() &&
+        !context.models.RequestGroupByAssetId(context.options.modelAssetIds, m_models, m_error))
+        return;
+
+    bool modelsReady = !m_models.empty();
+    for (auto& model : m_models)
+    {
+        context.models.PollReadiness(model);
+        if (model.status.IsTerminal())
+        {
+            // A failed group can already have released an earlier peer.
+            // Prefer the failing request's own diagnostic over a stale handle.
+            m_error = "Northline model load failed for " + model.resourcePath + ": " + model.status.diagnostic;
+            if (model.lastReadinessRequest == model.request)
+                return;
+        }
+        modelsReady &= model.IsCPUReady();
+    }
+    if (!m_error.empty())
+        return;
     if (modelsReady && !m_placed)
     {
         m_placed = PlaceReadyModels(context, m_error);
         if (!m_placed)
+        {
+            for (auto& model : m_models)
+                static_cast<void>(context.models.Cancel(model));
             return;
+        }
     }
 
     if (m_walkthrough && m_epochStarted && m_walkthroughTick < EndTick)

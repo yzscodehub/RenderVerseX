@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -264,6 +265,11 @@ namespace RVX
                 vkDestroySemaphore(m_device, m_renderFinishedSemaphores[i], nullptr);
         }
 
+        for (auto& page : m_largeDescriptorPools)
+        {
+            if (page.pool)
+                vkDestroyDescriptorPool(m_device, page.pool, nullptr);
+        }
         if (m_descriptorPool)
             vkDestroyDescriptorPool(m_device, m_descriptorPool, nullptr);
 
@@ -648,6 +654,8 @@ namespace RVX
         m_enabledDrawIndirectCount = false;
         m_enabledDrawIndirectCountKHR = false;
         m_enabledDescriptorIndexing = false;
+        m_enabledSampledImageNonUniformIndexing = false;
+        m_enabledStorageBufferNonUniformIndexing = false;
         m_enabledBufferDeviceAddress = false;
         m_enabledGeometryShader = false;
         m_enabledTessellationShader = false;
@@ -986,6 +994,10 @@ namespace RVX
         m_enabledDrawIndirectCount = enableDrawIndirectCount;
         m_enabledDrawIndirectCountKHR = khrDrawIndirectCountAvailable;
         m_enabledDescriptorIndexing = enableDescriptorIndexing;
+        m_enabledSampledImageNonUniformIndexing =
+            vulkan12Features.shaderSampledImageArrayNonUniformIndexing == VK_TRUE;
+        m_enabledStorageBufferNonUniformIndexing =
+            vulkan12Features.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE;
         m_enabledBufferDeviceAddress = enableBufferDeviceAddress;
         m_enabledGeometryShader = enableGeometryShader;
         m_enabledTessellationShader = enableTessellationShader;
@@ -1174,8 +1186,132 @@ namespace RVX
         poolInfo.poolSizeCount = static_cast<uint32>(poolSizes.size());
         poolInfo.pPoolSizes = poolSizes.data();
 
-        VK_CHECK(vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &m_descriptorPool));
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        const VkResult result = vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &pool);
+        if (result != VK_SUCCESS)
+        {
+            RVX_RHI_ERROR("Vulkan descriptor pool creation failed: {}", static_cast<int>(result));
+            return false;
+        }
+        m_descriptorPool = pool;
         return true;
+    }
+
+    VulkanDescriptorPoolPage* VulkanDevice::FindLargeDescriptorPool(
+        const VulkanDescriptorSetLayout& layout)
+    {
+        // Pool accounting is by Vulkan descriptor type. Read-only and writable
+        // buffers, for example, draw from the same storage-buffer allocation.
+        std::vector<VkDescriptorPoolSize> sizes;
+        for (const auto& entry : layout.GetEntries())
+        {
+            const auto type = ToVkDescriptorType(entry.type);
+            auto row = std::find_if(sizes.begin(), sizes.end(),
+                [type](const auto& size) { return size.type == type; });
+            if (row == sizes.end())
+            {
+                sizes.push_back({type, 0u});
+                row = sizes.end() - 1;
+            }
+            const uint64 count = row->descriptorCount + uint64{entry.count} * RVX_LARGE_SETS_PER_POOL;
+            if (count > std::numeric_limits<uint32>::max())
+            {
+                RVX_RHI_ERROR("Vulkan large descriptor pool capacity overflow");
+                return nullptr;
+            }
+            row->descriptorCount = static_cast<uint32>(count);
+        }
+        std::sort(sizes.begin(), sizes.end(),
+            [](const auto& a, const auto& b) { return a.type < b.type; });
+        VulkanDescriptorPoolPage* spare = nullptr;
+        for (auto& page : m_largeDescriptorPools)
+        {
+            if (page.liveSets == RVX_LARGE_SETS_PER_POOL)
+                continue;
+            if (page.pool && std::ranges::equal(page.sizes, sizes, [](const auto& a, const auto& b)
+                {
+                    return a.type == b.type && a.descriptorCount == b.descriptorCount;
+                }))
+                return &page;
+            if (!page.liveSets && (!spare || !page.pool))
+                spare = &page;
+        }
+        if (!spare)
+        {
+            RVX_RHI_ERROR("Vulkan large descriptor pool pages are all in use");
+            return nullptr;
+        }
+
+        VkDescriptorPoolCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        info.maxSets = RVX_LARGE_SETS_PER_POOL;
+        info.poolSizeCount = static_cast<uint32>(sizes.size());
+        info.pPoolSizes = sizes.data();
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        const VkResult result = vkCreateDescriptorPool(m_device, &info, nullptr, &pool);
+        if (result != VK_SUCCESS)
+        {
+            RVX_RHI_ERROR("Vulkan large descriptor pool creation failed: {}", static_cast<int>(result));
+            return nullptr;
+        }
+        if (spare->pool)
+            vkDestroyDescriptorPool(m_device, spare->pool, nullptr);
+        spare->pool = pool;
+        spare->sizes = std::move(sizes);
+        return spare;
+    }
+
+    bool VulkanDevice::AllocateDescriptorSet(const VulkanDescriptorSetLayout& layout,
+                                             VkDescriptorPool& owner, VkDescriptorSet& set)
+    {
+        std::lock_guard lock(m_descriptorPoolMutex);
+        VulkanDescriptorPoolPage* page = nullptr;
+        if (layout.NeedsLargePool())
+        {
+            page = FindLargeDescriptorPool(layout);
+            if (!page)
+                return false;
+        }
+        const VkDescriptorSetLayout native = layout.GetLayout();
+        VkDescriptorSetAllocateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        info.descriptorPool = page ? page->pool : m_descriptorPool;
+        info.descriptorSetCount = 1;
+        info.pSetLayouts = &native;
+        VkDescriptorSet allocated = VK_NULL_HANDLE;
+        const VkResult result = vkAllocateDescriptorSets(m_device, &info, &allocated);
+        if (result != VK_SUCCESS)
+        {
+            RVX_RHI_ERROR("Vulkan descriptor set allocation failed: {}", static_cast<int>(result));
+            return false;
+        }
+        if (page)
+            ++page->liveSets;
+        owner = info.descriptorPool;
+        set = allocated;
+        return true;
+    }
+
+    void VulkanDevice::ReleaseDescriptorSet(VkDescriptorPool owner, VkDescriptorSet set) noexcept
+    {
+        std::lock_guard lock(m_descriptorPoolMutex);
+        const VkResult result = vkFreeDescriptorSets(m_device, owner, 1, &set);
+        if (result != VK_SUCCESS)
+        {
+            // Never recycle a page if we cannot prove the native set was released.
+            RVX_RHI_ERROR("Vulkan descriptor set release failed: {}", static_cast<int>(result));
+            return;
+        }
+        if (owner != m_descriptorPool)
+        {
+            for (auto& page : m_largeDescriptorPools)
+            {
+                if (page.pool == owner)
+                {
+                    --page.liveSets;
+                    break;
+                }
+            }
+        }
     }
 
     // =============================================================================
@@ -1591,6 +1727,25 @@ namespace RVX
         // Vulkan-specific
         m_capabilities.vulkan.maxPushConstantSize = props.limits.maxPushConstantsSize;
         m_capabilities.vulkan.supportsDescriptorIndexing = m_enabledDescriptorIndexing;
+        auto& arrays = m_capabilities.vulkan;
+        arrays.sampledImageNonUniformIndexing = m_enabledSampledImageNonUniformIndexing;
+        arrays.storageBufferNonUniformIndexing = m_enabledStorageBufferNonUniformIndexing;
+        const auto& limits = props.limits;
+        arrays.maxSampledImages = std::min(limits.maxPerStageDescriptorSampledImages,
+                                           limits.maxDescriptorSetSampledImages);
+        arrays.maxStorageBuffers = std::min(limits.maxPerStageDescriptorStorageBuffers,
+                                            limits.maxDescriptorSetStorageBuffers);
+        arrays.maxStorageImages = std::min(limits.maxPerStageDescriptorStorageImages,
+                                           limits.maxDescriptorSetStorageImages);
+        arrays.maxUniformBuffers = std::min(limits.maxPerStageDescriptorUniformBuffers,
+                                            limits.maxDescriptorSetUniformBuffers);
+        arrays.maxSamplers = std::min(limits.maxPerStageDescriptorSamplers,
+                                      limits.maxDescriptorSetSamplers);
+        arrays.maxStageResources = limits.maxPerStageResources;
+        arrays.maxAccelerationStructures = hasRayTracingImplementation
+            ? std::min(m_accelerationStructureProperties.maxPerStageDescriptorAccelerationStructures,
+                       m_accelerationStructureProperties.maxDescriptorSetAccelerationStructures)
+            : 0u;
         m_capabilities.vulkan.supportsBufferDeviceAddress = m_enabledBufferDeviceAddress;
         m_capabilities.vulkan.apiVersion = props.apiVersion;
 
@@ -1662,7 +1817,7 @@ namespace RVX
         m_capabilities.supportsAsyncCompute = hasDedicatedComputeQueue;
         m_capabilities.supportsDescriptorSets = true;
         m_capabilities.supportsDynamicDescriptorOffsets = true;
-        m_capabilities.maxDescriptorSets = 4;
+        m_capabilities.maxDescriptorSets = std::min(4u, limits.maxBoundDescriptorSets);
         m_capabilities.supportsExplicitResourceBarriers = true;
         m_capabilities.supportsBufferRangeBarriers = true;
         m_capabilities.emulatesResourceBarriers = false;
@@ -1823,13 +1978,13 @@ namespace RVX
         std::lock_guard<std::mutex> lock(m_graphicsQueueMutex);
         if (QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready)
         {
-            VkResult result = m_queueDispatch.deviceWaitIdle(m_device);
-            if (result == VK_SUCCESS)
-                result = WaitForAcquiresLocked();
+            const VkResult deviceIdle = m_queueDispatch.deviceWaitIdle(m_device);
+            const VkResult result = deviceIdle == VK_SUCCESS ? WaitForAcquiresLocked() : deviceIdle;
             if (result != VK_SUCCESS)
             {
-                ReportRuntimeFailureLocked(result, RHIDeviceFaultOperation::Shutdown,
-                                           "Vulkan device idle wait failed");
+                SettleRuntimeFailureLocked(result, RHIDeviceFaultOperation::Shutdown,
+                                           "Vulkan device idle wait failed",
+                                           deviceIdle == VK_ERROR_DEVICE_LOST);
             }
         }
         // A published terminal fault already settled every physical queue or
@@ -1837,17 +1992,61 @@ namespace RVX
         ProcessDeferredSemaphoreDestroys(true);
     }
 
-    VkResult VulkanDevice::DrainFailedDeviceLocked() noexcept
+    namespace
+    {
+        constexpr uint32 RVX_DRAIN_ATTEMPT_MASK = 0x00ffffffu;
+    }
+
+    void VulkanDevice::PublishFailureDrainProgress(const VulkanFailureDrainSnapshot& progress) noexcept
+    {
+        // High 32 bits are the signed native result, then attempts (24) and stage (8).
+        const uint64 failure = std::bit_cast<uint32>(static_cast<int32>(progress.lastWaitFailure));
+        const uint64 state = (failure << 32u) |
+                             (static_cast<uint64>(progress.attempts) << 8u) |
+                             static_cast<uint8>(progress.stage);
+        m_failureDrainProgress.store(state, std::memory_order_release);
+    }
+
+    VulkanFailureDrainSnapshot VulkanDevice::GetFailureDrainSnapshot() const noexcept
+    {
+        const uint64 state = m_failureDrainProgress.load(std::memory_order_acquire);
+        if (state == 0)
+        {
+            return {};
+        }
+        // Non-idle state synchronizes with the one-time first-fault assignment.
+        return {
+            .stage = static_cast<VulkanFailureDrainStage>(state & 0xffu),
+            .attempts = static_cast<uint32>(state >> 8u) & RVX_DRAIN_ATTEMPT_MASK,
+            .firstFailure = m_drainFirstFailure,
+            .firstOperation = m_drainFirstOperation,
+            .lastWaitFailure = static_cast<VkResult>(
+                std::bit_cast<int32>(static_cast<uint32>(state >> 32u))),
+        };
+    }
+
+    VkResult VulkanDevice::DrainFailedDeviceLocked(VulkanFailureDrainSnapshot& progress) noexcept
     {
         // The caller still owns the borrowed command contexts, graph leases and
         // older frames. Returning zero would relinquish that ownership. Never
         // wait for the unsent terminal fence or treat OOM as device loss.
         const std::array queues{m_graphicsQueue, m_computeQueue, m_transferQueue};
+        const auto publishStage = [&](VulkanFailureDrainStage stage) noexcept
+        {
+            progress.stage = stage;
+            PublishFailureDrainProgress(progress);
+        };
         for (;;)
         {
+            if (progress.attempts < RVX_DRAIN_ATTEMPT_MASK)
+                ++progress.attempts;
+            publishStage(VulkanFailureDrainStage::DeviceIdle);
             VkResult result = m_queueDispatch.deviceWaitIdle(m_device);
+            if (result != VK_SUCCESS)
+                progress.lastWaitFailure = result;
             if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
             {
+                publishStage(VulkanFailureDrainStage::QueueIdle);
                 // Logical queues may alias. A partial set of successful waits
                 // never substitutes for a device-wide completion proof.
                 for (size_t i = 0; i < queues.size(); ++i)
@@ -1861,9 +2060,15 @@ namespace RVX
                 }
             }
             if (result == VK_SUCCESS)
+            {
+                publishStage(VulkanFailureDrainStage::Acquires);
                 result = WaitForAcquiresLocked();
+            }
+            if (result != VK_SUCCESS)
+                progress.lastWaitFailure = result;
             if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST)
                 return result;
+            publishStage(VulkanFailureDrainStage::RetryDelay);
 
             // Like WaitIdle, this terminal-only barrier can block. Retain the
             // submit stack across transient wait failures. A timeout is never
@@ -1908,16 +2113,44 @@ namespace RVX
         RHIDeviceFaultOperation operation,
         const char* message) noexcept
     {
+        SettleRuntimeFailureLocked(result, operation, message, false);
+    }
+
+    void VulkanDevice::SettleRuntimeFailureLocked(
+        VkResult result,
+        RHIDeviceFaultOperation operation,
+        const char* message,
+        bool lossObservedByDeviceIdle) noexcept
+    {
         if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
             return;
 
         const auto terminalStatus = result == VK_ERROR_DEVICE_LOST
             ? RHIDeviceRuntimeStatus::DeviceLost
             : RHIDeviceRuntimeStatus::FatalError;
-        // Even an error in the first batch can leave earlier frames live.
-        // Keep the first fault's identity if the subsequent drain reports loss.
-        const bool lostDuringDrain = m_device && result != VK_ERROR_DEVICE_LOST &&
-            DrainFailedDeviceLocked() == VK_ERROR_DEVICE_LOST;
+        // A timeline wait or queue submission can report device loss while
+        // earlier command buffers still have pending work. Settle the native
+        // queue state before terminal status lets their owners release them.
+        // A device idle wait that already returned loss supplies this boundary.
+        // Record the initiating failure before a driver wait can block.
+        m_drainFirstFailure = result;
+        m_drainFirstOperation = operation;
+        VulkanFailureDrainSnapshot progress;
+        const VkResult drainResult = lossObservedByDeviceIdle
+            ? VK_ERROR_DEVICE_LOST
+            : (m_device ? DrainFailedDeviceLocked(progress) : VK_SUCCESS);
+        if (drainResult == VK_ERROR_DEVICE_LOST)
+        {
+            progress.stage = VulkanFailureDrainStage::DeviceLost;
+            progress.lastWaitFailure = drainResult;
+        }
+        else
+        {
+            progress.stage = VulkanFailureDrainStage::Drained;
+        }
+        PublishFailureDrainProgress(progress);
+        const bool lostDuringDrain = result != VK_ERROR_DEVICE_LOST &&
+                                     drainResult == VK_ERROR_DEVICE_LOST;
         m_lastFaultNativeError.store(static_cast<uint32>(result),
                                      std::memory_order_release);
         m_lastFaultOperation.store(operation, std::memory_order_release);
@@ -1925,7 +2158,8 @@ namespace RVX
         try
         {
             const std::string deviceFault =
-                terminalStatus == RHIDeviceRuntimeStatus::DeviceLost
+                terminalStatus == RHIDeviceRuntimeStatus::DeviceLost &&
+                    drainResult == VK_ERROR_DEVICE_LOST
                     ? CaptureDeviceFaultDescription()
                     : std::string{};
             {
@@ -2557,7 +2791,7 @@ namespace RVX
         RVX_RHI_INFO("Creating RHI Device with backend: Vulkan");
         auto device = std::make_unique<VulkanDevice>(desc);
 
-        if (!device->GetDevice())
+        if (!device->GetDevice() || !device->GetDescriptorPool())
         {
             return nullptr;
         }

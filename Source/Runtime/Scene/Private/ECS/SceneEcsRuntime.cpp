@@ -9,7 +9,9 @@
 #include "Scene/ECS/ScriptFragments.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -18,6 +20,22 @@ namespace RVX::SceneECS
 {
 namespace
 {
+    std::atomic<uint64> s_nextSpawnTransactionId{1};
+
+    [[nodiscard]] uint64 AllocateSpawnTransactionId() noexcept
+    {
+        uint64 candidate = s_nextSpawnTransactionId.load(std::memory_order_relaxed);
+        while (candidate != std::numeric_limits<uint64>::max())
+        {
+            if (s_nextSpawnTransactionId.compare_exchange_weak(
+                    candidate, candidate + 1, std::memory_order_relaxed))
+            {
+                return candidate;
+            }
+        }
+        return 0;
+    }
+
     void SortAndUnique(std::vector<ECS::EntityHandle>& entities)
     {
         std::sort(entities.begin(), entities.end());
@@ -130,7 +148,7 @@ bool SceneCommandSubmissionPort::IsOpen() const
     }
 
     std::lock_guard lock(m_state->mutex);
-    return !m_state->closed;
+    return !m_state->closed.load(std::memory_order_relaxed);
 }
 
 SceneCommandBuffer SceneCommandSubmissionPort::CreateCommandBuffer() const
@@ -141,7 +159,7 @@ SceneCommandBuffer SceneCommandSubmissionPort::CreateCommandBuffer() const
     }
 
     std::lock_guard lock(m_state->mutex);
-    return !m_state->closed ?
+    return !m_state->closed.load(std::memory_order_relaxed) ?
                SceneCommandBuffer(m_state->runtimeId, std::this_thread::get_id()) :
                SceneCommandBuffer();
 }
@@ -165,7 +183,8 @@ SceneCommandBufferReceipt SceneCommandSubmissionPort::SubmitCommandBuffer(
     try
     {
         std::lock_guard lock(m_state->mutex);
-        if (m_state->closed || !commandBuffer.IsBoundTo(m_state->runtimeId))
+        if (m_state->closed.load(std::memory_order_relaxed) ||
+            !commandBuffer.IsBoundTo(m_state->runtimeId))
         {
             commandBuffer.RejectOutstanding(ECS::CommandError::InvalidTarget);
             commandBuffer.m_submitted = true;
@@ -253,7 +272,7 @@ bool SceneEcsRuntime::RegisterProcessor(ECS::ProcessorDescriptor descriptor)
 bool SceneEcsRuntime::RegisterProcessors(
     std::vector<ECS::ProcessorDescriptor> descriptors)
 {
-    if (!IsOwnerThread() || descriptors.empty())
+    if (!IsProcessorRegistrationSafe() || descriptors.empty())
     {
         return false;
     }
@@ -315,7 +334,7 @@ bool SceneEcsRuntime::RegisterProcessors(
 std::optional<ProcessorRegistrationScope>
 SceneEcsRuntime::BeginProcessorRegistrationScope()
 {
-    if (!IsOwnerThread() || m_activeProcessorRegistrationScope.has_value() ||
+    if (!IsProcessorRegistrationSafe() || m_activeProcessorRegistrationScope.has_value() ||
         m_nextProcessorRegistrationScopeId == 0)
     {
         return std::nullopt;
@@ -341,7 +360,7 @@ SceneEcsRuntime::BeginProcessorRegistrationScope()
 bool SceneEcsRuntime::CloseProcessorRegistrationScope(
     const ProcessorRegistrationScope& scope)
 {
-    if (!IsOwnerThread() || !scope.IsValid() ||
+    if (!IsProcessorRegistrationSafe() || !scope.IsValid() ||
         scope.m_sceneRuntimeId != GetSceneRuntimeId() ||
         !m_activeProcessorRegistrationScope.has_value() ||
         *m_activeProcessorRegistrationScope != scope.m_scopeId ||
@@ -418,7 +437,7 @@ bool SceneEcsRuntime::CloseProcessorScopeWithCleanupConsumers(
 bool SceneEcsRuntime::RemoveProcessorRegistrationScope(
     ProcessorRegistrationScope& scope)
 {
-    if (!IsOwnerThread() || !scope.IsValid() ||
+    if (!IsProcessorRegistrationSafe() || !scope.IsValid() ||
         scope.m_sceneRuntimeId != GetSceneRuntimeId() ||
         !m_processorRegistrationScopes.contains(scope.m_scopeId))
     {
@@ -487,7 +506,7 @@ bool SceneEcsRuntime::RemoveProcessorRegistrationScope(
 
 bool SceneEcsRuntime::IsProcessorRegistrationSafe() const
 {
-    return IsOwnerThread() && !m_executingProcessorPhase.has_value();
+    return IsOwnerThread() && !m_tickInProgress && !m_executingProcessorPhase.has_value();
 }
 
 bool SceneEcsRuntime::RegisterRenderExtractionProcessor(
@@ -517,7 +536,7 @@ bool SceneEcsRuntime::RegisterRenderExtractionProcessor(
 
 bool SceneEcsRuntime::RegisterProcessorInternal(ECS::ProcessorDescriptor descriptor)
 {
-    if (!IsOwnerThread() || descriptor.name.empty() ||
+    if (!IsProcessorRegistrationSafe() || descriptor.name.empty() ||
         (!descriptor.run && !descriptor.runWithContext) ||
         ToProcessorPhaseIndex(descriptor.phase) >= ProcessorPhaseCount ||
         !IsStepModeValidForPhase(descriptor.phase, descriptor.stepMode))
@@ -557,7 +576,7 @@ bool SceneEcsRuntime::RegisterProcessorInternal(ECS::ProcessorDescriptor descrip
 
 void SceneEcsRuntime::ClearProcessors()
 {
-    if (!IsOwnerThread())
+    if (!IsProcessorRegistrationSafe())
     {
         return;
     }
@@ -585,55 +604,41 @@ void SceneEcsRuntime::ClearProcessors()
 
 bool SceneEcsRuntime::CompileProcessors()
 {
-    if (!IsOwnerThread())
-    {
-        return false;
-    }
-    if (!m_processorsNeedCompile)
-    {
-        return m_processorsCompiled;
-    }
-    return ValidateAndBuildProcessorSchedulers();
+    return IsProcessorRegistrationSafe() && EnsureCompiledProcessorSchedulers();
 }
 
 SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
 {
     SceneEcsTickResult result;
     ResetCommandBarrierExecution(result);
-    if (!IsOwnerThread())
+    if (!IsProcessorRegistrationSafe())
     {
         return result;
     }
+
+    m_tickInProgress = true;
+    struct TickStateReset
+    {
+        bool& inProgress;
+        ~TickStateReset() { inProgress = false; }
+    } reset{m_tickInProgress};
     if (!std::isfinite(request.variableDeltaSeconds) ||
         request.variableDeltaSeconds < 0.0 ||
         (request.fixedStepCount != 0 &&
          (!std::isfinite(request.fixedDeltaSeconds) ||
           request.fixedDeltaSeconds <= 0.0)) ||
-        !CompileProcessors())
+        !EnsureCompiledProcessorSchedulers())
     {
         m_previousOwnerTickSucceeded = false;
         return result;
     }
 
-    // Writable Registry references are scoped to processor callbacks. Reuse
-    // only at top-level owner boundaries, after those callbacks have returned.
-    const bool allowStaticReuse =
-        !m_tickInProgress && !m_executingProcessorPhase.has_value();
-    struct TickStateRestore
+    if (!m_previousOwnerTickSucceeded)
     {
-        bool& inProgress;
-        bool previous;
-        ~TickStateRestore() { inProgress = previous; }
-    } restore{m_tickInProgress, std::exchange(m_tickInProgress, true)};
-    if (allowStaticReuse)
-    {
-        if (!m_previousOwnerTickSucceeded)
-        {
-            m_transformHierarchy.InvalidateStaticReuse();
-            m_spatialIndex.m_synchronizedVersions.reset();
-        }
-        m_previousOwnerTickSucceeded = false;
+        m_transformHierarchy.InvalidateStaticReuse();
+        m_spatialIndex.m_synchronizedVersions.reset();
     }
+    m_previousOwnerTickSucceeded = false;
 
     result.frameSequence = ++m_frameSequence;
     const uint64 variableStepSequence =
@@ -659,7 +664,7 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
     result.commandBarriers[ToBarrierIndex(SceneCommandBarrier::BeginSimulation)] =
         ExecuteCommandBarrier(SceneCommandBarrier::BeginSimulation);
     result.beginSimulationTransforms =
-        m_transformHierarchy.BeginSimulationFrameForTick(allowStaticReuse);
+        m_transformHierarchy.BeginSimulationFrameForTick(true);
     if (!runPhase(ECS::ProcessorPhase::BeginSimulation,
                   ECS::ProcessorStepMode::Variable,
                   request.variableDeltaSeconds,
@@ -710,7 +715,7 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
         // Resolve them before handing transforms to physics so fixed consumers
         // never see the previous substep's world pose.
         result.prePhysicsFixedTransforms =
-            m_transformHierarchy.ResolveSimulationTransformsForTick(allowStaticReuse);
+            m_transformHierarchy.ResolveSimulationTransformsForTick(true);
         if (!runPhase(ECS::ProcessorPhase::SceneToPhysics,
                       ECS::ProcessorStepMode::Fixed,
                       request.fixedDeltaSeconds,
@@ -720,8 +725,12 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
                       ECS::ProcessorStepMode::Fixed,
                       request.fixedDeltaSeconds,
                       m_frameSequence,
-                      fixedStepSequence) ||
-            !runPhase(ECS::ProcessorPhase::PhysicsToScene,
+                      fixedStepSequence))
+        {
+            return result;
+        }
+        ++result.fixedSimulationPhasesCompleted;
+        if (!runPhase(ECS::ProcessorPhase::PhysicsToScene,
                       ECS::ProcessorStepMode::Fixed,
                       request.fixedDeltaSeconds,
                       m_frameSequence,
@@ -733,7 +742,7 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
         // Transform resolve belongs to this fixed phase, after physics writes and
         // before processors that consume the resolved fixed simulation state.
         result.fixedTransforms =
-            m_transformHierarchy.ResolveSimulationTransformsForTick(allowStaticReuse);
+            m_transformHierarchy.ResolveSimulationTransformsForTick(true);
         if (!runPhase(ECS::ProcessorPhase::FixedTransformResolve,
                       ECS::ProcessorStepMode::Fixed,
                       request.fixedDeltaSeconds,
@@ -757,6 +766,7 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
         endFixedAggregate.attemptedBufferCount += endFixedExecution.attemptedBufferCount;
         endFixedAggregate.appliedBufferCount += endFixedExecution.appliedBufferCount;
         endFixedAggregate.rejectedBufferCount += endFixedExecution.rejectedBufferCount;
+        ++result.fixedStepsCompleted;
     }
 
     if (!runPhase(ECS::ProcessorPhase::PostSimulation,
@@ -787,9 +797,9 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
     // Variable Transform processors may change local transforms without a fixed
     // substep, so resolve immediately before all presentation-facing consumers.
     result.presentationTransforms =
-        m_transformHierarchy.ResolveSimulationTransformsForTick(allowStaticReuse);
+        m_transformHierarchy.ResolveSimulationTransformsForTick(true);
     result.synchronizedRenderTransformCount =
-        m_transformHierarchy.SynchronizeRenderWorldTransformsForTick(allowStaticReuse);
+        m_transformHierarchy.SynchronizeRenderWorldTransformsForTick(true);
     if (!runPhase(ECS::ProcessorPhase::Bounds,
                   ECS::ProcessorStepMode::Variable,
                   request.variableDeltaSeconds,
@@ -805,7 +815,7 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
     }
 
     result.spatial = m_spatialIndex.SynchronizeForTick(
-        allowStaticReuse && m_transformHierarchy.m_resolvedVersions.has_value());
+        m_transformHierarchy.m_resolvedVersions.has_value());
     if (!runPhase(ECS::ProcessorPhase::Feature,
                   ECS::ProcessorStepMode::Variable,
                   request.variableDeltaSeconds,
@@ -817,7 +827,7 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
 
     // Extraction processors consume only the frozen value snapshot, never live
     // Registry fragments. The renderer integration is intentionally deferred.
-    const auto snapshot = FreezeAtPresentationBoundary(allowStaticReuse);
+    const auto snapshot = FreezeAtPresentationBoundary(true);
     result.sceneSnapshotRevision = snapshot != nullptr ? snapshot->revision : 0;
     if (snapshot == nullptr)
     {
@@ -847,10 +857,7 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
 
     result.advancedRetirementCount = AdvanceRetirements();
     result.recycledEntityCount = RecycleRecyclableEntities();
-    if (allowStaticReuse)
-    {
-        m_previousOwnerTickSucceeded = true;
-    }
+    m_previousOwnerTickSucceeded = true;
     result.succeeded = true;
     return result;
 }
@@ -1060,7 +1067,7 @@ SceneCommandBarrierExecution SceneEcsRuntime::ExecuteCommandBarrier(SceneCommand
     std::vector<Detail::SceneCommandSubmissionState::QueuedCommandBuffer> toPlay;
     {
         std::lock_guard lock(m_commandSubmissionState->mutex);
-        if (m_commandSubmissionState->closed)
+        if (m_commandSubmissionState->closed.load(std::memory_order_relaxed))
         {
             return execution;
         }
@@ -1122,7 +1129,7 @@ void SceneEcsRuntime::DiscardQueuedCommandBuffers()
     }
 
     std::lock_guard lock(m_commandSubmissionState->mutex);
-    m_commandSubmissionState->closed = true;
+    m_commandSubmissionState->closed.store(true, std::memory_order_release);
     for (uint32 barrierIndex = 0; barrierIndex < RVX_SCENE_COMMAND_BARRIER_COUNT; ++barrierIndex)
     {
         std::vector<Detail::SceneCommandSubmissionState::QueuedCommandBuffer>& queued =
@@ -1200,8 +1207,13 @@ bool SceneEcsRuntime::RunProcessorPhase(ECS::ProcessorPhase phase,
     return succeeded;
 }
 
-bool SceneEcsRuntime::ValidateAndBuildProcessorSchedulers()
+bool SceneEcsRuntime::EnsureCompiledProcessorSchedulers()
 {
+    if (!m_processorsNeedCompile)
+    {
+        return m_processorsCompiled;
+    }
+
     std::array<ECS::ProcessorScheduler, ProcessorPhaseCount> variableSchedulers;
     std::array<ECS::ProcessorScheduler, ProcessorPhaseCount> fixedSchedulers;
     std::array<uint32, ProcessorPhaseCount> variableSchedulerSizes{};
@@ -1406,9 +1418,12 @@ SceneEntityRef SceneEcsRuntime::GetEntityRef(ECS::EntityHandle entity) const
 
 SceneSpawnTransaction SceneEcsRuntime::BeginSpawnTransaction()
 {
-    return IsOwnerThread() ?
-               SceneSpawnTransaction(*this, GetSceneRuntimeId()) :
-               SceneSpawnTransaction();
+    if (!IsOwnerThread() || m_commandSubmissionState->closed.load(std::memory_order_acquire))
+    {
+        return {};
+    }
+    const uint64 transactionId = AllocateSpawnTransactionId();
+    return transactionId != 0 ? SceneSpawnTransaction(*this, transactionId) : SceneSpawnTransaction{};
 }
 
 ECS::EntityHandle SceneEcsRuntime::CreateEntity(const RuntimeEntityDesc& desc)
@@ -1437,9 +1452,32 @@ ECS::EntityHandle SceneEcsRuntime::CreateEntity(const RuntimeEntityDesc& desc)
     return entity.GetEntity();
 }
 
+SceneSpawnTransaction::SceneSpawnTransaction(SceneEcsRuntime& runtime, uint64 transactionId)
+    : m_runtime(&runtime)
+    , m_originRuntimeId(runtime.GetSceneRuntimeId())
+    , m_lifetime(runtime.m_commandSubmissionState)
+    , m_transactionId(transactionId)
+{
+}
+
+bool SceneSpawnTransaction::HasLiveOwner() const
+{
+    // A port can retain submission state after Scene destruction. Its closed
+    // flag and owner thread can be checked without dereferencing the Scene.
+    const auto lifetime = m_lifetime.lock();
+    return m_transactionId != 0 && lifetime &&
+           lifetime->ownerThread == std::this_thread::get_id() &&
+           !lifetime->closed.load(std::memory_order_acquire);
+}
+
 SceneSpawnEntityId SceneSpawnTransaction::Create(const RuntimeEntityDesc& desc)
 {
-    if (!CanRecord() || m_entities.size() >= RVX_INVALID_INDEX)
+    if (!CanRecord())
+    {
+        static_cast<void>(RejectRecording(ECS::CommandError::InvalidTarget));
+        return {};
+    }
+    if (m_entities.size() >= RVX_INVALID_INDEX)
     {
         static_cast<void>(RejectRecording(ECS::CommandError::RecordingFailed));
         return {};
@@ -1447,7 +1485,7 @@ SceneSpawnEntityId SceneSpawnTransaction::Create(const RuntimeEntityDesc& desc)
 
     try
     {
-        const SceneSpawnEntityId entity(static_cast<uint32>(m_entities.size()));
+        const SceneSpawnEntityId entity(m_transactionId, static_cast<uint32>(m_entities.size()));
         m_entities.push_back({.desc = desc});
         return entity;
     }
@@ -1472,7 +1510,7 @@ bool SceneSpawnTransaction::SetParent(SceneSpawnEntityId child,
 
     m_entities[child.m_index].parent = {
         .kind = ParentKind::Local,
-        .localParent = parent,
+        .localParentIndex = parent.m_index,
     };
     return true;
 }
@@ -1566,11 +1604,11 @@ bool SceneSpawnTransaction::ValidateParentGraph() const
                 reachedTerminalParent = true;
                 break;
             }
-            if (!Contains(parent.localParent))
+            if (parent.localParentIndex >= m_entities.size())
             {
                 return false;
             }
-            current = parent.localParent.m_index;
+            current = parent.localParentIndex;
         }
 
         if (!reachedTerminalParent && states[current] == 1u)
@@ -1587,7 +1625,7 @@ bool SceneSpawnTransaction::ValidateParentGraph() const
             {
                 break;
             }
-            current = parent.localParent.m_index;
+            current = parent.localParentIndex;
         }
     }
     return true;
@@ -1599,6 +1637,8 @@ void SceneSpawnTransaction::DiscardRecordedValues() noexcept
     m_entities.clear();
     m_runtime = nullptr;
     m_originRuntimeId = {};
+    m_lifetime.reset();
+    m_transactionId = 0;
 }
 
 SceneSpawnCommitResult SceneSpawnTransaction::Commit()
@@ -1606,7 +1646,7 @@ SceneSpawnCommitResult SceneSpawnTransaction::Commit()
     SceneSpawnCommitResult result;
     m_committed = true;
 
-    if (m_runtime == nullptr || m_recordingError != ECS::CommandError::None)
+    if (m_recordingError != ECS::CommandError::None || !HasLiveOwner())
     {
         result.SetRejected(m_recordingError == ECS::CommandError::None ?
                                ECS::CommandError::InvalidTarget : m_recordingError);
@@ -1684,7 +1724,7 @@ SceneSpawnCommitResult SceneSpawnTransaction::Commit()
 
             const ECS::CommandReceipt relation = parent.kind == ParentKind::Local
                 ? transaction.AddLinked<ParentRelation, &ParentRelation::parent>(
-                    entities[childIndex], entities[parent.localParent.m_index])
+                    entities[childIndex], entities[parent.localParentIndex])
                 : transaction.Add<ParentRelation>(
                     entities[childIndex], {.parent = parent.externalParent});
             if (!relation.IsQueued())
@@ -1708,7 +1748,7 @@ SceneSpawnCommitResult SceneSpawnTransaction::Commit()
             result.m_entities[index] = entities[index].GetEntity();
             result.m_entityRefs[index] = m_runtime->GetEntityRef(result.m_entities[index]);
         }
-        result.SetApplied();
+        result.SetApplied(m_transactionId);
     }
     catch (...)
     {

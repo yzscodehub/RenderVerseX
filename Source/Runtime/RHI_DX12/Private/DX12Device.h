@@ -26,6 +26,15 @@ namespace RVX
     /** @brief Whether an HRESULT denotes a terminal DX12 device-loss condition. */
     [[nodiscard]] bool IsDX12TerminalDeviceLossReason(HRESULT reason) noexcept;
 
+    enum class DX12QueueStep : uint8
+    {
+        DependencyWait,
+        DependencySignal,
+        TerminalSignal,
+        AllocatorSignal,
+        FailureDrainSignal
+    };
+
     struct DX12IndirectCommandLayoutHash
     {
         size_t operator()(const RHIIndirectCommandLayout& layout) const noexcept
@@ -182,6 +191,29 @@ namespace RVX
         using DeviceLostCallback = std::function<void(HRESULT reason)>;
 
         void SetDeviceLostCallback(DeviceLostCallback callback) { m_deviceLostCallback = std::move(callback); }
+        struct QueueFailure
+        {
+            HRESULT reason = S_OK;
+            RHIDeviceFaultOperation operation = RHIDeviceFaultOperation::None;
+        };
+
+        // Available while a drain is still blocked, even if removal later
+        // becomes the terminal fault.
+        [[nodiscard]] QueueFailure GetFirstQueueFailure() const noexcept
+        {
+            const uint64 bits = m_firstQueueFailure.load(std::memory_order_acquire);
+            return {static_cast<HRESULT>(static_cast<uint32>(bits)),
+                    static_cast<RHIDeviceFaultOperation>(bits >> 32u)};
+        }
+
+        using QueueStepHook = HRESULT (*)(void*, DX12QueueStep) noexcept;
+        void SetQueueStepHookForTesting(void* user, QueueStepHook hook)
+        {
+            std::lock_guard lock(m_queueSubmissionMutex);
+            m_queueStepUser = user;
+            m_queueStepHook = hook;
+        }
+
         bool IsDeviceLost() const { return m_deviceLost.load(std::memory_order_acquire); }
         HRESULT GetDeviceRemovedReason() const;
         void HandleDeviceLost(
@@ -199,6 +231,11 @@ namespace RVX
         static RootSignatureCacheKey BuildRootSignatureKey(const RHIPipelineLayoutDesc& desc);
 
     private:
+        friend class DX12CommandAllocatorPool;
+        friend class DX12CommandContext;
+        friend class DX12Fence;
+        friend uint64 SubmitDX12CommandContext(
+            DX12Device* device, RHICommandContext* context, RHIFence* signalFence);
         friend uint64 SubmitDX12QueuePlan(
             DX12Device* device,
             const RHIQueueSubmissionPlan& plan,
@@ -207,6 +244,33 @@ namespace RVX
             DX12Device* device,
             std::span<RHICommandContext* const> contexts,
             RHIFence* signalFence);
+
+        // Queue steps execute under m_queueSubmissionMutex. Test hooks may
+        // substitute a failure, never a fabricated successful native operation.
+        [[nodiscard]] HRESULT ExecuteQueueStep(DX12QueueStep step,
+                                               ID3D12CommandQueue* queue,
+                                               ID3D12Fence* fence, uint64 value) noexcept
+        {
+            if (m_queueStepHook)
+            {
+                const HRESULT injected = m_queueStepHook(m_queueStepUser, step);
+                if (FAILED(injected))
+                {
+                    return injected;
+                }
+            }
+            return step == DX12QueueStep::DependencyWait
+                ? queue->Wait(fence, value) : queue->Signal(fence, value);
+        }
+
+        [[nodiscard]] std::unique_lock<std::mutex> LockReadyQueue();
+        // Hold m_queueSubmissionMutex and all submitted ownership until
+        // each physical queue is known idle or native removal is confirmed.
+        void SettleQueueFailureLocked(HRESULT reason,
+            RHIDeviceFaultOperation operation = RHIDeviceFaultOperation::CommandSubmission) noexcept;
+        [[nodiscard]] bool RetireAllocatorLocked(DX12CommandContext& context,
+                                                  ID3D12CommandQueue* queue);
+        [[nodiscard]] bool ClaimTerminalFault() noexcept;
 
         bool CreateFactory(bool enableDebugLayer);
         bool SelectAdapter(uint32 preferredIndex, bool allowSoftwareAdapter);
@@ -231,7 +295,13 @@ namespace RVX
         // object must outlive every outstanding plan that references it.
         std::array<ComPtr<ID3D12Fence>, 3> m_queueTimelineFences;
         std::array<uint64, 3> m_queueTimelineNextValues = {1, 1, 1};
+        // Only used on terminal failure. Advance from one physical queue
+        // to the next after observing completion of the preceding signal.
+        ComPtr<ID3D12Fence> m_failureDrainFence;
+        std::atomic<uint64> m_firstQueueFailure{0};
         std::mutex m_queueSubmissionMutex;
+        void* m_queueStepUser = nullptr;
+        QueueStepHook m_queueStepHook = nullptr;
 
         // Command signatures keyed by their semantic payload and state effects.
         std::unordered_map<RHIIndirectCommandLayout,

@@ -124,6 +124,47 @@ namespace RVX
         RVX_MATERIAL_TEXTURE_SLOT_FEATURE_MASK_V2 |
         RVX_MATERIAL_EXTENSION_FEATURE_MASK_V2;
 
+    // Independent transport flags. Only authored transport materials use
+    // extension bytes. Preserve the low V2 texture slots and bits 32..36.
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_ANISOTROPY = 1u << 0u;
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_SHEEN = 1u << 1u;
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_LEAF = 1u << 2u;
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_SOLID = 1u << 3u;
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_SUBSURFACE = 1u << 4u;
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_FIBER = 1u << 5u;
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_ALL = (1u << 6u) - 1u;
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_FEATURE_SHIFT = 37u;
+    inline constexpr uint64 RVX_MATERIAL_TRANSPORT_FEATURE_MASK =
+        static_cast<uint64>(RVX_MATERIAL_TRANSPORT_ALL) << RVX_MATERIAL_TRANSPORT_FEATURE_SHIFT;
+    inline constexpr uint64 RVX_MATERIAL_FEATURE_MASK_V3 =
+        RVX_MATERIAL_FEATURE_MASK_V2 | RVX_MATERIAL_TRANSPORT_FEATURE_MASK;
+    static_assert((RVX_MATERIAL_TRANSPORT_FEATURE_MASK & RVX_MATERIAL_FEATURE_MASK_V2) == 0u);
+
+    /** Linear RGB. Rotations in radians, lengths in metres, absorption in inverse metres.
+     *  Flags indicate authored fields even when their strength is zero. Unselected
+     *  fields must retain their defaults, so data cannot disappear on a V2 write.
+     */
+    struct MaterialTransportParameters
+    {
+        uint32 flags = 0;
+        float32 anisotropyStrength = 0.0f;
+        float32 anisotropyRotation = 0.0f;
+        Vec3 sheenColor{0.0f};
+        float32 sheenRoughness = 0.5f;
+        Vec3 leafColor{1.0f};
+        float32 leafWeight = 0.0f;
+        Vec3 meanFreePathMeters{0.001f};
+        float32 subsurfaceWeight = 0.0f;
+        Vec3 fiberAbsorption{0.0f};
+        float32 longitudinalRoughness = 0.3f;
+        float32 azimuthalRoughness = 0.5f;
+
+        [[nodiscard]] bool operator==(const MaterialTransportParameters&) const noexcept = default;
+    };
+
+    [[nodiscard]] uint64 GetMaterialParameterLayoutHashV3() noexcept;
+    [[nodiscard]] bool MatchesMaterialParameterLayout(uint64 layoutHash, uint64 featureMask) noexcept;
+
     enum class MaterialSamplerWrap : uint8
     {
         Repeat = 0,
@@ -255,6 +296,7 @@ namespace RVX
          * values are consumed by ThinTransmission shading.
          */
         float attenuationDistance = 0.0f;
+        MaterialTransportParameters transport{};
     };
 
     /** @brief UV transform and sampler state for one typed material slot. */
@@ -305,6 +347,12 @@ namespace RVX
     [[nodiscard]] uint64 GetMaterialFeatureMaskV2(
         const MaterialSourceData& sourceData,
         std::span<const MaterialTextureSlotDefinition> textureSlots) noexcept;
+
+    /** @brief Canonical material identity, preserving V2 for the unextended case. */
+    [[nodiscard]] uint64 GetMaterialParameterLayoutHash(const MaterialSourceData& source) noexcept;
+    [[nodiscard]] uint64 GetMaterialFeatureMask(
+        const MaterialSourceData& source,
+        std::span<const MaterialTextureSlotDefinition> slots) noexcept;
 
     /** @brief Required program family for one fixed shading model. */
     [[nodiscard]] std::string_view GetMaterialProgramFamily(

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RenderVerseX · 客厅巡游的光照历史</title>
+<style>
+:root{--paper:#f4f2eb;--ink:#152729;--muted:#526560;--rule:#c7cfc6;--pine:#006957;--sage:#8bdbbd;--rust:#a44322;--orange:#ed9467;--mono:Consolas,'SFMono-Regular',monospace;--serif:'Source Han Serif SC','Songti SC',SimSun,serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.7 'Microsoft YaHei UI','PingFang SC',sans-serif}
+main{width:min(1420px,92%);margin:auto}
+a{color:var(--pine);text-decoration-thickness:1px;text-underline-offset:4px}
+header,.row,.group,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding:20px 0 17px;border-bottom:1px solid var(--ink)}
+.brand{display:flex;align-items:center;gap:10px;letter-spacing:-.04em;font:700 19px var(--mono)}
+.brand svg{width:32px;height:32px}nav{font-size:14px;gap:22px}
+.kicker,small,.tag{font:600 12px/1.6 var(--mono);letter-spacing:.08em}
+.kicker{display:flex;gap:11px;align-items:center;color:var(--pine);margin-bottom:10px}
+.kicker:before{content:"";width:24px;height:2px;background:currentColor}
+h1,h2,h3,p,figure{margin:0}h1,h2,h3{font-family:var(--serif);line-height:1.25}
+h1{font-size:clamp(30px,3.55vw,55px);letter-spacing:-.024em}h2{font-size:clamp(24px,2vw,31px)}
+.intro{display:flex;align-items:end;justify-content:space-between;gap:22px;flex-wrap:wrap;padding:31px 0 26px}
+.intro p{color:var(--muted);margin-top:10px;font-size:15px}
+.group{gap:0;flex-wrap:nowrap}
+button{appearance:none;cursor:pointer;color:var(--ink);background:transparent;line-height:1.45;font-family:inherit;font-size:14px;font-weight:600;border:1px solid #97a69d;padding:8px 15px;margin-left:-1px;border-radius:0;transition:background .14s}
+button:first-child{margin-left:0;border-radius:4px 0 0 4px}button:last-child{border-radius:0 4px 4px 0}
+button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--paper);z-index:1}
+button:hover:not([aria-pressed=true]){background:#dfe9de}
+button:focus-visible,a:focus-visible{outline:3px solid #ba5334;outline-offset:4px;z-index:2}
+.deck{display:grid;grid-template-columns:minmax(0,2.12fr) minmax(320px,1fr);gap:clamp(22px,2.8vw,44px);align-items:start}
+.tools{margin-bottom:13px}
+#mode button{padding:7px 12px}#tick button{padding:7px 13px}
+.stage{--cut:46%;position:relative;overflow:hidden;isolation:isolate;aspect-ratio:16/9;background:#102024;border-radius:3px}
+.stage img{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:block}
+.stage #left{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+.stage:focus-within{outline:3px solid var(--pine);outline-offset:4px}
+.stage input{position:absolute;inset:0;opacity:0;width:100%;height:100%;margin:0;cursor:ew-resize;touch-action:pan-y}
+.grip{position:absolute;top:0;bottom:0;left:var(--cut);border-left:2px solid white;box-shadow:0 0 7px #0005;pointer-events:none}
+.grip b{position:absolute;top:50%;left:0;transform:translate(-51%,-50%);display:grid;place-items:center;background:white;color:var(--ink);border-radius:50%;width:42px;height:42px;box-shadow:0 2px 10px #0018;font:24px/1 var(--mono)}
+.mark{position:absolute;bottom:15px;left:15px;background:#0c2022e8;color:white;padding:5px 10px;border-radius:2px;font:600 13px/1.4 'Microsoft YaHei UI',sans-serif;pointer-events:none}
+.mark:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--orange);margin-right:7px;vertical-align:2px}
+.mark.after{left:auto;right:15px}.after:before{background:var(--sage)}
+figcaption{display:flex;flex-wrap:wrap;justify-content:space-between;gap:7px 15px;color:var(--muted);font-size:13px;padding:10px 0}
+figcaption .key{display:inline-flex;align-items:center;gap:6px}.key i{display:inline-block;width:91px;height:8px;background:linear-gradient(90deg,#c56839,#4e5352,#298a87,#86dab6)}
+#scope{margin-top:5px;font-size:14px;color:var(--muted);max-width:75ch}
+.right{padding:0 0 2px}.tag{color:var(--muted);line-height:1.8}
+.ink{background:#122929;padding:20px 23px;color:white;border-radius:3px;margin-bottom:16px}
+.ink p{font-size:14px;color:#d3e3da}.ink .value{font:min(4.2vw,65px)/1.09 var(--mono);letter-spacing:-.07em;color:var(--sage)}
+.ink .old{font:22px/1.1 var(--mono);color:var(--orange)}
+.ink .row{margin:8px 0 13px;justify-content:flex-start;gap:10px;align-items:baseline}
+.ink .line{background:#334c48;height:7px;display:block;overflow:hidden;margin:5px 0 11px}
+.ink .line i{display:block;width:0;height:100%;background:var(--sage);transition:width .28s ease-out}
+.ink .line:first-of-type i{background:var(--orange)}
+.ink .lab{font-size:13px;color:#e4eee8;display:flex;gap:6px;justify-content:space-between}
+.ink strong{font:600 15px var(--mono)}.ink .caption{font-size:12px;color:#b5cec3}
+table{width:100%;border-collapse:collapse;font-size:14px;line-height:1.4;font-variant-numeric:tabular-nums}
+td,th{padding:8px 0;border-bottom:1px solid var(--rule);text-align:right}
+th{font-size:13px;color:var(--muted);font-weight:500}
+td:first-child,th:first-child{text-align:left}td:not(:first-child){font:16px var(--mono)}
+td:last-child{color:var(--pine);font-weight:bold}td.fail:last-child{color:var(--rust)}
+#verdict{font-size:14px;line-height:1.65;border-left:3px solid var(--rust);padding-left:12px;margin-top:15px}
+.method{margin-top:35px;border-top:1px solid var(--ink);padding:29px 0;display:grid;grid-template-columns:1fr 1.14fr;gap:47px;align-items:center}
+.method p{margin-top:12px;font-size:15px}.method .introLine{color:var(--muted);font-size:13px}
+.ruler{position:relative;margin:34px 2px 32px;border-bottom:1px solid var(--ink);height:46px;background:repeating-linear-gradient(90deg,var(--rule) 0 1px,transparent 1px calc(100% / 12))}
+.pass{position:absolute;inset:0 41.667%;background:#cce7d8;border:1px dashed #448572}
+.ruler i{position:absolute;top:50%;left:50%;height:13px;width:13px;border:2px solid var(--paper);background:var(--pine);border-radius:50%;transform:translate(-50%,-50%);transition:left .3s}
+.ruler i:first-of-type{background:var(--rust)}
+.ruler label{position:absolute;top:calc(100% + 5px);font:13px var(--mono);color:var(--muted)}
+.ruler .left{left:0}.ruler .right{right:0}.ruler .mid{left:50%;transform:translateX(-50%)}
+#math{color:var(--pine);font:600 18px/1.4 var(--mono)}
+footer{padding:17px 0 28px;border-top:1px solid var(--rule);font-size:13px;color:var(--muted)}
+footer a{font-size:14px}
+@media(max-width:1000px){.deck{grid-template-columns:1fr}.right{display:grid;grid-template-columns:1fr 1fr;gap:15px 23px;align-items:start}.ink{margin:0}.ink .value{font-size:54px}#verdict{grid-column:1/-1}.method{gap:24px}}
+@media(max-width:660px){header{padding:13px 0}.brand{font-size:16px}.brand svg{width:26px;height:26px}nav{gap:14px;font-size:13px}.intro{padding:21px 0 18px;align-items:start;gap:13px}
+.intro p{font-size:14px}.kicker{font-size:11px}.tools{gap:9px}button,#tick button,#mode button{font-size:13px;padding:7px 10px}
+.mark{bottom:8px;left:8px;padding:4px 6px;font-size:11px}.mark.after{right:8px}.mark:before{margin-right:4px}.grip b{width:34px;height:34px}
+.right,.method{grid-template-columns:1fr}.method{gap:8px;margin-top:25px}.right{gap:13px}.ink{padding:19px 20px}.ink .value{font-size:52px}
+.method p{font-size:14px}#verdict{margin-top:2px}footer{gap:7px}.ruler{margin-top:18px}.deck{gap:14px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<body><main>
+<header><div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 2H30V30H2Z" fill="#132929"/><path d="M8 24V7H24L8 24Z" fill="#8bdbbd"/><path d="M24 24H13L24 12Z" fill="#ed9467"/></svg>RenderVerseX</div><nav><a href="VirtualGeometryGI.html#tour">实测总览</a><a href="#method">计算方法</a></nav></header>
+<div class="intro">
+<div><div class="kicker">G6.1　/　ROOM TOUR　·　2560 × 1440</div><h1>镜头移动，光照历史还剩多少？</h1>
+<p>同一间客厅，同一条路线。只改变 CPU 计算重投影矩阵时使用的精度。</p></div>
+<div class="group" id="api" role="group" aria-label="渲染后端"><button value="dx12">DX12</button><button value="vulkan">Vulkan</button></div>
+</div>
+<div class="deck">
+<div><div class="tools row">
+<div class="group" id="mode" role="group" aria-label="图像视图"><button value="full">全景</button><button value="detail">局部细节</button><button value="age">历史长度</button></div>
+<div class="group" id="tick" role="group" aria-label="逻辑帧"><button value="120">120 帧</button><button value="360">360 帧</button></div>
+</div>
+<figure><div class="stage" id="stage">
+<img id="right" alt="双精度中间计算后再转回单精度"><img id="left" alt="原始单精度计算">
+<div class="grip"><b>↔</b></div><span class="mark">原始计算</span><span class="mark after">提高精度</span>
+<input type="range" min="0" max="100" value="46" id="slider" aria-label="调整原始图像占比"></div>
+<figcaption><span id="caption"></span><span id="legend"></span></figcaption></figure>
+<p id="scope">拖动白线比较沙发与天花板上的颗粒。切换到“历史长度”，查看哪些位置在重复使用上一帧的间接光。截图和历史图均来自实际 GPU 输出。</p>
+</div>
+<aside class="right" aria-live="polite">
+<div class="ink"><p>完整覆盖像素中，复用历史的比例</p>
+<div class="row"><span class="old" id="oldRate"></span><span aria-hidden="true">→</span><span class="value" id="newRate"></span></div>
+<div class="lab">原始计算<strong id="oldCount"></strong></div><span class="line"><i id="oldBar"></i></span>
+<div class="lab">提高精度<strong id="newCount"></strong></div><span class="line"><i id="newBar"></i></span>
+<p id="coverage" class="caption"></p></div>
+<table><thead><tr><th>四种子均值</th><th>原始计算</th><th>提高精度</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="verdict"></p></aside>
+</div>
+<section class="method" id="method"><div>
+<div class="kicker">DEPTH　/　5 M</div>
+<h2>同一平面，为什么会丢掉历史？</h2>
+<p>近裁面距离仅 1 厘米。用单精度矩阵求逆再相乘，会放大视深误差，使本来未被遮挡的表面也超过 1% 的深度容差。实验只提高中间计算精度，传给 GPU 的常量仍为单精度。</p>
+<p class="introLine">图中是用本帧矩阵对 5 米深度平面中心的复算。真实场景还须逐像素检查视口、速度、覆盖率和深度邻域。</p>
+</div><div><div class="row"><b>中心视深相对误差</b><span id="math"></span></div>
+<div class="ruler" aria-hidden="true"><div class="pass"></div><i id="oldDot"></i><i id="newDot"></i><label class="left">−6%</label><label class="mid">0</label><label class="right">+6%</label></div>
+<p class="introLine">绿色区域标示参考深度的 ±1%。实际判据使用投影深度计算容差，固定网格上的数值检查与场景中的拒绝计数分开记录。</p></div></section>
+<footer><div>RTX 4070 Ti　·　种子 2603 预览　·　原始像素统计　·　<span id="fingerprint"></span></div>
+<nav><a href="MovingRoom.md">试验方法</a><a id="evidence" href="#">原生记录</a></nav></footer>
+</main>
+<script>
+const source={{DATA}};
+const get=id=>document.getElementById(id);
+const state={api:'dx12',tick:'120',mode:'full'};
+const num=n=>n.toLocaleString('zh-CN');
+function shift(){
+ const n=Number(get('slider').value);
+ get('stage').style.setProperty('--cut',n+'%');
+ get('slider').setAttribute('aria-valuetext','原始图像 '+n+'%，提高精度 '+(100-n)+'%');
+}
+function update(){
+ for(const [id,selection] of Object.entries(state)){
+  get(id).querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.value===selection)));
+ }
+ const data=source[state.api],sample=data.views[state.tick], [a,b]=sample.pair;
+ const rate=v=>100*v.reused/sample.total;
+ const pct=v=>rate(v).toFixed(rate(v)<.01?4:2)+'%';
+ get('left').src=a[state.mode];get('right').src=b[state.mode];
+ get('oldCount').textContent=num(a.reused);get('newCount').textContent=num(b.reused);
+ get('oldRate').textContent=pct(a);get('newRate').textContent=pct(b);
+ get('oldBar').style.width=rate(a)+'%';get('newBar').style.width=rate(b)+'%';
+ get('caption').textContent=({full:'2K 采集的半尺寸预览',detail:'沙发细节 · 640 × 360 无损原图裁切',age:'历史权重 · 按最近邻缩小，深色为覆盖不足'})[state.mode];
+ get('legend').innerHTML=state.mode==='age'?'<span class="key">1 帧 <i></i> 8 帧</span>':'拖动分隔线 · 可用方向键';
+ get('coverage').textContent='相同覆盖掩码，共 '+num(sample.total)+' 个像素。';
+ const defs=[['mae','全图平均绝对差'],['flatMae','平坦区平均绝对差'],['p95','绝对差 P95'],['edgeMae','边缘平均绝对差'],['edgeRatio','边缘梯度比'],['bias','亮度偏差']];
+ get('rows').replaceChildren(...defs.map(([key,label])=>{
+  const row=document.createElement('tr');
+  for(const val of [label,a[key],b[key]]){
+   const td=document.createElement('td');td.textContent=typeof val==='string'?val:val.toFixed(3);row.append(td);
+  }
+  if((key==='edgeRatio' && sample.rejected.includes('edge contrast')) ||
+     (key==='bias' && sample.rejected.includes('bias')))row.lastChild.className='fail';
+  return row;
+ }));
+ const gain=100*(1-b.mae/a.mae);
+ get('verdict').textContent='全图平均绝对差下降 '+gain.toFixed(1)+'%。'+(sample.qualified?'此机位达到端点画质门槛。':'边缘对比与亮度偏差仍未达标。')+' 数值按原始 8 位显示亮度计算，参考是其余三个种子的同位静止画面。';
+ get('math').textContent=(a.depth*100).toFixed(3)+'% → '+(b.depth*100).toFixed(5)+'%';
+ get('oldDot').style.left=(50+100*a.depth*100/12)+'%';
+ get('newDot').style.left=(50+100*b.depth*100/12)+'%';
+ get('fingerprint').textContent=data.sha256.slice(0,12);
+ get('evidence').href='../build/G3/'+data.tag+'/result.json';
+}
+for(const id of Object.keys(state)){
+ for(const button of get(id).querySelectorAll('button'))button.addEventListener('click',()=>{
+  state[id]=button.value;update();
+ });
+}
+get('slider').addEventListener('input',shift);
+shift();update();
+</script>
+</body>
+</html>

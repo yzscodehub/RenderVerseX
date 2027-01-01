@@ -30,6 +30,7 @@ MeshResource::~MeshResource() = default;
 
 void MeshResource::SetMesh(std::shared_ptr<Mesh> mesh)
 {
+    m_cookedSourceIdentity.reset();
     m_mesh = std::move(mesh);
     m_lodMeshes.clear();
     if (m_mesh)
@@ -45,6 +46,7 @@ void MeshResource::SetMesh(std::shared_ptr<Mesh> mesh)
 
 void MeshResource::SetLODMeshes(std::vector<std::shared_ptr<Mesh>> lodMeshes)
 {
+    m_cookedSourceIdentity.reset();
     m_lodMeshes = std::move(lodMeshes);
     m_mesh = m_lodMeshes.empty() ? nullptr : m_lodMeshes.front();
 

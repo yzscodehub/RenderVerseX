@@ -296,7 +296,8 @@ void TAA::AddToGraph(RenderGraph& graph,
 void TAA::AddDiffuseGIToGraph(RenderGraph& graph,
                               const PostProcessFrameInputs& frameInputs,
                               RGTextureHandle output,
-                              const DiffuseGIReprojection& reprojection)
+                              const DiffuseGIReprojection& reprojection,
+                              bool environmentHistory)
 {
     if (m_purpose != TemporalResolvePurpose::DiffuseGI)
     {
@@ -304,13 +305,14 @@ void TAA::AddDiffuseGIToGraph(RenderGraph& graph,
                           &frameInputs);
         return;
     }
-    RecordResolve(graph, frameInputs, output, reprojection);
+    RecordResolve(graph, frameInputs, output, reprojection, environmentHistory);
 }
 
 void TAA::RecordResolve(RenderGraph& graph,
                         const PostProcessFrameInputs& frameInputs,
                         RGTextureHandle output,
-                        const DiffuseGIReprojection& reprojection)
+                        const DiffuseGIReprojection& reprojection,
+                        bool environmentHistory)
 {
     m_lastResolveStats = {};
     m_lastResolveStats.requested = m_enabled;
@@ -496,7 +498,9 @@ void TAA::RecordResolve(RenderGraph& graph,
     graph.AddPass<ResolveData>(
         m_purpose == TemporalResolvePurpose::OpaqueRefraction
             ? "OpaqueSceneTemporalResolve" :
-            (m_purpose == TemporalResolvePurpose::DiffuseGI ? "DiffuseGITemporalResolve" : "TAAResolve"),
+            (m_purpose == TemporalResolvePurpose::DiffuseGI
+                ? (environmentHistory ? "DiffuseGIEnvironmentResolve" : "DiffuseGITemporalResolve")
+                : "TAAResolve"),
         RenderGraphPassType::Graphics,
         [this, frameInputs, output, historyColorRead, historyDepthRead,
          historyColorWrite, historyDepthWrite, useHistory, reprojection](

@@ -12,6 +12,7 @@
 #include "RHI/RHITexture.h"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -77,7 +78,7 @@ namespace RVX
     };
 
     /**
-     * @brief Full-capacity Render-owned D32 Texture2D-array allocation contract.
+     * @brief Render-owned D32 Texture2D-array allocation contract.
      *
      * RHI has no separate Texture2DArray dimension. A Texture2D descriptor
      * with arraySize > 1 is the canonical array representation. Each page is
@@ -87,11 +88,17 @@ namespace RVX
     {
         bool textureRequired = false;
         uint32 pageResolution = 0;
+        /** Physical layers supplied to the DSV/SRV consumers, independent of the selection budget. */
         uint32 pageCapacity = 0;
         uint64 estimatedAllocationBytes = 0;
         RHITextureDesc descriptor{};
 
         [[nodiscard]] bool IsValid() const noexcept;
+        /** Ordered, non-overlapping ranges retain their original absolute page numbers.
+         * Gaps increase the required extent without becoming new shadow pages. */
+        [[nodiscard]] static std::optional<uint32> ComputeLayerCount(
+            std::span<const LocalShadowAllocation> allocations, uint32 pageBudget,
+            bool fullCapacity = false) noexcept;
         [[nodiscard]] const RHITextureDesc* GetTextureDesc() const noexcept;
         [[nodiscard]] std::optional<RHITextureViewDesc>
             MakeDepthViewDesc(uint32 pageIndex) const noexcept;
@@ -131,6 +138,7 @@ namespace RVX
         uint32 pointPageCount = 0;
         uint32 spotLightCount = 0;
         uint32 spotPageCount = 0;
+        /** Logical limit from the immutable per-light allocation plan. */
         uint32 pageCapacity = 0;
         uint64 estimatedAllocationBytes = 0;
         bool textureRequired = false;
@@ -138,6 +146,8 @@ namespace RVX
         bool gpuResourceCreated = false;
         bool gpuCommandsRecorded = false;
         bool gpuExecuted = false;
+        /** Descriptor extent only. Actual layer count is observed at graph execution. */
+        uint32 physicalLayerCount = 0;
     };
 
     /** @brief Value-only request pinned to the Render-owned atlas generation. */
@@ -152,6 +162,8 @@ namespace RVX
         uint64 expectedLocalShadowPlanIdentity = 0;
         /** Optional deterministic output pin. */
         uint64 expectedIdentityHash = 0;
+        /** Explicit full-array control. Does not change light selection or page numbering. */
+        bool fullCapacity = false;
     };
 
     class LocalShadowAtlasPlanBuilder;

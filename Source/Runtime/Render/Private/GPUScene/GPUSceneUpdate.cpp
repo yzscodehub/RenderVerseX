@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -22,6 +23,17 @@ namespace RVX
 namespace
 {
     constexpr float32 RVX_GPU_SCENE_AFFINE_EPSILON = 0.0001F;
+
+    [[nodiscard]] bool CanCountDraws(
+        const GPUScenePublicationStats& stats, size_t batchCount) noexcept
+    {
+        // Every visited batch is counted once, either as a candidate or as
+        // an exclusion. Check before narrowing its size into the public counters.
+        const uint64 counted = static_cast<uint64>(stats.candidateDrawCount) +
+                               stats.excludedDrawCount;
+        constexpr auto limit = std::numeric_limits<uint32>::max();
+        return counted <= limit && batchCount <= limit - counted;
+    }
 
     [[nodiscard]] bool IsLiveSchemaHeader(
         const GPUSceneRowHeader& header,
@@ -387,7 +399,7 @@ void GPUSceneUpdate::PopulateCommittedIdentity(
     stats.committedVersion = m_database.GetCommittedVersion();
     stats.committedSourceSequence = m_committedSourceSequence;
     stats.publishedObjectCount = m_database.GetObjectCount();
-    stats.publishedDrawCount = GetPublishedDrawCount();
+    stats.publishedDrawCount = m_committedDrawCount;
     // The current GPUScene schema owns one material row per draw row. This is
     // material-binding parity, not a count of unique material resources.
     stats.publishedMaterialBindingCount = stats.publishedDrawCount;
@@ -446,17 +458,6 @@ void GPUSceneUpdate::RecordCommittedMutation(
                       m_mutationTotalsSaturated);
     }
     PopulateMutationTotals(stats);
-}
-
-uint32 GPUSceneUpdate::GetPublishedDrawCount() const noexcept
-{
-    uint32 drawCount = 0;
-    for (const auto& [objectId, object] : m_publishedObjects)
-    {
-        static_cast<void>(objectId);
-        drawCount += static_cast<uint32>(object.data.draws.size());
-    }
-    return drawCount;
 }
 
 void GPUSceneUpdate::SetDatabasePrepareAllocationFailureCountdownForTesting(
@@ -858,6 +859,12 @@ GPUScenePublicationStats GPUSceneUpdate::PublishImpl(
     candidateObjects.reserve(scene.GetObjectCount());
     for (const RenderObject& source : scene.GetObjects())
     {
+        if (!CanCountDraws(stats, source.meshBatches.size()))
+        {
+            stats.failureReason = GPUScenePublicationFailureReason::DatabaseCommitFailed;
+            m_stats = stats;
+            return m_stats;
+        }
         const uint32 sourceDrawCount =
             static_cast<uint32>(source.meshBatches.size());
         stats.attemptedDrawCount += sourceDrawCount;
@@ -979,6 +986,7 @@ GPUScenePublicationStats GPUSceneUpdate::PublishImpl(
     }
 
     m_publishedObjects.swap(candidateObjects);
+    m_committedDrawCount = stats.candidateDrawCount;
     m_committedSourceSequence = stats.sourceSequence;
     PopulateCommittedIdentity(stats);
     RecordCommittedMutation(stats, true);
@@ -1038,6 +1046,12 @@ GPUScenePublicationStats GPUSceneUpdate::PublishIncrementalImpl(
             continue;
         }
 
+        if (!CanCountDraws(stats, source->meshBatches.size()))
+        {
+            stats.failureReason = GPUScenePublicationFailureReason::DatabaseCommitFailed;
+            m_stats = stats;
+            return m_stats;
+        }
         BuildPublishedObjectResult built = BuildPublishedObject(*source, registry);
         if (!built.Succeeded())
         {
@@ -1076,11 +1090,16 @@ GPUScenePublicationStats GPUSceneUpdate::PublishIncrementalImpl(
     }
     stats.candidateObjectCount = static_cast<uint32>(candidates.size());
 
+    // Removed and changed IDs are disjoint. Subtract their old blocks once,
+    // including unchanged candidates whose rows are also in candidateDrawCount.
+    uint64 replacedDrawCount = 0;
     GPUSceneTransaction transaction;
     for (uint64 objectId : objectsToRemove)
     {
-        if (!m_publishedObjects.contains(objectId))
+        const auto existing = m_publishedObjects.find(objectId);
+        if (existing == m_publishedObjects.end())
             continue;
+        replacedDrawCount += existing->second.data.draws.size();
         const std::optional<GPUScenePrimitiveRef> primitive =
             m_database.FindPrimitive(objectId);
         if (!primitive)
@@ -1097,6 +1116,8 @@ GPUScenePublicationStats GPUSceneUpdate::PublishIncrementalImpl(
     for (const auto& [objectId, candidate] : candidates)
     {
         const auto existing = m_publishedObjects.find(objectId);
+        if (existing != m_publishedObjects.end())
+            replacedDrawCount += existing->second.data.draws.size();
         if (existing == m_publishedObjects.end())
         {
             transaction.Add(candidate.data);
@@ -1123,6 +1144,15 @@ GPUScenePublicationStats GPUSceneUpdate::PublishIncrementalImpl(
         }
     }
 
+    const uint64 combinedDrawCount =
+        static_cast<uint64>(m_committedDrawCount) + stats.candidateDrawCount;
+    if (replacedDrawCount > m_committedDrawCount ||
+        combinedDrawCount - replacedDrawCount > std::numeric_limits<uint32>::max())
+    {
+        stats.failureReason = GPUScenePublicationFailureReason::DatabaseCommitFailed;
+        m_stats = stats;
+        return m_stats;
+    }
     m_publishedObjects.reserve(m_publishedObjects.size() + stats.addCount);
     const GPUSceneCommitResult committed = m_database.Commit(transaction);
     if (!committed.Succeeded())
@@ -1149,6 +1179,7 @@ GPUScenePublicationStats GPUSceneUpdate::PublishIncrementalImpl(
         else
             m_publishedObjects.insert(std::move(candidateNode));
     }
+    m_committedDrawCount = static_cast<uint32>(combinedDrawCount - replacedDrawCount);
     m_committedSourceSequence = stats.sourceSequence;
     PopulateCommittedIdentity(stats);
     RecordCommittedMutation(stats, false);
@@ -1196,6 +1227,7 @@ void GPUSceneUpdate::Clear() noexcept
 {
     m_database.Clear();
     m_publishedObjects.clear();
+    m_committedDrawCount = 0;
     m_stats = {};
     m_committedSourceSequence = 0;
     PopulateCommittedIdentity(m_stats);

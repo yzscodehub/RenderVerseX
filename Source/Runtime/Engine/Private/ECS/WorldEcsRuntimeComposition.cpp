@@ -287,11 +287,33 @@ WorldEcsRuntimeCompositionTickResult WorldEcsRuntimeComposition::Tick(
         SetDiagnostic("Shared animation asset service did not update the exact ECS Scene before tick.");
         return result;
     }
+    const uint64 physicsBefore = m_physicsWorld.GetFixedStepSequence();
     result.scene = m_runtime.Tick(request.sceneTick);
+    // A later processor in the same phase can fail after PhysicsWorld already
+    // advanced. Use the actual world counter, not just the phase's return code.
+    // With physics disabled, crossing the logical simulation phase commits time.
+    const uint64 advanced = m_physicsBridge
+        ? m_physicsWorld.GetFixedStepSequence() - physicsBefore
+        : result.scene.fixedSimulationPhasesCompleted;
+    result.fixedStepsConsumed = static_cast<uint32>(
+        std::min<uint64>(advanced, result.scene.fixedStepsExecuted));
+    if (!result.scene.succeeded && result.fixedStepsConsumed < result.scene.fixedStepsExecuted)
+    {
+        // Do not re-evaluate a pose or discard an exact intent that was
+        // published before an interruption in this unconsumed substep.
+        if (m_animationBridge)
+        {
+            m_animationBridge->RetainUnadvancedFixedStep(result.scene.lastFixedStepSequence);
+        }
+        if (m_physicsBridge)
+        {
+            m_physicsBridge->RetainUnadvancedFixedStep(result.scene.lastFixedStepSequence);
+        }
+    }
     m_lastRequestedFixedStepCount = request.sceneTick.fixedStepCount;
     m_requestedFixedStepCount += request.sceneTick.fixedStepCount;
-    m_lastExecutedFixedStepCount = result.scene.fixedStepsExecuted;
-    m_executedFixedStepCount += result.scene.fixedStepsExecuted;
+    m_lastExecutedFixedStepCount = result.fixedStepsConsumed;
+    m_executedFixedStepCount += result.fixedStepsConsumed;
     if (!result.scene.succeeded)
     {
         m_lastTickSucceeded = false;
@@ -364,6 +386,18 @@ ResourceSceneAdapters::EcsModelAssetLoadRef WorldEcsRuntimeComposition::RequestM
         return {.sceneRuntimeId = sceneRuntimeId, .handle = handle};
     }
     return {};
+}
+
+bool WorldEcsRuntimeComposition::GroupModelActivation(
+    std::span<const ResourceSceneAdapters::EcsModelAssetLoadRef> requests,
+    std::string& outError)
+{
+    if (!m_initialized || m_shutdownBegun || !m_modelCoordinator)
+    {
+        outError = "Grouped model activation requires an active ECS World with resource support.";
+        return false;
+    }
+    return m_modelCoordinator->GroupModelActivation(requests, outError);
 }
 
 bool WorldEcsRuntimeComposition::CancelModel(

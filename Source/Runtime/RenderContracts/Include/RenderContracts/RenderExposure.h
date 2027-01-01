@@ -325,6 +325,36 @@ namespace RVX
     }
 
     /**
+     * @brief Resolve a physical still-camera setting to manual EV100.
+     *
+     * Shutter duration is in seconds and ISO 100 is represented by 100.
+     * Exposure compensation remains separate in RenderExposureSettings.
+     * On failure the caller's output is unchanged.
+     */
+    [[nodiscard]] inline bool TryCalculatePhysicalCameraEV100(
+        float32 fNumber,
+        float32 shutterSeconds,
+        float32 isoSpeed,
+        float32& outEV100) noexcept
+    {
+        if (!std::isfinite(fNumber) || fNumber <= 0.0f ||
+            !std::isfinite(shutterSeconds) || shutterSeconds <= 0.0f ||
+            !std::isfinite(isoSpeed) || isoSpeed <= 0.0f)
+            return false;
+
+        // Use double through the bounds check. Narrowing first can round
+        // a value just outside the authoring interval onto either endpoint.
+        const double ev100 = std::log2(
+            (100.0 * fNumber * fNumber) / (static_cast<double>(shutterSeconds) * isoSpeed));
+        if (!std::isfinite(ev100) || ev100 < RVX_RENDER_EXPOSURE_MIN_EV100 ||
+            ev100 > RVX_RENDER_EXPOSURE_MAX_EV100)
+            return false;
+
+        outEV100 = static_cast<float32>(ev100);
+        return true;
+    }
+
+    /**
      * @brief Convert an EV100 and compensation into physical exposure scale.
      *
      * This is the only calibration used by public renderer contracts:

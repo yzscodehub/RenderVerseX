@@ -12,6 +12,7 @@
 #include "Render/PostProcess/PostProcessTypes.h"
 #include "Render/PostProcess/ToneMappingTypes.h"
 #include "RenderContracts/RenderFrameTypes.h"
+#include <array>
 #include <vector>
 #include <memory>
 #include <functional>
@@ -247,6 +248,8 @@ namespace RVX
         float rayTracedReflectionDenoiseConfidencePower = 1.0f;
         float rayTracedReflectionDenoiseCenterWeight = 1.0f;
         float rayTracedReflectionDenoiseLowConfidenceDepthScale = 4.0f;
+        std::array<float32, 4> displayResponse{};
+        bool captureDisplayInput = false;
 
     };
 

@@ -63,6 +63,8 @@ namespace RVX
         inline constexpr RenderFeatureId Translucency{11};
         /** Froxel volumetric integration shared by every translucent surface. */
         inline constexpr RenderFeatureId VolumetricLighting{12};
+        /** Indirect diffuse transport and explicit raster-lighting passthrough. */
+        inline constexpr RenderFeatureId DiffuseGI{13};
     } // namespace BuiltinRenderFeatureIds
 
     /** @brief Legal feature bands. Resource edges determine actual execution order. */
@@ -100,6 +102,7 @@ namespace RVX
         AmbientOcclusionOutputs,
         /** Immutable, full-resolution D32 snapshot shared by special surfaces. */
         SceneDepthSnapshot,
+        IndirectLightingOutputs,
         Count,
     };
 
@@ -206,6 +209,8 @@ namespace RVX
          * must still provide exact execution evidence for that pass.
          */
         bool allowsDataOnlyCompletion = false;
+        /** Reject even partial culling when a producer promises an indivisible pass chain. */
+        bool requiresAllRecordedPasses = false;
     };
 
     /** @brief Distinct truth dimensions; support never implies execution. */

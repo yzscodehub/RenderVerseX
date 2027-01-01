@@ -2,6 +2,7 @@
 
 #include "Common/GpuTestUtils.h"
 #include "EngineDevelopmentComposition/EngineDevelopmentComposition.h"
+#include "Render/Renderer/RenderClipConvention.h"
 #include "RenderContracts/TransmissionProjection.h"
 #include "ShaderContracts/ShaderProgramProvider.h"
 
@@ -73,6 +74,40 @@ RVXTransmissionDepthVSOutput VSMain(uint vertexId : SV_VertexID)
 float4 PSMain(RVXTransmissionDepthVSOutput input) : SV_Target0
 {
     const uint2 pixel = uint2(input.position.xy);
+    if (pixel.x >= 8u)
+    {
+        // Row 1 under the original columns carries the actual backend matrix
+        // coefficient and sign independently of the off-axis depth samples.
+        const float matrixY = RVXTransmissionDepthInput.Load(int3(0, 1, 0));
+        const float clipYSign = RVXTransmissionDepthInput.Load(int3(1, 1, 0));
+        const float4x4 uploaded = float4x4(
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, matrixY, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 2.0f);
+        uint width, height;
+        RVXTransmissionDepthInput.GetDimensions(width, height);
+        const float2 extent = float2(width, height);
+        const float side = (pixel.x & 1u) == 0u ? 1.0f : -1.0f;
+        // Keep the same four texel columns without placing the last sample
+        // exactly on the maximum half-texel guard after projection.
+        const float3 exitPosition = float3(4.0f * (input.position.x - 0.25f) / extent.x - 2.0f,
+                                           side * 0.75f, 1.0f);
+        float2 initialUV;
+        if (!RVXProjectTransmissionCandidate(uploaded, exitPosition, extent, clipYSign, initialUV))
+            return -1.0f;
+        const bool reversed = RVX_TRANSMISSION_DEPTH_REVERSE_Z != 0;
+        const float4 origin = mul(uploaded, float4(exitPosition, 1.0f));
+        const float4 delta = mul(uploaded, float4(0.0f, -2.5f * side, reversed ? -1.0f : 1.0f, 0.0f));
+        // Evaluate the next step independently even when the first lookup
+        // is blocked. A wrong Y correction at either site swaps depth rows.
+        const float2 nextUV = RVXTransmissionClipUV(origin + 0.5f * delta, clipYSign);
+        const float first = RVXTransmissionDepthInput.Load(int3(int2(initialUV * extent), 0));
+        const float next = RVXTransmissionDepthInput.Load(int3(int2(nextUV * extent), 0));
+        return float4(initialUV.y, nextUV.y,
+                      RVXTransmissionDepthBehindExit(first, 0.5f, reversed) ? 1.0f : 0.0f,
+                      RVXTransmissionDepthBehindExit(next, 0.5f, reversed) ? 1.0f : 0.0f);
+    }
     const float sampledDepth = RVXTransmissionDepthInput.Load(int3(pixel, 0));
     const bool accepted = RVXTransmissionDepthBehindExit(
         sampledDepth, 0.5f, RVX_TRANSMISSION_DEPTH_REVERSE_Z != 0);
@@ -181,22 +216,24 @@ float4 PSMain(RVXTransmissionDepthVSOutput input) : SV_Target0
         const RHIPipelineRef pipeline = device->CreateGraphicsPipeline(pipelineDesc);
         ASSERT_NE(pipeline.Get(), nullptr);
 
-        constexpr uint32 width = 8;
+        constexpr uint32 originalWidth = 8;
+        constexpr uint32 width = originalWidth + 4;
+        constexpr uint32 inputHeight = 2;
         constexpr uint32 rowPitch = 256;
         constexpr float32 exitDepth = 0.5f;
         const float32 nan = std::numeric_limits<float32>::quiet_NaN();
-        const std::array<float32, width> sampledDepths = reverseZ
-            ? std::array<float32, width>{0.75f, 0.40f, 0.50f, 0.0f, nan, 0.499991f, 0.49998f, 1.1f}
-            : std::array<float32, width>{0.25f, 0.60f, 0.50f, 1.0f, nan, 0.500009f, 0.50002f, -0.1f};
-        const std::array<bool, width> expectedAccepted{false, true, false, true,
+        const std::array<float32, originalWidth> sampledDepths = reverseZ
+            ? std::array<float32, originalWidth>{0.75f, 0.40f, 0.50f, 0.0f, nan, 0.499991f, 0.49998f, 1.1f}
+            : std::array<float32, originalWidth>{0.25f, 0.60f, 0.50f, 1.0f, nan, 0.500009f, 0.50002f, -0.1f};
+        const std::array<bool, originalWidth> expectedAccepted{false, true, false, true,
                                                         false, false, true, false};
-        for (uint32 index = 0; index < width; ++index)
+        for (uint32 index = 0; index < originalWidth; ++index)
         {
             EXPECT_EQ(IsTransmissionDepthBehindExit(sampledDepths[index], exitDepth, reverseZ),
                       expectedAccepted[index]) << index;
         }
 
-        RHITextureDesc inputDesc = RHITextureDesc::Texture2D(width, 1, RHIFormat::R32_FLOAT,
+        RHITextureDesc inputDesc = RHITextureDesc::Texture2D(width, inputHeight, RHIFormat::R32_FLOAT,
             RHITextureUsage::ShaderResource | RHITextureUsage::CopyDst);
         inputDesc.debugName = "TransmissionDepthNativeInput";
         const RHITextureRef input = device->CreateTexture(inputDesc);
@@ -219,16 +256,33 @@ float4 PSMain(RVXTransmissionDepthVSOutput input) : SV_Target0
         ASSERT_NE(outputView.Get(), nullptr);
 
         RHIBufferDesc uploadDesc;
-        uploadDesc.size = rowPitch;
+        uploadDesc.size = rowPitch * inputHeight;
         uploadDesc.usage = RHIBufferUsage::CopySrc;
         uploadDesc.memoryType = RHIMemoryType::Upload;
         uploadDesc.debugName = "TransmissionDepthNativeUpload";
         const RHIBufferRef upload = device->CreateBuffer(uploadDesc);
         ASSERT_NE(upload.Get(), nullptr);
-        void* uploadData = upload->Map();
+        const auto actualBackend = device->GetBackendType();
+        ASSERT_EQ(actualBackend, backend);
+        const float32 clipYSign = RasterClipYSign(actualBackend);
+        const float32 matrixY = ApplyBackendClipConvention(Mat4Identity(), actualBackend)[1][1];
+        ASSERT_FLOAT_EQ(clipYSign, actualBackend == RHIBackendType::Vulkan ? -1.0f : 1.0f);
+        ASSERT_FLOAT_EQ(matrixY, clipYSign);
+        auto* uploadData = static_cast<float32*>(upload->Map());
         ASSERT_NE(uploadData, nullptr);
-        std::memset(uploadData, 0, rowPitch);
+        std::memset(uploadData, 0, rowPitch * inputHeight);
         std::memcpy(uploadData, sampledDepths.data(), sizeof(sampledDepths));
+        auto* bottom = uploadData + rowPitch / sizeof(float32);
+        bottom[0] = matrixY;
+        bottom[1] = clipYSign;
+        const float32 behind = reverseZ ? 0.25f : 0.75f;
+        const float32 ahead = reverseZ ? 0.75f : 0.25f;
+        for (uint32 x = originalWidth; x < width; ++x)
+        {
+            // Invert the occluder between pairs to rule out a fixed row result.
+            uploadData[x] = x < originalWidth + 2 ? behind : ahead;
+            bottom[x] = x < originalWidth + 2 ? ahead : behind;
+        }
         upload->Unmap();
 
         RHIDescriptorSetDesc descriptorSetDesc;
@@ -261,7 +315,7 @@ float4 PSMain(RVXTransmissionDepthVSOutput input) : SV_Target0
         commands->TextureBarrier(input.Get(), RHIResourceState::Undefined, RHIResourceState::CopyDest);
         RHIBufferTextureCopyDesc uploadCopy;
         uploadCopy.bufferRowPitch = rowPitch;
-        uploadCopy.textureRegion = {0, 0, width, 1};
+        uploadCopy.textureRegion = {0, 0, width, inputHeight};
         commands->CopyBufferToTexture(upload.Get(), input.Get(), uploadCopy);
         commands->TextureBarrier(input.Get(), RHIResourceState::CopyDest, RHIResourceState::ShaderResource);
         commands->TextureBarrier(output.Get(), RHIResourceState::Undefined, RHIResourceState::RenderTarget);
@@ -291,13 +345,24 @@ float4 PSMain(RVXTransmissionDepthVSOutput input) : SV_Target0
 
         const auto* pixels = static_cast<const float32*>(readback->Map());
         ASSERT_NE(pixels, nullptr);
-        for (uint32 index = 0; index < width; ++index)
+        for (uint32 index = 0; index < originalWidth; ++index)
         {
             const float32* pixel = pixels + index * 4;
             EXPECT_FLOAT_EQ(pixel[0], expectedAccepted[index] ? 1.0f : 0.0f) << index;
             EXPECT_NEAR(pixel[1], ray.pathLength, 1.0e-5f) << index;
             EXPECT_NEAR(pixel[2], projectedUV.x, 1.0e-5f) << index;
             EXPECT_NEAR(pixel[3], projectedUV.y, 1.0e-5f) << index;
+        }
+        for (uint32 x = originalWidth; x < width; ++x)
+        {
+            const float32* pixel = pixels + x * 4;
+            const bool startsAbove = (x & 1u) == 0u;
+            const bool firstBehind = startsAbove == (x < originalWidth + 2);
+            // Semantic clip Y starts at +/-0.75 then moves to -/+0.50, w=2.
+            EXPECT_NEAR(pixel[0], startsAbove ? 0.3125f : 0.6875f, 1.0e-6f) << x;
+            EXPECT_NEAR(pixel[1], startsAbove ? 0.625f : 0.375f, 1.0e-6f) << x;
+            EXPECT_FLOAT_EQ(pixel[2], firstBehind ? 1.0f : 0.0f) << x;
+            EXPECT_FLOAT_EQ(pixel[3], firstBehind ? 0.0f : 1.0f) << x;
         }
         readback->Unmap();
 

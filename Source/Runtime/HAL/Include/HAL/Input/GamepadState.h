@@ -99,7 +99,7 @@ namespace RVX::HAL
             return sign * (std::abs(value) - deadZone) / (1.0f - deadZone);
         }
 
-        /// Update previous state (call at end of frame)
+        /// Copy current buttons before polling the next state.
         void UpdatePreviousState()
         {
             prevButtons = buttons;
@@ -155,7 +155,11 @@ namespace RVX::HAL
         virtual ~IGamepadBackend() = default;
 
         /**
-         * @brief Poll gamepad states
+         * @brief Poll each slot, saving its previous buttons before updating it.
+         *
+         * Press and release edges remain valid until the next poll. A disconnected
+         * slot has zero axes and no buttons down, so connection changes compare
+         * against a neutral state.
          * @param states Array of gamepad states to fill
          */
         virtual void Poll(std::array<GamepadState, MAX_GAMEPADS>& states) = 0;

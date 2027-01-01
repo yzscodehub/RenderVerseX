@@ -40,6 +40,8 @@ namespace RVX
             bool notifyConsumer = true) noexcept;
         /** @brief Notify after a caller has committed adjacent publication state. */
         void NotifyConsumer() const noexcept;
+        /** The sole consumer may inspect the head without releasing its queue charge. */
+        [[nodiscard]] ResourceUploadRequestRef Peek() const noexcept;
         [[nodiscard]] ResourceUploadRequestRef TryDequeue() noexcept;
         [[nodiscard]] uint32 GetRetainedCount() const noexcept;
         [[nodiscard]] uint64 GetRetainedBytes() const noexcept;

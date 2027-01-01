@@ -135,7 +135,13 @@ bool MaterialInstanceResource::InitializeFromParent()
         return false;
     }
 
-    CommitManagedMaterialState(parentMaterial->Clone(),
+    // Geometry::Material is a read-only projection. It does not encode the
+    // transport model, static routing or every authored texture slot.
+    auto mirror = parentMaterial->Clone();
+    if (!mirror)
+        return false;
+    CommitManagedMaterialState(m_parent->GetMaterialDefinition(),
+                               std::move(mirror),
                                m_parent->GetTextures(),
                                m_parent->GetShader());
     m_revision = 1;
@@ -173,46 +179,45 @@ MaterialInstanceMutationCode MaterialInstanceResource::BuildPatchedState(
         return MaterialInstanceMutationCode::InvalidPatch;
     }
 
-    outState.material = current->Clone();
+    outState.definition = GetMaterialDefinition();
+    // Rebuild only the set of overridden slots. Removing an override must
+    // restore the parent's exact binding metadata or remove the added slot.
+    outState.definition.textureSlots = m_parent->GetMaterialDefinition().textureSlots;
     outState.textures = GetTextures();
     outState.shader = GetShader();
-    if (!outState.material)
-    {
-        outMessage = "Unable to clone the current material instance state.";
-        return MaterialInstanceMutationCode::TransactionFailed;
-    }
 
+    auto& parameters = outState.definition.parameters;
     if (patch.baseColor)
     {
-        outState.material->SetBaseColor(*patch.baseColor);
+        parameters.baseColorFactor = *patch.baseColor;
     }
     if (patch.metallicFactor)
     {
-        outState.material->SetMetallicFactor(*patch.metallicFactor);
+        parameters.metallicFactor = *patch.metallicFactor;
     }
     if (patch.roughnessFactor)
     {
-        outState.material->SetRoughnessFactor(*patch.roughnessFactor);
+        parameters.roughnessFactor = *patch.roughnessFactor;
     }
     if (patch.normalScale)
     {
-        outState.material->SetNormalScale(*patch.normalScale);
+        parameters.normalScale = *patch.normalScale;
     }
     if (patch.occlusionStrength)
     {
-        outState.material->SetOcclusionStrength(*patch.occlusionStrength);
+        parameters.occlusionStrength = *patch.occlusionStrength;
     }
     if (patch.emissiveColor)
     {
-        outState.material->SetEmissiveColor(*patch.emissiveColor);
+        parameters.emissiveColor = *patch.emissiveColor;
     }
     if (patch.emissiveStrength)
     {
-        outState.material->SetEmissiveStrength(*patch.emissiveStrength);
+        parameters.emissiveStrength = *patch.emissiveStrength;
     }
     if (patch.alphaCutoff)
     {
-        outState.material->SetAlphaCutoff(*patch.alphaCutoff);
+        parameters.alphaCutoff = *patch.alphaCutoff;
     }
 
     for (const auto& [slot, overrideTexture] : patch.textureOverrides)
@@ -246,6 +251,9 @@ MaterialInstanceMutationCode MaterialInstanceResource::BuildPatchedState(
         }
     }
 
+    outState.material = PrepareManagedMaterialState(outState.definition, outState.textures, outMessage);
+    if (!outState.material)
+        return MaterialInstanceMutationCode::InvalidPatch;
     outState.dependencies = BuildDependencies(m_parent, outState.textures, outState.shader);
     return MaterialInstanceMutationCode::Applied;
 }
@@ -272,7 +280,8 @@ bool MaterialInstanceResource::HasSameState(const PreparedState& state) const
 
 void MaterialInstanceResource::CommitPatchedState(PreparedState&& state) noexcept
 {
-    CommitManagedMaterialState(std::move(state.material),
+    CommitManagedMaterialState(std::move(state.definition),
+                               std::move(state.material),
                                std::move(state.textures),
                                std::move(state.shader));
     ++m_revision;

@@ -159,7 +159,8 @@ public:
     // =========================================================================
 
     /**
-     * @brief Create a deep copy of this tree
+     * @brief Request a deep copy of this tree.
+     * @return nullptr while node cloning is unsupported.
      */
     std::unique_ptr<BehaviorTree> Clone() const;
 

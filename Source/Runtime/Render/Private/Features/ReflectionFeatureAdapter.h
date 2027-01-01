@@ -5,7 +5,6 @@
  * @brief Recipe-neutral typed reflection boundary over lit HDR scene color.
  */
 
-#include "Features/DiffuseGIFrameRecorder.h"
 #include "Render/Features/IRenderFeature.h"
 #include "Render/Passes/RenderPassRecordContext.h"
 #include "Render/PostProcess/SSR.h"
@@ -21,8 +20,7 @@ namespace RVX
 {
     class PipelineCache;
     class DefaultRenderPassBundle;
-    class DiffuseGI;
-    class DiffuseGIHistory;
+    class CoatReflections;
 
     /** Exact graph resources paired with one sealed ReflectionFramePlan. */
     struct ReflectionFeatureRecordContext
@@ -65,7 +63,7 @@ namespace RVX
         explicit ReflectionFeatureAdapter(
             DefaultRenderPassBundle* passBundle = nullptr,
             PipelineCache* pipelineCache = nullptr,
-            DiffuseGI* diffuseGI = nullptr, DiffuseGIHistory* diffuseHistory = nullptr) noexcept;
+            CoatReflections* coat = nullptr) noexcept;
 
         /** Compatibility path used by focused typed-blackboard tests. */
         void SetRecordContext(RenderPassRecordContext context);
@@ -145,7 +143,7 @@ namespace RVX
         uint64 m_ssrPipelineIdentity = 0;
         std::optional<HybridRayTracingFramePlan> m_hybridRayTracingPlan{};
         DefaultRenderPassBundle* m_passBundle = nullptr;
-        DiffuseGIFrameRecorder m_diffuseGIRecorder;
+        CoatReflections* m_coat = nullptr;
         SSR m_ssr{};
         RenderFeatureContext m_preparedContext{};
         mutable RenderFeatureExecutionReceipt m_lastReceipt{};

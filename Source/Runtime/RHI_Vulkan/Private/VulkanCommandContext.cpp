@@ -11,11 +11,45 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <new>
 #include <unordered_map>
 #include <utility>
 
 namespace RVX
 {
+    bool BuildVulkanDepthAttachment(
+        const RHIDepthStencilAttachment& attachment,
+        VkRenderingAttachmentInfo& info) noexcept
+    {
+        info = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        // The graph declared a read-only depth access. A discard at load or
+        // an attachment store could write the image despite disabled depth writes.
+        if (attachment.readOnly)
+        {
+            if (attachment.depthLoadOp != RHILoadOp::Load)
+                return false;
+            info.imageLayout = ToVkImageLayout(RHIResourceLayout::DepthStencilRead);
+            info.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            info.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+            return true;
+        }
+
+        info.imageLayout = ToVkImageLayout(RHIResourceLayout::DepthStencilWrite);
+        switch (attachment.depthLoadOp)
+        {
+            case RHILoadOp::Load:     info.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; break;
+            case RHILoadOp::Clear:    info.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; break;
+            case RHILoadOp::DontCare: info.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; break;
+        }
+        switch (attachment.depthStoreOp)
+        {
+            case RHIStoreOp::Store:    info.storeOp = VK_ATTACHMENT_STORE_OP_STORE; break;
+            case RHIStoreOp::DontCare: info.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; break;
+        }
+        info.clearValue.depthStencil = {attachment.clearValue.depth, attachment.clearValue.stencil};
+        return true;
+    }
+
     VulkanTextureCopyContract ResolveVulkanTextureCopyContract(
         RHIFormat sourceFormat,
         RHIFormat destinationFormat) noexcept
@@ -657,10 +691,50 @@ namespace RVX
     {
         DiscardPendingAccelerationStructureCompactionQueries();
         DiscardPendingAccelerationStructureBuilds();
+        ReleaseSubmissionSegments();
         if (m_commandBuffer)
         {
             vkFreeCommandBuffers(m_device->GetDevice(), m_commandPool, 1, &m_commandBuffer);
         }
+    }
+
+    void VulkanCommandContext::ReleaseSubmissionSegments() noexcept
+    {
+        if (m_submissionSegments.empty())
+        {
+            return;
+        }
+
+        vkFreeCommandBuffers(m_device->GetDevice(), m_commandPool,
+                             static_cast<uint32>(m_submissionSegments.size()),
+                             m_submissionSegments.data());
+        m_submissionSegments.clear();
+    }
+
+    void VulkanCommandContext::ClearRecordingState() noexcept
+    {
+        DiscardPendingAccelerationStructureCompactionQueries();
+        DiscardPendingAccelerationStructureBuilds();
+        ReleaseSubmissionSegments();
+        m_timestampCommands.clear();
+        m_timestampResolveBuffers.clear();
+        m_pendingImageBarriers.clear();
+        m_pendingBufferBarriers.clear();
+        m_isRecording = false;
+        m_inRenderPass = false;
+        m_currentPipeline = nullptr;
+        m_boundRayTracingDescriptorSetLayouts.clear();
+        m_submissionSegmentationAttempted = false;
+        m_recordingFailed = false;
+        m_recordingAcquireRetirement = false;
+        m_debugLabelDepth = 0;
+    }
+
+    void VulkanCommandContext::FailRecording(VkResult result, const char* operation) noexcept
+    {
+        m_isRecording = false;
+        m_recordingFailed = true;
+        m_device->ReportRuntimeFailure(result, RHIDeviceFaultOperation::Context, operation);
     }
 
     void VulkanCommandContext::Begin()
@@ -668,14 +742,8 @@ namespace RVX
         if (m_isRecording)
             return;
 
-        // vkResetCommandBuffer discards any previous recording. Its pending AS
-        // builds must not become globally visible before queue submission.
-        DiscardPendingAccelerationStructureCompactionQueries();
-        DiscardPendingAccelerationStructureBuilds();
-        m_timestampCommands.clear();
-        m_timestampResolveBuffers.clear();
-        m_pendingImageBarriers.clear();
-        m_pendingBufferBarriers.clear();
+        // Reset discards previous commands and any AS builds that were not submitted.
+        ClearRecordingState();
         VK_CHECK(vkResetCommandBuffer(m_commandBuffer, 0));
 
         VkCommandBufferBeginInfo beginInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -683,8 +751,6 @@ namespace RVX
 
         VK_CHECK(vkBeginCommandBuffer(m_commandBuffer, &beginInfo));
         m_isRecording = true;
-        m_currentPipeline = nullptr;
-        m_boundRayTracingDescriptorSetLayouts.clear();
     }
 
     void VulkanCommandContext::End()
@@ -699,23 +765,141 @@ namespace RVX
 
         FlushBarriers();  // Ensure all pending barriers are submitted
 
-        VK_CHECK(vkEndCommandBuffer(m_commandBuffer));
+        const VkResult endResult = vkEndCommandBuffer(m_commandBuffer);
         m_isRecording = false;
+        if (endResult != VK_SUCCESS && m_recordingAcquireRetirement)
+        {
+            FailRecording(endResult, "Vulkan acquire retirement command buffer end failed");
+        }
+        else if (endResult != VK_SUCCESS && m_submissionSegmentationAttempted)
+        {
+            FailRecording(endResult, "Vulkan final submission segment command buffer end failed");
+        }
+        else
+        {
+            VkCheck(endResult, "vkEndCommandBuffer(m_commandBuffer)");
+        }
     }
 
     void VulkanCommandContext::Reset()
     {
-        DiscardPendingAccelerationStructureCompactionQueries();
-        DiscardPendingAccelerationStructureBuilds();
-        m_timestampCommands.clear();
-        m_timestampResolveBuffers.clear();
-        m_pendingImageBarriers.clear();
-        m_pendingBufferBarriers.clear();
+        ClearRecordingState();
         VK_CHECK(vkResetCommandBuffer(m_commandBuffer, 0));
-        m_isRecording = false;
-        m_inRenderPass = false;
+    }
+
+    bool VulkanCommandContext::TryBeginAcquireRetirement() noexcept
+    {
+        if (!m_isRecording || m_queueType != RHICommandQueueType::Graphics || !m_commandBuffer)
+            return false;
+        if (m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        {
+            m_isRecording = false;
+            m_recordingFailed = true;
+            return false;
+        }
+
+        const VkResult resetResult = vkResetCommandBuffer(m_commandBuffer, 0);
+        if (resetResult != VK_SUCCESS)
+        {
+            FailRecording(resetResult, "Vulkan acquire retirement command buffer reset failed");
+            return false;
+        }
+        ClearRecordingState();
+
+        VkCommandBufferBeginInfo beginInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        const VkResult beginResult = vkBeginCommandBuffer(m_commandBuffer, &beginInfo);
+        if (beginResult != VK_SUCCESS)
+        {
+            FailRecording(beginResult, "Vulkan acquire retirement command buffer begin failed");
+            return false;
+        }
+
+        m_isRecording = true;
+        m_recordingAcquireRetirement = true;
+        return true;
+    }
+
+    bool VulkanCommandContext::TryFinishSubmissionSegment()
+    {
+        // Outside a recording there is no new segment to record. Reject
+        // the request without poisoning the previously sealed recording.
+        if (!m_isRecording)
+            return false;
+        m_submissionSegmentationAttempted = true;
+        if (m_recordingFailed)
+        {
+            return false;
+        }
+
+        m_recordingFailed = true;
+        if (m_queueType != RHICommandQueueType::Graphics || m_inRenderPass ||
+            m_debugLabelDepth != 0 || !m_commandBuffer)
+        {
+            return false;
+        }
+
+        if (m_submissionSegments.size() == std::numeric_limits<uint32>::max() ||
+            m_submissionSegments.size() == m_submissionSegments.max_size())
+        {
+            RVX_RHI_ERROR("VulkanCommandContext: submission segment capacity exceeded");
+            return false;
+        }
+
+        // Reserve ownership of the current buffer before touching either
+        // native recording. No command buffer is allocated on ordinary paths.
+        try
+        {
+            m_submissionSegments.push_back(m_commandBuffer);
+        }
+        catch (const std::bad_alloc&)
+        {
+            RVX_RHI_ERROR("VulkanCommandContext: could not retain a submission segment");
+            return false;
+        }
+
+        const VkDevice device = m_device->GetDevice();
+        VkCommandBufferAllocateInfo allocInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocInfo.commandPool = m_commandPool;
+        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocInfo.commandBufferCount = 1;
+        VkCommandBuffer nextBuffer = VK_NULL_HANDLE;
+        const VkResult allocateResult = vkAllocateCommandBuffers(device, &allocInfo, &nextBuffer);
+        if (allocateResult != VK_SUCCESS)
+        {
+            m_submissionSegments.pop_back();
+            FailRecording(allocateResult, "Vulkan submission segment command buffer allocation failed");
+            return false;
+        }
+
+        VkCommandBufferBeginInfo beginInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        const VkResult beginResult = vkBeginCommandBuffer(nextBuffer, &beginInfo);
+        if (beginResult != VK_SUCCESS)
+        {
+            vkFreeCommandBuffers(device, m_commandPool, 1, &nextBuffer);
+            m_submissionSegments.pop_back();
+            FailRecording(beginResult, "Vulkan submission segment command buffer begin failed");
+            return false;
+        }
+
+        FlushBarriers();
+        const VkResult endResult = vkEndCommandBuffer(m_commandBuffer);
+        if (endResult != VK_SUCCESS)
+        {
+            // Neither recording was submitted. Keep the failed tail owned
+            // by the context and release the unused replacement.
+            vkFreeCommandBuffers(device, m_commandPool, 1, &nextBuffer);
+            m_submissionSegments.pop_back();
+            FailRecording(endResult, "Vulkan submission segment command buffer end failed");
+            return false;
+        }
+
+        m_commandBuffer = nextBuffer;
         m_currentPipeline = nullptr;
         m_boundRayTracingDescriptorSetLayouts.clear();
+        m_recordingFailed = false;
+        return true;
     }
 
     bool VulkanCommandContext::HasCompatiblePendingAccelerationStructureBuild(
@@ -918,6 +1102,7 @@ namespace RVX
         label.color[3] = ((color >> 24) & 0xFF) / 255.0f;  // A
 
         m_device->vkCmdBeginDebugUtilsLabel(m_commandBuffer, &label);
+        ++m_debugLabelDepth;
     }
 
     void VulkanCommandContext::EndEvent()
@@ -926,6 +1111,10 @@ namespace RVX
             return;
 
         m_device->vkCmdEndDebugUtilsLabel(m_commandBuffer);
+        if (m_debugLabelDepth != 0)
+        {
+            --m_debugLabelDepth;
+        }
     }
 
     void VulkanCommandContext::SetMarker(const char* name, uint32 color)
@@ -1200,7 +1389,7 @@ namespace RVX
 
     void VulkanCommandContext::BeginRenderPass(const RHIRenderPassDesc& desc)
     {
-        if (m_inRenderPass)
+        if (m_recordingFailed || m_inRenderPass)
             return;
 
         // Use dynamic rendering (Vulkan 1.3)
@@ -1259,24 +1448,15 @@ namespace RVX
             }
             attachmentExtents.push_back({texture->GetWidth(), texture->GetHeight()});
 
+            if (!BuildVulkanDepthAttachment(desc.depthStencilAttachment, depthAttachInfo))
+            {
+                // A caller may continue recording draws after this void entry point.
+                // Poison only this recording. End can still close the command buffer.
+                m_recordingFailed = true;
+                RVX_RHI_ERROR("Vulkan read-only depth attachments require Load");
+                return;
+            }
             depthAttachInfo.imageView = vkView->GetImageView();
-            depthAttachInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-            switch (desc.depthStencilAttachment.depthLoadOp)
-            {
-                case RHILoadOp::Load:    depthAttachInfo.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; break;
-                case RHILoadOp::Clear:   depthAttachInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; break;
-                case RHILoadOp::DontCare: depthAttachInfo.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; break;
-            }
-
-            switch (desc.depthStencilAttachment.depthStoreOp)
-            {
-                case RHIStoreOp::Store:    depthAttachInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE; break;
-                case RHIStoreOp::DontCare: depthAttachInfo.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; break;
-            }
-
-            depthAttachInfo.clearValue.depthStencil = {desc.depthStencilAttachment.clearValue.depth,
-                                                        desc.depthStencilAttachment.clearValue.stencil};
         }
 
         if (attachmentExtents.empty())
@@ -1619,6 +1799,8 @@ namespace RVX
     void VulkanCommandContext::Draw(uint32 vertexCount, uint32 instanceCount,
                                      uint32 firstVertex, uint32 firstInstance)
     {
+        if (m_recordingFailed)
+            return;
         FlushBarriers();
         vkCmdDraw(m_commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
     }
@@ -1626,12 +1808,16 @@ namespace RVX
     void VulkanCommandContext::DrawIndexed(uint32 indexCount, uint32 instanceCount,
                                             uint32 firstIndex, int32 vertexOffset, uint32 firstInstance)
     {
+        if (m_recordingFailed)
+            return;
         FlushBarriers();
         vkCmdDrawIndexed(m_commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
     }
 
     void VulkanCommandContext::DrawIndirect(RHIBuffer* buffer, uint64 offset, uint32 drawCount, uint32 stride)
     {
+        if (m_recordingFailed)
+            return;
         FlushBarriers();
         auto* vkBuffer = static_cast<VulkanBuffer*>(buffer);
         vkCmdDrawIndirect(m_commandBuffer, vkBuffer->GetBuffer(), offset, drawCount, stride);
@@ -1639,6 +1825,8 @@ namespace RVX
 
     void VulkanCommandContext::DrawIndexedIndirect(RHIBuffer* buffer, uint64 offset, uint32 drawCount, uint32 stride)
     {
+        if (m_recordingFailed)
+            return;
         if (drawCount == 0)
         {
             return;
@@ -1683,6 +1871,8 @@ namespace RVX
         uint32 maxDrawCount,
         uint32 stride)
     {
+        if (m_recordingFailed)
+            return;
         if (maxDrawCount == 0)
         {
             return;
@@ -2794,6 +2984,98 @@ namespace RVX
         }
     }
 
+
+    namespace
+    {
+        // All offsets must be computed before the first native submission.
+        // Only a requested boundary is blocking. In particular, neither an
+        // ordinary graphics batch nor an unsegmented plan gains an idle wait.
+        template <typename SubmitRange>
+        VkResult SubmitRanges(VulkanDevice& device, VkQueue queue, uint32 total,
+                              std::span<const uint32> cuts, const char* route,
+                              SubmitRange&& submit, bool& waitFailed)
+        {
+            uint32 start = 0;
+            for (uint32 end : cuts)
+            {
+                const VkResult accepted = submit(start, end - start, false);
+                if (accepted != VK_SUCCESS)
+                    return accepted;
+                const VkResult result = device.GetQueueDispatch().queueWaitIdle(queue);
+                if (result != VK_SUCCESS)
+                {
+                    waitFailed = true;
+                    return result;
+                }
+                // No diagnostic may unwind a partially submitted queue plan.
+                // Evidence collection rejects an incomplete completion log.
+                try
+                {
+                    RVX_RHI_INFO("RVX_VK_SEGMENT_DONE route={} slot={} buffers={}",
+                                 route, device.GetCurrentFrameIndex(), end - start);
+                }
+                catch (...)
+                {
+                    // Continue to the terminal submission or native failure drain.
+                }
+                start = end;
+            }
+            return submit(start, total - start, true);
+        }
+
+        VkResult SubmitGraphicsRanges(VulkanDevice& device, VkQueue queue,
+                                      const VkSubmitInfo& whole, VkFence fence,
+                                      std::span<const uint32> cuts, const char* route,
+                                      bool& waitFailed)
+        {
+            if (cuts.empty())
+                return device.GetQueueDispatch().queueSubmit(queue, 1, &whole, fence);
+
+            // Both callers supply either no pNext or a single timeline
+            // descriptor whose counts must follow each slice's binary waits.
+            return SubmitRanges(device, queue, whole.commandBufferCount, cuts, route,
+                [&](uint32 start, uint32 count, bool final)
+                {
+                    VkSubmitInfo part = whole;
+                    part.commandBufferCount = count;
+                    part.pCommandBuffers = whole.pCommandBuffers + start;
+                    if (start)
+                    {
+                        part.waitSemaphoreCount = 0;
+                        part.pWaitSemaphores = nullptr;
+                        part.pWaitDstStageMask = nullptr;
+                    }
+                    if (!final)
+                    {
+                        part.signalSemaphoreCount = 0;
+                        part.pSignalSemaphores = nullptr;
+                    }
+                    VkTimelineSemaphoreSubmitInfo timeline{};
+                    if (whole.pNext)
+                    {
+                        timeline = *static_cast<const VkTimelineSemaphoreSubmitInfo*>(whole.pNext);
+                        timeline.waitSemaphoreValueCount = part.waitSemaphoreCount;
+                        timeline.signalSemaphoreValueCount = part.signalSemaphoreCount;
+                        part.pNext = &timeline;
+                    }
+                    return device.GetQueueDispatch().queueSubmit(
+                        queue, 1, &part, final ? fence : VK_NULL_HANDLE);
+                }, waitFailed);
+        }
+
+        void AppendGraphicsBuffers(const VulkanCommandContext& context,
+                                   std::vector<VkCommandBuffer>& buffers,
+                                   std::vector<uint32>& cuts)
+        {
+            for (VkCommandBuffer segment : context.GetSubmissionSegments())
+            {
+                buffers.push_back(segment);
+                cuts.push_back(static_cast<uint32>(buffers.size()));
+            }
+            buffers.push_back(context.GetCommandBuffer());
+        }
+    } // namespace
+
     uint64 SubmitVulkanCommandContext(VulkanDevice* device, RHICommandContext* context, RHIFence* signalFence)
     {
         if (!device || !context)
@@ -2808,7 +3090,8 @@ namespace RVX
             return 0;
 
         VulkanCommandContext* const submittedContexts[] = {vkContext};
-        if (!VulkanCommandContext::ValidateTimestampSubmission(submittedContexts))
+        if (vkContext->HasFailedRecording() ||
+            !VulkanCommandContext::ValidateTimestampSubmission(submittedContexts))
         {
             vkContext->DiscardPendingAccelerationStructureCompactionQueries();
             vkContext->DiscardPendingAccelerationStructureBuilds();
@@ -2816,6 +3099,10 @@ namespace RVX
         }
         VkQueue queue = GetQueueForType(device, vkContext->GetQueueType());
         VkCommandBuffer cmdBuffer = vkContext->GetCommandBuffer();
+        std::vector<VkCommandBuffer> segmentedBuffers;
+        std::vector<uint32> segmentEnds;
+        if (!vkContext->GetSubmissionSegments().empty())
+            AppendGraphicsBuffers(*vkContext, segmentedBuffers, segmentEnds);
 
         // Build semaphore arrays
         std::vector<VkSemaphore> waitSemaphores;
@@ -2882,14 +3169,20 @@ namespace RVX
         submitInfo.signalSemaphoreCount = static_cast<uint32>(signalSemaphores.size());
         submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
 
-        const VkResult submitResult =
-            device->GetQueueDispatch().queueSubmit(queue, 1, &submitInfo, fence);
+        if (!segmentedBuffers.empty())
+        {
+            submitInfo.commandBufferCount = static_cast<uint32>(segmentedBuffers.size());
+            submitInfo.pCommandBuffers = segmentedBuffers.data();
+        }
+        bool waitFailed = false;
+        const VkResult submitResult = SubmitGraphicsRanges(
+            *device, queue, submitInfo, fence, segmentEnds, "single", waitFailed);
         if (submitResult != VK_SUCCESS)
         {
             device->ReportRuntimeFailureLocked(
                 submitResult,
-                RHIDeviceFaultOperation::CommandSubmission,
-                "Vulkan command submission failed");
+                waitFailed ? RHIDeviceFaultOperation::FenceWait : RHIDeviceFaultOperation::CommandSubmission,
+                waitFailed ? "Vulkan segment completion wait failed" : "Vulkan command submission failed");
             vkContext->DiscardPendingAccelerationStructureCompactionQueries();
             vkContext->DiscardPendingAccelerationStructureBuilds();
             return 0;
@@ -2915,6 +3208,7 @@ namespace RVX
 
         // Group contexts by queue type for batch submission
         std::vector<VkCommandBuffer> graphicsCmdBuffers;
+        std::vector<uint32> graphicsSegmentEnds;
         std::vector<VkCommandBuffer> computeCmdBuffers;
         std::vector<VkCommandBuffer> copyCmdBuffers;
         std::vector<VulkanCommandContext*> graphicsContexts;
@@ -2930,12 +3224,14 @@ namespace RVX
             }
 
             auto* vkContext = static_cast<VulkanCommandContext*>(context);
+            if (vkContext->HasFailedRecording())
+                return 0;
             VkCommandBuffer cmdBuffer = vkContext->GetCommandBuffer();
 
             switch (vkContext->GetQueueType())
             {
                 case RHICommandQueueType::Graphics:
-                    graphicsCmdBuffers.push_back(cmdBuffer);
+                    AppendGraphicsBuffers(*vkContext, graphicsCmdBuffers, graphicsSegmentEnds);
                     graphicsContexts.push_back(vkContext);
                     break;
                 case RHICommandQueueType::Compute:
@@ -3243,11 +3539,16 @@ namespace RVX
             submitInfo.pSignalSemaphores = signalSemaphores.data();
 
             const VkFence frameFence = device->GetArmedFrameFenceForSubmission();
-            if (!submit(device->GetGraphicsQueue(),
-                        submitInfo,
-                        frameFence,
-                        "Vulkan graphics batch submission failed"))
+            bool waitFailed = false;
+            const VkResult result = SubmitGraphicsRanges(
+                *device, device->GetGraphicsQueue(), submitInfo, frameFence,
+                graphicsSegmentEnds, "array", waitFailed);
+            if (result != VK_SUCCESS)
             {
+                device->ReportRuntimeFailureLocked(
+                    result,
+                    waitFailed ? RHIDeviceFaultOperation::FenceWait : RHIDeviceFaultOperation::CommandSubmission,
+                    waitFailed ? "Vulkan segment completion wait failed" : "Vulkan graphics batch submission failed");
                 releaseAfterFailure();
                 return 0;
             }
@@ -3318,6 +3619,7 @@ namespace RVX
         {
             VkQueue queue = VK_NULL_HANDLE;
             std::vector<VkCommandBufferSubmitInfo> commandBuffers;
+            std::vector<uint32> segmentEnds;
             std::vector<VulkanCommandContext*> contexts;
             VkSemaphore completionSemaphore = VK_NULL_HANDLE;
         };
@@ -3347,8 +3649,16 @@ namespace RVX
                 }
                 VkCommandBufferSubmitInfo commandInfo = {
                     VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-                commandInfo.commandBuffer = vkContext->GetCommandBuffer();
+                if (vkContext->HasFailedRecording())
+                    return 0;
                 commandInfo.deviceMask = 0;
+                for (VkCommandBuffer buffer : vkContext->GetSubmissionSegments())
+                {
+                    commandInfo.commandBuffer = buffer;
+                    batch.commandBuffers.push_back(commandInfo);
+                    batch.segmentEnds.push_back(static_cast<uint32>(batch.commandBuffers.size()));
+                }
+                commandInfo.commandBuffer = vkContext->GetCommandBuffer();
                 batch.commandBuffers.push_back(commandInfo);
                 batch.contexts.push_back(vkContext);
             }
@@ -3564,14 +3874,34 @@ namespace RVX
             const VkFence frameFence = isTerminal
                 ? device->GetArmedFrameFenceForSubmission()
                 : VK_NULL_HANDLE;
-            const VkResult submitResult = device->GetQueueDispatch().queueSubmit2(
-                batch.queue, 1, &submitInfo, frameFence);
+            bool waitFailed = false;
+            const VkResult submitResult = SubmitRanges(
+                *device, batch.queue, submitInfo.commandBufferInfoCount, batch.segmentEnds, "plan",
+                [&](uint32 start, uint32 count, bool final)
+                {
+                    VkSubmitInfo2 part = submitInfo;
+                    part.commandBufferInfoCount = count;
+                    if (start)
+                        part.pCommandBufferInfos = submitInfo.pCommandBufferInfos + start;
+                    if (start)
+                    {
+                        part.waitSemaphoreInfoCount = 0;
+                        part.pWaitSemaphoreInfos = nullptr;
+                    }
+                    if (!final)
+                    {
+                        part.signalSemaphoreInfoCount = 0;
+                        part.pSignalSemaphoreInfos = nullptr;
+                    }
+                    return device->GetQueueDispatch().queueSubmit2(
+                        batch.queue, 1, &part, final ? frameFence : VK_NULL_HANDLE);
+                }, waitFailed);
             if (submitResult != VK_SUCCESS)
             {
                 device->ReportRuntimeFailureLocked(
                     submitResult,
-                    RHIDeviceFaultOperation::CommandSubmission,
-                    "Vulkan queue-plan batch submission failed");
+                    waitFailed ? RHIDeviceFaultOperation::FenceWait : RHIDeviceFaultOperation::CommandSubmission,
+                    waitFailed ? "Vulkan segment completion wait failed" : "Vulkan queue-plan batch submission failed");
                 destroySemaphores();
                 discardPendingAccelerationStructureState();
                 return 0;

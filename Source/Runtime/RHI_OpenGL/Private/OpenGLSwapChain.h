@@ -26,7 +26,7 @@ namespace RVX
         uint32 GetCurrentBackBufferIndex() const override { return m_currentBufferIndex; }
 
         RHIPresentResult Present() override;
-        void Resize(uint32 width, uint32 height) override;
+        [[nodiscard]] RHISwapChainResizeResult Resize(uint32 width, uint32 height) override;
 
         uint32 GetWidth() const override { return m_width; }
         uint32 GetHeight() const override { return m_height; }
@@ -37,11 +37,13 @@ namespace RVX
         GLFWwindow* GetWindow() const { return m_window; }
         bool IsValid() const
         {
-            return m_window != nullptr && !m_backBufferTextures.empty();
+            return m_window != nullptr && m_bufferCount != 0 &&
+                   m_backBufferTextures.size() == m_bufferCount &&
+                   m_backBufferViews.size() == m_bufferCount;
         }
 
     private:
-        void CreateBackBufferProxies();
+        void CreateBackBufferProxies(uint32 width, uint32 height);
         void DestroyBackBufferProxies();
 
         OpenGLDevice* m_device = nullptr;

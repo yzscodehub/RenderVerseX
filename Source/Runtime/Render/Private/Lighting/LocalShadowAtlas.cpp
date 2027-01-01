@@ -386,6 +386,28 @@ namespace
     }
 } // namespace
 
+std::optional<uint32> LocalShadowAtlasTextureContract::ComputeLayerCount(
+    std::span<const LocalShadowAllocation> allocations, uint32 pageBudget,
+    bool fullCapacity) noexcept
+{
+    uint32 end = 0;
+    for (const auto& allocation : allocations)
+    {
+        const uint32 count = allocation.type == RenderLightType::Point
+            ? RVX_LOCAL_SHADOW_POINT_PAGE_COUNT
+            : allocation.type == RenderLightType::Spot ? RVX_LOCAL_SHADOW_SPOT_PAGE_COUNT : 0u;
+        if (!count || allocation.pageCount != count || allocation.firstPage < end ||
+            !CheckedAdd(allocation.firstPage, count, end) || end > pageBudget)
+            return std::nullopt;
+    }
+    if (!end)
+        return 0u;
+    // DefaultLit, DeferredLighting and fog require Texture2DArray. Both
+    // native backends would bind a plain 2D SRV for just one layer. Padding
+    // does not increase the logical budget or generate another light face.
+    return std::max(2u, fullCapacity ? pageBudget : end);
+}
+
 bool LocalShadowAtlasTextureContract::IsValid() const noexcept
 {
     if (pageResolution == 0)
@@ -400,7 +422,7 @@ bool LocalShadowAtlasTextureContract::IsValid() const noexcept
     uint64 expectedBytes = 0;
     const RHITextureUsage expectedUsage =
         RHITextureUsage::DepthStencil | RHITextureUsage::ShaderResource;
-    return pageCapacity != 0 &&
+    return pageCapacity >= 2u &&
         ComputeEstimatedAllocationBytes(
             pageResolution, pageCapacity, expectedBytes) &&
         estimatedAllocationBytes == expectedBytes &&
@@ -481,8 +503,13 @@ bool LocalShadowAtlasPlan::IsValid() const noexcept
         !m_textureContract.IsValid() ||
         m_pages.size() > std::numeric_limits<uint32>::max() ||
         m_executionEvidence.pageCount != m_pages.size() ||
-        m_executionEvidence.pageCapacity !=
-            m_textureContract.pageCapacity ||
+        m_executionEvidence.physicalLayerCount != m_textureContract.pageCapacity ||
+        m_executionEvidence.pageCount > m_executionEvidence.pageCapacity ||
+        m_textureContract.textureRequired != !m_pages.empty() ||
+        (!m_pages.empty() &&
+         (m_pages.back().pageIndex >= m_textureContract.pageCapacity ||
+          m_pages.back().pageIndex >= m_executionEvidence.pageCapacity ||
+          m_textureContract.pageCapacity > std::max(2u, m_executionEvidence.pageCapacity))) ||
         m_executionEvidence.estimatedAllocationBytes !=
             m_textureContract.estimatedAllocationBytes ||
         m_executionEvidence.textureRequired !=
@@ -599,6 +626,7 @@ bool LocalShadowAtlasPlan::IsCompatibleWith(
         m_viewIdentity == lightingPlan.GetViewIdentity() &&
         m_lightingPlanIdentity == lightingPlan.GetIdentityHash() &&
         m_localShadowPlanIdentity == localShadowPlan.GetIdentityHash() &&
+        m_executionEvidence.pageCapacity == localShadowPlan.GetAtlasConfig().pageCapacity &&
         m_atlasGeneration == atlasGeneration;
 }
 
@@ -765,7 +793,13 @@ LocalShadowAtlasPlanBuildResult LocalShadowAtlasPlanBuilder::Build(
     const LocalShadowAtlasConfig& atlasConfig =
         localShadowPlan.GetAtlasConfig();
     evidence.pageCapacity = atlasConfig.pageCapacity;
-    evidence.textureRequired = atlasConfig.pageCapacity != 0;
+    const auto layers = LocalShadowAtlasTextureContract::ComputeLayerCount(
+        localShadowPlan.GetAllocations(), atlasConfig.pageCapacity, request.fullCapacity);
+    if (!layers)
+        return Fail(LocalShadowAtlasPlanCode::LightContractMismatch,
+                    "Invalid local shadow page extent or face range", evidence);
+    evidence.physicalLayerCount = *layers;
+    evidence.textureRequired = *layers != 0;
     if (localShadowPlan.GetAllocations().size() >
         std::numeric_limits<uint32>::max())
     {
@@ -781,7 +815,7 @@ LocalShadowAtlasPlanBuildResult LocalShadowAtlasPlanBuilder::Build(
     LocalShadowAtlasTextureContract textureContract;
     textureContract.textureRequired = evidence.textureRequired;
     textureContract.pageResolution = atlasConfig.pageResolution;
-    textureContract.pageCapacity = atlasConfig.pageCapacity;
+    textureContract.pageCapacity = evidence.physicalLayerCount;
     if (!ComputeEstimatedAllocationBytes(
             textureContract.pageResolution,
             textureContract.pageCapacity,
@@ -923,7 +957,7 @@ LocalShadowAtlasPlanBuildResult LocalShadowAtlasPlanBuilder::Build(
         {
             uint32 pageIndex = 0;
             if (!CheckedAdd(allocation.firstPage, pageOffset, pageIndex) ||
-                pageIndex >= textureContract.pageCapacity)
+                pageIndex >= evidence.pageCapacity || pageIndex >= textureContract.pageCapacity)
             {
                 return Fail(LocalShadowAtlasPlanCode::ArithmeticOverflow,
                             "Local shadow page index is outside the atlas capacity",

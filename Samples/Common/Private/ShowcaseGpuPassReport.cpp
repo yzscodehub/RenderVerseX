@@ -2,11 +2,13 @@
 
 #include "Core/Diagnostics/ContentHash.h"
 #include "Core/Hash/SHA256.h"
+#include "RenderContracts/RenderFrameTypes.h"
 #include "RenderContracts/RenderQualityPerformance.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <set>
@@ -29,9 +31,21 @@ namespace
     bool ValidIdentity(const ShowcaseGpuPassIdentity& id,
                        const RenderQualityPerformanceHardwareIdentity& hardware)
     {
+        using Sampling = RenderSceneGISamplingSettings;
+        constexpr uint32 allowed = Sampling::RVX_OPACITY_ONLY | Sampling::RVX_SHARE_RECEIVERS |
+                                   Sampling::RVX_SCREEN_TRACE | Sampling::RVX_GATHER_PROBES |
+                                   Sampling::RVX_SURFACE_CACHE | Sampling::RVX_RADIANCE_CACHE | Sampling::RVX_ADAPTIVE;
+        if (!Sampling::ValidCacheModes(id.sceneGISamplingFlags, id.sceneGISurfaceMode, id.sceneGIRadianceMode,
+                                       id.sceneGIAdaptiveMode))
+            return false;
+        const bool sampling = id.sceneGI.empty()
+            ? id.sceneGISamples == 0 && id.sceneGISamplingFlags == 0
+            : id.sceneGI == "diffuse" && id.sceneGISamples == 1 &&
+              !(id.sceneGISamplingFlags & ~allowed) &&
+              id.pipeline == "deferred" && id.showcaseProfile == "realtime" && id.renderPath == "direct";
         const bool scene = id.sample == "bistro-showcase" || id.sample == "authored-living-room" ||
             id.sample == "roadside-station" || id.sample == "rainfall-gorge";
-        return scene && !id.runId.empty() && !id.view.empty() &&
+        return scene && sampling && !id.runId.empty() && !id.view.empty() &&
             id.view != "play" && id.view != "walkthrough" &&
             (id.backend == "dx12" || id.backend == "vulkan") && id.backend == hardware.backend &&
             !id.adapterName.empty() && !id.driverVersion.empty() && !id.osBuild.empty() &&
@@ -42,6 +56,49 @@ namespace
             (id.sample != "rainfall-gorge" || id.renderPath == "direct") &&
             id.width == 2560 && id.height == 1440 && id.seed && id.fixedNumerator &&
             id.fixedDenominator && id.startTick;
+    }
+
+    bool ValidSceneGITimeline(const std::vector<RenderQualityPerformancePassTiming>& passes, uint32 flags)
+    {
+        // Only v1 receiver selection is independent of the counter clear.
+        const bool sharing = (flags & RenderSceneGISamplingSettings::RVX_SHARE_RECEIVERS) != 0u;
+        const bool gather = (flags & RenderSceneGISamplingSettings::RVX_GATHER_PROBES) != 0u;
+        // Reconstruction consumes traced irradiance, and replacement updates the
+        // same counters that the final diagnostic copy reads.
+        constexpr std::array<std::string_view, 6> legacy{
+            "RayTracedDiffuseGI", "DiffuseGISpatial1", "DiffuseGISpatial2", "DiffuseGITemporalResolve",
+            "DiffuseGIReplacement", "DiffuseGIDiagnosticReadback"};
+        const std::span<const std::string_view> sequence = gather
+            ? std::span<const std::string_view>(RVX_SAMPLE_SCENE_GI_GATHER_PASSES).subspan(1)
+            : std::span<const std::string_view>(legacy);
+        bool clear = false, probe = false, build = false;
+        size_t next = 0;
+        for (const auto& pass : passes)
+        {
+            const std::string_view name = pass.passName;
+            if (name == "DiffuseGICounterClear")
+            {
+                if (next || clear) return false;
+                clear = true;
+            }
+            else if (name == "DiffuseGIProbeSelection")
+            {
+                if (next || probe || !sharing) return false;
+                probe = true;
+            }
+            else if (name == "RayTracingSceneBuild")
+            {
+                if (next > (gather ? 1u : 0u) || build) return false;
+                build = true;
+            }
+            else if (name.starts_with("DiffuseGI") || name.starts_with("RayTracedDiffuseGI"))
+            {
+                if (!clear || probe != sharing || next >= sequence.size() || name != sequence[next])
+                    return false;
+                ++next;
+            }
+        }
+        return next == sequence.size();
     }
 
     bool ValidLane(const ShowcaseGpuPassObservation& frame, bool direct)
@@ -127,12 +184,13 @@ bool WriteShowcaseGpuPassReport(const ShowcaseGpuPassIdentity& id,
         if (observations.size() != evidence.completedWarmupSamples + evidence.completedMeasuredSamples)
             return fail("GPU pass observations do not cover the full warmup and measurement interval");
 
+        const bool sceneGI = !id.sceneGI.empty();
         uint64 previousSource = 0;
         for (const auto& observation : observations)
         {
             if (!observation.sourceFrameSequence ||
                 (previousSource && observation.sourceFrameSequence != previousSource + 1) ||
-                !ValidLane(observation, id.renderPath == "direct"))
+                observation.sceneGIExecuted != sceneGI || !ValidLane(observation, id.renderPath == "direct"))
                 return fail("Missing, duplicate or incompatible presentation at source frame " +
                             std::to_string(observation.sourceFrameSequence));
             previousSource = observation.sourceFrameSequence;
@@ -143,6 +201,12 @@ bool WriteShowcaseGpuPassReport(const ShowcaseGpuPassIdentity& id,
             id.pipeline != GetRenderPipelineRecipeName(base.recipe) ||
             SchemaHash(first.passTimings) != evidence.passSchemaHash)
             return fail("GPU pass schema or render profile mismatch");
+        // Every measured sample below must match this ordered schema.
+        if (sceneGI && !ValidSceneGITimeline(first.passTimings, id.sceneGISamplingFlags))
+            return fail("Missing, duplicated or incompatible Scene GI pass timings");
+        if (!sceneGI && std::any_of(first.passTimings.begin(), first.passTimings.end(), [](const auto& pass)
+            { return pass.passName == "DiffuseGIProbePlan8" || pass.passName == "DiffuseGIProbeGather8"; }))
+            return fail("Unexpected Scene GI gather pass timings");
 
         Json report = {
             {"schema", "RVX.ShowcaseGpuPassReport"}, {"schemaVersion", 1},
@@ -157,6 +221,18 @@ bool WriteShowcaseGpuPassReport(const ShowcaseGpuPassIdentity& id,
             {"quality", "high"}, {"warmupFrames", evidence.completedWarmupSamples},
             {"measuredFrames", evidence.completedMeasuredSamples}, {"passSchemaHash", evidence.passSchemaHash},
             {"frames", Json::array()}};
+        if (sceneGI)
+        {
+            report["sceneGI"] = id.sceneGI;
+            report["sceneGISamples"] = id.sceneGISamples;
+            report["sceneGISamplingFlags"] = id.sceneGISamplingFlags;
+            if (id.sceneGISurfaceMode != RenderSceneGISurfaceMode::Disabled)
+                report["sceneGISurfaceMode"] = GetRenderSceneGISurfaceModeName(id.sceneGISurfaceMode);
+            if (id.sceneGIRadianceMode != RenderSceneGIRadianceMode::Disabled)
+                report["sceneGIRadianceMode"] = GetRenderSceneGIRadianceModeName(id.sceneGIRadianceMode);
+            if (id.sceneGIAdaptiveMode != RenderSceneGIAdaptiveMode::Disabled)
+                report["sceneGIAdaptiveMode"] = GetRenderSceneGIAdaptiveModeName(id.sceneGIAdaptiveMode);
+        }
         auto& frames = report.at("frames");
         std::set<Hash::SHA256Digest> receipts;
         uint64 lastCompletion = 0;
@@ -237,6 +313,14 @@ bool WriteShowcaseGpuPassReport(const ShowcaseGpuPassIdentity& id,
                 {"terminalMs", sample.graphicsTerminalCommandSpanMilliseconds},
                 {"graphStart", sample.graphStartTimestamp}, {"graphEnd", sample.graphEndTimestamp},
                 {"graphMs", sample.graphSpanMilliseconds}, {"passes", std::move(passes)}});
+            if (sceneGI)
+            {
+                auto& frame = frames.back();
+                frame["sceneGIExecuted"] = observed.sceneGIExecuted;
+                frame["surfaceGeneration"] = binding.frameIdentity.surfaceGeneration;
+                frame["sceneRevision"] = binding.frameIdentity.sceneRevision;
+                frame["configurationRevision"] = binding.frameIdentity.configurationRevision;
+            }
         }
         return Publish(id.outputPath, report, outError);
     }

@@ -1193,8 +1193,7 @@ namespace RVX
 
     void DX12Fence::Signal(uint64 value)
     {
-        TrackSubmittedValue(value);
-        m_device->GetGraphicsQueue()->Signal(m_fence.Get(), value);
+        SignalOnQueue(value, RHICommandQueueType::Graphics);
     }
 
     void DX12Fence::SignalOnQueue(uint64 value, RHICommandQueueType queueType)
@@ -1202,8 +1201,19 @@ namespace RVX
         ID3D12CommandQueue* queue = m_device->GetQueue(queueType);
         if (queue)
         {
+            const auto lock = m_device->LockReadyQueue();
+            if (!lock)
+            {
+                return;
+            }
+            const HRESULT result = m_device->ExecuteQueueStep(
+                DX12QueueStep::DependencySignal, queue, m_fence.Get(), value);
+            if (FAILED(result))
+            {
+                m_device->SettleQueueFailureLocked(result);
+                return;
+            }
             TrackSubmittedValue(value);
-            queue->Signal(m_fence.Get(), value);
         }
         else
         {

@@ -104,6 +104,12 @@ namespace RVX::Resource
             return m_definition;
         }
 
+        /** Source order provenance, independent of current texture bindings or descriptor content. */
+        [[nodiscard]] uint64 GetCookedRasterOrderKey() const noexcept
+        {
+            return m_cookedRasterOrderKey;
+        }
+
         const std::string& GetMaterialName() const;
         MaterialWorkflow GetWorkflow() const;
         MaterialWorkflowMode GetWorkflowMode() const;
@@ -150,15 +156,24 @@ namespace RVX::Resource
         bool SaveShaderContractSnapshotJson(const char* filename) const;
 
     protected:
+        /** Validate the canonical candidate and prepare its compatibility mirror before commit. */
+        [[nodiscard]] std::shared_ptr<Material> PrepareManagedMaterialState(
+            MaterialDefinition& definition,
+            const std::unordered_map<std::string, ResourceHandle<TextureResource>>& textures,
+            std::string& error) const;
+
         /** @brief Commit a fully validated manager-owned material state. */
         void CommitManagedMaterialState(
+            MaterialDefinition definition,
             std::shared_ptr<Material> material,
             std::unordered_map<std::string, ResourceHandle<TextureResource>> textures,
-            ResourceHandle<ShaderResource> shader);
+            ResourceHandle<ShaderResource> shader) noexcept;
 
         [[nodiscard]] bool CanModifyPreparedState() const noexcept;
 
     private:
+        friend class CookedModelLoader;
+        uint64 m_cookedRasterOrderKey = 0;
         MaterialDefinition m_definition;
         std::shared_ptr<Material> m_material;
         std::unordered_map<std::string, ResourceHandle<TextureResource>> m_textures;

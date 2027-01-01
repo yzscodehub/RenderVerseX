@@ -619,6 +619,38 @@ TEST(EcsWorldRuntimeCompositionValidation, ShutdownUnregistersOnlyCompositionPro
     ExpectStandaloneCleanupDefault(runtime);
 }
 
+TEST(EcsWorldRuntimeCompositionValidation, RepairStepFailureAfterPhysicsRetainsItsClockAdvance)
+{
+    SceneECS::SceneEcsRuntime runtime;
+    AdvancingTransport transport;
+    EcsRenderFramePipeline pipeline(transport);
+    WorldEcsRuntimeComposition composition(runtime, pipeline);
+    ASSERT_TRUE(composition.Initialize());
+    auto scope = runtime.BeginProcessorRegistrationScope();
+    ASSERT_TRUE(scope.has_value());
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "reject-after-simulation-in-same-phase",
+        .phase = ECS::ProcessorPhase::PhysicsSimulation,
+        .groupOrder = 100,
+        .stepMode = ECS::ProcessorStepMode::Fixed,
+        .runWithContext = [](ECS::ProcessorExecutionContext& ctx)
+        {
+            ctx.ReportFailure("after the bridge ran");
+        },
+    }));
+    ASSERT_TRUE(runtime.CompileProcessors());
+    ASSERT_TRUE(runtime.CloseProcessorRegistrationScope(*scope));
+    const auto failed = composition.Tick(TickRequest());
+    EXPECT_FALSE(failed.succeeded);
+    EXPECT_EQ(failed.scene.fixedStepsCompleted, 0u);
+    EXPECT_EQ(failed.scene.fixedSimulationPhasesCompleted, 0u);
+    EXPECT_EQ(failed.fixedStepsConsumed, 1u);
+    EXPECT_EQ(composition.GetRuntimeDiagnostics().physicsFixedStepSequence, 1u);
+    EXPECT_EQ(composition.GetRuntimeDiagnostics().lastExecutedFixedStepCount, 1u);
+    ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
+    ASSERT_TRUE(composition.PrepareForShutdown(TickRequest()));
+}
+
 TEST(EcsWorldRuntimeCompositionValidation, DisabledFeaturesKeepFixedStepsAndRenderPublication)
 {
     SceneECS::SceneEcsRuntime runtime;
@@ -1143,6 +1175,96 @@ TEST(EcsWorldRuntimeCompositionValidation,
         << composition.GetDiagnostics().lastDiagnostic;
 }
 
+namespace
+{
+ECS::EntityHandle CreateFixedMotionBody(SceneECS::SceneEcsRuntime& runtime)
+{
+    const ECS::EntityHandle animatedBody = runtime.CreateEntity();
+    EXPECT_TRUE(animatedBody.IsValid());
+    SceneECS::RigidBody rigidBody;
+    rigidBody.motionType = SceneECS::RigidBodyMotionType::Kinematic;
+    rigidBody.allowSleep = false;
+    SceneECS::AnimationSkeletonBinding skeleton;
+    skeleton.animationAssetValue = 42;
+    skeleton.sourceSkinIndex = 0;
+    skeleton.boneCount = 2;
+    SceneECS::Animator animator;
+    animator.evaluationMode = SceneECS::AnimationEvaluationMode::Fixed;
+    animator.rootMotionEnabled = true;
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::RigidBody>(animatedBody, rigidBody));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::Collider>(animatedBody));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::PhysicsBodyState>(animatedBody));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(animatedBody, skeleton));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::Animator>(animatedBody, animator));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(animatedBody));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::RootMotionIntent>(animatedBody));
+
+    return animatedBody;
+}
+} // namespace
+
+TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcrossPhysicsRetry)
+{
+    for (const auto phase : {ECS::ProcessorPhase::FixedAnimation,
+                             ECS::ProcessorPhase::RootMotion,
+                             ECS::ProcessorPhase::SceneToPhysics})
+    {
+        SCOPED_TRACE(static_cast<int>(phase));
+        SceneECS::SceneEcsRuntime runtime;
+        AdvancingTransport transport;
+        EcsRenderFramePipeline pipeline(transport);
+        WorldEcsRuntimeComposition composition(runtime, pipeline);
+        ASSERT_TRUE(composition.Initialize());
+        const auto body = CreateFixedMotionBody(runtime);
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+        ASSERT_TRUE(composition.BindAnimationRootMotionPhysics(runtime.GetEntityRef(body)).IsApplied());
+        auto scope = runtime.BeginProcessorRegistrationScope();
+        ASSERT_TRUE(scope);
+        ASSERT_TRUE(runtime.RegisterProcessor({
+            .name = "stop-after-fixed-side-effects",
+            .phase = phase,
+            .groupOrder = 100,
+            .stepMode = ECS::ProcessorStepMode::Fixed,
+            .runWithContext = [](ECS::ProcessorExecutionContext& ctx)
+            {
+                ctx.ReportFailure("interrupt the fixed substep before physics");
+            },
+        }));
+        ASSERT_TRUE(runtime.CompileProcessors());
+        ASSERT_TRUE(runtime.CloseProcessorRegistrationScope(*scope));
+
+        for (int attempt = 0; attempt != 2; ++attempt)
+        {
+            const auto failed = composition.Tick(TickRequest());
+            EXPECT_FALSE(failed.succeeded);
+            EXPECT_EQ(failed.fixedStepsConsumed, 0u);
+            EXPECT_EQ(composition.GetDiagnostics().animationBridge.fixedEvaluationCount, 2u);
+        }
+        ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+        const auto recovered = composition.GetRuntimeDiagnostics();
+        EXPECT_EQ(recovered.physicsFixedStepSequence, 2u);
+        EXPECT_EQ(recovered.animationRootMotionPublicationCount, 1u);
+        EXPECT_EQ(recovered.physicsRootMotionAppliedCount, 1u);
+        EXPECT_EQ(recovered.physicsRootMotionRejectedCount, 0u);
+        EXPECT_EQ(recovered.physicsRootMotionReplayCount, 0u);
+        EXPECT_EQ(composition.GetDiagnostics().animationBridge.fixedEvaluationCount, 2u);
+
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
+        EXPECT_EQ(composition.GetDiagnostics().animationBridge.fixedEvaluationCount, 3u);
+        EXPECT_EQ(composition.GetRuntimeDiagnostics().physicsRootMotionAppliedCount, 2u);
+        ASSERT_EQ(runtime.RequestDestroy(
+                      body, SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
+                  SceneECS::DestroyRequestResult::Accepted);
+        bool drained = false;
+        for (uint32 attempt = 0; attempt < 8 && !drained; ++attempt)
+        {
+            drained = composition.PrepareForShutdown(TickRequest());
+        }
+        EXPECT_TRUE(drained) << composition.GetDiagnostics().lastDiagnostic;
+    }
+}
+
 TEST(EcsWorldRuntimeCompositionValidation,
      BindsRootMotionToTheExactEntityPhysicsBodyWithoutExposingItsHandle)
 {
@@ -1502,6 +1624,64 @@ TEST(EcsWorldRuntimeCompositionValidation,
     EXPECT_EQ(composition.GetDiagnostics().scene.entityCount, 0U);
     EXPECT_EQ(composition.GetDiagnostics().trackedEnvironmentRequestCount, 0U);
     EXPECT_EQ(pipeline.GetCompletedProgress().presentedFrameSequence, 0U);
+    EXPECT_FALSE(pipeline.HasOutstandingProofs());
+}
+
+TEST(EcsWorldRuntimeCompositionValidation,
+     DeviceLossBeforeBackendDrainRetainsEnvironmentAndResumesTheSameWorld)
+{
+    ResourceScope resources;
+    SceneECS::SceneEcsRuntime runtime;
+    static_cast<void>(AddCamera(runtime));
+    AdvancingTransport transport;
+    transport.presentsFrames = false;
+    EcsRenderFramePipeline pipeline(transport);
+    WorldEcsRuntimeComposition composition(runtime, pipeline, &resources.m_resources);
+    ASSERT_TRUE(composition.Initialize());
+
+    std::string error;
+    const auto environment = composition.RequestEnvironment(
+        {.path = "lost.hdr", .expectedSceneRuntimeId = runtime.GetSceneRuntimeId()},
+        error);
+    ASSERT_TRUE(environment.IsValid()) << error;
+    bool pendingPresentation = false;
+    for (uint64 sequence = 1; sequence <= 24 && !pendingPresentation; ++sequence)
+    {
+        resources.Tick();
+        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
+            << composition.GetDiagnostics().lastDiagnostic;
+        PublishLatest(runtime, pipeline, sequence);
+        const auto status = composition.GetEnvironmentStatus(environment);
+        pendingPresentation = status.has_value() &&
+            status->state == ResourceSceneAdapters::EcsEnvironmentLoadState::PendingPresentation;
+    }
+    ASSERT_TRUE(pendingPresentation);
+    ASSERT_TRUE(composition.BeginShutdown());
+    ASSERT_TRUE(pipeline.HasOutstandingProofs());
+    ASSERT_TRUE(pipeline.ObserveCompletedProgress({.deviceLost = true}));
+    EXPECT_FALSE(composition.PrepareForShutdown(TickRequest()));
+    const auto lost = composition.GetEnvironmentStatus(environment);
+    ASSERT_TRUE(lost.has_value());
+    EXPECT_EQ(lost->state, ResourceSceneAdapters::EcsEnvironmentLoadState::DeviceLost);
+    EXPECT_TRUE(runtime.GetRegistry().IsAlive(lost->skyboxEntity));
+
+    resources.m_resources.BeginRenderShutdown();
+    resources.m_gateway.CompleteBackendDrain();
+    resources.m_resources.NotifyRenderDeviceLost();
+    resources.m_resources.DrainTerminalRenderRequests();
+    ASSERT_TRUE(resources.m_resources.ConfirmRenderBackendDrained());
+    pipeline.ConfirmBackendDrained(true);
+
+    bool drained = false;
+    for (uint32 attempt = 0; attempt < 24 && !drained; ++attempt)
+    {
+        resources.Tick();
+        drained = composition.PrepareForShutdown(TickRequest());
+    }
+    EXPECT_TRUE(drained) << composition.GetDiagnostics().lastDiagnostic;
+    EXPECT_EQ(composition.GetDiagnostics().scene.entityCount, 0u);
+    EXPECT_EQ(composition.GetDiagnostics().trackedEnvironmentRequestCount, 0u);
+    EXPECT_EQ(pipeline.GetCompletedProgress().presentedFrameSequence, 0u);
     EXPECT_FALSE(pipeline.HasOutstandingProofs());
 }
 

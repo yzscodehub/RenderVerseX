@@ -51,6 +51,50 @@ TEST(DX11Validation, Capabilities)
     RVX_CORE_INFO("DX11 Adapter: {}", caps.adapterName);
 }
 
+TEST(DX11Validation, RepairSurfaceRetainedBackBufferPreservesOldGeneration)
+{
+    RHIDeviceDesc deviceDesc;
+    auto device = CreateRHIDevice(RHIBackendType::DX11, deviceDesc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX11);
+
+    struct Window
+    {
+        HWND handle = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
+                                      0, 0, 96, 64, nullptr, nullptr,
+                                      GetModuleHandleW(nullptr), nullptr);
+        ~Window() { if (handle) DestroyWindow(handle); }
+    } window;
+    ASSERT_NE(window.handle, nullptr);
+
+    RHISwapChainDesc desc;
+    desc.surface.platform = HAL::NativeSurfacePlatform::Win32;
+    desc.surface.nativeWindow = reinterpret_cast<uintptr_t>(window.handle);
+    desc.surface.width = 96;
+    desc.surface.height = 64;
+    desc.surface.generation = 1;
+    auto swapChain = device->CreateSwapChain(desc);
+    ASSERT_NE(swapChain.Get(), nullptr);
+    RHITextureRef heldBuffer(swapChain->GetCurrentBackBuffer());
+    ASSERT_NE(heldBuffer.Get(), nullptr);
+    ASSERT_NE(swapChain->GetCurrentBackBufferView(), nullptr);
+
+    // DXGI cannot resize while this intrusive reference still owns its
+    // native resource. The ordinary failure must leave the device healthy.
+    EXPECT_EQ(swapChain->Resize(128, 80), RHISwapChainResizeResult::Retry);
+    EXPECT_EQ(device->QueryRuntimeStatus(), RHIDeviceRuntimeStatus::Ready);
+    EXPECT_EQ(swapChain->GetWidth(), 96u);
+    EXPECT_EQ(swapChain->GetHeight(), 64u);
+    EXPECT_NE(swapChain->GetCurrentBackBuffer(), nullptr);
+    EXPECT_NE(swapChain->GetCurrentBackBufferView(), nullptr);
+
+    heldBuffer.Reset();
+    EXPECT_EQ(swapChain->Resize(128, 80), RHISwapChainResizeResult::Applied);
+    EXPECT_EQ(swapChain->GetWidth(), 128u);
+    EXPECT_EQ(swapChain->GetHeight(), 80u);
+    ASSERT_NE(swapChain->GetCurrentBackBuffer(), nullptr);
+    EXPECT_NE(swapChain->GetCurrentBackBufferView(), nullptr);
+}
+
 TEST(DX11Validation, IndependentFloatBlendCapabilitiesMatchNativeQueries)
 {
     RHIDeviceDesc deviceDesc;

@@ -8,6 +8,7 @@
 #include "Features/DefaultRenderComposition.h"
 #include "Features/DefaultRenderPassBundle.h"
 #include "Features/DeferredRecipeFeatureAdapter.h"
+#include "Features/DiffuseGIFeatureAdapter.h"
 #include "Features/LegacyForwardFeatureAdapter.h"
 #include "Features/PostProcessPipelineFeatureAdapter.h"
 #include "Features/ReflectionFeatureAdapter.h"
@@ -63,6 +64,7 @@ bool DefaultRenderComposition::EnsureDefaultFeatures(PipelineCache* pipelineCach
         FindFeature<LegacyForwardFeatureAdapter>() != nullptr &&
         FindFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
         FindFeature<ForwardLightingFeatureAdapter>() != nullptr &&
+        FindFeature<DiffuseGIFeatureAdapter>() != nullptr &&
         FindFeature<ReflectionFeatureAdapter>() != nullptr &&
         FindFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
         FindFeature<ForwardSpecialFeatureAdapter>() != nullptr &&
@@ -81,6 +83,7 @@ bool DefaultRenderComposition::EnsureDefaultFeatures(PipelineCache* pipelineCach
         FindFeature<LegacyForwardFeatureAdapter>() != nullptr &&
         FindFeature<AmbientOcclusionFeatureAdapter>() != nullptr &&
         FindFeature<ForwardLightingFeatureAdapter>() != nullptr &&
+        FindFeature<DiffuseGIFeatureAdapter>() != nullptr &&
         FindFeature<ReflectionFeatureAdapter>() != nullptr &&
         FindFeature<VolumetricLightingFeatureAdapter>() != nullptr &&
         FindFeature<ForwardSpecialFeatureAdapter>() != nullptr &&
@@ -156,9 +159,12 @@ bool DefaultRenderComposition::EnsureDefaultFeatures(PipelineCache* pipelineCach
             std::make_unique<ForwardLightingFeatureAdapter>(&passBundle),
             "ForwardLighting") ||
         !registerFeature(
+            std::make_unique<DiffuseGIFeatureAdapter>(
+                GetDiffuseGI(), GetDiffuseGIHistory()),
+            "DiffuseGI") ||
+        !registerFeature(
             std::make_unique<ReflectionFeatureAdapter>(
-                &passBundle, pipelineCache,GetDiffuseGI(),
-                GetDiffuseGIHistory()),
+                &passBundle, pipelineCache, GetCoatReflections()),
             "ReflectionResolve") ||
         !registerFeature(
             std::make_unique<VolumetricLightingFeatureAdapter>(
@@ -175,8 +181,7 @@ bool DefaultRenderComposition::EnsureDefaultFeatures(PipelineCache* pipelineCach
             "Translucency") ||
         !registerFeature(
             std::make_unique<PostProcessPipelineFeatureAdapter>(
-                GetPostProcessStack(), GetOpaqueSceneColorHistory(),
-                GetDiffuseGIHistory()),
+                GetPostProcessStack(), GetOpaqueSceneColorHistory()),
             "PostProcessPipeline"))
     {
         ResetFeatures();

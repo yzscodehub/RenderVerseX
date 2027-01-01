@@ -50,7 +50,7 @@
         {"id":"play","position":[6,1.65,11],"target":[6,1.65,0],"verticalFieldOfViewDegrees":64,"nearPlane":0.05,"farPlane":100,"exposure":1},
         {"id":"walkthrough","position":[6,1.65,11],"target":[6,1.65,0],"verticalFieldOfViewDegrees":64,"nearPlane":0.05,"farPlane":100,"exposure":1}
       ],
-      "captureTicks":[120,360,480,900],"visualContractVersion":2,
+      "captureTicks":[120,360,401,480,551,900],"visualContractVersion":2,
       "roiMetricPolicy":{"regionsOfInterest":[],"metrics":[]},"deterministicQualification":false
     },
     {

@@ -15,15 +15,18 @@
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
+#include "Render/Pipelines/RayTracingPipelines.h"
 #include "Render/RayTracing/HybridRayTracingFramePlan.h"
 #include "Render/Reflection/ReflectionFramePlan.h"
 #include "Render/Renderer/SceneRenderer.h"
 #include "RHI/RHICommandContext.h"
 
 #include "Features/AmbientOcclusionFeatureAdapter.h"
+#include "Features/CoatReflections.h"
 #include "Features/DefaultRenderComposition.h"
 #include "Features/DefaultRenderPassBundle.h"
 #include "Features/DeferredRecipeFeatureAdapter.h"
+#include "Features/DiffuseGIFeatureAdapter.h"
 #include "Features/LegacyForwardFeatureAdapter.h"
 #include "Features/PostProcessPipelineFeatureAdapter.h"
 #include "Features/ReflectionFeatureAdapter.h"
@@ -61,6 +64,9 @@ namespace
     constexpr RenderFeatureResourceContract LightingOutputsContract{
         RenderBlackboardResourceId::LightingOutputs,
         LightingOutputs::SchemaVersion};
+    constexpr RenderFeatureResourceContract IndirectLightingOutputsContract{
+        RenderBlackboardResourceId::IndirectLightingOutputs,
+        IndirectLightingOutputs::SchemaVersion};
     constexpr RenderFeatureResourceContract LocalShadowOutputsContract{
         RenderBlackboardResourceId::LocalShadowOutputs,
         LocalShadowOutputs::SchemaVersion};
@@ -93,12 +99,12 @@ namespace
     class TestBuffer final : public RHIBuffer
     {
     public:
-        explicit TestBuffer(uint64 size = 256, uint32 stride = 16)
+        explicit TestBuffer(uint64 size = 256, uint32 stride = 16,
+                            RHIBufferUsage usage = RHIBufferUsage::ShaderResource | RHIBufferUsage::UnorderedAccess)
         {
             m_desc.size = size;
             m_desc.stride = stride;
-            m_desc.usage = RHIBufferUsage::ShaderResource |
-                RHIBufferUsage::UnorderedAccess;
+            m_desc.usage = usage;
         }
 
         uint64 GetSize() const override { return m_desc.size; }
@@ -1287,6 +1293,30 @@ namespace
         return outputs;
     }
 
+    [[nodiscard]] LightingOutputs MakeDiffuseLightingOutputs(
+        const RenderGraphBlackboardProvenance& provenance,
+        uint64 lightingPlanIdentity)
+    {
+        auto outputs = MakeLightingOutputs(provenance, lightingPlanIdentity);
+        outputs.baseIndirectDiffuse = MakeTextureHandle(provenance, 7);
+        outputs.baseIndirectDiffuseMetadata = MakeSceneTextureMetadata(
+            SceneTextures::BaseIndirectDiffuseContract);
+        outputs.diffuseResponse = MakeTextureHandle(provenance, 8);
+        outputs.diffuseResponseMetadata = MakeSceneTextureMetadata(
+            SceneTextures::DiffuseResponseContract);
+        outputs.worldNormal = MakeTextureHandle(provenance, 9);
+        outputs.worldNormalMetadata = MakeSceneTextureMetadata(SceneTextures::GBuffer1Contract);
+        outputs.materialIdentity = MakeTextureHandle(provenance, 10);
+        outputs.materialIdentityMetadata = MakeSceneTextureMetadata(SceneTextures::GBuffer3Contract);
+        outputs.materialParameterTable = MakeBufferHandle(provenance, 11);
+        outputs.materialParameterTableMetadata = {
+            PostProcessMaterialTableMetadata::SchemaVersion,
+            static_cast<uint32>(sizeof(MaterialGPUConstants)),
+            1, 0, 0x4D41545441424C45ULL,
+            outputs.hdrSceneColorMetadata.extent, RHISampleCount::Count1};
+        return outputs;
+    }
+
     [[nodiscard]] ReflectionOutputs MakeReflectionOutputs(
         const RenderGraphBlackboardProvenance& provenance,
         uint64 lightingPlanIdentity)
@@ -1390,6 +1420,19 @@ namespace
         return outputs;
     }
 
+    [[nodiscard]] SceneTextures MakeForwardSceneTextures(const LightingOutputs& lighting)
+    {
+        SceneTextures surfaces;
+        surfaces.provenance = lighting.provenance;
+        surfaces.hdrSceneColor = lighting.hdrSceneColor;
+        surfaces.hdrSceneColorMetadata = lighting.hdrSceneColorMetadata;
+        surfaces.deviceDepth = MakeTextureHandle(lighting.provenance, 2);
+        surfaces.deviceDepthMetadata = MakeSceneTextureMetadata(SceneTextures::DeviceDepthContract);
+        surfaces.exposureState = lighting.exposureState;
+        surfaces.exposureStateMetadata = lighting.exposureStateMetadata;
+        return surfaces;
+    }
+
     class DataOnlyLightingOutputsFeature final : public IRenderFeature
     {
     public:
@@ -1405,7 +1448,8 @@ namespace
             descriptor.featureId = BuiltinRenderFeatureIds::ForwardLighting;
             descriptor.name = "DataOnlyLightingOutputs";
             descriptor.phase = RenderFeaturePhase::Lighting;
-            descriptor.producedResources = {LightingOutputsContract};
+            // This isolated fixture stands in for both forward producers.
+            descriptor.producedResources = {LightingOutputsContract, SceneTexturesContract};
             descriptor.requiredCapabilities =
                 ToMask(RenderFeatureCapability::Graphics);
             descriptor.requiredRecipes =
@@ -1434,6 +1478,10 @@ namespace
                 blackboard.GetProvenance(), m_lightingPlanIdentity);
             outputs.frameIdentity = m_context.frameIdentity;
             outputs.viewIdentity = m_context.viewIdentity;
+            m_publishCode = blackboard.Publish(
+                BuiltinRenderFeatureIds::ForwardLighting, Describe(), MakeForwardSceneTextures(outputs));
+            if (m_publishCode != RenderGraphBlackboardCode::Success)
+                return;
             m_publishCode = blackboard.Publish(
                 BuiltinRenderFeatureIds::ForwardLighting,
                 Describe(), std::move(outputs));
@@ -2016,6 +2064,434 @@ namespace
     }
 
     TEST(RenderFeatureValidation,
+         IndirectLightingRequiresExactSourceOwnerSchemaAndReplacementResources)
+    {
+        using Mode = IndirectLightingReplacement;
+        using Code = RenderGraphBlackboardCode;
+        const auto provenance = MakeProvenance();
+        const auto source = MakeDiffuseLightingOutputs(provenance, 27);
+        const auto pass = IndirectLightingOutputs::Passthrough(source);
+        const auto producer = DiffuseGIFeatureAdapter{}.Describe();
+        const auto lighting = DeferredLightingFeatureAdapter(nullptr, nullptr).Describe();
+        EXPECT_EQ(IndirectLightingOutputs::SchemaVersion, 1U);
+        ASSERT_TRUE(pass.IsCompatibleWith(source));
+        auto replaced = pass;
+        replaced.replacement = Mode::Diffuse;
+        replaced.resolvedSceneColor = MakeTextureHandle(provenance, 12);
+
+        RenderGraphBlackboard missing(provenance);
+        EXPECT_EQ(missing.Publish(producer.featureId, producer, pass), Code::InvalidSemanticContract);
+        RenderGraphBlackboard board(provenance);
+        ASSERT_EQ(board.Publish(lighting.featureId, lighting, source), Code::Success);
+        auto wrongOwner = producer;
+        wrongOwner.featureId = BuiltinRenderFeatureIds::ReflectionResolve;
+        EXPECT_EQ(board.Publish(wrongOwner.featureId, wrongOwner, pass), Code::InvalidSemanticContract);
+        auto wrongVersion = producer;
+        ++wrongVersion.producedResources[0].schemaVersion;
+        EXPECT_EQ(board.Publish(producer.featureId, wrongVersion, pass), Code::UndeclaredProducer);
+        RenderFeatureRegistry registry;
+        EXPECT_EQ(registry.Register(MakeFeature(wrongVersion)),
+                  RenderFeatureRegistryCode::InvalidResourceContract);
+        EXPECT_FALSE(board.WasPublishedBy(IndirectLightingOutputsContract, producer.featureId));
+
+        const auto reject = [&](IndirectLightingOutputs value, Code expected = Code::InvalidSemanticContract)
+        {
+            EXPECT_FALSE(value.IsCompatibleWith(source));
+            EXPECT_EQ(board.Publish(producer.featureId, producer, value), expected);
+            EXPECT_FALSE(board.WasPublishedBy(IndirectLightingOutputsContract, producer.featureId));
+        };
+        auto stale = pass;
+        ++stale.provenance.recordEpoch;
+        reject(stale, Code::InvalidProvenance);
+        stale = pass;
+        ++stale.frameIdentity.frameSequence;
+        reject(stale);
+        stale = pass;
+        ++stale.frameIdentity.sceneRevision;
+        reject(stale);
+        stale = pass;
+        ++stale.viewIdentity.cameraEntityPacked;
+        reject(stale);
+        stale = pass;
+        ++stale.lightingPlanIdentity;
+        reject(stale);
+        stale = replaced;
+        ++stale.sourceSceneColor.index;
+        reject(stale);
+        stale = replaced;
+        ++stale.sourceSceneColor.graphIdentity;
+        reject(stale, Code::StaleGraphResource);
+        stale = replaced;
+        ++stale.resolvedSceneColor.recordingGeneration;
+        reject(stale, Code::StaleGraphResource);
+        stale = pass;
+        stale.sourceSceneColor = pass.sourceSceneColor.Subresource(0);
+        reject(stale);
+        stale = replaced;
+        stale.resolvedSceneColor = replaced.resolvedSceneColor.Subresource(0);
+        reject(stale);
+        stale = replaced;
+        ++stale.resolvedSceneColorMetadata.extent.width;
+        reject(stale);
+        stale = replaced;
+        stale.resolvedSceneColorMetadata.format = RHIFormat::RGBA8_UNORM;
+        reject(stale);
+        stale = replaced;
+        stale.replacement = static_cast<Mode>(255);
+        reject(stale);
+        stale = replaced;
+        stale.replacement = Mode::None;
+        reject(stale);
+        for (const auto alias : {source.hdrSceneColor, source.baseIndirectDiffuse,
+                                 source.diffuseResponse, source.baseIndirectSpecular,
+                                 source.specularResponse, source.reflectionGuide,
+                                 source.worldNormal, source.materialIdentity})
+        {
+            SCOPED_TRACE(alias.index);
+            auto aliased = replaced;
+            aliased.resolvedSceneColor = alias;
+            reject(aliased);
+        }
+        const auto noDiffuse = MakeLightingOutputs(provenance, source.lightingPlanIdentity);
+        for (const auto mode : {Mode::Diffuse, Mode::DiffuseAndSpecular, Mode::Diagnostic})
+        {
+            replaced.replacement = mode;
+            EXPECT_TRUE(replaced.IsCompatibleWith(source));
+            EXPECT_FALSE(replaced.IsCompatibleWith(noDiffuse));
+            auto missingExposure = source;
+            missingExposure.exposureState = {};
+            EXPECT_FALSE(replaced.IsCompatibleWith(missingExposure));
+            if (mode == Mode::DiffuseAndSpecular)
+            {
+                auto noGuide = source;
+                noGuide.reflectionGuide = {};
+                EXPECT_FALSE(replaced.IsCompatibleWith(noGuide));
+            }
+        }
+        EXPECT_EQ(board.Publish(producer.featureId, producer, pass), Code::Success);
+        EXPECT_EQ(board.Publish(producer.featureId, producer, pass), Code::DuplicateProducer);
+        EXPECT_FALSE(board.WasPublishedBy(wrongVersion.producedResources[0], producer.featureId));
+    }
+
+    TEST(RenderFeatureValidation,
+         DiffuseGIRejectsUnavailableRequestedWorkAndMismatchedLighting)
+    {
+        for (const auto recipe : {RenderPipelineRecipe::ForwardStandard,
+                                  RenderPipelineRecipe::DeferredQuality,
+                                  RenderPipelineRecipe::HybridRayTracing})
+        {
+            SCOPED_TRACE(static_cast<uint32>(recipe));
+            RenderGraph graph;
+            const RenderGraphBlackboardProvenance provenance{
+                graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 1, 0, 1};
+            auto context = MakeValidContext(recipe);
+            context.resolvedRecipe = recipe;
+            auto pass = MakeValidRecordContext(graph);
+            ASSERT_NE(pass.lightingPlan, nullptr);
+            const auto source = MakeLightingOutputs(provenance, pass.lightingPlan->GetIdentityHash());
+            const auto forward = ForwardLightingFeatureAdapter(nullptr).Describe();
+            const auto deferred = DeferredLightingFeatureAdapter(nullptr, nullptr).Describe();
+            const bool isForward = recipe == RenderPipelineRecipe::ForwardStandard;
+            const auto& producer = isForward ? forward : deferred;
+            const auto& wrongProducer = isForward ? deferred : forward;
+            const auto geometry = isForward ? LegacyForwardFeatureAdapter(nullptr).Describe()
+                                            : DeferredGeometryFeatureAdapter(nullptr, nullptr).Describe();
+            const auto surfaces = isForward ? MakeForwardSceneTextures(source) : MakeDeferredSceneTextures(provenance);
+            DiffuseGIFeatureAdapter gi;
+            RenderFeatureGraphBuilder builder(graph, provenance);
+            const auto check = [&](const RenderFeatureDescriptor& owner, const LightingOutputs& input,
+                                   bool requested, bool success, bool publishSurfaces = true)
+            {
+                RenderGraphBlackboard board(provenance);
+                ASSERT_EQ(board.Publish(owner.featureId, owner, input), RenderGraphBlackboardCode::Success);
+                if (publishSurfaces)
+                {
+                    ASSERT_EQ(board.Publish(geometry.featureId, geometry, surfaces), RenderGraphBlackboardCode::Success);
+                }
+                pass.requiresDiffuseSurfaceData = requested;
+                gi.SetRecordContext(pass);
+                gi.Prepare(context);
+                const auto ready = gi.ResolveReadiness();
+                ASSERT_EQ(ready.IsReadyToExecute(), !requested);
+                if (requested)
+                {
+                    EXPECT_EQ(ready.implementationSupported, recipe == RenderPipelineRecipe::DeferredQuality);
+                    EXPECT_FALSE(ready.pipelineReady);
+                }
+                gi.AddPasses(builder, board);
+                if (!publishSurfaces)
+                    EXPECT_EQ(board.GetFailureCode(), RenderGraphBlackboardCode::MissingResource);
+                if (success)
+                {
+                    EXPECT_TRUE(board.WasConsumedBy(SceneTexturesContract, BuiltinRenderFeatureIds::DiffuseGI));
+                    EXPECT_TRUE(board.WasConsumedBy(LightingOutputsContract, BuiltinRenderFeatureIds::DiffuseGI));
+                }
+                EXPECT_EQ(gi.ResolveReadiness().IsReadyToExecute(), success);
+                EXPECT_EQ(gi.ResolveReadiness().diagnostic.empty(), success);
+                EXPECT_EQ(board.WasPublishedBy(IndirectLightingOutputsContract,
+                                               BuiltinRenderFeatureIds::DiffuseGI), success);
+                EXPECT_EQ(graph.GetRecordedPassCount(), 0U);
+                EXPECT_FALSE(gi.CollectReceipt().readiness.executed);
+                EXPECT_FALSE(gi.CollectReceipt().contractCompletedWithoutGraphWork);
+            };
+            check(producer, source, true, false);
+            check(wrongProducer, source, false, false);
+            auto stale = source;
+            ++stale.frameIdentity.configurationRevision;
+            check(producer, stale, false, false);
+            stale = source;
+            ++stale.lightingPlanIdentity;
+            check(producer, stale, false, false);
+            check(producer, source, false, false, false);
+            check(producer, source, false, true);
+        }
+    }
+
+    TEST(RenderFeatureValidation,
+         DiffuseGIRequiresASceneTextureProducerAtSeal)
+    {
+        RenderFeatureRegistry registry;
+        auto lighting = MakeDescriptor(BuiltinRenderFeatureIds::ForwardLighting.value,
+                                       "LightingOnly", RenderFeaturePhase::Lighting);
+        lighting.producedResources = {LightingOutputsContract};
+        ASSERT_EQ(registry.Register(MakeFeature(std::move(lighting))), RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(registry.Register(std::make_unique<DiffuseGIFeatureAdapter>()), RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(registry.DeclareImplementedRecipe(RenderPipelineRecipe::ForwardStandard),
+                  RenderFeatureRegistryCode::Success);
+        EXPECT_EQ(registry.Seal(), RenderFeatureRegistryCode::MissingProducer);
+    }
+
+    TEST(RenderFeatureValidation,
+         SceneGIScreenSurfacesRequireTheRecordedDeferredAttachmentsAndSlotTable)
+    {
+        RenderGraph graph;
+        const RenderGraphBlackboardProvenance provenance{
+            graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 1, 0, 1};
+        RenderFeatureGraphBuilder builder(graph, provenance);
+        auto context = MakeValidRecordContext(graph);
+        ASSERT_NE(context.lightingPlan, nullptr);
+        context.enableSceneGI = context.requiresDiffuseSurfaceData = true;
+        context.sceneGISampling.screenTrace = true;
+        auto surfaces = MakeDeferredSceneTextures(provenance);
+        auto lighting = MakeDiffuseLightingOutputs(provenance, context.lightingPlan->GetIdentityHash());
+        const auto target = [&](const SceneTextures::Metadata& metadata)
+        {
+            return builder.CreateTexture(RHITextureDesc::RenderTarget(320, 180, metadata.format));
+        };
+        surfaces.hdrSceneColor = target(surfaces.hdrSceneColorMetadata);
+        surfaces.deviceDepth = builder.CreateTexture(RHITextureDesc::DepthStencil(320, 180, RHIFormat::D32_FLOAT));
+        surfaces.gBuffer0 = target(surfaces.gBuffer0Metadata);
+        surfaces.gBuffer1 = target(surfaces.gBuffer1Metadata);
+        surfaces.gBuffer2 = target(surfaces.gBuffer2Metadata);
+        surfaces.gBuffer3 = target(surfaces.gBuffer3Metadata);
+        RHIBufferDesc table;
+        table.size = table.stride = sizeof(MaterialGPUConstants);
+        table.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+        surfaces.materialTable = builder.CreateBuffer(table);
+        lighting.materialParameterTable = surfaces.materialTable;
+        lighting.worldNormal = surfaces.gBuffer1;
+        lighting.materialIdentity = surfaces.gBuffer3;
+        lighting.hdrSceneColor = context.view.colorTarget = surfaces.hdrSceneColor;
+        lighting.baseIndirectDiffuse = target(lighting.baseIndirectDiffuseMetadata);
+        lighting.baseIndirectSpecular = target(lighting.baseIndirectSpecularMetadata);
+        lighting.diffuseResponse = target(lighting.diffuseResponseMetadata);
+        lighting.specularResponse = target(lighting.specularResponseMetadata);
+        lighting.reflectionGuide = target(lighting.reflectionGuideMetadata);
+        context.view.depthTarget = surfaces.deviceDepth;
+        surfaces.exposureState = lighting.exposureState = context.view.exposureState;
+        const auto matches = [&](const SceneTextures& input, const LightingOutputs& source)
+        {
+            return MatchesSceneGIScreenSurfaces(builder, context, source, input);
+        };
+        ASSERT_TRUE(matches(surfaces, lighting));
+        for (auto field : {&SceneTextures::deviceDepth, &SceneTextures::gBuffer0, &SceneTextures::gBuffer1,
+                           &SceneTextures::gBuffer2, &SceneTextures::gBuffer3})
+        {
+            auto invalid = surfaces;
+            invalid.*field = {};
+            EXPECT_FALSE(matches(invalid, lighting));
+        }
+        for (const auto alias : {lighting.hdrSceneColor, lighting.baseIndirectDiffuse,
+                                lighting.baseIndirectSpecular, lighting.diffuseResponse,
+                                lighting.specularResponse, lighting.reflectionGuide})
+        {
+            auto invalid = surfaces;
+            invalid.gBuffer2 = alias;
+            EXPECT_FALSE(matches(invalid, lighting));
+        }
+        auto wrong = surfaces;
+        wrong.gBuffer0 = surfaces.gBuffer1;
+        EXPECT_FALSE(matches(wrong, lighting));
+        wrong = surfaces;
+        wrong.deviceDepth = builder.CreateTexture(RHITextureDesc::DepthStencil(320, 180, RHIFormat::D32_FLOAT));
+        EXPECT_FALSE(matches(wrong, lighting));
+        wrong = surfaces;
+        wrong.gBuffer1 = target(surfaces.gBuffer1Metadata);
+        EXPECT_FALSE(matches(wrong, lighting));
+        wrong = surfaces;
+        wrong.gBuffer3 = target(surfaces.gBuffer3Metadata);
+        EXPECT_FALSE(matches(wrong, lighting));
+        wrong = surfaces;
+        wrong.materialTable = builder.CreateBuffer(table);
+        EXPECT_FALSE(matches(wrong, lighting));
+        wrong = surfaces;
+        ++wrong.materialTableMetadata.contentHash;
+        EXPECT_FALSE(matches(wrong, lighting));
+        wrong = surfaces;
+        ++wrong.provenance.recordEpoch;
+        EXPECT_FALSE(matches(wrong, lighting));
+        wrong = surfaces;
+        ++wrong.gBuffer2.recordingGeneration;
+        EXPECT_FALSE(matches(wrong, lighting));
+        auto stale = lighting;
+        ++stale.frameIdentity.configurationRevision;
+        EXPECT_FALSE(matches(surfaces, stale));
+        stale = lighting;
+        ++stale.viewIdentity.cameraEntityPacked;
+        EXPECT_FALSE(matches(surfaces, stale));
+        EXPECT_EQ(graph.GetRecordedPassCount(), 0U);
+    }
+
+    TEST(RenderFeatureValidation,
+         DiffuseGIFailedCompositionCannotClaimDataOnlyCompletion)
+    {
+        RenderGraph graph;
+        auto context = MakeValidRecordContext(graph);
+        ASSERT_NE(context.lightingPlan, nullptr);
+        auto gi = std::make_unique<DiffuseGIFeatureAdapter>();
+        gi->SetRecordContext(context);
+        RenderFeatureRegistry registry;
+        ASSERT_EQ(registry.Register(std::move(gi)), RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(registry.Register(std::make_unique<DataOnlyLightingOutputsFeature>(
+                      context.lightingPlan->GetIdentityHash() ^ 1ULL)),
+                  RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(registry.DeclareImplementedRecipe(RenderPipelineRecipe::ForwardStandard),
+                  RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(registry.Seal(), RenderFeatureRegistryCode::Success);
+        ASSERT_TRUE(registry.PrepareFrame(MakeValidContext()).Succeeded());
+        const RenderGraphBlackboardProvenance provenance{
+            graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 1, 0, 1};
+        RenderFeatureGraphBuilder builder(graph, provenance);
+        RenderGraphBlackboard board(provenance);
+        EXPECT_EQ(registry.AddPasses(builder, board), RenderFeatureRegistryCode::GraphCompositionFailed);
+        EXPECT_TRUE(board.WasPublishedBy(LightingOutputsContract, BuiltinRenderFeatureIds::ForwardLighting));
+        EXPECT_TRUE(board.WasConsumedBy(SceneTexturesContract, BuiltinRenderFeatureIds::DiffuseGI));
+        EXPECT_TRUE(board.WasConsumedBy(LightingOutputsContract, BuiltinRenderFeatureIds::DiffuseGI));
+        EXPECT_FALSE(board.WasPublishedBy(IndirectLightingOutputsContract, BuiltinRenderFeatureIds::DiffuseGI));
+        const auto receipt = registry.CollectExecutionReceipt();
+        ASSERT_EQ(receipt.features.size(), 2U);
+        const auto& result = receipt.features.back();
+        EXPECT_EQ(result.featureId, BuiltinRenderFeatureIds::DiffuseGI);
+        EXPECT_FALSE(result.readiness.executed);
+        EXPECT_FALSE(result.contractCompletedWithoutGraphWork);
+        EXPECT_FALSE(receipt.graphComposed);
+        EXPECT_FALSE(receipt.executionSucceeded);
+        EXPECT_FALSE(receipt.diagnostic.empty());
+    }
+
+    TEST(RenderFeatureValidation,
+         ReflectionRequiresTheExactIndirectLightingModeAndForwardsItsColor)
+    {
+        using Mode = IndirectLightingReplacement;
+        for (const auto expected : {Mode::None, Mode::Diffuse, Mode::DiffuseAndSpecular, Mode::Diagnostic})
+        {
+            SCOPED_TRACE(static_cast<uint32>(expected));
+            RenderGraph graph;
+            const RenderGraphBlackboardProvenance provenance{
+                graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 1, 0, 1};
+            auto context = MakeValidContext(RenderPipelineRecipe::DeferredQuality);
+            context.resolvedRecipe = context.pipeline.recipe;
+            auto pass = MakeValidRecordContext(graph);
+            ASSERT_NE(pass.lightingPlan, nullptr);
+            pass.requiresDiffuseSurfaceData = expected != Mode::None;
+            pass.litReflections = expected == Mode::DiffuseAndSpecular;
+            if (expected == Mode::Diagnostic)
+                pass.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::RawDiffuse;
+            ASSERT_EQ(ResolveIndirectLightingReplacement(pass), expected);
+            const auto lighting = MakeDiffuseLightingOutputs(provenance, pass.lightingPlan->GetIdentityHash());
+            const auto producer = DeferredLightingFeatureAdapter(nullptr, nullptr).Describe();
+            const auto gi = DiffuseGIFeatureAdapter{}.Describe();
+            const auto check = [&](bool publish, Mode supplied, CoatReflections* coat = nullptr)
+            {
+                RenderFeatureGraphBuilder builder(graph, provenance);
+                RenderGraphBlackboard board(provenance);
+                ASSERT_EQ(board.Publish(producer.featureId, producer, lighting),
+                          RenderGraphBlackboardCode::Success);
+                auto input = IndirectLightingOutputs::Passthrough(lighting);
+                input.replacement = supplied;
+                if (supplied != Mode::None)
+                    input.resolvedSceneColor = MakeTextureHandle(provenance, 12);
+                if (publish)
+                {
+                    ASSERT_EQ(board.Publish(gi.featureId, gi, input), RenderGraphBlackboardCode::Success);
+                }
+                ReflectionFeatureAdapter adapter(nullptr, nullptr, coat);
+                if (expected == Mode::Diagnostic)
+                {
+                    // Diagnostics permit an independent SSR request. Leave the
+                    // trace inputs unavailable to exercise the IBL fallback
+                    // without admitting a physical trace in this fixture.
+                    ReflectionFeatureRecordContext reflection;
+                    reflection.pass = pass;
+                    reflection.plan = MakeValidReflectionPlan(
+                        context, pass.lightingPlan->GetIdentityHash(), true, false);
+                    ASSERT_NE(reflection.plan, nullptr);
+                    reflection.ssrQualityPolicy = ResolveSSRQualityPolicy(context.resolvedQuality);
+                    ASSERT_TRUE(reflection.ssrQualityPolicy.has_value());
+                    reflection.ssrConfigurationIdentity =
+                        ComputeSSRConfigurationIdentity(*reflection.ssrQualityPolicy);
+                    adapter.SetRecordContext(std::move(reflection));
+                }
+                else
+                {
+                    adapter.SetRecordContext(pass);
+                }
+                adapter.Prepare(context);
+                ASSERT_TRUE(adapter.ResolveReadiness().IsReadyToExecute());
+                adapter.AddPasses(builder, board);
+                EXPECT_EQ(graph.GetRecordedPassCount(), 0U);
+                const auto& families = builder.GetRegisteredPassNames();
+                EXPECT_EQ(publish && supplied == expected && expected == Mode::Diagnostic,
+                          std::find(families.begin(), families.end(), "HiZScreenSpaceReflection") !=
+                              families.end());
+                if (!publish || supplied != expected || coat)
+                {
+                    EXPECT_FALSE(adapter.ResolveReadiness().inputsReady);
+                    EXPECT_FALSE(board.WasPublishedBy(ReflectionOutputsContract,
+                                                      BuiltinRenderFeatureIds::ReflectionResolve));
+                    return;
+                }
+                ASSERT_TRUE(adapter.ResolveReadiness().IsReadyToExecute());
+                const auto consumer = VolumetricLightingFeatureAdapter(nullptr).Describe();
+                const auto* reflected = board.Require<ReflectionOutputs>(consumer.featureId, consumer);
+                ASSERT_NE(reflected, nullptr);
+                EXPECT_TRUE(AreSameGraphTextureHandle(
+                    reflected->resolvedSceneColor, input.resolvedSceneColor));
+                EXPECT_EQ(reflected->resolvedSceneColorMetadata, input.resolvedSceneColorMetadata);
+                EXPECT_TRUE(AreSameGraphTextureHandle(reflected->worldNormal, lighting.worldNormal));
+                EXPECT_TRUE(AreSameGraphTextureHandle(reflected->materialIdentity, lighting.materialIdentity));
+                EXPECT_EQ(reflected->lightingPlanIdentity, lighting.lightingPlanIdentity);
+            };
+            check(false, expected);
+            for (const auto supplied : {Mode::None, Mode::Diffuse, Mode::DiffuseAndSpecular, Mode::Diagnostic})
+            {
+                SCOPED_TRACE(static_cast<uint32>(supplied));
+                check(true, supplied);
+            }
+            // An explicitly installed coat owner requires its own supported
+            // transport. It cannot silently disappear behind another mode.
+            if (expected == Mode::Diagnostic || expected == Mode::DiffuseAndSpecular)
+            {
+                auto provider = CreateRayTracingPipelines();
+                ASSERT_NE(provider, nullptr);
+                DefaultRenderComposition composition;
+                CoatReflections coat(*composition.GetDiffuseGI(), *provider, {}, nullptr);
+                check(true, expected, &coat);
+            }
+        }
+    }
+
+    TEST(RenderFeatureValidation,
          ReflectionIdentityResolvePublishesV3AsDataOnlyCompletion)
     {
         RenderGraph graph;
@@ -2026,13 +2502,17 @@ namespace
         auto lighting = std::make_unique<DataOnlyLightingOutputsFeature>(
             plan->GetIdentityHash());
         DataOnlyLightingOutputsFeature* const lightingRaw = lighting.get();
+        auto indirect = std::make_unique<DiffuseGIFeatureAdapter>();
         auto reflection = std::make_unique<ReflectionFeatureAdapter>();
         RenderPassRecordContext recordContext = MakeValidRecordContext(graph);
         recordContext.lightingPlan = plan;
+        indirect->SetRecordContext(recordContext);
         reflection->SetRecordContext(std::move(recordContext));
 
         RenderFeatureRegistry registry;
         ASSERT_EQ(registry.Register(std::move(lighting)),
+                  RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(registry.Register(std::move(indirect)),
                   RenderFeatureRegistryCode::Success);
         ASSERT_EQ(registry.Register(std::move(reflection)),
                   RenderFeatureRegistryCode::Success);
@@ -2051,6 +2531,30 @@ namespace
         EXPECT_EQ(lightingRaw->GetPublishCode(),
                   RenderGraphBlackboardCode::Success);
         EXPECT_EQ(graph.GetRecordedPassCount(), 0U);
+        EXPECT_TRUE(blackboard.WasConsumedBy(
+            LightingOutputsContract, BuiltinRenderFeatureIds::DiffuseGI));
+        EXPECT_TRUE(blackboard.WasConsumedBy(
+            SceneTexturesContract, BuiltinRenderFeatureIds::DiffuseGI));
+        EXPECT_TRUE(blackboard.WasPublishedBy(
+            IndirectLightingOutputsContract, BuiltinRenderFeatureIds::DiffuseGI));
+        EXPECT_TRUE(blackboard.WasConsumedBy(
+            LightingOutputsContract, BuiltinRenderFeatureIds::ReflectionResolve));
+        EXPECT_TRUE(blackboard.WasConsumedBy(
+            IndirectLightingOutputsContract, BuiltinRenderFeatureIds::ReflectionResolve));
+        const auto reflectionDescriptor = ReflectionFeatureAdapter{}.Describe();
+        const auto* lightingData = blackboard.Require<LightingOutputs>(
+            BuiltinRenderFeatureIds::ReflectionResolve, reflectionDescriptor);
+        const auto* indirectData = blackboard.Require<IndirectLightingOutputs>(
+            BuiltinRenderFeatureIds::ReflectionResolve, reflectionDescriptor);
+        ASSERT_NE(lightingData, nullptr);
+        ASSERT_NE(indirectData, nullptr);
+        EXPECT_TRUE(indirectData->IsCompatibleWith(*lightingData));
+        EXPECT_EQ(indirectData->replacement, IndirectLightingReplacement::None);
+        EXPECT_TRUE(AreSameGraphTextureHandle(indirectData->sourceSceneColor,
+                                              lightingData->hdrSceneColor));
+        EXPECT_TRUE(AreSameGraphTextureHandle(indirectData->resolvedSceneColor,
+                                              lightingData->hdrSceneColor));
+        EXPECT_EQ(indirectData->resolvedSceneColorMetadata, lightingData->hdrSceneColorMetadata);
 
         VolumetricLightingFeatureAdapter volumetricLighting(nullptr);
         RenderGraphBlackboardCode code = RenderGraphBlackboardCode::Success;
@@ -2065,6 +2569,8 @@ namespace
         EXPECT_EQ(outputs->viewIdentity, MakeValidContext().viewIdentity);
         EXPECT_EQ(outputs->lightingPlanIdentity, plan->GetIdentityHash());
         EXPECT_TRUE(outputs->resolvedSceneColor.IsValid());
+        EXPECT_TRUE(AreSameGraphTextureHandle(outputs->resolvedSceneColor,
+                                              indirectData->resolvedSceneColor));
         EXPECT_TRUE(outputs->imageBasedLightingPreserved);
         EXPECT_FALSE(outputs->screenSpaceReflectionsApplied);
         EXPECT_FALSE(outputs->reflectionProbesApplied);
@@ -2074,6 +2580,11 @@ namespace
 
         RenderGraphValidationAccess::Compile(graph);
         ASSERT_TRUE(graph.GetCompileStats().compileValid);
+        const auto unfinalized = registry.CollectExecutionReceipt();
+        ASSERT_EQ(unfinalized.features.size(), 3U);
+        EXPECT_FALSE(unfinalized.executionSucceeded);
+        EXPECT_FALSE(unfinalized.features[1].readiness.executed);
+        EXPECT_FALSE(unfinalized.features[1].contractCompletedWithoutGraphWork);
         NoOpCommandContext commands;
         RenderGraphValidationAccess::Execute(graph, commands);
         ASSERT_EQ(registry.FinalizeGraphExecution(graph),
@@ -2081,6 +2592,20 @@ namespace
 
         const RenderExecutionReceipt receipt =
             registry.CollectExecutionReceipt();
+        ASSERT_EQ(receipt.features.size(), 3U);
+        EXPECT_EQ(receipt.features[0].featureId, BuiltinRenderFeatureIds::ForwardLighting);
+        const auto& gi = receipt.features[1];
+        EXPECT_EQ(gi.featureId, BuiltinRenderFeatureIds::DiffuseGI);
+        EXPECT_EQ(gi.phase, RenderFeaturePhase::Lighting);
+        EXPECT_EQ(gi.requirement, RenderFeatureRequirement::Required);
+        EXPECT_TRUE(gi.selected);
+        EXPECT_TRUE(gi.readiness.executed);
+        EXPECT_TRUE(gi.contractCompletedWithoutGraphWork);
+        EXPECT_FALSE(gi.fallbackUsed);
+        EXPECT_EQ(gi.graphPassCount, 0U);
+        EXPECT_EQ(gi.executedGraphPassCount, 0U);
+        EXPECT_TRUE(gi.graphPassNames.empty());
+        EXPECT_EQ(receipt.features[2].featureId, BuiltinRenderFeatureIds::ReflectionResolve);
         const auto reflectionReceipt = std::find_if(
             receipt.features.begin(), receipt.features.end(),
             [](const RenderFeatureExecutionReceipt& feature)
@@ -2118,11 +2643,13 @@ namespace
         ASSERT_TRUE(policy.has_value());
         auto lighting = std::make_unique<DataOnlyLightingOutputsFeature>(
             lightingPlan->GetIdentityHash());
+        auto indirect = std::make_unique<DiffuseGIFeatureAdapter>();
         auto reflection = std::make_unique<ReflectionFeatureAdapter>();
         ReflectionFeatureAdapter* const reflectionRaw = reflection.get();
         ReflectionFeatureRecordContext recordContext;
         recordContext.pass = MakeValidRecordContext(graph);
         recordContext.pass.lightingPlan = lightingPlan;
+        indirect->SetRecordContext(recordContext.pass);
         recordContext.plan = reflectionPlan;
         recordContext.ssrQualityPolicy = *policy;
         recordContext.ssrConfigurationIdentity =
@@ -2132,6 +2659,8 @@ namespace
 
         RenderFeatureRegistry registry;
         ASSERT_EQ(registry.Register(std::move(lighting)),
+                  RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(registry.Register(std::move(indirect)),
                   RenderFeatureRegistryCode::Success);
         ASSERT_EQ(registry.Register(std::move(reflection)),
                   RenderFeatureRegistryCode::Success);
@@ -2210,14 +2739,18 @@ namespace
         RenderGraphBlackboard blackboard(provenance);
         ASSERT_EQ(blackboard.Publish(
                       BuiltinRenderFeatureIds::DeferredLighting,
-                      producer.Describe(), std::move(stale)),
+                      producer.Describe(), stale),
+                  RenderGraphBlackboardCode::Success);
+        ASSERT_EQ(blackboard.Publish(BuiltinRenderFeatureIds::DiffuseGI,
+                                     DiffuseGIFeatureAdapter{}.Describe(),
+                                     IndirectLightingOutputs::Passthrough(stale)),
                   RenderGraphBlackboardCode::Success);
 
         RenderFeatureGraphBuilder builder(graph, provenance);
         adapter.AddPasses(builder, blackboard);
         EXPECT_FALSE(adapter.ResolveReadiness().inputsReady);
         EXPECT_EQ(adapter.ResolveReadiness().diagnostic,
-                  "Reflection identity resolve requires the exact typed LightingOutputs v6");
+                  "Reflection identity resolve requires the exact typed LightingOutputs v7");
         EXPECT_FALSE(blackboard.WasPublishedBy(
             ReflectionOutputsContract,
             BuiltinRenderFeatureIds::ReflectionResolve));
@@ -2268,11 +2801,14 @@ namespace
             graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 1, 0, 1};
         DeferredLightingFeatureAdapter lightingProducer(nullptr, nullptr);
         RenderGraphBlackboard blackboard(provenance);
+        const auto lighting = MakeLightingOutputs(provenance, lightingPlan->GetIdentityHash());
         ASSERT_EQ(blackboard.Publish(
                       BuiltinRenderFeatureIds::DeferredLighting,
-                      lightingProducer.Describe(),
-                      MakeLightingOutputs(provenance,
-                                          lightingPlan->GetIdentityHash())),
+                      lightingProducer.Describe(), lighting),
+                  RenderGraphBlackboardCode::Success);
+        ASSERT_EQ(blackboard.Publish(BuiltinRenderFeatureIds::DiffuseGI,
+                                     DiffuseGIFeatureAdapter{}.Describe(),
+                                     IndirectLightingOutputs::Passthrough(lighting)),
                   RenderGraphBlackboardCode::Success);
 
         RenderFeatureGraphBuilder builder(graph, provenance);
@@ -2413,11 +2949,14 @@ namespace
             graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 1, 0, 1};
         DeferredLightingFeatureAdapter lightingProducer(nullptr, nullptr);
         RenderGraphBlackboard blackboard(provenance);
+        const auto lighting = MakeLightingOutputs(provenance, lightingPlan->GetIdentityHash());
         ASSERT_EQ(blackboard.Publish(
                       BuiltinRenderFeatureIds::DeferredLighting,
-                      lightingProducer.Describe(),
-                      MakeLightingOutputs(provenance,
-                                          lightingPlan->GetIdentityHash())),
+                      lightingProducer.Describe(), lighting),
+                  RenderGraphBlackboardCode::Success);
+        ASSERT_EQ(blackboard.Publish(BuiltinRenderFeatureIds::DiffuseGI,
+                                     DiffuseGIFeatureAdapter{}.Describe(),
+                                     IndirectLightingOutputs::Passthrough(lighting)),
                   RenderGraphBlackboardCode::Success);
 
         RenderFeatureGraphBuilder builder(graph, provenance);
@@ -2915,6 +3454,169 @@ namespace
                 ToMask(RenderFeatureCapability::StorageTexture));
     }
 
+    TEST(RenderFeatureValidation, VolumetricProducerExposurePinsTheCurrentViewAndNeverTheAdaptationCandidate)
+    {
+        const auto lighting = MakeValidLightingPlan();
+        ASSERT_TRUE(lighting);
+        VolumetricLightingFramePlanRequest request;
+        request.frameIdentity = lighting->GetFrameIdentity();
+        request.viewIdentity = lighting->GetViewIdentity();
+        request.quality = lighting->GetQuality();
+        request.outputExtent = {2560, 1440};
+        request.settings.enabled = true;
+        request.settings.density = 0.0026f;
+        request.settings.enableTemporalReprojection = false;
+        request.historyResetReasons = RenderHistoryResetReason::None;
+        const auto plan = VolumetricLightingFramePlanBuilder{}.Build(*lighting, request);
+        ASSERT_TRUE(plan.Succeeded()) << plan.diagnostic;
+        ASSERT_FALSE(plan.plan.IsIdentityOutput());
+        RenderGraph graph;
+        const auto makeState = [&](RHIBufferUsage usage)
+        {
+            return graph.ImportBuffer(RHIBufferRef(new TestBuffer(48, 48, usage)),
+                RHIResourceState::ShaderResource, {"ExposureState", RGImportedResourceClass::History});
+        };
+        const auto common = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+        const auto bootstrap = makeState(common);
+        const auto committed = makeState(common | RHIBufferUsage::UnorderedAccess);
+        const auto candidate = makeState(common | RHIBufferUsage::UnorderedAccess);
+        ViewData view{};
+        view.frameNumber = request.frameIdentity.frameSequence;
+        view.exposureStateSchemaVersion = SceneTextures::ExposureStateSchemaVersion;
+        view.exposureStateStride = SceneTextures::ExposureStateStride;
+        view.exposureStateConfigurationHash = 23;
+        view.exposureStateContentHash = 31;
+        for (const auto source : {bootstrap, committed})
+        {
+            view.exposureState = source;
+            view.exposureStateMode = source.index == bootstrap.index
+                ? RenderExposureMode::ManualEV100 : RenderExposureMode::HistogramAuto;
+            FroxelVolumetricLightingInputs inputs;
+            ASSERT_TRUE(inputs.BindProducerExposure(graph, view, plan.plan));
+            EXPECT_EQ(inputs.exposureState.index, source.index);
+            EXPECT_EQ(inputs.exposureStateContentHash, view.exposureStateContentHash);
+            EXPECT_EQ(inputs.exposureMetadata.mode, view.exposureStateMode);
+            EXPECT_TRUE(inputs.MatchesProducerExposure(graph, view, plan.plan));
+            auto rebound = inputs;
+            rebound.exposureState = candidate;
+            EXPECT_FALSE(rebound.MatchesProducerExposure(graph, view, plan.plan));
+            rebound = inputs;
+            ++rebound.exposureMetadata.configurationHash;
+            EXPECT_FALSE(rebound.MatchesProducerExposure(graph, view, plan.plan));
+            ++view.exposureStateContentHash;
+            EXPECT_FALSE(inputs.MatchesProducerExposure(graph, view, plan.plan));
+        }
+    }
+
+    TEST(RenderFeatureValidation, VolumetricShadowSelectionIsIndependentOfSurfaceShadows)
+    {
+        RenderGraph graph;
+        const RenderPassRecordIdentity id{&graph, graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 1, 0, 19};
+        LightingFramePlanRequest lights;
+        lights.frameIdentity = RenderFrameIdentity{1, 2, 3, 4};
+        lights.viewIdentity = RenderViewIdentity{5, 6, 0, ViewRole::Main};
+        lights.sceneLightStateHash = 7;
+        lights.lightingConfigurationRevision = 8;
+        lights.qualityRevision = 9;
+        lights.quality = RenderQualityTier::High;
+        lights.pointLightCapacity = 1;
+        lights.spotLightCapacity = 1;
+        lights.csm = {true, true, 1, 4};
+        lights.lightCandidates = {
+            {.lightId = 47, .type = RenderLightType::Directional, .castsShadows = true},
+            {.lightId = 53, .type = RenderLightType::Point, .range = 12.0f, .castsShadows = true}};
+        const auto lighting = LightingFramePlanBuilder{}.Build(lights);
+        ASSERT_TRUE(lighting.Succeeded()) << lighting.diagnostic;
+        ViewData view{};
+        view.nearPlane = 0.5f;
+        view.farPlane = 200.5f;
+        auto desc = RHITextureDesc::DepthStencil(64, 64, RHIFormat::D32_FLOAT);
+        desc.arraySize = 2;
+        DirectionalShadowRecordOutput sun;
+        sun.identity = id;
+        sun.lightingPlanIdentity = lighting.plan.GetIdentityHash();
+        sun.enabled = true;
+        sun.shadowMap = graph.CreateTexture(desc);
+        sun.shadowMapSize = 64;
+        sun.cascadeViewProjections = {Mat4(1.0f)};
+        sun.cascadeSplitDepths = {0.5f};
+        LocalShadowOutputs local;
+        local.provenance = {id.graphIdentity, id.graphRecordingGeneration, id.frameSequence,
+                            id.viewOrdinal, id.recordEpoch};
+        local.frameIdentity = lights.frameIdentity;
+        local.viewIdentity = lights.viewIdentity;
+        local.lightingPlanIdentity = sun.lightingPlanIdentity;
+        local.localShadowPlanIdentity = 15;
+        local.atlasPlanIdentity = 16;
+        local.atlasGeneration = 17;
+        local.pageCount = 6;
+        local.pageResolution = 64;
+        local.requested = true;
+        desc.arraySize = 8;
+        local.depthAtlas = graph.CreateTexture(desc);
+
+        VolumetricLightingFramePlanRequest request;
+        request.frameIdentity = lights.frameIdentity;
+        request.viewIdentity = lights.viewIdentity;
+        request.quality = lights.quality;
+        request.outputExtent = {2560, 1440};
+        request.settings.enabled = true;
+        request.settings.density = 0.0026f;
+        request.settings.enableTemporalReprojection = false;
+        request.historyResetReasons = RenderHistoryResetReason::None;
+        FroxelVolumetricLightingInputs inputs;
+        for (const uint32 mask : {3u, 1u, 2u, 0u})
+        {
+            const bool directional = (mask & 1u) != 0;
+            const bool nearby = (mask & 2u) != 0;
+            request.settings.enableDirectionalShadowing = directional;
+            request.settings.enableLocalShadowing = nearby;
+            ASSERT_TRUE(inputs.BindShadowSources(lighting.plan, id, view, sun, local, request));
+            const auto built = VolumetricLightingFramePlanBuilder{}.Build(lighting.plan, request);
+            ASSERT_TRUE(built.Succeeded()) << built.diagnostic;
+            EXPECT_TRUE(inputs.MatchesShadowPlan(graph, built.plan));
+            EXPECT_EQ(inputs.directionalShadowEnabled, directional);
+            EXPECT_EQ(inputs.localShadowEnabled, nearby);
+            EXPECT_EQ(inputs.directionalShadowMap.IsValid(), directional);
+            EXPECT_EQ(inputs.localShadowAtlas.IsValid(), nearby);
+            EXPECT_EQ(request.directionalShadowIdentityHash != 0, directional);
+            EXPECT_EQ(request.localShadowIdentityHash != 0, nearby);
+            EXPECT_EQ(inputs.directional.directionalParams.x, directional ? 1.0f : 0.0f);
+            EXPECT_EQ(inputs.directional.directionalSplitDepths.x, directional ? 100.5f : 0.0f);
+            EXPECT_EQ(inputs.localPageCount, nearby ? 6u : 0u);
+            auto changed = inputs;
+            changed.localShadowEnabled = !nearby;
+            EXPECT_FALSE(changed.MatchesShadowPlan(graph, built.plan));
+            changed = inputs;
+            changed.directionalShadowEnabled = !directional;
+            EXPECT_FALSE(changed.MatchesShadowPlan(graph, built.plan));
+            EXPECT_TRUE(inputs.BindShadowSources(lighting.plan, id, view,
+                directional ? sun : DirectionalShadowRecordOutput{}, nearby ? local : LocalShadowOutputs{}, request));
+        }
+        request.settings.enableDirectionalShadowing = request.settings.enableLocalShadowing = true;
+        EXPECT_FALSE(inputs.BindShadowSources(lighting.plan, id, view, {}, local, request));
+        EXPECT_FALSE(inputs.BindShadowSources(lighting.plan, id, view, sun, {}, request));
+        auto invalid = local;
+        ++invalid.provenance.recordingGeneration;
+        EXPECT_FALSE(inputs.BindShadowSources(lighting.plan, id, view, sun, invalid, request));
+        invalid = local;
+        invalid.pageCount = 9;
+        EXPECT_FALSE(inputs.BindShadowSources(lighting.plan, id, view, sun, invalid, request));
+        invalid = local;
+        invalid.depthAtlas = local.depthAtlas.Subresource(0, 1);
+        EXPECT_FALSE(inputs.BindShadowSources(lighting.plan, id, view, sun, invalid, request));
+        invalid = local;
+        invalid.pageCount = 1;
+        invalid.depthAtlas = sun.shadowMap;
+        EXPECT_FALSE(inputs.BindShadowSources(lighting.plan, id, view, sun, invalid, request));
+        request.settings.density = 0.0f;
+        ASSERT_TRUE(inputs.BindShadowSources(lighting.plan, id, view, sun, local, request));
+        EXPECT_FALSE(inputs.directionalShadowMap.IsValid());
+        EXPECT_FALSE(inputs.localShadowAtlas.IsValid());
+        EXPECT_EQ(inputs.directional.directionalParams, Vec4(0.0f));
+        EXPECT_TRUE(sun.enabled && local.requested);
+    }
+
     TEST(RenderFeatureValidation,
          VolumetricIdentityDefersComputeRequirementUntilGpuWorkIsRequested)
     {
@@ -2966,6 +3668,7 @@ namespace
             forwardLighting.Describe();
         const RenderFeatureDescriptor geometryDescriptor = geometry.Describe();
         const RenderFeatureDescriptor lightingDescriptor = lighting.Describe();
+        const auto giDescriptor = DiffuseGIFeatureAdapter{}.Describe();
         const RenderFeatureDescriptor reflectionDescriptor =
             reflection.Describe();
         const RenderFeatureDescriptor volumetricLightingDescriptor =
@@ -2993,6 +3696,24 @@ namespace
                   BuiltinRenderFeatureIds::Translucency);
         EXPECT_EQ(BuiltinRenderFeatureIds::Translucency.value, 11U);
         EXPECT_EQ(BuiltinRenderFeatureIds::VolumetricLighting.value, 12U);
+        EXPECT_EQ(BuiltinRenderFeatureIds::DiffuseGI.value, 13U);
+        EXPECT_EQ(giDescriptor.featureId, BuiltinRenderFeatureIds::DiffuseGI);
+        EXPECT_EQ(giDescriptor.phase, RenderFeaturePhase::Lighting);
+        EXPECT_EQ(giDescriptor.requiredRecipes, reflectionDescriptor.requiredRecipes);
+        EXPECT_EQ(giDescriptor.optionalRecipes, 0U);
+        EXPECT_EQ(giDescriptor.qualityTiers, RVX_ALL_RENDER_QUALITY_TIERS);
+        EXPECT_TRUE(giDescriptor.allowsDataOnlyCompletion);
+        EXPECT_TRUE(giDescriptor.requiresAllRecordedPasses);
+        EXPECT_TRUE(ReflectionFeatureAdapter{}.Describe().requiresAllRecordedPasses);
+        EXPECT_EQ(giDescriptor.fallbackPolicy, RenderFeatureFallbackPolicy::None);
+        EXPECT_EQ(giDescriptor.consumedResources,
+                  (std::vector<RenderFeatureResourceContract>{LightingOutputsContract, SceneTexturesContract}));
+        EXPECT_EQ(giDescriptor.producedResources,
+                  (std::vector<RenderFeatureResourceContract>{IndirectLightingOutputsContract}));
+        EXPECT_NE(std::find(reflectionDescriptor.consumedResources.begin(),
+                            reflectionDescriptor.consumedResources.end(),
+                            IndirectLightingOutputsContract),
+                  reflectionDescriptor.consumedResources.end());
         EXPECT_EQ(forwardSpecialDescriptor.phase, RenderFeaturePhase::Sky);
         EXPECT_EQ(deferredSpecialDescriptor.phase, RenderFeaturePhase::Sky);
         EXPECT_EQ(translucencyDescriptor.phase,
@@ -3672,6 +4393,23 @@ namespace
                       BuiltinRenderFeatureIds::VolumetricLighting,
                       producer, integrated),
                   RenderGraphBlackboardCode::DuplicateProducer);
+
+        // A compatible view can still be cold in this feature. A reset
+        // may cross the blackboard only when no froxel history was sampled.
+        auto cold = integrated;
+        cold.temporalHistoryUsed = false;
+        cold.historyResetReasons = RenderHistoryResetReason::HistoryUnavailable;
+        RenderGraphBlackboard initialized(provenance);
+        ASSERT_EQ(initialized.Publish(BuiltinRenderFeatureIds::VolumetricLighting, producer, cold),
+                  RenderGraphBlackboardCode::Success);
+        const auto* observed = initialized.Require<VolumetricLightingOutputs>(consumerId, consumer, &consumeCode);
+        ASSERT_NE(observed, nullptr);
+        EXPECT_EQ(observed->historyResetReasons, RenderHistoryResetReason::HistoryUnavailable);
+        EXPECT_FALSE(observed->temporalHistoryUsed);
+        cold.temporalHistoryUsed = true;
+        RenderGraphBlackboard inconsistent(provenance);
+        EXPECT_EQ(inconsistent.Publish(BuiltinRenderFeatureIds::VolumetricLighting, producer, cold),
+                  RenderGraphBlackboardCode::InvalidSemanticContract);
 
         RenderGraphBlackboard stale(provenance);
         VolumetricLightingOutputs staleVolume =
@@ -4561,6 +5299,8 @@ namespace
         ASSERT_EQ(forwardRegistry.Register(
                       MakeFeature(std::move(forwardReflection))),
                   RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(forwardRegistry.Register(std::make_unique<DiffuseGIFeatureAdapter>()),
+                  RenderFeatureRegistryCode::Success);
         ASSERT_EQ(forwardRegistry.Register(
                       MakeFeature(std::move(forwardLighting))),
                   RenderFeatureRegistryCode::Success);
@@ -4576,14 +5316,15 @@ namespace
         ASSERT_EQ(forwardRegistry.Seal(), RenderFeatureRegistryCode::Success);
         const std::vector<RenderFeatureId>& forwardOrder =
             forwardRegistry.GetExecutionOrder();
-        ASSERT_EQ(forwardOrder.size(), 7U);
+        ASSERT_EQ(forwardOrder.size(), 8U);
         EXPECT_EQ(forwardOrder[0], BuiltinRenderFeatureIds::LegacyForwardMainChain);
         EXPECT_EQ(forwardOrder[1], BuiltinRenderFeatureIds::AmbientOcclusion);
         EXPECT_EQ(forwardOrder[2], BuiltinRenderFeatureIds::ForwardLighting);
-        EXPECT_EQ(forwardOrder[3], BuiltinRenderFeatureIds::ReflectionResolve);
-        EXPECT_EQ(forwardOrder[4], BuiltinRenderFeatureIds::VolumetricLighting);
-        EXPECT_EQ(forwardOrder[5], BuiltinRenderFeatureIds::ForwardSpecialChain);
-        EXPECT_EQ(forwardOrder[6], BuiltinRenderFeatureIds::Translucency);
+        EXPECT_EQ(forwardOrder[3], BuiltinRenderFeatureIds::DiffuseGI);
+        EXPECT_EQ(forwardOrder[4], BuiltinRenderFeatureIds::ReflectionResolve);
+        EXPECT_EQ(forwardOrder[5], BuiltinRenderFeatureIds::VolumetricLighting);
+        EXPECT_EQ(forwardOrder[6], BuiltinRenderFeatureIds::ForwardSpecialChain);
+        EXPECT_EQ(forwardOrder[7], BuiltinRenderFeatureIds::Translucency);
         EXPECT_EQ(std::count(forwardOrder.begin(), forwardOrder.end(),
                              BuiltinRenderFeatureIds::Translucency),
                   1);
@@ -4595,7 +5336,8 @@ namespace
             BuiltinRenderFeatureIds::AmbientOcclusion.value, "deferred-gtao",
             RenderFeaturePhase::Lighting);
         deferredAO.requiredRecipes =
-            ToMask(RenderPipelineRecipe::DeferredQuality);
+            ToMask(RenderPipelineRecipe::DeferredQuality) |
+            ToMask(RenderPipelineRecipe::HybridRayTracing);
         deferredAO.consumedResources.push_back(SceneTexturesContract);
         deferredAO.producedResources.push_back(AmbientOcclusionOutputsContract);
         RenderFeatureDescriptor deferredLighting =
@@ -4620,6 +5362,8 @@ namespace
         ASSERT_EQ(deferredRegistry.Register(
                       MakeFeature(std::move(deferredReflection))),
                   RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(deferredRegistry.Register(std::make_unique<DiffuseGIFeatureAdapter>()),
+                  RenderFeatureRegistryCode::Success);
         ASSERT_EQ(deferredRegistry.Register(
                       MakeFeature(std::move(deferredLighting))),
                   RenderFeatureRegistryCode::Success);
@@ -4632,19 +5376,23 @@ namespace
         ASSERT_EQ(deferredRegistry.DeclareImplementedRecipe(
                       RenderPipelineRecipe::DeferredQuality),
                   RenderFeatureRegistryCode::Success);
+        ASSERT_EQ(deferredRegistry.DeclareImplementedRecipe(
+                      RenderPipelineRecipe::HybridRayTracing),
+                  RenderFeatureRegistryCode::Success);
         ASSERT_EQ(deferredRegistry.Seal(), RenderFeatureRegistryCode::Success);
         const std::vector<RenderFeatureId>& deferredOrder =
             deferredRegistry.GetExecutionOrder();
-        ASSERT_EQ(deferredOrder.size(), 7U);
+        ASSERT_EQ(deferredOrder.size(), 8U);
         EXPECT_EQ(deferredOrder[0], BuiltinRenderFeatureIds::DeferredGeometry);
         EXPECT_EQ(deferredOrder[1], BuiltinRenderFeatureIds::AmbientOcclusion);
         EXPECT_EQ(deferredOrder[2], BuiltinRenderFeatureIds::DeferredLighting);
-        EXPECT_EQ(deferredOrder[3], BuiltinRenderFeatureIds::ReflectionResolve);
-        EXPECT_EQ(deferredOrder[4],
-                  BuiltinRenderFeatureIds::VolumetricLighting);
+        EXPECT_EQ(deferredOrder[3], BuiltinRenderFeatureIds::DiffuseGI);
+        EXPECT_EQ(deferredOrder[4], BuiltinRenderFeatureIds::ReflectionResolve);
         EXPECT_EQ(deferredOrder[5],
+                  BuiltinRenderFeatureIds::VolumetricLighting);
+        EXPECT_EQ(deferredOrder[6],
                   BuiltinRenderFeatureIds::DeferredForwardSpecialChain);
-        EXPECT_EQ(deferredOrder[6], BuiltinRenderFeatureIds::Translucency);
+        EXPECT_EQ(deferredOrder[7], BuiltinRenderFeatureIds::Translucency);
         EXPECT_EQ(std::count(deferredOrder.begin(), deferredOrder.end(),
                              BuiltinRenderFeatureIds::Translucency),
                   1);
@@ -5380,6 +6128,64 @@ namespace
         EXPECT_FALSE(receipt.features[0].readiness.executed);
         EXPECT_FALSE(receipt.executionSucceeded);
         EXPECT_TRUE(receipt.IsStructurallyValid());
+    }
+
+    TEST(RenderFeatureValidation,
+         RegistryEnforcesAllRecordedPassesOnlyWhenRequested)
+    {
+        ScopedTestLog log;
+        EXPECT_FALSE(RenderFeatureDescriptor{}.requiresAllRecordedPasses);
+        for (const bool strict : {false, true})
+        {
+            SCOPED_TRACE(strict);
+            auto descriptor = MakeDescriptor(1, "partial-execution");
+            descriptor.producedResources.push_back(SceneTexturesContract);
+            descriptor.allowsDataOnlyCompletion = true;
+            descriptor.requiresAllRecordedPasses = strict;
+            auto feature = MakeFeature(std::move(descriptor), MakeReadyReadiness());
+            const auto* observed = feature.get();
+            feature->SetPublishSceneTextures();
+            feature->SetCulledPass();
+            feature->SetSemanticPass(false);
+            RenderFeatureRegistry registry;
+            ASSERT_EQ(registry.Register(std::move(feature)), RenderFeatureRegistryCode::Success);
+            ASSERT_EQ(registry.DeclareImplementedRecipe(RenderPipelineRecipe::ForwardStandard),
+                      RenderFeatureRegistryCode::Success);
+            ASSERT_EQ(registry.Seal(), RenderFeatureRegistryCode::Success);
+            ASSERT_TRUE(registry.PrepareFrame(MakeValidContext()).Succeeded());
+
+            // The test executes the remaining pass. The unused texture is
+            // still a declared transient, so the executor needs a device.
+            DepthSnapshotTestDevice device;
+            RenderGraph graph;
+            RenderGraphValidationAccess::SetDevice(graph, &device);
+            const RenderGraphBlackboardProvenance provenance{
+                graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 1, 0, 1};
+            RenderFeatureGraphBuilder builder(graph, provenance);
+            RenderGraphBlackboard blackboard(provenance);
+            ASSERT_EQ(registry.AddPasses(builder, blackboard), RenderFeatureRegistryCode::Success);
+            ASSERT_EQ(graph.GetRecordedPassCount(), 2U);
+            RenderGraphValidationAccess::Compile(graph);
+            ASSERT_TRUE(graph.GetCompileStats().compileValid);
+            ASSERT_EQ(graph.GetCompileStats().culledPasses, 1U);
+            NoOpCommandContext commands;
+            RenderGraphValidationAccess::Execute(graph, commands);
+            ASSERT_EQ(registry.FinalizeGraphExecution(graph), RenderFeatureRegistryCode::Success);
+            ASSERT_EQ(observed->GetExecutionEvidenceCount(), 1U);
+            const auto& evidence = observed->GetLastExecutionEvidence();
+            EXPECT_EQ(evidence.HasExactExecution(), !strict);
+            EXPECT_FALSE(evidence.contractCompletedWithoutGraphWork);
+            const auto receipt = registry.CollectExecutionReceipt();
+            ASSERT_EQ(receipt.features.size(), 1U);
+            const auto& result = receipt.features.front();
+            EXPECT_EQ(result.executedGraphPassCount, 1U);
+            EXPECT_FALSE(result.contractCompletedWithoutGraphWork);
+            EXPECT_EQ(result.readiness.executed, !strict);
+            EXPECT_EQ(receipt.executionSucceeded, !strict);
+            EXPECT_EQ(receipt.diagnostic.empty(), !strict);
+            EXPECT_EQ(result.diagnostic.empty(), !strict);
+            EXPECT_TRUE(receipt.IsStructurallyValid());
+        }
     }
 
     TEST(RenderFeatureValidation,
@@ -6800,7 +7606,8 @@ namespace
             composition.GetFeatureRegistry();
         ASSERT_NE(registry, nullptr);
         EXPECT_TRUE(registry->IsSealed());
-        EXPECT_EQ(composition.GetFeatureCount(), 8U);
+        EXPECT_EQ(composition.GetFeatureCount(), 9U);
+        ASSERT_NE(composition.FindFeature<DiffuseGIFeatureAdapter>(), nullptr);
         EXPECT_TRUE(composition.HasRecipeComposition(
             RenderPipelineRecipe::ForwardStandard));
         EXPECT_FALSE(composition.HasRecipeComposition(
@@ -6810,7 +7617,7 @@ namespace
 
         ASSERT_TRUE(composition.EnsureDefaultFeatures(nullptr));
         EXPECT_EQ(composition.GetFeatureRegistry(), registry);
-        EXPECT_EQ(composition.GetFeatureCount(), 8U);
+        EXPECT_EQ(composition.GetFeatureCount(), 9U);
     }
 
     TEST(RenderFeatureValidation,
@@ -6857,6 +7664,14 @@ namespace
         add(std::make_unique<DeferredGeometryFeatureAdapter>(&passes, nullptr));
         add(std::make_unique<DeferredLightingFeatureAdapter>(&passes, nullptr));
         add(std::make_unique<DeferredForwardSpecialFeatureAdapter>(&passes, nullptr));
+        EXPECT_EQ(composition.GetFeatureCount(), 11U);
+        for (const auto recipe : {RenderPipelineRecipe::ForwardStandard,
+                                  RenderPipelineRecipe::DeferredQuality,
+                                  RenderPipelineRecipe::HybridRayTracing})
+            EXPECT_FALSE(composition.HasRecipeComposition(recipe));
+        add(std::make_unique<DiffuseGIFeatureAdapter>());
+        EXPECT_EQ(composition.GetFeatureCount(), 12U);
+        ASSERT_TRUE(composition.HasRecipeComposition(RenderPipelineRecipe::HybridRayTracing));
         ASSERT_TRUE(composition.HasRecipeComposition(
             RenderPipelineRecipe::ForwardStandard));
         ASSERT_TRUE(composition.HasRecipeComposition(

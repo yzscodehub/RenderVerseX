@@ -4,6 +4,7 @@
 #include "Render/Lighting/LightManager.h"
 #include "Render/Lighting/LocalShadowAtlas.h"
 #include "Render/Lighting/LocalShadowFramePlan.h"
+#include "RenderContracts/TemporalJitter.h"
 #include "RHI/RHI.h"
 #include "RHI/RHICommandContext.h"
 
@@ -603,6 +604,210 @@ TEST_F(ClusteredLightingValidationFixture,
 }
 
 TEST_F(ClusteredLightingValidationFixture,
+       TopScreenPixelSelectsTheUploadedClusterContainingItsPointLight)
+{
+    FakeDevice device;
+    ClusteringConfig config;
+    config.clusterCountX = 2;
+    config.clusterCountY = 4;
+    config.clusterCountZ = 2;
+    config.maxLightsPerCluster = 1;
+    constexpr float aspect = 4.0f / 3.0f;
+    const auto view = TestClusteredView(2.0f, 8.0f, 90.0f, aspect);
+
+    ClusteredLighting lighting;
+    ASSERT_TRUE(lighting.Initialize(&device, config)) << lighting.GetLastError();
+    ASSERT_TRUE(lighting.BeginFrame(view)) << lighting.GetLastError();
+
+    // Pixel centers are measured from the top left. Recover the matching
+    // view-space point at a depth within the first logarithmic slice.
+    constexpr float pixelX = 479.5f;
+    constexpr float pixelY = 59.5f;
+    constexpr float viewDepth = 3.5f;
+    const float u = pixelX / static_cast<float>(view.screenWidth);
+    const float v = pixelY / static_cast<float>(view.screenHeight);
+    const Vec4 depthClip = view.projectionMatrix * Vec4(0.0f, 0.0f, -viewDepth, 1.0f);
+    const Vec4 lightViewH = view.inverseProjectionMatrix *
+        Vec4(2.0f * u - 1.0f, 1.0f - 2.0f * v, depthClip.z / depthClip.w, 1.0f);
+    ASSERT_NE(lightViewH.w, 0.0f);
+    const Vec3 lightView = Vec3(lightViewH) / lightViewH.w;
+    EXPECT_NEAR(lightView.x, (2.0f * u - 1.0f) * aspect * viewDepth, 0.001f);
+    EXPECT_NEAR(lightView.y, (1.0f - 2.0f * v) * viewDepth, 0.001f);
+    EXPECT_NEAR(lightView.z, -viewDepth, 0.001f);
+    const Vec3 lightPosition(inverse(view.viewMatrix) * Vec4(lightView, 1.0f));
+
+    LightManager lights;
+    lights.AddPointLight(lightPosition, Vec3(1.0f), 1.0f, 0.125f);
+    ASSERT_TRUE(lighting.AssignLights(lights)) << lighting.GetLastError();
+    ASSERT_TRUE(lighting.UploadFrameData()) << lighting.GetLastError();
+
+    const Vec4 projected = view.projectionMatrix * view.viewMatrix * Vec4(lightPosition, 1.0f);
+    ASSERT_NE(projected.w, 0.0f);
+    const float screenU = 0.5f * (1.0f + projected.x / projected.w);
+    const float screenV = 0.5f * (1.0f - projected.y / projected.w);
+    EXPECT_NEAR(screenU * view.screenWidth, pixelX, 0.001f);
+    EXPECT_NEAR(screenV * view.screenHeight, pixelY, 0.001f);
+    const uint32 column = static_cast<uint32>(screenU * config.clusterCountX);
+    const uint32 row = static_cast<uint32>(screenV * config.clusterCountY);
+    ASSERT_EQ(column, 1u);
+    ASSERT_EQ(row, 0u);
+    const uint32 screenIndex = column + row * config.clusterCountX;
+    const uint32 oppositeIndex = column +
+        (config.clusterCountY - 1u - row) * config.clusterCountX;
+
+    const FakeBuffer* const bounds = device.FindBuffer("ClusterAABBBuffer");
+    const FakeBuffer* const clusterData = device.FindBuffer("ClusterDataBuffer");
+    const FakeBuffer* const indexData = device.FindBuffer("ClusterLightIndexBuffer");
+    ASSERT_NE(bounds, nullptr);
+    ASSERT_NE(clusterData, nullptr);
+    ASSERT_NE(indexData, nullptr);
+    ASSERT_GE(bounds->GetStorage().size(),
+              static_cast<size_t>(config.GetTotalClusterCount()) * sizeof(UploadedClusterAABB));
+    ASSERT_GE(clusterData->GetStorage().size(),
+              static_cast<size_t>(config.GetTotalClusterCount()) * sizeof(GPUCluster));
+    ASSERT_GE(indexData->GetStorage().size(), sizeof(LightIndex));
+
+    // The top row spans canonical NDC Y from 0.5 to 1. At depths 2 to 4
+    // its view-space Y bounds are 1 to 4. The opposite row is all below zero.
+    const auto topBounds = ReadUploadedClusterAABB(*bounds, screenIndex);
+    const auto bottomBounds = ReadUploadedClusterAABB(*bounds, oppositeIndex);
+    EXPECT_NEAR(topBounds.minPoint.y, 1.0f, 0.001f);
+    EXPECT_NEAR(topBounds.maxPoint.y, 4.0f, 0.001f);
+    EXPECT_NEAR(bottomBounds.minPoint.y, -4.0f, 0.001f);
+    EXPECT_NEAR(bottomBounds.maxPoint.y, -1.0f, 0.001f);
+
+    for (uint32 index = 0; index < config.GetTotalClusterCount(); ++index)
+    {
+        GPUCluster cluster{};
+        const size_t offset = static_cast<size_t>(index) * sizeof(cluster);
+        std::memcpy(&cluster, clusterData->GetStorage().data() + offset, sizeof(cluster));
+        const uint32 expected = index == screenIndex ? 1u : 0u;
+        EXPECT_EQ(cluster.count, expected) << index;
+        EXPECT_EQ(cluster.pointCount, expected) << index;
+        EXPECT_EQ(cluster.spotCount, 0u) << index;
+        if (index == screenIndex)
+        {
+            EXPECT_EQ(cluster.offset, 0u);
+        }
+    }
+    LightIndex first{};
+    std::memcpy(&first, indexData->GetStorage().data(), sizeof(first));
+    EXPECT_EQ(first.lightIndex, 0u);
+    EXPECT_EQ(first.lightType, 0u);
+}
+
+TEST_F(ClusteredLightingValidationFixture,
+       TemporalJitterCoversBothScreenAxesWithoutChangingTheProjection)
+{
+    FakeDevice device;
+    ClusteringConfig config;
+    config.clusterCountX = config.clusterCountY = config.clusterCountZ = 4;
+    config.maxLightsPerCluster = 2;
+    ClusteredLighting lighting;
+    ASSERT_TRUE(lighting.Initialize(&device, config));
+    auto view = TestClusteredView(1.0f, 256.0f, 90.0f);
+    view.screenWidth = view.screenHeight = 24;
+    const auto* bounds = static_cast<const FakeBuffer*>(lighting.GetClusterAABBBuffer());
+    ASSERT_NE(bounds, nullptr);
+
+    // Slice 2 spans depths 16..64. One sphere sits just left of the center
+    // column and the other just above the center row.
+    constexpr uint32 center = 42; // (2, 2, 2)
+    const Vec3 positions[] = {{-0.5f, -5.0f, -32.25f}, {5.0f, 0.5f, -32.25f}};
+    LightManager lights;
+    for (const auto& position : positions)
+        lights.AddPointLight(position, Vec3(1.0f), 1.0f, 0.125f);
+
+    ClusteredLighting::UploadedData data;
+    ASSERT_TRUE(lighting.BeginFrame(view));
+    ASSERT_TRUE(lighting.AssignLights(lights));
+    ASSERT_TRUE(lighting.UploadFrameData());
+    ASSERT_TRUE(lighting.TryGetUploadedData(data));
+    ASSERT_EQ(data.clusters.size(), 64u);
+    EXPECT_EQ(data.clusters[center].count, 0u);
+    EXPECT_EQ(data.clusters[center - 1].pointCount, 1u);
+    EXPECT_EQ(data.clusters[center - 4].pointCount, 1u);
+    const auto original = bounds->GetStorage();
+    auto lastUpload = lighting.GetCurrentUploadIdentity();
+
+    std::vector<uint8> covered;
+    view.coverTemporalJitter = true;
+    for (uint32 phase = 0; phase < RVX_RENDER_TEMPORAL_JITTER_PHASE_COUNT; ++phase)
+    {
+        SCOPED_TRACE(phase);
+        const auto jitter = MakeRenderTemporalJitterForPhase(phase, {24, 24});
+        ASSERT_TRUE(IsValidRenderTemporalJitter(jitter));
+        ASSERT_TRUE(lighting.BeginFrame(view));
+        EXPECT_EQ(lighting.GetCurrentUploadIdentity(), 0u);
+        EXPECT_FALSE(lighting.TryGetUploadedData(data));
+        ASSERT_TRUE(lighting.AssignLights(lights));
+        ASSERT_TRUE(lighting.UploadFrameData());
+        ASSERT_TRUE(lighting.TryGetUploadedData(data));
+        EXPECT_NE(lastUpload, lighting.GetCurrentUploadIdentity());
+        lastUpload = lighting.GetCurrentUploadIdentity();
+        EXPECT_EQ(data.constants.invProj, view.inverseProjectionMatrix);
+        if (phase == 0)
+        {
+            covered = bounds->GetStorage();
+            EXPECT_NE(original, covered);
+            const auto cell = ReadUploadedClusterAABB(*bounds, center);
+            EXPECT_NEAR(cell.minPoint.x, -64.0f / 24.0f, 0.001f);
+            EXPECT_NEAR(cell.maxPoint.y, 64.0f / 24.0f, 0.001f);
+            const auto corner = ReadUploadedClusterAABB(*bounds, 47);
+            EXPECT_NEAR(corner.maxPoint.x, 64.0f + 64.0f / 24.0f, 0.001f);
+            EXPECT_NEAR(corner.minPoint.y, -64.0f - 64.0f / 24.0f, 0.001f);
+        }
+        EXPECT_EQ(bounds->GetStorage(), covered);
+        ASSERT_EQ(data.clusters[center].pointCount, 2u);
+
+        // Independently project into top-down raster coordinates. Phase 3
+        // moves the first light right and phase 4 moves the second down.
+        const Mat4 raster = ApplyRenderTemporalJitter(view.projectionMatrix, jitter);
+        for (uint32 i = 0; i < 2; ++i)
+        {
+            const Vec4 clip = raster * Vec4(positions[i], 1.0f);
+            const uint32 x = static_cast<uint32>((1.0f + clip.x / clip.w) * 2.0f);
+            const uint32 y = static_cast<uint32>((1.0f - clip.y / clip.w) * 2.0f);
+            ASSERT_LT(x, 4u);
+            ASSERT_LT(y, 4u);
+            const uint32 index = 32 + y * 4 + x;
+            if (phase == 3 + i)
+            {
+                EXPECT_EQ(index, center);
+            }
+            const auto& cluster = data.clusters[index];
+            ASSERT_LE(static_cast<size_t>(cluster.offset) + cluster.count, data.indices.size());
+            bool found = false;
+            for (const auto& light : data.indices.subspan(cluster.offset, cluster.count))
+                found = found || (light.lightType == 0 && light.lightIndex == i);
+            EXPECT_TRUE(found) << i;
+        }
+    }
+
+    view.coverTemporalJitter = false;
+    ASSERT_TRUE(lighting.BeginFrame(view));
+    ASSERT_TRUE(lighting.AssignLights(lights));
+    ASSERT_TRUE(lighting.UploadFrameData());
+    ASSERT_TRUE(lighting.TryGetUploadedData(data));
+    EXPECT_EQ(bounds->GetStorage(), original);
+    EXPECT_EQ(data.clusters[center].count, 0u);
+
+    // The enlarged cell must reject overflow instead of publishing just
+    // one of its two lights. With coverage off the lights are disjoint.
+    config.maxLightsPerCluster = 1;
+    ASSERT_TRUE(lighting.Reconfigure(config));
+    ASSERT_TRUE(lighting.BeginFrame(view));
+    ASSERT_TRUE(lighting.AssignLights(lights));
+    ASSERT_TRUE(lighting.UploadFrameData());
+    view.coverTemporalJitter = true;
+    ASSERT_TRUE(lighting.BeginFrame(view));
+    EXPECT_FALSE(lighting.AssignLights(lights));
+    EXPECT_EQ(lighting.GetStatistics().overflowedClusterCount, 1u);
+    EXPECT_FALSE(lighting.UploadFrameData());
+    EXPECT_FALSE(lighting.TryGetUploadedData(data));
+}
+
+TEST_F(ClusteredLightingValidationFixture,
        ClusterAABBsRespectNdcDepthConventionAndReverseZ)
 {
     ClusteringConfig config;
@@ -991,6 +1196,19 @@ TEST_F(ClusteredLightingValidationFixture, ProjectionChangesAndFailedRebuildsMat
     invalidCamera.viewMatrix[1].x = std::numeric_limits<float>::quiet_NaN();
     EXPECT_FALSE(lighting.BeginFrame(invalidCamera));
     EXPECT_EQ(lighting.GetCurrentUploadIdentity(), 0u);
+    compareCold(view);
+    view.coverTemporalJitter = true;
+    compareCold(view);
+    compareCold(view);
+    view.screenWidth = 1;
+    compareCold(view);
+    view.screenHeight = 1;
+    compareCold(view);
+    view.screenWidth = std::numeric_limits<uint32>::max();
+    compareCold(view);
+    view.screenHeight = std::numeric_limits<uint32>::max();
+    compareCold(view);
+    view.coverTemporalJitter = false;
     compareCold(view);
     view.screenWidth = 2560;
     view.screenHeight = 1440;

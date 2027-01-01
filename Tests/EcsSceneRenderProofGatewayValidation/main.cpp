@@ -908,6 +908,53 @@ TEST(EcsSceneRenderProofGatewayValidation,
 }
 
 TEST(EcsSceneRenderProofGatewayValidation,
+     ConfirmedDeviceLossPreservesAnUnrelatedFailedProof)
+{
+    Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
+    const ECS::SceneRuntimeId runtime{439};
+    const auto mesh = ECS::EntityHandle::Create(11, 3);
+    EcsFrameExtractor extractor;
+    EcsSceneRenderProofGateway gateway(extractor);
+    static_cast<void>(ExtractAndResolve(
+        extractor, gateway, resolver, MakeOutput(runtime, 1, 7),
+        1, EcsFramePublicationDisposition::Accepted,
+        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    const auto failed = gateway.BeginRetirement(RetirementRequest(runtime, mesh));
+    ASSERT_TRUE(failed.IsAccepted());
+    static_cast<void>(ExtractAndResolve(
+        extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false),
+        2, EcsFramePublicationDisposition::Accepted,
+        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(
+        extractor, gateway, resolver, MakeOutput(runtime, 3, 8, true, 11u),
+        3, EcsFramePublicationDisposition::Accepted,
+        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3}));
+    ASSERT_EQ(EcsSceneAssetRetirementProofState::Failed,
+              gateway.QueryRetirementProof(failed.token).state);
+
+    gateway.ConfirmBackendDrained(true);
+    EXPECT_FALSE(gateway.HasConfirmedDeviceLostTeardown());
+
+    ASSERT_TRUE(gateway.ObservePublicationProgress(
+        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3, .deviceLost = true}));
+    gateway.ConfirmBackendDrained(true);
+    EXPECT_TRUE(gateway.HasConfirmedDeviceLostTeardown());
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::Failed,
+              gateway.QueryRetirementProof(failed.token).state);
+    EXPECT_FALSE(gateway.AcknowledgeRetirementProof(failed.token));
+
+    const auto late = gateway.BeginRetirement(RetirementRequest(
+        runtime, ECS::EntityHandle::Create(12, 3)));
+    ASSERT_TRUE(late.IsAccepted());
+    const auto proof = gateway.QueryRetirementProof(late.token);
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::BackendDrained, proof.state);
+    EXPECT_EQ(proof.appliedRenderSceneRevision, 0u);
+    EXPECT_EQ(proof.presentedFrameSequence, 0u);
+    EXPECT_TRUE(gateway.AcknowledgeRetirementProof(late.token));
+    EXPECT_TRUE(gateway.HasOutstandingProofs());
+}
+
+TEST(EcsSceneRenderProofGatewayValidation,
      LostBoundedHistoryRejectsAbsentRetirementInsteadOfCallingItNeverPublished)
 {
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};

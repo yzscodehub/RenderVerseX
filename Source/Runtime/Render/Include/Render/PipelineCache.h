@@ -247,7 +247,8 @@ namespace RVX
                                            RHIFormat renderTargetFormat,
                                            DefaultLitDirectVertexInputMode inputMode,
                                            MaterialCullMode cullMode = MaterialCullMode::Back,
-                                           bool reverseWinding = false);
+                                           bool reverseWinding = false,
+                                           bool materialTransport = false);
         /**
          * Get the transparent HDR + reactive-mask MRT pipeline for the exact
          * material blend policy.  This is intentionally separate from the
@@ -258,7 +259,8 @@ namespace RVX
             DefaultLitDirectVertexInputMode inputMode,
             MaterialCullMode cullMode,
             bool reverseWinding,
-            MaterialBlendMode blendMode);
+            MaterialBlendMode blendMode,
+            bool materialTransport = false);
         /**
          * Graph-owned weighted-blended accumulation for eligible mesh draws.
          * The attachment ABI is fixed to RGBA16_FLOAT accumulation followed by
@@ -316,7 +318,8 @@ namespace RVX
             RHIFormat renderTargetFormat,
             DefaultLitDirectVertexInputMode inputMode,
             MaterialCullMode cullMode = MaterialCullMode::Back,
-            bool reverseWinding = false);
+            bool reverseWinding = false,
+            bool materialTransport = false);
         RHIPipeline* GetGPUDrivenForwardSurfaceDataPipelineForVariant(
             MaterialPipelineVariant variant,
             RHIFormat renderTargetFormat,
@@ -1232,6 +1235,8 @@ namespace RVX
         bool CreateUIPipelineLayout();
         bool CreateSkyboxPipelineLayout();
         bool CreatePipeline();
+        enum class TransportPixel : uint8 { Main, Surface, Translucency, Count };
+        [[nodiscard]] RHIShader* GetTransportPixelShader(TransportPixel program);
         RHIPipelineRef GetOrCreateDefaultLitPipeline(MaterialPipelineVariant variant,
                                                      const char* debugName,
                                                      const RHIDepthStencilState& depthStencilState,
@@ -1242,7 +1247,8 @@ namespace RVX
                                                       bool reverseWinding,
                                                       bool updatePrimaryStats,
                                                       RHIShader* pixelShaderOverride = nullptr,
-                                                      bool reactiveMaskMrt = false);
+                                                      bool reactiveMaskMrt = false,
+                                                      bool materialTransport = false);
         RHIPipelineRef GetOrCreateWeightedBlendedOITAccumulationPipeline(
             DefaultLitDirectVertexInputMode inputMode,
             MaterialCullMode cullMode,
@@ -1279,7 +1285,8 @@ namespace RVX
             RHIGraphicsPipelineDesc pipelineDesc,
             MaterialPipelineVariant variant,
             uint32 purposeSalt,
-            const char* debugName);
+            const char* debugName,
+            bool materialTransport = false);
         [[nodiscard]] RHIGraphicsPipelineDesc MakeGBufferPipelineDesc(
             RHIGraphicsPipelineDesc pipelineDesc,
             const char* debugName) const;
@@ -1497,6 +1504,10 @@ namespace RVX
         RHIShaderRef m_opaqueSceneColorPyramidPixelShader;
         std::array<RHIShaderRef, 4> m_transparentTemporalRasterShaders;
         std::array<std::unique_ptr<ShaderProgramMetadata>, 4> m_transparentTemporalRasterMetadata;
+        static constexpr size_t RVX_TRANSPORT_PIXEL_COUNT = static_cast<size_t>(TransportPixel::Count);
+        std::array<RHIShaderRef, RVX_TRANSPORT_PIXEL_COUNT> m_transportPixelShaders;
+        std::array<std::unique_ptr<ShaderProgramMetadata>, RVX_TRANSPORT_PIXEL_COUNT>
+            m_transportPsCompileResults;
         RHIShaderRef m_ssrHiZBasePixelShader;
         RHIShaderRef m_ssrHiZReducePixelShader;
         RHIShaderRef m_ssrTracePixelShader;

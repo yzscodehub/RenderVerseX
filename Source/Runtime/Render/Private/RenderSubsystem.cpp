@@ -16,8 +16,9 @@
 #include "Render/Renderer/SceneRenderer.h"
 #include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderRetirementQueue.h"
-#include "Resources/RenderUploadProcessor.h"
 #include "Resources/RenderSubmissionTracker.h"
+#include "Resources/RenderUploadAdmission.h"
+#include "Resources/RenderUploadProcessor.h"
 #include "Runtime/DedicatedRenderExecutor.h"
 #include "Runtime/RenderThreadPlatform.h"
 #include "Runtime/RenderThreadRuntime.h"
@@ -42,9 +43,11 @@ namespace
     {
     public:
         explicit ClearPresentFrameConsumer(
-            ShaderProgramProviderFactory shaderProgramProviderFactory)
+            ShaderProgramProviderFactory shaderProgramProviderFactory,
+            std::shared_ptr<RenderWorkBudget> workBudget)
             : m_shaderProgramProviderFactory(
                   std::move(shaderProgramProviderFactory))
+            , m_workBudget(std::move(workBudget))
         {
         }
 
@@ -161,6 +164,7 @@ namespace
                 result.message = "Render resource runtime initialization failed";
                 return result;
             }
+            m_uploadProcessor.SetWorkBudget(m_workBudget);
 
             std::unique_ptr<IShaderProgramProvider> shaderProgramProvider =
                 m_shaderProgramProviderFactory
@@ -185,7 +189,8 @@ namespace
             m_sceneRenderer->Initialize(m_context.get(),
                                         &m_resourceRegistry,
                                         &m_retirementQueue,
-                                        config.graphicsOnlyForPassDiagnostics);
+                                        config.graphicsOnlyForPassDiagnostics,
+                                        m_workBudget);
             if (!m_sceneRenderer->IsInitialized())
             {
                 m_sceneRenderer.reset();
@@ -220,23 +225,49 @@ namespace
                 return result;
             }
 
-            const HAL::NativeSurfaceUpdateKind updateKind =
-                HAL::ClassifyNativeSurfaceUpdate(m_context->GetSurface(), surface);
-            bool applied = false;
+            const auto updateKind = m_context->ClassifyNativeSurfaceUpdate(surface);
+            if (updateKind == HAL::NativeSurfaceUpdateKind::MetadataOnly)
+            {
+                // No native allocation changed. Never manufacture a backend
+                // resize receipt or consume a presentation image for a DPI edit.
+                if (!m_context->UpdateSurfaceMetadata(surface))
+                {
+                    auto failure = MakeDeviceRuntimeResult();
+                    failure.surfaceGeneration = surface.generation;
+                    if (failure.code == RenderRuntimeCode::Running)
+                    {
+                        failure.code = RenderRuntimeCode::SurfaceNotReady;
+                        failure.message = "Native surface metadata update deferred";
+                    }
+                    return failure;
+                }
+                m_sceneRenderer->SetSurfaceCompatibilityKey(surface.generation);
+                return result;
+            }
+            auto applied = RHISwapChainResizeResult::Failed;
             if (updateKind == HAL::NativeSurfaceUpdateKind::Resize)
             {
-                if (!m_context->WaitForSurfaceGeneration())
+                if (m_preparedResizeGeneration != surface.generation)
                 {
-                    result.code = RenderRuntimeCode::DeviceLost;
-                    result.message = "Surface generation completion was lost";
-                    return result;
+                    if (!m_context->WaitForSurfaceGeneration())
+                    {
+                        auto failure = MakeDeviceRuntimeResult();
+                        failure.surfaceGeneration = surface.generation;
+                        if (failure.code == RenderRuntimeCode::Running)
+                        {
+                            failure.code = RenderRuntimeCode::OwnershipViolation;
+                            failure.message = "Surface generation completion was lost";
+                        }
+                        return failure;
+                    }
+                    if (m_sceneRenderer != nullptr)
+                    {
+                        m_sceneRenderer->PrepareForSwapChainResize();
+                    }
+                    static_cast<void>(m_retirementQueue.Poll());
+                    m_preparedResizeGeneration = surface.generation;
                 }
-                if (m_sceneRenderer != nullptr)
-                {
-                    m_sceneRenderer->PrepareForSwapChainResize();
-                }
-                static_cast<void>(m_retirementQueue.Poll());
-                applied = m_context->ResizeSwapChain(surface);
+                applied = m_context->TryResizeSwapChain(surface);
             }
             else if (updateKind == HAL::NativeSurfaceUpdateKind::Replace &&
                      m_context->GetDevice()->SupportsSurfaceRebind(
@@ -244,27 +275,63 @@ namespace
             {
                 if (!m_context->WaitForSurfaceGeneration())
                 {
-                    result.code = RenderRuntimeCode::DeviceLost;
-                    result.message = "Surface generation completion was lost";
-                    return result;
+                    auto failure = MakeDeviceRuntimeResult();
+                    failure.surfaceGeneration = surface.generation;
+                    if (failure.code == RenderRuntimeCode::Running)
+                    {
+                        failure.code = RenderRuntimeCode::OwnershipViolation;
+                        failure.message = "Surface generation completion was lost";
+                    }
+                    return failure;
                 }
                 if (m_sceneRenderer != nullptr)
                 {
                     m_sceneRenderer->PrepareForSwapChainResize();
                 }
                 static_cast<void>(m_retirementQueue.Poll());
-                applied = m_context->CreateSwapChain(surface);
+                applied = m_context->CreateSwapChain(surface)
+                    ? RHISwapChainResizeResult::Applied : RHISwapChainResizeResult::Failed;
             }
-            if (!applied)
+            else if (m_pendingClearGeneration == surface.generation &&
+                     m_context->GetSurface().generation == surface.generation &&
+                     HAL::HasSameNativeSurfaceProperties(m_context->GetSurface(), surface))
             {
-                result.code = RenderRuntimeCode::SurfaceCreationFailed;
-                result.message = "Surface update could not be applied";
-                return result;
+                // The native resize has committed already. Retry acquisition,
+                // or rebuild a chain reported out of date during the clear.
+                applied = m_context->NeedsSwapChainRecreation()
+                    ? RecreateSwapChain() : RHISwapChainResizeResult::Applied;
             }
+            if (applied != RHISwapChainResizeResult::Applied)
+            {
+                auto failure = MakeDeviceRuntimeResult();
+                failure.surfaceGeneration = surface.generation;
+                if (failure.code == RenderRuntimeCode::Running)
+                {
+                    if (applied == RHISwapChainResizeResult::Retry)
+                    {
+                        failure.code = RenderRuntimeCode::SurfaceNotReady;
+                        failure.message = "Native resize deferred";
+                    }
+                    else
+                    {
+                        failure.code = RenderRuntimeCode::SurfaceCreationFailed;
+                        failure.message = "Surface update could not be applied";
+                    }
+                }
+                return failure;
+            }
+            m_preparedResizeGeneration = 0;
+            m_pendingClearGeneration = surface.generation;
             m_sceneRenderer->SetSurfaceCompatibilityKey(surface.generation);
-            // Accepted packets retain the prior surface's viewport and attachments.
-            // Clear the new surface until a packet for this generation arrives.
-            return PresentDeterministicClear(surface.generation);
+            // Old packets cannot be used to verify the resized surface.
+            result = PresentDeterministicClear(surface.generation);
+            RenderContextInternalAccess::RecordResizeClear(
+                *m_context, result.code == RenderRuntimeCode::SurfaceNotReady);
+            if (result.code == RenderRuntimeCode::Running)
+            {
+                m_pendingClearGeneration = 0;
+            }
+            return result;
         }
 
         void ProcessRelease(RenderResourceHandle handle) override
@@ -274,14 +341,36 @@ namespace
 
         void ProcessUpload(ResourceUploadRequestRef request) override
         {
+            SubmitUpload(std::move(request), nullptr);
+        }
+
+        RenderUploadAdmission PrepareUpload(const ResourceUploadRequest& request) override
+        {
+            auto admission = m_uploadProcessor.PrepareUpload(request);
+            if (admission.result == RenderBudgetResult::Busy)
+                ++m_deferredUploads;
+            return admission;
+        }
+
+        void ProcessBudgetedUpload(ResourceUploadRequestRef request,
+                                   RenderUploadAdmission admission) override
+        {
+            SubmitUpload(std::move(request), &admission);
+        }
+
+        void SubmitUpload(ResourceUploadRequestRef request, RenderUploadAdmission* admission)
+        {
             if (!request)
                 return;
             const uint64 sequence = request->GetSequence();
             const uint64 sourceRevision = request->GetSourceRevision();
             const uint64 bytes = request->GetDerivedPayloadBytes();
             const RenderResourceKind kind = request->GetKind();
-            const RenderUploadProcessCode result =
-                m_uploadProcessor.ProcessUpload(std::move(request));
+            const RenderUploadProcessCode result = admission
+                ? m_uploadProcessor.ProcessBudgetedUpload(std::move(request), std::move(*admission))
+                : m_uploadProcessor.ProcessUpload(std::move(request));
+            if (result == RenderUploadProcessCode::BudgetExceeded)
+                ++m_deniedUploads;
             if (result == RenderUploadProcessCode::Accepted)
             {
                 Diagnostics::RecordTraceInstant(
@@ -316,7 +405,8 @@ namespace
 
             if (m_context->NeedsSwapChainRecreation())
             {
-                if (!RecreateSwapChain())
+                const auto rebuilt = RecreateSwapChain();
+                if (rebuilt == RHISwapChainResizeResult::Failed)
                 {
                     result = MakeDeviceRuntimeResult();
                     if (result.code == RenderRuntimeCode::Running)
@@ -327,7 +417,7 @@ namespace
                     }
                     return result;
                 }
-                if (m_context->NeedsSwapChainRecreation())
+                if (rebuilt != RHISwapChainResizeResult::Applied || m_context->NeedsSwapChainRecreation())
                 {
                     result.code = RenderRuntimeCode::SurfaceNotReady;
                     result.message = "The native presentation surface is unavailable";
@@ -569,6 +659,13 @@ namespace
             }
             if (m_sceneRenderer != nullptr && m_context != nullptr)
             {
+                if (m_workBudget)
+                {
+                    // Read the uploader first. If the fence signals between
+                    // the two checks, its pending flag schedules another poll.
+                    m_sceneRenderer->PollGPUSceneBudgetCompletions();
+                    RenderContextInternalAccess::PollCompletedFrameGraphExecutions(*m_context);
+                }
                 if (RenderSubmissionTracker* const tracker =
                         RenderContextInternalAccess::GetSubmissionTracker(
                             *m_context))
@@ -589,6 +686,7 @@ namespace
         [[nodiscard]] bool HasPendingCompletionWork() const noexcept override
         {
             return m_uploadProcessor.HasPendingCompletionWork() ||
+                   (m_workBudget && m_sceneRenderer && m_sceneRenderer->HasPendingGPUSceneBudgetCompletion()) ||
                    m_retirementQueue.GetDiagnostics().entryCount != 0U ||
                    (m_sceneRenderer != nullptr &&
                     m_sceneRenderer
@@ -618,6 +716,7 @@ namespace
         void PopulateDiagnostics(
             RenderDiagnosticsSnapshot& outDiagnostics) const override
         {
+            PopulateWorkBudget(outDiagnostics.workBudget);
             outDiagnostics.lastCapture = m_lastCaptureResult;
             outDiagnostics.cpuFrameTiming = m_lastCpuFrameTiming;
             PopulateGpuTimingDiagnostics(outDiagnostics);
@@ -1423,6 +1522,9 @@ namespace
         void PopulateCompletionDiagnostics(
             RenderDiagnosticsSnapshot& outDiagnostics) const override
         {
+            PopulateWorkBudget(outDiagnostics.workBudget);
+            if (m_workBudget && m_sceneRenderer)
+                outDiagnostics.frameFeatures.gpuScene.budget = m_sceneRenderer->GetGPUSceneBudgetDiagnostics();
             PopulateGpuTimingDiagnostics(outDiagnostics);
             if (m_lastCaptureResult.code ==
                     RenderFrameCaptureResultCode::NotPresented &&
@@ -1527,9 +1629,20 @@ namespace
             outDiagnostics.retirement = m_retirementQueue.GetDiagnostics();
         }
 
+        bool HasRetirementFailure() const noexcept override
+        {
+            return m_uploadProcessor.HasRetirementFailure();
+        }
+
         RenderRuntimeResult QueryRuntimeStatus() const override
         {
-            return MakeDeviceRuntimeResult();
+            auto result = MakeDeviceRuntimeResult();
+            if (result.code == RenderRuntimeCode::Running && HasRetirementFailure())
+            {
+                result.code = RenderRuntimeCode::OwnershipViolation;
+                result.message = "Render resource retirement failed, ownership retained for shutdown";
+            }
+            return result;
         }
 
         RenderShutdownResult Shutdown(
@@ -1541,16 +1654,31 @@ namespace
             case RenderTeardownMode::NormalDrain:
                 result.code = RenderShutdownCode::Completed;
                 break;
-            case RenderTeardownMode::DeviceLostTeardown:
-                result.code = RenderShutdownCode::DeviceLost;
-                break;
             case RenderTeardownMode::FatalTimeout:
                 result.code = RenderShutdownCode::TimedOut;
                 break;
+            case RenderTeardownMode::DeviceLostTeardown:
             case RenderTeardownMode::None:
                 result.code = RenderShutdownCode::ExecutorJoinFailed;
                 break;
             }
+            const auto recordIncompleteTeardown = [&](const char* diagnostic) noexcept
+            {
+                if (result.code != RenderShutdownCode::TimedOut)
+                {
+                    result.code = RenderShutdownCode::ExecutorJoinFailed;
+                }
+                try
+                {
+                    if (!result.message.empty())
+                        result.message += " | ";
+                    result.message += diagnostic;
+                }
+                catch (...)
+                {
+                    // Diagnostic storage may fail during exceptional cleanup.
+                }
+            };
             try
             {
                 if (m_context != nullptr)
@@ -1565,24 +1693,11 @@ namespace
                     const auto reportDrainFailure =
                         [&](const char* diagnostic)
                     {
-                        const bool deviceLost =
-                            mode == RenderTeardownMode::DeviceLostTeardown ||
-                            (device != nullptr &&
-                             device->QueryRuntimeStatus() !=
-                                 RHIDeviceRuntimeStatus::Ready);
-                        result.code = deviceLost
-                            ? RenderShutdownCode::DeviceLost
-                            : RenderShutdownCode::ExecutorJoinFailed;
-                        result.message = diagnostic;
-                        if (deviceLost && device != nullptr)
-                        {
-                            const RHIDeviceFault fault = device->GetLastDeviceFault();
-                            result.nativeError = fault.nativeError;
-                            if (!fault.message.empty())
-                            {
-                                result.message = fault.message;
-                            }
-                        }
+                        const RHIDeviceFault fault = device
+                            ? device->GetLastDeviceFault() : RHIDeviceFault{};
+                        result.code = RenderRuntimeDetail::ClassifyFailedNativeDrain(fault.status);
+                        result.nativeError = fault.nativeError;
+                        result.message = fault.message.empty() ? diagnostic : fault.message;
                     };
                     bool bypassCompletion =
                         mode != RenderTeardownMode::NormalDrain;
@@ -1634,6 +1749,7 @@ namespace
                     }
                     if (m_sceneRenderer != nullptr)
                     {
+                        PopulateWorkBudget(m_shutdownWorkBudget);
                         m_sceneRenderer->Shutdown(bypassCompletion);
                         m_sceneRenderer.reset();
                     }
@@ -1645,6 +1761,8 @@ namespace
                     {
                         m_uploadProcessor.Shutdown();
                     }
+                    if (HasRetirementFailure())
+                        recordIncompleteTeardown("Render shutdown could not transfer all resource ownership");
                     m_resourceRegistry.Shutdown();
                     if (!bypassCompletion)
                     {
@@ -1689,21 +1807,12 @@ namespace
             }
             catch (const std::exception& exception)
             {
-                if (result.code == RenderShutdownCode::Completed)
-                {
-                    result.code = RenderShutdownCode::ExecutorJoinFailed;
-                    result.message =
-                        std::string("Render consumer cleanup threw: ") +
-                        exception.what();
-                }
+                recordIncompleteTeardown("Render consumer cleanup threw");
+                recordIncompleteTeardown(exception.what());
             }
             catch (...)
             {
-                if (result.code == RenderShutdownCode::Completed)
-                {
-                    result.code = RenderShutdownCode::ExecutorJoinFailed;
-                    result.message = "Render consumer cleanup threw";
-                }
+                recordIncompleteTeardown("Render consumer cleanup threw");
             }
             return result;
         }
@@ -1711,6 +1820,13 @@ namespace
         void PopulateTeardownDiagnostics(
             RenderDiagnosticsSnapshot& outDiagnostics) const noexcept override
         {
+            if (m_workBudget)
+            {
+                outDiagnostics.workBudget = m_shutdownWorkBudget;
+                outDiagnostics.workBudget.accounting = m_workBudget->GetSnapshot();
+                outDiagnostics.workBudget.poolRequirementBytes = 0;
+                outDiagnostics.workBudget.poolEstimatedBytes = 0;
+            }
             if (m_shutdownNativeValidation.available)
             {
                 // Native validation counters are a value snapshot captured
@@ -1722,6 +1838,28 @@ namespace
         }
 
     private:
+        void PopulateWorkBudget(RenderWorkBudgetDiagnostics& out) const noexcept
+        {
+            if (!m_workBudget)
+                return;
+            const auto& uploads = m_uploadProcessor.GetStats();
+            out = {
+                .enabled = true,
+                .accounting = m_workBudget->GetSnapshot(),
+                .estimatedDeviceUploads = uploads.estimatedDeviceUploads,
+                .queriedDeviceUploads = uploads.queriedDeviceUploads,
+                .deniedUploads = m_deniedUploads,
+                .deferredUploads = m_deferredUploads};
+            if (const auto* pool = m_sceneRenderer ? m_sceneRenderer->GetTransientResourcePool() : nullptr)
+            {
+                const auto& stats = pool->GetStats();
+                out.poolRequirementBytes = stats.budgetRequirementBytes;
+                out.poolEstimatedBytes = stats.budgetEstimatedBytes;
+                out.poolRejections = stats.budgetRejections;
+                out.poolReserveSkips = stats.budgetReserveSkips;
+            }
+        }
+
         struct CaptureReadback
         {
             RHIBufferRef buffer{};
@@ -2062,17 +2200,17 @@ namespace
             return result;
         }
 
-        bool RecreateSwapChain()
+        RHISwapChainResizeResult RecreateSwapChain()
         {
             if (!m_context->WaitForSurfaceGeneration())
             {
-                return false;
+                return RHISwapChainResizeResult::Failed;
             }
 
             m_sceneRenderer->PrepareForSwapChainResize();
             static_cast<void>(m_retirementQueue.Poll());
             const HAL::NativeSurfaceDesc& surface = m_context->GetSurface();
-            return m_context->ResizeSwapChain(surface.width, surface.height);
+            return m_context->TryResizeSwapChain(surface.width, surface.height);
         }
 
         RenderRuntimeResult PresentDeterministicClear(
@@ -2119,11 +2257,13 @@ namespace
                     return result;
                 }
                 RenderRuntimeResult health = MakeDeviceRuntimeResult();
-                if (health.code != RenderRuntimeCode::Running || backBuffer == nullptr)
+                if (health.code != RenderRuntimeCode::Running)
                 {
                     return health;
                 }
-                result.code = RenderRuntimeCode::SurfaceCreationFailed;
+                result.code = commandContext && !backBuffer
+                    ? RenderRuntimeCode::SurfaceNotReady
+                    : RenderRuntimeCode::SurfaceCreationFailed;
                 result.message = "Resize redraw has no renderable back buffer";
                 return result;
             }
@@ -2180,6 +2320,11 @@ namespace
                 {
                     health.code = RenderRuntimeCode::OwnershipViolation;
                     health.message = "The backend failed to present the resize clear";
+                }
+                else
+                {
+                    health.code = RenderRuntimeCode::SurfaceNotReady;
+                    health.message = "The resize clear has not been presented";
                 }
             }
             return health;
@@ -2243,13 +2388,13 @@ namespace
             }
 
             const RHIDeviceFault fault = device->GetLastDeviceFault();
-            result.code = RenderRuntimeCode::DeviceLost;
+            result.code = RenderRuntimeDetail::ClassifyNativeRuntimeStatus(fault.status);
             result.nativeError = fault.nativeError;
             result.message = fault.message;
             if (result.message.empty())
             {
                 result.message =
-                    status == RHIDeviceRuntimeStatus::DeviceLost
+                    fault.IsDeviceLost()
                         ? "RHI backend reported device loss"
                         : "RHI backend reported a terminal runtime error";
             }
@@ -2454,6 +2599,20 @@ namespace
             m_lastCaptureResult.code =
                 RenderFrameCaptureResultCode::Completed;
             m_lastCaptureResult.message.clear();
+            // The same successful Present and WaitIdle cover the optional graph copy.
+            if (m_sceneRenderer && !m_sceneRenderer->CompleteVirtualGeometryCapture(m_lastCaptureResult))
+            {
+                m_lastCaptureResult.code = RenderFrameCaptureResultCode::MapFailed;
+                m_lastCaptureResult.message = "Generated geometry evidence did not match the captured draw";
+                return;
+            }
+
+            if (m_sceneRenderer && !m_sceneRenderer->CompleteDisplayCapture(m_lastCaptureResult))
+            {
+                m_lastCaptureResult.code = RenderFrameCaptureResultCode::MapFailed;
+                m_lastCaptureResult.message = "Unverified display input, tone output or exposure buffer";
+                return;
+            }
 
             if (!readback.pixelProbeRequested)
             {
@@ -2534,7 +2693,13 @@ namespace
         }
 
         std::unique_ptr<RenderContext> m_context;
+        uint64 m_preparedResizeGeneration = 0;
+        uint64 m_pendingClearGeneration = 0;
         ShaderProgramProviderFactory m_shaderProgramProviderFactory;
+        std::shared_ptr<RenderWorkBudget> m_workBudget;
+        RenderWorkBudgetDiagnostics m_shutdownWorkBudget{};
+        uint64 m_deniedUploads = 0;
+        uint64 m_deferredUploads = 0;
         std::unique_ptr<SceneRenderer> m_sceneRenderer;
         RenderRetirementQueue m_retirementQueue;
         RenderResourceRegistry m_resourceRegistry;
@@ -2563,9 +2728,11 @@ namespace
     {
     public:
         explicit ClearPresentRuntimeFactory(
-            ShaderProgramProviderFactory shaderProgramProviderFactory)
+            ShaderProgramProviderFactory shaderProgramProviderFactory,
+            std::shared_ptr<RenderWorkBudget> workBudget)
             : m_shaderProgramProviderFactory(
                   std::move(shaderProgramProviderFactory))
+            , m_workBudget(std::move(workBudget))
         {
         }
 
@@ -2573,11 +2740,12 @@ namespace
             CreateFrameConsumer() override
         {
             return std::make_unique<ClearPresentFrameConsumer>(
-                m_shaderProgramProviderFactory);
+                m_shaderProgramProviderFactory, m_workBudget);
         }
 
     private:
         ShaderProgramProviderFactory m_shaderProgramProviderFactory;
+        std::shared_ptr<RenderWorkBudget> m_workBudget;
     };
 } // namespace
 
@@ -2618,6 +2786,15 @@ void RenderSubsystem::Configure(const RenderRuntimeConfig& config,
                                 ShaderProgramProviderFactory
                                     shaderProgramProviderFactory)
 {
+    Configure(config, surface, std::move(shaderProgramProviderFactory),
+              config.workBudget ? std::make_shared<RenderWorkBudget>(*config.workBudget) : nullptr);
+}
+
+void RenderSubsystem::Configure(const RenderRuntimeConfig& config,
+                                const HAL::NativeSurfaceDesc& surface,
+                                ShaderProgramProviderFactory shaderProgramProviderFactory,
+                                std::shared_ptr<RenderWorkBudget> workBudget)
+{
     if (m_initializeAttempted)
     {
         throw std::logic_error(
@@ -2629,13 +2806,18 @@ void RenderSubsystem::Configure(const RenderRuntimeConfig& config,
             "RenderSubsystem requires a shader program provider factory");
     }
 
+    if (config.workBudget.has_value() != static_cast<bool>(workBudget) ||
+        (workBudget && workBudget->GetSnapshot().limits != *config.workBudget))
+    {
+        throw std::invalid_argument("Render work budget does not match the requested configuration");
+    }
     auto runtime = std::make_unique<RenderThreadRuntime>(
         config,
         surface,
         RenderExecutorKind::Dedicated,
         CreateDedicatedRenderExecutor(),
         std::make_unique<ClearPresentRuntimeFactory>(
-            std::move(shaderProgramProviderFactory)));
+            std::move(shaderProgramProviderFactory), std::move(workBudget)));
     m_runtime = std::move(runtime);
     m_runtimeConfig = config;
     m_runtimeSurface = surface;

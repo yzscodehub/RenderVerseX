@@ -43,6 +43,16 @@ endif()
 
 if(RVX_NATIVE_LIFECYCLE_BACKEND)
     rvx_add_gtest(
+        NAME WindowEventsValidation
+        LANE native
+        SOURCES WindowEventsValidation/main.cpp
+        LIBS RVX::RuntimeServices RVX::Core RVX::HAL RVX::UI
+        TAGS suite.primary-native
+        RESOURCE_LOCK rvx_gpu
+        TIMEOUT 60
+    )
+
+    rvx_add_gtest(
         NAME EngineWorldLifecycleValidation
         LANE native
         SOURCES EngineWorldLifecycleValidation/main.cpp
@@ -89,6 +99,59 @@ if(RVX_NATIVE_LIFECYCLE_BACKEND)
     )
 endif()
 
+if(APPLE AND RVX_ENABLE_METAL)
+    rvx_add_gtest(
+        NAME MetalSubmissionValidation
+        LANE native
+        SOURCES
+            NativeRenderLifecycleValidation/MetalSubmission.cpp
+            NativeRenderLifecycleValidation/MetalCompletion.mm
+        LIBS RVX::Core RVX::RHI RVX::RHI_BackendFactory RVX::RHI_Metal
+        INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI_Metal/Private
+        TAGS backend.metal trait.gpu suite.primary-native
+        TIMEOUT 60
+        RESOURCE_LOCK rvx_gpu
+    )
+    set_source_files_properties(NativeRenderLifecycleValidation/MetalCompletion.mm
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set_target_properties(MetalSubmissionValidation PROPERTIES OBJCXX_STANDARD 20)
+endif()
+
+# Native compatibility coverage, intentionally outside the primary platform lane.
+if(RVX_ENABLE_OPENGL)
+    rvx_add_gtest(
+        NAME OpenGLSurfaceValidation
+        LANE native
+        SOURCES NativeRenderLifecycleValidation/OpenGLResize.cpp
+        LIBS RVX::Core RVX::RHI RVX::RHI_BackendFactory RVX::RHI_OpenGL glfw
+        INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+        TAGS backend.opengl trait.gpu
+        TIMEOUT 60
+        RESOURCE_LOCK rvx_gpu
+    )
+endif()
+
+# This lab requires explicitly staged assets. It is deliberately outside
+# unattended CTest discovery and does not alter the default sample renderer.
+if(RVX_ENABLE_DX12 OR RVX_ENABLE_VULKAN)
+    add_executable(RVXVirtualGeometryLab EXCLUDE_FROM_ALL
+        Common/RenderRuntimeTestHarness.cpp
+        RenderQuality/VirtualGeometry/Resident.cpp)
+    target_include_directories(RVXVirtualGeometryLab PRIVATE
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private)
+    add_executable(RVXGeometryStreamingLab EXCLUDE_FROM_ALL
+        RenderQuality/VirtualGeometry/StreamMain.cpp)
+    foreach(_lab IN ITEMS RVXVirtualGeometryLab RVXGeometryStreamingLab)
+        rvx_register_module_target(TARGET ${_lab} MODULE Tests)
+        target_compile_features(${_lab} PRIVATE cxx_std_20)
+        target_include_directories(${_lab} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(${_lab} PRIVATE
+            GTest::gtest RVX::EngineDevelopmentComposition RVX::Core RVX::Render
+            RVX::RenderGraph RVX::ResourceRuntime RVX::RHI RVX::ShaderCompiler
+            RVX::RHI_BackendFactory ${RVX_ALL_BACKENDS} glfw)
+    endforeach()
+endif()
+
 if(RVX_ENABLE_DX12)
     set(RVX_NATIVE_DX12_PRIMARY_TAGS "")
     if(WIN32)
@@ -98,12 +161,14 @@ if(RVX_ENABLE_DX12)
         NAME DX12Validation
         LANE native
         SOURCES DX12Validation/main.cpp
+                DX12Validation/VirtualGeometryValidation.cpp
                 DX12Validation/TransparentTemporalValidation.cpp
                 DX12Validation/TransmissionDepthValidation.cpp
                 DX12Validation/TransmissionFootprintValidation.cpp
                 DX12Validation/TransmissionDepthPyramidValidation.cpp
                 DX12Validation/TransparentTemporalRasterValidation.cpp
                 DX12Validation/NativeDiagnosticsValidation.cpp
+                DX12Validation/QueuePlanFailure.cpp
         LIBS
             RVX::Core
             RVX::EngineDevelopmentComposition
@@ -133,6 +198,7 @@ if(RVX_ENABLE_VULKAN)
         NAME VulkanValidation
         LANE native
         SOURCES VulkanValidation/main.cpp
+                VulkanValidation/VirtualGeometryValidation.cpp
                 VulkanValidation/QueuePlanFailure.cpp
                 VulkanValidation/TransparentTemporalValidation.cpp
                 VulkanValidation/TransmissionDepthValidation.cpp
@@ -152,6 +218,7 @@ if(RVX_ENABLE_VULKAN)
         INCLUDES
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI_Vulkan/Private
+            ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
         TAGS backend.vulkan trait.gpu ${RVX_NATIVE_VULKAN_PRIMARY_TAGS}
         TIMEOUT 120
         RESOURCE_LOCK rvx_gpu
@@ -749,27 +816,9 @@ if(RVX_ENABLE_DX12 OR RVX_ENABLE_VULKAN)
         SUITE gfx16-particles
         TIMEOUT 180
         RESOURCE_LOCK rvx_gpu
-        FIXTURES_REQUIRED "${RVX_PARTICLE_NATIVE_FIXTURES}"
+        FIXTURES_REQUIRED ${RVX_PARTICLE_NATIVE_FIXTURES}
+        ENVIRONMENT ${RVX_PARTICLE_NATIVE_ENVIRONMENT}
     )
-
-    # `rvx_add_gtest()` serializes generic metadata list values for CMake
-    # includes. That escaping is correct for fixture lists, but CTest's
-    # ENVIRONMENT property needs one real semicolon-separated list of
-    # assignments. Attach this small, configuration-independent include after
-    # the generic metadata so each assignment remains an independent variable.
-    string(CONCAT RVX_PARTICLE_NATIVE_ENVIRONMENT_METADATA_CONTENT
-        "if(DEFINED ParticleNativeValidation_TESTS)\n"
-        "    set_tests_properties(\${ParticleNativeValidation_TESTS} PROPERTIES\n"
-        "        ENVIRONMENT \"${RVX_PARTICLE_NATIVE_ENVIRONMENT}\"\n"
-        "    )\n"
-        "endif()\n")
-    set(RVX_PARTICLE_NATIVE_ENVIRONMENT_METADATA_FILE
-        "${CMAKE_CURRENT_BINARY_DIR}/ParticleNativeValidation_gfx16_environment.cmake")
-    file(GENERATE
-        OUTPUT "${RVX_PARTICLE_NATIVE_ENVIRONMENT_METADATA_FILE}"
-        CONTENT "${RVX_PARTICLE_NATIVE_ENVIRONMENT_METADATA_CONTENT}")
-    set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
-        "${RVX_PARTICLE_NATIVE_ENVIRONMENT_METADATA_FILE}")
 endif()
 
 if(RVX_ENABLE_DX11)

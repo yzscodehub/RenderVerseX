@@ -14,6 +14,15 @@
 
 namespace RVX
 {
+    bool HasSamplePointLightGIEvidence(const SampleRenderDiagnostics& d, uint32 expectedLights) noexcept
+    {
+        if (!d.pointLightsEnabled || d.pointLightCount != expectedLights || expectedLights > 2 ||
+            d.pointLightTruncated != 0 || d.pointLightVisible > d.pointLightRays ||
+            d.pointLightRays > d.diffuseGIRays)
+            return false;
+        return expectedLights == 0 ? d.pointLightRays == 0 : d.pointLightVisible > 0;
+    }
+
     SampleDiffuseGIEvidence ProjectSampleDiffuseGIEvidence(const SampleRenderDiagnostics& diagnostics) noexcept
     {
         return {diagnostics.diffuseGIRequested,diagnostics.diffuseGICompleted,
@@ -103,10 +112,29 @@ namespace RVX
     bool HasSampleRoomGISsrCaptureEvidence(const SampleRenderDiagnostics& diagnostics, uint64 targetFrame) noexcept
     {
         return HasSampleRoomGISsrWarmupEvidence(diagnostics) &&
+               diagnostics.diffuseGIHits != 0 && diagnostics.diffuseGIHits <= diagnostics.diffuseGIRays &&
                diagnostics.diffuseGIFrameSequence == targetFrame &&
                diagnostics.presentedSSRTrace.frameSequence == targetFrame &&
                diagnostics.diffuseGIHistoryFrameSequence == targetFrame &&
                diagnostics.diffuseGIHistorySampled && diagnostics.diffuseGIHistoryCommitted;
+    }
+
+    bool HasSampleRoomLayeredSsrCaptureEvidence(
+        const SampleRenderDiagnostics& d, uint64 targetFrame,
+        uint32 expectedLights, bool pointHistoryReset) noexcept
+    {
+        // The jump fixture moves the blue light on the last tick. Only that
+        // layer may discard prior samples, and both histories must commit.
+        return HasSampleRoomGISsrWarmupEvidence(d) &&
+               d.presentedSSRTrace.ExecutedFor(targetFrame) &&
+               d.diffuseGIHits != 0 && d.diffuseGIHits <= d.diffuseGIRays &&
+               d.diffuseGIFrameSequence == targetFrame &&
+               d.diffuseGIHistoryFrameSequence == targetFrame && d.diffuseGIHistoryCommitted &&
+               d.diffuseGIHistorySampled != pointHistoryReset &&
+               d.diffuseGIEnvironmentHistoryFrameSequence == targetFrame &&
+               d.diffuseGIEnvironmentHistoryCommitted && d.diffuseGIEnvironmentHistorySampled &&
+               (!pointHistoryReset || expectedLights == 2) &&
+               HasSamplePointLightGIEvidence(d, expectedLights);
     }
 
     bool HasSamplePresentedRiver(const SampleRenderDiagnostics& diagnostics) noexcept

@@ -11,9 +11,35 @@ namespace RVX::UI
 
 uint64 Widget::s_nextId = 1;
 
+Widget::~Widget()
+{
+    // A child may outlive its parent. A Widget copy can also hold a
+    // reference to a child that still belongs to the original parent.
+    for (const auto& child : m_children)
+    {
+        if (child->m_parent == this)
+        {
+            child->m_parent = nullptr;
+        }
+    }
+}
+
 void Widget::AddChild(Ptr child)
 {
-    if (!child || child.get() == this) return;
+    if (!child)
+    {
+        return;
+    }
+
+    // Reject cycles before detaching anything. A parent under construction
+    // can already own children, so walking this chain uses no shared ownership.
+    for (const Widget* ancestor = this; ancestor; ancestor = ancestor->m_parent)
+    {
+        if (ancestor == child.get())
+        {
+            return;
+        }
+    }
 
     // Remove from previous parent
     if (child->m_parent)
@@ -21,9 +47,9 @@ void Widget::AddChild(Ptr child)
         child->RemoveFromParent();
     }
 
-    child->m_parent = this;
-    child->m_id = s_nextId++;
     m_children.push_back(std::move(child));
+    m_children.back()->m_parent = this;
+    m_children.back()->m_id = s_nextId++;
     MarkLayoutDirty();
 }
 
@@ -44,14 +70,9 @@ void Widget::RemoveFromParent()
 {
     if (m_parent)
     {
-        auto& siblings = m_parent->m_children;
-        siblings.erase(
-            std::remove_if(siblings.begin(), siblings.end(),
-                [this](const Ptr& p) { return p.get() == this; }),
-            siblings.end()
-        );
-        m_parent->MarkLayoutDirty();
-        m_parent = nullptr;
+        // RemoveChild takes a strong reference, including when the parent's
+        // child list was the last owner before this call.
+        m_parent->RemoveChild(weak_from_this().lock());
     }
 }
 
@@ -158,12 +179,17 @@ bool Widget::HandleEvent(const UIEvent& event)
         return false;
     }
 
-    // Check children first (reverse order for front-to-back)
-    for (auto it = m_children.rbegin(); it != m_children.rend(); ++it)
+    if (!event.targetOnly)
     {
-        if ((*it)->HandleEvent(event))
+        // A callback can remove or reorder siblings while handling this event.
+        // Keep the visit order, hold each candidate live, and skip detached ones.
+        const auto children = m_children;
+        for (auto it = children.rbegin(); it != children.rend(); ++it)
         {
-            return true;
+            if ((*it)->m_parent == this && (*it)->HandleEvent(event))
+            {
+                return true;
+            }
         }
     }
 

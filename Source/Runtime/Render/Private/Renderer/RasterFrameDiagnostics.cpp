@@ -186,6 +186,8 @@ RasterFrameProjection RasterFrameDiagnostics::Project(
     AccumulateCulling(stats, input.opaqueCulling);
 
     out.instancing.directOpaqueObjectSequenceHash = 0;
+    out.instancing.recordedOpaqueSourceOrderHash = 0;
+    out.instancing.recordedCookedOrderPackets = 0;
     auto& deferredWork = out.instancing.deferred;
     deferredWork = {};
     deferredWork.requested = input.deferredDirectInstancing;
@@ -230,6 +232,21 @@ RasterFrameProjection RasterFrameDiagnostics::Project(
         draws.executedPacketCount == draws.directDrawCount)
     {
         out.instancing.directOpaqueObjectSequenceHash = draws.directObjectSequenceHash;
+    }
+    const uint64 submittedSources =
+        static_cast<uint64>(draws.directDrawCount) + draws.virtualGeometryBatchCount;
+    const bool consistentPages = draws.virtualGeometryBatchCount == 0
+        ? draws.virtualGeometryCommandCount == 0 &&
+          draws.recordedOpaqueSourceOrderHash == draws.directObjectSequenceHash
+        : draws.virtualGeometryCommandCount >= draws.virtualGeometryBatchCount;
+    if (!draws.gpuDrivenSubmitted && draws.instancedBatchCount == 0 &&
+        draws.directPacketPathUsed && draws.failureReason == RenderPolicyReason::None &&
+        draws.skippedMaterialBindingCount == 0 && consistentPages && submittedSources != 0 &&
+        draws.recordedOpaqueSourceOrderHash != 0 && draws.recordedCookedOrderPackets <= submittedSources &&
+        submittedSources == draws.submittedDrawCount && submittedSources == draws.executedPacketCount)
+    {
+        out.instancing.recordedOpaqueSourceOrderHash = draws.recordedOpaqueSourceOrderHash;
+        out.instancing.recordedCookedOrderPackets = draws.recordedCookedOrderPackets;
     }
     return out;
 }

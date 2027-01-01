@@ -1,19 +1,83 @@
 #include "VulkanSwapChain.h"
+#include "RHI/RHICommandContext.h"
+#include "VulkanCommandContext.h"
 #include "VulkanDevice.h"
 #include "VulkanResources.h"
-#include "RHI/RHICommandContext.h"
 
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
 #include <mutex>
+#include <new>
+#include <utility>
 
 namespace RVX
 {
+    namespace
+    {
+        template<typename Value, typename Query>
+        VkResult EnumerateSwapchainValues(std::vector<Value>& values, Query query)
+        {
+            uint32 count = 0;
+            VkResult result = query(&count, nullptr);
+            if (result != VK_SUCCESS)
+            {
+                return result;
+            }
+            if (count == 0)
+            {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+
+            values.resize(count);
+            result = query(&count, values.data());
+            if (result == VK_SUCCESS)
+            {
+                values.resize(count);
+                if (count == 0)
+                {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            return result;
+        }
+
+        // Own native objects until a complete generation can be published.
+        // These images have never been acquired or used on a queue.
+        struct PendingSwapchain
+        {
+            explicit PendingSwapchain(VkDevice nativeDevice)
+                : device(nativeDevice)
+            {
+            }
+
+            ~PendingSwapchain()
+            {
+                views.clear();
+                buffers.clear();
+                for (VkSemaphore semaphore : renderFinished)
+                {
+                    if (semaphore != VK_NULL_HANDLE)
+                    {
+                        vkDestroySemaphore(device, semaphore, nullptr);
+                    }
+                }
+                if (handle != VK_NULL_HANDLE)
+                {
+                    vkDestroySwapchainKHR(device, handle, nullptr);
+                }
+            }
+
+            VkDevice device;
+            VkSwapchainKHR handle = VK_NULL_HANDLE;
+            std::vector<RHITextureRef> buffers;
+            std::vector<RHITextureViewRef> views;
+            std::vector<VkSemaphore> renderFinished;
+        };
+    }
+
     VulkanSwapChain::VulkanSwapChain(VulkanDevice* device, const RHISwapChainDesc& desc)
         : m_device(device)
-        , m_width(desc.surface.width)
-        , m_height(desc.surface.height)
         , m_format(desc.config.format)
         , m_presentMode(desc.config.presentMode)
         , m_vsync(desc.config.vsync)
@@ -55,13 +119,11 @@ namespace RVX
             return;
         }
 
-        m_device->SetPrimarySwapChain(this);
-        CreateSwapchain();
-        if (m_swapchain == VK_NULL_HANDLE)
+        if (Resize(desc.surface.width, desc.surface.height) != RHISwapChainResizeResult::Applied)
         {
             return;
         }
-        CreateImageViews();
+        m_device->SetPrimarySwapChain(this);
 
         RVX_RHI_INFO("Vulkan SwapChain created: {}x{}, {} buffers, format: {}", 
                      m_width, m_height, m_backBuffers.size(), static_cast<int>(m_format));
@@ -87,41 +149,70 @@ namespace RVX
         }
     }
 
-    void VulkanSwapChain::CreateSwapchain()
+    RHISwapChainResizeResult VulkanSwapChain::CreateSwapchain(uint32 width, uint32 height)
     {
         VkPhysicalDevice physicalDevice = m_device->GetPhysicalDevice();
-
-        // Query swapchain support
-        VkSurfaceCapabilitiesKHR capabilities{};
-        const VkResult capabilitiesResult = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-            physicalDevice, m_surface, &capabilities);
-        if (capabilitiesResult != VK_SUCCESS)
+        const VkDevice device = m_device->GetDevice();
+        const auto failure = [this](VkResult result, const char* message)
         {
+            if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_INCOMPLETE)
+            {
+                return RHISwapChainResizeResult::Retry;
+            }
             m_device->ReportRuntimeFailure(
-                capabilitiesResult,
-                RHIDeviceFaultOperation::SurfaceResize,
-                "Vulkan surface capabilities query failed");
-            return;
-        }
-        const VkExtent2D extent = ChooseExtent(capabilities);
-        if (extent.width == 0 || extent.height == 0)
+                result, RHIDeviceFaultOperation::SurfaceResize, message);
+            return RHISwapChainResizeResult::Failed;
+        };
+
+        VkSurfaceCapabilitiesKHR capabilities{};
+        VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+            physicalDevice, m_surface, &capabilities);
+        if (result != VK_SUCCESS)
         {
-            // A minimized surface can report zero even for a nonzero request.
-            return;
+            return failure(result, "Vulkan surface capabilities query failed");
         }
 
-        uint32 formatCount;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_surface, &formatCount, nullptr);
-        std::vector<VkSurfaceFormatKHR> formats(formatCount);
-        vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_surface, &formatCount, formats.data());
+        const auto extentResult = ClassifyExtent(capabilities, width, height);
+        if (extentResult == RHISwapChainResizeResult::Failed)
+        {
+            RVX_RHI_ERROR("Vulkan swap chain extent {}x{} outside supported range {}x{} to {}x{}",
+                          width, height, capabilities.minImageExtent.width,
+                          capabilities.minImageExtent.height, capabilities.maxImageExtent.width,
+                          capabilities.maxImageExtent.height);
+        }
+        if (extentResult != RHISwapChainResizeResult::Applied)
+        {
+            return extentResult;
+        }
+        const VkExtent2D extent{width, height};
 
-        uint32 presentModeCount;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, m_surface, &presentModeCount, nullptr);
-        std::vector<VkPresentModeKHR> presentModes(presentModeCount);
-        vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, m_surface, &presentModeCount, presentModes.data());
+        std::vector<VkSurfaceFormatKHR> formats;
+        result = EnumerateSwapchainValues(formats, [&](uint32* count, VkSurfaceFormatKHR* values)
+        {
+            return vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_surface, count, values);
+        });
+        if (result != VK_SUCCESS)
+        {
+            return failure(result, "Vulkan surface format query failed");
+        }
 
-        VkSurfaceFormatKHR surfaceFormat = ChooseSurfaceFormat(formats);
-        VkPresentModeKHR presentMode = ChoosePresentMode(presentModes);
+        std::vector<VkPresentModeKHR> presentModes;
+        result = EnumerateSwapchainValues(presentModes, [&](uint32* count, VkPresentModeKHR* values)
+        {
+            return vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, m_surface, count, values);
+        });
+        if (result != VK_SUCCESS)
+        {
+            return failure(result, "Vulkan surface present mode query failed");
+        }
+
+        const VkSurfaceFormatKHR surfaceFormat = ChooseSurfaceFormat(formats);
+        const RHIFormat format = FromVkFormat(surfaceFormat.format);
+        if (format == RHIFormat::Unknown)
+        {
+            return failure(VK_ERROR_FORMAT_NOT_SUPPORTED, "Vulkan surface format is unsupported");
+        }
+        const VkPresentModeKHR presentMode = ChoosePresentMode(presentModes);
 
         uint32 imageCount = capabilities.minImageCount + 1;
         if (capabilities.maxImageCount > 0 && imageCount > capabilities.maxImageCount)
@@ -142,79 +233,87 @@ namespace RVX
         createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         createInfo.presentMode = presentMode;
         createInfo.clipped = VK_TRUE;
-        createInfo.oldSwapchain = m_swapchain;
 
-        VkSwapchainKHR newSwapChain = VK_NULL_HANDLE;
-        const VkResult createResult = vkCreateSwapchainKHR(
-            m_device->GetDevice(), &createInfo, nullptr, &newSwapChain);
-        if (createResult == VK_ERROR_OUT_OF_DATE_KHR)
+        // RenderContext has retired its frame resources. Wait for the native
+        // present queue and acquire fences before destroying the old chain.
+        // Vulkan retires a supplied oldSwapchain even when replacement fails.
+        if (!CleanupSwapchain())
         {
-            // The surface changed again between the query and creation.
-            return;
+            return RHISwapChainResizeResult::Failed;
         }
-        if (createResult != VK_SUCCESS)
+
+        PendingSwapchain candidate(device);
+        result = vkCreateSwapchainKHR(device, &createInfo, nullptr, &candidate.handle);
+        if (result != VK_SUCCESS)
         {
-            m_device->ReportRuntimeFailure(
-                createResult,
-                RHIDeviceFaultOperation::SurfaceResize,
-                "Vulkan swap-chain creation failed");
-            return;
+            candidate.handle = VK_NULL_HANDLE;
+            return failure(result, "Vulkan swap-chain creation failed");
         }
-        m_swapchain = newSwapChain;
-        m_width = extent.width;
-        m_height = extent.height;
-        m_format = FromVkFormat(surfaceFormat.format);
 
-        // If we had an old swapchain, destroy it
-        if (createInfo.oldSwapchain != VK_NULL_HANDLE)
+        std::vector<VkImage> images;
+        result = EnumerateSwapchainValues(images, [&](uint32* count, VkImage* values)
         {
-            vkDestroySwapchainKHR(m_device->GetDevice(), createInfo.oldSwapchain, nullptr);
+            return vkGetSwapchainImagesKHR(device, candidate.handle, count, values);
+        });
+        if (result != VK_SUCCESS)
+        {
+            return failure(result, "Vulkan swap-chain image query failed");
         }
-    }
 
-    void VulkanSwapChain::CreateImageViews()
-    {
-        m_backBuffers.clear();
-        m_backBufferViews.clear();
-        m_renderFinishedSemaphores.clear();
-        m_imagesInFlight.clear();
-
-        // Get swapchain images
-        uint32 imageCount;
-        vkGetSwapchainImagesKHR(m_device->GetDevice(), m_swapchain, &imageCount, nullptr);
-        std::vector<VkImage> images(imageCount);
-        vkGetSwapchainImagesKHR(m_device->GetDevice(), m_swapchain, &imageCount, images.data());
-
-        // Create texture wrappers and views
-        m_renderFinishedSemaphores.resize(imageCount, VK_NULL_HANDLE);
-        m_imagesInFlight.resize(imageCount, VK_NULL_HANDLE);
-
-        VkSemaphoreCreateInfo semaphoreInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-
-        for (uint32 i = 0; i < imageCount; ++i)
+        candidate.buffers.reserve(images.size());
+        candidate.views.reserve(images.size());
+        candidate.renderFinished.resize(images.size(), VK_NULL_HANDLE);
+        std::vector<VkFence> imagesInFlight(images.size(), VK_NULL_HANDLE);
+        const VkSemaphoreCreateInfo semaphoreInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (size_t i = 0; i < images.size(); ++i)
         {
-            RHITextureDesc texDesc;
-            texDesc.width = m_width;
-            texDesc.height = m_height;
-            texDesc.depth = 1;
-            texDesc.mipLevels = 1;
-            texDesc.arraySize = 1;
-            texDesc.format = m_format;
-            texDesc.dimension = RHITextureDimension::Texture2D;
-            texDesc.usage = RHITextureUsage::RenderTarget;
-            texDesc.debugName = "SwapChain BackBuffer";
-
-            VulkanTexture* rawTex = new VulkanTexture(m_device, images[i], texDesc);
-            m_backBuffers.push_back(RHITextureRef(rawTex));
+            RHITextureDesc textureDesc;
+            textureDesc.width = extent.width;
+            textureDesc.height = extent.height;
+            textureDesc.depth = 1;
+            textureDesc.mipLevels = 1;
+            textureDesc.arraySize = 1;
+            textureDesc.format = format;
+            textureDesc.dimension = RHITextureDimension::Texture2D;
+            textureDesc.usage = RHITextureUsage::RenderTarget;
+            textureDesc.debugName = "SwapChain BackBuffer";
+            auto texture = MakeRef<VulkanTexture>(m_device, images[i], textureDesc);
 
             RHITextureViewDesc viewDesc;
-            viewDesc.format = m_format;
+            viewDesc.format = format;
             viewDesc.type = RHITextureViewType::RenderTarget;
-            VulkanTextureView* rawView = new VulkanTextureView(m_device, rawTex, viewDesc);
-            m_backBufferViews.push_back(RHITextureViewRef(rawView));
+            auto view = MakeRef<VulkanTextureView>(m_device, texture.Get(), viewDesc, &result);
+            if (result != VK_SUCCESS)
+            {
+                return failure(result, "Vulkan swap-chain image view creation failed");
+            }
 
-            VK_CHECK(vkCreateSemaphore(m_device->GetDevice(), &semaphoreInfo, nullptr, &m_renderFinishedSemaphores[i]));
+            VkSemaphore ready = VK_NULL_HANDLE;
+            result = vkCreateSemaphore(device, &semaphoreInfo, nullptr, &ready);
+            if (result != VK_SUCCESS)
+            {
+                return failure(result, "Vulkan swap-chain render semaphore creation failed");
+            }
+            candidate.renderFinished[i] = ready;
+            candidate.buffers.push_back(std::move(texture));
+            candidate.views.push_back(std::move(view));
         }
+
+        if (m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+        m_swapchain = std::exchange(candidate.handle, VK_NULL_HANDLE);
+        m_backBuffers.swap(candidate.buffers);
+        m_backBufferViews.swap(candidate.views);
+        m_renderFinishedSemaphores.swap(candidate.renderFinished);
+        m_imagesInFlight.swap(imagesInFlight);
+        m_width = extent.width;
+        m_height = extent.height;
+        m_format = format;
+        m_needsSurfaceRebuild = false;
+
+        return RHISwapChainResizeResult::Applied;
     }
 
     bool VulkanSwapChain::CleanupSwapchain()
@@ -266,6 +365,7 @@ namespace RVX
         }
         m_hasAcquiredImage = false;
         m_abortAcquireRetirementPending = false;
+        m_currentImageIndex = 0;
 
         return canRecreate;
     }
@@ -273,7 +373,11 @@ namespace RVX
     VkSurfaceFormatKHR VulkanSwapChain::ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& formats)
     {
         // Convert requested format to Vulkan format
-        VkFormat requestedVkFormat = ToVkFormat(m_format);
+        const VkFormat requestedVkFormat = ToVkFormat(m_format);
+        if (formats.size() == 1u && formats.front().format == VK_FORMAT_UNDEFINED)
+        {
+            return {requestedVkFormat, formats.front().colorSpace};
+        }
         
         // First, try to find exact match for the requested format
         for (const auto& format : formats)
@@ -342,19 +446,34 @@ namespace RVX
         return VK_PRESENT_MODE_FIFO_KHR;
     }
 
-    VkExtent2D VulkanSwapChain::ChooseExtent(const VkSurfaceCapabilitiesKHR& capabilities)
+    RHISwapChainResizeResult VulkanSwapChain::ClassifyExtent(
+        const VkSurfaceCapabilitiesKHR& capabilities, uint32 width, uint32 height) noexcept
     {
-        if (capabilities.currentExtent.width != UINT32_MAX)
+        if (width == 0 || height == 0)
         {
-            return capabilities.currentExtent;
+            return RHISwapChainResizeResult::Retry;
+        }
+        const auto actual = capabilities.currentExtent;
+        if (actual.width != UINT32_MAX)
+        {
+            return actual.width == width && actual.height == height
+                ? RHISwapChainResizeResult::Applied : RHISwapChainResizeResult::Retry;
         }
 
-        VkExtent2D actualExtent = {m_width, m_height};
-        actualExtent.width = std::clamp(actualExtent.width, 
-            capabilities.minImageExtent.width, capabilities.maxImageExtent.width);
-        actualExtent.height = std::clamp(actualExtent.height,
-            capabilities.minImageExtent.height, capabilities.maxImageExtent.height);
-        return actualExtent;
+        const auto minimum = capabilities.minImageExtent;
+        const auto maximum = capabilities.maxImageExtent;
+        if (maximum.width == 0 || maximum.height == 0)
+        {
+            return RHISwapChainResizeResult::Retry;
+        }
+        // A clamped request is permanently outside the range for these
+        // capabilities. Do not stall this generation by retrying forever.
+        if (width < minimum.width || height < minimum.height ||
+            width > maximum.width || height > maximum.height)
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+        return RHISwapChainResizeResult::Applied;
     }
 
     bool VulkanSwapChain::AcquireNextImage()
@@ -483,6 +602,11 @@ namespace RVX
         // still waits for image acquisition before executing this barrier.
         try
         {
+            // A graph may fail even before reaching its first segment cut.
+            // Start a discard-only recording before touching the acquired image.
+            auto* graphics = dynamic_cast<VulkanCommandContext*>(&context);
+            if (!graphics || !graphics->TryBeginAcquireRetirement())
+                return false;
             context.TextureBarrier(m_backBuffers[m_currentImageIndex].Get(),
                                    RHIResourceState::Undefined,
                                    RHIResourceState::Present);
@@ -509,35 +633,32 @@ namespace RVX
         return m_renderFinishedSemaphores[m_currentImageIndex];
     }
 
-    void VulkanSwapChain::Resize(uint32 width, uint32 height)
+    RHISwapChainResizeResult VulkanSwapChain::Resize(uint32 width, uint32 height)
     {
-        // Skip resize when window is minimized (zero size)
-        // This prevents creating invalid swapchains
-        if (width == 0 || height == 0)
+        if (!m_device || m_surface == VK_NULL_HANDLE ||
+            m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
         {
-            RVX_RHI_DEBUG("Vulkan SwapChain resize skipped (window minimized): {}x{}", width, height);
-            return;
+            return RHISwapChainResizeResult::Failed;
         }
 
-        m_width = width;
-        m_height = height;
         m_needsSurfaceRebuild = true;
-
-        // RenderContext has already resolved the old surface-generation token.
-        if (!CleanupSwapchain())
+        if (width == 0 || height == 0 || m_hasAcquiredImage)
         {
-            RVX_RHI_ERROR("Vulkan SwapChain resize aborted because the previous generation could not retire");
-            return;
+            // Keep ownership of any acquired image until its frame retires.
+            return RHISwapChainResizeResult::Retry;
         }
-        CreateSwapchain();
-        if (m_swapchain == VK_NULL_HANDLE)
-        {
-            return;
-        }
-        CreateImageViews();
 
-        RVX_RHI_INFO("Vulkan SwapChain resized: {}x{}", m_width, m_height);
-        m_needsSurfaceRebuild = !IsValid();
+        try
+        {
+            return CreateSwapchain(width, height);
+        }
+        catch (const std::bad_alloc&)
+        {
+            m_device->ReportRuntimeFailure(
+                VK_ERROR_OUT_OF_HOST_MEMORY, RHIDeviceFaultOperation::SurfaceResize,
+                "Vulkan swap-chain rebuild allocation failed");
+            return RHISwapChainResizeResult::Failed;
+        }
     }
 
     RHITexture* VulkanSwapChain::GetCurrentBackBuffer()

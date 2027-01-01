@@ -24,17 +24,32 @@ bool RVXTransmissionRay(float3 incident, float3 normal, float ior,
     return all(isfinite(displacement)) && isfinite(pathLength);
 }
 
+// This input may already have the backend-specific raster Y convention.
+// Restore semantic Y exactly once, for the first exit AND every continuation.
+float2 RVXTransmissionClipUV(float4 clip, float clipYSign)
+{
+    return clip.xy / clip.w * float2(0.5f, clipYSign < 0.0f ? 0.5f : -0.5f) + 0.5f;
+}
+
 bool RVXProjectTransmissionCandidate(float4x4 viewProjection,
                                      float3 exitPosition, float2 pyramidExtent,
-                                     out float2 uv)
+                                     float clipYSign, out float2 uv)
 {
     uv = 0.0f;
     if (!all(isfinite(pyramidExtent)) || any(pyramidExtent < 1.0f)) return false;
     const float4 clip = mul(viewProjection, float4(exitPosition, 1.0f));
     if (!all(isfinite(clip)) || clip.w <= 1.0e-4f) return false;
-    uv = clip.xy / clip.w * float2(0.5f, -0.5f) + 0.5f;
+    uv = RVXTransmissionClipUV(clip, clipYSign);
     const float2 margin = 0.5f / pyramidExtent;
     return all(uv >= margin) && all(uv <= 1.0f - margin);
+}
+
+// Existing callers supply engine-semantic matrices.
+bool RVXProjectTransmissionCandidate(float4x4 viewProjection,
+                                     float3 exitPosition, float2 pyramidExtent,
+                                     out float2 uv)
+{
+    return RVXProjectTransmissionCandidate(viewProjection, exitPosition, pyramidExtent, 1.0f, uv);
 }
 
 bool RVXTransmissionDepthBehindExit(float sampledDepth, float exitDepth, bool reverseZ)

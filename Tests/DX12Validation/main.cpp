@@ -1,3 +1,5 @@
+#include "Common/AmbientProjectionNative.h"
+#include "Common/CameraVelocityNative.h"
 #include "Common/DiffuseIrradianceNative.h"
 #include "Common/GpuTestUtils.h"
 #include "Common/IndirectRadianceFilterNative.h"
@@ -6,6 +8,17 @@
 #include "Common/RenderGraphConstantRangeNative.h"
 #include "Common/RenderGraphValidationAccess.h"
 #include "Common/SSRSpatialResolveNative.h"
+#include "Common/SceneGIAdaptiveNative.h"
+#include "Common/SceneGIGatherNative.h"
+#include "Common/SceneGIProbeNative.h"
+#include "Common/SceneGIRadianceCacheNative.h"
+#include "Common/SceneGIScreenRayNative.h"
+#include "Common/SceneGIStorageNative.h"
+#include "Common/SceneGISurfaceCacheNative.h"
+#include "Common/SceneGITransportNative.h"
+#include "Common/SceneMaterialTablesNative.h"
+#include "Common/SolidVolumeNative.h"
+#include "Common/SurfaceTransportNative.h"
 #include "Core/Core.h"
 #include "DX12CommandContext.h"
 #include "DX12DescriptorHeap.h"
@@ -2193,6 +2206,48 @@ TEST(DX12Validation, PresentIssueCorrelatesNativeStatusWithSubmittedFrame)
               std::string::npos);
 }
 
+TEST(DX12Validation, RepairSurfaceRetainedBackBufferLeavesResizeRetryable)
+{
+    RHIDeviceDesc deviceDesc;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, deviceDesc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::DX12);
+
+    struct Window
+    {
+        HWND handle = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
+                                      0, 0, 96, 64, nullptr, nullptr,
+                                      GetModuleHandleW(nullptr), nullptr);
+        ~Window() { if (handle) DestroyWindow(handle); }
+    } window;
+    ASSERT_NE(window.handle, nullptr);
+
+    RHISwapChainDesc desc;
+    desc.surface.platform = HAL::NativeSurfacePlatform::Win32;
+    desc.surface.nativeWindow = reinterpret_cast<uintptr_t>(window.handle);
+    desc.surface.width = 96;
+    desc.surface.height = 64;
+    desc.surface.generation = 1;
+    auto swapChain = device->CreateSwapChain(desc);
+    ASSERT_NE(swapChain.Get(), nullptr);
+    RHITextureRef heldBuffer(swapChain->GetCurrentBackBuffer());
+    ASSERT_NE(heldBuffer.Get(), nullptr);
+    ASSERT_NE(swapChain->GetCurrentBackBufferView(), nullptr);
+
+    EXPECT_EQ(swapChain->Resize(128, 80), RHISwapChainResizeResult::Retry);
+    EXPECT_EQ(device->QueryRuntimeStatus(), RHIDeviceRuntimeStatus::Ready);
+    EXPECT_EQ(swapChain->GetWidth(), 96u);
+    EXPECT_EQ(swapChain->GetHeight(), 64u);
+    EXPECT_NE(swapChain->GetCurrentBackBuffer(), nullptr);
+    EXPECT_NE(swapChain->GetCurrentBackBufferView(), nullptr);
+
+    heldBuffer.Reset();
+    EXPECT_EQ(swapChain->Resize(128, 80), RHISwapChainResizeResult::Applied);
+    EXPECT_EQ(swapChain->GetWidth(), 128u);
+    EXPECT_EQ(swapChain->GetHeight(), 80u);
+    ASSERT_NE(swapChain->GetCurrentBackBuffer(), nullptr);
+    EXPECT_NE(swapChain->GetCurrentBackBufferView(), nullptr);
+}
+
 TEST(DX12Validation, PresentTagPreservesLegacyBackendDisposition)
 {
     class LegacyChain final : public RHISwapChain
@@ -2206,7 +2261,7 @@ TEST(DX12Validation, PresentTagPreservesLegacyBackendDisposition)
             ++calls;
             return RHIPresentResult::OutOfDate;
         }
-        void Resize(uint32, uint32) override {}
+        RHISwapChainResizeResult Resize(uint32, uint32) override { return RHISwapChainResizeResult::Failed; }
         uint32 GetWidth() const override { return 1; }
         uint32 GetHeight() const override { return 1; }
         RHIFormat GetFormat() const override { return RHIFormat::Unknown; }
@@ -4451,6 +4506,262 @@ TEST(DX12Validation, NativeRoughSSRSpatialResolvePreservesEdgesAndMisses)
     EXPECT_TRUE(VerifyDX12InfoQueueClean(*dx12, gateName));
 }
 
+TEST(DX12Validation, NativeSceneMaterialTablesPreserveHighIndicesAndGenerations)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+                RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    constexpr const char* gate = "NativeSceneMaterialTablesPreserveHighIndicesAndGenerations";
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gate));
+    if (!SupportsSceneGI(device->GetCapabilities()))
+        GTEST_SKIP() << "Device cannot admit the full scene transport layout";
+    RVX::Test::ValidateSceneMaterialTablesNative(*device);
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gate));
+}
+
+TEST(DX12Validation, NativeSceneGIHalfStoragePreservesLinearTransport)
+{
+    constexpr const char* gateName = "NativeSceneGIHalfStoragePreservesLinearTransport";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+                RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gateName));
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSceneGIStorageNative(*device, directory);
+    device->WaitIdle();
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gateName));
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(DX12Validation, NativeSceneGIAdaptivePlanAndDecisions)
+{
+    constexpr const char* gate = "NativeSceneGIAdaptivePlanAndDecisions";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gate));
+    RVX::Test::ValidateSceneGIAdaptiveNative(*device, FindRenderShaderDirectory());
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gate));
+}
+
+TEST(DX12Validation, NativeSceneGIGatherPlanAndResolve)
+{
+    constexpr const char* gate = "NativeSceneGIGatherPlanAndResolve";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gate));
+    RVX::Test::ValidateSceneGIGatherNative(*device, FindRenderShaderDirectory());
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gate));
+}
+
+TEST(DX12Validation, NativeSceneGIProbePlanAndRecovery)
+{
+    constexpr const char* gate = "NativeSceneGIProbePlanAndRecovery";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+                RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gate));
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSceneGIProbeNative(*device, directory);
+    device->WaitIdle();
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gate));
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(DX12Validation, NativeSceneGIScreenFirstHitAndFallback)
+{
+    constexpr const char* gate = "NativeSceneGIScreenFirstHitAndFallback";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gate));
+    RVX::Test::ValidateSceneGIScreenRayNative(*device, FindRenderShaderDirectory());
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gate));
+}
+
+TEST(DX12Validation, NativeSceneGIRadianceCacheDiffuseTails)
+{
+    constexpr const char* gate = "NativeSceneGIRadianceCacheDiffuseTails";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gate));
+    RVX::Test::ValidateSceneGIRadianceCacheNative(*device, FindRenderShaderDirectory());
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gate));
+}
+
+TEST(DX12Validation, NativeSceneGISurfaceCacheTriangleHistory)
+{
+    constexpr const char* gate = "NativeSceneGISurfaceCacheTriangleHistory";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gate));
+    RVX::Test::ValidateSceneGISurfaceCacheNative(*device, FindRenderShaderDirectory());
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gate));
+}
+
+TEST(DX12Validation, NativeAmbientProjection)
+{
+    constexpr const char* gateName = "NativeAmbientProjection";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+                RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gateName));
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateAmbientProjectionNative(*device, directory);
+    device->WaitIdle();
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gateName));
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(DX12Validation, NativeCameraVelocityProjection)
+{
+    constexpr const char* gateName = "NativeCameraVelocityProjection";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+                RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gateName));
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateCameraVelocityNative(*device, directory);
+    device->WaitIdle();
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gateName));
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(DX12Validation, NativeSceneGITransportSelectionAndShadows)
+{
+    constexpr const char* gateName = "NativeSceneGITransportSelectionAndShadows";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+                RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gateName));
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSceneGITransportNative(*device, directory);
+    device->WaitIdle();
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gateName));
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(DX12Validation, NativeSolidVolumeUsesMeasuredExits)
+{
+    constexpr const char* gateName = "NativeSolidVolumeUsesMeasuredExits";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+                RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gateName));
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSolidVolumeNative(*device, directory);
+    device->WaitIdle();
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gateName));
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(DX12Validation, NativeSurfaceTransportPreservesEnergyAndAttenuation)
+{
+    constexpr const char* gateName = "NativeSurfaceTransportPreservesEnergyAndAttenuation";
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::DX12, desc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(RVX::Test::NativeAllowsSoftwareAdapter() ||
+                RVX::Test::IsHardwareGpuDevice(device));
+    auto* native = dynamic_cast<DX12Device*>(device.get());
+    ASSERT_NE(native, nullptr);
+    ASSERT_TRUE(ClearDX12InfoQueue(*native, gateName));
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSurfaceTransportNative(*device, directory);
+    device->WaitIdle();
+    EXPECT_TRUE(VerifyDX12InfoQueueClean(*native, gateName));
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
 TEST(DX12Validation, NativeLayeredIndirectSpecularPreservesIndependentLobes)
 {
     constexpr const char* gateName = "NativeLayeredIndirectSpecularPreservesIndependentLobes";
@@ -4469,6 +4780,11 @@ TEST(DX12Validation, NativeLayeredIndirectSpecularPreservesIndependentLobes)
     RVX::Test::ValidateLayeredSpecularNative(*device, shaderDirectory);
 
     EXPECT_TRUE(VerifyDX12InfoQueueClean(*dx12Device, gateName));
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
 }
 
 TEST(DX12Validation,

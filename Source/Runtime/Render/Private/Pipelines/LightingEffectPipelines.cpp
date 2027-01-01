@@ -434,6 +434,8 @@ namespace
                                      RHIShaderStage::Compute); // HDR input
             setLayoutDesc.AddBinding(15, RHIBindingType::Sampler,
                                      RHIShaderStage::Compute);
+            setLayoutDesc.AddBinding(16, RHIBindingType::ShaderResourceBuffer,
+                                     RHIShaderStage::Compute); // committed HDR producer exposure
 
             RHIDescriptorSetLayoutRef setLayout =
                 m_device->CreateDescriptorSetLayout(setLayoutDesc);

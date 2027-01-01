@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <utility>
 
 namespace RVX
@@ -10,6 +11,7 @@ namespace RVX
 namespace
 {
     constexpr std::chrono::milliseconds RVX_RENDER_COMPLETION_WAIT_INTERVAL{2};
+    constexpr std::chrono::milliseconds RVX_RENDER_SURFACE_RETRY_INTERVAL{16};
 
     [[nodiscard]] bool IsDeclaredExecutorKind(
         RenderExecutorKind kind) noexcept
@@ -817,31 +819,43 @@ namespace
                         m_sceneHistoryGapRevision.load(std::memory_order_acquire);
                     result.sceneCheckpointRequested =
                         gap != 0 && m_lastPublishedFullResetRevision <= gap;
-                    const RenderFrameMailboxPublishResult v5Result =
-                        m_frameMailboxV5->TryPublish(std::move(frameV5));
-                    const bool v5Accepted =
-                        v5Result.code == RenderFrameMailboxPublishCode::Accepted ||
-                        v5Result.code ==
-                            RenderFrameMailboxPublishCode::ReplacedOldest;
-                    if (!v5Accepted)
+                    const auto& header = frameV5->GetHeader();
+                    const auto& target = m_pendingResizeSurface ? *m_pendingResizeSurface : m_currentSurface;
+                    if (header.surfaceGeneration != target.generation ||
+                        header.outputWidth != target.width || header.outputHeight != target.height)
                     {
-                        result.code = RenderFramePublishCode::InvalidPacket;
+                        // The sequence is now terminal. Do not evict a compatible
+                        // view, even between applying a resize and acquiring it.
+                        result.code = RenderFramePublishCode::Accepted;
+                        result.viewDiscardedForSurface = true;
+                        RecordIncompatibleSurfaceDrop(result.sequence);
                     }
                     else
                     {
-                        result.code =
-                            v5Result.code ==
-                                    RenderFrameMailboxPublishCode::ReplacedOldest
-                                ? RenderFramePublishCode::ReplacedOlder
-                                : RenderFramePublishCode::Accepted;
-                        result.replacedSequence = v5Result.replacedSequence;
-                        if (result.code == RenderFramePublishCode::ReplacedOlder)
+                        const RenderFrameMailboxPublishResult v5Result =
+                            m_frameMailboxV5->TryPublish(std::move(frameV5));
+                        if (v5Result.code == RenderFrameMailboxPublishCode::Accepted)
                         {
-                            m_frameReplacementCount.fetch_add(
-                                1, std::memory_order_relaxed);
+                            result.code = RenderFramePublishCode::Accepted;
                         }
-                        if (m_config.captureGraphSetupTiming)
+                        else if (v5Result.code == RenderFrameMailboxPublishCode::ReplacedOldest)
+                        {
+                            result.code = RenderFramePublishCode::ReplacedOlder;
+                            result.replacedSequence = v5Result.replacedSequence;
+                            m_frameReplacementCount.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        else
+                        {
+                            result.code = RenderFramePublishCode::InvalidPacket;
+                        }
+                        if (result.code != RenderFramePublishCode::InvalidPacket &&
+                            m_config.captureGraphSetupTiming)
+                        {
                             m_latestPublishedAt = std::chrono::steady_clock::now();
+                        }
+                    }
+                    if (result.code != RenderFramePublishCode::InvalidPacket)
+                    {
                         m_lastPublishedFrameSequence.store(
                             result.sequence, std::memory_order_release);
                     }
@@ -911,7 +925,8 @@ namespace
                 }
                 else
                 {
-                    result.replacedGeneration = m_pendingResizeGeneration;
+                    result.replacedGeneration = m_pendingResizeSurface
+                        ? m_pendingResizeSurface->generation : 0;
                     const bool published = m_controlMailbox->TryPublishResize(
                         surface.generation, surface);
                     if (!published)
@@ -923,7 +938,7 @@ namespace
                     else
                     {
                         m_latestResizeGeneration = surface.generation;
-                        m_pendingResizeGeneration = surface.generation;
+                        m_pendingResizeSurface = surface;
                         m_pendingResizeFrameSequenceCutoff =
                             m_lastPublishedFrameSequence.load(
                                 std::memory_order_acquire);
@@ -1507,6 +1522,70 @@ namespace
                m_resourceGateway->IsAvailableForRendering(handle);
     }
 
+    bool RenderThreadRuntime::ProcessUploadsOnRenderThread()
+    {
+        const auto& limits = m_config.iterationBudgets;
+        const auto deadline = m_clock->Now() + limits.uploadTime;
+        uint64 remaining = limits.uploadBytes;
+        uint32 count = 0;
+        while (count < limits.uploadRequestCount && remaining != 0U &&
+               m_clock->Now() < deadline && !m_consumer->HasRetirementFailure())
+        {
+            if (m_controlMailbox->IsStopRequested() ||
+                m_completionOnlyDrainActive.load(std::memory_order_acquire))
+            {
+                break;
+            }
+            std::optional<RenderUploadAdmission> admission;
+            {
+                // Only this owner removes uploads. Producers can append while
+                // preparation runs, but cannot move or replace the head.
+                const auto head = m_resourceGateway->PeekUpload();
+                if (!head)
+                    break;
+                const uint64 bytes = head->GetDerivedPayloadBytes();
+                if (count != 0U && bytes > remaining)
+                    break;
+                // A large first request owns this iteration to avoid starvation.
+                remaining = bytes >= remaining ? 0U : remaining - bytes;
+                if (m_config.workBudget.has_value())
+                {
+                    const auto status = m_resourceGateway->GetStatusTable().Query(
+                        head->GetHandle());
+                    const auto expected = head->GetOperation() ==
+                            RenderResourceContentOperation::Replace
+                        ? RenderResourcePublicState::ReplacementQueued
+                        : RenderResourcePublicState::UploadQueued;
+                    if (status.code == RenderResourceStatusCode::Current &&
+                        status.state == expected)
+                    {
+                        admission.emplace(m_consumer->PrepareUpload(*head));
+                        if (admission->result == RenderBudgetResult::Busy)
+                            break;
+                    }
+                    else
+                    {
+                        // A released generation must not wait for a budget.
+                        admission.emplace().result = RenderBudgetResult::Stale;
+                    }
+                    if (m_controlMailbox->IsStopRequested() ||
+                        m_completionOnlyDrainActive.load(std::memory_order_acquire))
+                    {
+                        break;
+                    }
+                }
+            }
+            // Drop the peek reference before terminal status publication.
+            auto request = m_resourceGateway->TryDequeueUpload();
+            if (admission)
+                m_consumer->ProcessBudgetedUpload(std::move(request), std::move(*admission));
+            else
+                m_consumer->ProcessUpload(std::move(request));
+            ++count;
+        }
+        return count != 0U;
+    }
+
     RenderPumpDecision RenderThreadRuntime::PumpOnce() noexcept
     {
         try
@@ -1624,7 +1703,6 @@ namespace
                     m_consumer->RequestAmbientOcclusionQualificationProbe());
                 progressed = true;
             }
-            uint64 resizeFrameSequenceCutoff = 0;
             BasicRenderControlBatch<HAL::NativeSurfaceDesc,
                                     HAL::NativeSurfaceDesc>
                 controls;
@@ -1633,55 +1711,79 @@ namespace
                 controls = m_controlMailbox->AcquireLatest();
                 if (controls.resize.has_value())
                 {
-                    m_pendingResizeGeneration = 0;
-                    resizeFrameSequenceCutoff =
-                        m_pendingResizeFrameSequenceCutoff;
-                    m_pendingResizeFrameSequenceCutoff = 0;
+                    m_pendingSurfaceApplication = PendingSurfaceApplication{
+                        .surface = controls.resize->value,
+                        .frameSequenceCutoff = m_pendingResizeFrameSequenceCutoff};
                 }
             }
             if (controls.stopRequested)
             {
                 return StopOnRenderThread();
             }
-            if (controls.resize.has_value())
+            if (m_pendingSurfaceApplication &&
+                std::chrono::steady_clock::now() >= m_pendingSurfaceApplication->retryAt)
             {
-                const HAL::NativeSurfaceDesc& surface = controls.resize->value;
+                auto& pending = *m_pendingSurfaceApplication;
+                const auto& surface = pending.surface;
                 RenderRuntimeResult surfaceResult = NormalizeRuntimeResult(
                     m_consumer->ApplySurface(surface),
                     m_executorKind,
                     GetLastRuntimeResult().backend,
                     surface.generation);
-                if (surfaceResult.code != RenderRuntimeCode::Running)
+                if (surfaceResult.code == RenderRuntimeCode::SurfaceNotReady)
                 {
-                    return FailOnRenderThread(std::move(surfaceResult));
+                    pending.retryAt = std::chrono::steady_clock::now() +
+                        RVX_RENDER_SURFACE_RETRY_INTERVAL;
                 }
-                health = QueryConsumerRuntimeStatusOnRenderThread();
-                if (health.code != RenderRuntimeCode::Running)
+                else
                 {
-                    return FailOnRenderThread(std::move(health));
+                    if (surfaceResult.code != RenderRuntimeCode::Running)
+                    {
+                        return FailOnRenderThread(std::move(surfaceResult));
+                    }
+                    health = QueryConsumerRuntimeStatusOnRenderThread();
+                    if (health.code != RenderRuntimeCode::Running)
+                    {
+                        return FailOnRenderThread(std::move(health));
+                    }
+                    {
+                        std::lock_guard lock(m_publicationMutex);
+                        m_currentSurface = surface;
+                        // A newer request may have arrived during the native
+                        // call. Its pending marker and cutoff still gate frames.
+                        if (m_pendingResizeSurface &&
+                            m_pendingResizeSurface->generation == surface.generation)
+                        {
+                            m_pendingResizeSurface.reset();
+                            m_pendingResizeFrameSequenceCutoff = 0;
+                        }
+                    }
+                    m_surfaceFrameSequenceCutoff = std::max(
+                        m_surfaceFrameSequenceCutoff, pending.frameSequenceCutoff);
+                    m_pendingSurfaceApplication.reset();
+                    if (m_pendingFrameV5 != nullptr &&
+                        m_pendingFrameV5->GetHeader().sequence <=
+                            m_surfaceFrameSequenceCutoff)
+                    {
+                        RecordIncompatibleSurfaceDrop(
+                            m_pendingFrameV5->GetHeader().sequence);
+                        m_pendingFrameV5.reset();
+                    }
+                    progressed = true;
                 }
-                {
-                    std::lock_guard lock(m_publicationMutex);
-                    m_currentSurface = surface;
-                }
-                m_surfaceFrameSequenceCutoff = std::max(
-                    m_surfaceFrameSequenceCutoff,
-                    resizeFrameSequenceCutoff);
-                if (m_pendingFrameV5 != nullptr &&
-                    m_pendingFrameV5->GetHeader().sequence <=
-                        m_surfaceFrameSequenceCutoff)
-                {
-                    RecordIncompatibleSurfaceDrop(
-                        m_pendingFrameV5->GetHeader().sequence);
-                    m_pendingFrameV5.reset();
-                }
-                progressed = true;
             }
 
             bool sceneUpdatesValid = !m_sceneCheckpointRequired;
-            while (std::unique_ptr<const RenderSceneUpdateBatch> update =
-                       m_sceneUpdateQueue->AcquireNext())
+            // The reliable FIFO can refill while the render thread is applying
+            // updates. Yield to frames, uploads and completion polling after
+            // at most one queue capacity, even under continuous publication.
+            for (uint32 count = 0; count < m_config.transports.sceneUpdateCapacity; ++count)
             {
+                auto update = m_sceneUpdateQueue->AcquireNext();
+                if (!update)
+                    break;
+                if (m_frameAcquireHook != nullptr)
+                    m_frameAcquireHook->AfterSceneUpdateAcquired(update->targetSceneRevision);
                 progressed = true;
                 if (m_sceneCheckpointRequired && !update->fullReset)
                 {
@@ -1709,6 +1811,8 @@ namespace
                     RecordFailure(updateFailure);
                     continue;
                 }
+                if (m_frameAcquireHook != nullptr)
+                    m_frameAcquireHook->AfterSceneUpdateApplied(apply.acceptedRevision);
                 // A missing journal prefix only invalidates presentation
                 // evidence. Continue to apply and display reliable deltas.
                 m_sceneHistoryGapRevision.store(
@@ -1731,7 +1835,6 @@ namespace
                 m_frameAcquireHook->BeforeFrameAcquire();
             }
             bool qualificationRequestBeforeFrameAcquire = false;
-            bool resizeBeforeAcquire = false;
             RenderFrameAcquireResultV5 acquiredFrameV5;
             FrameHandoff acquiredHandoff{};
             {
@@ -1739,11 +1842,8 @@ namespace
                 qualificationRequestBeforeFrameAcquire =
                     m_gpuSceneCullingQualificationRequestPending.exchange(
                         false, std::memory_order_acq_rel);
-                // Publication and Resize share this lock. If a new surface
-                // arrived after the control drain, leave the latest view in
-                // the mailbox until its resize (or a successor) is applied.
-                resizeBeforeAcquire = m_pendingResizeGeneration != 0;
-                if (!resizeBeforeAcquire)
+                // A pending surface holds the latest view in the mailbox.
+                if (!m_pendingResizeSurface)
                 {
                     acquiredFrameV5 = m_frameMailboxV5->AcquireLatest();
                     if (m_config.captureGraphSetupTiming && acquiredFrameV5.packet)
@@ -1868,28 +1968,12 @@ namespace
                 m_releaseDequeuedCount.fetch_add(
                     1, std::memory_order_relaxed);
                 progressed = true;
+                if (m_consumer->HasRetirementFailure())
+                    break;
             }
 
-            const auto uploadDeadline =
-                m_clock->Now() +
-                m_config.iterationBudgets.uploadTime;
-            uint64 uploadBytes = 0;
-            for (uint32 count = 0;
-                 count < m_config.iterationBudgets.uploadRequestCount &&
-                 uploadBytes < m_config.iterationBudgets.uploadBytes &&
-                 m_clock->Now() < uploadDeadline;
-                 ++count)
-            {
-                ResourceUploadRequestRef request =
-                    m_resourceGateway->TryDequeueUpload();
-                if (request == nullptr)
-                {
-                    break;
-                }
-                uploadBytes += request->GetDerivedPayloadBytes();
-                m_consumer->ProcessUpload(std::move(request));
+            if (ProcessUploadsOnRenderThread())
                 progressed = true;
-            }
 
             health = QueryConsumerRuntimeStatusOnRenderThread();
             if (health.code != RenderRuntimeCode::Running)
@@ -1897,9 +1981,16 @@ namespace
                 return FailOnRenderThread(std::move(health));
             }
 
-            if (resizeBeforeAcquire)
-                progressed = true;
-            else if (m_pendingFrameV5 != nullptr)
+            bool canConsumePendingFrame = false;
+            if (m_pendingFrameV5 != nullptr)
+            {
+                // This also gates carries. A new resize can arrive during
+                // release or upload processing after the mailbox acquisition.
+                std::lock_guard lock(m_publicationMutex);
+                canConsumePendingFrame = !m_pendingResizeSurface &&
+                    !m_controlMailbox->IsStopRequested();
+            }
+            if (canConsumePendingFrame)
             {
                 // A carry from a previous pump can become consumable without
                 // a new mailbox acquisition. Give the owner one final ordered
@@ -2167,21 +2258,26 @@ namespace
 
             m_consumer->PollCompletion();
             m_consumer->RetireCompleted();
+            uint64 terminalViewSequence = 0;
             {
                 std::lock_guard lock(m_stateMutex);
-                // A compatible carry can finish after a newer view was
-                // dropped. Once the carry is gone, exact waiters must see
-                // progress through the newer terminal sequence as well.
-                const auto skipped = m_diagnosticsState.lastUnpresentedFrameSequence;
-                if (!m_pendingFrameV5 && skipped >
-                    m_lastAcquiredFrameSequence.load(std::memory_order_relaxed))
-                {
-                    m_lastAcquiredFrameSequence.store(skipped, std::memory_order_release);
-                }
                 // Completion diagnostics are explicitly delayed data. Do not
                 // call PopulateDiagnostics here: that would project current
                 // frame values onto a previous GPU completion sample.
                 m_consumer->PopulateCompletionDiagnostics(m_diagnosticsState);
+                terminalViewSequence = m_diagnosticsState.lastUnpresentedFrameSequence;
+            }
+            if (!m_pendingFrameV5 && terminalViewSequence >
+                m_lastAcquiredFrameSequence.load(std::memory_order_relaxed))
+            {
+                // A publication-side drop cannot move acquisition past a
+                // usable view still waiting in the mailbox for its surface.
+                std::lock_guard lock(m_publicationMutex);
+                if (!m_pendingResizeSurface && m_frameMailboxV5->GetPendingCount() == 0U)
+                {
+                    m_lastAcquiredFrameSequence.store(
+                        terminalViewSequence, std::memory_order_release);
+                }
             }
             RetireQualificationCaptureBundleRequestOnRenderThread();
             health = QueryConsumerRuntimeStatusOnRenderThread();
@@ -2210,6 +2306,11 @@ namespace
         catch (...)
         {
         }
+        // The last owner pass may have found a busy head or exhausted its
+        // deadline. No producer notification is required when capacity returns.
+        const bool uploadRetryPending = m_config.workBudget.has_value() &&
+            !m_completionOnlyDrainActive.load(std::memory_order_acquire) &&
+            m_resourceGateway != nullptr && m_resourceGateway->GetRetainedUploadCount() != 0U;
         std::unique_lock lock(m_waitMutex);
         const bool completionPollPending =
             m_consumer != nullptr && m_consumer->HasPendingCompletionWork();
@@ -2225,14 +2326,21 @@ namespace
             }
             return shouldWake;
         };
-        if (completionPollPending)
+        auto deadline = std::chrono::steady_clock::time_point::max();
+        if (completionPollPending || uploadRetryPending)
         {
-            // GPU completion has no portable callback path. Bound the wait so
-            // uploads and deferred releases continue to make progress without
-            // turning an otherwise idle owner thread into a busy polling loop.
-            m_waitCv.wait_for(lock,
-                              RVX_RENDER_COMPLETION_WAIT_INTERVAL,
-                              shouldWake);
+            // GPU completion and budget release may lack callbacks.
+            deadline = std::chrono::steady_clock::now() +
+                RVX_RENDER_COMPLETION_WAIT_INTERVAL;
+        }
+        if (m_pendingSurfaceApplication &&
+            !m_completionOnlyDrainActive.load(std::memory_order_acquire))
+        {
+            deadline = std::min(deadline, m_pendingSurfaceApplication->retryAt);
+        }
+        if (deadline != std::chrono::steady_clock::time_point::max())
+        {
+            m_waitCv.wait_until(lock, deadline, shouldWake);
             return;
         }
         m_waitCv.wait(lock, shouldWake);
@@ -3162,6 +3270,7 @@ namespace
                 std::memory_order_relaxed);
         }
         m_pendingFrameV5.reset();
+        m_pendingSurfaceApplication.reset();
         if (m_sceneUpdateQueue != nullptr)
         {
             while (m_sceneUpdateQueue->AcquireNext() != nullptr)

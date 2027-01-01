@@ -351,7 +351,17 @@ struct EcsRenderEntityRetirementCoordinator::State
             case EntryState::AwaitingProofAcknowledgement:
                 return AcknowledgeProof(entry);
             case EntryState::DeviceLost:
-                return false;
+                if (!proofGateway.get().HasConfirmedDeviceLostTeardown())
+                {
+                    return false;
+                }
+                if (entry.token.IsValid())
+                {
+                    entry.state = EntryState::AwaitingProof;
+                    return PollProof(entry);
+                }
+                entry.state = EntryState::AwaitingAdmission;
+                return BeginProof(entry);
         }
         return false;
     }

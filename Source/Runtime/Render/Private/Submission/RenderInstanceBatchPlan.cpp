@@ -47,6 +47,7 @@ namespace
         }
         if (HasFlag(packet.flags, RenderDrawFlags::Masked) ||
             HasFlag(packet.flags, RenderDrawFlags::MissingMaterial) ||
+            packet.pipelineKey.materialTransport ||
             packet.pipelineKey.materialVariant != MaterialPipelineVariant::Opaque ||
             packet.materialKey.materialMode != MaterialRenderMode::Opaque)
         {
@@ -162,12 +163,16 @@ RenderInstanceBatchPlan BuildRenderInstanceBatchPlan(
                 MakeCanonicalRasterGroupOrderKey(
                     lhs.key,
                     lhsFirst.geometryAssetId,
-                    lhsFirst.materialAssetId);
+                    lhsFirst.materialAssetId,
+                    lhsFirst.geometryRasterOrderKey,
+                    lhsFirst.materialRasterOrderKey);
             const CanonicalRasterGroupOrderKey rhsKey =
                 MakeCanonicalRasterGroupOrderKey(
                     rhs.key,
                     rhsFirst.geometryAssetId,
-                    rhsFirst.materialAssetId);
+                    rhsFirst.materialAssetId,
+                    rhsFirst.geometryRasterOrderKey,
+                    rhsFirst.materialRasterOrderKey);
             if (lhsKey != rhsKey)
             {
                 return lhsKey < rhsKey;
@@ -235,7 +240,7 @@ RenderInstanceBatchPlan BuildOrderedDeferredInstanceBatchPlan(
         if (mode != RenderInstancingMode::Auto)
             reason = RenderInstanceBatchReason::ModeDisabled;
         else if (directBatch.pass != RenderPassKind::Opaque || key.pass != RenderPassKind::Opaque ||
-                 !key.pipeline.materialPolicyValid ||
+                 !key.pipeline.materialPolicyValid || key.pipeline.materialTransport ||
                  key.pipeline.surfacePathEligibility != SurfacePathEligibility::DeferredOpaque)
             reason = RenderInstanceBatchReason::UnsupportedPass;
 

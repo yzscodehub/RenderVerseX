@@ -74,6 +74,7 @@ struct AnimationEcsBridge::State
         uint64 skeletonWriteVersion = 0;
         uint64 lastVariableFrameSequence = 0;
         uint64 lastFixedStepSequence = 0;
+        bool reuseFixedPose = false;
         uint64 latestRootMotionPoseSequence = 0;
         uint64 latestRootMotionSequence = 0;
         uint64 lastProcessedRootMotionPoseSequence = 0;
@@ -526,6 +527,11 @@ struct AnimationEcsBridge::State
                 continue;
             }
             Binding& binding = bindings[index];
+            const bool reuseFixedPose = fixedEvaluation && binding.reuseFixedPose;
+            if (fixedEvaluation)
+            {
+                binding.reuseFixedPose = false;
+            }
             const SceneECS::AnimationSkeletonBinding* skeleton = nullptr;
             const SceneECS::Animator* animator = nullptr;
             const SceneECS::AnimationPoseState* poseState = nullptr;
@@ -559,6 +565,15 @@ struct AnimationEcsBridge::State
                 (!fixedEvaluation && binding.lastVariableFrameSequence == context.frameSequence) ||
                 poseState->poseSequence == std::numeric_limits<uint64>::max())
             {
+                continue;
+            }
+
+            if (reuseFixedPose && hasCoherentCommittedPalette)
+            {
+                // This pose already advanced the playback clock. Carry it
+                // through a repeated interruption without generating a new
+                // pose or root-motion record. Keep the pose's original ID.
+                binding.lastFixedStepSequence = context.fixedStepSequence;
                 continue;
             }
 
@@ -1302,6 +1317,22 @@ std::optional<AnimationEcsPoseSnapshot> AnimationEcsBridge::GetPoseSnapshot(
     catch (...)
     {
         return std::nullopt;
+    }
+}
+
+void AnimationEcsBridge::RetainUnadvancedFixedStep(uint64 fixedStepSequence) noexcept
+{
+    if (!IsRegistered() || !m_state->runtime->IsProcessorRegistrationSafe() ||
+        fixedStepSequence == 0)
+    {
+        return;
+    }
+    for (auto& binding : m_state->bindings)
+    {
+        if (binding.lastFixedStepSequence == fixedStepSequence)
+        {
+            binding.reuseFixedPose = true;
+        }
     }
 }
 

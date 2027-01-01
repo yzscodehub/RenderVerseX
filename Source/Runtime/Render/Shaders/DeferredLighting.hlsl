@@ -19,6 +19,12 @@
 #include "Include/SurfaceMaterial.hlsli"
 #include "Include/ToonLighting.hlsli"
 
+// The independent reference comparison cooks a matched producer and consumer.
+// The ordinary package and the forward path keep their existing alpha values.
+#ifndef RVX_GI_GGX_COAT
+#define RVX_GI_GGX_COAT 0
+#endif
+
 cbuffer DeferredLightingConstants : register(b0, space0)
 {
     float4x4 InverseViewProjection;
@@ -680,7 +686,16 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         1.0);
     BaseIndirectSpecular[pixel] = float4(
         ambient.specular.selectedBaseline * preExposure, 1.0f);
+#if RVX_GI_GGX_COAT == 1 && defined(RVX_DIFFUSE_GI_SURFACE_EXPORTS) && RVX_DIFFUSE_GI_SURFACE_EXPORTS == 1
+    // A negative marker distinguishes a measured coat weight from legacy
+    // alpha=1. RGB remains the complete split-sum response consumed by SSR.
+    const float selectedTag = ambient.specular.selectedLobe == 2u &&
+        material.ShadingModel == MATERIAL_SHADING_MODEL_STANDARD_LIT && clearcoatFactor > 0.0
+        ? -clearcoatFactor : 1.0;
+    SpecularResponse[pixel] = float4(ambient.specular.selectedResponse, selectedTag);
+#else
     SpecularResponse[pixel] = float4(ambient.specular.selectedResponse, 1.0f);
+#endif
 #if defined(RVX_DIFFUSE_GI_SURFACE_EXPORTS)
     // Keep the exact AO/floor term that HDR already contains separate from
     // the material response. Traced visibility must not receive GTAO again.

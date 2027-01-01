@@ -26,7 +26,7 @@ namespace RVX
         RHITexture* GetCurrentBackBuffer() override;
         RHITextureView* GetCurrentBackBufferView() override;
 
-        void Resize(uint32 width, uint32 height) override;
+        [[nodiscard]] RHISwapChainResizeResult Resize(uint32 width, uint32 height) override;
         RHIPresentResult Present() override;
         [[nodiscard]] bool HasAcquiredPresentationImage() const noexcept override
         {
@@ -40,7 +40,9 @@ namespace RVX
         bool HasPendingDrawable() const { return m_currentDrawable != nil; }
         bool IsValid() const
         {
-            return m_metalLayer != nil && !m_backBuffers.empty();
+            return m_metalLayer != nil && m_bufferCount != 0 &&
+                   m_backBuffers.size() == m_bufferCount &&
+                   m_backBufferViews.size() == m_bufferCount;
         }
 
         // Called after present to advance to next frame

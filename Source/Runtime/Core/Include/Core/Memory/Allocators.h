@@ -287,10 +287,10 @@ namespace RVX
     /**
      * @brief Memory tracker for debugging allocations
      */
-    class MemoryTracker
+    class CoreAllocationTracker
     {
     public:
-        static MemoryTracker& Get();
+        static CoreAllocationTracker& Get();
 
         /// Track an allocation (returns pointer for placement new)
         void* TrackAllocation(size_t size, const char* file, int line);
@@ -299,13 +299,25 @@ namespace RVX
         void TrackDeallocation(void* ptr);
 
         /// Get total allocated bytes
-        size_t GetTotalAllocated() const { return m_totalAllocated; }
+        size_t GetTotalAllocated() const
+        {
+            std::lock_guard lock(m_mutex);
+            return m_totalAllocated;
+        }
 
         /// Get allocation count
-        size_t GetAllocationCount() const { return m_allocationCount; }
+        size_t GetAllocationCount() const
+        {
+            std::lock_guard lock(m_mutex);
+            return m_allocationCount;
+        }
 
         /// Get peak allocated bytes
-        size_t GetPeakAllocated() const { return m_peakAllocated; }
+        size_t GetPeakAllocated() const
+        {
+            std::lock_guard lock(m_mutex);
+            return m_peakAllocated;
+        }
 
         /// Print allocation summary
         void PrintSummary() const;
@@ -333,10 +345,10 @@ namespace RVX
 // Tracked allocation macros
 #ifdef RVX_TRACK_MEMORY
     #define RVX_NEW(Type, ...) \
-        new (::RVX::MemoryTracker::Get().TrackAllocation( \
+        new (::RVX::CoreAllocationTracker::Get().TrackAllocation( \
             sizeof(Type), __FILE__, __LINE__)) Type(__VA_ARGS__)
     #define RVX_DELETE(ptr) \
-        (::RVX::MemoryTracker::Get().TrackDeallocation(ptr), delete ptr)
+        (::RVX::CoreAllocationTracker::Get().TrackDeallocation(ptr), delete ptr)
 #else
     #define RVX_NEW(Type, ...) new Type(__VA_ARGS__)
     #define RVX_DELETE(ptr) delete ptr

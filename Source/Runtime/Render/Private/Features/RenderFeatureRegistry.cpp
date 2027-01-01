@@ -50,6 +50,8 @@ namespace
                 return LocalShadowOutputs::SchemaVersion;
             case RenderBlackboardResourceId::LightingOutputs:
                 return LightingOutputs::SchemaVersion;
+            case RenderBlackboardResourceId::IndirectLightingOutputs:
+                return IndirectLightingOutputs::SchemaVersion;
             case RenderBlackboardResourceId::ReflectionOutputs:
                 return ReflectionOutputs::SchemaVersion;
             case RenderBlackboardResourceId::VolumetricLightingOutputs:
@@ -997,6 +999,14 @@ RenderFeatureRegistryCode RenderFeatureRegistry::FinalizeGraphExecution(
             }
         }
 
+        const Entry* const owner = FindEntry(registration.featureId);
+        if (owner && owner->descriptor.requiresAllRecordedPasses &&
+            registration.observedGraphPassCount != registration.passIndices.size() &&
+            registration.semanticExecutionDiagnostic.empty())
+        {
+            registration.semanticExecutionDiagnostic =
+                "RenderGraph culled a required pass from the recorded feature";
+        }
         registration.executionEvidenceFinalized = true;
     }
 
@@ -1145,6 +1155,7 @@ RenderExecutionReceipt RenderFeatureRegistry::CollectExecutionReceipt(
                     featureReceipt.diagnostic.empty();
                 featureReceipt.readiness.executed =
                     featureReceipt.readiness.IsReadyToExecute() &&
+                    registration->semanticExecutionDiagnostic.empty() &&
                     (featureReceipt.contractCompletedWithoutGraphWork ||
                      (featureReceipt.graphPassCount != 0 &&
                       featureReceipt.executedGraphPassCount ==

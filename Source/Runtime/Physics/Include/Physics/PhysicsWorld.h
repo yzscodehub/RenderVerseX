@@ -30,6 +30,8 @@ struct PhysicsWorldConfig
     PhysicsBackendType backend = PhysicsBackendType::Auto;
     Vec3 gravity{0.0f, -9.81f, 0.0f};
     uint32 maxBodies = 65536;
+    // Built-in solver and event pass each budget overlapping, mask-compatible
+    // pairs. The event pass observes poses after collision response.
     uint32 maxBodyPairs = 65536;
     uint32 maxContactConstraints = 65536;
     int velocitySteps = 10;
@@ -75,6 +77,14 @@ struct PhysicsRuntimeDiagnosticsSnapshot
     uint64 physicsToScenePullCount = 0;
 
     uint64 bodyPoseHash = 0;
+
+    // Counters for the last built-in substep, separate from the live census.
+    uint64 scannedSolverPairs = 0;
+    uint32 admittedSolverPairs = 0;
+    uint32 submittedContactConstraints = 0;
+    bool solverPairLimitHit = false;
+    bool contactLimitHit = false;
+    bool eventPairLimitHit = false;
 };
 
 /** @brief Handle-only creation outcome for clients that must not retain RigidBody pointers. */
@@ -223,6 +233,7 @@ public:
     float GetTimeStep() const { return m_config.fixedTimeStep; }
     uint32 GetMaxSubSteps() const { return m_config.maxSubSteps; }
     uint32 GetLastStepCount() const { return m_lastStepCount; }
+    [[nodiscard]] uint64 GetFixedStepSequence() const noexcept { return m_fixedStepSequence; }
     float GetAccumulatedTime() const { return m_accumulatedTime; }
     PhysicsRuntimeDiagnosticsSnapshot GetRuntimeDiagnosticsSnapshot() const;
 
@@ -553,6 +564,12 @@ private:
     float m_accumulatedTime = 0.0f;
     uint32 m_lastStepCount = 0;
     uint64 m_fixedStepSequence = 0;
+    uint64 m_scannedSolverPairs = 0;
+    uint32 m_admittedSolverPairs = 0;
+    uint32 m_submittedContactConstraints = 0;
+    bool m_solverPairLimitHit = false;
+    bool m_contactLimitHit = false;
+    bool m_eventPairLimitHit = false;
     float m_droppedSimulationTimeSeconds = 0.0f;
     uint64 m_substepClampCount = 0;
     uint64 m_createCount = 0;

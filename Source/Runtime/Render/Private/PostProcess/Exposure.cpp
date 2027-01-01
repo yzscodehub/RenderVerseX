@@ -317,7 +317,7 @@ bool ExposureController::EnsureRuntimeResources()
 
     RHIBufferDesc stateDesc;
     stateDesc.size = sizeof(GPUState);
-    stateDesc.usage = RHIBufferUsage::Structured |
+    stateDesc.usage = RHIBufferUsage::Structured | RHIBufferUsage::CopySrc |
         RHIBufferUsage::ShaderResource | RHIBufferUsage::UnorderedAccess;
     stateDesc.memoryType = RHIMemoryType::Default;
     stateDesc.stride = sizeof(GPUState);

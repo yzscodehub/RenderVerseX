@@ -476,7 +476,7 @@ SampleReadiness RainfallGorgeSample::GetReadiness(const SampleRenderDiagnostics&
     if (!HasSampleRenderQualityPresentedScene(diagnostics, 1) ||
         !HasSampleRenderQualityDirectionalShadowExecution(diagnostics) ||
         !HasSamplePresentedRiver(diagnostics) ||
-        !IsSampleRenderPathExecutionQualified(m_renderPath, diagnostics))
+        !IsSampleShowcaseSubmissionReady(m_renderPath, diagnostics))
     {
         return SampleReadiness::Pending("Waiting for a presented Rainfall Gorge frame with river and shadows.");
     }

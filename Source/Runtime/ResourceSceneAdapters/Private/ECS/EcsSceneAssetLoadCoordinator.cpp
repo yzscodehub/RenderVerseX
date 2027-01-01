@@ -5,9 +5,11 @@
 #include "Core/Assert.h"
 #include "Resource/Types/MaterialResource.h"
 #include "Resource/Types/TextureResource.h"
+#include "Scene/ECS/Fragments.h"
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 #include <utility>
 
 namespace RVX::ResourceSceneAdapters
@@ -26,13 +28,32 @@ namespace RVX::ResourceSceneAdapters
         std::vector<SceneECS::Visibility> visibleMeshValues;
         EcsSceneAssetRetirementRequest retirementRequest;
         EcsSceneAssetRetirementBeginReceipt retirementAdmission;
+        bool activationGrouped = false;
         bool adopted = false;
         bool renderAcknowledged = false;
         bool resourcesAcknowledged = false;
     };
 
+    struct EcsSceneAssetLoadCoordinator::ActivationGroup
+    {
+        std::vector<EcsSceneAssetLoadHandle> members;
+        bool placementPending = false;
+    };
+
     namespace
     {
+        // A direct cancellation also enters the proof gateway, outside the
+        // normal update loop. Keep nested retirement calls inside the guard.
+        struct UpdateScope
+        {
+            explicit UpdateScope(bool& flag) noexcept
+                : updating(flag), previous(std::exchange(flag, true)) {}
+            ~UpdateScope() { updating = previous; }
+
+            bool& updating;
+            bool previous;
+        };
+
         bool MatchesExactly(const EcsSceneAssetRetirementRequest& expected,
                             const EcsSceneAssetRetirementRequest& actual)
         {
@@ -176,10 +197,94 @@ namespace RVX::ResourceSceneAdapters
         return handle;
     }
 
+    bool EcsSceneAssetLoadCoordinator::GroupModelActivation(
+        std::span<const EcsModelAssetLoadRef> requests, std::string& outError)
+    {
+        outError.clear();
+        if (!IsOwnerThread() || m_hostShutdown || m_updating || requests.size() < 2)
+        {
+            outError = "Grouping requires an active Scene, its owner outside Update and at least two requests.";
+            return false;
+        }
+
+        ActivationGroup group;
+        std::vector<Resource::ResourceLoadRequestId> pending;
+        std::unordered_set<Resource::AssetKey, Resource::AssetKeyHash> keys;
+        std::vector<std::pair<Entry*, Resource::AssetResidencyLease>> cached;
+        // A deduplicated subscription can have a different coordinator handle.
+        // Check locally even when cache hits leave only one pending operation.
+        std::unordered_set<Resource::ResourceLoadRequestId> seen;
+        for (const auto& entry : m_entries)
+        {
+            if (entry && entry->activationGrouped)
+                seen.insert(entry->status.request.requestId);
+        }
+        group.members.reserve(requests.size());
+        pending.reserve(requests.size());
+        for (const auto& ref : requests)
+        {
+            Entry* entry = Resolve(ref.handle);
+            if (!ref.IsValid() || ref.sceneRuntimeId != m_runtime.GetSceneRuntimeId() ||
+                entry == nullptr || entry->status.sceneRuntimeId != ref.sceneRuntimeId ||
+                entry->status.state != EcsSceneAssetLoadState::Requested ||
+                entry->activationGrouped || !entry->request.IsValid())
+            {
+                outError = "Activation requires fresh, ungrouped requests from the same Scene.";
+                return false;
+            }
+            const auto snapshot = entry->request.GetSnapshot();
+            if (!snapshot.requestId.IsValid() || snapshot.cancellationRequested ||
+                snapshot.state == Resource::ResourceLoadState::Cancelled ||
+                snapshot.state == Resource::ResourceLoadState::Failed)
+            {
+                outError = "Activation cannot include an invalid, cancelled or failed resource request.";
+                return false;
+            }
+            if (!seen.insert(snapshot.requestId).second || !keys.insert(snapshot.assetKey).second)
+            {
+                outError = "Activation requires distinct handles, resource requests and AssetKeys.";
+                return false;
+            }
+            group.members.push_back(ref.handle);
+            if (snapshot.state != Resource::ResourceLoadState::Ready)
+            {
+                pending.push_back(snapshot.requestId);
+                continue;
+            }
+
+            // A strong cache handle alone cannot prevent a previous Scene
+            // consumer's final closure. Stage leases locally until admission.
+            auto lease = m_resources.GetManager().AcquireAssetResidencyLease(snapshot.assetKey);
+            if (!lease.IsValid())
+            {
+                outError = "A cached activation member could not reserve its exact residency lease.";
+                return false;
+            }
+            cached.emplace_back(entry, std::move(lease));
+        }
+
+        // Allocate before registering with ResourceManager. Only non-throwing
+        // moves and flag writes remain after it accepts the publication order.
+        m_activationGroups.reserve(m_activationGroups.size() + 1);
+        if (pending.size() > 1 && !m_resources.GetManager().GroupPreparedPublications(pending))
+        {
+            outError = "ResourceManager rejected the prepared publication group.";
+            return false;
+        }
+        m_activationGroups.push_back(std::move(group));
+        for (auto& [entry, lease] : cached)
+            entry->residencyLease = std::move(lease);
+        for (const auto handle : m_activationGroups.back().members)
+            Resolve(handle)->activationGrouped = true;
+        return true;
+    }
+
     void EcsSceneAssetLoadCoordinator::Fail(Entry& entry,
                                              EcsSceneAssetLoadState state,
                                              std::string diagnostic)
     {
+        if (!entry.adopted)
+            entry.residencyLease.Reset();
         entry.status.textureStreamingStartReceipt.reset();
         entry.status.fullyResidentTextureReceipt.reset();
         entry.status.state = state;
@@ -277,8 +382,9 @@ namespace RVX::ResourceSceneAdapters
                 if (!IsFinite(materialMetadata.baseColor) ||
                     !std::isfinite(materialMetadata.metallicFactor) ||
                     !std::isfinite(materialMetadata.roughnessFactor) ||
-                    (materialMetadata.featureMask &
-                     ~RVX_MATERIAL_FEATURE_MASK_V2) != 0)
+                    !MatchesMaterialParameterLayout(
+                        material->GetMaterialDefinition().descriptor.parameterLayoutHash,
+                        materialMetadata.featureMask))
                 {
                     return false;
                 }
@@ -524,8 +630,9 @@ namespace RVX::ResourceSceneAdapters
 
     bool EcsSceneAssetLoadCoordinator::AdoptHidden(Entry& entry)
     {
-        entry.residencyLease = m_resources.GetManager().AcquireAssetResidencyLease(
-            entry.status.assetKey);
+        if (!entry.residencyLease.IsValid())
+            entry.residencyLease = m_resources.GetManager().AcquireAssetResidencyLease(
+                entry.status.assetKey);
         if (!entry.residencyLease.IsValid())
         {
             Fail(entry, EcsSceneAssetLoadState::Failed,
@@ -537,7 +644,6 @@ namespace RVX::ResourceSceneAdapters
             m_runtime, entry.batch, entry.status.sceneRuntimeId);
         if (!adopted.IsApplied())
         {
-            entry.residencyLease.Reset();
             Fail(entry, EcsSceneAssetLoadState::Failed,
                  "Atomic prepared-model adoption rejected the expected ECS runtime.");
             return false;
@@ -584,13 +690,8 @@ namespace RVX::ResourceSceneAdapters
         return true;
     }
 
-    bool EcsSceneAssetLoadCoordinator::EnableMinimumResident(Entry& entry)
+    bool EcsSceneAssetLoadCoordinator::PrepareVisibilityWrites(Entry& entry)
     {
-        if (!CheckMinimumDependencies(entry))
-        {
-            return entry.status.state != EcsSceneAssetLoadState::FailedRetained;
-        }
-
         if (entry.meshMembers.size() != entry.visibleMeshValues.size())
         {
             Fail(entry, EcsSceneAssetLoadState::FailedRetained,
@@ -601,10 +702,12 @@ namespace RVX::ResourceSceneAdapters
         const ECS::Registry& registry = m_runtime.GetRegistry();
         for (const ECS::EntityHandle member : entry.meshMembers)
         {
-            if (registry.TryGet<SceneECS::Visibility>(member) == nullptr)
+            const auto* lifecycle = registry.TryGet<SceneECS::EntityLifecycleState>(member);
+            if (lifecycle == nullptr || lifecycle->phase != SceneECS::EntityLifecyclePhase::Alive ||
+                registry.TryGet<SceneECS::Visibility>(member) == nullptr)
             {
                 Fail(entry, EcsSceneAssetLoadState::FailedRetained,
-                     "A renderable ECS member lost Visibility before minimum-resident activation.");
+                     "A renderable ECS member is no longer alive with Visibility before activation.");
                 static_cast<void>(BeginRetirement(entry));
                 return false;
             }
@@ -621,6 +724,12 @@ namespace RVX::ResourceSceneAdapters
             static_cast<void>(BeginRetirement(entry));
             return false;
         }
+        return true;
+    }
+
+    bool EcsSceneAssetLoadCoordinator::EnableMinimumResident(Entry& entry)
+    {
+        const ECS::Registry& registry = m_runtime.GetRegistry();
         for (size_t index = 0; index < entry.meshMembers.size(); ++index)
         {
             if (!m_runtime.SetFragment<SceneECS::Visibility>(
@@ -815,8 +924,19 @@ namespace RVX::ResourceSceneAdapters
                 return false;
             }
         }
-        entry.retirementAdmission =
-            m_retirementProofGateway->BeginRetirement(entry.retirementRequest);
+        UpdateScope scope(m_updating);
+        entry.status.state = EcsSceneAssetLoadState::Retiring;
+        try
+        {
+            entry.retirementAdmission =
+                m_retirementProofGateway->BeginRetirement(entry.retirementRequest);
+        }
+        catch (...)
+        {
+            Fail(entry, EcsSceneAssetLoadState::FailedRetained,
+                 "Render retirement admission threw before returning a proof token.");
+            return false;
+        }
         if (!entry.retirementAdmission.IsAccepted() ||
             !MatchesExactly(entry.retirementRequest, entry.retirementAdmission.request))
         {
@@ -840,7 +960,6 @@ namespace RVX::ResourceSceneAdapters
                     entry.model.GetId(), std::move(streamingRetirementPin));
             }
         }
-        entry.status.state = EcsSceneAssetLoadState::Retiring;
         const SceneECS::CleanupDomainMask domains =
             SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render) |
             SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Resources);
@@ -960,7 +1079,8 @@ namespace RVX::ResourceSceneAdapters
                  "Resource closure reported retained failure.");
             return false;
         }
-        if (receipt->state == Resource::ResourceSceneClosureReleaseState::DeviceLost)
+        if (receipt->state == Resource::ResourceSceneClosureReleaseState::DeviceLost &&
+            !m_retirementProofGateway->HasConfirmedDeviceLostTeardown())
         {
             Fail(entry, EcsSceneAssetLoadState::DeviceLost,
                  "Resource closure reported Render device loss.");
@@ -1101,7 +1221,9 @@ namespace RVX::ResourceSceneAdapters
         }
         if (entry.status.state == EcsSceneAssetLoadState::CPUReadyHidden)
         {
-            return EnableMinimumResident(entry);
+            if (!CheckMinimumDependencies(entry))
+                return entry.status.state != EcsSceneAssetLoadState::FailedRetained;
+            return PrepareVisibilityWrites(entry) && EnableMinimumResident(entry);
         }
         if (entry.status.state == EcsSceneAssetLoadState::MinimumResident)
         {
@@ -1175,6 +1297,83 @@ namespace RVX::ResourceSceneAdapters
         return true;
     }
 
+    EcsSceneAssetLoadCoordinator::ActivationResult
+    EcsSceneAssetLoadCoordinator::UpdateActivationGroup(ActivationGroup& group)
+    {
+        using State = EcsSceneAssetLoadState;
+        bool preparing = false;
+        for (const auto handle : group.members)
+        {
+            Entry* entry = Resolve(handle);
+            if (entry == nullptr)
+                return ActivationResult::Cancelled;
+            switch (entry->status.state)
+            {
+                case State::Requested:
+                case State::Preparing:
+                case State::PreparedCPU:
+                    preparing = true;
+                    if (!UpdateEntry(*entry))
+                        return ActivationResult::Failed;
+                    if (entry->status.state == State::Cancelled)
+                        return ActivationResult::Cancelled;
+                    break;
+                case State::PendingAdopt:
+                case State::CPUReadyHidden:
+                    entry->status.request = entry->request.GetSnapshot();
+                    break;
+                default:
+                    // Cancel can already have begun retirement of a hidden member.
+                    return ActivationResult::Cancelled;
+            }
+        }
+        if (preparing)
+            return ActivationResult::Waiting;
+
+        // Only the group advances PendingAdopt and CPUReadyHidden, so all
+        // surviving members enter and leave each of these stages together.
+        if (Resolve(group.members.front())->status.state == State::PendingAdopt)
+        {
+            for (const auto handle : group.members)
+            {
+                if (!AdoptHidden(*Resolve(handle)))
+                    return ActivationResult::Failed;
+            }
+            group.placementPending = true;
+            return ActivationResult::Waiting;
+        }
+        // World updates before and after its ECS tick. Keep the intervening
+        // update hidden even when all dependencies were already GPU-ready.
+        if (std::exchange(group.placementPending, false))
+            return ActivationResult::Waiting;
+
+        bool ready = true;
+        for (const auto handle : group.members)
+        {
+            Entry& entry = *Resolve(handle);
+            if (!CheckMinimumDependencies(entry))
+            {
+                if (entry.status.state != State::CPUReadyHidden)
+                    return ActivationResult::Failed;
+                ready = false;
+            }
+        }
+        if (!ready)
+            return ActivationResult::Waiting;
+
+        for (const auto handle : group.members)
+        {
+            if (!PrepareVisibilityWrites(*Resolve(handle)))
+                return ActivationResult::Failed;
+        }
+        for (const auto handle : group.members)
+        {
+            if (!EnableMinimumResident(*Resolve(handle)))
+                return ActivationResult::Failed;
+        }
+        return ActivationResult::Activated;
+    }
+
     void EcsSceneAssetLoadCoordinator::ReleaseEntry(EcsSceneAssetLoadHandle handle) noexcept
     {
         if (!m_handles.IsValid(handle) || handle.GetIndex() >= m_entries.size())
@@ -1187,15 +1386,18 @@ namespace RVX::ResourceSceneAdapters
 
     bool EcsSceneAssetLoadCoordinator::Update()
     {
-        if (!IsOwnerThread())
+        if (!IsOwnerThread() || m_updating)
         {
             return false;
         }
+        // Retirement gateways may call back into the coordinator. Neither a
+        // nested Update nor a new group may invalidate the active traversal.
+        UpdateScope scope(m_updating);
         bool succeeded = true;
         for (size_t index = 0; index < m_entries.size(); ++index)
         {
             Entry* entry = m_entries[index].get();
-            if (entry == nullptr)
+            if (entry == nullptr || entry->activationGrouped)
             {
                 continue;
             }
@@ -1206,6 +1408,28 @@ namespace RVX::ResourceSceneAdapters
             {
                 ReleaseEntry(handle);
             }
+        }
+        for (auto it = m_activationGroups.begin(); it != m_activationGroups.end();)
+        {
+            const ActivationResult result = UpdateActivationGroup(*it);
+            if (result == ActivationResult::Waiting)
+            {
+                ++it;
+                continue;
+            }
+            succeeded = result != ActivationResult::Failed && succeeded;
+            for (const auto handle : it->members)
+            {
+                Entry* entry = Resolve(handle);
+                if (entry == nullptr)
+                    continue;
+                entry->activationGrouped = false;
+                if (result != ActivationResult::Activated && !entry->status.IsTerminal())
+                    succeeded = Cancel(handle) && succeeded;
+                if (IsReleasableHandleState(entry->status.state))
+                    ReleaseEntry(handle);
+            }
+            it = m_activationGroups.erase(it);
         }
         return succeeded;
     }
@@ -1221,6 +1445,21 @@ namespace RVX::ResourceSceneAdapters
         {
             return false;
         }
+        // A lost owner may already hold an exact Render or Resource token.
+        // Continue the same operation after terminal teardown, without issuing
+        // a second destruction request or moving the residency lease again.
+        if (entry->status.state == EcsSceneAssetLoadState::DeviceLost &&
+            (entry->retirementAdmission.IsAccepted() || entry->status.closureRelease.token.IsValid()))
+        {
+            if (!m_retirementProofGateway->HasConfirmedDeviceLostTeardown())
+            {
+                return false;
+            }
+            entry->status.state = entry->status.closureRelease.token.IsValid()
+                ? EcsSceneAssetLoadState::AwaitingResourceClosure
+                : EcsSceneAssetLoadState::AwaitingRenderProof;
+            return true;
+        }
         if (entry->status.state == EcsSceneAssetLoadState::Cancelled ||
             entry->status.state == EcsSceneAssetLoadState::Retiring ||
             entry->status.state == EcsSceneAssetLoadState::AwaitingRenderProof ||
@@ -1233,6 +1472,7 @@ namespace RVX::ResourceSceneAdapters
         if (!entry->adopted)
         {
             static_cast<void>(entry->request.Cancel());
+            entry->residencyLease.Reset();
             entry->model = {};
             entry->batch = {};
             entry->status.textureStreamingStartReceipt.reset();
@@ -1245,11 +1485,15 @@ namespace RVX::ResourceSceneAdapters
 
     bool EcsSceneAssetLoadCoordinator::PrepareForHostShutdown() noexcept
     {
-        if (!IsOwnerThread())
+        if (!IsOwnerThread() || m_updating)
         {
             return false;
         }
+        UpdateScope scope(m_updating);
         m_hostShutdown = true;
+        const bool deviceLostTeardownConfirmed =
+            m_retirementProofGateway != nullptr &&
+            m_retirementProofGateway->HasConfirmedDeviceLostTeardown();
         bool clean = true;
         for (const std::unique_ptr<Entry>& owned : m_entries)
         {
@@ -1258,7 +1502,9 @@ namespace RVX::ResourceSceneAdapters
             {
                 clean = Cancel(owned->handle) && clean;
             }
-            else if (owned != nullptr && !owned->status.IsTerminal())
+            else if (owned != nullptr &&
+                     (!owned->status.IsTerminal() ||
+                      (deviceLostTeardownConfirmed && owned->status.state == EcsSceneAssetLoadState::DeviceLost)))
             {
                 clean = Cancel(owned->handle) && clean;
             }

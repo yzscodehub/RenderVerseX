@@ -22,6 +22,10 @@
 #define RVX_MAX_OBJECT_SKINNING_MATRICES 128
 
 #include "Include/BRDF.hlsli"
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+#include "Include/SurfaceTransport.hlsli"
+#include "Include/SolidBoxTransport.hlsli"
+#endif
 #include "Include/AmbientOcclusion.hlsli"
 #include "Include/Exposure.hlsli"
 #include "Include/GPUInstanceData.hlsli"
@@ -59,7 +63,7 @@ cbuffer ViewConstants : register(b0, space0)
     float4 DirectionalShadowCascadeSplits; // absolute camera-forward split distances
     float4 DirectionalShadowCascadeFadeDistances; // absolute fade widths before split boundaries
     float4 RayTracedShadowParams; // x: enabled, y: screen-space filter radius in pixels, z: composition mode
-    float4 OpaqueSceneColorUVTransform; // xy: raster-to-stable color UV; depth remains raster aligned
+    float4 OpaqueSceneColorUVTransform; // xy shifts raster UV to stable color, z restores semantic clip Y
     float4 CurrentVegetationWind;
     float4 PreviousUnusedVegetationWind;
     float4x4 PreviousUnusedVegetationViewProjection;
@@ -110,6 +114,12 @@ struct GPUCluster
 cbuffer MaterialConstants : register(b0, space2)
 {
     RVX_MATERIAL_PARAMETER_FIELDS;
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    // Direct only. MaterialParameterData and the structured table stay V2.
+    RVXTransportParameters MaterialTransport;
+    // Only the guarded solid draw accesses this per-object tail at byte 688.
+    RVXSolidBox MaterialSolidBox;
+#endif
 };
 
 #define CameraPosition CameraPosition_Time.xyz
@@ -817,10 +827,15 @@ float ComposeDirectionalShadowVisibility(float rasterVisibility, float rayTraced
 
 MaterialParameterData ResolveMaterialParameters(uint materialSlot)
 {
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    if (materialSlot != 0xFFFFFFFFu)
+        clip(-1.0f);
+#else
     if (materialSlot != 0xFFFFFFFFu)
     {
         return MaterialParameterTable[materialSlot];
     }
+#endif
 
     MaterialParameterData material = (MaterialParameterData)0;
     RVX_COPY_MATERIAL_PARAMETERS_FROM_CONSTANTS;
@@ -920,11 +935,22 @@ struct ResolvedForwardSurfaceData
     float3 clearcoatNormal;
     float clearcoatNormalVariance;
     bool thinLeaf;
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    float4 transportTangent;
+    float3 transportGeometricNormal;
+#endif
 };
 
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+#include "Include/RasterTransport.hlsli"
+
+ResolvedForwardSurfaceData RVXResolveTransportSurface(
+    PSInput input, bool isFrontFace, bool solidDraw)
+#else
 ResolvedForwardSurfaceData ResolveForwardSurfaceData(
     PSInput input,
     bool isFrontFace)
+#endif
 {
     ResolvedForwardSurfaceData surface;
     surface.material = ResolveMaterialParameters(input.MaterialParameterSlot);
@@ -1039,6 +1065,11 @@ ResolvedForwardSurfaceData ResolveForwardSurfaceData(
         surface.material.DoubleSided,
         doubleSidedGeometricNormal,
         doubleSidedTangent);
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    // Includes the instance determinant from VS and back-face reversal above.
+    surface.transportTangent = doubleSidedTangent;
+    surface.transportGeometricNormal = doubleSidedGeometricNormal;
+#endif
     surface.normal = doubleSidedGeometricNormal;
     if ((surface.material.TextureFlags & MATERIAL_TEXTURE_NORMAL) != 0)
     {
@@ -1100,8 +1131,26 @@ ResolvedForwardSurfaceData ResolveForwardSurfaceData(
         surface.clearcoatRoughness = FilterSpecularRoughness(
             surface.clearcoatRoughness, surface.clearcoatNormalVariance);
     }
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    if (!RVXRasterTransportSupported(surface, solidDraw) || (solidDraw && !isFrontFace))
+        clip(-1.0f);
+    if (solidDraw && (surface.material.TextureFlags & MATERIAL_TEXTURE_TRANSMISSION) != 0u)
+    {
+        // Resolve once, before both the diffuse budget split and transmission.
+        surface.material.ThinTransmissionParams.x *= TransmissionTexture.Sample(
+            TransmissionSampler, RVXResolveMaterialUV(surface.material,
+                MATERIAL_TEXTURE_SLOT_TRANSMISSION, input.TexCoord, input.TexCoord1)).r;
+    }
+#endif
     return surface;
 }
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+
+ResolvedForwardSurfaceData ResolveForwardSurfaceData(PSInput input, bool isFrontFace)
+{
+    return RVXResolveTransportSurface(input, isFrontFace, false);
+}
+#endif
 
 /**
  * Canonical deferred surface export. It deliberately uses the same typed UV,
@@ -1171,7 +1220,12 @@ RVXLayeredIndirectSpecular EvaluateForwardIndirectSpecular(
         CameraPosition - input.WorldPos, float3(0.0, 0.0, 1.0));
     const float3 normal = surface.normal;
     const float3 coatNormal = SafeNormalize(surface.clearcoatNormal, normal);
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    const RVXTransportSurface transport = RVXMakeRasterTransport(surface);
+    const float roughness = RVXRasterPrefilterRoughness(transport);
+#else
     const float roughness = clamp(surface.roughness, 0.04, 1.0);
+#endif
     const float coatRoughness = clamp(surface.clearcoatRoughness, 0.04, 1.0);
     const float3 f0 = ComputeF0WithSpecular(
         surface.baseColor.rgb, surface.metallic,
@@ -1201,12 +1255,18 @@ RVXLayeredIndirectSpecular EvaluateForwardIndirectSpecular(
                 float2(max(dot(coatNormal, viewDir), 0.001), coatRoughness), 0.0).rg;
         }
     }
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    return RVXRasterIndirectSpecular(transport, viewDir, f0, roughness,
+        surface.occlusion, SampleScreenSpaceAmbientOcclusion(input.Position),
+        textureIBL, baseBrdf, coatBrdf, baseRadiance, coatRadiance);
+#else
     return RVX_EvaluateLayeredIndirectSpecular(
         normal, coatNormal, viewDir, f0,
         ComputeSpecularF90(surface.metallic, surface.specularFactor),
         roughness, surface.clearcoatFactor, coatRoughness, surface.occlusion,
         SampleScreenSpaceAmbientOcclusion(input.Position), textureIBL,
         baseBrdf, coatBrdf, baseRadiance, coatRadiance);
+#endif
 }
 
 float4 ShadeForwardSurface(
@@ -1278,11 +1338,20 @@ float4 ShadeForwardSurface(
 
     const bool receivesShadow = input.ReceivesShadowValue > 0.5;
     const float rasterShadowVisibility =
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+        receivesShadow ? SampleDirectionalShadow(input.WorldPos,
+            RVXTransportBiasNormal(surface.transportGeometricNormal, toLight)) : 1.0;
+#else
         receivesShadow ? SampleDirectionalShadow(input.WorldPos, normal) : 1.0;
+#endif
     const float rayTracedShadowVisibility =
         receivesShadow ? SampleRayTracedShadowMask(input.Position) : 1.0;
     const float shadowVisibility =
         ComposeDirectionalShadowVisibility(rasterShadowVisibility, rayTracedShadowVisibility);
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    return RVXShadeRasterTransport(input, surface, indirectSpecular, viewDir,
+        shadowVisibility, preExposure, diffuseBaseline, diffuseResponse);
+#else
     float3 directLight;
     if (material.ShadingModel == MATERIAL_SHADING_MODEL_TOON_LIT)
     {
@@ -1399,6 +1468,7 @@ float4 ShadeForwardSurface(
         RVXApplyVolumetricSurfaceExtinction(
             input.Position, input.WorldPos, finalColor * preExposure),
         baseColor.a);
+#endif
 }
 
 float4 ShadeForwardSurface(
@@ -1500,7 +1570,7 @@ float3 RVXApplyThinTransmission(
     float2 candidateUV;
     bool candidateValid = rayValid && RVXProjectTransmissionCandidate(
         ViewProjection, input.WorldPos + displacement,
-        float2(pyramidWidth, pyramidHeight), candidateUV);
+        float2(pyramidWidth, pyramidHeight), OpaqueSceneColorUVTransform.z, candidateUV);
     const float refractionLod = saturate(surface.roughness * surface.roughness) *
         max((float)pyramidMipCount - 1.0f, 0.0f);
     const float4 exitClip = mul(ViewProjection, float4(input.WorldPos + displacement, 1.0f));
@@ -1531,11 +1601,20 @@ ForwardTranslucencyOutput PSForwardTranslucencyGuarded(
     PSInput input,
     bool isFrontFace : SV_IsFrontFace)
 {
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    const ResolvedForwardSurfaceData surface = RVXResolveTransportSurface(input, isFrontFace, true);
+#else
     const ResolvedForwardSurfaceData surface = ResolveForwardSurfaceData(input, isFrontFace);
+#endif
     ForwardTranslucencyOutput output;
     const float3 litColor = ShadeForwardSurface(input, surface).rgb;
+#if defined(RVX_MATERIAL_TRANSPORT_V3) && RVX_MATERIAL_TRANSPORT_V3
+    float blendAlpha = surface.baseColor.a;
+    float3 outputColor = litColor + RVXRasterSolidTransmission(input, surface, MaterialSolidBox);
+#else
     float blendAlpha;
     float3 outputColor = RVXApplyThinTransmission(input, surface, litColor, blendAlpha);
+#endif
     if (surface.material.BlendMode == MATERIAL_BLEND_PREMULTIPLIED)
     {
         outputColor *= blendAlpha;

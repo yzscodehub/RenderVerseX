@@ -15,6 +15,8 @@
 
 namespace RVX
 {
+    struct StaticLocalShadowBinding;
+
     /** Result of registering a local-shadow atlas with the current graph. */
     enum class LocalShadowPassCode : uint8
     {
@@ -53,6 +55,8 @@ namespace RVX
         uint64 expectedAtlasGeneration = 0;
         LocalShadowCasterRecorder recordCasters{};
         LocalShadowCasterAccessRecorder declareCasterReads{};
+        /** Optional owner-authenticated import for this exact graph and frame. */
+        std::shared_ptr<const StaticLocalShadowBinding> retainedAtlas{};
     };
 
     /**
@@ -105,10 +109,38 @@ namespace RVX
         bool gpuExecuted = false;
         std::string diagnostic{};
 
+        // Planning and recording evidence. No driver allocation or residency
+        // measurements are inferred from these D32 layer counts.
+        uint32 logicalPageCapacity = 0;
+        uint32 plannedPhysicalLayers = 0;
+        uint32 realizedPhysicalLayers = 0;
+        uint64 atlasResourceInstanceId = 0;
+        uint64 estimatedAllocationBytes = 0;
+        uint32 reusedPageCount = 0;
+        uint64 reuseSourceFrame = 0;
+        uint64 retainedBytes = 0;
+
+        /** Reuse is finalized independently of clear, draw and allocation work. */
+        [[nodiscard]] bool HasExactGpuReuse() const noexcept
+        {
+            return cpuPlanReady && atlasPlanIdentity && atlasGeneration && atlasResourceInstanceId &&
+                   expectedPageCount && reusedPageCount == expectedPageCount && reuseSourceFrame &&
+                   expectedPageCount <= logicalPageCapacity && expectedPageCount <= plannedPhysicalLayers &&
+                   plannedPhysicalLayers >= 2u && realizedPhysicalLayers == plannedPhysicalLayers &&
+                   estimatedAllocationBytes && retainedBytes >= estimatedAllocationBytes &&
+                   !realizedPageCount && !recordedPageCount && !casterDrawCount &&
+                   !gpuResourceCreated && !gpuCommandsRecorded && !gpuExecuted && diagnostic.empty();
+        }
+
         [[nodiscard]] bool HasExactGpuExecution() const noexcept
         {
-            return cpuPlanReady && gpuResourceCreated && gpuCommandsRecorded &&
+            return !reusedPageCount && !reuseSourceFrame &&
+                   cpuPlanReady && gpuResourceCreated && gpuCommandsRecorded &&
                    gpuExecuted && expectedPageCount != 0 &&
+                   expectedPageCount <= logicalPageCapacity &&
+                   expectedPageCount <= plannedPhysicalLayers &&
+                   plannedPhysicalLayers >= 2u && atlasResourceInstanceId != 0 &&
+                   realizedPhysicalLayers == plannedPhysicalLayers &&
                    realizedPageCount == expectedPageCount &&
                    recordedPageCount == expectedPageCount && diagnostic.empty();
         }
@@ -116,7 +148,8 @@ namespace RVX
 
     /**
      * Produces a Texture2DArray D32 atlas and one RenderGraph graphics pass per
-     * immutable atlas page. Caster drawing is a narrow composition-time
+     * immutable atlas page on redraw. A retained hit only rebuilds current
+     * graph ranges for the lighting consumers. Caster drawing is a narrow composition-time
      * callback because the existing draw plans/pipelines are owned outside this
      * low-level atlas primitive.
      */

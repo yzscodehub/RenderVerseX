@@ -15,7 +15,7 @@ namespace RVX
 {
     struct SampleRenderDiagnostics;
 
-    /** Immutable Material V2 facts frozen by the successful present boundary. */
+    /** Immutable material facts frozen by the successful present boundary. */
     struct SamplePresentedMaterialBindingEvidence
     {
         uint64 parameterLayoutHash = 0;
@@ -29,7 +29,7 @@ namespace RVX
 
         [[nodiscard]] bool IsValid() const noexcept
         {
-            return parameterLayoutHash == GetMaterialParameterLayoutHashV2() &&
+            return MatchesMaterialParameterLayout(parameterLayoutHash, featureMask) &&
                    shadingModel <= MaterialShadingModel::ThinTransmission &&
                    surfacePathEligibility < SurfacePathEligibility::Unsupported &&
                    frameSequence != 0 && presentationSequence != 0;

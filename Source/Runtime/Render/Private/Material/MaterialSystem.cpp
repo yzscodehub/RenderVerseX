@@ -8,6 +8,8 @@
 #include "Render/GPUUploadService.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Material/MaterialBinder.h"
+#include "Render/Material/MaterialGPUEncoding.h"
+#include "Render/PipelineCache.h"
 #include "Resources/FrameConstantUploadArena.h"
 #include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderOwnerSnapshotRetirement.h"
@@ -16,6 +18,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -189,6 +192,63 @@ namespace
         setEncoding(MaterialUploadTextureSlot::Normal, MaterialTextureFlags::HasNormal, normal);
         setEncoding(MaterialUploadTextureSlot::ClearcoatNormal,
                     MaterialTextureFlags::HasClearcoatNormal, clearcoatNormal);
+    }
+
+    bool SupportsDirectLayout(const RenderMaterialResourceData& data,
+                              MaterialBindingOptions options = {})
+    {
+        const auto& descriptor = data.staticDescriptor;
+        const auto& source = data.sourceData;
+        const uint64 flags = (descriptor.featureMask & RVX_MATERIAL_TRANSPORT_FEATURE_MASK) >>
+                             RVX_MATERIAL_TRANSPORT_FEATURE_SHIFT;
+        if (!MatchesMaterialParameterLayout(descriptor.parameterLayoutHash, descriptor.featureMask) ||
+            source.transport.flags != flags)
+            return false;
+        if (!flags)
+            return true;
+        std::string error;
+        return data.metadataValid && !options.materialParameterTable &&
+               ValidateMaterialSourceData(source, error) &&
+               ValidateMaterialDescriptorSourceCompatibility(descriptor, source, error);
+    }
+
+    MaterialGPUConstantsV3 EncodeDirectConstants(
+        const MaterialStaticDescriptor& descriptor, const MaterialSourceData& source,
+        std::span<const MaterialUploadTextureBinding> bindings, uint32 slot,
+        const RHITextureView* normal, const RHITextureView* clearcoatNormal)
+    {
+        MaterialGPUConstantsV3 constants;
+        constants.base = MaterialBinder::ConvertToGPU(descriptor, source, bindings, slot);
+        EncodeNormalMapFormats(constants.base, normal, clearcoatNormal);
+        if (source.transport.flags)
+            constants.transport = EncodeMaterialTransportParameters(source);
+        return constants;
+    }
+
+    std::span<const std::byte> DirectConstantBytes(const MaterialGPUConstantsV3& constants)
+    {
+        static_assert(std::is_trivially_copyable_v<MaterialGPUConstantsV3>);
+        const auto bytes = GetMaterialGPUConstantBytes(constants.transport.header[1]);
+        return std::as_bytes(std::span(&constants, 1)).first(static_cast<size_t>(bytes));
+    }
+
+    void HashTransport(uint64& hash, const MaterialTransportGPUParameters& transport) noexcept
+    {
+        // V2 has no extension or extra hash token. Hash only shader-visible
+        // values, including the canonical rotation produced by the encoder.
+        if (!transport.header[1])
+            return;
+        HashBindingValue(hash, GetMaterialParameterLayoutHashV3());
+        for (const auto value : transport.header)
+            HashBindingValue(hash, value);
+        for (const Vec4* vector : {&transport.grain, &transport.sheen, &transport.leaf,
+                                   &transport.subsurface, &transport.fiber})
+        {
+            HashBindingFloat(hash, vector->x);
+            HashBindingFloat(hash, vector->y);
+            HashBindingFloat(hash, vector->z);
+            HashBindingFloat(hash, vector->w);
+        }
     }
 
     void HashRasterMaterialConstants(uint64& hash,
@@ -398,7 +458,7 @@ struct MaterialSystem::TransparentSnapshotCache
     struct Entry
     {
         MaterialDescriptorKey descriptor;
-        MaterialGPUConstants constants{};
+        MaterialGPUConstantsV3 constants{};
         uint64 stride = 0;
         uint64 registryRevision = 0;
         MaterialBindingSnapshot snapshot;
@@ -681,6 +741,9 @@ MaterialInstanceBindingKey MaterialSystem::ResolveInstanceBindingKey(
                            : nullptr;
     if (!material.IsValid() || material.slot >= RVX_MAX_MATERIAL_CONSTANTS_PER_FRAME ||
         materialData == nullptr || !materialData->metadataValid ||
+        materialData->sourceData.transport.flags != 0 ||
+        materialData->staticDescriptor.parameterLayoutHash != GetMaterialParameterLayoutHashV2() ||
+        (materialData->staticDescriptor.featureMask & ~RVX_MATERIAL_FEATURE_MASK_V2) != 0 ||
         materialData->sourceData.alphaMode != MaterialSourceAlphaMode::Opaque ||
         materialData->samplers.size() != materialData->textureBindings.size())
     {
@@ -777,8 +840,11 @@ bool MaterialSystem::ResolveSurfacePipelinePolicy(
     SurfacePathEligibility& outSurfacePathEligibility,
     MaterialBlendMode& outBlendMode,
     MaterialShadingModel& outShadingModel,
-    int32& outSortPriority) const noexcept
+    int32& outSortPriority,
+    bool* outMaterialTransport) const noexcept
 {
+    if (outMaterialTransport)
+        *outMaterialTransport = false;
     outCullMode = MaterialCullMode::Back;
     outShadowPolicy = MaterialShadowPolicy::CastAndReceive;
     outRequiresUV1 = false;
@@ -857,7 +923,7 @@ bool MaterialSystem::ResolveSurfacePipelinePolicy(
           (1ull << static_cast<uint8>(MaterialTextureSlot::ToonRamp))) != 0) ||
         descriptor.programFamily !=
             GetMaterialProgramFamily(descriptor.shadingModel) ||
-        descriptor.parameterLayoutHash != GetMaterialParameterLayoutHashV2())
+        !SupportsDirectLayout(*materialData))
     {
         // GFX15 supports the explicit raster translucency matrix only:
         // StandardLit Alpha/Premultiplied, Unlit Alpha/Premultiplied/Additive,
@@ -912,6 +978,8 @@ bool MaterialSystem::ResolveSurfacePipelinePolicy(
     outBlendMode = descriptor.blendMode;
     outShadingModel = descriptor.shadingModel;
     outSortPriority = descriptor.sortPriority;
+    if (outMaterialTransport)
+        *outMaterialTransport = (descriptor.featureMask & RVX_MATERIAL_TRANSPORT_FEATURE_MASK) != 0;
     return true;
 }
 
@@ -1137,12 +1205,14 @@ bool MaterialSystem::CreateMaterialClassificationTableSnapshot(
                 continue;
             }
             const auto* data = m_resourceRegistry->ResolveMaterial(material);
-            if (!data || !data->metadataValid)
+            if (!data || !data->metadataValid || !SupportsDirectLayout(*data))
                 return false;
+            // The global classification table exposes only the V2 prefix.
+            // V3 shading always consumes the independent direct constant buffer.
             rows->constants[slot] = MaterialBinder::ConvertToGPU(
                 data->staticDescriptor, data->sourceData, {}, slot);
             rows->semanticKeys[slot] = BuildMaterialClassificationSemanticKey(
-                material, rows->constants[slot]);
+                material, rows->constants[slot], data->sourceData);
             if (rows->semanticKeys[slot] == 0)
                 return false;
             rows->evidence.emplace_back(MakeMaterialTableRowEvidence(
@@ -1239,6 +1309,15 @@ MaterialBindingResult MaterialSystem::PrepareMaterialBinding(
             m_resourceRegistry != nullptr
         ? m_resourceRegistry->GetContentRevision(material)
         : 0;
+    if (options.solidBox || (materialData && !SupportsDirectLayout(*materialData, options)))
+    {
+        MaterialBindingResult result;
+        result.status = MaterialBindingStatus::Error;
+        result.material = material;
+        result.message = options.solidBox ? "Solid box data requires a guarded transparent snapshot"
+                                          : "Invalid direct material layout or unsupported transport parameter table";
+        return SetLastBindingResult(std::move(result));
+    }
     MaterialStaticDescriptor staticDescriptor;
     MaterialSourceData source;
     if (materialData && materialData->metadataValid)
@@ -1414,7 +1493,7 @@ std::shared_ptr<const MaterialBindingResult> MaterialSystem::BindingBatch::Prepa
     };
     RenderResourceRegistry* const registry = m_system.m_resourceRegistry;
     ResourceViewCache* const viewCache = m_viewCache ? m_viewCache : m_system.m_resourceViewCache;
-    if (m_epoch != m_system.m_bindingBatchEpoch || !m_system.m_initialized ||
+    if (options.solidBox || m_epoch != m_system.m_bindingBatchEpoch || !m_system.m_initialized ||
         registry == nullptr || viewCache == nullptr || !viewCache->IsInitialized() ||
         !material.IsValid())
     {
@@ -1594,28 +1673,39 @@ MaterialSystem::MaterialDescriptorKey MaterialSystem::MakeDescriptorKey(
 }
 
 bool MaterialSystem::CreateSnapshotResources(
-    const ResolvedMaterialTextures& textures, const MaterialGPUConstants& constants,
-    uint64 stride, RHIBufferRef& constantBuffer, RHIDescriptorSetRef& descriptorSet)
+    const ResolvedMaterialTextures& textures, std::span<const std::byte> constants,
+    uint64 stride, const PipelineCache* velocityRecording,
+    RHIBufferRef& constantBuffer, RHIDescriptorSetRef& descriptorSet)
 {
-    RHIBufferDesc bufferDesc;
-    bufferDesc.size = stride;
-    bufferDesc.usage = RHIBufferUsage::Constant;
-    bufferDesc.memoryType = RHIMemoryType::Upload;
-    bufferDesc.debugName = "ObjectVelocityRecordMaterialConstants";
-    constantBuffer = m_device->CreateBuffer(bufferDesc);
-    if (!constantBuffer)
-    {
+    constexpr const char* name = "ObjectVelocityRecordMaterialConstants";
+    if (constants.empty() || constants.size() > stride)
         return false;
+    if (velocityRecording)
+    {
+        // The velocity graph retains the buffer and its private descriptor.
+        // Reuse only retired storage with no outstanding snapshot references.
+        if (velocityRecording->GetDevice() != m_device)
+            return false;
+        constantBuffer = velocityRecording->CreateRecordingConstants(name, constants);
+        if (!constantBuffer || constantBuffer->GetSize() != stride)
+            return false;
     }
-    void* mapped = constantBuffer->Map();
-    if (!mapped)
+    else
     {
-        return false;
-    }
-    std::memcpy(mapped, &constants, sizeof(MaterialGPUConstants));
-    if (!constantBuffer->CommitMappedWrite())
-    {
-        return false;
+        RHIBufferDesc bufferDesc;
+        bufferDesc.size = stride;
+        bufferDesc.usage = RHIBufferUsage::Constant;
+        bufferDesc.memoryType = RHIMemoryType::Upload;
+        bufferDesc.debugName = name;
+        constantBuffer = m_device->CreateBuffer(bufferDesc);
+        if (!constantBuffer)
+            return false;
+        void* mapped = constantBuffer->Map();
+        if (!mapped)
+            return false;
+        std::memcpy(mapped, constants.data(), constants.size());
+        if (!constantBuffer->CommitMappedWrite())
+            return false;
     }
 
     RHIDescriptorSetDesc descriptorDesc;
@@ -1718,8 +1808,15 @@ bool MaterialSystem::CreateSnapshotResources(
 bool MaterialSystem::BuildMaterialBindingSnapshot(
     RenderResourceHandle material, ResourceViewCache* viewCache,
     MaterialBindingOptions options, MaterialBindingSnapshot& outSnapshot,
-    bool transparentRecording)
+    bool transparentRecording, const PipelineCache* velocityRecording)
 {
+    MaterialSolidGPUConstants payload;
+    const bool hasBox = options.solidBox != nullptr;
+    if (hasBox)
+    {
+        payload.box = *options.solidBox;
+        options.solidBox = nullptr;
+    }
     outSnapshot = {};
     if (!m_initialized || !m_device || !m_materialSetLayout || !m_defaultSampler)
     {
@@ -1734,6 +1831,26 @@ bool MaterialSystem::BuildMaterialBindingSnapshot(
 
     const RenderMaterialResourceData* materialData =
         m_resourceRegistry ? m_resourceRegistry->ResolveMaterial(material) : nullptr;
+    const bool guardedSolid = transparentRecording && materialData && materialData->metadataValid &&
+        materialData->sourceData.transport.flags == RVX_MATERIAL_TRANSPORT_SOLID;
+    if (hasBox != guardedSolid || (hasBox && !IsUsableSolidBox(payload.box)))
+    {
+        MaterialBindingResult result;
+        result.status = MaterialBindingStatus::Error;
+        result.material = material;
+        result.message = "Guarded solid translucency requires exactly one valid per-object box";
+        SetLastBindingResult(std::move(result));
+        return false;
+    }
+    if (materialData && !SupportsDirectLayout(*materialData, options))
+    {
+        MaterialBindingResult result;
+        result.status = MaterialBindingStatus::Error;
+        result.material = material;
+        result.message = "Invalid direct material layout or unsupported transport parameter table";
+        SetLastBindingResult(std::move(result));
+        return false;
+    }
     MaterialStaticDescriptor staticDescriptor;
     MaterialSourceData source;
     if (materialData && materialData->metadataValid)
@@ -1772,16 +1889,17 @@ bool MaterialSystem::BuildMaterialBindingSnapshot(
     }
 
     source.textureFlags = textures.textureFlags;
-    MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
-        staticDescriptor, source, textures.textureBindings, material.slot);
-    EncodeNormalMapFormats(constants, textures.normal, textures.clearcoatNormal);
+    payload.surface = EncodeDirectConstants(staticDescriptor, source, textures.textureBindings,
+                                            material.slot, textures.normal, textures.clearcoatNormal);
+    const auto& constants = payload.surface;
+    const auto bytes = guardedSolid ? std::as_bytes(std::span(&payload, 1)) : DirectConstantBytes(constants);
     const uint64 stride = m_materialConstantStride != 0
-        ? m_materialConstantStride : AlignConstantBufferSize(sizeof(MaterialGPUConstants));
+        ? m_materialConstantStride : AlignConstantBufferSize(bytes.size());
     const uint64 materialRevision = materialData && m_resourceRegistry
         ? m_resourceRegistry->GetContentRevision(material) : 0;
     // Standalone prepared recordings have no submission/abort callback.
     // Their token must remain the sole owner beyond the preparation call.
-    const bool cacheable = transparentRecording && m_transparentRecordingActive && !textures.usedFallback &&
+    const bool cacheable = transparentRecording && !guardedSolid && m_transparentRecordingActive && !textures.usedFallback &&
         !options.materialParameterTable && textures.pageIdentity == 0 &&
         material.IsValid() && materialRevision != 0 && resolvedViewCache &&
         resolvedViewCache->IsInitialized();
@@ -1818,7 +1936,10 @@ bool MaterialSystem::BuildMaterialBindingSnapshot(
                 cached.snapshot.descriptorSet->IsReadyForBinding(m_materialSetLayout) &&
                 cached.descriptor == key && cached.stride == stride &&
                 previous.material == material && previous.contentRevision == materialRevision &&
-                std::memcmp(&cached.constants, &constants, sizeof(constants)) == 0 &&
+                previous.parameterLayoutHash == staticDescriptor.parameterLayoutHash &&
+                previous.featureMask == staticDescriptor.featureMask &&
+                bytes.size() <= sizeof(cached.constants) &&
+                std::memcmp(&cached.constants, bytes.data(), bytes.size()) == 0 &&
                 std::equal(previous.textureEntries.begin(), previous.textureEntries.end(),
                            textures.textureEntries.begin(), textures.textureEntries.end(), sameDependency))
             {
@@ -1834,7 +1955,8 @@ bool MaterialSystem::BuildMaterialBindingSnapshot(
 
     RHIBufferRef constantBuffer;
     RHIDescriptorSetRef descriptorSet;
-    if (!CreateSnapshotResources(textures, constants, stride, constantBuffer, descriptorSet))
+    if (!CreateSnapshotResources(textures, bytes, stride, velocityRecording,
+                                 constantBuffer, descriptorSet))
         return false;
 
     MaterialBindingResult binding;
@@ -1842,7 +1964,7 @@ bool MaterialSystem::BuildMaterialBindingSnapshot(
                                             : MaterialBindingStatus::Ready;
     binding.descriptorSet = descriptorSet.Get();
     binding.dynamicOffsets = {0};
-    binding.textureFlags = constants.textureFlags;
+    binding.textureFlags = constants.base.textureFlags;
     binding.fallbackTextureFlags = textures.fallbackTextureFlags;
     binding.parameterLayoutHash = staticDescriptor.parameterLayoutHash;
     binding.featureMask = staticDescriptor.featureMask;
@@ -1866,7 +1988,7 @@ bool MaterialSystem::BuildMaterialBindingSnapshot(
             ? m_resourceRegistry->GetContentRevision(material)
             : 0);
     FinalizeSemanticDescriptorEvidence(
-        binding, material, constants, textures);
+        binding, material, constants, textures, guardedSolid ? &payload.box : nullptr);
 
     outSnapshot.constantBuffer = std::move(constantBuffer);
     outSnapshot.descriptorSet = std::move(descriptorSet);
@@ -1939,14 +2061,14 @@ MaterialBindingResult MaterialSystem::PrepareResolvedMaterialBinding(
         return SetLastBindingResult(std::move(result));
     }
     source.textureFlags = textures.textureFlags;
-    MaterialGPUConstants constants = MaterialBinder::ConvertToGPU(
-        staticDescriptor, source, textures.textureBindings, material.slot);
-    EncodeNormalMapFormats(constants, textures.normal, textures.clearcoatNormal);
+    const auto constants = EncodeDirectConstants(staticDescriptor, source, textures.textureBindings,
+                                                material.slot, textures.normal, textures.clearcoatNormal);
+    const auto bytes = DirectConstantBytes(constants);
 
     FrameConstantUploadAllocation allocation;
     if (!m_materialConstantUploadArena ||
         !m_materialConstantUploadArena->Allocate(
-            &constants, sizeof(constants), allocation))
+            bytes.data(), bytes.size(), allocation))
     {
         // Allocate may have marked an upload page unusable. Outstanding
         // memoized bindings must stop supplying its previously written slots.
@@ -1954,7 +2076,7 @@ MaterialBindingResult MaterialSystem::PrepareResolvedMaterialBinding(
         m_pageDescriptorState = PageDescriptorState::Invalidated;
         MaterialBindingResult result;
         result.status = MaterialBindingStatus::Error;
-        result.textureFlags = constants.textureFlags;
+        result.textureFlags = constants.base.textureFlags;
         result.fallbackTextureFlags = textures.fallbackTextureFlags;
         result.usedFallback = textures.usedFallback;
         result.materialName = materialName;
@@ -1972,7 +2094,7 @@ MaterialBindingResult MaterialSystem::PrepareResolvedMaterialBinding(
         result.status = setResult.status == MaterialBindingStatus::None ? MaterialBindingStatus::Error
                                                                         : setResult.status;
         result.constantsUpdated = true;
-        result.textureFlags = constants.textureFlags;
+        result.textureFlags = constants.base.textureFlags;
         result.fallbackTextureFlags = textures.fallbackTextureFlags;
         result.usedFallback = textures.usedFallback || setResult.usedFallback;
         result.materialName = materialName;
@@ -1989,7 +2111,7 @@ MaterialBindingResult MaterialSystem::PrepareResolvedMaterialBinding(
     result.descriptorSetRef = std::move(setResult.descriptorSetRef);
     result.dynamicOffsets = {allocation.dynamicOffset};
     result.constantsUpdated = true;
-    result.textureFlags = constants.textureFlags;
+    result.textureFlags = constants.base.textureFlags;
     result.fallbackTextureFlags = textures.fallbackTextureFlags;
     result.parameterLayoutHash = staticDescriptor.parameterLayoutHash;
     result.featureMask = staticDescriptor.featureMask;
@@ -2025,8 +2147,9 @@ MaterialBindingResult MaterialSystem::PrepareResolvedMaterialBinding(
 void MaterialSystem::FinalizeSemanticDescriptorEvidence(
     MaterialBindingResult& result,
     RenderResourceHandle requestedMaterial,
-    const MaterialGPUConstants& constants,
-    const ResolvedMaterialTextures& textures)
+    const MaterialGPUConstantsV3& constants,
+    const ResolvedMaterialTextures& textures,
+    const MaterialSolidBoxGPUParameters* solidBox)
 {
     result.textureEntries = textures.textureEntries;
     if (!result.IsDrawable())
@@ -2035,7 +2158,24 @@ void MaterialSystem::FinalizeSemanticDescriptorEvidence(
     }
 
     result.descriptorContentKey = BuildSemanticDescriptorContentKey(
-        requestedMaterial, constants, result.textureEntries);
+        requestedMaterial, constants.base, result.textureEntries, &constants.transport);
+    if (result.descriptorContentKey && solidBox)
+    {
+        auto& key = result.descriptorContentKey;
+        const auto append = [&key](const Vec4& v)
+        {
+            HashBindingFloat(key, v.x);
+            HashBindingFloat(key, v.y);
+            HashBindingFloat(key, v.z);
+            HashBindingFloat(key, v.w);
+        };
+        append(solidBox->minimumVersion);
+        append(solidBox->maximumOrientation);
+        for (const Vec4& row : solidBox->worldToLocal)
+            append(row);
+        if (key == 0)
+            key = 1;
+    }
     if (result.descriptorContentKey == 0 || !result.material.IsValid() ||
         result.contentRevision == 0)
     {
@@ -2073,7 +2213,8 @@ uint64 MaterialSystem::ResolveSemanticDescriptorRevision(
 uint64 MaterialSystem::BuildSemanticDescriptorContentKey(
     RenderResourceHandle requestedMaterial,
     const MaterialGPUConstants& constants,
-    const std::vector<MaterialBindingTextureEntry>& textureEntries) const noexcept
+    const std::vector<MaterialBindingTextureEntry>& textureEntries,
+    const MaterialTransportGPUParameters* transport) const noexcept
 {
     uint64 hash = FNV_OFFSET;
     HashBindingValue(hash, RASTER_MATERIAL_SEMANTIC_DOMAIN);
@@ -2093,6 +2234,8 @@ uint64 MaterialSystem::BuildSemanticDescriptorContentKey(
         HashBindingValue(hash, RASTER_MATERIAL_MISSING_ASSET_TOKEN);
     }
     HashRasterMaterialConstants(hash, constants);
+    if (transport)
+        HashTransport(hash, *transport);
 
     for (uint8 slotValue =
              static_cast<uint8>(MaterialUploadTextureSlot::BaseColor);
@@ -2142,7 +2285,8 @@ uint64 MaterialSystem::BuildSemanticDescriptorContentKey(
 
 uint64 MaterialSystem::BuildMaterialClassificationSemanticKey(
     RenderResourceHandle material,
-    const MaterialGPUConstants& constants) const noexcept
+    const MaterialGPUConstants& constants,
+    const MaterialSourceData& source) const noexcept
 {
     if (!material.IsValid() || m_resourceRegistry == nullptr)
     {
@@ -2163,6 +2307,8 @@ uint64 MaterialSystem::BuildMaterialClassificationSemanticKey(
     HashBindingValue(hash, material.generation);
     HashBindingValue(hash, contentRevision);
     HashRasterMaterialConstants(hash, constants);
+    if (source.transport.flags)
+        HashTransport(hash, EncodeMaterialTransportParameters(source));
     return hash == 0 ? 1 : hash;
 }
 
@@ -2218,6 +2364,9 @@ size_t MaterialSystem::MaterialDescriptorKeyHash::operator()(const MaterialDescr
 
 bool MaterialSystem::CreateConstantBuffer()
 {
+    static_assert(sizeof(MaterialSolidGPUConstants) <=
+                  ((sizeof(MaterialGPUConstants) + RVX_CONSTANT_BUFFER_ALIGNMENT - 1) &
+                   ~(RVX_CONSTANT_BUFFER_ALIGNMENT - 1)));
     m_materialConstantStride = AlignConstantBufferSize(sizeof(MaterialGPUConstants));
 
     RHIBufferDesc cbDesc;

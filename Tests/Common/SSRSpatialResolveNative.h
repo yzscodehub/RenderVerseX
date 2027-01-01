@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Common/SSRGridNative.h"
 #include "RHI/RHI.h"
 #include "ShaderCompiler/ShaderCompiler.h"
 
@@ -319,5 +320,6 @@ void CSFilterProbe(uint3 id : SV_DispatchThreadID)
     {
         ASSERT_NO_FATAL_FAILURE(ValidateSSRSpatialResolveVariant(device, shaderDirectory, false));
         ASSERT_NO_FATAL_FAILURE(ValidateSSRSpatialResolveVariant(device, shaderDirectory, true));
+        ASSERT_NO_FATAL_FAILURE(ValidateSSRGridNative(device, shaderDirectory));
     }
 } // namespace RVX::Test

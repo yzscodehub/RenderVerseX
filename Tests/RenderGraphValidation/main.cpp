@@ -725,6 +725,17 @@ TEST(RenderGraphValidation, TextureViewRealizationFailureRollsBackTextureLease)
     RenderGraph graph;
     RenderGraphValidationAccess::SetDevice(graph, &device);
     RenderGraphValidationAccess::SetTransientResourcePool(graph, &pool);
+    // The import remains in the definition even if allocating an unrelated
+    // pass view fails. Both the binding and its owner must survive rollback.
+    RHIBufferDesc bufferDesc;
+    bufferDesc.size = 256;
+    bufferDesc.usage = RHIBufferUsage::ShaderResource;
+    auto imported = device.CreateBuffer(bufferDesc);
+    ASSERT_TRUE(imported);
+    EXPECT_FALSE(graph.RetainImportedResourceOwner({}));
+    ASSERT_TRUE(graph.RetainImportedResourceOwner(Ref<RefCounted>(imported)));
+    ASSERT_TRUE(graph.ImportBuffer(imported, RHIResourceState::ShaderResource).IsValid());
+    EXPECT_EQ(imported->GetRefCount(), 3u);
     const RGTextureHandle color = graph.CreateTexture(
         RHITextureDesc::RenderTarget(
             64, 64, RHIFormat::RGBA8_UNORM));
@@ -760,8 +771,10 @@ TEST(RenderGraphValidation, TextureViewRealizationFailureRollsBackTextureLease)
     EXPECT_EQ(pool.GetStats().leaseAbortCount, 1u);
     EXPECT_EQ(graph.GetCompileStats().partialRealizationRollbackCount, 1u);
     EXPECT_FALSE(RenderGraphValidationAccess::TakeExecution(graph));
+    EXPECT_EQ(imported->GetRefCount(), 3u);
 
     RenderGraphValidationAccess::Reset(graph);
+    EXPECT_EQ(imported->GetRefCount(), 1u);
     pool.EndFrame();
     pool.Shutdown();
 }
@@ -1381,6 +1394,351 @@ TEST(RenderGraphValidation, TransientTexturePoolSeparatesOptimizedClearIdentity)
     pool.ReleaseTexture(second.texture, second.accessSnapshot);
     pool.EndFrame();
     pool.Shutdown();
+}
+
+TEST(RenderGraphValidation, TransientBudgetChargesOnlyPhysicalSlotsRequested)
+{
+    FakeDevice device;
+    device.MutableCapabilities().supportsExplicitAliasingBarriers = true;
+    constexpr uint64 bytes = 65536;
+    auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 3 * bytes});
+    TransientResourcePool pool;
+    pool.Initialize(&device, nullptr, nullptr, 2, budget);
+    pool.BeginFrame();
+    auto desc = RHITextureDesc::RenderTarget(16, 16, RHIFormat::RGBA8_UNORM);
+    desc.debugName = "NotAWorkClass";
+    auto light = pool.AcquireTextureLease(desc, RenderWorkClass::Lighting);
+    ASSERT_TRUE(light);
+    EXPECT_EQ(device.createTextureCount, 1u);
+    ASSERT_TRUE(light.AbortUnsubmitted());
+    desc.debugName = "Shadow";
+    auto reused = pool.AcquireTextureLeaseFromGraphicsBoundary(desc, RenderWorkClass::Lighting);
+    ASSERT_TRUE(reused);
+    EXPECT_TRUE(reused.reused);
+    EXPECT_EQ(device.textureMemoryRequirementQueryCount, 1u);
+    auto second = pool.AcquireTextureLease(desc, RenderWorkClass::Lighting);
+    ASSERT_TRUE(second);
+    EXPECT_FALSE(second.reused);
+    auto shadow = pool.AcquireTextureLease(desc, RenderWorkClass::Shadow);
+    ASSERT_TRUE(shadow);
+    EXPECT_FALSE(shadow.reused);
+    EXPECT_FALSE(pool.AcquireTextureLease(desc));
+    ASSERT_TRUE(shadow.AbortUnsubmitted());
+    ASSERT_TRUE(second.AbortUnsubmitted());
+    ASSERT_TRUE(reused.AbortUnsubmitted());
+    EXPECT_EQ(device.textureCreateAttemptCount, 3u);
+    pool.EndFrame();
+    EXPECT_EQ(pool.GetStats().budgetRequirementBytes, 3 * bytes);
+    EXPECT_EQ(pool.GetStats().budgetEstimatedBytes, 0u);
+    EXPECT_EQ(pool.GetStats().budgetReserveSkips, 3u);
+    EXPECT_EQ(pool.GetStats().budgetRejections, 1u);
+    const auto charges = budget->GetSnapshot();
+    EXPECT_EQ(charges.activeLeases, 3u);
+    EXPECT_EQ(charges.byClass[static_cast<size_t>(RenderWorkClass::Lighting)].resident, 2 * bytes);
+    EXPECT_EQ(charges.byClass[static_cast<size_t>(RenderWorkClass::Shadow)].resident, bytes);
+    pool.EvictUnused(0);
+    EXPECT_EQ(budget->GetSnapshot().used, RenderWorkBytes{});
+    EXPECT_EQ(pool.GetStats().budgetRequirementBytes, 0u);
+    EXPECT_EQ(pool.GetStats().budgetEstimatedBytes, 0u);
+    pool.Shutdown();
+}
+
+TEST(RenderGraphValidation, TransientBufferBudgetReclaimsFreeSlotsAndRejectsStaleSlots)
+{
+    FakeDevice device;
+    auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 512});
+    TransientResourcePool pool;
+    pool.Initialize(&device, nullptr, nullptr, 3, budget);
+    RHIBufferDesc desc;
+    desc.size = 256;
+    desc.usage = RHIBufferUsage::UnorderedAccess;
+    auto first = pool.AcquireBufferLease(desc);
+    EXPECT_EQ(device.createBufferCount, 1u);
+    auto second = pool.AcquireBufferLease(desc);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_FALSE(second.reused);
+    EXPECT_EQ(device.createBufferCount, 2u);
+    EXPECT_EQ(device.bufferMemoryRequirementQueryCount, 2u);
+    EXPECT_FALSE(pool.AcquireBufferLease(desc, RenderWorkClass::Shadow));
+    ASSERT_TRUE(first.AbortUnsubmitted());
+    auto shadow = pool.AcquireBufferLease(desc, RenderWorkClass::Shadow);
+    ASSERT_TRUE(shadow);
+    EXPECT_FALSE(shadow.reused);
+    EXPECT_EQ(device.createBufferCount, 3u);
+    EXPECT_EQ(budget->GetSnapshot().byClass[static_cast<size_t>(RenderWorkClass::Shadow)].resident, 256u);
+    ASSERT_TRUE(shadow.AbortUnsubmitted());
+    ASSERT_TRUE(second.AbortUnsubmitted());
+    pool.EndFrame();
+    EXPECT_EQ(pool.GetStats().budgetEstimatedBytes, 512u);
+    EXPECT_EQ(pool.GetStats().budgetReserveSkips, 6u);
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 2u);
+    budget->Invalidate();
+    RenderWorkLease current;
+    ASSERT_EQ(budget->TryAcquire(RenderWorkClass::Geometry, {.resident = 64}, current),
+              RenderBudgetResult::Accepted);
+    EXPECT_FALSE(pool.AcquireBufferLease(desc));
+    EXPECT_EQ(pool.GetStats().budgetEstimatedBytes, 0u);
+    pool.Shutdown();
+    EXPECT_EQ(budget->GetSnapshot().used.resident, 64u);
+}
+
+TEST(RenderGraphValidation, BufferHashCollisionRequiresExactPhysicalDescriptor)
+{
+    // These two sizes collide under HashBufferDesc for the default heap,
+    // ShaderResource usage and zero stride. A lookup hash cannot prove size.
+    for (const bool budgeted : {false, true})
+    {
+        SCOPED_TRACE(budgeted);
+        FakeDevice device;
+        TransientResourcePool pool;
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 1016});
+        pool.Initialize(&device, nullptr, nullptr, 1, budgeted ? budget : nullptr);
+        RHIBufferDesc desc;
+        desc.size = 1016;
+        desc.usage = RHIBufferUsage::ShaderResource;
+        auto small = pool.AcquireBufferLease(desc);
+        ASSERT_TRUE(small);
+        ASSERT_TRUE(small.AbortUnsubmitted());
+        desc.size = 1020;
+        auto large = pool.AcquireBufferLease(desc);
+        if (budgeted)
+        {
+            EXPECT_FALSE(large);
+            EXPECT_EQ(device.createBufferCount, 1u);
+            EXPECT_EQ(budget->GetSnapshot().used.resident, 1016u);
+        }
+        else
+        {
+            ASSERT_TRUE(large);
+            EXPECT_FALSE(large.reused);
+            EXPECT_EQ(large.buffer->GetSize(), 1020u);
+            ASSERT_TRUE(large.AbortUnsubmitted());
+        }
+        desc.size = 1016;
+        desc.debugName = "Renamed";
+        auto reused = pool.AcquireBufferLease(desc);
+        ASSERT_TRUE(reused);
+        EXPECT_TRUE(reused.reused);
+        EXPECT_EQ(reused.buffer->GetSize(), 1016u);
+        ASSERT_TRUE(reused.AbortUnsubmitted());
+        pool.Shutdown();
+    }
+}
+
+TEST(RenderGraphValidation, TransientBudgetRejectsOverflowAndRefundsFailedCreation)
+{
+    FakeDevice device;
+    auto budget = std::make_shared<RenderWorkBudget>();
+    TransientResourcePool pool;
+    pool.Initialize(&device, nullptr, nullptr, 1, budget);
+    constexpr uint32 maximum = std::numeric_limits<uint32>::max();
+    EXPECT_FALSE(pool.AcquireTextureLease(
+        RHITextureDesc::RenderTarget(maximum, maximum, RHIFormat::RGBA16_FLOAT)));
+    EXPECT_EQ(device.textureCreateAttemptCount, 0u);
+    EXPECT_EQ(device.textureMemoryRequirementQueryCount, 0u);
+    auto desc = RHITextureDesc::Texture2D(8, 8, RHIFormat::RGBA8_UNORM);
+    desc.dimension = RHITextureDimension::TextureCube;
+    desc.mipLevels = 2;
+    device.failTextureCreationAfter = 0;
+    EXPECT_FALSE(pool.AcquireTextureLease(desc));
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+    constexpr uint64 expected = (8 * 8 + 4 * 4) * 6 * 4;
+    EXPECT_EQ(budget->GetSnapshot().peakDevice, expected);
+    device.failTextureCreationAfter = 1;
+    auto cube = pool.AcquireTextureLease(desc);
+    ASSERT_TRUE(cube);
+    ASSERT_TRUE(cube.AbortUnsubmitted());
+    pool.EndFrame();
+    EXPECT_EQ(pool.GetStats().budgetEstimatedBytes, expected);
+    pool.EvictUnused(0);
+    EXPECT_EQ(pool.GetStats().budgetEstimatedBytes, 0u);
+    EXPECT_EQ(budget->GetSnapshot().used.resident, 0u);
+    pool.Shutdown();
+    EXPECT_EQ(budget->GetSnapshot().used.resident, 0u);
+}
+
+TEST(RenderGraphValidation, BudgetedGraphRejectsUnchargedFallbackAndAliasHeaps)
+{
+    for (const bool alias : {false, true})
+    for (const uint64 limit : {0ull, 65536ull, 131072ull})
+    {
+        SCOPED_TRACE(alias);
+        SCOPED_TRACE(limit);
+        FakeDevice device;
+        device.MutableCapabilities().supportsExplicitAliasingBarriers = true;
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = limit});
+        TransientResourcePool pool;
+        pool.Initialize(&device, nullptr, nullptr, 2, budget);
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        RenderGraphValidationAccess::SetTransientResourcePool(graph, &pool);
+        RenderGraphValidationAccess::SetMemoryAliasingEnabled(graph, alias);
+        const auto target = graph.CreateTexture(
+            RHITextureDesc::RenderTarget(16, 16, RHIFormat::RGBA8_UNORM), RenderWorkClass::Lighting);
+        RHIBufferDesc desc;
+        desc.size = 256;
+        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess;
+        desc.stride = 16;
+        const auto buffer = graph.CreateBuffer(desc, RenderWorkClass::Shadow);
+        struct Data { RGTextureHandle color; RGBufferHandle work; };
+        bool executed = false;
+        graph.AddPass<Data>("BudgetedOutputs", RenderGraphPassType::Graphics,
+            [=](RenderGraphBuilder& builder, Data& data)
+            {
+                data.color = builder.Write(target, RHIResourceState::RenderTarget);
+                data.work = builder.Write(buffer, RHIResourceState::UnorderedAccess);
+            },
+            [&executed](const Data&, RenderGraphPassContext&) { executed = true; });
+        graph.SetExportState(target, RHIResourceState::ShaderResource);
+        graph.SetExportState(buffer, RHIResourceState::ShaderResource);
+        RenderGraphValidationAccess::Compile(graph);
+        ASSERT_TRUE(graph.GetCompileStats().compileValid);
+        EXPECT_EQ(device.textureMemoryRequirementQueryCount, 0u);
+        EXPECT_EQ(device.bufferMemoryRequirementQueryCount, 0u);
+        FakeCommandContext context;
+        RenderGraphValidationAccess::Execute(graph, context);
+        auto execution = RenderGraphValidationAccess::TakeExecution(graph);
+        const bool success = !alias && limit == 131072;
+        EXPECT_EQ(executed, success);
+        ASSERT_EQ(static_cast<bool>(execution), success);
+        EXPECT_EQ(device.textureCreateAttemptCount, !alias && limit >= 65536 ? 1u : 0u);
+        EXPECT_EQ(device.createBufferCount, success ? 1u : 0u);
+        EXPECT_EQ(device.createPlacedTextureCount, 0u);
+        EXPECT_EQ(device.createPlacedBufferCount, 0u);
+        if (success)
+        {
+            const auto charges = budget->GetSnapshot();
+            EXPECT_EQ(charges.byClass[static_cast<size_t>(RenderWorkClass::Lighting)].resident, 65536u);
+            EXPECT_EQ(charges.byClass[static_cast<size_t>(RenderWorkClass::Shadow)].resident, 65536u);
+            EXPECT_TRUE(execution.AbortUnsubmitted());
+        }
+        EXPECT_EQ(pool.GetStats().recordingTextureLeases, 0u);
+        EXPECT_EQ(pool.GetStats().recordingBufferLeases, 0u);
+        EXPECT_EQ(budget->GetSnapshot().used.resident, alias ? 0u : limit);
+        if (!alias && limit == 65536)
+        {
+            // The failed graph returned its one physical texture to the pool.
+            // Raising the limit allows a retry without another texture allocation.
+            budget->SetLimits({.device = 131072});
+            RenderGraphValidationAccess::Execute(graph, context);
+            auto retry = RenderGraphValidationAccess::TakeExecution(graph);
+            ASSERT_TRUE(retry);
+            EXPECT_TRUE(executed);
+            EXPECT_EQ(device.textureCreateAttemptCount, 1u);
+            EXPECT_EQ(device.createBufferCount, 1u);
+            EXPECT_EQ(budget->GetSnapshot().used.resident, 131072u);
+            EXPECT_TRUE(retry.AbortUnsubmitted());
+        }
+        RenderGraphValidationAccess::Reset(graph);
+        pool.Shutdown();
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+    }
+}
+
+TEST(RenderGraphValidation, BudgetPressureRespectsPendingSubmissionAndReclaimsAfterCompletion)
+{
+    FakeDevice device;
+    device.EnableTimelineRetirement();
+    device.deferTimelineSignals = true;
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    RenderRetirementQueue queue;
+    ASSERT_TRUE(queue.Initialize(&tracker));
+    auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 1024});
+    TransientResourcePool pool;
+    pool.Initialize(&device, &tracker, &queue, 2, budget);
+    auto light = pool.AcquireTextureLease(
+        RHITextureDesc::RenderTarget(16, 16, RHIFormat::RGBA8_UNORM), RenderWorkClass::Lighting);
+    ASSERT_TRUE(light);
+    FakeCommandContext context;
+    const auto point = tracker.Submit(&context);
+    GPUCompletionToken token;
+    ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
+    ASSERT_TRUE(light.Commit(token, {}));
+    RHIBufferDesc desc;
+    desc.size = 1024;
+    desc.usage = RHIBufferUsage::ShaderResource;
+    EXPECT_FALSE(pool.AcquireBufferLease(desc, RenderWorkClass::Shadow));
+    EXPECT_EQ(pool.GetStats().inFlightTextureLeases, 1u);
+    EXPECT_EQ(queue.GetDiagnostics().entryCount, 0u);
+    EXPECT_EQ(device.waitIdleCount, 0u);
+    ASSERT_TRUE(device.deferredFence);
+    device.deferredFence->Signal(point.value);
+    auto shadow = pool.AcquireBufferLease(desc, RenderWorkClass::Shadow);
+    ASSERT_TRUE(shadow);
+    EXPECT_EQ(pool.GetStats().inFlightTextureLeases, 0u);
+    EXPECT_EQ(pool.GetStats().budgetEstimatedBytes, 1024u);
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 1u);
+    EXPECT_EQ(budget->GetSnapshot().byClass[static_cast<size_t>(RenderWorkClass::Lighting)].resident, 0u);
+    ASSERT_TRUE(shadow.AbortUnsubmitted());
+    pool.Shutdown();
+    tracker.Shutdown();
+}
+
+TEST(RenderGraphValidation, BudgetedRetirementWaitsForEveryDomainOrDeviceLoss)
+{
+    for (const bool lost : {false, true})
+    {
+        SCOPED_TRACE(lost);
+        FakeDevice device;
+        device.EnableTimelineRetirement();
+        device.deferTimelineSignals = true;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        auto budget = std::make_shared<RenderWorkBudget>();
+        TransientResourcePool pool;
+        pool.Initialize(&device, &tracker, &queue, 1, budget);
+        auto texture = pool.AcquireTextureLease(
+            RHITextureDesc::RenderTarget(16, 16, RHIFormat::RGBA8_UNORM), RenderWorkClass::Shadow);
+        RHIBufferDesc desc;
+        desc.size = 256;
+        desc.usage = RHIBufferUsage::UnorderedAccess;
+        auto buffer = pool.AcquireBufferLease(desc, RenderWorkClass::Lighting);
+        ASSERT_TRUE(texture);
+        ASSERT_TRUE(buffer);
+        FakeCommandContext graphics;
+        FakeCommandContext compute(RHICommandQueueType::Compute);
+        const auto first = tracker.Submit(&graphics);
+        auto graphicsFence = device.deferredFence;
+        const auto second = tracker.Submit(&compute);
+        auto computeFence = device.deferredFence;
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, first));
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, second));
+        ASSERT_EQ(token.count, 2u);
+        ASSERT_TRUE(texture.Commit(token, {}));
+        ASSERT_TRUE(buffer.Commit(token, {}));
+        constexpr uint64 bytes = 16 * 16 * 4 + 256;
+        EXPECT_EQ(budget->GetSnapshot().used.resident, bytes);
+        budget->SetLimits({.device = 0});
+        if (lost)
+            pool.Shutdown();
+        else
+            pool.EvictUnused(0);
+        EXPECT_EQ(budget->GetSnapshot().used.resident, 0u);
+        EXPECT_EQ(budget->GetSnapshot().used.retiring, bytes);
+        graphicsFence->Signal(first.value);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Pending);
+        EXPECT_EQ(budget->GetSnapshot().used.retiring, bytes);
+        if (lost)
+        {
+            tracker.MarkDeviceLost();
+            EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Lost);
+            EXPECT_EQ(budget->GetSnapshot().used.retiring, bytes);
+            EXPECT_EQ(queue.ForceDeviceLostTeardown(), GPUCompletionStatus::Lost);
+        }
+        else
+        {
+            computeFence->Signal(second.value);
+            EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
+        }
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+        pool.Shutdown();
+        tracker.Shutdown();
+    }
 }
 
 TEST(RenderGraphValidation, TransientLeaseIsMoveOnlyGenerationSafeAndAbortable)
@@ -5605,6 +5963,157 @@ TEST(RenderGraphValidation, MultiQueueTerminalJoinsIndependentBranchesAndFoldsAl
         }));
 }
 
+TEST(RenderGraphValidation, FroxelImportsReturnToGraphicsBeforeTheNextGraphicsOnlyFrame)
+{
+    using Snapshot = RHITextureAccessSnapshot;
+    using Handles = std::array<RGTextureHandle, 3>;
+    enum class Omit : uint8 { None, ReadHistory, Neutral };
+    for (const auto omit : {Omit::None, Omit::ReadHistory, Omit::Neutral})
+    {
+        SCOPED_TRACE(static_cast<int>(omit));
+        FakeDevice device;
+        device.EnableTimelineRetirement();
+        auto& caps = device.MutableCapabilities();
+        caps.supportsQueueSubmissionPlan = true;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        auto historyDesc = RHITextureDesc::Texture2D(8, 4, RHIFormat::RGBA16_FLOAT,
+            RHITextureUsage::ShaderResource | RHITextureUsage::UnorderedAccess);
+        historyDesc.dimension = RHITextureDimension::Texture3D;
+        historyDesc.depth = 4;
+        auto shadowDesc = RHITextureDesc::Texture2D(1, 1, RHIFormat::R32_FLOAT,
+                                                    RHITextureUsage::ShaderResource);
+        shadowDesc.arraySize = 2;
+        const std::array<RHITextureRef, 3> textures{
+            device.CreateTexture(historyDesc), device.CreateTexture(historyDesc),
+            device.CreateTexture(shadowDesc)};
+        const auto graphicsRead = MakeRHITextureAccessSnapshot(
+            RHIResourceState::ShaderResource, RHIShaderStage::All, GPUQueueDomain::Graphics);
+        std::array<Snapshot, 3> access{graphicsRead, graphicsRead, graphicsRead};
+        const auto record = [&](RenderGraph& graph, Omit missing)
+        {
+            RenderGraphValidationAccess::SetDevice(graph, &device);
+            // A dropped presentation does not swap the history indices.
+            const Handles handles{
+                graph.ImportTexture(textures[0], access[0], {"HistoryRead", RGImportedResourceClass::History}),
+                graph.ImportTexture(textures[1], access[1], {"HistoryWrite", RGImportedResourceClass::History}),
+                graph.ImportTexture(textures[2], access[2], {"NeutralShadow", RGImportedResourceClass::Persistent})};
+            const auto injected = graph.CreateTexture(historyDesc);
+            struct Data {};
+            graph.AddPass<Data>(
+                "FroxelVolumetricInjection", RenderGraphPassType::Compute,
+                [=](RenderGraphBuilder& builder, Data&)
+                {
+                    for (const auto input : {handles[0], handles[2]})
+                        static_cast<void>(builder.Read(input, RHIResourceState::ShaderResource,
+                                                       RHIShaderStage::Compute));
+                    static_cast<void>(builder.Write(injected, RHIResourceState::UnorderedAccess));
+                },
+                [](const Data&, RHICommandContext&) {});
+            graph.AddPass<Data>(
+                "FroxelVolumetricTemporalResolve", RenderGraphPassType::Compute,
+                [=](RenderGraphBuilder& builder, Data&)
+                {
+                    static_cast<void>(builder.Read(injected, RHIResourceState::ShaderResource,
+                                                   RHIShaderStage::Compute));
+                    static_cast<void>(builder.Write(handles[1], RHIResourceState::UnorderedAccess));
+                    builder.SetExportState(handles[1], RHIResourceState::ShaderResource);
+                    if (missing != Omit::ReadHistory)
+                        builder.SetExportState(handles[0], RHIResourceState::ShaderResource);
+                    if (missing != Omit::Neutral)
+                        builder.SetExportState(handles[2], RHIResourceState::ShaderResource);
+                },
+                [](const Data&, RHICommandContext&) {});
+            return handles;
+        };
+
+        RenderGraph first;
+        const auto handles = record(first, omit);
+        RenderGraphCompileOptions options;
+        options.queuePolicy = RGQueuePolicy::PreferMultiQueue;
+        options.hasCapabilitySnapshot = true;
+        options.capabilities = caps;
+        RenderGraphCompiler compiler;
+        ASSERT_TRUE(compiler.Compile(first, options));
+        ASSERT_EQ(first.GetQueueExecutionMode(), RenderGraph::QueueExecutionMode::MultiQueue);
+        RenderGraph::RecordedQueueSubmission recorded;
+        ASSERT_TRUE(RenderGraphValidationAccess::RecordQueueSubmission(first, recorded));
+        ASSERT_TRUE(ValidateRHIQueueSubmissionPlan(recorded.plan));
+        const uint32 terminal = recorded.plan.terminalGraphicsBatchIndex;
+        ASSERT_LT(terminal, recorded.ownedContexts.size());
+        ASSERT_EQ(recorded.plan.batches[terminal].queueType, RHICommandQueueType::Graphics);
+        for (size_t i = 0; i < handles.size(); ++i)
+        {
+            SCOPED_TRACE(i);
+            const bool exported = !((i == 0 && omit == Omit::ReadHistory) ||
+                                    (i == 2 && omit == Omit::Neutral));
+            bool released = false, acquired = false;
+            for (size_t batch = 0; batch < recorded.ownedContexts.size(); ++batch)
+            {
+                const auto* commands = static_cast<FakeCommandContext*>(recorded.ownedContexts[batch].Get());
+                for (const auto& barrier : commands->textureBarriers)
+                {
+                    if (barrier.texture != textures[i].Get() || !barrier.hasScopedAccess ||
+                        barrier.accessBefore.domain != GPUQueueDomain::Compute ||
+                        barrier.accessAfter.domain != GPUQueueDomain::Graphics ||
+                        !HasDependencyKind(barrier.dependencyKind, RHIDependencyKind::Ownership))
+                        continue;
+                    released |= commands->GetQueueType() == RHICommandQueueType::Compute;
+                    acquired |= batch == terminal;
+                }
+            }
+            EXPECT_EQ(released, exported);
+            EXPECT_EQ(acquired, exported);
+        }
+
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(recorded.plan)));
+        ASSERT_TRUE(device.queuePlanFence);
+        auto execution = RenderGraphValidationAccess::TakeExecution(first, std::move(recorded));
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::MarkAdopted(execution));
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::Commit(execution, token));
+        EXPECT_EQ(tracker.Query(token), GPUCompletionStatus::Pending);
+        for (size_t i = 0; i < handles.size(); ++i)
+        {
+            access[i] = first.GetRealizedAccess(handles[i]);
+            const bool retainedCompute = access[i].uniformAccess.domain == GPUQueueDomain::Compute ||
+                std::any_of(access[i].subresourceOverrides.begin(), access[i].subresourceOverrides.end(),
+                    [](const auto& entry) { return entry.access.domain == GPUQueueDomain::Compute; });
+            EXPECT_EQ(retainedCompute, (i == 0 && omit == Omit::ReadHistory) ||
+                                       (i == 2 && omit == Omit::Neutral)) << i;
+        }
+        device.queuePlanFence->Signal(token.points[0].value);
+        EXPECT_EQ(tracker.Query(token), GPUCompletionStatus::Completed);
+        EXPECT_TRUE(execution.Retire());
+
+        // Even completed work retains its queue domain. A fresh Graphics
+        // graph may not relabel a Compute-owned read-only texture on import.
+        RenderGraph next;
+        const auto nextHandles = record(next, Omit::None);
+        options.queuePolicy = RGQueuePolicy::GraphicsOnly;
+        const auto compiled = compiler.Compile(next, options);
+        if (omit != Omit::None)
+        {
+            EXPECT_FALSE(compiled);
+            EXPECT_FALSE(next.GetCompileStats().compileValid);
+            const auto& errors = next.GetCompileDiagnostics();
+            EXPECT_TRUE(std::any_of(errors.begin(), errors.end(), [](const auto& error)
+            {
+                return error.find("GraphicsOnly plan cannot acquire") != std::string::npos &&
+                       error.find("FroxelVolumetricInjection") != std::string::npos;
+            }));
+            continue;
+        }
+        ASSERT_TRUE(compiled);
+        EXPECT_EQ(compiled.GetFinalQueuePolicy(), RGQueuePolicy::GraphicsOnly);
+        FakeCommandContext graphics;
+        RenderGraphValidationAccess::Execute(next, graphics);
+        EXPECT_EQ(next.GetCompileStats().lastExecutedPassCount, 2u);
+        for (const auto handle : nextHandles)
+            EXPECT_EQ(next.GetRealizedAccess(handle).uniformAccess.domain, GPUQueueDomain::Graphics);
+    }
+}
+
 TEST(RenderGraphValidation, GraphicsOnlyFallbackRejectsExternalNonGraphicsOwnership)
 {
     FakeDevice device;
@@ -5986,6 +6495,44 @@ TEST(RenderGraphValidation, ForeignHandlesAreRejectedBeforePassUsageRecording)
               std::string::npos);
 }
 
+TEST(RenderGraphValidation, ImportedIdentityRequiresCurrentWholeOwnedTexture)
+{
+    const auto desc = RHITextureDesc::RenderTarget(32, 32, RHIFormat::RGBA16_FLOAT);
+    RenderGraph graph;
+    RenderGraph foreign;
+    RHITextureRef first(new FakeTexture(desc));
+    RHITextureRef second(new FakeTexture(desc));
+    const auto original = graph.ImportTexture(first, RHIResourceState::Common);
+    const auto other = foreign.ImportTexture(second, RHIResourceState::Common);
+    ASSERT_TRUE(original.IsValid());
+    ASSERT_TRUE(other.IsValid());
+    ASSERT_EQ(original.index, other.index);
+    const auto id = graph.GetImportedTextureInstanceId(original);
+    ASSERT_TRUE(id.IsValid());
+    EXPECT_EQ(first->GetResourceInstanceId(), id);
+    EXPECT_NE(second->GetResourceInstanceId(), id);
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId(other).IsValid());
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId({}).IsValid());
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId(original.Subresource(0)).IsValid());
+    auto malformed = original;
+    malformed.subresourceRange = RHISubresourceRange::Mip(0);
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId(malformed).IsValid());
+    malformed = original;
+    malformed.index = RVX_INVALID_INDEX - 1u;
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId(malformed).IsValid());
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId(graph.CreateTexture(desc)).IsValid());
+    const auto borrowed = RenderGraphValidationAccess::ImportTexture(
+        graph, second.Get(), RHIResourceState::Common);
+    ASSERT_TRUE(borrowed.IsValid());
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId(borrowed).IsValid());
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId(
+        graph.ImportTexture(RHITextureRef{}, RHIResourceState::Common)).IsValid());
+    RenderGraphValidationAccess::Reset(graph);
+    const auto replacement = graph.ImportTexture(second, RHIResourceState::Common);
+    EXPECT_FALSE(graph.GetImportedTextureInstanceId(original).IsValid());
+    EXPECT_EQ(graph.GetImportedTextureInstanceId(replacement), second->GetResourceInstanceId());
+}
+
 TEST(RenderGraphValidation, ClearInvalidatesOldHandleGenerationWithoutChangingGraphIdentity)
 {
     RenderGraph graph;
@@ -6169,6 +6716,57 @@ TEST(RenderGraphValidation, EmptyPassUsageIsReported)
     EXPECT_TRUE(stats.compileValid);
     EXPECT_EQ(stats.emptyPassUsageCount, 1u);
     EXPECT_EQ(stats.validationWarningCount, 1u);
+}
+
+TEST(RenderGraphValidation, DeclaredNoWorkKeepsThePassSlotAndCulling)
+{
+    RenderGraph graph;
+    graph.AddPass<SimplePassData>(
+        "StaticView", RenderGraphPassType::Graphics,
+        [](RenderGraphBuilder& builder, SimplePassData&)
+        {
+            builder.DeclareNoWork();
+            builder.DeclareNoWork();
+        },
+        [](const SimplePassData&, RHICommandContext&) { FAIL() << "Inactive pass executed"; });
+    RenderGraphValidationAccess::Compile(graph);
+    const auto& stats = graph.GetCompileStats();
+    EXPECT_TRUE(stats.compileValid);
+    EXPECT_EQ(stats.totalPasses, 1u);
+    EXPECT_EQ(stats.culledPasses, 1u);
+    EXPECT_EQ(stats.emptyPassUsageCount, 1u);
+    EXPECT_EQ(stats.validationWarningCount, 0u);
+    FakeCommandContext commandContext;
+    RenderGraphValidationAccess::Execute(graph, commandContext);
+    EXPECT_FALSE(graph.DidPassSucceed(0, "StaticView"));
+}
+
+TEST(RenderGraphValidation, DeclaredNoWorkRejectsResourceAccessInEitherOrder)
+{
+    for (bool declareFirst : {false, true})
+    {
+        RenderGraph graph;
+        RHIBufferDesc desc;
+        desc.size = 1024;
+        desc.usage = RHIBufferUsage::UnorderedAccess;
+        const auto output = graph.CreateBuffer(desc);
+        graph.AddPass<SimplePassData>(
+            "ConflictingSetup", RenderGraphPassType::Compute,
+            [=](RenderGraphBuilder& builder, SimplePassData&)
+            {
+                if (declareFirst)
+                    builder.DeclareNoWork();
+                builder.Write(output, RHIResourceState::UnorderedAccess);
+                if (!declareFirst)
+                    builder.DeclareNoWork();
+            },
+            [](const SimplePassData&, RHICommandContext&) {});
+        RenderGraphValidationAccess::Compile(graph);
+        const auto& stats = graph.GetCompileStats();
+        EXPECT_FALSE(stats.compileValid);
+        EXPECT_EQ(0u, stats.invalidResourceUsageCount);
+        EXPECT_GT(stats.validationErrorCount, 0u);
+    }
 }
 
 TEST(RenderGraphValidation, ShaderStageMismatchWarningsDoNotInvalidateCompile)
@@ -7393,5 +7991,181 @@ TEST(RenderGraphValidation,
         RenderGraphExecution execution =
             RenderGraphValidationAccess::TakeExecution(graph);
         ASSERT_TRUE(execution.AbortUnsubmitted());
+    }
+}
+
+TEST(RenderGraphValidation, QueuePlanPreservesTopologicalOrderInsideEachBatch)
+{
+    using Queue = RenderGraph::DiagnosticExecutionQueue;
+    using Sync = RenderGraph::DiagnosticSyncReason;
+    using Mode = RenderGraph::QueueExecutionMode;
+    for (const bool aliasCompute : {false, true})
+    {
+        SCOPED_TRACE(aliasCompute);
+        FakeDevice device;
+        auto& caps = device.MutableCapabilities();
+        caps.supportsAsyncCompute = true;
+        caps.supportsDefaultQueueFenceSignal = true;
+        caps.supportsQueueSubmissionPlan = true;
+        caps.queueTopology.completionMode = RHIQueueCompletionMode::NativeTimeline;
+        caps.queueTopology.logicalQueueDomains = {
+            GPUQueueDomain::Graphics,
+            aliasCompute ? GPUQueueDomain::Graphics : GPUQueueDomain::Compute,
+            GPUQueueDomain::Graphics};
+        caps.queueTopology.activeDomainCount = aliasCompute ? 1U : 2U;
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        std::array<RGBufferHandle, 8> outputs;
+
+        const auto add = [&](uint32 index, RenderGraphPassType type,
+                             uint32 parent = RVX_INVALID_INDEX)
+        {
+            RHIBufferDesc desc;
+            desc.size = 256;
+            desc.stride = sizeof(uint32);
+            desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess;
+            const auto output = graph.CreateBuffer(desc);
+            const auto name = "QueuePlanOrder" + std::to_string(index);
+            const auto stage = type == RenderGraphPassType::Compute
+                ? RHIShaderStage::Compute : RHIShaderStage::AllGraphics;
+            graph.AddPass<RGBufferHandle>(
+                name.c_str(), type,
+                [&, parent, output, stage](RenderGraphBuilder& builder, RGBufferHandle& data)
+                {
+                    if (parent != RVX_INVALID_INDEX)
+                        builder.Read(outputs[parent], stage);
+                    data = builder.Write(output,
+                        MakeRGAccessDesc(RHIResourceState::UnorderedAccess, stage));
+                },
+                [](const RGBufferHandle&, RHICommandContext&) {});
+            outputs[index] = output;
+        };
+
+        add(0, RenderGraphPassType::Compute);
+        add(1, RenderGraphPassType::Graphics);  // Unused branch.
+        add(2, RenderGraphPassType::Graphics);
+        add(3, RenderGraphPassType::Graphics, 2);
+        add(4, RenderGraphPassType::Graphics, 0);
+        add(5, RenderGraphPassType::Compute);
+        add(6, RenderGraphPassType::Compute, 5);
+        add(7, RenderGraphPassType::Graphics, 3);
+        for (const uint32 leaf : {4U, 6U, 7U})
+            graph.SetExportState(outputs[leaf], RHIResourceState::ShaderResource);
+
+        RenderGraphCompileOptions options;
+        options.queuePolicy = RGQueuePolicy::PreferMultiQueue;
+        options.capabilities = caps;
+        options.hasCapabilitySnapshot = true;
+        RenderGraphValidationAccess::Compile(graph, options);
+        ASSERT_TRUE(graph.GetCompileStats().compileValid);
+        ASSERT_EQ(graph.GetCompileStats().totalPasses, 8U);
+        ASSERT_EQ(graph.GetCompileStats().culledPasses, 1U);
+        EXPECT_EQ(graph.GetQueueExecutionMode(), aliasCompute ? Mode::GraphicsOnly : Mode::MultiQueue);
+
+        const auto diagnostics = graph.GetDiagnostics();
+        ASSERT_EQ(diagnostics.passes.size(), 8U);
+        EXPECT_TRUE(diagnostics.passes[1].culled);
+        // Roots 0 and 2 make passes 4 and 3 ready in that order. Sorting
+        // within a queue batch by pass index would reverse the two passes.
+        EXPECT_EQ(diagnostics.executionOrder, (std::vector<uint32>{0, 2, 5, 4, 3, 6, 7}));
+
+        const auto plan = graph.GetSubmissionPlan();
+        ASSERT_EQ(plan.queueBatches.size(), aliasCompute ? 3U : 6U);
+        EXPECT_EQ(plan.queueBatchCount, plan.queueBatches.size());
+        EXPECT_EQ(plan.dependencyLevelCount, aliasCompute ? 3U : 4U);
+        EXPECT_EQ(plan.asyncOverlapCandidateLevelCount, aliasCompute ? 0U : 2U);
+        EXPECT_EQ(plan.computeBatchCount, aliasCompute ? 0U : 2U);
+        EXPECT_EQ(plan.copyBatchCount, 0U);
+        EXPECT_EQ(plan.terminalGraphicsBatchIndex, plan.queueBatchCount - 1U);
+
+        const auto expectBatch = [&](uint32 index, uint32 level, Queue queue,
+                                     std::vector<uint32> passes,
+                                     std::vector<uint32> prerequisites,
+                                     std::vector<uint32> waits = {},
+                                     bool terminal = false)
+        {
+            SCOPED_TRACE(index);
+            const auto& batch = plan.queueBatches[index];
+            EXPECT_EQ(batch.batchIndex, index);
+            EXPECT_EQ(batch.dependencyLevel, level);
+            EXPECT_EQ(batch.queue, queue);
+            EXPECT_EQ(batch.passIndices, passes);
+            EXPECT_EQ(batch.prerequisiteBatchIndices, prerequisites);
+            EXPECT_EQ(batch.prerequisiteSyncIndices, waits);
+            EXPECT_FALSE(batch.syntheticInitialRelease);
+            EXPECT_EQ(batch.syntheticTerminal, terminal);
+        };
+
+        if (aliasCompute)
+        {
+            expectBatch(0, 0, Queue::Graphics, {0, 2, 5}, {});
+            expectBatch(1, 1, Queue::Graphics, {4, 3, 6}, {0});
+            expectBatch(2, 2, Queue::Graphics, {7}, {1});
+            EXPECT_TRUE(plan.queueSyncs.empty());
+            EXPECT_EQ(plan.crossQueueSyncCount, 0U);
+            continue;
+        }
+        expectBatch(0, 0, Queue::Graphics, {2}, {});
+        expectBatch(1, 0, Queue::Compute, {0, 5}, {});
+        expectBatch(2, 1, Queue::Graphics, {4, 3}, {1, 0}, {0});
+        expectBatch(3, 1, Queue::Compute, {6}, {1});
+        expectBatch(4, 2, Queue::Graphics, {7}, {2});
+        expectBatch(5, 3, Queue::Graphics, {}, {3, 4}, {1}, true);
+
+        ASSERT_EQ(plan.queueSyncs.size(), 2U);
+        EXPECT_EQ(plan.queueSyncCount, 2U);
+        EXPECT_EQ(plan.crossQueueSyncCount, 1U);
+        const auto expectSync = [&](uint32 index, uint32 source, uint32 target,
+                                    uint32 producer, uint32 consumer, Sync reason)
+        {
+            SCOPED_TRACE(index);
+            const auto& sync = plan.queueSyncs[index];
+            EXPECT_EQ(sync.syncIndex, index);
+            EXPECT_EQ(sync.sourceBatchIndex, source);
+            EXPECT_EQ(sync.targetBatchIndex, target);
+            EXPECT_EQ(sync.sourceQueue, Queue::Compute);
+            EXPECT_EQ(sync.targetQueue, Queue::Graphics);
+            EXPECT_EQ(sync.sourcePassIndex, producer);
+            EXPECT_EQ(sync.targetPassIndex, consumer);
+            EXPECT_EQ(sync.reason, reason);
+        };
+        expectSync(0, 1, 2, 0, 4, Sync::CrossQueueDependency);
+        expectSync(1, 3, 5, 6, RVX_INVALID_INDEX, Sync::FinalQueueJoin);
+    }
+}
+
+TEST(RenderGraphValidation, EmptyAndFullyCulledQueuePlansHaveNoSubmission)
+{
+    for (const bool addUnusedPass : {false, true})
+    {
+        SCOPED_TRACE(addUnusedPass);
+        RenderGraph graph;
+        if (addUnusedPass)
+        {
+            const auto target = graph.CreateTexture(
+                RHITextureDesc::RenderTarget(16, 16, RHIFormat::RGBA8_UNORM));
+            graph.AddPass<SimplePassData>(
+                "UnusedOnly", RenderGraphPassType::Graphics,
+                [target](RenderGraphBuilder& builder, SimplePassData& data)
+                {
+                    data.colorTarget = builder.Write(target, RHIResourceState::RenderTarget);
+                },
+                [](const SimplePassData&, RHICommandContext&) {});
+        }
+        RenderGraphValidationAccess::Compile(graph);
+        ASSERT_TRUE(graph.GetCompileStats().compileValid);
+        EXPECT_EQ(graph.GetCompileStats().culledPasses, addUnusedPass ? 1u : 0u);
+        EXPECT_TRUE(graph.GetDiagnostics().executionOrder.empty());
+        const auto plan = graph.GetSubmissionPlan();
+        EXPECT_TRUE(plan.queueBatches.empty());
+        EXPECT_TRUE(plan.queueSyncs.empty());
+        EXPECT_EQ(plan.terminalGraphicsBatchIndex, RVX_INVALID_INDEX);
+        EXPECT_EQ(plan.queueBatchCount, 0u);
+        EXPECT_EQ(plan.dependencyLevelCount, 0u);
+        EXPECT_EQ(plan.asyncOverlapCandidateLevelCount, 0u);
+        EXPECT_EQ(plan.computeBatchCount, 0u);
+        EXPECT_EQ(plan.copyBatchCount, 0u);
+        EXPECT_EQ(plan.queueSyncCount, 0u);
+        EXPECT_EQ(plan.crossQueueSyncCount, 0u);
     }
 }

@@ -45,7 +45,9 @@ namespace RVX
         UploadSubmissionFailed = 4,
         DeviceLost = 5,
         Cancelled = 6,
-        RuntimeFailure = 7
+        RuntimeFailure = 7,
+        /** A resource cannot fit even without unrelated in-flight work. */
+        BudgetExceeded = 8
     };
 
     enum class RenderResourceReserveCode : uint8
@@ -66,7 +68,9 @@ namespace RVX
         InvalidRequest = 3,
         StaleGeneration = 4,
         Cancelled = 5,
-        ShuttingDown = 6
+        ShuttingDown = 6,
+        /** A single payload exceeds the hard queue capacity even when empty. */
+        PayloadTooLarge = 7
     };
 
     enum class RenderReleaseCode : uint8

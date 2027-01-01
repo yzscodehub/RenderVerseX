@@ -1,7 +1,7 @@
 #pragma once
 
-#include "Render/Features/RenderFeatureTypes.h"
-#include "Render/Passes/RenderPassRecordContext.h"
+#include "Features/ReflectionRecording.h"
+#include "RayTracing/SceneGIScreenSurfaces.h"
 
 #include <cstddef>
 #include <string>
@@ -12,18 +12,7 @@ namespace RVX
     class DiffuseGIHistory;
     class RenderFeatureGraphBuilder;
     struct LightingOutputs;
-
-    struct DiffuseGIFrameRecording
-    {
-        uint64 graphIdentity = 0;
-        uint64 recordingGeneration = 0;
-        RenderFrameIdentity frameIdentity{};
-        RenderViewIdentity viewIdentity{};
-        size_t recordedPassCount = 0;
-
-        [[nodiscard]] bool MatchesExecution(
-            const RenderFeatureGraphExecutionEvidence& evidence) const noexcept;
-    };
+    struct SceneTextures;
 
     /** Records the deferred GI transport, filtering, history and IBL replacement. */
     class DiffuseGIFrameRecorder final
@@ -36,12 +25,13 @@ namespace RVX
                                   RenderPipelineRecipe recipe,
                                   const LightingOutputs& lighting,
                                   RGTextureHandle& resolvedColor,
-                                  std::string& failure);
+                                  std::string& failure,
+                                  const SceneTextures* screenSurfaces = nullptr);
         void FinalizeGraphExecution(const RenderFeatureGraphExecutionEvidence& evidence) noexcept;
 
     private:
         DiffuseGI* m_transport = nullptr;
         DiffuseGIHistory* m_history = nullptr;
-        DiffuseGIFrameRecording m_recording{};
+        ReflectionRecording m_recording{};
     };
 }

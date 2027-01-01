@@ -1,5 +1,6 @@
 #include "Renderer/LightingFrameOwner.h"
 
+#include "Lighting/DirectionalShadowRange.h"
 #include "Render/Lighting/ClusteredLighting.h"
 #include "Render/Lighting/LightManager.h"
 #include "Render/Passes/ParticleFeaturePass.h"
@@ -9,6 +10,7 @@
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/SceneRendererTypes.h"
 #include "Render/Renderer/ViewData.h"
+#include "RenderContracts/TemporalJitter.h"
 #include "Resources/RenderResourceRegistry.h"
 
 #include <algorithm>
@@ -265,7 +267,9 @@ bool LightingFrameOwner::PrepareLighting(
         primaryDirectionalSelected && primaryDirectional->castsShadows;
     if (request.csm.requested)
     {
-        request.csm.inputsReady = input.shadowConfig.shadowMapSize != 0 &&
+        request.csm.inputsReady =
+            !IsDirectionalShadowRangeEmpty(view.nearPlane, input.shadowConfig.maxDistance) &&
+            input.shadowConfig.shadowMapSize != 0 &&
             input.shadowConfig.numCascades != 0 &&
             input.shadowConfig.numCascades <=
                 RVX_MAX_DIRECTIONAL_SHADOW_CASCADES;
@@ -371,7 +375,7 @@ bool LightingFrameOwner::PrepareLighting(
     return true;
 }
 
-bool LightingFrameOwner::PrepareLocalShadows(std::string& outDiagnostic)
+bool LightingFrameOwner::PrepareLocalShadows(std::string& outDiagnostic, bool fullCapacity)
 {
     outDiagnostic.clear();
     ClearLocalShadowPlan();
@@ -393,7 +397,9 @@ bool LightingFrameOwner::PrepareLocalShadows(std::string& outDiagnostic)
         return false;
     }
 
-    const uint64 configurationHash = HashLocalShadowAtlasConfig(atlasConfig);
+    uint64 configurationHash = HashLocalShadowAtlasConfig(atlasConfig);
+    if (fullCapacity)
+        configurationHash = MixGPUCullingQualificationIdentity(configurationHash, 1u);
     if (m_localShadowAtlasConfigurationHash != 0 &&
         m_localShadowAtlasConfigurationHash != configurationHash)
     {
@@ -424,6 +430,7 @@ bool LightingFrameOwner::PrepareLocalShadows(std::string& outDiagnostic)
     auto framePlan = std::make_shared<const LocalShadowFramePlan>(
         std::move(frameResult.plan));
     LocalShadowAtlasPlanRequest atlasRequest;
+    atlasRequest.fullCapacity = fullCapacity;
     atlasRequest.atlasGeneration = m_localShadowAtlasGeneration;
     atlasRequest.expectedLocalShadowPlanIdentity = framePlan->GetIdentityHash();
     LocalShadowAtlasPlanBuilder atlasBuilder;
@@ -594,6 +601,10 @@ void LightingFrameOwner::UploadLighting(
             clusteredView.farPlane = view.farPlane;
             clusteredView.screenWidth = view.viewportWidth;
             clusteredView.screenHeight = view.viewportHeight;
+            clusteredView.coverTemporalJitter =
+                IsValidRenderTemporalJitter(view.currentTemporalJitter) &&
+                view.currentTemporalJitter.extent ==
+                    RenderOutputExtent{view.viewportWidth, view.viewportHeight};
             // Core camera extraction is canonical [0, 1] NDC for DX12,
             // Vulkan, Metal, and the engine's OpenGL compatibility projection.
             clusteredView.ndcDepthRange = ClusterNdcDepthRange::ZeroToOne;

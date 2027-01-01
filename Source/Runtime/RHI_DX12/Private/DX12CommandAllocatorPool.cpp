@@ -81,32 +81,48 @@ namespace RVX
         return newAllocator;
     }
 
-    void DX12CommandAllocatorPool::Release(
-        ComPtr<ID3D12CommandAllocator> allocator,
+    HRESULT DX12CommandAllocatorPool::Release(
+        ComPtr<ID3D12CommandAllocator>& allocator,
         D3D12_COMMAND_LIST_TYPE type,
         ID3D12CommandQueue* queue)
     {
         if (!allocator)
-            return;
+        {
+            return S_OK;
+        }
 
         std::lock_guard<std::mutex> lock(m_mutex);
-
-        uint32 index = TypeToIndex(type);
-        if (!queue || !m_fences[index])
+        const uint32 index = TypeToIndex(type);
+        if (!queue || !m_fences[index] || !m_device)
         {
-            RVX_RHI_WARN("Command allocator released without a valid queue/fence, discarding allocator");
-            return;
+            return E_UNEXPECTED;
         }
 
         const uint64 fenceValue = ++m_nextFenceValues[index];
-        HRESULT hr = queue->Signal(m_fences[index].Get(), fenceValue);
+        if (!fenceValue || fenceValue == UINT64_MAX)
+        {
+            return E_FAIL;
+        }
+        const HRESULT hr = m_device->ExecuteQueueStep(
+            DX12QueueStep::AllocatorSignal, queue, m_fences[index].Get(), fenceValue);
         if (FAILED(hr))
         {
-            RVX_RHI_ERROR("Failed to signal command allocator fence: 0x{:08X}", static_cast<uint32>(hr));
-            return;
+            return hr;
         }
 
-        m_pendingAllocators[index].push({std::move(allocator), fenceValue});
+        try
+        {
+            // Reserve before moving the only owner. A failed allocation
+            // cannot unwind the COM reference while the queue is using it.
+            auto& pending = m_pendingAllocators[index].emplace();
+            pending.fenceValue = fenceValue;
+            pending.allocator = std::move(allocator);
+        }
+        catch (...)
+        {
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
     }
 
     void DX12CommandAllocatorPool::Tick()
@@ -125,6 +141,10 @@ namespace RVX
             return;
 
         const uint64 completedFenceValue = m_fences[index]->GetCompletedValue();
+        if (completedFenceValue == UINT64_MAX)
+        {
+            return;
+        }
         auto& pending = m_pendingAllocators[index];
         auto& available = m_availableAllocators[index];
 

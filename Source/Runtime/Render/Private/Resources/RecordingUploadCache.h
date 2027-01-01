@@ -139,14 +139,18 @@ namespace RVX
         {
             if (buffer.CommitMappedWrite())
                 return true;
+            Quarantine(buffer);
+            return false;
+        }
 
-            // A caller may fall back to another route and still submit this
-            // frame. Quarantine just the failed write even in that case.
+        // Failed mappings and writes must not become reusable when the
+        // caller skips one draw but successfully submits the rest of the frame.
+        void Quarantine(RHIBuffer& buffer) noexcept
+        {
             std::lock_guard lock(m_mutex);
             for (uint32 i = 0; i < m_count; ++i)
                 if (m_entries[i].state == State::Recording && m_entries[i].buffer.Get() == &buffer)
                     m_entries[i].state = State::Unusable;
-            return false;
         }
 
         void Abort() noexcept

@@ -3077,7 +3077,19 @@ namespace RVX
         srcBox.bottom = desc.textureRegion.y + (desc.textureRegion.height > 0 ? desc.textureRegion.height : dx12Src->GetHeight());
         srcBox.back = desc.textureDepthSlice + 1;
 
-        m_commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
+        // D3D12 requires a null source box for whole depth subresources.
+        // Never expand a requested partial copy into a full-size write.
+        bool wholeDepth = false;
+        if (IsDepthFormat(dx12Src->GetFormat()) &&
+            srcBox.left == 0 && srcBox.top == 0 && srcBox.front == 0)
+        {
+            // A requested mip count of zero lets D3D12 choose the full chain.
+            const auto nativeDesc = srcLoc.pResource->GetDesc();
+            const uint32 mip = desc.textureSubresource % std::max(1u, uint32(nativeDesc.MipLevels));
+            wholeDepth = logicalWidth == std::max(1u, dx12Src->GetWidth() >> mip) &&
+                         logicalHeight == std::max(1u, dx12Src->GetHeight() >> mip);
+        }
+        m_commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, wholeDepth ? nullptr : &srcBox);
     }
 
     // =============================================================================
@@ -3086,6 +3098,19 @@ namespace RVX
     RHICommandContextRef CreateDX12CommandContext(DX12Device* device, RHICommandQueueType type)
     {
         return Ref<DX12CommandContext>(new DX12CommandContext(device, type));
+    }
+
+    bool DX12Device::RetireAllocatorLocked(DX12CommandContext& context,
+                                            ID3D12CommandQueue* queue)
+    {
+        auto allocator = context.DetachCommandAllocator();
+        const HRESULT result = m_allocatorPool.Release(allocator, context.GetD3DListType(), queue);
+        if (FAILED(result))
+        {
+            SettleQueueFailureLocked(result);
+            return false;
+        }
+        return true;
     }
 
     uint64 SubmitDX12CommandContext(DX12Device* device, RHICommandContext* context, RHIFence* signalFence)
@@ -3113,22 +3138,19 @@ namespace RVX
             auto* dx12Fence = static_cast<DX12Fence*>(signalFence);
             submittedValue = dx12Fence->AllocateSignalValue();
             const HRESULT signalResult =
-                queue->Signal(dx12Fence->GetFence(), submittedValue);
+                device->ExecuteQueueStep(DX12QueueStep::TerminalSignal,
+                                         queue, dx12Fence->GetFence(), submittedValue);
             if (FAILED(signalResult))
             {
-                device->HandleDeviceLost(
-                    signalResult,
-                    RHIDeviceFaultOperation::CommandSubmission);
+                device->SettleQueueFailureLocked(signalResult);
                 submissionFailed = true;
             }
         }
 
-        const HRESULT deviceStatus = device->GetDeviceRemovedReason();
+        const HRESULT deviceStatus = submissionFailed ? S_OK : device->GetDeviceRemovedReason();
         if (FAILED(deviceStatus))
         {
-            device->HandleDeviceLost(
-                deviceStatus,
-                RHIDeviceFaultOperation::CommandSubmission);
+            device->SettleQueueFailureLocked(deviceStatus);
             submissionFailed = true;
         }
         if (submissionFailed)
@@ -3142,10 +3164,7 @@ namespace RVX
         dx12Context->CommitPendingAccelerationStructureBuilds();
         dx12Context->CommitPendingAccelerationStructureCompactionQueries();
 
-        device->GetAllocatorPool().Release(dx12Context->DetachCommandAllocator(),
-                                           dx12Context->GetD3DListType(),
-                                           queue);
-        return submittedValue;
+        return device->RetireAllocatorLocked(*dx12Context, queue) ? submittedValue : 0;
     }
 
     uint64 SubmitDX12CommandContexts(DX12Device* device, std::span<RHICommandContext* const> contexts, RHIFence* signalFence)
@@ -3213,25 +3232,24 @@ namespace RVX
                     device->m_queueTimelineFences[sourceQueueIndex].Get();
                 const uint64 dependencyValue =
                     device->m_queueTimelineNextValues[sourceQueueIndex]++;
-                if (!queueChainFence || dependencyValue == 0)
+                if (!queueChainFence || dependencyValue == 0 || dependencyValue == UINT64_MAX)
                 {
-                    RVX_RHI_ERROR(
-                        "SubmitDX12CommandContexts exhausted its queue timeline");
+                    device->SettleQueueFailureLocked(E_FAIL);
                     submissionFailed = true;
                     break;
                 }
-                HRESULT result = entries[i - 1].queue->Signal(
+                HRESULT result = device->ExecuteQueueStep(
+                    DX12QueueStep::DependencySignal, entries[i - 1].queue,
                     queueChainFence, dependencyValue);
                 if (SUCCEEDED(result))
                 {
-                    result = entry.queue->Wait(
+                    result = device->ExecuteQueueStep(
+                        DX12QueueStep::DependencyWait, entry.queue,
                         queueChainFence, dependencyValue);
                 }
                 if (FAILED(result))
                 {
-                    device->HandleDeviceLost(
-                        result,
-                        RHIDeviceFaultOperation::CommandSubmission);
+                    device->SettleQueueFailureLocked(result);
                     submissionFailed = true;
                     break;
                 }
@@ -3239,29 +3257,23 @@ namespace RVX
             entry.queue->ExecuteCommandLists(1, &entry.commandList);
         }
 
-        if (signalFence)
+        if (signalFence && !submissionFailed)
         {
             auto* dx12Fence = static_cast<DX12Fence*>(signalFence);
             submittedValue = dx12Fence->AllocateSignalValue();
-            const HRESULT signalResult = submissionFailed
-                ? E_FAIL
-                : entries.back().queue->Signal(
-                      dx12Fence->GetFence(), submittedValue);
+            const HRESULT signalResult = device->ExecuteQueueStep(
+                DX12QueueStep::TerminalSignal, entries.back().queue, dx12Fence->GetFence(), submittedValue);
             if (FAILED(signalResult))
             {
-                device->HandleDeviceLost(
-                    signalResult,
-                    RHIDeviceFaultOperation::CommandSubmission);
+                device->SettleQueueFailureLocked(signalResult);
                 submissionFailed = true;
             }
         }
 
-        const HRESULT deviceStatus = device->GetDeviceRemovedReason();
+        const HRESULT deviceStatus = submissionFailed ? S_OK : device->GetDeviceRemovedReason();
         if (FAILED(deviceStatus))
         {
-            device->HandleDeviceLost(
-                deviceStatus,
-                RHIDeviceFaultOperation::CommandSubmission);
+            device->SettleQueueFailureLocked(deviceStatus);
             submissionFailed = true;
         }
         if (submissionFailed)
@@ -3280,10 +3292,10 @@ namespace RVX
         {
             entry.context->CommitPendingAccelerationStructureBuilds();
             entry.context->CommitPendingAccelerationStructureCompactionQueries();
-            device->GetAllocatorPool().Release(
-                entry.context->DetachCommandAllocator(),
-                entry.context->GetD3DListType(),
-                entry.queue);
+            if (!device->RetireAllocatorLocked(*entry.context, entry.queue))
+            {
+                return 0;
+            }
         }
         return submittedValue;
     }
@@ -3360,6 +3372,12 @@ namespace RVX
                     device->m_queueTimelineFences[queueIndex].Get();
                 batch.completionValue =
                     device->m_queueTimelineNextValues[queueIndex]++;
+                if (!batch.completionFence || batch.completionValue == 0 ||
+                    batch.completionValue == UINT64_MAX)
+                {
+                    device->SettleQueueFailureLocked(E_FAIL);
+                    return 0;
+                }
             }
         }
 
@@ -3393,19 +3411,17 @@ namespace RVX
                 if (!prerequisite.completionFence ||
                     prerequisite.completionValue == 0)
                 {
-                    RVX_RHI_ERROR(
-                        "SubmitDX12QueuePlan found a cross-queue dependency without a source signal");
+                    device->SettleQueueFailureLocked(E_UNEXPECTED);
                     abandonAllocators();
                     return 0;
                 }
-                const HRESULT waitResult = batch.queue->Wait(
+                const HRESULT waitResult = device->ExecuteQueueStep(
+                    DX12QueueStep::DependencyWait, batch.queue,
                     prerequisite.completionFence,
                     prerequisite.completionValue);
                 if (FAILED(waitResult))
                 {
-                    device->HandleDeviceLost(
-                        waitResult,
-                        RHIDeviceFaultOperation::CommandSubmission);
+                    device->SettleQueueFailureLocked(waitResult);
                     abandonAllocators();
                     return 0;
                 }
@@ -3423,14 +3439,12 @@ namespace RVX
 
             if (batch.completionFence && batch.completionValue != 0)
             {
-                const HRESULT signalResult = batch.queue->Signal(
-                    batch.completionFence,
+                const HRESULT signalResult = device->ExecuteQueueStep(
+                    DX12QueueStep::DependencySignal, batch.queue, batch.completionFence,
                     batch.completionValue);
                 if (FAILED(signalResult))
                 {
-                    device->HandleDeviceLost(
-                        signalResult,
-                        RHIDeviceFaultOperation::CommandSubmission);
+                    device->SettleQueueFailureLocked(signalResult);
                     abandonAllocators();
                     return 0;
                 }
@@ -3440,13 +3454,11 @@ namespace RVX
             {
                 auto* dx12Fence = static_cast<DX12Fence*>(terminalFence);
                 submittedValue = dx12Fence->AllocateSignalValue();
-                const HRESULT signalResult = batch.queue->Signal(
-                    dx12Fence->GetFence(), submittedValue);
+                const HRESULT signalResult = device->ExecuteQueueStep(
+                    DX12QueueStep::TerminalSignal, batch.queue, dx12Fence->GetFence(), submittedValue);
                 if (FAILED(signalResult))
                 {
-                    device->HandleDeviceLost(
-                        signalResult,
-                        RHIDeviceFaultOperation::CommandSubmission);
+                    device->SettleQueueFailureLocked(signalResult);
                     abandonAllocators();
                     return 0;
                 }
@@ -3456,9 +3468,7 @@ namespace RVX
         const HRESULT deviceStatus = device->GetDeviceRemovedReason();
         if (FAILED(deviceStatus))
         {
-            device->HandleDeviceLost(
-                deviceStatus,
-                RHIDeviceFaultOperation::CommandSubmission);
+            device->SettleQueueFailureLocked(deviceStatus);
             abandonAllocators();
             return 0;
         }
@@ -3467,10 +3477,11 @@ namespace RVX
         {
             for (DX12CommandContext* context : batch.contexts)
             {
-                device->GetAllocatorPool().Release(
-                    context->DetachCommandAllocator(),
-                    context->GetD3DListType(),
-                    batch.queue);
+                if (!device->RetireAllocatorLocked(*context, batch.queue))
+                {
+                    abandonAllocators();
+                    return 0;
+                }
             }
         }
         return submittedValue;
@@ -3779,7 +3790,17 @@ namespace RVX
             auto* queue = m_device->GetQueue(m_queueType);
             if (queue)
             {
-                queue->Wait(dx12Fence->GetFence(), value);
+                const auto lock = m_device->LockReadyQueue();
+                if (!lock)
+                {
+                    return;
+                }
+                const HRESULT result = m_device->ExecuteQueueStep(
+                    DX12QueueStep::DependencyWait, queue, dx12Fence->GetFence(), value);
+                if (FAILED(result))
+                {
+                    m_device->SettleQueueFailureLocked(result, RHIDeviceFaultOperation::FenceWait);
+                }
             }
             else
             {

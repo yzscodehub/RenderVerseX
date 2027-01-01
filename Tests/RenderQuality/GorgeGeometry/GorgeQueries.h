@@ -160,7 +160,7 @@ namespace RVX::GorgeLab
         }
 
         void BeginDraw(RHICommandContext& ctx, const DirectDrawPacket& packet, const RenderScene& scene,
-                       uint32 submittedCount)
+                       uint32 submittedCount, uint32 submittedFirst = RVX_INVALID_INDEX)
         {
             const auto& p = packet.packet;
             const Rock rock = sources.Find(packet.geometryAssetId.value, p.objectId);
@@ -175,6 +175,8 @@ namespace RVX::GorgeLab
                        submittedCount < p.arguments.indexCount),
                   "Unexpected submitted index range");
             draw.args.indexCount = submittedCount;
+            if (submittedFirst != RVX_INVALID_INDEX)
+                draw.args.firstIndex = submittedFirst;
             if (!rock.index)
                 return;
             Check(p.primitiveData < scene.GetObjectCount(), "Invalid rock primitive index");

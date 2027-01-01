@@ -1,7 +1,9 @@
 #include "Tools/AssetPipeline.h"
 #include "Tools/Importers/ParticleEffectImporter.h"
 #include "Tools/ShaderProgramCatalog.h"
+#include "Tools/VirtualGeometryBuilder.h"
 
+#include "Core/Hash/SHA256.h"
 #include "Core/Log.h"
 
 #include <algorithm>
@@ -19,6 +21,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -62,8 +65,8 @@ namespace
         {
             return hasEnvironmentQuality || environmentOptions.localIrradiance.has_value();
         }
-        /** Per-name field masks reject ambiguous duplicate profile assignments. */
-        std::unordered_map<std::string, uint32_t> materialOverrideFieldMasks;
+        std::unordered_map<std::string, std::unordered_set<std::string>> materialFields;
+        std::unordered_map<std::string, uint32_t> requiredTransportFlags;
     };
 
     std::string ToLower(std::string value)
@@ -389,6 +392,58 @@ namespace
         {
             return false;
         }
+    }
+
+    bool ParseTransportField(const std::string& field, const std::string& value,
+                             RVX::MaterialTransportParameters& p, uint32_t& requiredFlags)
+    {
+        using namespace RVX;
+        if (field == "transport")
+        {
+            const auto mode = ToLower(value);
+            if (mode == "anisotropy") p.flags = RVX_MATERIAL_TRANSPORT_ANISOTROPY;
+            else if (mode == "sheen") p.flags = RVX_MATERIAL_TRANSPORT_SHEEN;
+            else if (mode == "anisotropy+sheen" || mode == "sheen+anisotropy")
+                p.flags = RVX_MATERIAL_TRANSPORT_ANISOTROPY | RVX_MATERIAL_TRANSPORT_SHEEN;
+            else if (mode == "leaf") p.flags = RVX_MATERIAL_TRANSPORT_LEAF;
+            else if (mode == "solid") p.flags = RVX_MATERIAL_TRANSPORT_SOLID;
+            else if (mode == "subsurface") p.flags = RVX_MATERIAL_TRANSPORT_SUBSURFACE;
+            else if (mode == "fiber") p.flags = RVX_MATERIAL_TRANSPORT_FIBER;
+            else return false;
+            return true;
+        }
+
+        const std::string_view name = std::string_view(field).substr(sizeof("transport.") - 1);
+        float parsed = 0.0f;
+        if (!ParseFloatValue(value, parsed) || !std::isfinite(parsed))
+            return false;
+        const auto set = [&](float& component, uint32_t flag)
+        {
+            component = parsed;
+            requiredFlags |= flag;
+            return true;
+        };
+        const auto rgb = [&](const char* prefix, Vec3& vector, uint32_t flag)
+        {
+            if (!name.starts_with(prefix))
+                return false;
+            const auto channel = name.substr(std::string_view(prefix).size());
+            if (channel == "red") return set(vector.x, flag);
+            if (channel == "green") return set(vector.y, flag);
+            if (channel == "blue") return set(vector.z, flag);
+            return false;
+        };
+        if (name == "anisotropystrength") return set(p.anisotropyStrength, RVX_MATERIAL_TRANSPORT_ANISOTROPY);
+        if (name == "anisotropyrotation") return set(p.anisotropyRotation, RVX_MATERIAL_TRANSPORT_ANISOTROPY);
+        if (name == "sheenroughness") return set(p.sheenRoughness, RVX_MATERIAL_TRANSPORT_SHEEN);
+        if (name == "leafweight") return set(p.leafWeight, RVX_MATERIAL_TRANSPORT_LEAF);
+        if (name == "subsurfaceweight") return set(p.subsurfaceWeight, RVX_MATERIAL_TRANSPORT_SUBSURFACE);
+        if (name == "longitudinalroughness") return set(p.longitudinalRoughness, RVX_MATERIAL_TRANSPORT_FIBER);
+        if (name == "azimuthalroughness") return set(p.azimuthalRoughness, RVX_MATERIAL_TRANSPORT_FIBER);
+        return rgb("sheencolor.", p.sheenColor, RVX_MATERIAL_TRANSPORT_SHEEN) ||
+               rgb("leafcolor.", p.leafColor, RVX_MATERIAL_TRANSPORT_LEAF) ||
+               rgb("meanfreepathmeters.", p.meanFreePathMeters, RVX_MATERIAL_TRANSPORT_SUBSURFACE) ||
+               rgb("fiberabsorption.", p.fiberAbsorption, RVX_MATERIAL_TRANSPORT_FIBER);
     }
 
     bool LoadCookProfile(const std::filesystem::path& profilePath,
@@ -717,53 +772,25 @@ namespace
                     materialOverride->materialName = materialName;
                 }
 
-                constexpr uint32_t shadingModelField = 1u << 0u;
-                constexpr uint32_t blendModeField = 1u << 1u;
-                constexpr uint32_t translucencyPhaseField = 1u << 2u;
-                constexpr uint32_t cullModeField = 1u << 3u;
-                constexpr uint32_t shadowPolicyField = 1u << 4u;
-                constexpr uint32_t sortPriorityField = 1u << 5u;
-                constexpr uint32_t transmissionField = 1u << 6u;
-                constexpr uint32_t indexOfRefractionField = 1u << 7u;
-                constexpr uint32_t thicknessField = 1u << 8u;
-                constexpr uint32_t attenuationColorRedField = 1u << 9u;
-                constexpr uint32_t attenuationColorGreenField = 1u << 10u;
-                constexpr uint32_t attenuationColorBlueField = 1u << 11u;
-                constexpr uint32_t attenuationDistanceField = 1u << 12u;
-                constexpr uint32_t emissiveStrengthField = 1u << 13u;
-
-                uint32_t fieldBit = 0;
-                if (field == "shadingmodel") fieldBit = shadingModelField;
-                else if (field == "blendmode") fieldBit = blendModeField;
-                else if (field == "translucencyphase") fieldBit = translucencyPhaseField;
-                else if (field == "cullmode") fieldBit = cullModeField;
-                else if (field == "shadowpolicy") fieldBit = shadowPolicyField;
-                else if (field == "sortpriority") fieldBit = sortPriorityField;
-                else if (field == "transmission") fieldBit = transmissionField;
-                else if (field == "indexofrefraction") fieldBit = indexOfRefractionField;
-                else if (field == "thickness") fieldBit = thicknessField;
-                else if (field == "attenuationcolor.red") fieldBit = attenuationColorRedField;
-                else if (field == "attenuationcolor.green") fieldBit = attenuationColorGreenField;
-                else if (field == "attenuationcolor.blue") fieldBit = attenuationColorBlueField;
-                else if (field == "attenuationdistance") fieldBit = attenuationDistanceField;
-                else if (field == "emissivestrength") fieldBit = emissiveStrengthField;
-                else
-                {
-                    outError = "Cook profile line " + std::to_string(lineNumber) +
-                               " has unsupported exact material field: " + field;
-                    return false;
-                }
-
-                uint32_t& observedFields =
-                    profile.materialOverrideFieldMasks[materialName];
-                if ((observedFields & fieldBit) != 0u)
+                if (!profile.materialFields[materialName].insert(field).second)
                 {
                     outError = "Cook profile line " + std::to_string(lineNumber) +
                                " repeats field '" + field + "' for exact material '" +
                                materialName + "'";
                     return false;
                 }
-                observedFields |= fieldBit;
+                if (field == "transport" || field.starts_with("transport."))
+                {
+                    if (!ParseTransportField(field, value, materialOverride->transport,
+                                             profile.requiredTransportFlags[materialName]))
+                    {
+                        outError = "Cook profile line " + std::to_string(lineNumber) +
+                                   " has an invalid transport field or value: " + key + "=" + value;
+                        return false;
+                    }
+                    profile.hasModelOptions = true;
+                    continue;
+                }
 
                 const auto parseFloat = [&](std::optional<float>& destination,
                                             const char* name,
@@ -883,10 +910,16 @@ namespace
                     if (!parseFloat(materialOverride->attenuationDistance, "attenuationDistance", 0.0f, 1000000.0f))
                         return false;
                 }
-                else
+                else if (field == "emissivestrength")
                 {
                     if (!parseFloat(materialOverride->emissiveStrength, "emissiveStrength", 0.0f, 65504.0f))
                         return false;
+                }
+                else
+                {
+                    outError = "Cook profile line " + std::to_string(lineNumber) +
+                               " has unsupported exact material field: " + field;
+                    return false;
                 }
 
                 profile.hasModelOptions = true;
@@ -908,6 +941,28 @@ namespace
         {
             outError = "Cook profile ToonLit parameters require model.material.shadingModel=toon-lit";
             return false;
+        }
+        for (const auto& item : profile.modelOptions.materialOverrides)
+        {
+            const auto required = profile.requiredTransportFlags.find(item.materialName);
+            if (required == profile.requiredTransportFlags.end())
+                continue;
+            if (item.transport.flags == 0 || (required->second & ~item.transport.flags) != 0)
+            {
+                outError = "Cook profile transport parameters require a matching explicit "
+                           "model.material." + item.materialName + ".transport mode";
+                return false;
+            }
+            // Solid transmission can inherit its thickness and transmission
+            // from glTF. The finalizer checks those after source resolution.
+            RVX::MaterialSourceData source;
+            source.transport = item.transport;
+            if (source.transport.flags != RVX::RVX_MATERIAL_TRANSPORT_SOLID &&
+                !RVX::ValidateMaterialSourceData(source, outError))
+            {
+                outError = "Cook profile material '" + item.materialName + "': " + outError;
+                return false;
+            }
         }
 
         outError.clear();
@@ -1600,14 +1655,89 @@ namespace
         }
     }
 
+    // Separate lab mode so the regular V3 model artifact and its manifest
+    // remain independently loadable, even without a geometry companion.
+    int CookVirtualGeometry(int argc, char** argv)
+    {
+        namespace fs = std::filesystem;
+        const bool paged = std::string_view(argv[1]) == "--virtual-geometry-pages";
+        if (argc != 5 || (std::string_view(argv[4]) != "64" && std::string_view(argv[4]) != "128"))
+        {
+            std::cerr << "Expected " << argv[1] << " <meshes.rva> <new-directory> <64|128>\n";
+            return 1;
+        }
+        const fs::path input(argv[2]);
+        const fs::path output(argv[3]);
+        if (!fs::is_regular_file(input) || fs::exists(output))
+        {
+            std::cerr << "Expected a regular mesh artifact and a fresh output directory\n";
+            return 2;
+        }
+        const auto size = fs::file_size(input);
+        if (!size || size > 512ull * 1024 * 1024)
+        {
+            std::cerr << "Geometry companions require nonempty input up to 512 MiB\n";
+            return 2;
+        }
+        std::ifstream file(input, std::ios::binary);
+        std::vector<RVX::uint8> bytes(static_cast<size_t>(size));
+        if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) ||
+            file.peek() != std::char_traits<char>::eof() || file.bad())
+        {
+            std::cerr << "Failed to read complete cooked mesh\n";
+            return 2;
+        }
+
+        const RVX::uint32 limit = std::string_view(argv[4]) == "64" ? 64u : 128u;
+        std::vector<RVX::uint8> companion;
+        std::string error;
+        RVX::Hash::SHA256Digest directoryDigest{};
+        const bool built = paged
+            ? RVX::Tools::BuildVirtualGeometryPages(bytes, limit, companion, directoryDigest, error)
+            : RVX::Tools::BuildVirtualGeometry(bytes, limit, companion, error);
+        if (!built)
+        {
+            std::cerr << "Virtual geometry rejected: " << error << "\n";
+            return 2;
+        }
+        if (!fs::create_directory(output))
+        {
+            std::cerr << "Geometry output directory is already in use\n";
+            return 3;
+        }
+        const fs::path temporary = output / "geometry.partial";
+        std::ofstream stream(temporary, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(companion.data()),
+                     static_cast<std::streamsize>(companion.size()));
+        stream.close();
+        if (!stream)
+        {
+            std::cerr << "Failed to write geometry companion\n";
+            return 3;
+        }
+        fs::rename(temporary, output / (paged ? "geometry.rvpages" : "geometry.rvvg"));
+        if (paged)
+        {
+            std::cout << "Mesh SHA-256 " << RVX::Hash::FormatSHA256Digest(
+                RVX::Hash::ComputeSHA256(bytes.data(), bytes.size())) << "\n"
+                      << "Directory SHA-256 " << RVX::Hash::FormatSHA256Digest(directoryDigest) << "\n";
+        }
+        std::cout << "Virtual geometry companion written (" << companion.size() << " bytes)\n";
+        return 0;
+    }
+
     void PrintUsage()
     {
         std::cout
             << "RVXCook\n"
+            << "  --virtual-geometry <meshes.rva> <new-directory> <64|128>   Standalone static leaf companion\n"
+            << "  --virtual-geometry-pages <meshes.rva> <new-directory> <64|128>   Independent 64 KiB index pages\n"
             << "  --source <dir>        Source asset directory\n"
             << "  --output <dir>        Cooked asset output directory\n"
             << "  --manifest <path>     Manifest path, defaults to <output>/CookManifest.rvxmanifest\n"
             << "  --profile <path>      Versioned cook profile with path-specific options\n"
+            << "    model.material.<ExactName>.transport=anisotropy|sheen|anisotropy+sheen|leaf|solid|subsurface|fiber\n"
+            << "    model.material.<ExactName>.transport.<field>=<number> (RGB suffix .red/.green/.blue)\n"
             << "  --shader-catalog <path>\n"
             << "                        Cook the versioned shader program catalog instead of inferring programs from file names\n"
             << "  --shader-backend <DX11|DX12|Vulkan|Metal|OpenGL>\n"
@@ -1784,6 +1914,20 @@ namespace
 
 int main(int argc, char** argv)
 {
+    if (argc > 1 && (std::string_view(argv[1]) == "--virtual-geometry" ||
+                     std::string_view(argv[1]) == "--virtual-geometry-pages"))
+    {
+        try
+        {
+            return CookVirtualGeometry(argc, argv);
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Virtual geometry cook failed: " << e.what() << "\n";
+            return 4;
+        }
+    }
+
     Options options;
     if (!ParseOptions(argc, argv, options))
     {

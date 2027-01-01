@@ -60,6 +60,8 @@ namespace RVX
         ClusterNdcDepthRange ndcDepthRange =
             ClusterNdcDepthRange::ZeroToOne;
         bool reverseZ = false;
+        /** Enclose every temporal sample using the unjittered projection pair. */
+        bool coverTemporalJitter = false;
     };
 
     /**
@@ -67,8 +69,8 @@ namespace RVX
      */
     struct ClusteringConfig
     {
-        uint32 clusterCountX = 16;     ///< Clusters in X (screen space)
-        uint32 clusterCountY = 9;      ///< Clusters in Y (screen space)
+        uint32 clusterCountX = 16;     ///< Clusters in X, starting at the left edge
+        uint32 clusterCountY = 9;      ///< Clusters in Y, starting at the top edge
         uint32 clusterCountZ = 24;     ///< Clusters in Z (depth)
         
         float nearPlane = 0.1f;
@@ -334,6 +336,7 @@ namespace RVX
         ClusterNdcDepthRange m_ndcDepthRange =
             ClusterNdcDepthRange::ZeroToOne;
         bool m_reverseZ = false;
+        bool m_coverTemporalJitter = false;
 
         // CPU-side cluster data
         std::vector<ClusterAABB> m_clusterAABBs;

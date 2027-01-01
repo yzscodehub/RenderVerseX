@@ -5,6 +5,8 @@
 
 #include "Render/Passes/LocalShadowPass.h"
 
+#include "Lighting/StaticLocalShadowCache.h"
+
 #include <atomic>
 #include <limits>
 #include <mutex>
@@ -15,6 +17,11 @@ namespace RVX
     struct LocalShadowPass::ExecutionState
     {
         uint32 expectedPageCount = 0;
+        uint32 plannedPhysicalLayers = 0;
+        uint64 retainedInstanceId = 0;
+        uint64 reuseSourceFrame = 0;
+        std::atomic<uint32> realizedPhysicalLayers{0};
+        std::atomic<uint64> atlasResourceInstanceId{0};
         std::atomic<uint32> realizedPageCount{0};
         std::atomic<uint32> recordedPageCount{0};
         std::atomic<uint32> casterDrawCount{0};
@@ -67,12 +74,52 @@ namespace
                request.expectedAtlasGeneration == plan.GetAtlasGeneration();
     }
 
+    [[nodiscard]] bool ValidateRetainedAtlas(
+        RenderGraph& graph, const LocalShadowAtlasPlan& plan, const RHITextureDesc& expected,
+        const StaticLocalShadowBinding& binding, RHIResourceInstanceId& actualId)
+    {
+        const auto texture = binding.atlas;
+        if (!texture.IsValid() || texture.hasSubresourceRange ||
+            texture.graphIdentity != graph.GetGraphIdentity() ||
+            texture.recordingGeneration != graph.GetRecordingGeneration() ||
+            binding.frameSequence != plan.GetFrameIdentity().frameSequence ||
+            binding.atlasPlanIdentity != plan.GetIdentityHash() ||
+            binding.atlasGeneration != plan.GetAtlasGeneration() ||
+            binding.layers != expected.arraySize ||
+            binding.reservedBytes < plan.GetTextureContract().estimatedAllocationBytes ||
+            (binding.reused ? !binding.sourceFrame || binding.sourceFrame >= binding.frameSequence
+                            : binding.sourceFrame != 0))
+            return false;
+
+        actualId = graph.GetImportedTextureInstanceId(texture);
+        const auto* desc = graph.GetTextureDesc(texture);
+        // Imported descriptors reflect the RHI resource, not its creation
+        // label or optimized-clear hint. Only compare the physical fields.
+        if (!actualId.IsValid() || actualId.value != binding.instanceId || !desc ||
+            desc->width != expected.width || desc->height != expected.height ||
+            desc->depth != expected.depth || desc->arraySize != expected.arraySize ||
+            desc->sampleCount != expected.sampleCount || desc->mipLevels != expected.mipLevels ||
+            desc->format != expected.format || desc->dimension != expected.dimension ||
+            desc->usage != expected.usage)
+            return false;
+
+        // The owner normalizes a fully validated, presented image to one
+        // shader-readable access on import. A miss imports a fresh allocation.
+        const auto access = binding.reused
+            ? MakeRHITextureAccessSnapshot(RHIResourceState::ShaderResource, RHIShaderStage::All,
+                                           GPUQueueDomain::Graphics, RHIContentValidity::Valid)
+            : MakeRHITextureAccessSnapshot(RHIResourceState::Undefined, RHIShaderStage::None,
+                                           GPUQueueDomain::Graphics, RHIContentValidity::Invalid);
+        return graph.GetRealizedAccess(texture) == access;
+    }
+
     void AddPageDepthView(
         RenderGraphBuilder& builder,
         LocalShadowPagePassData& data)
     {
         const RHITextureDesc* const descriptor = builder.GetTextureDesc(data.atlas);
-        if (descriptor == nullptr || data.page.pageIndex >= descriptor->arraySize ||
+        if (descriptor == nullptr || descriptor->arraySize != data.executionState->plannedPhysicalLayers ||
+            data.page.pageIndex >= descriptor->arraySize ||
             data.pageResolution == 0 || descriptor->width != data.pageResolution ||
             descriptor->height != data.pageResolution ||
             descriptor->format != RHIFormat::D32_FLOAT ||
@@ -102,7 +149,9 @@ namespace
                 "Local shadow atlas page depth view could not be declared");
             return;
         }
-        builder.SetExportState(data.atlas, RHIResourceState::ShaderResource);
+        // The retained owner declares the final access for its imported atlas.
+        if (!data.executionState->retainedInstanceId)
+            builder.SetExportState(data.atlas, RHIResourceState::ShaderResource);
     }
 } // namespace
 
@@ -138,6 +187,9 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
     m_lastExecutionEvidence.expectedPageCount =
         static_cast<uint32>(plan.GetPages().size());
     m_lastExecutionEvidence.cpuPlanReady = planEvidence.cpuPlanReady;
+    m_lastExecutionEvidence.logicalPageCapacity = planEvidence.pageCapacity;
+    m_lastExecutionEvidence.plannedPhysicalLayers = planEvidence.physicalLayerCount;
+    m_lastExecutionEvidence.estimatedAllocationBytes = planEvidence.estimatedAllocationBytes;
 
     if (!IsRequestCompatible(request, plan) || !IsGenerationCompatible(request, plan))
     {
@@ -149,6 +201,13 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
 
     if (plan.GetPages().empty())
     {
+        if (request.retainedAtlas)
+        {
+            output.code = LocalShadowPassCode::InvalidRequest;
+            output.diagnostic = "A zero-page shadow plan cannot bind a retained atlas";
+            m_lastExecutionEvidence.diagnostic = output.diagnostic;
+            return output;
+        }
         output.code = LocalShadowPassCode::NoWork;
         output.frameIdentity = plan.GetFrameIdentity();
         output.viewIdentity = plan.GetViewIdentity();
@@ -172,7 +231,17 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
         return output;
     }
 
-    const RGTextureHandle atlas = graph.CreateTexture(*textureDesc);
+    const auto* retained = request.retainedAtlas.get();
+    RHIResourceInstanceId importedId{};
+    if (retained && !ValidateRetainedAtlas(graph, plan, *textureDesc, *retained, importedId))
+    {
+        output.code = LocalShadowPassCode::StaleAtlasPlan;
+        output.diagnostic = "Retained local shadow binding does not match this graph, frame or texture";
+        m_lastExecutionEvidence.diagnostic = output.diagnostic;
+        return output;
+    }
+    const RGTextureHandle atlas = retained ? retained->atlas
+        : graph.CreateTexture(*textureDesc, RenderWorkClass::Shadow);
     if (!atlas.IsValid())
     {
         output.code = LocalShadowPassCode::GraphResourceCreationFailed;
@@ -184,6 +253,19 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
     auto executionState = std::make_shared<ExecutionState>();
     executionState->expectedPageCount =
         static_cast<uint32>(plan.GetPages().size());
+    executionState->plannedPhysicalLayers = planEvidence.physicalLayerCount;
+    if (retained)
+    {
+        m_lastExecutionEvidence.retainedBytes = retained->reservedBytes;
+        executionState->retainedInstanceId = importedId.value;
+        if (retained->reused)
+        {
+            executionState->reuseSourceFrame = retained->sourceFrame;
+            executionState->atlasResourceInstanceId.store(importedId.value, std::memory_order_relaxed);
+            executionState->realizedPhysicalLayers.store(
+                graph.GetTextureDesc(atlas)->arraySize, std::memory_order_relaxed);
+        }
+    }
     m_pendingExecutionState = executionState;
 
     output.code = LocalShadowPassCode::Ready;
@@ -205,6 +287,8 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
         pageLayer.subresourceRange = RHISubresourceRange{
             0, 1, page.pageIndex, 1, RHITextureAspect::Depth};
         output.pageDepthLayers.push_back(pageLayer);
+        if (executionState->reuseSourceFrame)
+            continue;
 
         graph.AddPass<LocalShadowPagePassData>(
             "LocalShadowAtlasPage",
@@ -256,6 +340,27 @@ LocalShadowPassOutput LocalShadowPass::AddToGraph(
                         "Local shadow atlas page texture/view realization failed");
                     return;
                 }
+
+                const auto& range = depthView->GetSubresourceRange();
+                const uint32 layers = atlas->GetArraySize();
+                const uint64 id = atlas->GetResourceInstanceId().value;
+                uint64 previous = 0;
+                if (!id || layers != data.executionState->plannedPhysicalLayers ||
+                    (data.executionState->retainedInstanceId && id != data.executionState->retainedInstanceId) ||
+                    atlas->GetWidth() != data.pageResolution || atlas->GetHeight() != data.pageResolution ||
+                    atlas->GetDimension() != RHITextureDimension::Texture2D ||
+                    atlas->GetFormat() != RHIFormat::D32_FLOAT ||
+                    data.page.pageIndex >= layers || range.baseArrayLayer != data.page.pageIndex ||
+                    range.arrayLayerCount != 1 || range.baseMipLevel != 0 ||
+                    range.mipLevelCount != 1 || range.aspect != RHITextureAspect::Depth ||
+                    (!data.executionState->atlasResourceInstanceId.compare_exchange_strong(
+                         previous, id, std::memory_order_relaxed) && previous != id))
+                {
+                    data.executionState->Fail("Local shadow page has the wrong physical array or depth slice");
+                    context.MarkExecutionFailed("Local shadow atlas physical layer mismatch");
+                    return;
+                }
+                data.executionState->realizedPhysicalLayers.store(layers, std::memory_order_relaxed);
 
                 RHICommandContext& commands = context.Commands();
                 RHIRenderPassDesc renderPass;
@@ -321,6 +426,28 @@ void LocalShadowPass::FinalizeGraphExecution(bool executionAccepted) noexcept
     }
 
     const std::shared_ptr<ExecutionState> state = m_pendingExecutionState;
+    m_lastExecutionEvidence.realizedPhysicalLayers =
+        state->realizedPhysicalLayers.load(std::memory_order_relaxed);
+    m_lastExecutionEvidence.atlasResourceInstanceId =
+        state->atlasResourceInstanceId.load(std::memory_order_relaxed);
+    if (state->reuseSourceFrame)
+    {
+        // Registration alone is not execution evidence. Count only logical
+        // pages (not any physical array padding) after graph acceptance.
+        if (executionAccepted && !state->failed.load(std::memory_order_relaxed) &&
+            state->retainedInstanceId == m_lastExecutionEvidence.atlasResourceInstanceId &&
+            m_lastExecutionEvidence.realizedPhysicalLayers == state->plannedPhysicalLayers)
+        {
+            m_lastExecutionEvidence.reuseSourceFrame = state->reuseSourceFrame;
+            m_lastExecutionEvidence.reusedPageCount = state->expectedPageCount;
+        }
+        else
+        {
+            m_lastExecutionEvidence.diagnostic = "Retained local shadow graph execution was rejected";
+        }
+        m_pendingExecutionState.reset();
+        return;
+    }
     m_lastExecutionEvidence.realizedPageCount =
         state->realizedPageCount.load(std::memory_order_relaxed);
     m_lastExecutionEvidence.recordedPageCount =
@@ -328,7 +455,9 @@ void LocalShadowPass::FinalizeGraphExecution(bool executionAccepted) noexcept
     m_lastExecutionEvidence.casterDrawCount =
         state->casterDrawCount.load(std::memory_order_relaxed);
     m_lastExecutionEvidence.gpuResourceCreated =
-        m_lastExecutionEvidence.realizedPageCount == state->expectedPageCount;
+        m_lastExecutionEvidence.realizedPageCount == state->expectedPageCount &&
+        m_lastExecutionEvidence.atlasResourceInstanceId != 0 &&
+        m_lastExecutionEvidence.realizedPhysicalLayers == state->plannedPhysicalLayers;
     m_lastExecutionEvidence.gpuCommandsRecorded =
         m_lastExecutionEvidence.recordedPageCount == state->expectedPageCount;
     m_lastExecutionEvidence.gpuExecuted = executionAccepted &&

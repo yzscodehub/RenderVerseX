@@ -48,6 +48,8 @@ namespace RVX
          * front-face convention without weakening material culling policy.
          */
         bool reverseWinding = false;
+        /** V3 needs a direct pixel program with the typed material tail. */
+        bool materialTransport = false;
 
         [[nodiscard]] bool operator==(const PipelineKey& other) const noexcept;
     };

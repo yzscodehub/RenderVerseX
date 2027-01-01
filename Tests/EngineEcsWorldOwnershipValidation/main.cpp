@@ -292,7 +292,11 @@ TEST(EngineEcsWorldOwnershipValidation, R07InvalidRenderSettingsLeaveNoWorkers)
         config.resourceManager.asyncThreadCount = 0;
         config.initialRenderFrameSettings.renderScale = 0.0f;
         engine.SetConfig(config);
-        ASSERT_NE(engine.AddSubsystem<WindowSubsystem>(), nullptr);
+        auto* window = engine.AddSubsystem<WindowSubsystem>();
+        ASSERT_NE(window, nullptr);
+        WindowConfig background;
+        background.focusOnShow = false;
+        window->SetConfig(background);
         ASSERT_NE(engine.AddSubsystem<Resource::ResourceSubsystem>(), nullptr);
         ASSERT_NE(engine.AddSubsystem<RenderSubsystem>(), nullptr);
 

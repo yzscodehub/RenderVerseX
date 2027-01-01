@@ -4,6 +4,7 @@
 
 #include "CookedMaterialPreparation.h"
 
+#include "Core/Diagnostics/ContentHash.h"
 #include "Core/Hash/SHA256.h"
 #include "Geometry/Asset/VertexAttribute.h"
 #include "Resource/Cooked/CookedAnimationArtifact.h"
@@ -22,6 +23,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace RVX::Resource
 {
@@ -65,18 +67,27 @@ namespace
      * only the root artifact bytes it actually reads as its primary input.
      */
     ResourceContentIdentity MakeObservedRootIdentity(
-        std::span<const uint8> bytes)
+        std::span<const uint8> bytes, Hash::SHA256Digest& outDigest)
     {
         ResourceContentIdentity identity;
         identity.schemaVersion = RVX_RESOURCE_CONTENT_IDENTITY_SCHEMA_VERSION;
         identity.domain = ResourceContentIdentityDomain::CookedArtifact;
         identity.scope = ResourceContentIdentityScope::SelfContainedArtifact;
         identity.algorithm = ResourceContentHashAlgorithm::SHA256;
-        identity.digest = Hash::FormatSHA256Digest(
-            Hash::ComputeSHA256(bytes.data(), bytes.size()));
+        outDigest = Hash::ComputeSHA256(bytes.data(), bytes.size());
+        identity.digest = Hash::FormatSHA256Digest(outDigest);
         identity.byteCount = bytes.size();
         identity.fileCount = 1;
         return identity;
+    }
+
+    void MixCookedRasterDigest(uint64& key, const Hash::SHA256Digest& digest) noexcept
+    {
+        for (const uint8 value : digest)
+        {
+            key ^= value;
+            key *= Diagnostics::RVX_DIAGNOSTICS_FNV1A64_PRIME;
+        }
     }
 
     bool ResolveContainedDependency(
@@ -278,12 +289,14 @@ namespace
         const std::string& sourcePath,
         const std::string& identity,
         ResourceContentIdentity& outObservedRootIdentity,
+        CookedMeshSourceIdentity& outSource,
+        std::vector<Hash::SHA256Digest>* verifiedMaterialDigests,
         std::string& outError)
     {
         std::vector<uint8> modelBytes;
         if (!ReadBytes(sourcePath, modelBytes, outError))
             return nullptr;
-        outObservedRootIdentity = MakeObservedRootIdentity(modelBytes);
+        outObservedRootIdentity = MakeObservedRootIdentity(modelBytes, outSource.modelDigest);
         if (!outObservedRootIdentity.IsValid())
         {
             outError = "Cooked model root artifact has no valid content identity";
@@ -304,8 +317,8 @@ namespace
             return nullptr;
         }
         std::vector<CookedMeshRecord> cookedMeshes;
-        if (!CookedMeshArtifactReader::ReadFile(
-                meshPath.string(), cookedMeshes, outError))
+        if (!CookedMeshArtifactReader::ReadFileWithDigest(
+                meshPath.string(), cookedMeshes, outSource.meshDigest, outError))
         {
             return nullptr;
         }
@@ -403,6 +416,8 @@ namespace
                 return nullptr;
             }
             materials.push_back(prepared.material);
+            if (verifiedMaterialDigests)
+                verifiedMaterialDigests->push_back(observedHash);
         }
 
         auto model = std::make_unique<ModelResource>();
@@ -526,15 +541,55 @@ bool CookedModelLoader::Prepare(
     }
     std::string error;
     ResourceContentIdentity observedRootIdentity;
+    CookedMeshSourceIdentity source;
+    std::vector<Hash::SHA256Digest> materialDigests;
     std::unique_ptr<ModelResource> model = BuildModel(
         context.resolvedPath,
         context.resourceIdentityPath,
         observedRootIdentity,
+        source,
+        context.useCookedRasterOrder ? &materialDigests : nullptr,
         error);
     if (!model)
     {
         outError = {ResourceLoadErrorCode::LoaderFailure, std::move(error)};
         return false;
+    }
+    // BuildModel preserves the reader's uint32 record order, including unused meshes.
+    // Stamp each freshly constructed dependency before publishing the bundle.
+    const bool useCookedRasterOrder = context.useCookedRasterOrder &&
+        observedRootIdentity == context.assetKey.expectedContentIdentity;
+    uint64 meshOrderPrefix = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
+    if (useCookedRasterOrder)
+    {
+        Diagnostics::MixContentHashString(meshOrderPrefix, "RVX.CookedRasterOrder.Mesh.v1");
+        MixCookedRasterDigest(meshOrderPrefix, source.modelDigest);
+        MixCookedRasterDigest(meshOrderPrefix, source.meshDigest);
+    }
+    const auto& meshes = model->GetMeshes();
+    for (size_t index = 0; index < meshes.size(); ++index)
+    {
+        source.meshIndex = static_cast<uint32>(index);
+        meshes[index]->m_cookedSourceIdentity = source;
+        if (useCookedRasterOrder)
+        {
+            uint64 key = meshOrderPrefix;
+            Diagnostics::MixContentHashValue(key, source.meshIndex);
+            meshes[index]->m_cookedRasterOrderKey = key != 0 ? key : 1;
+        }
+    }
+    if (useCookedRasterOrder)
+    {
+        // The verified .rvmat bytes also bind the texture artifact digests.
+        // The same material reached from another model gets the same order key.
+        const auto& materials = model->GetMaterials();
+        for (size_t index = 0; index < materials.size(); ++index)
+        {
+            uint64 key = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
+            Diagnostics::MixContentHashString(key, "RVX.CookedRasterOrder.Material.v1");
+            MixCookedRasterDigest(key, materialDigests[index]);
+            materials[index]->m_cookedRasterOrderKey = key != 0 ? key : 1;
+        }
     }
     model->SetId(context.rootResourceId);
     model->SetPath(context.requestedPath);

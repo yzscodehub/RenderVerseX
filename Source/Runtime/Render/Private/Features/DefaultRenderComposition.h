@@ -22,6 +22,7 @@ namespace RVX
     class PostProcessStack;
     class ResourceViewCache;
     class OpaqueSceneColorHistory;
+    class CoatReflections;
     class DiffuseGI;
     class DiffuseGIHistory;
     class RayTracingSceneManager;
@@ -96,11 +97,15 @@ namespace RVX
         bool ambientOcclusion = false;
         bool volumetricLighting = false;
         bool rayTracedReflection = false;
+        bool diffuseGI = false;
+        bool coat = false;
+
+        [[nodiscard]] bool MatchesIndirectWork(const RenderExecutionReceipt& receipt) const noexcept;
 
         [[nodiscard]] bool Any() const noexcept
         {
             return postProcess || ambientOcclusion ||
-                   volumetricLighting || rayTracedReflection;
+                   volumetricLighting || rayTracedReflection || diffuseGI || coat;
         }
     };
 
@@ -279,6 +284,7 @@ namespace RVX
         { return m_opaqueSceneColorHistory.get(); }
         DiffuseGI* GetDiffuseGI() noexcept { return m_diffuseGI.get(); }
         DiffuseGIHistory* GetDiffuseGIHistory() noexcept { return m_diffuseGIHistory.get(); }
+        CoatReflections* GetCoatReflections() noexcept { return m_coat.get(); }
         void ConfigureDiffuseGI(IRHIDevice* device, PipelineCache* pipelines,
             RayTracingSceneManager* scene, RenderResourceRegistry* resources,
             ResourceViewCache* views, RenderSubmissionTracker* submissions);
@@ -288,10 +294,16 @@ namespace RVX
         [[nodiscard]] bool CanCommitPresentedHistory(
             const RenderHistoryParticipants& required,
             const RenderViewHistoryIdentity& identity);
+        /** Predict the post-Present receipt on a copy without consuming any candidate. */
+        [[nodiscard]] bool ProjectPresentedHistory(
+            const RenderHistoryParticipants& required,
+            const RenderViewHistoryIdentity& identity,
+            RenderExecutionReceipt& receipt);
         void CommitPresentedHistory(RenderHistoryParticipants& pending,
                                     const RenderViewHistoryIdentity& identity);
         void AbandonPresentedHistory(const RenderHistoryParticipants& pending,
                                      const RenderViewHistoryIdentity* identity);
+        void AbandonIndirectHistoryCandidates() noexcept;
         [[nodiscard]] bool NotifyLightingHistorySubmission(const RenderViewHistoryIdentity* identity);
         [[nodiscard]] bool NotifyRayTracingPassSubmission(
             const RenderPassRecordIdentity& recordIdentity, const GPUCompletionToken& completion,
@@ -312,6 +324,7 @@ namespace RVX
         std::unique_ptr<OpaqueSceneColorHistory> m_opaqueSceneColorHistory;
         std::unique_ptr<DiffuseGI> m_diffuseGI;
         std::unique_ptr<DiffuseGIHistory> m_diffuseGIHistory;
+        std::unique_ptr<CoatReflections> m_coat;
         std::shared_ptr<LocalShadowPass> m_localShadowRecording;
         bool m_defaultPassBundleInstalled = false;
     };

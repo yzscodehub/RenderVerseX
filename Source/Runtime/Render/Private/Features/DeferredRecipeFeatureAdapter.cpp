@@ -9,6 +9,7 @@
 #include "Features/OpaqueSceneColorPyramidBuilder.h"
 #include "Features/SceneDepthSnapshotBuilder.h"
 #include "Nature/RiverRenderer.h"
+#include "RayTracing/SceneGICaptureRequest.h"
 #include "RenderContracts/FeatureRenderSnapshot.h"
 
 #include "Render/Material/MaterialSystem.h"
@@ -668,17 +669,31 @@ void DeferredGeometryFeatureAdapter::AddPasses(
         textures.velocityMetadata = MakeMetadata(
             extent, SceneTextures::VelocityContract);
     }
-    textures.gBuffer0 = builder.CreateTexture(MakeGBufferDesc(
-        extent, SceneTextures::GBuffer0Contract, "DeferredGBuffer0", SceneTextures::GBufferClearValues[0]));
+    const auto* const sourceScene = m_recordContext.renderScene;
+    const bool compareSurfaces = sourceScene && sourceScene->GetSettings().captureGeometrySurfaces &&
+        sourceScene->GetCaptureRequest().kind == RenderFrameCaptureKind::Color;
+    auto baseColor = MakeGBufferDesc(
+        extent, SceneTextures::GBuffer0Contract, "DeferredGBuffer0", SceneTextures::GBufferClearValues[0]);
+    if (compareSurfaces)
+        baseColor.usage = baseColor.usage | RHITextureUsage::CopySrc;
+    textures.gBuffer0 = builder.CreateTexture(baseColor);
     textures.gBuffer0Metadata = MakeMetadata(extent, SceneTextures::GBuffer0Contract);
-    textures.gBuffer1 = builder.CreateTexture(MakeGBufferDesc(
-        extent, SceneTextures::GBuffer1Contract, "DeferredGBuffer1", SceneTextures::GBufferClearValues[1]));
+    const bool captureInputs = compareSurfaces || SceneGIReplay::CaptureSurfaces(m_recordContext, extent);
+    auto normals = MakeGBufferDesc(
+        extent, SceneTextures::GBuffer1Contract, "DeferredGBuffer1", SceneTextures::GBufferClearValues[1]);
+    if (captureInputs) normals.usage = normals.usage | RHITextureUsage::CopySrc;
+    textures.gBuffer1 = builder.CreateTexture(normals);
     textures.gBuffer1Metadata = MakeMetadata(extent, SceneTextures::GBuffer1Contract);
-    textures.gBuffer2 = builder.CreateTexture(MakeGBufferDesc(
-        extent, SceneTextures::GBuffer2Contract, "DeferredGBuffer2", SceneTextures::GBufferClearValues[2]));
+    auto properties = MakeGBufferDesc(
+        extent, SceneTextures::GBuffer2Contract, "DeferredGBuffer2", SceneTextures::GBufferClearValues[2]);
+    if (compareSurfaces)
+        properties.usage = properties.usage | RHITextureUsage::CopySrc;
+    textures.gBuffer2 = builder.CreateTexture(properties);
     textures.gBuffer2Metadata = MakeMetadata(extent, SceneTextures::GBuffer2Contract);
-    textures.gBuffer3 = builder.CreateTexture(MakeGBufferDesc(
-        extent, SceneTextures::GBuffer3Contract, "DeferredGBuffer3", SceneTextures::GBufferClearValues[3]));
+    auto materialSlots = MakeGBufferDesc(
+        extent, SceneTextures::GBuffer3Contract, "DeferredGBuffer3", SceneTextures::GBufferClearValues[3]);
+    if (captureInputs) materialSlots.usage = materialSlots.usage | RHITextureUsage::CopySrc;
+    textures.gBuffer3 = builder.CreateTexture(materialSlots);
     textures.gBuffer3Metadata = MakeMetadata(extent, SceneTextures::GBuffer3Contract);
 
     // GFX14 publishes the exact stable-slot material ABI consumed by both
@@ -751,6 +766,30 @@ void DeferredGeometryFeatureAdapter::AddPasses(
     {
         SetCompositionFailure(std::move(failure));
         return;
+    }
+
+    if (compareSurfaces)
+    {
+        const auto& request = sourceScene->GetCaptureRequest();
+        const uint64 frame = m_recordContext.identity.frameSequence;
+        const std::array<RGTextureHandle, 6> inputs{
+            textures.gBuffer0, textures.gBuffer1, textures.gBuffer2, textures.gBuffer3,
+            textures.deviceDepth, textures.velocity};
+        bool registered = false;
+        if (frame != sourceScene->GetAcceptedHeader().sequence || request.pixelProbeEnabled ||
+            request.width != extent.width || request.height != extent.height ||
+            !builder.AddGraphCallback("VirtualGeometrySurfaceReadback", m_recordContext,
+                [&, frame, inputs](RenderGraph& graph)
+                {
+                    registered = opaquePass->AddGeometrySurfaceReadback(
+                        graph, inputs, frame, request.requestId, extent.width, extent.height);
+                }) || !registered)
+        {
+            SetCompositionFailure("Geometry input surface readback registration failed");
+            return;
+        }
+        ++m_lastPassChainStats.graphPassCount;
+        m_lastPassChainStats.graphPassNames.push_back("VirtualGeometrySurfaceReadback");
     }
 
     LocalShadowOutputs localShadows;
@@ -1169,6 +1208,8 @@ void DeferredLightingFeatureAdapter::AddPasses(
         diffuseDesc.debugName = "DeferredBaseIndirectDiffuse";
         inputs.baseIndirectDiffuse = builder.CreateTexture(diffuseDesc);
         diffuseDesc.debugName = "DeferredDiffuseResponse";
+        if (SceneGIReplay::CaptureSurfaces(m_recordContext, m_preparedContext.outputExtent))
+            diffuseDesc.usage = diffuseDesc.usage | RHITextureUsage::CopySrc;
         inputs.diffuseResponse = builder.CreateTexture(diffuseDesc);
         if (!inputs.baseIndirectDiffuse.IsValid() || !inputs.diffuseResponse.IsValid())
         {

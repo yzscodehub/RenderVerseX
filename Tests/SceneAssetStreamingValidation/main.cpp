@@ -3,6 +3,7 @@
 #include "AssetImport/GLTFImporter.h"
 #include "AssetImport/TextureLoader.h"
 #include "Resource/ResourceManager.h"
+#include "Resource/Types/MeshResource.h"
 #include "Resource/Types/ModelResource.h"
 #include "ResourceSource/ResourceSourceComposition.h"
 
@@ -333,4 +334,78 @@ TEST(SceneAssetStreamingValidation,
     EXPECT_TRUE(texture->GetData().empty());
     ASSERT_TRUE(texture->GetEncodedSourceStorage());
     EXPECT_EQ(texture->GetEncodedSourceStorage()->size(), encodedBytes);
+}
+
+TEST(SceneAssetStreamingValidation, ReplacedSourceModelCannotStartAnOldTextureStream)
+{
+    namespace fs = std::filesystem;
+    const auto file = fs::temp_directory_path() /
+        ("RVXReload" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gltf");
+    // This glTF embeds both its buffer and its source texture.
+    ASSERT_TRUE(fs::copy_file(FixturePath(), file));
+    struct Cleanup
+    {
+        fs::path path;
+        ~Cleanup()
+        {
+            std::error_code ignored;
+            fs::remove(path, ignored);
+        }
+    } cleanup{file};
+    ResourceManagerConfig config;
+    config.asyncThreadCount = 2;
+    config.modelTextureDecodedByteBudget = 1024u * 1024u;
+    config.enableHotReload = true;
+    config.runtimePolicy.mode = ResourceRuntimeMode::Editor;
+    config.runtimePolicy.allowSourceAssetReads = true;
+    config.runtimePolicy.sourceRoot = file.parent_path().string();
+    auto dependencies = CreateRuntimeResourceManagerDependencies();
+    std::string error;
+    ASSERT_TRUE(ResourceSource::AddSourceResourceDependencies(dependencies, error)) << error;
+    ResourceManager manager;
+    manager.Initialize(config, std::move(dependencies));
+    const auto requested = "source://" + file.filename().string();
+    auto request = manager.RequestAsync<ModelResource>(requested);
+    ASSERT_TRUE(request);
+    auto prior = AwaitModel(manager, request);
+    ASSERT_TRUE(prior);
+    ASSERT_EQ(prior->GetTextureStreamingSnapshot().stage, ModelTextureStreamingStage::AwaitingMinimumResident);
+    ASSERT_FALSE(prior->GetStreamingTextures().empty());
+    ASSERT_FALSE(prior->GetMeshes().empty());
+    const auto oldTexture = prior->GetStreamingTextures().front();
+    const auto oldMesh = prior->GetMeshes().front();
+    ASSERT_TRUE(oldTexture && oldMesh);
+
+    fs::last_write_time(file, fs::last_write_time(file) + std::chrono::seconds(3));
+    manager.CheckForChanges();
+    manager.ProcessCompletedLoads();
+    const auto current = manager.TryAcquireLoaded<ModelResource>(prior.GetId());
+    ASSERT_TRUE(current);
+    ASSERT_NE(prior.Get(), current.Get());
+    ASSERT_FALSE(current->GetStreamingTextures().empty());
+    ASSERT_FALSE(current->GetMeshes().empty());
+    const auto newTexture = current->GetStreamingTextures().front();
+    const auto newMesh = current->GetMeshes().front();
+    EXPECT_EQ(newTexture.GetId(), oldTexture.GetId());
+    EXPECT_EQ(newMesh.GetId(), oldMesh.GetId());
+    EXPECT_NE(newMesh.Get(), oldMesh.Get());
+    EXPECT_NE(newTexture.Get(), oldTexture.Get());
+    EXPECT_EQ(manager.TryAcquireLoaded<TextureResource>(newTexture.GetId()).Get(), newTexture.Get());
+    EXPECT_FALSE(manager.BeginModelTextureStreaming(prior));
+    EXPECT_EQ(prior->GetTextureStreamingSnapshot().stage, ModelTextureStreamingStage::AwaitingMinimumResident);
+    ASSERT_TRUE(manager.BeginModelTextureStreaming(current));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (current->GetTextureStreamingSnapshot().stage == ModelTextureStreamingStage::Decoding &&
+           std::chrono::steady_clock::now() < deadline)
+    {
+        manager.ProcessCompletedLoads();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto pending = manager.GetPendingModelTexturePublicationTickets();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending.front().texture.Get(), newTexture.Get());
+    ASSERT_TRUE(manager.CompleteModelTexturePublication(pending.front(), true));
+    EXPECT_TRUE(oldTexture->IsStreamingPlaceholder());
+    EXPECT_FALSE(newTexture->IsStreamingPlaceholder());
+    manager.Shutdown();
 }

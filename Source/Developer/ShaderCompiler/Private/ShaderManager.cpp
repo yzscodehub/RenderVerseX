@@ -3,6 +3,7 @@
 #include "ShaderCompiler/ShaderReflection.h"
 #include "Core/Core.h"
 #include "RHI/RHIDevice.h"
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -33,7 +34,9 @@ namespace RVX
 
     ShaderManager::~ShaderManager()
     {
-        // Services are cleaned up automatically via unique_ptr
+        // Workers may still be using the permutation table, cache or load records.
+        m_hotReloader->Disable();
+        m_compileService->Shutdown();
     }
 
     void ShaderManager::Initialize(const ShaderManagerConfig& config,
@@ -402,13 +405,17 @@ namespace RVX
         options.enableDebugInfo = desc.enableDebugInfo;
         options.enableOptimization = desc.enableOptimization;
 
-        // Capture for callback
-        auto descCopy = desc;
-        auto devicePtr = device;
-        auto* self = this;
-
+        // Compile completion is intentionally published before callbacks.
+        // Device use by this adapter has a separate completion boundary.
+        auto creation = std::make_shared<std::promise<std::string>>();
+        // Prepare storage before handing the borrowed device to a worker.
+        // Transferring this map node after submission does not allocate.
+        decltype(m_loadTasks) prepared;
+        prepared.emplace(RVX_INVALID_COMPILE_HANDLE, creation->get_future().share());
+        auto task = prepared.extract(prepared.begin());
         CompileHandle handle = m_compileService->CompileAsync(options,
-            [self, devicePtr, descCopy, onComplete](const ShaderCompileResult& compileResult)
+            [devicePtr = device, descCopy = desc, onComplete = std::move(onComplete),
+             creation](const ShaderCompileResult& compileResult)
             {
                 ShaderLoadResult result;
                 result.compileResult = compileResult;
@@ -468,6 +475,15 @@ namespace RVX
                     }
                 }
 
+                // With no consumer the last local shader can touch its device on
+                // destruction. Finish that work before publishing completion.
+                if (!onComplete)
+                {
+                    result.shader.Reset();
+                }
+                // A user callback may query or wait for its own load.
+                creation->set_value(result.compileResult.success
+                    ? std::string{} : result.compileResult.errorMessage);
                 if (onComplete)
                 {
                     onComplete(result);
@@ -475,9 +491,11 @@ namespace RVX
             },
             CompilePriority::Normal);
 
+        if (handle != RVX_INVALID_COMPILE_HANDLE)
         {
+            task.key() = handle;
             std::lock_guard<std::mutex> lock(m_loadTasksMutex);
-            m_loadTasks[handle] = desc;
+            m_loadTasks.insert(std::move(task));
         }
 
         return handle;
@@ -492,7 +510,38 @@ namespace RVX
             return result;
         }
 
+        std::shared_future<std::string> prepared;
+        {
+            std::lock_guard<std::mutex> lock(m_loadTasksMutex);
+            if (const auto it = m_loadTasks.find(handle); it != m_loadTasks.end())
+            {
+                prepared = it->second;
+            }
+        }
         result.compileResult = m_compileService->Wait(handle);
+        if (prepared.valid())
+        {
+            // Cancelled requests never enter the device callback.
+            if (m_compileService->GetStatus(handle) != CompileStatus::Cancelled)
+            {
+                try
+                {
+                    const auto& error = prepared.get();
+                    if (!error.empty())
+                    {
+                        result.compileResult.success = false;
+                        result.compileResult.errorMessage = error;
+                    }
+                }
+                catch (const std::future_error&)
+                {
+                    result.compileResult.success = false;
+                    result.compileResult.errorMessage = "Shader creation ended without a result";
+                }
+            }
+            std::lock_guard<std::mutex> lock(m_loadTasksMutex);
+            m_loadTasks.erase(handle);
+        }
         return result;
     }
 
@@ -502,7 +551,19 @@ namespace RVX
         {
             return true;
         }
-        return m_compileService->IsComplete(handle);
+        const auto status = m_compileService->GetStatus(handle);
+        if (status == CompileStatus::Cancelled)
+        {
+            return true;
+        }
+        if (status == CompileStatus::Pending || status == CompileStatus::Compiling)
+        {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(m_loadTasksMutex);
+        const auto it = m_loadTasks.find(handle);
+        return it == m_loadTasks.end() ||
+               it->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
     }
 
     // =========================================================================

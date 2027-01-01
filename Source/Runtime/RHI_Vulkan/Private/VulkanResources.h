@@ -554,7 +554,8 @@ namespace RVX
     class VulkanTextureView : public RHITextureView
     {
     public:
-        VulkanTextureView(VulkanDevice* device, RHITexture* texture, const RHITextureViewDesc& desc);
+        VulkanTextureView(VulkanDevice* device, RHITexture* texture, const RHITextureViewDesc& desc,
+                          VkResult* outCreationResult = nullptr);
         ~VulkanTextureView() override;
 
         RHIFormat GetFormat() const override { return m_format; }

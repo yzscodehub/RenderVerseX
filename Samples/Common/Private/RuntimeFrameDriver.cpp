@@ -119,7 +119,7 @@ namespace RVX
 
         const auto deadline =
             std::chrono::steady_clock::now() + request.timeout;
-        const WindowSubsystem* const window = request.requireExactPresentation
+        WindowSubsystem* const window = request.requireExactPresentation
             ? m_engine.GetSubsystem<WindowSubsystem>()
             : nullptr;
         while (result.ticks < request.maxTicks)
@@ -149,9 +149,8 @@ namespace RVX
                     // Poll native messages without advancing simulation, the
                     // target sequence, or the fixed effect clock. A restored
                     // drawable still has to publish and present the exact target.
-                    auto* native = window->GetWindow();
-                    native->PollEvents();
-                    if (native->ShouldClose())
+                    window->Tick(0.0f);
+                    if (window->ShouldClose())
                     {
                         result.code = RuntimeFrameWaitCode::EngineStopped;
                         return result;

@@ -5,6 +5,7 @@
 #include "RHI/RHIQueueTopology.h"
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,19 @@ namespace RVX
         friend constexpr bool operator==(
             const RHIFormatCapabilities&,
             const RHIFormatCapabilities&) = default;
+    };
+
+    /** All descriptors visible to one stage, summed over the complete pipeline layout. */
+    struct RHIDescriptorArrayRequirements
+    {
+        uint32 sampledTextures = 0;
+        uint32 readOnlyBuffers = 0;
+        uint32 readWriteBuffers = 0;
+        uint32 storageTextures = 0;
+        uint32 uniformBuffers = 0;
+        uint32 samplers = 0;
+        uint32 accelerationStructures = 0;
+        uint32 sets = 0;
     };
 
     // =============================================================================
@@ -188,6 +202,10 @@ namespace RVX
             bool supportsSM6_6 = false;
             bool supportsEnhancedBarriers = false;
             DX12BarrierDialect barrierDialect = DX12BarrierDialect::Legacy;
+            uint32 maxResourceDescriptors = 0;
+            uint32 maxSamplers = 0;
+            uint32 maxUnorderedAccessViews = 0;
+            uint32 maxUniformBuffers = 0;
         } dx12;
 
         // Vulkan-specific
@@ -197,7 +215,62 @@ namespace RVX
             bool supportsBufferDeviceAddress = false;
             uint32 maxPushConstantSize = 128;
             uint32 apiVersion = 0;  // VK_MAKE_VERSION
+            bool sampledImageNonUniformIndexing = false;
+            bool storageBufferNonUniformIndexing = false;
+            // Minimum of the per-stage and pipeline-layout limits for ordinary sets.
+            uint32 maxSampledImages = 0;
+            uint32 maxStorageBuffers = 0;
+            uint32 maxStorageImages = 0;
+            uint32 maxUniformBuffers = 0;
+            uint32 maxSamplers = 0;
+            uint32 maxAccelerationStructures = 0;
+            uint32 maxStageResources = 0;
         } vulkan;
+
+        /**
+         * Fixed, fully populated arrays of sampled textures and shader buffers.
+         * Pipeline feature support and actual allocation are separate checks.
+         * Unused descriptor classes may have zero demand.
+         */
+        [[nodiscard]] bool SupportsNonUniformResourceArrays(
+            const RHIDescriptorArrayRequirements& requirements) const noexcept
+        {
+            const auto& r = requirements;
+            const uint64 buffers = uint64{r.readOnlyBuffers} + r.readWriteBuffers;
+            const uint64 total = buffers + r.sampledTextures + r.storageTextures +
+                                 r.uniformBuffers + r.samplers + r.accelerationStructures;
+            if (!supportsDescriptorSets || !r.sets || r.sets > maxDescriptorSets ||
+                (!r.sampledTextures && !buffers) || total > (std::numeric_limits<uint32>::max)())
+                return false;
+
+            if (backendType == RHIBackendType::DX12)
+            {
+                // Uniform buffers are root CBVs. SRVs (including AS) and UAVs
+                // share the visible resource heap, samplers have their own heap.
+                const uint64 srv = uint64{r.sampledTextures} + r.readOnlyBuffers + r.accelerationStructures;
+                const uint64 uav = uint64{r.storageTextures} + r.readWriteBuffers;
+                return dx12.resourceBindingTier >= 2 &&
+                       srv + uav <= dx12.maxResourceDescriptors &&
+                       uav <= dx12.maxUnorderedAccessViews &&
+                       r.uniformBuffers <= dx12.maxUniformBuffers &&
+                       r.samplers <= dx12.maxSamplers;
+            }
+            if (backendType == RHIBackendType::Vulkan)
+            {
+                // Read-only and writable buffers use the same storage-buffer quota.
+                return vulkan.supportsDescriptorIndexing &&
+                       vulkan.sampledImageNonUniformIndexing &&
+                       vulkan.storageBufferNonUniformIndexing &&
+                       r.sampledTextures <= vulkan.maxSampledImages &&
+                       buffers <= vulkan.maxStorageBuffers &&
+                       r.storageTextures <= vulkan.maxStorageImages &&
+                       r.uniformBuffers <= vulkan.maxUniformBuffers &&
+                       r.samplers <= vulkan.maxSamplers &&
+                       r.accelerationStructures <= vulkan.maxAccelerationStructures &&
+                       total <= vulkan.maxStageResources;
+            }
+            return false;
+        }
 
         // OpenGL-specific
         struct OpenGLSpecific

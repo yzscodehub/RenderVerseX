@@ -1,6 +1,7 @@
 /** @file SampleRunner.cpp @brief Shared sample executable host. */
 
 #include "Samples/SampleRunner.h"
+#include "SampleDisplayStudy.h"
 #include "SampleTemporalCapture.h"
 
 #include "Core/Core.h"
@@ -9,6 +10,7 @@
 #include "Engine/Engine.h"
 #include "Engine/FramePublicationGate.h"
 #include "HAL/Input/KeyCodes.h"
+#include "RHI/RHIPresentation.h"
 #include "Render/RenderSubsystem.h"
 #include "RenderContracts/RenderPipelineProfile.h"
 #include "Resource/ResourceSubsystem.h"
@@ -27,6 +29,7 @@
 #include "Samples/SampleModelLoader.h"
 #include "Samples/SampleParticleEffectLoader.h"
 #include "Samples/SampleRegistry.h"
+#include "Samples/SampleRenderPathPolicy.h"
 #include "Samples/SampleRenderQualityDiagnostics.h"
 #include "Samples/SampleScreenshotWriter.h"
 #include "Samples/SampleShowcase.h"
@@ -660,6 +663,8 @@ namespace
             std::string tierFallbackReason;
             uint32 directOpaqueDraws = 0;
             uint32 indirectOpaqueBatches = 0;
+            uint32 virtualGeometryBatches = 0;
+            uint32 virtualGeometryCommands = 0;
             uint32 indirectSourcePackets = 0;
             DeferredDirectInstancingDiagnostics deferredInstancing{};
             uint32 directionalShadowDraws = 0;
@@ -826,6 +831,11 @@ namespace
                         {"indirectOpaqueBatches", frame.indirectOpaqueBatches},
                         {"indirectSourcePackets", frame.indirectSourcePackets},
                     };
+                    if (!options.virtualGeometryDescriptor.empty())
+                    {
+                        rows.back()["submission"]["virtualGeometryBatches"] = frame.virtualGeometryBatches;
+                        rows.back()["submission"]["virtualGeometryCommands"] = frame.virtualGeometryCommands;
+                    }
                     if (options.deferredDirectInstancing)
                     {
                         rows.back()["deferredInstancing"] = SerializeDeferredDirectWork(frame.deferredInstancing);
@@ -2289,12 +2299,26 @@ namespace
                    argument == "--showcase-profile" ||
                    argument == "--room-exposure-ev100" ||
                    argument == "--room-gi-point" ||
+                   argument == "--room-gi-lights" ||
+                   argument == "--room-gi-samples" ||
+                   argument == "--scene-gi" ||
+                   argument == "--scene-gi-mask" ||
+                   argument == "--scene-gi-screen" ||
+                   argument == "--scene-gi-surface" ||
+                   argument == "--scene-gi-radiance" ||
+                   argument == "--scene-gi-adaptive" ||
+                   argument == "--scene-gi-samples" ||
                    argument == "--room-gi-seed" ||
                    argument == "--room-gi-view" ||
                    argument == "--view" ||
                    argument == "--fixed-delta" ||
                    argument == "--capture-tick" ||
                    argument == "--capture-window" ||
+                   argument == "--display-study" ||
+                   argument == "--medium-study" ||
+                   argument == "--local-shadow-study" ||
+                   argument == "--virtual-geometry" ||
+                   argument == "--render-budget-mib" ||
                    argument == "--render-path" ||
                    argument == "--workload-scale" ||
                    argument == "--instancing" ||
@@ -2839,12 +2863,19 @@ namespace
             sceneOptions.viewBookmarkId = options.viewBookmarkId;
             sceneOptions.showcaseProfile = options.showcaseProfile;
             sceneOptions.showcaseTour = options.showcaseTour;
+            sceneOptions.internalMixedWorld = options.internalMixedWorld;
             sceneOptions.fixedTimeNumerator = options.fixedTimeNumerator;
             sceneOptions.fixedTimeDenominator = options.fixedTimeDenominator;
             sceneOptions.deterministicSeed = options.deterministicSeed;
             sceneOptions.roomGlobalIBL = options.roomGlobalIBL;
             sceneOptions.roomPointBounce = options.roomPointBounce;
+            sceneOptions.roomGILights = options.roomGILights;
+            sceneOptions.roomGILayers = options.roomGILayers;
+            sceneOptions.roomGISamples = options.roomGISamples.value_or(4u);
             sceneOptions.roomGI = options.roomGI;
+            sceneOptions.sceneGI = options.sceneGI;
+            sceneOptions.sceneGISamples = options.sceneGISamples;
+            sceneOptions.sceneGISampling = options.sceneGISampling;
             sceneOptions.roomGISsr = options.roomGISsr;
             sceneOptions.roomGIView = options.roomGIView;
             sceneOptions.roomExposureEV100 = options.roomExposureEV100;
@@ -3833,15 +3864,31 @@ namespace
             SampleRenderDiagnostics result;
             const EngineRenderRuntimeDiagnostics engineDiagnostics = presentedEngine
                 ? *presentedEngine : engine.GetRenderRuntimeDiagnostics();
+            result.workBudget = renderDiagnostics.workBudget;
+            result.virtualGeometryRequested = engine.GetRenderFrameSettings().enableVirtualGeometry;
             const RenderFrameFeatureDiagnostics& diagnostics =
                 renderDiagnostics.frameFeatures;
             result.available = diagnostics.available;
             result.diffuseGIRequested = diagnostics.diffuseGIRequested;
+            result.diffuseGIFailureMask = diagnostics.diffuseGI.failureMask;
+            const uint64 completedGI = diagnostics.diffuseGI.frameSequence;
+            if (diagnostics.diffuseGIRequested && diagnostics.diffuseGI.completed && completedGI &&
+                completedGI == renderDiagnostics.lastSubmittedFrameSequence &&
+                completedGI == renderDiagnostics.lastPresentedFrameSequence &&
+                completedGI == diagnostics.frameSequence &&
+                completedGI == diagnostics.executionReceipt.frameIdentity.frameSequence &&
+                diagnostics.executionReceipt.presented && diagnostics.executionReceipt.succeeded)
+                result.sceneGI = diagnostics.diffuseGI.sceneGI;
             result.pointBounce = diagnostics.diffuseGI.pointBounce;
             result.diffuseGICompleted = diagnostics.diffuseGI.completed;
             result.diffuseGIFrameSequence = diagnostics.diffuseGI.frameSequence;
             result.diffuseGIRays = diagnostics.diffuseGI.rays;
             result.diffuseGIInvalidSamples = diagnostics.diffuseGI.invalidSamples;
+            result.pointLightsEnabled = diagnostics.diffuseGI.pointLightsEnabled;
+            result.pointLightCount = diagnostics.diffuseGI.pointLightCount;
+            result.pointLightRays = diagnostics.diffuseGI.pointLightRays;
+            result.pointLightVisible = diagnostics.diffuseGI.pointLightVisible;
+            result.pointLightTruncated = diagnostics.diffuseGI.pointLightTruncated;
             result.litReflectionRays = diagnostics.diffuseGI.reflectedRays;
             const auto& reflection = diagnostics.reflection;
             const auto& receipt = diagnostics.executionReceipt;
@@ -3869,9 +3916,13 @@ namespace
             result.presentedSSRTrace.tracePassCount = reflection.traceGraphPassCount;
             result.presentedSSRTrace.resolvePassCount = reflection.resolveGraphPassCount;
             result.diffuseGIHits = diagnostics.diffuseGI.hits;
+            result.diffuseGITransmissionSegments = diagnostics.diffuseGI.transmissionSegments;
             result.diffuseGIHistoryFrameSequence = diagnostics.diffuseGI.historyFrameSequence;
             result.diffuseGIHistorySampled = diagnostics.diffuseGI.historySampled;
             result.diffuseGIHistoryCommitted = diagnostics.diffuseGI.historyCommitted;
+            result.diffuseGIEnvironmentHistoryFrameSequence = diagnostics.diffuseGI.environmentHistoryFrameSequence;
+            result.diffuseGIEnvironmentHistorySampled = diagnostics.diffuseGI.environmentHistorySampled;
+            result.diffuseGIEnvironmentHistoryCommitted = diagnostics.diffuseGI.environmentHistoryCommitted;
             result.renderAttempted = diagnostics.renderAttempted;
             result.rendered = diagnostics.rendered;
             result.graphBuilt = diagnostics.graphBuilt;
@@ -4673,6 +4724,7 @@ namespace
             result.gpuSceneCpuPayloadBytes = gpuScene.cpuPayloadBytes;
             result.gpuSceneCpuReservedBytes = gpuScene.cpuReservedBytes;
             result.gpuSceneAllocationBytes = gpuScene.gpuAllocationBytes;
+            result.gpuSceneBudget = gpuScene.budget;
             result.gpuSceneFrameUploadBytes = gpuScene.frameUploadBytes;
             result.gpuSceneCumulativeUploadBytes =
                 gpuScene.cumulativeUploadBytes;
@@ -4739,6 +4791,12 @@ namespace
                     pass.materialTextureFlags;
                 result.opaqueMaterialFallbackTextureFlags =
                     pass.materialFallbackTextureFlags;
+                result.virtualGeometryBatchCount = pass.virtualGeometryBatchCount;
+                result.virtualGeometryCommandCount = pass.virtualGeometryCommandCount;
+                if (SampleVirtualGeometry::Matches(renderDiagnostics.lastCapture,
+                        result.completedPresentedFrameSequence, renderDiagnostics.lastCapture.requestId,
+                        pass.virtualGeometryBatchCount, pass.virtualGeometryCommandCount))
+                    result.virtualGeometry = renderDiagnostics.lastCapture.virtualGeometry;
                 const auto count = pass.GetCompleteDrawCount();
                 result.opaqueExecutedDrawCountAvailable = count.has_value();
                 result.opaqueExecutedDrawCount = count.value_or(0);
@@ -4767,6 +4825,19 @@ namespace
                 result.finalBGRA8Bits = probe.finalBGRA8Bits;
             }
             return result;
+        }
+
+        [[nodiscard]] std::string SceneGITransportFailure(const RenderDiffuseGIStats& gi)
+        {
+            // A failed readback stays bound to the first failing frame, even
+            // while a later presentation is waiting for its own counters.
+            if (gi.invalidSamples || gi.failureMask)
+                return "Scene GI frame " + std::to_string(gi.frameSequence) +
+                    ": invalid samples=" + std::to_string(gi.invalidSamples) +
+                    ", failure mask=" + std::to_string(gi.failureMask);
+            if (gi.sceneGI && gi.sceneGI->shadowTruncated)
+                return "Scene GI frame " + std::to_string(gi.frameSequence) + ": shadow traversal was truncated";
+            return {};
         }
 
         void AppendRuntimeReport(const RenderDiagnosticsSnapshot& diagnostics,
@@ -4885,6 +4956,168 @@ namespace
         return budget;
     }
 
+    bool SampleRunner::RequiresSceneGIWindowCompletion(
+        const SampleRunnerCLIOptions& options) noexcept
+    {
+        // The first image copy waits for its source frame. Build that frame's
+        // history under the same completion rule on Vulkan. Ordinary play,
+        // single shots and all timing sessions keep asynchronous readback.
+        return options.sceneGI.has_value() && options.common.backend == RHIBackendType::Vulkan &&
+               options.captureWindow > 1 && options.common.smoke &&
+               !options.common.screenshotPath.empty() && options.common.frames > 0 &&
+               options.assessmentProfile == SampleAssessmentProfile::Smoke &&
+               options.benchmarkFrameSeriesPath.empty() && !options.HasPerformanceSession();
+    }
+
+    bool SampleRunner::ValidateSceneGIFrame(
+        const RenderDiagnosticsSnapshot& diagnostics, uint64 target,
+        bool lit, uint32 samplingFlags, RenderSceneGISurfaceMode surfaceMode,
+        RenderSceneGIRadianceMode radianceMode, RenderSceneGIAdaptiveMode adaptiveMode,
+        SceneGIFrameCheck check, std::string& error)
+    {
+        const auto fail = [&](const char* reason)
+        {
+            error = "Scene GI frame " + std::to_string(target) + ": " + reason;
+            return false;
+        };
+        using Sampling = RenderSceneGISamplingSettings;
+        if (!Sampling::ValidCacheModes(samplingFlags, surfaceMode, radianceMode, adaptiveMode) || (samplingFlags && lit))
+            return fail("invalid scene GI sampling request");
+        const bool probes = (samplingFlags & Sampling::RVX_SHARE_RECEIVERS) != 0;
+        const bool gather = (samplingFlags & Sampling::RVX_GATHER_PROBES) != 0;
+        const auto& frame = diagnostics.frameFeatures;
+        const auto& gi = frame.diffuseGI;
+        if (auto failure = SceneGITransportFailure(gi); !failure.empty())
+        {
+            error = std::move(failure);
+            return false;
+        }
+        const auto& receipt = frame.executionReceipt;
+        if (!target || diagnostics.lastSubmittedFrameSequence != target ||
+            diagnostics.lastPresentedFrameSequence != target || frame.frameSequence != target ||
+            receipt.frameIdentity.frameSequence != target || !frame.available || !frame.diffuseGIRequested ||
+            !receipt.available || !receipt.graphComposed || !receipt.executionSucceeded ||
+            !receipt.presented || !receipt.succeeded || receipt.requestedRecipe != RenderPipelineRecipe::DeferredQuality ||
+            receipt.resolvedRecipe != RenderPipelineRecipe::DeferredQuality ||
+            receipt.quality != RenderQualityTier::High)
+            return fail("missing exact High Deferred submission or presentation");
+        const auto& post = receipt.postProcess;
+        if (!post.taaExecuted || !post.historyCommitted || post.historyAbandoned || post.fallbackUsed ||
+            !post.exposureStateContentHash || post.exposureStateContentHash != post.taaExposureStateHash ||
+            post.exposureStateContentHash != post.toneMapExposureStateHash || !receipt.lighting.iblExecutionReady)
+            return fail("missing TAA, exposure or environment evidence");
+        bool found = false;
+        for (const auto& feature : receipt.features)
+        {
+            const bool owner = feature.featureId == BuiltinRenderFeatureIds::DiffuseGI;
+            if (owner)
+            {
+                if (found || feature.phase != RenderFeaturePhase::Lighting || feature.featureSchemaVersion != 1 ||
+                    feature.requirement != RenderFeatureRequirement::Required || !feature.selected ||
+                    feature.fallbackUsed || !feature.readiness.IsReadyToExecute() || !feature.readiness.executed ||
+                    feature.contractCompletedWithoutGraphWork || !feature.diagnostic.empty() ||
+                    !feature.readiness.diagnostic.empty() ||
+                    feature.graphPassCount != feature.graphPassNames.size() ||
+                    feature.executedGraphPassCount != feature.graphPassCount)
+                    return fail("incomplete or duplicate diffuse GI owner");
+                found = true;
+            }
+            const auto& names = feature.graphPassNames;
+            if (std::count(names.begin(), names.end(), "DiffuseGIProbeSelection") != (owner && probes ? 1 : 0))
+                return fail("missing, misplaced or duplicate probe selection");
+            if (samplingFlags && !owner && std::any_of(names.begin(), names.end(),
+                [](const auto& name) { return name.starts_with("DiffuseGI"); }))
+                return fail("scene GI sampling work belongs to a different feature");
+            if (owner && gather)
+            {
+                const auto& required = RVX_SAMPLE_SCENE_GI_GATHER_PASSES;
+                if (!std::equal(required.begin(), required.end(), names.begin(), names.end()))
+                    return fail("incorrect scene GI gather pass sequence");
+            }
+            else if (owner && samplingFlags)
+            {
+                static constexpr std::array tail{
+                    "RayTracedDiffuseGI", "DiffuseGISpatial1", "DiffuseGISpatial2",
+                    "DiffuseGITemporalResolve", "DiffuseGIReplacement", "DiffuseGIDiagnosticReadback"};
+                const size_t prefix = probes ? 2u : 1u;
+                if (names.size() != prefix + tail.size() || names[0] != "DiffuseGICounterClear" ||
+                    (probes && names[1] != "DiffuseGIProbeSelection") ||
+                    !std::equal(tail.begin(), tail.end(), names.begin() + prefix))
+                    return fail("incorrect scene GI sampling pass sequence");
+            }
+            else if (std::any_of(names.begin(), names.end(), [](const auto& name)
+                { return name == "DiffuseGIProbePlan8" || name == "DiffuseGIProbeGather8"; }))
+                return fail("unexpected scene GI gather work");
+            for (const auto* name : {"RayTracedDiffuseGI", "DiffuseGITemporalResolve", "DiffuseGIReplacement"})
+            {
+                if (std::count(names.begin(), names.end(), name) != (owner ? 1 : 0))
+                    return fail("missing, misplaced or duplicate transport passes");
+            }
+            if (lit && std::any_of(names.begin(), names.end(),
+                                   [](const auto& name) { return name.starts_with("SSR"); }))
+                return fail("lit reflections cannot share SSR");
+        }
+        if (!found)
+            return fail("no diffuse GI execution receipt");
+        const bool modeRequested = surfaceMode != RenderSceneGISurfaceMode::Disabled ||
+                                   radianceMode != RenderSceneGIRadianceMode::Disabled ||
+                                   adaptiveMode != RenderSceneGIAdaptiveMode::Disabled;
+        const bool history = check == SceneGIFrameCheck::WindowHistory;
+        if (history)
+        {
+            if (diagnostics.lifecycle != RenderLifecycleState::Running ||
+                (diagnostics.lastFailure.available &&
+                 diagnostics.lastFailure.runtime.resultClass >= RenderResultClass::FrameFatal) ||
+                gi.frameSequence > target)
+                return fail("lost the pending GI history frame");
+            if (!gi.completed || gi.frameSequence != target)
+                return true; // Exact presentation, still waiting for its counters.
+            // An alpha-tested view can legitimately have no receiver. The
+            // renderer discards its guide. Do not count it as a captured image.
+            if (!gi.sceneGI && !gi.rays && !gi.hits && !gi.transmissionSegments &&
+                !gi.reflectedRays && !gi.pointBounce && !gi.pointLightsEnabled &&
+                !gi.pointLightCount && !gi.pointLightRays && !gi.pointLightVisible && !gi.pointLightTruncated)
+                return (gi.historyCommitted && gi.historyFrameSequence == target) ||
+                    fail("empty GI history frame was not committed");
+        }
+        if (check == SceneGIFrameCheck::Presentation && !(modeRequested && gi.completed && gi.frameSequence == target))
+            return true;
+
+        if (!gi.completed || gi.frameSequence != target || !gi.sceneGI ||
+            !gi.historyCommitted || gi.historyFrameSequence != target ||
+            gi.hits > gi.rays || gi.transmissionSegments > gi.hits ||
+            gi.reflectedRays > gi.rays || (!lit && gi.reflectedRays) ||
+            (lit && !history && !gi.reflectedRays))
+            return fail("missing or invalid completed transport, reflection or history evidence");
+        const auto& scene = *gi.sceneGI;
+        if (!MatchesSampleSceneGISampling(scene, samplingFlags, diagnostics.surfaceWidth, diagnostics.surfaceHeight,
+                                          surfaceMode, target, radianceMode, adaptiveMode,
+                                          HasSampleSceneGIAdaptiveHistory(gi.historySampled, post)) ||
+            (samplingFlags && !HasSampleSceneGISamplingBudget(scene, gi.rays, gi.hits, gi.transmissionSegments)))
+            return fail("missing or mismatched scene GI sampling evidence");
+        const uint64 directions = scene.sampling ? scene.sampling->DirectionCount() : scene.receivers;
+        const uint64 reused = scene.sampling && scene.sampling->screen ? scene.sampling->screen->reused : 0u;
+        const uint64 logicalRays = uint64{gi.rays} + reused;
+        const uint64 logicalHits = uint64{gi.hits} + reused;
+        const auto& lights = receipt.lighting;
+        if (!scene.lightContentKey || !scene.receivers || !scene.materials || !scene.indexBuffers ||
+            directions > logicalRays - gi.reflectedRays ||
+            uint64{scene.lightEvaluations} + gi.transmissionSegments > logicalHits ||
+            scene.pointCount > 256 || scene.spotCount > 128 ||
+            scene.litReflections != lit || scene.shadowVisible > scene.shadowRays ||
+            uint64{scene.shadowVisible} + scene.shadowTruncated > scene.lightEvaluations ||
+            uint64{gi.hits} + scene.shadowVisible > gi.rays ||
+            uint64{scene.lightEvaluations} + scene.shadowRays > logicalHits + scene.shadowVisible ||
+            directions + scene.shadowRays > logicalRays ||
+            scene.directionalCount != (lights.primaryDirectionalLightId ? 1u : 0u) ||
+            scene.pointCount != lights.pointLightAdmittedCount || scene.spotCount != lights.spotLightAdmittedCount ||
+            lights.pointLightOverflowCount || lights.spotLightOverflowCount ||
+            (!(scene.directionalCount || scene.pointCount || scene.spotCount) &&
+             (scene.lightEvaluations || scene.shadowRays)))
+            return fail("scene tables or traced lights disagree with the presented lighting plan");
+        return true;
+    }
+
     bool ParseSampleRunnerCLI(int argc,
                               const char* const* argv,
                               SampleRunnerCLIOptions& options,
@@ -4895,6 +5128,9 @@ namespace
         bool pointCone = false;
         bool repeatedRoomGI = false;
         bool roomGIViewExplicit = false;
+        bool sceneGISamplesExplicit = false;
+        bool sceneGIProbesExplicit = false;
+        bool sceneGIMaskAuditExplicit = false;
         bool repeatedRoomGIView = false;
         bool instancingExplicit = false;
         bool framesExplicit = false;
@@ -4924,6 +5160,32 @@ namespace
                 options.waitReady = true;
                 continue;
             }
+            if (argument == "--scene-gi-graphics-only")
+            {
+                if (options.sceneGIGraphicsOnly)
+                {
+                    SetError(outError, "Select --scene-gi-graphics-only only once");
+                    return false;
+                }
+                options.sceneGIGraphicsOnly = true;
+                continue;
+            }
+            if (argument == "--scene-gi-probes" || argument == "--scene-gi-mask-audit" ||
+                argument == "--scene-gi-gather")
+            {
+                auto& sampling = options.sceneGISampling;
+                bool& enabled = argument == "--scene-gi-probes" ? sampling.shareReceivers :
+                                argument == "--scene-gi-gather" ? sampling.gatherProbes : sampling.auditMasks;
+                if (enabled)
+                {
+                    SetError(outError, "Repeated Scene GI sampling option: " + std::string(argument));
+                    return false;
+                }
+                enabled = true;
+                sceneGIProbesExplicit |= argument == "--scene-gi-probes";
+                sceneGIMaskAuditExplicit |= argument == "--scene-gi-mask-audit";
+                continue;
+            }
             if (argument == "--deterministic-orbit")
             {
                 options.deterministicCameraOrbit = true;
@@ -4937,6 +5199,26 @@ namespace
             if (argument == "--quality")
             {
                 options.qualityExplicit = true;
+            }
+            if (argument == "--internal-mixed-world")
+            {
+                if (options.internalMixedWorld)
+                {
+                    SetError(outError, "Select --internal-mixed-world only once");
+                    return false;
+                }
+                options.internalMixedWorld = true;
+                continue;
+            }
+            if (argument == "--geometry-surfaces")
+            {
+                if (options.captureGeometrySurfaces)
+                {
+                    SetError(outError, "Select --geometry-surfaces only once");
+                    return false;
+                }
+                options.captureGeometrySurfaces = true;
+                continue;
             }
             if (argument == "--deferred-instancing")
             {
@@ -4966,6 +5248,16 @@ namespace
                     return false;
                 }
                 pointCone = true;
+                continue;
+            }
+            if (argument == "--room-gi-layers")
+            {
+                if (options.roomGILayers)
+                {
+                    SetError(outError, "Select --room-gi-layers only once");
+                    return false;
+                }
+                options.roomGILayers = true;
                 continue;
             }
             if (argument == "--room-gi-ssr")
@@ -5074,6 +5366,83 @@ namespace
                     }
                     options.roomExposureEV100 = exposure;
                 }
+                else if (argument == "--scene-gi")
+                {
+                    if (options.sceneGI || (std::string_view(value) != "diffuse" && std::string_view(value) != "lit"))
+                    {
+                        SetError(outError, "--scene-gi accepts diffuse or lit once");
+                        return false;
+                    }
+                    options.sceneGI = value;
+                }
+                else if (argument == "--scene-gi-adaptive")
+                {
+                    auto& selected = options.sceneGISampling.adaptiveMode;
+                    const std::string_view mode = value;
+                    if (selected != RenderSceneGIAdaptiveMode::Disabled || (mode != "observe" && mode != "reuse"))
+                    {
+                        SetError(outError, "--scene-gi-adaptive accepts observe or reuse once");
+                        return false;
+                    }
+                    selected = mode == "observe" ? RenderSceneGIAdaptiveMode::Observe : RenderSceneGIAdaptiveMode::Reuse;
+                }
+                else if (argument == "--scene-gi-surface" || argument == "--scene-gi-radiance")
+                {
+                    using Mode = RenderSceneGICacheMode;
+                    auto& selected = argument == "--scene-gi-surface" ? options.sceneGISampling.surfaceMode
+                                                                     : options.sceneGISampling.radianceMode;
+                    const std::string_view mode = value;
+                    if (selected != Mode::Disabled)
+                    {
+                        SetError(outError, std::string(argument) + " may be specified only once");
+                        return false;
+                    }
+                    if (mode == "source") selected = Mode::Source;
+                    else if (mode == "fill") selected = Mode::Fill;
+                    else if (mode == "verify") selected = Mode::Verify;
+                    else if (mode == "reuse") selected = Mode::Reuse;
+                    else
+                    {
+                        SetError(outError, std::string(argument) + " accepts source, fill, verify or reuse");
+                        return false;
+                    }
+                }
+                else if (argument == "--scene-gi-screen")
+                {
+                    auto& sampling = options.sceneGISampling;
+                    const std::string_view mode = value;
+                    if (sampling.screenTrace || (mode != "trace" && mode != "verify"))
+                    {
+                        SetError(outError, "--scene-gi-screen accepts trace or verify once");
+                        return false;
+                    }
+                    sampling.screenTrace = true;
+                    sampling.verifyScreen = mode == "verify";
+                }
+                else if (argument == "--scene-gi-mask")
+                {
+                    auto& sampling = options.sceneGISampling;
+                    const std::string_view mode = value;
+                    if (sampling.opacityOnly || (mode != "alpha" && mode != "compare") ||
+                        (mode == "compare" && sampling.auditMasks))
+                    {
+                        SetError(outError, "--scene-gi-mask accepts alpha or compare once. Compare includes mask audit");
+                        return false;
+                    }
+                    sampling.opacityOnly = true;
+                    sampling.compareOpacity = mode == "compare";
+                    sampling.auditMasks = sampling.auditMasks || sampling.compareOpacity;
+                }
+                else if (argument == "--scene-gi-samples")
+                {
+                    if (sceneGISamplesExplicit || !ParsePositiveRunnerUInt(value, options.sceneGISamples) ||
+                        options.sceneGISamples > 8)
+                    {
+                        SetError(outError, "--scene-gi-samples accepts one integer in [1,8]");
+                        return false;
+                    }
+                    sceneGISamplesExplicit = true;
+                }
                 else if (argument == "--room-gi-point")
                 {
                     if (options.roomPointBounce)
@@ -5091,6 +5460,33 @@ namespace
                         SetError(outError, "--room-gi-point requires off, 20, 40 or moved");
                         return false;
                     }
+                }
+                else if (argument == "--room-gi-lights")
+                {
+                    if (options.roomGILights)
+                    {
+                        SetError(outError, "Select --room-gi-lights only once");
+                        return false;
+                    }
+                    const std::string_view mode(value);
+                    if (mode != "off" && mode != "red" && mode != "blue" &&
+                        mode != "both" && mode != "moved" && mode != "jump" && mode != "sweep" && mode != "settle")
+                    {
+                        SetError(outError, "--room-gi-lights requires off, red, blue, both, moved, jump, sweep or settle");
+                        return false;
+                    }
+                    options.roomGILights = std::string(mode);
+                }
+                else if (argument == "--room-gi-samples")
+                {
+                    uint32 samples = 0;
+                    if (options.roomGISamples || !ParsePositiveRunnerUInt(value, samples) ||
+                        (samples != 1u && samples != 2u && samples != 4u))
+                    {
+                        SetError(outError, "--room-gi-samples accepts 1, 2 or 4 once");
+                        return false;
+                    }
+                    options.roomGISamples = samples;
                 }
                 else if (argument == "--room-gi-seed")
                 {
@@ -5127,6 +5523,58 @@ namespace
                         return false;
                     }
                     options.fixedDeltaExplicit = true;
+                }
+                else if (argument == "--medium-study")
+                {
+                    const std::string_view selected(value);
+                    if (options.mediumStudy || (selected != "off" && selected != "unshadowed" &&
+                        selected != "sun" && selected != "local" && selected != "both"))
+                    {
+                        SetError(outError, "Select one --medium-study off, unshadowed, sun, local or both");
+                        return false;
+                    }
+                    options.mediumStudy = value;
+                }
+                else if (argument == "--display-study")
+                {
+                    if (options.displayStudy || !SampleDisplayStudy::IsMode(value))
+                    {
+                        SetError(outError, "Select --display-study exactly once with a supported response");
+                        return false;
+                    }
+                    options.displayStudy = value;
+                }
+                else if (argument == "--local-shadow-study")
+                {
+                    const std::string_view selected(value);
+                    if (options.localShadowStudy != RenderLocalShadowStudy::Disabled ||
+                        (selected != "full" && selected != "demand" && selected != "cache"))
+                    {
+                        SetError(outError, "Select one --local-shadow-study full, demand or cache");
+                        return false;
+                    }
+                    options.localShadowStudy = selected == "full" ? RenderLocalShadowStudy::FullCapacity :
+                        selected == "demand" ? RenderLocalShadowStudy::OnDemand : RenderLocalShadowStudy::ReuseStatic;
+                }
+                else if (argument == "--virtual-geometry")
+                {
+                    if (!options.virtualGeometryDescriptor.empty() || std::string_view(value).empty() ||
+                        std::string_view(value).starts_with("--"))
+                    {
+                        SetError(outError, "--virtual-geometry requires a single descriptor file");
+                        return false;
+                    }
+                    options.virtualGeometryDescriptor = std::filesystem::path(value);
+                }
+                else if (argument == "--render-budget-mib")
+                {
+                    uint32 size = 0;
+                    if (options.renderBudgetMiB || !ParsePositiveRunnerUInt(value, size))
+                    {
+                        SetError(outError, "--render-budget-mib requires one positive integer");
+                        return false;
+                    }
+                    options.renderBudgetMiB = size;
                 }
                 else if (argument == "--capture-window")
                 {
@@ -5438,6 +5886,94 @@ namespace
                 return false;
             }
         }
+        if (options.roomGISamples && !options.roomGILayers)
+        {
+            SetError(outError, "--room-gi-samples requires --room-gi-layers");
+            return false;
+        }
+        if (options.roomGILayers &&
+            (!options.roomGILights || options.roomPointBounce ||
+             (options.roomGIView != RenderDiffuseGIDiagnosticView::Beauty &&
+              options.roomGIView != RenderDiffuseGIDiagnosticView::TemporalDiffuse)))
+        {
+            SetError(outError, "--room-gi-layers requires --room-gi-lights and explicit beauty or history GI");
+            return false;
+        }
+        if (options.roomGILights)
+        {
+            const auto& common = options.common;
+            // Timing and image qualification are disjoint. The timed pair
+            // uses a stationary two-light scene with no image readbacks.
+            const bool timedPair =
+                *options.roomGILights == "both" &&
+                options.roomGIView == RenderDiffuseGIDiagnosticView::TemporalDiffuse &&
+                options.assessmentProfile == SampleAssessmentProfile::Benchmark &&
+                options.HasFrameworkAssessment() && !options.benchmarkFrameSeriesPath.empty() &&
+                common.frames == 180 && !options.captureTickExplicit && options.captureWindow == 1 &&
+                common.screenshotPath.empty() && !common.diagnostics &&
+                !common.exposureQualificationProbeEnabled &&
+                validationDisabled && !validationExplicit && !common.enableValidation;
+            const bool capture =
+                options.assessmentProfile == SampleAssessmentProfile::Smoke &&
+                !options.HasFrameworkAssessment() && options.benchmarkFrameSeriesPath.empty() &&
+                common.frames == 120 && options.captureTickExplicit && options.captureTick == 120 &&
+                options.captureWindow == 1 && !common.screenshotPath.empty() && common.diagnostics &&
+                common.exposureQualificationProbeEnabled &&
+                validationExplicit && !validationDisabled && common.enableValidation;
+            const bool supportedView =
+                options.roomGIView == RenderDiffuseGIDiagnosticView::TemporalDiffuse ||
+                (options.roomGILayers
+                    ? options.roomGIView == RenderDiffuseGIDiagnosticView::Beauty
+                    : (options.roomGIView == RenderDiffuseGIDiagnosticView::RawDiffuse ||
+                       options.roomGIView == RenderDiffuseGIDiagnosticView::SpatialDiffuse));
+            const bool layeredBeauty = capture && options.roomGILayers &&
+                options.roomGIView == RenderDiffuseGIDiagnosticView::Beauty;
+            if (options.sampleId != "authored-living-room" || !options.runtimeOnlyComposition ||
+                options.showcaseProfile != SampleShowcaseProfile::Cinematic ||
+                !options.pipelineExplicit || options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality ||
+                !options.qualityExplicit || options.qualityTier != SampleQualityTier::High ||
+                !options.renderPathExplicit || options.renderPath != SampleRenderPath::Direct ||
+                !options.viewBookmarkExplicit || options.viewBookmarkId != "hero" ||
+                (common.backend != RHIBackendType::DX12 && common.backend != RHIBackendType::Vulkan) ||
+                common.width != 2560 || common.height != 1440 ||
+                !common.smoke || !options.waitReady || !framesExplicit || (!timedPair && !capture) ||
+                !options.fixedDeltaExplicit || std::abs(options.fixedDeltaSeconds - 1.0 / 60.0) > 1.0e-12 ||
+                common.reportPath.empty() ||
+                !options.roomGI || repeatedRoomGI || !roomGIViewExplicit || repeatedRoomGIView ||
+                !supportedView || !options.roomGISeed || options.roomExposureEV100 != 1.0f ||
+                options.roomPointBounce || (options.roomGISsr && !layeredBeauty) ||
+                options.roomGlobalIBL || options.showcaseTour ||
+                options.deterministicCameraOrbit || options.deferredDirectInstancing || instancingExplicit ||
+                common.pixelProbeEnabled ||
+                common.gpuSceneCullingQualificationEnabled || common.directOpaqueRasterReadbackQualificationEnabled ||
+                common.ambientOcclusionQualificationProbeEnabled || common.hiZReflectionQualificationProbeEnabled ||
+                common.toonOutlineQualificationProbeEnabled || common.translucencyQualificationProbeEnabled ||
+                qualificationArgument || options.HasPerformanceSession() ||
+                !options.assetId.empty() || !options.modelPath.empty() ||
+                !options.environmentId.empty() || !options.environmentPath.empty())
+            {
+                SetError(outError, options.roomGILayers
+                    ? "--room-gi-layers requires the fixed cooked Cinematic hero with DX12 or Vulkan, Deferred High Direct "
+                      "2560x1440 at tick 120 and 60 Hz, explicit beauty/history GI, seed, EV100 1, validation, "
+                      "diagnostics, exposure probe, screenshot and report, or the static 180-frame two-light history benchmark"
+                    : "--room-gi-lights requires the fixed cooked Cinematic hero room on DX12 or Vulkan, "
+                      "Deferred High Direct 2560x1440 at tick 120 and 60 Hz, explicit raw/spatial/history GI, "
+                      "seed, EV100 1, validation, diagnostics, exposure probe, screenshot and report, "
+                      "or the static 180-frame two-light history benchmark");
+                return false;
+            }
+        }
+        if (options.sceneGIGraphicsOnly &&
+            (!sceneGIProbesExplicit || !sceneGIMaskAuditExplicit || options.sceneGISampling.compareOpacity ||
+             options.common.screenshotPath.empty() || options.common.pixelProbeEnabled ||
+             options.HasPerformanceSession() || options.HasFrameworkAssessment() ||
+             options.assessmentProfile != SampleAssessmentProfile::Smoke ||
+             !options.benchmarkFrameSeriesPath.empty() || !options.startupReportPath.empty()))
+        {
+            SetError(outError, "--scene-gi-graphics-only requires --scene-gi-probes, --scene-gi-mask-audit "
+                               "and a color screenshot without compare, pixel probes or timing reports");
+            return false;
+        }
         if (options.common.showHelp || options.listSamples)
         {
             return true;
@@ -5446,6 +5982,112 @@ namespace
         {
             SetError(outError, "--sample must not be empty");
             return false;
+        }
+        if (sceneGISamplesExplicit && !options.sceneGI)
+        {
+            SetError(outError, "--scene-gi-samples requires --scene-gi");
+            return false;
+        }
+        if (options.sceneGISampling.Flags())
+        {
+            if (options.sceneGI != "diffuse" || options.sceneGISamples != 1 ||
+                options.showcaseProfile != SampleShowcaseProfile::Realtime ||
+                options.roomGIView != RenderDiffuseGIDiagnosticView::Beauty)
+            {
+                SetError(outError, "Scene GI sampling options require --scene-gi diffuse at 1 spp with the realtime beauty profile");
+                return false;
+            }
+            if (options.sceneGISampling.auditMasks &&
+                (options.common.screenshotPath.empty() || options.assessmentProfile != SampleAssessmentProfile::Smoke ||
+                 !options.benchmarkFrameSeriesPath.empty()))
+            {
+                SetError(outError, "Scene GI mask audit and compare require a screenshot and exclude benchmarks");
+                return false;
+            }
+            const bool radiance = options.sceneGISampling.radianceMode != RenderSceneGIRadianceMode::Disabled;
+            const bool adaptive = options.sceneGISampling.adaptiveMode != RenderSceneGIAdaptiveMode::Disabled;
+            if (adaptive && (!options.sceneGISampling.HasValidCacheModes() ||
+                             options.common.width != 2560u || options.common.height != 1440u))
+            {
+                SetError(outError, "--scene-gi-adaptive requires 2560x1440 and --scene-gi-gather with optional "
+                                   "alpha mask only, without caches, screen tracing or mask audit");
+                return false;
+            }
+            if ((radiance || options.sceneGISampling.surfaceMode != RenderSceneGISurfaceMode::Disabled) &&
+                !options.sceneGISampling.HasValidCacheModes())
+            {
+                SetError(outError, radiance
+                    ? "--scene-gi-radiance requires --scene-gi-gather with optional alpha mask only and excludes --scene-gi-surface"
+                    : "--scene-gi-surface requires --scene-gi-gather with optional alpha mask only");
+                return false;
+            }
+            if (radiance && (options.common.width != 2560u || options.common.height != 1440u))
+            {
+                SetError(outError, "--scene-gi-radiance requires 2560x1440");
+                return false;
+            }
+            const bool observe = options.sceneGISampling.adaptiveMode == RenderSceneGIAdaptiveMode::Observe;
+            if ((observe || options.sceneGISampling.CacheMode() == RenderSceneGICacheMode::Verify) &&
+                ((options.common.screenshotPath.empty() && options.showcaseGpuPassReportPath.empty()) ||
+                 options.HasFrameworkAssessment() || options.assessmentProfile != SampleAssessmentProfile::Smoke ||
+                 !options.benchmarkFrameSeriesPath.empty() || !options.startupReportPath.empty()))
+            {
+                const char* option = observe ? "--scene-gi-adaptive observe" :
+                    radiance ? "--scene-gi-radiance verify" : "--scene-gi-surface verify";
+                SetError(outError, std::string(option) +
+                    " requires a screenshot or a dedicated --showcase-gpu-pass-report without ordinary timings");
+                return false;
+            }
+            if (options.sceneGISampling.gatherProbes &&
+                (!RenderSceneGISamplingSettings::ValidFlags(options.sceneGISampling.Flags()) ||
+                 !options.qualityExplicit || !options.pipelineExplicit || options.renderPath != SampleRenderPath::Direct ||
+                 options.assessmentProfile == SampleAssessmentProfile::Qualification))
+            {
+                SetError(outError, "--scene-gi-gather requires explicit High Deferred Direct, supports only "
+                                   "the optional alpha mask and excludes qualification");
+                return false;
+            }
+            if (options.sceneGISampling.screenTrace)
+            {
+                if (!options.qualityExplicit || !options.pipelineExplicit ||
+                    options.renderPath != SampleRenderPath::Direct ||
+                    options.sceneGISampling.auditMasks || options.sceneGISampling.compareOpacity ||
+                    options.assessmentProfile == SampleAssessmentProfile::Qualification)
+                {
+                    SetError(outError, "--scene-gi-screen requires explicit High Deferred Direct without "
+                                       "mask audit, mask comparison or qualification");
+                    return false;
+                }
+                if (options.sceneGISampling.verifyScreen &&
+                    (options.common.screenshotPath.empty() || options.HasPerformanceSession() ||
+                     options.HasFrameworkAssessment() || options.assessmentProfile != SampleAssessmentProfile::Smoke ||
+                     !options.benchmarkFrameSeriesPath.empty() || !options.startupReportPath.empty()))
+                {
+                    SetError(outError, "--scene-gi-screen verify requires a color screenshot without timing reports");
+                    return false;
+                }
+            }
+        }
+        if (options.sceneGI)
+        {
+            const auto& common = options.common;
+            if ((options.sampleId != "authored-living-room" && options.sampleId != "bistro-showcase" &&
+                 options.sampleId != "roadside-station" && options.sampleId != "rainfall-gorge" &&
+                 options.sampleId != "model-viewer") ||
+                (common.backend != RHIBackendType::DX12 && common.backend != RHIBackendType::Vulkan) ||
+                options.qualityTier != SampleQualityTier::High ||
+                options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality ||
+                !options.renderPathExplicit || options.renderPath == SampleRenderPath::Auto ||
+                roomOverride || qualificationArgument || !options.qualificationPerformancePath.empty() ||
+                common.pixelProbeEnabled || common.gpuSceneCullingQualificationEnabled ||
+                common.directOpaqueRasterReadbackQualificationEnabled || common.exposureQualificationProbeEnabled ||
+                common.ambientOcclusionQualificationProbeEnabled || common.hiZReflectionQualificationProbeEnabled ||
+                common.toonOutlineQualificationProbeEnabled || common.translucencyQualificationProbeEnabled)
+            {
+                SetError(outError, "--scene-gi requires a showcase or model-viewer, DX12 or Vulkan, High Deferred "
+                                   "and explicit Direct or GPU-driven submission without room or probe overrides");
+                return false;
+            }
         }
         if (options.showcaseProfile != SampleShowcaseProfile::Legacy)
         {
@@ -5467,7 +6109,7 @@ namespace
                 SetError(outError, "Showcases use Deferred. Realtime also accepts Forward+");
                 return false;
             }
-            if (livingRoom && options.showcaseProfile == SampleShowcaseProfile::Cinematic)
+            if (livingRoom && !options.sceneGI && options.showcaseProfile == SampleShowcaseProfile::Cinematic)
             {
                 const RHIBackendType backend = options.common.backend;
                 if (backend != RHIBackendType::Auto && backend != RHIBackendType::DX12 &&
@@ -5501,6 +6143,119 @@ namespace
                 return false;
             }
         }
+        if (options.mediumStudy)
+        {
+            const auto& mode = *options.mediumStudy;
+            const bool local = mode == "local" || mode == "both";
+            const bool sun = mode == "sun" || mode == "both";
+            const bool town = options.sampleId == "bistro-showcase" || options.sampleId == "roadside-station";
+            const bool gorge = options.sampleId == "rainfall-gorge";
+            const bool room = options.sampleId == "authored-living-room";
+            if (!options.displayStudy || *options.displayStudy != "reference" ||
+                (!town && !gorge && !room) || (local && !town) || (sun && room))
+            {
+                SetError(outError, "Medium study requires a compatible reference display capture and shadow source");
+                return false;
+            }
+        }
+        if (options.displayStudy)
+        {
+            const auto& common = options.common;
+            if (!options.runtimeOnlyComposition || options.renderBudgetMiB ||
+                options.showcaseProfile != SampleShowcaseProfile::Realtime ||
+                (common.backend != RHIBackendType::DX12 && common.backend != RHIBackendType::Vulkan) ||
+                options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality ||
+                options.qualityTier != SampleQualityTier::High || !options.renderPathExplicit ||
+                options.renderPath != SampleRenderPath::Direct || options.deferredDirectInstancing ||
+                options.instancingMode != RenderInstancingMode::Auto || qualificationArgument ||
+                options.HasLifetimeQualification() || options.HasFrameworkAssessment() || options.listSamples ||
+                !options.virtualGeometryDescriptor.empty() || options.captureGeometrySurfaces ||
+                options.localShadowStudy != RenderLocalShadowStudy::Disabled ||
+                !options.sceneGI || *options.sceneGI != "diffuse" || options.sceneGISamples != 1 ||
+                options.sceneGISampling.Flags() || options.sceneGIGraphicsOnly || options.showcaseTour ||
+                !options.viewBookmarkExplicit || options.viewBookmarkId != "hero" || options.deterministicCameraOrbit ||
+                !common.smoke || !options.waitReady || !common.enableValidation || !common.diagnostics ||
+                !framesExplicit || !options.captureTickExplicit || common.screenshotPath.empty() ||
+                common.frames != 120 || options.captureTick != 120 || options.captureWindow != 1 ||
+                common.width != 2560 || common.height != 1440 ||
+                !options.benchmarkFrameSeriesPath.empty() || !options.showcaseGpuPassReportPath.empty())
+            {
+                SetError(outError, "--display-study requires a validated 2K Hero screenshot at tick 120, "
+                                   "High Deferred Direct Realtime and full-density diffuse 1 spp");
+                return false;
+            }
+        }
+        if (options.localShadowStudy != RenderLocalShadowStudy::Disabled)
+        {
+            const auto& common = options.common;
+            if (!options.runtimeOnlyComposition || !options.renderBudgetMiB ||
+                options.showcaseProfile != SampleShowcaseProfile::Realtime ||
+                (common.backend != RHIBackendType::DX12 && common.backend != RHIBackendType::Vulkan) ||
+                options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality ||
+                options.qualityTier != SampleQualityTier::High || !options.renderPathExplicit ||
+                options.renderPath != SampleRenderPath::Direct || options.deferredDirectInstancing ||
+                options.instancingMode != RenderInstancingMode::Auto || qualificationArgument ||
+                options.HasLifetimeQualification() || options.HasFrameworkAssessment() || options.listSamples ||
+                !options.virtualGeometryDescriptor.empty() || options.captureGeometrySurfaces ||
+                !options.sceneGI || *options.sceneGI != "diffuse" || options.sceneGISamples != 1 ||
+                options.sceneGISampling.Flags() || options.sceneGIGraphicsOnly ||
+                !common.smoke || !options.waitReady || !common.enableValidation || !common.diagnostics ||
+                !framesExplicit || !options.captureTickExplicit || common.screenshotPath.empty() ||
+                common.frames != options.captureTick || common.width != 2560 || common.height != 1440 ||
+                !options.benchmarkFrameSeriesPath.empty() || !options.showcaseGpuPassReportPath.empty())
+            {
+                SetError(outError, "--local-shadow-study requires a validated, budgeted 2K Realtime showcase "
+                                   "screenshot with diffuse 1 spp on the explicit Direct path");
+                return false;
+            }
+        }
+        // This stays an internal scripted fixture. The ordinary gallery
+        // remains independent of its selected entities and light schedule.
+        if (options.internalMixedWorld &&
+            (options.sampleId != "bistro-showcase" || !options.showcaseTour ||
+             !options.viewBookmarkExplicit || options.viewBookmarkId != "hero" ||
+             options.showcaseProfile != SampleShowcaseProfile::Realtime ||
+             options.captureWindow != 16 || options.captureTick != 120 || !options.captureGeometrySurfaces ||
+             options.deterministicCameraOrbit || options.sceneGIGraphicsOnly ||
+             options.renderBudgetMiB != 4096u || !options.sceneGI || *options.sceneGI != "diffuse" ||
+             options.sceneGISamples != 1 || options.sceneGISampling.Flags() ||
+             options.localShadowStudy != RenderLocalShadowStudy::Disabled || options.displayStudy))
+        {
+            SetError(outError, "--internal-mixed-world requires the budgeted 120-tick Bistro Hero tour, "
+                               "a 16-frame input-surface window and full-density diffuse 1 spp");
+            return false;
+        }
+        if (!options.virtualGeometryDescriptor.empty() || options.captureGeometrySurfaces)
+        {
+            const auto& common = options.common;
+            if (options.captureGeometrySurfaces &&
+                (!common.smoke || !options.waitReady || !common.enableValidation || !common.diagnostics ||
+                 !framesExplicit || !options.captureTickExplicit || common.screenshotPath.empty() ||
+                 common.frames != options.captureTick || common.width != 2560 || common.height != 1440 ||
+                 !options.benchmarkFrameSeriesPath.empty() || options.HasFrameworkAssessment()))
+            {
+                SetError(outError, "--geometry-surfaces requires validated diagnostic 2K fixed-tick capture");
+                return false;
+            }
+            if (!options.runtimeOnlyComposition || !options.renderBudgetMiB ||
+                (options.sampleId != "rainfall-gorge" && options.sampleId != "bistro-showcase") ||
+                (common.backend != RHIBackendType::DX12 && common.backend != RHIBackendType::Vulkan) ||
+                options.showcaseProfile == SampleShowcaseProfile::Legacy ||
+                options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality ||
+                options.qualityTier != SampleQualityTier::High || !options.renderPathExplicit ||
+                options.renderPath != SampleRenderPath::Direct || options.deferredDirectInstancing ||
+                options.instancingMode != RenderInstancingMode::Auto || qualificationArgument ||
+                options.HasLifetimeQualification() || options.listSamples || common.pixelProbeEnabled ||
+                common.gpuSceneCullingQualificationEnabled || common.directOpaqueRasterReadbackQualificationEnabled ||
+                common.exposureQualificationProbeEnabled || common.ambientOcclusionQualificationProbeEnabled ||
+                common.hiZReflectionQualificationProbeEnabled || common.toonOutlineQualificationProbeEnabled ||
+                common.translucencyQualificationProbeEnabled || !options.showcaseGpuPassReportPath.empty())
+            {
+                SetError(outError, "--virtual-geometry requires cooked Rainfall Gorge or Bistro, a render budget, "
+                         "DX12 or Vulkan, High Deferred Direct and a showcase profile without qualification probes");
+                return false;
+            }
+        }
         if (options.deferredDirectInstancing &&
             (options.showcaseProfile == SampleShowcaseProfile::Legacy ||
              options.sampleId == "rainfall-gorge" ||
@@ -5514,7 +6269,7 @@ namespace
         if (options.captureWindow > 1)
         {
             const auto& common = options.common;
-            if (options.showcaseProfile == SampleShowcaseProfile::Legacy ||
+            if ((options.showcaseProfile == SampleShowcaseProfile::Legacy && !options.sceneGI) ||
                 !common.smoke || !options.waitReady || !framesExplicit ||
                 !options.captureTickExplicit || common.frames != options.captureTick ||
                 options.captureWindow > options.captureTick || common.screenshotPath.empty() ||
@@ -5530,7 +6285,7 @@ namespace
                 options.roomGI && !options.roomGISsr && !options.roomGlobalIBL &&
                 options.sampleId == "authored-living-room" &&
                 options.showcaseProfile == SampleShowcaseProfile::Cinematic &&
-                common.backend == RHIBackendType::DX12 &&
+                (common.backend == RHIBackendType::DX12 || common.backend == RHIBackendType::Vulkan) &&
                 options.pipelineRecipe == SamplePipelineRecipe::DeferredQuality &&
                 options.qualityTier == SampleQualityTier::High &&
                 options.renderPath == SampleRenderPath::Direct &&
@@ -5548,7 +6303,7 @@ namespace
                                     options.roomGISeed.has_value() || roomGIViewExplicit)))
             {
                 SetError(outError, "--capture-window excludes qualification, benchmarks and probes. Room GI "
-                                   "requires the fixed DX12 Cinematic hero Deferred High Direct history view "
+                                   "requires the fixed DX12 or Vulkan Cinematic hero Deferred High Direct history view "
                                    "with no SSR or instancing overrides");
                 return false;
             }
@@ -5715,6 +6470,18 @@ namespace
         if (!options.showcaseGpuPassReportPath.empty())
         {
             const auto& common = options.common;
+            if (options.sceneGI &&
+                (*options.sceneGI != "diffuse" || options.sceneGISamples != 1 ||
+                 options.sceneGISampling.auditMasks || options.sceneGISampling.compareOpacity ||
+                 options.showcaseProfile != SampleShowcaseProfile::Realtime ||
+                 options.qualityTier != SampleQualityTier::High ||
+                 options.pipelineRecipe != SamplePipelineRecipe::DeferredQuality ||
+                 options.renderPath != SampleRenderPath::Direct))
+            {
+                SetError(outError, "Scene GI pass diagnostics require realtime High Deferred Direct, "
+                                   "diffuse 1 spp and no mask audit or comparison");
+                return false;
+            }
             if (options.showcaseGpuPassReportPath.filename() != "gpu-passes.json" ||
                 options.showcaseProfile == SampleShowcaseProfile::Legacy ||
                 options.showcaseTour || options.deterministicCameraOrbit ||
@@ -5965,8 +6732,26 @@ namespace
             << "  --showcase-tour (fixed-time camera movement from the chosen static bookmark)\n"
             << "  --room-global-ibl (fixed authored-living-room hero, realtime deferred, global IBL only)\n"
             << "  --room-gi (required ray-traced diffuse GI for the deferred authored room)\n"
-            << "  --room-gi-ssr (use screen-space reflections for the deferred room GI beauty view)\n"
+            << "  --scene-gi <diffuse|lit> (experimental whole-scene GI, High Deferred DX12/Vulkan)\n"
+            << "  --scene-gi-samples <1..8> (default 1, lit disables SSR)\n"
+            << "  --scene-gi-mask <alpha|compare> (realtime diffuse 1 spp, compare includes mask audit)\n"
+            << "  --scene-gi-screen <verify|trace> (realtime High Deferred Direct diffuse 1 spp, "
+               "verify requires a non-timed color screenshot)\n"
+            << "  --scene-gi-probes (share realtime diffuse receivers at 1 spp)\n"
+            << "  --scene-gi-gather (8x8 probes, realtime High Deferred Direct diffuse 1 spp, optional alpha mask)\n"
+            << "  --scene-gi-surface <source|fill|verify|reuse> (requires --scene-gi-gather, "
+               "verify requires a screenshot or a dedicated GPU pass report)\n"
+            << "  --scene-gi-radiance <source|fill|verify|reuse> (2560x1440 gather, excludes surface, "
+               "verify requires a screenshot or a dedicated GPU pass report)\n"
+            << "  --scene-gi-adaptive <observe|reuse> (2560x1440 gather, excludes caches and screen tracing, "
+               "observe requires a screenshot or a dedicated GPU pass report)\n"
+            << "  --scene-gi-mask-audit (count mask candidates for screenshots only)\n"
+            << "  --scene-gi-graphics-only (diagnostic color screenshot with --scene-gi-probes and "
+               "--scene-gi-mask-audit, optional alpha, no compare or timings)\n"
+            << "  --room-gi-ssr (use screen-space reflections for deferred room GI beauty, including layered captures)\n"
             << "  --room-gi-point <off|20|40|moved> (fixed DX12 Cinematic raw room capture with --exposure-qualification-probe)\n"
+            << "  --room-gi-lights <off|red|blue|both|moved|jump|sweep|settle> (fixed Cinematic GI room camera on DX12 or Vulkan)\n"
+            << "  --room-gi-layers (separate environment and point-light histories with --room-gi-lights and beauty or history)\n"
             << "  --room-gi-point-cone (sample the light cone with --room-gi-point and a matching diagnostic cook)\n"
             << "  --room-gi-seed <1..4294967295> (override the authored-room experiment seed)\n"
             << "  --room-exposure-ev100 <-16..16> (authored-room photographic exposure)\n"
@@ -5975,6 +6760,12 @@ namespace
             << "  --fixed-delta <seconds>\n"
             << "  --capture-tick <positive-tick>\n"
             << "  --capture-window <2..32> (consecutive QHD showcase screenshots ending at --capture-tick)\n"
+            << "  --display-study <reference|physical|white|local|auto|neutral>  HDR and exposure audit at 2K\n"
+            << "  --medium-study <off|unshadowed|sun|local|both>  Participating medium with --display-study reference\n"
+            << "  --local-shadow-study <full|demand|cache>  Budgeted diagnostic shadow controls at 2K\n"
+            << "  --geometry-surfaces  Capture rendered GBuffer, depth and velocity hashes at 2K\n"
+            << "  --virtual-geometry <descriptor.json> (budgeted static companion in cooked Gorge or Bistro)\n"
+            << "  --render-budget-mib <MiB> (per-stage limits for resource and transient-pool accounting)\n"
             << "  --render-path <auto|direct|gpu-driven>\n"
             << "  --workload-scale <pr|nightly|qualification>\n"
             << "  --instancing <disabled|auto>\n"
@@ -5992,6 +6783,7 @@ namespace
             << "  --qualification-bundle <path.json>\n"
             << "  --qualification-series <path/series.json>\n"
             << "  --showcase-gpu-pass-report <path/gpu-passes.json> (diagnostic Graphics-only pass timings)\n"
+            << "    Scene GI requires a fixed realtime High Deferred Direct view, diffuse 1 spp, no mask audit\n"
             << "  --qualification-performance <path/performance.json>\n"
             << "  --qualification-performance-baseline <opaque-id>\n"
             << "  --lifetime-warmup-frames <count>\n"
@@ -6017,6 +6809,35 @@ namespace
         : m_registry(registry)
         , m_composition(&composition)
     {
+    }
+
+    bool SampleRunner::RetirementSurfaceGuard::CanRetry(
+        const HAL::NativeSurfaceDesc& surface,
+        RHIBackendType backend,
+        SampleReport& report,
+        std::string& error)
+    {
+        if (!failure.empty())
+            return false;
+        if (IsNativeSurfaceValidFor(surface, backend))
+        {
+            unavailableOnce = false;
+            return true;
+        }
+        if (!unavailableOnce)
+        {
+            unavailableOnce = true;
+            return true;
+        }
+        failure = "Presentation surface unavailable during sample retirement (" +
+            std::to_string(surface.width) + "x" + std::to_string(surface.height) +
+            ", generation=" + std::to_string(surface.generation) +
+            ", backend=" + std::string(GetSampleBackendName(backend)) + ")";
+        if (error.empty())
+            error = failure;
+        report.pass = false;
+        report.resourceDiagnostics.push_back("failure=" + failure);
+        return false;
     }
 
     uint64 SampleRunner::ResolveFrameWaitTargetSequence(
@@ -6214,7 +7035,7 @@ namespace
             !options.qualificationSeriesPath.empty() ||
             options.HasPerformanceSession();
         options.deterministicContractActive =
-            manifest.deterministicQualification || captureEvidenceRequested ||
+            manifest.deterministicQualification || captureEvidenceRequested || options.sceneGI.has_value() ||
             options.fixedDeltaExplicit || options.viewBookmarkExplicit ||
             options.captureTickExplicit || options.showcaseTour || options.roomGlobalIBL;
 
@@ -6259,7 +7080,11 @@ namespace
 
         if (options.captureTickExplicit)
         {
-            if (std::find(manifest.captureTicks.begin(),
+            // A short Scene GI smoke diagnostic is never a manifest qualification.
+            const bool sceneGIDiagnostic = options.sceneGI && options.captureTick == 8 &&
+                options.common.smoke && !options.common.screenshotPath.empty() &&
+                options.assessmentProfile == SampleAssessmentProfile::Smoke && !options.HasFrameworkAssessment();
+            if (!sceneGIDiagnostic && std::find(manifest.captureTicks.begin(),
                           manifest.captureTicks.end(),
                           static_cast<uint32>(options.captureTick)) ==
                 manifest.captureTicks.end())
@@ -6767,6 +7592,7 @@ namespace
         engineConfig.startupTraceContext = startupTraceContext;
         const bool benchmarkSeriesEnabled =
             !options.benchmarkFrameSeriesPath.empty();
+        const bool profileSceneGI = options.sceneGI.has_value() && !options.showcaseGpuPassReportPath.empty();
         engineConfig.renderRuntime.retainGpuFrameTimingSamples =
             benchmarkSeriesEnabled;
         // Interactive tours use the same bounded preparation as an explicit
@@ -6820,10 +7646,16 @@ namespace
             }
         }
         engineConfig.renderRuntime.graphicsOnlyForPassDiagnostics =
-            !options.showcaseGpuPassReportPath.empty();
+            !options.showcaseGpuPassReportPath.empty() || options.sceneGIGraphicsOnly;
         engineConfig.renderRuntime.sampleFrameMemory =
             benchmarkSeriesEnabled && options.showcaseProfile != SampleShowcaseProfile::Legacy;
         engineConfig.renderRuntime.backendType = options.common.backend;
+        if (options.renderBudgetMiB)
+        {
+            const uint64 bytes = static_cast<uint64>(*options.renderBudgetMiB) << 20U;
+            engineConfig.renderRuntime.workBudget = RenderWorkBudgetLimits{
+                .io = bytes, .decoded = bytes, .queued = bytes, .staging = bytes, .device = bytes};
+        }
         engineConfig.renderRuntime.swapChain.vsync = options.common.frames == 0;
         engineConfig.renderRuntime.enableValidation =
             options.common.enableValidation;
@@ -6853,9 +7685,8 @@ namespace
         windowConfig.width = options.common.width;
         windowConfig.height = options.common.height;
         windowConfig.decorated = !options.common.borderlessWindow;
-        // Automated runs still present to a native visible surface.
-        // Leave keyboard focus with the application the user is working in.
-        windowConfig.focusOnShow = !(options.common.smoke && options.common.frames > 0);
+        // Automation needs a real presentation surface while the user works.
+        windowConfig.focusOnShow = options.ShouldFocusWindowOnShow();
         windowConfig.resizable = options.common.frames == 0 &&
                                  !options.HasLifetimeQualification();
         windowConfig.graphicsApi =
@@ -6878,9 +7709,18 @@ namespace
         }
         resourceConfig.asyncThreadCount =
             std::max(resourceConfig.asyncThreadCount, 1);
+        // This choice precedes the first resource publication. Keep source
+        // samples, legacy fixtures and unverified loads on their original order.
+        resourceConfig.useCookedRasterOrder =
+            options.runtimeOnlyComposition && runtimeComposition.HasCookedOnlyShaderProvider() &&
+            options.showcaseProfile != SampleShowcaseProfile::Legacy &&
+            (options.sampleId == "authored-living-room" || options.sampleId == "roadside-station" ||
+             options.sampleId == "rainfall-gorge" || options.sampleId == "bistro-showcase");
         resourceConfig.startupTraceContext = startupTraceContext;
         engineConfig.resourceManager = resourceConfig;
         engine.SetConfig(engineConfig);
+        if (options.sceneGIGraphicsOnly)
+            RVX_CORE_INFO("RVX_SCENE_GI_GRAPHICS_ONLY enabled=1");
         auto* input = engine.AddSubsystem<InputSubsystem>();
         auto* render = engine.AddSubsystem<RenderSubsystem>();
 
@@ -6901,6 +7741,20 @@ namespace
             Log::Shutdown();
             return 1;
         }
+        Resource::VirtualGeometryStreamDesc geometry;
+        const bool geometryRequested = !options.virtualGeometryDescriptor.empty();
+        if (geometryRequested &&
+            (!SampleVirtualGeometry::ReadSelection(options.virtualGeometryDescriptor, options.sampleId, geometry, error) ||
+             !resourceSubsystem->ConfigureVirtualGeometry(geometry, error)))
+        {
+            RVX_CORE_ERROR("Cannot open selected virtual geometry: {}", error);
+            engine.Shutdown();
+            static_cast<void>(startupTimeline.Finalize());
+            Log::Shutdown();
+            return 1;
+        }
+        if (geometryRequested)
+            temporalCapture.SelectVirtualGeometry(geometry);
         if (!JobSystem::Get().IsInitialized() ||
             JobSystem::Get().GetWorkerCount() == 0)
         {
@@ -6940,6 +7794,10 @@ namespace
         uint64 deterministicTick = 0;
         uint64 captureCarryingFrameSequence = 0;
         std::unique_ptr<RenderDiagnosticsSnapshot> completedRoomGIFrame;
+        std::unique_ptr<RenderDiagnosticsSnapshot> completedSceneGIFrame;
+        bool sceneGIActivated = false;
+        uint64 sceneGITarget = 0;
+        std::string sceneGIFailure;
         uint64 captureSceneRuntimeId = 0;
         uint64 captureCameraEntityPacked = 0;
         uint64 captureSceneRevision = 0;
@@ -6970,11 +7828,13 @@ namespace
         std::string renderQualityBundleRenderPath{};
         std::string renderQualityBundleInstancingMode{};
         bool showcaseGpuReportPublished = false;
+        uint64 sceneGIProfileStartFrame = 0;
+        constexpr uint32 showcaseSessionFrames = RVX_RENDER_QUALITY_PERFORMANCE_WARMUP_SAMPLE_COUNT +
+            RVX_RENDER_QUALITY_PERFORMANCE_MEASURED_SAMPLE_COUNT;
         std::vector<ShowcaseGpuPassObservation> showcasePassObservations;
         if (!options.showcaseGpuPassReportPath.empty())
         {
-            showcasePassObservations.reserve(RVX_RENDER_QUALITY_PERFORMANCE_WARMUP_SAMPLE_COUNT +
-                                             RVX_RENDER_QUALITY_PERFORMANCE_MEASURED_SAMPLE_COUNT);
+            showcasePassObservations.reserve(showcaseSessionFrames);
         }
         bool renderQualityPerformanceRequestAccepted = false;
         uint32 renderQualityPerformanceHostFrames = 0;
@@ -6994,6 +7854,8 @@ namespace
                 return deterministicEpochActive &&
                        deterministicTick >= options.captureTick;
             }
+            if (options.sceneGI)
+                return sceneGIActivated && deterministicTick >= options.common.frames;
             return executedFrames >= options.common.frames;
         };
         bool finalRenderDrainRequested = false;
@@ -7089,6 +7951,31 @@ namespace
             assessmentMetadata.fingerprint.renderConfiguration += "|room-gi-point=" + std::string(options.roomPointBounce->name);
         if (options.roomPointBounce && options.roomPointBounce->sampleLightCone)
             assessmentMetadata.fingerprint.renderConfiguration += "|room-gi-point-cone=on";
+        if (options.sceneGI)
+            assessmentMetadata.fingerprint.renderConfiguration += "|scene-gi=" + *options.sceneGI +
+                "|scene-gi-samples=" + std::to_string(options.sceneGISamples);
+        if (options.sceneGISampling.Flags())
+            assessmentMetadata.fingerprint.renderConfiguration +=
+                "|scene-gi-sampling=" + std::to_string(options.sceneGISampling.Flags());
+        if (options.sceneGISampling.surfaceMode != RenderSceneGISurfaceMode::Disabled)
+            assessmentMetadata.fingerprint.renderConfiguration +=
+                std::string("|scene-gi-surface=") + GetRenderSceneGISurfaceModeName(options.sceneGISampling.surfaceMode);
+        if (options.sceneGISampling.radianceMode != RenderSceneGIRadianceMode::Disabled)
+            assessmentMetadata.fingerprint.renderConfiguration +=
+                std::string("|scene-gi-radiance=") + GetRenderSceneGIRadianceModeName(options.sceneGISampling.radianceMode);
+        if (options.sceneGISampling.adaptiveMode != RenderSceneGIAdaptiveMode::Disabled)
+            assessmentMetadata.fingerprint.renderConfiguration +=
+                std::string("|scene-gi-adaptive=") + GetRenderSceneGIAdaptiveModeName(options.sceneGISampling.adaptiveMode);
+        if (options.roomGILights)
+            assessmentMetadata.fingerprint.renderConfiguration += "|room-gi-lights=" + *options.roomGILights;
+        if (options.roomGILayers)
+        {
+            assessmentMetadata.fingerprint.renderConfiguration += "|room-gi-layers=on";
+            assessmentMetadata.fingerprint.renderConfiguration +=
+                "|room-gi-samples=" + std::to_string(options.roomGISamples.value_or(4u));
+            if (options.roomGISsr)
+                assessmentMetadata.fingerprint.renderConfiguration += "|room-gi-ssr=on";
+        }
         assessmentMetadata.fingerprint.renderConfiguration +=
             "|fixed-time=" +
             std::to_string(options.fixedTimeNumerator) + "/" +
@@ -7287,6 +8174,8 @@ namespace
                 options.common.frames == 0 && !options.common.smoke &&
                 !options.showcaseTour && !options.fixedDeltaExplicit &&
                 !options.captureTickResolved && !options.RequiresReadinessWait();
+            const bool liveSceneGI = options.sceneGI.has_value() && options.common.frames == 0;
+            bool firstLiveGIPresented = false;
             // A render loop with an unbounded host must not flood the latest-frame
             // mailbox. Keep one frame of overlap and let resize/close progress
             // after a bounded wait even when the surface cannot present.
@@ -7459,7 +8348,7 @@ namespace
             setupSucceeded = sample->Setup(context, error);
             // The first live frame already needs a valid view. A presentation
             // receipt can arrive much later, or be delayed while minimized.
-            if (setupSucceeded && (liveBistro || playback))
+            if (setupSucceeded && (liveBistro || playback || liveSceneGI))
                 setupSucceeded = applyContractCamera(true, error);
             if (traceLive)
                 RVX_CORE_INFO("LiveBistro initial view={} pacing={}", selectedBookmark->id, liveTiming);
@@ -7472,6 +8361,37 @@ namespace
                 {{"success", setupSucceeded}});
             context.renderSettings.instancingMode = options.instancingMode;
             context.renderSettings.deferredDirectInstancing = options.deferredDirectInstancing;
+            context.renderSettings.enableVirtualGeometry = geometryRequested;
+            context.renderSettings.captureGeometrySurfaces = options.captureGeometrySurfaces;
+            context.renderSettings.shadows.localStudy = options.localShadowStudy;
+            if (setupSucceeded && options.mediumStudy)
+            {
+                // Isolate the medium from the scene's surface shadows. Keep
+                // the Gorge's authored profile. Other scenes receive one
+                // homogeneous layer only for this explicit diagnostic.
+                auto& fog = context.renderSettings.volumetricLighting;
+                if (options.sampleId != "rainfall-gorge")
+                {
+                    const bool room = options.sampleId == "authored-living-room";
+                    fog.density = room ? 0.025f : 0.008f;
+                    fog.maxDistanceMeters = room ? 16.0f : 80.0f;
+                    fog.anisotropy = 0.3f;
+                    fog.heightFogBaseMeters = 0.0f;
+                    fog.heightFogFalloffPerMeter = 0.0f;
+                    fog.enableTemporalReprojection = true;
+                    fog.temporalBlend = 0.90f;
+                }
+                const auto& mode = *options.mediumStudy;
+                fog.enabled = mode != "off";
+                fog.enableDirectionalShadowing = mode == "sun" || mode == "both";
+                fog.enableLocalShadowing = mode == "local" || mode == "both";
+            }
+            if (setupSucceeded && options.displayStudy &&
+                !SampleDisplayStudy::Configure(context.renderSettings.postProcess, *options.displayStudy))
+            {
+                error = "Unsupported post-process settings for the selected display study";
+                setupSucceeded = false;
+            }
             if (setupSucceeded &&
                 !engine.SetRenderFrameSettings(context.renderSettings))
             {
@@ -7738,6 +8658,58 @@ namespace
                 auto readinessDeadline =
                     std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(readinessWaitBudget.timeoutMs);
+                // Only freeze requested screenshots and the last timing sample.
+                // Ordinary benchmark frames never wait on the GI readback fence.
+                const auto finishSceneGI = [&](uint64 target, bool capture)
+                {
+                    sceneGITarget = target;
+                    const bool lit = *options.sceneGI == "lit";
+                    const uint32 samplingFlags = options.sceneGISampling.Flags();
+                    const auto surfaceMode = options.sceneGISampling.surfaceMode;
+                    const auto radianceMode = options.sceneGISampling.radianceMode;
+                    const auto adaptiveMode = options.sceneGISampling.adaptiveMode;
+                    while (ValidateSceneGIFrame(diagnostics, target, lit, samplingFlags, surfaceMode, radianceMode,
+                                                adaptiveMode, SceneGIFrameCheck::Presentation, sceneGIFailure))
+                    {
+                        const auto& gi = diagnostics.frameFeatures.diffuseGI;
+                        const auto& failure = diagnostics.lastFailure;
+                        if (capture && (diagnostics.lastCapture.frameSequence != target ||
+                            (options.sceneGISampling.gatherProbes &&
+                             (diagnostics.lastCapture.width != diagnostics.surfaceWidth ||
+                              diagnostics.lastCapture.height != diagnostics.surfaceHeight))))
+                        {
+                            sceneGIFailure = "Scene GI screenshot does not match the target presentation";
+                            break;
+                        }
+                        if (gi.completed && gi.frameSequence == target)
+                        {
+                            static_cast<void>(ValidateSceneGIFrame(
+                                diagnostics, target, lit, samplingFlags, surfaceMode, radianceMode,
+                                adaptiveMode, SceneGIFrameCheck::Readback, sceneGIFailure));
+                            break;
+                        }
+                        if (gi.frameSequence > target || engine.ShouldShutdown() ||
+                            diagnostics.lifecycle == RenderLifecycleState::Failed ||
+                            (failure.available && failure.runtime.resultClass >= RenderResultClass::FrameFatal))
+                        {
+                            sceneGIFailure = "Scene GI lost its pending readback for frame " + std::to_string(target);
+                            break;
+                        }
+                        if (std::chrono::steady_clock::now() >= readinessDeadline)
+                        {
+                            readinessTimedOut = true;
+                            sceneGIFailure = "Scene GI completion timed out at frame " + std::to_string(target);
+                            break;
+                        }
+                        diagnostics = frameDriver.PumpRenderProgressOnce();
+                        std::this_thread::yield();
+                    }
+                    completedSceneGIFrame = std::make_unique<RenderDiagnosticsSnapshot>(diagnostics);
+                    return sceneGIFailure.empty();
+                };
+                const bool completeGIHistory = RequiresSceneGIWindowCompletion(options);
+                uint64 completedHistoryTicks = 0;
+                uint64 lastGIHistoryFrame = 0;
                 std::optional<PreparedTourTick> prepared;
                 bool drainingPlayback = false;
                 bool retriedPreReadyPresentation = false;
@@ -7753,13 +8725,13 @@ namespace
                         return static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                             hostNow() - start).count());
                     };
-                    if ((liveBistro || playback) && window->GetWindow())
+                    if ((liveBistro || playback || liveSceneGI) && window->GetWindow())
                     {
                         const auto surface = window->CaptureRenderSurface();
                         if (!surface.width || !surface.height)
                         {
-                            window->GetWindow()->PollEvents();
-                            if (window->GetWindow()->ShouldClose())
+                            window->Tick(0.0f);
+                            if (window->ShouldClose())
                                 engine.RequestShutdown();
                             priorLivePublication = 0;
                             drainingPlayback = false;
@@ -7773,10 +8745,8 @@ namespace
                         // A slow Present is not evidence that the previous
                         // publication can be replaced. Pump events and observe
                         // its exact outcome without advancing the tour again.
-                        auto* native = window->GetWindow();
-                        if (native)
-                            native->PollEvents();
-                        if (!native || native->ShouldClose())
+                        window->Tick(0.0f);
+                        if (window->ShouldClose())
                         {
                             engine.RequestShutdown();
                             break;
@@ -7845,6 +8815,44 @@ namespace
 
                             if (!options.showcaseGpuPassReportPath.empty())
                             {
+                                // The GI completion pump may replace diagnostics. Keep the immutable timing
+                                // evidence alive and join its last measured source before publishing either report.
+                                const auto evidence = performance.completedEvidence;
+                                if (profileSceneGI)
+                                {
+                                    if (!evidence->IsComplete() || showcasePassObservations.size() != showcaseSessionFrames ||
+                                        renderQualityPerformanceHostFrames != showcaseSessionFrames)
+                                    {
+                                        error = "Scene GI profiling lost warm-up or measured presentations";
+                                        engine.RequestShutdown();
+                                        break;
+                                    }
+                                    const auto& last = evidence->samples.back().binding;
+                                    const uint64 source = last.frameIdentity.frameSequence;
+                                    if (!source || source != showcasePassObservations.back().sourceFrameSequence ||
+                                        diagnostics.lastPublishedFrameSequence != source ||
+                                        !finishSceneGI(source, false) ||
+                                        diagnostics.frameFeatures.executionReceipt.frameIdentity != last.frameIdentity ||
+                                        diagnostics.frameFeatures.executionReceipt.viewIdentity != last.viewIdentity ||
+                                        !diagnostics.frameFeatures.executionReceipt.IsStructurallyValid())
+                                    {
+                                        if (sceneGIFailure.empty())
+                                            sceneGIFailure = "Scene GI profiling lost its last measured GPU source";
+                                        error = sceneGIFailure;
+                                        engine.RequestShutdown();
+                                        break;
+                                    }
+                                }
+                                const auto& measuredGI = diagnostics.frameFeatures.diffuseGI.sceneGI;
+                                const auto measuredSurfaceMode =
+                                    profileSceneGI && measuredGI && measuredGI->sampling && measuredGI->sampling->surfaceCache
+                                        ? measuredGI->sampling->surfaceCache->mode : RenderSceneGISurfaceMode::Disabled;
+                                const auto measuredRadianceMode =
+                                    profileSceneGI && measuredGI && measuredGI->sampling && measuredGI->sampling->radianceCache
+                                        ? measuredGI->sampling->radianceCache->mode : RenderSceneGIRadianceMode::Disabled;
+                                const auto measuredAdaptiveMode =
+                                    profileSceneGI && measuredGI && measuredGI->sampling && measuredGI->sampling->adaptive
+                                        ? measuredGI->sampling->adaptive->mode : RenderSceneGIAdaptiveMode::Disabled;
                                 const auto& host = renderQualityPerformanceHostProvenance;
                                 const ShowcaseGpuPassIdentity identity{
                                     .outputPath = options.showcaseGpuPassReportPath,
@@ -7866,8 +8874,14 @@ namespace
                                     .fixedNumerator = options.fixedTimeNumerator,
                                     .fixedDenominator = options.fixedTimeDenominator,
                                     .startTick = options.captureTick,
+                                    .sceneGI = options.sceneGI.value_or(""),
+                                    .sceneGISamples = options.sceneGI ? options.sceneGISamples : 0u,
+                                    .sceneGISamplingFlags = options.sceneGI ? options.sceneGISampling.Flags() : 0u,
+                                    .sceneGISurfaceMode = measuredSurfaceMode,
+                                    .sceneGIRadianceMode = measuredRadianceMode,
+                                    .sceneGIAdaptiveMode = measuredAdaptiveMode,
                                 };
-                                if (!WriteShowcaseGpuPassReport(identity, *performance.completedEvidence,
+                                if (!WriteShowcaseGpuPassReport(identity, *evidence,
                                                                 showcasePassObservations, error))
                                 {
                                     if (error.empty())
@@ -7935,8 +8949,8 @@ namespace
                             engine.RequestShutdown();
                             break;
                         }
-                        if (performance.session.state ==
-                            RenderQualityPerformanceSessionState::Draining)
+                        if (performance.session.state == RenderQualityPerformanceSessionState::Draining ||
+                            (profileSceneGI && showcasePassObservations.size() == showcaseSessionFrames))
                         {
                             // All 60 warm-up and 300 measured submissions are
                             // already fixed. Draining must not publish another
@@ -8528,6 +9542,31 @@ namespace
                     if (!ahead)
                         sample->Update(context, sampleDeltaTime);
                     const auto sampleUpdateNs = ahead ? ahead->updateNs : hostElapsed(sampleStart);
+                    // GetReadiness has confirmed the real scene and its environment.
+                    // Preserve each sample's lights, SSR selection and submission policy.
+                    // A real presentation must reach the ECS load coordinators before
+                    // their bounded history is displaced. Include the first GI
+                    // publication, then return to live, acquisition-paced rendering.
+                    const bool startingLiveSceneGI = liveSceneGI && !firstLiveGIPresented;
+                    if (options.sceneGI && sampleReady && !sceneGIActivated)
+                    {
+                        auto& ray = context.renderSettings.rayTracing;
+                        auto& post = context.renderSettings.postProcess;
+                        ray.enabled = true;
+                        ray.enableDiffuseGI = true;
+                        ray.enableSceneGI = true;
+                        ray.sceneGISampling = options.sceneGISampling;
+                        ray.enableLitReflections = *options.sceneGI == "lit";
+                        ray.maxRaysPerPixel = options.sceneGISamples;
+                        if (ray.enableLitReflections)
+                            post.enableSSR = false;
+                        post.enabled = true;
+                        post.enableVelocityOutput = true;
+                        post.antiAliasingMode = RenderAntiAliasingMode::TAA;
+                        context.renderSettings.temporal.resetHistory = true;
+                        context.renderSettingsDirty = true;
+                        sceneGIActivated = true;
+                    }
                     if (context.renderSettingsDirty)
                     {
                         if (!engine.SetRenderFrameSettings(context.renderSettings))
@@ -8808,12 +9847,13 @@ namespace
                     else if (!ahead)
                         diagnostics = frameDriver.TickOnce(sampleDeltaTime);
                     const auto engineTickNs = ahead ? ahead->activeTickNs : hostElapsed(tickStart);
-                    if (liveBistro || playback)
+                    if (liveBistro || playback || (liveSceneGI && !startingLiveSceneGI))
                     {
                         const auto accepted = engine.GetRenderRuntimeDiagnostics();
                         const uint64 current = accepted.requiredSceneFrameSequence;
                         const uint64 target = deterministicEpochActive ? priorLivePublication : current;
-                        if ((!deterministicEpochActive || (liveBistro && liveTiming != "unpaced")) && accepted.available &&
+                        if ((!deterministicEpochActive || liveSceneGI || (liveBistro && liveTiming != "unpaced")) &&
+                            accepted.available &&
                             current > priorLivePublication && target != 0)
                         {
                             // The publication counter in the render snapshot may
@@ -8880,7 +9920,7 @@ namespace
                         ++deterministicTick;
                     }
 
-                    if (options.common.frames > 0)
+                    if (options.common.frames > 0 || startingLiveSceneGI)
                     {
                         RuntimeFrameWaitRequest request;
                         uint64 targetSequence = ahead ? ahead->sequence :
@@ -8893,7 +9933,7 @@ namespace
                         request.requireExactPresentation = true;
                         request.captureRequestId =
                             captureFrame && captureQueued ? captureRequestId : 0;
-                        request.allowSurfaceWaitDuringLoading = effectiveReadyWait && !sampleReady &&
+                        request.allowSurfaceWaitDuringLoading = (effectiveReadyWait || startingLiveSceneGI) && !sampleReady &&
                             !deterministicEpochActive && !options.HasLifetimeQualification();
                         if (effectiveReadyWait)
                         {
@@ -9044,6 +10084,42 @@ namespace
                         if (waitResult.Reached())
                         {
                             retriedPreReadyPresentation = false;
+                            if (startingLiveSceneGI && sceneGIActivated)
+                            {
+                                if (!ValidateSceneGIFrame(diagnostics, targetSequence, *options.sceneGI == "lit",
+                                                          options.sceneGISampling.Flags(), options.sceneGISampling.surfaceMode,
+                                                          options.sceneGISampling.radianceMode, options.sceneGISampling.adaptiveMode,
+                                                          SceneGIFrameCheck::Presentation, sceneGIFailure))
+                                {
+                                    error = sceneGIFailure;
+                                    engine.RequestShutdown();
+                                    break;
+                                }
+                                RVX_CORE_DEBUG("Scene GI live presentation: frame={}", targetSequence);
+                                firstLiveGIPresented = true;
+                            }
+                        }
+                        else if (startingLiveSceneGI && window->GetWindow() &&
+                                 (waitResult.code == RuntimeFrameWaitCode::SurfaceSuspended ||
+                                  waitResult.code == RuntimeFrameWaitCode::TargetPresentationSkipped ||
+                                  waitResult.code == RuntimeFrameWaitCode::TimedOut))
+                        {
+                            // Minimize may race the pre-tick size check. Discard only
+                            // an unavailable surface, never a device or capture error.
+                            const auto surface = window->CaptureRenderSurface();
+                            if (!surface.width || !surface.height ||
+                                waitResult.code == RuntimeFrameWaitCode::SurfaceSuspended)
+                            {
+                                window->Tick(0.0f);
+                                if (window->ShouldClose())
+                                {
+                                    engine.RequestShutdown();
+                                    break;
+                                }
+                                priorLivePublication = 0;
+                                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                                continue;
+                            }
                         }
                         else if ((waitResult.code ==
                                       RuntimeFrameWaitCode::TargetPresentationSkipped ||
@@ -9184,13 +10260,15 @@ namespace
                             }
                         }
                         const bool pointCapture = options.roomPointBounce && exposureProbeTargetFrame;
-                        if (pointCapture && (!captureQueued || !waitResult.Reached()))
+                        const bool pointLightsCapture = options.roomGILights && exposureProbeTargetFrame;
+                        const bool transportCapture = pointCapture || pointLightsCapture;
+                        if (transportCapture && (!captureQueued || !waitResult.Reached()))
                         {
-                            if (error.empty()) error = "Point-bounce capture did not reach its requested frame";
+                            if (error.empty()) error = "Point-light GI capture did not reach its requested frame";
                             engine.RequestShutdown();
                             break;
                         }
-                        if ((windowFrame || pointCapture) && captureQueued && waitResult.Reached())
+                        if ((windowFrame || transportCapture) && captureQueued && waitResult.Reached())
                         {
                             // The screenshot fence may precede the GI readback. Keep the
                             // presentation fixed and let only the Render owner poll fences.
@@ -9201,19 +10279,20 @@ namespace
                                 if (engine.ShouldShutdown() || diagnostics.lifecycle == RenderLifecycleState::Failed ||
                                     (failure.available && failure.runtime.resultClass >= RenderResultClass::FrameFatal))
                                     error = "Render stopped during GI capture";
-                                else if (pointCapture && (gi.invalidSamples || gi.failureMask))
-                                    error = "Point-bounce GPU transport failed during capture";
+                                else if (transportCapture && (gi.invalidSamples || gi.failureMask))
+                                    error = "Point-light GPU transport failed during capture";
                                 else if (!targetSequence || diagnostics.lastPresentedFrameSequence != targetSequence ||
                                          diagnostics.frameFeatures.frameSequence != targetSequence ||
-                                         gi.frameSequence > targetSequence || gi.historyFrameSequence > targetSequence)
+                                         gi.frameSequence > targetSequence || gi.historyFrameSequence > targetSequence ||
+                                         gi.environmentHistoryFrameSequence > targetSequence)
                                     error = "GI capture lost its target presentation";
-                                else if (pointCapture &&
+                                else if (transportCapture &&
                                          (diagnostics.lastPublishedFrameSequence != targetSequence ||
                                           diagnostics.lastSubmittedFrameSequence != targetSequence ||
                                           diagnostics.lastCapture.frameSequence != targetSequence ||
                                           diagnostics.frameFeatures.executionReceipt.frameIdentity.frameSequence != targetSequence ||
                                           (gi.pointBounce && gi.pointBounce->frameSequence > targetSequence)))
-                                    error = "Point-bounce capture lost its exposure or screenshot frame";
+                                    error = "Point-light GI capture lost its exposure or screenshot frame";
                                 else if (std::chrono::steady_clock::now() >= readinessDeadline)
                                 {
                                     readinessTimedOut = true;
@@ -9221,7 +10300,10 @@ namespace
                                 }
                                 else if (gi.completed && gi.frameSequence == targetSequence &&
                                          gi.historyCommitted && gi.historyFrameSequence == targetSequence &&
-                                         (!pointCapture || hasExposureProbeForTarget(diagnostics, targetSequence)))
+                                         (!options.roomGILayers ||
+                                          (gi.environmentHistoryCommitted &&
+                                           gi.environmentHistoryFrameSequence == targetSequence)) &&
+                                         (!transportCapture || hasExposureProbeForTarget(diagnostics, targetSequence)))
                                     break;
                                 if (!error.empty())
                                 {
@@ -9250,7 +10332,124 @@ namespace
                                     engine.RequestShutdown();
                                     break;
                                 }
+                            }
+                            if (pointLightsCapture)
+                            {
+                                const auto& frame = diagnostics.frameFeatures;
+                                const auto& lights = frame.executionReceipt.lighting;
+                                if (!frame.diffuseGI.pointLightsEnabled ||
+                                    frame.diffuseGI.historySampled == (*options.roomGILights == "jump") ||
+                                    (options.roomGILayers &&
+                                     (!frame.diffuseGI.environmentHistorySampled ||
+                                      !frame.diffuseGI.environmentHistoryCommitted ||
+                                      frame.diffuseGI.environmentHistoryFrameSequence != targetSequence)) ||
+                                    lights.pointLightRequestedCount != frame.diffuseGI.pointLightCount ||
+                                    lights.pointLightAdmittedCount != frame.diffuseGI.pointLightCount ||
+                                    lights.pointLightOverflowCount || lights.spotLightRequestedCount ||
+                                    !sample->ValidateResult(MakeSampleRenderDiagnostics(diagnostics, engine), error))
+                                {
+                                    if (error.empty()) error = "Missing same-frame point-light GI transport or lighting evidence";
+                                    engine.RequestShutdown();
+                                    break;
+                                }
+                            }
+                            if (transportCapture)
                                 completedRoomGIFrame = std::make_unique<RenderDiagnosticsSnapshot>(diagnostics);
+                        }
+                        if (completeGIHistory && deterministicEpochActive && sceneGIActivated &&
+                            waitResult.Reached() && !captureFrame)
+                        {
+                            if ((completedHistoryTicks && lastGIHistoryFrame + 1 != targetSequence) ||
+                                completedHistoryTicks + 1 != deterministicTick)
+                            {
+                                error = "Discontinuous Scene GI capture history";
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            // Pump completion only. Neither publish another tick nor
+                            // replace the final screenshot's diagnostics snapshot.
+                            using Clock = std::chrono::steady_clock;
+                            auto nextPoll = Clock::now() + std::chrono::milliseconds(16);
+                            while (ValidateSceneGIFrame(
+                                diagnostics, targetSequence, *options.sceneGI == "lit",
+                                options.sceneGISampling.Flags(), options.sceneGISampling.surfaceMode,
+                                options.sceneGISampling.radianceMode, options.sceneGISampling.adaptiveMode,
+                                SceneGIFrameCheck::WindowHistory, sceneGIFailure))
+                            {
+                                const auto now = Clock::now();
+                                if (now >= readinessDeadline)
+                                {
+                                    readinessTimedOut = true;
+                                    sceneGIFailure = "Scene GI capture history timed out at frame " +
+                                        std::to_string(targetSequence);
+                                    break;
+                                }
+                                if (now >= nextPoll && window->GetWindow())
+                                {
+                                    window->Tick(0.0f);
+                                    if (window->ShouldClose())
+                                        engine.RequestShutdown();
+                                    nextPoll = now + std::chrono::milliseconds(16);
+                                }
+                                if (engine.ShouldShutdown())
+                                {
+                                    sceneGIFailure = "Shutdown interrupted Scene GI capture history";
+                                    break;
+                                }
+                                const auto& gi = diagnostics.frameFeatures.diffuseGI;
+                                if (gi.completed && gi.frameSequence == targetSequence)
+                                    break;
+                                diagnostics = frameDriver.PumpRenderProgressOnce();
+                                std::this_thread::yield();
+                            }
+                            if (!sceneGIFailure.empty())
+                            {
+                                error = sceneGIFailure;
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            ++completedHistoryTicks;
+                            lastGIHistoryFrame = targetSequence;
+                        }
+                        if (options.sceneGI && captureFrame)
+                        {
+                            if (!sceneGIActivated || !captureQueued || !waitResult.Reached())
+                            {
+                                if (error.empty())
+                                    error = "Scene GI capture did not reach the requested presentation";
+                                engine.RequestShutdown();
+                                break;
+                            }
+                            if (completeGIHistory && windowFrame && captureRequestId == 1)
+                            {
+                                if (completedHistoryTicks + 1 != deterministicTick ||
+                                    (completedHistoryTicks && lastGIHistoryFrame + 1 != targetSequence))
+                                {
+                                    error = "Scene GI history is incomplete at the first window frame";
+                                    engine.RequestShutdown();
+                                    break;
+                                }
+                                RVX_CORE_INFO("Scene GI capture history: ticks={} lastFrame={} firstCapture={}",
+                                              completedHistoryTicks, lastGIHistoryFrame, targetSequence);
+                            }
+                            // Keep the Direct sequence tied to the accepted capture.
+                            // A frame serial alone cannot identify the requested view.
+                            const auto& feature = diagnostics.frameFeatures;
+                            if (diagnostics.lastCapture.requestId == captureRequestId &&
+                                diagnostics.lastCapture.frameSequence == targetSequence &&
+                                feature.frameSequence == targetSequence &&
+                                feature.instancing.directOpaqueObjectSequenceHash != 0)
+                            {
+                                RVX_CORE_DEBUG("RVX_CAPTURE_OPAQUE_ORDER frame={} request={} hash={}",
+                                               targetSequence, captureRequestId,
+                                               feature.instancing.directOpaqueObjectSequenceHash);
+                            }
+                            // Preserve the final screenshot even on a rejected counter.
+                            if (!finishSceneGI(targetSequence, true) && windowFrame && !explicitCaptureTick)
+                            {
+                                error = sceneGIFailure;
+                                engine.RequestShutdown();
+                                break;
                             }
                         }
                         if (windowFrame && captureQueued && waitResult.Reached())
@@ -9763,10 +10962,18 @@ namespace
                         }
                     }
 
-                    if (benchmarkSeriesEnabled && !error.empty())
+                    if ((benchmarkSeriesEnabled || profileSceneGI) && !error.empty())
                     {
                         // Keep the original exact-wait failure (including a
                         // suspended window). No stale frame may enter the series.
+                        break;
+                    }
+                    if (options.sceneGI && sceneGIActivated && !benchmarkSeriesEnabled && !options.HasPerformanceSession() &&
+                        options.common.frames > 0 && options.common.screenshotPath.empty() &&
+                        hasCompletedRequestedTicks() && !finishSceneGI(diagnostics.lastPresentedFrameSequence, false))
+                    {
+                        error = sceneGIFailure;
+                        engine.RequestShutdown();
                         break;
                     }
                     SampleRenderDiagnostics frameReadinessDiagnostics =
@@ -9783,7 +10990,18 @@ namespace
                             ? captureCarryingFrameSequence : diagnostics.lastPresentedFrameSequence;
                         // A delayed GI readback belongs to its submitting frame. Keep this
                         // presentation fixed while the Render owner observes its GPU fence.
-                        while (!HasSampleRoomGISsrCaptureEvidence(frameReadinessDiagnostics, target))
+                        const auto matchesCapture = [&]()
+                        {
+                            if (!options.roomGILayers)
+                                return HasSampleRoomGISsrCaptureEvidence(frameReadinessDiagnostics, target);
+                            if (!options.roomGILights)
+                                return false;
+                            const auto& mode = *options.roomGILights;
+                            const uint32 lights = mode == "off" ? 0u : (mode == "red" || mode == "blue") ? 1u : 2u;
+                            return HasSampleRoomLayeredSsrCaptureEvidence(
+                                frameReadinessDiagnostics, target, lights, mode == "jump");
+                        };
+                        while (!matchesCapture())
                         {
                             const auto& failure = diagnostics.lastFailure;
                             if (diagnostics.lifecycle == RenderLifecycleState::Failed ||
@@ -9820,6 +11038,17 @@ namespace
                             }
                             diagnostics = frameDriver.PumpRenderProgressOnce();
                             frameReadinessDiagnostics = MakeSampleRenderDiagnostics(diagnostics, engine);
+                        }
+                        // This enclosed room used to present a nearly uniform
+                        // rear wall after the tour moved the camera outside.
+                        // Only qualify the finalized view, never a delayed warmup.
+                        if (error.empty() && options.showcaseTour && options.sampleId == "authored-living-room" &&
+                            options.showcaseProfile == SampleShowcaseProfile::Cinematic &&
+                            frameReadinessDiagnostics.diffuseGIHits <
+                                frameReadinessDiagnostics.diffuseGIRays / 100u +
+                                (frameReadinessDiagnostics.diffuseGIRays % 100u != 0))
+                        {
+                            error = "Living room tour GI hit rate below 1% at frame " + std::to_string(target);
                         }
                         if (!error.empty())
                         {
@@ -9898,6 +11127,25 @@ namespace
                             engine.RequestShutdown();
                             break;
                         }
+                        if (profileSceneGI)
+                        {
+                            // The arming presentation is outside the session. Check every subsequent
+                            // source, including the first warm-up frame, without waiting on its readback.
+                            if (!sceneGIActivated || !sceneGIProfileStartFrame || source <= sceneGIProfileStartFrame ||
+                                source - sceneGIProfileStartFrame != renderQualityPerformanceHostFrames ||
+                                renderQualityPerformanceHostFrames != showcasePassObservations.size() + 1u ||
+                                deterministicTick != options.captureTick + renderQualityPerformanceHostFrames ||
+                                !ValidateSceneGIFrame(diagnostics, source, false, options.sceneGISampling.Flags(),
+                                                      options.sceneGISampling.surfaceMode, options.sceneGISampling.radianceMode,
+                                                      options.sceneGISampling.adaptiveMode, SceneGIFrameCheck::Presentation, sceneGIFailure))
+                            {
+                                if (sceneGIFailure.empty())
+                                    sceneGIFailure = "Scene GI profiling skipped a session presentation";
+                                error = sceneGIFailure;
+                                engine.RequestShutdown();
+                                break;
+                            }
+                        }
                         showcasePassObservations.push_back({
                             .sourceFrameSequence = source,
                             .selectedTier = observed.renderPolicySelectedTier,
@@ -9909,6 +11157,7 @@ namespace
                             .visibleObjects = observed.visibleObjectCount,
                             .directionalShadowDraws = observed.directionalShadowDrawCount,
                             .localShadowDraws = observed.localShadowCasterDrawCount,
+                            .sceneGIExecuted = profileSceneGI,
                         });
                     }
 
@@ -9926,6 +11175,15 @@ namespace
                         }
 
                         const uint64 sequence = diagnostics.lastPresentedFrameSequence;
+                        if (options.sceneGI &&
+                            !ValidateSceneGIFrame(diagnostics, sequence, *options.sceneGI == "lit",
+                                                  options.sceneGISampling.Flags(), options.sceneGISampling.surfaceMode,
+                                                  options.sceneGISampling.radianceMode, options.sceneGISampling.adaptiveMode,
+                                                  SceneGIFrameCheck::Presentation, error))
+                        {
+                            engine.RequestShutdown();
+                            break;
+                        }
                         if (benchmarkSurfaceGeneration == 0)
                         {
                             benchmarkSurfaceGeneration = diagnostics.surfaceGeneration;
@@ -9990,6 +11248,15 @@ namespace
                             frame.selectedTier = frameReadinessDiagnostics.renderPolicySelectedTier;
                             frame.tierFallbackReason = frameReadinessDiagnostics.renderPolicyTierFallbackReason;
                             frame.directOpaqueDraws = frameReadinessDiagnostics.gpuDrivenOpaqueDirectDrawCount;
+                            frame.virtualGeometryBatches = frameReadinessDiagnostics.virtualGeometryBatchCount;
+                            frame.virtualGeometryCommands = frameReadinessDiagnostics.virtualGeometryCommandCount;
+                            if (geometryRequested &&
+                                !IsSampleShowcaseSubmissionReady(options.renderPath, frameReadinessDiagnostics))
+                            {
+                                error = "Invalid mixed geometry submission for measured presentation";
+                                engine.RequestShutdown();
+                                break;
+                            }
                             frame.indirectOpaqueBatches = frameReadinessDiagnostics.gpuDrivenOpaqueIndirectBatchCount;
                             frame.indirectSourcePackets = frameReadinessDiagnostics.gpuDrivenOpaqueSubmittedSourcePacketCount;
                             frame.deferredInstancing = frameReadinessDiagnostics.deferredInstancing;
@@ -10038,6 +11305,8 @@ namespace
                                     std::to_string(gpuSampleCount) + "/" +
                                     std::to_string(benchmarkFrames.size());
                         }
+                        if (options.sceneGI && error.empty() && !finishSceneGI(benchmarkFrames.back().sequence, false))
+                            error = sceneGIFailure;
                         engine.RequestShutdown();
                         break;
                     }
@@ -10243,6 +11512,8 @@ namespace
                             engine.RequestShutdown();
                             break;
                         }
+                        if (profileSceneGI)
+                            sceneGIProfileStartFrame = diagnostics.lastPresentedFrameSequence;
                         renderQualityPerformanceRequestAccepted =
                             render->RequestRenderQualityPerformanceSession();
                         if (!renderQualityPerformanceRequestAccepted)
@@ -10389,13 +11660,26 @@ namespace
             // Capture the completed scenario while Render is still live.
             // Teardown below publishes the empty-scene revision before the
             // completion-owned render runtime is drained.
-            diagnostics = completedRoomGIFrame
-                ? std::move(*completedRoomGIFrame) : render->GetDiagnosticsSnapshot();
+            if (completedSceneGIFrame)
+                diagnostics = std::move(*completedSceneGIFrame);
+            else
+                diagnostics = completedRoomGIFrame
+                    ? std::move(*completedRoomGIFrame) : render->GetDiagnosticsSnapshot();
 
             SampleRenderDiagnostics sampleRenderDiagnostics =
                 MakeSampleRenderDiagnostics(
                     diagnostics,
                     engine);
+            if (resourceConfig.useCookedRasterOrder && options.common.diagnostics &&
+                diagnostics.frameFeatures.available && diagnostics.frameFeatures.rendered &&
+                diagnostics.frameFeatures.frameSequence == diagnostics.lastPresentedFrameSequence &&
+                diagnostics.lastPresentedFrameSequence != 0)
+            {
+                sampleRenderDiagnostics.recordedOpaqueSourceOrderHash =
+                    diagnostics.frameFeatures.instancing.recordedOpaqueSourceOrderHash;
+                sampleRenderDiagnostics.recordedCookedOrderPackets =
+                    diagnostics.frameFeatures.instancing.recordedCookedOrderPackets;
+            }
             if (qualificationEnabled)
             {
                 if (directRasterReadbackQualificationEnabled)
@@ -10455,6 +11739,143 @@ namespace
                 setupSucceeded && sampleReady &&
                 sample->ValidateResult(sampleRenderDiagnostics,
                                        validationError);
+            if (options.sceneGI)
+            {
+                // Interactive shutdown has no designated final presentation.
+                // Keep observed failures, but never wait for or invent a readback.
+                const bool requireReadback = options.common.frames > 0 ||
+                    !options.common.screenshotPath.empty() || benchmarkSeriesEnabled;
+                if (sceneGIFailure.empty())
+                    sceneGIFailure = SceneGITransportFailure(features.diffuseGI);
+                if (sceneGIFailure.empty() && (!sceneGIActivated || !features.diffuseGIRequested))
+                    sceneGIFailure = "Scene GI was not active on the presented frame";
+                if (sceneGIFailure.empty() && sampleRenderDiagnostics.sceneGI &&
+                    (!MatchesSampleSceneGISampling(*sampleRenderDiagnostics.sceneGI, options.sceneGISampling.Flags(),
+                                                   diagnostics.surfaceWidth, diagnostics.surfaceHeight,
+                                                   options.sceneGISampling.surfaceMode,
+                                                   sampleRenderDiagnostics.diffuseGIFrameSequence,
+                                                   options.sceneGISampling.radianceMode, options.sceneGISampling.adaptiveMode,
+                                                   HasSampleSceneGIAdaptiveHistory(sampleRenderDiagnostics.diffuseGIHistorySampled,
+                                                                                   features.executionReceipt.postProcess)) ||
+                     (options.sceneGISampling.gatherProbes &&
+                      (diagnostics.surfaceWidth != options.common.width ||
+                       diagnostics.surfaceHeight != options.common.height)) ||
+                     (options.sceneGISampling.Flags() && !HasSampleSceneGISamplingBudget(
+                         *sampleRenderDiagnostics.sceneGI, sampleRenderDiagnostics.diffuseGIRays,
+                         sampleRenderDiagnostics.diffuseGIHits, sampleRenderDiagnostics.diffuseGITransmissionSegments))))
+                    sceneGIFailure = "Presented scene GI sampling evidence disagrees with the request";
+                if (sceneGIFailure.empty() && (diagnostics.lifecycle == RenderLifecycleState::Failed ||
+                    (diagnostics.lastFailure.available &&
+                     diagnostics.lastFailure.runtime.resultClass >= RenderResultClass::FrameFatal)))
+                    sceneGIFailure = "Scene GI ended with a render failure";
+                if (sceneGIFailure.empty() && requireReadback &&
+                    (!completedSceneGIFrame || !sceneGITarget ||
+                     (!options.common.screenshotPath.empty() && sceneGITarget != captureCarryingFrameSequence)))
+                    sceneGIFailure = "Scene GI has no completed readback bound to the requested final frame";
+                if (sceneGIFailure.empty() && benchmarkSeriesEnabled &&
+                    (benchmarkFrames.empty() || benchmarkFrames.back().sequence != sceneGITarget ||
+                     features.executionReceipt.frameIdentity.frameSequence != sceneGITarget ||
+                     !features.executionReceipt.IsStructurallyValid() || !sampleRenderDiagnostics.sceneGI))
+                    sceneGIFailure = "Scene GI benchmark lost its last measured execution receipt";
+                if (sceneGIFailure.empty() && profileSceneGI &&
+                    (!showcaseGpuReportPublished || showcasePassObservations.size() != showcaseSessionFrames ||
+                     showcasePassObservations.back().sourceFrameSequence != sceneGITarget ||
+                     features.executionReceipt.frameIdentity.frameSequence != sceneGITarget ||
+                     !features.executionReceipt.IsStructurallyValid() || !sampleRenderDiagnostics.sceneGI))
+                    sceneGIFailure = "Scene GI profiling lost its last measured execution receipt";
+                if (!sceneGIFailure.empty())
+                {
+                    sampleResultValid = false;
+                    validationError = sceneGIFailure;
+                }
+            }
+            if (options.captureGeometrySurfaces)
+            {
+                if (SampleVirtualGeometry::MatchingSurfaces(diagnostics.lastCapture,
+                        captureCarryingFrameSequence, options.captureWindow) &&
+                    captureCarryingFrameSequence == diagnostics.lastPresentedFrameSequence &&
+                    captureCarryingFrameSequence == diagnostics.lastSubmittedFrameSequence)
+                    sampleRenderDiagnostics.geometrySurfaces = diagnostics.lastCapture.geometrySurfaces;
+                else
+                {
+                    sampleResultValid = false;
+                    validationError = "Missing GBuffer, depth or velocity for the presented frame";
+                }
+            }
+            if (geometryRequested)
+            {
+                sampleRenderDiagnostics.virtualGeometryDiagnostic = resourceSubsystem->GetVirtualGeometryDiagnostic();
+                if (options.internalMixedWorld && !sampleRenderDiagnostics.virtualGeometryDiagnostic.empty() &&
+                    resourceSubsystem->GetVirtualGeometryState() == Resource::VirtualGeometryMeshState::Fallback)
+                {
+                    RVX_CORE_INFO("RVX_MIXED_PAGE_REJECT diagnostic={}",
+                                  sampleRenderDiagnostics.virtualGeometryDiagnostic);
+                }
+                const auto activity = resourceSubsystem->GetVirtualGeometryPageActivity();
+                if (activity && activity->copied)
+                {
+                    const auto& pages = activity->pages;
+                    sampleRenderDiagnostics.geometryPageActivity = SampleGeometryPageActivity{
+                        activity->assetId.value, activity->sourceRevision, activity->streamGeneration,
+                        activity->epoch, activity->meshIndex, activity->firstPage, activity->pageCount,
+                        activity->waitTicks, pages.submitted, pages.published, pages.evicted,
+                        pages.inFlight, pages.residentPages, activity->handle.slot,
+                        activity->handle.generation, activity->committedContentRevision,
+                        activity->enqueueRetries};
+                }
+                if (sampleResultValid && (benchmarkSeriesEnabled || !options.common.screenshotPath.empty()) &&
+                    (!activity || !activity->copied || !activity->assetId.IsValid() ||
+                     !activity->streamGeneration || !activity->sourceRevision || !activity->epoch ||
+                     !activity->handle.IsValid() || !activity->committedContentRevision ||
+                     !sampleRenderDiagnostics.workBudget.enabled ||
+                     activity->epoch != sampleRenderDiagnostics.workBudget.accounting.epoch ||
+                     !activity->waitTicks || activity->meshIndex != geometry.source.meshIndex ||
+                     !activity->pageCount || activity->pages.submitted != activity->pageCount ||
+                     activity->pages.published != activity->pageCount || activity->pages.evicted != activity->pageCount ||
+                     activity->pages.inFlight || activity->pages.residentPages))
+                {
+                    sampleResultValid = false;
+                    validationError = "Missing complete CPU mesh page activity for this generation";
+                }
+                if (sampleResultValid && benchmarkSeriesEnabled &&
+                    (benchmarkFrames.empty() ||
+                     resourceSubsystem->GetVirtualGeometryState() != Resource::VirtualGeometryMeshState::Ready ||
+                     std::any_of(benchmarkFrames.begin(), benchmarkFrames.end(), [](const auto& frame)
+                     {
+                         return frame.virtualGeometryBatches != 1u || !frame.virtualGeometryCommands ||
+                             frame.opaqueDraws.has_value() || !frame.directOpaqueDraws ||
+                             frame.indirectOpaqueBatches || frame.indirectSourcePackets;
+                     })))
+                {
+                    sampleResultValid = false;
+                    validationError = "Virtual geometry benchmark lost a selected submission on a measured frame";
+                }
+                if (sampleResultValid && !options.common.screenshotPath.empty())
+                {
+                    const auto& e = sampleRenderDiagnostics.virtualGeometry;
+                    if (!sampleRenderDiagnostics.virtualGeometryRequested || !e ||
+                        !activity || e->meshAssetId != activity->assetId.value ||
+                        e->meshContentRevision != activity->committedContentRevision ||
+                        e->meshSourceRevision != activity->sourceRevision ||
+                        e->meshSlot != activity->handle.slot || e->meshGeneration != activity->handle.generation ||
+                        e->streamGeneration != activity->streamGeneration ||
+                        e->firstPage != activity->firstPage || e->pageCount != activity->pageCount ||
+                        !SampleVirtualGeometry::Matches(diagnostics.lastCapture, captureCarryingFrameSequence,
+                            options.captureWindow, sampleRenderDiagnostics.virtualGeometryBatchCount,
+                            sampleRenderDiagnostics.virtualGeometryCommandCount) ||
+                        e->frameSequence != diagnostics.lastPresentedFrameSequence ||
+                        e->frameSequence != diagnostics.lastSubmittedFrameSequence ||
+                        e->modelDigest != geometry.source.modelDigest || e->meshDigest != geometry.source.meshDigest ||
+                        e->directoryDigest != geometry.directoryDigest || e->meshIndex != geometry.source.meshIndex ||
+                        !e->visibleTriangles || !e->nonEmptyCommands ||
+                        resourceSubsystem->GetVirtualGeometryState() != Resource::VirtualGeometryMeshState::Ready)
+                    {
+                        sampleResultValid = false;
+                        validationError = "Virtual geometry target did not produce a verified, non-empty capture: " +
+                            sampleRenderDiagnostics.virtualGeometryDiagnostic;
+                    }
+                }
+            }
             if (sampleResultValid && options.roomGlobalIBL &&
                 (!HasSamplePresentedRoomGlobalIBL(sampleRenderDiagnostics, diagnostics.lastPresentedFrameSequence) ||
                  !features.executionReceipt.lighting.iblExecutionReady ||
@@ -10502,6 +11923,38 @@ namespace
             if (!options.common.screenshotPath.empty())
             {
                 succeeded &= screenshotWritten;
+            }
+            if (succeeded && options.mediumStudy)
+            {
+                const auto observed = engine.GetRenderFrameSettings().volumetricLighting;
+                const auto& request = context.renderSettings.volumetricLighting;
+                if (observed.enabled != request.enabled || observed.density != request.density ||
+                    observed.anisotropy != request.anisotropy || observed.temporalBlend != request.temporalBlend ||
+                    observed.maxDistanceMeters != request.maxDistanceMeters ||
+                    observed.heightFogBaseMeters != request.heightFogBaseMeters ||
+                    observed.heightFogFalloffPerMeter != request.heightFogFalloffPerMeter ||
+                    observed.enableTemporalReprojection != request.enableTemporalReprojection ||
+                    observed.enableDirectionalShadowing != request.enableDirectionalShadowing ||
+                    observed.enableLocalShadowing != request.enableLocalShadowing)
+                {
+                    succeeded = false;
+                    error = "Medium settings changed before the reference presentation";
+                }
+                else
+                {
+                    RVX_CORE_INFO("RVX_MEDIA84 frame={} mode={} active={} sun={} local={} density={} "
+                                  "g={} maxDistance={} base={} falloff={} temporal={} blend={}",
+                        captureCarryingFrameSequence, *options.mediumStudy, observed.enabled ? 1 : 0,
+                        observed.enableDirectionalShadowing ? 1 : 0, observed.enableLocalShadowing ? 1 : 0,
+                        observed.density, observed.anisotropy, observed.maxDistanceMeters,
+                        observed.heightFogBaseMeters, observed.heightFogFalloffPerMeter,
+                        observed.enableTemporalReprojection ? 1 : 0, observed.temporalBlend);
+                }
+            }
+            if (succeeded && options.displayStudy)
+            {
+                succeeded = SampleDisplayStudy::Write(options.common.screenshotPath, *options.displayStudy,
+                    context.renderSettings.postProcess, diagnostics, captureCarryingFrameSequence, error);
             }
             if (options.common.pixelProbeEnabled)
             {
@@ -10555,6 +12008,19 @@ namespace
             }
             if (exposureQualificationProbeEnabled)
             {
+                if (options.roomGILights &&
+                    (!completedRoomGIFrame ||
+                     exposureQualificationProbeTargetFrameSequence != captureCarryingFrameSequence ||
+                     sampleRenderDiagnostics.diffuseGIFrameSequence != captureCarryingFrameSequence ||
+                     !sampleRenderDiagnostics.pointLightsEnabled ||
+                     (options.roomGILayers &&
+                      (!sampleRenderDiagnostics.diffuseGIEnvironmentHistorySampled ||
+                       !sampleRenderDiagnostics.diffuseGIEnvironmentHistoryCommitted ||
+                       sampleRenderDiagnostics.diffuseGIEnvironmentHistoryFrameSequence != captureCarryingFrameSequence))))
+                {
+                    succeeded = false;
+                    if (error.empty()) error = "Missing final point-light GI evidence on the captured exposure frame";
+                }
                 if (options.roomPointBounce &&
                     (!completedRoomGIFrame || exposureQualificationProbeTargetFrameSequence != captureCarryingFrameSequence ||
                      !HasSamplePointBounceCaptureEvidence(sampleRenderDiagnostics, *options.roomPointBounce,
@@ -10861,6 +12327,8 @@ namespace
             report.renderPath = report.requestedRenderPath;
             report.actualRenderPath = ResolveActualRenderPath(
                 sceneOptions.renderPath, sampleRenderDiagnostics);
+            if (report.actualRenderPath == "direct" && sampleRenderDiagnostics.virtualGeometryBatchCount)
+                report.actualRenderPath = "direct+virtual-geometry";
             // Performance qualification is intentionally mutually exclusive
             // with screenshot, pixel-probe, and visual-bundle production. Its
             // own immutable report binds the manifest, fixed epoch, build,
@@ -10869,6 +12337,8 @@ namespace
             // already published successfully.
             // An unbounded interactive bookmark is not a visual capture.
             if (options.deterministicContractActive && !liveBistro && !playback && !benchmarkSeriesEnabled &&
+                (!options.sceneGI || !options.common.screenshotPath.empty()) &&
+                !(geometryRequested && options.common.frames == 0 && options.common.screenshotPath.empty()) &&
                 !options.HasPerformanceSession())
             {
                 SampleVisualContractReceipt receipt;
@@ -10971,7 +12441,7 @@ namespace
                 receipt.captureConfigurationRevision =
                     captureConfigurationRevision;
                 receipt.deterministicQualification =
-                    manifest->deterministicQualification;
+                    manifest->deterministicQualification && !(options.sceneGI && options.captureTick == 8);
                 receipt.satisfied =
                     options.manifestContractResolved &&
                     options.viewBookmarkResolved &&
@@ -11088,7 +12558,16 @@ namespace
             }
             report.renderDiagnostics = sampleRenderDiagnostics;
             report.roomPointBounce = options.roomPointBounce;
-            report.includeRoomGISsrDiagnostics = options.roomGISsr;
+            report.includeRoomGISsrDiagnostics = options.roomGISsr ||
+                (options.sceneGI && context.renderSettings.postProcess.enableSSR);
+            report.sceneGIRequest = options.sceneGI;
+            report.sceneGISamples = options.sceneGISamples;
+            report.sceneGISamplingFlags = options.sceneGISampling.Flags();
+            report.sceneGISurfaceMode = options.sceneGISampling.surfaceMode;
+            report.sceneGIRadianceMode = options.sceneGISampling.radianceMode;
+            report.sceneGIAdaptiveMode = options.sceneGISampling.adaptiveMode;
+            if (options.sceneGI && (benchmarkSeriesEnabled || profileSceneGI) && sceneGIFailure.empty())
+                report.sceneGIExecutionReceipt = features.executionReceipt;
             if (options.common.pixelProbeEnabled)
             {
                 report.pixelProbe =
@@ -11132,14 +12611,19 @@ namespace
             // live until the composition has published every removal snapshot.
             // The final presentation and its report are already frozen. Removal frames
             // have no environment atlas once the sample cancels its requests.
-            if (engine.GetRenderFrameSettings().enableLocalIrradiance)
+            if (engine.GetRenderFrameSettings().enableLocalIrradiance ||
+                engine.GetRenderFrameSettings().rayTracing.enableSceneGI)
             {
                 RenderFrameSettings teardownSettings = engine.GetRenderFrameSettings();
                 teardownSettings.enableLocalIrradiance = false;
+                // The last image and its qualified counters have already been
+                // captured. Removal frames must not reference a cancelled IBL.
+                if (teardownSettings.rayTracing.enableSceneGI)
+                    teardownSettings.rayTracing = {};
                 if (!engine.SetRenderFrameSettings(teardownSettings))
                 {
                     constexpr const char* failure =
-                        "Engine rejected disabling local irradiance before sample environment teardown";
+                        "Engine rejected disabling environment-dependent lighting before sample teardown";
                     succeeded = false;
                     report.pass = false;
                     if (error.empty())
@@ -11169,6 +12653,35 @@ namespace
             const auto teardownDeadline = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(std::max<uint32>(
                     5000u, readinessWaitBudget.timeoutMs));
+            RetirementSurfaceGuard retirementSurface;
+            const auto canPublishRemoval = [&]()
+            {
+                if (!retirementSurface.failure.empty())
+                    return false;
+                const auto backend = report.backend == RHIBackendType::None ||
+                    report.backend == RHIBackendType::Auto ? resolvedBackend : report.backend;
+                const auto surface = window && window->IsInitialized() && window->GetWindow()
+                    ? window->CaptureRenderSurface() : HAL::NativeSurfaceDesc{};
+                if (retirementSurface.CanRetry(surface, backend, report, error))
+                    return true;
+                // Leave all ownership checks intact. Engine shutdown can
+                // drain through the backend when presentation is unavailable.
+                succeeded = false;
+                static_cast<void>(assessmentSession.RecordFinding(MakeHostFinding(
+                    "SAMPLE.RETIREMENT.SURFACE_UNAVAILABLE",
+                    "SAMPLE",
+                    "ENGINE.TEARDOWN.CLEAN",
+                    AssessmentCheckpoints::TeardownBefore,
+                    FindingClass::ContractViolation,
+                    FindingSeverity::Error,
+                    FindingConfidence::Confirmed,
+                    "Pending sample removals lost the presentation surface.",
+                    "Removal frames can be published until ownership is retired.",
+                    retirementSurface.failure,
+                    true,
+                    "A forced backend drain cannot qualify this capture.")));
+                return false;
+            };
             // A fast update thread can exhaust the entire teardown budget
             // while a single owner iteration is processing the removal batch.
             // Give Render up to one simulation step to poll its completions.
@@ -11209,6 +12722,8 @@ namespace
                 {
                     break;
                 }
+                if (!canPublishRemoval())
+                    break;
                 tickRetirement();
                 ++teardownPumpFrames;
             }
@@ -11314,7 +12829,8 @@ namespace
             while (engine.GetWorld(worldRequirements.world.name) != nullptr &&
                    !rejectedDiagnosticGraph() &&
                    worldShutdownPumpFrames < teardownPumpFrameLimit &&
-                   std::chrono::steady_clock::now() < teardownDeadline)
+                   std::chrono::steady_clock::now() < teardownDeadline &&
+                   canPublishRemoval())
             {
                 tickRetirement();
                 ++worldShutdownPumpFrames;
@@ -11532,6 +13048,7 @@ namespace
                 engine.GetLastShutdownDiagnostics();
             const RenderDiagnosticsSnapshot finalRenderDiagnostics =
                 render->GetDiagnosticsSnapshot();
+            report.renderDiagnostics.shutdownWorkBudget = finalRenderDiagnostics.workBudget;
             const RenderNativeValidationDiagnostics& finalNativeValidation =
                 finalRenderDiagnostics.nativeValidation;
             report.renderDiagnostics.nativeValidationAvailable =

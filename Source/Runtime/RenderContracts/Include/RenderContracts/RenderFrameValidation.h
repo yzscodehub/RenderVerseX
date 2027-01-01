@@ -261,6 +261,36 @@ namespace RVX
     [[nodiscard]] inline bool IsValidRenderFrameSettings(
         const RenderFrameSettings& settings) noexcept
     {
+        if (settings.postProcess.captureDisplayInput &&
+            (!settings.postProcess.enabled || !settings.postProcess.enableColorGrading ||
+             settings.postProcess.antiAliasingMode != RenderAntiAliasingMode::TAA ||
+             settings.renderScale != 1.0f || settings.captureGeometrySurfaces))
+            return false;
+        const auto& response = settings.postProcess.displayResponse;
+        const bool bypass = response[0] == 0.0f && response[1] == 0.0f && response[2] == 0.0f;
+        if (!(response[3] >= 0.0f && response[3] <= 1.0f))
+            return false;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            if (!bypass && !(response[i] >= 0.25f && response[i] <= 4.0f))
+                return false;
+        }
+        if (settings.shadows.localStudy != RenderLocalShadowStudy::Disabled &&
+            (settings.shadows.localStudy > RenderLocalShadowStudy::ReuseStatic ||
+             settings.pipelineRequest.recipe != RenderPipelineRecipe::DeferredQuality ||
+             settings.pipelineRequest.quality != RenderQualityTier::High ||
+             settings.gpuCulling.mode != RenderGPUDrivenMode::ForceDisabled ||
+             settings.deferredDirectInstancing))
+            return false;
+        if ((settings.enableVirtualGeometry || settings.captureGeometrySurfaces) &&
+            (settings.pipelineRequest.recipe != RenderPipelineRecipe::DeferredQuality ||
+             settings.gpuCulling.mode != RenderGPUDrivenMode::ForceDisabled ||
+             // Both ordinary Auto and per-object Disabled are legal. The
+             // common enum validation below still rejects unknown modes.
+             settings.deferredDirectInstancing))
+        {
+            return false;
+        }
         if (settings.deferredDirectInstancing &&
             (settings.pipelineRequest.recipe != RenderPipelineRecipe::DeferredQuality ||
              settings.gpuCulling.mode != RenderGPUDrivenMode::ForceDisabled ||
@@ -355,6 +385,31 @@ namespace RVX
             return false;
         }
         const auto& ray = settings.rayTracing;
+        if (!ray.sceneGISampling.HasValidCacheModes())
+            return false;
+        if ((ray.sceneGISampling.screenTrace || ray.sceneGISampling.gatherProbes) &&
+            (settings.pipelineRequest.quality != RenderQualityTier::High ||
+             settings.gpuCulling.mode != RenderGPUDrivenMode::ForceDisabled))
+            return false;
+        if (const uint32 flags = ray.sceneGISampling.Flags(); flags &&
+            (!RenderSceneGISamplingSettings::ValidFlags(flags) || !ray.enableSceneGI ||
+             ray.enableLitReflections || ray.maxRaysPerPixel != 1u ||
+             ray.diffuseGIDiagnosticView != RenderDiffuseGIDiagnosticView::Beauty))
+            return false;
+        if (ray.enableSceneGI &&
+            (!ray.enabled || !ray.enableDiffuseGI || ray.enablePointLightDiffuseGI ||
+             ray.enableSplitPointLightGIHistory || ray.pointBounceProbe || ray.enableShadows ||
+             ray.enableReflections || ray.maxRaysPerPixel > 8u))
+            return false;
+        if (ray.enablePointLightDiffuseGI &&
+            (!ray.enabled || !ray.enableDiffuseGI || ray.enableLitReflections || ray.pointBounceProbe))
+            return false;
+        if (ray.enableSplitPointLightGIHistory &&
+            (!ray.enablePointLightDiffuseGI ||
+             settings.postProcess.exposureSettings.mode != RenderExposureMode::ManualEV100 ||
+             (ray.diffuseGIDiagnosticView != RenderDiffuseGIDiagnosticView::Beauty &&
+              ray.diffuseGIDiagnosticView != RenderDiffuseGIDiagnosticView::TemporalDiffuse)))
+            return false;
         if (ray.pointBounceProbe)
         {
             const auto& probe = *ray.pointBounceProbe;

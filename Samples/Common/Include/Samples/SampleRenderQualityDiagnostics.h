@@ -16,6 +16,8 @@ namespace RVX
 {
     struct SampleRoomPointBounce;
     struct SampleRenderDiagnostics;
+    [[nodiscard]] bool HasSamplePointLightGIEvidence(
+        const SampleRenderDiagnostics& diagnostics, uint32 expectedLights) noexcept;
     struct RenderExecutionReceipt;
     /** Normal presented graph execution, independent of the pixel-route qualification probe. */
     struct SamplePresentedSSRTrace
@@ -57,6 +59,10 @@ namespace RVX
         const SampleRenderDiagnostics& diagnostics) noexcept;
     [[nodiscard]] bool HasSampleRoomGISsrCaptureEvidence(
         const SampleRenderDiagnostics& diagnostics, uint64 targetFrame) noexcept;
+    /** Both diffuse histories and the screen trace must belong to the captured presentation. */
+    [[nodiscard]] bool HasSampleRoomLayeredSsrCaptureEvidence(
+        const SampleRenderDiagnostics& diagnostics, uint64 targetFrame,
+        uint32 expectedLights, bool pointHistoryReset) noexcept;
 
     [[nodiscard]] bool IsSampleRenderQualityFrameAvailable(
         const SampleRenderDiagnostics& diagnostics) noexcept;

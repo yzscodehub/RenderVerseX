@@ -21,6 +21,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,8 @@ namespace RVX
         SceneECS::SceneEcsTickResult scene;
         uint32 confirmedModelPresentations = 0;
         uint32 confirmedEnvironmentPresentations = 0;
+        /** Simulation time irrevocably advanced, independent of post-step failures. */
+        uint32 fixedStepsConsumed = 0;
     };
 
     /** @brief Shutdown-visible composition state; values retain failure evidence. */
@@ -165,6 +168,9 @@ namespace RVX
 
         [[nodiscard]] ResourceSceneAdapters::EcsModelAssetLoadRef RequestModel(
             ResourceSceneAdapters::EcsModelAssetLoadDesc desc,
+            std::string& outError) override;
+        [[nodiscard]] bool GroupModelActivation(
+            std::span<const ResourceSceneAdapters::EcsModelAssetLoadRef> requests,
             std::string& outError) override;
         [[nodiscard]] bool CancelModel(
             ResourceSceneAdapters::EcsModelAssetLoadRef request) override;

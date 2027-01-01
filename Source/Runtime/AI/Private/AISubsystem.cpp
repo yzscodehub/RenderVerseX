@@ -140,6 +140,12 @@ NavigationAgent* AISubsystem::GetAgent(uint64 entityId)
 
 void AISubsystem::RegisterBehaviorTree(const std::string& name, BehaviorTreePtr tree)
 {
+    if (!tree)
+    {
+        RVX_CORE_WARN("AISubsystem: Cannot register a null behavior tree template '{}'", name);
+        return;
+    }
+
     m_behaviorTreeTemplates[name] = std::move(tree);
     RVX_CORE_INFO("AISubsystem: Registered behavior tree '{}'", name);
 }
@@ -155,8 +161,21 @@ BehaviorTree* AISubsystem::CreateBehaviorTreeInstance(uint64 entityId,
         return nullptr;
     }
 
-    // Clone the template
-    auto instance = templateIt->second->Clone();
+    const auto& tree = templateIt->second;
+    if (!tree || !tree->GetRoot())
+    {
+        RVX_CORE_WARN("AISubsystem: Behavior tree template '{}' has no root for entity {}",
+                      treeName, entityId);
+        return nullptr;
+    }
+
+    auto instance = tree->Clone();
+    if (!instance || !instance->GetRoot())
+    {
+        RVX_CORE_WARN("AISubsystem: Cannot clone behavior tree template '{}' for entity {}",
+                      treeName, entityId);
+        return nullptr;
+    }
     BehaviorTree* ptr = instance.get();
 
     // Create blackboard for this entity if not exists

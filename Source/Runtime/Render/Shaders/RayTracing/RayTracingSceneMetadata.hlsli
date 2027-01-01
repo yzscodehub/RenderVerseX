@@ -26,6 +26,7 @@ static const uint RT_MATERIAL_HAS_NORMAL_TEXTURE = 1u << 5;
 static const uint RT_MATERIAL_HAS_EMISSIVE_TEXTURE = 1u << 6;
 static const uint RT_MATERIAL_UNLIT = 1u << 7;
 static const uint RT_MATERIAL_SHADOW_CASTER = 1u << 8;
+static const uint RT_MATERIAL_DISABLE_SHADOW_RECEPTION = 1u << 9;
 
 struct RayTracingInstanceAlphaMetadata
 {

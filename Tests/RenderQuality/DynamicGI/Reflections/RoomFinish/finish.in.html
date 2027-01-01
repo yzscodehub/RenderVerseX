@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>客厅的光与材质 · RenderVerseX</title>
+<style>
+:root{--bg:#101713;--paper:#f9f3e5;--warm:#ffbf83;--soft:#afbbb0;--border:#3c4a42;--mono:Consolas,'Courier New',monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--paper);font:16px/1.68 'Microsoft YaHei UI','PingFang SC',sans-serif}
+main{width:min(1440px,93%);margin:auto}
+header,nav,.row,.tabs,footer,.lead,.bar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+header{padding:18px 0;border-bottom:1px solid var(--border)}
+.logo{font:700 21px var(--mono);letter-spacing:-1px;display:flex;align-items:center;gap:12px}
+.logo:before{content:"";width:26px;height:25px;display:block;background:linear-gradient(135deg,var(--warm) 46%,transparent 46%,transparent 54%,#88cbb1 54%)}
+a{color:inherit;text-decoration-color:#839286;text-underline-offset:.32em}a:hover{color:var(--warm)}
+nav{font-size:13px;gap:20px}.lead{padding:25px 0 23px;align-items:flex-end}
+h1,h2,p,figure{margin:0}h1,h2{font-family:'Source Han Serif SC',SimSun,serif;font-weight:700;line-height:1.28}
+h1{font-size:clamp(31px,3.45vw,52px);letter-spacing:.01em}.eyebrow{color:var(--warm);font:600 12px/1.4 var(--mono);letter-spacing:.12em;margin-bottom:8px}
+.lead p{color:var(--soft);font-size:14px;margin-top:8px}
+button{font:inherit;font-size:14px;cursor:pointer;background:none;border:1px solid transparent;color:#cad6cd;padding:6px 12px;border-radius:3px}
+button:hover{background:#2b3d33;color:white}button[aria-pressed=true]{color:#111b14;background:var(--paper)}
+button:focus-visible,a:focus-visible,.stage:focus-within{outline:2px solid var(--warm);outline-offset:3px}
+.tabs{justify-content:flex-start;gap:5px}.api{padding:3px;border:1px solid var(--border);border-radius:5px}
+.api button{font-family:var(--mono);font-weight:bold;line-height:1.25}
+.bar{margin-bottom:14px}.bar .tabs{gap:2px}.shot{color:var(--warm);font-size:14px}
+.stage{--split:34%;position:relative;overflow:hidden;isolation:isolate;aspect-ratio:16/9;background:#080c09}
+.stage img{position:absolute;display:block;width:100%;height:100%;inset:0;pointer-events:none}
+.stage #before{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+.divider{position:absolute;top:0;bottom:0;width:2px;background:white;left:var(--split);box-shadow:0 0 7px #0006;pointer-events:none}
+.divider b{position:absolute;left:1px;top:50%;transform:translate(-50%,-50%);width:42px;height:42px;line-height:40px;background:white;color:#192e22;text-align:center;border-radius:50%;box-shadow:0 1px 15px #0004;font:22px/42px var(--mono)}
+.stage input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:ew-resize;touch-action:pan-y}
+.tag{position:absolute;top:16px;left:16px;padding:5px 12px;background:#0d1915e0;color:white;pointer-events:none;font-size:13px;border-left:3px solid #b5b9b0}
+.tag.right{left:auto;right:16px;border-left-color:var(--warm)}
+figcaption{margin:11px 0 21px;color:var(--soft);font-size:13px}
+figcaption button{font-size:13px;color:var(--warm);padding:3px 8px}
+.deck{display:grid;grid-template-columns:minmax(0,2.15fr) minmax(284px,.85fr);gap:34px;align-items:start}
+aside{border-top:1px solid var(--border);padding-top:19px}
+h2{font-size:26px}aside p{font-size:14px;color:#d1d9d2;margin:12px 0}
+.reading{border-top:1px solid var(--border);padding:14px 0}
+.reading small{font-size:13px;color:var(--soft)}
+.reading div{font:clamp(24px,2.5vw,37px)/1.3 var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.04em}
+.reading b{font-weight:500;color:var(--warm)}
+.fine{color:var(--soft);font-size:13px}footer{padding:18px 0 28px;border-top:1px solid var(--border);font-size:13px;color:var(--soft)}
+details{border-top:1px solid var(--border);padding:16px 0}summary{cursor:pointer;color:var(--warm);font-size:14px}details p{max-width:83ch;color:#c7d2ca;font-size:14px;margin-top:8px}
+@media(max-width:1120px){.deck{grid-template-columns:1fr;gap:0}aside{display:grid;grid-template-columns:1fr 1fr 1fr;gap:20px;padding:4px 0 16px}aside header,aside p,aside h2{grid-column:1/-1}aside h2{margin-top:16px}aside p{margin:0}.reading{padding:8px 0}.reading div{font-size:26px}}
+@media(max-width:660px){header{padding:13px 0}header nav{gap:13px}.logo{font-size:17px;gap:8px}.logo:before{width:20px;height:19px}.lead{padding:21px 0 16px}nav{font-size:12px}
+.bar{gap:9px}.tabs button{padding:6px 9px;font-size:13px}.shot{font-size:13px}figcaption{gap:1px;margin:9px 0 14px}aside{grid-template-columns:1fr;gap:12px}aside h2{font-size:23px}.reading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:5px}.reading div{font-size:23px}
+.tag{font-size:11px;top:7px;left:7px;padding:3px 7px}.tag.right{right:7px}.divider b{width:32px;height:32px;line-height:32px}footer{gap:8px}}
+</style>
+<body><main>
+<header><div class="logo">RenderVerseX</div><nav><a href="MovingRoom.html">重投影实测</a><a href="VirtualGeometryGI.html">全部试验</a></nav></header>
+<div class="lead"><div><div class="eyebrow">THE GREY &amp; WHITE ROOM　/　CINEMATIC</div>
+<h1>让室内的反射回到室内</h1><p>同一间客厅、相同材质与曝光。拖动分隔线，比较木地板、圆桌和天花板。</p></div>
+<div id="api" class="tabs api" role="group" aria-label="渲染后端"><button value="dx12">DX12</button><button value="vulkan">Vulkan</button></div></div>
+<div class="deck"><div>
+<div class="bar">
+<div class="tabs" id="views" role="group" aria-label="选择对照"><button value="120">巡游 120</button><button value="360">巡游 360</button><button value="hero">固定机位</button><button value="ray">光追镜面对照</button></div>
+<a id="fullSize" class="shot" href="#" target="_blank" rel="noopener">打开正式版 2K 原图 ↗</a>
+</div>
+<figure><div class="stage" id="stage"><img id="after" alt="正式样例的当前画面"><img id="before" alt="相同镜头的原始画面">
+<div class="divider"><b>↔</b></div><span class="tag" id="beforeLabel">修复前</span><span class="tag right" id="afterLabel">正式样例</span>
+<input type="range" min="0" max="100" value="34" id="divider" aria-label="调整左侧图像比例"></div>
+<figcaption class="row"><span id="source"></span><div><button id="onlyLeft">只看左图</button><button id="split">各看一半</button><button id="onlyRight">只看右图</button></div></figcaption>
+</figure></div>
+<aside aria-live="polite">
+<h2 id="title"></h2><p id="why"></p>
+<div class="reading"><small id="label1"></small><div id="measure1"></div></div>
+<div class="reading"><small id="label2"></small><div id="measure2"></div></div>
+<div class="reading"><small id="label3"></small><div id="measure3"></div></div>
+<p id="note" class="fine"></p>
+</aside></div>
+<details><summary>这些数值如何比较？</summary>
+<p>数值按原始 2560 × 1440 图像计算。亮度采用 8 位 RGB 的 Rec.709 加权和，波动为该区域内的亮度标准差。不同机位使用固定的屏幕矩形，区域可能包含不同物体。每次只比较同一机位左右两幅图。预览使用缩小后的 WebP，2K 下载是对原始读回逐像素核验的 PNG。</p>
+<p>电影档采用 4 样本间接光、手动 EV100 1、种子 2603。左图为保留原始计算和全局反射回退的隔离对照，右图由正式 Release 宿主渲染。“光追镜面对照”将固定机位的屏幕追踪与实际材质化光追反射对照，作为观察屏幕外差异的参考。该项不用于判断相机运动重投影。</p>
+</details>
+<footer><span>The Grey &amp; White Room　·　Wig42　·　CC BY 3.0　·　glTF 改编 ErfanMo77</span>
+<nav><a href="RoomFinish.md">查看验证说明</a><a href="VirtualGeometryGI.md">实施路线</a></nav></footer>
+</main>
+<script>
+const data={{FRAMES}}, el=id=>document.getElementById(id);
+let api='dx12',view='120';
+function position(n){
+ el('divider').value=n;
+ el('stage').style.setProperty('--split',n+'%');
+ el('beforeLabel').hidden=n<15;el('afterLabel').hidden=n>85;
+ el('divider').setAttribute('aria-valuetext','左图 '+n+'%，右图 '+(100-n)+'%');
+}
+function render(){
+ const row=data[api][view],ray=view==='ray',fixed=ray||view==='hero';
+ for(const [key,value] of [['api',api],['views',view]]){
+  for(const button of el(key).querySelectorAll('button'))button.setAttribute('aria-pressed',String(button.value===value));
+ }
+ el('before').src=row.left;el('after').src=row.right;el('fullSize').href=row.href;
+ el('beforeLabel').textContent=ray?'光追镜面':'修复前';
+ el('afterLabel').textContent=ray?'屏幕追踪':'正式样例';
+ el('source').textContent=(api==='dx12'?'DX12':'Vulkan')+'　·　'+(fixed?'Hero 固定视角':'逻辑帧 '+view)+'　·　呈现序号 '+row.frame;
+ el('title').textContent=ray?'屏幕之外还缺什么？':fixed?'相机不动，只改光照':'木纹与光照历史';
+ el('why').textContent=ray?'左图使用硬件射线追踪镜面。对比壁炉、上方镜子和桌脚接触处，屏幕追踪对画面外的遮挡仍有局限。':fixed?'清漆表面的反射原本直接取自室外环境。局部遮挡数据恢复后，地板和桌子能呈现自身的颜色。':'局部天空遮挡恢复了木材本色。相机移动时，提高重投影计算精度让更多表面能复用上一帧的间接光。';
+ const fields=[['floor','mean',fixed?'地板区域亮度':'画面下方区域亮度'],['ceiling','std','天花板区域亮度波动'],
+  fixed?['hearth','mean','壁炉底部亮度']:['mirror','mean','镜面附近亮度']];
+ fields.forEach(([region,metric,label],i)=>{
+  el('label'+(i+1)).textContent=label;
+  el('measure'+(i+1)).innerHTML=row.before[region][metric].toFixed(1)+'　→　<b>'+row.after[region][metric].toFixed(1)+'</b>';
+ });
+ el('note').textContent=ray?'这里比较两条反射路径。亮度更高并不意味着更准确。':'固定曝光，未对截图调色。壁炉底部和镜子仍有局部漏光，可切到光追镜面对照查看。';
+}
+for(const button of el('api').querySelectorAll('button'))button.onclick=()=>{api=button.value;render()};
+for(const button of el('views').querySelectorAll('button'))button.onclick=()=>{view=button.value;render()};
+el('divider').oninput=e=>position(+e.target.value);
+el('onlyLeft').onclick=()=>position(100);el('onlyRight').onclick=()=>position(0);el('split').onclick=()=>position(50);
+render();position(34);
+</script></body></html>

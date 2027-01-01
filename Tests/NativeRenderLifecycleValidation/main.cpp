@@ -5,6 +5,7 @@
 
 #include "Common/GpuTestUtils.h"
 #include "EngineDevelopmentComposition/EngineDevelopmentComposition.h"
+#include "HAL/Window/IWindow.h"
 #include "Render/RenderSubsystem.h"
 #include "RenderContracts/RenderFramePacketV5.h"
 #include "RenderContracts/RenderSceneUpdate.h"
@@ -19,6 +20,13 @@
 #include <GLFW/glfw3native.h>
 #elif defined(RVX_NATIVE_BACKEND_METAL)
 #include "Apple/GLFWMetalLayerBridge.h"
+#endif
+
+#if defined(_WIN32)
+#include <windows.h>
+#ifdef CreateWindow
+#undef CreateWindow
+#endif
 #endif
 
 #include <gtest/gtest.h>
@@ -412,6 +420,88 @@ namespace
         return stream.good();
     }
 
+#if defined(_WIN32)
+    namespace
+    {
+        struct WindowOrder
+        {
+            HWND anchor = nullptr;
+            HWND background = nullptr;
+            bool sawAnchor = false;
+            bool sawBackground = false;
+
+            static BOOL CALLBACK Observe(HWND handle, LPARAM parameter)
+            {
+                auto& state = *reinterpret_cast<WindowOrder*>(parameter);
+                if (handle == state.anchor)
+                    state.sawAnchor = true;
+                if (handle == state.background)
+                {
+                    state.sawBackground = true;
+                    return FALSE;
+                }
+                return TRUE;
+            }
+        };
+    }
+
+    TEST(NativeRenderLifecycleValidation, BackgroundWindowStaysBelowOtherWindows)
+    {
+        // Only observe our own two HWNDs. The user may switch applications
+        // during the test. Never activate or restore any foreground window.
+        struct Marker
+        {
+            HWND handle = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                L"STATIC", L"RVX order marker", WS_POPUP, 0, 0, 16, 16,
+                nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+            ~Marker() { if (handle) ::DestroyWindow(handle); }
+        } marker;
+        ASSERT_NE(marker.handle, nullptr);
+        ASSERT_TRUE(::SetWindowPos(marker.handle, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_NOOWNERZORDER));
+        for (bool decorated : {false, true})
+        {
+            HAL::WindowDesc desc;
+            desc.title = "RenderVerseX background surface validation";
+            desc.width = 160;
+            desc.height = 96;
+            desc.decorated = decorated;
+            desc.focusOnShow = false;
+            auto window = HAL::CreateWindow(desc);
+            ASSERT_TRUE(window);
+            HWND handle = static_cast<HWND>(window->GetNativeHandle());
+            ASSERT_TRUE(::IsWindow(handle));
+            const auto verify = [&]()
+            {
+                EXPECT_TRUE(::IsWindowVisible(handle));
+                EXPECT_FALSE(::IsIconic(handle));
+                EXPECT_EQ(::GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_TOPMOST, 0);
+                EXPECT_NE(::GetForegroundWindow(), handle);
+                EXPECT_NE(::GetFocus(), handle);
+                EXPECT_NE(::GetActiveWindow(), handle);
+                WindowOrder order{marker.handle, handle};
+                ::EnumWindows(WindowOrder::Observe, reinterpret_cast<LPARAM>(&order));
+                EXPECT_TRUE(order.sawBackground);
+                EXPECT_TRUE(order.sawAnchor);
+            };
+            verify();
+            window->PollEvents();
+            verify();
+            uint32 width = 0, height = 0;
+            window->GetFramebufferSize(width, height);
+            ASSERT_GT(width, 0u);
+            ASSERT_GT(height, 0u);
+            ASSERT_TRUE(window->RequestResize(216, 128));
+            window->PollEvents();
+            uint32 resizedWidth = 0, resizedHeight = 0;
+            window->GetFramebufferSize(resizedWidth, resizedHeight);
+            EXPECT_GT(resizedWidth, width);
+            EXPECT_GT(resizedHeight, height);
+            verify();
+        }
+    }
+#endif
+
     TEST(NativeRenderLifecycleValidation,
          RequiredBackendPresentsResizesAndStops)
     {
@@ -468,6 +558,14 @@ namespace
         if (IsEnabledEnvironmentFlag("RVX_NATIVE_TEST_MINIMIZE"))
         {
             const auto hwnd = reinterpret_cast<HWND>(initialSurface.nativeWindow);
+            // The raw GLFW fixture bypasses HAL. Park it before its first
+            // show so the restore animation cannot cover another application.
+            RECT saved{};
+            ASSERT_TRUE(::GetWindowRect(hwnd, &saved));
+            const int left = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+            constexpr UINT background = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+            ASSERT_TRUE(::SetWindowPos(hwnd, HWND_BOTTOM, left - (saved.right - saved.left) - 64,
+                                       saved.top, 0, 0, background));
             ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             ASSERT_TRUE(WaitUntil(window, [&]() { return IsIconic(hwnd) != FALSE; }, 5s));
             EXPECT_EQ(render.GetDiagnosticsSnapshot().lastPresentedFrameSequence, 1U);
@@ -475,6 +573,13 @@ namespace
             ASSERT_TRUE(WaitUntil(window, [&]() {
                 return !IsIconic(hwnd) && IsWindowVisible(hwnd);
             }, 5s));
+            RECT restored{};
+            ASSERT_TRUE(::GetWindowRect(hwnd, &restored));
+            EXPECT_LE(restored.right, left);
+            EXPECT_NE(::GetForegroundWindow(), hwnd);
+            ASSERT_TRUE(::SetWindowPos(hwnd, HWND_BOTTOM, saved.left, saved.top, 0, 0, background));
+            EXPECT_NE(::GetForegroundWindow(), hwnd);
+            EXPECT_NE(::GetFocus(), hwnd);
             EXPECT_EQ(render.GetDiagnosticsSnapshot().lastPresentedFrameSequence, 1U);
             RecordProperty("desktopMinimizeRestore", "observed");
         }

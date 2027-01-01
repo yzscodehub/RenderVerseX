@@ -1239,6 +1239,357 @@ TEST(RenderDrawPlanValidation, CachedFramePolicyReissuesCurrentMembersAndPreserv
     EXPECT_TRUE(cache.GetPlans().opaque.batches.empty());
 }
 
+TEST(RenderDrawPlanValidation, CookedRasterOrderKeepsPhysicalGroupsAndStableMembers)
+{
+    RenderScene scene;
+    scene.AddObject(MakeObject(104, 0, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 11, 21));
+    scene.AddObject(MakeObject(102, 1, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 12, 21));
+    scene.AddObject(MakeObject(105, 2, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 11, 22));
+    scene.AddObject(MakeObject(101, 3, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 11, 21));
+    scene.AddObject(MakeObject(103, 4, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 12, 21));
+    RenderSceneDrawClassification classification;
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(scene, classification));
+    ASSERT_EQ(5u, classification.entries.size());
+
+    enum class Order : uint8 { Asset, Cooked, EqualCooked };
+    const auto prepare = [&](bool reversed, Order order)
+    {
+        SceneMeshPassPreparation streams;
+        DepthMeshPassProcessor depth;
+        OpaqueMeshPassProcessor opaque;
+        ShadowMeshPassProcessor shadow;
+        for (uint32 index = 0; index < classification.entries.size(); ++index)
+        {
+            auto source = MakeInput(classification.entries[index], index);
+            const bool primaryMesh = source.packet.geometryKey.mesh.slot == 11;
+            const bool primaryMaterial = source.packet.materialKey.material.slot == 21;
+            source.geometryAssetId = AssetId{primaryMesh != reversed ? 100u : 200u};
+            source.materialAssetId = AssetId{primaryMaterial != reversed ? 300u : 400u};
+            if (order != Order::Asset)
+            {
+                source.geometryRasterOrderKey = primaryMesh || order == Order::EqualCooked ? 10 : 20;
+                source.materialRasterOrderKey = primaryMaterial || order == Order::EqualCooked ? 30 : 40;
+            }
+            streams.depth.Record(depth.Process(source));
+            streams.opaque.Record(opaque.Process(source));
+            streams.shadow.Record(shadow.Process(source));
+        }
+        streams.depth.FinalizeGroups();
+        streams.opaque.FinalizeGroups();
+        streams.shadow.FinalizeGroups();
+        return streams;
+    };
+
+    RenderVisibilityResult visibility;
+    visibility.structurallyValid = true;
+    visibility.evaluatedCullingMask = ~0U;
+    visibility.coarseVisibleObjectMask.assign(5, 1);
+    visibility.cpuVisibleObjectMask.assign(5, 1);
+    const std::array<uint8, 5> allVisible = {1, 1, 1, 1, 1};
+    SetVisibility(visibility, RenderPassKind::Depth, allVisible);
+    SetVisibility(visibility, RenderPassKind::Opaque, allVisible);
+    SetVisibility(visibility, RenderPassKind::Transparent, {});
+
+    using Groups = std::vector<std::vector<RenderObjectId>>;
+    const Groups cooked = {{101, 104}, {105}, {102, 103}};
+    const Groups reversedAssets = {{102, 103}, {105}, {101, 104}};
+    const Groups equalCooked = {{101, 104}, {102, 103}, {105}};
+    const auto members = [](const RenderInstanceBatchPlan& plan)
+    {
+        Groups ordered;
+        for (const auto& batch : plan.batches)
+        {
+            auto& group = ordered.emplace_back();
+            for (const auto& member : batch.members)
+                group.push_back(member.packetId.objectId);
+        }
+        return ordered;
+    };
+    const auto check = [&](bool reversed, Order order, const Groups& expected)
+    {
+        SCOPED_TRACE(static_cast<uint32>(order));
+        SCOPED_TRACE(reversed);
+        const auto streams = prepare(reversed, order);
+        const auto draw = BuildRenderViewDrawPlan(kFrameSequence, kViewOrdinal, classification, streams, visibility);
+        ASSERT_TRUE(draw.IsSuccess());
+        const auto gpu = CompileRenderFrameExecutionPlan(
+            ResolvePolicy(streams, RenderGPUDrivenMode::ForceEnabled), streams, draw.plan);
+        ASSERT_TRUE(gpu.succeeded);
+        const auto& gpuLane = FindPass(gpu.plan, RenderPassKind::Opaque).gpuEligiblePackets;
+        ASSERT_EQ(5u, gpuLane.count);
+        ASSERT_EQ(3u, streams.opaque.groups.size());
+        Groups gpuMembers;
+        for (const auto& group : streams.opaque.groups)
+        {
+            auto& ordered = gpuMembers.emplace_back();
+            for (uint32 index = group.first; index < group.first + group.count; ++index)
+            {
+                const auto& ref = gpu.plan.packetReferences[gpuLane.first + index];
+                const auto& source = streams.opaque.packets[ref.sourcePacketIndex];
+                EXPECT_EQ(ref.sourcePacketIndex, streams.opaque.sortedGPUCandidatePacketIndices[index]);
+                EXPECT_EQ(group.key.geometry.mesh, source.packet.geometryKey.mesh);
+                EXPECT_EQ(group.key.material.material, source.packet.materialKey.material);
+                ordered.push_back(ref.packetId.objectId);
+            }
+        }
+        EXPECT_EQ(expected, gpuMembers);
+
+        const auto direct = CompileRenderFrameExecutionPlan(
+            ResolvePolicy(streams, RenderGPUDrivenMode::ForceDisabled), streams, draw.plan);
+        ASSERT_TRUE(direct.succeeded);
+        const auto batch = BuildDirectDrawPacketBatch(direct.plan, RenderPassKind::Opaque, streams.opaque, &visibility);
+        ASSERT_TRUE(batch.succeeded);
+        const auto plan = BuildRenderInstanceBatchPlan(batch.batch, RenderInstancingMode::Auto);
+        ASSERT_TRUE(plan.IsComplete());
+        EXPECT_EQ(2u, plan.instancedBatchCount);
+        EXPECT_EQ(expected, members(plan));
+        for (const auto& packet : batch.batch.packets)
+        {
+            const auto& source = streams.opaque.packets[packet.sourcePacketIndex];
+            EXPECT_EQ(source.geometryAssetId, packet.geometryAssetId);
+            EXPECT_EQ(source.materialAssetId, packet.materialAssetId);
+            EXPECT_EQ(source.geometryRasterOrderKey, packet.geometryRasterOrderKey);
+            EXPECT_EQ(source.materialRasterOrderKey, packet.materialRasterOrderKey);
+        }
+    };
+    check(false, Order::Asset, cooked);
+    check(true, Order::Asset, reversedAssets);
+    check(false, Order::Cooked, cooked);
+    check(true, Order::Cooked, cooked);
+    check(false, Order::EqualCooked, equalCooked);
+    check(true, Order::EqualCooked, equalCooked);
+
+    auto streams = prepare(false, Order::EqualCooked);
+    FramePolicyInput input;
+    input.request.gpuDrivenMode = RenderGPUDrivenMode::ForceDisabled;
+    input.viewOrdinal = kViewOrdinal;
+    input.instancingMode = RenderInstancingMode::Auto;
+    input.capabilities.backend = RHIBackendType::DX12;
+    input.qualification.backend = input.capabilities.backend;
+    input.qualification.revision = 1;
+    input.depth.pass = input.opaque.pass = input.shadow = input.transparent = {true, true};
+    FrameInstanceBatchCache cache;
+    RenderFrameExecutionPlan prior;
+    std::shared_ptr<const PreparedSceneDraws> previous;
+    const auto project = [&](uint64 sequence, const Groups& expected, bool projected, bool reissueRejected)
+    {
+        SCOPED_TRACE(sequence);
+        auto draws = previous ? std::make_shared<PreparedSceneDraws>(*previous) : std::make_shared<PreparedSceneDraws>();
+        SceneRendererTestAccess::SetStreams(*draws, streams, previous != nullptr);
+        draws->hasPreparedVisibility = true;
+        draws->reusedCameraIndependentPackets = previous != nullptr;
+        draws->visibility = visibility;
+        auto draw = BuildRenderViewDrawPlan(sequence, kViewOrdinal, classification, streams, visibility);
+        ASSERT_TRUE(draw.IsSuccess());
+        draws->drawPlanBuildCode = draw.code;
+        draws->drawPlan = std::move(draw.plan);
+        input.request.frameSequence = sequence;
+        const auto cold = FramePolicyCompiler::Compile(input, streams, draws->drawPlan, visibility);
+        ASSERT_TRUE(cold.diagnostics.planAvailable);
+        ASSERT_TRUE(cold.instanceBatches.structurallyValid);
+        RenderSetupTiming timing;
+        RenderSetupRecorder recorder(timing);
+        auto actual = SceneRendererTestAccess::Compile(input, *draws, cache, previous, std::move(prior));
+        ASSERT_TRUE(actual.planAvailable);
+        const auto sampled = [&](const char* name)
+        {
+            return std::any_of(timing.measurements.begin(), timing.measurements.end(),
+                [name](const auto& sample) { return sample.name == name; });
+        };
+        EXPECT_EQ(projected, sampled("Policy.ProjectCameraBatches"));
+        EXPECT_EQ(reissueRejected, sampled("Policy.ReissueMissCompile"));
+        EXPECT_EQ(cold.instanceBatches.opaque, cache.GetPlans().opaque);
+        EXPECT_EQ(expected, members(cache.GetPlans().opaque));
+        previous = std::move(draws);
+        prior = std::move(actual.selectedPlan);
+    };
+    project(10, equalCooked, false, false);
+    auto& visible = visibility.passes[static_cast<size_t>(RenderPassKind::Opaque)].cpuVisibleBySourcePacket;
+    for (uint32 index = 0; index < streams.opaque.packets.size(); ++index)
+        if (streams.opaque.packets[index].packet.objectId == 101)
+            visible[index] = 0;
+    project(11, {{102, 103}, {104}, {105}}, true, false);
+
+    // This camera-only projection shares the prior immutable source token.
+    // A changed override must still force cold ordering and invalidate the cached batch.
+    for (auto& source : streams.opaque.packets)
+        if (source.packet.geometryKey.mesh.slot == 12)
+            source.geometryRasterOrderKey = 40;
+    streams.opaque.FinalizeGroups();
+    project(12, {{104}, {105}, {102, 103}}, false, true);
+}
+
+TEST(RenderDrawPlanValidation, CookedTableOrderIgnoresPhysicalBindingHashWithoutMergingBindings)
+{
+    RenderScene scene;
+    scene.AddObject(MakeObject(104, 0, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 11, 24));
+    scene.AddObject(MakeObject(102, 1, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 11, 22));
+    scene.AddObject(MakeObject(103, 2, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 11, 23));
+    scene.AddObject(MakeObject(101, 3, 1, Vec3{0.0f, 0.0f, 1.0f}, RenderMaterialMode::Opaque, 11, 21));
+    const auto firstBinding = [](RenderObjectId id) { return id == 101 || id == 104; };
+    class TableBindings final : public IRenderDrawClassificationBindingResolver
+    {
+    public:
+        explicit TableBindings(bool reversed) : m_reversed(reversed) {}
+        void Resolve(RenderDrawPacket& packet) const override
+        {
+            const bool first = packet.objectId == 101 || packet.objectId == 104;
+            packet.materialInstanceKey.parameterTableCompatible = true;
+            packet.materialInstanceKey.textureBindingHash = first != m_reversed ? 900u : 100u;
+        }
+    private:
+        bool m_reversed;
+    };
+    enum class Order : uint8 { Legacy, Cooked, EqualCooked };
+    const auto prepare = [](const RenderSceneDrawClassification& classification, Order order)
+    {
+        auto streams = MakePreparation(classification);
+        for (auto& packet : streams.opaque.packets)
+        {
+            packet.geometryAssetId = AssetId{111u};
+            packet.materialAssetId = AssetId{210u + packet.packet.materialKey.material.slot};
+            if (order == Order::Cooked)
+            {
+                switch (packet.packet.objectId)
+                {
+                    case 101: packet.materialRasterOrderKey = 20; break;
+                    case 104: packet.materialRasterOrderKey = 40; break;
+                    default: packet.materialRasterOrderKey = 30; break;
+                }
+            }
+            else if (order == Order::EqualCooked)
+            {
+                packet.materialRasterOrderKey = 30;
+            }
+        }
+        streams.opaque.FinalizeGroups();
+        return streams;
+    };
+
+    RenderVisibilityResult visibility;
+    visibility.structurallyValid = true;
+    visibility.evaluatedCullingMask = ~0U;
+    visibility.coarseVisibleObjectMask.assign(4, 1);
+    visibility.cpuVisibleObjectMask.assign(4, 1);
+    const std::array<uint8, 4> allVisible = {1, 1, 1, 1};
+    SetVisibility(visibility, RenderPassKind::Depth, allVisible);
+    SetVisibility(visibility, RenderPassKind::Opaque, allVisible);
+    SetVisibility(visibility, RenderPassKind::Transparent, {});
+
+    FramePolicyInput input;
+    input.request.gpuDrivenMode = RenderGPUDrivenMode::ForceDisabled;
+    input.viewOrdinal = kViewOrdinal;
+    input.instancingMode = RenderInstancingMode::Auto;
+    input.capabilities.backend = RHIBackendType::DX12;
+    input.qualification.backend = input.capabilities.backend;
+    input.qualification.revision = 1;
+    input.depth.pass = input.opaque.pass = input.shadow = input.transparent = {true, true};
+
+    using Groups = std::vector<std::vector<RenderObjectId>>;
+    const Groups firstThenSecond = {{101, 104}, {102, 103}};
+    const Groups secondThenFirst = {{102, 103}, {101, 104}};
+    const auto checkGroups = [&](const RenderInstanceBatchPlan& plan, bool reversed, const Groups& expected)
+    {
+        ASSERT_EQ(expected.size(), plan.batches.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            const auto& group = plan.batches[i];
+            ASSERT_FALSE(expected[i].empty());
+            ASSERT_EQ(expected[i].size(), group.members.size());
+            EXPECT_TRUE(group.key.usesMaterialParameterTable);
+            EXPECT_EQ(expected[i].size() > 1u, group.instanced);
+            EXPECT_EQ(firstBinding(expected[i].front()) != reversed ? 900u : 100u,
+                      group.key.instanceMaterial.textureBindingHash);
+            for (size_t j = 0; j < group.members.size(); ++j)
+                EXPECT_EQ(expected[i][j], group.members[j].packetId.objectId);
+        }
+    };
+    const auto compile = [&](const RenderSceneDrawClassification& classification,
+                             const SceneMeshPassPreparation& streams, uint64 sequence)
+    {
+        input.request.frameSequence = sequence;
+        const auto draw = BuildRenderViewDrawPlan(sequence, kViewOrdinal, classification, streams, visibility);
+        EXPECT_TRUE(draw.IsSuccess());
+        return FramePolicyCompiler::Compile(input, streams, draw.plan, visibility);
+    };
+    RenderSceneDrawClassification forward;
+    const TableBindings originalHashes(false);
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(
+        scene, RenderSceneDrawClassificationSources{&originalHashes}, forward));
+    RenderSceneDrawClassification reversed;
+    const TableBindings reversedHashes(true);
+    ASSERT_TRUE(BuildRenderSceneDrawClassification(
+        scene, RenderSceneDrawClassificationSources{&reversedHashes}, reversed));
+    const auto gpuMembers = [](const MeshPassPacketStream& stream)
+    {
+        Groups ordered;
+        for (const auto& range : stream.groups)
+        {
+            EXPECT_TRUE(range.key.usesMaterialParameterTable);
+            auto& group = ordered.emplace_back();
+            for (uint32 i = range.first; i < range.first + range.count; ++i)
+                group.push_back(stream.sortedGPUCandidates[i].packet.objectId);
+        }
+        return ordered;
+    };
+    for (const auto order : {Order::Legacy, Order::Cooked, Order::EqualCooked})
+    {
+        SCOPED_TRACE(static_cast<uint32>(order));
+        const auto aStreams = prepare(forward, order);
+        const auto bStreams = prepare(reversed, order);
+        const auto& aExpected = order == Order::Legacy ? secondThenFirst : firstThenSecond;
+        EXPECT_EQ(aExpected, gpuMembers(aStreams.opaque));
+        EXPECT_EQ(firstThenSecond, gpuMembers(bStreams.opaque));
+        const auto a = compile(forward, aStreams, 10);
+        const auto b = compile(reversed, bStreams, 10);
+        ASSERT_TRUE(a.instanceBatches.structurallyValid);
+        ASSERT_TRUE(b.instanceBatches.structurallyValid);
+        checkGroups(a.instanceBatches.opaque, false, aExpected);
+        checkGroups(b.instanceBatches.opaque, true, firstThenSecond);
+    }
+
+    const auto streams = prepare(reversed, Order::Cooked);
+    FrameInstanceBatchCache cache;
+    auto original = std::make_shared<PreparedSceneDraws>();
+    SceneRendererTestAccess::SetStreams(*original, streams);
+    original->hasPreparedVisibility = true;
+    original->visibility = visibility;
+    auto draw = BuildRenderViewDrawPlan(10, kViewOrdinal, reversed, streams, visibility);
+    ASSERT_TRUE(draw.IsSuccess());
+    original->drawPlanBuildCode = draw.code;
+    original->drawPlan = std::move(draw.plan);
+    input.request.frameSequence = 10;
+    auto prior = SceneRendererTestAccess::Compile(input, *original, cache, nullptr, {});
+    ASSERT_TRUE(prior.planAvailable);
+    checkGroups(cache.GetPlans().opaque, true, firstThenSecond);
+
+    // Removing the first packet in the first batch changes its cooked material
+    // order key. The physical binding hashes still order the groups as before.
+    auto& visible = visibility.passes[static_cast<size_t>(RenderPassKind::Opaque)].cpuVisibleBySourcePacket;
+    for (uint32 i = 0; i < streams.opaque.packets.size(); ++i)
+        if (streams.opaque.packets[i].packet.objectId == 101)
+            visible[i] = 0;
+    auto projected = *original;
+    SceneRendererTestAccess::SetStreams(projected, streams, true);
+    projected.reusedCameraIndependentPackets = true;
+    projected.visibility = visibility;
+    draw = BuildRenderViewDrawPlan(11, kViewOrdinal, reversed, streams, visibility);
+    ASSERT_TRUE(draw.IsSuccess());
+    projected.drawPlanBuildCode = draw.code;
+    projected.drawPlan = std::move(draw.plan);
+    input.request.frameSequence = 11;
+    const auto cold = FramePolicyCompiler::Compile(input, streams, projected.drawPlan, visibility);
+    ASSERT_TRUE(cold.instanceBatches.structurallyValid);
+    RenderSetupTiming timing;
+    RenderSetupRecorder recorder(timing);
+    const auto actual = SceneRendererTestAccess::Compile(input, projected, cache, original, std::move(prior.selectedPlan));
+    ASSERT_TRUE(actual.planAvailable);
+    EXPECT_TRUE(std::any_of(timing.measurements.begin(), timing.measurements.end(),
+        [](const auto& sample) { return sample.name == "Policy.ProjectCameraBatches"; }));
+    EXPECT_EQ(cold.instanceBatches.opaque, cache.GetPlans().opaque);
+    checkGroups(cache.GetPlans().opaque, true, {{102, 103}, {104}});
+}
+
 TEST(RenderDrawPlanValidation, StaticDirectReissueMatchesColdCompilationAndRejectsStaleInputs)
 {
     RenderSceneDrawClassification classification;

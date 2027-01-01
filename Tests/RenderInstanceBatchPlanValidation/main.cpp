@@ -81,6 +81,24 @@ namespace
     }
 } // namespace
 
+TEST(RenderInstanceBatchPlanValidation, VersionedMaterialsCannotUseLegacyInstanceTables)
+{
+    RVX::DirectDrawPacketBatch input;
+    input.pass = RVX::RenderPassKind::Opaque;
+    input.packets = {MakePacket(0), MakePacket(1), MakePacket(2)};
+    const auto legacy = input.packets.front().packet.pipelineKey;
+    for (auto& draw : input.packets)
+    {
+        draw.packet.pipelineKey.materialTransport = true;
+        EXPECT_FALSE(draw.packet.pipelineKey == legacy);
+        EXPECT_NE(RVX::GetStableHash(draw.packet.pipelineKey), RVX::GetStableHash(legacy));
+    }
+    const auto plan = RVX::BuildRenderInstanceBatchPlan(input, RVX::RenderInstancingMode::Auto);
+    EXPECT_TRUE(plan.IsComplete());
+    EXPECT_EQ(plan.instancedBatchCount, 0u);
+    EXPECT_EQ(plan.batches.size(), 3u);
+}
+
 TEST(RenderInstanceBatchPlanValidation, AutoMerges125ExactRigidOpaquePackets)
 {
     RVX::DirectDrawPacketBatch input;

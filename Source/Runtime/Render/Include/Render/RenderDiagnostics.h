@@ -18,6 +18,9 @@
 #include "Render/Policy/RenderPolicyDiagnostics.h"
 #include "Render/Qualification/QualificationCaptureOwner.h"
 #include "Render/Qualification/RenderGraphPassTimingOwner.h"
+#include "Render/PostProcess/DisplayCapture.h"
+#include "Render/VirtualGeometry/VirtualGeometryEvidence.h"
+#include "Render/VirtualGeometry/VirtualGeometrySurfaces.h"
 #include "RenderContracts/ParticleRenderSnapshot.h"
 #include "RenderContracts/WaterRenderSnapshot.h"
 #include "RenderContracts/RenderIdentity.h"
@@ -133,8 +136,7 @@ namespace RVX
         {
             return material.IsValid() && contentRevision != 0 &&
                    descriptorContentKey != 0 && descriptorRevision != 0 &&
-                   parameterLayoutHash == GetMaterialParameterLayoutHashV2() &&
-                   (featureMask & ~RVX_MATERIAL_FEATURE_MASK_V2) == 0 &&
+                   MatchesMaterialParameterLayout(parameterLayoutHash, featureMask) &&
                    shadingModel <= MaterialShadingModel::ThinTransmission &&
                    IsValidMaterialReceiptRoute(
                        shadingModel, blendMode, surfacePathEligibility) &&
@@ -656,6 +658,10 @@ namespace RVX
         std::vector<uint8> bytes{};
         RenderFramePixelProbeResult pixelProbe{};
         std::string message{};
+        /** Only populated on a verified, presented capture with an actual indirect geometry submission. */
+        std::optional<VirtualGeometryEvidence> virtualGeometry;
+        std::optional<VirtualGeometrySurfaces> geometrySurfaces;
+        std::shared_ptr<const RenderDisplayCapture> displayInput;
 
         [[nodiscard]] bool IsComplete() const noexcept
         {
@@ -1380,6 +1386,12 @@ namespace RVX
         /** Zero when a complete ordered Direct object sequence is unavailable. */
         uint64 directOpaqueObjectSequenceHash = 0;
         DeferredDirectInstancingDiagnostics deferred{};
+        /** Successful non-instanced source submissions in route order. A virtual
+         * geometry batch contributes one source packet, not its command count.
+         * Zero denotes unavailable evidence. This does not count GPU executions. */
+        uint64 recordedOpaqueSourceOrderHash = 0;
+        /** Recorded non-instanced source packets with both cooked order hints. */
+        uint32 recordedCookedOrderPackets = 0;
     };
 
     /** @brief Stable value projection of Render-owned ray tracing state. */
@@ -1633,6 +1645,21 @@ namespace RVX
             completedEvidence{};
     };
 
+    /** Byte reservations for the current epoch. These are separate from driver telemetry. */
+    struct RenderWorkBudgetDiagnostics
+    {
+        bool enabled = false;
+        RenderWorkBudgetSnapshot accounting{};
+        uint64 estimatedDeviceUploads = 0;
+        uint64 queriedDeviceUploads = 0;
+        uint64 deniedUploads = 0;
+        uint64 deferredUploads = 0;
+        uint64 poolRequirementBytes = 0;
+        uint64 poolEstimatedBytes = 0;
+        uint64 poolRejections = 0;
+        uint64 poolReserveSkips = 0;
+    };
+
     struct RenderDiagnosticsSnapshot
     {
         uint64 publicationSequence = 0;
@@ -1676,6 +1703,7 @@ namespace RVX
             recentGpuFrameTimingSamples{};
         std::array<RenderQueueTimelineDiagnostics, 3> queues{};
         RenderRetirementDiagnostics retirement{};
+        RenderWorkBudgetDiagnostics workBudget{};
         RenderGraphLifetimeDiagnostics renderGraphLifetime{};
         RenderNativeValidationDiagnostics nativeValidation{};
         RenderMutationEvidenceDiagnostics mutationEvidence{};

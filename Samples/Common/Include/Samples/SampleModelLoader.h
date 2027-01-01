@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -116,6 +117,17 @@ namespace RVX
             LoadedSampleModel& outModel,
             std::string& outError,
             SampleAssetRegistryLookupResult* outLookup = nullptr) const;
+
+        /**
+         * @brief Prepare distinct catalog models concurrently and activate them together.
+         *
+         * The output must be empty. On failure, any request whose cancellation
+         * was rejected remains in the output for the caller to retire.
+         */
+        [[nodiscard]] bool RequestGroupByAssetId(
+            std::span<const std::string> assetIds,
+            std::vector<LoadedSampleModel>& outModels,
+            std::string& outError) const;
 
         /** @brief Request an explicit path under the caller's configured content proof. */
         [[nodiscard]] bool Request(const std::filesystem::path& path,

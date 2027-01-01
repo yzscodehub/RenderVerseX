@@ -4,6 +4,8 @@
  */
 
 #include "Samples/SampleCLI.h"
+#include "SampleVirtualGeometry.h"
+#include "SampleWorkBudget.h"
 #include "Samples/SampleRenderPathPolicy.h"
 
 #include "Core/Diagnostics/JsonWriter.h"
@@ -1604,6 +1606,37 @@ namespace RVX
         return diagnostics.waterSurfaceActualExecution;
     }
 
+    bool IsSampleShowcaseSubmissionReady(
+        const SampleRenderPath requestedPath,
+        const SampleRenderDiagnostics& diagnostics)
+    {
+        const auto frame = diagnostics.completedPresentedFrameSequence;
+        const bool directTier = frame && diagnostics.renderPolicyRequestAvailable &&
+            diagnostics.renderPolicyPlanAvailable && diagnostics.renderPolicyReportAvailable &&
+            diagnostics.renderPolicyRequestFrameSequence == frame &&
+            diagnostics.renderPolicyPlanFrameSequence == frame &&
+            diagnostics.renderPolicyReportFrameSequence == frame &&
+            diagnostics.renderPolicyRequestedMode == "ForceDisabled" &&
+            diagnostics.renderPolicyExecutionStatus == "Completed" &&
+            diagnostics.renderPolicySelectedTier == "Direct" && diagnostics.renderPolicyExecutedTier == "Direct";
+        if (diagnostics.virtualGeometryBatchCount || diagnostics.virtualGeometryCommandCount)
+        {
+            // This is readiness of a mixed submission. A captured, non-empty
+            // draw requires an independent command and index readback.
+            return requestedPath == SampleRenderPath::Direct &&
+                diagnostics.virtualGeometryRequested && directTier &&
+                !diagnostics.gpuDrivenEnabled && !diagnostics.gpuDrivenOpaqueIndirectRequested &&
+                !diagnostics.gpuDrivenOpaqueIndirectEligible && !diagnostics.gpuDrivenOpaqueIndirectSubmitted &&
+                !diagnostics.gpuDrivenOpaqueIndirectBatchCount &&
+                !diagnostics.gpuDrivenOpaqueSubmittedSourcePacketCount &&
+                !diagnostics.gpuDrivenOpaqueIndirectDrawUpperBound &&
+                diagnostics.virtualGeometryBatchCount == 1 && diagnostics.virtualGeometryCommandCount &&
+                diagnostics.gpuDrivenOpaqueDirectDrawCount && diagnostics.opaqueExecutionCompleted &&
+                !diagnostics.opaqueExecutedDrawCountAvailable && !diagnostics.opaqueExecutedDrawCount;
+        }
+        return IsSampleRenderPathExecutionQualified(requestedPath, diagnostics);
+    }
+
     bool IsSampleRenderPathExecutionQualified(
         const SampleRenderPath requestedPath,
         const SampleRenderDiagnostics& diagnostics)
@@ -1634,6 +1667,9 @@ namespace RVX
         }
 
         const bool directTier = diagnostics.renderPolicyExecutedTier == "Direct";
+        if (diagnostics.virtualGeometryBatchCount || diagnostics.virtualGeometryCommandCount ||
+            diagnostics.virtualGeometry)
+            return false;
         const bool directExecution =
             directTier && !diagnostics.gpuDrivenEnabled &&
             !diagnostics.gpuDrivenOpaqueIndirectRequested &&
@@ -2955,6 +2991,153 @@ namespace RVX
         stream << "    \"diffuseGIRays\": " << renderDiagnostics.diffuseGIRays << ",\n";
         stream << "    \"diffuseGIHits\": " << renderDiagnostics.diffuseGIHits << ",\n";
         stream << "    \"diffuseGIInvalidSamples\": " << renderDiagnostics.diffuseGIInvalidSamples << ",\n";
+        if (report.sceneGIRequest)
+        {
+            stream << "    \"sceneGIRequest\": " << Diagnostics::JsonString(*report.sceneGIRequest) << ",\n"
+                   << "    \"sceneGISamples\": " << report.sceneGISamples << ",\n"
+                   << "    \"diffuseGIFailureMask\": " << renderDiagnostics.diffuseGIFailureMask << ",\n";
+            const uint32 flags = report.sceneGISamplingFlags;
+            if (flags)
+                stream << "    \"sceneGISamplingFlags\": " << flags << ",\n";
+            if ((flags & RenderSceneGISamplingSettings::RVX_SURFACE_CACHE) &&
+                report.sceneGISurfaceMode != RenderSceneGISurfaceMode::Disabled)
+                stream << "    \"sceneGISurfaceMode\": "
+                       << Diagnostics::JsonString(GetRenderSceneGISurfaceModeName(report.sceneGISurfaceMode)) << ",\n";
+            if ((flags & RenderSceneGISamplingSettings::RVX_RADIANCE_CACHE) &&
+                report.sceneGIRadianceMode != RenderSceneGIRadianceMode::Disabled)
+                stream << "    \"sceneGIRadianceMode\": "
+                       << Diagnostics::JsonString(GetRenderSceneGIRadianceModeName(report.sceneGIRadianceMode)) << ",\n";
+            if ((flags & RenderSceneGISamplingSettings::RVX_ADAPTIVE) &&
+                report.sceneGIAdaptiveMode != RenderSceneGIAdaptiveMode::Disabled)
+                stream << "    \"sceneGIAdaptiveMode\": "
+                       << Diagnostics::JsonString(GetRenderSceneGIAdaptiveModeName(report.sceneGIAdaptiveMode)) << ",\n";
+            const uint64 frame = report.presentedFrameSequence;
+            if (renderDiagnostics.sceneGI && frame && report.submittedFrameSequence == frame &&
+                renderDiagnostics.diffuseGIRequested && renderDiagnostics.diffuseGICompleted &&
+                renderDiagnostics.diffuseGIFrameSequence == frame &&
+                renderDiagnostics.diffuseGIHistoryFrameSequence == frame &&
+                renderDiagnostics.diffuseGIHistoryCommitted &&
+                MatchesSampleSceneGISampling(*renderDiagnostics.sceneGI, flags, report.width, report.height,
+                                             report.sceneGISurfaceMode, frame, report.sceneGIRadianceMode,
+                                             report.sceneGIAdaptiveMode,
+                                             HasSampleSceneGIAdaptiveHistory(renderDiagnostics.diffuseGIHistorySampled,
+                                                                             renderDiagnostics.postProcessActualExecution)) &&
+                (!flags || (*report.sceneGIRequest == "diffuse" && report.sceneGISamples == 1 &&
+                            !renderDiagnostics.diffuseGIFailureMask && !renderDiagnostics.diffuseGIInvalidSamples &&
+                            !renderDiagnostics.sceneGI->shadowTruncated && !renderDiagnostics.litReflectionRays &&
+                            HasSampleSceneGISamplingBudget(*renderDiagnostics.sceneGI,
+                                renderDiagnostics.diffuseGIRays, renderDiagnostics.diffuseGIHits,
+                                renderDiagnostics.diffuseGITransmissionSegments))))
+            {
+                // Preserve the observed counters even on a rejected traversal.
+                // A nonzero shadowTruncated makes the corresponding run fail.
+                const auto& scene = *renderDiagnostics.sceneGI;
+                if (scene.sampling && (scene.sampling->screen || scene.sampling->gather))
+                    stream << "    \"diffuseGITransmissionSegments\": "
+                           << renderDiagnostics.diffuseGITransmissionSegments << ",\n";
+                stream << "    \"sceneGI\": {\"lightContentKey\":" << scene.lightContentKey
+                       << ",\"directionalCount\":" << scene.directionalCount
+                       << ",\"pointCount\":" << scene.pointCount
+                       << ",\"spotCount\":" << scene.spotCount
+                       << ",\"receivers\":" << scene.receivers
+                       << ",\"lightEvaluations\":" << scene.lightEvaluations
+                       << ",\"shadowRays\":" << scene.shadowRays
+                       << ",\"shadowVisible\":" << scene.shadowVisible
+                       << ",\"shadowTruncated\":" << scene.shadowTruncated
+                       << ",\"materials\":" << scene.materials
+                       << ",\"textures\":" << scene.textures
+                       << ",\"indexBuffers\":" << scene.indexBuffers
+                       << ",\"normalBuffers\":" << scene.normalBuffers
+                       << ",\"tangentBuffers\":" << scene.tangentBuffers
+                       << ",\"uvBuffers\":" << scene.uvBuffers
+                       << ",\"tablesReused\":" << Diagnostics::JsonBool(scene.tablesReused)
+                       << ",\"litReflections\":" << Diagnostics::JsonBool(scene.litReflections);
+                if (scene.sampling)
+                {
+                    const auto& sampling = *scene.sampling;
+                    stream << ",\"sampling\":{\"version\":" << sampling.version
+                           << ",\"flags\":" << sampling.flags
+                           << ",\"samples\":" << sampling.samples
+                           << ",\"segmentLimit\":" << sampling.segmentLimit
+                           << ",\"tracedReceivers\":" << sampling.tracedReceivers
+                           << ",\"sharedReceivers\":" << sampling.sharedReceivers
+                           << ",\"maskCandidates\":" << sampling.maskCandidates
+                           << ",\"fastMaskCandidates\":" << sampling.fastMaskCandidates
+                           << ",\"ignoredMaskCandidates\":" << sampling.ignoredMaskCandidates;
+                    if (sampling.screen)
+                    {
+                        const auto& screen = *sampling.screen;
+                        stream << ",\"screen\":{\"attempted\":" << screen.attempted
+                               << ",\"proposed\":" << screen.proposed
+                               << ",\"reused\":" << screen.reused
+                               << ",\"hardwareFirst\":" << screen.hardwareFirst
+                               << ",\"matched\":" << screen.matched
+                               << ",\"differentMaterial\":" << screen.differentMaterial
+                               << ",\"differentPosition\":" << screen.differentPosition
+                               << ",\"differentNormal\":" << screen.differentNormal
+                               << ",\"differentTransport\":" << screen.differentTransport
+                               << ",\"eligibleSlots\":" << screen.eligibleSlots
+                               << ",\"sceneBlocked\":" << screen.sceneBlocked << "}";
+                    }
+                    if (sampling.gather)
+                    {
+                        stream << ",\"gather\":{";
+                        const char* separator = "";
+                        for (const auto& [name, value] : SampleSceneGIGatherFields(*sampling.gather))
+                        {
+                            stream << separator << '"' << name << "\":" << value;
+                            separator = ",";
+                        }
+                        stream << "}";
+                    }
+                    if (sampling.surfaceCache)
+                    {
+                        const auto& cache = *sampling.surfaceCache;
+                        stream << ",\"surfaceCache\":{\"mode\":"
+                               << Diagnostics::JsonString(GetRenderSceneGISurfaceModeName(cache.mode));
+                        for (const auto& [name, value] : SampleSceneGISurfaceFields(cache))
+                            stream << ",\"" << name << "\":" << value;
+                        stream << "}";
+                    }
+                    if (sampling.radianceCache)
+                    {
+                        const auto& cache = *sampling.radianceCache;
+                        stream << ",\"radianceCache\":{\"mode\":"
+                               << Diagnostics::JsonString(GetRenderSceneGIRadianceModeName(cache.mode));
+                        for (const auto& [name, value] : SampleSceneGIRadianceFields(cache))
+                            stream << ",\"" << name << "\":" << value;
+                        stream << "}";
+                    }
+                    if (sampling.adaptive)
+                    {
+                        const auto& stats = *sampling.adaptive;
+                        stream << ",\"adaptive\":{\"mode\":"
+                               << Diagnostics::JsonString(GetRenderSceneGIAdaptiveModeName(stats.mode));
+                        for (const auto& [name, value] : SampleSceneGIAdaptiveFields(stats))
+                            stream << ",\"" << name << "\":" << value;
+                        stream << "}";
+                    }
+                    stream << "}";
+                }
+                stream << "},\n";
+                if (report.sceneGIExecutionReceipt && !report.visualContractReceipt &&
+                    report.sceneGIExecutionReceipt->frameIdentity.frameSequence == frame &&
+                    report.sceneGIExecutionReceipt->presented && report.sceneGIExecutionReceipt->succeeded)
+                {
+                    stream << "    \"sceneGIExecutionReceipt\": ";
+                    WriteRenderExecutionReceiptJson(stream, *report.sceneGIExecutionReceipt);
+                    stream << ",\n";
+                }
+            }
+        }
+        if (renderDiagnostics.pointLightsEnabled)
+        {
+            stream << "    \"pointLightsEnabled\": true,\n";
+            stream << "    \"pointLightCount\": " << renderDiagnostics.pointLightCount << ",\n";
+            stream << "    \"pointLightRays\": " << renderDiagnostics.pointLightRays << ",\n";
+            stream << "    \"pointLightVisible\": " << renderDiagnostics.pointLightVisible << ",\n";
+            stream << "    \"pointLightTruncated\": " << renderDiagnostics.pointLightTruncated << ",\n";
+        }
         stream << "    \"litReflectionRays\": " << renderDiagnostics.litReflectionRays << ",\n";
         if (report.roomPointBounce && renderDiagnostics.pointBounce &&
             report.roomPointBounce->sampleLightCone == renderDiagnostics.pointBounce->sampleLightCone &&
@@ -3036,6 +3219,26 @@ namespace RVX
         stream << "    \"diffuseGIHistoryFrameSequence\": " << renderDiagnostics.diffuseGIHistoryFrameSequence << ",\n";
         stream << "    \"diffuseGIHistorySampled\": " << Diagnostics::JsonBool(renderDiagnostics.diffuseGIHistorySampled) << ",\n";
         stream << "    \"diffuseGIHistoryCommitted\": " << Diagnostics::JsonBool(renderDiagnostics.diffuseGIHistoryCommitted) << ",\n";
+        if (renderDiagnostics.diffuseGIEnvironmentHistoryFrameSequence != 0)
+        {
+            stream << "    \"diffuseGIEnvironmentHistoryFrameSequence\": "
+                   << renderDiagnostics.diffuseGIEnvironmentHistoryFrameSequence << ",\n";
+            stream << "    \"diffuseGIEnvironmentHistorySampled\": "
+                   << Diagnostics::JsonBool(renderDiagnostics.diffuseGIEnvironmentHistorySampled) << ",\n";
+            stream << "    \"diffuseGIEnvironmentHistoryCommitted\": "
+                   << Diagnostics::JsonBool(renderDiagnostics.diffuseGIEnvironmentHistoryCommitted) << ",\n";
+        }
+        WriteWorkBudget(stream, "workBudget", renderDiagnostics.workBudget);
+        WriteWorkBudget(stream, "shutdownWorkBudget", renderDiagnostics.shutdownWorkBudget);
+        if (renderDiagnostics.workBudget.enabled)
+        {
+            const auto& tables = renderDiagnostics.gpuSceneBudget;
+            stream << "    \"gpuSceneBudget\": {\"residentBytes\":" << tables.residentBytes
+                   << ",\"stagingBytes\":" << tables.stagingBytes
+                   << ",\"estimatedResidentBytes\":" << tables.estimatedResidentBytes
+                   << ",\"estimatedStagingBytes\":" << tables.estimatedStagingBytes
+                   << ",\"rejections\":" << tables.rejections << "},\n";
+        }
         stream << "    \"available\": " << Diagnostics::JsonBool(renderDiagnostics.available) << ",\n";
         stream << "    \"renderAttempted\": " << Diagnostics::JsonBool(renderDiagnostics.renderAttempted) << ",\n";
         stream << "    \"rendered\": " << Diagnostics::JsonBool(renderDiagnostics.rendered) << ",\n";
@@ -4488,6 +4691,44 @@ namespace RVX
                << Diagnostics::JsonBool(
                       renderDiagnostics.opaqueExecutionCompleted)
                << ",\n";
+        if (renderDiagnostics.virtualGeometryRequested || renderDiagnostics.virtualGeometryBatchCount ||
+            renderDiagnostics.virtualGeometryCommandCount || renderDiagnostics.virtualGeometry)
+        {
+            stream << "    \"virtualGeometryRequested\": "
+                   << (renderDiagnostics.virtualGeometryRequested ? "true" : "false") << ",\n";
+            stream << "    \"virtualGeometryBatchCount\": "
+                   << renderDiagnostics.virtualGeometryBatchCount << ",\n";
+            stream << "    \"virtualGeometryCommandCount\": "
+                   << renderDiagnostics.virtualGeometryCommandCount << ",\n";
+            stream << "    \"virtualGeometryDiagnostic\": "
+                   << Diagnostics::JsonString(renderDiagnostics.virtualGeometryDiagnostic) << ",\n";
+            stream << "    \"virtualGeometry\": "
+                   << (renderDiagnostics.virtualGeometry
+                       ? SampleVirtualGeometry::Serialize(*renderDiagnostics.virtualGeometry).dump() : "null")
+                   << ",\n";
+        }
+        if (renderDiagnostics.geometryPageActivity)
+        {
+            const auto& pages = *renderDiagnostics.geometryPageActivity;
+            const nlohmann::json values{
+                {"assetId", pages.assetId}, {"sourceRevision", pages.sourceRevision},
+                {"meshSlot", pages.meshSlot}, {"meshGeneration", pages.meshGeneration},
+                {"committedContentRevision", pages.committedContentRevision},
+                {"streamGeneration", pages.streamGeneration}, {"epoch", pages.epoch},
+                {"meshIndex", pages.meshIndex}, {"firstPage", pages.firstPage},
+                {"pageCount", pages.pageCount}, {"waitTicks", pages.waitTicks},
+                {"enqueueRetries", pages.enqueueRetries},
+                {"submitted", pages.submitted}, {"published", pages.published}, {"evicted", pages.evicted},
+                {"inFlight", pages.inFlight}, {"residentPages", pages.residentPages}
+            };
+            stream << "    \"geometryPageActivity\": " << values.dump() << ",\n";
+        }
+        if (renderDiagnostics.virtualGeometry)
+            stream << "    \"virtualGeometryBinding\": "
+                   << SampleVirtualGeometry::Binding(*renderDiagnostics.virtualGeometry).dump() << ",\n";
+        if (renderDiagnostics.geometrySurfaces)
+            stream << "    \"geometrySurfaces\": "
+                   << SampleVirtualGeometry::Surfaces(*renderDiagnostics.geometrySurfaces).dump() << ",\n";
         stream << "    \"opaqueExecutedDrawCountAvailable\": "
                << Diagnostics::JsonBool(
                       renderDiagnostics.opaqueExecutedDrawCountAvailable)
@@ -4632,6 +4873,13 @@ namespace RVX
                << ",\n";
         stream << "    \"gpuDrivenOpaqueDirectDrawCount\": "
                << renderDiagnostics.gpuDrivenOpaqueDirectDrawCount << ",\n";
+        if (renderDiagnostics.recordedOpaqueSourceOrderHash)
+        {
+            stream << "    \"recordedOpaqueSourceOrderHash\": "
+                   << renderDiagnostics.recordedOpaqueSourceOrderHash << ",\n";
+            stream << "    \"recordedCookedOrderPackets\": "
+                   << renderDiagnostics.recordedCookedOrderPackets << ",\n";
+        }
         stream << "    \"gpuDrivenOpaqueIndirectBatchCount\": "
                << renderDiagnostics.gpuDrivenOpaqueIndirectBatchCount
                << ",\n";

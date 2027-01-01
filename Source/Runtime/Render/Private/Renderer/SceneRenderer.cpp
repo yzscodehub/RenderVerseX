@@ -11,8 +11,12 @@
 #include "Render/Pipelines/ToneBloomPipelines.h"
 #include "RayTracing/DiffuseGICompletion.h"
 #include "Render/RayTracing/DiffuseGI.h"
+#include "Render/RayTracing/SceneGIRequirements.h"
+#include "RenderContracts/RenderFrameValidation.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include "Features/DiffuseGIHistory.h"
 #include "Graph/RenderSetupRecorder.h"
+#include "Lighting/StaticLocalShadowCache.h"
 #include "ShaderContracts/ShaderProgramProvider.h"
 #include "Context/RenderContextInternal.h"
 #include "Diagnostics/FrameFeatureUploads.h"
@@ -174,15 +178,103 @@ RenderPassRegistry* SceneRenderer::GetRenderPassRegistry() const noexcept
 
 namespace
 {
-    void MatchPointBouncePresentation(
-        SceneRendererFrameDiagnostics& frame, const RenderFrameSettings& settings) noexcept
+    void ReadDiffuseGIHistory(RenderDiffuseGIStats& stats,
+                              const DiffuseGIHistory& owner,
+                              const RenderExecutionReceipt& receipt,
+                              bool split)
     {
-        if (!frame.diffuseGI.pointBounce)
+        const auto& history = owner.GetStats();
+        stats.historyFrameSequence = history.historyIdentity.previousFrame.frameSequence;
+        stats.historySampled = history.historySampled;
+        stats.historyCommitted = history.historyCommitted;
+        if (stats.sceneGI && (history.historyIdentity.previousFrame != receipt.frameIdentity ||
+                              history.historyIdentity.view != receipt.viewIdentity))
+            stats.sceneGI.reset();
+        if (split)
+        {
+            const auto& environment = owner.GetEnvironmentStats();
+            stats.environmentHistoryFrameSequence =
+                environment.historyIdentity.previousFrame.frameSequence;
+            stats.environmentHistorySampled = environment.historySampled;
+            stats.environmentHistoryCommitted = environment.historyCommitted;
+        }
+    }
+
+    void MatchDiffuseGIEnvironmentHistory(RenderDiffuseGIStats& stats, uint64 presented, bool split) noexcept
+    {
+        if (!split || !stats.pointLightsEnabled || !stats.environmentHistoryCommitted ||
+            stats.environmentHistoryFrameSequence != presented)
+        {
+            stats.environmentHistoryFrameSequence = 0;
+            stats.environmentHistorySampled = false;
+            stats.environmentHistoryCommitted = false;
+        }
+    }
+
+    bool MatchesSceneGISampling(const RenderSceneGIStats& work, const RenderRayTracingSettings& ray,
+                                const RenderExecutionReceipt& receipt) noexcept
+    {
+        const uint32 flags = ray.sceneGISampling.Flags();
+        if (!ray.sceneGISampling.HasValidCacheModes() ||
+            (work.sampling && work.sampling->adaptive &&
+             (work.sampling->adaptive->mode != ray.sceneGISampling.adaptiveMode ||
+              !work.sampling->adaptive->MatchesFrame(receipt.frameIdentity.frameSequence))) ||
+            (work.sampling && work.sampling->radianceCache &&
+             (work.sampling->radianceCache->mode != ray.sceneGISampling.radianceMode ||
+              !work.sampling->radianceCache->MatchesFrame(receipt.frameIdentity.frameSequence))) ||
+            (work.sampling && work.sampling->surfaceCache &&
+             (work.sampling->surfaceCache->mode != ray.sceneGISampling.surfaceMode ||
+              !work.sampling->surfaceCache->MatchesFrame(receipt.frameIdentity.frameSequence))) ||
+            work.sampling.has_value() != (flags != 0u) ||
+            (work.sampling && (work.sampling->samples != ray.maxRaysPerPixel ||
+                               !work.sampling->Matches(work.receivers, flags))))
+            return false;
+
+        const auto owner = std::find_if(receipt.features.begin(), receipt.features.end(),
+            [](const auto& feature) { return feature.featureId == BuiltinRenderFeatureIds::DiffuseGI; });
+        if (owner == receipt.features.end())
+            return false;
+        const auto& passes = owner->graphPassNames;
+        const auto probes = std::count(passes.begin(), passes.end(), "DiffuseGIProbeSelection");
+        if (ray.sceneGISampling.gatherProbes)
+            return probes == 0 && passes.size() == 9 && passes[0] == "DiffuseGICounterClear" &&
+                   passes[1] == "DiffuseGIProbePlan8" && passes[2] == "RayTracedDiffuseGI" &&
+                   passes[3] == "DiffuseGIProbeGather8" && passes[4] == "DiffuseGISpatial1" &&
+                   passes[5] == "DiffuseGISpatial2" && passes[6] == "DiffuseGITemporalResolve" &&
+                   passes[7] == "DiffuseGIReplacement" && passes[8] == "DiffuseGIDiagnosticReadback";
+        if (std::find(passes.begin(), passes.end(), "DiffuseGIProbePlan8") != passes.end() ||
+            std::find(passes.begin(), passes.end(), "DiffuseGIProbeGather8") != passes.end())
+            return false;
+        return ray.sceneGISampling.shareReceivers
+            ? probes == 1 && passes.size() >= 3 && passes[0] == "DiffuseGICounterClear" &&
+              passes[1] == "DiffuseGIProbeSelection" && passes[2] == "RayTracedDiffuseGI"
+            : probes == 0;
+    }
+
+    void MatchDiffuseGIPresentation(
+        SceneRendererFrameDiagnostics& frame, const RenderScene& scene) noexcept
+    {
+        auto& stats = frame.diffuseGI;
+        if (!stats.sceneGI && !stats.pointBounce && !stats.pointLightsEnabled && !stats.environmentHistoryFrameSequence)
             return;
+        const auto& settings = scene.GetSettings();
         const auto& receipt = frame.presentedExecutionReceipt;
+        const uint64 presented = receipt.presented ? receipt.frameIdentity.frameSequence : 0;
+        // A failed/new attempt can retain the previous presented receipt.
+        // Its CPU snapshot alone cannot qualify a different transport mode.
+        const bool sceneQualified = stats.sceneGI && frame.diffuseGIRequested &&
+            settings.rayTracing.enableSceneGI && receipt.available && receipt.presented && receipt.succeeded &&
+            receipt.executionSucceeded && receipt.IsStructurallyValid() &&
+            receipt.frameIdentity == scene.GetViewFamily().identity &&
+            receipt.viewIdentity == scene.GetView().identity &&
+            receipt.resolvedRecipe == RenderPipelineRecipe::DeferredQuality &&
+            RenderHistoryParticipants{.diffuseGI = true}.MatchesIndirectWork(receipt) &&
+            MatchesSceneGISampling(*stats.sceneGI, settings.rayTracing, receipt);
         DiffuseGICompletion::MatchPresentation(
-            frame.diffuseGI, frame.diffuseGIRequested && settings.rayTracing.pointBounceProbe.has_value(),
-            receipt.presented ? receipt.frameIdentity.frameSequence : 0);
+            stats, frame.diffuseGIRequested && settings.rayTracing.pointBounceProbe.has_value(), presented,
+            frame.diffuseGIRequested && settings.rayTracing.enablePointLightDiffuseGI,
+            sceneQualified, settings.rayTracing.enableLitReflections);
+        MatchDiffuseGIEnvironmentHistory(stats, presented, settings.rayTracing.enableSplitPointLightGIHistory);
     }
 
     [[nodiscard]] bool TryAccumulatePerformanceBytes(
@@ -432,13 +524,6 @@ namespace
                graphicsValue > recordingGraphicsBaseline;
     }
 
-
-
-    uint64 GetRenderObjectHistoryKey(const RenderObject& object)
-    {
-        return object.entityId;
-    }
-
     PostProcessSettings MakeDefaultRuntimePostProcessSettings()
     {
         PostProcessSettings settings;
@@ -481,6 +566,25 @@ bool SceneRendererExternalTargetDesc::IsValid() const
            colorTarget->GetWidth() > 0 &&
            colorTarget->GetHeight() > 0;
 }
+
+// The graph's recording result is not a presentation receipt. Retain only
+// the current optional color request and emit it after exact submission
+// and acceptance of the corresponding presentation.
+struct SceneRenderer::LocalShadowCapture
+{
+    uint64 frame = 0;
+    uint64 request = 0;
+    uint64 graphIdentity = 0;
+    uint64 generation = 0;
+    uint64 plan = 0;
+    uint64 atlasGeneration = 0;
+    uint32 capacity = 0;
+    uint32 mode = 0;
+    uint64 pooledBytes = 0;
+    LocalShadowPassExecutionEvidence atlas;
+    bool receivers = false;
+    bool submitted = false;
+};
 
 SceneRenderer::SceneRenderer()
     : m_gpuDrivenFrameOwner(std::make_unique<GPUDrivenFrameOwner>()),
@@ -725,6 +829,16 @@ void SceneRenderer::Initialize(
     RenderRetirementQueue* retirementQueue,
     bool graphicsOnlyForPassDiagnostics)
 {
+    Initialize(renderContext, resourceRegistry, retirementQueue, graphicsOnlyForPassDiagnostics, {});
+}
+
+void SceneRenderer::Initialize(
+    RenderContext* renderContext,
+    RenderResourceRegistry* resourceRegistry,
+    RenderRetirementQueue* retirementQueue,
+    bool graphicsOnlyForPassDiagnostics,
+    std::shared_ptr<RenderWorkBudget> workBudget)
+{
     if (m_initialized)
     {
         RVX_CORE_WARN("SceneRenderer already initialized");
@@ -759,7 +873,8 @@ void SceneRenderer::Initialize(
     m_gpuSceneUploader = std::make_unique<GPUSceneUploader>();
     if (!m_gpuSceneUploader->Initialize(
             m_renderContext->GetDevice(),
-            RenderContextInternalAccess::GetSubmissionTracker(*m_renderContext)))
+            RenderContextInternalAccess::GetSubmissionTracker(*m_renderContext),
+            workBudget))
     {
         // GPU-scene upload is diagnostics/future Tier 2 preparation only. A
         // failure here must never make the authoritative RenderScene fail.
@@ -768,6 +883,8 @@ void SceneRenderer::Initialize(
 
     const FrameSynchronizer* frameSynchronizer = m_renderContext->GetFrameSynchronizer();
     const uint32 frameSlotCount = frameSynchronizer ? frameSynchronizer->GetFrameCount() : 1u;
+    m_localShadowSlotCount = frameSlotCount;
+    m_localShadowWorkBudget = workBudget;
     m_gpuDrivenFrameOwner->InitializeLanes(*m_renderContext, m_shaderProgramProvider.get(), frameSlotCount);
 
     // Create pipeline cache with shader reflection
@@ -795,7 +912,8 @@ void SceneRenderer::Initialize(
     m_transientResourcePool->Initialize(m_renderContext->GetDevice(),
                                         submissionTracker,
                                         m_retirementQueue,
-                                        frameSlotCount);
+                                        frameSlotCount,
+                                        std::move(workBudget));
 
     // Create resource view cache for automatic view management
     m_resourceViewCache = std::make_unique<ResourceViewCache>();
@@ -877,13 +995,28 @@ void SceneRenderer::Initialize(
     }
     SetupDefaultPostProcess();
 
+    m_loggedInitialRenderGraphStats = false;
     m_initialized = true;
     RVX_CORE_DEBUG("SceneRenderer initialized");
 }
 
 void SceneRenderer::Shutdown(bool deviceLost)
 {
+    if (m_staticLocalShadows)
+        m_staticLocalShadows->Shutdown(deviceLost);
+    m_staticLocalShadows.reset();
+    m_localShadowWorkBudget.reset();
+    m_localShadowCapture.reset();
+    m_localShadowBudgetEpoch = 0;
+    m_localShadowSlotCount = 0;
     InvalidateRenderFramePlan();
+    // The tracker is borrowed. A late completion cannot belong to a recording
+    // after its device is gone, even if the new device reuses the same slot.
+    ClearRecordingSubmissionBoundary();
+    if (deviceLost)
+        m_frameAccessSnapshotRollback = {};
+    else
+        RestoreProvisionalFrameAccessSnapshots();
     m_instanceBatchCache->Clear();
     m_rasterCopyCache.reset();
     // Do not release timing query/readback resources while their submission is
@@ -992,6 +1125,13 @@ void SceneRenderer::Shutdown(bool deviceLost)
     m_completedHiZReflectionQualificationReceipt = {};
     m_completedHiZReflectionQualificationDiagnostics = {};
     m_nextHiZReflectionProbeGeneration = 0;
+    // The public copies must expire with their device. Apply alone does not
+    // publish new diagnostics, even when the recovered frame reuses a sequence.
+    m_frameDiagnostics = {};
+    m_toolDiagnosticsSnapshot = {};
+    m_submissionQualifiedFrameDiagnostics = false;
+    m_activeRenderPassResults.reset();
+    m_activeRenderPassIdentity = {};
     m_presentedTemporalPresentationState.reset();
     m_activeRenderDeformationResources.reset();
     m_featureCompositionFailureReason.clear();
@@ -1037,10 +1177,8 @@ void SceneRenderer::Shutdown(bool deviceLost)
     m_gpuDrivenFrameOwner->ShutdownLanes();
 
     m_renderGraph.reset();
-    // The depth view owns the backend view allocation and the texture owns
-    // the backing image allocation.  Release them in that order while the
-    // RenderContext still retains its device; Vulkan's allocator must not see
-    // either allocation survive device teardown.
+    // Invalidate the graph import first. Release the depth view before its
+    // backing image while the RenderContext still owns the device.
     m_viewData.depthTarget = {};
     m_depthGraphHandle = {};
     m_depthAccessSnapshot = MakeRHITextureAccessSnapshot(
@@ -1052,9 +1190,12 @@ void SceneRenderer::Shutdown(bool deviceLost)
     m_depthTexture.Reset();
     m_depthWidth = 0;
     m_depthHeight = 0;
-    m_evidence->ClearPresentedBindings();
+    ClearBackBufferState();
+    m_externalRenderTarget = {};
+    m_externalRenderTargetStats = {};
+    m_evidence->ResetDeviceEvidence();
     m_pendingTemporalHistoryReset = false;
-    m_previousObjectWorldMatrices.clear();
+    m_renderScene.Clear();
     m_preGraphPrepareCallbacks.clear();
     m_renderResourceRegistry = nullptr;
     m_retirementQueue = nullptr;
@@ -1097,6 +1238,9 @@ void SceneRenderer::EvaluateAcceptedFrameHistory(
     {
         RenderExecutionReceipt superseded =
             *m_pendingRenderExecutionReceipt;
+        if (m_staticLocalShadows)
+            m_staticLocalShadows->Discard();
+        m_localShadowCapture.reset();
         superseded.presented = false;
         superseded.succeeded = false;
         superseded.diagnostic =
@@ -1136,6 +1280,8 @@ void SceneRenderer::EvaluateAcceptedFrameHistory(
 
 void SceneRenderer::AbandonAcceptedFrameHistory() noexcept
 {
+    if (m_defaultRenderComposition)
+        m_defaultRenderComposition->AbandonIndirectHistoryCandidates();
     if (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasVolumetricLighting())
     {
         m_defaultRenderComposition->VolumetricLightingAbandonHistoryCandidate();
@@ -1198,6 +1344,9 @@ void SceneRenderer::AbandonAcceptedFrameHistory() noexcept
 
 void SceneRenderer::PrepareForSwapChainResize()
 {
+    if (m_staticLocalShadows)
+        m_staticLocalShadows->Discard();
+    m_localShadowCapture.reset();
     InvalidateRenderFramePlan();
     if (!m_initialized)
         return;
@@ -1227,18 +1376,22 @@ void SceneRenderer::PrepareForSwapChainResize()
         GPUQueueDomain::Graphics,
         RHIContentValidity::Invalid);
 
-    m_backBufferAccessSnapshots.clear();
     m_depthGraphHandle = {};
+    m_viewData.depthTarget = {};
+    ClearBackBufferState();
+    RequestTemporalHistoryReset();
+}
+
+void SceneRenderer::ClearBackBufferState() noexcept
+{
+    m_backBufferAccessSnapshots.clear();
     m_backBufferGraphHandle = {};
     m_activeBackBufferIndex = RVX_INVALID_INDEX;
     m_lastSwapChainWidth = 0;
     m_lastSwapChainHeight = 0;
     m_viewData.colorTarget = {};
-    m_viewData.depthTarget = {};
     m_viewData.velocityTarget = {};
     m_viewData.reactiveMaskTarget = {};
-
-    RequestTemporalHistoryReset();
 }
 
 void SceneRenderer::SetExternalRenderTarget(const SceneRendererExternalTargetDesc& desc)
@@ -1621,11 +1774,10 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
     {
         m_defaultRenderComposition->GetDiffuseGI()->Poll();
         diagnostics.diffuseGI = m_defaultRenderComposition->GetDiffuseGI()->GetCompletedStats();
-        const auto& history=m_defaultRenderComposition->GetDiffuseGIHistory()->GetStats();
-        diagnostics.diffuseGI.historyFrameSequence=history.historyIdentity.previousFrame.frameSequence;
-        diagnostics.diffuseGI.historySampled=history.historySampled;
-        diagnostics.diffuseGI.historyCommitted=history.historyCommitted;
-        MatchPointBouncePresentation(diagnostics, m_renderScene.GetSettings());
+        ReadDiffuseGIHistory(diagnostics.diffuseGI, *m_defaultRenderComposition->GetDiffuseGIHistory(),
+                             diagnostics.presentedExecutionReceipt,
+                             m_renderScene.GetSettings().rayTracing.enableSplitPointLightGIHistory);
+        MatchDiffuseGIPresentation(diagnostics, m_renderScene);
     }
 
     diagnostics.requestedPostProcessEffectCount = m_postProcessStats.stackStats.requestedEffectCount;
@@ -1826,6 +1978,13 @@ RenderFrameApplyResult SceneRenderer::ApplyFrameV5(
     RenderResourceRegistry& registry)
 {
     PrepareFrameApplyResources(registry);
+    // A changed revision or a pending motion settle cannot reuse the static
+    // draw projection. Drop our own cached table reference before mutating it.
+    // In-flight graph snapshots and external readers still cause a COW detach.
+    if (!m_renderScene.CanReuseFrozenObjects(scene))
+    {
+        m_preparedSceneDraws = m_sceneDrawPreparation->Clear();
+    }
     const std::optional<RenderEnvironmentSnapshot> environment =
         scene.GetEnvironment();
     const bool environmentIBLRequested = environment.has_value() &&
@@ -1955,11 +2114,15 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         requestedAntiAliasingMode == RenderAntiAliasingMode::TAA;
     const RenderOutputExtent temporalExtent{
         m_viewData.viewportWidth, m_viewData.viewportHeight};
+    const bool presentedStateMatchesView =
+        m_presentedTemporalPresentationState && m_viewHistoryCoordinator &&
+        m_viewHistoryCoordinator->GetLastPresentedIdentity() ==
+            m_presentedTemporalPresentationState->historyIdentity;
     const bool previousTemporalStateReusable =
         temporalAntiAliasingRequested && !result.temporalHistoryReset &&
         m_activeViewHistoryAvailability.has_value() &&
         m_activeViewHistoryAvailability->available &&
-        m_presentedTemporalPresentationState.has_value() &&
+        presentedStateMatchesView &&
         IsValidRenderTemporalJitter(
             m_presentedTemporalPresentationState->jitter);
     // The temporal sampling sequence belongs to presentation-qualified view
@@ -2048,6 +2211,8 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
     m_postProcessSettings.exposureSettings =
         frameSettings.postProcess.exposureSettings;
     m_postProcessSettings.gamma = frameSettings.postProcess.gamma;
+    m_postProcessSettings.displayResponse = frameSettings.postProcess.displayResponse;
+    m_postProcessSettings.captureDisplayInput = frameSettings.postProcess.captureDisplayInput;
     m_postProcessSettings.bloomThreshold =
         frameSettings.postProcess.bloomThreshold;
     m_postProcessSettings.bloomIntensity =
@@ -2064,6 +2229,9 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         frameSettings.rayTracing.enabled &&
         frameSettings.rayTracing.enableReflections;
     m_diffuseGIEnabled = frameSettings.rayTracing.enabled && frameSettings.rayTracing.enableDiffuseGI;
+    if (!frameSettings.rayTracing.enableSceneGI && m_defaultRenderComposition &&
+        m_defaultRenderComposition->GetDiffuseGI())
+        m_defaultRenderComposition->GetDiffuseGI()->ReleaseSceneTables();
     m_litReflectionsEnabled = m_diffuseGIEnabled && frameSettings.rayTracing.enableLitReflections;
     m_diffuseGISamplesPerPixel = frameSettings.rayTracing.maxRaysPerPixel;
     m_diffuseGIDiagnosticView = frameSettings.rayTracing.diffuseGIDiagnosticView;
@@ -2169,7 +2337,7 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
     const bool previousWindAvailable = !result.temporalHistoryReset &&
         m_activeViewHistoryAvailability.has_value() &&
         m_activeViewHistoryAvailability->available &&
-        m_presentedTemporalPresentationState.has_value();
+        presentedStateMatchesView;
     m_viewData.previousVegetationWind = previousWindAvailable
         ? m_presentedTemporalPresentationState->vegetationWind
         : m_viewData.currentVegetationWind;
@@ -2314,9 +2482,7 @@ RenderFrameExecutionResult SceneRenderer::RenderAcceptedFrame()
                    "Previous frame submission ownership was not resolved");
     m_submissionBatch = std::make_unique<RenderSubmissionResourceBatch>();
     m_submissionQualifiedFrameDiagnostics = false;
-    m_hasRecordingSubmissionBoundary = false;
-    m_recordingGraphicsSubmissionBaseline = 0;
-    m_recordingSubmissionTracker = nullptr;
+    ClearRecordingSubmissionBoundary();
     m_currentCpuFrameTiming = {};
     m_currentCpuFrameTiming.visibilityAndDrawPlanning =
         m_pendingVisibilityAndDrawPlanningNanoseconds;
@@ -2325,6 +2491,11 @@ RenderFrameExecutionResult SceneRenderer::RenderAcceptedFrame()
     if (FindPostProcessEffect<ToneMappingPass>())
     {
         const RenderFrameHeaderV5& header = m_renderScene.GetAcceptedHeader();
+        const auto& request = m_renderScene.GetCaptureRequest();
+        const bool recordDisplay = m_renderScene.GetSettings().postProcess.captureDisplayInput &&
+            request.kind == RenderFrameCaptureKind::Color && !request.pixelProbeEnabled;
+        FindPostProcessEffect<ToneMappingPass>()->SetDisplayRequest(
+            header.sequence, recordDisplay ? request.requestId : 0);
         FindPostProcessEffect<ToneMappingPass>()->SetPixelProbeRequest(
             m_renderScene.GetCaptureRequest(),
             header.sequence,
@@ -2395,6 +2566,21 @@ RenderFrameExecutionResult SceneRenderer::RenderAcceptedFrame()
     m_hasRecordingSubmissionBoundary = true;
     result.code = RenderFrameExecutionCode::Rendered;
     return result;
+}
+
+bool SceneRenderer::CompleteVirtualGeometryCapture(RenderFrameCaptureResult& result)
+{
+    auto* pass = FindCompositionPass<OpaquePass>();
+    return !pass || pass->CompleteVirtualGeometryCapture(result);
+}
+
+bool SceneRenderer::CompleteDisplayCapture(RenderFrameCaptureResult& result)
+{
+    auto* pass = FindPostProcessEffect<ToneMappingPass>();
+    if (!m_renderScene.GetSettings().postProcess.captureDisplayInput)
+        return true;
+    return pass && !result.pixelProbe.requestId && pass->CompleteDisplayRequest(result) &&
+        result.displayInput != nullptr;
 }
 
 bool SceneRenderer::CompleteToneMappingPixelProbe(
@@ -3169,7 +3355,7 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
         m_lastAttemptedRenderExecutionReceipt;
     m_frameDiagnostics.presentedExecutionReceipt =
         m_completedRenderExecutionReceipt;
-    MatchPointBouncePresentation(m_frameDiagnostics, m_renderScene.GetSettings());
+    MatchDiffuseGIPresentation(m_frameDiagnostics, m_renderScene);
     m_frameDiagnostics.hiZReflectionQualificationReceipt =
         m_completedHiZReflectionQualificationReceipt;
     m_frameDiagnostics.hiZReflectionQualification =
@@ -3192,7 +3378,7 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
             m_lastAttemptedRenderExecutionReceipt;
         m_toolDiagnosticsSnapshot.frame.presentedExecutionReceipt =
             m_completedRenderExecutionReceipt;
-        MatchPointBouncePresentation(m_toolDiagnosticsSnapshot.frame, m_renderScene.GetSettings());
+        MatchDiffuseGIPresentation(m_toolDiagnosticsSnapshot.frame, m_renderScene);
         m_toolDiagnosticsSnapshot.frame.hiZReflectionQualificationReceipt =
             m_completedHiZReflectionQualificationReceipt;
         m_toolDiagnosticsSnapshot.frame.hiZReflectionQualification =
@@ -3693,10 +3879,7 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
     // describes submitted GPU work and must survive into the next frame.
     ConfirmProvisionalFrameAccessSnapshots();
     m_submissionQualifiedFrameDiagnostics = true;
-    m_hasRecordingSubmissionBoundary = false;
-    m_recordingGraphicsSubmissionBaseline = 0;
-    m_recordingSubmissionTracker = nullptr;
-    m_directOpaqueRasterReadbackSourceFrameSlot = RVX_INVALID_INDEX;
+    ClearRecordingSubmissionBoundary();
     {
         const ScopedRenderSetupMeasurement measure("Diagnostics.Submission");
         RefreshSubmissionQualifiedFrameDiagnostics();
@@ -3715,6 +3898,19 @@ bool SceneRenderer::NotifySubmission(const GPUCompletionToken& completion)
                 "Submitted render work failed exact semantic qualification";
         }
         m_lastAttemptedRenderExecutionReceipt = rejected;
+    }
+    const bool retainedShadowSubmitted = m_staticLocalShadows &&
+        m_staticLocalShadows->NotifySubmission(completion);
+    if (m_staticLocalShadows && !submissionSemanticsAccepted)
+        m_staticLocalShadows->Discard();
+    if (m_localShadowCapture)
+    {
+        auto& s = *m_localShadowCapture;
+        s.submitted = submissionSemanticsAccepted &&
+            (!s.atlas.retainedBytes || retainedShadowSubmitted) &&
+            s.frame == m_activeRenderPassIdentity.frameSequence &&
+            s.graphIdentity == m_activeRenderPassIdentity.graphIdentity &&
+            s.generation == m_activeRenderPassIdentity.graphRecordingGeneration;
     }
     // The exact outer boundary was accepted and all ordinary submission
     // owners have now transferred. Semantic qualification is deliberately
@@ -3744,6 +3940,9 @@ bool SceneRenderer::IsPendingSubmissionSemanticallyQualified() const noexcept
 
 void SceneRenderer::ReleaseUnsubmittedFrame()
 {
+    if (m_staticLocalShadows)
+        m_staticLocalShadows->Discard();
+    m_localShadowCapture.reset();
     if(m_defaultRenderComposition) m_defaultRenderComposition->AbandonDiffuseGIRecording();
     // This path covers failed graph recording, failed submission, and frames
     // discarded before recording begins. None reached Present, so their
@@ -3845,15 +4044,13 @@ void SceneRenderer::ReleaseUnsubmittedFrame()
     const bool hadUnsubmittedRecording = m_submissionBatch != nullptr ||
         m_hasRecordingSubmissionBoundary;
     m_submissionQualifiedFrameDiagnostics = false;
-    m_hasRecordingSubmissionBoundary = false;
-    m_recordingGraphicsSubmissionBaseline = 0;
-    m_recordingSubmissionTracker = nullptr;
     const DirectRasterReadbackRecordingIdentity directQualificationIdentity{
         m_activeRenderPassIdentity.graphIdentity,
         m_activeRenderPassIdentity.graphRecordingGeneration,
         m_activeRenderPassIdentity.frameSequence,
         m_activeRenderPassIdentity.recordEpoch,
         m_directOpaqueRasterReadbackSourceFrameSlot};
+    ClearRecordingSubmissionBoundary();
     if (m_directOpaqueRasterReadbackQualification.IsArmed())
     {
         m_directOpaqueRasterReadbackQualification.RejectNoDirectLane(
@@ -3873,7 +4070,6 @@ void SceneRenderer::ReleaseUnsubmittedFrame()
     m_qualityPerformanceSession.AbortCurrentFrame(
         RenderQualityPerformanceFailure::GraphRecordingFailed,
         "Sampled performance frame did not reach exact graphics submission.");
-    m_directOpaqueRasterReadbackSourceFrameSlot = RVX_INVALID_INDEX;
     // RenderGraph execution may have realized final depth/back-buffer states,
     // but those states are not persistent until EndFrame submits the frame.
     // Restore the import snapshots first so a failed recording or zero
@@ -4040,6 +4236,14 @@ void SceneRenderer::PublishProvisionalFrameAccessSnapshots(
     }
 }
 
+void SceneRenderer::ClearRecordingSubmissionBoundary() noexcept
+{
+    m_hasRecordingSubmissionBoundary = false;
+    m_recordingGraphicsSubmissionBaseline = 0;
+    m_recordingSubmissionTracker = nullptr;
+    m_directOpaqueRasterReadbackSourceFrameSlot = RVX_INVALID_INDEX;
+}
+
 void SceneRenderer::ConfirmProvisionalFrameAccessSnapshots() noexcept
 {
     m_frameAccessSnapshotRollback = {};
@@ -4148,13 +4352,6 @@ void SceneRenderer::FinalizeFramePresentation(
         m_renderScene.GetAcceptedHeader().sequence;
     const RenderViewIdentity presentedViewIdentity =
         m_renderScene.GetView().identity;
-    if (presentationAccepted)
-    {
-        m_renderScene.MarkAcceptedFrameRendered();
-    }
-    // Motion history is committed only after the full receipt and temporal
-    // transaction below qualify. A physical Present with rejected evidence
-    // must leave the prior qualified transforms intact.
 
     const bool hybridRayTracingReceiptMatches =
         !m_hybridRayTracingFramePlan.has_value() ||
@@ -4168,11 +4365,12 @@ void SceneRenderer::FinalizeFramePresentation(
              m_hybridRayTracingFramePlan->GetIdentityHash() &&
          m_pendingRenderExecutionReceipt->hybridRayTracing
              .submissionAccepted);
-    const bool receiptMatches = externalQualificationAccepted &&
+    const bool receiptMatches = presentationAccepted && externalQualificationAccepted &&
         m_pendingRenderExecutionReceipt.has_value() &&
         m_pendingRenderExecutionReceipt->executionSucceeded &&
-        m_pendingRenderExecutionReceipt->frameIdentity.frameSequence ==
-            presentedFrameSequence &&
+        !m_pendingRenderExecutionReceipt->presented &&
+        m_pendingRenderExecutionReceipt->frameIdentity == m_renderScene.GetViewFamily().identity &&
+        m_pendingRenderExecutionReceipt->frameIdentity.frameSequence == presentedFrameSequence &&
         m_pendingRenderExecutionReceipt->viewIdentity ==
             presentedViewIdentity &&
         hybridRayTracingReceiptMatches;
@@ -4196,22 +4394,56 @@ void SceneRenderer::FinalizeFramePresentation(
                   rayTracedReflectionHistoryRequired)
             : RenderHistoryParticipants{.rayTracedReflection =
                                             rayTracedReflectionHistoryRequired};
+    // Apply-only consumers have neither an execution receipt nor graph-owned
+    // histories. A supplied receipt must match even when no effect ran.
+    const bool attemptedThisFrame =
+        m_lastAttemptedRenderExecutionReceipt.frameIdentity.frameSequence == presentedFrameSequence &&
+        presentedFrameSequence != 0;
+    const bool applyOnly = !m_pendingRenderExecutionReceipt && !attemptedThisFrame &&
+                           !required.Any() && !m_hybridRayTracingFramePlan;
     const bool coordinatorCanCommit =
-        externalQualificationAccepted && temporalPresentationStateMatches &&
+        presentationAccepted && externalQualificationAccepted && temporalPresentationStateMatches &&
         m_viewHistoryCoordinator && m_activeViewHistoryCandidate.has_value() &&
-        (!required.Any() || receiptMatches) &&
+        (applyOnly || receiptMatches) &&
         m_viewHistoryCoordinator->CanCommitPresented(*m_activeViewHistoryCandidate);
-    const bool allParticipantsCanCommit = !required.Any() ||
-        (coordinatorCanCommit && m_defaultRenderComposition &&
+    const bool allParticipantsCanCommit = coordinatorCanCommit &&
+        (applyOnly || required.MatchesIndirectWork(*m_pendingRenderExecutionReceipt)) &&
+        (!required.Any() || (m_defaultRenderComposition &&
          m_defaultRenderComposition->CanCommitPresentedHistory(
-             required, *m_activeViewHistoryCandidate));
+             required, *m_activeViewHistoryCandidate)));
 
-    // Preflight the view coordinator and every required effect before any
-    // history store advances. Failed or unmatched presentations retain the
-    // previous qualified view and discard candidates that did not commit.
+    // Validate the exact publishable receipt before any history owner can
+    // advance. An execution-only receipt may be valid while the presentation
+    // would be missing an exposure, TAA or Hybrid acknowledgement.
+    std::optional<RenderExecutionReceipt> presentedReceipt;
+    std::optional<HybridRayTracingExecutionReceipt> presentedHybrid;
+    if (coordinatorCanCommit && allParticipantsCanCommit && receiptMatches)
+    {
+        auto& candidate = presentedReceipt.emplace(*m_pendingRenderExecutionReceipt);
+        bool ready = m_defaultRenderComposition
+            ? m_defaultRenderComposition->ProjectPresentedHistory(
+                  required, *m_activeViewHistoryCandidate, candidate)
+            : candidate.postProcess.IsEmpty() && candidate.ambientOcclusion.IsEmpty();
+        if (m_hybridRayTracingFramePlan)
+        {
+            auto observation = m_pendingHybridRayTracingObservation;
+            observation.presentationQualified = true;
+            presentedHybrid = HybridRayTracingExecutionReceipt::FromPlan(
+                *m_hybridRayTracingFramePlan, observation);
+            ready = ready && presentedHybrid->IsPresentationQualifiedFor(*m_hybridRayTracingFramePlan);
+            candidate.hybridRayTracing.presentationQualified = true;
+            candidate.hybridRayTracing.succeeded = true;
+        }
+        candidate.presented = true;
+        candidate.succeeded = true;
+        candidate.diagnostic.clear();
+        if (!ready || !candidate.IsStructurallyValid())
+            presentedReceipt.reset();
+    }
+
     RenderHistoryParticipants pending = required;
     bool historyCommitted = false;
-    if (coordinatorCanCommit && allParticipantsCanCommit)
+    if (coordinatorCanCommit && allParticipantsCanCommit && (applyOnly || presentedReceipt))
     {
         historyCommitted = m_viewHistoryCoordinator->CommitPresented(
             *m_activeViewHistoryCandidate);
@@ -4234,10 +4466,48 @@ void SceneRenderer::FinalizeFramePresentation(
                 ? &*m_activeViewHistoryCandidate : nullptr);
     }
 
-    const bool postProcessHistoryCommitted = !pending.postProcess;
-    const bool ambientOcclusionHistoryCommitted = !pending.ambientOcclusion;
-    const bool volumetricLightingHistoryCommitted = !pending.volumetricLighting;
-    const bool rayTracedReflectionHistoryCommitted = !pending.rayTracedReflection;
+    const bool presentationQualified = historyCommitted && !pending.Any() && presentedReceipt.has_value();
+    const bool retainedShadowPresented = m_staticLocalShadows && presentationQualified &&
+        m_staticLocalShadows->FinalizePresentation(presentedFrameSequence, true);
+    if (m_staticLocalShadows && !presentationQualified)
+        m_staticLocalShadows->Discard();
+    if (const auto capture = std::move(m_localShadowCapture))
+    {
+        const auto& s = *capture;
+        if (presentationQualified && s.submitted && s.frame == presentedFrameSequence &&
+            (!s.atlas.retainedBytes || retainedShadowPresented) &&
+            s.request == m_renderScene.GetCaptureRequest().requestId &&
+            presentedReceipt->frameIdentity.frameSequence == s.frame)
+        {
+            const auto& local = s.atlas;
+            const auto* device = m_renderContext ? m_renderContext->GetDevice() : nullptr;
+            const bool supported = device && device->GetCapabilities().supportsMemoryBudgetQuery;
+            const auto memory = supported ? device->GetMemoryStats() : RHIMemoryStats{};
+            RVX_RENDER_INFO(
+                "RVX_LOCAL_ATLAS frame={} request={} mode={} plan={} generation={} capacity={} pages={} "
+                "planned={} layers={} recorded={} reused={} draws={} source={} instance={} bytes={} "
+                "charged={} receivers={} submitted=1 presented=1 pool={} memorySupported={} memory={} budget={}",
+                s.frame, s.request, s.mode, s.plan, s.atlasGeneration, s.capacity,
+                local.expectedPageCount, local.plannedPhysicalLayers, local.realizedPhysicalLayers,
+                local.recordedPageCount, local.reusedPageCount, local.casterDrawCount,
+                local.reuseSourceFrame, local.atlasResourceInstanceId,
+                local.estimatedAllocationBytes, local.retainedBytes, s.receivers ? 1 : 0,
+                s.pooledBytes, supported ? 1 : 0, memory.currentUsageBytes, memory.budgetBytes);
+        }
+    }
+    const bool sceneQualified = presentationQualified || (applyOnly && historyCommitted);
+    if (presentationAccepted)
+    {
+        if (sceneQualified)
+        {
+            m_renderScene.MarkAcceptedFrameRendered();
+            // Jitter and wind follow the same accepted view as object motion,
+            // including a direct Apply/Present without any execution receipt.
+            m_presentedTemporalPresentationState = presentedTemporalCandidate;
+        }
+        else
+            m_renderScene.MarkPhysicalPresentationRejected();
+    }
     if (presentationAccepted && (!historyCommitted || pending.Any()))
     {
         // Preserve correctness if a lifecycle caller violates the accepted /
@@ -4260,82 +4530,24 @@ void SceneRenderer::FinalizeFramePresentation(
         m_pendingTemporalHistoryReset =
             m_viewHistoryCoordinator->HasPendingReset();
     }
-    if (m_pendingRenderExecutionReceipt.has_value() &&
-        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline()))
+    if (m_hybridRayTracingFramePlan)
     {
-        m_pendingRenderExecutionReceipt->postProcess =
-            m_defaultRenderComposition->PostProcessGetLastExecutionReceipt();
-    }
-    if (m_pendingRenderExecutionReceipt.has_value() &&
-        (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion()))
-    {
-        RenderAmbientOcclusionExecutionReceipt ambientOcclusion =
-            m_defaultRenderComposition->AmbientOcclusionGetLastExecutionReceipt();
-        ambientOcclusion.lightingConsumerExecuted =
-            m_pendingRenderExecutionReceipt->ambientOcclusion
-                .lightingConsumerExecuted;
-        ambientOcclusion.lightingAOFieldContentHash =
-            m_pendingRenderExecutionReceipt->ambientOcclusion
-                .lightingAOFieldContentHash;
-        m_pendingRenderExecutionReceipt->ambientOcclusion =
-            std::move(ambientOcclusion);
-    }
-
-    bool hybridRayTracingPresentationQualified =
-        !m_hybridRayTracingFramePlan.has_value();
-    if (m_hybridRayTracingFramePlan.has_value())
-    {
-        m_pendingHybridRayTracingObservation.presentationQualified =
-            receiptMatches && historyCommitted &&
-            postProcessHistoryCommitted &&
-            ambientOcclusionHistoryCommitted &&
-            rayTracedReflectionHistoryCommitted;
-        m_hybridRayTracingExecutionReceipt =
-            HybridRayTracingExecutionReceipt::FromPlan(
-                *m_hybridRayTracingFramePlan,
-                m_pendingHybridRayTracingObservation);
-        hybridRayTracingPresentationQualified =
-            m_hybridRayTracingExecutionReceipt->IsPresentationQualifiedFor(
-                *m_hybridRayTracingFramePlan);
-        if (m_pendingRenderExecutionReceipt.has_value())
-        {
-            RenderHybridRayTracingExecutionReceipt& hybrid =
-                m_pendingRenderExecutionReceipt->hybridRayTracing;
-            hybrid.presentationQualified =
-                hybridRayTracingPresentationQualified;
-            hybrid.succeeded = hybridRayTracingPresentationQualified;
-            if (!hybrid.IsStructurallyValid())
-            {
-                hybridRayTracingPresentationQualified = false;
-                hybrid.presentationQualified = false;
-                hybrid.succeeded = false;
-            }
-        }
+        m_pendingHybridRayTracingObservation.presentationQualified = presentationQualified;
+        m_hybridRayTracingExecutionReceipt = presentationQualified
+            ? std::move(*presentedHybrid)
+            : HybridRayTracingExecutionReceipt::FromPlan(
+                  *m_hybridRayTracingFramePlan, m_pendingHybridRayTracingObservation);
     }
 
     m_activeViewHistoryCandidate.reset();
     m_activeViewHistoryAvailability.reset();
     m_pendingTemporalPresentationState.reset();
 
-    const bool presentationQualified =
-        receiptMatches && historyCommitted && postProcessHistoryCommitted &&
-        ambientOcclusionHistoryCommitted &&
-        volumetricLightingHistoryCommitted &&
-        rayTracedReflectionHistoryCommitted &&
-        hybridRayTracingPresentationQualified;
-    if (presentationAccepted && presentationQualified &&
+    if (presentationQualified &&
         m_environmentIBLStats.localIrradianceExecutedFrame == presentedFrameSequence)
     {
         m_environmentIBLStats.localIrradiancePresentedFrame = presentedFrameSequence;
     }
-    // Apply-only callers do not have a render execution receipt, but still
-    // use this boundary to commit scene motion history. Once a render receipt
-    // exists, the history must follow the fully qualified presentation rather
-    // than the physical Present alone.
-    const bool objectMotionHistoryQualified =
-        externalQualificationAccepted &&
-        (!m_pendingRenderExecutionReceipt.has_value() ||
-         presentationQualified);
     const bool reflectionMatchesPresentation = presentationQualified &&
         m_pendingReflectionDiagnostics.has_value() &&
         m_pendingReflectionDiagnostics->graphExecutionFinalized &&
@@ -4478,164 +4690,114 @@ void SceneRenderer::FinalizeFramePresentation(
             m_reflectionProbeAbandoned = true;
         }
     }
-    if (objectMotionHistoryQualified)
-    {
-        UpdateObjectMotionHistory();
-    }
+    if (m_defaultRenderComposition && m_defaultRenderComposition->GetDiffuseGI())
+        m_defaultRenderComposition->GetDiffuseGI()->NotifySurfacePresented(
+            presentedFrameSequence, presentedViewIdentity, presentationQualified);
     if (auto* transparent = FindCompositionPass<TransparentPass>())
         transparent->CommitTemporalHistoryAfterPresent(
             presentedFrameSequence, presentedViewIdentity, presentationQualified);
     if (presentationQualified)
     {
-        RenderExecutionReceipt presented =
-            *m_pendingRenderExecutionReceipt;
-        presented.presented = true;
-        presented.succeeded = true;
-        presented.diagnostic.clear();
-        if (presented.IsStructurallyValid())
+        auto& presented = *presentedReceipt;
+        m_completedRenderExecutionReceipt = presented;
+        if (reflectionMatchesPresentation)
         {
-            if (presentedTemporalCandidate.has_value())
-            {
-                m_presentedTemporalPresentationState =
-                    *presentedTemporalCandidate;
-            }
-            m_completedRenderExecutionReceipt = presented;
-            if (reflectionMatchesPresentation)
-            {
-                m_completedReflectionDiagnostics = *m_pendingReflectionDiagnostics;
-                m_completedReflectionDiagnostics.available = true;
-            }
-            else
-            {
-                m_completedReflectionDiagnostics = {};
-            }
-            m_frameDiagnostics.reflection = m_completedReflectionDiagnostics;
-            m_toolDiagnosticsSnapshot.frame.reflection = m_completedReflectionDiagnostics;
-            if (m_reflectionProbeSubmissionAccepted &&
-                m_reflectionProbePresented &&
-                m_reflectionProbeSourceDiagnostics.has_value() &&
-                m_reflectionProbeSourceDiagnostics->frameSequence ==
-                    m_completedRenderExecutionReceipt.frameIdentity.frameSequence &&
-                m_completedReflectionDiagnostics.frameSequence ==
-                    m_completedRenderExecutionReceipt.frameIdentity.frameSequence)
-            {
-                // Freeze the completed source pair before later frames can
-                // replace the ordinary presentation diagnostics.
-                m_reflectionProbeSourceExecutionReceipt =
-                    m_completedRenderExecutionReceipt;
-                m_reflectionProbeSourceDiagnostics =
-                    m_completedReflectionDiagnostics;
-            }
-            else if (m_reflectionProbeSubmissionAccepted &&
-                     (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()))
-            {
-                m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
-                m_reflectionProbePresented = false;
-                m_reflectionProbeAbandoned = true;
-            }
-            if (m_exposureProbeCompletion && m_exposureProbePresented &&
-                m_exposureProbeHistoryIdentity.has_value() &&
-                presentedTemporalCandidate.has_value() &&
-                *m_exposureProbeHistoryIdentity ==
-                    presentedTemporalCandidate->historyIdentity)
-            {
-                m_exposureProbeSourceExecutionReceipt =
-                    m_completedRenderExecutionReceipt;
-            }
-            if (m_ambientOcclusionProbeSubmissionAccepted &&
-                m_ambientOcclusionProbePresented &&
-                m_ambientOcclusionProbeHistoryIdentity.has_value() &&
-                presentedTemporalCandidate.has_value() &&
-                *m_ambientOcclusionProbeHistoryIdentity ==
-                    presentedTemporalCandidate->historyIdentity)
-            {
-                m_ambientOcclusionProbeSourceExecutionReceipt =
-                    m_completedRenderExecutionReceipt;
-            }
-            if (m_toonOutlineProbeSubmissionAccepted &&
-                m_toonOutlineProbePresented &&
-                FindPostProcessEffect<ScreenSpaceOutlinePass>() != nullptr)
-            {
-                const auto pendingIdentity =
-                    FindPostProcessEffect<ScreenSpaceOutlinePass>()
-                        ->GetPendingQualificationProbeIdentity();
-                if (pendingIdentity.has_value() &&
-                    presentedTemporalCandidate.has_value() &&
-                    pendingIdentity->historyIdentity ==
-                        presentedTemporalCandidate->historyIdentity &&
-                    m_completedRenderExecutionReceipt.toonOutline
-                        .qualificationRequested)
-                {
-                    m_toonOutlineProbeSourceExecutionReceipt =
-                        m_completedRenderExecutionReceipt;
-                }
-                else
-                {
-                    FindPostProcessEffect<ScreenSpaceOutlinePass>()
-                        ->AbandonQualificationProbe();
-                    m_toonOutlineProbePresented = false;
-                    m_toonOutlineProbeAbandoned = true;
-                }
-            }
-            m_lastAttemptedRenderExecutionReceipt = std::move(presented);
+            m_completedReflectionDiagnostics = *m_pendingReflectionDiagnostics;
+            m_completedReflectionDiagnostics.available = true;
         }
         else
         {
-            // `presented` is presentation-qualified evidence, not merely the
-            // physical Present call. Keep this rejected receipt in the
-            // execution-complete / presentation-unqualified state.
-            presented.presented = false;
-            presented.succeeded = false;
-            if (presented.hybridRayTracing.available)
+            m_completedReflectionDiagnostics = {};
+        }
+        m_frameDiagnostics.reflection = m_completedReflectionDiagnostics;
+        m_toolDiagnosticsSnapshot.frame.reflection = m_completedReflectionDiagnostics;
+        if (m_reflectionProbeSubmissionAccepted &&
+            m_reflectionProbePresented &&
+            m_reflectionProbeSourceDiagnostics.has_value() &&
+            m_reflectionProbeSourceDiagnostics->frameSequence ==
+                m_completedRenderExecutionReceipt.frameIdentity.frameSequence &&
+            m_completedReflectionDiagnostics.frameSequence ==
+                m_completedRenderExecutionReceipt.frameIdentity.frameSequence)
+        {
+            // Freeze the completed source pair before later frames can
+            // replace the ordinary presentation diagnostics.
+            m_reflectionProbeSourceExecutionReceipt =
+                m_completedRenderExecutionReceipt;
+            m_reflectionProbeSourceDiagnostics =
+                m_completedReflectionDiagnostics;
+        }
+        else if (m_reflectionProbeSubmissionAccepted &&
+                 (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()))
+        {
+            m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
+            m_reflectionProbePresented = false;
+            m_reflectionProbeAbandoned = true;
+        }
+        if (m_exposureProbeCompletion && m_exposureProbePresented &&
+            m_exposureProbeHistoryIdentity.has_value() &&
+            presentedTemporalCandidate.has_value() &&
+            *m_exposureProbeHistoryIdentity ==
+                presentedTemporalCandidate->historyIdentity)
+        {
+            m_exposureProbeSourceExecutionReceipt =
+                m_completedRenderExecutionReceipt;
+        }
+        if (m_ambientOcclusionProbeSubmissionAccepted &&
+            m_ambientOcclusionProbePresented &&
+            m_ambientOcclusionProbeHistoryIdentity.has_value() &&
+            presentedTemporalCandidate.has_value() &&
+            *m_ambientOcclusionProbeHistoryIdentity ==
+                presentedTemporalCandidate->historyIdentity)
+        {
+            m_ambientOcclusionProbeSourceExecutionReceipt =
+                m_completedRenderExecutionReceipt;
+        }
+        if (m_toonOutlineProbeSubmissionAccepted &&
+            m_toonOutlineProbePresented &&
+            FindPostProcessEffect<ScreenSpaceOutlinePass>() != nullptr)
+        {
+            const auto pendingIdentity =
+                FindPostProcessEffect<ScreenSpaceOutlinePass>()
+                    ->GetPendingQualificationProbeIdentity();
+            if (pendingIdentity.has_value() &&
+                presentedTemporalCandidate.has_value() &&
+                pendingIdentity->historyIdentity ==
+                    presentedTemporalCandidate->historyIdentity &&
+                m_completedRenderExecutionReceipt.toonOutline
+                    .qualificationRequested)
             {
-                presented.hybridRayTracing.presentationQualified = false;
-                presented.hybridRayTracing.succeeded = false;
-                m_pendingHybridRayTracingObservation
-                    .presentationQualified = false;
-                if (m_hybridRayTracingFramePlan.has_value())
-                {
-                    m_hybridRayTracingExecutionReceipt =
-                        HybridRayTracingExecutionReceipt::FromPlan(
-                            *m_hybridRayTracingFramePlan,
-                            m_pendingHybridRayTracingObservation);
-                }
+                m_toonOutlineProbeSourceExecutionReceipt =
+                    m_completedRenderExecutionReceipt;
             }
-            presented.diagnostic =
-                "Presented render execution receipt failed structural validation";
-            if (m_ambientOcclusionProbeSubmissionAccepted &&
-                (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasAmbientOcclusion()))
-            {
-                m_defaultRenderComposition->AmbientOcclusionAbandonQualificationProbe();
-                m_ambientOcclusionProbePresented = false;
-                m_ambientOcclusionProbeAbandoned = true;
-            }
-            if (m_toonOutlineProbeSubmissionAccepted &&
-                FindPostProcessEffect<ScreenSpaceOutlinePass>() != nullptr)
+            else
             {
                 FindPostProcessEffect<ScreenSpaceOutlinePass>()
                     ->AbandonQualificationProbe();
                 m_toonOutlineProbePresented = false;
                 m_toonOutlineProbeAbandoned = true;
             }
-            if (m_reflectionProbeSubmissionAccepted &&
-                (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasReflection()))
-            {
-                m_defaultRenderComposition->ReflectionAbandonSSRQualificationProbe();
-                m_reflectionProbePresented = false;
-                m_reflectionProbeAbandoned = true;
-            }
-            m_lastAttemptedRenderExecutionReceipt = std::move(presented);
         }
+        m_lastAttemptedRenderExecutionReceipt = std::move(presented);
     }
-    else if (presentationAccepted || m_pendingRenderExecutionReceipt.has_value())
+    else if (m_pendingRenderExecutionReceipt || (presentationAccepted && attemptedThisFrame))
     {
         RenderExecutionReceipt rejected =
             m_pendingRenderExecutionReceipt.has_value()
                 ? *m_pendingRenderExecutionReceipt
                 : m_lastAttemptedRenderExecutionReceipt;
-        // The frame may have reached the platform Present call, but it did
-        // not qualify for a presentation receipt.  Keeping this false also
-        // preserves the receipt invariant for a failed qualification.
+        // Preserve any abandon diagnostics without publishing this candidate.
+        if (m_pendingRenderExecutionReceipt && m_defaultRenderComposition)
+        {
+            if (m_defaultRenderComposition->HasPostProcessPipeline())
+                rejected.postProcess = m_defaultRenderComposition->PostProcessGetLastExecutionReceipt();
+            if (m_defaultRenderComposition->HasAmbientOcclusion())
+            {
+                auto ao = m_defaultRenderComposition->AmbientOcclusionGetLastExecutionReceipt();
+                ao.lightingConsumerExecuted = rejected.ambientOcclusion.lightingConsumerExecuted;
+                ao.lightingAOFieldContentHash = rejected.ambientOcclusion.lightingAOFieldContentHash;
+                rejected.ambientOcclusion = std::move(ao);
+            }
+        }
         rejected.presented = false;
         rejected.succeeded = false;
         if (rejected.hybridRayTracing.available)
@@ -4653,7 +4815,7 @@ void SceneRenderer::FinalizeFramePresentation(
                 ? "Presented frame did not qualify for a completed render execution receipt"
                 : !historyCommitted
                     ? "Presented frame failed temporal history qualification"
-                    : "Presented frame failed TAA temporal history qualification";
+                    : "Presented frame failed history participant qualification";
         }
         if (m_reflectionProbeSubmissionAccepted &&
             (presentationAccepted || !m_reflectionProbePresented) &&
@@ -4687,16 +4849,16 @@ void SceneRenderer::FinalizeFramePresentation(
         m_lastAttemptedRenderExecutionReceipt;
     m_frameDiagnostics.presentedExecutionReceipt =
         m_completedRenderExecutionReceipt;
-    MatchPointBouncePresentation(m_frameDiagnostics, m_renderScene.GetSettings());
+    MatchDiffuseGIPresentation(m_frameDiagnostics, m_renderScene);
     m_toolDiagnosticsSnapshot.frame.attemptedExecutionReceipt =
         m_lastAttemptedRenderExecutionReceipt;
     m_toolDiagnosticsSnapshot.frame.presentedExecutionReceipt =
         m_completedRenderExecutionReceipt;
-    MatchPointBouncePresentation(m_toolDiagnosticsSnapshot.frame, m_renderScene.GetSettings());
+    MatchDiffuseGIPresentation(m_toolDiagnosticsSnapshot.frame, m_renderScene);
 
     if (presentationAccepted)
     {
-        FreezeMutationEvidenceForPresentedFrame(externalQualificationAccepted);
+        FreezeMutationEvidenceForPresentedFrame(sceneQualified);
     }
     if (m_qualityPerformanceSession.RequiresFrameTelemetry(
             m_lastAttemptedRenderExecutionReceipt.frameIdentity))
@@ -4736,6 +4898,22 @@ SceneRenderer::GetGPUSceneUploadDiagnostics() const noexcept
     return m_gpuSceneUploader
         ? m_gpuSceneUploader->GetDiagnostics()
         : unavailableDiagnostics;
+}
+
+GPUSceneBudgetDiagnostics SceneRenderer::GetGPUSceneBudgetDiagnostics() const noexcept
+{
+    return m_gpuSceneUploader ? m_gpuSceneUploader->GetBudgetDiagnostics() : GPUSceneBudgetDiagnostics{};
+}
+
+bool SceneRenderer::HasPendingGPUSceneBudgetCompletion() const noexcept
+{
+    return m_gpuSceneUploader && m_gpuSceneUploader->HasPendingBudgetCompletion();
+}
+
+void SceneRenderer::PollGPUSceneBudgetCompletions() noexcept
+{
+    if (m_gpuSceneUploader)
+        m_gpuSceneUploader->PollBudgetCompletions();
 }
 
 GPUSceneDiagnostics SceneRenderer::GetGPUSceneDiagnostics() const noexcept
@@ -4796,6 +4974,7 @@ GPUSceneDiagnostics SceneRenderer::GetGPUSceneDiagnostics() const noexcept
         diagnostics.residentVersion = upload.residentVersion;
         diagnostics.safeReclaimVersion = upload.safeReclaimVersion;
         diagnostics.gpuAllocationBytes = upload.gpuAllocationBytes;
+        diagnostics.budget = m_gpuSceneUploader->GetBudgetDiagnostics();
         diagnostics.cumulativeUploadBytes = upload.cumulativeUploadBytes;
         diagnostics.peakFrameUploadBytes = upload.peakFrameUploadBytes;
         diagnostics.cumulativeUploadRangeCount = upload.cumulativeUploadRangeCount;
@@ -5316,49 +5495,6 @@ void SceneRenderer::ConfirmGPUDrivenActualTier()
         m_viewData.renderFrameExecutionPlan, m_gpuSceneUploader.get(),
         m_renderPolicyDiagnostics);
 }
-void SceneRenderer::ApplyObjectMotionHistory()
-{
-    for (size_t objectIndex = 0; objectIndex < m_renderScene.GetObjectCount(); ++objectIndex)
-    {
-        RenderObject& object = m_renderScene.GetMutableObject(objectIndex);
-        object.previousWorldMatrix = object.worldMatrix;
-        object.previousWorldMatrixValid = 0;
-
-        const uint64 historyKey = GetRenderObjectHistoryKey(object);
-        if (historyKey == 0 || m_viewData.resetTemporalHistory)
-        {
-            continue;
-        }
-
-        const auto previousIt = m_previousObjectWorldMatrices.find(historyKey);
-        if (previousIt == m_previousObjectWorldMatrices.end() ||
-            !previousIt->second.IsCompatible(object))
-        {
-            continue;
-        }
-
-        object.previousWorldMatrix = previousIt->second.worldMatrix;
-        object.previousWorldMatrixValid = 1;
-    }
-}
-
-void SceneRenderer::UpdateObjectMotionHistory()
-{
-    std::unordered_map<uint64, RenderObjectMotionHistory> currentObjectWorldMatrices;
-    currentObjectWorldMatrices.reserve(m_renderScene.GetObjectCount());
-
-    for (const RenderObject& object : m_renderScene.GetObjects())
-    {
-        const uint64 historyKey = GetRenderObjectHistoryKey(object);
-        if (historyKey != 0)
-        {
-            currentObjectWorldMatrices[historyKey] = RenderObjectMotionHistory::Capture(object);
-        }
-    }
-
-    m_previousObjectWorldMatrices = std::move(currentObjectWorldMatrices);
-}
-
 const RayTracingSceneManagerStats& SceneRenderer::GetRayTracingSceneStats() const
 {
     return m_rayTracingFrameOwner->GetStats();
@@ -5605,14 +5741,17 @@ void SceneRenderer::ApplyPostProcessSettings(const PostProcessSettings& settings
 
 void SceneRenderer::PollDiffuseGICompletion()
 {
+    m_frameDiagnostics.diffuseGI.sceneGI.reset();
+    m_toolDiagnosticsSnapshot.frame.diffuseGI.sceneGI.reset();
     if(!m_defaultRenderComposition) return;
     auto* transport=m_defaultRenderComposition->GetDiffuseGI();
     auto* historyOwner=m_defaultRenderComposition->GetDiffuseGIHistory();
     if(!transport || !historyOwner) return;
     transport->Poll();
     auto completed=transport->GetCompletedStats();
-    if (completed.invalidSamples)
+    if (completed.invalidSamples || completed.failureMask)
     {
+        completed.sceneGI.reset();
         m_frameDiagnostics.diffuseGI = completed;
         if (m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable)
             m_toolDiagnosticsSnapshot.frame.diffuseGI = completed;
@@ -5623,16 +5762,14 @@ void SceneRenderer::PollDiffuseGICompletion()
         history.historyIdentity.previousFrame.frameSequence!=completed.frameSequence ||
         !m_completedRenderExecutionReceipt.presented ||
         m_completedRenderExecutionReceipt.frameIdentity.frameSequence!=completed.frameSequence) return;
-    completed.historyFrameSequence=history.historyIdentity.previousFrame.frameSequence;
-    completed.historySampled=history.historySampled;
-    completed.historyCommitted=history.historyCommitted;
-    DiffuseGICompletion::MatchPresentation(
-        completed, m_renderScene.GetSettings().rayTracing.pointBounceProbe.has_value(),
-        m_completedRenderExecutionReceipt.frameIdentity.frameSequence);
-    m_frameDiagnostics.diffuseGI=completed;
+    const auto& settings = m_renderScene.GetSettings();
+    ReadDiffuseGIHistory(completed, *historyOwner, m_completedRenderExecutionReceipt,
+                         settings.rayTracing.enableSplitPointLightGIHistory);
+    m_frameDiagnostics.diffuseGI = completed;
+    MatchDiffuseGIPresentation(m_frameDiagnostics, m_renderScene);
     if(m_toolDiagnosticsSnapshot.frameDiagnosticsAvailable &&
         m_toolDiagnosticsSnapshot.frame.presentedExecutionReceipt.frameIdentity.frameSequence==completed.frameSequence)
-        m_toolDiagnosticsSnapshot.frame.diffuseGI=completed;
+        m_toolDiagnosticsSnapshot.frame.diffuseGI = m_frameDiagnostics.diffuseGI;
 }
 
 const SceneRayTracingBudgetSettings& SceneRenderer::GetRayTracingBudgetSettings() const
@@ -5724,6 +5861,46 @@ void SceneRenderer::Render()
         return;
     }
 
+    const auto& sceneSettings = m_renderScene.GetSettings();
+    if (sceneSettings.rayTracing.enableSceneGI || sceneSettings.rayTracing.sceneGISampling.Flags())
+    {
+        const auto* device = m_renderContext->GetDevice();
+        const char* failure = nullptr;
+        if (!sceneSettings.rayTracing.enableSceneGI || !m_diffuseGIEnabled || !IsValidRenderFrameSettings(sceneSettings))
+            failure = "Scene GI requires DeferredQuality diffuse GI, velocity, TAA and compatible ray settings";
+        else if (!device || (device->GetBackendType() != RHIBackendType::DX12 &&
+                             device->GetBackendType() != RHIBackendType::Vulkan) ||
+                 !SupportsSceneGI(device->GetCapabilities()))
+            failure = "Scene GI requires a DX12 or Vulkan ray pipeline with complete scene descriptor tables";
+        else if (sceneSettings.rayTracing.sceneGISampling.adaptiveMode != RenderSceneGIAdaptiveMode::Disabled &&
+                 !SupportsAdaptiveSceneGI(device->GetCapabilities()))
+            failure = "Adaptive GI requires the extended compute probe plan";
+        else if (sceneSettings.rayTracing.sceneGISampling.radianceMode != RenderSceneGIRadianceMode::Disabled &&
+                 !SupportsRadianceSceneGI(device->GetCapabilities()))
+            failure = "Radiance GI requires the extended scene layout and compute support";
+        else if (sceneSettings.rayTracing.sceneGISampling.surfaceMode != RenderSceneGISurfaceMode::Disabled &&
+                 !SupportsSurfaceSceneGI(device->GetCapabilities()))
+            failure = "Surface reuse requires the extended scene layout and compute support";
+        else if (sceneSettings.rayTracing.sceneGISampling.gatherProbes &&
+                 !SupportsSceneGIProbe8(device->GetCapabilities()))
+            failure = "Probe gather requires scene GI with compute support";
+        else if (sceneSettings.rayTracing.sceneGISampling.screenTrace &&
+                 !SupportsScreenSceneGI(device->GetCapabilities()))
+            failure = "Screen GI requires the extended scene descriptor layout";
+        else if (!m_preparedSceneDraws->HasSceneGIReceivers() && m_defaultRenderComposition &&
+                 m_defaultRenderComposition->GetDiffuseGI())
+        {
+            // Permit empty scene revisions to retire old table generations.
+            // No transport record or evidence is created for such a frame.
+            m_defaultRenderComposition->GetDiffuseGI()->ReleaseSceneTables();
+        }
+        if (failure)
+        {
+            RefreshFrameDiagnostics(true, false, false, false, failure);
+            return;
+        }
+    }
+
     RenderSetupRecorder::ObserveWorker(RenderSetupWorkerPoint::Prepare);
     const auto renderPrepareStart = std::chrono::steady_clock::now();
 
@@ -5757,6 +5934,17 @@ void SceneRenderer::Render()
     }
     RunPreGraphPrepareCallbacks();
     PrepareRayTracingScene();
+    if (sceneSettings.rayTracing.enableSceneGI && m_preparedSceneDraws->HasSceneGIReceivers())
+    {
+        const auto& scene = m_rayTracingFrameOwner->GetStats();
+        if (!scene.prepared || !scene.instanceCount || scene.skippedCount != 0)
+        {
+            RefreshFrameDiagnostics(true, false, false, false, !scene.fallbackReason || !*scene.fallbackReason
+                ? "Scene GI requires a complete nonempty ray tracing scene without skipped instances"
+                : scene.fallbackReason);
+            return;
+        }
+    }
     m_currentCpuFrameTiming.renderPrepare =
         static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - renderPrepareStart)
@@ -6299,10 +6487,15 @@ void SceneRenderer::Render()
             localShadowEvidenceMatchesPlan
                 ? localShadowEvidence.casterDrawCount
                 : 0;
-        const bool exactLocalShadowCasterExecution =
-            localShadowEvidenceMatchesPlan &&
-            localShadowEvidence.HasExactGpuExecution() &&
+        const bool exactLocalShadowRedraw =
+            localShadowEvidenceMatchesPlan && localShadowEvidence.HasExactGpuExecution() &&
             localShadowEvidence.realizedPageCount != 0;
+        const bool exactLocalShadowReuse =
+            localShadowEvidenceMatchesPlan && m_staticLocalShadows &&
+            m_renderScene.GetSettings().shadows.localStudy == RenderLocalShadowStudy::ReuseStatic &&
+            localShadowEvidence.HasExactGpuReuse() &&
+            localShadowEvidence.reuseSourceFrame < m_activeRenderPassIdentity.frameSequence &&
+            localShadowEvidence.reusedPageCount == m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetPages().size();
         bool hasLocalShadowReceiverExecution = false;
         bool hasPrimaryLocalShadowReceiverExecution = false;
         bool allLocalShadowReceiversExact = true;
@@ -6312,8 +6505,11 @@ void SceneRenderer::Render()
             for (const RenderLightingSurfaceExecutionEvidence& evidence :
                  m_activeRenderPassResults->lightingSurfaceEvidence)
             {
+                if (!evidence.executed)
+                    continue;
                 if (!m_activeRenderPassResults->HasLightingSurfaceExecution(evidence))
                 {
+                    allLocalShadowReceiversExact = false;
                     continue;
                 }
                 hasLocalShadowReceiverExecution = true;
@@ -6325,7 +6521,7 @@ void SceneRenderer::Render()
                         RenderLightingSurfaceRoute::DeferredOpaque;
                 allLocalShadowReceiversExact =
                     allLocalShadowReceiversExact &&
-                    evidence.localShadowBound &&
+                    evidence.MatchesLocalShadowAtlas(localShadowEvidence.atlasResourceInstanceId) &&
                     evidence.lightingPlanIdentity ==
                         m_lightingFrameOwner->GetLocalShadowAtlasPlan()->GetLightingPlanIdentity() &&
                     evidence.localShadowPlanIdentity ==
@@ -6342,9 +6538,48 @@ void SceneRenderer::Render()
             hasLocalShadowReceiverExecution &&
             hasPrimaryLocalShadowReceiverExecution &&
             allLocalShadowReceiversExact;
-        const bool exactLocalShadowExecution =
-            exactLocalShadowCasterExecution &&
-            exactLocalShadowReceiverExecution;
+        bool exactLocalShadowExecution =
+            (exactLocalShadowRedraw || exactLocalShadowReuse) && exactLocalShadowReceiverExecution;
+        const bool currentGraph = graphExecuted && graphCompileValid && m_renderGraph &&
+            m_activeRenderPassResults && m_activeRenderPassResults->identity == m_activeRenderPassIdentity &&
+            m_activeRenderPassIdentity.frameSequence == m_renderScene.GetAcceptedHeader().sequence &&
+            m_activeRenderPassIdentity.graphIdentity == m_renderGraph->GetGraphIdentity() &&
+            m_activeRenderPassIdentity.graphRecordingGeneration == m_renderGraph->GetRecordingGeneration();
+        if (localShadowWorkRequested && localShadowEvidence.retainedBytes)
+        {
+            const bool recorded = currentGraph && exactLocalShadowExecution;
+            exactLocalShadowExecution = m_staticLocalShadows && m_renderGraph &&
+                m_staticLocalShadows->FinalizeGraph(*m_renderGraph, recorded);
+        }
+        else if (m_staticLocalShadows)
+            m_staticLocalShadows->Discard();
+        const auto& capture = m_renderScene.GetCaptureRequest();
+        const auto study = m_renderScene.GetSettings().shadows.localStudy;
+        if (study != RenderLocalShadowStudy::Disabled && currentGraph &&
+            capture.kind == RenderFrameCaptureKind::Color && capture.requestId &&
+            (!localShadowWorkRequested || exactLocalShadowExecution))
+        {
+            auto observation = std::make_unique<LocalShadowCapture>();
+            observation->frame = m_activeRenderPassIdentity.frameSequence;
+            observation->request = capture.requestId;
+            observation->graphIdentity = m_activeRenderPassIdentity.graphIdentity;
+            observation->generation = m_activeRenderPassIdentity.graphRecordingGeneration;
+            observation->mode = static_cast<uint32>(study);
+            if (const auto plan = m_lightingFrameOwner->GetLocalShadowAtlasPlan())
+            {
+                observation->plan = plan->GetIdentityHash();
+                observation->atlasGeneration = plan->GetAtlasGeneration();
+                observation->capacity = plan->GetExecutionEvidence().pageCapacity;
+            }
+            if (localShadowWorkRequested)
+            {
+                observation->atlas = localShadowEvidence;
+                observation->receivers = exactLocalShadowReceiverExecution;
+            }
+            if (m_transientResourcePool)
+                observation->pooledBytes = m_transientResourcePool->GetStats().totalPooledMemory;
+            m_localShadowCapture = std::move(observation);
+        }
         m_localLightingStats.localShadowAtlasReady =
             exactLocalShadowExecution;
         if (m_localLightingStats.localShadowRequestCount != 0)
@@ -6358,9 +6593,9 @@ void SceneRenderer::Render()
             if (!exactLocalShadowExecution)
             {
                 const std::string executionFailure =
-                    exactLocalShadowCasterExecution &&
+                    (exactLocalShadowRedraw || exactLocalShadowReuse) &&
                             !exactLocalShadowReceiverExecution
-                        ? "local-shadow atlas was rendered but no exact lighting receiver consumed it"
+                        ? "no exact lighting receiver consumed the prepared local-shadow atlas"
                         : (localShadowEvidence.diagnostic.empty()
                                ? "local-shadow graph execution was not accepted"
                                : localShadowEvidence.diagnostic);
@@ -7009,26 +7244,18 @@ void SceneRenderer::Render()
         return;
     }
 
-    // Log compile stats periodically for debugging
-    static uint64_t frameCount = 0;
-    if (++frameCount == 1)
+    if (!m_loggedInitialRenderGraphStats && m_renderGraph)
     {
+        m_loggedInitialRenderGraphStats = true;
         const auto& stats = m_renderGraph->GetCompileStats();
         RVX_CORE_INFO("RenderGraph stats: {} passes ({} culled), {} barriers, memory savings: {:.1f}%",
                       stats.totalPasses, stats.culledPasses, stats.barrierCount,
                       stats.GetMemorySavingsPercent());
     }
 
-    // End frame for transient resource pool
     if (m_transientResourcePool)
     {
         m_transientResourcePool->EndFrame();
-
-        // Evict unused resources every 60 frames (approx 1 second at 60fps)
-        if (frameCount % 60 == 0)
-        {
-            m_transientResourcePool->EvictUnused(3);  // Evict resources unused for 3 frames
-        }
     }
 }
 
@@ -7062,7 +7289,8 @@ bool SceneRenderer::PrepareLightingFramePlan(std::string& outDiagnostic)
 
 bool SceneRenderer::PrepareLocalShadowPlans(std::string& outDiagnostic)
 {
-    return m_lightingFrameOwner->PrepareLocalShadows(outDiagnostic);
+    return m_lightingFrameOwner->PrepareLocalShadows(outDiagnostic,
+        m_renderScene.GetSettings().shadows.localStudy == RenderLocalShadowStudy::FullCapacity);
 }
 
 
@@ -7246,9 +7474,11 @@ void SceneRenderer::EnsureDepthBuffer(uint32_t width, uint32_t height)
 void SceneRenderer::PrepareRayTracingScene()
 {
     const auto* shadowPass = FindCompositionPass<RayTracedShadowPass>();
+    const bool transport = m_diffuseGIEnabled &&
+        (!m_renderScene.GetSettings().rayTracing.enableSceneGI || m_preparedSceneDraws->HasSceneGIReceivers());
     const bool requested = ShouldPrepareRayTracingScene(
         m_renderScene.GetSettings().pipelineRequest.recipe,
-        m_diffuseGIEnabled,
+        transport,
         shadowPass != nullptr && shadowPass->IsRequestedEnabled(),
         m_postProcessSettings.enableRayTracedReflections &&
             FindCompositionPass<RayTracedReflectionPass>() != nullptr);
@@ -7257,13 +7487,14 @@ void SceneRenderer::PrepareRayTracingScene()
         m_renderContext ? RenderContextInternalAccess::GetSubmissionTracker(
                               *m_renderContext) : nullptr,
         m_preparedSceneDraws->coarseCandidateObjectIndices,
-        requested, m_diffuseGIEnabled);
+        requested, transport);
 }
 
 RayTracingSceneRecordInput SceneRenderer::AddRayTracingSceneBuildPass()
 {
-    const bool required = (m_diffuseGIEnabled &&
-                           !m_preparedSceneDraws->opaqueDrawItems.empty()) ||
+    const bool required = (m_renderScene.GetSettings().rayTracing.enableSceneGI &&
+                           m_preparedSceneDraws->HasSceneGIReceivers()) ||
+        (m_diffuseGIEnabled && !m_preparedSceneDraws->opaqueDrawItems.empty()) ||
         (m_hybridRayTracingFramePlan &&
          (m_hybridRayTracingFramePlan->GetShadowRoute() ==
               HybridRayTracingShadowRoute::RayTraced ||
@@ -7853,6 +8084,11 @@ void SceneRenderer::BuildRenderGraph()
             m_viewData.viewportHeight,
             RHIFormat::RG16_FLOAT,
             RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource);
+        if (m_renderScene.GetSettings().captureGeometrySurfaces &&
+            m_renderScene.GetCaptureRequest().kind == RenderFrameCaptureKind::Color)
+        {
+            velocityDesc.usage = velocityDesc.usage | RHITextureUsage::CopySrc;
+        }
         velocityDesc.debugName = "SceneCameraVelocity";
         m_viewData.velocityTarget = m_renderGraph->CreateTexture(velocityDesc);
         // Keep the transient velocity chain live through graph export. Typed
@@ -8348,11 +8584,64 @@ void SceneRenderer::BuildRenderGraph()
          !m_reflectionFrameOwner->GetPlan()->GetSelectedProbes().empty());
     passRecordContext.requiresQualificationSurfaceData =
         m_qualificationCaptureBridge.IsAwaitingGraphRecord();
-    passRecordContext.requiresDiffuseSurfaceData = m_diffuseGIEnabled && !m_preparedSceneDraws->opaqueDrawItems.empty();
+    passRecordContext.enableSceneGI = m_renderScene.GetSettings().rayTracing.enableSceneGI &&
+                                       m_preparedSceneDraws->HasSceneGIReceivers();
+    passRecordContext.sceneGISampling = passRecordContext.enableSceneGI
+        ? m_renderScene.GetSettings().rayTracing.sceneGISampling : RenderSceneGISamplingSettings{};
+    passRecordContext.requiresDiffuseSurfaceData = m_diffuseGIEnabled &&
+        (!m_preparedSceneDraws->opaqueDrawItems.empty() ||
+         (passRecordContext.enableSceneGI && !m_preparedSceneDraws->maskedDrawItems.empty()));
     passRecordContext.litReflections = m_litReflectionsEnabled && passRecordContext.requiresDiffuseSurfaceData;
     passRecordContext.diffuseGISamplesPerPixel = m_diffuseGISamplesPerPixel;
     passRecordContext.diffuseGIDiagnosticView = m_diffuseGIDiagnosticView;
     passRecordContext.pointBounceProbe = m_renderScene.GetSettings().rayTracing.pointBounceProbe;
+    passRecordContext.enablePointLightDiffuseGI =
+        m_renderScene.GetSettings().rayTracing.enablePointLightDiffuseGI;
+    passRecordContext.enableSplitPointLightGIHistory =
+        m_renderScene.GetSettings().rayTracing.enableSplitPointLightGIHistory;
+    m_localShadowCapture.reset();
+    if (auto* pass = FindCompositionPass<ShadowPass>())
+    {
+        pass->SetStaticLocalShadowCache(nullptr, RVX_INVALID_INDEX);
+        const auto* plan = m_lightingFrameOwner->GetLocalShadowAtlasPlan().get();
+        const bool request = m_renderScene.GetSettings().shadows.localStudy ==
+                                 RenderLocalShadowStudy::ReuseStatic &&
+            m_localShadowWorkBudget && m_retirementQueue && m_renderContext &&
+            plan && !plan->GetPages().empty() && pass->IsEnabled();
+        if (!request)
+        {
+            if (m_staticLocalShadows)
+                m_staticLocalShadows->Discard();
+        }
+        else
+        {
+            const auto epoch = m_localShadowWorkBudget->GetSnapshot().epoch;
+            auto* tracker = RenderContextInternalAccess::GetSubmissionTracker(*m_renderContext);
+            auto* device = m_renderContext->GetDevice();
+            if (m_staticLocalShadows && (epoch != m_localShadowBudgetEpoch || !tracker || !device))
+            {
+                m_staticLocalShadows->Shutdown(false);
+                m_staticLocalShadows.reset();
+            }
+            if (!m_staticLocalShadows && epoch && tracker && device)
+            {
+                try
+                {
+                    m_staticLocalShadows = std::make_unique<StaticLocalShadowCache>(
+                        *device, *tracker, *m_retirementQueue, m_localShadowWorkBudget, m_localShadowSlotCount);
+                    m_localShadowBudgetEpoch = epoch;
+                }
+                catch (const std::bad_alloc&)
+                {
+                    // Fail before any import. The ordinary graph still owns its pages.
+                }
+            }
+            if (m_staticLocalShadows)
+                pass->SetStaticLocalShadowCache(m_staticLocalShadows.get(), m_renderContext->GetFrameIndex());
+        }
+    }
+    else if (m_staticLocalShadows)
+        m_staticLocalShadows->Discard();
     passRecordContext.localShadowAtlasPlan = m_lightingFrameOwner->GetLocalShadowAtlasPlan();
     if (!m_defaultRenderComposition)
     {

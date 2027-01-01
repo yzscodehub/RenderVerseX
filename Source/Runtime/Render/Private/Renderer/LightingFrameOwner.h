@@ -54,7 +54,7 @@ namespace RVX
     public:
         [[nodiscard]] bool PrepareLighting(const LightingFrameInput& input,
             std::string& outDiagnostic);
-        [[nodiscard]] bool PrepareLocalShadows(std::string& outDiagnostic);
+        [[nodiscard]] bool PrepareLocalShadows(std::string& outDiagnostic, bool fullCapacity = false);
         void UploadLighting(const LightingFrameRuntime& runtime, const ViewData& view,
             SceneLocalLightingStats& local, SceneClusteredLightingStats& clustered,
             std::string& outDiagnostic);

@@ -133,15 +133,6 @@ void InputSubsystem::Tick(float deltaTime)
     {
         m_gamepadBackend->Poll(m_gamepadStates);
         m_gamepadBackend->Tick(deltaTime);
-
-        // Update previous button states
-        for (auto& pad : m_gamepadStates)
-        {
-            if (pad.connected)
-            {
-                pad.UpdatePreviousState();
-            }
-        }
     }
 
     // Poll touch input

@@ -227,4 +227,53 @@ namespace RVX
                 RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT ==
         sizeof(MaterialGPUConstants));
 
+    /** Optional, versioned tail of the direct V3 constant buffer, also
+     *  embedded in the typed RT supplement. Keep the V2 structured stride. */
+    struct alignas(16) MaterialTransportGPUParameters
+    {
+        std::array<uint32, 4> header{1u, 0u, 0u, 0u};
+        Vec4 grain{0.0f, 0.0f, 0.3f, 0.3f};
+        Vec4 sheen{0.0f, 0.0f, 0.0f, 0.5f};
+        Vec4 leaf{1.0f, 1.0f, 1.0f, 0.0f};
+        Vec4 subsurface{0.001f, 0.001f, 0.001f, 0.0f};
+        Vec4 fiber{0.0f};
+    };
+
+    struct alignas(16) MaterialGPUConstantsV3
+    {
+        MaterialGPUConstants base{};
+        MaterialTransportGPUParameters transport{};
+    };
+
+    static_assert(offsetof(MaterialTransportGPUParameters, grain) == 16);
+    static_assert(offsetof(MaterialTransportGPUParameters, sheen) == 32);
+    static_assert(offsetof(MaterialTransportGPUParameters, leaf) == 48);
+    static_assert(offsetof(MaterialTransportGPUParameters, subsurface) == 64);
+    static_assert(offsetof(MaterialTransportGPUParameters, fiber) == 80);
+    static_assert(sizeof(MaterialTransportGPUParameters) == 96);
+    static_assert(offsetof(MaterialGPUConstantsV3, transport) == sizeof(MaterialGPUConstants));
+    static_assert(sizeof(MaterialGPUConstantsV3) == 688);
+
+    // Only the guarded solid draw can populate this per-object tail.
+    // Frozen mesh geometry supplies the local shape. The material alone
+    // has no information about this instance's actual interior path.
+    struct alignas(16) MaterialSolidBoxGPUParameters
+    {
+        Vec4 minimumVersion{};
+        Vec4 maximumOrientation{};
+        std::array<Vec4, 3> worldToLocal{};
+    };
+
+    struct alignas(16) MaterialSolidGPUConstants
+    {
+        MaterialGPUConstantsV3 surface{};
+        MaterialSolidBoxGPUParameters box{};
+    };
+
+    static_assert(offsetof(MaterialSolidBoxGPUParameters, maximumOrientation) == 16);
+    static_assert(offsetof(MaterialSolidBoxGPUParameters, worldToLocal) == 32);
+    static_assert(sizeof(MaterialSolidBoxGPUParameters) == 80);
+    static_assert(offsetof(MaterialSolidGPUConstants, box) == 688);
+    static_assert(sizeof(MaterialSolidGPUConstants) == 768);
+
 } // namespace RVX

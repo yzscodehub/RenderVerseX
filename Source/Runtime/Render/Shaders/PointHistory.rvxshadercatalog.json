@@ -1,0 +1,11 @@
+{
+  "schema": "RVX_SHADER_PROGRAM_CATALOG",
+  "version": 2,
+  "programs": [
+    {"asset":"RayTracing/LayeredDiffuseGIComposite.hlsl","stage":"Compute","entry":"CSMain","backends":["DX12","Vulkan"]},
+    {"asset":"RayTracing/LayeredDiffuseGI.hlsl","stage":"RayGeneration","entry":"DiffuseGIRayGen","backends":["DX12","Vulkan"]},
+    {"asset":"RayTracing/LayeredDiffuseGI.hlsl","stage":"Miss","entry":"DiffuseGIMiss","backends":["DX12","Vulkan"]},
+    {"asset":"RayTracing/LayeredDiffuseGI.hlsl","stage":"AnyHit","entry":"DiffuseGIAnyHit","backends":["DX12","Vulkan"]},
+    {"asset":"RayTracing/LayeredDiffuseGI.hlsl","stage":"ClosestHit","entry":"DiffuseGIClosestHit","backends":["DX12","Vulkan"]}
+  ]
+}

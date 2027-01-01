@@ -731,6 +731,8 @@ bool PipelineCache::Initialize(IRHIDevice* device, const std::string& shaderDir)
 
 void PipelineCache::Shutdown()
 {
+    for (auto& shader : m_transportPixelShaders) shader.Reset();
+    for (auto& metadata : m_transportPsCompileResults) metadata.reset();
     ResetGPUSceneRasterState();
     if (m_rasterPipelines)
     {
@@ -917,6 +919,8 @@ void PipelineCache::RetireOwnerSnapshots(
 
 bool PipelineCache::CompileShaders()
 {
+    for (auto& shader : m_transportPixelShaders) shader.Reset();
+    for (auto& metadata : m_transportPsCompileResults) metadata.reset();
     // Lazy transmission programs belong to this shader generation as well.
     // Lazy temporal programs belong to this shader generation as well.
     for (auto& shader : m_transparentTemporalRasterShaders) shader.Reset();
@@ -1236,6 +1240,9 @@ bool PipelineCache::CompileShaders()
 
         RenderShaderLoadDesc froxelCsDesc = exposureCsDesc;
         froxelCsDesc.path = froxelVolumetricShaderPath;
+        // The four entries share b0. A 176-byte program and a 464-byte
+        // program must never be interchangeable in a cooked directory.
+        froxelCsDesc.defines.push_back({"RVX_FROXEL_VOLUME_LAYOUT", "2"});
         if (!m_deferredLighting->GetEffects().LoadFroxelPrograms(
                 *m_shaderProgramLoader, froxelCsDesc))
         {
@@ -2291,9 +2298,14 @@ RHIBufferRef PipelineCache::CreateRecordingConstants(
     desc.debugName = debugName;
     auto& uploads = m_frameBindings->RecordingUploads();
     auto buffer = uploads.Acquire(*m_device, desc);
-    auto* mapped = buffer ? static_cast<std::byte*>(buffer->Map()) : nullptr;
-    if (!mapped)
+    if (!buffer)
         return {};
+    auto* mapped = static_cast<std::byte*>(buffer->Map());
+    if (!mapped)
+    {
+        uploads.Quarantine(*buffer);
+        return {};
+    }
     std::memcpy(mapped, payload.data(), payload.size());
     // The descriptor can expose the aligned tail of a previously used buffer.
     std::memset(mapped + payload.size(), 0, static_cast<size_t>(desc.size) - payload.size());
@@ -3718,6 +3730,45 @@ bool PipelineCache::UpdateRasterObjectBindingSnapshotObject(
     return true;
 }
 
+RHIShader* PipelineCache::GetTransportPixelShader(TransportPixel program)
+{
+    if (!m_initialized || !m_device || !m_shaderProgramLoader || !m_rasterPipelines)
+    {
+        SetLastError("Direct material transport requires an initialized pipeline cache");
+        return nullptr;
+    }
+    const auto backend = m_device->GetBackendType();
+    if (backend != RHIBackendType::DX12 && backend != RHIBackendType::Vulkan)
+    {
+        SetLastError("Direct material transport requires DX12 or Vulkan");
+        return nullptr;
+    }
+    constexpr std::array<const char*, static_cast<size_t>(TransportPixel::Count)> entries{
+        "PSMain", "PSForwardSurfaceData", "PSForwardTranslucencyGuarded"};
+    const size_t index = static_cast<size_t>(program);
+    if (m_transportPixelShaders[index])
+        return m_transportPixelShaders[index].Get();
+
+    RenderShaderLoadDesc request;
+    request.path = m_shaderDir + "/DefaultLitTransport.hlsl";
+    request.stage = RHIShaderStage::Pixel;
+    request.entryPoint = entries[index];
+    request.backend = backend;
+    request.enableDebugInfo = true;
+    auto loaded = m_shaderProgramLoader->LoadFromFile(m_device, request);
+    if (!loaded.compileResult.success || !loaded.shader ||
+        loaded.shader->GetStage() != RHIShaderStage::Pixel || !loaded.compileResult.contentHash)
+    {
+        SetLastError("DefaultLitTransport.hlsl " + std::string(entries[index]) +
+                     " unavailable: " + loaded.compileResult.errorMessage);
+        return nullptr;
+    }
+    m_transportPsCompileResults[index] =
+        std::make_unique<ShaderProgramMetadata>(std::move(loaded.compileResult));
+    m_transportPixelShaders[index] = std::move(loaded.shader);
+    return m_transportPixelShaders[index].Get();
+}
+
 RHIPipeline* PipelineCache::GetPipelineForVariant(MaterialPipelineVariant variant) const
 {
     switch (variant)
@@ -3748,8 +3799,15 @@ RHIPipeline* PipelineCache::GetPipelineForVariant(
     RHIFormat renderTargetFormat,
     DefaultLitDirectVertexInputMode inputMode,
     MaterialCullMode cullMode,
-    bool reverseWinding)
+    bool reverseWinding,
+    bool materialTransport)
 {
+    if (materialTransport && variant != MaterialPipelineVariant::Masked &&
+        variant != MaterialPipelineVariant::Opaque)
+    {
+        SetLastError("Direct material transport requires opaque or masked geometry; use the guarded MRT for transparency");
+        return nullptr;
+    }
     if (inputMode != DefaultLitDirectVertexInputMode::Rigid &&
         inputMode != DefaultLitDirectVertexInputMode::Skinned)
     {
@@ -3794,7 +3852,7 @@ RHIPipeline* PipelineCache::GetPipelineForVariant(
                                                   inputMode,
                                                   cullMode,
                                                   reverseWinding,
-                                                  false).Get();
+                                                  false, nullptr, false, materialTransport).Get();
         case MaterialPipelineVariant::Transparent:
         {
             RHIBlendState transparentBlend = RHIBlendState::Default();
@@ -3819,7 +3877,7 @@ RHIPipeline* PipelineCache::GetPipelineForVariant(
                                                   inputMode,
                                                   cullMode,
                                                   reverseWinding,
-                                                  false).Get();
+                                                  false, nullptr, false, materialTransport).Get();
     }
 }
 
@@ -3905,7 +3963,8 @@ RHIPipeline* PipelineCache::GetTransparentMrtPipeline(
     DefaultLitDirectVertexInputMode inputMode,
     MaterialCullMode cullMode,
     bool reverseWinding,
-    MaterialBlendMode blendMode)
+    MaterialBlendMode blendMode,
+    bool materialTransport)
 {
     if (!m_translucencyPixelShader ||
         (inputMode != DefaultLitDirectVertexInputMode::Rigid &&
@@ -3963,7 +4022,8 @@ RHIPipeline* PipelineCache::GetTransparentMrtPipeline(
         reverseWinding,
         false,
         m_translucencyPixelShader.Get(),
-        true).Get();
+        true,
+        materialTransport).Get();
 }
 
 RHIPipeline* PipelineCache::GetWeightedBlendedOITAccumulationPipeline(
@@ -4210,15 +4270,24 @@ RHIPipelineRef PipelineCache::GetOrCreateForwardSurfaceDataPipeline(
     RHIGraphicsPipelineDesc pipelineDesc,
     MaterialPipelineVariant variant,
     uint32 purposeSalt,
-    const char* debugName)
+    const char* debugName,
+    bool materialTransport)
 {
+    auto inputs = GetRasterPipelineInputs();
+    if (materialTransport)
+    {
+        inputs.forwardSurfaceDataPixel = GetTransportPixelShader(TransportPixel::Surface);
+        if (!inputs.forwardSurfaceDataPixel)
+            return {};
+        inputs.materialTransport = true;
+    }
     if (!m_rasterPipelines)
     {
         return {};
     }
     RasterPipelineFeedback feedback;
     RHIPipelineRef pipeline = m_rasterPipelines->GetOrCreateForwardSurfaceDataPipeline(
-        GetRasterPipelineInputs(), m_pipelineStateStore, feedback, std::move(pipelineDesc), variant, purposeSalt, debugName);
+        inputs, m_pipelineStateStore, feedback, std::move(pipelineDesc), variant, purposeSalt, debugName);
     ObserveRasterPipelineFeedback(feedback, variant);
     return pipeline;
 }
@@ -4228,9 +4297,11 @@ RHIPipeline* PipelineCache::GetForwardSurfaceDataPipelineForVariant(
     RHIFormat renderTargetFormat,
     DefaultLitDirectVertexInputMode inputMode,
     MaterialCullMode cullMode,
-    bool reverseWinding)
+    bool reverseWinding,
+    bool materialTransport)
 {
-    if ((inputMode != DefaultLitDirectVertexInputMode::Rigid &&
+    if ((materialTransport && variant != MaterialPipelineVariant::Opaque && variant != MaterialPipelineVariant::Masked) ||
+        (inputMode != DefaultLitDirectVertexInputMode::Rigid &&
          inputMode != DefaultLitDirectVertexInputMode::Skinned) ||
         !IsValidSurfaceCullMode(cullMode))
     {
@@ -4251,7 +4322,7 @@ RHIPipeline* PipelineCache::GetForwardSurfaceDataPipelineForVariant(
         reverseWinding);
     return GetOrCreateForwardSurfaceDataPipeline(
         std::move(desc), variant,
-        RVX_PIPELINE_PURPOSE_FORWARD_SURFACE_DIRECT, debugName).Get();
+        RVX_PIPELINE_PURPOSE_FORWARD_SURFACE_DIRECT, debugName, materialTransport).Get();
 }
 
 RHIPipeline* PipelineCache::GetGPUDrivenForwardSurfaceDataPipelineForVariant(
@@ -5653,15 +5724,25 @@ RHIPipelineRef PipelineCache::GetOrCreateDefaultLitPipeline(MaterialPipelineVari
                                                              bool reverseWinding,
                                                              bool updatePrimaryStats,
                                                              RHIShader* pixelShaderOverride,
-                                                             bool reactiveMaskMrt)
+                                                             bool reactiveMaskMrt,
+                                                             bool materialTransport)
 {
+    if (materialTransport)
+    {
+        pixelShaderOverride = GetTransportPixelShader(
+            reactiveMaskMrt ? TransportPixel::Translucency : TransportPixel::Main);
+        if (!pixelShaderOverride)
+            return {};
+    }
     if (!m_rasterPipelines)
     {
         return {};
     }
     RasterPipelineFeedback feedback;
+    auto inputs = GetRasterPipelineInputs();
+    inputs.materialTransport = materialTransport;
     RHIPipelineRef pipeline = m_rasterPipelines->GetOrCreateDefaultLitPipeline(
-        GetRasterPipelineInputs(), m_pipelineStateStore, feedback, variant, debugName, depthStencilState, blendState, renderTargetFormat, inputMode, cullMode, reverseWinding, updatePrimaryStats, pixelShaderOverride, reactiveMaskMrt);
+        inputs, m_pipelineStateStore, feedback, variant, debugName, depthStencilState, blendState, renderTargetFormat, inputMode, cullMode, reverseWinding, updatePrimaryStats, pixelShaderOverride, reactiveMaskMrt);
     ObserveRasterPipelineFeedback(feedback, variant);
     return pipeline;
 }
@@ -5976,6 +6057,9 @@ uint64 PipelineCache::GetGraphicsShaderProgramHash(const RHIShader* shader) cons
         return ComputeShaderHash(m_psCompileResult.get());
     if (shader == m_translucencyPixelShader.Get())
         return ComputeShaderHash(m_translucencyPsCompileResult.get());
+    for (size_t i = 0; shader && i < m_transportPixelShaders.size(); ++i)
+        if (shader == m_transportPixelShaders[i].Get())
+            return ComputeShaderHash(m_transportPsCompileResults[i].get());
     if (shader == m_weightedBlendedOITAccumulationPixelShader.Get())
         return ComputeShaderHash(
             m_weightedBlendedOITAccumulationPsCompileResult.get());

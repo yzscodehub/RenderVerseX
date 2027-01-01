@@ -4,6 +4,7 @@
  */
 
 #include "Tools/AssetPipeline.h"
+#include "CookPublication.h"
 #include "AssetImport/AudioLoader.h"
 #include "Core/Diagnostics/ContentHash.h"
 #include "Core/Hash/SHA256.h"
@@ -33,6 +34,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -2443,6 +2445,37 @@ namespace
             AppendCanonicalOptionalFloat(settings, prefix + "attenuationColor.blue", override.attenuationColorBlue);
             AppendCanonicalOptionalFloat(settings, prefix + "attenuationDistance", override.attenuationDistance);
             AppendCanonicalOptionalFloat(settings, prefix + "emissiveStrength", override.emissiveStrength);
+            const auto& p = override.transport;
+            if (p.flags == 0)
+                continue; // Do not append even an empty field to existing V2 recipes.
+
+            const std::string transport = prefix + "transport.";
+            settings += transport + "writerAbi=" + std::string(Resource::RVX_MATERIAL_ARTIFACT_WRITER_ABI_V3) + '\n';
+            AppendCanonicalUInt64(settings, (transport + "schemaVersion").c_str(),
+                                  Resource::RVX_MATERIAL_ARTIFACT_SCHEMA_VERSION_V3);
+            AppendCanonicalUInt64(settings, (transport + "layout").c_str(), GetMaterialParameterLayoutHashV3());
+            AppendCanonicalUInt64(settings, (transport + "flags").c_str(), p.flags);
+            const auto scalar = [&](const std::string& field, float value)
+            {
+                AppendCanonicalFloat(settings, (transport + field).c_str(), value);
+            };
+            const auto rgb = [&](const std::string& field, const Vec3& value)
+            {
+                scalar(field + ".red", value.x);
+                scalar(field + ".green", value.y);
+                scalar(field + ".blue", value.z);
+            };
+            scalar("anisotropyStrength", p.anisotropyStrength);
+            scalar("anisotropyRotation", p.anisotropyRotation);
+            rgb("sheenColor", p.sheenColor);
+            scalar("sheenRoughness", p.sheenRoughness);
+            rgb("leafColor", p.leafColor);
+            scalar("leafWeight", p.leafWeight);
+            rgb("meanFreePathMeters", p.meanFreePathMeters);
+            scalar("subsurfaceWeight", p.subsurfaceWeight);
+            rgb("fiberAbsorption", p.fiberAbsorption);
+            scalar("longitudinalRoughness", p.longitudinalRoughness);
+            scalar("azimuthalRoughness", p.azimuthalRoughness);
         }
     }
 
@@ -3239,7 +3272,98 @@ namespace
         target += cleanupError;
     }
 
-    bool PublishStagedCookPackage(const CookPublicationPaths& paths, std::string& outError)
+    bool AllowPublicationStep(const Detail::CookPublicationHooks& hooks,
+                              Detail::CookPublicationStep step,
+                              const fs::path& path,
+                              std::string& error)
+    {
+        if (!hooks.before)
+        {
+            return true;
+        }
+        try
+        {
+            const auto failure = hooks.before(step, path);
+            if (!failure)
+            {
+                return true;
+            }
+            error = "Cook operation failed for '" + path.string() + "': " + failure.message();
+        }
+        catch (const std::exception& exception)
+        {
+            error = exception.what();
+        }
+        catch (...)
+        {
+            error = "Unknown failure in cook publication operation";
+        }
+        return false;
+    }
+
+    // The new generation is already live. Even diagnostic failures must not
+    // escape to CookDirectory's pre-publication exception handler.
+    void ReportRetainedBackup(const Detail::CookPublicationHooks& hooks,
+                              const fs::path& backup,
+                              std::string_view reason) noexcept
+    {
+        try
+        {
+            const auto utf8 = backup.generic_u8string();
+            const auto* name = reinterpret_cast<const char*>(utf8.c_str());
+            try
+            {
+                if (hooks.warning)
+                {
+                    hooks.warning(backup, reason);
+                    return;
+                }
+                if (const auto& logger = Log::GetCoreLogger())
+                {
+                    logger->warn("Cook published successfully but backup cleanup failed at '{}': {}",
+                                 name, reason);
+                    return;
+                }
+            }
+            catch (...)
+            {
+                // A throwing sink must not suppress the second cleanup attempt.
+            }
+            std::fprintf(stderr, "Cook published; could not clean backup '%s': %.*s\n",
+                         name, static_cast<int>(reason.size()), reason.data());
+        }
+        catch (...)
+        {
+            std::fputs("Cook published; backup cleanup failed (path unavailable)\n", stderr);
+        }
+    }
+
+    void CleanupPublishedBackup(const Detail::CookPublicationHooks& hooks,
+                                Detail::CookPublicationStep step,
+                                const fs::path& backup) noexcept
+    {
+        try
+        {
+            std::string error;
+            if (!AllowPublicationStep(hooks, step, backup, error) ||
+                !RemoveTransactionPath(backup, error))
+            {
+                ReportRetainedBackup(hooks, backup, error);
+            }
+        }
+        catch (const std::exception& exception)
+        {
+            ReportRetainedBackup(hooks, backup, exception.what());
+        }
+        catch (...)
+        {
+            ReportRetainedBackup(hooks, backup, "Unknown backup cleanup failure");
+        }
+    }
+
+    bool PublishStagedCookPackage(const CookPublicationPaths& paths,
+                                  const Detail::CookPublicationHooks& hooks,
+                                  std::string& outError)
     {
         bool hadOutput = false;
         if (!PathExists(paths.finalOutputRoot, hadOutput, outError))
@@ -3264,19 +3388,10 @@ namespace
         bool outputMovedToBackup = false;
         bool stagedOutputPublished = false;
         bool manifestMovedToBackup = false;
-        bool stagedManifestPublished = false;
 
         const auto rollback = [&](std::string primaryError)
         {
             std::string rollbackErrors;
-            if (stagedManifestPublished)
-            {
-                std::string removeError;
-                if (!RemoveTransactionPath(paths.manifestPath, removeError))
-                {
-                    AppendCleanupFailure(rollbackErrors, removeError);
-                }
-            }
             if (manifestMovedToBackup)
             {
                 std::string restoreError;
@@ -3299,7 +3414,9 @@ namespace
             if (outputMovedToBackup)
             {
                 std::string restoreError;
-                if (!RenameTransactionPath(outputBackup,
+                if (!AllowPublicationStep(hooks, Detail::CookPublicationStep::RestoreOutput,
+                                          outputBackup, restoreError) ||
+                    !RenameTransactionPath(outputBackup,
                                            paths.finalOutputRoot,
                                            "Failed to restore previous cooked package",
                                            restoreError))
@@ -3357,26 +3474,29 @@ namespace
             }
             manifestMovedToBackup = hadManifest;
 
-            if (!RenameTransactionPath(paths.stagingManifestPath,
+            if (!AllowPublicationStep(hooks, Detail::CookPublicationStep::PublishExternalManifest,
+                                      paths.manifestPath, outError) ||
+                !RenameTransactionPath(paths.stagingManifestPath,
                                        paths.manifestPath,
                                        "Failed to publish staged external cook manifest",
                                        outError))
             {
                 return rollback(outError);
             }
-            stagedManifestPublished = true;
         }
 
-        std::string cleanupError;
-        if (outputMovedToBackup && !RemoveTransactionPath(outputBackup, cleanupError))
+        // Commit: the directory (including an internal manifest) and any
+        // external manifest have been published. Rollback is no longer safe
+        // once even one old file has been removed.
+        if (outputMovedToBackup)
         {
-            return rollback("Cook package publication succeeded but previous package cleanup failed: " +
-                            cleanupError);
+            CleanupPublishedBackup(hooks, Detail::CookPublicationStep::RemoveOutputBackup,
+                                   outputBackup);
         }
-        if (manifestMovedToBackup && !RemoveTransactionPath(manifestBackup, cleanupError))
+        if (manifestMovedToBackup)
         {
-            return rollback("Cook package publication succeeded but previous manifest cleanup failed: " +
-                            cleanupError);
+            CleanupPublishedBackup(hooks, Detail::CookPublicationStep::RemoveManifestBackup,
+                                   manifestBackup);
         }
 
         outError.clear();
@@ -3877,6 +3997,21 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
                                            ImportOptionsProvider optionsProvider,
                                            StagingMutator stagingMutator)
 {
+    return Detail::CookDirectory(*this, sourceDir, outputDir, recursive, manifestPath, {},
+                                 std::move(callback), std::move(optionsProvider),
+                                 std::move(stagingMutator));
+}
+
+CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
+                                   const fs::path& sourceDir,
+                                   const fs::path& outputDir,
+                                   bool recursive,
+                                   const fs::path& manifestPath,
+                                   const CookPublicationHooks& hooks,
+                                   AssetPipeline::ProgressCallback callback,
+                                   AssetPipeline::ImportOptionsProvider optionsProvider,
+                                   AssetPipeline::StagingMutator stagingMutator)
+{
     CookManifest manifest;
     manifest.recursive = recursive;
 
@@ -3932,7 +4067,7 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
     try
     {
         std::vector<fs::path> filesToImport =
-            CollectImportableFiles(*this, canonicalSourceRoot, recursive);
+            CollectImportableFiles(pipeline, canonicalSourceRoot, recursive);
         // Effects bind an already cooked sidecar product (for example a
         // flipbook .rva). Keep the lexical order within each phase, but make
         // the dependency contract explicit: every non-Effect product cooks
@@ -3944,10 +4079,10 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
         for (const fs::path& filePath : filesToImport)
         {
             const IAssetImporter* const importer =
-                GetImporter(filePath.extension().string());
+                pipeline.GetImporter(filePath.extension().string());
             const AssetType type = importer
                 ? importer->GetAssetType()
-                : GetAssetTypeFromExtension(ToLower(filePath.extension().string()));
+                : AssetPipeline::GetAssetTypeFromExtension(ToLower(filePath.extension().string()));
             (type == AssetType::Effect ? effectFiles : nonEffectFiles).push_back(filePath);
         }
         filesToImport.clear();
@@ -3958,10 +4093,10 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
         for (const fs::path& filePath : filesToImport)
         {
             CookManifestEntry entry;
-            IAssetImporter* importer = GetImporter(filePath.extension().string());
+            IAssetImporter* importer = pipeline.GetImporter(filePath.extension().string());
             const AssetType assetType = importer
                 ? importer->GetAssetType()
-                : GetAssetTypeFromExtension(ToLower(filePath.extension().string()));
+                : AssetPipeline::GetAssetTypeFromExtension(ToLower(filePath.extension().string()));
             entry.type = assetType;
 
             std::error_code relativeError;
@@ -4073,7 +4208,7 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
                         }
                         else
                         {
-                            result = ImportAsset(filePath, outPath, importOptions);
+                            result = pipeline.ImportAsset(filePath, outPath, importOptions);
                         }
 
                         entry.success = result.success;
@@ -4222,7 +4357,7 @@ CookManifest AssetPipeline::CookDirectory(const fs::path& sourceDir,
         }
 
         std::string publishError;
-        if (!PublishStagedCookPackage(publication, publishError))
+        if (!PublishStagedCookPackage(publication, hooks, publishError))
         {
             manifest.manifestWritten = false;
             manifest.manifestError = "Cook transaction publication failed: " + publishError;
@@ -4678,6 +4813,88 @@ namespace
         return true;
     }
 
+    bool HasUsableTransportBasis(const Mesh& mesh)
+    {
+        const auto* normal = mesh.GetAttribute(VertexBufferNames::Normal);
+        const auto* tangent = mesh.GetAttribute(VertexBufferNames::Tangent);
+        if (!normal || !tangent || !normal->GetData() || !tangent->GetData() ||
+            normal->GetType() != AttributeType::Float || normal->GetComponents() != 3 ||
+            tangent->GetType() != AttributeType::Float || tangent->GetComponents() != 4 ||
+            !mesh.GetVertexCount() || normal->GetVertexCount() != mesh.GetVertexCount() ||
+            tangent->GetVertexCount() != mesh.GetVertexCount())
+            return false;
+
+        const auto* n = static_cast<const float*>(normal->GetData());
+        const auto* t = static_cast<const float*>(tangent->GetData());
+        for (size_t i = 0; i < mesh.GetVertexCount(); ++i, n += 3, t += 4)
+        {
+            // Import normalizes both axes. A tangent parallel to the normal
+            // still collapses when projected into the shading plane.
+            const auto bitangent = glm::cross(Vec3(n[0], n[1], n[2]), Vec3(t[0], t[1], t[2]));
+            const float lengthSquared = glm::dot(bitangent, bitangent);
+            if (!std::isfinite(lengthSquared) || lengthSquared <= 1.0e-8f ||
+                (t[3] != 1.0f && t[3] != -1.0f))
+                return false;
+        }
+        return true;
+    }
+
+    bool ValidateTransportBindings(const Resource::GLTFImportResult& imported,
+                                   const std::vector<const MaterialCookOverride*>& overrides,
+                                   bool toon, std::string& error)
+    {
+        constexpr uint32 directional = RVX_MATERIAL_TRANSPORT_ANISOTROPY | RVX_MATERIAL_TRANSPORT_FIBER;
+        std::unordered_set<uint32> required;
+        for (size_t i = 0; i < overrides.size(); ++i)
+        {
+            const auto* item = overrides[i];
+            if (!item || item->transport == MaterialTransportParameters{})
+                continue;
+            if (!item->transport.flags || toon ||
+                imported.materials[i]->GetWorkflow() != MaterialWorkflow::MetallicRoughness)
+            {
+                error = "Transport material '" + item->materialName +
+                        "' requires an explicit model and metallic-roughness source without a ToonLit override";
+                return false;
+            }
+            if (item->transport.flags & directional)
+                required.insert(static_cast<uint32>(i));
+        }
+        if (required.empty())
+            return true;
+
+        for (size_t i = 0; i < imported.meshes.size(); ++i)
+        {
+            const auto& mesh = imported.meshes[i];
+            if (!mesh)
+            {
+                error = "Missing mesh during transport basis validation";
+                return false;
+            }
+            for (const auto& submesh : mesh->GetSubMeshes())
+            {
+                const auto id = submesh.materialId;
+                if (id >= overrides.size() || !overrides[id] || !(overrides[id]->transport.flags & directional))
+                    continue;
+                if (i >= imported.authoredTangentBases.size() || !imported.authoredTangentBases[i] ||
+                    !HasUsableTransportBasis(*mesh))
+                {
+                    error = "Transport material '" + overrides[id]->materialName + "' on primitive " +
+                            std::to_string(i) + " requires an authored, nondegenerate NORMAL/TANGENT basis";
+                    return false;
+                }
+                required.erase(id);
+            }
+        }
+        if (!required.empty())
+        {
+            error = "No primitive with an authored tangent for transport material '" +
+                    overrides[*required.begin()]->materialName + "'";
+            return false;
+        }
+        return true;
+    }
+
     void ApplyMaterialCookOverride(const MaterialCookOverride& override,
                                    MaterialDefinition& material)
     {
@@ -4738,6 +4955,7 @@ namespace
             parameters.attenuationDistance = *override.attenuationDistance;
         if (override.emissiveStrength.has_value())
             parameters.emissiveStrength = *override.emissiveStrength;
+        parameters.transport = override.transport;
     }
 
     bool BuildCookedMaterialArtifact(
@@ -4933,7 +5151,13 @@ namespace
         }
         parameters.textureFlags = static_cast<uint32>(
             material.descriptor.featureMask & 0xffffffffull);
-        return Resource::FinalizeCookedMaterialArtifact(outArtifact, outError);
+        if (!Resource::FinalizeCookedMaterialArtifact(outArtifact, outError))
+        {
+            if (materialOverride && materialOverride->transport != MaterialTransportParameters{})
+                outError = "Transport material '" + materialOverride->materialName + "': " + outError;
+            return false;
+        }
+        return true;
     }
 } // namespace
 
@@ -5122,7 +5346,9 @@ ImportResult ModelImporter::Import(const fs::path& sourcePath,
     if (!ResolveMaterialCookOverrides(imported.materials,
                                       importOptions.materialOverrides,
                                       resolvedMaterialOverrides,
-                                      result.error))
+                                      result.error) ||
+        !ValidateTransportBindings(imported, resolvedMaterialOverrides,
+                                   importOptions.overrideAllMaterialsToToonLit, result.error))
     {
         return result;
     }

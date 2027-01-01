@@ -1,3 +1,4 @@
+#include "GPUScene/GPUSceneUpdate.h"
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/RenderSceneDatabase.h"
 #include "RenderContracts/RenderFramePacketV5.h"
@@ -8,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <memory>
@@ -304,6 +306,103 @@ TEST(RenderIncrementalSceneScaleValidation,
         RecordProperty(
             "render_scene_" + scale + "_retained_one_percent_us",
             ElapsedMicroseconds(retainedDirtyBegin, retainedDirtyEnd));
+    }
+}
+
+TEST(RenderIncrementalSceneScaleValidation,
+     ContinuousOnePercentMotionPublishesOnlyMovingAndSettlingObjects)
+{
+    using namespace RVX;
+    RegistryFixture resources;
+    const auto mesh = resources.AddReady({9150}, RenderResourceKind::Mesh, true);
+    for (const uint32 count : {1'000U, 10'000U, 100'000U})
+    {
+        SCOPED_TRACE(count);
+        const uint32 moving = count / 100U;
+        RenderSceneDatabase database;
+        RenderScene scene;
+        GPUSceneUpdate gpu;
+        RenderSceneMutationAccumulator reset;
+        reset.Begin(0, true);
+        for (uint32 i = 0; i < count; ++i)
+            ASSERT_TRUE(reset.UpsertPrimitive(MakePrimitive(i + 1U, mesh, {},
+                {static_cast<float32>(i), 0, 0}, i), true));
+        ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
+
+        uint64 applyUs = 0;
+        uint64 publicationUs = 0;
+        uint64 presentUs = 0;
+        uint64 rebuilt = 0;
+        uint64 published = 0;
+        // Bootstrap and settle once, move the same set for three frames,
+        // switch to a disjoint set, stop, then verify a truly static frame.
+        for (uint64 sequence = 1; sequence <= 8; ++sequence)
+        {
+            SCOPED_TRACE(sequence);
+            const bool moves = sequence >= 3 && sequence <= 6;
+            if (moves)
+            {
+                RenderSceneMutationAccumulator delta;
+                delta.Begin(database.GetRevision());
+                for (uint32 i = sequence == 6 ? 1U : 0U; i < count; i += 100U)
+                    ASSERT_TRUE(delta.UpsertPrimitive(MakePrimitive(i + 1U, mesh, {},
+                        {static_cast<float32>(i), static_cast<float32>(sequence), 0}, i)));
+                ASSERT_TRUE(database.Apply(delta.Build(database.GetRevision() + 1)).IsApplied());
+            }
+            const auto frame = MakeFrame(sequence, database.GetRevision());
+            ASSERT_NE(frame, nullptr);
+            const auto before = Clock::now();
+            const auto result = scene.ApplyFrameV5(*frame, database, resources.registry);
+            const auto applied = Clock::now();
+            ASSERT_TRUE(result.IsApplied());
+            const auto& changed = scene.GetGPUSceneChangedObjectIds();
+            const auto& removed = scene.GetGPUSceneRemovedObjectIds();
+            const auto upload = scene.IsFullGPUSceneMutation()
+                ? gpu.Publish(scene, resources.registry)
+                : gpu.PublishIncremental(scene, changed, removed, resources.registry);
+            const auto committed = Clock::now();
+            ASSERT_EQ(upload.failureReason, GPUScenePublicationFailureReason::None);
+            ASSERT_TRUE(upload.complete);
+            ASSERT_EQ(upload.committedSourceSequence, sequence);
+            const auto presentStart = Clock::now();
+            scene.MarkAcceptedFrameRendered();
+            ASSERT_TRUE(scene.CommitPendingPresentedSceneReceipt(sequence));
+            const auto end = Clock::now();
+            if (sequence < 3)
+                continue;
+            applyUs += ElapsedMicroseconds(before, applied);
+            publicationUs += ElapsedMicroseconds(applied, committed);
+            presentUs += ElapsedMicroseconds(presentStart, end);
+            rebuilt += scene.GetRetainedStats().lastRebuiltObjectCount;
+            published += upload.candidateObjectCount;
+            const uint32 expected = sequence == 8 ? 0U : sequence == 6 ? moving * 2U : moving;
+            EXPECT_EQ(scene.GetRetainedStats().fullRebuildCount, 1U);
+            EXPECT_EQ(upload.mutationTotals.fullPublicationCount, 1U);
+            EXPECT_EQ(scene.GetRetainedStats().lastRebuiltObjectCount, moves ? moving : 0U);
+            EXPECT_EQ(upload.candidateObjectCount, expected);
+            EXPECT_EQ(upload.updateCount, expected);
+            EXPECT_TRUE(removed.empty());
+            EXPECT_EQ(changed.size(), expected);
+            auto sorted = changed;
+            std::sort(sorted.begin(), sorted.end());
+            EXPECT_EQ(std::adjacent_find(sorted.begin(), sorted.end()), sorted.end());
+            if (sorted.size() == expected)
+            {
+                for (uint32 i = 0; i < expected; ++i)
+                {
+                    const uint32 index = sequence == 6 ? (i / 2U) * 100U + i % 2U
+                        : i * 100U + (sequence == 7 ? 1U : 0U);
+                    ASSERT_EQ(sorted[i], index + 1U);
+                }
+            }
+        }
+        const auto prefix = "render_scene_" + std::to_string(count) + "_continuous_";
+        RecordProperty(prefix + "apply_us", applyUs);
+        RecordProperty(prefix + "publish_us", publicationUs);
+        RecordProperty(prefix + "present_us", presentUs);
+        RecordProperty(prefix + "rebuilt_objects", rebuilt);
+        RecordProperty(prefix + "published_objects", published);
+        RecordProperty(prefix + "full_publications", gpu.GetStats().mutationTotals.fullPublicationCount);
     }
 }
 

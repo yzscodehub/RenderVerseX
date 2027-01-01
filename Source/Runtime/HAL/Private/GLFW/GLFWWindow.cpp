@@ -66,6 +66,13 @@ namespace RVX::HAL
         glfwWindowHint(GLFW_DECORATED, desc.decorated ? GLFW_TRUE : GLFW_FALSE);
         glfwWindowHint(GLFW_FOCUSED, desc.focusOnShow ? GLFW_TRUE : GLFW_FALSE);
         glfwWindowHint(GLFW_FOCUS_ON_SHOW, desc.focusOnShow ? GLFW_TRUE : GLFW_FALSE);
+#ifdef _WIN32
+        // An unfocused GLFW window can still cover the foreground application.
+        // Defer its first show until Win32 can place it at the bottom atomically.
+        const bool showBehind = !desc.fullscreen && !desc.focusOnShow;
+        if (showBehind)
+            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+#endif
 
         // Create window
         m_window = glfwCreateWindow(
@@ -81,6 +88,21 @@ namespace RVX::HAL
             LOG_ERROR("Failed to create GLFW window");
             return;
         }
+
+#ifdef _WIN32
+        if (showBehind)
+        {
+            const HWND handle = glfwGetWin32Window(m_window);
+            constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+            if (!handle || !::SetWindowPos(handle, HWND_BOTTOM, 0, 0, 0, 0, flags))
+            {
+                LOG_ERROR("Failed to show the GLFW window in the background");
+                glfwDestroyWindow(m_window);
+                m_window = nullptr;
+                return;
+            }
+        }
+#endif
 
         if (desc.graphicsApi == WindowGraphicsApi::OpenGL)
         {
@@ -109,8 +131,7 @@ namespace RVX::HAL
             m_window = nullptr;
         }
 
-        --s_glfwInitCount;
-        if (s_glfwInitCount == 0)
+        if (s_glfwInitCount > 0 && --s_glfwInitCount == 0)
         {
             glfwTerminate();
         }
@@ -231,11 +252,13 @@ namespace RVX::HAL
             self->m_desc.width = static_cast<uint32>(width);
             self->m_desc.height = static_cast<uint32>(height);
 
-            // Publish resize event
-            EventBus::Get().Publish(WindowResizedEvent{
-                static_cast<uint32>(width),
-                static_cast<uint32>(height)
-            });
+            if (self->m_desc.publishFramebufferResizeEvents)
+            {
+                EventBus::Get().Publish(WindowResizedEvent{
+                    static_cast<uint32>(width),
+                    static_cast<uint32>(height)
+                });
+            }
         }
     }
 
@@ -254,7 +277,10 @@ namespace RVX::HAL
     // Factory function
     std::unique_ptr<IWindow> CreateWindow(const WindowDesc& desc)
     {
-        return std::make_unique<GLFWWindow>(desc);
+        auto window = std::make_unique<GLFWWindow>(desc);
+        if (!window->GetInternalHandle())
+            return nullptr;
+        return window;
     }
 
 } // namespace RVX::HAL

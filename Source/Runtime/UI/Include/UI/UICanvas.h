@@ -77,10 +77,10 @@ public:
     // Focus Management
     // =========================================================================
 
-    Widget* GetFocusedWidget() const { return m_focusedWidget; }
+    Widget* GetFocusedWidget() const;
     void SetFocusedWidget(Widget* widget);
     void ClearFocus();
-    Widget* GetFocusScopeRoot() const { return m_focusScopeRoot; }
+    Widget* GetFocusScopeRoot() const;
     void SetFocusScopeRoot(Widget* widget);
     void ClearFocusScopeRoot();
     bool FocusNextWidget(bool reverse = false);
@@ -129,7 +129,10 @@ public:
 
 private:
     void UpdateLayout();
-    Widget* ResolveFocusTraversalRoot();
+    Widget::Ptr LockAttachedWidget(const Widget::WeakPtr& widget) const;
+    Widget::Ptr ResolveFocusTraversalRoot() const;
+    bool CanFocus(const Widget::Ptr& widget) const;
+    Widget::Ptr HitTestAttached(const Vec2& position) const;
     bool TryDispatchReleaseToRebuiltPressedWidget(const UIEvent& event);
 
     float m_width = 0.0f;
@@ -138,10 +141,13 @@ private:
     bool m_enabled = true;
 
     Widget::Ptr m_root;
-    Widget* m_focusScopeRoot = nullptr;
-    Widget* m_focusedWidget = nullptr;
-    Widget* m_hoveredWidget = nullptr;
-    Widget* m_pressedWidget = nullptr;
+    Widget::WeakPtr m_focusScopeRoot;
+    Widget::WeakPtr m_focusedWidget;
+    Widget::WeakPtr m_hoveredWidget;
+    Widget::WeakPtr m_pressedWidget;
+    uint64 m_focusRevision = 0;
+    uint64 m_captureRevision = 0;
+    uint64 m_hoverRevision = 0;
     std::string m_rebuiltPressedWidgetName;
 };
 

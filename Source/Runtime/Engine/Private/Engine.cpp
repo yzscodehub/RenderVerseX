@@ -375,8 +375,23 @@ void Engine::Shutdown()
     // World compositions remain live with Resource and Render.  A failed
     // drain intentionally retains all state so a later owner-thread Tick or
     // Shutdown retry can publish the exact active frozen snapshot again.
-    ShutdownWorlds();
-    if (!m_worlds.empty() && m_ecsRenderComposition)
+    const bool deviceLostBeforeWorldDrain = !m_worlds.empty() && m_ecsRenderComposition &&
+                                            m_ecsRenderComposition->IsRenderDeviceLost();
+    if (deviceLostBeforeWorldDrain)
+    {
+        // Close Render before the World attempts to admit more presentation-dependent
+        // retirements. Resource owners can then consume terminal backend proof.
+        if (m_ecsRenderComposition->TryDrainDeviceLostRender())
+        {
+            ShutdownWorlds();
+        }
+        shutdown.render = m_ecsRenderComposition->GetStats().lastShutdownResult;
+    }
+    else
+    {
+        ShutdownWorlds();
+    }
+    if (!deviceLostBeforeWorldDrain && !m_worlds.empty() && m_ecsRenderComposition)
     {
         if (const auto* render = GetSubsystem<RenderSubsystem>())
         {
@@ -390,10 +405,14 @@ void Engine::Shutdown()
             const bool diagnosticGraphRejected =
                 m_config.renderRuntime.graphicsOnlyForPassDiagnostics &&
                 diagnostics.HasUnsubmittedGraphFailure();
-            if (presentationWasRejected || diagnosticGraphRejected ||
+            const bool deviceLost = m_ecsRenderComposition->IsRenderDeviceLost();
+            if (deviceLost || presentationWasRejected || diagnosticGraphRejected ||
                 m_ecsRenderComposition->IsPresentationSurfaceUnavailable())
             {
-                if (m_ecsRenderComposition->TryDrainUnavailablePresentation())
+                const bool drained = deviceLost
+                    ? m_ecsRenderComposition->TryDrainDeviceLostRender()
+                    : m_ecsRenderComposition->TryDrainUnavailablePresentation();
+                if (drained)
                 {
                     ShutdownWorlds();
                 }
@@ -684,12 +703,11 @@ void Engine::TickWorlds(float deltaTime)
         }
 
         const WorldEcsRuntimeCompositionTickResult result = entry.ecsRuntime->Tick(request);
-        // Do not subtract requested work. A processor failure can execute a
-        // prefix of fixed steps; only Scene's exact executed count consumes
-        // the accumulator, preserving all unexecuted simulation time.
-        if (result.scene.fixedStepsExecuted != 0 && physics.fixedTimeStep > 0.0f)
+        // Keep unadvanced time for a new step sequence. A post-simulation
+        // failure must not cause physics or its input commands to run twice.
+        if (result.fixedStepsConsumed != 0 && physics.fixedTimeStep > 0.0f)
         {
-            const float64 executedSeconds = static_cast<float64>(result.scene.fixedStepsExecuted) *
+            const float64 executedSeconds = static_cast<float64>(result.fixedStepsConsumed) *
                                             static_cast<float64>(physics.fixedTimeStep);
             entry.fixedTimeAccumulatorSeconds = std::max(
                 0.0,

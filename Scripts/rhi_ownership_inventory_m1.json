@@ -2,6 +2,240 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "path": "Source/Runtime/Render/Private/PostProcess/DisplayReadback.h",
+      "owner": "DisplayReadback",
+      "symbol": "m_staging",
+      "policy": "SubmissionBatch",
+      "completionSource": "The submitted graph completion for this capture and its verified final presentation and device idle result.",
+      "normalRelease": "Retain the exact readback buffer through capture completion and validate frame and request before mapping. Discard an unsubmitted capture with its graph.",
+      "deviceLostRelease": "Drop the failed capture without reading the invalid staging data. Release the retained allocation during terminal device teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Lighting/StaticLocalShadowCache.cpp",
+      "owner": "ShadowAllocation",
+      "symbol": "texture",
+      "policy": "PoolAvailability",
+      "completionSource": "The last submitted render graph GPUCompletionToken of the exact retained atlas texture and frame slot.",
+      "normalRelease": "Reuse only after completion. On invalidation transfer an in-flight allocation to the matching retirement token. Retain the imported physical owner for every recording.",
+      "deviceLostRelease": "Abandon cache entries and retire graph and device objects during ordered device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",
+      "owner": "CoatPipelines",
+      "symbol": "trace",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",
+      "owner": "CoatPipelines",
+      "symbol": "table",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",
+      "owner": "CoatPipelines",
+      "symbol": "traceLayout",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",
+      "owner": "CoatPipelines",
+      "symbol": "filter",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",
+      "owner": "CoatPipelines",
+      "symbol": "filterLayout",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Passes/VirtualGeometryCapture.h",
+      "owner": "VirtualGeometryCapture",
+      "symbol": "m_staging",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph submission completion of the exact capture and the matching presented frame readback.",
+      "normalRelease": "Retain the staging buffer in the graph and capture. Map only the matching confirmed result and unmap before dropping capture ownership. Discard unsubmitted work.",
+      "deviceLostRelease": "Abandon the readback without mapping and release the retained buffer during ordered device-loss teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Passes/VirtualGeometryRaster.cpp",
+      "owner": "ComputeProgram",
+      "symbol": "shader",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph completion token for the V6 leaf culling or triangle compaction dispatch.",
+      "normalRelease": "Retain the compute program objects in the submission until completion. The graph discards unsubmitted recordings without publishing them.",
+      "deviceLostRelease": "Discard the failed graph capture and release the retained compute objects during ordered device-loss teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Passes/VirtualGeometryRaster.cpp",
+      "owner": "ComputeProgram",
+      "symbol": "bindings",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph completion token for the V6 leaf culling or triangle compaction dispatch.",
+      "normalRelease": "Retain the compute program objects in the submission until completion. The graph discards unsubmitted recordings without publishing them.",
+      "deviceLostRelease": "Discard the failed graph capture and release the retained compute objects during ordered device-loss teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Passes/VirtualGeometryRaster.cpp",
+      "owner": "ComputeProgram",
+      "symbol": "layout",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph completion token for the V6 leaf culling or triangle compaction dispatch.",
+      "normalRelease": "Retain the compute program objects in the submission until completion. The graph discards unsubmitted recordings without publishing them.",
+      "deviceLostRelease": "Discard the failed graph capture and release the retained compute objects during ordered device-loss teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Passes/VirtualGeometryRaster.cpp",
+      "owner": "ComputeProgram",
+      "symbol": "pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph completion token for the V6 leaf culling or triangle compaction dispatch.",
+      "normalRelease": "Retain the compute program objects in the submission until completion. The graph discards unsubmitted recordings without publishing them.",
+      "deviceLostRelease": "Discard the failed graph capture and release the retained compute objects during ordered device-loss teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/Passes/VirtualGeometrySurfaceCapture.h",
+      "owner": "VirtualGeometrySurfaceCapture",
+      "symbol": "m_staging",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph submission completion of the exact capture and the matching presented frame readback.",
+      "normalRelease": "Retain the staging buffer in the graph and capture. Map only the matching confirmed result and unmap before dropping capture ownership. Discard unsubmitted work.",
+      "deviceLostRelease": "Abandon the readback without mapping and release the retained buffer during ordered device-loss teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/CoatFilter.cpp",
+      "owner": "CoatFilter",
+      "symbol": "pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/CoatFilter.cpp",
+      "owner": "CoatFilter",
+      "symbol": "layout",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/CoatFilter.cpp",
+      "owner": "CoatFilter",
+      "symbol": "constants",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/CoatFilter.h",
+      "owner": "CoatFilterInputs",
+      "symbol": "pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/CoatFilter.h",
+      "owner": "CoatFilterInputs",
+      "symbol": "layout",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/CoatFilter.h",
+      "owner": "Slot",
+      "symbol": "radiance",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph imports retained until the terminal token of this view completes",
+      "normalRelease": "Only a presented candidate advances. Graph imports retain both slots through retirement even when the owner resizes or discards them.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/CoatFilter.h",
+      "owner": "Slot",
+      "symbol": "surface",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderGraph imports retained until the terminal token of this view completes",
+      "normalRelease": "Only a presented candidate advances. Graph imports retain both slots through retirement even when the owner resizes or discards them.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/CoatTrace.cpp",
+      "owner": "Reset",
+      "symbol": "counters",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+      "owner": "IncidentDispatch",
+      "symbol": "pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+      "owner": "IncidentDispatch",
+      "symbol": "table",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+      "owner": "IncidentDispatch",
+      "symbol": "layout",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+      "owner": "IncidentDispatch",
+      "symbol": "constants",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+      "owner": "IncidentDispatch",
+      "symbol": "counters",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker token of the graph execution retaining this incident-light dispatch",
+      "normalRelease": "The pass retains the scene, pipeline, bindings and uploaded data through queue completion. Unsubmitted graphs release their own references.",
+      "deviceLostRelease": "Abandon the candidate and release graph and owner references during device-lost teardown."
+    },
+    {
       "path": "Source/Runtime/Render/Private/RayTracing/ResidentProbeCache.h",
       "owner": "ResidentProbeCache",
       "symbol": "m_workList",
@@ -194,37 +428,37 @@
   "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
   "owner": "RayTracingPipelines",
   "symbol": "m_diffuseGISpatialShader",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
+  "policy": "ShutdownAfterDrain",
+  "completionSource": "RenderContext::DrainForShutdown precedes normal SceneRenderer and PipelineCache shutdown. Graph copies follow their own exact RenderSubmissionTracker token.",
+  "normalRelease": "RayTracingPipelines::Reset drops the cached spatial reference on shutdown or reconfiguration. GISpatialData and its dependency snapshot retain the recorded objects through submission completion.",
+  "deviceLostRelease": "Reset the device-bound spatial cache without reuse. Release pending graph references via the device-lost submission path."
 },
 {
   "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
   "owner": "RayTracingPipelines",
   "symbol": "m_diffuseGISpatialPipeline",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
+  "policy": "ShutdownAfterDrain",
+  "completionSource": "RenderContext::DrainForShutdown precedes normal SceneRenderer and PipelineCache shutdown. Graph copies follow their own exact RenderSubmissionTracker token.",
+  "normalRelease": "RayTracingPipelines::Reset drops the cached spatial reference on shutdown or reconfiguration. GISpatialData and its dependency snapshot retain the recorded objects through submission completion.",
+  "deviceLostRelease": "Reset the device-bound spatial cache without reuse. Release pending graph references via the device-lost submission path."
 },
 {
   "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
   "owner": "RayTracingPipelines",
   "symbol": "m_diffuseGISpatialSetLayout",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
+  "policy": "ShutdownAfterDrain",
+  "completionSource": "RenderContext::DrainForShutdown precedes normal SceneRenderer and PipelineCache shutdown. Graph copies follow their own exact RenderSubmissionTracker token.",
+  "normalRelease": "RayTracingPipelines::Reset drops the cached spatial reference on shutdown or reconfiguration. GISpatialData and its dependency snapshot retain the recorded objects through submission completion.",
+  "deviceLostRelease": "Reset the device-bound spatial cache without reuse. Release pending graph references via the device-lost submission path."
 },
 {
   "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
   "owner": "RayTracingPipelines",
   "symbol": "m_diffuseGISpatialLayout",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
+  "policy": "ShutdownAfterDrain",
+  "completionSource": "RenderContext::DrainForShutdown precedes normal SceneRenderer and PipelineCache shutdown. Graph copies follow their own exact RenderSubmissionTracker token.",
+  "normalRelease": "RayTracingPipelines::Reset drops the cached spatial reference on shutdown or reconfiguration. GISpatialData and its dependency snapshot retain the recorded objects through submission completion.",
+  "deviceLostRelease": "Reset the device-bound spatial cache without reuse. Release pending graph references via the device-lost submission path."
 },
 {
   "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
@@ -273,39 +507,30 @@
 },
 {
   "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGICompositeShader",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
+  "owner": "DiffuseGIPipelineEntry",
+  "symbol": "setLayout",
+  "policy": "ShutdownAfterDrain",
+  "completionSource": "RenderContext::DrainForShutdown precedes normal SceneRenderer and PipelineCache shutdown. Graph copies follow their own exact RenderSubmissionTracker token.",
+  "normalRelease": "Reset and reconfiguration drop the cache reference directly. Each trace and composite variant releases its descriptor set layout after the pipeline and cached shader and layout dependencies. Recorded graphs retain their own layout references.",
+  "deviceLostRelease": "RayTracingPipelines resets both single and layered entries during device-lost teardown. Submission batches release their own retained references separately."
 },
 {
   "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGICompositePipeline",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
+  "owner": "DiffuseGIPipelineEntry",
+  "symbol": "pipeline",
+  "policy": "ShutdownAfterDrain",
+  "completionSource": "RenderContext::DrainForShutdown precedes normal SceneRenderer and PipelineCache shutdown. Graph copies follow their own exact RenderSubmissionTracker token.",
+  "normalRelease": "Reset and reconfiguration drop the cache reference directly. Reset the variant pipeline before its dependency snapshot. DiffuseGIFrame and GICompositeData keep the selected pipeline alive for recorded submissions.",
+  "deviceLostRelease": "RayTracingPipelines resets both single and layered entries during device-lost teardown. Submission batches release their own retained references separately."
 },
 {
   "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGICompositeSetLayout",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
-},
-{
-  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGICompositeLayout",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
+  "owner": "DiffuseGITraceEntry",
+  "symbol": "table",
+  "policy": "ShutdownAfterDrain",
+  "completionSource": "RenderContext::DrainForShutdown precedes normal SceneRenderer and PipelineCache shutdown. Graph copies follow their own exact RenderSubmissionTracker token.",
+  "normalRelease": "Reset and reconfiguration drop the cache reference directly. Release the variant shader table before its trace pipeline. The selected table is also retained by the submitted DiffuseGIFrame.",
+  "deviceLostRelease": "RayTracingPipelines resets both single and layered entries during device-lost teardown. Submission batches release their own retained references separately."
 },
 {
   "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
@@ -324,51 +549,6 @@
   "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
   "normalRelease": "recorded replacement retains immutable pipeline through submission completion",
   "deviceLostRelease": "submission batch explicit device-lost teardown"
-},
-{
-  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGIShaders",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
-},
-{
-  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGIPipeline",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
-},
-{
-  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGIShaderTable",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
-},
-{
-  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGISetLayout",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
-},
-{
-  "path": "Source/Runtime/Render/Private/Pipelines/RayTracingPipelines.cpp",
-  "owner": "RayTracingPipelines",
-  "symbol": "m_diffuseGIPipelineLayout",
-  "policy": "OwnerSnapshot",
-  "completionSource": "Render Thread per-domain last-submitted snapshot after final recording",
-  "normalRelease": "owner replacement retires after the captured snapshot completes",
-  "deviceLostRelease": "owner explicit device-lost teardown"
 },
 {
   "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
@@ -398,8 +578,8 @@
   "deviceLostRelease": "submission batch explicit device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
-  "owner": "DiffuseGIFrame",
+  "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+  "owner": "IncidentScene",
   "symbol": "accelerationStructure",
   "policy": "SubmissionBatch",
   "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
@@ -407,8 +587,8 @@
   "deviceLostRelease": "submission batch explicit device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
-  "owner": "DiffuseGIFrame",
+  "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+  "owner": "IncidentScene",
   "symbol": "sampler",
   "policy": "SubmissionBatch",
   "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
@@ -425,8 +605,8 @@
   "deviceLostRelease": "submission batch explicit device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
-  "owner": "DiffuseGIFrame",
+  "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+  "owner": "IncidentScene",
   "symbol": "materials",
   "policy": "SubmissionBatch",
   "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
@@ -434,8 +614,8 @@
   "deviceLostRelease": "submission batch explicit device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
-  "owner": "DiffuseGIFrame",
+  "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+  "owner": "IncidentScene",
   "symbol": "geometry",
   "policy": "SubmissionBatch",
   "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
@@ -470,8 +650,8 @@
   "deviceLostRelease": "submission batch explicit device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
-  "owner": "DiffuseGIFrame",
+  "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+  "owner": "IncidentScene",
   "symbol": "textures",
   "policy": "SubmissionBatch",
   "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
@@ -479,8 +659,8 @@
   "deviceLostRelease": "submission batch explicit device-lost teardown"
 },
 {
-  "path": "Source/Runtime/Render/Private/RayTracing/DiffuseGI.cpp",
-  "owner": "DiffuseGIFrame",
+  "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+  "owner": "IncidentScene",
   "symbol": "meshBuffers",
   "policy": "SubmissionBatch",
   "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit",
@@ -3954,6 +4134,15 @@
     },
     {
       "path": "Source/Runtime/RHI_Vulkan/Private/VulkanCommandContext.h",
+      "owner": "VulkanCommandContext",
+      "symbol": "m_submissionSegments",
+      "policy": "SubmissionBatch",
+      "completionSource": "Native graphics queue completion at each requested boundary. The final batch publishes the frame completion token.",
+      "normalRelease": "The context owns every ended primary until reset, reuse or destruction after completion. Discarded recordings release their unsubmitted segments before image retirement.",
+      "deviceLostRelease": "Keep the original fault and release the complete logical recording in ordered terminal teardown after the native drain attempt."
+    },
+    {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanCommandContext.h",
       "owner": "PendingAccelerationStructureBuild",
       "symbol": "accelerationStructure",
       "policy": "SubmissionBatch",
@@ -4214,6 +4403,42 @@
       "deviceLostRelease": "owner explicit device-lost teardown"
     },
     {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanSwapChain.cpp",
+      "owner": "PendingSwapchain",
+      "symbol": "buffers",
+      "policy": "SurfaceGeneration",
+      "completionSource": "Unpublished candidate with no acquisitions or submissions. On publication the live VulkanSwapChain owns the surface generation.",
+      "normalRelease": "On failure release views, image wrappers and semaphores before destroying the unused swap chain. On success transfer ownership to the live generation.",
+      "deviceLostRelease": "The pending generation was never submitted. Release its partial native objects while the device is still alive."
+    },
+    {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanSwapChain.cpp",
+      "owner": "PendingSwapchain",
+      "symbol": "handle",
+      "policy": "SurfaceGeneration",
+      "completionSource": "Unpublished candidate with no acquisitions or submissions. On publication the live VulkanSwapChain owns the surface generation.",
+      "normalRelease": "On failure release views, image wrappers and semaphores before destroying the unused swap chain. On success transfer ownership to the live generation.",
+      "deviceLostRelease": "The pending generation was never submitted. Release its partial native objects while the device is still alive."
+    },
+    {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanSwapChain.cpp",
+      "owner": "PendingSwapchain",
+      "symbol": "renderFinished",
+      "policy": "SurfaceGeneration",
+      "completionSource": "Unpublished candidate with no acquisitions or submissions. On publication the live VulkanSwapChain owns the surface generation.",
+      "normalRelease": "On failure release views, image wrappers and semaphores before destroying the unused swap chain. On success transfer ownership to the live generation.",
+      "deviceLostRelease": "The pending generation was never submitted. Release its partial native objects while the device is still alive."
+    },
+    {
+      "path": "Source/Runtime/RHI_Vulkan/Private/VulkanSwapChain.cpp",
+      "owner": "PendingSwapchain",
+      "symbol": "views",
+      "policy": "SurfaceGeneration",
+      "completionSource": "Unpublished candidate with no acquisitions or submissions. On publication the live VulkanSwapChain owns the surface generation.",
+      "normalRelease": "On failure release views, image wrappers and semaphores before destroying the unused swap chain. On success transfer ownership to the live generation.",
+      "deviceLostRelease": "The pending generation was never submitted. Release its partial native objects while the device is still alive."
+    },
+    {
       "path": "Source/Runtime/RHI_Vulkan/Private/VulkanSwapChain.h",
       "owner": "VulkanSwapChain",
       "symbol": "m_backBuffers",
@@ -4363,6 +4588,15 @@
       "symbol": "m_commandSignatures",
       "policy": "ShutdownAfterDrain",
       "completionSource": "Render Thread drain snapshot for every active queue",
+      "normalRelease": "component ownership releases only after normal queue drain",
+      "deviceLostRelease": "ordered explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/RHI_DX12/Private/DX12Device.h",
+      "owner": "DX12Device",
+      "symbol": "m_failureDrainFence",
+      "policy": "ShutdownAfterDrain",
+      "completionSource": "Exclusive terminal drain fence. Confirm each submitted physical queue marker in order, or observe native removal.",
       "normalRelease": "component ownership releases only after normal queue drain",
       "deviceLostRelease": "ordered explicit device-lost teardown"
     },
@@ -5706,6 +5940,15 @@
       "completionSource": "exact completion token stored on the physical pool entry",
       "normalRelease": "pool entry becomes available only after its exact token completes",
       "deviceLostRelease": "pool entry explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Private/GPUScene/GPUSceneUploader.cpp",
+      "owner": "ChargedBuffers",
+      "symbol": "buffers",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Exact upload completion for staging and joined last-use token for resident tables. Imported graphs and submitted batches independently retain the same snapshot.",
+      "normalRelease": "Release after the owning slot and all graph and submission references finish. A cancelled, unsubmitted import releases its graph reference on discard. Buffers are destroyed before the shared budget lease.",
+      "deviceLostRelease": "Keep the slot and lease on lost completion until explicit device-lost teardown also releases graph and submission owners."
     },
     {
       "path": "Source/Runtime/Render/Private/GPUScene/GPUSceneUploader.cpp",
@@ -7058,6 +7301,204 @@
       "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
+      "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+      "owner": "IncidentScene",
+      "symbol": "supplement",
+      "policy": "SubmissionBatch",
+      "completionSource": "Exact ray dispatch submission token. Graph and recorded trace retain the selected resource owners independently.",
+      "normalRelease": "The recording and submitted batch retain this immutable generation to completion. Cache reset drops only its own reference.",
+      "deviceLostRelease": "Explicit device teardown releases scene and submission owners after device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/IncidentTrace.h",
+      "owner": "ScreenInputs",
+      "symbol": "slots",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker completion token for the recorded screen trace.",
+      "normalRelease": "The frame owns the immutable material slot upload and the submitted trace retains it through queue completion.",
+      "deviceLostRelease": "Discard uncommitted mappings and release frame and submission references during device teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGIAdaptiveHistory.h",
+      "owner": "History",
+      "symbol": "m_guides",
+      "policy": "SubmissionBatch",
+      "completionSource": "Terminal graphics join for the probe plan and both exported guide slots, plus the final qualified presentation.",
+      "normalRelease": "Only a presented guide swaps roles. Imported textures and views are retained for each submission. Invalidating the owner drops its references without releasing in-flight work.",
+      "deviceLostRelease": "Poison the recording chain, discard the pending guide and release the two physical texture references on device teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGIGather.h",
+      "owner": "Pass",
+      "symbol": "pipeline",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker queue token for the recorded probe plan or gather compute pass.",
+      "normalRelease": "Pass data and the submission retain the pipeline and its parameter upload through completion. An unsubmitted graph releases its own references.",
+      "deviceLostRelease": "Discard the incomplete probe work and release graph and submission references on device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGIGather.h",
+      "owner": "Pass",
+      "symbol": "constants",
+      "policy": "SubmissionBatch",
+      "completionSource": "RenderSubmissionTracker queue token for the recorded probe plan or gather compute pass.",
+      "normalRelease": "Pass data and the submission retain the pipeline and its parameter upload through completion. An unsubmitted graph releases its own references.",
+      "deviceLostRelease": "Discard the incomplete probe work and release graph and submission references on device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGIReplay.h",
+      "owner": "Plane",
+      "symbol": "readback",
+      "policy": "SubmissionBatch",
+      "completionSource": "Exact DiffuseGIFrame completion token for all trace and diagnostic copy work.",
+      "normalRelease": "The pending frame retains replay resources for inspection after GPU completion and accepted presentation. Rejected frames retire after completion without inspection.",
+      "deviceLostRelease": "Discard the readback without mapping it and release the pending frame and submission references on loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGIReplay.h",
+      "owner": "Trial",
+      "symbol": "counter",
+      "policy": "SubmissionBatch",
+      "completionSource": "Exact DiffuseGIFrame completion token for all trace and diagnostic copy work.",
+      "normalRelease": "The pending frame retains replay resources for inspection after GPU completion and accepted presentation. Rejected frames retire after completion without inspection.",
+      "deviceLostRelease": "Discard the readback without mapping it and release the pending frame and submission references on loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGIReplay.h",
+      "owner": "Trial",
+      "symbol": "readback",
+      "policy": "SubmissionBatch",
+      "completionSource": "Exact DiffuseGIFrame completion token for all trace and diagnostic copy work.",
+      "normalRelease": "The pending frame retains replay resources for inspection after GPU completion and accepted presentation. Rejected frames retire after completion without inspection.",
+      "deviceLostRelease": "Discard the readback without mapping it and release the pending frame and submission references on loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGISurfaceCache.h",
+      "owner": "Recording",
+      "symbol": "source",
+      "policy": "SubmissionBatch",
+      "completionSource": "Completion token for the frame recording the clear, ray trace and header copy.",
+      "normalRelease": "The graph retains the physical buffers through completion. The pending frame inspects the header only after qualified presentation. Only validated tables can outlive the frame as published snapshots.",
+      "deviceLostRelease": "Invalidate the cache generation and drop recording and submitted references during teardown without publication."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGISurfaceCache.h",
+      "owner": "Recording",
+      "symbol": "table",
+      "policy": "SubmissionBatch",
+      "completionSource": "Completion token for the frame recording the clear, ray trace and header copy.",
+      "normalRelease": "The graph retains the physical buffers through completion. The pending frame inspects the header only after qualified presentation. Only validated tables can outlive the frame as published snapshots.",
+      "deviceLostRelease": "Invalidate the cache generation and drop recording and submitted references during teardown without publication."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGISurfaceCache.h",
+      "owner": "Recording",
+      "symbol": "zero",
+      "policy": "SubmissionBatch",
+      "completionSource": "Completion token for the frame recording the clear, ray trace and header copy.",
+      "normalRelease": "The graph retains the physical buffers through completion. The pending frame inspects the header only after qualified presentation. Only validated tables can outlive the frame as published snapshots.",
+      "deviceLostRelease": "Invalidate the cache generation and drop recording and submitted references during teardown without publication."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGISurfaceCache.h",
+      "owner": "Recording",
+      "symbol": "header",
+      "policy": "SubmissionBatch",
+      "completionSource": "Completion token for the frame recording the clear, ray trace and header copy.",
+      "normalRelease": "The graph retains the physical buffers through completion. The pending frame inspects the header only after qualified presentation. Only validated tables can outlive the frame as published snapshots.",
+      "deviceLostRelease": "Invalidate the cache generation and drop recording and submitted references during teardown without publication."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGISurfaceCache.h",
+      "owner": "Cache",
+      "symbol": "m_published",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Completed DiffuseGIFrame token, qualified presentation and matching scene generation. Each later read has its own submission token.",
+      "normalRelease": "Replace the published snapshot only with a newer accepted table. Invalidation releases the cache reference while in-flight reads retain theirs.",
+      "deviceLostRelease": "Invalidate the timeline and release the published snapshot without allowing stale completions to publish."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGISurfaceCache.h",
+      "owner": "Cache",
+      "symbol": "m_cold",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Each clear or cold trace retains its immutable input until its own submission completes.",
+      "normalRelease": "The cache releases reusable inputs on replacement or shutdown. Recorded frames and submissions retain their own references.",
+      "deviceLostRelease": "Drop cache inputs with the device and retire references held by pending submissions during teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGISurfaceCache.h",
+      "owner": "Cache",
+      "symbol": "m_zero",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Each clear or cold trace retains its immutable input until its own submission completes.",
+      "normalRelease": "The cache releases reusable inputs on replacement or shutdown. Recorded frames and submissions retain their own references.",
+      "deviceLostRelease": "Drop cache inputs with the device and retire references held by pending submissions during teardown."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGITables.h",
+      "owner": "SceneGIStaticTables",
+      "symbol": "m_setLayouts",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Exact ray dispatch submission token. Graph and recorded trace retain the selected resource owners independently.",
+      "normalRelease": "The recording and submitted batch retain this immutable generation to completion. Cache reset drops only its own reference.",
+      "deviceLostRelease": "Explicit device teardown releases scene and submission owners after device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGITables.h",
+      "owner": "SceneGIStaticTables",
+      "symbol": "m_layout",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Exact ray dispatch submission token. Graph and recorded trace retain the selected resource owners independently.",
+      "normalRelease": "The recording and submitted batch retain this immutable generation to completion. Cache reset drops only its own reference.",
+      "deviceLostRelease": "Explicit device teardown releases scene and submission owners after device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGITables.h",
+      "owner": "SceneGIStaticTables",
+      "symbol": "m_textures",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Exact ray dispatch submission token. Graph and recorded trace retain the selected resource owners independently.",
+      "normalRelease": "The recording and submitted batch retain this immutable generation to completion. Cache reset drops only its own reference.",
+      "deviceLostRelease": "Explicit device teardown releases scene and submission owners after device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGITables.h",
+      "owner": "SceneGIStaticTables",
+      "symbol": "m_meshBuffers",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Exact ray dispatch submission token. Graph and recorded trace retain the selected resource owners independently.",
+      "normalRelease": "The recording and submitted batch retain this immutable generation to completion. Cache reset drops only its own reference.",
+      "deviceLostRelease": "Explicit device teardown releases scene and submission owners after device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGITables.h",
+      "owner": "SceneGIStaticTables",
+      "symbol": "m_textureSet",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Exact ray dispatch submission token. Graph and recorded trace retain the selected resource owners independently.",
+      "normalRelease": "The recording and submitted batch retain this immutable generation to completion. Cache reset drops only its own reference.",
+      "deviceLostRelease": "Explicit device teardown releases scene and submission owners after device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Private/RayTracing/SceneGITables.h",
+      "owner": "SceneGIStaticTables",
+      "symbol": "m_meshSet",
+      "policy": "OwnerSnapshot",
+      "completionSource": "Exact ray dispatch submission token. Graph and recorded trace retain the selected resource owners independently.",
+      "normalRelease": "The recording and submitted batch retain this immutable generation to completion. Cache reset drops only its own reference.",
+      "deviceLostRelease": "Explicit device teardown releases scene and submission owners after device loss."
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
+      "owner": "PipelineCache",
+      "symbol": "m_transportPixelShaders",
+      "policy": "OwnerSnapshot",
+      "completionSource": "The recorded V3 raster binding retains the matching pixel program and native dependencies through submission completion.",
+      "normalRelease": "Release cache ownership on reset. Recorded snapshots release their own references after the last submitted queue use.",
+      "deviceLostRelease": "Explicit device-lost teardown clears submitted snapshots and the pipeline cache."
+    },
+    {
       "path": "Source/Runtime/Render/Include/Render/PipelineCache.h",
       "owner": "PipelineCache",
       "symbol": "m_forwardSurfaceDataPixelShader",
@@ -8028,6 +8469,15 @@
       "completionSource": "Render Thread per-domain last-submitted snapshot for the active post-process shader generation",
       "normalRelease": "provider clears shader program references at reset; recorded bindings retain shader references through exact submission completion",
       "deviceLostRelease": "post-process pipeline provider and submission batch explicit device-lost teardown"
+    },
+    {
+      "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",
+      "owner": "RayTracingPipelineDependencies",
+      "symbol": "setLayouts",
+      "policy": "SubmissionBatch",
+      "completionSource": "actual queue token returned by RenderSubmissionTracker::Submit for the graph recording that retained these dependencies",
+      "normalRelease": "the frozen dependency snapshot retains the selected layout and shader references for recording; the submission batch owns the retained references through exact completion",
+      "deviceLostRelease": "submission batch explicit device-lost teardown"
     },
     {
       "path": "Source/Runtime/Render/Include/Render/Pipelines/RayTracingPipelines.h",

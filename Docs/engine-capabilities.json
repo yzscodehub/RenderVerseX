@@ -226,7 +226,9 @@
       "shippingSupported": false,
       "requiredEvidence": [
         { "path": "Tests/RenderHonestyValidation/main.cpp", "contains": "ParticleRenderingAndSimulationExposeDisconnectedState" },
-        { "path": "Source/Runtime/Render/Private/Passes/ParticleFeaturePass.cpp", "contains": "Render-owned particle draw implementation is not connected" }
+        { "path": "Source/Runtime/Render/Private/Passes/ParticleFeaturePass.cpp", "contains": "Particle snapshots contain metadata-only items" },
+        { "path": "Tests/ParticleNativeValidation/main.cpp", "contains": "DX12CookedBillboardsExecuteWithoutFallback" },
+        { "path": "Tests/ParticleNativeValidation/main.cpp", "contains": "VulkanCookedBillboardsExecuteWithoutFallback" }
       ]
     },
     {
@@ -299,21 +301,23 @@
       "id": "audio",
       "status": "partial",
       "module": "Audio",
-      "runtimeComposition": "engine-required",
+      "runtimeComposition": "runtime-optional",
       "shippingSupported": true,
       "requiredEvidence": [
         { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsAudioValidation" },
-        { "path": "Tests/CMake/IntegrationTests.cmake", "contains": "CookedEnvironmentAudioArtifactValidation" }
+        { "path": "Tests/CMake/IntegrationTests.cmake", "contains": "CookedEnvironmentAudioArtifactValidation" },
+        { "path": "Tests/EngineWorldLifecycleValidation/main.cpp", "contains": "WorldReportsGatewayComposition" }
       ]
     },
     {
       "id": "scripting",
       "status": "partial",
       "module": "Scripting",
-      "runtimeComposition": "engine-required",
+      "runtimeComposition": "runtime-optional",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsScriptingValidation" }
+        { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsScriptingValidation" },
+        { "path": "Tests/EngineWorldLifecycleValidation/main.cpp", "contains": "WorldReportsGatewayComposition" }
       ]
     },
     {

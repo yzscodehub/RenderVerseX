@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; object-src 'none'">
+<title>独立启动复核 · RenderVerseX</title>
+<style>
+:root{--ink:#162a2d;--paper:#f6f6ef;--line:#c9d1c9;--teal:#006a64;--hot:#b73713;--steel:#556563;--mono:"Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 "Microsoft YaHei UI","PingFang SC",sans-serif}
+main{width:min(1240px,92%);margin:auto}
+button,select{font:inherit;color:inherit;cursor:pointer;border:1px solid #a7b6b1;background:transparent;border-radius:4px;padding:6px 13px;min-height:38px}
+button[aria-pressed=true],button:hover{background:var(--ink);color:#fff;border-color:var(--ink)}
+:focus-visible{outline:3px solid #ec8544;outline-offset:3px}
+nav,.row,.legend,header,footer,.switch{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+nav,footer{font:12px var(--mono);letter-spacing:.055em;padding:20px 0;border-bottom:1px solid var(--ink)}
+.brand{font-weight:bold;letter-spacing:.16em}
+.brand:before{content:"";display:inline-block;vertical-align:middle;background:repeating-linear-gradient(90deg,var(--teal) 0 4px,transparent 4px 6px);height:16px;width:28px;margin-right:11px;transform:skew(-20deg)}
+header{align-items:end;padding:40px 0 30px}
+h1,h2,h3,p{margin:0}
+h1{font:700 clamp(35px,4.5vw,60px)/1.15 "STZhongsong","SimSun",serif;letter-spacing:-.035em}
+h2{font-size:21px;letter-spacing:.01em}
+p{color:var(--steel);max-width:72ch}
+header p{margin-top:13px;font-size:15px}
+header aside{font:13px/1.8 var(--mono);color:var(--steel);text-align:right}
+section{border-top:2px solid var(--ink);padding:18px 0 38px}
+.index{font:16px var(--mono);color:var(--teal);margin-right:16px}
+.switch{gap:5px;justify-content:flex-start}
+.legend{font-size:13px;justify-content:flex-start;gap:8px 22px;color:var(--steel);margin:13px 0}
+.key{display:inline-flex;align-items:center;gap:7px}
+.key:before{content:"";width:14px;height:8px;display:block;background:var(--c)}
+.key.owner:before{width:3px;height:13px}
+.mono,.num,output{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.axis,.timing{display:grid;grid-template-columns:150px 1fr 125px;gap:18px;align-items:center}
+.axis{font:11px var(--mono);color:var(--steel)}
+.track{position:relative;height:54px;background:repeating-linear-gradient(90deg,var(--line) 0 1px,transparent 1px 12.5%)}
+.tick{position:absolute;top:1px;transform:translateX(-50%)}
+.timing{padding:12px 0;border-top:1px solid var(--line)}
+.timing h3{font-size:16px}.sub{font-size:12px;color:var(--steel)}
+.reading{text-align:right}.num{font-size:23px;font-weight:600}
+.bar,.mark,.pin{position:absolute}
+.bar{height:9px;background:var(--c);border-radius:1px;min-width:1px;left:var(--x);width:var(--w);top:var(--y)}
+.mark{height:30px;width:1px;background:#dc5c1e;top:6px;left:var(--x)}
+.pin{height:44px;width:2px;background:var(--ink);top:3px;left:var(--x)}
+.pin:after{content:"";position:absolute;bottom:-3px;left:-3px;width:8px;height:8px;transform:rotate(45deg);background:var(--ink)}
+.trackLabel{position:absolute;bottom:-4px;left:var(--x);font:11px var(--mono);color:var(--teal);white-space:nowrap}
+.tip{font-size:13px;padding:10px 0 0;border-top:1px solid var(--line)}
+#summary{font-size:15px;max-width:none;color:var(--ink);padding-top:14px}
+.controls{display:flex;flex-wrap:wrap;gap:12px;margin:19px 0 16px}
+label{font-size:12px;color:var(--steel);display:grid;gap:4px;min-width:0}
+select{font-size:14px;background:#fff;color:var(--ink);max-width:100%}
+.panel{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:24px;align-items:start}
+.map{background:#14272c;color:#fff;padding:15px 17px 12px}
+#heat{display:block;width:100%;aspect-ratio:16/9;image-rendering:pixelated;background:#1d363b;margin:13px 0;cursor:crosshair}
+.map .row{font-size:13px}.map small{color:#c4d6d1;line-height:1.6}
+.scale{width:85px;display:inline-block;height:8px;background:linear-gradient(90deg,#26545d,#9bccc0,#ffab58,#ff542d);margin:0 6px}
+#pixels{font-size:23px;color:#8eedcf}
+table{width:100%;border-collapse:collapse;font:13px var(--mono);font-variant-numeric:tabular-nums}
+td,th{padding:11px 2px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th{font-weight:400;color:var(--steel);font-size:12px}
+td:first-child,th:first-child{text-align:left;font:13px "Microsoft YaHei UI",sans-serif}
+tr.mismatch td:first-child,.fail{color:var(--hot);font-weight:bold}
+tr.mismatch td:last-child{background:#ffe5d9;color:#a82c10}
+.same{color:var(--teal);font-weight:bold}
+#reason{font-size:14px;margin:14px 0 10px}
+.ids{font:12px/1.75 var(--mono);overflow-wrap:anywhere;color:var(--steel);margin-top:11px}
+.explain{background:#e9eee8;border-left:3px solid var(--teal);margin:18px 0 0;padding:12px 16px;font-size:14px;max-width:none}
+footer{border-top:1px solid var(--ink);border-bottom:0;line-height:1.7}
+#stages{font-size:13px;color:var(--steel);margin-top:10px;overflow-wrap:anywhere}
+@media(max-width:870px){.panel{grid-template-columns:1fr}.axis,.timing{grid-template-columns:106px 1fr 100px;gap:10px}header{align-items:start}header aside{text-align:left}.num{font-size:19px}}
+@media(max-width:600px){body{font-size:14px}header{padding:24px 0}header aside{font-size:11px}nav,footer{font-size:10px;padding:14px 0}.axis{display:none}.timing{grid-template-columns:1fr 1fr;gap:3px}.track{grid-column:1/3;grid-row:2}.reading{grid-column:2;grid-row:1}.legend{gap:8px 13px;font-size:12px}.switch{flex-wrap:wrap}.controls{display:grid;grid-template-columns:1fr 1fr;gap:8px}.controls label:nth-child(2),.controls label:nth-child(3){grid-column:1/3}select{padding:5px 6px}td,th,td:first-child,th:first-child{font-size:11px}#pixels{font-size:17px}.map{padding:10px}.panel{gap:8px}.map .row{gap:4px}.map small{font-size:11px}}
+</style>
+<main>
+<nav><div class="brand">RENDERVERSEX</div><span>05.6C &nbsp; / &nbsp; NATIVE REPLAY</span></nav>
+<header><div><h1>独立启动复核</h1><p>相同机位、种子和逻辑时刻。沿资源发布、射线追踪和最终画面查找差异。</p></div>
+<aside>2560 × 1440 &nbsp;·&nbsp; RTX 4070 Ti<br>RELEASE &nbsp;/&nbsp; HIGH &nbsp;/&nbsp; DEFERRED DIRECT</aside></header>
+<section>
+<div class="row"><h2><span class="index">01</span>Northline 启动时间线</h2>
+<div class="switch"><button data-api="dx12">DX12</button><button data-api="vulkan">Vulkan</button>
+<label><select id="which" aria-label="启动轮次"><option value="0">第 1 轮</option><option value="1">第 2 轮</option><option value="2">第 3 轮</option></select></label></div></div>
+<div class="legend"><span class="key" style="--c:#006a64">准备线程 A</span><span class="key" style="--c:#769cca">准备线程 B</span><span class="key owner" style="--c:#dc5c1e">CPU 发布</span><span>◆　场景首次就绪呈现</span></div>
+<div class="axis"><div>场景设置完成后</div><div style="position:relative;height:20px" id="ticks"></div><div style="text-align:right">耗时 / ms</div></div>
+<div id="tracks"></div>
+<p class="tip">三条时间线共用同一刻度。将指针移到线段上可查看资源、准备耗时与发布时间。正文数值为所选轮次，下方标注三轮中位数。</p>
+<p id="summary" aria-live="polite"></p>
+</section>
+<section>
+<div class="row"><h2><span class="index">02</span>按逻辑帧比较</h2><span id="verdict" aria-live="polite"></span></div>
+<div class="controls">
+<label>机位<select id="view"><option value="station-dx12">Northline · DX12</option><option value="station-vulkan">Northline · Vulkan</option><option value="gorge">峡谷巡游 · Vulkan</option></select></label>
+<label>程序版本<select id="version"></select></label><label>独立进程<select id="pair"></select></label>
+<label>场景 Tick<select id="tick"></select></label>
+</div>
+<div class="panel">
+<div class="map">
+<div class="row"><span>RGB8 差异分布</span><span><output id="pixels"></output> 像素</span></div>
+<canvas id="heat" width="80" height="45" aria-label="每格 32×32 个原生像素中，颜色不一致的位置数量"></canvas>
+<div class="row"><small>0 <span class="scale"></span> 1,024 / 格</small><small id="cursor">每格 32 × 32 像素</small></div>
+</div>
+<div>
+<table><thead><tr><th>观测量</th><th>参考进程</th><th>对比进程</th></tr></thead><tbody id="values"></tbody></table>
+<p id="reason"></p>
+<p class="sub">摘要显示前 9 位，判定使用完整数据。绝对帧号包含启动等待，只用于核对各自的本地帧序。</p>
+<div id="stages"></div>
+</div>
+</div>
+<div id="runs" class="ids"></div>
+<p class="explain">热图按变化像素数量使用对数色阶，亮度不代表误差幅度。原始照度相同仍可能留下显示差异。每个版本内独立比较，带诊断的程序只用于定位，耗时不作帧率验收。</p>
+</section>
+<footer><span>RENDERVERSEX &nbsp; / &nbsp; 5.6c</span><span>非 GI 启动跟踪与 GI Observe 采集相互独立</span></footer>
+</main>
+<script type="application/json" id="evidence">REPEAT_DATA_HERE</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const db=JSON.parse($('evidence').textContent);
+const fmt=n=>n.toLocaleString('zh-CN'), ms=n=>n.toFixed(1);
+const labels=['原始加载','顺序对照','分组发布'];
+const cap=Math.ceil(Math.max(...Object.values(db.startup).flatMap(a=>a.flatMap(s=>s.rows.map(r=>r.ms))))/800)*800;
+function add(parent,tag,text,cls){
+ const el=document.createElement(tag); if(text!==null)el.textContent=text;if(cls)el.className=cls;parent.append(el);return el;
+}
+for(let i=0;i<=8;i++)add($('ticks'),'span',String(i*cap/8),'tick').style.left=i*12.5+'%';
+let api='dx12';
+function timeline(){
+ const all=db.startup[api], ix=+$('which').value;
+ const host=$('tracks');host.replaceChildren();
+ const pct=x=>100*Math.max(0,x)/cap+'%';
+ for(const btn of document.querySelectorAll('[data-api]'))btn.setAttribute('aria-pressed',String(btn.dataset.api===api));
+ all.forEach((series,i)=>{
+  const data=series.rows[ix], row=add(host,'div',null,'timing');
+  const left=add(row,'div',null);add(left,'h3',labels[i]);add(left,'div','修订 '+data.revision+'  ·  帧 '+data.frame,'sub');
+  const graph=add(row,'div',null,'track');
+  for(const [name,lane,at,duration,done] of data.spans){
+   const bar=add(graph,'span',null,'bar');bar.style.cssText='--c:'+(lane?'#769cca':'#006a64')+';--x:'+pct(at)+';--w:'+pct(duration)+';--y:'+(8+lane*13)+'px';
+   bar.title=name+' · 准备 '+ms(duration)+' ms · 发布 '+ms(done)+' ms';
+   const mark=add(graph,'span',null,'mark');mark.style.setProperty('--x',pct(done));mark.title=bar.title;
+  }
+  add(graph,'span',null,'pin').style.setProperty('--x',pct(data.ms));
+  const n=add(row,'div',null,'reading');add(n,'div',ms(data.ms),'num');add(n,'div','中位 '+ms(series.median),'sub');
+ });
+ const change=(a,b)=>Math.abs(a-b)<0.05?'相同':(a>b?'增加 ':'减少 ')+ms(Math.abs(a-b))+' ms';
+ $('summary').textContent='分组发布的三轮中位数比顺序对照'+change(all[2].median,all[1].median)+'，比原始加载'+change(all[2].median,all[0].median)+'。本轮最长双线程重叠 '+ms(all[2].rows[ix].overlap)+' ms。';
+}
+document.querySelectorAll('[data-api]').forEach(btn=>btn.onclick=()=>{api=btn.dataset.api;timeline()});
+$('which').onchange=timeline;
+function options(id,items){
+ const select=$(id);select.replaceChildren();
+ for(const [value,label] of items)select.add(new Option(label,value));
+}
+const base=()=> $('view').value+'-'+$('version').value;
+const gorge=()=> $('view').value==='gorge';
+function setView(){
+ const steps=gorge()?[['old','5.6b 原程序'],['ray','诊断 · 原算式'],['ord','诊断 · 固定反投影'],['dir','诊断 · 再固定方向'],['trial','5.6c 正式包']]:
+ [['old','5.6b 原程序'],['serial','顺序加载对照'],['trial','5.6c 正式包']];
+ options('version',steps);options('tick',[0,1,2].map(n=>[n,''+((gorge()?898:118)+n)]));setVersion();
+}
+function setVersion(){
+ const list=db.cases[base()].comparisons;
+ options('pair',list.map((p,i)=>[i,'第 1 轮 vs '+(p.right.startsWith('adapt56g-')?'较早记录':'第 '+p.right.match(/-r(\d+)-/)[1]+' 轮')]));
+ show();
+}
+let bins;
+function show(){
+ const item=db.cases[base()], pair=item.comparisons[+$('pair').value], data=pair.frames[+$('tick').value];
+ const a=data.a,b=data.b;
+ $('runs').textContent=pair.left+'  /  '+pair.right;
+ $('pixels').textContent=fmt(data.image.pixels);
+ const bytes=Uint8Array.from(atob(data.image.bins),c=>c.charCodeAt(0)), view=new DataView(bytes.buffer);
+ bins=Array.from({length:3600},(_,i)=>view.byteLength?view.getUint16(i*2,true):0);
+ const g=$('heat').getContext('2d');
+ const colors=[[29,54,59],[54,118,126],[155,204,192],[255,171,88],[255,84,45]];
+ bins.forEach((n,i)=>{
+  const z=n?Math.min(3.999,0.9+3.1*Math.log1p(n)/Math.log(1025)):0,k=Math.floor(z);
+  g.fillStyle='rgb('+colors[k].map((v,j)=>Math.round(v+(z-k)*(colors[k+1][j]-v))).join(',')+')';
+  g.fillRect(i%80,Math.floor(i/80),1,1);
+ });
+ const values=$('values');values.replaceChildren();
+ for(const [label,key] of [['呈现帧号','frame'],['场景修订','revision'],['执行对象','objects'],['透明排序','transparent'],['原始计划','plan'],['探针段','probes'],['回退段','fallback'],['原始照度','raw']]){
+  const tr=add(values,'tr',null,key!=='frame'&&a[key]!==b[key]?'mismatch':'');
+  add(tr,'td',label);
+  for(const v of [a[key],b[key]])add(tr,'td',typeof v==='string'?v.slice(0,9)+'…':fmt(v)).title=String(v);
+ }
+ const same=data.failures.length===0;
+ $('verdict').textContent=same?'本帧逐项一致':'本帧存在差异';$('verdict').className=same?'same':'fail';
+ const diffs={matchedFrame:'帧输入',sceneOrder:'修订或顺序',originalPlan:'原始计划',physicalWork:'物理工作',
+ adaptiveMap:'决策图',rawIrradiance:'原始照度',heldOut:'保留样本',unchangedIrradiance:'非省略区域',rgb8:'RGB8',
+ finalRasterWork:'光栅状态',inputs:'输入',plan:'原始计划',map:'决策图',rayEvidence:'射线记录',work:'物理工作',raw:'照度'};
+ $('reason').textContent='最大通道差 '+data.image.peak+' 级。'+(same?'':data.failures.map(k=>diffs[k]||k).join('、')+' 有变化。');
+ $('stages').textContent=data.changed.length?'出现变化的记录项 · '+data.changed.join(' / '):'';
+ $('cursor').textContent='每格 32 × 32 像素';
+}
+$('heat').onpointermove=e=>{
+ const r=e.currentTarget.getBoundingClientRect(), x=Math.min(79,Math.max(0,Math.floor((e.clientX-r.left)*80/r.width))),y=Math.min(44,Math.max(0,Math.floor((e.clientY-r.top)*45/r.height)));
+ $('cursor').textContent='左上角 ('+x*32+', '+y*32+') · '+bins[y*80+x]+' 像素';
+};
+$('heat').onpointerleave=()=>{$('cursor').textContent='每格 32 × 32 像素'};
+$('view').onchange=setView;$('version').onchange=setVersion;$('pair').onchange=$('tick').onchange=show;
+timeline();setView();
+</script>
+</html>

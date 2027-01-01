@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>四景 GI 耗时对照 · RenderVerseX</title>
+<style>
+:root{--ink:#162c35;--soft:#4d626a;--paper:#f4f4ee;--card:#fffefa;--rule:#d4dcd9;--a:#346581;--b:#be552c;--bad:#9b401e;--ok:#006448;--light:#eef3ef}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.6 'Segoe UI','Microsoft YaHei UI',sans-serif}h1,h2,h3,p,ol,ul{margin:0}h1,h2,h3{line-height:1.28}button{font:inherit;color:inherit;cursor:pointer}button:focus-visible,summary:focus-visible{outline:3px solid #e98c35;outline-offset:3px}a{color:inherit}.wrap{width:min(1220px,94%);margin:auto}
+header{color:#fff;background:#142f3a;border-bottom:4px solid #d87846;padding:26px 0 36px}header section,header nav,.flex,.hero,.leg,.title,.stage{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}header nav{font-size:13px;color:#c0d8dd;margin-bottom:28px}header nav strong{color:white;font-weight:700;letter-spacing:.9px}.mark{display:inline-flex;gap:3px;align-items:end;margin-right:11px;vertical-align:-2px}.mark i{width:4px;height:12px;background:#e78a59}.mark i:nth-child(2){height:17px}.mark i:last-child{height:9px}
+h1{font-size:clamp(30px,4vw,44px);font-weight:650;letter-spacing:-.035em}header p{color:#c7dbe0;margin-top:9px}.total{border-left:1px solid #52717d;padding-left:25px;font-size:14px;color:#c7dbe0}.total b{font:550 32px/1.3 'Segoe UI',sans-serif;color:white;font-variant-numeric:tabular-nums;margin-right:6px}.tabs,.toggle{display:flex;flex-wrap:wrap;gap:6px}.tabs{border-bottom:1px solid var(--rule);padding:14px 0 0;margin-bottom:18px}.tabs button{padding:13px 20px;border:0;border-bottom:3px solid transparent;background:transparent;font-weight:600}.tabs button span{font:13px Consolas,monospace;display:inline-block;margin-right:9px;color:var(--soft)}.tabs button[aria-pressed=true]{color:var(--b);border-color:var(--b)}button:hover{background:#e8edeb}
+.title{margin:24px 0 18px}.title h2{font-size:22px}.title p{color:var(--soft);font-size:14px;margin-top:6px}.chip{color:var(--ok);background:#deeae1;border-radius:4px;padding:5px 10px;font-size:13px;font-weight:600}.bad{color:var(--bad);background:#f9e7d9}.muted{color:var(--soft);font-size:13px}
+main{padding-bottom:36px}.grid{display:grid;gap:18px;grid-template-columns:minmax(0,1.06fr) minmax(0,1fr)}.box{padding:22px 24px;background:var(--card);border:1px solid var(--rule);border-radius:9px;min-width:0}.stage{margin-bottom:15px}.stage h2{font-size:19px}.toggle{background:#e7ece9;padding:4px;border-radius:6px;width:fit-content}.toggle button{border:0;padding:5px 11px;background:none;font-size:14px;border-radius:4px}.toggle button[aria-pressed=true]{color:white;background:var(--ink)}.toggle button:hover{box-shadow:0 0 0 1px var(--soft)}
+.leg{justify-content:flex-start;color:var(--soft);font-size:13px;gap:14px;margin:14px 0}.leg i{display:inline-block;background:var(--a);width:13px;height:9px;margin-right:5px;border-radius:2px}.leg .trial{background:var(--b)}.leg .ref{width:1px;height:12px;background:#7b684b}
+#chart{display:grid;gap:7px}.scene{border:1px solid transparent;border-radius:6px;display:block;width:100%;text-align:left;background:transparent;padding:8px 12px 10px}.scene[aria-pressed=true]{border-color:#81a2a2;background:#eff5f2}.scene .flex{margin-bottom:7px;gap:4px}.scene .flex span{font-size:12px;color:var(--soft)}.scene strong{font-weight:650}.series{display:grid;grid-template-columns:24px minmax(0,1fr) 68px;gap:7px;align-items:center;font:13px/1.4 Consolas,monospace}.series+.series{margin-top:2px}.series b{font-weight:500;text-align:right}.track{position:relative;display:block;background:#e5eae8;height:9px}.bar{height:100%;display:block;background:var(--a)}.bar.trial{background:var(--b)}.limit{position:absolute;top:-3px;bottom:-3px;border-left:1px dashed #796647;z-index:1}.scene .choice{font-size:12px;color:var(--ok);font-weight:500}
+h3{font-size:16px;margin:19px 0 7px}.num,td,code{font-variant-numeric:tabular-nums}table{width:100%;border-collapse:collapse;text-align:right;line-height:1.35;font-size:14px}th{font-weight:500;color:var(--soft);font-size:13px}td,th{padding:9px 5px;border-bottom:1px solid var(--rule)}td{font-family:Consolas,monospace}td:first-child,th:first-child{text-align:left;padding-left:0}td:last-child,th:last-child{padding-right:0}tr:last-child td{border:0}.tag-a,.tag-b{color:var(--a);font-weight:bold}.tag-b{color:var(--b)}.deltas{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:16px 0 9px}.delta{background:#edf1ee;border-radius:5px;padding:11px 14px}.delta span{font-size:13px;color:var(--soft)}.delta b{display:block;font:600 clamp(19px,2.3vw,26px)/1.55 'Segoe UI',sans-serif}.rising{color:var(--bad)}.improve{color:var(--ok)}
+.status{margin-top:17px;border-top:1px solid var(--rule);padding-top:15px}.status p+p{margin-top:6px}.status .chip{display:inline-block;margin-bottom:7px}.controls{font-size:14px;margin-bottom:6px}.source{margin-top:17px}.source summary{cursor:pointer;font-weight:600}.source code{font-size:12px;display:block;overflow-wrap:anywhere;word-break:break-all;color:#395660}.source article{margin-top:10px;padding-top:8px;border-top:1px dotted var(--rule)}.source article strong{font-size:13px}footer{line-height:1.75;padding:21px 1px;font-size:14px;color:var(--soft)}footer strong{display:block;color:var(--ink);margin-bottom:4px}.note{background:#f0f1e9;border-left:3px solid #a1ada2;padding:10px 12px;margin-top:13px;font-size:13px}
+@media (max-width:990px){.grid{grid-template-columns:1fr}.box{padding:18px}.total{border:0;padding:0}.stage{gap:9px}}
+@media (max-width:580px){body{font-size:14px}.wrap{width:93%}header{padding:16px 0 19px}header nav{margin-bottom:18px;gap:4px}.total b{font-size:22px}.title{gap:8px;margin:15px 0}.title h2{font-size:19px}.tabs{gap:0;display:grid;grid-template-columns:repeat(3,1fr)}.tabs button{padding:9px 2px;font-size:14px}.tabs button span{display:none}.box{padding:14px 11px}.toggle{gap:2px}.toggle button{padding:5px 7px;font-size:13px}.leg{gap:10px;font-size:12px}.scene{padding:7px}.series{grid-template-columns:20px minmax(0,1fr) 55px}.grid{gap:12px}.deltas{gap:8px}.delta{padding:8px}.delta span{font-size:12px}td,th{padding:8px 2px;font-size:12px}.source{margin-top:12px}.hero{gap:6px}.step-label{display:none}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<nav><strong><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>RenderVerseX</strong><span>第 5 批　/　实时动态 GI　/　5.6e</span></nav>
+<section class="hero"><div><h1>四景 GI 耗时对照</h1><p>RTX 4070 Ti · Release · High Realtime · 原生 2560 × 1440</p></div>
+<div class="total"><b>144</b> 次独立启动　<b>300</b> 帧 / 次</div></section></div></header>
+<main class="wrap">
+<div class="tabs" id="study" role="group" aria-label="选择实验"></div>
+<section class="title"><div><h2 id="title"></h2><p id="subtitle"></p></div><span id="overall" class="chip"></span></section>
+<p id="summary" class="muted" style="margin-bottom:14px"></p>
+<div class="grid">
+<section class="box">
+<div class="stage"><h2>场景对比</h2><div class="toggle" id="domain" role="group" aria-label="测量模式"></div></div>
+<div class="toggle" id="metric" role="group" aria-label="图表指标"></div>
+<div class="leg"><span><i></i>A 原有路径</span><span><i class="trial"></i>B 候选路径</span><span id="rule"></span></div>
+<div id="chart" role="group" aria-label="按场景查看四次独立测量"></div>
+<p class="note" id="scope"></p>
+</section>
+<section class="box" aria-live="polite">
+<div class="stage"><h2 id="scene"></h2><span id="matched" class="chip"></span></div>
+<p id="measurement" class="muted"></p>
+<div class="deltas" id="deltas"></div>
+<p class="muted" id="explain"></p>
+<h3>各轮读数<span class="step-label"> · A1 → B1 → B2 → A2</span></h3>
+<table id="runs" aria-label="四轮实测数据"></table>
+<div id="misses" class="muted"></div>
+<section class="status"><p class="controls" id="controls"></p><p id="images"></p><p class="muted" id="limits"></p></section>
+<h3>六种配对</h3>
+<table id="pairs" aria-label="提交工作及末帧计数的配对"></table>
+<p class="note" id="visibility"></p>
+</section></div>
+<details class="box source" id="source"><summary>本组运行标识与 SHA-256 摘要</summary><div id="pins"></div></details>
+<footer><strong>怎样阅读这些结果</strong>每个窗口先预热 60 帧，再独立测量 300 帧。对照和候选各两轮，分别查看正序和反序差值。显卡队列诊断与常规呈现计时分开。光学证据来自另一个带读回的进程，无法证明计时窗口内每帧的光学或物理工作完全相同。这些结果不构成四轮实时验收，也没有验证虚拟几何与 GI 同时运行。</footer>
+</main>
+<script type="application/json" id="evidence">@@EVIDENCE@@</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), review=JSON.parse($("evidence").textContent);
+const names=["客厅","Northline","峡谷","Bistro"], ids=["authored-living-room","roadside-station","rainfall-gorge","bistro-showcase"];
+const titles=["八格调度","命中内 UV 复用","投影资格检查"], details=[
+"将相邻八格的回退像素分给 32 个逻辑线程，保留原来的方向和回退覆盖。",
+"单次最近命中只插值一次原始坐标，纹理槽的变换、采样和验证仍独立执行。",
+"逐行核实不透明实例的投影资格，在满足条件时允许硬件使用原生不透明分类。"];
+const labels={globalComplete:"证据完整度",sixPairs:"配对数量",groupOrder:"组内顺序",blockOrder:"四轮时序",sameBuildAndDevice:"设备和版本",relatedOpticalControls:"画面对照",relatedVisibilityCertificates:"投影资格及对应光学窗口",recordedFrameWork:"逐帧提交",endpoint:"末帧状态",finalSceneGI:"末帧 GI 计数"};
+const measures={p95:["呈现 P95","ms",16.67],fps:["平均帧率","FPS",60],total:["GI 合计 P50","ms"],trace:["追踪 P50","ms"],total95:["GI 合计 P95","ms"],trace95:["追踪 P95","ms"]};
+const domains=[["motion","dx12","DX12 运动"],["profile","dx12","DX12 固定"],["profile","vulkan","Vulkan 固定"]];
+const shotNames={"hero-room":"客厅固定","hero-station":"Northline 固定","hero-gorge":"峡谷固定","hero-bistro":"Bistro 固定",window:"峡谷巡游"};
+let choice=0, lane=0, scene=0, field="p95";
+const pretty=(n,d=2)=>Number(n).toFixed(d), sign=n=>(n>0?"+":"")+pretty(n,3);
+function node(tag,txt="",cls=""){let x=document.createElement(tag);if(txt!=="")x.textContent=txt;if(cls)x.className=cls;return x}
+function choices(id,options,current,select) {
+ const target=$(id);target.replaceChildren(); options.forEach(([val,label],index)=>{
+  const btn=node("button");btn.type="button";btn.dataset.value=val;
+  btn.setAttribute("aria-pressed",String(val===current));if(id==="study")btn.append(node("span","0"+(index+1)));
+  btn.append(document.createTextNode(label));btn.onclick=()=>{select(val);draw();$(id).children[index].focus({preventScroll:true})};
+  target.append(btn);
+ });
+}
+function grid(el,cols,rows){
+ el.replaceChildren();const top=node("thead"),th=node("tr"),body=node("tbody");
+ cols.forEach(v=>{let c=node("th",v);c.scope="col";th.append(c)});top.append(th);
+ rows.forEach(row=>{const tr=node("tr");row.forEach((v,i)=>{const c=node("td",v);
+  if(!i&&el.id==="runs")c.className=String(v).startsWith("A")?"tag-a":"tag-b";tr.append(c)});body.append(tr)});
+ el.append(top,body)
+}
+function badge(el,text,ok){el.textContent=text;el.className="chip"+(ok?"":" bad")}
+function draw() {
+ const study=review.studies[choice],motion=lane===0, [mode,api,modeTitle]=domains[lane],m=measures[field];
+ const groupList=ids.map(id=>study.groups.find(g=>g.scene===id&&g.mode===mode&&g.api===api));
+ const g=groupList[scene];
+ choices("study",titles.map((t,i)=>[i,t]),choice,x=>choice=x);
+ choices("domain",domains.map((d,i)=>[i,d[2]]),lane,x=>{if((x===0)!==motion)field=x?"total":"p95";lane=x});
+ choices("metric",(motion?["p95","fps"]:["total","trace","total95","trace95"]).map(k=>[k,measures[k][0]]),field,x=>field=x);
+ $("title").textContent=titles[choice];$("subtitle").textContent=details[choice];
+ badge($("overall"),"整组"+(study.passed?"通过":"未通过")+" · 16 次运动中 "+study.missed+" 次超预算",study.passed);
+ const failed=study.opticalFailures.map(x=>(x.api==="dx12"?"DX12 ":"Vulkan ")+(shotNames[x.shot]||x.shot));
+ const unmatched=study.groups.filter(x=>!x.matched);
+ const reasons=[failed.length?"光学未通过　"+failed.join("、"):"独立光学窗口通过","12 组中有 "+unmatched.length+" 组存在未配对项"];
+ if(choice===2)reasons.push("投影资格与完整画面对照"+(study.visibility?"通过":"未通过")+"，客厅是零阴影射线对照");
+ $("summary").textContent=reasons.join("　·　");
+ const ceiling=Math.max(...groupList.flatMap(q=>q.runs.map(r=>r[field])),m[2]||0)*1.05;
+ $("rule").replaceChildren();if(motion)$("rule").append(node("i","","ref"),document.createTextNode("目标 "+m[2]+" "+m[1]));
+ else $("rule").textContent="固定机位 · GPU 时间";
+ $("chart").replaceChildren();
+ groupList.forEach((q,i)=>{
+  const card=node("button","","scene");card.type="button";card.dataset.scene=q.scene;
+  card.setAttribute("aria-pressed",String(i===scene));card.onclick=()=>{scene=i;draw();$("chart").children[i].focus({preventScroll:true})};
+  const head=node("div","","flex");head.append(node("strong",names[i]),node("span",m[0]+" · "+m[1]));card.append(head);
+  q.runs.forEach(r=>{
+   const line=node("div","","series");line.dataset.label=r.label;
+   const track=node("span","","track"),bar=node("span","","bar"+(r.role[0]==="b"?" trial":""));
+   bar.style.width=r[field]/ceiling*100+"%";track.append(bar);
+   if(motion){const cut=node("span","","limit");cut.style.left=m[2]/ceiling*100+"%";track.append(cut)}
+   line.append(node("span",r.role.toUpperCase()),track,node("b",pretty(r[field],field==="fps"?2:3)));card.append(line)
+  });$("chart").append(card)
+ });
+ $("scope").textContent=motion?"常规队列。每轮需要同时满足平均帧率 ≥ 60 FPS 和呈现 P95 ≤ 16.67 ms。虚线表示当前指标的目标。":"仅图形队列。GI 合计按各帧实际区间计算，追踪时间包含遍历和着色。GPU 诊断不能替代应用呈现计时。";
+ $("scene").textContent=names[scene]+" · "+modeTitle;
+ badge($("matched"),g.matched?"已观测条件一致":"有未配对项",g.matched);
+ $("measurement").textContent="每轮测量第 "+g.runs[0].first+"–"+g.runs[0].last+" Tick · "+m[0];
+ $("deltas").replaceChildren();
+ for(const [title,a,b] of [["正序　B1 − A1",0,1],["反序　B2 − A2",3,2]]){
+  const d=g.runs[b][field]-g.runs[a][field],box=node("div","","delta");
+  box.append(node("span",title),node("b",sign(d)+" "+m[1],d===0?"":((field==="fps"?d:-d)>0?"improve":"rising")));$("deltas").append(box)
+ }
+ $("explain").textContent=(field==="fps"?"帧率差为正表示候选较快。":"耗时差为负表示候选较快。")+"差值均按候选减原有路径计算。";
+ if(motion)grid($("runs"),["轮次","FPS","P50 ms","P95 ms","P99 ms","预算"],g.runs.map(r=>[r.role.toUpperCase(),pretty(r.fps),pretty(r.p50),pretty(r.p95),pretty(r.p99),r.budget?"达标":"未达"]));
+ else grid($("runs"),["毫秒","GI P50","GI P95","追踪 P50","追踪 P95"],g.runs.map(r=>[r.role.toUpperCase(),pretty(r.total,3),pretty(r.total95,3),pretty(r.trace,3),pretty(r.trace95,3)]));
+ $("misses").replaceChildren();
+ if(motion)for(const r of g.runs.filter(x=>!x.budget)){
+  const why=[];
+  if(r.fps<60)why.push(r.fps+" FPS 低于 60");
+  if(r.p95>16.67)why.push("P95 为 "+r.p95+" ms，超过 16.67 ms");
+  $("misses").append(node("p",r.role.toUpperCase()+"　"+(why.join("，")||"原始测量未通过预算检查")));
+ }
+ $("controls").textContent=g.issues.length?"未配对项包括 "+g.issues.map(x=>labels[x]||x).join("、"):"所有已记录的配对条件一致。";
+ $("images").textContent="独立光学窗口　"+Object.entries(g.images).map(([key,v])=>(shotNames[key]||key)+(v?"通过":"未通过")).join("、");
+ $("limits").textContent="逐帧对比覆盖已记录的光栅与提交工作。GI 物理计数只在末帧可查。";
+ grid($("pairs"),["配对","工作变化帧","末帧状态","GI 计数"],g.pairs.map(p=>[p.name.toUpperCase(),p.changed,p.endpoint.length?"有差异":"相同",p.physical.length?"有差异":"相同"]));
+ $("visibility").textContent=choice===2?"资格标签和实际着色器分支只在独立光学程序中读回。计时的 300 帧没有逐帧资格回声，不能据此统计硬件跳过了多少次候选命中。":"即使表内时间更短，也需要分别检查工作差异和光学结果。两种次序的读数均保留，不合并成一次测量。";
+ $("pins").replaceChildren();
+ for(const [label,digest] of [[study.id+"-cost.json",study.digest],...g.runs.map(r=>[r.label,r.digest])]){
+  const item=node("article");item.append(node("code",label),node("code",digest));$("pins").append(item)
+ }
+}
+draw();
+</script>
+</body>
+</html>

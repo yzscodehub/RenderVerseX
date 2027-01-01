@@ -15,6 +15,7 @@
 #include "RenderContracts/RenderMaterial.h"
 #include "RenderContracts/RenderPipelineProfile.h"
 
+#include <array>
 #include <limits>
 #include <optional>
 #include <span>
@@ -590,6 +591,22 @@ namespace RVX
         float32 colorGradingContrast = 1.0f;
         float32 colorGradingSaturation = 1.0f;
         float32 colorGradingBrightness = 0.0f;
+        /** Scene-linear Bradford gains. Three zeroes bypass adaptation.
+         * The independent fourth value scales a bounded local EV adjustment. */
+        std::array<float32, 4> displayResponse{};
+        /** Windows DX12/Vulkan study. Requires a native 2560x1440 color
+         * request without a pixel probe, with ToneMapping and ColorGrading.
+         * Other frames perform no readback. */
+        bool captureDisplayInput = false;
+    };
+
+    /** Explicit local-atlas controls for paired diagnostic presentations. */
+    enum class RenderLocalShadowStudy : uint8
+    {
+        Disabled = 0,
+        FullCapacity = 1,
+        OnDemand = 2,
+        ReuseStatic = 3,
     };
 
     struct RenderShadowSettings
@@ -609,6 +626,7 @@ namespace RVX
         float32 lightAngularRadiusRadians = 0.009f;
         /** Widen specular lobes using rasterized normal variance. */
         bool specularAntialiasing = false;
+        RenderLocalShadowStudy localStudy = RenderLocalShadowStudy::Disabled;
     };
 
     /**
@@ -717,6 +735,501 @@ namespace RVX
         Vec3 meanTotalRadiance{0.0f};    // Unfiltered total indirect diffuse.
     };
 
+    enum class RenderSceneGICacheMode : uint8
+    {
+        Disabled = 0,
+        Source = 1,
+        Fill = 2,
+        Verify = 3,
+        Reuse = 4,
+    };
+
+    using RenderSceneGISurfaceMode = RenderSceneGICacheMode;
+    using RenderSceneGIRadianceMode = RenderSceneGICacheMode;
+
+    [[nodiscard]] inline constexpr const char* GetRenderSceneGICacheModeName(RenderSceneGICacheMode mode) noexcept
+    {
+        switch (mode)
+        {
+            case RenderSceneGICacheMode::Disabled: return "disabled";
+            case RenderSceneGICacheMode::Source: return "source";
+            case RenderSceneGICacheMode::Fill: return "fill";
+            case RenderSceneGICacheMode::Verify: return "verify";
+            case RenderSceneGICacheMode::Reuse: return "reuse";
+            default: return "unknown";
+        }
+    }
+
+    [[nodiscard]] inline constexpr const char* GetRenderSceneGISurfaceModeName(RenderSceneGISurfaceMode mode) noexcept
+    {
+        return GetRenderSceneGICacheModeName(mode);
+    }
+
+    [[nodiscard]] inline constexpr const char* GetRenderSceneGIRadianceModeName(RenderSceneGIRadianceMode mode) noexcept
+    {
+        return GetRenderSceneGICacheModeName(mode);
+    }
+
+    enum class RenderSceneGIAdaptiveMode : uint8
+    {
+        Disabled = 0,
+        Observe = 1,
+        Reuse = 2,
+    };
+
+    [[nodiscard]] inline constexpr const char* GetRenderSceneGIAdaptiveModeName(RenderSceneGIAdaptiveMode mode) noexcept
+    {
+        switch (mode)
+        {
+            case RenderSceneGIAdaptiveMode::Disabled: return "disabled";
+            case RenderSceneGIAdaptiveMode::Observe: return "observe";
+            case RenderSceneGIAdaptiveMode::Reuse: return "reuse";
+            default: return "unknown";
+        }
+    }
+
+    /** Independent experimental switches. The full-density material path is zero. */
+    struct RenderSceneGISamplingSettings
+    {
+        static constexpr uint32 RVX_VERSION = 1u;
+        static constexpr uint32 RVX_OPACITY_ONLY = 1u;
+        static constexpr uint32 RVX_SHARE_RECEIVERS = 2u;
+        static constexpr uint32 RVX_AUDIT_MASKS = 4u;
+        static constexpr uint32 RVX_COMPARE_OPACITY = 8u;
+        static constexpr uint32 RVX_SCREEN_TRACE = 16u;
+        static constexpr uint32 RVX_SCREEN_VERIFY = 32u;
+        static constexpr uint32 RVX_GATHER_PROBES = 64u;
+        static constexpr uint32 RVX_SURFACE_CACHE = 128u;
+        static constexpr uint32 RVX_RADIANCE_CACHE = 256u;
+        static constexpr uint32 RVX_ADAPTIVE = 512u;
+
+        bool opacityOnly = false;
+        bool shareReceivers = false;
+        bool auditMasks = false;
+        bool compareOpacity = false;
+        bool screenTrace = false;
+        bool verifyScreen = false;
+        bool gatherProbes = false;
+        RenderSceneGISurfaceMode surfaceMode = RenderSceneGISurfaceMode::Disabled;
+        RenderSceneGIRadianceMode radianceMode = RenderSceneGIRadianceMode::Disabled;
+        RenderSceneGIAdaptiveMode adaptiveMode = RenderSceneGIAdaptiveMode::Disabled;
+
+        [[nodiscard]] constexpr uint32 Flags() const noexcept
+        {
+            return (opacityOnly ? RVX_OPACITY_ONLY : 0u) |
+                   (shareReceivers ? RVX_SHARE_RECEIVERS : 0u) |
+                   (auditMasks ? RVX_AUDIT_MASKS : 0u) |
+                   (compareOpacity ? RVX_COMPARE_OPACITY : 0u) |
+                   (screenTrace ? RVX_SCREEN_TRACE : 0u) |
+                   (verifyScreen ? RVX_SCREEN_VERIFY : 0u) |
+                   (gatherProbes ? RVX_GATHER_PROBES : 0u) |
+                   (surfaceMode != RenderSceneGISurfaceMode::Disabled ? RVX_SURFACE_CACHE : 0u) |
+                   (radianceMode != RenderSceneGIRadianceMode::Disabled ? RVX_RADIANCE_CACHE : 0u) |
+                   (adaptiveMode != RenderSceneGIAdaptiveMode::Disabled ? RVX_ADAPTIVE : 0u);
+        }
+
+        [[nodiscard]] static constexpr uint32 VersionForFlags(uint32 flags) noexcept
+        {
+            if (flags & RVX_ADAPTIVE) return 5u;
+            if (flags & RVX_RADIANCE_CACHE) return 4u;
+            if (flags & RVX_SURFACE_CACHE) return 3u;
+            return (flags & RVX_GATHER_PROBES) ? 2u : RVX_VERSION;
+        }
+
+        [[nodiscard]] static constexpr bool ValidFlags(uint32 flags) noexcept
+        {
+            if (flags & RVX_ADAPTIVE)
+                return (flags & ~RVX_OPACITY_ONLY) == (RVX_ADAPTIVE | RVX_GATHER_PROBES);
+            if (flags & RVX_RADIANCE_CACHE)
+                return (flags & ~RVX_OPACITY_ONLY) == (RVX_RADIANCE_CACHE | RVX_GATHER_PROBES);
+            if (flags & RVX_SURFACE_CACHE)
+                return (flags & ~RVX_OPACITY_ONLY) == (RVX_SURFACE_CACHE | RVX_GATHER_PROBES);
+            if (flags & RVX_GATHER_PROBES)
+                return (flags & ~(RVX_GATHER_PROBES | RVX_OPACITY_ONLY)) == 0u;
+            constexpr uint32 common = RVX_OPACITY_ONLY | RVX_SHARE_RECEIVERS;
+            if (flags & RVX_SCREEN_TRACE)
+                return (flags & ~(common | RVX_SCREEN_TRACE | RVX_SCREEN_VERIFY)) == 0u;
+            constexpr uint32 compare = RVX_OPACITY_ONLY | RVX_AUDIT_MASKS;
+            return (flags & ~(common | RVX_AUDIT_MASKS | RVX_COMPARE_OPACITY)) == 0u &&
+                   (!(flags & RVX_COMPARE_OPACITY) || (flags & compare) == compare);
+        }
+
+        [[nodiscard]] static constexpr bool ValidSurfaceMode(uint32 flags, RenderSceneGISurfaceMode mode) noexcept
+        {
+            if (!(flags & RVX_SURFACE_CACHE)) return mode == RenderSceneGISurfaceMode::Disabled;
+            return ValidFlags(flags) && mode >= RenderSceneGISurfaceMode::Source &&
+                   mode <= RenderSceneGISurfaceMode::Reuse;
+        }
+
+        [[nodiscard]] static constexpr bool ValidAdaptiveMode(uint32 flags, RenderSceneGIAdaptiveMode mode) noexcept
+        {
+            if (!(flags & RVX_ADAPTIVE)) return mode == RenderSceneGIAdaptiveMode::Disabled;
+            return ValidFlags(flags) && (mode == RenderSceneGIAdaptiveMode::Observe ||
+                                         mode == RenderSceneGIAdaptiveMode::Reuse);
+        }
+
+        [[nodiscard]] constexpr bool HasValidAdaptiveMode() const noexcept
+        {
+            return ValidAdaptiveMode(Flags(), adaptiveMode);
+        }
+
+        [[nodiscard]] static constexpr bool ValidCacheModes(
+            uint32 flags, RenderSceneGISurfaceMode surface, RenderSceneGIRadianceMode radiance,
+            RenderSceneGIAdaptiveMode adaptive = RenderSceneGIAdaptiveMode::Disabled) noexcept
+        {
+            if (!ValidFlags(flags) || !ValidSurfaceMode(flags, surface) || !ValidAdaptiveMode(flags, adaptive))
+                return false;
+            return (flags & RVX_RADIANCE_CACHE) ? radiance >= RenderSceneGICacheMode::Source && radiance <= RenderSceneGICacheMode::Reuse
+                                               : radiance == RenderSceneGICacheMode::Disabled;
+        }
+
+        [[nodiscard]] constexpr bool HasValidCacheModes() const noexcept
+        {
+            return ValidCacheModes(Flags(), surfaceMode, radianceMode, adaptiveMode);
+        }
+
+        [[nodiscard]] constexpr RenderSceneGICacheMode CacheMode() const noexcept
+        {
+            if (!HasValidCacheModes()) return RenderSceneGICacheMode::Disabled;
+            return surfaceMode != RenderSceneGICacheMode::Disabled ? surfaceMode : radianceMode;
+        }
+
+        [[nodiscard]] constexpr bool HasValidSurfaceMode() const noexcept
+        {
+            return radianceMode == RenderSceneGIRadianceMode::Disabled
+                ? ValidSurfaceMode(Flags(), surfaceMode) : HasValidCacheModes();
+        }
+
+        [[nodiscard]] bool operator==(const RenderSceneGISamplingSettings&) const noexcept = default;
+    };
+
+    /** One screen query per traced receiver. Verification still traces every
+     * first segment and classifies each proposed hit exactly once. */
+    struct RenderSceneGIScreenStats
+    {
+        uint32 attempted = 0;
+        uint32 proposed = 0;
+        uint32 reused = 0;
+        uint32 hardwareFirst = 0;
+        uint32 matched = 0;
+        uint32 differentMaterial = 0;
+        uint32 differentPosition = 0;
+        uint32 differentNormal = 0;
+        uint32 differentTransport = 0;
+        uint32 eligibleSlots = 0;
+        uint32 sceneBlocked = 0;
+
+        [[nodiscard]] constexpr bool Matches(uint32 tracedReceivers, bool verify) const noexcept
+        {
+            const uint64 classified = uint64{matched} + differentMaterial + differentPosition +
+                                      differentNormal + differentTransport;
+            return attempted == tracedReceivers && proposed <= attempted &&
+                   reused == (verify ? 0u : proposed) && uint64{hardwareFirst} + reused == attempted &&
+                   classified == (verify ? proposed : 0u) && sceneBlocked <= 1u &&
+                   (!sceneBlocked || !eligibleSlots) && (eligibleSlots || !proposed);
+        }
+    };
+
+    /** The plan, compact ray dispatch and native gather each report their own work.
+     * An active tile shares four transport directions across 4 to 64 receivers. */
+    struct RenderSceneGIGatherStats
+    {
+        uint32 width = 0;
+        uint32 height = 0;
+        uint32 dispatchWidth = 0;
+        uint32 dispatchHeight = 0;
+        uint32 activeProbes = 0;
+        uint32 probeDirections = 0;
+        uint32 fallbackReceivers = 0;
+        uint32 plannedFallback = 0;
+        uint32 gatheredReceivers = 0;
+        uint32 resolvedFallback = 0;
+        uint32 probeRays = 0;
+        uint32 fallbackRays = 0;
+        uint32 plannedProbes = 0;
+        uint32 plannedReceivers = 0;
+        uint32 invalidPlans = 0;
+
+        [[nodiscard]] constexpr bool Matches(uint32 receivers, uint32 traced, uint32 shared,
+                                              uint32 segmentLimit) const noexcept
+        {
+            return Matches(receivers, traced, shared, segmentLimit, fallbackReceivers);
+        }
+
+        [[nodiscard]] constexpr bool Matches(uint32 receivers, uint32 traced, uint32 shared,
+                                              uint32 segmentLimit, uint32 physicalFallback) const noexcept
+        {
+            const uint64 columns = (uint64{width} + 7u) / 8u;
+            const uint64 rows = (uint64{height} + 7u) / 8u;
+            const uint64 probes = activeProbes;
+            const uint64 fallback = fallbackReceivers;
+            return width && height && !invalidPlans && segmentLimit >= 32u && segmentLimit <= 64u &&
+                   dispatchWidth == 4u * columns && dispatchHeight == rows &&
+                   probes == plannedProbes && probes <= uint64{width / 8u} * (height / 8u) &&
+                   probeDirections == 4u * probes &&
+                   fallback == plannedFallback && fallback == resolvedFallback &&
+                   probeDirections <= gatheredReceivers && gatheredReceivers <= 64u * probes &&
+                   plannedReceivers == receivers && receivers == gatheredReceivers + fallback &&
+                   receivers <= uint64{width} * height && physicalFallback <= fallback &&
+                   traced == probes + physicalFallback && shared + probes == gatheredReceivers + fallback - physicalFallback &&
+                   probeDirections <= probeRays && probeRays <= 2u * segmentLimit * uint64{probeDirections} &&
+                   physicalFallback <= fallbackRays && fallbackRays <= 2u * segmentLimit * uint64{physicalFallback} &&
+                   uint64{probeRays} + fallbackRays <= (std::numeric_limits<uint32>::max)();
+        }
+
+        // Each branch's segment counts include its own visibility work.
+        [[nodiscard]] constexpr bool MatchesPhysicalRays(uint32 rays, uint32 shadowRays,
+                                                          uint32 segmentLimit) const noexcept
+        {
+            return MatchesPhysicalRays(rays, shadowRays, segmentLimit, fallbackReceivers);
+        }
+
+        [[nodiscard]] constexpr bool MatchesPhysicalRays(uint32 rays, uint32 shadowRays,
+                                                          uint32 segmentLimit, uint32 physicalFallback) const noexcept
+        {
+            return physicalFallback <= fallbackReceivers && uint64{probeRays} + fallbackRays == rays &&
+                   probeRays <= uint64{probeDirections} * segmentLimit + shadowRays &&
+                   fallbackRays <= uint64{physicalFallback} * segmentLimit + shadowRays;
+        }
+    };
+
+    /** Aligned groups of four fallback receivers. Only reuse may replace
+     * two individual paths, after both current-frame donors were traced. */
+    struct RenderSceneGIAdaptiveStats
+    {
+        RenderSceneGIAdaptiveMode mode = RenderSceneGIAdaptiveMode::Disabled;
+        uint64 sourceFrame = 0;
+        uint32 fullQuads = 0;
+        uint32 surfaceRejected = 0;
+        uint32 materialRejected = 0;
+        uint32 motionRejected = 0;
+        uint32 historyRejected = 0;
+        uint32 plannedQuads = 0;
+        uint32 plannedMasked = 0;
+        uint32 testedQuads = 0;
+        uint32 contactRejected = 0;
+        uint32 varianceRejected = 0;
+        uint32 safeQuads = 0;
+        uint32 safeMasked = 0;
+        uint32 sharedQuads = 0;
+        uint32 physicalFallback = 0;
+        uint32 failures = 0;
+
+        [[nodiscard]] constexpr bool MatchesFrame(uint64 frameSequence) const noexcept
+        {
+            return frameSequence && !failures && (mode == RenderSceneGIAdaptiveMode::Observe ||
+                   mode == RenderSceneGIAdaptiveMode::Reuse) &&
+                   (sourceFrame ? sourceFrame == frameSequence - 1u : !plannedQuads);
+        }
+
+        [[nodiscard]] constexpr bool Matches(const RenderSceneGIGatherStats& gather) const noexcept
+        {
+            const uint64 fullTiles = uint64{gather.width / 8u} * (gather.height / 8u);
+            const uint64 classified = uint64{surfaceRejected} + materialRejected + motionRejected + historyRejected;
+            const bool reuse = mode == RenderSceneGIAdaptiveMode::Reuse;
+            return (mode == RenderSceneGIAdaptiveMode::Observe || reuse) && !failures &&
+                   (sourceFrame || !plannedQuads) && 4u * uint64{fullQuads} <= gather.fallbackReceivers &&
+                   fullQuads <= 16u * fullTiles && classified + plannedQuads == fullQuads &&
+                   plannedMasked <= plannedQuads && testedQuads == plannedQuads &&
+                   uint64{contactRejected} + varianceRejected + safeQuads == testedQuads &&
+                   safeMasked <= safeQuads && safeMasked <= plannedMasked &&
+                   uint64{safeQuads} - safeMasked <= uint64{plannedQuads} - plannedMasked &&
+                   sharedQuads == (reuse ? safeQuads : 0u) &&
+                   uint64{physicalFallback} + 2u * uint64{sharedQuads} == gather.fallbackReceivers &&
+                   physicalFallback >= 2u * uint64{plannedQuads};
+        }
+    };
+
+    /** Only raw triangle indices and local UVs can be reused. Cache hits are
+     * a subset of physical shading hits and never replace a traced segment. */
+    struct RenderSceneGISurfaceStats
+    {
+        RenderSceneGISurfaceMode mode = RenderSceneGISurfaceMode::Disabled;
+        uint64 generation = 0;
+        uint64 sourceFrame = 0;
+        uint32 capacity = 0;
+        uint32 stride = 0;
+        uint32 eligible = 0;
+        uint32 queries = 0;
+        uint32 hits = 0;
+        uint32 written = 0;
+        uint32 contended = 0;
+        uint32 reused = 0;
+        uint32 refreshed = 0;
+        uint32 verified = 0;
+        uint32 mismatches = 0;
+        uint32 failures = 0;
+
+        [[nodiscard]] constexpr bool Matches() const noexcept
+        {
+            return mode >= RenderSceneGICacheMode::Source && mode <= RenderSceneGICacheMode::Reuse && generation &&
+                   capacity == 65536u && stride == 48u && written <= capacity &&
+                   (!sourceFrame || mode == RenderSceneGICacheMode::Verify || mode == RenderSceneGICacheMode::Reuse) &&
+                   queries == (sourceFrame ? eligible : 0u) && hits <= queries &&
+                   uint64{written} + contended == (mode == RenderSceneGICacheMode::Source ? 0u : eligible) &&
+                   uint64{reused} + refreshed == (mode == RenderSceneGICacheMode::Reuse ? hits : 0u) &&
+                   verified == (mode == RenderSceneGICacheMode::Verify ? hits : refreshed) && !mismatches && !failures;
+        }
+
+        [[nodiscard]] constexpr bool MatchesFrame(uint64 frameSequence) const noexcept
+        {
+            return Matches() && frameSequence && (!sourceFrame ||
+                   (sourceFrame < frameSequence && frameSequence - sourceFrame <= 8u));
+        }
+    };
+
+    /** A cached radiance tail can terminate a path only after its first
+     * physical diffuse hit. Visibility segments still belong to that path. */
+    struct RenderSceneGIRadianceStats
+    {
+        RenderSceneGIRadianceMode mode = RenderSceneGIRadianceMode::Disabled;
+        uint64 generation = 0;
+        uint64 sourceFrame = 0;
+        uint32 capacity = 0;
+        uint32 stride = 0;
+        uint32 eligible = 0;
+        uint32 queries = 0;
+        uint32 hits = 0;
+        uint32 written = 0;
+        uint32 collisions = 0;
+        uint32 rejected = 0;
+        uint32 overflow = 0;
+        uint32 reused = 0;
+        uint32 refreshed = 0;
+        uint32 verified = 0;
+        uint32 highResiduals = 0;
+        uint32 tailSegments = 0;
+        uint32 keyMisses = 0;
+        uint32 underfilled = 0;
+        uint32 poisoned = 0;
+        uint32 failures = 0;
+
+        [[nodiscard]] constexpr bool Matches() const noexcept
+        {
+            // Several independent contributions can land in one cell.
+            const uint64 outcomes = uint64{reused} + written + collisions + rejected + overflow;
+            return mode >= RenderSceneGICacheMode::Source && mode <= RenderSceneGICacheMode::Reuse && generation &&
+                   capacity == 131072u && stride == 32u && !failures &&
+                   (!sourceFrame || mode == RenderSceneGICacheMode::Verify || mode == RenderSceneGICacheMode::Reuse) &&
+                   queries == (sourceFrame ? eligible : 0u) &&
+                   uint64{hits} + keyMisses + underfilled + poisoned == queries &&
+                   uint64{reused} + refreshed == (mode == RenderSceneGICacheMode::Reuse ? hits : 0u) &&
+                   verified == (mode == RenderSceneGICacheMode::Verify ? hits : refreshed) && highResiduals <= verified &&
+                   outcomes == (mode == RenderSceneGICacheMode::Source ? 0u : eligible) &&
+                   MatchesTailBudget(64u);
+        }
+
+        [[nodiscard]] constexpr bool MatchesFrame(uint64 frameSequence) const noexcept
+        {
+            return Matches() && frameSequence && (!sourceFrame ||
+                   (sourceFrame < frameSequence && frameSequence - sourceFrame <= 8u));
+        }
+
+        [[nodiscard]] constexpr bool MatchesTailBudget(uint32 segmentLimit) const noexcept
+        {
+            if (reused > eligible || segmentLimit < 32u || segmentLimit > 64u) return false;
+            const uint64 traced = uint64{eligible} - reused;
+            return traced <= tailSegments && tailSegments <= traced * (segmentLimit - 1u);
+        }
+
+        [[nodiscard]] constexpr bool MatchesPhysicalRays(uint64 directions, uint32 rays, uint32 physicalHits,
+                                                         uint32 shadowRays, uint32 shadowVisible,
+                                                         uint32 transmissionSegments, uint32 segmentLimit) const noexcept
+        {
+            // Shadow hits may also be transmission hits. A reused direction
+            // cannot have a terminal miss or any physically traced tail.
+            return MatchesTailBudget(segmentLimit) && eligible <= directions && directions <= rays &&
+                   shadowVisible <= shadowRays && uint64{physicalHits} + shadowVisible <= rays &&
+                   uint64{eligible} + shadowRays - shadowVisible <= physicalHits &&
+                   uint64{eligible} + transmissionSegments <= physicalHits &&
+                   uint64{rays} - physicalHits - shadowVisible + reused <= directions &&
+                   directions + shadowRays + tailSegments <= rays;
+        }
+    };
+
+    /** Verified metadata and counts from the dispatch. Mask counts are
+     * AnyHit invocations, including visibility rays, not unique primitives. */
+    struct RenderSceneGISamplingStats
+    {
+        uint32 version = 0;
+        uint32 flags = 0;
+        uint32 samples = 0;
+        uint32 segmentLimit = 0;
+        uint32 tracedReceivers = 0;
+        uint32 sharedReceivers = 0;
+        uint32 maskCandidates = 0;
+        uint32 fastMaskCandidates = 0;
+        uint32 ignoredMaskCandidates = 0;
+        std::optional<RenderSceneGIScreenStats> screen{};
+        std::optional<RenderSceneGIGatherStats> gather{};
+        std::optional<RenderSceneGISurfaceStats> surfaceCache{};
+        std::optional<RenderSceneGIRadianceStats> radianceCache{};
+        std::optional<RenderSceneGIAdaptiveStats> adaptive{};
+
+        [[nodiscard]] constexpr uint32 PhysicalFallback() const noexcept
+        {
+            return adaptive ? adaptive->physicalFallback : (gather ? gather->fallbackReceivers : 0u);
+        }
+
+        [[nodiscard]] constexpr uint64 DirectionCount() const noexcept
+        {
+            return gather ? uint64{gather->probeDirections} + PhysicalFallback()
+                          : uint64{tracedReceivers} * samples;
+        }
+
+        [[nodiscard]] constexpr bool MatchesPhysicalRays(uint32 rays, uint32 shadowRays) const noexcept
+        {
+            return gather && gather->MatchesPhysicalRays(rays, shadowRays, segmentLimit, PhysicalFallback());
+        }
+
+        [[nodiscard]] constexpr bool Matches(uint32 receivers, uint32 expectedFlags) const noexcept
+        {
+            using Settings = RenderSceneGISamplingSettings;
+            return version == Settings::VersionForFlags(flags) && flags && flags == expectedFlags &&
+                   Settings::ValidFlags(flags) && samples == 1u && segmentLimit >= 32u && segmentLimit <= 64u &&
+                   uint64{tracedReceivers} + sharedReceivers == receivers &&
+                   surfaceCache.has_value() == ((flags & Settings::RVX_SURFACE_CACHE) != 0u) &&
+                   (!surfaceCache || surfaceCache->Matches()) &&
+                   radianceCache.has_value() == ((flags & Settings::RVX_RADIANCE_CACHE) != 0u) &&
+                   (!radianceCache || (radianceCache->Matches() && radianceCache->eligible <= DirectionCount() &&
+                                       radianceCache->MatchesTailBudget(segmentLimit))) &&
+                   gather.has_value() == ((flags & Settings::RVX_GATHER_PROBES) != 0u) &&
+                   adaptive.has_value() == ((flags & Settings::RVX_ADAPTIVE) != 0u) &&
+                   (!adaptive || (gather && adaptive->Matches(*gather))) &&
+                   (gather ? gather->Matches(receivers, tracedReceivers, sharedReceivers, segmentLimit, PhysicalFallback())
+                           : sharedReceivers <= 15u * uint64{tracedReceivers} &&
+                             ((flags & Settings::RVX_SHARE_RECEIVERS) || !sharedReceivers)) &&
+                   fastMaskCandidates <= maskCandidates && ignoredMaskCandidates <= maskCandidates &&
+                   ((flags & Settings::RVX_AUDIT_MASKS) || !maskCandidates) &&
+                   ((flags & Settings::RVX_OPACITY_ONLY) || !fastMaskCandidates) &&
+                   screen.has_value() == ((flags & Settings::RVX_SCREEN_TRACE) != 0u) &&
+                   (!screen || screen->Matches(tracedReceivers, (flags & Settings::RVX_SCREEN_VERIFY) != 0u));
+        }
+    };
+
+    /** Qualified readback from the explicit whole-scene incident-light program. */
+    struct RenderSceneGIStats
+    {
+        uint64 lightContentKey = 0;
+        uint32 directionalCount = 0;
+        uint32 pointCount = 0;
+        uint32 spotCount = 0;
+        uint32 receivers = 0;
+        uint32 lightEvaluations = 0;
+        uint32 shadowRays = 0;
+        uint32 shadowVisible = 0;
+        uint32 shadowTruncated = 0;
+        uint32 materials = 0;
+        uint32 textures = 0;
+        uint32 indexBuffers = 0;
+        uint32 normalBuffers = 0;
+        uint32 tangentBuffers = 0;
+        uint32 uvBuffers = 0;
+        bool tablesReused = false;
+        bool litReflections = false;
+        std::optional<RenderSceneGISamplingStats> sampling;
+    };
+
     struct RenderDiffuseGIStats
     {
         uint64 frameSequence = 0;
@@ -732,6 +1245,16 @@ namespace RVX
         bool historyCommitted = false;
         uint32 reflectedRays = 0;
         std::optional<RenderPointBounceStats> pointBounce;
+        // Present-bound evidence for the opt-in finite point-light transport.
+        bool pointLightsEnabled = false;
+        uint32 pointLightCount = 0;
+        uint32 pointLightRays = 0;
+        uint32 pointLightVisible = 0;
+        uint32 pointLightTruncated = 0;
+        uint64 environmentHistoryFrameSequence = 0;
+        bool environmentHistorySampled = false;
+        bool environmentHistoryCommitted = false;
+        std::optional<RenderSceneGIStats> sceneGI;
     };
 
     enum class RenderDiffuseGIDiagnosticView : uint8
@@ -766,6 +1289,15 @@ namespace RVX
         float32 maxReflectionMeasuredGpuMs = 0.0f;
         uint32 gpuTimingAdjustmentFrameCount = 2;
         std::optional<RenderPointBounceProbe> pointBounceProbe;
+        // Experimental first diffuse bounce, up to two admitted point lights.
+        // No directional/spot or incident-lit reflection support in this mode.
+        bool enablePointLightDiffuseGI = false;
+        // Accumulate the environment and punctual first-bounce contributions separately.
+        bool enableSplitPointLightGIHistory = false;
+        // Opt-in, fixed-width scene lighting at actual secondary hits.
+        // Legacy diffuse GI and finite-point controls keep their own ABI.
+        bool enableSceneGI = false;
+        RenderSceneGISamplingSettings sceneGISampling{};
     };
 
     struct RenderTemporalSettings
@@ -807,6 +1339,10 @@ namespace RVX
         bool enableLocalIrradiance = false;
         /** Explicit experiment on the Deferred opaque Direct lane only. */
         bool deferredDirectInstancing = false;
+        /** Explicit static V2 page admission. Never inferred from a GPU tier or scene name. */
+        bool enableVirtualGeometry = false;
+        /** Camera-bound diagnostic only. No copies without an active color request. */
+        bool captureGeometrySurfaces = false;
     };
 
     struct RenderFrameCaptureRequest

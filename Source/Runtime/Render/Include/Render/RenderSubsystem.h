@@ -41,6 +41,11 @@ namespace RVX
         void Configure(const RenderRuntimeConfig& config,
                        const HAL::NativeSurfaceDesc& surface,
                        ShaderProgramProviderFactory shaderProgramProviderFactory);
+        /** Share one budget with CPU decoding and publication in the engine composition. */
+        void Configure(const RenderRuntimeConfig& config,
+                       const HAL::NativeSurfaceDesc& surface,
+                       ShaderProgramProviderFactory shaderProgramProviderFactory,
+                       std::shared_ptr<RenderWorkBudget> workBudget);
         RenderFramePublishResult TryPublishFrameSet(
             std::unique_ptr<const RenderSceneUpdateBatch> sceneUpdate,
             std::unique_ptr<const RenderFramePacketV5> frameV5);

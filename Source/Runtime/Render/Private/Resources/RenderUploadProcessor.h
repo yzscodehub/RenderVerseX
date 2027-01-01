@@ -6,6 +6,7 @@
 #include "Render/GPUUploadTypes.h"
 #include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderSubmissionTracker.h"
+#include "Resources/RenderUploadAdmission.h"
 #include "RHI/RHICommandContext.h"
 #include "RHI/RHISampler.h"
 #include "RHI/RHIUpload.h"
@@ -38,6 +39,8 @@ namespace RVX
         DependencyUnavailable,
         ResourceCreationFailed,
         SubmissionFailed,
+        BudgetExceeded,
+        RetirementFailed,
     };
 
     struct RenderUploadProcessorStats
@@ -48,6 +51,10 @@ namespace RVX
         uint64 cancelled = 0;
         uint64 compatibilityWaits = 0;
         uint64 inFlightBytes = 0;
+        // Submitted requests with a work budget. One unavailable descriptor
+        // query makes the entire upload an estimate.
+        uint64 estimatedDeviceUploads = 0;
+        uint64 queriedDeviceUploads = 0;
     };
 
     /** @brief Validates, records, completes, and terminally publishes uploads. */
@@ -68,6 +75,11 @@ namespace RVX
         void Shutdown();
         /** @brief Classify all submitted work as lost without waiting for GPU progress. */
         void ShutdownDeviceLost();
+        /** Install on the render owner after Initialize, before the first upload. */
+        void SetWorkBudget(std::shared_ptr<RenderWorkBudget> budget) noexcept;
+        [[nodiscard]] RenderUploadAdmission PrepareUpload(const ResourceUploadRequest& request);
+        [[nodiscard]] RenderUploadProcessCode ProcessBudgetedUpload(
+            ResourceUploadRequestRef request, RenderUploadAdmission admission);
 
         /** @brief Task-18 compatibility path used only by GPUUploadService. */
         [[nodiscard]] bool InitializeLegacy(
@@ -107,6 +119,11 @@ namespace RVX
         [[nodiscard]] uint32 GetInFlightCount() const;
         /** @brief True while an upload or deferred release still awaits GPU completion. */
         [[nodiscard]] bool HasPendingCompletionWork() const noexcept;
+        /** Terminal ownership failure. Only a successful Initialize resets it. */
+        [[nodiscard]] bool HasRetirementFailure() const noexcept
+        {
+            return m_failedRetirement.IsValid();
+        }
         [[nodiscard]] const RenderUploadProcessorStats& GetStats() const
         {
             return m_stats;
@@ -116,6 +133,7 @@ namespace RVX
         struct LegacyUploadState;
         struct InFlightUpload
         {
+            RenderWorkLease stagingLease;
             RenderResourceHandle handle;
             ResourceUploadRequestRef request;
             GPUCompletionToken completion;
@@ -134,6 +152,10 @@ namespace RVX
 
         [[nodiscard]] bool ValidateDependencies(
             const ResourceUploadRequest& request) const;
+        [[nodiscard]] bool MeasureUpload(const ResourceUploadRequest& request,
+                                         RenderUploadAdmission& admission) const;
+        [[nodiscard]] RenderUploadProcessCode RecordUpload(
+            ResourceUploadRequestRef& request, RenderUploadAdmission& admission);
         [[nodiscard]] bool BuildMesh(
             RenderResourceHandle handle,
             const MeshUploadPayload& payload,
@@ -173,6 +195,7 @@ namespace RVX
             RenderUploadProcessCode code);
         void CompleteInFlight(size_t index, GPUCompletionStatus status);
         void CompleteRelease(size_t index, GPUCompletionStatus status);
+        [[nodiscard]] bool TryRetire(RenderResourceHandle handle, bool releaseAll);
         [[nodiscard]] bool PublishTerminal(
             RenderResourceHandle handle,
             RenderResourcePublicState state,
@@ -187,8 +210,11 @@ namespace RVX
         RenderResourceStatusTable* m_statusTable = nullptr;
         RenderResourceRegistry* m_registry = nullptr;
         RenderSubmissionTracker* m_submissionTracker = nullptr;
+        std::shared_ptr<RenderWorkBudget> m_workBudget;
         std::vector<InFlightUpload> m_inFlight;
         std::vector<PendingRelease> m_pendingReleases;
+        RenderResourceHandle m_failedRetirement{};
+        ResourceUploadRequestRef m_failedRequest;
         RenderUploadProcessorStats m_stats;
         std::unique_ptr<LegacyUploadState> m_legacy;
     };

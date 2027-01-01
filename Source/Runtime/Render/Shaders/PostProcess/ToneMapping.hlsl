@@ -17,9 +17,8 @@ cbuffer ToneMappingConstants : register(b0, space0)
     uint OutputColorSpace; // 0=Linear, 1=sRGB
     float2 TextureSize;
     float2 InvTextureSize;
-    // Keep padding as scalar members so the 48-byte HLSL cbuffer layout is
-    // also representable by GLSL std140. A float3 here starts at byte 36 in
-    // HLSL but requires 16-byte alignment in std140.
+    // Byte 32: optional LMS gains in xyz, local exposure strength in w.
+    // This final float4 preserves the 48-byte cbuffer and std140 layout.
     float4 ToneMappingPadding;
 };
 
@@ -138,11 +137,61 @@ VSOutput VSMain(uint vertexID : SV_VertexID)
 // Pixel Shader
 // =============================================================================
 
+// Bradford gains operate on exposed linear RGB, before the display curve.
+// Zero gains preserve the original path without a matrix round trip.
+float3 BalanceExposedColor(float3 rgb)
+{
+    const float3 gain = ToneMappingPadding.xyz;
+    if (!all(gain > 0.0))
+        return rgb;
+
+    float3 lms = float3(
+        dot(rgb, float3(0.42265804, 0.49135664, 0.02736450)),
+        dot(rgb, float3(0.05569080, 0.96155621, 0.02318937)),
+        dot(rgb, float3(0.02137924, 0.08764392, 0.98074343))) * gain;
+    return max(float3(
+        dot(lms, float3( 2.53844797, -1.29348257, -0.04024325)),
+        dot(lms, float3(-0.14600037,  1.11662241, -0.02232852)),
+        dot(lms, float3(-0.04228838, -0.07159007,  1.02250731))), 0.0);
+}
+
+float LocalLogEV(float3 rgb)
+{
+    return log2(max(dot(rgb, float3(0.2126, 0.7152, 0.0722)), 1.0e-6) / 0.18);
+}
+
+float3 ApplyLocalExposure(float2 uv, float exposureRatio, float strength)
+{
+    const int2 last = max(int2(TextureSize), int2(1, 1)) - 1;
+    const int2 center = clamp(int2(uv * TextureSize), int2(0, 0), last);
+    const float3 rgb = BalanceExposedColor(InputTexture.Load(int3(center, 0)).rgb * exposureRatio);
+    const float centerEV = LocalLogEV(rgb);
+    // The center has spatial weight 2*2 and unit range weight.
+    float weightedEV = 4.0 * centerEV;
+    float weightSum = 4.0;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            if (x == 0 && y == 0)
+                continue;
+            const int2 p = clamp(center + int2(x, y) * 16, int2(0, 0), last);
+            const float3 tap = BalanceExposedColor(InputTexture.Load(int3(p, 0)).rgb * exposureRatio);
+            const float ev = LocalLogEV(tap);
+            const float spatial = (x == 0 || y == 0) ? 2.0 : 1.0;
+            const float weight = spatial * exp2(-abs(ev - centerEV));
+            weightedEV += weight * ev;
+            weightSum += weight;
+        }
+    }
+    const float adjustment = clamp(-0.25 * (weightedEV / weightSum), -1.5, 1.5);
+    return rgb * exp2(strength * adjustment);
+}
+
 float4 PSMain(VSOutput input) : SV_TARGET
 {
-    // Sample HDR scene color
-    float3 hdr = InputTexture.Sample(LinearSampler, input.TexCoord).rgb;
-    
     // HDR was written with the prior producer scale. Convert it to the
     // candidate's physical exposure using only E/P; CPU never reads the EV.
     const RVXExposureState exposureState = ExposureState[0];
@@ -150,7 +199,19 @@ float4 PSMain(VSOutput input) : SV_TARGET
         ? RVXExposureScale(exposureState) /
             RVXExposurePreExposure(exposureState)
         : 1.0;
-    hdr *= exposureRatio;
+    float3 hdr;
+    const float strength = saturate(ToneMappingPadding.w);
+    [branch]
+    if (strength > 0.0)
+    {
+        hdr = ApplyLocalExposure(input.TexCoord, exposureRatio, strength);
+    }
+    else
+    {
+        hdr = InputTexture.Sample(LinearSampler, input.TexCoord).rgb;
+        hdr *= exposureRatio;
+        hdr = BalanceExposedColor(hdr);
+    }
     
     // Apply tone mapping
     float3 ldr;

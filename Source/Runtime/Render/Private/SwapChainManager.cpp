@@ -75,8 +75,19 @@ void SwapChainManager::Resize(uint32_t width, uint32_t height)
     }
 
     m_device->WaitIdle();
-    m_swapChain->Resize(width, height);
-    m_lastDiagnostics.initialized = true;
+    const auto result = m_swapChain->Resize(width, height);
+    m_lastDiagnostics.initialized =
+        result == RHISwapChainResizeResult::Applied &&
+        m_device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready &&
+        !m_swapChain->NeedsSurfaceRebuild() && m_swapChain->GetBufferCount() != 0 &&
+        m_swapChain->GetWidth() == width && m_swapChain->GetHeight() == height;
+    if (!m_lastDiagnostics.initialized)
+    {
+        m_lastDiagnostics.reason = result == RHISwapChainResizeResult::Retry
+            ? "Swap chain resize deferred until the native surface is ready"
+            : "Swap chain resize did not establish the requested extent";
+        return;
+    }
     m_lastDiagnostics.reason.clear();
 }
 

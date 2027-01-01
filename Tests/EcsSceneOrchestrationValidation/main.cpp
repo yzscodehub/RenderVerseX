@@ -1567,6 +1567,184 @@ TEST(EcsSceneOrchestrationValidation, ProcessorBatchRegistrationIsAllOrNothing)
     EXPECT_EQ(executions, (std::vector<std::string>{"a", "b"}));
 }
 
+TEST(EcsSceneOrchestrationValidation, RepairPhaseRejectsRegistrationDuringProcessorExecution)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    using ECS::ProcessorPhase;
+
+    for (const auto phase : {ProcessorPhase::Gameplay, ProcessorPhase::FixedAnimation})
+    {
+        SCOPED_TRACE(static_cast<int>(phase));
+        SceneEcsRuntime runtime;
+        unsigned lateRuns = 0;
+        const auto processor = [&]
+        {
+            return ECS::ProcessorDescriptor{
+                .name = "late-registration",
+                .phase = ProcessorPhase::PostSimulation,
+                .run = [&](ECS::Registry&) { ++lateRuns; },
+            };
+        };
+        const auto extract = [&](const FrozenSceneSnapshot&) { ++lateRuns; };
+        unsigned tailRuns = 0;
+        bool ran = false;
+        ASSERT_TRUE(runtime.RegisterProcessor({
+            .name = "registration-attempts",
+            .phase = phase,
+            .stepMode = phase == ProcessorPhase::Gameplay ?
+                ECS::ProcessorStepMode::Variable : ECS::ProcessorStepMode::Fixed,
+            .run = [&](ECS::Registry&)
+            {
+                if (ran)
+                {
+                    return;
+                }
+                ran = true;
+                EXPECT_FALSE(runtime.IsProcessorRegistrationSafe());
+                EXPECT_FALSE(runtime.RegisterProcessor(processor()));
+                auto batch = processor();
+                batch.name = "late-batch";
+                EXPECT_FALSE(runtime.RegisterProcessors({std::move(batch)}));
+                EXPECT_FALSE(runtime.RegisterRenderExtractionProcessor("late-extraction", 1u, extract));
+            },
+        }));
+        ASSERT_TRUE(runtime.RegisterProcessor({
+            .name = "tail",
+            .phase = ProcessorPhase::PrePresentation,
+            .run = [&](ECS::Registry&) { ++tailRuns; },
+        }));
+
+        ASSERT_TRUE(runtime.Tick({.fixedDeltaSeconds = 0.1, .fixedStepCount = 1}).succeeded);
+        EXPECT_TRUE(ran);
+        EXPECT_EQ(tailRuns, 1u);
+        EXPECT_EQ(lateRuns, 0u);
+
+        ASSERT_TRUE(runtime.IsProcessorRegistrationSafe());
+        ASSERT_TRUE(runtime.RegisterProcessor(processor()));
+        auto batch = processor();
+        batch.name = "late-batch";
+        ASSERT_TRUE(runtime.RegisterProcessors({std::move(batch)}));
+        ASSERT_TRUE(runtime.RegisterRenderExtractionProcessor("late-extraction", 1u, extract));
+        ASSERT_TRUE(runtime.CompileProcessors());
+        ASSERT_TRUE(runtime.Tick({.fixedDeltaSeconds = 0.1, .fixedStepCount = 1}).succeeded);
+        EXPECT_EQ(tailRuns, 2u);
+        EXPECT_EQ(lateRuns, 3u);
+    }
+}
+
+TEST(EcsSceneOrchestrationValidation, RepairPhaseKeepsRegistrationScopeBoundariesOutsideCallbacks)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+
+    SceneEcsRuntime runtime;
+    auto scope = runtime.BeginProcessorRegistrationScope();
+    ASSERT_TRUE(scope.has_value());
+    int stage = 0;
+    bool triedReplacement = false;
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "scope-attempts",
+        .phase = ECS::ProcessorPhase::Gameplay,
+        .run = [&](ECS::Registry&)
+        {
+            if (stage == 0)
+            {
+                EXPECT_FALSE(runtime.CloseProcessorRegistrationScope(*scope));
+            }
+            else
+            {
+                triedReplacement = true;
+                EXPECT_FALSE(runtime.BeginProcessorRegistrationScope().has_value());
+            }
+        },
+    }));
+    ASSERT_TRUE(runtime.CompileProcessors());
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    ASSERT_TRUE(runtime.CloseProcessorRegistrationScope(*scope));
+    ++stage;
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    ASSERT_TRUE(triedReplacement);
+    ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
+    EXPECT_FALSE(scope->IsValid());
+    EXPECT_TRUE(runtime.BeginProcessorRegistrationScope().has_value());
+}
+
+TEST(EcsSceneOrchestrationValidation, RepairPhaseRejectsReplacingExecutingScheduleAndNestedTick)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+
+    SceneEcsRuntime runtime;
+    auto scope = runtime.BeginProcessorRegistrationScope();
+    ASSERT_TRUE(scope.has_value());
+
+    unsigned phaseRuns = 0;
+    unsigned samePhaseTailRuns = 0;
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "schedule-attempts",
+        .phase = ECS::ProcessorPhase::Gameplay,
+        .order = 1u,
+        .run = [&](ECS::Registry&)
+        {
+            ++phaseRuns;
+            if (phaseRuns != 1u)
+            {
+                return;
+            }
+
+            // Recompiling an unchanged plan is a safe probe on the old runtime.
+            // Stop here if it succeeds so the old implementation does not
+            // invalidate the active iterator through Clear or scope removal.
+            ASSERT_FALSE(runtime.CompileProcessors());
+
+            EXPECT_FALSE(runtime.RemoveProcessorRegistrationScope(*scope));
+            EXPECT_TRUE(scope->IsValid());
+            runtime.ClearProcessors();
+
+            const auto nested = runtime.Tick();
+            EXPECT_FALSE(nested.succeeded);
+            EXPECT_EQ(nested.frameSequence, 0u);
+        },
+    }));
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "same-phase-tail",
+        .phase = ECS::ProcessorPhase::Gameplay,
+        .order = 2u,
+        .run = [&](ECS::Registry&) { ++samePhaseTailRuns; },
+    }));
+    ASSERT_TRUE(runtime.CompileProcessors());
+    constexpr auto renderConsumer = ToCleanupDomainMask(CleanupDomain::Render);
+    ASSERT_TRUE(runtime.CloseProcessorScopeWithCleanupConsumers(*scope, renderConsumer));
+
+    const auto first = runtime.Tick();
+    ASSERT_TRUE(first.succeeded);
+    EXPECT_EQ(first.frameSequence, 1u);
+    EXPECT_EQ(phaseRuns, 1u);
+    EXPECT_EQ(samePhaseTailRuns, 1u);
+    ASSERT_TRUE(scope->IsValid());
+
+    const auto entity = runtime.CreateEntity();
+    ASSERT_TRUE(entity.IsValid());
+    ASSERT_EQ(runtime.RequestDestroy(entity), DestroyRequestResult::Accepted);
+    const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
+    ASSERT_NE(lifecycle, nullptr);
+    EXPECT_EQ(lifecycle->requiredCleanupDomains, renderConsumer);
+
+    const auto second = runtime.Tick();
+    ASSERT_TRUE(second.succeeded);
+    EXPECT_EQ(second.frameSequence, 2u);
+    EXPECT_EQ(phaseRuns, 2u);
+    EXPECT_EQ(samePhaseTailRuns, 2u);
+
+    ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
+    ASSERT_TRUE(runtime.Tick().succeeded);
+    EXPECT_EQ(phaseRuns, 2u);
+    EXPECT_EQ(samePhaseTailRuns, 2u);
+    runtime.ClearProcessors();
+    EXPECT_TRUE(runtime.CompileProcessors());
+}
+
 TEST(EcsSceneOrchestrationValidation, RejectsNonFiniteVariableAndFixedClocks)
 {
     RVX::SceneECS::SceneEcsRuntime runtime;
@@ -1650,6 +1828,44 @@ TEST(EcsSceneOrchestrationValidation, CommandReceiptsNeverRemainQueuedAfterDisca
     }
     EXPECT_TRUE(queuedSubmission.IsDiscarded());
     EXPECT_TRUE(queuedCommand.IsDiscarded());
+}
+
+TEST(EcsSceneOrchestrationValidation, RepairStepFailureDoesNotReplayAppliedBarrier)
+{
+    using namespace RVX;
+    using namespace RVX::SceneECS;
+    SceneEcsRuntime runtime;
+    const auto entity = runtime.CreateEntity();
+    auto commands = runtime.CreateCommandBuffer();
+    const auto addition = commands.Add<BeginBarrierProbe>(entity, {.value = 17});
+    const auto barrier = SceneCommandBarrier::BeforeFixedStep;
+    ASSERT_TRUE(runtime.SubmitCommandBuffer(std::move(commands), barrier).IsQueued());
+    ASSERT_TRUE(runtime.RegisterProcessor({
+        .name = "stop-before-advance",
+        .phase = ECS::ProcessorPhase::BeforeFixedStep,
+        .stepMode = ECS::ProcessorStepMode::Fixed,
+        .runWithContext = [](ECS::ProcessorExecutionContext& context)
+        {
+            if (context.fixedStepSequence == 1)
+            {
+                context.ReportFailure("stop before simulation");
+            }
+        },
+    }));
+    const auto first = runtime.Tick({.fixedStepCount = 1});
+    EXPECT_FALSE(first.succeeded);
+    EXPECT_TRUE(addition.IsApplied());
+    EXPECT_EQ(first.fixedStepsExecuted, 1u);
+    EXPECT_EQ(first.fixedSimulationPhasesCompleted, 0u);
+    EXPECT_EQ(first.fixedStepsCompleted, 0u);
+    EXPECT_EQ(first.commandBarriers[static_cast<size_t>(barrier)].appliedBufferCount, 1u);
+    const auto retry = runtime.Tick({.fixedStepCount = 1});
+    ASSERT_TRUE(retry.succeeded);
+    EXPECT_EQ(retry.lastFixedStepSequence, 2u);
+    EXPECT_EQ(retry.fixedSimulationPhasesCompleted, 1u);
+    EXPECT_EQ(retry.fixedStepsCompleted, 1u);
+    EXPECT_EQ(retry.commandBarriers[static_cast<size_t>(barrier)].attemptedBufferCount, 0u);
+    EXPECT_TRUE(addition.IsApplied());
 }
 
 TEST(EcsSceneOrchestrationValidation, ProcessorFailureAbortsFrameWithExactDiagnostic)

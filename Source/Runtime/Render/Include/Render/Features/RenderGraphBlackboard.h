@@ -128,9 +128,11 @@ namespace RVX
         inline static constexpr FormatContract BaseIndirectSpecularContract{
             RHIFormat::RGBA16_FLOAT, RHISampleCount::Count1};
         /**
-         * Dimensionless material/visibility response for a routed indirect
-         * specular source.  It is kept in RGBA16F so Forward and Deferred
-         * expose one lossless, backend-neutral replacement ABI.
+         * RGB is the dimensionless material/visibility response for a routed
+         * indirect specular source. Alpha is normally 0/1. In the optional
+         * paired RVX_GI_GGX_COAT shaders, negative alpha on a Deferred
+         * clearcoat receiver carries the negated coat factor in [-1,0).
+         * RGB-only consumers, including SSR, keep the original response.
          */
         inline static constexpr FormatContract SpecularResponseContract{
             RHIFormat::RGBA16_FLOAT, RHISampleCount::Count1};
@@ -503,6 +505,86 @@ namespace RVX
         }
     };
 
+    enum class IndirectLightingReplacement : uint8
+    {
+        None,
+        Diffuse,
+        DiffuseAndSpecular,
+        Diagnostic
+    };
+
+    /** Resolves the HDR signal without changing the lighting producer's baselines.
+     *  The consumer still reads guides and exposure from the original LightingOutputs.
+     */
+    struct IndirectLightingOutputs
+    {
+        static constexpr RenderBlackboardResourceId ResourceId =
+            RenderBlackboardResourceId::IndirectLightingOutputs;
+        static constexpr uint32 SchemaVersion = 1;
+
+        RenderGraphBlackboardProvenance provenance{};
+        RenderFrameIdentity frameIdentity{};
+        RenderViewIdentity viewIdentity{};
+        uint64 lightingPlanIdentity = 0;
+        RGTextureHandle sourceSceneColor{};
+        RGTextureHandle resolvedSceneColor{};
+        SceneTextures::Metadata resolvedSceneColorMetadata{};
+        IndirectLightingReplacement replacement = IndirectLightingReplacement::None;
+
+        [[nodiscard]] static IndirectLightingOutputs Passthrough(const LightingOutputs& source) noexcept
+        {
+            return {source.provenance, source.frameIdentity, source.viewIdentity,
+                    source.lightingPlanIdentity, source.hdrSceneColor, source.hdrSceneColor,
+                    source.hdrSceneColorMetadata, IndirectLightingReplacement::None};
+        }
+
+        [[nodiscard]] bool IsCompatibleWith(const LightingOutputs& source) const noexcept
+        {
+            const auto wholeTexture = [this](const RGTextureHandle& handle)
+            {
+                return handle.IsValid() && !handle.hasSubresourceRange &&
+                       handle.graphIdentity == provenance.graphIdentity &&
+                       handle.recordingGeneration == provenance.recordingGeneration;
+            };
+            if (!provenance.IsValid() || provenance != source.provenance ||
+                !frameIdentity.IsValid() || frameIdentity != source.frameIdentity ||
+                !viewIdentity.IsValid() || viewIdentity != source.viewIdentity ||
+                !source.IsCompatibleWithLightingPlan(lightingPlanIdentity) ||
+                !wholeTexture(source.hdrSceneColor) || !wholeTexture(sourceSceneColor) ||
+                !wholeTexture(resolvedSceneColor) || sourceSceneColor.index != source.hdrSceneColor.index ||
+                resolvedSceneColorMetadata != source.hdrSceneColorMetadata)
+                return false;
+
+            switch (replacement)
+            {
+                case IndirectLightingReplacement::None:
+                    return resolvedSceneColor.index == sourceSceneColor.index;
+                case IndirectLightingReplacement::DiffuseAndSpecular:
+                    if (!wholeTexture(source.baseIndirectSpecular) ||
+                        !wholeTexture(source.specularResponse) || !wholeTexture(source.reflectionGuide))
+                        return false;
+                    break;
+                case IndirectLightingReplacement::Diffuse:
+                case IndirectLightingReplacement::Diagnostic:
+                    break;
+                default:
+                    return false;
+            }
+            if (!wholeTexture(source.baseIndirectDiffuse) || !wholeTexture(source.diffuseResponse) ||
+                !source.exposureState.IsValid() || source.exposureStateContentHash == 0)
+                return false;
+
+            // A replacement is its own graph resource. Transient allocation
+            // reuse is still decided later by RenderGraph.
+            const uint32 index = resolvedSceneColor.index;
+            return index != sourceSceneColor.index &&
+                   index != source.baseIndirectDiffuse.index && index != source.diffuseResponse.index &&
+                   index != source.baseIndirectSpecular.index && index != source.specularResponse.index &&
+                   index != source.reflectionGuide.index && index != source.worldNormal.index &&
+                   index != source.materialIdentity.index;
+        }
+    };
+
     struct ReflectionOutputs
     {
         static constexpr RenderBlackboardResourceId ResourceId =
@@ -851,6 +933,15 @@ namespace RVX
                     producer,
                     RenderGraphBlackboardCode::InvalidSemanticContract);
             }
+            if constexpr (std::is_same_v<Entry, IndirectLightingOutputs>)
+            {
+                const auto& source = std::get<std::optional<LightingOutputs>>(m_entries);
+                if (producer != BuiltinRenderFeatureIds::DiffuseGI || !source ||
+                    !entry.IsCompatibleWith(*source))
+                {
+                    return RecordFailure(producer, RenderGraphBlackboardCode::InvalidSemanticContract);
+                }
+            }
 
             auto& storage = std::get<std::optional<Entry>>(m_entries);
             if (storage.has_value())
@@ -967,6 +1058,7 @@ namespace RVX
             std::optional<ShadowOutputs>,
             std::optional<LocalShadowOutputs>,
             std::optional<LightingOutputs>,
+            std::optional<IndirectLightingOutputs>,
             std::optional<ReflectionOutputs>,
             std::optional<VolumetricLightingOutputs>,
             std::optional<PreTranslucencyOutputs>,
@@ -984,6 +1076,7 @@ namespace RVX
                    std::is_same_v<Entry, ShadowOutputs> ||
                    std::is_same_v<Entry, LocalShadowOutputs> ||
                    std::is_same_v<Entry, LightingOutputs> ||
+                   std::is_same_v<Entry, IndirectLightingOutputs> ||
                    std::is_same_v<Entry, ReflectionOutputs> ||
                    std::is_same_v<Entry, VolumetricLightingOutputs> ||
                    std::is_same_v<Entry, PreTranslucencyOutputs> ||
@@ -1015,6 +1108,8 @@ namespace RVX
                     return LocalShadowOutputs::SchemaVersion;
                 case RenderBlackboardResourceId::LightingOutputs:
                     return LightingOutputs::SchemaVersion;
+                case RenderBlackboardResourceId::IndirectLightingOutputs:
+                    return IndirectLightingOutputs::SchemaVersion;
                 case RenderBlackboardResourceId::ReflectionOutputs:
                     return ReflectionOutputs::SchemaVersion;
                 case RenderBlackboardResourceId::VolumetricLightingOutputs:
@@ -1118,6 +1213,11 @@ namespace RVX
                        HandleMatchesGraph(entry.materialIdentity, provenance) &&
                        HandleMatchesGraph(
                            entry.materialParameterTable, provenance);
+            }
+            else if constexpr (std::is_same_v<Entry, IndirectLightingOutputs>)
+            {
+                return HandleMatchesGraph(entry.sourceSceneColor, provenance) &&
+                       HandleMatchesGraph(entry.resolvedSceneColor, provenance);
             }
             else if constexpr (std::is_same_v<Entry, ReflectionOutputs>)
             {
@@ -1790,6 +1890,11 @@ namespace RVX
             else if constexpr (std::is_same_v<Entry, LightingOutputs>)
             {
                 return HasValidLightingOutputs(entry, provenance);
+            }
+            else if constexpr (std::is_same_v<Entry, IndirectLightingOutputs>)
+            {
+                return HasMatchingFrameViewProvenance(
+                    entry.frameIdentity, entry.viewIdentity, provenance);
             }
             else if constexpr (std::is_same_v<Entry, LocalShadowOutputs>)
             {

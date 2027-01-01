@@ -121,7 +121,8 @@ bool PipelineKey::operator==(const PipelineKey& other) const noexcept
            skinned == other.skinned &&
            materialPolicyValid == other.materialPolicyValid &&
            requiresUV1 == other.requiresUV1 &&
-           reverseWinding == other.reverseWinding;
+           reverseWinding == other.reverseWinding &&
+           materialTransport == other.materialTransport;
 }
 
 bool GeometryBindingKey::operator==(const GeometryBindingKey& other) const noexcept
@@ -149,6 +150,9 @@ uint64 GetStableHash(const PipelineKey& key) noexcept
     HashValue(hash, static_cast<uint8>(key.materialPolicyValid));
     HashValue(hash, static_cast<uint8>(key.requiresUV1));
     HashValue(hash, static_cast<uint8>(key.reverseWinding));
+    // Do not perturb the established keys of V2 draws.
+    if (key.materialTransport)
+        HashValue(hash, static_cast<uint8>(3));
     return hash;
 }
 

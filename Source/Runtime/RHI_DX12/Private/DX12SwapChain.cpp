@@ -89,9 +89,12 @@ namespace RVX
 
         DX12_CHECK(swapChain1.As(&m_swapChain));
 
-        m_currentBackBufferIndex = m_swapChain->GetCurrentBackBufferIndex();
-
-        CreateBackBufferResources();
+        const HRESULT resourceResult = CreateBackBufferResources(m_width, m_height);
+        if (FAILED(resourceResult))
+        {
+            static_cast<void>(ClassifyResizeFailure(resourceResult, "Could not create DX12 back buffers"));
+            return;
+        }
 
         RVX_RHI_INFO("DX12 SwapChain created: {}x{}, {} buffers, format {}",
             desc.surface.width, desc.surface.height, desc.bufferCount,
@@ -103,19 +106,33 @@ namespace RVX
         ReleaseBackBufferResources();
     }
 
-    void DX12SwapChain::CreateBackBufferResources()
+    HRESULT DX12SwapChain::CreateBackBufferResources(uint32 width, uint32 height)
     {
-        m_backBuffers.resize(m_bufferCount);
-        m_backBufferViews.resize(m_bufferCount);
+        std::vector<RHITextureRef> backBuffers(m_bufferCount);
+        std::vector<RHITextureViewRef> backBufferViews(m_bufferCount);
 
         for (uint32 i = 0; i < m_bufferCount; ++i)
         {
             ComPtr<ID3D12Resource> backBuffer;
-            DX12_CHECK(m_swapChain->GetBuffer(i, IID_PPV_ARGS(&backBuffer)));
+            const HRESULT result = m_swapChain->GetBuffer(i, IID_PPV_ARGS(&backBuffer));
+            if (FAILED(result))
+            {
+                return result;
+            }
+            if (!backBuffer)
+            {
+                return E_FAIL;
+            }
+
+            const D3D12_RESOURCE_DESC nativeDesc = backBuffer->GetDesc();
+            if (nativeDesc.Width != width || nativeDesc.Height != height)
+            {
+                return E_UNEXPECTED;
+            }
 
             RHITextureDesc textureDesc;
-            textureDesc.width = m_width;
-            textureDesc.height = m_height;
+            textureDesc.width = width;
+            textureDesc.height = height;
             textureDesc.depth = 1;
             textureDesc.mipLevels = 1;
             textureDesc.arraySize = 1;
@@ -128,14 +145,31 @@ namespace RVX
             snprintf(debugName, sizeof(debugName), "SwapChain BackBuffer %u", i);
             textureDesc.debugName = debugName;
 
-            m_backBuffers[i] = CreateDX12TextureFromResource(m_device, backBuffer, textureDesc);
+            backBuffers[i] = CreateDX12TextureFromResource(m_device, backBuffer, textureDesc);
+            if (!backBuffers[i])
+            {
+                return E_FAIL;
+            }
 
-            // Create view for the back buffer
             RHITextureViewDesc viewDesc;
             viewDesc.format = m_format;
             viewDesc.type = RHITextureViewType::RenderTarget;
-            m_backBufferViews[i] = m_device->CreateTextureView(m_backBuffers[i].Get(), viewDesc);
+            backBufferViews[i] = m_device->CreateTextureView(backBuffers[i].Get(), viewDesc);
+            if (!backBufferViews[i])
+            {
+                return E_FAIL;
+            }
         }
+
+        const uint32 index = m_swapChain->GetCurrentBackBufferIndex();
+        if (index >= m_bufferCount)
+        {
+            return E_UNEXPECTED;
+        }
+        m_backBuffers.swap(backBuffers);
+        m_backBufferViews.swap(backBufferViews);
+        m_currentBackBufferIndex = index;
+        return S_OK;
     }
 
     void DX12SwapChain::ReleaseBackBufferResources()
@@ -146,12 +180,14 @@ namespace RVX
 
     RHITexture* DX12SwapChain::GetCurrentBackBuffer()
     {
-        return m_backBuffers[m_currentBackBufferIndex].Get();
+        return m_currentBackBufferIndex < m_backBuffers.size()
+            ? m_backBuffers[m_currentBackBufferIndex].Get() : nullptr;
     }
 
     RHITextureView* DX12SwapChain::GetCurrentBackBufferView()
     {
-        return m_backBufferViews[m_currentBackBufferIndex].Get();
+        return m_currentBackBufferIndex < m_backBufferViews.size()
+            ? m_backBufferViews[m_currentBackBufferIndex].Get() : nullptr;
     }
 
     UINT DX12SwapChain::ResolveCreationFlags(
@@ -218,7 +254,7 @@ namespace RVX
     RHIPresentResult DX12SwapChain::PresentForFrame(
         uint64 frameSequence, uint64 surfaceGeneration)
     {
-        if (!m_swapChain)
+        if (!m_swapChain || !GetCurrentBackBufferView())
         {
             return RHIPresentResult::Failed;
         }
@@ -260,39 +296,96 @@ namespace RVX
         return result;
     }
 
-    void DX12SwapChain::Resize(uint32 width, uint32 height)
+    RHISwapChainResizeResult DX12SwapChain::ClassifyResizeFailure(HRESULT error,
+                                                                 const char* message)
     {
-        if (width == m_width && height == m_height)
-            return;
-
-        if (width == 0 || height == 0)
+        const HRESULT removedReason = m_device->GetDeviceRemovedReason();
+        // INVALID_CALL from ResizeBuffers is also returned for a held buffer.
+        // Only the device's removal reason can classify that case as loss.
+        if (FAILED(removedReason) ||
+            (error != DXGI_ERROR_INVALID_CALL && IsDX12TerminalDeviceLossReason(error)))
         {
-            RVX_RHI_WARN("Ignoring resize to 0x0");
-            return;
+            m_device->HandleDeviceLost(FAILED(removedReason) ? removedReason : error,
+                                       RHIDeviceFaultOperation::SurfaceResize);
+            return RHISwapChainResizeResult::Failed;
         }
 
-        RVX_RHI_DEBUG("Resizing swap chain: {}x{} -> {}x{}", m_width, m_height, width, height);
+        if (error == DXGI_ERROR_INVALID_CALL ||
+            error == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE ||
+            error == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS)
+        {
+            RVX_RHI_DEBUG("{}: 0x{:08X}", message, static_cast<uint32>(error));
+            return RHISwapChainResizeResult::Retry;
+        }
+
+        RVX_RHI_ERROR("{}: 0x{:08X}", message, static_cast<uint32>(error));
+        return RHISwapChainResizeResult::Failed;
+    }
+
+    RHISwapChainResizeResult DX12SwapChain::Resize(uint32 width, uint32 height)
+    {
+        if (!m_swapChain || m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready ||
+            width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+
+        HWND window = nullptr;
+        if (FAILED(m_swapChain->GetHwnd(&window)) || !::IsWindow(window))
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+        if (width == 0 || height == 0 || ::IsIconic(window))
+        {
+            return RHISwapChainResizeResult::Retry;
+        }
+
+        DXGI_SWAP_CHAIN_DESC1 nativeDesc{};
+        const HRESULT descResult = m_swapChain->GetDesc1(&nativeDesc);
+        if (FAILED(descResult))
+        {
+            return ClassifyResizeFailure(descResult, "Could not query DX12 swap chain");
+        }
+        const bool nativeExtentMatches = width == nativeDesc.Width && height == nativeDesc.Height;
+        if (nativeExtentMatches && width == m_width && height == m_height && IsValid())
+        {
+            return RHISwapChainResizeResult::Applied;
+        }
 
         // RenderContext has already resolved the old surface-generation token.
         ReleaseBackBufferResources();
+        if (!nativeExtentMatches)
+        {
+            const HRESULT resize = m_swapChain->ResizeBuffers(
+                0, width, height, DXGI_FORMAT_UNKNOWN, nativeDesc.Flags);
+            if (resize != S_OK)
+            {
+                const auto failure = ClassifyResizeFailure(resize, "Could not resize DX12 swap chain");
+                if (failure != RHISwapChainResizeResult::Retry)
+                {
+                    return failure;
+                }
+                if (nativeDesc.Width == m_width && nativeDesc.Height == m_height)
+                {
+                    const HRESULT restore = CreateBackBufferResources(m_width, m_height);
+                    if (FAILED(restore))
+                    {
+                        return ClassifyResizeFailure(restore, "Could not restore DX12 back buffers");
+                    }
+                }
+                return RHISwapChainResizeResult::Retry;
+            }
+        }
 
-        // Resize buffers
-        DXGI_SWAP_CHAIN_DESC1 desc;
-        m_swapChain->GetDesc1(&desc);
-
-        DX12_CHECK(m_swapChain->ResizeBuffers(
-            m_bufferCount,
-            width,
-            height,
-            desc.Format,
-            desc.Flags));
-
+        const HRESULT resources = CreateBackBufferResources(width, height);
+        if (FAILED(resources))
+        {
+            return ClassifyResizeFailure(resources, "Could not create resized DX12 back buffers");
+        }
         m_width = width;
         m_height = height;
-        m_currentBackBufferIndex = m_swapChain->GetCurrentBackBufferIndex();
-
-        // Recreate resources
-        CreateBackBufferResources();
+        return RHISwapChainResizeResult::Applied;
     }
 
     // =============================================================================

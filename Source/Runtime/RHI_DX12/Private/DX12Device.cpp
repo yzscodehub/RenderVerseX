@@ -15,7 +15,9 @@
 #include <D3D12MemAlloc.h>
 #endif
 
+#include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -241,27 +243,30 @@ namespace RVX
         }
 
         // Try to find a DX12-capable adapter
-        ComPtr<IDXGIAdapter1> adapter;
-        for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
+        for (UINT i = 0; ; ++i)
         {
-            DXGI_ADAPTER_DESC1 desc;
-            adapter->GetDesc1(&desc);
+            ComPtr<IDXGIAdapter1> adapter;
+            const HRESULT hr = factory->EnumAdapters1(i, &adapter);
+            if (hr == DXGI_ERROR_NOT_FOUND)
+                break;
+            if (FAILED(hr) || !adapter)
+                return false;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(adapter->GetDesc1(&desc)))
+                continue;
 
             // Skip software adapters
             if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
             {
-                adapter.Reset();
                 continue;
             }
 
             // Check if adapter supports D3D12
-            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, 
+            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0,
                 __uuidof(ID3D12Device), nullptr)))
             {
                 return true;
             }
-
-            adapter.Reset();
         }
 
         return false;
@@ -291,6 +296,7 @@ namespace RVX
         m_lastFaultOperation.store(RHIDeviceFaultOperation::None,
                                    std::memory_order_release);
         m_faultSequence.store(0, std::memory_order_release);
+        m_firstQueueFailure.store(0, std::memory_order_release);
         m_frameFenceValues.fill(0);
         m_nextFrameFenceValue = 1;
         m_frameIndex = 0;
@@ -348,6 +354,19 @@ namespace RVX
                 0,
                 D3D12_FENCE_FLAG_NONE,
                 IID_PPV_ARGS(&m_queueTimelineFences[queueIndex])));
+        }
+        // A failed queue signal may reflect allocation pressure. Reserve
+        // failure-only synchronization while no GPU work can be in flight.
+        const HRESULT drainFenceResult = m_device->CreateFence(
+            0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_failureDrainFence));
+        if (FAILED(drainFenceResult) || !m_failureDrainFence)
+        {
+            m_lastFaultNativeError.store(static_cast<uint32>(drainFenceResult), std::memory_order_release);
+            m_lastFaultOperation.store(RHIDeviceFaultOperation::DeviceCreation, std::memory_order_release);
+            m_faultSequence.store(1, std::memory_order_release);
+            m_runtimeStatus.store(RHIDeviceRuntimeStatus::FatalError, std::memory_order_release);
+            RVX_RHI_ERROR("Could not reserve DX12 queue failure synchronization");
+            return false;
         }
         m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!m_fenceEvent)
@@ -423,6 +442,7 @@ namespace RVX
         {
             timelineFence.Reset();
         }
+        m_failureDrainFence.Reset();
         m_frameFence.Reset();
         m_copyQueue.Reset();
         m_computeQueue.Reset();
@@ -715,16 +735,121 @@ namespace RVX
         return fault;
     }
 
+    bool DX12Device::ClaimTerminalFault() noexcept
+    {
+        uint64 expected = 0;
+        if (m_faultSequence.compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
+        {
+            return true;
+        }
+
+        // Another thread is filling the first fault. It publishes the status
+        // before doing any logging, DRED work or calling a client callback.
+        while (m_runtimeStatus.load(std::memory_order_acquire) == RHIDeviceRuntimeStatus::Ready)
+        {
+            SwitchToThread();
+        }
+        return false;
+    }
+
+    std::unique_lock<std::mutex> DX12Device::LockReadyQueue()
+    {
+        // A device-lost callback may re-enter after status publication.
+        if (m_runtimeStatus.load(std::memory_order_acquire) != RHIDeviceRuntimeStatus::Ready)
+        {
+            return {};
+        }
+        std::unique_lock lock(m_queueSubmissionMutex);
+        if (m_runtimeStatus.load(std::memory_order_acquire) != RHIDeviceRuntimeStatus::Ready)
+        {
+            return {};
+        }
+        return lock;
+    }
+
+    void DX12Device::SettleQueueFailureLocked(HRESULT reason, RHIDeviceFaultOperation operation) noexcept
+    {
+        if (m_firstQueueFailure.load(std::memory_order_relaxed) == 0)
+        {
+            const uint64 first = (static_cast<uint64>(operation) << 32u) | static_cast<uint32>(reason);
+            m_firstQueueFailure.store(first, std::memory_order_release);
+        }
+        const auto removed = [this, operation]() noexcept
+        {
+            const HRESULT native = GetDeviceRemovedReason();
+            if (FAILED(native))
+            {
+                HandleDeviceLost(native, operation);
+                return true;
+            }
+            return m_runtimeStatus.load(std::memory_order_acquire) != RHIDeviceRuntimeStatus::Ready;
+        };
+
+        // An unsuccessful queue call does not prove device removal. A terminal
+        // status would let callers discard the prefix and older generations.
+        // Never use the failed user fence or the shared frame timeline as proof.
+        ID3D12CommandQueue* const queues[]{
+            m_graphicsQueue.Get(), m_computeQueue.Get(), m_copyQueue.Get()};
+        for (size_t i = 0; i < std::size(queues); ++i)
+        {
+            ID3D12CommandQueue* const queue = queues[i];
+            if (!queue || std::find(queues, queues + i, queue) != queues + i)
+            {
+                continue;
+            }
+
+            const uint64 target = i + 1;
+            bool signaled = false;
+            for (;;)
+            {
+                if (removed())
+                {
+                    return;
+                }
+                if (!signaled)
+                {
+                    signaled = SUCCEEDED(ExecuteQueueStep(
+                        DX12QueueStep::FailureDrainSignal, queue, m_failureDrainFence.Get(), target));
+                }
+                // This fence is used once per device and strictly in order.
+                // UINT64_MAX is the removal sentinel, never successful retirement.
+                if (signaled && m_failureDrainFence->GetCompletedValue() == target)
+                {
+                    break;
+                }
+                // A failing wait or elapsed timeout cannot transfer ownership.
+                // Keep the original HRESULT and retry without allocating events.
+                Sleep(1);
+            }
+        }
+        if (removed() || !ClaimTerminalFault())
+        {
+            return;
+        }
+        m_lastFaultNativeError.store(static_cast<uint32>(reason), std::memory_order_release);
+        m_lastFaultOperation.store(operation, std::memory_order_release);
+        try
+        {
+            std::lock_guard lock(m_deviceFaultMutex);
+            m_deviceFaultMessage =
+                "DX12 queue operation failed. All accepted GPU work drained before shutdown.";
+        }
+        catch (...)
+        {
+            // The first HRESULT remains available even on allocation failure.
+        }
+        m_runtimeStatus.store(RHIDeviceRuntimeStatus::FatalError, std::memory_order_release);
+    }
+
     void DX12Device::HandleDeviceLost(
         HRESULT reason,
         RHIDeviceFaultOperation operation) noexcept
     {
-        // Prevent multiple notifications
-        bool expected = false;
-        if (!m_deviceLost.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        if (!ClaimTerminalFault())
         {
-            return; // Already handled
+            return;
         }
+        m_deviceLost.store(true, std::memory_order_release);
 
         // Get detailed reason if available
         HRESULT effectiveReason = reason;
@@ -740,7 +865,6 @@ namespace RVX
         m_lastFaultNativeError.store(static_cast<uint32>(effectiveReason),
                                      std::memory_order_release);
         m_lastFaultOperation.store(operation, std::memory_order_release);
-        m_faultSequence.store(1, std::memory_order_release);
         try
         {
             std::lock_guard lock(m_deviceFaultMutex);
@@ -1043,17 +1167,30 @@ namespace RVX
     bool DX12Device::SelectAdapter(uint32 preferredIndex,
                                    bool allowSoftwareAdapter)
     {
-        ComPtr<IDXGIAdapter1> adapter;
-
         // Enumerate adapters and select the best one
         std::vector<ComPtr<IDXGIAdapter4>> adapters;
 
-        for (UINT i = 0; m_factory->EnumAdapterByGpuPreference(
-                i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i)
+        for (UINT i = 0; ; ++i)
         {
-            DXGI_ADAPTER_DESC1 desc;
-            adapter->GetDesc1(&desc);
+            ComPtr<IDXGIAdapter1> adapter;
+            const HRESULT enumeration = m_factory->EnumAdapterByGpuPreference(
+                i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter));
+            if (enumeration == DXGI_ERROR_NOT_FOUND)
+                break;
+            if (FAILED(enumeration) || !adapter)
+            {
+                RVX_RHI_ERROR("DX12 adapter {} enumeration failed (0x{:08X})", i,
+                              static_cast<uint32>(enumeration));
+                return false;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            const HRESULT description = adapter->GetDesc1(&desc);
+            if (FAILED(description))
+            {
+                RVX_RHI_WARN("DX12 adapter {} GetDesc1 failed (0x{:08X})", i,
+                             static_cast<uint32>(description));
+                continue;
+            }
 
             // Production defaults to hardware-only. Hosted validation may
             // explicitly permit a software adapter such as WARP.
@@ -1063,28 +1200,37 @@ namespace RVX
                 continue;
             }
 
-            // Check if adapter supports D3D12
-            if (SUCCEEDED(D3D12CreateDevice(
-                    adapter.Get(), D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr)))
+            char name[512]{};
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
+            // A capability-only probe normally returns S_FALSE on success.
+            const HRESULT probe = D3D12CreateDevice(
+                adapter.Get(), D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr);
+            if (FAILED(probe))
             {
-                ComPtr<IDXGIAdapter4> adapter4;
-                if (SUCCEEDED(adapter.As(&adapter4)))
-                {
-                    adapters.push_back(adapter4);
-
-                    char name[256];
-                    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
-                    RVX_RHI_DEBUG("Found GPU {}: {} (VRAM: {} MB)",
-                        adapters.size() - 1, name, desc.DedicatedVideoMemory / (1024 * 1024));
-                }
+                RVX_RHI_WARN("DX12 adapter {} '{}' (PCI {:04X}:{:04X}, LUID {:08X}:{:08X}) "
+                             "D3D12CreateDevice FL12_0 probe failed (0x{:08X})",
+                             i, name, desc.VendorId, desc.DeviceId, static_cast<uint32>(desc.AdapterLuid.HighPart),
+                             desc.AdapterLuid.LowPart, static_cast<uint32>(probe));
+                continue;
             }
+            ComPtr<IDXGIAdapter4> adapter4;
+            const HRESULT query = adapter.As(&adapter4);
+            if (FAILED(query) || !adapter4)
+            {
+                RVX_RHI_WARN("DX12 adapter {} '{}' requires IDXGIAdapter4 (0x{:08X})",
+                             i, name, static_cast<uint32>(query));
+                continue;
+            }
+            RVX_RHI_DEBUG("Found GPU {}: {} (VRAM: {} MB)",
+                          adapters.size(), name, desc.DedicatedVideoMemory / (1024 * 1024));
+            adapters.push_back(std::move(adapter4));
         }
 
         if (adapters.empty() && allowSoftwareAdapter)
         {
             ComPtr<IDXGIAdapter4> warpAdapter;
             if (SUCCEEDED(m_factory->EnumWarpAdapter(
-                    IID_PPV_ARGS(&warpAdapter))) &&
+                    IID_PPV_ARGS(&warpAdapter))) && warpAdapter &&
                 SUCCEEDED(D3D12CreateDevice(
                     warpAdapter.Get(),
                     D3D_FEATURE_LEVEL_12_0,
@@ -1112,10 +1258,15 @@ namespace RVX
 
         m_adapter = adapters[selectedIndex];
 
-        DXGI_ADAPTER_DESC1 selectedDesc;
-        m_adapter->GetDesc1(&selectedDesc);
+        DXGI_ADAPTER_DESC1 selectedDesc{};
+        const HRESULT selected = m_adapter->GetDesc1(&selectedDesc);
+        if (FAILED(selected))
+        {
+            RVX_RHI_ERROR("DX12 selected adapter GetDesc1 failed (0x{:08X})", static_cast<uint32>(selected));
+            return false;
+        }
 
-        char name[256];
+        char name[512]{};
         WideCharToMultiByte(CP_UTF8, 0, selectedDesc.Description, -1, name, sizeof(name), nullptr, nullptr);
         RVX_RHI_INFO("Selected GPU: {}", name);
 
@@ -1137,17 +1288,23 @@ namespace RVX
             D3D_FEATURE_LEVEL_12_0,
         };
 
+        HRESULT lastError = E_FAIL;
         for (auto featureLevel : featureLevels)
         {
-            if (SUCCEEDED(D3D12CreateDevice(
-                    m_adapter.Get(), featureLevel, IID_PPV_ARGS(&m_device))))
+            ComPtr<ID3D12Device> candidate;
+            const HRESULT creation = D3D12CreateDevice(m_adapter.Get(), featureLevel, IID_PPV_ARGS(&candidate));
+            if (SUCCEEDED(creation) && candidate)
             {
+                m_device = std::move(candidate);
                 RVX_RHI_INFO("Created D3D12 device with feature level: 0x{:X}", static_cast<int>(featureLevel));
                 return true;
             }
+            lastError = FAILED(creation) ? creation : E_POINTER;
+            RVX_RHI_DEBUG("D3D12CreateDevice for feature level 0x{:X} failed (0x{:08X})",
+                          static_cast<uint32>(featureLevel), static_cast<uint32>(lastError));
         }
 
-        RVX_RHI_ERROR("Failed to create D3D12 device");
+        RVX_RHI_ERROR("Failed to create D3D12 device through FL12_0 (0x{:08X})", static_cast<uint32>(lastError));
         return false;
     }
 
@@ -1327,6 +1484,16 @@ namespace RVX
         }
 
         m_capabilities.dx12.resourceBindingTier = static_cast<uint32>(options.ResourceBindingTier);
+        if (options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2)
+        {
+            auto& limits = m_capabilities.dx12;
+            limits.maxResourceDescriptors = DX12DescriptorHeapManager::SHADER_VISIBLE_CBV_SRV_UAV_DESCRIPTORS;
+            limits.maxSamplers = DX12DescriptorHeapManager::SHADER_VISIBLE_SAMPLER_DESCRIPTORS;
+            limits.maxUnorderedAccessViews = options.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_2
+                ? D3D12_UAV_SLOT_COUNT : limits.maxResourceDescriptors;
+            // Keep scalar root bindings within the Tier 2 baseline on every tier.
+            limits.maxUniformBuffers = D3D12_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+        }
 
         // Root signature version
         D3D12_FEATURE_DATA_ROOT_SIGNATURE rootSigFeature = {};
@@ -1589,16 +1756,17 @@ namespace RVX
                 m_frameFence->SetEventOnCompletion(fenceValue, m_fenceEvent);
             if (FAILED(eventResult))
             {
-                HandleDeviceLost(eventResult,
-                                 RHIDeviceFaultOperation::FenceWait);
+                std::lock_guard lock(m_queueSubmissionMutex);
+                SettleQueueFailureLocked(eventResult, RHIDeviceFaultOperation::FenceWait);
                 return;
             }
             const DWORD waitResult =
                 WaitForSingleObjectEx(m_fenceEvent, INFINITE, FALSE);
             if (waitResult == WAIT_FAILED)
             {
-                HandleDeviceLost(HRESULT_FROM_WIN32(GetLastError()),
-                                 RHIDeviceFaultOperation::FenceWait);
+                const HRESULT waitError = HRESULT_FROM_WIN32(GetLastError());
+                std::lock_guard lock(m_queueSubmissionMutex);
+                SettleQueueFailureLocked(waitError, RHIDeviceFaultOperation::FenceWait);
                 return;
             }
         }
@@ -1612,7 +1780,8 @@ namespace RVX
 
     void DX12Device::EndFrame()
     {
-        if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        const auto lock = LockReadyQueue();
+        if (!lock || QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
         {
             return;
         }
@@ -1623,8 +1792,7 @@ namespace RVX
                                     m_frameFenceValues[m_frameIndex]);
         if (FAILED(signalResult))
         {
-            HandleDeviceLost(signalResult,
-                             RHIDeviceFaultOperation::CommandSubmission);
+            SettleQueueFailureLocked(signalResult, RHIDeviceFaultOperation::CommandSubmission);
             return;
         }
 
@@ -1634,7 +1802,8 @@ namespace RVX
 
     void DX12Device::WaitIdle()
     {
-        if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        const auto lock = LockReadyQueue();
+        if (!lock || QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
         {
             return;
         }
@@ -1648,23 +1817,20 @@ namespace RVX
             HRESULT result = queue->Signal(m_frameFence.Get(), fenceValue);
             if (FAILED(result))
             {
-                HandleDeviceLost(result,
-                                 RHIDeviceFaultOperation::Shutdown);
+                SettleQueueFailureLocked(result, RHIDeviceFaultOperation::Shutdown);
                 return false;
             }
             result = m_frameFence->SetEventOnCompletion(fenceValue,
                                                         m_fenceEvent);
             if (FAILED(result))
             {
-                HandleDeviceLost(result,
-                                 RHIDeviceFaultOperation::FenceWait);
+                SettleQueueFailureLocked(result, RHIDeviceFaultOperation::FenceWait);
                 return false;
             }
             if (WaitForSingleObjectEx(m_fenceEvent, INFINITE, FALSE) ==
                 WAIT_FAILED)
             {
-                HandleDeviceLost(HRESULT_FROM_WIN32(GetLastError()),
-                                 RHIDeviceFaultOperation::FenceWait);
+                SettleQueueFailureLocked(HRESULT_FROM_WIN32(GetLastError()), RHIDeviceFaultOperation::FenceWait);
                 return false;
             }
             return true;
@@ -1991,20 +2157,32 @@ namespace RVX
 
     uint64 DX12Device::SubmitCommandContext(RHICommandContext* context, RHIFence* signalFence)
     {
-        std::lock_guard lock(m_queueSubmissionMutex);
+        const auto lock = LockReadyQueue();
+        if (!lock)
+        {
+            return 0;
+        }
         return SubmitDX12CommandContext(this, context, signalFence);
     }
 
     uint64 DX12Device::SubmitCommandContexts(std::span<RHICommandContext* const> contexts, RHIFence* signalFence)
     {
-        std::lock_guard lock(m_queueSubmissionMutex);
+        const auto lock = LockReadyQueue();
+        if (!lock)
+        {
+            return 0;
+        }
         return SubmitDX12CommandContexts(this, contexts, signalFence);
     }
 
     uint64 DX12Device::SubmitQueuePlan(const RHIQueueSubmissionPlan& plan,
                                        RHIFence* terminalFence)
     {
-        std::lock_guard lock(m_queueSubmissionMutex);
+        const auto lock = LockReadyQueue();
+        if (!lock)
+        {
+            return 0;
+        }
         return SubmitDX12QueuePlan(this, plan, terminalFence);
     }
 

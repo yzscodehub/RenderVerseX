@@ -350,6 +350,18 @@ bool PrepareCookedMaterialResources(
             outResources.textures.push_back(texture);
     }
 
+    // Binding a texture synchronizes slot flags. It must preserve the complete
+    // authored feature identity, including parameters absent from Geometry::Material.
+    const auto& prepared = material->GetMaterialDefinition();
+    if (prepared.parameters.transport != artifact.material.parameters.transport ||
+        prepared.descriptor.featureMask != artifact.material.descriptor.featureMask ||
+        prepared.descriptor.parameterLayoutHash != artifact.material.descriptor.parameterLayoutHash ||
+        material->GetTextures().size() != artifact.textureBindings.size())
+    {
+        outError = "Cooked material identity or bindings changed during preparation";
+        outResources = {};
+        return false;
+    }
     outResources.material = material;
     outError.clear();
     return true;

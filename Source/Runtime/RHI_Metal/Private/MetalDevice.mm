@@ -9,6 +9,10 @@
 #include "MetalUpload.h"
 #include "RHI/RHIPipelineValidation.h"
 
+#include <algorithm>
+#include <thread>
+#include <utility>
+
 namespace RVX
 {
     namespace
@@ -65,7 +69,7 @@ namespace RVX
     // =============================================================================
     MetalDevice::MetalDevice(const RHIDeviceDesc& desc)
     {
-        m_faultState->status.store(RHIDeviceRuntimeStatus::Ready,
+        m_faultState->fenceWait.status.store(RHIDeviceRuntimeStatus::Ready,
                                    std::memory_order_release);
         m_faultState->claimed.store(false, std::memory_order_release);
         // Get the default Metal device
@@ -98,18 +102,11 @@ namespace RVX
 
     MetalDevice::~MetalDevice()
     {
+        EndFrame();
         WaitIdle();
 
-        // Release frame semaphore
-        if (m_frameSemaphore)
-        {
-            // Signal any waiting threads before destroying
-            for (uint32 i = 0; i < kMetalMaxFramesInFlight; ++i)
-            {
-                dispatch_semaphore_signal(m_frameSemaphore);
-            }
-            m_frameSemaphore = nullptr;
-        }
+        // Each installed completion handler owns a reference to the semaphore.
+        m_frameSemaphore = nullptr;
 
         m_commandQueue = nil;
         m_device = nil;
@@ -246,7 +243,7 @@ namespace RVX
 
     RHIDeviceRuntimeStatus MetalDevice::QueryRuntimeStatus() const noexcept
     {
-        return m_faultState->status.load(std::memory_order_acquire);
+        return m_faultState->fenceWait.status.load(std::memory_order_acquire);
     }
 
     RHIDeviceFault MetalDevice::GetLastDeviceFault() const
@@ -281,19 +278,39 @@ namespace RVX
             return;
         }
 
-        std::shared_ptr<RuntimeFaultState> faultState = m_faultState;
+        // Register only after preflight and immediately before commit. Non-nil
+        // command buffers are observed while the submit lock is held.
+        const auto faultState = m_faultState;
+        const auto frameSlot = m_frameSlot;
+        const dispatch_group_t pending = m_pendingSubmissions;
+        dispatch_group_enter(pending);
+        const dispatch_semaphore_t semaphore = frameSlot ? m_frameSemaphore : nullptr;
+        if (frameSlot)
+        {
+            frameSlot->TrackSubmission();
+        }
         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-            if (buffer.status != MTLCommandBufferStatusError)
+            if (buffer.status == MTLCommandBufferStatusError)
             {
-                return;
+                const NSInteger nativeCode =
+                    buffer.error != nil ? buffer.error.code : 0;
+                PublishRuntimeFault(
+                    faultState,
+                    RHIDeviceRuntimeStatus::DeviceLost,
+                    static_cast<uint32>(nativeCode),
+                    operation);
             }
-            const NSInteger nativeCode =
-                buffer.error != nil ? buffer.error.code : 0;
-            PublishRuntimeFault(
-                faultState,
-                RHIDeviceRuntimeStatus::DeviceLost,
-                static_cast<uint32>(nativeCode),
-                operation);
+            else
+            {
+                faultState->fenceWait.changed.notify_all();
+            }
+
+            // Publish the fault before a successor can acquire this slot.
+            if (frameSlot && frameSlot->CompleteSubmission())
+            {
+                dispatch_semaphore_signal(semaphore);
+            }
+            dispatch_group_leave(pending);
         }];
     }
 
@@ -311,6 +328,13 @@ namespace RVX
         if (!faultState->claimed.compare_exchange_strong(
                 expected, true, std::memory_order_acq_rel))
         {
+            // The winner publishes only atomics. A competing error callback
+            // must not return a slot before the first fault is visible.
+            while (faultState->fenceWait.status.load(std::memory_order_acquire) ==
+                   RHIDeviceRuntimeStatus::Ready)
+            {
+                std::this_thread::yield();
+            }
             return;
         }
 
@@ -321,7 +345,8 @@ namespace RVX
         faultState->operation.store(operation,
                                     std::memory_order_release);
         faultState->sequence.store(1, std::memory_order_release);
-        faultState->status.store(status, std::memory_order_release);
+        faultState->fenceWait.status.store(status, std::memory_order_release);
+        faultState->fenceWait.changed.notify_all();
     }
 
     RHISamplerRef MetalDevice::CreateSampler(const RHISamplerDesc& desc)
@@ -560,66 +585,77 @@ namespace RVX
         return MakeRef<MetalCommandContext>(this, type);
     }
 
-    uint64 MetalDevice::SubmitCommandContext(RHICommandContext* context, RHIFence* signalFence)
+    bool MetalDevice::PrepareFrameSubmission()
     {
-        std::lock_guard<std::mutex> lock(m_submitMutex);
-
-        if (!context)
+        if (!m_frameInFlight)
         {
-            return 0;
+            return true;
         }
-
-        auto* metalContext = static_cast<MetalCommandContext*>(context);
-
-        // Add completion handler to signal frame semaphore when GPU finishes
-        if (m_frameInFlight)
+        if (!m_frameSlot)
         {
-            id<MTLCommandBuffer> cmdBuffer = metalContext->GetCommandBuffer();
-            if (cmdBuffer)
+            try
             {
-                __block dispatch_semaphore_t sem = m_frameSemaphore;
-                [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-                    dispatch_semaphore_signal(sem);
-                }];
+                m_frameSlot = std::make_shared<MetalFrameSlot>();
+            }
+            catch (...)
+            {
+                PublishRuntimeFault(m_faultState, RHIDeviceRuntimeStatus::FatalError,
+                                    0, RHIDeviceFaultOperation::CommandSubmission);
+                return false;
             }
         }
 
-        return metalContext->Submit(signalFence);
+        return true;
+    }
+
+    uint64 MetalDevice::SubmitCommandContext(RHICommandContext* context, RHIFence* signalFence)
+    {
+        return SubmitCommandContexts(std::span<RHICommandContext* const>(&context, 1), signalFence);
     }
 
     uint64 MetalDevice::SubmitCommandContexts(std::span<RHICommandContext* const> contexts, RHIFence* signalFence)
     {
         std::lock_guard<std::mutex> lock(m_submitMutex);
-
-        for (RHICommandContext* context : contexts)
+        if (contexts.empty() || QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
         {
-            if (context == nullptr)
-            {
-                RVX_RHI_ERROR("MetalDevice::SubmitCommandContexts: null command context");
-                return 0;
-            }
-        }
-        if (m_frameInFlight && !contexts.empty())
-        {
-            auto* finalContext =
-                static_cast<MetalCommandContext*>(contexts.back());
-            id<MTLCommandBuffer> commandBuffer =
-                finalContext->GetCommandBuffer();
-            if (commandBuffer != nil)
-            {
-                __block dispatch_semaphore_t semaphore = m_frameSemaphore;
-                [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
-                    dispatch_semaphore_signal(semaphore);
-                }];
-            }
+            return 0;
         }
 
+        const auto reject = [&] {
+            PublishRuntimeFault(m_faultState, RHIDeviceRuntimeStatus::FatalError,
+                                0, RHIDeviceFaultOperation::CommandSubmission);
+            return uint64{0};
+        };
+
+        if (signalFence && static_cast<MetalFence*>(signalFence)->GetMTLSharedEvent() == nil)
+        {
+            RVX_RHI_ERROR("Metal submission requires an allocated shared event");
+            return reject();
+        }
+
+        for (size_t i = 0; i < contexts.size(); ++i)
+        {
+            auto* context = static_cast<MetalCommandContext*>(contexts[i]);
+            const id<MTLCommandBuffer> buffer = context ? context->GetCommandBuffer() : nil;
+            const auto earlier = contexts.first(i);
+            if (buffer == nil || buffer.status != MTLCommandBufferStatusNotEnqueued ||
+                buffer.commandQueue != m_commandQueue ||
+                std::find(earlier.begin(), earlier.end(), contexts[i]) != earlier.end())
+            {
+                RVX_RHI_ERROR("Metal submission has an invalid or duplicate command buffer at index {}", i);
+                return reject();
+            }
+        }
+
+        if (!PrepareFrameSubmission())
+        {
+            return 0;
+        }
         uint64 submittedValue = 0;
         for (size_t i = 0; i < contexts.size(); ++i)
         {
-            auto* metalContext = static_cast<MetalCommandContext*>(contexts[i]);
-            // Only signal fence on last submission
-            submittedValue = metalContext->Submit(i == contexts.size() - 1 ? signalFence : nullptr);
+            auto* context = static_cast<MetalCommandContext*>(contexts[i]);
+            submittedValue = context->Submit(i == contexts.size() - 1 ? signalFence : nullptr);
         }
         return submittedValue;
     }
@@ -642,7 +678,16 @@ namespace RVX
     // =============================================================================
     RHIFenceRef MetalDevice::CreateFence(uint64 initialValue)
     {
-        return MakeRef<MetalFence>(m_device, initialValue);
+        auto fence = MakeRef<MetalFence>(
+            m_device, initialValue,
+            std::shared_ptr<MetalFenceWaitState>(m_faultState, &m_faultState->fenceWait));
+        if (fence->GetMTLSharedEvent() == nil)
+        {
+            PublishRuntimeFault(m_faultState, RHIDeviceRuntimeStatus::FatalError,
+                                0, RHIDeviceFaultOperation::ResourceCreation);
+            return nullptr;
+        }
+        return fence;
     }
 
     void MetalDevice::WaitForFence(RHIFence* fence, uint64 value)
@@ -655,16 +700,10 @@ namespace RVX
 
     void MetalDevice::WaitIdle()
     {
-        if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
-        {
-            return;
-        }
-        // Create a command buffer and wait for it to complete
-        id<MTLCommandBuffer> cmdBuffer = [m_commandQueue commandBuffer];
-        ObserveCommandBuffer(cmdBuffer,
-                             RHIDeviceFaultOperation::Shutdown);
-        [cmdBuffer commit];
-        [cmdBuffer waitUntilCompleted];
+        std::lock_guard<std::mutex> lock(m_submitMutex);
+        // A rejected batch may have published a fault with older buffers
+        // still in flight. Never equate a terminal status with their retirement.
+        dispatch_group_wait(m_pendingSubmissions, DISPATCH_TIME_FOREVER);
     }
 
     // =============================================================================
@@ -672,26 +711,55 @@ namespace RVX
     // =============================================================================
     void MetalDevice::BeginFrame()
     {
-        if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        const dispatch_semaphore_t semaphore = m_frameSemaphore;
         {
+            std::lock_guard<std::mutex> lock(m_submitMutex);
+            if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+            {
+                return;
+            }
+            if (!semaphore || m_frameInFlight)
+            {
+                PublishRuntimeFault(m_faultState, RHIDeviceRuntimeStatus::FatalError,
+                                    0, RHIDeviceFaultOperation::Context);
+                return;
+            }
+        }
+
+        // Completion can occur while this thread waits for an available slot.
+        dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+        std::lock_guard<std::mutex> lock(m_submitMutex);
+        if (m_frameInFlight || QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        {
+            dispatch_semaphore_signal(semaphore);
+            if (m_frameInFlight)
+            {
+                PublishRuntimeFault(m_faultState, RHIDeviceRuntimeStatus::FatalError,
+                                    0, RHIDeviceFaultOperation::Context);
+            }
             return;
         }
-        // Wait for an available frame slot (blocks if all frames are in flight)
-        // This prevents CPU from getting too far ahead of GPU
-        dispatch_semaphore_wait(m_frameSemaphore, DISPATCH_TIME_FOREVER);
         m_frameInFlight = true;
     }
 
     void MetalDevice::EndFrame()
     {
-        if (QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        std::shared_ptr<MetalFrameSlot> slot;
         {
-            return;
+            std::lock_guard<std::mutex> lock(m_submitMutex);
+            if (!std::exchange(m_frameInFlight, false))
+            {
+                return;
+            }
+            slot = std::move(m_frameSlot);
+            m_currentFrameIndex = (m_currentFrameIndex + 1) % kMetalMaxFramesInFlight;
         }
-        // Note: The frame semaphore is signaled when command buffer completes
-        // This is done via addCompletedHandler in SubmitCommandContext
-        m_currentFrameIndex = (m_currentFrameIndex + 1) % kMetalMaxFramesInFlight;
-        m_frameInFlight = false;
+        // An abort with no submission still owns the token. Otherwise,
+        // the last outstanding completion or this EndFrame returns it.
+        if (!slot || slot->EndFrame())
+        {
+            dispatch_semaphore_signal(m_frameSemaphore);
+        }
     }
 
     // =============================================================================

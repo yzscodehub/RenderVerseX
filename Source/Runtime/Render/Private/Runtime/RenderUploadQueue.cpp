@@ -19,7 +19,7 @@ namespace
                request->GetSchemaId() ==
                    RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_ID &&
                request->GetSchemaVersion() ==
-                   RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION &&
+                   GetResourceUploadRequestSchemaVersion(request->GetPayload()) &&
                request->GetSequence() != 0U &&
                request->GetAssetId().IsValid() &&
                request->GetHandle().IsValid() &&
@@ -101,15 +101,19 @@ namespace
             {
                 return MakeUploadResult(MapStatusForEnqueue(status));
             }
+            const uint64 requestBytes = request->GetDerivedPayloadBytes();
+            if (requestBytes > m_byteCapacity)
+            {
+                return MakeUploadResult(
+                    RenderUploadEnqueueCode::PayloadTooLarge);
+            }
             if (m_count == m_requestCapacity)
             {
                 return MakeUploadResult(
                     RenderUploadEnqueueCode::QueueFullByCount);
             }
 
-            const uint64 requestBytes = request->GetDerivedPayloadBytes();
-            if (requestBytes > m_byteCapacity ||
-                m_retainedBytes > m_byteCapacity - requestBytes)
+            if (m_retainedBytes > m_byteCapacity - requestBytes)
             {
                 return MakeUploadResult(
                     RenderUploadEnqueueCode::QueueFullByBytes);
@@ -156,6 +160,12 @@ namespace
         if (notifyConsumer)
             NotifyConsumer();
         return MakeUploadResult(RenderUploadEnqueueCode::Accepted);
+    }
+
+    ResourceUploadRequestRef RenderUploadQueue::Peek() const noexcept
+    {
+        std::lock_guard lock(m_mutex);
+        return m_count == 0U ? ResourceUploadRequestRef{} : m_slots[m_head];
     }
 
     ResourceUploadRequestRef RenderUploadQueue::TryDequeue() noexcept

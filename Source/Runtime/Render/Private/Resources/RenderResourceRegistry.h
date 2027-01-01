@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -24,6 +25,7 @@ namespace RVX
 {
     class RenderResourceStatusTable;
     class RenderRetirementQueue;
+    class RenderWorkLease;
     class RHICommandContext;
     enum class RenderMeshBufferSemantic : uint8
     {
@@ -37,6 +39,8 @@ namespace RVX
         BoneIndices,
         BoneWeights,
         Index,
+        VirtualGeometryLeaves,
+        VirtualGeometryTriangles,
     };
 
     struct RenderOwnedBuffer
@@ -51,6 +55,17 @@ namespace RVX
             RHIContentValidity::Valid);
     };
 
+    // Borrowed for the current committed version, like MeshGPUBuffers.
+    // Metadata ranges address the original upload. Each device stream starts at byte zero.
+    struct RenderVirtualGeometryBuffers
+    {
+        RHIBuffer* leaves = nullptr;
+        RHIBuffer* triangles = nullptr;
+        VirtualGeometryUpload metadata{};
+        RHIBufferAccessSnapshot leavesAccess{};
+        RHIBufferAccessSnapshot trianglesAccess{};
+    };
+
     struct RenderMeshResourceData
     {
         std::vector<RenderOwnedBuffer> buffers;
@@ -62,11 +77,26 @@ namespace RVX
         // Computed from the exact uploaded positions. Declared import bounds
         // alone may be stale after a vertex edit. Invalid means no rejection.
         AABB uploadedPositionBounds{};
+        std::optional<VirtualGeometryUpload> virtualGeometry;
+        uint64 cookedRasterOrderKey = 0;
 
         [[nodiscard]] bool HasVegetationWindWeights(uint32 index) const noexcept
         {
             return index < vegetationWindSubmeshes.size() && vegetationWindSubmeshes[index] != 0;
         }
+
+        /** Local exit geometry proven from the committed submesh's indexed position stream. */
+        [[nodiscard]] const AABB* FindSolidBox(uint32 submeshIndex) const noexcept;
+
+    private:
+        friend class RenderResourceRegistry;
+        bool m_virtualGeometrySubmitted = false;
+        struct SolidBox
+        {
+            uint32 submeshIndex;
+            AABB bounds;
+        };
+        std::vector<SolidBox> m_solidBoxes;
     };
 
     struct RenderTextureResourceData
@@ -94,6 +124,7 @@ namespace RVX
         MaterialStaticDescriptor staticDescriptor;
         std::vector<RHISamplerRef> samplers;
         bool metadataValid = false;
+        uint64 cookedRasterOrderKey = 0;
     };
 
     using RenderResourceGPUData = std::variant<
@@ -138,6 +169,11 @@ namespace RVX
             RenderResourceContentOperation operation =
                 RenderResourceContentOperation::Create,
             uint64 sourceRevision = 0);
+        /** Render thread only. Transfer the sole resident lease before allocating the pending payload. */
+        [[nodiscard]] bool SetPendingDeviceLease(
+            RenderResourceHandle handle, std::shared_ptr<RenderWorkLease> lease);
+        /** Zero when the handle has no committed charge in a live budget epoch. */
+        [[nodiscard]] uint64 GetCommittedDeviceBytes(RenderResourceHandle handle) const noexcept;
         [[nodiscard]] bool AddPendingMeshBuffer(
             RenderResourceHandle handle,
             RenderMeshBufferSemantic semantic,
@@ -189,6 +225,8 @@ namespace RVX
             RenderResourceHandle handle) const;
         [[nodiscard]] const RenderMaterialResourceData* ResolveMaterial(
             RenderResourceHandle handle) const;
+        [[nodiscard]] std::optional<RenderVirtualGeometryBuffers> ResolveVirtualGeometryBuffers(
+            RenderResourceHandle handle) const;
         [[nodiscard]] MeshGPUBuffers ResolveMeshBuffers(
             RenderResourceHandle handle) const;
         /** Exact-generation streams and one copied range. The submeshes list stays empty. */
@@ -199,6 +237,11 @@ namespace RVX
         /** Exact committed access for a static mesh buffer; ambiguous owners fail. */
         [[nodiscard]] bool ResolveMeshBufferAccess(
             const RHIBuffer* buffer, RHIBufferAccessSnapshot& outAccess) const;
+        /** Resolve one ordered request in a single pass over committed mesh streams.
+         *  Repeated inputs are allowed. A missing or ambiguous owner leaves outAccesses unchanged. */
+        [[nodiscard]] bool ResolveMeshBufferAccesses(
+            std::span<RHIBuffer* const> buffers,
+            std::vector<RHIBufferAccessSnapshot>& outAccesses) const;
         /** @brief Commit the access realized by RenderGraph for an imported texture. */
         [[nodiscard]] bool CommitTextureAccessSnapshot(
             RenderResourceHandle handle,
@@ -213,6 +256,14 @@ namespace RVX
             RenderResourceHandle handle) const noexcept;
         /** @brief Render-private AssetId for one exact resource generation. */
         [[nodiscard]] AssetId GetExactAssetId(
+            RenderResourceHandle handle) const noexcept;
+        /** Zero means that no verified source order is available for this generation. */
+        [[nodiscard]] uint64 GetCookedRasterOrderKey(
+            RenderResourceHandle handle) const noexcept;
+        /** Committed order hint for this exact generation, or its original
+         * AssetId value. An unavailable AssetId or stale handle yields zero.
+         * Do not use this value for lookup, grouping or resource validation. */
+        [[nodiscard]] uint64 GetRasterOrderKey(
             RenderResourceHandle handle) const noexcept;
         /**
          * @brief Combine a ready exact mesh AssetId with post-resolution
@@ -261,6 +312,9 @@ namespace RVX
             RenderResourceKind kind = RenderResourceKind::Invalid;
             std::vector<RenderResourceHandle> dependencies;
             std::vector<RenderResourceHandle> pendingDependencies;
+            // On shutdown, destroy both payloads before releasing their charges.
+            std::shared_ptr<RenderWorkLease> pendingDeviceLease;
+            std::shared_ptr<RenderWorkLease> committedDeviceLease;
             std::optional<RenderResourceGPUData> pending;
             std::optional<RenderResourceGPUData> committed;
             RenderResourceContentOperation pendingOperation =
@@ -280,8 +334,8 @@ namespace RVX
             const MeshUploadCreateInfo& createInfo,
             const std::vector<MeshUploadSubmesh>& submeshes,
             const MeshUploadPayload* payload);
-        [[nodiscard]] bool RetireData(RenderResourceGPUData& data,
-                                      const GPUCompletionToken& completion);
+        enum class RetireScope : uint8 { Pending, Committed, Both };
+        [[nodiscard]] bool RetireData(Entry& entry, RetireScope scope);
         [[nodiscard]] bool HasReadyData(const Entry* entry, RenderResourceHandle handle,
                                         RenderResourceKind kind) const noexcept;
         [[nodiscard]] bool IsReady(RenderResourceHandle handle,

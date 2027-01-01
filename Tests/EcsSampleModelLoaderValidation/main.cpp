@@ -8,6 +8,7 @@
 
 #include <limits>
 #include <map>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -38,7 +39,7 @@ namespace
         return identity;
     }
 
-    class RecordingWorldServices final : public IWorldEcsRuntimeServices
+    class RecordingWorldServices : public IWorldEcsRuntimeServices
     {
     public:
         [[nodiscard]] ResourceSceneAdapters::EcsModelAssetLoadRef RequestModel(
@@ -191,6 +192,21 @@ namespace
         bool m_cancelResult = true;
     };
 
+    class GroupedWorldServices final : public RecordingWorldServices
+    {
+    public:
+        [[nodiscard]] bool GroupModelActivation(
+            std::span<const ResourceSceneAdapters::EcsModelAssetLoadRef> requests,
+            std::string& outError) override
+        {
+            outError.clear();
+            group.assign(requests.begin(), requests.end());
+            return true;
+        }
+
+        std::vector<ResourceSceneAdapters::EcsModelAssetLoadRef> group;
+    };
+
     SceneECS::LocalTransform MakeTranslation(float32 x)
     {
         SceneECS::LocalTransform transform;
@@ -213,6 +229,64 @@ namespace
         return model;
     }
 } // namespace
+
+TEST(EcsSampleModelLoaderValidation, GroupForwardsCatalogRequestsInDeclaredOrderWithoutReplacingLiveHandles)
+{
+    SceneECS::SceneEcsRuntime scene;
+    GroupedWorldServices services;
+    SampleAssetRegistry registry({
+        {.id = "a", .kind = SampleAssetKind::Model, .resolvedPath = "a.ecsmodel"},
+        {.id = "b", .kind = SampleAssetKind::Model, .resolvedPath = "b.ecsmodel"},
+    });
+    SampleModelLoader loader(services, scene, registry);
+    const std::vector<std::string> ids{"b", "a"};
+    std::vector<LoadedSampleModel> models;
+    std::string error;
+    EXPECT_FALSE(loader.RequestGroupByAssetId(std::span(ids).first(1), models, error));
+    EXPECT_TRUE(services.GetRequests().empty());
+    ASSERT_TRUE(loader.RequestGroupByAssetId(ids, models, error)) << error;
+    ASSERT_EQ(services.group.size(), 2u);
+    ASSERT_EQ(models.size(), 2u);
+    EXPECT_EQ(models[0].resourcePath, "b.ecsmodel");
+    EXPECT_EQ(models[1].resourcePath, "a.ecsmodel");
+    for (size_t i = 0; i < models.size(); ++i)
+    {
+        EXPECT_EQ(services.group[i], models[i].request);
+        EXPECT_EQ(models[i].request.sceneRuntimeId, scene.GetSceneRuntimeId());
+    }
+    EXPECT_FALSE(loader.RequestGroupByAssetId(ids, models, error));
+    EXPECT_EQ(services.GetRequests().size(), 2u);
+    for (auto& model : models)
+        EXPECT_TRUE(loader.Cancel(model));
+}
+
+TEST(EcsSampleModelLoaderValidation, RejectedGroupCancelsOnlyAcquiredRequestsAndRetainsUncancelledHandles)
+{
+    SceneECS::SceneEcsRuntime scene;
+    RecordingWorldServices services;
+    SampleAssetRegistry registry({
+        {.id = "a", .kind = SampleAssetKind::Model, .resolvedPath = "a.ecsmodel"},
+        {.id = "b", .kind = SampleAssetKind::Model, .resolvedPath = "b.ecsmodel"},
+    });
+    SampleModelLoader loader(services, scene, registry);
+    std::vector<LoadedSampleModel> models;
+    std::string error;
+    const std::vector<std::string> incomplete{"a", "missing"};
+    EXPECT_FALSE(loader.RequestGroupByAssetId(incomplete, models, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_TRUE(models.empty());
+    EXPECT_EQ(services.GetRequests().size(), 1u);
+    const std::vector<std::string> valid{"a", "b"};
+    EXPECT_FALSE(loader.RequestGroupByAssetId(valid, models, error));
+    EXPECT_NE(error.find("does not support"), std::string::npos);
+    EXPECT_TRUE(models.empty());
+    services.SetCancelResult(false);
+    EXPECT_FALSE(loader.RequestGroupByAssetId(incomplete, models, error));
+    ASSERT_EQ(models.size(), 1u);
+    EXPECT_TRUE(models.front().request.IsValid());
+    services.SetCancelResult(true);
+    EXPECT_TRUE(loader.Cancel(models.front()));
+}
 
 TEST(EcsSampleModelLoaderValidation, ResidentPollSkipsCopiesOnlyForTheExactUnchangedRequest)
 {

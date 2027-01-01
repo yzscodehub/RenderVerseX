@@ -611,8 +611,8 @@ void RenderScene::Clear()
     m_fullRenderedObjectRefresh = false;
     m_hasAcceptedFrame = false;
     m_temporalHistoryReset = true;
-    m_requiresTemporalSettle = false;
     m_acceptedSceneMutated = false;
+    m_lastPhysicalPresentationSequence = 0;
     m_lastRenderedHeader = {};
     m_lastRenderedView = {};
     m_lastRenderedObjectTransforms.clear();
@@ -629,7 +629,7 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
     const RenderFrameHeaderV5& frameHeader = frame.GetHeader();
     result.sequence = frameHeader.sequence;
     result.previousAcceptedSequence = m_acceptedHeader.sequence;
-    result.lastRenderedSequence = m_lastRenderedHeader.sequence;
+    result.lastRenderedSequence = GetLastRenderedFrameSequence();
     if (frameHeader.schemaId != RVX_RENDER_FRAME_PACKET_V5_SCHEMA_ID ||
         frameHeader.schemaVersion != RVX_RENDER_FRAME_PACKET_V5_SCHEMA_VERSION)
     {
@@ -650,6 +650,7 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
     }
 
     const bool resetHistory =
+        m_lastPhysicalPresentationSequence != m_lastRenderedHeader.sequence ||
         m_lastRenderedHeader.sequence == 0 ||
         frameHeader.worldRevision != m_lastRenderedHeader.worldRevision ||
         frameHeader.temporalEpoch != m_lastRenderedHeader.temporalEpoch ||
@@ -693,28 +694,18 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
     const bool retainedSceneFullReset = sameSceneDatabase &&
         scene.GetRevision() != m_appliedSceneRevision &&
         appliedChanges.available && appliedChanges.fullReset;
-    if (m_hasAcceptedFrame && sameSceneDatabase && !resetHistory &&
-        m_requiresTemporalSettle &&
-        !m_temporalSettleObjectIds.empty() &&
-        scene.GetRevision() == m_appliedSceneRevision &&
-        watchedResourcesCurrent)
+    // A discarded discontinuity left the entire candidate without valid
+    // previous transforms or poses. Re-derive them from the last qualified
+    // frame before taking either retained path again.
+    const bool previousInputsInvalid = m_fullRenderedObjectRefresh && m_temporalHistoryReset;
+    const bool canRetain = m_hasAcceptedFrame && sameSceneDatabase &&
+        !resetHistory && !previousInputsInvalid && watchedResourcesCurrent;
+    if (canRetain && scene.GetRevision() == m_appliedSceneRevision)
     {
         m_gpuSceneChangedObjectIds.clear();
         m_gpuSceneRemovedObjectIds.clear();
         m_fullGPUSceneMutation = false;
-        auto& table = m_objectTable.Write();
-        for (uint64 objectId : m_temporalSettleObjectIds)
-        {
-            const auto found = table.indices.find(objectId);
-            if (found == table.indices.end())
-                continue;
-            RenderObject& object = table.objects[found->second];
-            object.previousWorldMatrix = object.worldMatrix;
-            object.previousWorldMatrixValid = 1;
-            m_gpuSceneChangedObjectIds.push_back(objectId);
-        }
-        m_temporalSettleObjectIds.clear();
-        m_requiresTemporalSettle = false;
+        SettleUnchangedObjects({});
         m_acceptedHeader = frameHeader;
         m_features.AdvanceNatureFrameSequence(frameHeader.sequence);
         m_viewFamily = frame.GetViewFamily();
@@ -726,83 +717,38 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         ApplyContentOnlyTextureRefreshes(m_watchedResourceRevisions,
                                          contentOnlyTextureRefreshes);
         m_observedResourceContentRevision = resourceContentRevision;
+        if (!m_acceptedSceneMutated)
+            ++m_retainedStats.staticReuseCount;
         m_retainedStats.lastRebuiltObjectCount = 0;
         m_retainedStats.lastRemovedObjectCount = 0;
-        StagePresentedSceneReceipt(frameHeader,
-                                   scene,
-                                   receiptChanges,
-                                   RenderSceneRealizationMode::Incremental);
+        StagePresentedSceneReceipt(frameHeader, scene, receiptChanges,
+                                   m_acceptedSceneMutated
+                                       ? RenderSceneRealizationMode::Incremental
+                                       : RenderSceneRealizationMode::StaticReuse);
 
         result.code = RenderFrameApplyCode::Applied;
         result.temporalHistoryReset = false;
         result.sceneMutated = m_acceptedSceneMutated;
-        if (m_lastRenderedHeader.sequence != 0 &&
-            frameHeader.sequence > m_lastRenderedHeader.sequence + 1)
+        if (result.lastRenderedSequence != 0 &&
+            frameHeader.sequence > result.lastRenderedSequence + 1)
         {
             result.sequenceGap =
-                frameHeader.sequence - m_lastRenderedHeader.sequence - 1;
+                frameHeader.sequence - result.lastRenderedSequence - 1;
         }
         return result;
     }
-    if (m_hasAcceptedFrame && sameSceneDatabase && !resetHistory &&
-        !m_requiresTemporalSettle &&
-        scene.GetRevision() == m_appliedSceneRevision &&
-        watchedResourcesCurrent)
+    if (canRetain && appliedChanges.available && !appliedChanges.fullReset)
     {
-        m_acceptedHeader = frameHeader;
-        m_features.AdvanceNatureFrameSequence(frameHeader.sequence);
-        m_viewFamily = frame.GetViewFamily();
-        m_view = frame.GetView();
-        m_settings = frame.GetSettings();
-        m_captureRequest = frame.GetCaptureRequest();
-        m_temporalHistoryReset = false;
-        m_acceptedSceneMutated = false;
-        m_fullGPUSceneMutation = false;
-        m_gpuSceneChangedObjectIds.clear();
-        m_gpuSceneRemovedObjectIds.clear();
-        ApplyContentOnlyTextureRefreshes(m_watchedResourceRevisions,
-                                         contentOnlyTextureRefreshes);
-        m_observedResourceContentRevision = resourceContentRevision;
-        ++m_retainedStats.staticReuseCount;
-        m_retainedStats.lastRebuiltObjectCount = 0;
-        m_retainedStats.lastRemovedObjectCount = 0;
-        StagePresentedSceneReceipt(frameHeader,
-                                   scene,
-                                   receiptChanges,
-                                   RenderSceneRealizationMode::StaticReuse);
-
-        result.code = RenderFrameApplyCode::Applied;
-        result.temporalHistoryReset = false;
-        result.sceneMutated = false;
-        if (m_lastRenderedHeader.sequence != 0 &&
-            frameHeader.sequence > m_lastRenderedHeader.sequence + 1)
+        RenderFrameApplyResult incremental = ApplyIncrementalFrameState(
+            frame, scene, appliedChanges, registry);
+        if (incremental.IsApplied())
         {
-            result.sequenceGap =
-                frameHeader.sequence - m_lastRenderedHeader.sequence - 1;
+            ApplyContentOnlyTextureRefreshes(m_watchedResourceRevisions,
+                                             contentOnlyTextureRefreshes);
+            StagePresentedSceneReceipt(frameHeader, scene, receiptChanges,
+                                       RenderSceneRealizationMode::Incremental);
         }
-        return result;
-    }
-    if (m_hasAcceptedFrame && sameSceneDatabase && !resetHistory &&
-        !m_requiresTemporalSettle &&
-        scene.GetRevision() != m_appliedSceneRevision &&
-        watchedResourcesCurrent)
-    {
-        if (appliedChanges.available && !appliedChanges.fullReset)
-        {
-            RenderFrameApplyResult incremental = ApplyIncrementalFrameState(
-                frame, scene, appliedChanges, registry);
-            if (incremental.IsApplied())
-            {
-                ApplyContentOnlyTextureRefreshes(m_watchedResourceRevisions,
-                                                 contentOnlyTextureRefreshes);
-                StagePresentedSceneReceipt(
-                    frameHeader,
-                    scene,
-                    receiptChanges,
-                    RenderSceneRealizationMode::Incremental);
-            }
-            return incremental;
-        }
+        return incremental;
     }
 
     std::vector<RenderPrimitiveSnapshot> primitives =
@@ -859,7 +805,7 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     RenderFrameApplyResult result;
     result.sequence = header.sequence;
     result.previousAcceptedSequence = m_acceptedHeader.sequence;
-    result.lastRenderedSequence = m_lastRenderedHeader.sequence;
+    result.lastRenderedSequence = GetLastRenderedFrameSequence();
 
     if (viewFamily.views.empty() ||
         viewFamily.primaryViewIndex >= viewFamily.views.size())
@@ -905,6 +851,7 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     candidateLights.reserve(lights.size());
 
     const bool resetHistory =
+        m_lastPhysicalPresentationSequence != m_lastRenderedHeader.sequence ||
         m_lastRenderedHeader.sequence == 0 ||
         header.worldRevision != m_lastRenderedHeader.worldRevision ||
         header.temporalEpoch != m_lastRenderedHeader.temporalEpoch ||
@@ -1211,15 +1158,6 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     m_features = features;
     m_hasAcceptedFrame = true;
     m_temporalHistoryReset = resetHistory;
-    m_requiresTemporalSettle = std::any_of(
-        GetObjects().begin(),
-        GetObjects().end(),
-        [](const RenderObject& object)
-        {
-            return object.previousWorldMatrixValid == 0 ||
-                   !MatricesEqual(object.previousWorldMatrix,
-                                  object.worldMatrix);
-        });
     m_acceptedSceneMutated = true;
     m_fullGPUSceneMutation = true;
     m_gpuSceneChangedObjectIds.clear();
@@ -1248,13 +1186,42 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     result.code = RenderFrameApplyCode::Applied;
     result.temporalHistoryReset = resetHistory;
     result.sceneMutated = true;
-    if (m_lastRenderedHeader.sequence != 0 &&
-        header.sequence > m_lastRenderedHeader.sequence + 1)
+    if (result.lastRenderedSequence != 0 &&
+        header.sequence > result.lastRenderedSequence + 1)
     {
         result.sequenceGap =
-            header.sequence - m_lastRenderedHeader.sequence - 1;
+            header.sequence - result.lastRenderedSequence - 1;
     }
     return result;
+}
+
+bool RenderScene::CanReuseFrozenObjects(const RenderSceneDatabase& scene) const noexcept
+{
+    return scene.GetInstanceId() == m_sourceSceneDatabaseId &&
+           scene.GetRevision() == m_appliedSceneRevision && m_temporalSettleObjectIds.empty();
+}
+
+void RenderScene::SettleUnchangedObjects(const std::vector<uint64>& changed)
+{
+    // Only MarkAcceptedFrameRendered adds IDs here. Updates and removals in
+    // CollectChangesSince are sorted and unique. Their own realization takes
+    // precedence over settling the last presented transform.
+    ObjectTable* writable = nullptr;
+    for (uint64 objectId : m_temporalSettleObjectIds)
+    {
+        if (std::binary_search(changed.begin(), changed.end(), objectId))
+            continue;
+        if (!writable)
+            writable = &m_objectTable.Write();
+        const auto found = writable->indices.find(objectId);
+        if (found == writable->indices.end())
+            continue;
+        RenderObject& object = writable->objects[found->second];
+        object.previousWorldMatrix = object.worldMatrix;
+        object.previousWorldMatrixValid = 1;
+        m_gpuSceneChangedObjectIds.push_back(objectId);
+    }
+    m_temporalSettleObjectIds.clear();
 }
 
 RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
@@ -1267,7 +1234,7 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
     const RenderFrameHeaderV5& header = frame.GetHeader();
     result.sequence = header.sequence;
     result.previousAcceptedSequence = m_acceptedHeader.sequence;
-    result.lastRenderedSequence = m_lastRenderedHeader.sequence;
+    result.lastRenderedSequence = GetLastRenderedFrameSequence();
 
     struct ObjectCandidate
     {
@@ -1404,10 +1371,14 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
 
     m_gpuSceneChangedObjectIds.clear();
     m_gpuSceneRemovedObjectIds.clear();
+    // The GPU delta starts at the last Apply, but history starts at the last
+    // qualified Present. If a prior delta was skipped, reconcile the retained
+    // table once at commit, including removals and later reinsertions.
+    m_fullRenderedObjectRefresh = HasPendingObjectHistory();
     m_pendingRenderedObjectIds.clear();
     m_pendingRemovedObjectIds.clear();
     m_fullGPUSceneMutation = false;
-    m_fullRenderedObjectRefresh = false;
+    SettleUnchangedObjects(changes.primitives);
     m_drawPacketCache.BeginAcceptedPublication(false);
 
     for (uint64 objectId : removedObjectIds)
@@ -1417,8 +1388,6 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
         if (existing == indices.end())
             continue;
         RemoveObjectAt(existing->second);
-        m_lastRenderedObjectTransforms.erase(objectId);
-        m_lastRenderedSkinningPalettes.erase(objectId);
         m_gpuSceneRemovedObjectIds.push_back(objectId);
         m_pendingRemovedObjectIds.push_back(objectId);
     }
@@ -1468,11 +1437,6 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
         }
         m_gpuSceneChangedObjectIds.push_back(candidate.objectId);
         m_pendingRenderedObjectIds.push_back(candidate.objectId);
-        if (object.previousWorldMatrixValid == 0 ||
-            !MatricesEqual(object.previousWorldMatrix, object.worldMatrix))
-        {
-            m_requiresTemporalSettle = true;
-        }
     }
     m_drawPacketCache.EndAcceptedPublication();
 
@@ -1528,7 +1492,7 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
     m_captureRequest = frame.GetCaptureRequest();
     m_hasAcceptedFrame = true;
     m_temporalHistoryReset = false;
-    m_acceptedSceneMutated = !changes.Empty();
+    m_acceptedSceneMutated = !changes.Empty() || !m_gpuSceneChangedObjectIds.empty();
     m_appliedSceneRevision = retainedScene.GetRevision();
     m_sourceSceneDatabaseId = retainedScene.GetInstanceId();
     m_observedResourceContentRevision = registry.GetContentRevision();
@@ -1549,11 +1513,11 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
         static_cast<uint32>(m_gpuSceneRemovedObjectIds.size());
     result.code = RenderFrameApplyCode::Applied;
     result.temporalHistoryReset = false;
-    result.sceneMutated = !changes.Empty();
-    if (m_lastRenderedHeader.sequence != 0 &&
-        header.sequence > m_lastRenderedHeader.sequence + 1)
+    result.sceneMutated = m_acceptedSceneMutated;
+    if (result.lastRenderedSequence != 0 &&
+        header.sequence > result.lastRenderedSequence + 1)
     {
-        result.sequenceGap = header.sequence - m_lastRenderedHeader.sequence - 1;
+        result.sequenceGap = header.sequence - result.lastRenderedSequence - 1;
     }
     return result;
 }
@@ -1844,16 +1808,23 @@ const RenderObject* RenderScene::FindObject(uint64 objectId) const noexcept
         : nullptr;
 }
 
+void RenderScene::MarkPhysicalPresentationRejected() noexcept
+{
+    if (m_hasAcceptedFrame)
+        m_lastPhysicalPresentationSequence = m_acceptedHeader.sequence;
+}
+
 void RenderScene::MarkAcceptedFrameRendered()
 {
     if (!m_hasAcceptedFrame)
     {
         return;
     }
+    m_lastPhysicalPresentationSequence = m_acceptedHeader.sequence;
     m_lastRenderedHeader = m_acceptedHeader;
     m_lastRenderedView = m_view;
     m_lastRenderedSurfaceCompatibilityKey = m_surfaceCompatibilityKey;
-    if (!m_acceptedSceneMutated)
+    if (!m_acceptedSceneMutated && !HasPendingObjectHistory())
         return;
 
     CommitAcceptedSkinningPaletteHistory();
@@ -1893,7 +1864,6 @@ void RenderScene::MarkAcceptedFrameRendered()
             }
         }
     }
-    m_requiresTemporalSettle = !m_temporalSettleObjectIds.empty();
     m_fullRenderedObjectRefresh = false;
     m_pendingRenderedObjectIds.clear();
     m_pendingRemovedObjectIds.clear();

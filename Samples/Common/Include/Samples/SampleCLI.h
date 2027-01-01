@@ -10,6 +10,7 @@
 #include "Render/GPUScene/GPUSceneDiagnostics.h"
 #include "Render/RenderDiagnostics.h"
 #include "RenderContracts/RenderExposure.h"
+#include "RenderContracts/RenderFrameTypes.h"
 #include "RenderContracts/RenderIdentity.h"
 #include "RHI/RHIDefinitions.h"
 #include "Resource/ResourceContentIdentity.h"
@@ -27,10 +28,139 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace RVX
 {
+    // Both the native receipt and its sample projection carry these temporal facts.
+    [[nodiscard]] inline bool HasSampleSceneGIAdaptiveHistory(bool diffuseSampled, const auto& post) noexcept
+    {
+        return diffuseSampled && post.historySampled && post.historyResetReasons == RenderHistoryResetReason::None;
+    }
+
+    [[nodiscard]] inline bool MatchesSampleSceneGISampling(
+        const RenderSceneGIStats& scene, uint32 requestedFlags, uint32 width = 0, uint32 height = 0,
+        RenderSceneGISurfaceMode surfaceMode = RenderSceneGISurfaceMode::Disabled, uint64 frame = 0,
+        RenderSceneGIRadianceMode radianceMode = RenderSceneGIRadianceMode::Disabled,
+        RenderSceneGIAdaptiveMode adaptiveMode = RenderSceneGIAdaptiveMode::Disabled, bool historyValid = false) noexcept
+    {
+        if (!requestedFlags)
+            return !scene.sampling && surfaceMode == RenderSceneGISurfaceMode::Disabled &&
+                   radianceMode == RenderSceneGIRadianceMode::Disabled && adaptiveMode == RenderSceneGIAdaptiveMode::Disabled;
+        return !scene.litReflections && scene.sampling && scene.sampling->tracedReceivers &&
+               scene.sampling->Matches(scene.receivers, requestedFlags) &&
+               (scene.sampling->surfaceCache
+                    ? scene.sampling->surfaceCache->mode == surfaceMode && scene.sampling->surfaceCache->MatchesFrame(frame)
+                    : surfaceMode == RenderSceneGISurfaceMode::Disabled) &&
+               (scene.sampling->radianceCache
+                    ? width == 2560u && height == 1440u && scene.sampling->radianceCache->mode == radianceMode &&
+                      scene.sampling->radianceCache->MatchesFrame(frame)
+                    : radianceMode == RenderSceneGIRadianceMode::Disabled) &&
+               (scene.sampling->adaptive
+                    ? width == 2560u && height == 1440u && scene.sampling->adaptive->mode == adaptiveMode &&
+                      scene.sampling->adaptive->MatchesFrame(frame) && (!scene.sampling->adaptive->sourceFrame || historyValid)
+                    : adaptiveMode == RenderSceneGIAdaptiveMode::Disabled) &&
+               (!scene.sampling->screen || scene.sampling->screen->eligibleSlots <= scene.materials) &&
+               (!scene.sampling->gather || (scene.sampling->gather->width == width &&
+                                             scene.sampling->gather->height == height));
+    }
+
+    // Keep final and capture-window reports on the same dispatch counters.
+    [[nodiscard]] inline auto SampleSceneGIGatherFields(const RenderSceneGIGatherStats& gather) noexcept
+    {
+        return std::array{
+            std::pair{"width", gather.width}, std::pair{"height", gather.height},
+            std::pair{"dispatchWidth", gather.dispatchWidth}, std::pair{"dispatchHeight", gather.dispatchHeight},
+            std::pair{"activeProbes", gather.activeProbes}, std::pair{"probeDirections", gather.probeDirections},
+            std::pair{"fallbackReceivers", gather.fallbackReceivers}, std::pair{"plannedFallback", gather.plannedFallback},
+            std::pair{"gatheredReceivers", gather.gatheredReceivers}, std::pair{"resolvedFallback", gather.resolvedFallback},
+            std::pair{"probeRays", gather.probeRays}, std::pair{"fallbackRays", gather.fallbackRays},
+            std::pair{"plannedProbes", gather.plannedProbes}, std::pair{"plannedReceivers", gather.plannedReceivers},
+            std::pair{"invalidPlans", gather.invalidPlans}};
+    }
+
+    [[nodiscard]] inline auto SampleSceneGISurfaceFields(const RenderSceneGISurfaceStats& cache) noexcept
+    {
+        using Field = std::pair<const char*, uint64>;
+        return std::array{
+            Field{"generation", cache.generation}, Field{"sourceFrame", cache.sourceFrame},
+            Field{"capacity", cache.capacity}, Field{"stride", cache.stride}, Field{"eligible", cache.eligible},
+            Field{"queries", cache.queries}, Field{"hits", cache.hits}, Field{"written", cache.written},
+            Field{"contended", cache.contended}, Field{"reused", cache.reused}, Field{"refreshed", cache.refreshed},
+            Field{"verified", cache.verified}, Field{"mismatches", cache.mismatches}, Field{"failures", cache.failures}};
+    }
+
+    [[nodiscard]] inline auto SampleSceneGIRadianceFields(const RenderSceneGIRadianceStats& cache) noexcept
+    {
+        using Field = std::pair<const char*, uint64>;
+        return std::array{
+            Field{"generation", cache.generation}, Field{"sourceFrame", cache.sourceFrame},
+            Field{"capacity", cache.capacity}, Field{"stride", cache.stride}, Field{"eligible", cache.eligible},
+            Field{"queries", cache.queries}, Field{"hits", cache.hits}, Field{"written", cache.written},
+            Field{"collisions", cache.collisions}, Field{"rejected", cache.rejected}, Field{"overflow", cache.overflow},
+            Field{"reused", cache.reused}, Field{"refreshed", cache.refreshed}, Field{"verified", cache.verified},
+            Field{"highResiduals", cache.highResiduals}, Field{"tailSegments", cache.tailSegments},
+            Field{"keyMisses", cache.keyMisses}, Field{"underfilled", cache.underfilled},
+            Field{"poisoned", cache.poisoned}, Field{"failures", cache.failures}};
+    }
+
+    [[nodiscard]] inline auto SampleSceneGIAdaptiveFields(const RenderSceneGIAdaptiveStats& stats) noexcept
+    {
+        using Field = std::pair<const char*, uint64>;
+        return std::array{
+            Field{"sourceFrame", stats.sourceFrame}, Field{"fullQuads", stats.fullQuads},
+            Field{"surfaceRejected", stats.surfaceRejected}, Field{"materialRejected", stats.materialRejected},
+            Field{"motionRejected", stats.motionRejected}, Field{"historyRejected", stats.historyRejected},
+            Field{"plannedQuads", stats.plannedQuads}, Field{"plannedMasked", stats.plannedMasked},
+            Field{"testedQuads", stats.testedQuads}, Field{"contactRejected", stats.contactRejected},
+            Field{"varianceRejected", stats.varianceRejected}, Field{"safeQuads", stats.safeQuads},
+            Field{"safeMasked", stats.safeMasked}, Field{"sharedQuads", stats.sharedQuads},
+            Field{"physicalFallback", stats.physicalFallback}, Field{"failures", stats.failures}};
+    }
+
+    // A screen hit replaces exactly one first ray and one hit. Visibility
+    // queries remain physical, including their occluded segments.
+    [[nodiscard]] inline bool HasSampleSceneGISamplingBudget(
+        const RenderSceneGIStats& scene, uint32 rays, uint32 hits, uint32 transmissionSegments) noexcept
+    {
+        if (!scene.sampling)
+            return false;
+        const auto& sampling = *scene.sampling;
+        const uint64 directions = sampling.DirectionCount();
+        if (!sampling.screen && !sampling.gather)
+            return directions + scene.shadowRays <= rays;
+        if (sampling.gather && !sampling.MatchesPhysicalRays(rays, scene.shadowRays))
+            return false;
+        // Radiance reuse only terminates the suffix. Its first hit is still physical.
+        if (sampling.radianceCache && !sampling.radianceCache->MatchesPhysicalRays(
+                directions, rays, hits, scene.shadowRays, scene.shadowVisible, transmissionSegments, sampling.segmentLimit))
+            return false;
+        const auto* screen = sampling.screen ? &*sampling.screen : nullptr;
+        // Eligible surfaces and confirmed screen proposals are physical diffuse hits.
+        // Shadow hits can themselves be transmissions, so test the budgets separately.
+        const uint64 confirmed = sampling.surfaceCache ? sampling.surfaceCache->eligible :
+            screen && (sampling.flags & RenderSceneGISamplingSettings::RVX_SCREEN_VERIFY)
+                ? screen->proposed - screen->differentMaterial : 0u;
+        const uint64 reused = screen ? screen->reused : 0u;
+        const uint64 logicalRays = uint64{rays} + reused;
+        const uint64 logicalHits = uint64{hits} + reused;
+        const uint64 evaluatedOrTransmitted = uint64{scene.lightEvaluations} + transmissionSegments;
+        return directions && hits <= rays && scene.shadowRays <= rays &&
+               confirmed + transmissionSegments <= hits && evaluatedOrTransmitted <= logicalHits &&
+               scene.shadowRays <= evaluatedOrTransmitted &&
+               scene.shadowVisible <= scene.shadowRays && scene.shadowVisible <= scene.lightEvaluations &&
+               uint64{hits} + scene.shadowVisible <= rays &&
+               confirmed + (scene.shadowRays - scene.shadowVisible) <= hits &&
+               (!screen || screen->hardwareFirst <= rays - scene.shadowRays) &&
+               directions + scene.shadowRays <= logicalRays &&
+               logicalRays - scene.shadowRays <= directions * sampling.segmentLimit &&
+               logicalRays - logicalHits - scene.shadowVisible <= directions &&
+               scene.lightEvaluations <= directions &&
+               uint64{scene.lightEvaluations} + scene.shadowRays <= logicalHits + scene.shadowVisible &&
+               scene.shadowRays <= uint64{scene.lightEvaluations} * sampling.segmentLimit;
+    }
+
     /** Host-only projection; scenario headers expose only the resulting diagnostic value. */
     [[nodiscard]] bool HasSampleTransparentTemporalExecution(
         const RenderExecutionReceipt& receipt, uint64 expectedPresentedFrame) noexcept;
@@ -306,7 +436,7 @@ namespace RVX
         {
             return material.IsValid() && contentRevision != 0 &&
                    descriptorContentKey != 0 && descriptorRevision != 0 &&
-                   parameterLayoutHash == GetMaterialParameterLayoutHashV2() &&
+                   MatchesMaterialParameterLayout(parameterLayoutHash, featureMask) &&
                    shadingModel <= MaterialShadingModel::ThinTransmission &&
                    surfacePathEligibility < SurfacePathEligibility::Unsupported &&
                    frameSequence != 0 && presentationSequence != 0;
@@ -1109,18 +1239,60 @@ namespace RVX
         }
     };
 
+    struct SampleGeometryPageActivity
+    {
+        uint64 assetId = 0;
+        uint64 sourceRevision = 0;
+        uint64 streamGeneration = 0;
+        uint64 epoch = 0;
+        uint32 meshIndex = RVX_INVALID_INDEX;
+        uint32 firstPage = RVX_INVALID_INDEX;
+        uint32 pageCount = 0;
+        uint32 waitTicks = 0;
+        uint64 submitted = 0;
+        uint64 published = 0;
+        uint64 evicted = 0;
+        uint32 inFlight = 0;
+        uint32 residentPages = 0;
+        uint32 meshSlot = 0;
+        uint32 meshGeneration = 0;
+        uint64 committedContentRevision = 0;
+        uint32 enqueueRetries = 0;
+    };
+
     struct SampleRenderDiagnostics
     {
+        RenderWorkBudgetDiagnostics workBudget{};
+        RenderWorkBudgetDiagnostics shutdownWorkBudget{};
+        GPUSceneBudgetDiagnostics gpuSceneBudget{};
         bool diffuseGIRequested = false;
+        bool virtualGeometryRequested = false;
+        uint32 virtualGeometryBatchCount = 0;
+        uint32 virtualGeometryCommandCount = 0;
+        std::optional<VirtualGeometryEvidence> virtualGeometry;
+        std::optional<VirtualGeometrySurfaces> geometrySurfaces;
+        std::optional<SampleGeometryPageActivity> geometryPageActivity;
+        std::string virtualGeometryDiagnostic;
+        std::optional<RenderSceneGIStats> sceneGI;
+        uint32 diffuseGIFailureMask = 0;
         bool diffuseGICompleted = false;
         uint64 diffuseGIFrameSequence = 0;
         uint32 diffuseGIRays = 0;
         uint32 diffuseGIInvalidSamples = 0;
+        bool pointLightsEnabled = false;
+        uint32 pointLightCount = 0;
+        uint32 pointLightRays = 0;
+        uint32 pointLightVisible = 0;
+        uint32 pointLightTruncated = 0;
         uint32 litReflectionRays = 0;
         uint32 diffuseGIHits = 0;
+        uint32 diffuseGITransmissionSegments = 0;
         uint64 diffuseGIHistoryFrameSequence = 0;
         bool diffuseGIHistorySampled = false;
         bool diffuseGIHistoryCommitted = false;
+        uint64 diffuseGIEnvironmentHistoryFrameSequence = 0;
+        bool diffuseGIEnvironmentHistorySampled = false;
+        bool diffuseGIEnvironmentHistoryCommitted = false;
         std::optional<RenderPointBounceStats> pointBounce;
         SamplePresentedSSRTrace presentedSSRTrace{};
         bool available = false;
@@ -1372,6 +1544,10 @@ namespace RVX
         bool gpuDrivenOpaqueIndirectEligible = false;
         bool gpuDrivenOpaqueIndirectSubmitted = false;
         uint32 gpuDrivenOpaqueDirectDrawCount = 0;
+        /** Ordered recorded object/submesh pairs, including paged sources once. */
+        uint64 recordedOpaqueSourceOrderHash = 0;
+        /** Recorded non-instanced source packets with both cooked order hints. */
+        uint32 recordedCookedOrderPackets = 0;
         uint32 gpuDrivenOpaqueIndirectBatchCount = 0;
         uint32 gpuDrivenOpaqueSubmittedSourcePacketCount = 0;
         uint32 gpuDrivenOpaqueIndirectDrawUpperBound = 0;
@@ -1750,6 +1926,14 @@ namespace RVX
         std::optional<SamplePixelProbeReport> pixelProbe;
         bool pass = false;
         bool includeRoomGISsrDiagnostics = false;
+        std::optional<std::string> sceneGIRequest;
+        uint32 sceneGISamples = 1;
+        uint32 sceneGISamplingFlags = 0;
+        RenderSceneGISurfaceMode sceneGISurfaceMode = RenderSceneGISurfaceMode::Disabled;
+        RenderSceneGIRadianceMode sceneGIRadianceMode = RenderSceneGIRadianceMode::Disabled;
+        RenderSceneGIAdaptiveMode sceneGIAdaptiveMode = RenderSceneGIAdaptiveMode::Disabled;
+        /** Last measured Scene GI frame only. Benchmarks do not have a visual contract receipt. */
+        std::optional<RenderExecutionReceipt> sceneGIExecutionReceipt;
         std::optional<SampleRoomPointBounce> roomPointBounce;
         bool roomGlobalIBL = false;
     };

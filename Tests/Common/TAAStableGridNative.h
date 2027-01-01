@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Common/GpuTestUtils.h"
+#include "Core/MathTypes.h"
 #include "EngineDevelopmentComposition/EngineDevelopmentComposition.h"
 #include "Render/PipelineCache.h"
 
@@ -9,6 +10,9 @@
 #include <bit>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
+#include <limits>
+#include <string>
 #include <vector>
 
 namespace RVX::Test
@@ -64,10 +68,58 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
         // adjacent sample cannot make the center a stationary receiver.
         {{0, 0}, {0, 0}, {0, 0}, true, true, false, false, false, 1.0f, false, false, true, true},
     }};
-    for (uint32 caseIndex = 0; caseIndex < cases.size(); ++caseIndex)
+
+    // The probe is texel (3,1). Its current device depth 0.75 means 2 m.
+    // The default prior footprint is (4.25,1.75) at 4 m. A positive answer
+    // requires the camera transform, not the stationary or velocity-only path.
+    enum class Change : uint8
+    {
+        None, LongHistory, NearDepth, FarDepth, WrongDepth, ZeroDepth, BadColor,
+        BadAge, InfiniteAge, Mask, Coverage, Reset, SingularDepth, ZeroWeight
+    };
+    struct MotionCase
+    {
+        const char* name;
+        uint32 expectedAge;
+        Change change = Change::None;
+        float32 x = 4.25f, y = 1.75f;
+        float32 z = 0.5f, w = 2.0f;
+        float32 velocityError = 0.0f;
+    };
+    constexpr MotionCase motionCases[]{
+        {"WeightedMin", 4}, {"AgeCap", 8, Change::LongHistory},
+        {"DepthInsideTolerance", 4, Change::NearDepth},
+        {"DepthOutsideTolerance", 1, Change::FarDepth},
+        {"CurrentDepthIsWrong", 1, Change::WrongDepth},
+        {"ZeroDepth", 1, Change::ZeroDepth}, {"InvalidRGB", 1, Change::BadColor},
+        {"InvalidAge", 1, Change::BadAge}, {"InfiniteAge", 1, Change::InfiniteAge},
+        {"ReactiveNeighbor", 1, Change::Mask}, {"PartialCoverage", 1, Change::Coverage},
+        {"NoHistory", 1, Change::Reset}, {"SingularDepth", 1, Change::SingularDepth},
+        {"VelocityAtLimit", 4, Change::None, 4.25f, 1.75f, 0.5f, 2, 1},
+        {"VelocityMismatch", 1, Change::None, 4.25f, 1.75f, 0.5f, 2, 1.125f},
+        {"NearPlane", 4, Change::None, 4.25f, 1.75f, 0},
+        {"FarPlane", 4, Change::None, 4.25f, 1.75f, 1},
+        {"BeforeNear", 1, Change::None, 4.25f, 1.75f, -0.125f},
+        {"BeyondFar", 1, Change::None, 4.25f, 1.75f, 1.125f},
+        {"BehindCamera", 1, Change::None, 4.25f, 1.75f, 0.5f, -2},
+        {"ZeroW", 1, Change::None, 4.25f, 1.75f, 0.5f, 0},
+        {"FirstTexel", 8, Change::None, 0, 0},
+        {"OutsideLeft", 1, Change::None, -0.125f, 1},
+        {"OutsideTop", 1, Change::None, 3, -0.125f},
+        {"OutsideBottom", 1, Change::None, 3, 3.125f},
+        {"FourPixels", 8, Change::ZeroWeight, 7, 1},
+        {"OverFourPixels", 1, Change::None, 7, 2},
+    };
+    uint32 motionAccepted = 0, motionRejected = 0, motionDepthChecks = 0;
+    for (uint32 caseIndex = 0; caseIndex < cases.size() + std::size(motionCases); ++caseIndex)
     {
         SCOPED_TRACE(caseIndex);
-        const auto& test = cases[caseIndex];
+        const auto* motion = caseIndex < cases.size() ? nullptr : &motionCases[caseIndex - cases.size()];
+        SCOPED_TRACE(motion ? motion->name : "StableGrid");
+        const Case test = motion ? Case{
+            {-0.25f, 0.25f}, {0.25f, -0.25f},
+            {3.0f - motion->x + motion->velocityError, 1.0f - motion->y},
+            motion->change != Change::Reset, false, true, false, true} : cases[caseIndex];
         const Vec2 currentRaster(-test.current.x, test.current.y);
         const Vec2 previousRaster(-test.previous.x, test.previous.y);
         const Vec2 velocityPixels = test.motion + currentRaster - previousRaster;
@@ -108,7 +160,46 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
                 for (uint32 x = 0; x < width; ++x)
                 {
                     auto* p = row + x * channels[i];
-                    if (i < 2)
+                    if (motion && i != 4)
+                    {
+                        const auto change = motion->change;
+                        // Top right is the least-weighted history tap (1/16).
+                        // A single invalid contributing tap invalidates the footprint.
+                        const bool weak = x == 5 && y == 1;
+                        const bool neighbor = x == 4 && y == 2;
+                        if (i == 0)
+                        {
+                            p[0] = 0.125f; p[1] = 0.25f; p[2] = 0.5f;
+                            p[3] = neighbor && change == Change::Coverage ? 0.0f : 1.0f;
+                        }
+                        else if (i == 1)
+                        {
+                            p[0] = p[1] = p[2] = 1.0f;
+                            p[3] = 12.0f;
+                            if (x == 4 && y == 1) p[0] = 2.0f;
+                            if (neighbor) p[2] = 5.0f;
+                            if (x == 5 && y == 2) p[0] = p[1] = p[2] = 9.0f;
+                            if (weak)
+                            {
+                                p[1] = change == Change::BadColor ? 1.0e21f : 3.0f;
+                                if (change != Change::LongHistory) p[3] = 3.0f;
+                                if (change == Change::BadAge) p[3] = 0.5f;
+                                if (change == Change::InfiniteAge) p[3] = std::numeric_limits<float32>::infinity();
+                            }
+                        }
+                        else if (i == 2) p[0] = 0.75f;
+                        else if (i == 3)
+                        {
+                            p[0] = 6.0f / (2.0f - motion->z);
+                            if (weak && change == Change::NearDepth) p[0] += 0.03125f;
+                            if (weak && change == Change::FarDepth) p[0] += 0.046875f;
+                            if (weak && change == Change::WrongDepth) p[0] = 2.0f;
+                            if (weak && change == Change::ZeroDepth) p[0] = 0.0f;
+                            if (x == 7 && y == 2 && change == Change::ZeroWeight) p[0] = 0.0f;
+                        }
+                        else p[0] = neighbor && change == Change::Mask ? 1.0f : 0.0f;
+                    }
+                    else if (i < 2)
                     {
                         // Independent affine world-color reference. Raster
                         // samples move; a stable output pixel keeps this color.
@@ -169,7 +260,7 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
             commands->TextureBarrier(sources[i].Get(), RHIResourceState::CopyDest,
                                      RHIResourceState::ShaderResource);
         }
-        const std::array<float32, 24> constants{
+        std::array<float32, 44> constants{
             float32(width), float32(height), 1.0f / width, 1.0f / height,
             0.88f, 0.97f, 1.0f, 1000.0f,
             0.01f, 1.0f, test.hdrEdge ? 0.25f : 0.0f, test.history ? 1.0f : 0.0f,
@@ -177,6 +268,25 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
             test.opaque ? 1.0f : 0.0f, test.opaque ? 1.0f : 0.0f, test.gi ? 1.0f : 0.0f,
             test.staticCoverage ? 3.0f : (test.frozenGrid ? 1.0f : 0.0f),
             -1.0f, -0.5f, -1.0f, 0.0f};
+        static_assert(sizeof(constants) == 176);
+        if (motion)
+        {
+            // Column-major, as uploaded by TAA. At the probe, clip input
+            // (-1/8, 1/4, 3/4, 1) contributes (3/8, 3/8, 9/16, 1/2)
+            // from columns 0..2. Set the last column for the requested NDC.
+            // Previous raster offset is (-1/4, -1/4) pixels.
+            constants[19] = 2.0f;
+            const float32 nx = 2.0f * (motion->x + 0.25f) / width - 1.0f;
+            const float32 ny = 1.0f - 2.0f * (motion->y + 0.25f) / height;
+            const std::array<float32, 20> projection{
+                0.5f, -0.5f, 0.5f, -0.5f,
+                0.25f, 0.5f, -0.5f, 0.25f,
+                0.5f, 0.25f, 1.0f, 0.5f,
+                nx * motion->w - 0.375f, ny * motion->w - 0.375f,
+                motion->z * motion->w - 0.5625f, motion->w - 0.5f,
+                motion->change == Change::SingularDepth ? -0.5f : -2.0f, -6.0f, -1.0f, 0.0f};
+            std::copy(projection.begin(), projection.end(), constants.begin() + 24);
+        }
         RHIBufferDesc cbDesc;
         cbDesc.size = 256; cbDesc.usage = RHIBufferUsage::Constant;
         cbDesc.memoryType = RHIMemoryType::Upload;
@@ -261,6 +371,15 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
         commands->TextureBarrier(targets[1].Get(), RHIResourceState::RenderTarget,
                                  RHIResourceState::CopySource);
         commands->CopyTextureToBuffer(targets[1].Get(), historyReadback.Get(), copy);
+        RHIBufferRef depthReadback;
+        if (motion)
+        {
+            depthReadback = device->CreateBuffer(readDesc);
+            ASSERT_TRUE(depthReadback);
+            commands->TextureBarrier(targets[2].Get(), RHIResourceState::RenderTarget,
+                                     RHIResourceState::CopySource);
+            commands->CopyTextureToBuffer(targets[2].Get(), depthReadback.Get(), copy);
+        }
         commands->End();
         auto fence = device->CreateFence(0);
         ASSERT_TRUE(fence);
@@ -270,6 +389,41 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
         ASSERT_GE(fence->GetCompletedValue(), submitted);
         const auto* bytes = static_cast<const uint8*>(readback->Map());
         ASSERT_TRUE(bytes);
+        if (motion)
+        {
+            // Prior RGB at (4.25,1.75) has weights (3,1,9,3)/16. At
+            // either accepted edge the only contributing texel is white.
+            // Producer exposure x/y doubles radiance; y/z would quadruple it.
+            const bool weighted = motion->x == 4.25f && motion->y == 1.75f;
+            const Vec3 prior = weighted ? Vec3(2.6875f, 2.625f, 4.75f) : Vec3(1.0f);
+            const Vec3 current(0.125f, 0.25f, 0.5f);
+            const float32 age = static_cast<float32>(motion->expectedAge);
+            const Vec3 expected = (current + prior * (2.0f * (age - 1.0f))) / age;
+            const auto* resolved = reinterpret_cast<const float32*>(bytes + pitch) + 3 * 4;
+            for (uint32 c = 0; c < 3; ++c) EXPECT_NEAR(resolved[c], expected[c], 0.00002f);
+            readback->Unmap();
+
+            const auto* historyBytes = static_cast<const uint8*>(historyReadback->Map());
+            ASSERT_TRUE(historyBytes);
+            const auto* candidate = reinterpret_cast<const uint16*>(historyBytes + pitch) + 3 * 4;
+            // Sharpening is disabled. Every expected channel in these motion
+            // cases is exactly representable in the RGBA16F history target.
+            for (uint32 c = 0; c < 3; ++c)
+                EXPECT_EQ(candidate[c], static_cast<uint16>(glm::packHalf2x16(Vec2(expected[c], 0.0f))));
+            const uint16 ageBits = motion->expectedAge == 1 ? 0x3c00u :
+                                   motion->expectedAge == 4 ? 0x4400u : 0x4800u;
+            EXPECT_EQ(candidate[3], ageBits);
+            if (candidate[3] == 0x3c00u) ++motionRejected;
+            else if (candidate[3] == 0x4400u || candidate[3] == 0x4800u) ++motionAccepted;
+            historyReadback->Unmap();
+
+            const auto* depthBytes = static_cast<const uint8*>(depthReadback->Map());
+            ASSERT_TRUE(depthBytes);
+            EXPECT_FLOAT_EQ(reinterpret_cast<const float32*>(depthBytes + pitch)[3], 2.0f);
+            depthReadback->Unmap();
+            ++motionDepthChecks;
+            continue;
+        }
         for (uint32 y = 1; y + 1 < height; ++y)
         {
             const auto* row = reinterpret_cast<const float32*>(bytes + y * pitch);
@@ -340,6 +494,15 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
             historyReadback->Unmap();
         }
     }
+    EXPECT_EQ(motionAccepted + motionRejected, std::size(motionCases));
+    ::testing::Test::RecordProperty("Adapter", device->GetCapabilities().adapterName);
+    ::testing::Test::RecordProperty("Driver", device->GetCapabilities().driverVersion);
+    ::testing::Test::RecordProperty("StableGridCases", std::to_string(cases.size()));
+    ::testing::Test::RecordProperty("MotionGICases", std::to_string(std::size(motionCases)));
+    ::testing::Test::RecordProperty("MotionGIAccepted", std::to_string(motionAccepted));
+    ::testing::Test::RecordProperty("MotionGIRejected", std::to_string(motionRejected));
+    ::testing::Test::RecordProperty("MotionGIConstantBytes", 176);
+    ::testing::Test::RecordProperty("MotionGIDepthChecks", std::to_string(motionDepthChecks));
     const auto diagnostics = device->GetNativeValidationDiagnostics();
     EXPECT_TRUE(diagnostics.available && diagnostics.readComplete);
     EXPECT_EQ(diagnostics.warningCount, 0u);

@@ -119,7 +119,7 @@ namespace RVX
         CompileHandle handle = RVX_INVALID_COMPILE_HANDLE;
         CompileStatus status = CompileStatus::Pending;
         ShaderCompileResult result;
-        CompileCallback callback;
+        bool resultCollected = false;
         std::chrono::steady_clock::time_point submitTime;
         std::chrono::steady_clock::time_point completeTime;
     };
@@ -159,7 +159,16 @@ namespace RVX
         /** @brief Synchronous compilation (blocks current thread) */
         ShaderCompileResult CompileSync(const ShaderCompileOptions& options);
 
-        /** @brief Asynchronous compilation (returns immediately, executes in background) */
+        /**
+         * @brief Queue compilation on a worker.
+         *
+         * The worker publishes the result and wakes waiters before invoking
+         * @p onComplete without task locks. The const result is valid for the
+         * duration of the callback, even if a waiter collects the task result.
+         * A callback can query or collect this task or enqueue more work.
+         * It must return before the worker is available to run another task.
+         * Pending tasks that are cancelled do not invoke their callbacks.
+         */
         CompileHandle CompileAsync(
             const ShaderCompileOptions& options,
             CompileCallback onComplete = nullptr,
@@ -174,7 +183,13 @@ namespace RVX
         // Task Management
         // =====================================================================
 
-        /** @brief Wait for compilation to complete and get result */
+        /**
+         * @brief Wait for compilation to reach a terminal state and collect its result.
+         *
+         * A completed or failed result can be collected once. Repeated collection
+         * returns an unsuccessful result with a diagnostic. GetStatus continues to
+         * report the original terminal state. A pending callback does not delay Wait.
+         */
         ShaderCompileResult Wait(CompileHandle handle);
 
         /** @brief Wait for multiple compilations to complete */
@@ -192,7 +207,7 @@ namespace RVX
         /** @brief Cancel all pending tasks */
         void CancelAll();
 
-        /** @brief Wait for all tasks to complete */
+        /** @brief Wait for all compilations to reach terminal status. Callbacks may still be running. */
         void Flush();
 
         // =====================================================================
@@ -231,13 +246,16 @@ namespace RVX
             }
         };
 
-        const Statistics& GetStatistics() const { return m_stats; }
-        void ResetStatistics() { m_stats.Reset(); }
+        Statistics GetStatistics() const;
+        void ResetStatistics();
 
     private:
         // =====================================================================
         // Internal Implementation
         // =====================================================================
+        friend class ShaderManager;
+        // Stop accepting work, cancel queued requests, then join in-flight callbacks.
+        void Shutdown();
         CompileHandle GenerateHandle();
         void WorkerThread();
         void UpdateStatistics(const ShaderCompileResult& result, uint64 durationMs);

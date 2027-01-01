@@ -1,11 +1,15 @@
 #include "Render/Lighting/FroxelVolumetricLighting.h"
 
+#include "Core/Diagnostics/ContentHash.h"
 #include "Render/Lighting/ClusteredLighting.h"
 #include "Render/Lighting/LightManager.h"
+#include "Render/Passes/RenderPassRecordContext.h"
 #include "Render/Pipelines/LightingEffectPipelines.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cstddef>
 
 namespace RVX
 {
@@ -34,9 +38,15 @@ namespace RVX
             float scattering[4] = {0.0f, 0.0f, 1.0f, 0.0f};
             float heightFogTemporal[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float shadowFlags[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            FroxelDirectionalShadowConstants directional{};
         };
 
-        static_assert(sizeof(FroxelVolumetricGPUConstants) == 176);
+        static_assert(RVX_MAX_DIRECTIONAL_SHADOW_CASCADES == 4);
+        static_assert(offsetof(FroxelVolumetricGPUConstants, directional) == 176);
+        static_assert(offsetof(FroxelDirectionalShadowConstants, directionalViewProjections) == 0);
+        static_assert(offsetof(FroxelDirectionalShadowConstants, directionalSplitDepths) == 256);
+        static_assert(offsetof(FroxelDirectionalShadowConstants, directionalParams) == 272);
+        static_assert(sizeof(FroxelVolumetricGPUConstants) == 464);
 
         [[nodiscard]] uint32 DivideRoundUp(uint32 value, uint32 divisor) noexcept
         {
@@ -65,6 +75,17 @@ namespace RVX
                    HasFlag(desc.usage, RHITextureUsage::ShaderResource);
         }
 
+        static_assert(SceneTextures::ExposureStateStride == 48);
+
+        [[nodiscard]] bool IsProducerState(uint64 bytes, uint32 stride, RHIBufferUsage usage) noexcept
+        {
+            // Reset frames use an upload bootstrap. Subsequent frames use
+            // the last presented state. Both have exactly one structured row.
+            return bytes == SceneTextures::ExposureStateStride &&
+                   stride == SceneTextures::ExposureStateStride &&
+                   HasFlag(usage, RHIBufferUsage::Structured) && HasFlag(usage, RHIBufferUsage::ShaderResource);
+        }
+
         [[nodiscard]] bool IsCanonicalShadowTexture(const RHITextureDesc& desc) noexcept
         {
             return desc.dimension == RHITextureDimension::Texture2D &&
@@ -72,6 +93,80 @@ namespace RVX
                    desc.arraySize != 0 && desc.mipLevels == 1 &&
                    desc.sampleCount == RHISampleCount::Count1 &&
                    HasFlag(desc.usage, RHITextureUsage::ShaderResource);
+        }
+
+        [[nodiscard]] bool IsValidProjection(const Mat4& matrix) noexcept
+        {
+            for (uint32 column = 0; column < 4; ++column)
+                for (uint32 row = 0; row < 4; ++row)
+                    if (!std::isfinite(matrix[column][row]))
+                        return false;
+            // A fixed epsilon would reject valid large orthographic extents.
+            const double determinant = glm::determinant(glm::dmat4(matrix));
+            return std::isfinite(determinant) && determinant != 0.0;
+        }
+
+        [[nodiscard]] bool CheckShadowTexture(
+            const RenderGraph& graph, RGTextureHandle handle, uint32 resolution, uint32 layers,
+            bool exactLayers) noexcept
+        {
+            const auto* desc = graph.GetTextureDesc(handle);
+            return handle.IsValid() && !handle.hasSubresourceRange &&
+                   handle.graphIdentity == graph.GetGraphIdentity() &&
+                   handle.recordingGeneration == graph.GetRecordingGeneration() &&
+                   desc && IsCanonicalShadowTexture(*desc) && IsDepthFormat(desc->format) &&
+                   HasFlag(desc->usage, RHITextureUsage::DepthStencil) &&
+                   desc->width == resolution && desc->height == resolution &&
+                   (exactLayers ? desc->arraySize == layers :
+                    desc->arraySize >= layers && desc->arraySize <= RVX_MAX_LOCAL_SHADOW_PAGES);
+        }
+
+        void HashTexture(uint64& hash, RGTextureHandle handle) noexcept
+        {
+            Diagnostics::MixContentHashValue(hash, handle.graphIdentity);
+            Diagnostics::MixContentHashValue(hash, handle.recordingGeneration);
+            Diagnostics::MixContentHashValue(hash, handle.index);
+        }
+
+        [[nodiscard]] uint64 DirectionalIdentity(const FroxelVolumetricLightingInputs& inputs) noexcept
+        {
+            if (!inputs.directionalShadowEnabled)
+                return 0;
+            uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
+            Diagnostics::MixContentHashString(hash, "RVX.VolumetricDirectionalShadow.v2");
+            Diagnostics::MixContentHashValue(hash, inputs.lightingPlanIdentity);
+            HashTexture(hash, inputs.directionalShadowMap);
+            Diagnostics::MixContentHashValue(hash, inputs.directionalResolution);
+            const auto mix = [&hash](float32 value)
+            {
+                Diagnostics::MixContentHashValue(hash, std::bit_cast<uint32>(value));
+            };
+            for (const auto& matrix : inputs.directional.directionalViewProjections)
+                for (uint32 column = 0; column < 4; ++column)
+                    for (uint32 row = 0; row < 4; ++row)
+                        mix(matrix[column][row]);
+            for (uint32 i = 0; i < 4; ++i)
+            {
+                mix(inputs.directional.directionalSplitDepths[i]);
+                mix(inputs.directional.directionalParams[i]);
+            }
+            return hash ? hash : 1;
+        }
+
+        [[nodiscard]] uint64 LocalIdentity(const FroxelVolumetricLightingInputs& inputs) noexcept
+        {
+            if (!inputs.localShadowEnabled)
+                return 0;
+            uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
+            Diagnostics::MixContentHashString(hash, "RVX.VolumetricLocalShadow.v2");
+            Diagnostics::MixContentHashValue(hash, inputs.lightingPlanIdentity);
+            Diagnostics::MixContentHashValue(hash, inputs.localPlanIdentity);
+            Diagnostics::MixContentHashValue(hash, inputs.localAtlasIdentity);
+            Diagnostics::MixContentHashValue(hash, inputs.localAtlasGeneration);
+            Diagnostics::MixContentHashValue(hash, inputs.localPageCount);
+            Diagnostics::MixContentHashValue(hash, inputs.localResolution);
+            HashTexture(hash, inputs.localShadowAtlas);
+            return hash ? hash : 1;
         }
 
         [[nodiscard]] RGTextureViewHandle DeclareComputeSRV(
@@ -124,6 +219,7 @@ namespace RVX
         [[nodiscard]] FroxelVolumetricGPUConstants BuildConstants(
             const ViewData& view,
             const VolumetricLightingFramePlan& plan,
+            const FroxelDirectionalShadowConstants& directional,
             bool temporalHistoryUsed,
             bool reverseZ) noexcept
         {
@@ -168,6 +264,7 @@ namespace RVX
             constants.shadowFlags[2] = reverseZ ? 1.0f : 0.0f;
             constants.shadowFlags[3] = static_cast<float32>(
                 static_cast<uint32>(plan.GetHistoryResetReasons()));
+            constants.directional = directional;
             return constants;
         }
 
@@ -180,9 +277,211 @@ namespace RVX
         }
     } // namespace
 
+    bool FroxelVolumetricLightingInputs::BindProducerExposure(
+        const RenderGraph& graph, const ViewData& view, const VolumetricLightingFramePlan& plan) noexcept
+    {
+        exposureState = {};
+        exposureMetadata = {};
+        exposureStateContentHash = 0;
+        if (!plan.IsValid())
+            return false;
+        if (plan.IsIdentityOutput())
+            return true;
+        exposureState = view.exposureState;
+        exposureMetadata = {view.exposureStateSchemaVersion, view.exposureStateStride,
+                            view.exposureStateMode, view.exposureStateConfigurationHash};
+        exposureStateContentHash = view.exposureStateContentHash;
+        if (MatchesProducerExposure(graph, view, plan))
+            return true;
+        exposureState = {};
+        exposureMetadata = {};
+        exposureStateContentHash = 0;
+        return false;
+    }
+
+    bool FroxelVolumetricLightingInputs::MatchesProducerExposure(
+        const RenderGraph& graph, const ViewData& view, const VolumetricLightingFramePlan& plan) const noexcept
+    {
+        if (!plan.IsValid())
+            return false;
+        if (plan.IsIdentityOutput())
+            return !exposureState.IsValid() && !exposureStateContentHash &&
+                   exposureMetadata == SceneTextures::ExposureStateMetadata{};
+
+        const auto& source = view.exposureState;
+        if (view.frameNumber != plan.GetFrameIdentity().frameSequence ||
+            !source.IsValid() || source.hasRange || source.rangeOffset || source.rangeSize != RVX_WHOLE_SIZE ||
+            !exposureState.IsValid() || exposureState.hasRange || exposureState.rangeOffset ||
+            exposureState.rangeSize != RVX_WHOLE_SIZE || exposureState.index != source.index ||
+            source.graphIdentity != graph.GetGraphIdentity() ||
+            source.recordingGeneration != graph.GetRecordingGeneration() ||
+            exposureState.graphIdentity != source.graphIdentity ||
+            exposureState.recordingGeneration != source.recordingGeneration ||
+            !exposureMetadata.IsValid() || exposureMetadata.schemaVersion != view.exposureStateSchemaVersion ||
+            exposureMetadata.stride != view.exposureStateStride || exposureMetadata.mode != view.exposureStateMode ||
+            exposureMetadata.configurationHash != view.exposureStateConfigurationHash ||
+            !exposureStateContentHash || exposureStateContentHash != view.exposureStateContentHash)
+            return false;
+        for (const auto buffer : {lightConstants, pointLights, spotLights, clusterConstants, clusterData, clusterLightIndices})
+            if (buffer.IsValid() && buffer.index == source.index)
+                return false;
+        const auto* desc = graph.GetBufferDesc(exposureState);
+        return desc && IsProducerState(desc->size, desc->stride, desc->usage);
+    }
+
+    bool FroxelVolumetricLightingInputs::BindShadowSources(
+        const LightingFramePlan& lighting, const RenderPassRecordIdentity& identity,
+        const ViewData& view, const DirectionalShadowRecordOutput& csm,
+        const LocalShadowOutputs& local, VolumetricLightingFramePlanRequest& request) noexcept
+    {
+        directionalShadowEnabled = localShadowEnabled = false;
+        directionalShadowMap = localShadowAtlas = {};
+        directional = {};
+        directionalResolution = localPageCount = localResolution = 0;
+        localPlanIdentity = localAtlasIdentity = localAtlasGeneration = 0;
+        request.directionalShadowReady = request.localShadowReady = false;
+        request.directionalShadowIdentityHash = request.localShadowIdentityHash = 0;
+        lightingPlanIdentity = lighting.GetIdentityHash();
+        if (!lighting.IsValid() || !identity.IsValid() || !identity.Matches(*identity.graph) ||
+            identity.frameSequence != request.frameIdentity.frameSequence ||
+            request.frameIdentity != lighting.GetFrameIdentity() || request.viewIdentity != lighting.GetViewIdentity() ||
+            (request.expectedLightingPlanIdentity && request.expectedLightingPlanIdentity != lightingPlanIdentity))
+            return false;
+
+        const auto& settings = request.settings;
+        if (!settings.enabled || settings.density == 0.0f)
+            return true;
+        const auto* sun = lighting.GetPrimaryDirectionalLight();
+        const bool needsSun = settings.enableDirectionalShadowing && sun && sun->castsShadows;
+        const auto& lights = lighting.GetLocalLights();
+        const bool needsLocal = settings.enableLocalShadowing &&
+            std::any_of(lights.begin(), lights.end(), [](const auto& light) { return light.castsShadows; });
+        FroxelDirectionalShadowConstants frozen;
+        if (needsSun)
+        {
+            const auto& expected = lighting.GetCSMRequest();
+            if (!expected.requested || !expected.inputsReady || !csm.enabled ||
+                !csm.IsCompatibleWith(identity, lightingPlanIdentity) ||
+                csm.cascadeViewProjections.size() != expected.cascadeCount ||
+                !std::isfinite(view.nearPlane) || view.nearPlane <= 0.0f ||
+                !std::isfinite(view.farPlane) || view.farPlane <= view.nearPlane ||
+                !std::isfinite(csm.shadowBias) ||
+                !std::isfinite(csm.cascadeBlendRatio) || csm.cascadeBlendRatio < 0.0f ||
+                csm.cascadeBlendRatio > 1.0f ||
+                !CheckShadowTexture(*identity.graph, csm.shadowMap, csm.shadowMapSize,
+                    std::max(RVX_MIN_DIRECTIONAL_SHADOW_ARRAY_LAYERS, expected.cascadeCount), true))
+                return false;
+            // Share the surface path's normalized-split conversion and original
+            // matrices. Never rescale the splits to the fog distance or flip Y.
+            ViewData resolved{};
+            resolved.nearPlane = view.nearPlane;
+            resolved.farPlane = view.farPlane;
+            if (!ResolveDirectionalShadowViewData(resolved, csm, identity, lightingPlanIdentity))
+                return false;
+            float32 previous = std::max(0.001f, view.nearPlane);
+            for (uint32 i = 0; i < expected.cascadeCount; ++i)
+            {
+                const auto& matrix = resolved.directionalShadowViewProjections[i];
+                const float32 split = resolved.directionalShadowCascadeSplits[i];
+                const float32 normalized = csm.cascadeSplitDepths[i];
+                if (!IsValidProjection(matrix) || !std::isfinite(split) || !(split > previous) ||
+                    !(normalized > 0.0f && normalized <= 1.0f))
+                    return false;
+                frozen.directionalViewProjections[i] = matrix;
+                frozen.directionalSplitDepths[i] = split;
+                previous = split;
+            }
+            // RenderFrameValidation accepts finite signed biases. Match the
+            // surface receiver's nonnegative value before hashing and upload.
+            frozen.directionalParams = Vec4(static_cast<float32>(expected.cascadeCount),
+                                             std::max(0.0f, csm.shadowBias), csm.cascadeBlendRatio, 0.0f);
+        }
+        if (needsLocal)
+        {
+            const RenderGraphBlackboardProvenance provenance{
+                identity.graphIdentity, identity.graphRecordingGeneration, identity.frameSequence,
+                identity.viewOrdinal, identity.recordEpoch};
+            if (!local.requested || !local.IsValid() || local.provenance != provenance ||
+                local.frameIdentity != request.frameIdentity || local.viewIdentity != request.viewIdentity ||
+                local.lightingPlanIdentity != lightingPlanIdentity ||
+                !CheckShadowTexture(*identity.graph, local.depthAtlas, local.pageResolution,
+                                    std::max(2u, local.pageCount), false) ||
+                (needsSun && local.depthAtlas.index == csm.shadowMap.index))
+                return false;
+        }
+        if (needsSun)
+        {
+            directionalShadowEnabled = true;
+            directionalShadowMap = csm.shadowMap;
+            directionalResolution = csm.shadowMapSize;
+            directional = frozen;
+        }
+        if (needsLocal)
+        {
+            localShadowEnabled = true;
+            localShadowAtlas = local.depthAtlas;
+            localPageCount = local.pageCount;
+            localResolution = local.pageResolution;
+            localPlanIdentity = local.localShadowPlanIdentity;
+            localAtlasIdentity = local.atlasPlanIdentity;
+            localAtlasGeneration = local.atlasGeneration;
+        }
+        request.directionalShadowReady = directionalShadowEnabled;
+        request.localShadowReady = localShadowEnabled;
+        request.directionalShadowIdentityHash = DirectionalIdentity(*this);
+        request.localShadowIdentityHash = LocalIdentity(*this);
+        return true;
+    }
+
+    bool FroxelVolumetricLightingInputs::MatchesShadowPlan(
+        const RenderGraph& graph, const VolumetricLightingFramePlan& plan) const noexcept
+    {
+        const auto& ready = plan.GetInputReadiness();
+        if (lightingPlanIdentity != plan.GetLightingPlanIdentity() ||
+            directionalShadowEnabled != ready.directionalShadowRequired ||
+            localShadowEnabled != ready.localShadowRequired ||
+            DirectionalIdentity(*this) != ready.directionalShadowIdentityHash ||
+            LocalIdentity(*this) != ready.localShadowIdentityHash)
+            return false;
+        const Vec4 params = directional.directionalParams;
+        if (directionalShadowEnabled)
+        {
+            if (!(params.x >= 1.0f && params.x <= 4.0f) || params.x != std::floor(params.x) ||
+                !std::isfinite(params.y) || params.y < 0.0f ||
+                !(params.z >= 0.0f && params.z <= 1.0f) || params.w != 0.0f ||
+                !CheckShadowTexture(graph, directionalShadowMap, directionalResolution,
+                    std::max(RVX_MIN_DIRECTIONAL_SHADOW_ARRAY_LAYERS, static_cast<uint32>(params.x)), true))
+                return false;
+        }
+        else if (directionalShadowMap.IsValid() || directionalResolution || params != Vec4(0.0f))
+            return false;
+        float32 previous = 0;
+        for (uint32 i = 0; i < 4; ++i)
+        {
+            const auto& matrix = directional.directionalViewProjections[i];
+            const float32 depth = directional.directionalSplitDepths[i];
+            if (i < static_cast<uint32>(params.x))
+            {
+                if (!IsValidProjection(matrix) || !std::isfinite(depth) || depth <= previous)
+                    return false;
+                previous = depth;
+            }
+            else if (matrix != Mat4(0.0f) || depth != 0.0f)
+                return false;
+        }
+        if (!localShadowEnabled)
+            return !localShadowAtlas.IsValid() && !localPageCount && !localResolution &&
+                   !localPlanIdentity && !localAtlasIdentity && !localAtlasGeneration;
+        return localPlanIdentity && localAtlasIdentity && localAtlasGeneration && localPageCount &&
+               (!directionalShadowEnabled || localShadowAtlas.index != directionalShadowMap.index) &&
+               CheckShadowTexture(graph, localShadowAtlas, localResolution, std::max(2u, localPageCount), false);
+    }
+
     struct FroxelVolumetricLightingExecutionState
     {
         std::atomic<uint32> completedPassCount{0};
+        std::atomic<uint64> producerInstanceId{0};
+        uint64 producerContentHash = 0;
         std::array<std::atomic_bool, static_cast<size_t>(FroxelStage::Count)>
             stageRecorded{};
         std::atomic_bool failed{false};
@@ -209,6 +508,8 @@ namespace RVX
             RGBufferHandle clusterConstants{};
             RGBufferHandle clusterData{};
             RGBufferHandle clusterLightIndices{};
+            RGBufferHandle exposureState{};
+            uint64 exposureStateContentHash = 0;
             RGTextureViewHandle deviceDepthView{};
             RGTextureViewHandle directionalShadowView{};
             RGTextureViewHandle localShadowView{};
@@ -271,6 +572,25 @@ namespace RVX
                 return;
             }
 
+            RHIBuffer* const producer = context.GetBuffer(data.exposureState);
+            if (!producer || !data.exposureStateContentHash ||
+                data.exposureStateContentHash != data.executionState->producerContentHash ||
+                !IsProducerState(producer->GetSize(), producer->GetStride(), producer->GetUsage()))
+            {
+                MarkStageFailed(data, context, "Froxel stage lost the sealed HDR producer exposure");
+                return;
+            }
+            // The four closed descriptor sets must all resolve the same physical
+            // producer, even if the callbacks record on different workers.
+            const uint64 instance = producer->GetResourceInstanceId().value;
+            uint64 seen = 0;
+            if (!instance || (!data.executionState->producerInstanceId.compare_exchange_strong(
+                    seen, instance, std::memory_order_relaxed) && seen != instance))
+            {
+                MarkStageFailed(data, context, "Froxel stages disagree on the exposure buffer");
+                return;
+            }
+
             RHITextureView* const depth = context.GetTextureView(data.deviceDepthView);
             RHITextureView* const directionalShadow =
                 context.GetTextureView(data.directionalShadowView);
@@ -324,6 +644,9 @@ namespace RVX
             descriptorDesc.BindTexture(13, hdrOutput);
             descriptorDesc.BindTexture(14, hdrInput);
             descriptorDesc.BindSampler(15, data.sampler.Get());
+            // Only the composite shader consumes t16. Integration and history
+            // stay scene-linear, with the same fully populated layout.
+            descriptorDesc.BindBuffer(16, producer);
             RHIDescriptorSetRef descriptorSet =
                 data.device->CreateDescriptorSet(descriptorDesc);
             const auto retainOptional = [&context](const Ref<RefCounted>& resource)
@@ -332,6 +655,7 @@ namespace RVX
             };
             if (!descriptorSet || !descriptorSet->IsReadyForBinding(data.pipelineBinding.setLayout.Get()) ||
                 !context.RetainSubmissionResource(Ref<RefCounted>(descriptorSet)) ||
+                !context.RetainSubmissionResource(Ref<RefCounted>(producer)) ||
                 !data.pipelineBinding.RetainForSubmission(context) ||
                 !context.RetainSubmissionResource(Ref<RefCounted>(data.sampler)) ||
                 !retainOptional(Ref<RefCounted>(data.froxelInputOwner)) ||
@@ -533,6 +857,24 @@ namespace RVX
                candidate.extent == plan.GetFroxelGrid().outputExtent;
     }
 
+    uint64 FroxelVolumetricLighting::HistoryPolicy(const VolumetricLightingFramePlan& plan) noexcept
+    {
+        // Graph handles and plan identities are per-frame, unlike the settings
+        // and effective shadow branches which must match the committed medium.
+        uint64 hash = plan.GetSettingsHash();
+        Diagnostics::MixContentHashValue(hash, static_cast<uint64>(plan.GetQuality()));
+        Diagnostics::MixContentHashValue(hash, plan.GetInputReadiness().directionalShadowRequired);
+        Diagnostics::MixContentHashValue(hash, plan.GetInputReadiness().localShadowRequired);
+        return hash ? hash : 1;
+    }
+
+    bool FroxelVolumetricLighting::HasCompatibleHistoryPolicy(
+        const VolumetricLightingFramePlan& plan) const noexcept
+    {
+        return m_historyValid && !plan.IsIdentityOutput() && plan.IsValid() &&
+               m_committedHistoryPolicy == HistoryPolicy(plan);
+    }
+
     bool FroxelVolumetricLighting::IsCommittedHistoryCompatible(
         const VolumetricLightingFramePlan& plan,
         const FroxelVolumetricLightingInputs& inputs) const noexcept
@@ -541,7 +883,7 @@ namespace RVX
         {
             return !inputs.historyAvailable;
         }
-        return inputs.historyAvailable && m_historyValid &&
+        return inputs.historyAvailable && HasCompatibleHistoryPolicy(plan) &&
                m_committedHistoryIdentity == plan.GetHistoryIdentity() &&
                plan.GetHistoryResetReasons() == RenderHistoryResetReason::None;
     }
@@ -550,6 +892,20 @@ namespace RVX
     {
         m_unsupportedReason = diagnostic != nullptr ? diagnostic : "Unknown froxel volumetric failure";
         m_lastStats.failureDiagnostic = m_unsupportedReason;
+    }
+
+    void FroxelVolumetricLighting::ExportPersistentTextures(
+        RenderGraphBuilder& builder, RGTextureHandle historyRead, RGTextureHandle historyWrite,
+        RGTextureHandle neutralShadow, bool usesNeutralShadow)
+    {
+        // The next frame may need a graphics-only plan for its first TLAS.
+        // Export both histories, including an abandoned read generation. An
+        // imported neutral image participates even when its shadow is disabled.
+        // RenderGraph owns the actual release and terminal Graphics acquire.
+        builder.SetExportState(historyRead, RHIResourceState::ShaderResource);
+        builder.SetExportState(historyWrite, RHIResourceState::ShaderResource);
+        if (usesNeutralShadow)
+            builder.SetExportState(neutralShadow, RHIResourceState::ShaderResource);
     }
 
     FroxelVolumetricLightingOutput FroxelVolumetricLighting::AddToGraph(
@@ -580,6 +936,8 @@ namespace RVX
         if (!plan.IsValid() || plan.IsIdentityOutput())
         {
             if (!plan.IsValid() || !featureBuilder.IsValid() ||
+                inputs.directionalShadowEnabled || inputs.directionalShadowMap.IsValid() ||
+                inputs.localShadowEnabled || inputs.localShadowAtlas.IsValid() ||
                 !inputs.sourceSceneColor.IsValid() ||
                 !IsCandidateIdentityCompatible(plan, inputs.historyCandidate))
             {
@@ -598,9 +956,12 @@ namespace RVX
             RecordFailure("Froxel volumetric lighting rejected stale, incomplete, or overlapping frame inputs");
             return output;
         }
-        const VolumetricLightingInputReadiness& readiness = plan.GetInputReadiness();
-        if (inputs.directionalShadowEnabled != readiness.directionalShadowRequired ||
-            inputs.localShadowEnabled != readiness.localShadowRequired)
+        if (!inputs.MatchesProducerExposure(featureBuilder.GetGraph(), view, plan))
+        {
+            RecordFailure("Froxel volume requires this frame's complete HDR producer exposure");
+            return output;
+        }
+        if (!inputs.MatchesShadowPlan(featureBuilder.GetGraph(), plan))
         {
             RecordFailure("Froxel volumetric shadow inputs disagree with the sealed frame plan");
             return output;
@@ -625,21 +986,6 @@ namespace RVX
             RecordFailure("Froxel volumetric lighting requires matching RGBA16F HDR and single-sample device-depth inputs");
             return output;
         }
-        if (inputs.directionalShadowEnabled &&
-            (!graph.GetTextureDesc(inputs.directionalShadowMap) ||
-             !IsCanonicalShadowTexture(*graph.GetTextureDesc(inputs.directionalShadowMap))))
-        {
-            RecordFailure("Froxel volumetric directional shadow input has an invalid graph texture contract");
-            return output;
-        }
-        if (inputs.localShadowEnabled &&
-            (!graph.GetTextureDesc(inputs.localShadowAtlas) ||
-             !IsCanonicalShadowTexture(*graph.GetTextureDesc(inputs.localShadowAtlas))))
-        {
-            RecordFailure("Froxel volumetric local shadow input has an invalid graph texture contract");
-            return output;
-        }
-
         RHITextureDesc froxelDesc = RHITextureDesc::Texture2D(
             plan.GetFroxelGrid().froxelWidth, plan.GetFroxelGrid().froxelHeight,
             RHIFormat::RGBA16_FLOAT,
@@ -687,7 +1033,7 @@ namespace RVX
 
         const bool temporalHistoryUsed = plan.UsesTemporalHistory();
         const FroxelVolumetricGPUConstants constants = BuildConstants(
-            view, plan, temporalHistoryUsed, m_pipelineCache->IsReverseZ());
+            view, plan, inputs.directional, temporalHistoryUsed, m_pipelineCache->IsReverseZ());
         const auto& pipelines = *m_pipelineCache->GetLightingEffectPipelines();
         const LightingEffectPipelineBinding injectionPipeline =
             pipelines.GetFroxelBinding(FroxelPipelineStage::Injection);
@@ -708,6 +1054,7 @@ namespace RVX
             std::make_shared<FroxelVolumetricLightingExecutionState>();
         executionState->candidateIdentity = inputs.historyCandidate;
         executionState->planIdentity = plan.GetIdentityHash();
+        executionState->producerContentHash = inputs.exposureStateContentHash;
         const RGTextureHandle directionalShadow = inputs.directionalShadowEnabled
             ? inputs.directionalShadowMap : neutralShadow;
         const RGTextureHandle localShadow = inputs.localShadowEnabled
@@ -718,7 +1065,7 @@ namespace RVX
         // caller's frame-input object.
         const FroxelVolumetricLightingInputs sealedInputs = inputs;
         const auto addStage = [&featureBuilder, sealedInputs, executionState, constants,
-                               directionalShadow, localShadow, historyRead, historyWrite,
+                               directionalShadow, localShadow, neutralShadow, historyRead, historyWrite,
                                injected, integrated, resolved, source = sealedInputs.sourceSceneColor,
                                device = m_device, sampler = m_linearClampSampler,
                                neutralShadowOwner = m_neutralShadowTexture,
@@ -810,17 +1157,21 @@ namespace RVX
                     data.clusterLightIndices = builder.Read(
                         data.clusterLightIndices, MakeRGAccessDesc(
                             RHIResourceState::ShaderResource, RHIShaderStage::Compute));
+                    data.exposureState = builder.Read(
+                        sealedInputs.exposureState, MakeRGAccessDesc(
+                            RHIResourceState::ShaderResource, RHIShaderStage::Compute));
+                    data.exposureStateContentHash = sealedInputs.exposureStateContentHash;
                     if (exportOutput)
                     {
-                        builder.SetExportState(data.froxelOutput,
-                                               RHIResourceState::ShaderResource);
+                        ExportPersistentTextures(builder, data.froxelHistory, data.froxelOutput,
+                            neutralShadow, !sealedInputs.directionalShadowEnabled || !sealedInputs.localShadowEnabled);
                     }
                     if (stage == FroxelStage::Composite)
                     {
                         // This is the graph-local HDR surface. Later passes
                         // declare their own reads, and the next frame's
                         // compute discard requires a Graphics/Common lease.
-                        // Only the persistent history above must remain an SRV.
+                        // Persistent inputs above must remain shader-readable.
                         builder.SetExportState(data.hdrOutput,
                                                RHIResourceState::Common);
                     }
@@ -831,7 +1182,8 @@ namespace RVX
                         data.hdrInputView.IsValid() && data.hdrOutputView.IsValid() &&
                         data.lightConstants.IsValid() && data.pointLights.IsValid() &&
                         data.spotLights.IsValid() && data.clusterConstants.IsValid() &&
-                        data.clusterData.IsValid() && data.clusterLightIndices.IsValid();
+                        data.clusterData.IsValid() && data.clusterLightIndices.IsValid() &&
+                        data.exposureState.IsValid() && data.exposureStateContentHash != 0;
                 },
                 [](const FroxelStageGraphData& data, RenderGraphPassContext& context)
                 {
@@ -867,6 +1219,7 @@ namespace RVX
         m_pendingHistoryIndex = writeIndex;
         m_pendingHistoryIdentity = inputs.historyCandidate;
         m_pendingVolumetricPlanIdentity = plan.GetIdentityHash();
+        m_pendingHistoryPolicy = HistoryPolicy(plan);
         m_hasPendingHistory = false;
         m_pendingHistorySubmissionAccepted = false;
         output.resolvedSceneColor = resolved;
@@ -915,6 +1268,7 @@ namespace RVX
             m_pendingHistorySubmissionAccepted = false;
             m_pendingHistoryIdentity = {};
             m_pendingVolumetricPlanIdentity = 0;
+            m_pendingHistoryPolicy = 0;
             m_lastStats.failureDiagnostic =
                 "Froxel volumetric graph execution did not record all four required GPU stages";
             return;
@@ -978,11 +1332,13 @@ namespace RVX
         m_committedHistoryIndex = m_pendingHistoryIndex;
         m_committedHistoryIdentity = m_pendingHistoryIdentity;
         m_committedVolumetricPlanIdentity = m_pendingVolumetricPlanIdentity;
+        m_committedHistoryPolicy = m_pendingHistoryPolicy;
         m_historyValid = true;
         m_hasPendingHistory = false;
         m_pendingHistorySubmissionAccepted = false;
         m_pendingHistoryIdentity = {};
         m_pendingVolumetricPlanIdentity = 0;
+        m_pendingHistoryPolicy = 0;
         m_lastStats.historyCommitted = true;
         return true;
     }
@@ -1007,6 +1363,7 @@ namespace RVX
         m_pendingHistorySubmissionAccepted = false;
         m_pendingHistoryIdentity = {};
         m_pendingVolumetricPlanIdentity = 0;
+        m_pendingHistoryPolicy = 0;
         m_lastStats.historyAbandoned = true;
         return true;
     }
@@ -1022,7 +1379,9 @@ namespace RVX
         m_committedHistoryIdentity = {};
         m_pendingHistoryIdentity = {};
         m_committedVolumetricPlanIdentity = 0;
+        m_committedHistoryPolicy = 0;
         m_pendingVolumetricPlanIdentity = 0;
+        m_pendingHistoryPolicy = 0;
         m_pendingExecutionState.reset();
     }
 

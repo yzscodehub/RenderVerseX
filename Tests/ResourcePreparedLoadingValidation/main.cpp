@@ -1,11 +1,14 @@
 #include "Resource/ResourceManager.h"
 #include "AssetImport/SourceResourceLoaders.h"
 #include "AssetImport/GLTFImporter.h"
+#include "Resource/Types/MeshResource.h"
 #include "Resource/Types/ModelResource.h"
 #include "Core/Log.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -155,7 +158,7 @@ namespace
                     return false;
                 }
             }
-            if (blockPreparation)
+            if (blockPreparation || (blockFirstPreparation && index == 0))
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 while (!m_release && !context.IsCancellationRequested())
@@ -247,6 +250,7 @@ namespace
         std::atomic<uint32> prepareCount{0};
         std::atomic<uint32> syncLoadCount{0};
         bool blockPreparation = false;
+        bool blockFirstPreparation = false;
         bool holdFirstPreparation = false;
         IResource::LoadCallback onLoaded;
         bool failPreparation = false;
@@ -351,17 +355,25 @@ namespace
     };
 
     template<typename Predicate>
-    bool PumpUntil(ResourceManager& manager, Predicate done)
+    bool WaitUntil(Predicate done)
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         do
         {
-            manager.ProcessCompletedLoads();
             if (done())
                 return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         } while (std::chrono::steady_clock::now() < deadline);
         return false;
+    }
+
+    template<typename Predicate>
+    bool PumpUntil(ResourceManager& manager, Predicate done)
+    {
+        return WaitUntil([&] {
+            manager.ProcessCompletedLoads();
+            return done();
+        });
     }
 
     ResourceContentIdentity MakeContentIdentity(
@@ -586,6 +598,186 @@ TEST(ResourcePreparedLoadingValidation, DistinctAssetsCanPrepareConcurrentlyWith
     EXPECT_EQ(loaderPtr->prepareCount.load(std::memory_order_relaxed), 2u);
 }
 
+TEST(ResourcePreparedLoadingValidation, GroupPublishesInOrderWithoutBlockingOtherLoadsOrGroups)
+{
+    std::vector<std::string> published;
+    ManagerGuard guard(2);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    loader->blockFirstPreparation = true;
+    loader->onLoaded = [&](IResource* resource) { published.push_back(resource->GetName()); };
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto first = manager.RequestAsync<PreparedTestResource>("slow.png");
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(1));
+    auto last = manager.RequestAsync<PreparedTestResource>("fast.png");
+    ASSERT_TRUE(manager.GroupPreparedPublications(std::array{first.GetRequestId(), last.GetRequestId()}));
+    auto other = manager.RequestAsync<PreparedTestResource>("ordinary.png");
+    auto a = manager.RequestAsync<PreparedTestResource>("a.png");
+    auto b = manager.RequestAsync<PreparedTestResource>("b.png");
+    ASSERT_TRUE(manager.GroupPreparedPublications(std::array{b.GetRequestId(), a.GetRequestId()}));
+    ASSERT_TRUE(PumpUntil(manager, [&] {
+        return other.TryGet() && a.TryGet() && b.TryGet() &&
+               manager.GetDiagnosticsSnapshot().pendingAsyncCompletions == 1;
+    }));
+    manager.ProcessCompletedLoads();
+    EXPECT_EQ(last.GetSnapshot().state, ResourceLoadState::AwaitingPublish);
+    EXPECT_FALSE(manager.IsLoaded("fast.png"));
+    ASSERT_EQ(published.size(), 3u);
+    EXPECT_LT(std::find(published.begin(), published.end(), "b"),
+              std::find(published.begin(), published.end(), "a"));
+
+    loaderPtr->Release();
+    ASSERT_TRUE(PumpUntil(manager, [&] { return first.TryGet() || last.TryGet(); }));
+    EXPECT_TRUE(first.TryGet());
+    EXPECT_TRUE(last.TryGet());
+    ASSERT_EQ(published.size(), 5u);
+    EXPECT_EQ(published[3], "slow");
+    EXPECT_EQ(published[4], "fast");
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().pendingAsyncCompletions, 0u);
+}
+
+TEST(ResourcePreparedLoadingValidation, GroupRejectsInvalidOrOverlappingMembershipWithoutPartialRegistration)
+{
+    ManagerGuard guard(0), foreign(0);
+    ASSERT_TRUE(guard.AddLoader(std::make_unique<PreparedTestLoader>()));
+    ASSERT_TRUE(foreign.AddLoader(std::make_unique<PreparedTestLoader>()));
+    auto& manager = guard.GetManager();
+    auto outsider = foreign.GetManager().RequestAsync<PreparedTestResource>("a.png");
+    auto done = manager.RequestAsync<PreparedTestResource>("done.png");
+    manager.ProcessCompletedLoads();
+    ASSERT_TRUE(done.TryGet());
+    auto a = manager.RequestAsync<PreparedTestResource>("a.png");
+    auto alias = manager.RequestAsync<PreparedTestResource>("a.png");
+    auto b = manager.RequestAsync<PreparedTestResource>("b.png");
+    auto c = manager.RequestAsync<PreparedTestResource>("c.png");
+    auto d = manager.RequestAsync<PreparedTestResource>("d.png");
+    auto cancelled = manager.RequestAsync<PreparedTestResource>("cancelled.png");
+    const auto cancelledId = cancelled.GetRequestId();
+    ASSERT_TRUE(cancelled.Cancel());
+    const auto id = a.GetRequestId();
+    EXPECT_FALSE(manager.GroupPreparedPublications({}));
+    EXPECT_FALSE(manager.GroupPreparedPublications(std::array{id}));
+    for (const auto invalid : {ResourceLoadRequestId{}, alias.GetRequestId(), done.GetRequestId(),
+                               outsider.GetRequestId(), cancelledId})
+        EXPECT_FALSE(manager.GroupPreparedPublications(std::array{id, invalid}));
+    const std::array pair{id, b.GetRequestId()};
+    std::thread worker([&] { EXPECT_FALSE(manager.GroupPreparedPublications(pair)); });
+    worker.join();
+    ASSERT_TRUE(manager.GroupPreparedPublications(pair));
+    EXPECT_FALSE(manager.GroupPreparedPublications(std::array{c.GetRequestId(), id}));
+    ASSERT_TRUE(manager.GroupPreparedPublications(std::array{c.GetRequestId(), d.GetRequestId()}));
+    ASSERT_TRUE(a.Cancel());
+    manager.ProcessCompletedLoads();
+    EXPECT_TRUE(alias.TryGet() && b.TryGet() && c.TryGet() && d.TryGet());
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().cancelledLoadCount, 1u);
+}
+
+TEST(ResourcePreparedLoadingValidation, GroupCancellationReleasesPeerBeforeLateWorkerAndDoesNotCaptureRetry)
+{
+    ManagerGuard guard(2);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    loader->holdFirstPreparation = true;
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto slow = manager.RequestAsync<PreparedTestResource>("slow.png");
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(1));
+    auto peer = manager.RequestAsync<PreparedTestResource>("peer.png");
+    const auto oldId = slow.GetRequestId();
+    ASSERT_TRUE(manager.GroupPreparedPublications(std::array{oldId, peer.GetRequestId()}));
+    ASSERT_TRUE(PumpUntil(manager, [&] { return manager.GetDiagnosticsSnapshot().pendingAsyncCompletions == 1; }));
+    ASSERT_TRUE(slow.Cancel());
+    auto retry = manager.RequestAsync<PreparedTestResource>("slow.png");
+    EXPECT_NE(retry.GetRequestId(), oldId);
+    ASSERT_TRUE(PumpUntil(manager, [&] { return peer.TryGet() && retry.TryGet(); }));
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().cancelledLoadCount, 0u);
+    loaderPtr->Release();
+    ASSERT_TRUE(PumpUntil(manager, [&] { return manager.GetDiagnosticsSnapshot().cancelledLoadCount == 1; }));
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().activeOperations, 0u);
+    auto hit = manager.RequestAsync<PreparedTestResource>("slow.png");
+    EXPECT_EQ(hit.TryGet().Get(), retry.TryGet().Get());
+}
+
+TEST(ResourcePreparedLoadingValidation, GroupRetryReleasesHeldPayloadAfterQueueCompaction)
+{
+    ManagerGuard guard(2);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    loader->blockFirstPreparation = true;
+    auto marker = std::make_shared<int>(0);
+    std::weak_ptr<int> payload = marker;
+    loader->onLoaded = [marker](IResource*) { ++*marker; };
+    marker.reset();
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto slow = manager.RequestAsync<PreparedTestResource>("slow.png");
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(1));
+    auto before = manager.RequestAsync<PreparedTestResource>("before.png");
+    auto queued = [&] { return manager.GetDiagnosticsSnapshot().pendingAsyncCompletions; };
+    ASSERT_TRUE(WaitUntil([&] { return queued() == 1; }));
+    ASSERT_TRUE(before.Cancel());
+    auto held = manager.RequestAsync<PreparedTestResource>("held.png");
+    ASSERT_TRUE(manager.GroupPreparedPublications(std::array{slow.GetRequestId(), held.GetRequestId()}));
+    ASSERT_TRUE(WaitUntil([&] { return queued() == 2; }));
+    manager.ProcessCompletedLoads(); // Move held from slot 1 to slot 0.
+    ASSERT_EQ(queued(), 1u);
+    loaderPtr->onLoaded = {};
+    ASSERT_FALSE(payload.expired());
+    ASSERT_TRUE(held.Cancel());
+    auto retry = manager.RequestAsync<PreparedTestResource>("held.png");
+    EXPECT_TRUE(payload.expired());
+    ASSERT_TRUE(PumpUntil(manager, [&] { return retry.TryGet().IsValid(); }));
+    EXPECT_EQ(manager.GetDiagnosticsSnapshot().cancelledLoadCount, 2u);
+    loaderPtr->Release();
+    ASSERT_TRUE(PumpUntil(manager, [&] { return slow.TryGet().IsValid(); }));
+}
+
+TEST(ResourcePreparedLoadingValidation, GroupPreparationFailureSettlesWithoutWaitingForPeer)
+{
+    ManagerGuard guard(2);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    loader->blockFirstPreparation = true;
+    loader->failPreparation = true;
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto slow = manager.RequestAsync<PreparedTestResource>("slow.png");
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(1));
+    auto failed = manager.RequestAsync<PreparedTestResource>("failed.png");
+    ASSERT_TRUE(manager.GroupPreparedPublications(std::array{slow.GetRequestId(), failed.GetRequestId()}));
+    ASSERT_TRUE(PumpUntil(manager, [&] { return failed.GetSnapshot().state == ResourceLoadState::Failed; }));
+    EXPECT_FALSE(manager.IsLoaded("failed.png"));
+    loaderPtr->failPreparation = false;
+    loaderPtr->Release();
+    ASSERT_TRUE(PumpUntil(manager, [&] { return slow.TryGet().IsValid(); }));
+}
+
+TEST(ResourcePreparedLoadingValidation, ShutdownSettlesHeldAndRunningGroupMembersOnce)
+{
+    ManagerGuard guard(2);
+    auto loader = std::make_unique<PreparedTestLoader>();
+    auto* loaderPtr = loader.get();
+    loader->blockFirstPreparation = true;
+    ASSERT_TRUE(guard.AddLoader(std::move(loader)));
+    auto& manager = guard.GetManager();
+    auto slow = manager.RequestAsync<PreparedTestResource>("slow.png");
+    ASSERT_TRUE(loaderPtr->WaitUntilEntered(1));
+    auto held = manager.RequestAsync<PreparedTestResource>("held.png");
+    ASSERT_TRUE(manager.GroupPreparedPublications(std::array{slow.GetRequestId(), held.GetRequestId()}));
+    ASSERT_TRUE(PumpUntil(manager, [&] { return manager.GetDiagnosticsSnapshot().pendingAsyncCompletions == 1; }));
+    manager.ProcessCompletedLoads();
+    EXPECT_FALSE(held.TryGet());
+    manager.Shutdown();
+    EXPECT_EQ(slow.GetSnapshot().state, ResourceLoadState::Cancelled);
+    EXPECT_EQ(held.GetSnapshot().state, ResourceLoadState::Cancelled);
+    const auto stats = manager.GetDiagnosticsSnapshot();
+    EXPECT_EQ(stats.cancelledLoadCount, 2u);
+    EXPECT_EQ(stats.pendingAsyncCompletions, 0u);
+    EXPECT_EQ(stats.pendingAsyncJobs, 0u);
+    EXPECT_EQ(stats.activeOperations, 0u);
+}
+
 TEST(ResourcePreparedLoadingValidation, R14LastCancellationAllowsRetryBeforeOwnerPump)
 {
     ManagerGuard guard(1);
@@ -708,6 +900,8 @@ TEST(ResourcePreparedLoadingValidation, R14RetryDuringDrainPreservesReusedComple
         // The owner swapped out the old queue. Reuse its slot 1 for a different ID.
         replacement = manager.RequestAsync<PreparedTestResource>("replacement.png");
         other = manager.RequestAsync<PreparedTestResource>("other.png");
+        EXPECT_FALSE(manager.GroupPreparedPublications(
+            std::array{cancelled.GetRequestId(), other.GetRequestId()}));
         EXPECT_TRUE(cancelled.Cancel());
         cancelled = manager.RequestAsync<PreparedTestResource>("original.png");
     };
@@ -966,6 +1160,41 @@ TEST(ResourcePreparedLoadingValidation, ModelPreparedLoadVerifiesR7TriangleConsu
     EXPECT_EQ(receipt.observed.fileCount, 1u);
     EXPECT_EQ(receipt.observed.scope,
               ResourceContentIdentityScope::SelfContainedArtifact);
+}
+
+TEST(ResourcePreparedLoadingValidation, UnmarkedSourceMeshStillRebindsAfterModelEviction)
+{
+    const auto fixture = FindR7TriangleFixture();
+    ASSERT_TRUE(std::filesystem::is_regular_file(fixture));
+    ManagerGuard guard(0, true);
+    ASSERT_TRUE(guard.AddLoader(std::make_unique<RVX::AssetImport::SourceModelLoader>()));
+    auto& manager = guard.GetManager();
+    const auto load = [&]()
+    {
+        auto request = manager.RequestAsync<ModelResource>(fixture.string());
+        manager.ProcessCompletedLoads();
+        return request;
+    };
+    auto first = load();
+    ASSERT_TRUE(first);
+    const auto root = first.TryGet();
+    ASSERT_TRUE(root) << first.GetSnapshot().error.message;
+    ASSERT_GT(root->GetMeshCount(), 0u);
+    const auto mesh = root->GetMesh(0);
+    ASSERT_TRUE(mesh);
+    EXPECT_FALSE(mesh->GetCookedSourceIdentity());
+    ASSERT_EQ(manager.Evict(first.GetSnapshot().assetKey), AssetResidencyReleaseResult::Unloaded);
+    EXPECT_FALSE(manager.GetCache().Contains(root.GetId()));
+    ASSERT_EQ(manager.GetCache().Get(mesh.GetId()), mesh.Get());
+
+    auto again = load();
+    ASSERT_TRUE(again);
+    const auto reloaded = again.TryGet();
+    ASSERT_TRUE(reloaded) << again.GetSnapshot().error.message;
+    EXPECT_NE(root.Get(), reloaded.Get());
+    ASSERT_EQ(reloaded->GetMeshCount(), root->GetMeshCount());
+    EXPECT_EQ(reloaded->GetMesh(0).Get(), mesh.Get());
+    EXPECT_FALSE(mesh->GetCookedSourceIdentity());
 }
 
 TEST(ResourcePreparedLoadingValidation, GLTFDependencyClosureTracksActualExternalReadBytes)

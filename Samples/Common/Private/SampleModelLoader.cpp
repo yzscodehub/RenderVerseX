@@ -371,6 +371,39 @@ bool SampleModelLoader::RequestByAssetId(
                            outError);
 }
 
+bool SampleModelLoader::RequestGroupByAssetId(
+    std::span<const std::string> assetIds,
+    std::vector<LoadedSampleModel>& outModels,
+    std::string& outError) const
+{
+    if (!outModels.empty() || assetIds.size() < 2)
+    {
+        outError = "A model group requires an empty output and at least two asset IDs.";
+        return false;
+    }
+
+    std::vector<ResourceSceneAdapters::EcsModelAssetLoadRef> requests;
+    requests.reserve(assetIds.size());
+    outModels.reserve(assetIds.size());
+    for (const auto& id : assetIds)
+    {
+        LoadedSampleModel model;
+        if (!RequestByAssetId(id, model, outError))
+            break;
+        requests.push_back(model.request);
+        outModels.push_back(std::move(model));
+    }
+    if (requests.size() == assetIds.size() && m_runtimeServices.GroupModelActivation(requests, outError))
+        return true;
+
+    for (auto& model : outModels)
+        static_cast<void>(Cancel(model));
+    std::erase_if(outModels, [](const LoadedSampleModel& model) { return !model.request.IsValid(); });
+    if (!outModels.empty())
+        outError += " The World retained one or more model requests after cancellation.";
+    return false;
+}
+
 bool SampleModelLoader::Request(const std::filesystem::path& path,
                                 LoadedSampleModel& outModel,
                                 std::string& outError) const

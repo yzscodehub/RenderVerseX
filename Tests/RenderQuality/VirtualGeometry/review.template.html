@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RenderVerseX · 虚拟几何与动态光照实测</title>
+<style>
+:root{--ink:#152327;--paper:#f4f2eb;--teal:#006d67;--sun:#d85b28;--rule:#c9cdc4;--mono:Consolas,"Courier New",monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.7 "Microsoft YaHei UI","PingFang SC",sans-serif}main,header,footer{width:min(1240px,91%);margin:auto}header,nav,.row,.switch,.facts{display:flex;align-items:center;gap:18px;flex-wrap:wrap}header{justify-content:space-between;padding:22px 0;border-bottom:2px solid}header b{font:bold 21px var(--mono);letter-spacing:-.05em}a{color:var(--teal);text-underline-offset:5px}nav a{text-decoration:none;font-size:14px}nav a:hover{text-decoration:underline}
+h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,serif;line-height:1.25;font-weight:700}h1{font-size:clamp(34px,4.5vw,68px);letter-spacing:-.04em;margin:8px 0 18px}h2{font-size:clamp(24px,3vw,40px);margin:7px 0 20px}.id{font:600 12px var(--mono);letter-spacing:.12em;color:var(--teal)}.hero{padding:46px 0 30px}.lead{max-width:820px;font-size:17px}.small,figcaption{font-size:13px;line-height:1.75;color:#475953}.split{display:grid;grid-template-columns:minmax(0,2.15fr) minmax(240px,1fr);gap:clamp(20px,3.2vw,48px);align-items:start}section{padding:48px 0;border-top:1px solid var(--rule)}figure{margin:0}figcaption{padding-top:10px}.stage{position:relative;overflow:hidden;background:#132529;aspect-ratio:16/9;--split:44%}img{width:100%;display:block}.stage img{position:absolute;inset:0}.stage #before{clip-path:inset(0 calc(100% - var(--split)) 0 0)}.stage input{position:absolute;inset:0;height:100%;width:100%;margin:0;opacity:0;cursor:ew-resize}.stage:focus-within{outline:3px solid var(--teal);outline-offset:4px}.handle{height:100%;width:2px;background:white;position:absolute;left:var(--split);box-shadow:0 0 8px #0005}.handle:after{content:"↔";position:absolute;top:50%;transform:translate(-49%,-50%);background:white;color:#111;line-height:33px;width:33px;text-align:center;border-radius:50%}.label{position:absolute;bottom:12px;left:12px;color:white;background:#0b1f21df;padding:3px 10px;font-size:13px}.right{left:auto;right:12px}button,select{font:inherit;font-size:14px;background:transparent;color:inherit;border:1px solid #82918a;cursor:pointer;padding:6px 13px;border-radius:3px}button:hover,select:hover{border-color:var(--teal);color:var(--teal)}button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}.switch{gap:6px;margin:14px 0}.facts{gap:24px;margin:16px 0}.facts>div{font-size:13px}.number{font:500 clamp(21px,2.25vw,33px)/1.3 var(--mono);letter-spacing:-.05em;display:block;color:var(--teal);font-variant-numeric:tabular-nums}.aside{padding-top:4px}.aside p{margin:14px 0}.row{justify-content:space-between}
+.plot{background:#11272a;color:#ecf0df;padding:22px 26px;margin-top:22px;border-radius:3px}.plot .number{color:#8ce2ce}.plot .number.warn{color:#ffac6c}.plot .facts{justify-content:space-between;margin:0 0 14px}.plot svg{display:block;width:100%;height:210px}.plot input{accent-color:#9cdec9;width:100%;cursor:pointer}.plot .row{font:14px var(--mono);margin-top:4px}.key{font-size:13px;color:#c2d4ce}.mint{color:#8ce2ce}.orange{color:#ffac6c}.table{overflow:auto}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap;font:15px var(--mono)}td,th{padding:13px 12px;border-bottom:1px solid var(--rule)}td:first-child,th:first-child{text-align:left;padding-left:0}th{font:13px "Microsoft YaHei",sans-serif}td:last-child{padding-right:0}.bright{color:var(--teal)}.hot{color:#a3421a}.story{display:grid;grid-template-columns:1fr 1fr;gap:4vw;margin:28px 0 10px}.story p{margin-bottom:12px}.scene{position:relative;border-radius:3px;overflow:hidden}footer{border-top:2px solid;padding:25px 0 45px}footer p{margin-top:12px}.badge{padding:3px 8px;font:12px var(--mono);border:1px solid var(--rule)}.hero,.split{animation:appear .38s ease-out}@keyframes appear{from{opacity:.2;transform:translateY(7px)}}@media(prefers-reduced-motion:reduce){*{animation:none!important}}@media(max-width:830px){.split,.story{grid-template-columns:1fr}.hero{padding-top:29px}section{padding:32px 0}.plot{padding:16px}.plot svg{height:155px}.plot .facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.row{gap:9px}.facts{gap:16px}nav{gap:12px}select{max-width:100%}td,th{padding:11px 7px}header{gap:9px}.story{gap:12px}}
+ .pair-caption{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+ .pair-caption b{font:600 18px var(--mono);color:var(--ink)}
+ .ramp{display:inline-block;width:90px;height:8px;vertical-align:middle;background:linear-gradient(90deg,#0d2027,#feb961)}
+ #response .story{align-items:start}#response .switch{margin:8px 0}#response .table{margin-top:17px}
+ #response h2{max-width:760px}#response .small{max-width:900px;margin-top:10px}
+ #response .head{display:flex;flex-wrap:wrap;align-items:center;gap:15px;justify-content:space-between}
+ #response figure img{aspect-ratio:16/9}#response table{font-variant-numeric:tabular-nums}
+ #response .panel{display:flex;gap:8px 30px;align-items:center;flex-wrap:wrap;padding:12px 0}
+ @media(max-width:550px){#response .panel{gap:4px}#response table{font-size:12px}#response .pair-caption b{font-size:16px}}
+#pressure .plot{margin:0}#pressure .facts{font-variant-numeric:tabular-nums}
+#pressure .meter{background:#244044;height:14px;border-radius:2px;margin:3px 0 13px;overflow:hidden}
+#pressure .meter span{display:block;height:100%;background:#8ce2ce}
+#pressure .meter .traffic{background:#fdb472}
+#pressure .gauge{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+#pressure .gauge b{font:600 17px var(--mono)}
+#pressure label{display:block;margin:12px 0}#pressure input{width:100%}
+#walk .facts{flex-wrap:wrap}#walk .switch,#cache .switch{margin:12px 0}
+#cache .story{align-items:start}#cache figure img{aspect-ratio:16/9;background:#0d2027}
+#trajectory .controls{display:flex;justify-content:space-between;gap:4px 18px;flex-wrap:wrap;margin-top:12px}
+#trajectory .controls .switch{margin:5px 0}#trajectory .plot .number{font-size:clamp(19px,2.1vw,30px)}
+#trajectory .labels{display:grid;grid-template-columns:40fr 40fr 63fr 37fr;text-align:center;font-size:13px;color:#dbede5}
+#trajectory .labels span:nth-child(2){color:#ffba76}#trajectory .labels span:nth-child(3){color:#94daca}
+#trajectory .line-caption{font-size:13px;line-height:1.7;margin:8px 0}
+#zones .switch{margin:8px 0}
+#zones .plot{margin-top:10px;padding:14px 18px}
+#zones .facts{gap:12px;flex-wrap:wrap}
+#zones .number{font-size:clamp(21px,2.6vw,32px)}
+#zones svg{display:block;width:100%;height:auto;aspect-ratio:2;margin:14px 0}
+#zones .key{margin-top:10px}
+#mapping .plot{margin-top:0}#mapping .switch{margin:15px 0}
+#mapping .meter{display:flex;height:22px;background:#415457;margin:18px 0 14px}
+#mapping .meter span:first-child{background:#8ce2ce}#mapping .meter span:last-child{background:#ffac6c}
+#mapping .facts{flex-wrap:wrap}#mapping input{margin:16px 0;width:100%}
+#support .plot{padding:18px 22px}#support .facts{flex-wrap:wrap}
+#support .switch{margin:8px 0}#support .number{font-size:clamp(18px,2.2vw,29px)}
+#support .strip{background:#29474a;height:14px;margin:6px 0 15px}
+#support .strip b{display:block;background:#8ce2ce;height:100%}
+#support .strip .original{background:#ffac6c}
+#support .key{color:#c6dbd7;line-height:1.6}
+#reflections .stage #reflectionOff{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#reflections .switch{margin:8px 0}#reflections .stage{margin-top:15px}
+#reflections .facts{justify-content:space-between}
+#reflections .number{font-size:clamp(19px,2.3vw,32px)}
+#reflections .split{align-items:start}
+#tour .stage{--split:27%}#tourOld{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#tour .split,#proxy .split{align-items:start}
+#tour .facts,#proxy .facts{gap:12px 28px;flex-wrap:wrap}
+#tour .switch{margin:10px 0}
+#tour .number,#proxy .number{font-size:clamp(21px,2.4vw,31px)}
+#proxy .plot{margin-top:10px}
+#proxy .meter{display:flex;height:16px;background:#405354;margin:5px 0 14px}
+#proxy .meter span:first-child{background:#8ce2ce}#proxy .meter span:last-child{background:#ffac6c}
+#proxy .row{gap:8px;flex-wrap:wrap}#proxy .plot .row{font-size:14px}
+#proxy .plot .row b{font:600 17px var(--mono)}
+#proxy .key{font-size:13px;color:#dde9e3}
+#visClip{margin-top:13px;border-left:3px solid var(--teal);padding-left:13px}
+@media(max-width:680px){
+ .table table{font-size:13px;line-height:1.5;white-space:normal}
+ .table td,.table th{padding:9px 4px;text-wrap:balance}
+ .table td:first-child,.table th:first-child{padding-left:0}
+ .table td:last-child,.table th:last-child{padding-right:0}
+ .table th{font-size:12px;line-height:1.45}
+ .table .break{display:block;font-size:0;line-height:0}
+ .table tr{vertical-align:middle}
+ .table td{font-variant-numeric:tabular-nums}
+ .table td:last-child{min-width:3.4em}
+ #response .table td:last-child{min-width:4.8em}
+ .pair-caption b{font-size:16px}
+}
+</style>
+<header><b>RenderVerseX <span class="bright">/</span> LAB</b><nav><a href="#gi">间接光</a><a href="#cache">光照缓存</a><a href="#geometry">选级</a><a href="#walk">峡谷漫游</a><a href="#stream">流送</a><a href="#budget">帧时间</a></nav><span class="badge">RTX 4070 Ti · DX12 / VULKAN · 2K</span></header>
+<main><div class="hero" id="gi"><div class="id">01 / LIGHT TRANSPORT　·　2026.12.26</div><h1>光照与几何的实时预算</h1><p class="lead">观察移灯后的间接光，在峡谷漫游中调节选页预算，再对照实机帧时间。所有预览都来自本机运行，数值按原始分辨率计算。</p></div>
+<div class="split" style="padding-bottom:42px">
+<figure><div id="stage" class="stage"><img id="after" alt="选中光源的间接光"><img id="before" alt="关闭两盏点光源的对照"><div class="handle"></div><span class="label">关闭点光源</span><span id="right" class="label right">双灯</span><input id="divider" type="range" min="0" max="100" value="44" aria-label="拖动分隔线比较前后画面"></div><figcaption>拖动白线比较同一机位。逻辑帧 120，种子 2603，EV100 1。画面为历史累积后的漫反射诊断输出，经过色调映射和 TAA。</figcaption></figure>
+<aside class="aside"><h2>两盏灯，一次反弹</h2><p>红、蓝点光源各 20 cd，作用距离 0.65 米。观察天花板右侧的颜色反弹。</p>
+<div class="switch" id="modes"><button data-id="red">红灯</button><button data-id="blue">蓝灯</button><button data-id="both">双灯</button><button data-id="moved">蓝灯右移</button></div>
+<div class="facts"><div>有限段射线<b class="number" id="rays"></b></div><div>到达光源<b class="number" id="hits"></b></div></div>
+<p class="small">选择“蓝灯右移”查看移动后的静态终点。下表用单历史方法跟踪移动中的灯光。两组各移动 40 次，在第 120 帧与静态终点比较。</p>
+<div class="table"><table><thead><tr><th>种子</th><th>初始</th><th>停稳 20 帧</th><th>停稳 60 帧</th></tr></thead><tbody id="motion"></tbody></table></div><p class="small">全图蓝通道平均绝对误差，单位为 8 位码值。两组启动时刻不同，未推算精确恢复帧。</p></aside></div>
+<section id="reflections">
+<div class="id">01 A / SCREEN-SPACE REFLECTIONS</div>
+<div class="row"><h2>地板上的窗影</h2><div class="switch" id="reflectionApi"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<div class="split"><div>
+<div class="switch" id="reflectionMode"><button data-id="moved">静态终点</button><button data-id="jump">灯光跳变</button><button data-id="sweep">停稳 20 帧</button><button data-id="settle">停稳 60 帧</button></div>
+<figure><div class="stage" id="reflectionStage"><img id="reflectionOn" alt="开启屏幕空间反射的客厅实机画面"><img id="reflectionOff" alt="关闭屏幕空间反射的相同机位"><div class="handle"></div><span class="label">关闭 SSR</span><span class="label right">开启 SSR</span><input id="reflectionDivider" type="range" min="0" max="100" value="44" aria-label="拖动对比屏幕空间反射"></div>
+<figcaption id="reflectionCaption"></figcaption></figure></div>
+<div><p>拖动分隔线观察地板上的窗格、桌腿周围和左侧镜面。两幅图都使用分层间接光，唯一区别是是否开启屏幕空间反射。</p>
+<div class="facts"><div>改变的显示像素<b class="number" id="reflectionPixels"></b></div><div>亮度平均绝对差<b class="number" id="reflectionMae"></b></div></div>
+<div class="table"><table><thead><tr><th>移灯响应</th><th>关闭 SSR</th><th>开启 SSR</th></tr></thead><tbody id="reflectionRows"></tbody></table></div>
+<p class="small">表中统计各自相对静态终点的蓝通道平均绝对差，四种子平均，单位为 8 位码值。</p>
+<p class="small" id="reflectionControls"></p><a href="LayeredReflections.md">反射路径和复验条件</a></div></div>
+</section>
+<section id="tour">
+<div class="id">01 B / CAMERA CLEARANCE</div>
+<div class="row"><h2>第 34 帧，相机越过了背墙</h2><div class="switch" id="tourApi"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<div class="split"><div><div class="switch" id="tourTick"><button data-id="120">第 120 帧</button><button data-id="360">第 360 帧</button></div>
+<figure><div class="stage" id="tourStage"><img id="tourNew" alt="回到室内后的客厅巡游"><img id="tourOld" alt="相机穿到墙外的原始帧"><div class="handle"></div><span class="label">修复前</span><span class="label right">修复后</span><input id="tourDivider" type="range" min="0" max="100" value="27" aria-label="拖动检查客厅巡游修复前后"></div>
+<figcaption>电影模式 · 原始输出 2560 × 1440 · 曝光 EV 1 · 种子 2603</figcaption></figure></div>
+<div><p>原机位距身后的墙只有 16.82 毫米。巡游把三个关键帧的水平位移都指向墙外。反转位移后，原机位、注视点和镜头参数保持不变。</p>
+<div class="facts"><div>修复前 GI 命中<b class="number" id="tourMiss"></b></div><div>修复后 GI 命中率<b class="number" id="tourRate"></b></div></div>
+<div class="table"><table><thead><tr><th>同一时刻</th><th>修复前</th><th>修复后</th></tr></thead><tbody id="tourData"></tbody></table></div>
+<p class="small">亮度跨度为全图 P95 减去 P5。射线计数仅统计间接漫反射。实时和电影模式均已复查两个巡游时刻。<a href="LayeredReflections.md#tour">查看相机路径与门槛</a></p></div></div>
+</section>
+<section id="response">
+<div class="id">01 C / HISTORY　·　621.47</div>
+<div class="head"><h2>灯移动后，环境光还要重新累积吗？</h2><div class="switch" id="api"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<p>单历史在灯光改变时重置整幅间接光。双历史确认相机、遮挡体和环境不变后，只重置点光反弹，继续累积环境光和自发光。两幅图使用相同曝光、种子和每像素射线预算。</p>
+<div class="panel">
+<div class="switch" id="settle"><button data-id="jump">瞬间换位</button><button data-id="sweep">停稳 20 帧</button><button data-id="settle">停稳 60 帧</button></div>
+<div class="switch" id="signal"><button data-id="error">误差热图</button><button data-id="color">间接光画面</button></div>
+<span class="small" id="legend">0　<i class="ramp"></i>　≥ 8 个码值</span>
+</div>
+<div class="story" aria-live="polite">
+<figure><img id="joint" alt="单路 GI 历史与静态终点的比较"><figcaption class="pair-caption">单历史 <b id="jointValue"></b></figcaption></figure>
+<figure><img id="separate" alt="双路 GI 历史与静态终点的比较"><figcaption class="pair-caption">双历史 <b id="separateValue"></b></figcaption></figure></div>
+<p class="small">示例为种子 2603。热图按 2K 原图和同一静态终点逐像素计算蓝通道的绝对误差，再缩放预览。亮色表示偏差较大。换位、停稳 20 帧和停稳 60 帧分别来自独立的 120 帧实验。</p>
+<div class="table"><table><thead><tr><th>种子</th><th>单历史 MAE</th><th>双历史 MAE</th><th>误差减少</th></tr></thead><tbody id="pairedRows"></tbody></table></div>
+<p class="small">MAE 是色调映射与显示 TAA 后的蓝通道全图平均绝对误差。试验只覆盖固定室内机位和两盏点灯。<a href="G3Response.md">查看历史准入、画质与耗时</a></p>
+</section>
+<section id="cache">
+<div class="id">01 D / WORLD SPACE CACHE</div>
+<div class="row"><h2>误差来自拖影，还是静态偏差？</h2><div class="switch" id="cacheApi"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<p>两张热图使用同一张缓存画面。第一张和完整追踪的静态终点比较，第二张和缓存方式自己的静态终点比较。选择“静态终点”可以单独看到两种方法在静止状态下的差异。</p>
+<div class="switch" id="cachePhase"><button data-id="moved">静态终点</button><button data-id="sweep">停稳 20 帧</button><button data-id="settle">停稳 60 帧</button></div>
+<div class="story" aria-live="polite">
+<figure><img id="gridDirect" alt="缓存输出与完整追踪静态终点的误差"><figcaption class="pair-caption">相对完整追踪 <b id="gridDirectValue"></b></figcaption></figure>
+<figure><img id="gridSame" alt="缓存输出与自身静态终点的误差"><figcaption class="pair-caption">相对缓存终点 <b id="gridSameValue"></b></figcaption></figure>
+</div>
+<p class="small">蓝通道绝对误差　0　<i class="ramp"></i>　≥ 8 个码值。种子 2603。选择静态终点时，第二幅图的参考和候选相同，误差为零。正式画质检查仍以完整追踪为准。</p>
+<div class="table"><table><thead><tr><th>缓存方式</th><th>射线 / 帧，百万</th><th>整帧 GPU / ms</th><th>平均 FPS</th></tr></thead><tbody id="cacheTimes"></tbody></table></div>
+<p class="small">表中数据对应双灯静止场景。每种方式各跑两轮，使用同一份私有程序。首个漫反射命中仍计算点光，只有后续环境光路径能使用空间缓存。<a href="WorldCache.md">查看实验和限制</a></p>
+</section>
+<section id="geometry"><div class="split"><div><div class="id">02 / GEOMETRY</div><h2>让远景少画一些三角形</h2><figure class="scene"><img id="scene" alt="普通 Direct 路径的生成地形"><span class="label" id="sceneTag"></span></figure><div class="switch" id="cameras"><button data-id="overview">全景</button><button data-id="near">近景</button><button data-id="cut">实例组</button></div></div>
+<div><p>图中是普通材质路径的实景控制。图中标签表示该路径实际绘制数。分级实验使用同一批规则高度场及独立的单色深度对照。</p>
+<div class="facts"><div>唯一三角形 · 密集组<b class="number">10,485,760</b></div><div>独立替换块<b class="number">5,120</b></div></div>
+<div class="table"><table><thead><tr><th>误差档</th><th>保留三角形</th><th>选级切换</th></tr></thead><tbody id="lod"></tbody></table></div>
+<p style="margin-top:20px">同一机位的普通与间接绘制通过颜色、深度对照。不同细节层级会改变遮挡边缘。1 像素档全景中有 192 个像素失去覆盖，22 个新增覆盖。</p><p class="small">保留率为 420 个姿态选级后的三角形总量相对可见块全精度总量的比例。投影误差约束表面位移，不保证每个像素的深度不变。</p></div></div></section>
+<section id="gorge"><div class="split"><div>
+<div class="id">02 B / RAINFALL GORGE　·　DX12</div><h2>少画了多少岩石？</h2>
+<figure><img class="scene" id="gorgePhoto" alt="峡谷候选路径第 24 帧实机截图"><figcaption>Deferred Direct · 2560×1440 · 帧 24 · 选中路径原始截图缩略图</figcaption></figure>
+<div class="switch" id="gorgeViews"><button data-id="forest">Forest</button><button data-id="hero">Hero 对照</button></div>
+</div><div><p>在完整场景中仅替换岩石 211 的可见索引，保留源三角形顺序和原始阴影。主视图为静态相机，共检查三个连续抖动相位。</p>
+<div class="facts"><div>每帧少提交的三角形<b class="number" id="gorgeSaved"></b></div></div>
+<div class="table"><table><tbody id="gorgeWork"></tbody></table></div>
+<p class="small" id="gorgeDecision"></p>
+<p class="small">两路颜色、四个 GBuffer、D32、运动矢量和三级级联阴影全部一致。减少提交量不保证整帧提速。<a href="GorgeClusterReplay.md">查看正反序计时</a></p>
+</div></div></section>
+<section id="walk"><div class="split"><div>
+<div class="id">02 C / WALKTHROUGH　·　DX12</div><h2>换页时会漏画吗？</h2>
+<figure><img class="scene" id="walkPhoto" alt="峡谷漫游的实机捕获"><figcaption id="walkCaption"></figcaption></figure>
+<div class="switch" id="walkWindows"><button data-id="early">页 30 → 31</button><button data-id="late">页 61 → 62</button><button data-id="fault">损坏页 62</button></div>
+</div><div>
+<p>每 29 个模拟时刻换一页。对同一次切换，可以观察校验通过和失败两种结果。每张图都已和完整索引路径的原始 2K 输出比对。</p>
+<div class="switch" id="walkSteps" aria-label="窗口中的帧"><button data-id="0">第一帧</button><button data-id="1">第二帧</button><button data-id="2">第三帧</button></div>
+<div class="facts" aria-live="polite"><div>少提交的三角形<b class="number" id="walkSaved"></b></div><div>页状态<b class="number" id="walkState"></b></div></div>
+<div class="table"><table><thead><tr><th>截图帧</th><th>页号</th><th>原始三角形</th><th>实际提交</th></tr></thead><tbody id="walkRows"></tbody></table></div>
+<p class="small" id="walkNote"></p><p class="small">表中只计算主视图岩石 211。截图、四个几何附件、深度、运动矢量和三级阴影全部一致。<a href="GorgeMoving.md">查看流送和整帧计时</a></p>
+</div></div></section>
+<section id="pressure">
+<div class="id">02 D / VIEW-DRIVEN PAGES　·　DX12</div>
+<div class="story">
+<div><h2>12 个槽位，能少读多少页？</h2>
+<p>这次不再按路线预存索引。岩石 211 被拆成 38 页，相机看到的不同实例可以共享它们。CPU 只缓存 12 页。用滑块调整一次请求能选中的页数，比较读写量和仍能省去的三角形。</p>
+<p class="small">滑块展示第一轮 2,049 帧的离线重算。固定候选和到达时刻，各条宽度相对 38 页方案归一化。较短的橙条代表较少流量，较长的绿条代表省去更多绘制。</p></div>
+<div class="plot">
+<div class="gauge"><label for="pageLimit">每次请求最多读取的不同页数</label><b id="limitNumber"></b></div>
+<input id="pageLimit" type="range" min="0" max="6" value="2" step="1">
+<div aria-live="polite">
+<div class="gauge">逻辑读页次数<b id="logicalReads"></b></div><div class="meter"><span class="traffic" id="readBar"></span></div>
+<div class="gauge">上传索引<b id="uploadedMiB"></b></div><div class="meter"><span class="traffic" id="uploadBar"></span></div>
+<div class="gauge">保留的裁剪量<b id="savedRatio"></b></div><div class="meter"><span id="saveBar"></span></div>
+</div></div></div>
+<div class="table"><table><thead><tr><th>实机请求上限</th><th>逻辑读页次数</th><th>上传 / MiB</th><th>少提交的三角形，百万</th></tr></thead><tbody id="pageRows"></tbody></table></div>
+<p class="small">表格列出两个实机测量顺序。索引上传与 CPU 缓存分别统计。逻辑读页可能由系统文件缓存满足，具体帧率还受绘制、异步到达和线程调度影响。<a href="LiveClusters.md">查看实时视图试验</a></p>
+</section>
+<section id="stream"><div class="id">03 / PAGE RESIDENCY</div><div class="row"><h2>切镜时有多少块在回退？</h2><select id="policy" aria-label="流送策略"><option value="tiers-final">分级页池 · 未预告</option><option value="announced-cut">分级页池 · 已知目的地</option><option value="mismatch-cut">分级页池 · 错误预告</option><option value="announced-fault">已知目的地 · 一页损坏</option><option value="flat-final">等大页槽</option><option value="hybrid-final">分级页池 · 误差优先</option></select></div>
+<div class="plot"><div class="facts" aria-live="polite"><div>可见块<b class="number" id="vis"></b></div><div>使用较粗层级<b class="number warn" id="miss"></b></div><div>最大位移界 / px<b class="number warn" id="error"></b></div><div>当前三角形<b class="number" id="tri"></b></div></div>
+<div class="key"><span class="mint">━ 可见块</span>　<span class="orange">━ 回退块</span>　纵轴 0–5,120　虚线标出切镜</div><svg id="chart" viewBox="0 0 1000 210" preserveAspectRatio="none" role="img" aria-label="每帧可见及回退块数"></svg>
+<input type="range" id="tick" min="1" max="420" value="331" aria-label="时间线帧号"><div class="row"><span>001</span><b id="current"></b><span>420</span></div></div>
+<div class="row"><div class="switch" id="jump"><button data-id="1">冷启动</button><button data-id="60">全景稳定</button><button data-id="330">切镜前</button><button data-id="331">切镜</button><button data-id="332">下一帧</button></div><span class="small" id="pool"></span></div>
+<p class="small">预告组在第 300 帧获得目标机位的选级提示。只有目标帧号和矩阵都匹配时才保留对应页。预取可能挤占切镜前的资源，下一帧还会出现新的缺页。几何池仅统计顶点与索引分配。宿主逐帧等待图形完成。</p>
+<div class="story"><figure><img id="cold" class="scene" alt="未预告切镜的粗几何"><figcaption>第 331 帧 · 未预告，652 块回退至根级</figcaption></figure><figure><img id="warm" class="scene" alt="已预告的目标细节"><figcaption>第 331 帧 · 准确预告，652 块均达到目标</figcaption></figure></div>
+<p class="small">两幅图由该帧 GPU 的 D32 深度重建坡度并统一着色。深色空隙是地形块之间预留的间距。</p>
+<div class="story"><div><div class="id">GPU / ms</div><h2>远景节省最多</h2><p>对照列为全精度物体剔除绘制，流送列包括有新页时的 GPU 复制、选级与间接绘制。每帧在同一队列内分别计时，两次互换顺序。表内为两个顺序的区间均值。</p><p class="small">两条路径有不同几何精度。数据只覆盖单色几何通道，不含 CPU 读盘、解码和诊断读回，不能换算为整帧 FPS。</p></div>
+<div><div class="switch" id="timingBackend"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div><div class="table"><table><thead><tr><th>帧段</th><th>对照先测</th><th>流送先测</th></tr></thead><tbody id="geometryTime"></tbody></table></div>
+<p class="small">每格按“对照 → 流送”显示，单位毫秒。十亿级库包含 100 个独立区块，实机分别验证第 0、49、99 区。计时仅针对第 0 区的 10,485,760 个源三角形。</p></div></div></section>
+<section id="zones"><div class="id">03 B / CAMERA CUTS</div>
+<div class="row"><h2>返回旧机位，还要读页吗？</h2>
+<div class="switch" id="zoneApi"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<p>第 0、49、99 区共用 63.05 MiB 顶点和索引池。两种策略在切镜时都会取消旧需求，其中一种还保留已验证的细节页。选择一个时刻，比较同一帧的 GPU 反馈。</p>
+<div class="row"><select id="zoneTick" aria-label="跨区测试帧"><option value="1">001 · 首次到达 0 区</option><option value="61" selected>061 · 返回 0 区</option><option value="81">081 · 返回 49 区</option><option value="101">101 · 返回 99 区</option><option value="150">150 · 跨越 99 与 49 区</option><option value="210">210 · 跨越 49 与 0 区</option><option value="255">255 · 快速转向</option><option value="305">305 · 连续切镜</option><option value="331">331 · 停稳前切镜</option><option value="420">420 · 恢复</option></select>
+<div class="switch" id="zonePolicy"><button data-id="retain">保留已发布页</button><button data-id="damaged">一页损坏</button></div></div>
+<div class="story" aria-live="polite">
+<div class="plot"><b>每次切镜清空</b><svg id="zoneA" viewBox="0 0 480 240" role="img" aria-label="清空时的可见地形组"></svg>
+<div class="facts"><div>达到目标<b class="number" id="zoneAHit"></b></div><div>回退<b class="number warn" id="zoneAMiss"></b></div></div></div>
+<div class="plot"><b id="zoneLabel">保留已发布页</b><svg id="zoneB" viewBox="0 0 480 240" role="img" aria-label="保留页时的可见地形组"></svg>
+<div class="facts"><div>达到目标<b class="number" id="zoneBHit"></b></div><div>回退<b class="number warn" id="zoneBMiss"></b></div></div></div></div>
+<p class="small">俯视图按当前可见范围放大。每格表示一个 2 米见方的替换组，青色达到本帧目标，橙色暂用较粗的层级。图中仅显示可见组，未画出已缓存的不可见组。</p>
+<div class="table"><table><thead><tr><th>策略</th><th>返回段新传页</th><th>全程覆盖旧槽</th><th>全程细节上传 / MiB</th></tr></thead><tbody id="zoneRows"></tbody></table></div>
+<p class="small">返回段为第 61–120 帧，全程 420 帧。三个区块共有 31,457,280 个源三角形。页池包含常驻根页和 1,088 个细节槽，单帧最多上传 32 个细节页。<a href="N3N4.md#zones">读取、回退与核验方法</a></p></section>
+<section id="mapping"><div class="split"><div>
+<div class="id">03 C / SURFACE IDENTITY</div><h2>换级后能找到原来的表面吗？</h2>
+<p>在峡谷远景中筛出深度、UV 或法线发生变化的岩石像素。换级会改变三角形的排列。用同一实例内的 UV 和空间位置反查，可以找到一部分仍然对应的表面。</p>
+<div class="switch" id="mapApi"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div>
+<div class="table"><table><tbody id="mapCounts"></tbody></table></div>
+</div><div class="plot" aria-live="polite">
+<label for="mapLimit">同像素纹理偏移上限　<b id="mapValue"></b></label>
+<input id="mapLimit" type="range" min="0" max="5" value="2" step="1">
+<div class="facts"><div>通过几何筛选<b class="number" id="mapGood"></b></div><div>暂不采用<b class="number warn" id="mapBad"></b></div></div>
+<div class="meter"><span id="mapBar"></span><span id="mapRejected"></span></div>
+<div id="mapSurvived"></div>
+</div></div>
+<p class="small">滑块仅调整最后一步的 UV 误差上限，按 2,048 纹素计算。默认值 0.25 已在两个实际采样中心反查。遮挡和光照仍待验证。<a href="SurfaceCorrespondence.md">查看几何对应实验</a></p></section>
+<section id="resolve"><div class="id">03 D / VISIBILITY BUFFER</div>
+<div class="row"><h2>四个字节够还原一块岩石吗？</h2><div class="switch" id="visBackend"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<p>低 22 位保存三角形编号，高 10 位保存光栅位置修正。表格逐步比较还原误差，显示八帧累计超过各项阈值的像素数。每一版都与相同的前向结果比较。</p>
+<div class="table"><table><thead><tr><th>还原方式</th><th>法线</th><th>UV</th><th>纹理梯度</th><th>通过帧数</th></tr></thead><tbody id="visErrors"></tbody></table></div>
+<div class="row"><div class="switch" id="visPose"><button data-id="hero">Hero</button><button data-id="forest">Forest</button></div><span class="small" id="visSummary"></span></div>
+<div class="table"><table><thead><tr><th>GPU / ms</th><th>直接输出</th><th>写编号</th><th>还原属性</th><th>两步合计</th></tr></thead><tbody id="visCost"></tbody></table></div>
+<p id="visVerdict"></p><p class="small">每种策略两轮，两种录制顺序各占一半。合计从编号通道起点算到还原通道末尾。这里只测静态岩石和诊断附件，不包含完整材质或呈现。<a href="VisibilityBuffer.md">查看适用范围和误差阈值</a></p>
+</section>
+<section id="proxy">
+<div class="id">03 E / DEPTH &amp; OCCLUSION</div>
+<div class="row"><h2>两个岩石网格能省下多少空间？</h2><div class="switch" id="proxyApi"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<div class="split"><div><p>把岩石 211 的 38 页分成 20 页和 18 页两块。每块的顶点都能用 16 位局部索引访问。深度、速度和光追遮挡共用全精度位置与索引缓冲。</p>
+<div class="facts"><div>几何缓冲减少<b class="number" id="geomPercent"></b></div><div>计入光追资源后减少<b class="number" id="netPercent"></b></div></div>
+<p id="proxyOrder"></p><p class="small">主视图材质属性、分配器和在途资源另算。这里没有统计整场景显存。<a href="TypedProxy.md">打开分块、故障与遮挡记录</a></p></div>
+<div class="plot"><div id="proxyBars"></div><div class="key"><span style="color:#8ce2ce">■ 位置与索引</span>　<span style="color:#ffac6c">■ 光追管理器资源</span>　单位 MiB</div>
+<div class="facts"><div>每帧绘制次数<b id="proxyDraws" class="number"></b></div><div>底层加速结构<b id="proxyBlas" class="number"></b></div></div>
+<div id="proxyCases" class="key"></div></div></div>
+</section>
+<section id="budget"><div class="id">04 / RAY BUDGET</div>
+<div class="row"><h2>每像素要追踪几次？</h2><div class="switch" id="rayBackend"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<div class="table"><table><thead><tr><th>样本</th><th>平均 FPS</th><th>Present P95 / ms</th><th>20 帧 MAE</th><th>画质</th></tr></thead><tbody id="rayTable"></tbody></table></div>
+<p class="small">固定客厅机位、两盏点灯，均启用双历史。两轮计时分别按样本数递减和递增运行。画质要同时通过静态误差、边缘细节和移灯响应检查。误差相对同种子的 4 样本双历史静态终点，参考与上方的单历史对照有别。<a href="G3Cost.md">查看预算与限制</a></p>
+<div class="story"><div><div class="id">04 B / ADAPTIVE SAMPLING</div><h2>把射线留给边缘</h2>
+<p>当两路历史积累到 256 个样本，统一方案每像素改发一条初始射线。边缘方案在深度或法线突变处再多发一条。交错方案把边缘补样分到相邻的 8×8 像素块，轮流更新。灯光移动和恢复期都回到四条。</p></div>
+<div class="plot"><div class="facts" aria-live="polite"><div>统一方案 · 静态通过<b class="number" id="uniformSeeds"></b></div><div>边缘方案 · 静态通过<b class="number" id="edgeSeeds"></b></div></div>
+<p id="edgeError"></p><p id="tileCoverage"></p></div></div>
+<div class="table"><table><thead><tr><th>方案</th><th>场景</th><th>平均 FPS</th><th>Present P95 / ms</th><th>速度</th></tr></thead><tbody id="edgeTiming"></tbody></table></div>
+<p class="small">沿用本节后端选择。速度要求两个顺序均不低于 60 FPS、P95 不高于 16.67 毫秒。静态通过只统计四个种子的画面，未包括移动和冷启动。交错组还记录了覆盖指纹，不能据此单独归因帧率差。<a href="G3Adaptive.md">查看阶段分解</a></p></section>
+<section id="perf"><div class="id">05 / FRAME TIME</div><h2>少发射线要付出多少画质代价？</h2><div class="table"><table><thead><tr><th>屏幕采样</th><th>射线占比</th><th>平均 FPS</th><th>Present P95 / ms</th><th>历史亮度波动</th></tr></thead><tbody id="perfbody"></tbody></table></div><div class="story"><p>每次对照在固定机位按基线、候选、候选、基线运行。每次预热 60 帧，测量 180 帧。表内斜线分隔两个独立场次，P95 目标为 16.67 ms。</p><p>历史亮度波动是四个种子下逐像素显示亮度样本标准差的平均值。数值越低越稳定。稀疏方案在几何不匹配时恢复完整追踪，仍有更高噪声。默认路径保持不变。</p></div></section>
+<section id="trajectory">
+<div class="id">06 / MOVING LIGHT</div>
+<h2>灯在移动时，哪些射线可以提前结束？</h2>
+<p>点光预算保持不变。统一策略让所有方向继续估计环境光，分离策略让一部分方向在处理完点光连接后结束。拖动时间轴，对照两次相同灯光运动中记录的总射线数与整帧 GPU 时间。</p>
+<div class="controls">
+<div class="switch" id="pathApi"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div>
+<div class="switch" id="pathOrder"><button data-id="0">统一先测</button><button data-id="1">分离先测</button></div>
+<div class="switch" id="pathSignal"><button data-id="gpu">整帧 GPU</button><button data-id="rays">总射线量</button></div>
+</div>
+<div class="plot">
+<div class="facts" aria-live="polite">
+<div>逻辑帧<b id="pathFrame" class="number"></b></div>
+<div>统一策略<b id="pathCoupled" class="number warn"></b></div>
+<div>分离策略<b id="pathSplit" class="number"></b></div>
+<div>提前结束的路径<b id="pathShort" class="number"></b></div>
+</div>
+<div class="line-caption"><span class="orange">━ 统一策略</span>　<span class="mint">━ 分离策略</span>　<span id="pathAxis"></span></div>
+<svg id="motionChart" role="img" aria-label="两种光照预算下逐帧测量值" viewBox="0 0 1000 205" preserveAspectRatio="none"></svg>
+<div class="labels"><span>移动前</span><span>移灯</span><span>恢复</span><span>稳定</span></div>
+<input id="lightTick" type="range" min="61" max="240" value="120" aria-label="光照计时逻辑帧">
+<div class="line-caption" id="pathWork"></div>
+</div>
+<div class="switch" id="lightJump"><button data-id="85">静止</button><button data-id="120">移动中</button><button data-id="160">停稳 20 帧</button><button data-id="220">重新稳定</button></div>
+<p class="small" id="pathVerdict"></p>
+<p class="small">每轮测量 180 帧。曲线显示独立运行中对齐的同一逻辑时刻，帧间波动仍受系统负载影响。画质在另一组原生截图中检查。<a href="G3Adaptive.md">比较光照响应、时序和误差</a></p>
+</section>
+<section id="support"><div class="id">04 C / FINITE LIGHTS</div>
+<div class="row"><h2>哪些射线可以提前排除？</h2><div id="supportApi" class="switch"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
+<p>在分离预算中，有些方向只用于点光反弹。如果从接收面出发的射线与两盏灯的作用范围都不相交，就跳过追踪。第三组仍把这些方向全部追完，核对实际少发的射线和命中数。</p>
+<div id="supportStage" class="switch"><button data-id="both">原位</button><button data-id="moved">静态终点</button><button data-id="jump">换位</button><button data-id="sweep">停稳 20 帧</button><button data-id="settle">停稳 60 帧</button></div>
+<div class="plot" aria-live="polite">
+<div class="row"><span>原分离策略</span><b id="supportFrom"></b></div><div class="strip"><b class="original" style="width:100%"></b></div>
+<div class="row"><span>剔除后</span><b id="supportTo"></b></div><div class="strip"><b id="supportBar"></b></div>
+<div class="facts"><div>跳过的初始方向<b class="number" id="supportSkip"></b></div><div>完整复查的射线数<b class="number" id="supportActual"></b></div><div>改变的显示像素<b class="number" id="supportPixels"></b></div></div>
+<div class="key">第 120 帧，种子 2603。射线计数来自着色器发出的追踪调用。薄层透射可能使一条初始方向对应多次追踪。</div></div>
+<div class="table"><table><thead><tr><th>移灯计时</th><th>射线减少</th><th>平均 FPS</th><th>呈现 P95 / ms</th></tr></thead><tbody id="supportTime"></tbody></table></div>
+<p class="small" id="supportVerdict"></p>
+<p class="small">整轮测量 180 个间隔。图像基准是之前的分离策略，仍需另行满足全采样的收敛质量。<a href="G3Adaptive.md#support">具体资格与数值边界</a></p>
+</section>
+</main>
+<footer><div class="row"><b>RenderVerseX · 实验记录</b><nav><a href="VirtualGeometryGI.md">计划</a><a href="N3N4.md">流送验证</a><a href="AffineGeometry.md">峡谷岩石</a><a href="G3Response.md">双历史</a><a href="LiveClusters.md">索引页</a><a href="G3Adaptive.md">采样预算</a></nav></div><p class="small">双历史、光照缓存、几何计时和采样预算可切换后端。峡谷为 DX12，屏幕采样和高度场缺页对照为 Vulkan。<a href="DX12Recovery.md">DX12 硬件已恢复</a>。客厅为 Wig42 的 The Grey &amp; White Room，<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>，<a href="https://github.com/ErfanMo77/gltf-research-scenes">ErfanMo77 转制 glTF</a>。本页展示引擎渲染、调光和缩小后的预览。地形由仓库程序生成。</p></footer>
+<script>
+const d={{MEASUREMENTS}}, el=id=>document.getElementById(id),fmt=v=>v.toLocaleString('zh-CN');
+function buttons(id,start,onselect){
+ const all=Array.from(el(id).querySelectorAll('button'));
+ function select(item){all.forEach(x=>x.setAttribute('aria-pressed',String(x===item)));onselect(item.dataset.id,item.textContent)}
+ all.forEach(x=>x.onclick=()=>select(x));select(all.find(x=>x.dataset.id===start));
+}
+let visBackend='dx12',visPose='hero';
+const clipNote=document.createElement('p');clipNote.id='visClip';el('resolve').append(clipNote);
+function drawVisibility(){
+ const study=d.visibility[visBackend], r=study.views[visPose], skip=r.times.discard;
+ clipNote.textContent='近裁面压力测试 · '+(visPose==='hero'?'Hero':'Forest')+' 运动帧有 '+fmt(r.repair.clipped)+' 个裁剪像素，其中 '+r.repair.failed+' 个属性超限。追加一次绘制，提交 '+fmt(r.repair.candidates)+' 个候选三角形后，超限数降为零。上表计时未包含这次补绘。';
+ const labels=['浮点投影','1/256 网格','初版修正','修正并核对次优解'];
+ el('visErrors').innerHTML=study.precision.map((x,i)=>'<tr'+(i===3?' class="bright"':'')+'><td>'+labels[i]+'</td>'+
+  ['normal','uvTexels','gradientTexels'].map(m=>'<td>'+fmt(x.counts[m])+'</td>').join('')+'<td>'+x.qualified+' / 8</td></tr>').join('');
+ el('visSummary').textContent='覆盖 '+fmt(r.coverage)+' 个像素，其中 '+(r.micro*100).toFixed(2)+'% 来自面积小于一像素的三角形';
+ el('visCost').innerHTML=[['write','写入背景'],['discard','跳过背景']].map(([key,label])=>'<tr><td>'+label+'</td>'+
+  ['forward','id','resolve','idToResolve'].map(m=>'<td>'+r.times[key][m].toFixed(4)+'</td>').join('')+'</tr>').join('');
+ el('visVerdict').textContent='跳过背景写入后，240 个实测区间中有 '+skip.faster+' 个快于直接输出。平均用时'+
+  (skip.delta<0?'缩短 ':'增加 ')+Math.abs(skip.delta).toFixed(4)+' 毫秒。';
+}
+buttons('visBackend','dx12',key=>{visBackend=key;drawVisibility()});
+buttons('visPose','hero',key=>{visPose=key;drawVisibility()});
+let tourApi='dx12',tourTick='120';
+function showTour(){
+ const pair=d.indoor.frames[tourApi+'-'+tourTick], [a,b]=pair;
+ el('tourOld').src=a.img;el('tourNew').src=b.img;
+ el('tourMiss').textContent=fmt(a.hits);
+ el('tourRate').textContent=(100*b.hits/b.rays).toFixed(2)+'%';
+ el('tourData').innerHTML=[['GI 命中数','hits'],['GI 射线数','rays'],['亮度跨度','spread']].map(([label,key])=>
+  '<tr><td>'+label+'</td>'+pair.map(v=>'<td>'+fmt(v[key])+'</td>').join('')+'</tr>').join('');
+}
+buttons('tourApi','dx12',key=>{tourApi=key;showTour()});
+buttons('tourTick','120',key=>{tourTick=key;showTour()});
+el('tourDivider').oninput=e=>el('tourStage').style.setProperty('--split',e.target.value+'%');
+buttons('proxyApi','dx12',key=>{
+ const {layouts,frames,original}=d.proxy[key], [from,,to]=layouts;
+ const max=Math.max(...layouts.map(r=>r.total)), percent=(a,b)=>((1-b/a)*100).toFixed(2)+'%';
+ el('geomPercent').textContent=percent(from.geometry,to.geometry);
+ el('netPercent').textContent=percent(from.total,to.total);
+ el('proxyBars').innerHTML=layouts.map((r,i)=>'<div class="row"><span>'+['原始 32 位','分块 32 位','分块 16 位'][i]+'</span><b>'+
+  (r.total/1048576).toFixed(3)+'</b></div><div class="meter"><span style="width:'+100*r.geometry/max+
+  '%"></span><span style="width:'+100*(r.total-r.geometry)/max+'%"></span></div>').join('');
+ el('proxyDraws').textContent=from.draws+' → '+to.draws;el('proxyBlas').textContent=from.blas+' → '+to.blas;
+ el('proxyOrder').textContent='采用页内顺序时，Hero 和 Forest 各有 '+original.join('、')+' 个像素的运动矢量不同。恢复各块内部的原始三角形顺序后，两个机位逐字节一致。';
+ const equal=Object.values(frames).filter(n=>!n).length;
+ el('proxyCases').textContent='六个机位中有 '+equal+' 个运动附件完全匹配。每次对照另查 60 条有限射线，包含三处跨块共享边的两侧。';
+});
+let reflectionApi='dx12', reflectionMode='moved';
+function drawReflections(){
+ const study=d.reflections[reflectionApi], row=study.views[reflectionMode];
+ el('reflectionOff').src=row.images[0];el('reflectionOn').src=row.images[1];
+ el('reflectionCaption').textContent='种子 2603 · 逻辑帧 120 · 反射对应呈现序号 '+row.frame+' · '+row.mips+' 级深度金字塔';
+ el('reflectionPixels').textContent=fmt(row.pixels);
+ el('reflectionMae').textContent=row.luma.toFixed(3);
+ el('reflectionRows').innerHTML=[['jump','跳变'],['sweep','20 帧'],['settle','60 帧']].map(([key,label])=>
+  '<tr><td>'+label+'</td><td>'+study.errors[key][0].toFixed(4)+'</td><td>'+study.errors[key][1].toFixed(4)+'</td></tr>').join('');
+ el('reflectionControls').textContent='20 对画面中，GI 和点光计数完全一致的有 '+study.exact+' 对。'+(study.aboveRepeat?'静态终点的开关差异超过了重复测量的波动。':'静态终点的开关差异未超过重复测量的波动。');
+}
+buttons('reflectionApi','dx12',key=>{reflectionApi=key;drawReflections()});
+buttons('reflectionMode','moved',key=>{reflectionMode=key;drawReflections()});
+el('reflectionDivider').oninput=e=>el('reflectionStage').style.setProperty('--split',e.target.value+'%');
+let supportApi='dx12', supportStage='jump';
+function supportFrame(){
+ const study=d.support[supportApi], row=study.samples[supportStage];
+ el('supportFrom').textContent=fmt(row.control);
+ el('supportTo').textContent=fmt(row.cull);
+ el('supportBar').style.width=100*row.cull/row.control+'%';
+ el('supportSkip').textContent=fmt(row.skipped);
+ el('supportActual').textContent=fmt(row.measured);
+ el('supportPixels').textContent=fmt(row.changed);
+ const pair=x=>x.map(v=>v.toFixed(2)).join(' → ');
+ el('supportTime').innerHTML=study.performance.map((p,i)=>'<tr><td>'+(i?'剔除先测':'原策略先测')+'</td><td>'+(100*p.rays).toFixed(2)+'%</td><td>'+pair(p.fps)+'</td><td>'+pair(p.p95)+'</td></tr>').join('');
+ el('supportVerdict').textContent='四种子共 20 组，画面和完整追踪差额都匹配的有 '+study.exact+' 组。计时组中，射线差额检查异常的帧数分别为 '+study.performance.map(p=>p.differences).join('、')+'。'+(study.qualified?'达到本轮检查条件。':'未达到全部检查条件。');
+}
+buttons('supportApi','dx12',key=>{supportApi=key;supportFrame()});
+buttons('supportStage','jump',key=>{supportStage=key;supportFrame()});
+let mapApi='dx12';
+function matchSurface(){
+ const study=d.mapping[mapApi], [limit,n,old]=study.table[+el('mapLimit').value];
+ el('mapCounts').innerHTML=[['发生变化的像素',study.pixels],['紧凑面序号仍相同',study.packed],
+  ['来源面序号相同',study.sameFace],['通过双端反查及法线、位移检查',study.both]].map(
+    ([title,count])=>'<tr><td>'+title+'</td><td>'+fmt(count)+'</td></tr>').join('');
+ el('mapGood').textContent=fmt(n);
+ el('mapBad').textContent=fmt(study.pixels-n);
+ el('mapValue').textContent=limit.toFixed(2)+' 纹素';
+ el('mapBar').style.width=n*100/study.pixels+'%';
+ el('mapRejected').style.width=(study.pixels-n)*100/study.pixels+'%';
+ el('mapSurvived').textContent='有 '+fmt(study.lost)+' 个像素原来的三角形已被移除，其中 '+fmt(old)+' 个仍可找到候选表面。';
+}
+buttons('mapApi','dx12',key=>{mapApi=key;matchSurface()});
+el('mapLimit').oninput=matchSurface;
+let zoneApi='dx12', zoneArm='retain';
+function zoneMap(){
+ const run=d.zones[zoneApi], view=run.views[el('zoneTick').value];
+ const xs=view.cells.map(p=>p[0]), zs=view.cells.map(p=>p[1]);
+ const left=Math.min(...xs), top=Math.min(...zs);
+ const w=Math.max(...xs)-left+1,h=Math.max(...zs)-top+1,s=Math.min(476/w,236/h);
+ function show(id,arm){
+  const coarse=new Set(view[arm].coarse);
+  el(id).innerHTML=view.cells.map(([x,z],i)=>'<rect x="'+((480-w*s)/2+(x-left)*s+.6)+'" y="'+((240-h*s)/2+(z-top)*s+.6)+'" width="'+(s-1.2)+'" height="'+(s-1.2)+'" fill="'+(coarse.has(i)?'#ffac6c':'#8ce2ce')+'"/>').join('');
+  el(id+'Hit').textContent=fmt(xs.length-coarse.size);
+  el(id+'Miss').textContent=fmt(coarse.size);
+ }
+ show('zoneA','discard'); show('zoneB',zoneArm);
+ const names={discard:'切镜清空',retain:'保留已发布页',damaged:'保留页 · 一页损坏'};
+ el('zoneLabel').textContent=names[zoneArm];
+ el('zoneRows').innerHTML=Object.keys(names).map(key=>{
+  const a=run.totals[key];
+  return '<tr'+(key===zoneArm?' class="bright"':'')+'><td>'+names[key]+'</td><td>'+fmt(a.returned)+'</td><td>'+fmt(a.rewrites)+'</td><td>'+(a.upload/1048576).toFixed(2)+'</td></tr>';
+ }).join('');
+}
+buttons('zoneApi','dx12',key=>{zoneApi=key;zoneMap()});
+buttons('zonePolicy','retain',key=>{zoneArm=key;zoneMap()});
+el('zoneTick').onchange=zoneMap;
+let pathApi='dx12', pathOrder=0, pathSignal='gpu';
+function drawTrajectory(){
+ const data=d.trajectory[pathApi], rows=data.rows[pathOrder], t=Number(el('lightTick').value), r=rows[t-61];
+ const gpu=pathSignal==='gpu', k=gpu?3:1, scale=gpu?1:1e6, unit=gpu?' ms':' 百万';
+ const top=Math.ceil(Math.max(...rows.flatMap(v=>[v[k],v[k+1]]))/scale/5)*5;
+ const y=v=>200-194*v/top, x=i=>1000*i/179;
+ const line=(n,color)=>'<polyline fill="none" stroke="'+color+'" stroke-width="2.1" vector-effect="non-scaling-stroke" points="'+rows.map((v,i)=>x(i).toFixed(2)+','+y(v[n]/scale).toFixed(2)).join(' ')+'"/>';
+ el('motionChart').innerHTML='<rect x="'+x(39.5)+'" width="'+x(40)+'" height="205" fill="#ee8e4620"/><rect x="'+x(79.5)+'" width="'+x(63)+'" height="205" fill="#73d4af13"/>'+
+   (gpu?'<path d="M0 '+y(1000/60)+' H1000" stroke="#d2ddd9" stroke-dasharray="6 5"/>':'')+
+   line(k,'#ffac6c')+line(k+1,'#8ce2ce')+'<path d="M'+x(t-61)+' 0 V205" stroke="white" vector-effect="non-scaling-stroke"/>';
+ el('pathFrame').textContent=String(t);
+ el('pathAxis').textContent=gpu?'0–'+top+' ms，虚线为 16.67 ms':'0–'+top+' 百万条';
+ el('pathCoupled').textContent=(r[k]/scale).toFixed(2)+unit;
+ el('pathSplit').textContent=(r[k+1]/scale).toFixed(2)+unit;
+ el('pathShort').textContent=fmt(r[7]);
+ el('pathWork').textContent='分离组每个像素的名义方向数为点光 '+r[5]+'、环境光 '+r[6]+'。本帧两组实际总射线 '+(r[1]/1e6).toFixed(2)+' 与 '+(r[2]/1e6).toFixed(2)+' 百万条。';
+ el('pathVerdict').textContent=pathApi.toUpperCase()+' · 分离组通过全部画质检查的种子为 '+data.passed+' / 4。两条路线中均只有 103 个计时帧需要分开预算，覆盖移灯 40 帧和后续恢复 63 帧。';
+ el('lightJump').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.id)===t)));
+}
+buttons('pathApi',pathApi,key=>{pathApi=key;drawTrajectory()});
+buttons('pathOrder','0',key=>{pathOrder=Number(key);drawTrajectory()});
+buttons('pathSignal',pathSignal,key=>{pathSignal=key;drawTrajectory()});
+buttons('lightJump','120',key=>{el('lightTick').value=key;drawTrajectory()});
+el('lightTick').oninput=drawTrajectory;
+el('before').src=d.shots.off.image;
+el('cold').src=d.cold;el('warm').src=d.warm;
+let backend='dx12', phase='sweep', signal='error';
+function compareHistories(){
+ const h=d.history[backend], pair=h.shots[phase];
+ ['joint','separate'].forEach((name,i)=>{
+   el(name).src=pair[i][signal];el(name+'Value').textContent='MAE '+pair[i].blue.toFixed(3);
+ });
+ el('legend').hidden=signal!=='error';
+ el('pairedRows').innerHTML=h.rows.map(row=>{
+  const [a,b]=row.scores[phase];
+  return '<tr><td>'+row.seed+'</td><td>'+a.toFixed(3)+'</td><td>'+b.toFixed(3)+'</td><td class="bright">'+(100*(1-b/a)).toFixed(1)+'%</td></tr>';
+ }).join('');
+}
+buttons('api',backend,key=>{backend=key;compareHistories()});
+buttons('settle',phase,key=>{phase=key;compareHistories()});
+buttons('signal',signal,key=>{signal=key;compareHistories()});
+let gridApi='dx12', gridPhase='sweep';
+function grid(){
+ const experiment=d.cache[gridApi], pair=experiment.modes[gridPhase];
+ ['gridDirect','gridSame'].forEach((name,i)=>{
+  el(name).src=pair[i].heat;
+  el(name+'Value').textContent='MAE '+pair[i].blue.toFixed(3);
+ });
+ const number=(list,scale=1)=>list.map(v=>(v/scale).toFixed(2)).join('<span class="break"> / </span>');
+ el('cacheTimes').innerHTML=experiment.rows.map((row,i)=>
+  '<tr><td>'+['关闭','仅填表','读取并刷新'][i]+'</td><td>'+number(row.rays,1e6)+'</td><td>'+number(row.means)+'</td><td>'+number(row.fps)+'</td></tr>').join('');
+}
+buttons('cacheApi',gridApi,key=>{gridApi=key;grid()});
+buttons('cachePhase',gridPhase,key=>{gridPhase=key;grid()});
+buttons('gorgeViews','forest',key=>{
+ const sample=d.gorge[key];
+ el('gorgePhoto').src=sample.image;
+ el('gorgeSaved').textContent=fmt(sample.saved);
+ el('gorgeWork').innerHTML=['原始 211','重放 211'].map((name,i)=>'<tr><td>'+name+'</td><td>'+fmt(sample.triangles[i])+'</td></tr>').join('');
+ el('gorgeDecision').textContent=sample.saved?'缩短范围的源节点为 '+sample.changed.join('、')+'。':'当前镜头没有可缩短的可见节点，保留完整范围。';
+});
+let walkWindow='late', walkStep=1;
+function walk(){
+ const rows=d.walk[walkWindow], row=rows[walkStep], valid=row.resident===row.page;
+ el('walkPhoto').src=row.photo;
+ el('walkCaption').textContent='截图帧 '+row.tick+' · 请求页 '+row.page+' · 2560×1440';
+ el('walkSaved').textContent=fmt(row.saved);
+ el('walkState').textContent=valid?'就绪':'回退';
+ el('walkNote').textContent=valid?'使用精简索引的节点为 '+row.nodes.join('、')+'。':'页校验失败。该帧所有岩石使用原始索引，上一页的内容没有沿用。';
+ el('walkRows').innerHTML=rows.map((sample,i)=>'<tr'+(walkStep===i?' class="bright"':'')+'><td>'+sample.tick+'</td><td>'+sample.page+'</td><td>'+fmt(sample.original)+'</td><td>'+fmt(sample.original-sample.saved)+'</td></tr>').join('');
+}
+buttons('walkWindows',walkWindow,key=>{walkWindow=key;walk()});
+buttons('walkSteps','1',key=>{walkStep=Number(key);walk()});
+function pageDemand(){
+ const list=d.pressure.points, a=list[Number(el('pageLimit').value)], b=list[list.length-1];
+ el('pageLimit').setAttribute('aria-valuetext',a.limit+' 页');
+ el('limitNumber').textContent=a.limit+' 页';
+ el('logicalReads').textContent=fmt(a.pageReads);
+ el('uploadedMiB').textContent=(a.uploadedBytes/1048576).toFixed(2)+' MiB';
+ el('savedRatio').textContent=(100*a.savedMainTriangles/b.savedMainTriangles).toFixed(1)+'%';
+ for(const [id,field] of [['readBar','pageReads'],['uploadBar','uploadedBytes'],['saveBar','savedMainTriangles']])
+   el(id).style.width=(100*a[field]/b[field])+'%';
+}
+el('pageLimit').oninput=pageDemand;pageDemand();
+el('pageRows').innerHTML=d.pressure.measured.map(sample=>{
+ const pair=(arr,scale)=>arr.map(value=>(value/scale).toFixed(2)).join('<span class="break"> / </span>');
+ return '<tr><td>'+sample.limit+' 页</td><td>'+sample.reads.map(fmt).join('<span class="break"> / </span>')+'</td><td>'+pair(sample.uploaded,1048576)+'</td><td>'+pair(sample.saved,1e6)+'</td></tr>';
+}).join('');
+buttons('rayBackend','dx12',key=>{
+ const budgets=d.adaptive[key], uniform=budgets[0], edge=budgets[2];
+ el('uniformSeeds').textContent=uniform.staticSeeds+' / 4';
+ el('edgeSeeds').textContent=edge.staticSeeds+' / 4';
+ el('edgeError').textContent=key.toUpperCase()+' · 高对比区域亮度 MAE 的最大值从 '+uniform.peak.toFixed(3)+' 变为 '+edge.peak.toFixed(3)+'，上限为 2.000。';
+ el('tileCoverage').textContent='交错组最大误差 '+budgets[4].peak.toFixed(3)+'，同相位覆盖核对通过 '+fmt(budgets[4].pairs)+' 对。';
+ el('edgeTiming').innerHTML=budgets.map(sample=>{
+   const pair=arr=>arr.map(v=>v.toFixed(2)).join('<span class="break"> / </span>');
+   const name={global:'全局统一',edge:'边缘补样',tiles:'交错补样'}[sample.mode];
+   return '<tr><td>'+name+'</td><td>'+(sample.workload==='static'?'静止':'移灯')+'</td><td>'+pair(sample.fps)+'</td><td>'+pair(sample.p95)+'</td><td class="'+(sample.fast?'bright':'hot')+'">'+(sample.fast?'达到':'未达')+'</td></tr>';
+ }).join('');
+ el('rayTable').innerHTML=d.budgets[key].map(item=>{
+  const pair=v=>v.map(n=>n.toFixed(2)).join('<span class="break"> / </span>');
+  return '<tr><td>'+item.spp+' spp</td><td>'+pair(item.fps)+'</td><td class="'+(item.fast?'bright':'hot')+'">'+pair(item.p95)+'</td><td>'+item.error.toFixed(3)+'</td><td class="'+(item.visual?'bright':'hot')+'">'+(item.visual?'通过':'未通过')+'</td></tr>';
+ }).join('');
+});
+buttons('timingBackend','dx12',key=>{
+ el('geometryTime').innerHTML=['61–420','61–100 远景','241–300 近景','331–350 切镜'].map((title,i)=>{
+  const values=d.geometry[key].map(order=>order[i].map(x=>x.toFixed(3)).join(' → '));
+  return '<tr><td>'+title+'</td><td>'+values[0]+'</td><td>'+values[1]+'</td></tr>';
+ }).join('');
+});
+buttons('modes','both',(key,name)=>{const a=d.shots[key];el('after').src=a.image;el('right').textContent=name;el('rays').textContent=fmt(a.rays);el('hits').textContent=fmt(a.visible)});
+el('divider').oninput=e=>el('stage').style.setProperty('--split',e.target.value+'%');
+buttons('cameras','near',(key,name)=>{const a=d.frames[key];el('scene').src=a.image;el('sceneTag').textContent=name+' · '+a.draws+' 次绘制'});
+d.motion.forEach(r=>{el('motion').innerHTML+='<tr><td>'+r[0]+'</td><td>'+r[1].toFixed(3)+'</td><td class="hot">'+r[2].toFixed(3)+'</td><td class="bright">'+r[3].toFixed(3)+'</td></tr>'});
+d.lod.forEach(r=>{el('lod').innerHTML+='<tr><td>'+r[0]+' px</td><td>'+r[1]+'%</td><td>'+fmt(r[2])+'</td></tr>'});
+function redraw(){
+ const stream=d.streams[el('policy').value], rows=stream.rows, tick=+el('tick').value, r=rows[tick-1];
+ const x=i=>i*1000/419;
+ const line=(k,c)=>'<polyline fill="none" stroke="'+c+'" stroke-width="2" vector-effect="non-scaling-stroke" points="'+rows.map((v,i)=>x(i)+','+(203-190*v[k]/5120)).join(' ')+'"/>';
+ const mark=(t,color)=>'<line stroke="'+color+'" x1="'+x(t-1)+'" x2="'+x(t-1)+'" y1="2" y2="206" '+(t===331?'stroke-dasharray="5 4"':'')+'/>';
+ el('chart').innerHTML='<path d="M0 13H1000 M0 108H1000 M0 203H1000" stroke="#325155"/>'+line(0,'#8ce2ce')+line(1,'#ffac6c')+mark(331,'#a1b6b9')+mark(tick,'white');
+ ['vis','miss','error','tri'].forEach((key,i)=>el(key).textContent=key==='error'?r[2].toFixed(2):fmt(r[i===3?4:i]));
+ el('pool').textContent='几何池 '+(stream.pool/1048576).toFixed(2)+' MiB　累计细节上传 '+(stream.uploaded/1048576).toFixed(1)+' MiB　拒绝 '+stream.faults+' 页';
+ el('current').textContent='TICK '+String(tick).padStart(3,'0')+'　超过 1 px 的块 '+fmt(r[3]);
+ document.querySelectorAll('#jump button').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.id===tick)));
+}
+el('policy').onchange=redraw;el('tick').oninput=redraw;buttons('jump','331',v=>{el('tick').value=v;redraw()});
+d.perf.forEach(p=>{for(const i of [0,1]){
+ const choice=i?[1,2]:[0,3],pair=a=>choice.map(j=>a[j].toFixed(2)).join('<span class="break"> / </span>');
+ el('perfbody').innerHTML+='<tr><td>'+(i?p.spacing+'×'+p.spacing+' 候选':'对应基线')+'</td><td>'+(i?(100*p.ratio).toFixed(1):100)+'%</td><td>'+pair(p.fps)+'</td><td class="'+(choice.every(j=>p.p95[j]<=16.67)?'bright':'hot')+'">'+pair(p.p95)+'</td><td>'+p.noise[i].toFixed(3)+'</td></tr>'
+}});
+</script></html>

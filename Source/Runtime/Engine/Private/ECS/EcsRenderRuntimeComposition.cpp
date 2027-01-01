@@ -10,6 +10,7 @@
 #include "Render/RenderDiagnostics.h"
 #include "Render/RenderSubsystem.h"
 #include "RenderContracts/RenderFrameValidation.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Window/WindowSubsystem.h"
 
@@ -66,6 +67,14 @@ namespace
         {
         }
 
+        bool InjectRenderWorkBudget(std::shared_ptr<RenderWorkBudget> budget) override
+        {
+            if (!m_resources.SetRenderWorkBudget(budget))
+                return false;
+            m_workBudget = std::move(budget);
+            return true;
+        }
+
         void InjectRenderResourceGateway() override
         {
             m_resources.SetRenderResourceGateway(&m_render);
@@ -90,7 +99,7 @@ namespace
                              const HAL::NativeSurfaceDesc& surface) override
         {
             m_render.Configure(
-                config, surface, m_shaderProgramProviderFactory);
+                config, surface, m_shaderProgramProviderFactory, m_workBudget);
         }
 
         bool IsRenderReady() const noexcept override
@@ -142,15 +151,31 @@ namespace
 
         RenderShutdownResult StopRender() override
         {
-            if (m_stopRender)
+            if (m_renderStopFailed || !m_stopRender || !m_stopRender())
             {
-                static_cast<void>(m_stopRender());
+                // SubsystemCollection does not repeat a partially executed callback.
+                m_renderStopFailed = true;
+                auto result = m_render.GetLastShutdownResult();
+                result.code = RenderShutdownCode::ExecutorJoinFailed;
+                result.resultClass = RenderResultClass::RuntimeFatal;
+                result.lifecycle = RenderLifecycleState::Failed;
+                result.terminalCause = RenderTerminalCause::ExecutorFailure;
+                result.teardownMode = RenderTeardownMode::None;
+                if (result.message.empty())
+                {
+                    result.message = "Render subsystem deinitialization failed";
+                }
+                return result;
             }
             return m_render.GetLastShutdownResult();
         }
 
-        void DrainTerminalRenderRequests() override
+        void DrainTerminalRenderRequests(bool deviceLost) override
         {
+            if (deviceLost)
+            {
+                m_resources.NotifyRenderDeviceLost();
+            }
             m_resources.DrainTerminalRenderRequests();
         }
 
@@ -165,7 +190,9 @@ namespace
         WindowSubsystem& m_window;
         ShaderProgramProviderFactory m_shaderProgramProviderFactory;
         std::function<bool()> m_stopRender;
+        bool m_renderStopFailed = false;
         EcsRenderSubsystemFrameTransport m_transport;
+        std::shared_ptr<RenderWorkBudget> m_workBudget;
     };
 } // namespace
 
@@ -211,6 +238,11 @@ EcsRenderRuntimeComposition::~EcsRenderRuntimeComposition()
 bool EcsRenderRuntimeComposition::PrepareBeforeSubsystemInitialization()
 {
     if (m_prepared || m_services == nullptr || m_shutdownRequested)
+    {
+        return false;
+    }
+    if (m_config.workBudget &&
+        !m_services->InjectRenderWorkBudget(std::make_shared<RenderWorkBudget>(*m_config.workBudget)))
     {
         return false;
     }
@@ -495,12 +527,68 @@ bool EcsRenderRuntimeComposition::TryDrainUnavailablePresentation()
     return true;
 }
 
+bool EcsRenderRuntimeComposition::IsRenderDeviceLost() const noexcept
+{
+    return m_renderConfigured && m_services != nullptr &&
+           m_services->ReadCompletedProgress().deviceLost;
+}
+
+bool EcsRenderRuntimeComposition::TryDrainDeviceLostRender()
+{
+    if (m_shutdownComplete)
+    {
+        return m_pipeline != nullptr &&
+               m_pipeline->GetAssetRetirementProofGateway().HasConfirmedDeviceLostTeardown();
+    }
+    if (m_pipeline == nullptr || !IsRenderDeviceLost())
+    {
+        return false;
+    }
+
+    BeginShutdown();
+    if (!m_resourceShutdownBegun)
+    {
+        m_services->BeginResourceShutdown();
+        m_resourceShutdownBegun = true;
+    }
+    ++m_stats.shutdownStopAttempts;
+    m_stats.lastShutdownResult = m_services->StopRender();
+    if (!EcsRenderSubsystemFrameTransport::IsDeviceLostTeardown(m_stats.lastShutdownResult) ||
+        m_services->IsRenderReady() || !PollCompletedProgress() ||
+        !m_stats.completedProgress.deviceLost)
+    {
+        ++m_stats.shutdownStopFailures;
+        return false;
+    }
+
+    m_services->DrainTerminalRenderRequests(true);
+    ++m_stats.terminalDrainAttempts;
+    if (!m_services->ConfirmResourceBackendDrained())
+    {
+        ++m_stats.shutdownStopFailures;
+        return false;
+    }
+
+    m_pipeline->ConfirmBackendDrained(true);
+    if (!m_pipeline->GetAssetRetirementProofGateway().HasConfirmedDeviceLostTeardown())
+    {
+        ++m_stats.shutdownStopFailures;
+        return false;
+    }
+    m_stats.shutdownBlockedByOutstandingProofs = false;
+    m_shutdownComplete = true;
+    m_stats.shutdownComplete = true;
+    return true;
+}
+
 bool EcsRenderRuntimeComposition::TryShutdown()
 {
     BeginShutdown();
     if (m_shutdownComplete)
     {
-        return true;
+        return m_pipeline == nullptr ||
+               !m_pipeline->GetAssetRetirementProofGateway().HasConfirmedDeviceLostTeardown() ||
+               !HasOutstandingProofs();
     }
     static_cast<void>(PollCompletedProgress());
     if (!CanStop())
@@ -656,12 +744,7 @@ bool EcsRenderRuntimeComposition::ObserveWindowSurface()
     }
     if (observed.generation == m_surface.generation)
     {
-        const bool matches = observed.width == m_surface.width &&
-               observed.height == m_surface.height &&
-               observed.nativeWindow == m_surface.nativeWindow &&
-               observed.nativeDisplay == m_surface.nativeDisplay &&
-               observed.nativeLayer == m_surface.nativeLayer &&
-               observed.backendWindow == m_surface.backendWindow;
+        const bool matches = HAL::HasSameNativeSurfaceProperties(observed, m_surface);
         if (!matches)
             if (Log::GetCoreLogger())
             {

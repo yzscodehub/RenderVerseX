@@ -80,6 +80,9 @@ namespace RVX
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for (const auto& entry : desc.entries)
         {
+            // The existing GI layout contains several shorter arrays and
+            // continues to use the shared descriptor pool.
+            m_needsLargePool |= entry.count > 512u;
             VkDescriptorSetLayoutBinding binding = {};
             binding.binding = entry.binding;
             binding.descriptorType = ToVkDescriptorType(entry.type);
@@ -93,7 +96,24 @@ namespace RVX
         layoutInfo.bindingCount = static_cast<uint32>(bindings.size());
         layoutInfo.pBindings = bindings.data();
 
-        VK_CHECK(vkCreateDescriptorSetLayout(device->GetDevice(), &layoutInfo, nullptr, &m_layout));
+        if (m_needsLargePool)
+        {
+            VkDescriptorSetLayoutSupport support = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT};
+            vkGetDescriptorSetLayoutSupport(device->GetDevice(), &layoutInfo, &support);
+            if (!support.supported)
+            {
+                RVX_RHI_ERROR("Vulkan device rejected the large descriptor set layout");
+                return;
+            }
+        }
+        VkDescriptorSetLayout native = VK_NULL_HANDLE;
+        const VkResult result = vkCreateDescriptorSetLayout(device->GetDevice(), &layoutInfo, nullptr, &native);
+        if (result != VK_SUCCESS)
+        {
+            RVX_RHI_ERROR("Vulkan descriptor set layout creation failed: {}", static_cast<int>(result));
+            return;
+        }
+        m_layout = native;
 
         // Set debug name for RenderDoc/validation layers
         if (desc.debugName)
@@ -154,7 +174,14 @@ namespace RVX
             layoutInfo.pPushConstantRanges = &pushConstantRange;
         }
 
-        VK_CHECK(vkCreatePipelineLayout(device->GetDevice(), &layoutInfo, nullptr, &m_layout));
+        VkPipelineLayout native = VK_NULL_HANDLE;
+        const VkResult result = vkCreatePipelineLayout(device->GetDevice(), &layoutInfo, nullptr, &native);
+        if (result != VK_SUCCESS)
+        {
+            RVX_RHI_ERROR("Vulkan pipeline layout creation failed: {}", static_cast<int>(result));
+            return;
+        }
+        m_layout = native;
 
         // Set debug name for RenderDoc/validation layers
         if (desc.debugName)
@@ -1114,12 +1141,12 @@ namespace RVX
         m_layoutWrapper = static_cast<VulkanDescriptorSetLayout*>(desc.layout);
         m_layout = m_layoutWrapper ? m_layoutWrapper->GetLayout() : VK_NULL_HANDLE;
 
-        VkDescriptorSetAllocateInfo allocInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        allocInfo.descriptorPool = device->GetDescriptorPool();
-        allocInfo.descriptorSetCount = 1;
-        allocInfo.pSetLayouts = &m_layout;
-
-        VK_CHECK(vkAllocateDescriptorSets(device->GetDevice(), &allocInfo, &m_descriptorSet));
+        if (!IsReadyForBinding() || !m_layout ||
+            !device->AllocateDescriptorSet(*m_layoutWrapper, m_pool, m_descriptorSet))
+        {
+            InvalidateDescriptorSnapshot();
+            return;
+        }
 
         // Set debug name for RenderDoc/validation layers
         if (desc.debugName)
@@ -1127,9 +1154,16 @@ namespace RVX
             m_device->SetObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET, reinterpret_cast<uint64>(m_descriptorSet), desc.debugName);
         }
 
-        if (!IsReadyForBinding() || !InitializeNativeSnapshot())
+        try
         {
-            InvalidateDescriptorSnapshot();
+            if (!InitializeNativeSnapshot())
+                InvalidateDescriptorSnapshot();
+        }
+        catch (...)
+        {
+            // A throwing constructor does not invoke the derived destructor.
+            m_device->ReleaseDescriptorSet(m_pool, m_descriptorSet);
+            throw;
         }
     }
 
@@ -1137,7 +1171,7 @@ namespace RVX
     {
         if (m_descriptorSet)
         {
-            vkFreeDescriptorSets(m_device->GetDevice(), m_device->GetDescriptorPool(), 1, &m_descriptorSet);
+            m_device->ReleaseDescriptorSet(m_pool, m_descriptorSet);
         }
     }
 
@@ -1401,7 +1435,74 @@ namespace RVX
                           validation.binding);
             return nullptr;
         }
-        return Ref<VulkanDescriptorSetLayout>(new VulkanDescriptorSetLayout(device, desc));
+        auto layout = Ref<VulkanDescriptorSetLayout>(new VulkanDescriptorSetLayout(device, desc));
+        if (!layout->GetLayout())
+            return nullptr;
+        return layout;
+    }
+
+    namespace
+    {
+        bool SupportsLargeDescriptorLayout(const RHICapabilities& caps, const RHIPipelineLayoutDesc& desc)
+        {
+            // Per-set layout support does not prove that all the sets can
+            // coexist in one pipeline. Keep ordinary layouts on their original path.
+            const bool large = std::any_of(desc.setLayouts.begin(), desc.setLayouts.end(),
+                [](const auto* set)
+                {
+                    return static_cast<const VulkanDescriptorSetLayout*>(set)->NeedsLargePool();
+                });
+            if (!large)
+                return true;
+
+            // The wide-array contract permits every binding to be visible to
+            // one stage. Sum each binding once across sets, regardless of how
+            // many stages see it. Charge combined samplers to both quotas.
+            RHIDescriptorArrayRequirements demand{};
+            demand.sets = static_cast<uint32>(desc.setLayouts.size());
+            uint64 count = 0;
+            for (const auto* set : desc.setLayouts)
+            {
+                for (const auto& entry : set->GetEntries())
+                {
+                    count += entry.count;
+                    if (count > std::numeric_limits<uint32>::max())
+                        return false;
+                    switch (entry.type)
+                    {
+                        case RHIBindingType::UniformBuffer:
+                        case RHIBindingType::DynamicUniformBuffer:
+                            demand.uniformBuffers += entry.count;
+                            break;
+                        case RHIBindingType::ShaderResourceBuffer:
+                            demand.readOnlyBuffers += entry.count;
+                            break;
+                        case RHIBindingType::StorageBuffer:
+                        case RHIBindingType::DynamicStorageBuffer:
+                            demand.readWriteBuffers += entry.count;
+                            break;
+                        case RHIBindingType::CombinedTextureSampler:
+                            demand.samplers += entry.count;
+                            [[fallthrough]];
+                        case RHIBindingType::SampledTexture:
+                            demand.sampledTextures += entry.count;
+                            break;
+                        case RHIBindingType::StorageTexture:
+                            demand.storageTextures += entry.count;
+                            break;
+                        case RHIBindingType::Sampler:
+                            demand.samplers += entry.count;
+                            break;
+                        case RHIBindingType::AccelerationStructure:
+                            demand.accelerationStructures += entry.count;
+                            break;
+                        default:
+                            return false;
+                    }
+                }
+            }
+            return caps.SupportsNonUniformResourceArrays(demand);
+        }
     }
 
     RHIPipelineLayoutRef CreateVulkanPipelineLayout(VulkanDevice* device, const RHIPipelineLayoutDesc& desc)
@@ -1412,7 +1513,15 @@ namespace RVX
             RVX_RHI_ERROR("Vulkan pipeline layout creation failed: {}", validation.message);
             return nullptr;
         }
-        return Ref<VulkanPipelineLayout>(new VulkanPipelineLayout(device, desc));
+        if (!SupportsLargeDescriptorLayout(device->GetCapabilities(), desc))
+        {
+            RVX_RHI_ERROR("Vulkan pipeline layout exceeds the enabled non-uniform descriptor array contract");
+            return nullptr;
+        }
+        auto layout = Ref<VulkanPipelineLayout>(new VulkanPipelineLayout(device, desc));
+        if (!layout->GetLayout())
+            return nullptr;
+        return layout;
     }
 
     RHIPipelineRef CreateVulkanGraphicsPipeline(VulkanDevice* device, const RHIGraphicsPipelineDesc& desc)

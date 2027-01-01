@@ -131,12 +131,14 @@ public:
     // =========================================================================
 
     /**
-     * @brief Register a behavior tree template
+     * @brief Register a behavior tree template. A null template is ignored.
      */
     void RegisterBehaviorTree(const std::string& name, BehaviorTreePtr tree);
 
     /**
-     * @brief Create a behavior tree instance for an entity
+     * @brief Create a behavior tree instance for an entity.
+     * @return nullptr if the template cannot be instantiated. Template cloning
+     * is currently unsupported. Failure leaves any existing instance in place.
      */
     BehaviorTree* CreateBehaviorTreeInstance(uint64 entityId, const std::string& treeName);
 

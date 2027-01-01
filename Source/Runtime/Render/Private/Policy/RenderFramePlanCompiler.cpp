@@ -198,6 +198,12 @@ namespace
                 source.packet != sorted.packet ||
                 source.groupKey != sorted.groupKey ||
                 source.directLayout != sorted.directLayout ||
+                // These ordering inputs are not part of the packet signature.
+                // The sorted copy must describe the same assets as the Direct source.
+                source.geometryAssetId != sorted.geometryAssetId ||
+                source.materialAssetId != sorted.materialAssetId ||
+                source.geometryRasterOrderKey != sorted.geometryRasterOrderKey ||
+                source.materialRasterOrderKey != sorted.materialRasterOrderKey ||
                 source.sourceOrdinal != sorted.sourceOrdinal ||
                 source.viewDepth != sorted.viewDepth ||
                 source.classificationIndex != sorted.classificationIndex)

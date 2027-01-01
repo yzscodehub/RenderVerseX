@@ -187,6 +187,10 @@ namespace RVX::AnimationSceneAdapters
             ECS::EntityHandle entity) const;
         [[nodiscard]] AnimationEcsBridgeDiagnosticsSnapshot GetDiagnosticsSnapshot() const;
 
+        /** Owner only. Preserve committed work after an attempted substep
+         * failed before simulation advanced. The next attempt uses a new ID. */
+        void RetainUnadvancedFixedStep(uint64 fixedStepSequence) noexcept;
+
     private:
         struct State;
         std::shared_ptr<State> m_state;

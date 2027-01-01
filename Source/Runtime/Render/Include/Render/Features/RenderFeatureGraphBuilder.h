@@ -65,16 +65,17 @@ namespace RVX
 
         /** @brief Create a graph-owned texture before feature pass setup. */
         [[nodiscard]] RGTextureHandle CreateTexture(
-            const RHITextureDesc& desc)
+            const RHITextureDesc& desc, RenderWorkClass workClass = RenderWorkClass::Texture)
         {
-            return IsValid() ? m_graph->CreateTexture(desc)
+            return IsValid() ? m_graph->CreateTexture(desc, workClass)
                              : RGTextureHandle{};
         }
 
         /** @brief Create a graph-owned buffer before feature pass setup. */
-        [[nodiscard]] RGBufferHandle CreateBuffer(const RHIBufferDesc& desc)
+        [[nodiscard]] RGBufferHandle CreateBuffer(
+            const RHIBufferDesc& desc, RenderWorkClass workClass = RenderWorkClass::Texture)
         {
-            return IsValid() ? m_graph->CreateBuffer(desc)
+            return IsValid() ? m_graph->CreateBuffer(desc, workClass)
                              : RGBufferHandle{};
         }
 

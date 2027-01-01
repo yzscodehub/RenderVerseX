@@ -23,15 +23,25 @@ def capacities():
 def transform(path, source):
     if path.name == "RayTracingPipelines.cpp":
         source = replace(source,
-            "bindings.AddBinding(10,RHIBindingType::SampledTexture,visibility,256);",
+            "bindings.AddBinding(10, RHIBindingType::SampledTexture, visibility, 256);",
             f"bindings.AddBinding(10,RHIBindingType::SampledTexture,visibility,{TEXTURES});")
         geometry = "\n    ".join(
             f"bindings.AddBinding({slot},RHIBindingType::ShaderResourceBuffer,visibility,{count});"
             for _, slot, count in TABLES
         )
         return replace(source,
-            "for (uint32 slot : {266u,394u,522u,650u}) bindings.AddBinding(slot,RHIBindingType::ShaderResourceBuffer,visibility,128);",
+            "for (uint32 slot : {266u, 394u, 522u, 650u})\n"
+            "        bindings.AddBinding(slot, RHIBindingType::ShaderResourceBuffer, visibility, 128);",
             geometry)
+    if path.name == "IncidentTrace.cpp":
+        source = replace(source, "for (uint32 i = 0; i < 256; ++i)",
+                         f"for (uint32 i = 0; i < {TEXTURES}; ++i)")
+        slots = ", ".join(str(slot) for _, slot, _ in TABLES)
+        source = replace(source, "constexpr std::array<uint32, 4> slots{266, 394, 522, 650};",
+                         f"constexpr std::array<uint32, 4> slots{{{slots}}};\n"
+                         f"        constexpr std::array<uint32, 4> capacities{{{capacities()}}};")
+        return replace(source, "for (uint32 i = 0; i < 128; ++i)",
+                       "for (uint32 i = 0; i < capacities[t]; ++i)")
     if path.name != "DiffuseGI.cpp":
         raise ValueError(path)
 
@@ -44,18 +54,9 @@ def transform(path, source):
                                      static_cast<uint32>(RayTracingMaterialMetadataFlags::Transparent)))!=0 ||
                   material.clearcoatAndTransmission.w!=0.0f)) ||""")
     source = replace(source, "if(ids.size()>256)", f"if(ids.size()>{TEXTURES})")
-    source = replace(source, "if(tables[table]->size()>128)",
+    return replace(source, "if(tables[table]->size()>128)",
         f"constexpr std::array<uint32,4> capacities{{{capacities()}}};\n"
         "            if(tables[table]->size()>capacities[table])")
-    source = replace(source, "for(uint32 i=0;i<256;++i) desc.BindTexture(10,",
-        f"for(uint32 i=0;i<{TEXTURES};++i) desc.BindTexture(10,")
-    slots = ",".join(str(slot) for _, slot, _ in TABLES)
-    return replace(source,
-        "constexpr std::array<uint32,4> slots{266,394,522,650};\n"
-        "                for(uint32 t=0;t<4;++t) for(uint32 i=0;i<128;++i)",
-        f"constexpr std::array<uint32,4> slots{{{slots}}};\n"
-        f"                constexpr std::array<uint32,4> capacities{{{capacities()}}};\n"
-        "                for(uint32 t=0;t<4;++t) for(uint32 i=0;i<capacities[t];++i)")
 
 
 def ray_source(source, *, coverage=False, motion=False, layers=False):

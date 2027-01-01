@@ -215,7 +215,9 @@ namespace RVX::Tests
         ASSERT_NE(classify, std::string::npos);
         ASSERT_NE(resizeCase, std::string::npos);
         ASSERT_NE(replaceCase, std::string::npos);
-        EXPECT_NE(renderSubsystem.find("m_context->ResizeSwapChain(surface)", resizeCase),
+        EXPECT_NE(renderSubsystem.find("m_context->TryResizeSwapChain(surface)", resizeCase),
+                  std::string::npos);
+        EXPECT_NE(renderSubsystem.find("RHISwapChainResizeResult::Retry", resizeCase),
                   std::string::npos);
         EXPECT_NE(renderSubsystem.find("m_context->CreateSwapChain(surface)", replaceCase),
                   std::string::npos);

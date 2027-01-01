@@ -78,7 +78,8 @@ namespace RVX::Scripting
      * The subsystem and resolver must outlive this gateway. Script chunks must
      * return a table; no global/table fallback is used. A failed reload retains
      * the old table and instance. All calls including destruction-side cleanup
-     * are affinity-checked against the construction thread.
+     * are affinity-checked against the construction thread. While a script
+     * or resolver callback is running, nested mutations are rejected.
      */
     class ScriptEcsEngineGateway final : public IScriptEcsExecutionGateway
     {
@@ -117,6 +118,7 @@ namespace RVX::Scripting
         std::thread::id m_ownerThread;
         std::vector<Entry> m_entries;
         std::vector<uint32> m_freeEntries;
+        bool m_operationActive = false;
     };
 
     /** @brief Explicit registration result; the bridge never falls back to ScriptComponent. */
@@ -146,6 +148,7 @@ namespace RVX::Scripting
         ScriptEcsBridgeRegistrationResult registration =
             ScriptEcsBridgeRegistrationResult::InvalidRuntime;
         uint32 activeInstanceCount = 0;
+        /** Applied instances and candidates retained for retirement. */
         uint32 outstandingInstanceCount = 0;
         uint32 pendingCleanupCount = 0;
         uint64 structuralContinuityLossCount = 0;
@@ -169,8 +172,10 @@ namespace RVX::Scripting
      *
      * The referenced gateway must outlive the bridge. Call PrepareForShutdown()
      * on the Scene runtime owner thread, retrying on false, before destroying
-     * the bridge gateway or Lua subsystem. Processor callbacks retain only weak
-     * state and become inert after bridge destruction.
+     * the bridge, gateway or Lua subsystem. This stops Gameplay submissions and
+     * leaves EndFrameCleanup available to acknowledge outstanding Scene cleanup.
+     * Reentry from a gateway callback returns false without starting a drain.
+     * Processor callbacks retain only weak state and become inert after bridge destruction.
      */
     class ScriptEcsBridge
     {

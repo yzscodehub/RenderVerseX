@@ -29,11 +29,29 @@ explained in [`Docs/README.md`](Docs/README.md).
   `RVX_MATERIAL_ARTIFACT_V2` dependencies; source FBX support is a
   development-only, feature-gated static subset.
 
-Core/HAL/RHI/Render, Scene/ECS/World, Animation, Built-in Physics, Particle,
-Terrain, Water, and cooked Shader/Resource paths are integrated. Audio,
-Scripting, and UI are partial. AI, Networking, and the Jolt ECS path are
-experimental and are not part of the Engine composition. Editor, PIE,
-LocalPlayer, Replay, and Dedicated Server are deferred.
+Core/HAL/RHI/Render, Scene/ECS/World, Animation, Built-in Physics, and cooked
+Shader/Resource paths are integrated.
+
+Particle, Water, and Terrain are partial.
+
+- Particle renders CPU billboard packets with cooked shaders. The renderer
+  rejects visible or live `MetadataOnly` items. Empty invisible items are no-ops.
+- Water supports deterministic Gerstner waves and a Render-owned surface pass
+  using cooked shaders.
+- Terrain has an ECS gateway that rejects requests while the heightmap/material
+  resolver is unavailable. Snapshot-driven terrain drawing is unscheduled.
+
+Nature provides explicit Scene publication of landscape, vegetation, and river
+packets for callers such as the Rainfall Gorge sample.
+
+Audio, Scripting, and UI are partial. The default `Engine::CreateWorld` leaves
+the optional Audio and Scripting ECS gateways unbound. The public World
+configuration exposes no switch for these gateways. Their availability and
+instance counts are visible through `Engine::GetWorldEcsRuntimeServices`.
+
+AI, Networking, and the Jolt ECS path are experimental and are not part of
+the Engine composition. Editor, PIE, LocalPlayer, Replay, and Dedicated Server
+are deferred.
 
 ## Requirements
 

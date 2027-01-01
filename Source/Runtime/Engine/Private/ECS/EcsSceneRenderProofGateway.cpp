@@ -834,15 +834,21 @@ EcsSceneRenderProofGateway::FindRemovalEvidence(
                                              std::nullopt;
 }
 
-void EcsSceneRenderProofGateway::ConfirmBackendDrained() noexcept
+void EcsSceneRenderProofGateway::ConfirmBackendDrained(bool deviceLost) noexcept
 {
     using ResourceSceneAdapters::EcsSceneAssetRetirementProofState;
+    if (m_backendDrained || (deviceLost && !m_progress.deviceLost))
+    {
+        return;
+    }
     m_backendDrained = true;
+    m_deviceLostTeardownConfirmed = deviceLost;
     for (RetirementEntry& entry : m_retirements)
     {
         if (entry.token.IsValid() &&
             entry.state != EcsSceneAssetRetirementProofState::Presented &&
-            entry.state != EcsSceneAssetRetirementProofState::NeverPublished)
+            entry.state != EcsSceneAssetRetirementProofState::NeverPublished &&
+            (!deviceLost || entry.state != EcsSceneAssetRetirementProofState::Failed))
         {
             entry.state = EcsSceneAssetRetirementProofState::BackendDrained;
             entry.appliedRenderSceneRevision = 0;

@@ -15,6 +15,22 @@ if(WIN32 AND RVX_ENABLE_DX12 AND TARGET RVX_ShaderCompiler)
         TIMEOUT 60
     )
 endif()
+# Hosted raster qualification may have Vulkan but no hardware RT dispatch.
+# Keep this suite out of the generic lane and independent of the DXR selector.
+if(RVX_ENABLE_VULKAN AND RVX_ENABLE_GFX24_HARDWARE_RT_QUALIFICATION AND TARGET RVX_ShaderCompiler)
+    rvx_add_gtest(
+        NAME RayTracedDiffuseGIValidationVulkan
+        LANE qualification
+        SOURCES RayTracedDiffuseGIValidation/main.cpp
+        LIBS RVX::Core RVX::RHI_BackendFactory RVX::ShaderCompiler ${RVX_ALL_BACKENDS}
+        INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+        DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" RVX_TEST_VULKAN_GI=1
+        TAGS backend.vulkan trait.gpu subsystem.render
+        SUITE rtgi-transport-vulkan
+        TIMEOUT 60
+        RESOURCE_LOCK rvx_gpu
+    )
+endif()
 # Keep DXR-only experiments out of regular and software-adapter runs.
 if(WIN32 AND RVX_ENABLE_DX12 AND RVX_ENABLE_GFX24_HARDWARE_RT_QUALIFICATION
    AND TARGET RVX_ShaderCompiler)

@@ -17,18 +17,9 @@ namespace
 {
     bool ContainsWidget(const Widget* root, const Widget* widget)
     {
-        if (!root || !widget)
+        for (const Widget* current = widget; root && current; current = current->GetParent())
         {
-            return false;
-        }
-        if (root == widget)
-        {
-            return true;
-        }
-
-        for (const Widget::Ptr& child : root->GetChildren())
-        {
-            if (ContainsWidget(child.get(), widget))
+            if (root == current)
             {
                 return true;
             }
@@ -61,13 +52,17 @@ namespace
         }
     }
 
-    Widget* FindSelfOrAncestorByName(Widget* widget, const std::string& name)
+    Widget* FindSelfOrAncestorByName(Widget* widget, const Widget* root, const std::string& name)
     {
         for (Widget* current = widget; current; current = current->GetParent())
         {
             if (current->GetName() == name)
             {
                 return current;
+            }
+            if (current == root)
+            {
+                break;
             }
         }
         return nullptr;
@@ -79,30 +74,29 @@ void UICanvas::Initialize(float width, float height)
     m_width = width;
     m_height = height;
 
-    // Create default root widget
-    m_root = std::make_shared<Widget>();
-    m_root->SetName("Root");
-    m_root->SetSize(width, height);
+    auto root = std::make_shared<Widget>();
+    root->SetName("Root");
+    root->SetSize(width, height);
+    SetRoot(std::move(root));
 }
 
 void UICanvas::Shutdown()
 {
-    m_root.reset();
-    m_focusScopeRoot = nullptr;
-    m_focusedWidget = nullptr;
-    m_hoveredWidget = nullptr;
-    m_pressedWidget = nullptr;
-    m_rebuiltPressedWidgetName.clear();
+    SetRoot(nullptr);
 }
 
 void UICanvas::SetRoot(Widget::Ptr root)
 {
-    m_root = std::move(root);
-    m_focusScopeRoot = nullptr;
-    m_focusedWidget = nullptr;
-    m_hoveredWidget = nullptr;
-    m_pressedWidget = nullptr;
+    // Invalidate transitions already in progress on the old root.
+    ++m_focusRevision;
+    ++m_captureRevision;
+    ++m_hoverRevision;
+    m_focusScopeRoot.reset();
+    m_focusedWidget.reset();
+    m_hoveredWidget.reset();
+    m_pressedWidget.reset();
     m_rebuiltPressedWidgetName.clear();
+    m_root = std::move(root);
 }
 
 void UICanvas::SetSize(float width, float height)
@@ -127,28 +121,36 @@ void UICanvas::AddWidget(Widget::Ptr widget)
 
 void UICanvas::RemoveWidget(Widget::Ptr widget)
 {
-    if (m_root && widget)
+    const Widget::Ptr root = m_root;
+    if (!root || !widget || widget->GetParent() != root.get())
     {
-        Widget* removedWidget = widget.get();
-        if (ContainsWidget(removedWidget, m_focusedWidget))
-        {
-            ClearFocus();
-        }
-        if (ContainsWidget(removedWidget, m_focusScopeRoot))
-        {
-            ClearFocusScopeRoot();
-        }
-        if (ContainsWidget(removedWidget, m_hoveredWidget))
-        {
-            m_hoveredWidget = nullptr;
-        }
-        if (ContainsWidget(removedWidget, m_pressedWidget))
-        {
-            m_rebuiltPressedWidgetName =
-                m_pressedWidget ? m_pressedWidget->GetName() : std::string{};
-            m_pressedWidget = nullptr;
-        }
-        m_root->RemoveChild(std::move(widget));
+        return;
+    }
+
+    const auto focused = LockAttachedWidget(m_focusedWidget);
+    const auto pressed = LockAttachedWidget(m_pressedWidget);
+    const auto hovered = LockAttachedWidget(m_hoveredWidget);
+    const auto scope = LockAttachedWidget(m_focusScopeRoot);
+    if (ContainsWidget(widget.get(), scope.get()))
+    {
+        m_focusScopeRoot.reset();
+    }
+    if (ContainsWidget(widget.get(), hovered.get()))
+    {
+        m_hoveredWidget.reset();
+    }
+    if (ContainsWidget(widget.get(), pressed.get()))
+    {
+        // Editor rebuilds can explicitly replace a named direct child subtree
+        // between press and release. A detached capture never creates a token.
+        m_rebuiltPressedWidgetName = pressed->GetName();
+        m_pressedWidget.reset();
+    }
+
+    root->RemoveChild(widget);
+    if (ContainsWidget(widget.get(), focused.get()))
+    {
+        ClearFocus();
     }
 }
 
@@ -158,27 +160,56 @@ Widget::Ptr UICanvas::FindWidget(const std::string& name) const
     return m_root->FindChildRecursive(name);
 }
 
+Widget::Ptr UICanvas::LockAttachedWidget(const Widget::WeakPtr& widget) const
+{
+    auto target = widget.lock();
+    return ContainsWidget(m_root.get(), target.get()) ? target : nullptr;
+}
+
+Widget* UICanvas::GetFocusedWidget() const
+{
+    auto focused = LockAttachedWidget(m_focusedWidget);
+    return CanFocus(focused) ? focused.get() : nullptr;
+}
+
+Widget* UICanvas::GetFocusScopeRoot() const
+{
+    auto scope = LockAttachedWidget(m_focusScopeRoot);
+    return scope && scope->IsVisible() ? scope.get() : nullptr;
+}
+
+bool UICanvas::CanFocus(const Widget::Ptr& widget) const
+{
+    const auto* scope = GetFocusScopeRoot();
+    return widget && ContainsWidget(scope ? scope : m_root.get(), widget.get());
+}
+
 void UICanvas::SetFocusedWidget(Widget* widget)
 {
-    Widget* focusScopeRoot = ResolveFocusTraversalRoot();
-    if (widget && focusScopeRoot && focusScopeRoot != m_root.get() &&
-        !ContainsWidget(focusScopeRoot, widget))
+    // A nested request from Blur or Focus takes precedence over this one.
+    const uint64 revision = ++m_focusRevision;
+    auto next = widget ? LockAttachedWidget(widget->weak_from_this()) : nullptr;
+    if (!CanFocus(next))
     {
-        widget = nullptr;
+        next.reset();
     }
 
-    if (m_focusedWidget == widget) return;
-
-    if (m_focusedWidget)
+    const auto current = m_focusedWidget.lock();
+    if (current == next)
     {
-        m_focusedWidget->Blur();
+        return;
     }
 
-    m_focusedWidget = widget;
-
-    if (m_focusedWidget)
+    m_focusedWidget.reset();
+    if (current)
     {
-        m_focusedWidget->Focus();
+        current->Blur();
+    }
+
+    if (revision == m_focusRevision && CanFocus(next))
+    {
+        m_focusedWidget = next;
+        next->Focus();
     }
 }
 
@@ -189,14 +220,9 @@ void UICanvas::ClearFocus()
 
 void UICanvas::SetFocusScopeRoot(Widget* widget)
 {
-    if (widget && (!m_root || !ContainsWidget(m_root.get(), widget)))
-    {
-        widget = nullptr;
-    }
-
-    m_focusScopeRoot = widget;
-    if (m_focusScopeRoot && m_focusedWidget &&
-        !ContainsWidget(m_focusScopeRoot, m_focusedWidget))
+    m_focusScopeRoot = widget ? LockAttachedWidget(widget->weak_from_this()) : nullptr;
+    const auto focused = m_focusedWidget.lock();
+    if (focused && !CanFocus(focused))
     {
         ClearFocus();
     }
@@ -204,48 +230,31 @@ void UICanvas::SetFocusScopeRoot(Widget* widget)
 
 void UICanvas::ClearFocusScopeRoot()
 {
-    m_focusScopeRoot = nullptr;
+    m_focusScopeRoot.reset();
 }
 
-Widget* UICanvas::ResolveFocusTraversalRoot()
+Widget::Ptr UICanvas::ResolveFocusTraversalRoot() const
 {
-    if (!m_root)
-    {
-        m_focusScopeRoot = nullptr;
-        return nullptr;
-    }
-
-    if (!m_focusScopeRoot)
-    {
-        return m_root.get();
-    }
-
-    if (!ContainsWidget(m_root.get(), m_focusScopeRoot) ||
-        m_focusScopeRoot->GetVisibility() != Visibility::Visible)
-    {
-        m_focusScopeRoot = nullptr;
-        return m_root.get();
-    }
-
-    return m_focusScopeRoot;
+    auto scope = LockAttachedWidget(m_focusScopeRoot);
+    return scope && scope->IsVisible() ? scope : m_root;
 }
 
 bool UICanvas::FocusNextWidget(bool reverse)
 {
-    Widget* traversalRoot = ResolveFocusTraversalRoot();
+    const auto traversalRoot = ResolveFocusTraversalRoot();
     if (!traversalRoot)
     {
         return false;
     }
 
     std::vector<Widget*> tabStops;
-    CollectTabStops(traversalRoot, traversalRoot, tabStops);
+    CollectTabStops(traversalRoot.get(), traversalRoot.get(), tabStops);
     if (tabStops.empty())
     {
         return false;
     }
 
-    auto focusedIt = std::find(tabStops.begin(), tabStops.end(), m_focusedWidget);
+    const auto focusedIt = std::find(tabStops.begin(), tabStops.end(), GetFocusedWidget());
     if (focusedIt == tabStops.end())
     {
         SetFocusedWidget(reverse ? tabStops.back() : tabStops.front());
@@ -292,65 +301,98 @@ bool UICanvas::HandleEvent(const UIEvent& event)
     // Transform position by scale factor
     UIEvent scaledEvent = event;
     scaledEvent.position /= m_scaleFactor;
+    if (event.type == UIEventType::MouseMove || event.type == UIEventType::MouseDown ||
+        event.type == UIEventType::MouseUp)
+    {
+        scaledEvent.targetOnly = true;
+    }
 
     switch (event.type)
     {
         case UIEventType::MouseMove:
         {
-            Widget* newHovered = HitTest(scaledEvent.position);
-            const bool handledByPressedWidget = m_pressedWidget != nullptr;
-            if (m_pressedWidget)
+            const uint64 revision = ++m_hoverRevision;
+            const auto pressed = LockAttachedWidget(m_pressedWidget);
+            if (pressed)
             {
-                m_pressedWidget->HandleEvent(scaledEvent);
+                pressed->HandleEvent(scaledEvent);
+            }
+            else
+            {
+                m_pressedWidget.reset();
+            }
+            if (revision != m_hoverRevision)
+            {
+                return static_cast<bool>(pressed) || LockAttachedWidget(m_hoveredWidget);
             }
 
-            if (newHovered != m_hoveredWidget)
+            const auto previous = LockAttachedWidget(m_hoveredWidget);
+            auto hovered = HitTestAttached(scaledEvent.position);
+            if (previous != hovered)
             {
-                if (m_hoveredWidget)
+                m_hoveredWidget.reset();
+                if (previous)
                 {
                     UIEvent leaveEvent;
                     leaveEvent.type = UIEventType::MouseLeave;
-                    m_hoveredWidget->HandleEvent(leaveEvent);
+                    leaveEvent.targetOnly = true;
+                    previous->HandleEvent(leaveEvent);
+                    if (revision != m_hoverRevision)
+                    {
+                        return static_cast<bool>(pressed) || LockAttachedWidget(m_hoveredWidget);
+                    }
+                    // Leave can rebuild the tree or change hit testing.
+                    hovered = HitTestAttached(scaledEvent.position);
                 }
-                
-                m_hoveredWidget = newHovered;
-                
-                if (m_hoveredWidget)
+
+                m_hoveredWidget = hovered;
+                if (hovered)
                 {
                     UIEvent enterEvent;
                     enterEvent.type = UIEventType::MouseEnter;
-                    m_hoveredWidget->HandleEvent(enterEvent);
+                    enterEvent.targetOnly = true;
+                    hovered->HandleEvent(enterEvent);
                 }
             }
-            
-            return handledByPressedWidget || m_hoveredWidget != nullptr;
+            else if (!previous)
+            {
+                m_hoveredWidget.reset();
+            }
+
+            return static_cast<bool>(pressed) || LockAttachedWidget(m_hoveredWidget);
         }
 
         case UIEventType::MouseDown:
         {
+            ++m_hoverRevision;
+            const uint64 revision = ++m_captureRevision;
             m_rebuiltPressedWidgetName.clear();
-            Widget* clicked = HitTest(scaledEvent.position);
-            m_pressedWidget = clicked;
-            
-            if (clicked)
+            m_pressedWidget.reset();
+            const auto clicked = HitTestAttached(scaledEvent.position);
+            SetFocusedWidget(clicked.get());
+
+            // Focus callbacks may move the pointer without replacing this
+            // press. Dispatch it only if no newer press or release replaced it.
+            if (revision == m_captureRevision && ContainsWidget(m_root.get(), clicked.get()))
             {
-                SetFocusedWidget(clicked);
+                m_pressedWidget = clicked;
                 return clicked->HandleEvent(scaledEvent);
-            }
-            else
-            {
-                ClearFocus();
             }
             return false;
         }
 
         case UIEventType::MouseUp:
         {
-            if (m_pressedWidget)
+            ++m_hoverRevision;
+            ++m_captureRevision;
+            const auto pressed = LockAttachedWidget(m_pressedWidget);
+            m_pressedWidget.reset();
+            if (pressed)
             {
-                m_pressedWidget->HandleEvent(scaledEvent);
-                m_pressedWidget = nullptr;
+                // Consume this capture before dispatch so nested input can
+                // begin another capture without the outer release clearing it.
                 m_rebuiltPressedWidgetName.clear();
+                pressed->HandleEvent(scaledEvent);
                 return true;
             }
             return TryDispatchReleaseToRebuiltPressedWidget(scaledEvent);
@@ -368,22 +410,37 @@ bool UICanvas::HandleEvent(const UIEvent& event)
                 return FocusNextWidget(reverse);
             }
 
-            if (m_focusedWidget)
+            const auto focused = LockAttachedWidget(m_focusedWidget);
+            if (CanFocus(focused))
             {
-                return m_focusedWidget->HandleEvent(scaledEvent);
+                return focused->HandleEvent(scaledEvent);
             }
             return false;
         }
 
         default:
-            return m_root->HandleEvent(scaledEvent);
+        {
+            const auto root = m_root;
+            return root->HandleEvent(scaledEvent);
+        }
     }
 }
 
 Widget* UICanvas::HitTest(const Vec2& position) const
 {
-    if (!m_root) return nullptr;
-    return m_root->HitTest(position);
+    const auto root = m_root;
+    return root ? root->HitTest(position) : nullptr;
+}
+
+Widget::Ptr UICanvas::HitTestAttached(const Vec2& position) const
+{
+    const auto root = m_root;
+    Widget* widget = root ? root->HitTest(position) : nullptr;
+    if (!ContainsWidget(m_root.get(), widget))
+    {
+        return nullptr;
+    }
+    return widget->weak_from_this().lock();
 }
 
 bool UICanvas::TryDispatchReleaseToRebuiltPressedWidget(const UIEvent& event)
@@ -393,20 +450,29 @@ bool UICanvas::TryDispatchReleaseToRebuiltPressedWidget(const UIEvent& event)
         return false;
     }
 
-    Widget* released = FindSelfOrAncestorByName(HitTest(event.position),
-                                                m_rebuiltPressedWidgetName);
-    m_rebuiltPressedWidgetName.clear();
-
+    const std::string name = std::exchange(m_rebuiltPressedWidgetName, {});
+    const uint64 revision = m_captureRevision;
+    const auto hovered = HitTestAttached(event.position);
+    auto* matched = FindSelfOrAncestorByName(hovered.get(), m_root.get(), name);
+    const auto released = matched ? matched->weak_from_this().lock() : nullptr;
     if (!released)
     {
         return false;
     }
 
-    SetFocusedWidget(released);
+    SetFocusedWidget(released.get());
+    if (revision != m_captureRevision || !ContainsWidget(m_root.get(), released.get()))
+    {
+        return false;
+    }
 
     UIEvent replayedPress = event;
     replayedPress.type = UIEventType::MouseDown;
     const bool pressHandled = released->HandleEvent(replayedPress);
+    if (revision != m_captureRevision || !ContainsWidget(m_root.get(), released.get()))
+    {
+        return pressHandled;
+    }
     const bool releaseHandled = released->HandleEvent(event);
     return pressHandled || releaseHandled;
 }

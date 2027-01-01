@@ -1437,6 +1437,7 @@ namespace RVX::Resource
         {
             result.model.reset();
             result.meshes.clear();
+            result.authoredTangentBases.clear();
             result.materials.clear();
             result.textures.clear();
             result.skeleton.reset();
@@ -1772,6 +1773,16 @@ namespace RVX::Resource
         for (size_t i = 0; i < gltf.materials.size(); ++i)
         {
             const tinygltf::Material& material = gltf.materials[i];
+            // A cook-profile transport declaration does not implement either
+            // glTF extension. Surface their use even when a malformed file
+            // omits the extension from the root extensionsUsed declaration.
+            for (const char* name : {"KHR_materials_anisotropy", "KHR_materials_sheen"})
+            {
+                if (material.extensions.contains(name) &&
+                    std::find(result.extensionsUsed.begin(), result.extensionsUsed.end(), name) ==
+                        result.extensionsUsed.end())
+                    result.extensionsUsed.emplace_back(name);
+            }
             Material::Ptr converted = ConvertMaterial(
                 gltf, material, static_cast<int>(i), error);
             if (!converted)
@@ -3128,8 +3139,9 @@ namespace RVX::Resource
             // For each primitive, create a Mesh
             for (size_t primIdx = 0; primIdx < gltfMesh.primitives.size(); ++primIdx)
             {
+                const auto& primitive = gltfMesh.primitives[primIdx];
                 auto mesh = ConvertPrimitive(gltf,
-                                             gltfMesh.primitives[primIdx],
+                                             primitive,
                                              meshName,
                                              static_cast<int>(primIdx),
                                              options,
@@ -3137,6 +3149,19 @@ namespace RVX::Resource
                                              error);
                 if (!mesh)
                     return false;
+                // ConvertPrimitive has validated accessor indices. Inspect the
+                // source semantics here, before losing their provenance.
+                const auto authored = [&](const char* semantic, int type)
+                {
+                    const auto attribute = primitive.attributes.find(semantic);
+                    if (attribute == primitive.attributes.end())
+                        return false;
+                    const auto& accessor = gltf.accessors[static_cast<size_t>(attribute->second)];
+                    return accessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT &&
+                           accessor.type == type && !accessor.normalized;
+                };
+                result.authoredTangentBases.push_back(
+                    authored("NORMAL", TINYGLTF_TYPE_VEC3) && authored("TANGENT", TINYGLTF_TYPE_VEC4));
                 result.meshes.push_back(std::move(mesh));
             }
         }

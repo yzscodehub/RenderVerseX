@@ -233,6 +233,9 @@ namespace RVX
         SampleShowcaseProfile showcaseProfile = SampleShowcaseProfile::Legacy;
         bool showcaseTour = false;
         bool roomGI = false;
+        std::optional<std::string> sceneGI;
+        uint32 sceneGISamples = 1;
+        RenderSceneGISamplingSettings sceneGISampling{};
         RenderDiffuseGIDiagnosticView roomGIView = RenderDiffuseGIDiagnosticView::Beauty;
         std::optional<float32> roomExposureEV100;
         /** @brief Primary selected model catalog id. */
@@ -275,6 +278,11 @@ namespace RVX
         bool roomGISsr = false;
         bool roomGlobalIBL = false;
         std::optional<SampleRoomPointBounce> roomPointBounce;
+        std::optional<std::string> roomGILights;
+        bool roomGILayers = false;
+        uint32 roomGISamples = 4;
+        /** Internal, deterministic Bistro fixture only. Never set by a public scene profile. */
+        bool internalMixedWorld = false;
     };
 
     /**

@@ -206,6 +206,7 @@ namespace RVX
     struct TextureResource
     {
         RHITextureDesc desc;
+        RenderWorkClass workClass = RenderWorkClass::Texture;
         RGPhysicalBinding binding = RGPhysicalBinding::Unrealized;
         RHITextureRef strongBinding;
         RHITexture* borrowedValidationBinding = nullptr;
@@ -253,6 +254,7 @@ namespace RVX
     struct BufferResource
     {
         RHIBufferDesc desc;
+        RenderWorkClass workClass = RenderWorkClass::Texture;
         RGPhysicalBinding binding = RGPhysicalBinding::Unrealized;
         RHIBufferRef strongBinding;
         RHIBuffer* borrowedValidationBinding = nullptr;
@@ -369,6 +371,7 @@ namespace RVX
         std::vector<uint32> writeTextures;
         std::vector<uint32> readBuffers;
         std::vector<uint32> writeBuffers;
+        bool declaredNoWork = false;
         bool culled = false;
         bool executedLastRun = false;
         bool semanticExecutionSucceededLastRun = true;
@@ -423,6 +426,9 @@ namespace RVX
         IRenderGraphPassTimestampRecorder* passTimestampRecorder = nullptr;
         RHICapabilities capabilitySnapshot;
         bool hasCapabilitySnapshot = false;
+        // Unlike pass-local resources these owners must survive a failed
+        // realization: the definition still retains its imported bindings.
+        std::vector<Ref<RefCounted>> importedResourceOwners;
         std::vector<TextureResource> textures;
         std::vector<BufferResource> buffers;
         // Compatibility query snapshots remain address-stable while a

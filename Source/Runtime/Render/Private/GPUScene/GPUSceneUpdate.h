@@ -149,7 +149,6 @@ namespace RVX
         void RecordCommittedMutation(
             GPUScenePublicationStats& stats,
             bool fullPublication) noexcept;
-        [[nodiscard]] uint32 GetPublishedDrawCount() const noexcept;
         [[nodiscard]] bool IsEquivalent(
             const PublishedObject& lhs,
             const PublishedObject& rhs) const noexcept;
@@ -163,6 +162,8 @@ namespace RVX
         GPUScenePublicationStats m_stats;
         GPUScenePublicationMutationTotals m_mutationTotals{};
         uint64 m_committedSourceSequence = 0;
+        /** Live draw rows in m_publishedObjects, excluding sentinel and retired slots. */
+        uint32 m_committedDrawCount = 0;
         bool m_mutationTotalsSaturated = false;
         bool m_throwOnPublishForTesting = false;
     };

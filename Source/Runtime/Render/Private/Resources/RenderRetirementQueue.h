@@ -7,17 +7,22 @@
 #include "Resources/RenderSubmissionTracker.h"
 #include "Runtime/RenderThreadGuard.h"
 
+#include <memory>
 #include <span>
 #include <vector>
 
 namespace RVX
 {
+    class RenderWorkLease;
+
     /** @brief Strong ownership held until every GPU completion point is satisfied. */
     struct RenderRetirementEntry
     {
         GPUCompletionToken completion;
         Ref<RefCounted> object;
         uint64 estimatedBytes = 0;
+        // Shared by all RHI objects of one payload. The last release refunds it.
+        std::shared_ptr<RenderWorkLease> deviceLease{};
     };
 
     /** @brief Render-thread-only completion-token retirement queue. */

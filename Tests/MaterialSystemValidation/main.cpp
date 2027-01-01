@@ -3296,6 +3296,324 @@ namespace
         EXPECT_EQ(uploaded->GetCommitMappedWriteCount(), 5u);
     }
 
+    MaterialDefinition MakeSheenTransport(float roughness)
+    {
+        MaterialDefinition definition;
+        auto& parameters = definition.parameters;
+        parameters.transport.flags = RVX_MATERIAL_TRANSPORT_SHEEN;
+        parameters.transport.sheenColor = {0.2f, 0.4f, 0.6f};
+        parameters.transport.sheenRoughness = roughness;
+        definition.descriptor.featureMask = GetMaterialFeatureMask(parameters, definition.textureSlots);
+        definition.descriptor.parameterLayoutHash = GetMaterialParameterLayoutHash(parameters);
+        return definition;
+    }
+
+    TEST(MaterialSystemValidation, TransportDirectPagesKeepV2PrefixAndRejectInstanceTables)
+    {
+        static_assert(sizeof(MaterialGPUConstants) == 592);
+        static_assert(sizeof(MaterialGPUConstantsV3) == 688);
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache views;
+        views.Initialize(&device);
+        RHIDescriptorSetLayoutRef layout(new FakeDescriptorSetLayout(true));
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, layout.Get(), &resources.GetRegistry(), &views));
+        Resource::MaterialResource base, extended;
+        base.SetId(9291);
+        extended.SetId(9292);
+        const auto definition = MakeSheenTransport(0.35f);
+        ASSERT_TRUE(base.SetMaterialDefinition(MaterialDefinition{}));
+        ASSERT_TRUE(extended.SetMaterialDefinition(definition));
+        const auto legacy = resources.ResolveOrUpload(&base);
+        const auto material = resources.ResolveOrUpload(&extended);
+        ASSERT_TRUE(legacy.IsValid() && material.IsValid());
+        system.BeginFrame();
+
+        MaterialCullMode cull{};
+        MaterialShadowPolicy shadow{};
+        SurfacePathEligibility path{};
+        MaterialBlendMode blend{};
+        MaterialShadingModel shading{};
+        int32 priority = 0;
+        bool needsUV1 = false;
+        bool transport = false;
+        auto resolve = [&](RenderResourceHandle handle)
+        {
+            return system.ResolveSurfacePipelinePolicy(handle, cull, shadow, needsUV1,
+                                                       path, blend, shading, priority, &transport);
+        };
+        ASSERT_TRUE(resolve(material));
+        EXPECT_TRUE(transport);
+        EXPECT_EQ(path, SurfacePathEligibility::ForwardSpecialOpaque);
+        EXPECT_FALSE(resolve({}));
+        EXPECT_FALSE(transport);
+        ASSERT_TRUE(resolve(legacy));
+        EXPECT_FALSE(transport);
+        EXPECT_EQ(path, SurfacePathEligibility::DeferredOpaque);
+
+        const auto first = system.PrepareMaterialBinding(legacy, &views);
+        const auto second = system.PrepareMaterialBinding(material, &views);
+        ASSERT_TRUE(first.IsDrawable() && second.IsDrawable());
+        EXPECT_EQ(first.parameterLayoutHash, GetMaterialParameterLayoutHashV2());
+        EXPECT_EQ(second.parameterLayoutHash, GetMaterialParameterLayoutHashV3());
+        EXPECT_EQ(second.featureMask, definition.descriptor.featureMask);
+        EXPECT_EQ(second.dynamicOffsets[0] - first.dynamicOffsets[0], 768U);
+        ASSERT_EQ(first.constantBuffer.Get(), second.constantBuffer.Get());
+        const auto& bytes = static_cast<FakeBuffer*>(first.constantBuffer.Get())->GetStorage();
+        const auto baseGPU = EncodeMaterialGPUConstants({}, {}, {}, legacy.slot);
+        const auto extendedGPU = EncodeMaterialGPUConstants(
+            definition.descriptor, definition.parameters, {}, material.slot);
+        const auto suffix = EncodeMaterialTransportParameters(definition.parameters);
+        ASSERT_GE(bytes.size(), second.dynamicOffsets[0] + sizeof(MaterialGPUConstantsV3));
+        EXPECT_EQ(std::memcmp(bytes.data() + first.dynamicOffsets[0], &baseGPU, sizeof(baseGPU)), 0);
+        EXPECT_TRUE(std::all_of(bytes.begin() + first.dynamicOffsets[0] + sizeof(baseGPU),
+                                bytes.begin() + second.dynamicOffsets[0], [](uint8 v) { return v == 0; }));
+        const auto* bound = bytes.data() + second.dynamicOffsets[0];
+        EXPECT_EQ(std::memcmp(bound, &extendedGPU, sizeof(extendedGPU)), 0);
+        EXPECT_EQ(std::memcmp(bound + sizeof(extendedGPU), &suffix, sizeof(suffix)), 0);
+        auto contradictory = second;
+        contradictory.parameterLayoutHash = GetMaterialParameterLayoutHashV2();
+        EXPECT_FALSE(contradictory.IsDrawable());
+        contradictory = first;
+        contradictory.featureMask = second.featureMask;
+        EXPECT_FALSE(contradictory.IsDrawable());
+
+        EXPECT_TRUE(system.ResolveInstanceBindingKey(legacy).parameterTableCompatible);
+        EXPECT_FALSE(system.ResolveInstanceBindingKey(material).parameterTableCompatible);
+        const std::array requests = {MaterialParameterTableEntryRequest{legacy},
+                                     MaterialParameterTableEntryRequest{material}};
+        MaterialParameterTableSnapshot table;
+        EXPECT_FALSE(system.CreateMaterialParameterTableSnapshot(requests, &views, table));
+        EXPECT_FALSE(table.IsValid());
+        const std::array all = {legacy, material};
+        ASSERT_TRUE(system.CreateMaterialClassificationTableSnapshot(all, table));
+        ASSERT_TRUE(table.IsValid());
+        EXPECT_EQ(table.stride, sizeof(MaterialGPUConstants));
+        EXPECT_FALSE(table.containsResolvedRasterBindingEvidence);
+        EXPECT_EQ(table.valueOnlyRowEvidence[material.slot].parameterLayoutHash,
+                  GetMaterialParameterLayoutHashV3());
+        const auto& rows = static_cast<FakeBuffer*>(table.buffer.Get())->GetStorage();
+        EXPECT_EQ(std::memcmp(rows.data() + material.slot * sizeof(MaterialGPUConstants),
+                              &extendedGPU, sizeof(extendedGPU)), 0);
+        const MaterialBindingOptions instanced{.materialParameterTable = table.buffer.Get()};
+        EXPECT_FALSE(system.PrepareMaterialBinding(material, &views, instanced).IsDrawable());
+        MaterialBindingSnapshot snapshot;
+        EXPECT_FALSE(system.CreateMaterialBindingSnapshot(material, &views, instanced, snapshot));
+        EXPECT_FALSE(snapshot.IsDrawable());
+        ASSERT_TRUE(system.CreateMaterialBindingSnapshot(material, &views, {}, snapshot));
+        EXPECT_EQ(snapshot.binding.descriptorContentKey, second.descriptorContentKey);
+        EXPECT_EQ(snapshot.binding.descriptorRevision, second.descriptorRevision);
+        EXPECT_EQ(snapshot.constantBuffer->GetSize(), 768U);
+        const auto& copied = static_cast<FakeBuffer*>(snapshot.constantBuffer.Get())->GetStorage();
+        EXPECT_EQ(std::memcmp(copied.data(), bound, sizeof(MaterialGPUConstantsV3)), 0);
+        system.ReleaseUnsubmittedMaterialConstants();
+    }
+
+    TEST(MaterialSystemValidation, TransportParametersChangeSemanticEvidenceForTheSameAsset)
+    {
+        std::array<uint64, 3> direct{}, classification{};
+        for (size_t i = 0; i < direct.size(); ++i)
+        {
+            // Separate identical registries keep identity, revision and table slot fixed.
+            FakeDevice device;
+            RenderRuntimeTestHarness resources;
+            ASSERT_TRUE(resources.Initialize(&device));
+            ResourceViewCache views;
+            views.Initialize(&device);
+            RHIDescriptorSetLayoutRef layout(new FakeDescriptorSetLayout(true));
+            MaterialSystem system;
+            ASSERT_TRUE(system.Initialize(&device, layout.Get(), &resources.GetRegistry(), &views));
+            Resource::MaterialResource source;
+            source.SetId(9293);
+            ASSERT_TRUE(source.SetMaterialDefinition(MakeSheenTransport(i == 1 ? 0.85f : 0.25f)));
+            const auto material = resources.ResolveOrUpload(&source);
+            ASSERT_TRUE(material.IsValid());
+            system.BeginFrame();
+            const auto binding = system.PrepareMaterialBinding(material, &views);
+            ASSERT_TRUE(binding.IsDrawable());
+            direct[i] = binding.descriptorContentKey;
+            MaterialParameterTableSnapshot table;
+            const std::array materials = {material};
+            ASSERT_TRUE(system.CreateMaterialClassificationTableSnapshot(materials, table));
+            classification[i] = table.rasterMaterialSemanticKeysBySlot[material.slot];
+            system.ReleaseUnsubmittedMaterialConstants();
+        }
+        for (const auto& keys : {direct, classification})
+        {
+            EXPECT_NE(keys[0], 0U);
+            EXPECT_NE(keys[0], keys[1]);
+            EXPECT_EQ(keys[0], keys[2]);
+        }
+    }
+
+    MaterialDefinition MakeSolidTransport()
+    {
+        MaterialDefinition solid;
+        solid.descriptor.shadingModel = MaterialShadingModel::ThinTransmission;
+        solid.descriptor.programFamily = GetMaterialProgramFamily(solid.descriptor.shadingModel);
+        solid.descriptor.blendMode = MaterialBlendMode::AlphaBlend;
+        solid.descriptor.translucencyPhase = MaterialTranslucencyPhase::Standard;
+        solid.descriptor.shadowPolicy = MaterialShadowPolicy::Receive;
+        solid.parameters.alphaMode = MaterialSourceAlphaMode::Blend;
+        solid.parameters.transmission = 0.8f;
+        solid.parameters.thickness = 0.1f;
+        solid.parameters.transport.flags = RVX_MATERIAL_TRANSPORT_SOLID;
+        solid.descriptor.featureMask = GetMaterialFeatureMask(solid.parameters, solid.textureSlots);
+        solid.descriptor.parameterLayoutHash = GetMaterialParameterLayoutHashV3();
+        return solid;
+    }
+
+    MaterialSolidBoxGPUParameters MakeSolidBindingBox()
+    {
+        MaterialSolidBoxGPUParameters box;
+        box.minimumVersion = {-1.0f, -2.0f, -3.0f, 1.0f};
+        box.maximumOrientation = {1.0f, 2.0f, 3.0f, 1.0f};
+        box.worldToLocal[0] = {1.0f, 0.0f, 0.0f, 4.0f};
+        box.worldToLocal[1] = {0.0f, 2.0f, 0.0f, 0.0f};
+        box.worldToLocal[2] = {0.0f, 0.0f, 0.5f, 0.0f};
+        return box;
+    }
+
+    TEST(MaterialSystemValidation, TransportSolidTransparentSnapshotRetainsExactExtendedBytes)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache views;
+        views.Initialize(&device);
+        RHIDescriptorSetLayoutRef layout(new FakeDescriptorSetLayout(true));
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, layout.Get(), &resources.GetRegistry(), &views));
+        system.SetMaterialConstantSubmissionTracker(&tracker);
+        const auto solid = MakeSolidTransport();
+        Resource::MaterialResource source;
+        source.SetId(9294);
+        ASSERT_TRUE(source.SetMaterialDefinition(solid));
+        Resource::TextureHandle normal(new Resource::TextureResource());
+        normal->SetId(9295);
+        Resource::TextureMetadata metadata;
+        metadata.width = 4;
+        metadata.height = 4;
+        metadata.format = Resource::TextureFormat::BC5;
+        metadata.isSRGB = false;
+        normal->SetData(std::vector<uint8>(16, 0x33), metadata);
+        ASSERT_TRUE(resources.UploadImmediate(normal.Get()));
+        ASSERT_TRUE(source.SetTexture("normal", normal));
+        const auto material = resources.ResolveOrUpload(&source);
+        ASSERT_TRUE(material.IsValid());
+        system.BeginFrame();
+        TransparentMaterialBindingSnapshot first, repeated, mirrored;
+        const auto original = MakeSolidBindingBox();
+        auto box = original;
+        ASSERT_TRUE(first.Prepare(system, material, {.solidBox = &box}));
+        ASSERT_TRUE(repeated.Prepare(system, material, {.solidBox = &box}));
+        EXPECT_NE(first.constantBuffer.Get(), repeated.constantBuffer.Get());
+        EXPECT_NE(first.descriptorSet.Get(), repeated.descriptorSet.Get());
+        EXPECT_EQ(first.binding.descriptorRevision, repeated.binding.descriptorRevision);
+        box.worldToLocal[0] = {-1.0f, 0.0f, 0.0f, 7.0f};
+        box.maximumOrientation.w = -1.0f;
+        ASSERT_TRUE(mirrored.Prepare(system, material, {.solidBox = &box}));
+        EXPECT_NE(first.constantBuffer.Get(), mirrored.constantBuffer.Get());
+        EXPECT_NE(first.descriptorSet.Get(), mirrored.descriptorSet.Get());
+        EXPECT_NE(first.binding.descriptorContentKey, mirrored.binding.descriptorContentKey);
+        EXPECT_EQ(mirrored.binding.descriptorRevision, first.binding.descriptorRevision + 1U);
+        const auto& mirroredData = static_cast<FakeBuffer*>(mirrored.constantBuffer.Get())->GetStorage();
+        ASSERT_EQ(mirroredData.size(), sizeof(MaterialSolidGPUConstants));
+        EXPECT_EQ(std::memcmp(mirroredData.data() + offsetof(MaterialSolidGPUConstants, box),
+                              &box, sizeof(box)), 0);
+        box = {};
+        EXPECT_EQ(first.binding.parameterLayoutHash, GetMaterialParameterLayoutHashV3());
+        EXPECT_EQ(first.binding.surfacePathEligibility, SurfacePathEligibility::ForwardTranslucency);
+        EXPECT_EQ(first.binding.descriptorContentKey, repeated.binding.descriptorContentKey);
+        const auto direct = system.PrepareMaterialBinding(material, &views);
+        ASSERT_TRUE(direct.IsDrawable());
+        EXPECT_NE(first.binding.descriptorContentKey, direct.descriptorContentKey);
+        const auto& page = static_cast<FakeBuffer*>(direct.constantBuffer.Get())->GetStorage();
+        const auto& recorded = static_cast<FakeBuffer*>(first.constantBuffer.Get())->GetStorage();
+        ASSERT_GE(page.size(), direct.dynamicOffsets[0] + sizeof(MaterialGPUConstantsV3));
+        ASSERT_EQ(recorded.size(), sizeof(MaterialSolidGPUConstants));
+        const auto* cb = FindBinding(first.descriptorSet.Get(), RVX_MATERIAL_DESCRIPTOR_CONSTANT_BUFFER_BINDING);
+        ASSERT_NE(cb, nullptr);
+        EXPECT_EQ(cb->range, sizeof(MaterialSolidGPUConstants));
+        EXPECT_EQ(std::memcmp(page.data() + direct.dynamicOffsets[0], recorded.data(), sizeof(MaterialGPUConstantsV3)), 0);
+        system.ReleaseUnsubmittedMaterialConstants();
+        system.Shutdown();
+        const auto& bytes = static_cast<FakeBuffer*>(first.constantBuffer.Get())->GetStorage();
+        ASSERT_EQ(bytes.size(), sizeof(MaterialSolidGPUConstants));
+        EXPECT_EQ(std::memcmp(bytes.data() + offsetof(MaterialSolidGPUConstants, box),
+                              &original, sizeof(original)), 0);
+        MaterialGPUConstantsV3 captured;
+        std::memcpy(&captured, bytes.data(), sizeof(captured));
+        EXPECT_EQ(captured.transport.header[0], 1U);
+        EXPECT_EQ(captured.transport.header[1], RVX_MATERIAL_TRANSPORT_SOLID);
+        EXPECT_FLOAT_EQ(captured.base.thinTransmissionParams.z, solid.parameters.thickness);
+        EXPECT_FLOAT_EQ(captured.base.uvTransforms[static_cast<size_t>(MaterialUploadTextureSlot::Normal)]
+                            .rotationUVSet.w,
+                        static_cast<float>(MaterialNormalMapEncoding::XYUnorm));
+    }
+
+    TEST(MaterialSystemValidation, TransportSolidRejectsMissingMalformedAndMisroutedBoxProof)
+    {
+        FakeDevice device;
+        RenderRuntimeTestHarness resources;
+        ASSERT_TRUE(resources.Initialize(&device));
+        ResourceViewCache views;
+        views.Initialize(&device);
+        RHIDescriptorSetLayoutRef layout(new FakeDescriptorSetLayout(true));
+        MaterialSystem system;
+        ASSERT_TRUE(system.Initialize(&device, layout.Get(), &resources.GetRegistry(), &views));
+        Resource::MaterialResource source, plain, sheen;
+        source.SetId(9296);
+        plain.SetId(9297);
+        sheen.SetId(9298);
+        ASSERT_TRUE(source.SetMaterialDefinition(MakeSolidTransport()));
+        ASSERT_TRUE(plain.SetMaterialDefinition(MaterialDefinition{}));
+        ASSERT_TRUE(sheen.SetMaterialDefinition(MakeSheenTransport(0.4f)));
+        const auto material = resources.ResolveOrUpload(&source);
+        const auto legacy = resources.ResolveOrUpload(&plain);
+        const auto fabric = resources.ResolveOrUpload(&sheen);
+        ASSERT_TRUE(material.IsValid() && legacy.IsValid() && fabric.IsValid());
+        system.BeginFrame();
+
+        TransparentMaterialBindingSnapshot snapshot;
+        auto box = MakeSolidBindingBox();
+        ASSERT_TRUE(snapshot.Prepare(system, material, {.solidBox = &box}));
+        EXPECT_FALSE(snapshot.Prepare(system, material));
+        EXPECT_FALSE(snapshot.IsDrawable());
+        EXPECT_EQ(system.GetLastBindingResult().status, MaterialBindingStatus::Error);
+        for (const auto other : {legacy, fabric, RenderResourceHandle{}})
+            EXPECT_FALSE(snapshot.Prepare(system, other, {.solidBox = &box}));
+
+        const auto reject = [&](const auto& mutate)
+        {
+            auto invalid = MakeSolidBindingBox();
+            mutate(invalid);
+            EXPECT_FALSE(snapshot.Prepare(system, material, {.solidBox = &invalid}));
+            EXPECT_FALSE(snapshot.IsDrawable());
+        };
+        reject([](auto& v) { v.minimumVersion.w = 0.0f; });
+        reject([](auto& v) { v.maximumOrientation.w = -1.0f; });
+        reject([](auto& v) { v.maximumOrientation.x = v.minimumVersion.x; });
+        reject([](auto& v) { v.worldToLocal[1] = v.worldToLocal[2]; });
+        reject([](auto& v) { v.worldToLocal[0].w = std::numeric_limits<float>::infinity(); });
+        reject([](auto& v) { v.minimumVersion.z = std::numeric_limits<float>::quiet_NaN(); });
+
+        // Auxiliary snapshots may read the material prefix, never a per-object box.
+        MaterialBindingSnapshot auxiliary;
+        ASSERT_TRUE(system.CreateMaterialBindingSnapshot(material, &views, {}, auxiliary));
+        EXPECT_FALSE(system.CreateMaterialBindingSnapshot(material, &views, {.solidBox = &box}, auxiliary));
+        EXPECT_FALSE(auxiliary.IsDrawable());
+        MaterialSystem::BindingBatch batch(system);
+        ASSERT_TRUE(batch.Prepare(legacy).IsDrawable());
+        EXPECT_FALSE(batch.Prepare(legacy, {.solidBox = &box}).IsDrawable());
+        EXPECT_FALSE(system.PrepareMaterialBinding(material, &views, {.solidBox = &box}).IsDrawable());
+        system.ReleaseUnsubmittedMaterialConstants();
+    }
+
     TEST(MaterialSystemValidation, PublicMaterialSnapshotsOwnTheBoundTableWithoutSharingRecordingPages)
     {
         FakeDevice device;

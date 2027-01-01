@@ -107,6 +107,11 @@ namespace RVX
     public:
         virtual ~IEcsRenderRuntimeCompositionServices() = default;
 
+        /** Called only when an explicit cross-owner budget was requested. */
+        [[nodiscard]] virtual bool InjectRenderWorkBudget(std::shared_ptr<RenderWorkBudget>)
+        {
+            return false;
+        }
         virtual void InjectRenderResourceGateway() = 0;
         [[nodiscard]] virtual bool IsWindowInitialized() const noexcept = 0;
         [[nodiscard]] virtual HAL::NativeSurfaceDesc CaptureRenderSurface() = 0;
@@ -130,7 +135,7 @@ namespace RVX
                                                         uint32 height) = 0;
         virtual void BeginResourceShutdown() = 0;
         [[nodiscard]] virtual RenderShutdownResult StopRender() = 0;
-        virtual void DrainTerminalRenderRequests() = 0;
+        virtual void DrainTerminalRenderRequests(bool deviceLost = false) = 0;
         [[nodiscard]] virtual bool ConfirmResourceBackendDrained() noexcept = 0;
     };
 
@@ -194,6 +199,8 @@ namespace RVX
         /** @brief A suspended or lost native surface prevents further publication. */
         [[nodiscard]] bool IsPresentationSurfaceUnavailable() const;
         [[nodiscard]] bool TryDrainUnavailablePresentation();
+        [[nodiscard]] bool IsRenderDeviceLost() const noexcept;
+        [[nodiscard]] bool TryDrainDeviceLostRender();
 
         [[nodiscard]] EcsRenderFramePipeline& GetPipeline() noexcept
         {

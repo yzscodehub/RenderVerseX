@@ -33,8 +33,12 @@ void DependencyGraph::RemoveResource(ResourceId id)
         // Remove reverse edges
         for (ResourceId dep : depIt->second)
         {
-            auto& depVec = m_dependents[dep];
-            depVec.erase(std::remove(depVec.begin(), depVec.end(), id), depVec.end());
+            const auto dependents = m_dependents.find(dep);
+            if (dependents != m_dependents.end())
+            {
+                auto& depVec = dependents->second;
+                depVec.erase(std::remove(depVec.begin(), depVec.end(), id), depVec.end());
+            }
         }
         m_dependencies.erase(depIt);
     }

@@ -12,6 +12,30 @@ namespace RVX
 class FroxelVolumetricLightingTestAccess
 {
 public:
+    static void Export(RenderGraphBuilder& builder, RGTextureHandle historyRead,
+                       RGTextureHandle historyWrite, RGTextureHandle neutral, bool bound)
+    {
+        FroxelVolumetricLighting::ExportPersistentTextures(
+            builder, historyRead, historyWrite, neutral, bound);
+    }
+
+    static void StageHistory(FroxelVolumetricLighting& lighting,
+                             const RenderViewHistoryIdentity& identity, uint64 plan)
+    {
+        lighting.m_pendingHistoryIdentity = identity;
+        lighting.m_pendingVolumetricPlanIdentity = plan;
+        lighting.m_hasPendingHistory = true;
+        lighting.m_pendingHistorySubmissionAccepted = true;
+    }
+
+    static void StagePolicy(FroxelVolumetricLighting& lighting,
+                            const RenderViewHistoryIdentity& identity,
+                            const VolumetricLightingFramePlan& plan)
+    {
+        StageHistory(lighting, identity, plan.GetIdentityHash());
+        lighting.m_pendingHistoryPolicy = FroxelVolumetricLighting::HistoryPolicy(plan);
+    }
+
     static void SetAccess(FroxelVolumetricLighting& lighting,
                           const RHITextureAccessSnapshot& computeRead,
                           const RHITextureAccessSnapshot& pixelRead)
@@ -55,9 +79,11 @@ namespace
 
     [[nodiscard]] LightingFramePlan MakeLightingPlan(
         RenderQualityTier quality = RenderQualityTier::High,
-        uint64 sequence = 8)
+        uint64 sequence = 8, uint32 cascades = 0)
     {
         LightingFramePlanRequest request;
+        if (cascades)
+            request.csm = {true, true, cascades, 41};
         request.frameIdentity = MakeFrameIdentity(sequence);
         request.viewIdentity = MakeViewIdentity();
         request.sceneLightStateHash = 37;
@@ -119,6 +145,212 @@ namespace
         request.settings.enableTemporalReprojection = false;
         request.historyResetReasons = RenderHistoryResetReason::None;
         return request;
+    }
+
+    struct FroxelShadowFixture
+    {
+        RenderGraph graph;
+        RenderPassRecordIdentity identity{&graph, graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 8, 0, 11};
+        ViewData view;
+        LightingFramePlan lighting;
+        DirectionalShadowRecordOutput shadow;
+        VolumetricLightingFramePlanRequest request = MakeRequest();
+        FroxelVolumetricLightingInputs inputs;
+
+        explicit FroxelShadowFixture(uint32 count = 3)
+            : lighting(MakeLightingPlan(RenderQualityTier::High, 8, count))
+        {
+            request.settings.enableDirectionalShadowing = true;
+            request.settings.maxDistanceMeters = 24.0f;
+            view.nearPlane = 1.0f;
+            view.farPlane = 201.0f;
+            shadow.identity = identity;
+            shadow.lightingPlanIdentity = lighting.GetIdentityHash();
+            shadow.enabled = true;
+            shadow.shadowMapSize = 128;
+            shadow.shadowBias = 0.002f;
+            shadow.cascadeBlendRatio = 0.15f;
+            auto desc = RHITextureDesc::DepthStencil(128, 128, RHIFormat::D32_FLOAT);
+            desc.arraySize = std::max(2u, count);
+            shadow.shadowMap = graph.CreateTexture(desc);
+            for (uint32 i = 0; i < count; ++i)
+            {
+                Mat4 matrix(1.0f);
+                matrix[3][0] = static_cast<float32>(i + 1);
+                matrix[1][2] = 0.25f;
+                shadow.cascadeViewProjections.push_back(matrix);
+                shadow.cascadeSplitDepths.push_back(0.125f * (i + 1));
+            }
+        }
+
+        bool Bind()
+        {
+            return inputs.BindShadowSources(lighting, identity, view, shadow, {}, request);
+        }
+    };
+
+    TEST(FroxelVolumetricLightingValidation, SealsActualCascadeMatricesAndCameraForwardDistances)
+    {
+        for (uint32 count = 1; count <= 4; ++count)
+        {
+            FroxelShadowFixture fixture(count);
+            ASSERT_TRUE(fixture.Bind());
+            const auto built = VolumetricLightingFramePlanBuilder{}.Build(fixture.lighting, fixture.request);
+            ASSERT_TRUE(built.Succeeded()) << built.diagnostic;
+            ASSERT_TRUE(fixture.inputs.MatchesShadowPlan(fixture.graph, built.plan));
+            const auto& data = fixture.inputs.directional;
+            EXPECT_EQ(data.directionalParams, Vec4(static_cast<float32>(count), 0.002f, 0.15f, 0.0f));
+            for (uint32 i = 0; i < 4; ++i)
+            {
+                EXPECT_EQ(data.directionalViewProjections[i], i < count
+                    ? fixture.shadow.cascadeViewProjections[i] : Mat4(0.0f));
+                EXPECT_FLOAT_EQ(data.directionalSplitDepths[i], i < count ? 1.0f + 25.0f * (i + 1) : 0.0f);
+            }
+            // A changed graph, texture, matrix, split or bias cannot reuse the old plan pin.
+            RenderGraph foreign;
+            EXPECT_FALSE(fixture.inputs.MatchesShadowPlan(foreign, built.plan));
+            fixture.shadow.cascadeViewProjections[0][3][0] += 1.0f;
+            EXPECT_FLOAT_EQ(data.directionalViewProjections[0][3][0], 1.0f);
+            ASSERT_TRUE(fixture.Bind());
+            EXPECT_FALSE(fixture.inputs.MatchesShadowPlan(fixture.graph, built.plan));
+            fixture.shadow.cascadeViewProjections[0][3][0] -= 1.0f;
+            ASSERT_TRUE(fixture.Bind());
+            auto changed = fixture.inputs;
+            changed.directional.directionalSplitDepths.x += 1.0f;
+            EXPECT_FALSE(changed.MatchesShadowPlan(fixture.graph, built.plan));
+            changed = fixture.inputs;
+            changed.directional.directionalParams.y += 0.005f;
+            EXPECT_FALSE(changed.MatchesShadowPlan(fixture.graph, built.plan));
+        }
+    }
+
+    TEST(FroxelVolumetricLightingValidation, FiniteNegativeShadowBiasMatchesZeroWithoutEditingTheSurface)
+    {
+        FroxelShadowFixture fixture;
+        fixture.shadow.shadowBias = -0.1f;
+        ASSERT_TRUE(fixture.Bind());
+        EXPECT_FLOAT_EQ(fixture.shadow.shadowBias, -0.1f);
+        EXPECT_FLOAT_EQ(fixture.inputs.directional.directionalParams.y, 0.0f);
+        const auto negative = VolumetricLightingFramePlanBuilder{}.Build(fixture.lighting, fixture.request);
+        ASSERT_TRUE(negative.Succeeded()) << negative.diagnostic;
+        EXPECT_TRUE(fixture.inputs.MatchesShadowPlan(fixture.graph, negative.plan));
+        fixture.shadow.shadowBias = 0.0f;
+        ASSERT_TRUE(fixture.Bind());
+        const auto zero = VolumetricLightingFramePlanBuilder{}.Build(fixture.lighting, fixture.request);
+        ASSERT_TRUE(zero.Succeeded());
+        EXPECT_EQ(negative.plan.GetIdentityHash(), zero.plan.GetIdentityHash());
+        fixture.shadow.shadowBias = 0.001f;
+        ASSERT_TRUE(fixture.Bind());
+        EXPECT_FLOAT_EQ(fixture.inputs.directional.directionalParams.y, 0.001f);
+        EXPECT_FALSE(fixture.inputs.MatchesShadowPlan(fixture.graph, zero.plan));
+    }
+
+    TEST(FroxelVolumetricLightingValidation, RejectsInvalidOrInconsistentCascadeSources)
+    {
+        const auto reject = [](auto mutate)
+        {
+            FroxelShadowFixture fixture;
+            ASSERT_TRUE(fixture.Bind());
+            mutate(fixture);
+            EXPECT_FALSE(fixture.Bind());
+            EXPECT_FALSE(fixture.inputs.directionalShadowEnabled);
+            EXPECT_FALSE(fixture.inputs.directionalShadowMap.IsValid());
+            EXPECT_EQ(fixture.inputs.directional.directionalParams, Vec4(0.0f));
+            EXPECT_EQ(fixture.request.directionalShadowIdentityHash, 0u);
+        };
+        reject([](auto& f) { f.shadow.enabled = false; });
+        reject([](auto& f) { ++f.shadow.identity.frameSequence; });
+        reject([](auto& f) { ++f.shadow.lightingPlanIdentity; });
+        reject([](auto& f) { ++f.shadow.shadowMap.recordingGeneration; });
+        reject([](auto& f) { f.shadow.shadowMap = {}; });
+        reject([](auto& f) { f.shadow.shadowMap = f.shadow.shadowMap.Subresource(0, 0); });
+        reject([](auto& f) { ++f.shadow.shadowMapSize; });
+        reject([](auto& f) { f.shadow.cascadeSplitDepths.pop_back(); });
+        reject([](auto& f) { f.shadow.cascadeViewProjections.pop_back(); f.shadow.cascadeSplitDepths.pop_back(); });
+        reject([](auto& f) { f.shadow.cascadeViewProjections[1] = Mat4(0.0f); });
+        reject([](auto& f) { f.shadow.cascadeViewProjections[0][2][1] = std::numeric_limits<float>::infinity(); });
+        reject([](auto& f) { f.shadow.cascadeSplitDepths[1] = std::numeric_limits<float>::quiet_NaN(); });
+        reject([](auto& f) { f.shadow.cascadeSplitDepths.front() = 0.0f; });
+        reject([](auto& f) { f.shadow.cascadeSplitDepths[1] = f.shadow.cascadeSplitDepths[0]; });
+        reject([](auto& f) { f.shadow.cascadeSplitDepths.back() = 1.1f; });
+        reject([](auto& f) { f.shadow.shadowBias = std::numeric_limits<float>::quiet_NaN(); });
+        reject([](auto& f) { f.shadow.shadowBias = -std::numeric_limits<float>::infinity(); });
+        reject([](auto& f) { f.shadow.shadowBias = std::numeric_limits<float>::infinity(); });
+        reject([](auto& f) { f.shadow.cascadeBlendRatio = 1.1f; });
+        reject([](auto& f) { f.view.farPlane = f.view.nearPlane; });
+        for (uint32 layers : {1u, 2u, 4u})
+            reject([layers](auto& f)
+            {
+                auto desc = RHITextureDesc::DepthStencil(128, 128, RHIFormat::D32_FLOAT);
+                desc.arraySize = layers;
+                f.shadow.shadowMap = f.graph.CreateTexture(desc);
+            });
+        reject([](auto& f)
+        {
+            auto desc = RHITextureDesc::Texture2D(128, 128, RHIFormat::RGBA16_FLOAT,
+                                                  RHITextureUsage::ShaderResource);
+            desc.arraySize = 3;
+            f.shadow.shadowMap = f.graph.CreateTexture(desc);
+        });
+    }
+
+    TEST(FroxelVolumetricLightingValidation, AValidViewHistoryCanRequireALocalMediumReset)
+    {
+        FroxelShadowFixture fixture;
+        fixture.request.settings.enableTemporalReprojection = true;
+        fixture.request.historyResetReasons = RenderHistoryResetReason::HistoryUnavailable;
+        ASSERT_TRUE(fixture.Bind());
+        const auto first = VolumetricLightingFramePlanBuilder{}.Build(fixture.lighting, fixture.request);
+        ASSERT_TRUE(first.Succeeded());
+        FroxelVolumetricLighting lighting;
+        const auto prior = MakeCompatibleHistoryIdentity(8);
+        FroxelVolumetricLightingTestAccess::StagePolicy(lighting, prior, first.plan);
+        ASSERT_TRUE(lighting.CommitHistoryAfterPresent(prior, first.plan.GetIdentityHash()));
+
+        auto next = MakeRequest();
+        next.frameIdentity = MakeFrameIdentity(9);
+        next.historyIdentity = prior;
+        next.historyResetReasons = RenderHistoryResetReason::None;
+        next.settings = fixture.request.settings;
+        next.settings.enableDirectionalShadowing = false;
+        const auto scene = MakeLightingPlan(RenderQualityTier::High, 9, 3);
+        const auto offered = VolumetricLightingFramePlanBuilder{}.Build(scene, next);
+        ASSERT_TRUE(offered.Succeeded()) << offered.diagnostic;
+        ASSERT_TRUE(offered.plan.UsesTemporalHistory());
+        ASSERT_TRUE(lighting.HasCompatibleCommittedHistory(prior));
+        ASSERT_FALSE(lighting.HasCompatibleHistoryPolicy(offered.plan));
+        next.historyIdentity = {};
+        next.historyResetReasons = RenderHistoryResetReason::HistoryUnavailable;
+        const auto cold = VolumetricLightingFramePlanBuilder{}.Build(scene, next);
+        ASSERT_TRUE(cold.Succeeded());
+        EXPECT_FALSE(cold.plan.UsesTemporalHistory());
+        EXPECT_EQ(cold.plan.GetHistoryResetReasons(), RenderHistoryResetReason::HistoryUnavailable);
+        EXPECT_NE(cold.plan.GetIdentityHash(), offered.plan.GetIdentityHash());
+    }
+
+    TEST(FroxelVolumetricLightingValidation, PresentationGatesMediumAndShadowPolicyHistory)
+    {
+        FroxelShadowFixture fixture;
+        ASSERT_TRUE(fixture.Bind());
+        const auto a = VolumetricLightingFramePlanBuilder{}.Build(fixture.lighting, fixture.request);
+        ASSERT_TRUE(a.Succeeded());
+        FroxelVolumetricLighting lighting;
+        const auto candidate = MakeCompatibleHistoryIdentity(8);
+        FroxelVolumetricLightingTestAccess::StagePolicy(lighting, candidate, a.plan);
+        EXPECT_FALSE(lighting.HasCompatibleHistoryPolicy(a.plan));
+        ASSERT_TRUE(lighting.CommitHistoryAfterPresent(candidate, a.plan.GetIdentityHash()));
+        EXPECT_TRUE(lighting.HasCompatibleHistoryPolicy(a.plan));
+        fixture.request.settings.enableDirectionalShadowing = false;
+        ASSERT_TRUE(fixture.Bind());
+        const auto b = VolumetricLightingFramePlanBuilder{}.Build(fixture.lighting, fixture.request);
+        ASSERT_TRUE(b.Succeeded());
+        EXPECT_FALSE(lighting.HasCompatibleHistoryPolicy(b.plan));
+        FroxelVolumetricLightingTestAccess::StagePolicy(lighting, candidate, b.plan);
+        ASSERT_TRUE(lighting.AbandonPendingHistory(candidate, b.plan.GetIdentityHash()));
+        EXPECT_TRUE(lighting.HasCompatibleHistoryPolicy(a.plan));
+        EXPECT_FALSE(lighting.HasCompatibleHistoryPolicy(b.plan));
+        lighting.ResetHistory();
+        EXPECT_FALSE(lighting.HasCompatibleHistoryPolicy(a.plan));
     }
 
     TEST(FroxelVolumetricLightingValidation,
@@ -222,6 +454,111 @@ namespace
         EXPECT_TRUE(built.plan.IsValid());
     }
 
+    TEST(FroxelVolumetricLightingValidation, ProducerExposureRejectsWrongShapeGenerationAndIdentity)
+    {
+        const auto scene = MakeLightingPlan();
+        const auto built = VolumetricLightingFramePlanBuilder{}.Build(scene, MakeRequest());
+        ASSERT_TRUE(built.Succeeded()) << built.diagnostic;
+        ASSERT_FALSE(built.plan.IsIdentityOutput());
+        RenderGraph graph;
+        RHIBufferDesc desc;
+        desc.size = desc.stride = SceneTextures::ExposureStateStride;
+        desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+        ViewData view{};
+        view.frameNumber = built.plan.GetFrameIdentity().frameSequence;
+        view.exposureStateSchemaVersion = SceneTextures::ExposureStateSchemaVersion;
+        view.exposureStateStride = SceneTextures::ExposureStateStride;
+        view.exposureStateConfigurationHash = 71u;
+        view.exposureStateContentHash = 73u;
+        FroxelVolumetricLightingInputs inputs;
+        EXPECT_FALSE(inputs.BindProducerExposure(graph, view, built.plan));
+        view.exposureState = graph.CreateBuffer(desc);
+        ASSERT_TRUE(inputs.BindProducerExposure(graph, view, built.plan));
+        EXPECT_EQ(inputs.exposureStateContentHash, 73u);
+        EXPECT_TRUE(inputs.MatchesProducerExposure(graph, view, built.plan));
+
+        const auto reject = [&](auto mutate)
+        {
+            ViewData wrong = view;
+            mutate(wrong);
+            EXPECT_FALSE(inputs.MatchesProducerExposure(graph, wrong, built.plan));
+            auto stale = inputs;
+            EXPECT_FALSE(stale.BindProducerExposure(graph, wrong, built.plan));
+            EXPECT_FALSE(stale.exposureState.IsValid());
+            EXPECT_EQ(stale.exposureStateContentHash, 0u);
+            EXPECT_FALSE(stale.exposureMetadata.IsValid());
+        };
+        reject([](auto& v) { v.exposureState = {}; });
+        reject([](auto& v) { ++v.frameNumber; });
+        reject([](auto& v) { ++v.exposureState.graphIdentity; });
+        reject([](auto& v) { ++v.exposureState.recordingGeneration; });
+        reject([](auto& v) { v.exposureState = v.exposureState.Range(0, 48); });
+        reject([](auto& v) { v.exposureState.rangeSize = 16; });
+        reject([](auto& v) { v.exposureStateContentHash = 0; });
+        reject([](auto& v) { v.exposureStateConfigurationHash = 0; });
+        reject([](auto& v) { ++v.exposureStateSchemaVersion; });
+        reject([](auto& v) { v.exposureStateStride = 16; });
+        reject([](auto& v) { v.exposureStateMode = static_cast<RenderExposureMode>(255); });
+        RenderGraph other;
+        reject([&](auto& v) { v.exposureState = other.CreateBuffer(desc); });
+        for (uint64 size : {16u, 96u})
+        {
+            auto invalid = desc;
+            invalid.size = size;
+            invalid.stride = size == 16 ? 16u : 48u;
+            reject([&](auto& v) { v.exposureState = graph.CreateBuffer(invalid); });
+        }
+        auto wrongStride = desc;
+        wrongStride.stride = 16;
+        reject([&](auto& v) { v.exposureState = graph.CreateBuffer(wrongStride); });
+        auto wrongUsage = desc;
+        wrongUsage.usage = RHIBufferUsage::ShaderResource;
+        reject([&](auto& v) { v.exposureState = graph.CreateBuffer(wrongUsage); });
+
+        auto changed = inputs;
+        ++changed.exposureStateContentHash;
+        EXPECT_FALSE(changed.MatchesProducerExposure(graph, view, built.plan));
+        changed = inputs;
+        changed.exposureState = graph.CreateBuffer(desc);
+        EXPECT_FALSE(changed.MatchesProducerExposure(graph, view, built.plan));
+        changed = inputs;
+        changed.pointLights = view.exposureState;
+        EXPECT_FALSE(changed.MatchesProducerExposure(graph, view, built.plan));
+    }
+
+    TEST(FroxelVolumetricLightingValidation, DisabledAndZeroDensityNeverReadProducerExposure)
+    {
+        const auto scene = MakeLightingPlan();
+        RenderGraph graph;
+        RenderFeatureGraphBuilder builder(graph);
+        FroxelVolumetricLighting lighting;
+        FroxelVolumetricLightingInputs inputs;
+        inputs.sourceSceneColor = graph.CreateTexture(RHITextureDesc::RenderTarget(
+            1920, 1080, RHIFormat::RGBA16_FLOAT));
+        inputs.historyCandidate = MakeCompatibleHistoryIdentity(8);
+        ViewData view{};
+        for (const bool enabled : {false, true})
+        {
+            auto request = MakeRequest();
+            request.settings.enabled = enabled;
+            request.settings.density = enabled ? 0.0f : 0.025f;
+            const auto built = VolumetricLightingFramePlanBuilder{}.Build(scene, request);
+            ASSERT_TRUE(built.Succeeded());
+            ASSERT_TRUE(built.plan.IsIdentityOutput());
+            // A reused input object must not carry forward any prior exposure.
+            inputs.exposureState.index = 17;
+            inputs.exposureStateContentHash = 19u;
+            ASSERT_TRUE(inputs.BindProducerExposure(graph, view, built.plan));
+            EXPECT_FALSE(inputs.exposureState.IsValid());
+            EXPECT_TRUE(inputs.MatchesProducerExposure(graph, view, built.plan));
+            const auto result = lighting.AddToGraph(builder, view, built.plan, inputs);
+            EXPECT_TRUE(result.IsIdentityOutput());
+            EXPECT_TRUE(lighting.GetLastStats().failureDiagnostic.empty());
+            EXPECT_EQ(graph.GetRecordedPassCount(), 0u);
+            EXPECT_FALSE(lighting.HasPendingResourceSubmission());
+        }
+    }
+
     TEST(FroxelVolumetricLightingValidation,
          ReconstructedDepthSamplesLogarithmicSliceBoundaries)
     {
@@ -241,11 +578,75 @@ namespace
         EXPECT_LT(ResolveFroxelDepthCoordinate(2.0f, nearDepth, farDepth, slices), 0.5f);
     }
 
+    TEST(FroxelVolumetricLightingValidation, TemporalStageExportsBothHistoriesAndOnlyBoundNeutralShadow)
+    {
+        // Query the graph definition produced by the actual Froxel export
+        // helper. The queue-plan test separately records the paired barriers.
+        for (const bool bound : {false, true})
+        {
+            SCOPED_TRACE(bound);
+            RenderGraph graph;
+            auto desc = RHITextureDesc::Texture2D(8, 4, RHIFormat::RGBA16_FLOAT,
+                RHITextureUsage::ShaderResource | RHITextureUsage::UnorderedAccess);
+            desc.dimension = RHITextureDimension::Texture3D;
+            desc.depth = 4;
+            const auto read = graph.CreateTexture(desc);
+            const auto write = graph.CreateTexture(desc);
+            auto neutralDesc = RHITextureDesc::Texture2D(1, 1, RHIFormat::R32_FLOAT,
+                                                         RHITextureUsage::ShaderResource);
+            neutralDesc.arraySize = 2;
+            const auto neutral = graph.CreateTexture(neutralDesc);
+            struct Data {};
+            graph.AddPass<Data>(
+                "FroxelVolumetricTemporalResolve", RenderGraphPassType::Compute,
+                [=](RenderGraphBuilder& builder, Data&)
+                {
+                    FroxelVolumetricLightingTestAccess::Export(builder, read, write, neutral, bound);
+                },
+                [](const Data&, RHICommandContext&) {});
+            const auto diagnostics = graph.GetDiagnostics();
+            ASSERT_EQ(diagnostics.resources.size(), 3u);
+            for (const auto handle : {read, write, neutral})
+            {
+                ASSERT_LT(handle.index, diagnostics.resources.size());
+                const auto& resource = diagnostics.resources[handle.index];
+                const bool expected = handle.index != neutral.index || bound;
+                EXPECT_EQ(resource.hasExportAccess, expected);
+                if (expected)
+                {
+                    EXPECT_EQ(resource.exportState, RHIResourceState::ShaderResource);
+                    EXPECT_EQ(resource.exportAccess.domain, GPUQueueDomain::Graphics);
+                }
+            }
+        }
+    }
+
+    TEST(FroxelVolumetricLightingValidation, DiscardAfterSubmissionPreservesPhysicalOwnershipAcrossDisable)
+    {
+        FroxelVolumetricLighting lighting;
+        const auto terminal = MakeRHITextureAccessSnapshot(
+            RHIResourceState::ShaderResource, RHIShaderStage::All, GPUQueueDomain::Graphics);
+        // Seed post-submission state. Abandoning the image must not restore
+        // the previous compute ownership or promote a new history identity.
+        FroxelVolumetricLightingTestAccess::SetAccess(lighting, terminal, terminal);
+        const auto candidate = MakeCompatibleHistoryIdentity(8);
+        FroxelVolumetricLightingTestAccess::StageHistory(lighting, candidate, 47);
+        ASSERT_TRUE(lighting.CanCommitHistoryAfterPresent(candidate, 47));
+        ASSERT_TRUE(lighting.AbandonPendingHistory(candidate, 47));
+        EXPECT_FALSE(lighting.HasCompatibleCommittedHistory(candidate));
+        EXPECT_FALSE(lighting.CanCommitHistoryAfterPresent(candidate, 47));
+        lighting.ResetHistory();
+        EXPECT_FALSE(lighting.HasValidHistory());
+        for (const auto& access : FroxelVolumetricLightingTestAccess::GetHistoryAccess(lighting))
+            EXPECT_EQ(access, terminal);
+        EXPECT_EQ(FroxelVolumetricLightingTestAccess::GetNeutralShadowAccess(lighting), terminal);
+    }
+
     TEST(FroxelVolumetricLightingValidation, HistoryResetRetainsPhysicalTextureAccess)
     {
         FroxelVolumetricLighting lighting;
         const auto computeRead = MakeRHITextureAccessSnapshot(
-            RHIResourceState::ShaderResource, RHIShaderStage::Compute);
+            RHIResourceState::ShaderResource, RHIShaderStage::Compute, GPUQueueDomain::Compute);
         const auto pixelRead = MakeRHITextureAccessSnapshot(
             RHIResourceState::ShaderResource, RHIShaderStage::Pixel);
         ASSERT_NE(computeRead, pixelRead);

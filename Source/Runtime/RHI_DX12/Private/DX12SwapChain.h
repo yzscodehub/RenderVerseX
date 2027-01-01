@@ -25,7 +25,7 @@ namespace RVX
         RHIPresentResult Present() override;
         RHIPresentResult PresentForFrame(uint64 frameSequence,
                                          uint64 surfaceGeneration) override;
-        void Resize(uint32 width, uint32 height) override;
+        RHISwapChainResizeResult Resize(uint32 width, uint32 height) override;
 
         uint32 GetWidth() const override { return m_width; }
         uint32 GetHeight() const override { return m_height; }
@@ -36,7 +36,8 @@ namespace RVX
         IDXGISwapChain4* GetSwapChain() const { return m_swapChain.Get(); }
         bool IsValid() const
         {
-            return m_swapChain.Get() != nullptr && !m_backBuffers.empty();
+            return m_swapChain.Get() != nullptr && !m_backBuffers.empty() &&
+                   m_currentBackBufferIndex < m_backBuffers.size();
         }
 
         /** @brief Resolve matching DXGI creation/presentation tearing flags. */
@@ -51,8 +52,9 @@ namespace RVX
                                     uint32 width, uint32 height);
 
     private:
-        void CreateBackBufferResources();
+        HRESULT CreateBackBufferResources(uint32 width, uint32 height);
         void ReleaseBackBufferResources();
+        RHISwapChainResizeResult ClassifyResizeFailure(HRESULT error, const char* message);
 
         DX12Device* m_device = nullptr;
 

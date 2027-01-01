@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -2474,6 +2475,339 @@ TEST(UIValidation, CanvasPreservesClickAcrossStableNamedRebuild)
     EXPECT_EQ(replacement.get(), canvas.GetFocusedWidget());
 
     canvas.Shutdown();
+}
+
+TEST(UIValidation, RepairUICanvasBackgroundDoesNotActivateAnUnhitChild)
+{
+    uint32 clicks = 0;
+    UICanvas canvas;
+    canvas.Initialize(320.0f, 200.0f);
+    auto parent = std::make_shared<Widget>();
+    parent->SetSize(180.0f, 120.0f);
+    auto child = Button::Create("Target");
+    child->SetSize(40.0f, 30.0f);
+    child->SetOnClick([&](const UIEvent&) { ++clicks; });
+    parent->AddChild(child);
+    canvas.AddWidget(parent);
+    const auto click = [&](float x)
+    {
+        UIEvent event;
+        event.position = Vec2(x, 20.0f);
+        event.type = UIEventType::MouseMove;
+        static_cast<void>(canvas.HandleEvent(event));
+        event.type = UIEventType::MouseDown;
+        EXPECT_TRUE(canvas.HandleEvent(event));
+        event.type = UIEventType::MouseUp;
+        EXPECT_TRUE(canvas.HandleEvent(event));
+    };
+
+    click(240.0f); // Empty canvas.
+    EXPECT_EQ(clicks, 0u);
+    EXPECT_FALSE(child->IsHovered());
+    click(60.0f); // Inside the parent but outside the child.
+    EXPECT_EQ(clicks, 0u);
+    EXPECT_FALSE(child->IsHovered());
+    canvas.SetScaleFactor(2.0f);
+    click(60.0f);
+    EXPECT_TRUE(child->IsHovered());
+    EXPECT_EQ(clicks, 1u);
+    click(240.0f);
+    EXPECT_FALSE(child->IsHovered());
+    EXPECT_EQ(clicks, 1u);
+}
+
+TEST(UIValidation, RepairUIRejectsAncestorReparentingWithoutChangingTree)
+{
+    auto root = std::make_shared<Widget>();
+    auto branch = std::make_shared<Widget>();
+    auto leaf = std::make_shared<Widget>();
+    root->AddChild(branch);
+    branch->AddChild(leaf);
+
+    leaf->AddChild(root);
+    EXPECT_EQ(nullptr, root->GetParent());
+    EXPECT_EQ(root.get(), branch->GetParent());
+    EXPECT_EQ(branch.get(), leaf->GetParent());
+    EXPECT_EQ(0u, leaf->GetChildCount());
+
+    // Break any cycle left by a failing implementation before reparenting.
+    if (root->GetParent() == leaf.get())
+    {
+        leaf->RemoveChild(root);
+    }
+
+    root->AddChild(leaf);
+    EXPECT_EQ(root.get(), leaf->GetParent());
+    EXPECT_EQ(0u, branch->GetChildCount());
+    EXPECT_EQ(2u, root->GetChildCount());
+}
+
+TEST(UIValidation, RepairUIRetainedChildLosesParentWhenParentDies)
+{
+    auto child = std::make_shared<Widget>();
+    {
+        auto parent = std::make_shared<Widget>();
+        parent->AddChild(child);
+        ASSERT_EQ(parent.get(), child->GetParent());
+    }
+
+    EXPECT_EQ(nullptr, child->GetParent());
+}
+
+TEST(UIValidation, RepairUIRejectsDetachedFocusScopeAndCapture)
+{
+    UICanvas canvas;
+    canvas.Initialize(320.0f, 180.0f);
+
+    auto parent = std::make_shared<Widget>();
+    parent->SetSize(200.0f, 100.0f);
+    auto scope = std::make_shared<Widget>();
+    scope->SetSize(150.0f, 80.0f);
+    auto button = Button::Create("Capture");
+    button->SetName("Capture");
+    button->SetSize(80.0f, 30.0f);
+    uint32 clicks = 0;
+    button->SetOnClick([&](const UIEvent&) { ++clicks; });
+    scope->AddChild(button);
+    parent->AddChild(scope);
+    canvas.AddWidget(parent);
+    canvas.SetFocusScopeRoot(scope.get());
+
+    UIEvent event;
+    event.type = UIEventType::MouseDown;
+    event.position = Vec2(16.0f, 16.0f);
+    ASSERT_TRUE(canvas.HandleEvent(event));
+    ASSERT_EQ(button.get(), canvas.GetFocusedWidget());
+
+    parent->RemoveChild(scope);
+    auto replacement = Button::Create("Capture");
+    replacement->SetName("Capture");
+    replacement->SetSize(80.0f, 30.0f);
+    replacement->SetOnClick([&](const UIEvent&) { ++clicks; });
+    parent->AddChild(replacement);
+
+    EXPECT_EQ(nullptr, canvas.GetFocusedWidget());
+    EXPECT_EQ(nullptr, canvas.GetFocusScopeRoot());
+    event.type = UIEventType::MouseUp;
+    EXPECT_FALSE(canvas.HandleEvent(event));
+    EXPECT_EQ(0u, clicks);
+
+    event.type = UIEventType::MouseDown;
+    EXPECT_TRUE(canvas.HandleEvent(event));
+    EXPECT_EQ(replacement.get(), canvas.GetFocusedWidget());
+    event.type = UIEventType::MouseUp;
+    EXPECT_TRUE(canvas.HandleEvent(event));
+    EXPECT_EQ(1u, clicks);
+}
+
+TEST(UIValidation, RepairUIPreservesCaptureStartedByReleaseCallback)
+{
+    UICanvas canvas;
+    canvas.Initialize(320.0f, 180.0f);
+
+    auto first = Button::Create("First");
+    first->SetSize(80.0f, 30.0f);
+    auto second = Button::Create("Second");
+    second->SetPosition(100.0f, 0.0f);
+    second->SetSize(80.0f, 30.0f);
+    canvas.AddWidget(first);
+    canvas.AddWidget(second);
+
+    uint32 secondClicks = 0;
+    second->SetOnClick([&](const UIEvent&) { ++secondClicks; });
+    first->SetOnClick([&](const UIEvent&)
+    {
+        UIEvent nestedPress;
+        nestedPress.type = UIEventType::MouseDown;
+        nestedPress.position = Vec2(110.0f, 10.0f);
+        EXPECT_TRUE(canvas.HandleEvent(nestedPress));
+    });
+
+    UIEvent event;
+    event.position = Vec2(10.0f, 10.0f);
+    event.type = UIEventType::MouseDown;
+    ASSERT_TRUE(canvas.HandleEvent(event));
+    event.type = UIEventType::MouseUp;
+    EXPECT_TRUE(canvas.HandleEvent(event));
+
+    event.position = Vec2(110.0f, 10.0f);
+    EXPECT_TRUE(canvas.HandleEvent(event));
+    EXPECT_EQ(1u, secondClicks);
+}
+
+TEST(UIValidation, RepairUIDoesNotPressWidgetRemovedByFocusCallback)
+{
+    UICanvas canvas;
+    canvas.Initialize(320.0f, 180.0f);
+
+    auto button = Button::Create("Transient");
+    button->SetSize(80.0f, 30.0f);
+    auto parent = std::make_shared<Widget>();
+    parent->SetSize(200.0f, 100.0f);
+    parent->AddChild(button);
+    canvas.AddWidget(parent);
+    button->SetOnFocus([&](const UIEvent& event)
+    {
+        if (event.type == UIEventType::Focus)
+        {
+            parent->RemoveChild(button);
+        }
+    });
+
+    UIEvent event;
+    event.type = UIEventType::MouseDown;
+    event.position = Vec2(10.0f, 10.0f);
+    EXPECT_FALSE(canvas.HandleEvent(event));
+    EXPECT_FALSE(button->IsPressed());
+    EXPECT_EQ(nullptr, canvas.GetFocusedWidget());
+}
+
+TEST(UIValidation, RepairUIRechecksHoverAfterCaptureCallbackRebuild)
+{
+    class CaptureWidget final : public Widget
+    {
+    public:
+        bool HandleEvent(const UIEvent& event) override
+        {
+            if (event.type == UIEventType::MouseMove)
+            {
+                onMove();
+                return true;
+            }
+            return Widget::HandleEvent(event);
+        }
+
+        std::function<void()> onMove;
+    };
+
+    UICanvas canvas;
+    canvas.Initialize(320.0f, 180.0f);
+
+    auto capture = std::make_shared<CaptureWidget>();
+    capture->SetSize(80.0f, 30.0f);
+    auto previous = Button::Create("Previous");
+    previous->SetPosition(100.0f, 0.0f);
+    previous->SetSize(80.0f, 30.0f);
+    auto replacement = Button::Create("Replacement");
+    replacement->SetPosition(100.0f, 0.0f);
+    replacement->SetSize(80.0f, 30.0f);
+
+    uint32 previousEnterCount = 0;
+    uint32 replacementEnterCount = 0;
+    previous->SetOnHover([&](const UIEvent&) { ++previousEnterCount; });
+    replacement->SetOnHover([&](const UIEvent&) { ++replacementEnterCount; });
+    capture->onMove = [&]()
+    {
+        canvas.RemoveWidget(previous);
+        canvas.AddWidget(replacement);
+    };
+    canvas.AddWidget(capture);
+    canvas.AddWidget(previous);
+
+    UIEvent event;
+    event.type = UIEventType::MouseDown;
+    event.position = Vec2(10.0f, 10.0f);
+    ASSERT_TRUE(canvas.HandleEvent(event));
+
+    event.type = UIEventType::MouseMove;
+    event.position = Vec2(110.0f, 10.0f);
+    EXPECT_TRUE(canvas.HandleEvent(event));
+    EXPECT_EQ(nullptr, previous->GetParent());
+    EXPECT_EQ(0u, previousEnterCount);
+    EXPECT_EQ(1u, replacementEnterCount);
+    EXPECT_TRUE(replacement->IsHovered());
+}
+
+TEST(UIValidation, RepairUIIgnoresKeyboardAfterFocusedWidgetIsDestroyed)
+{
+    UICanvas canvas;
+    canvas.Initialize(320.0f, 180.0f);
+
+    auto branch = std::make_shared<Widget>();
+    canvas.AddWidget(branch);
+    auto button = Button::Create("Transient");
+    branch->AddChild(button);
+    canvas.SetFocusedWidget(button.get());
+    ASSERT_EQ(button.get(), canvas.GetFocusedWidget());
+
+    const Widget::WeakPtr lifetime = button;
+    branch->RemoveAllChildren();
+    button.reset();
+    ASSERT_TRUE(lifetime.expired());
+
+    // Stop here if the implementation still reports a freed target. This
+    // preserves a deterministic failure without dereferencing it in the test.
+    ASSERT_EQ(nullptr, canvas.GetFocusedWidget());
+    UIEvent keyDown;
+    keyDown.type = UIEventType::KeyDown;
+    keyDown.keyCode = 'A';
+    EXPECT_FALSE(canvas.HandleEvent(keyDown));
+}
+
+TEST(UIValidation, RepairUIDestroyingCopyPreservesOriginalChildParent)
+{
+    auto original = std::make_shared<Widget>();
+    auto child = std::make_shared<Widget>();
+    original->AddChild(child);
+    ASSERT_EQ(original.get(), child->GetParent());
+    {
+        Widget copy(*original);
+        ASSERT_EQ(1u, copy.GetChildCount());
+        ASSERT_EQ(child, copy.GetChildren().front());
+    }
+
+    EXPECT_EQ(original.get(), child->GetParent());
+    ASSERT_EQ(1u, original->GetChildCount());
+    EXPECT_EQ(child, original->GetChildren().front());
+}
+
+TEST(UIValidation, RepairUIFocusCallbackMouseMovePreservesOuterPress)
+{
+    class MotionTrackingButton final : public Button
+    {
+    public:
+        bool HandleEvent(const UIEvent& event) override
+        {
+            if (event.type == UIEventType::MouseMove)
+            {
+                ++capturedMoves;
+            }
+            return Button::HandleEvent(event);
+        }
+
+        uint32 capturedMoves = 0;
+    };
+
+    UICanvas canvas;
+    canvas.Initialize(320.0f, 180.0f);
+
+    auto button = std::make_shared<MotionTrackingButton>();
+    button->SetSize(80.0f, 30.0f);
+    uint32 clicks = 0;
+    button->SetOnClick([&](const UIEvent&) { ++clicks; });
+    button->SetOnFocus([&](const UIEvent& event)
+    {
+        if (event.type == UIEventType::Focus)
+        {
+            UIEvent move;
+            move.type = UIEventType::MouseMove;
+            move.position = Vec2(10.0f, 10.0f);
+            EXPECT_TRUE(canvas.HandleEvent(move));
+        }
+    });
+    canvas.AddWidget(button);
+
+    UIEvent event;
+    event.position = Vec2(10.0f, 10.0f);
+    event.type = UIEventType::MouseDown;
+    EXPECT_TRUE(canvas.HandleEvent(event));
+    EXPECT_TRUE(button->IsPressed());
+    EXPECT_EQ(0u, button->capturedMoves);
+
+    event.type = UIEventType::MouseUp;
+    EXPECT_TRUE(canvas.HandleEvent(event));
+    EXPECT_EQ(1u, clicks);
+    EXPECT_FALSE(button->IsPressed());
 }
 
 TEST(UIValidation, ImageDefaultsToDisplayOnlyHitTesting)

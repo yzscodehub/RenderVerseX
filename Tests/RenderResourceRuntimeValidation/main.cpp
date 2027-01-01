@@ -14,8 +14,10 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace RVX
@@ -410,12 +412,14 @@ namespace
         MemoryRequirements GetTextureMemoryRequirements(
             const RHITextureDesc&) override
         {
-            return {};
+            ++memoryQueries;
+            return {textureRequirement, 0};
         }
         MemoryRequirements GetBufferMemoryRequirements(
             const RHIBufferDesc&) override
         {
-            return {};
+            ++memoryQueries;
+            return {bufferRequirement, 0};
         }
         RHIDescriptorSetLayoutRef CreateDescriptorSetLayout(
             const RHIDescriptorSetLayoutDesc&) override
@@ -520,7 +524,12 @@ namespace
                                      stagingCreateCount ==
                                          failStagingCommitAtCreation);
             failNextStagingCommit = false;
-            RHIStagingBufferRef staging(new FakeStagingBuffer(desc, failCommit));
+            if (throwOnStaging)
+                throw std::runtime_error("injected staging allocation failure");
+            auto real = desc;
+            real.size += stagingPadding;
+            RHIStagingBufferRef staging(new FakeStagingBuffer(real, failCommit));
+            if (inspectStaging) inspectedStaging.push_back(staging);
             lastStagingOwner = staging;
             lastStaging = static_cast<FakeStagingBuffer*>(staging.Get());
             return staging;
@@ -572,6 +581,13 @@ namespace
         bool failNextStagingCommit = false;
         uint32 failStagingCommitAtCreation = 0;
         uint32 stagingCreateCount = 0;
+        uint32 memoryQueries = 0;
+        uint64 textureRequirement = 0;
+        uint64 bufferRequirement = 0;
+        uint64 stagingPadding = 0;
+        bool throwOnStaging = false;
+        bool inspectStaging = false;
+        std::vector<RHIStagingBufferRef> inspectedStaging;
         RHIStagingBufferRef lastStagingOwner;
         FakeStagingBuffer* lastStaging = nullptr;
     };
@@ -738,10 +754,754 @@ namespace
         FakeDevice device;
         RenderSubmissionTracker tracker;
         RenderRetirementQueue retirement;
+        RenderRetirementQueue unboundRetirement;
         RenderResourceRegistry registry;
         RenderUploadProcessor processor;
         std::unique_ptr<RenderResourceGateway> gateway;
     };
+
+    ResourceUploadRequestCreateInfo MakeVirtualMeshInfo(
+        AssetId asset, RenderResourceHandle handle, uint64 generation)
+    {
+        auto info = MakeMeshInfo(asset, handle);
+        auto& mesh = std::get<MeshUploadPayload>(info.payload);
+        const std::array<float32, 9> positions{0,0,0, 1,0,0, 0,1,0};
+        const std::array<uint32, 3> indices{0,1,2};
+        mesh.createInfo.indexCount = 3;
+        mesh.submeshes.push_back({0, 3, 0});
+        mesh.indexRange = {36, 12, 4};
+        mesh.bytes.resize(48);
+        std::memcpy(mesh.bytes.data(), positions.data(), sizeof(positions));
+        std::memcpy(mesh.bytes.data() + 36, indices.data(), sizeof(indices));
+        if (generation)
+        {
+            info.schemaVersion = RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6;
+            auto& vg = mesh.virtualGeometry.emplace();
+            vg.modelDigest[0] = 1;
+            vg.meshDigest[0] = 2;
+            vg.directoryDigest[0] = 3;
+            vg.streamGeneration = generation;
+            vg.meshIndex = 2;
+            vg.materialId = 0;
+            vg.firstPage = 7;
+            vg.pageCount = 1;
+            vg.leaves = {48, 32, 32};
+            vg.triangles = {80, 16, 16};
+            const VirtualGeometryUploadLeaf leaf{{}, 1, {1,1,0}, 7};
+            const VirtualGeometryUploadTriangle face{indices, 0};
+            mesh.bytes.resize(96);
+            std::memcpy(mesh.bytes.data() + 48, &leaf, sizeof(leaf));
+            std::memcpy(mesh.bytes.data() + 80, &face, sizeof(face));
+        }
+        info.declaredPayloadBytes = mesh.bytes.size() + sizeof(MeshUploadSubmesh);
+        return info;
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, VirtualGeometryUploadsExactPairWithOneBudgetAndRetirement)
+    {
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 352});
+        processor.SetWorkBudget(budget);
+        device.bufferRequirement = 64;
+        device.capabilities.supportsRaytracing = true;
+        device.inspectStaging = true;
+        const AssetId asset{961};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        const auto owner = CreateAndQueue(MakeVirtualMeshInfo(asset, handle, 11));
+        ASSERT_TRUE(owner);
+        const auto& payload = std::get<MeshUploadPayload>(owner->GetPayload());
+        auto admission = processor.PrepareUpload(*owner);
+        ASSERT_EQ(admission.result, RenderBudgetResult::Accepted);
+        EXPECT_EQ(admission.GetDeviceBytes(), 256u);
+        EXPECT_EQ(admission.GetStagingBytes(), 96u);
+        ASSERT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(admission)),
+                  RenderUploadProcessCode::Accepted);
+        EXPECT_EQ(budget->GetSnapshot().peakDevice, 352u);
+        EXPECT_EQ(processor.PollCompletion(), GPUCompletionStatus::Pending);
+        EXPECT_FALSE(registry.ResolveVirtualGeometryBuffers(handle));
+        ASSERT_EQ(device.createdBufferDescs.size(), 4u);
+        ASSERT_EQ(device.inspectedStaging.size(), 4u);
+        ASSERT_FALSE(device.commandContexts.empty());
+        const auto* context = static_cast<const FakeCommandContext*>(device.commandContexts.front().Get());
+        ASSERT_EQ(context->bufferCopies.size(), 4u);
+        const std::array<UploadByteRange, 4> ranges{
+            payload.positionRange, payload.indexRange, payload.virtualGeometry->leaves, payload.virtualGeometry->triangles};
+        for (size_t i = 0; i < ranges.size(); ++i)
+        {
+            SCOPED_TRACE(i);
+            const auto& range = ranges[i];
+            const auto& desc = device.createdBufferDescs[i];
+            const auto& copy = context->bufferCopies[i];
+            const auto* staging = static_cast<const FakeStagingBuffer*>(device.inspectedStaging[i].Get());
+            ASSERT_EQ(staging->GetStorage().size(), range.size);
+            EXPECT_EQ(std::memcmp(staging->GetStorage().data(), payload.bytes.data() + range.offset, range.size), 0);
+            EXPECT_EQ(copy.source, staging->GetBuffer());
+            EXPECT_EQ(copy.sourceOffset, 0u);
+            EXPECT_EQ(copy.destinationOffset, 0u);
+            EXPECT_EQ(copy.size, range.size);
+            EXPECT_EQ(desc.size, range.size);
+            EXPECT_EQ(desc.stride, range.stride);
+            EXPECT_EQ(desc.memoryType, RHIMemoryType::Default);
+            if (i < 2)
+            {
+                EXPECT_TRUE(HasFlag(desc.usage, RHIBufferUsage::AccelerationStructureInput));
+                EXPECT_TRUE(HasFlag(desc.usage, RHIBufferUsage::DeviceAddress));
+            }
+            else
+            {
+                EXPECT_EQ(desc.usage, RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource | RHIBufferUsage::CopyDst);
+            }
+        }
+        device.inspectedStaging.clear();
+        CompleteAndPoll();
+        const auto pair = registry.ResolveVirtualGeometryBuffers(handle);
+        ASSERT_TRUE(pair);
+        const auto raster = registry.ResolveMeshBuffers(handle);
+        ASSERT_TRUE(raster.isResident);
+        EXPECT_EQ(raster.positionBuffer, context->bufferCopies[0].destination);
+        EXPECT_EQ(raster.indexBuffer, context->bufferCopies[1].destination);
+        EXPECT_EQ(pair->leaves, context->bufferCopies[2].destination);
+        EXPECT_EQ(pair->triangles, context->bufferCopies[3].destination);
+        EXPECT_NE(pair->leaves->GetResourceInstanceId(), pair->triangles->GetResourceInstanceId());
+        EXPECT_EQ(pair->metadata.streamGeneration, 11u);
+        EXPECT_EQ(pair->metadata.firstPage, 7u);
+        EXPECT_EQ(pair->metadata.materialId, 0u);
+        EXPECT_EQ(pair->metadata.directoryDigest, payload.virtualGeometry->directoryDigest);
+        const auto finalAccess = MakeRHIBufferAccessSnapshot(RHIResourceState::Common);
+        EXPECT_EQ(pair->leavesAccess, finalAccess);
+        EXPECT_EQ(pair->trianglesAccess, finalAccess);
+        EXPECT_EQ(registry.GetStats().usedMemory, 96u);
+        EXPECT_EQ(budget->GetSnapshot().used, (RenderWorkBytes{.resident = 256}));
+        ASSERT_EQ(gateway->RequestRelease(handle).code, RenderReleaseCode::Accepted);
+        EXPECT_FALSE(registry.ResolveVirtualGeometryBuffers(handle));
+        processor.ProcessRelease(gateway->TryDequeueRelease());
+        EXPECT_EQ(retirement.GetDiagnostics().entryCount, 4u);
+        EXPECT_EQ(budget->GetSnapshot().used.retiring, 256u);
+        static_cast<void>(retirement.Poll());
+        EXPECT_EQ(budget->GetSnapshot().used, RenderWorkBytes{});
+        for (const auto& state : device.resourceBufferStates) EXPECT_TRUE(state->destroyed);
+        const AssetId nextAsset{962};
+        const auto next = Reserve(nextAsset, RenderResourceKind::Mesh);
+        ASSERT_EQ(next.slot, handle.slot);
+        ASSERT_NE(next.generation, handle.generation);
+        ASSERT_TRUE(CreateAndQueue(MakeVirtualMeshInfo(nextAsset, next, 12)));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        EXPECT_FALSE(registry.ResolveVirtualGeometryBuffers(handle));
+        EXPECT_TRUE(registry.ResolveVirtualGeometryBuffers(next));
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, VirtualGeometryBudgetRejectsPairWhileUnselectedMeshStillFits)
+    {
+        processor.SetWorkBudget(std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 351}));
+        device.bufferRequirement = 64;
+        const AssetId first{963}, second{964};
+        const auto rejected = Reserve(first, RenderResourceKind::Mesh);
+        ASSERT_TRUE(CreateAndQueue(MakeVirtualMeshInfo(first, rejected, 3)));
+        EXPECT_EQ(DequeueAndProcess(), RenderUploadProcessCode::BudgetExceeded);
+        EXPECT_FALSE(registry.ResolveVirtualGeometryBuffers(rejected));
+        EXPECT_TRUE(device.createdBufferDescs.empty());
+        const auto ordinary = Reserve(second, RenderResourceKind::Mesh);
+        ASSERT_TRUE(CreateAndQueue(MakeVirtualMeshInfo(second, ordinary, 0)));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        EXPECT_TRUE(registry.ResolveMeshBuffers(ordinary).isResident);
+        EXPECT_FALSE(registry.ResolveVirtualGeometryBuffers(ordinary));
+        EXPECT_EQ(device.createdBufferDescs.size(), 2u);
+        EXPECT_EQ(registry.GetCommittedDeviceBytes(ordinary), 128u);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, CookedRasterOrderNeverAliasesMaterialHandles)
+    {
+        const AssetId left{1740}, right{1741};
+        const auto a = Reserve(left, RenderResourceKind::Material);
+        const auto b = Reserve(right, RenderResourceKind::Material);
+        ASSERT_NE(a, b);
+        auto first = MakeMaterialInfo(left, a, {});
+        auto second = MakeMaterialInfo(right, b, {});
+        constexpr uint64 order = 0x148602567a01431dull;
+        std::get<MaterialUploadPayload>(first.payload).cookedRasterOrderKey = order;
+        std::get<MaterialUploadPayload>(second.payload).cookedRasterOrderKey = order;
+        ASSERT_TRUE(CreateAndQueue(std::move(first)));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        EXPECT_EQ(registry.GetRasterOrderKey(a), left.value);
+        EXPECT_EQ(registry.GetCookedRasterOrderKey(a), 0u);
+        CompleteAndPoll();
+        ASSERT_TRUE(CreateAndQueue(std::move(second)));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+
+        ASSERT_NE(registry.ResolveMaterial(a), nullptr);
+        ASSERT_NE(registry.ResolveMaterial(b), nullptr);
+        EXPECT_NE(registry.ResolveMaterial(a), registry.ResolveMaterial(b));
+        EXPECT_EQ(registry.GetExactAssetId(a), left);
+        EXPECT_EQ(registry.GetExactAssetId(b), right);
+        EXPECT_EQ(registry.GetRasterOrderKey(a), order);
+        EXPECT_EQ(registry.GetCookedRasterOrderKey(a), order);
+        EXPECT_EQ(registry.GetRasterOrderKey(b), order);
+        auto stale = a;
+        ++stale.generation;
+        EXPECT_EQ(registry.GetRasterOrderKey(stale), 0u);
+        EXPECT_EQ(registry.GetCookedRasterOrderKey(stale), 0u);
+        EXPECT_EQ(registry.GetRasterOrderKey({}), 0u);
+
+        ASSERT_EQ(gateway->RequestRelease(a).code, RenderReleaseCode::Accepted);
+        processor.ProcessRelease(gateway->TryDequeueRelease());
+        static_cast<void>(retirement.Poll());
+        EXPECT_EQ(registry.GetRasterOrderKey(a), 0u);
+        EXPECT_EQ(registry.GetRasterOrderKey(b), order);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, VirtualGeometryReplacementNeverPublishesPartialStreams)
+    {
+        const AssetId asset{965};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        auto initial = MakeVirtualMeshInfo(asset, handle, 4);
+        std::get<MeshUploadPayload>(initial.payload).cookedRasterOrderKey = 7004;
+        ASSERT_TRUE(CreateAndQueue(std::move(initial)));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        const auto first = registry.ResolveVirtualGeometryBuffers(handle);
+        ASSERT_TRUE(first);
+        const auto initialRevision = registry.GetContentRevision(handle);
+        const auto replace = [&](uint64 revision, uint64 generation)
+        {
+            auto update = MakeVirtualMeshInfo(asset, handle, generation);
+            std::get<MeshUploadPayload>(update.payload).cookedRasterOrderKey =
+                generation ? 7000 + generation : 0;
+            update.operation = RenderResourceContentOperation::Replace;
+            update.sourceRevision = revision;
+            update.sequence += revision;
+            return CreateAndQueue(std::move(update));
+        };
+        const auto verifyInitial = [&]()
+        {
+            const auto current = registry.ResolveVirtualGeometryBuffers(handle);
+            ASSERT_TRUE(current);
+            EXPECT_EQ(current->metadata.streamGeneration, 4u);
+            EXPECT_EQ(registry.GetExactAssetId(handle), asset);
+            EXPECT_EQ(registry.GetRasterOrderKey(handle), 7004u);
+            EXPECT_EQ(current->leaves, first->leaves);
+            EXPECT_EQ(current->triangles, first->triangles);
+            EXPECT_EQ(registry.GetContentRevision(handle), initialRevision);
+        };
+        // Fail the final staging commit, after the leaf copy was recorded.
+        device.failStagingCommitAtCreation = device.stagingCreateCount + 4;
+        ASSERT_TRUE(replace(1, 5));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::ResourceCreationFailed);
+        ASSERT_NO_FATAL_FAILURE(verifyInitial());
+        EXPECT_EQ(device.submitCount, 1u);
+        static_cast<void>(retirement.Poll());
+
+        ASSERT_TRUE(replace(2, 6));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        ASSERT_NO_FATAL_FAILURE(verifyInitial());
+        CompleteAndPoll();
+        const auto current = registry.ResolveVirtualGeometryBuffers(handle);
+        ASSERT_TRUE(current);
+        EXPECT_NE(current->leaves, first->leaves);
+        EXPECT_NE(current->triangles, first->triangles);
+        EXPECT_EQ(current->metadata.streamGeneration, 6u);
+        EXPECT_EQ(registry.GetRasterOrderKey(handle), 7006u);
+        EXPECT_EQ(registry.GetCommittedSourceRevision(handle), 2u);
+        EXPECT_GT(registry.GetContentRevision(handle), initialRevision);
+        ASSERT_TRUE(replace(3, 0));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        EXPECT_TRUE(registry.ResolveVirtualGeometryBuffers(handle));
+        CompleteAndPoll();
+        EXPECT_FALSE(registry.ResolveVirtualGeometryBuffers(handle));
+        EXPECT_TRUE(registry.ResolveMeshBuffers(handle).isResident);
+        EXPECT_EQ(registry.GetRasterOrderKey(handle), asset.value);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, VirtualGeometryRejectsPartialAndMalformedDevicePairs)
+    {
+        using Semantic = RenderMeshBufferSemantic;
+        using State = RenderResourcePublicState;
+        using Writer = RenderStatusWriter;
+        const AssetId asset{966};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        const auto transition = [&](State before, State after, Writer writer)
+        {
+            return gateway->GetStatusTable().CompareExchange(
+                handle, {handle.generation, before}, {handle.generation, after}, writer);
+        };
+        ASSERT_TRUE(transition(State::Reserved, State::UploadQueued, Writer::Update));
+        ASSERT_TRUE(transition(State::UploadQueued, State::Uploading, Writer::Render));
+        ASSERT_TRUE(registry.BeginPending(handle, RenderResourceKind::Mesh, {}, asset));
+        auto info = MakeVirtualMeshInfo(asset, handle, 8);
+        auto& payload = std::get<MeshUploadPayload>(info.payload);
+        payload.virtualGeometry->triangles.offset -= 4;
+        EXPECT_FALSE(registry.SetPendingMeshMetadata(handle, payload));
+        payload.virtualGeometry->triangles.offset += 4;
+        ASSERT_TRUE(registry.SetPendingMeshMetadata(handle, payload));
+        const auto buffer = [&](uint32 bytes, uint32 stride, RHIBufferUsage usage)
+        {
+            RHIBufferDesc desc;
+            desc.size = bytes;
+            desc.stride = stride;
+            desc.memoryType = RHIMemoryType::Default;
+            desc.usage = usage | RHIBufferUsage::CopyDst;
+            return device.CreateBuffer(desc);
+        };
+        const auto usage = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+        ASSERT_TRUE(registry.AddPendingMeshBuffer(handle, Semantic::Position, buffer(36, 12, RHIBufferUsage::Vertex), 36));
+        ASSERT_TRUE(registry.AddPendingMeshBuffer(handle, Semantic::Index, buffer(12, 4, RHIBufferUsage::Index), 12));
+        EXPECT_FALSE(registry.AddPendingMeshBuffer(handle, Semantic::VirtualGeometryLeaves, buffer(32, 16, usage), 32));
+        EXPECT_FALSE(registry.AddPendingMeshBuffer(handle, Semantic::VirtualGeometryLeaves, buffer(64, 32, usage), 32));
+        EXPECT_FALSE(registry.AddPendingMeshBuffer(handle, Semantic::VirtualGeometryLeaves,
+            buffer(32, 32, usage | RHIBufferUsage::AccelerationStructureInput), 32));
+        const auto leaves = buffer(32, 32, usage);
+        EXPECT_FALSE(registry.AddPendingMeshBuffer(handle, Semantic::VirtualGeometryLeaves, leaves, 32,
+            MakeRHIBufferAccessSnapshot(RHIResourceState::CopyDest)));
+        ASSERT_TRUE(registry.AddPendingMeshBuffer(handle, Semantic::VirtualGeometryLeaves, leaves, 32));
+        EXPECT_FALSE(registry.AddPendingMeshBuffer(handle, Semantic::VirtualGeometryTriangles, leaves, 16));
+        EXPECT_FALSE(registry.Commit(handle)); // No submission and no face stream.
+        auto context = device.CreateCommandContext(RHICommandQueueType::Graphics);
+        ASSERT_TRUE(context);
+        context->Begin();
+        context->End();
+        GPUCompletionToken submitted;
+        ASSERT_TRUE(InsertGPUCompletionPoint(submitted, tracker.Submit(context.Get())));
+        ASSERT_TRUE(registry.SetPendingCompletion(handle, submitted));
+        device.CompleteLastSubmission();
+        ASSERT_EQ(tracker.Query(submitted), GPUCompletionStatus::Completed);
+        EXPECT_FALSE(registry.AddPendingMeshBuffer(handle, Semantic::VirtualGeometryTriangles, buffer(16, 16, usage), 16));
+        EXPECT_FALSE(registry.Commit(handle)); // Completion cannot legitimize a missing stream.
+        EXPECT_FALSE(registry.ResolveVirtualGeometryBuffers(handle));
+        ASSERT_TRUE(registry.RetirePending(handle));
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, UnbudgetedUploadDoesNotQueryResourceFootprints)
+    {
+        const AssetId asset{601};
+        const auto handle = Reserve(asset, RenderResourceKind::Texture);
+        const auto owner = CreateAndQueue(MakeTextureInfo(asset, handle));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        EXPECT_EQ(device.memoryQueries, 0u);
+        EXPECT_EQ(processor.GetStats().queriedDeviceUploads, 0u);
+        EXPECT_EQ(processor.GetStats().estimatedDeviceUploads, 0u);
+        EXPECT_EQ(owner.use_count(), 1L);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetBusyLeavesHeadAndRollsBackPartialAdmission)
+    {
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 200});
+        processor.SetWorkBudget(budget);
+        device.bufferRequirement = 64;
+        RenderWorkLease competing;
+        ASSERT_EQ(budget->TryAcquire(RenderWorkClass::Shadow, {.resident = 1}, competing),
+                  RenderBudgetResult::Accepted);
+        const AssetId asset{602};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        const auto owner = CreateAndQueue(MakeMeshInfo(asset, handle, true));
+        auto busy = processor.PrepareUpload(*owner);
+        EXPECT_EQ(busy.result, RenderBudgetResult::Busy);
+        EXPECT_EQ(budget->GetSnapshot().used, competing.GetBytes());
+        EXPECT_EQ(gateway->PeekUpload().get(), owner.get());
+        EXPECT_EQ(gateway->QueryResourceStatus(handle).state, RenderResourcePublicState::UploadQueued);
+        EXPECT_EQ(device.createCallCount, 0u);
+        EXPECT_TRUE(device.commandContexts.empty());
+        competing.Reset();
+        auto ready = processor.PrepareUpload(*owner);
+        ASSERT_EQ(ready.result, RenderBudgetResult::Accepted);
+        EXPECT_EQ(ready.GetDeviceBytes(), 128u);
+        EXPECT_EQ(ready.GetStagingBytes(), 72u);
+        EXPECT_FALSE(ready.IsDeviceSizeEstimated());
+        ASSERT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(ready)),
+                  RenderUploadProcessCode::Accepted);
+        EXPECT_EQ(processor.GetStats().queriedDeviceUploads, 1u);
+        const auto active = budget->GetSnapshot();
+        EXPECT_EQ(active.byClass[static_cast<size_t>(RenderWorkClass::Geometry)], active.used);
+        EXPECT_EQ(active.peakDevice, 200u);
+        EXPECT_EQ(active.activeLeases, 2u);
+        EXPECT_EQ(processor.PollCompletion(), GPUCompletionStatus::Pending);
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 72u);
+        CompleteAndPoll();
+        EXPECT_EQ(owner.use_count(), 1L);
+        EXPECT_EQ(budget->GetSnapshot().used, (RenderWorkBytes{.resident = 128}));
+        EXPECT_EQ(registry.GetCommittedDeviceBytes(handle), 128u);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetUsesExpandedRgbAndRealStagingSize)
+    {
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 276});
+        processor.SetWorkBudget(budget);
+        const AssetId asset{603};
+        const auto handle = Reserve(asset, RenderResourceKind::Texture);
+        auto info = MakeTextureInfo(asset, handle);
+        auto& payload = std::get<TextureUploadPayload>(info.payload);
+        payload.createInfo.format = TextureUploadFormat::RGB8;
+        payload.bytes.resize(3);
+        payload.subresources[0] = {UploadByteRange{0, 3, 0}, 0, 0, 3, 3};
+        --info.declaredPayloadBytes;
+        const auto owner = CreateAndQueue(std::move(info));
+        auto admission = processor.PrepareUpload(*owner);
+        ASSERT_EQ(admission.result, RenderBudgetResult::Accepted);
+        EXPECT_TRUE(admission.IsDeviceSizeEstimated());
+        EXPECT_EQ(admission.GetDeviceBytes(), 4u);
+        EXPECT_EQ(admission.GetStagingBytes(), 256u);
+        device.stagingPadding = 16;
+        ASSERT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(admission)),
+                  RenderUploadProcessCode::Accepted);
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 272u);
+        EXPECT_EQ(budget->GetSnapshot().peakDevice, 276u);
+        EXPECT_EQ(processor.GetStats().estimatedDeviceUploads, 1u);
+        CompleteAndPoll();
+        EXPECT_EQ(budget->GetSnapshot().used, (RenderWorkBytes{.resident = 4}));
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetCountsCompressedMipsAndAlignedSliceOffsets)
+    {
+        auto budget = std::make_shared<RenderWorkBudget>();
+        processor.SetWorkBudget(budget);
+        const AssetId asset{604};
+        const auto handle = Reserve(asset, RenderResourceKind::Texture);
+        auto info = MakeTextureInfo(asset, handle);
+        auto& payload = std::get<TextureUploadPayload>(info.payload);
+        payload.createInfo.format = TextureUploadFormat::BC1;
+        payload.createInfo.width = 8;
+        payload.createInfo.height = 4;
+        payload.createInfo.mipLevels = 2;
+        payload.bytes.resize(24);
+        payload.subresources = {{UploadByteRange{0, 16, 0}, 0, 0, 16, 16},
+                                {UploadByteRange{16, 8, 0}, 1, 0, 8, 8}};
+        info.declaredPayloadBytes = 24 + 2 * sizeof(TextureUploadSubresource);
+        const auto owner = CreateAndQueue(std::move(info));
+        auto admission = processor.PrepareUpload(*owner);
+        ASSERT_EQ(admission.result, RenderBudgetResult::Accepted);
+        EXPECT_EQ(admission.GetDeviceBytes(), 24u);
+        EXPECT_EQ(admission.GetStagingBytes(), 768u);
+        ASSERT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(admission)),
+                  RenderUploadProcessCode::Accepted);
+        ASSERT_NE(device.lastStaging, nullptr);
+        EXPECT_EQ(device.lastStaging->GetSize(), 768u);
+        CompleteAndPoll();
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetMaterialChargesPaddedConstantsUntilCancellationCompletes)
+    {
+        auto budget = std::make_shared<RenderWorkBudget>();
+        processor.SetWorkBudget(budget);
+        const AssetId asset{605};
+        const auto handle = Reserve(asset, RenderResourceKind::Material);
+        const auto owner = CreateAndQueue(MakeMaterialInfo(asset, handle, {}));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        const auto active = budget->GetSnapshot();
+        EXPECT_EQ(active.used.staging, sizeof(MaterialGPUConstants));
+        EXPECT_EQ(active.used.resident, (sizeof(MaterialGPUConstants) + 255u) / 256u * 256u);
+        EXPECT_EQ(active.byClass[static_cast<size_t>(RenderWorkClass::Texture)], active.used);
+        ASSERT_EQ(gateway->RequestRelease(handle).code, RenderReleaseCode::Accepted);
+        processor.ProcessRelease(gateway->TryDequeueRelease());
+        EXPECT_EQ(budget->GetSnapshot().used, active.used);
+        CompleteAndPoll();
+        EXPECT_EQ(owner.use_count(), 1L);
+        EXPECT_EQ(gateway->QueryResourceStatus(handle).state, RenderResourcePublicState::Released);
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 0u);
+        EXPECT_EQ(retirement.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_EQ(budget->GetSnapshot().used, RenderWorkBytes{});
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetRejectsImpossibleReplacementAndPreservesCommittedTexture)
+    {
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 383});
+        processor.SetWorkBudget(budget);
+        device.textureRequirement = 64;
+        const AssetId asset{606};
+        const auto handle = Reserve(asset, RenderResourceKind::Texture);
+        const auto initial = CreateAndQueue(MakeTextureInfo(asset, handle));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        const auto revision = registry.GetContentRevision(handle);
+        ASSERT_NE(registry.ResolveTexture(handle), nullptr);
+        const auto* prior = registry.ResolveTexture(handle)->texture.Get();
+        auto replacement = MakeTextureInfo(asset, handle);
+        ++replacement.sequence;
+        replacement.operation = RenderResourceContentOperation::Replace;
+        replacement.sourceRevision = 1;
+        const auto next = CreateAndQueue(std::move(replacement));
+        auto admission = processor.PrepareUpload(*next);
+        ASSERT_EQ(admission.result, RenderBudgetResult::TooLarge);
+        EXPECT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(admission)),
+                  RenderUploadProcessCode::BudgetExceeded);
+        const auto status = gateway->QueryResourceStatus(handle);
+        EXPECT_EQ(status.failure, RenderResourceFailureCode::BudgetExceeded);
+        EXPECT_EQ(status.state, RenderResourcePublicState::GPUReady);
+        EXPECT_EQ(status.committedContentRevision, revision);
+        EXPECT_EQ(registry.ResolveTexture(handle)->texture.Get(), prior);
+        EXPECT_EQ(device.createCallCount, 1u);
+        EXPECT_EQ(budget->GetSnapshot().used, (RenderWorkBytes{.resident = 64}));
+        EXPECT_EQ(next.use_count(), 1L);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetMaterialDependencySeparatesPermanentAndTemporaryPressure)
+    {
+        constexpr uint64 textureBytes = 64;
+        constexpr uint64 materialBytes = (sizeof(MaterialGPUConstants) + 255u) & ~uint64{255u};
+        constexpr uint64 exact = textureBytes + materialBytes + sizeof(MaterialGPUConstants);
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = exact - 1});
+        processor.SetWorkBudget(budget);
+        device.textureRequirement = textureBytes;
+        const AssetId source{613};
+        const auto texture = Reserve(source, RenderResourceKind::Texture);
+        const auto image = CreateAndQueue(MakeTextureInfo(source, texture));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        ASSERT_EQ(registry.GetCommittedDeviceBytes(texture), textureBytes);
+
+        const AssetId rejected{614};
+        const auto failed = Reserve(rejected, RenderResourceKind::Material);
+        const auto first = CreateAndQueue(MakeMaterialInfo(rejected, failed, {texture}));
+        auto tooLarge = processor.PrepareUpload(*first);
+        ASSERT_EQ(tooLarge.result, RenderBudgetResult::TooLarge);
+        EXPECT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(tooLarge)),
+                  RenderUploadProcessCode::BudgetExceeded);
+        EXPECT_EQ(gateway->QueryResourceStatus(failed).failure, RenderResourceFailureCode::BudgetExceeded);
+        EXPECT_EQ(gateway->GetRetainedUploadCount(), 0u);
+        EXPECT_EQ(device.submitCount, 1u);
+        EXPECT_EQ(budget->GetSnapshot().used.resident, textureBytes);
+
+        budget->SetLimits({.device = exact});
+        RenderWorkLease unrelated;
+        ASSERT_EQ(budget->TryAcquire(RenderWorkClass::Shadow, {.resident = 1}, unrelated),
+                  RenderBudgetResult::Accepted);
+        const AssetId accepted{615};
+        const auto material = Reserve(accepted, RenderResourceKind::Material);
+        // Two actual bindings share a single required texture allocation.
+        auto info = MakeMaterialInfo(accepted, material, {texture, texture});
+        info.dependencies.pop_back();
+        info.declaredPayloadBytes -= sizeof(RenderResourceHandle);
+        const auto second = CreateAndQueue(std::move(info));
+        ASSERT_TRUE(second);
+        EXPECT_EQ(processor.PrepareUpload(*second).result, RenderBudgetResult::Busy);
+        EXPECT_EQ(gateway->PeekUpload().get(), second.get());
+        EXPECT_EQ(budget->GetSnapshot().used.resident, textureBytes + 1);
+        unrelated.Reset();
+        auto ready = processor.PrepareUpload(*second);
+        ASSERT_EQ(ready.result, RenderBudgetResult::Accepted);
+        ASSERT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(ready)),
+                  RenderUploadProcessCode::Accepted);
+        EXPECT_EQ(budget->GetSnapshot().peakDevice, exact);
+        CompleteAndPoll();
+        EXPECT_EQ(registry.GetCommittedDeviceBytes(material), materialBytes);
+        ASSERT_NE(registry.ResolveMaterial(material), nullptr);
+        EXPECT_EQ(registry.ResolveMaterial(material)->textureBindings.size(), 2u);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetMaterialReplacementIncludesOldAndNewButCountsTextureOnce)
+    {
+        constexpr uint64 materialBytes = (sizeof(MaterialGPUConstants) + 255u) & ~uint64{255u};
+        constexpr uint64 exact = 64 + 2 * materialBytes + sizeof(MaterialGPUConstants);
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = exact - 1});
+        processor.SetWorkBudget(budget);
+        device.textureRequirement = 64;
+        const AssetId source{616};
+        const auto texture = Reserve(source, RenderResourceKind::Texture);
+        const auto image = CreateAndQueue(MakeTextureInfo(source, texture));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        const AssetId target{617};
+        const auto material = Reserve(target, RenderResourceKind::Material);
+        const auto first = CreateAndQueue(MakeMaterialInfo(target, material, {texture}));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        const auto revision = registry.GetContentRevision(material);
+        const auto replace = [&](uint64 sourceRevision)
+        {
+            auto info = MakeMaterialInfo(target, material, {texture});
+            info.sequence += sourceRevision;
+            info.operation = RenderResourceContentOperation::Replace;
+            info.sourceRevision = sourceRevision;
+            return CreateAndQueue(std::move(info));
+        };
+        const auto rejected = replace(1);
+        auto tooLarge = processor.PrepareUpload(*rejected);
+        ASSERT_EQ(tooLarge.result, RenderBudgetResult::TooLarge);
+        EXPECT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(tooLarge)),
+                  RenderUploadProcessCode::BudgetExceeded);
+        EXPECT_EQ(gateway->QueryResourceStatus(material).state, RenderResourcePublicState::GPUReady);
+        EXPECT_EQ(registry.GetContentRevision(material), revision);
+        EXPECT_EQ(device.submitCount, 2u);
+
+        budget->SetLimits({.device = exact});
+        const auto retry = replace(2);
+        auto ready = processor.PrepareUpload(*retry);
+        ASSERT_EQ(ready.result, RenderBudgetResult::Accepted);
+        ASSERT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(ready)),
+                  RenderUploadProcessCode::Accepted);
+        EXPECT_EQ(budget->GetSnapshot().peakDevice, exact);
+        CompleteAndPoll();
+        EXPECT_NE(registry.GetContentRevision(material), revision);
+        ASSERT_EQ(retirement.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_EQ(budget->GetSnapshot().used, (RenderWorkBytes{.resident = 64 + materialBytes}));
+
+        // Destination + staging fits uint64 exactly. Even one required byte
+        // more must fail permanently instead of wrapping into the retry path.
+        budget->SetLimits({});
+        device.bufferRequirement = (std::numeric_limits<uint64>::max)() - sizeof(MaterialGPUConstants);
+        const auto overflow = replace(3);
+        auto invalidSize = processor.PrepareUpload(*overflow);
+        EXPECT_EQ(invalidSize.result, RenderBudgetResult::TooLarge);
+        EXPECT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(invalidSize)),
+                  RenderUploadProcessCode::BudgetExceeded);
+        EXPECT_EQ(device.submitCount, 3u);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, RetirementFailureOnReadyReleaseIsTerminalAndRetainsOwnership)
+    {
+        ASSERT_TRUE(registry.Initialize(&gateway->GetStatusTable(), &unboundRetirement));
+        auto budget = std::make_shared<RenderWorkBudget>();
+        processor.SetWorkBudget(budget);
+        const AssetId asset{618};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        const auto owner = CreateAndQueue(MakeMeshInfo(asset, handle));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        ASSERT_EQ(gateway->RequestRelease(handle).code, RenderReleaseCode::Accepted);
+        processor.ProcessRelease(gateway->TryDequeueRelease());
+        EXPECT_TRUE(processor.HasRetirementFailure());
+        EXPECT_EQ(processor.PollCompletion(), GPUCompletionStatus::Lost);
+        EXPECT_EQ(gateway->QueryResourceStatus(handle).state, RenderResourcePublicState::Evicting);
+        EXPECT_EQ(registry.GetCommittedDeviceBytes(handle), 36u);
+        EXPECT_FALSE(device.resourceBufferStates.front()->destroyed);
+        processor.Shutdown();
+        EXPECT_TRUE(processor.HasRetirementFailure());
+        EXPECT_EQ(budget->GetSnapshot().used.resident, 36u);
+        registry.Shutdown();
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, RetirementFailureAfterDeferredReleaseRetainsItsCompletion)
+    {
+        ASSERT_TRUE(registry.Initialize(&gateway->GetStatusTable(), &unboundRetirement));
+        const AssetId asset{619};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        const auto owner = CreateAndQueue(MakeMeshInfo(asset, handle));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        auto context = device.CreateCommandContext(RHICommandQueueType::Graphics);
+        context->Begin();
+        context->End();
+        GPUCompletionToken pending;
+        ASSERT_TRUE(InsertGPUCompletionPoint(pending, tracker.Submit(context.Get())));
+        ASSERT_TRUE(registry.MergeLastUse(handle, pending));
+        ASSERT_EQ(gateway->RequestRelease(handle).code, RenderReleaseCode::Accepted);
+        processor.ProcessRelease(gateway->TryDequeueRelease());
+        ASSERT_EQ(processor.PollCompletion(), GPUCompletionStatus::Pending);
+        EXPECT_FALSE(processor.HasRetirementFailure());
+        device.CompleteLastSubmission();
+        EXPECT_EQ(processor.PollCompletion(), GPUCompletionStatus::Lost);
+        EXPECT_TRUE(processor.HasRetirementFailure());
+        EXPECT_TRUE(processor.HasPendingCompletionWork());
+        EXPECT_FALSE(device.resourceBufferStates.front()->destroyed);
+        EXPECT_EQ(gateway->QueryResourceStatus(handle).state, RenderResourcePublicState::Evicting);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, RetirementFailureOnPartialUploadPreservesRequestAndDeviceLease)
+    {
+        ASSERT_TRUE(registry.Initialize(&gateway->GetStatusTable(), &unboundRetirement));
+        auto budget = std::make_shared<RenderWorkBudget>();
+        processor.SetWorkBudget(budget);
+        const AssetId asset{620};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        const auto owner = CreateAndQueue(MakeMeshInfo(asset, handle));
+        device.failStagingCreation = true;
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::RetirementFailed);
+        EXPECT_TRUE(processor.HasRetirementFailure());
+        EXPECT_EQ(device.submitCount, 0u);
+        EXPECT_EQ(gateway->QueryResourceStatus(handle).state, RenderResourcePublicState::Uploading);
+        EXPECT_TRUE(registry.HasPending(handle));
+        EXPECT_FALSE(device.resourceBufferStates.front()->destroyed);
+        EXPECT_EQ(budget->GetSnapshot().used, (RenderWorkBytes{.resident = 36}));
+        EXPECT_GT(owner.use_count(), 1L);
+        processor.ShutdownDeviceLost();
+        EXPECT_EQ(owner.use_count(), 1L);
+        EXPECT_EQ(budget->GetSnapshot().used.resident, 36u);
+        registry.Shutdown();
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, RetirementFailureOnCancelledReplacementKeepsBothGenerations)
+    {
+        ASSERT_TRUE(registry.Initialize(&gateway->GetStatusTable(), &unboundRetirement));
+        auto budget = std::make_shared<RenderWorkBudget>();
+        processor.SetWorkBudget(budget);
+        const AssetId asset{621};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        const auto owner = CreateAndQueue(MakeMeshInfo(asset, handle));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        const uint64 prior = registry.GetContentRevision(handle);
+        auto info = MakeMeshInfo(asset, handle, true);
+        ++info.sequence;
+        info.operation = RenderResourceContentOperation::Replace;
+        info.sourceRevision = 1;
+        const auto next = CreateAndQueue(std::move(info));
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        ASSERT_EQ(gateway->RequestRelease(handle).code, RenderReleaseCode::Accepted);
+        processor.ProcessRelease(gateway->TryDequeueRelease());
+        device.CompleteLastSubmission();
+        EXPECT_EQ(processor.PollCompletion(), GPUCompletionStatus::Lost);
+        EXPECT_TRUE(processor.HasRetirementFailure());
+        EXPECT_EQ(gateway->QueryResourceStatus(handle).state, RenderResourcePublicState::Evicting);
+        EXPECT_EQ(registry.GetContentRevision(handle), prior);
+        EXPECT_EQ(registry.GetCommittedDeviceBytes(handle), 36u);
+        EXPECT_TRUE(registry.HasPending(handle));
+        EXPECT_EQ(budget->GetSnapshot().used.resident, 108u);
+        EXPECT_EQ(budget->GetSnapshot().used.retiring, 0u);
+        EXPECT_EQ(processor.GetInFlightCount(), 1u);
+        processor.Shutdown();
+        EXPECT_EQ(processor.GetInFlightCount(), 0u);
+        EXPECT_EQ(budget->GetSnapshot().used, (RenderWorkBytes{.resident = 108}));
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetRejectsMismatchedPayloadAndInvalidatedAdmission)
+    {
+        auto budget = std::make_shared<RenderWorkBudget>();
+        processor.SetWorkBudget(budget);
+        for (uint64 id : {607u, 608u})
+        {
+            const AssetId asset{id};
+            const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+            const auto owner = CreateAndQueue(MakeMeshInfo(asset, handle, true));
+            const auto other = ResourceUploadRequest::Create(MakeMeshInfo(asset, handle));
+            ASSERT_TRUE(other.request);
+            auto admission = processor.PrepareUpload(id == 607 ? *other.request : *owner);
+            ASSERT_EQ(admission.result, RenderBudgetResult::Accepted);
+            if (id == 608)
+                budget->Invalidate();
+            EXPECT_EQ(processor.ProcessBudgetedUpload(gateway->TryDequeueUpload(), std::move(admission)),
+                      RenderUploadProcessCode::BudgetExceeded);
+            EXPECT_EQ(device.createCallCount, 0u);
+            EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+            EXPECT_EQ(gateway->QueryResourceStatus(handle).state, RenderResourcePublicState::Failed);
+        }
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, BudgetRollsBackOverflowAllocationExceptionsAndLateGrowth)
+    {
+        auto budget = std::make_shared<RenderWorkBudget>(RenderWorkBudgetLimits{.device = 144});
+        processor.SetWorkBudget(budget);
+        for (uint64 id : {609u, 610u, 611u, 612u})
+        {
+            const AssetId asset{id};
+            const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+            const auto owner = CreateAndQueue(MakeMeshInfo(asset, handle, true));
+            device.bufferRequirement = id == 609 ? (std::numeric_limits<uint64>::max)() - 1 : 0;
+            device.throwOnStaging = id == 610;
+            device.stagingPadding = id == 611 ? 1 : 0;
+            device.failSubmit = id == 612;
+            const auto code = DequeueAndProcess();
+            EXPECT_EQ(code, id == 610 ? RenderUploadProcessCode::ResourceCreationFailed :
+                            id == 612 ? RenderUploadProcessCode::SubmissionFailed :
+                                        RenderUploadProcessCode::BudgetExceeded);
+            EXPECT_EQ(device.submitCount, id == 612 ? 1u : 0u);
+            EXPECT_EQ(owner.use_count(), 1L);
+            EXPECT_EQ(gateway->QueryResourceStatus(handle).state, RenderResourcePublicState::Failed);
+            EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+            EXPECT_FALSE(registry.HasPending(handle));
+        }
+    }
 
     TEST_F(RenderResourceRuntimeFixture,
          LegacyImmediateCommitFailureDoesNotPublishBuffer)
@@ -772,6 +1532,241 @@ namespace
         EXPECT_TRUE(device.resourceBufferStates[0]->destroyed);
 
         processor.ShutdownLegacy();
+    }
+
+    template<typename Index>
+    ResourceUploadRequestCreateInfo MakeBoxUpload(
+        AssetId asset, RenderResourceHandle handle, int32 baseVertex, bool implicit = false)
+    {
+        // Six independently shaded quads, with disconnected UV seams at
+        // geometrically identical corners. The first two vertices are unrelated.
+        constexpr uint32 faces[6][4] = {
+            {0, 4, 6, 2}, {1, 3, 7, 5}, {0, 1, 5, 4},
+            {2, 6, 7, 3}, {0, 2, 3, 1}, {4, 5, 7, 6}};
+        std::vector<Vec3> vertices{Vec3{-99.0f}, Vec3{99.0f}};
+        std::vector<Index> indices;
+        if (!implicit)
+            indices = {0, 1, 2};
+        for (const auto& face : faces)
+        {
+            const auto first = static_cast<int32>(vertices.size()) - baseVertex;
+            for (const uint32 corner : face)
+                vertices.emplace_back(corner & 1u ? 3.0f : -2.0f,
+                                      corner & 2u ? 2.0f : -1.0f,
+                                      corner & 4u ? 3.5f : 3.0f);
+            for (int i : {0, 1, 2, 0, 2, 3})
+                indices.push_back(static_cast<Index>(first + i));
+        }
+        auto info = MakeMeshInfo(asset, handle);
+        auto& payload = std::get<MeshUploadPayload>(info.payload);
+        payload.createInfo.vertexCount = vertices.size();
+        payload.createInfo.indexCount = indices.size();
+        payload.createInfo.indexType = sizeof(Index) == 1 ? MeshUploadIndexType::UInt8 :
+            sizeof(Index) == 2 ? MeshUploadIndexType::UInt16 : MeshUploadIndexType::UInt32;
+        payload.positionRange = {0, vertices.size() * sizeof(Vec3), sizeof(Vec3)};
+        payload.indexRange = {payload.positionRange.size, indices.size() * sizeof(Index), sizeof(Index)};
+        payload.bytes.resize(payload.positionRange.size + payload.indexRange.size);
+        std::memcpy(payload.bytes.data(), vertices.data(), payload.positionRange.size);
+        std::memcpy(payload.bytes.data() + payload.indexRange.offset, indices.data(), payload.indexRange.size);
+        if (!implicit)
+            payload.submeshes = {{0, 3, 0}, {3, 36, baseVertex}};
+        info.declaredPayloadBytes = payload.bytes.size() + payload.submeshes.size() * sizeof(MeshUploadSubmesh);
+        return info;
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, SolidBoxUsesOnlyTheReferencedSubmeshAndExactIndexWidth)
+    {
+        const auto check = [&](AssetId asset, auto index, int32 base, bool implicit)
+        {
+            SCOPED_TRACE(asset.value);
+            const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+            const auto owner = CreateAndQueue(MakeBoxUpload<decltype(index)>(asset, handle, base, implicit));
+            ASSERT_TRUE(owner);
+            ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+            EXPECT_EQ(registry.ResolveMesh(handle), nullptr);
+            CompleteAndPoll();
+            const auto* mesh = registry.ResolveMesh(handle);
+            ASSERT_TRUE(mesh);
+            EXPECT_EQ(mesh->uploadedPositionBounds.GetMin(), Vec3(-99.0f));
+            EXPECT_EQ(mesh->uploadedPositionBounds.GetMax(), Vec3(99.0f));
+            const auto* box = mesh->FindSolidBox(implicit ? 0u : 1u);
+            ASSERT_TRUE(box);
+            EXPECT_EQ(box->GetMin(), Vec3(-2.0f, -1.0f, 3.0f));
+            EXPECT_EQ(box->GetMax(), Vec3(3.0f, 2.0f, 3.5f));
+            EXPECT_EQ(mesh->FindSolidBox(implicit ? 1u : 0u), nullptr);
+            EXPECT_EQ(mesh->FindSolidBox(std::numeric_limits<uint32>::max()), nullptr);
+        };
+        check(AssetId{801}, uint8{}, 2, false);
+        check(AssetId{802}, uint16{}, -3, false);
+        check(AssetId{803}, uint32{}, 2, false);
+        check(AssetId{804}, uint32{}, 0, true);
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, SolidBoxRejectsIncompleteDuplicatedOrDeformingSurfaces)
+    {
+        enum class Fault { Missing, Duplicate, Overlap, Reversed, Degenerate, CrossFace, Interior,
+                           Nonfinite, Flat, BadIndex, NegativeBase, Wind, Skin, Strip };
+        uint64 id = 810;
+        for (auto fault : {Fault::Missing, Fault::Duplicate, Fault::Overlap, Fault::Reversed,
+                           Fault::Degenerate, Fault::CrossFace, Fault::Interior, Fault::Nonfinite,
+                           Fault::Flat, Fault::BadIndex, Fault::NegativeBase, Fault::Wind,
+                           Fault::Skin, Fault::Strip})
+        {
+            SCOPED_TRACE(static_cast<int>(fault));
+            const AssetId asset{id++};
+            const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+            auto info = MakeBoxUpload<uint32>(asset, handle, 0);
+            auto& payload = std::get<MeshUploadPayload>(info.payload);
+            const auto setIndex = [&](uint32 offset, uint32 value)
+            {
+                std::memcpy(payload.bytes.data() + payload.indexRange.offset +
+                            (3 + offset) * sizeof(uint32), &value, sizeof(value));
+            };
+            const auto setZ = [&](uint32 vertex, float32 z)
+            {
+                std::memcpy(payload.bytes.data() + vertex * sizeof(Vec3) + 2 * sizeof(float32), &z, sizeof(z));
+            };
+            switch (fault)
+            {
+            case Fault::Missing: payload.submeshes[1].indexCount = 33; break;
+            case Fault::Duplicate: setIndex(4, 3); setIndex(5, 4); break;
+            case Fault::Overlap: setIndex(3, 3); break; // Same face, wrong diagonal.
+            case Fault::Reversed: setIndex(1, 4); setIndex(2, 3); break;
+            case Fault::Degenerate: setIndex(1, 2); break;
+            case Fault::CrossFace: setIndex(0, 6); break;
+            case Fault::Interior: setZ(2, 3.125f); break;
+            case Fault::Nonfinite: setZ(2, std::numeric_limits<float32>::quiet_NaN()); break;
+            case Fault::Flat:
+                for (uint32 vertex = 2; vertex < payload.createInfo.vertexCount; ++vertex)
+                    setZ(vertex, 3.0f);
+                break;
+            case Fault::BadIndex: setIndex(35, 26); break;
+            case Fault::NegativeBase: payload.submeshes[1].baseVertex = -3; break;
+            case Fault::Wind:
+            {
+                const auto offset = payload.bytes.size();
+                const Vec2 wind{-32768.0f, 1.0f};
+                payload.uv1Range = {offset, payload.createInfo.vertexCount * sizeof(Vec2), sizeof(Vec2)};
+                payload.bytes.resize(offset + payload.uv1Range.size);
+                std::memcpy(payload.bytes.data() + offset + 2 * sizeof(Vec2), &wind, sizeof(wind));
+                break;
+            }
+            case Fault::Skin:
+            {
+                const auto offset = payload.bytes.size();
+                const auto bytes = payload.createInfo.vertexCount * sizeof(Vec4);
+                payload.boneIndexRange = {offset, bytes, sizeof(Vec4)};
+                payload.boneWeightRange = {offset + bytes, bytes, sizeof(Vec4)};
+                payload.bytes.resize(offset + 2 * bytes);
+                break;
+            }
+            case Fault::Strip: payload.submeshes[1].topology = MeshUploadPrimitiveTopology::TriangleStrip; break;
+            }
+            info.declaredPayloadBytes = payload.bytes.size() + payload.submeshes.size() * sizeof(MeshUploadSubmesh);
+            const auto owner = CreateAndQueue(std::move(info));
+            ASSERT_TRUE(owner);
+            ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+            CompleteAndPoll();
+            const auto* mesh = registry.ResolveMesh(handle);
+            ASSERT_TRUE(mesh);
+            EXPECT_EQ(mesh->FindSolidBox(1), nullptr);
+        }
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, SolidBoxCannotBeClaimedByBoundsOrMalformedStreams)
+    {
+        using State = RenderResourcePublicState;
+        using Writer = RenderStatusWriter;
+        for (uint64 fault = 0; fault < 4; ++fault)
+        {
+            SCOPED_TRACE(fault);
+            const AssetId asset{860 + fault};
+            const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+            const auto transition = [&](State before, State after, Writer writer)
+            {
+                return gateway->GetStatusTable().CompareExchange(
+                    handle, {handle.generation, before}, {handle.generation, after}, writer);
+            };
+            ASSERT_TRUE(transition(State::Reserved, State::UploadQueued, Writer::Update));
+            ASSERT_TRUE(transition(State::UploadQueued, State::Uploading, Writer::Render));
+            ASSERT_TRUE(registry.BeginPending(handle, RenderResourceKind::Mesh, {}, asset));
+            auto info = MakeBoxUpload<uint32>(asset, handle, 0);
+            auto& payload = std::get<MeshUploadPayload>(info.payload);
+            payload.createInfo.boundsMin = Vec3(-2.0f, -1.0f, 3.0f);
+            payload.createInfo.boundsMax = Vec3(3.0f, 2.0f, 3.5f);
+            ASSERT_TRUE(registry.SetPendingMeshMetadata(handle, payload));
+            if (fault == 0)
+            {
+                ASSERT_TRUE(registry.SetPendingMeshMetadata(handle, payload.createInfo, payload.submeshes));
+            }
+            else
+            {
+                if (fault == 1)
+                    payload.indexRange.offset = std::numeric_limits<uint64>::max();
+                else if (fault == 2)
+                    payload.positionRange.stride = sizeof(Vec4);
+                else
+                    payload.submeshes[1].indexOffset = std::numeric_limits<uint32>::max();
+                ASSERT_TRUE(registry.SetPendingMeshMetadata(handle, payload));
+            }
+            ASSERT_TRUE(registry.Commit(handle));
+            ASSERT_TRUE(transition(State::Uploading, State::GPUReady, Writer::Render));
+            const auto* mesh = registry.ResolveMesh(handle);
+            ASSERT_TRUE(mesh);
+            EXPECT_EQ(mesh->FindSolidBox(1), nullptr);
+        }
+    }
+
+    TEST_F(RenderResourceRuntimeFixture, SolidBoxProofFollowsCommitRollbackAndHandleGeneration)
+    {
+        const AssetId asset{840};
+        const auto handle = Reserve(asset, RenderResourceKind::Mesh);
+        const auto initial = CreateAndQueue(MakeBoxUpload<uint32>(asset, handle, 0));
+        ASSERT_TRUE(initial);
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        ASSERT_TRUE(registry.ResolveMesh(handle));
+        ASSERT_TRUE(registry.ResolveMesh(handle)->FindSolidBox(1));
+        const auto revision = registry.GetContentRevision(handle);
+        const auto replace = [&](uint64 next)
+        {
+            auto info = MakeBoxUpload<uint32>(asset, handle, 0);
+            info.sequence += next;
+            info.operation = RenderResourceContentOperation::Replace;
+            info.sourceRevision = next;
+            std::get<MeshUploadPayload>(info.payload).submeshes[1].indexCount = 33;
+            return CreateAndQueue(std::move(info));
+        };
+        const auto failed = replace(1);
+        ASSERT_TRUE(failed);
+        device.failNextStagingCommit = true;
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::ResourceCreationFailed);
+        ASSERT_TRUE(registry.ResolveMesh(handle));
+        EXPECT_TRUE(registry.ResolveMesh(handle)->FindSolidBox(1));
+        EXPECT_EQ(registry.GetContentRevision(handle), revision);
+        const auto retry = replace(2);
+        ASSERT_TRUE(retry);
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        ASSERT_TRUE(registry.ResolveMesh(handle));
+        EXPECT_TRUE(registry.ResolveMesh(handle)->FindSolidBox(1));
+        CompleteAndPoll();
+        ASSERT_TRUE(registry.ResolveMesh(handle));
+        EXPECT_FALSE(registry.ResolveMesh(handle)->FindSolidBox(1));
+        EXPECT_GT(registry.GetContentRevision(handle), revision);
+        ASSERT_EQ(gateway->RequestRelease(handle).code, RenderReleaseCode::Accepted);
+        processor.ProcessRelease(gateway->TryDequeueRelease());
+        static_cast<void>(retirement.Poll());
+        const AssetId another{850};
+        const auto fresh = Reserve(another, RenderResourceKind::Mesh);
+        ASSERT_EQ(fresh.slot, handle.slot);
+        EXPECT_NE(fresh.generation, handle.generation);
+        const auto newOwner = CreateAndQueue(MakeBoxUpload<uint32>(another, fresh, 0));
+        ASSERT_TRUE(newOwner);
+        ASSERT_EQ(DequeueAndProcess(), RenderUploadProcessCode::Accepted);
+        CompleteAndPoll();
+        EXPECT_FALSE(registry.ResolveMesh(handle));
+        ASSERT_TRUE(registry.ResolveMesh(fresh));
+        EXPECT_TRUE(registry.ResolveMesh(fresh)->FindSolidBox(1));
     }
 
     TEST_F(RenderResourceRuntimeFixture, MeshCopyIsPendingThenCommitsExactly)

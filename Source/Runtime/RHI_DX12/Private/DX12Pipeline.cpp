@@ -587,11 +587,16 @@ namespace RVX
             return;
         }
 
-        DX12_CHECK(d3dDevice->CreateRootSignature(
+        hr = d3dDevice->CreateRootSignature(
             0,
             signature->GetBufferPointer(),
             signature->GetBufferSize(),
-            IID_PPV_ARGS(&m_rootSignature)));
+            IID_PPV_ARGS(&m_rootSignature));
+        if (FAILED(hr))
+        {
+            m_rootSignature.Reset();
+            RVX_RHI_ERROR("DX12 root signature creation failed: 0x{:08X}", static_cast<uint32>(hr));
+        }
     }
 
     // =============================================================================
@@ -1771,15 +1776,31 @@ namespace RVX
             return nullptr;
         }
 
+        // Validate the two packed offsets before DX12DescriptorSetLayout
+        // computes its uint32 indices. Root CBVs don't consume heap slots.
+        uint64 resources = 0;
+        uint64 samplers = 0;
         for (const RHIBindingLayoutEntry& entry : desc.entries)
         {
-            if ((entry.type == RHIBindingType::UniformBuffer ||
-                 entry.type == RHIBindingType::DynamicUniformBuffer) &&
-                entry.count != 1)
+            if (entry.type == RHIBindingType::UniformBuffer ||
+                entry.type == RHIBindingType::DynamicUniformBuffer)
             {
+                if (entry.count == 1)
+                    continue;
                 RVX_RHI_ERROR(
                     "DX12 descriptor set layout creation failed: root-CBV binding {} must be scalar",
                     entry.binding);
+                return nullptr;
+            }
+            if (entry.type != RHIBindingType::Sampler)
+                resources += entry.count;
+            if (entry.type == RHIBindingType::Sampler || entry.type == RHIBindingType::CombinedTextureSampler)
+                samplers += entry.count;
+            if (resources > DX12DescriptorHeapManager::SHADER_VISIBLE_CBV_SRV_UAV_DESCRIPTORS ||
+                samplers > DX12DescriptorHeapManager::SHADER_VISIBLE_SAMPLER_DESCRIPTORS)
+            {
+                RVX_RHI_ERROR("DX12 binding {} exceeds the shader-visible descriptor heap capacity",
+                              entry.binding);
                 return nullptr;
             }
         }

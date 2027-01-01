@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -747,6 +749,100 @@ namespace
         }
     }
 
+    void VerifyProjectionShaders(RVX::IShaderCompiler& compiler, RVX::RHIBackendType backend)
+    {
+        // The SPIR-V path is also the source for translated backends. Check
+        // the actual PS entries, with the same fullscreen convention as the
+        // renderer. Native motion tests independently inspect their pixels.
+        struct ProjectionCase
+        {
+            const char* entry;
+            bool camera;
+        };
+        constexpr std::array<ProjectionCase, 6> entries{{
+            {"PSMain", true}, {"PSSurface", false}, {"PSHorizon", false},
+            {"PSBilateralHorizontal", false}, {"PSBilateralVertical", false}, {"PSTemporal", false},
+        }};
+        const auto root = fs::path(RVX_SOURCE_DIR) / "Source" / "Runtime" / "Render" / "Shaders";
+        for (const auto& item : entries)
+        {
+            SCOPED_TRACE(item.entry);
+            const auto path = root / (item.camera ? "PostProcess/CameraVelocity.hlsl" : "Lighting/GTAO.hlsl");
+            const std::string name = path.string();
+            const std::string source = ReadTextFile(path);
+            ASSERT_FALSE(source.empty()) << name;
+            RVX::ShaderCompileOptions options;
+            options.stage = RVX::RHIShaderStage::Pixel;
+            options.entryPoint = item.entry;
+            options.sourcePath = name.c_str();
+            options.sourceCode = source.c_str();
+            options.targetBackend = backend;
+            options.enableOptimization = true;
+            if (!item.camera)
+            {
+                options.defines.push_back({
+                    "RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y",
+                    backend == RVX::RHIBackendType::Vulkan || backend == RVX::RHIBackendType::OpenGL
+                        ? "1" : "0"});
+            }
+            const auto support = compiler.QuerySupport(options);
+            ASSERT_TRUE(support.IsSupported()) << support.reason;
+            const auto result = compiler.Compile(options);
+            ASSERT_TRUE(result.success) << result.errorMessage;
+            ASSERT_TRUE(result.reflection.valid);
+            ASSERT_FALSE(result.bytecode.empty());
+            if (backend == RVX::RHIBackendType::DX12)
+                EXPECT_TRUE(HasDXILContainerHeader(result.bytecode));
+            else if (backend == RVX::RHIBackendType::DX11)
+                EXPECT_TRUE(HasDXBCContainerHeader(result.bytecode));
+            else if (backend == RVX::RHIBackendType::Vulkan || backend == RVX::RHIBackendType::OpenGL)
+                EXPECT_TRUE(HasSPIRVHeader(result.bytecode));
+            if (backend == RVX::RHIBackendType::OpenGL)
+            {
+                EXPECT_NE(result.glslSource.find("#version"), std::string::npos);
+                EXPECT_EQ(result.glslVersion, 450u);
+            }
+            if (backend == RVX::RHIBackendType::Metal)
+            {
+                EXPECT_FALSE(result.mslSource.empty());
+                EXPECT_EQ(result.mslEntryPoint, item.entry);
+            }
+            const auto& outputs = result.reflection.outputs;
+            ASSERT_EQ(outputs.size(), 1u);
+            EXPECT_EQ(outputs[0].location, 0u);
+            EXPECT_EQ(outputs[0].format, item.camera ? RVX::RHIFormat::RG32_FLOAT : RVX::RHIFormat::R32_FLOAT);
+            const auto& bindings = result.reflection.resources;
+            const auto requireSlot = [&](RVX::uint32 slot, RVX::RHIBindingType type)
+            {
+                const auto sameSlot = [slot](const auto& binding)
+                {
+                    return binding.set == 0u && binding.binding == slot;
+                };
+                ASSERT_EQ(std::count_if(bindings.begin(), bindings.end(), sameSlot), 1)
+                    << "Missing or ambiguous slot " << slot;
+                const auto found = std::find_if(bindings.begin(), bindings.end(), sameSlot);
+                EXPECT_EQ(found->type, type) << slot;
+                EXPECT_EQ(found->count, 1u) << slot;
+            };
+            requireSlot(0u, RVX::RHIBindingType::UniformBuffer);
+            requireSlot(1u, RVX::RHIBindingType::SampledTexture);
+            const std::string_view entry = item.entry;
+            if (item.camera || entry == "PSSurface")
+                continue;
+
+            requireSlot(2u, RVX::RHIBindingType::SampledTexture);
+            requireSlot(3u, RVX::RHIBindingType::SampledTexture);
+            if (entry == "PSTemporal")
+            {
+                requireSlot(4u, RVX::RHIBindingType::SampledTexture);
+                requireSlot(5u, RVX::RHIBindingType::SampledTexture);
+                requireSlot(6u, RVX::RHIBindingType::SampledTexture);
+            }
+            if (entry != "PSHorizon")
+                requireSlot(7u, RVX::RHIBindingType::Sampler);
+        }
+    }
+
     void VerifyGFX24TAAShaderMatrix(
         RVX::IShaderCompiler& compiler,
         RVX::RHIBackendType backend)
@@ -1122,6 +1218,16 @@ VSOutput main(VSInput input)
             SetDebugName(desc.debugName);
         }
 
+        ~CapturedShader() override
+        {
+            if (onDestroy)
+            {
+                onDestroy();
+            }
+        }
+
+        std::function<void()> onDestroy;
+
         RVX::RHIShaderStage GetStage() const override { return m_stage; }
         const std::vector<RVX::uint8>& GetBytecode() const override { return m_bytecode; }
 
@@ -1138,14 +1244,23 @@ VSOutput main(VSInput input)
         {
         }
 
+        std::function<void()> beforeShaderCreation;
+        std::function<void()> onShaderDestroy;
+
         RVX::RHIShaderRef CreateShader(const RVX::RHIShaderDesc& desc) override
         {
+            if (beforeShaderCreation)
+            {
+                beforeShaderCreation();
+            }
             createShaderCalls++;
             if (desc.bytecode && desc.bytecodeSize > 0)
             {
                 lastShaderSource.assign(static_cast<const char*>(desc.bytecode), static_cast<size_t>(desc.bytecodeSize));
             }
-            return RVX::MakeRef<CapturedShader>(desc);
+            auto shader = RVX::MakeRef<CapturedShader>(desc);
+            shader->onDestroy = onShaderDestroy;
+            return shader;
         }
 
         RVX::RHIBufferRef CreateBuffer(const RVX::RHIBufferDesc&) override { return {}; }
@@ -1527,6 +1642,332 @@ TEST_F(ShaderCompilerValidationFixture, AsyncCompileOwnsOptionStrings)
     EXPECT_EQ((*observedValues)[2], "original.hlsl");
     EXPECT_EQ((*observedValues)[3], "vs_6_0");
     EXPECT_EQ((*observedValues)[4], "RVX_ASYNC_TEST=1");
+}
+
+TEST_F(ShaderCompilerValidationFixture, RepairShaderLoadWaitsForDeviceBeforeReportingCompletion)
+{
+    using namespace std::chrono_literals;
+    TempDirectory temp("rvx_shader_manager_async_creation");
+    RVX::ShaderManagerConfig config;
+    config.cacheDirectory = temp.Path() / "Cache";
+    config.enableMemoryCache = false;
+    config.enableDiskCache = false;
+    config.maxConcurrentCompiles = 1;
+    RVX::ShaderCompileResult compiled;
+    compiled.success = true;
+    compiled.bytecode = {'R', 'V', 'X'};
+    compiled.reflection.valid = true;
+    std::promise<void> creating;
+    auto inDevice = creating.get_future();
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::promise<bool> received;
+    auto callback = received.get_future();
+    CapturingDevice device(RVX::RHIBackendType::DX12);
+    device.beforeShaderCreation = [&]
+    {
+        creating.set_value();
+        gate.wait_for(5s);
+    };
+    RVX::ShaderManager manager(config, std::make_unique<StaticResultCompiler>(compiled));
+    RVX::ShaderLoadDesc desc;
+    desc.entryPoint = "main";
+    desc.stage = RVX::RHIShaderStage::Vertex;
+    const auto handle = manager.LoadFromSourceAsync(
+        &device, desc, "dummy", [&](const RVX::ShaderLoadResult& result)
+        {
+            received.set_value(result.shader != nullptr);
+        });
+    const auto status = inDevice.wait_for(5s);
+    if (status != std::future_status::ready)
+    {
+        release.set_value();
+        FAIL() << "Device was not entered";
+    }
+    EXPECT_FALSE(manager.IsLoadComplete(handle));
+    std::promise<void> waiting;
+    auto waiterStarted = waiting.get_future();
+    auto waiter = std::async(std::launch::async, [&]
+    {
+        waiting.set_value();
+        return manager.WaitForLoad(handle);
+    });
+    EXPECT_EQ(waiterStarted.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(waiter.wait_for(150ms), std::future_status::timeout);
+    EXPECT_FALSE(manager.IsLoadComplete(handle));
+    release.set_value();
+    const auto result = waiter.get();
+    EXPECT_TRUE(result.compileResult.success);
+    EXPECT_EQ(result.compileResult.bytecode, compiled.bytecode);
+    EXPECT_TRUE(manager.IsLoadComplete(handle));
+    ASSERT_EQ(callback.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(callback.get());
+}
+
+TEST_F(ShaderCompilerValidationFixture, RepairShaderNoCallbackReleasesBorrowedDeviceBeforeCompletion)
+{
+    using namespace std::chrono_literals;
+    TempDirectory temp("rvx_shader_lifetime");
+    RVX::ShaderManagerConfig config;
+    config.cacheDirectory = temp.Path() / "Cache";
+    config.enableDiskCache = false;
+    config.enableMemoryCache = false;
+    config.maxConcurrentCompiles = 1;
+    RVX::ShaderCompileResult compiled;
+    compiled.success = true;
+    compiled.bytecode = {'R', 'V', 'X'};
+    compiled.reflection.valid = true;
+    std::promise<void> destroying;
+    auto entered = destroying.get_future();
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    CapturingDevice device(RVX::RHIBackendType::DX12);
+    device.onShaderDestroy = [&]
+    {
+        destroying.set_value();
+        gate.wait_for(5s);
+    };
+    RVX::ShaderManager manager(config, std::make_unique<StaticResultCompiler>(compiled));
+    RVX::ShaderLoadDesc desc;
+    desc.entryPoint = "main";
+    desc.stage = RVX::RHIShaderStage::Vertex;
+    const auto handle = manager.LoadFromSourceAsync(&device, desc, "dummy", {});
+    const auto status = entered.wait_for(5s);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_FALSE(manager.IsLoadComplete(handle));
+    release.set_value();
+    EXPECT_TRUE(manager.WaitForLoad(handle).compileResult.success);
+    EXPECT_TRUE(manager.IsLoadComplete(handle));
+}
+
+TEST_F(ShaderCompilerValidationFixture, RepairShaderShutdownCancelsQueuedWorkBeforeJoining)
+{
+    using namespace std::chrono_literals;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto started = entered->get_future();
+    std::promise<void> release;
+    std::promise<void> retired;
+    auto cancelled = retired.get_future();
+    std::atomic<bool> callbackRan{false};
+    RVX::ShaderCompileService::Config config;
+    config.maxConcurrentCompiles = 1;
+    auto service = std::make_unique<RVX::ShaderCompileService>(
+        std::make_unique<BlockingEchoCompiler>(
+            entered, release.get_future().share(), std::make_shared<std::mutex>(),
+            std::make_shared<std::vector<std::string>>()),
+        config);
+    RVX::ShaderCompileOptions options;
+    options.sourceCode = "echo";
+    service->CompileAsync(options);
+    if (started.wait_for(5s) != std::future_status::ready)
+    {
+        release.set_value();
+        FAIL() << "Compiler never started";
+    }
+    auto owner = std::shared_ptr<void>(nullptr, [&](void*) { retired.set_value(); });
+    service->CompileAsync(options, [&, owner](const RVX::ShaderCompileResult&) { callbackRan = true; });
+    owner.reset();
+    auto stopped = std::async(std::launch::async, [held = std::move(service)]() mutable { held.reset(); });
+    EXPECT_EQ(cancelled.wait_for(2s), std::future_status::ready);
+    release.set_value();
+    stopped.get();
+    EXPECT_FALSE(callbackRan.load());
+}
+
+TEST_F(ShaderCompilerValidationFixture, RepairShaderConcurrentWaitAndCallbackKeepCompleteResult)
+{
+    using namespace std::chrono_literals;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto enteredFuture = entered->get_future();
+    std::promise<void> releaseCompile;
+    std::promise<void> callbackEntered;
+    auto callbackEnteredFuture = callbackEntered.get_future();
+    std::promise<void> waiterFinished;
+    auto waiterFinishedFuture = waiterFinished.get_future();
+    std::promise<bool> callbackResult;
+    auto callbackResultFuture = callbackResult.get_future();
+    const std::vector<RVX::uint8> expectedBytecode{'e', 'c', 'h', 'o'};
+    std::atomic<bool> cancelledCallbackInvoked{false};
+
+    RVX::ShaderCompileService::Config config;
+    config.maxConcurrentCompiles = 1;
+    RVX::ShaderCompileService service(
+        std::make_unique<BlockingEchoCompiler>(
+            entered, releaseCompile.get_future().share(), std::make_shared<std::mutex>(),
+            std::make_shared<std::vector<std::string>>()),
+        config);
+
+    RVX::ShaderCompileOptions options;
+    options.sourceCode = "echo";
+    const auto handle = service.CompileAsync(options, [&](const RVX::ShaderCompileResult& result)
+    {
+        callbackEntered.set_value();
+        // The timeout lets the old implementation recover and report failure
+        // when the callback is invoked with the task mutex held.
+        const bool waiterCouldFinish = waiterFinishedFuture.wait_for(2s) == std::future_status::ready;
+        callbackResult.set_value(waiterCouldFinish && result.success &&
+                                 result.bytecode == expectedBytecode);
+    });
+    const auto started = enteredFuture.wait_for(5s);
+    if (started != std::future_status::ready)
+    {
+        releaseCompile.set_value();
+        FAIL() << "Compile never started";
+    }
+
+    const auto pending = service.CompileAsync(options, [&](const RVX::ShaderCompileResult&)
+    {
+        cancelledCallbackInvoked = true;
+    });
+    const bool cancelled = service.Cancel(pending);
+    auto waiter = std::async(std::launch::async, [&]
+    {
+        RVX::ShaderCompileResult result;
+        if (callbackEnteredFuture.wait_for(5s) == std::future_status::ready)
+        {
+            EXPECT_EQ(service.GetStatus(handle), RVX::CompileStatus::Completed);
+            result = service.Wait(handle);
+        }
+        waiterFinished.set_value();
+        return result;
+    });
+
+    releaseCompile.set_value();
+    ASSERT_TRUE(cancelled);
+    EXPECT_EQ(service.GetStatus(pending), RVX::CompileStatus::Cancelled);
+    EXPECT_FALSE(service.Wait(pending).success);
+    EXPECT_EQ(service.GetStatistics().cancelledCount, 1u);
+    EXPECT_FALSE(cancelledCallbackInvoked.load());
+
+    const auto waited = waiter.get();
+    EXPECT_TRUE(waited.success);
+    EXPECT_EQ(waited.bytecode, expectedBytecode);
+    ASSERT_EQ(callbackResultFuture.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(callbackResultFuture.get());
+    const auto consumed = service.Wait(handle);
+    EXPECT_FALSE(consumed.success);
+    EXPECT_FALSE(consumed.errorMessage.empty());
+    EXPECT_EQ(service.GetStatus(handle), RVX::CompileStatus::Completed);
+}
+
+TEST_F(ShaderCompilerValidationFixture, RepairShaderCallbackExceptionDoesNotStopWorkerOrLoseStatistics)
+{
+    using namespace std::chrono_literals;
+    std::promise<void> callbackEntered;
+    auto callbackEnteredFuture = callbackEntered.get_future();
+    std::promise<void> waiterFinished;
+    auto waiterFinishedFuture = waiterFinished.get_future();
+    std::promise<bool> exercisedThrow;
+    auto exercisedThrowFuture = exercisedThrow.get_future();
+
+    RVX::ShaderCompileService::Config config;
+    config.maxConcurrentCompiles = 1;
+    RVX::ShaderCompileResult compiled;
+    compiled.success = true;
+    compiled.bytecode = {5, 8};
+    RVX::ShaderCompileService service(std::make_unique<StaticResultCompiler>(compiled), config);
+
+    RVX::ShaderCompileOptions options;
+    const auto first = service.CompileAsync(options, [&](const RVX::ShaderCompileResult&)
+    {
+        callbackEntered.set_value();
+        // Only throw after verifying the callback allows concurrent Wait.
+        // This also lets the original implementation finish without terminate.
+        const bool reentered = waiterFinishedFuture.wait_for(2s) == std::future_status::ready;
+        exercisedThrow.set_value(reentered);
+        if (reentered)
+        {
+            throw std::runtime_error("intentional shader callback failure");
+        }
+    });
+
+    ASSERT_EQ(callbackEnteredFuture.wait_for(5s), std::future_status::ready);
+    const auto firstResult = service.Wait(first);
+    waiterFinished.set_value();
+    EXPECT_TRUE(firstResult.success);
+    EXPECT_EQ(firstResult.bytecode, compiled.bytecode);
+    ASSERT_EQ(exercisedThrowFuture.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(exercisedThrowFuture.get());
+
+    const auto second = service.CompileAsync(options);
+    const auto secondResult = service.Wait(second);
+    EXPECT_TRUE(secondResult.success);
+    EXPECT_EQ(secondResult.bytecode, compiled.bytecode);
+    const auto stats = service.GetStatistics();
+    EXPECT_EQ(stats.totalCompiles, 2u);
+    EXPECT_EQ(stats.successCount, 2u);
+    EXPECT_EQ(stats.failureCount, 0u);
+}
+
+TEST_F(ShaderCompilerValidationFixture, RepairShaderCancellationReleasesCallbackOwnersWithoutLocks)
+{
+    using namespace std::chrono_literals;
+    for (const bool cancelAll : {false, true})
+    {
+        SCOPED_TRACE(cancelAll);
+        auto entered = std::make_shared<std::promise<void>>();
+        auto enteredFuture = entered->get_future();
+        std::promise<void> releaseCompile;
+        std::promise<void> ownerReleased;
+        auto ownerReleasedFuture = ownerReleased.get_future();
+        std::promise<void> queueQueried;
+        auto queueQueriedFuture = queueQueried.get_future();
+        std::promise<bool> releasedWithoutLock;
+        auto releasedWithoutLockFuture = releasedWithoutLock.get_future();
+
+        RVX::ShaderCompileService::Config config;
+        config.maxConcurrentCompiles = 1;
+        RVX::ShaderCompileService service(
+            std::make_unique<BlockingEchoCompiler>(
+                entered, releaseCompile.get_future().share(), std::make_shared<std::mutex>(),
+                std::make_shared<std::vector<std::string>>()),
+            config);
+
+        RVX::ShaderCompileOptions options;
+        options.sourceCode = "hold the only worker";
+        const auto active = service.CompileAsync(options);
+        if (enteredFuture.wait_for(5s) != std::future_status::ready)
+        {
+            releaseCompile.set_value();
+            FAIL() << "Compile never started";
+        }
+
+        auto owner = std::shared_ptr<int>(new int{}, [&](int* value)
+        {
+            delete value;
+            ownerReleased.set_value();
+            // Detect reentrant lock contention without wedging the test.
+            releasedWithoutLock.set_value(queueQueriedFuture.wait_for(2s) == std::future_status::ready);
+        });
+        const auto pending = service.CompileAsync(options, [owner](const RVX::ShaderCompileResult&) { (void)owner; });
+        owner.reset();
+
+        auto observer = std::async(std::launch::async, [&]
+        {
+            const bool ranDeleter = ownerReleasedFuture.wait_for(4s) == std::future_status::ready;
+            if (ranDeleter)
+            {
+                EXPECT_EQ(service.GetPendingCount(), 0u);
+                EXPECT_EQ(service.GetStatus(pending), RVX::CompileStatus::Cancelled);
+            }
+            queueQueried.set_value();
+            return ranDeleter;
+        });
+
+        if (cancelAll)
+        {
+            service.CancelAll();
+        }
+        else
+        {
+            EXPECT_TRUE(service.Cancel(pending));
+        }
+        releaseCompile.set_value();
+        EXPECT_TRUE(service.Wait(active).success);
+        EXPECT_TRUE(observer.get());
+        ASSERT_EQ(releasedWithoutLockFuture.wait_for(100ms), std::future_status::ready);
+        EXPECT_TRUE(releasedWithoutLockFuture.get());
+    }
 }
 
 TEST_F(ShaderCompilerValidationFixture, ShaderSourceInfoDetectsIncludeMutation)
@@ -2600,6 +3041,14 @@ TEST_F(ShaderCompilerValidationFixture,
 }
 
 TEST_F(ShaderCompilerValidationFixture,
+       GFX24ProjectionShadersCompileAsDXILWithDescriptorABI)
+{
+    auto compiler = RVX::CreateShaderCompiler();
+    ASSERT_NE(compiler, nullptr);
+    VerifyProjectionShaders(*compiler, RVX::RHIBackendType::DX12);
+}
+
+TEST_F(ShaderCompilerValidationFixture,
        GFX24TAAShadersCompileAsDXILWithDescriptorABI)
 {
     auto compiler = RVX::CreateShaderCompiler();
@@ -2652,6 +3101,14 @@ TEST_F(ShaderCompilerValidationFixture,
     ASSERT_NE(compiler, nullptr);
     VerifyGFX22WeightedBlendedOITShaderMatrix(
         *compiler, RVX::RHIBackendType::DX11);
+}
+
+TEST_F(ShaderCompilerValidationFixture,
+       GFX24ProjectionShadersCompileAsDXBCWithDescriptorABI)
+{
+    auto compiler = RVX::CreateShaderCompiler();
+    ASSERT_NE(compiler, nullptr);
+    VerifyProjectionShaders(*compiler, RVX::RHIBackendType::DX11);
 }
 
 TEST_F(ShaderCompilerValidationFixture,
@@ -2711,6 +3168,14 @@ TEST_F(ShaderCompilerValidationFixture,
 }
 
 TEST_F(ShaderCompilerValidationFixture,
+       GFX24ProjectionShadersCompileAsSPIRVWithDescriptorABI)
+{
+    auto compiler = RVX::CreateShaderCompiler();
+    ASSERT_NE(compiler, nullptr);
+    VerifyProjectionShaders(*compiler, RVX::RHIBackendType::Vulkan);
+}
+
+TEST_F(ShaderCompilerValidationFixture,
        GFX24TAAShadersCompileAsSPIRVWithDescriptorABI)
 {
     auto compiler = RVX::CreateShaderCompiler();
@@ -2764,6 +3229,14 @@ TEST_F(ShaderCompilerValidationFixture,
     ASSERT_NE(compiler, nullptr);
     VerifyGFX22WeightedBlendedOITShaderMatrix(
         *compiler, RVX::RHIBackendType::OpenGL);
+}
+
+TEST_F(ShaderCompilerValidationFixture,
+       GFX24ProjectionShadersCompileAsOpenGLGLSLWithDescriptorABI)
+{
+    auto compiler = RVX::CreateShaderCompiler();
+    ASSERT_NE(compiler, nullptr);
+    VerifyProjectionShaders(*compiler, RVX::RHIBackendType::OpenGL);
 }
 
 TEST_F(ShaderCompilerValidationFixture,
@@ -2862,6 +3335,14 @@ TEST_F(ShaderCompilerValidationFixture,
     ASSERT_NE(compiler, nullptr);
     VerifyGFX22WeightedBlendedOITShaderMatrix(
         *compiler, RVX::RHIBackendType::Metal);
+}
+
+TEST_F(ShaderCompilerValidationFixture,
+       GFX24ProjectionShadersCompileAsMSLWithDescriptorABI)
+{
+    auto compiler = RVX::CreateShaderCompiler();
+    ASSERT_NE(compiler, nullptr);
+    VerifyProjectionShaders(*compiler, RVX::RHIBackendType::Metal);
 }
 
 TEST_F(ShaderCompilerValidationFixture,

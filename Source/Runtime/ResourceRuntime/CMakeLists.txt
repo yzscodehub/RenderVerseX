@@ -43,6 +43,11 @@ target_sources(RVX_ResourceRuntime PRIVATE
     Private/Cooked/CookedModelArtifact.cpp
     Private/Cooked/CookedParticleEffectArtifact.cpp
     Private/Cooked/CookedTextureArtifact.cpp
+    Private/Cooked/VirtualGeometryArtifact.cpp
+    Private/Cooked/VirtualGeometryMeshStream.cpp
+    Private/Cooked/VirtualGeometryPageCache.cpp
+    Private/Cooked/VirtualGeometryPageStream.cpp
+    Private/Cooked/VirtualGeometryPages.cpp
 
     # Concrete resource types
     Private/Types/MeshResource.cpp

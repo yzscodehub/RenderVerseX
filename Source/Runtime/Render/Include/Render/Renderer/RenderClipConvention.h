@@ -10,6 +10,12 @@
 
 namespace RVX
 {
+    /** Involution between semantic (upward) and uploaded raster clip Y. */
+    [[nodiscard]] inline constexpr float32 RasterClipYSign(RHIBackendType backend) noexcept
+    {
+        return backend == RHIBackendType::Vulkan ? -1.0f : 1.0f;
+    }
+
     /**
      * Apply the backend raster convention to an engine-semantic clip matrix.
      *
@@ -27,7 +33,7 @@ namespace RVX
         RHIBackendType backend) noexcept
     {
         Mat4 result = matrix;
-        if (backend == RHIBackendType::Vulkan)
+        if (RasterClipYSign(backend) < 0.0f)
         {
             // GLM indexes matrices as [column][row]. Negating result[1]
             // would mirror the input/world Y column instead of output clip Y.

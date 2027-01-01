@@ -17,12 +17,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <latch>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -3709,6 +3711,70 @@ namespace
     }
 
     TEST(RenderThreadRuntimeValidation,
+         OnlyNativeDeviceLossClassifiesAsDeviceLost)
+    {
+        using RenderRuntimeDetail::ClassifyFailedNativeDrain;
+        using RenderRuntimeDetail::ClassifyNativeRuntimeStatus;
+        EXPECT_EQ(ClassifyNativeRuntimeStatus(RHIDeviceRuntimeStatus::Ready),
+                  RenderRuntimeCode::Running);
+        EXPECT_EQ(ClassifyNativeRuntimeStatus(RHIDeviceRuntimeStatus::FatalError),
+                  RenderRuntimeCode::OwnershipViolation);
+        EXPECT_EQ(ClassifyNativeRuntimeStatus(RHIDeviceRuntimeStatus::DeviceLost),
+                  RenderRuntimeCode::DeviceLost);
+        EXPECT_EQ(ClassifyFailedNativeDrain(RHIDeviceRuntimeStatus::Ready),
+                  RenderShutdownCode::ExecutorJoinFailed);
+        EXPECT_EQ(ClassifyFailedNativeDrain(RHIDeviceRuntimeStatus::FatalError),
+                  RenderShutdownCode::ExecutorJoinFailed);
+        EXPECT_EQ(ClassifyFailedNativeDrain(RHIDeviceRuntimeStatus::DeviceLost),
+                  RenderShutdownCode::DeviceLost);
+    }
+
+    TEST(RenderThreadRuntimeValidation,
+         NativeLossDuringFatalFrameTeardownPreservesFirstRuntimeFailure)
+    {
+        auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
+        probe->frameCode = RenderRuntimeCode::OwnershipViolation;
+        probe->frameMessage = "Accepted frame failed to retire its acquired presentation image";
+        probe->shutdownCode = RenderShutdownCode::DeviceLost;
+        probe->shutdownNativeError = 0xfffffffcU;
+        probe->shutdownMessage = "Vulkan device idle wait failed: VK_ERROR_DEVICE_LOST";
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::Vulkan;
+        auto surface = MakeSurface();
+        surface.backendWindow = surface.nativeWindow;
+        probe->shutdownBackend = RHIBackendType::Vulkan;
+        RenderThreadRuntime runtime(
+            config,
+            surface,
+            RenderExecutorKind::InlineTest,
+            CreateInlineRenderExecutor(),
+            CreateRecordingRenderFrameConsumer(probe));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(901)).code,
+                  RenderFramePublishCode::Accepted);
+
+        const RenderShutdownResult shutdown = runtime.Stop();
+        EXPECT_EQ(shutdown.code, RenderShutdownCode::DeviceLost);
+        EXPECT_EQ(shutdown.resultClass, RenderResultClass::RuntimeFatal);
+        EXPECT_EQ(shutdown.lifecycle, RenderLifecycleState::Failed);
+        EXPECT_EQ(shutdown.terminalCause, RenderTerminalCause::DeviceLost);
+        EXPECT_EQ(shutdown.teardownMode, RenderTeardownMode::DeviceLostTeardown);
+        EXPECT_EQ(shutdown.nativeError, probe->shutdownNativeError);
+        EXPECT_EQ(runtime.GetLastRuntimeResult().code, RenderRuntimeCode::OwnershipViolation);
+
+        const auto diagnostics = runtime.GetDiagnosticsSnapshot();
+        const auto& failure = diagnostics.lastFailure;
+        ASSERT_TRUE(failure.available);
+        EXPECT_EQ(failure.runtime.code, RenderRuntimeCode::OwnershipViolation);
+        EXPECT_EQ(failure.runtime.message, probe->frameMessage);
+        EXPECT_EQ(failure.shutdown.code, RenderShutdownCode::DeviceLost);
+        EXPECT_EQ(failure.shutdown.message, probe->shutdownMessage);
+        EXPECT_EQ(CountOccurrences(failure.context, probe->frameMessage), 1U);
+        EXPECT_EQ(CountOccurrences(failure.context, probe->shutdownMessage), 1U);
+        EXPECT_EQ(diagnostics.lastPresentedFrameSequence, 0U);
+    }
+
+    TEST(RenderThreadRuntimeValidation,
          DedicatedBootstrapIsCoveredByRuntimeStartupWatchdog)
     {
         auto consumerProbe =
@@ -5199,6 +5265,301 @@ namespace
         }
     }
 
+    struct RetryingSurfaceProbe
+    {
+        std::atomic<bool> allowSecondGeneration{false};
+        std::atomic<uint32> attempts{0};
+        std::atomic<uint32> fourthGenerationAttempts{0};
+        std::atomic<uint32> consumedFrames{0};
+        std::atomic<uint32> releases{0};
+        std::atomic<uint32> polls{0};
+        std::atomic<uint32> retirements{0};
+        std::atomic<uint64> sceneRevision{0};
+    };
+
+    class RetryingSurfaceConsumer final : public IRenderFrameConsumer
+    {
+    public:
+        explicit RetryingSurfaceConsumer(std::shared_ptr<RetryingSurfaceProbe> probe)
+            : m_probe(std::move(probe))
+        {
+        }
+
+        RenderRuntimeResult Initialize(const RenderRuntimeConfig& config,
+                                       const NativeSurfaceDesc& surface,
+                                       RenderResourceStatusTable&) override
+        {
+            m_backend = config.backendType;
+            m_generation = surface.generation;
+            return Running();
+        }
+
+        RenderRuntimeResult ApplySurface(const NativeSurfaceDesc& surface) override
+        {
+            if (surface.generation == 2)
+            {
+                auto attempt = Running();
+                attempt.surfaceGeneration = surface.generation;
+                m_probe->attempts.fetch_add(1);
+                if (!m_probe->allowSecondGeneration.load())
+                {
+                    attempt.code = RenderRuntimeCode::SurfaceNotReady;
+                    return attempt;
+                }
+            }
+            if (surface.generation == 4)
+            {
+                auto attempt = Running();
+                attempt.surfaceGeneration = surface.generation;
+                m_probe->fourthGenerationAttempts.fetch_add(1);
+                attempt.code = RenderRuntimeCode::SurfaceNotReady;
+                return attempt;
+            }
+            m_generation = surface.generation;
+            return Running();
+        }
+
+        void ProcessRelease(RenderResourceHandle) override { m_probe->releases.fetch_add(1); }
+        void ProcessUpload(ResourceUploadRequestRef) override {}
+        void PollCompletion() override { m_probe->polls.fetch_add(1); }
+        void RetireCompleted() override { m_probe->retirements.fetch_add(1); }
+
+        RenderRuntimeResult ConsumeFrameV5(const RenderFramePacketV5& packet,
+                                           const RenderSceneDatabase& database) override
+        {
+            EXPECT_EQ(packet.GetHeader().surfaceGeneration, m_generation);
+            m_probe->consumedFrames.fetch_add(1);
+            m_probe->sceneRevision.store(database.GetRevision());
+            auto result = Running();
+            result.frameSequence = packet.GetHeader().sequence;
+            return result;
+        }
+
+        RenderShutdownResult Shutdown(RenderTeardownMode) noexcept override
+        {
+            RenderShutdownResult result;
+            result.code = RenderShutdownCode::Completed;
+            result.backend = m_backend;
+            result.surfaceGeneration = m_generation;
+            return result;
+        }
+
+    private:
+        [[nodiscard]] RenderRuntimeResult Running() const
+        {
+            RenderRuntimeResult result;
+            result.code = RenderRuntimeCode::Running;
+            result.backend = m_backend;
+            result.surfaceGeneration = m_generation;
+            return result;
+        }
+
+        std::shared_ptr<RetryingSurfaceProbe> m_probe;
+        RHIBackendType m_backend = RHIBackendType::None;
+        uint64 m_generation = 0;
+    };
+
+    template<typename Predicate>
+    bool WaitForRetryCondition(const RenderThreadRuntime& runtime,
+                               Predicate predicate)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + RVX_TEST_TIMEOUT;
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (predicate())
+            {
+                return true;
+            }
+            if (runtime.GetLastRuntimeResult().lifecycle == RenderLifecycleState::Failed)
+            {
+                return false;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return false;
+    }
+
+    TEST(RenderThreadRuntimeValidation, RepairSurfaceDefersCarriedAndNewestViewsUntilApplied)
+    {
+        class BeforeAcquireSteps final : public IRenderFrameAcquireHook
+        {
+        public:
+            void BeforeFrameAcquire() noexcept override
+            {
+                if (!armed.load())
+                {
+                    return;
+                }
+                if (iteration++ == 0)
+                {
+                    first.BeforeFrameAcquire();
+                }
+                else
+                {
+                    second.BeforeFrameAcquire();
+                }
+            }
+            std::atomic<bool> armed{false};
+            uint32 iteration = 0;
+            BlockingFrameAcquireHook first;
+            BlockingFrameAcquireHook second;
+        };
+
+        auto steps = std::make_shared<BeforeAcquireSteps>();
+        auto observed = std::make_shared<RetryingSurfaceProbe>();
+        auto consumer = std::make_unique<RetryingSurfaceConsumer>(observed);
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
+            CreateDedicatedRenderExecutor(), std::move(consumer),
+            nullptr, nullptr, nullptr, nullptr, nullptr, steps);
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        steps->first.Arm();
+        steps->second.Arm();
+        steps->armed.store(true);
+        runtime.Wake();
+        if (!steps->first.WaitUntilEntered(RVX_TEST_TIMEOUT))
+        {
+            steps->first.Release();
+            steps->second.Release();
+            FAIL() << "Render owner did not reach first acquisition";
+        }
+
+        // The reliable FIFO was already drained. The acquired old view has to
+        // carry over to the next pump, where its scene update is applied.
+        const auto oldView = PublishFrame(runtime, MakePacket(1));
+        steps->first.Release();
+        if (!steps->second.WaitUntilEntered(RVX_TEST_TIMEOUT))
+        {
+            steps->second.Release();
+            FAIL() << "Render owner did not carry the old view";
+        }
+
+        const auto next = MakeSurface(2, 96, 80);
+        const auto resize = runtime.RequestResize(next);
+        const auto staleView = PublishFrame(runtime, MakeSkyDelta(2, 2, next));
+        const auto latestView = PublishFrame(runtime, MakeSkyDelta(3, 3, next));
+        steps->second.Release();
+        ASSERT_EQ(oldView.code, RenderFramePublishCode::Accepted);
+        ASSERT_EQ(resize.code, RenderResizeCode::Accepted);
+        ASSERT_TRUE(staleView.sceneUpdateAccepted);
+        ASSERT_TRUE(latestView.sceneUpdateAccepted);
+        ASSERT_TRUE(WaitForRetryCondition(runtime, [&] { return observed->attempts.load() >= 2; }));
+        EXPECT_EQ(observed->consumedFrames.load(), 0u);
+        const auto pending = runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(pending.surfaceGeneration, 1u);
+        EXPECT_EQ(pending.lastSubmittedFrameSequence, 0u);
+        EXPECT_EQ(pending.lastPresentedFrameSequence, 0u);
+
+        observed->allowSecondGeneration.store(true);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 3));
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().surfaceGeneration, 2u);
+        EXPECT_EQ(observed->consumedFrames.load(), 1u);
+        EXPECT_EQ(observed->sceneRevision.load(), 3u);
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+    }
+
+    TEST(RenderThreadRuntimeValidation, RepairSurfaceRetryWaitsAndCoalescesWithoutStoppingOtherWork)
+    {
+        auto observed = std::make_shared<RetryingSurfaceProbe>();
+        auto consumer = std::make_unique<RetryingSurfaceConsumer>(observed);
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
+                                    CreateDedicatedRenderExecutor(), std::move(consumer));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        const auto initial = runtime.GetDiagnosticsSnapshot();
+        ASSERT_EQ(runtime.RequestResize(MakeSurface(2, 80, 80)).code,
+                  RenderResizeCode::Accepted);
+        ASSERT_TRUE(WaitForRetryCondition(runtime, [&] { return observed->attempts.load() >= 1; }));
+        const auto resource =
+            runtime.ReserveResource(AssetId{17}, RenderResourceKind::Material);
+        ASSERT_EQ(resource.code, RenderResourceReserveCode::Reserved);
+        ASSERT_EQ(runtime.RequestRelease(resource.handle).code, RenderReleaseCode::Accepted);
+        ASSERT_TRUE(WaitForRetryCondition(runtime, [&] {
+            const auto progress = runtime.GetDiagnosticsSnapshot();
+            return observed->attempts.load() >= 3 && observed->releases.load() == 1u &&
+                   observed->polls.load() >= 3 && observed->retirements.load() >= 3 &&
+                   progress.idleWaitCount >= initial.idleWaitCount + 2;
+        }));
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().surfaceGeneration, 1u);
+
+        const auto replacement = runtime.RequestResize(MakeSurface(3, 96, 80));
+        ASSERT_EQ(replacement.code, RenderResizeCode::CoalescedOlder);
+        EXPECT_EQ(replacement.replacedGeneration, 2u);
+        ASSERT_TRUE(WaitForSurfaceGeneration(runtime, 3));
+        const auto attemptsBefore = observed->attempts.load();
+        ASSERT_EQ(runtime.RequestResize(MakeSurface(4, 96, 96)).code,
+                  RenderResizeCode::Accepted);
+        ASSERT_TRUE(WaitForRetryCondition(runtime, [&] {
+            return observed->fourthGenerationAttempts.load() >= 2;
+        }));
+        EXPECT_EQ(observed->attempts.load(), attemptsBefore);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().surfaceGeneration, 3u);
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().surfaceGeneration, 3u);
+    }
+
+    TEST(RenderThreadRuntimeValidation, RepairSurfaceIncompatibleViewsCannotReplacePendingGeneration)
+    {
+        auto observed = std::make_shared<RetryingSurfaceProbe>();
+        auto consumer = std::make_unique<RetryingSurfaceConsumer>(observed);
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.transports.sceneUpdateCapacity = 8;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
+                                    CreateDedicatedRenderExecutor(), std::move(consumer));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(1)).code, RenderFramePublishCode::Accepted);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 1));
+
+        const auto pending = MakeSurface(2, 96, 80);
+        ASSERT_EQ(runtime.RequestResize(pending).code, RenderResizeCode::Accepted);
+        ASSERT_TRUE(WaitForRetryCondition(runtime, [&] { return observed->attempts.load() >= 1; }));
+        ASSERT_EQ(PublishFrame(runtime, MakeSkyDelta(2, 2, pending)).code,
+                  RenderFramePublishCode::Accepted);
+
+        uint64 sequence = 2;
+        for (const auto& surface : {MakeSurface(1), MakeSurface(3, 96, 80),
+                                    MakeSurface(2, 96, 96)})
+        {
+            ++sequence;
+            const auto result = PublishFrame(runtime, MakeSkyDelta(sequence, sequence, surface));
+            ASSERT_TRUE(result.sceneUpdateAccepted);
+            EXPECT_EQ(result.code, RenderFramePublishCode::Accepted);
+            EXPECT_EQ(result.replacedSequence, 0u);
+            EXPECT_TRUE(result.viewDiscardedForSurface);
+        }
+        ASSERT_TRUE(WaitForRetryCondition(runtime, [&] { return observed->attempts.load() >= 3; }));
+        const auto waiting = runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(waiting.surfaceGeneration, 1u);
+        EXPECT_EQ(waiting.lastAcquiredFrameSequence, 1u);
+        EXPECT_EQ(waiting.lastSubmittedFrameSequence, 1u);
+        EXPECT_EQ(waiting.lastPresentedFrameSequence, 1u);
+        EXPECT_EQ(waiting.lastUnpresentedFrameSequence, 5u);
+        EXPECT_EQ(waiting.frameTransport.surfaceIncompatibleDrops, 3u);
+        EXPECT_EQ(waiting.frameTransport.currentUsage, 1u);
+
+        observed->allowSecondGeneration.store(true);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 2));
+        const auto recovered = runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(recovered.surfaceGeneration, 2u);
+        EXPECT_EQ(recovered.lastAcquiredFrameSequence, 5u);
+        EXPECT_EQ(recovered.lastSubmittedFrameSequence, 2u);
+        EXPECT_EQ(recovered.lastUnpresentedFrameSequence, 5u);
+        EXPECT_EQ(observed->consumedFrames.load(), 2u);
+        EXPECT_EQ(observed->sceneRevision.load(), 5u);
+
+        // Skipped views still advance producer sequence admission. A fresh
+        // exact view can render the scene after all reliable deltas applied.
+        EXPECT_EQ(PublishFrame(runtime, MakeViewOnlyPacket(4, 5, pending)).code,
+                  RenderFramePublishCode::OutOfOrder);
+        ASSERT_EQ(PublishFrame(runtime, MakeViewOnlyPacket(6, 5, pending)).code,
+                  RenderFramePublishCode::Accepted);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 6));
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+    }
+
     TEST(RenderThreadRuntimeValidation, ResizeValidationAndCoalescingAreExplicit)
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
@@ -5307,26 +5668,77 @@ namespace
         EXPECT_EQ(RenderShutdownCode::Completed, runtime.Stop().code);
     }
 
+    class AcquireSteps final : public IRenderFrameAcquireHook
+    {
+    public:
+        void BeforeFrameAcquire() noexcept override
+        {
+            if (!armed.load())
+                return;
+            if (iteration++ == 0)
+                first.BeforeFrameAcquire();
+            else
+                second.BeforeFrameAcquire();
+        }
+        std::atomic<bool> armed{false};
+        uint32 iteration = 0;
+        BlockingFrameAcquireHook first;
+        BlockingFrameAcquireHook second;
+    };
+
+    TEST(RenderThreadRuntimeValidation, RepairSurfaceLateViewAfterApplyKeepsCompatibleMailbox)
+    {
+        auto steps = std::make_shared<AcquireSteps>();
+        auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        RenderThreadRuntime runtime(
+            config, MakeSurface(), RenderExecutorKind::Dedicated,
+            CreateDedicatedRenderExecutor(), CreateRecordingRenderFrameConsumer(probe),
+            nullptr, nullptr, nullptr, nullptr, nullptr, steps);
+        ASSERT_EQ(RenderRuntimeCode::Running, runtime.Start().code);
+        ASSERT_EQ(RenderFramePublishCode::Accepted, PublishFrame(runtime, MakePacket(1)).code);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 1));
+        steps->first.Arm();
+        steps->second.Arm();
+        steps->armed.store(true);
+        runtime.Wake();
+        if (!steps->first.WaitUntilEntered(RVX_TEST_TIMEOUT))
+        {
+            steps->first.Release();
+            steps->second.Release();
+            FAIL() << "Missed acquisition before resize";
+        }
+        const auto next = MakeSurface(2, 96, 80);
+        const auto resize = runtime.RequestResize(next);
+        const auto good = PublishFrame(runtime, MakeViewOnlyPacket(2, 1, next));
+        steps->first.Release();
+        if (!steps->second.WaitUntilEntered(RVX_TEST_TIMEOUT))
+        {
+            steps->second.Release();
+            FAIL() << "Missed acquisition after applying resize";
+        }
+        // Generation 2 is now applied, but its valid view has not yet been
+        // acquired. A later sequence with the old extent must not displace it.
+        const auto late = PublishFrame(runtime, MakeViewOnlyPacket(3, 1, MakeSurface(1)));
+        steps->second.Release();
+        EXPECT_EQ(RenderResizeCode::Accepted, resize.code);
+        EXPECT_EQ(RenderFramePublishCode::Accepted, good.code);
+        EXPECT_EQ(late.replacedSequence, 0U);
+        EXPECT_TRUE(late.viewDiscardedForSurface);
+        EXPECT_FALSE(late.sceneUpdateAccepted);
+        EXPECT_FALSE(good.viewDiscardedForSurface);
+        EXPECT_TRUE(WaitForPresentedFrame(runtime, 2));
+        const auto diag = runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(diag.lastPresentedFrameSequence, 2U);
+        EXPECT_EQ(diag.lastUnpresentedFrameSequence, 3U);
+        EXPECT_EQ(diag.frameTransport.surfaceIncompatibleDrops, 1u);
+        EXPECT_EQ(RenderShutdownCode::Completed, runtime.Stop().code);
+    }
+
     TEST(RenderThreadRuntimeValidation,
          DroppedNewerViewStaysTerminalWhenTheCarriedFrameAlsoMissesPresent)
     {
-        class AcquireSteps final : public IRenderFrameAcquireHook
-        {
-        public:
-            void BeforeFrameAcquire() noexcept override
-            {
-                if (!armed.load())
-                    return;
-                if (iteration++ == 0)
-                    first.BeforeFrameAcquire();
-                else
-                    second.BeforeFrameAcquire();
-            }
-            std::atomic<bool> armed{false};
-            uint32 iteration = 0;
-            BlockingFrameAcquireHook first;
-            BlockingFrameAcquireHook second;
-        };
         auto steps = std::make_shared<AcquireSteps>();
         auto consumer = std::make_unique<TimingDiagnosticsFrameConsumer>();
         consumer->SetFrameResult(RenderRuntimeCode::Running, true);
@@ -5624,6 +6036,289 @@ namespace
                   std::string::npos);
         EXPECT_EQ(completion.find("PopulateDiagnostics(outDiagnostics)"),
                   std::string::npos);
+    }
+
+    struct UploadProbe
+    {
+        std::atomic<RenderBudgetResult> reply{RenderBudgetResult::Busy};
+        std::atomic<uint32> attempts{0};
+        bool failFirstRetirement = false;
+        std::atomic<uint32> consumed{0};
+        // Only read on the owner thread or after the dedicated owner joins.
+        std::vector<uint64> prepared;
+        std::vector<uint64> processed;
+        std::vector<RenderBudgetResult> outcomes;
+        std::vector<long> owners;
+        uint32 releases = 0;
+        uint32 polls = 0;
+        uint32 retirements = 0;
+    };
+
+    class UploadProbeConsumer final : public IRenderFrameConsumer
+    {
+    public:
+        explicit UploadProbeConsumer(UploadProbe& probe) : m_probe(probe) {}
+
+        RenderRuntimeResult Initialize(const RenderRuntimeConfig& config,
+                                       const NativeSurfaceDesc& surface,
+                                       RenderResourceStatusTable&) override
+        {
+            m_result.code = RenderRuntimeCode::Running;
+            m_result.backend = config.backendType;
+            return ApplySurface(surface);
+        }
+
+        RenderRuntimeResult ApplySurface(const NativeSurfaceDesc& surface) override
+        {
+            m_result.surfaceGeneration = surface.generation;
+            return m_result;
+        }
+
+        RenderRuntimeResult ConsumeFrameV5(const RenderFramePacketV5& packet,
+                                           const RenderSceneDatabase&) override
+        {
+            auto result = m_result;
+            result.frameSequence = packet.GetHeader().sequence;
+            return result;
+        }
+
+        RenderUploadAdmission PrepareUpload(const ResourceUploadRequest& head) override
+        {
+            m_probe.prepared.push_back(head.GetSequence());
+            RenderUploadAdmission admission(head, m_probe.reply.load());
+            ++m_probe.attempts;
+            return admission;
+        }
+
+        void ProcessBudgetedUpload(ResourceUploadRequestRef request,
+                                   RenderUploadAdmission admission) override
+        {
+            if (admission.result != RenderBudgetResult::Stale)
+            {
+                EXPECT_TRUE(admission.Matches(*request));
+            }
+            m_probe.outcomes.push_back(admission.result);
+            ProcessUpload(std::move(request));
+        }
+
+        void ProcessUpload(ResourceUploadRequestRef request) override
+        {
+            m_probe.processed.push_back(request->GetSequence());
+            m_probe.owners.push_back(request.use_count());
+            ++m_probe.consumed;
+        }
+
+        void ProcessRelease(RenderResourceHandle) override { ++m_probe.releases; }
+        bool HasRetirementFailure() const noexcept override
+        {
+            return m_probe.failFirstRetirement && m_probe.consumed.load() != 0;
+        }
+        RenderRuntimeResult QueryRuntimeStatus() const override
+        {
+            auto result = m_result;
+            if (HasRetirementFailure())
+                result.code = RenderRuntimeCode::OwnershipViolation;
+            return result;
+        }
+        void PollCompletion() override { ++m_probe.polls; }
+        void RetireCompleted() override { ++m_probe.retirements; }
+
+        RenderShutdownResult Shutdown(RenderTeardownMode) noexcept override
+        {
+            RenderShutdownResult result;
+            result.code = RenderShutdownCode::Completed;
+            return result;
+        }
+
+    private:
+        UploadProbe& m_probe;
+        RenderRuntimeResult m_result;
+    };
+
+    ResourceUploadRequestRef MakeTransportRequest(RenderThreadRuntime& runtime,
+                                                   uint64 sequence,
+                                                   uint32 bytes)
+    {
+        // A single synthetic element has no subresource or dependency metadata
+        // charge. This probe exercises the transport only, with no RHI upload.
+        MeshUploadPayload payload;
+        payload.createInfo.vertexCount = 1;
+        payload.bytes.resize(bytes);
+        payload.positionRange = UploadByteRange{0, bytes, bytes};
+        ResourceUploadRequestCreateInfo info;
+        info.sequence = sequence;
+        info.assetId = AssetId{7000U + sequence};
+        info.kind = RenderResourceKind::Mesh;
+        info.handle = runtime.ReserveResource(info.assetId, info.kind).handle;
+        info.declaredPayloadBytes = bytes;
+        info.payload = std::move(payload);
+        auto result = ResourceUploadRequest::Create(std::move(info));
+        EXPECT_EQ(result.code, ResourceUploadRequestCreateCode::Created);
+        return result.request;
+    }
+
+    TEST(RenderThreadRuntimeValidation, UploadIterationChecksRemainingBytesBeforePreparingHead)
+    {
+        UploadProbe probe;
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.workBudget.emplace();
+        config.iterationBudgets.uploadBytes = 8;
+        config.iterationBudgets.uploadTime = 1s;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::InlineTest,
+                                    CreateInlineRenderExecutor(),
+                                    std::make_unique<UploadProbeConsumer>(probe));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        // Hold the head while the inline executor receives all enqueue wakes.
+        uint64 sequence = 0;
+        for (uint32 size : {6U, 6U, 2U, 12U, 1U})
+        {
+            ASSERT_EQ(runtime.TryEnqueueUpload(MakeTransportRequest(runtime, ++sequence, size)).code,
+                      RenderUploadEnqueueCode::Accepted);
+        }
+        EXPECT_TRUE(probe.processed.empty());
+        EXPECT_EQ(probe.prepared, std::vector<uint64>(5, 1));
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().uploadTransport.currentByteUsage, 27U);
+        probe.prepared.clear();
+        probe.reply = RenderBudgetResult::Accepted;
+        for (uint32 total : {1U, 3U, 4U, 5U})
+        {
+            ASSERT_EQ(runtime.PumpOnce(), RenderPumpDecision::Progressed);
+            EXPECT_EQ(probe.processed.size(), total);
+            EXPECT_EQ(probe.prepared, probe.processed);
+        }
+        EXPECT_EQ(probe.processed, (std::vector<uint64>{1, 2, 3, 4, 5}));
+        EXPECT_EQ(probe.owners, std::vector<long>(5, 1));
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().uploadTransport.currentByteUsage, 0U);
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+    }
+
+    TEST(RenderThreadRuntimeValidation, RetirementFailureStopsBeforeTheNextQueuedUpload)
+    {
+        UploadProbe probe;
+        probe.failFirstRetirement = true;
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.workBudget.emplace();
+        config.iterationBudgets.uploadTime = 1s;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::InlineTest,
+                                    CreateInlineRenderExecutor(),
+                                    std::make_unique<UploadProbeConsumer>(probe));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        for (uint64 sequence : {1u, 2u})
+            ASSERT_EQ(runtime.TryEnqueueUpload(MakeTransportRequest(runtime, sequence, 6)).code,
+                      RenderUploadEnqueueCode::Accepted);
+        probe.prepared.clear();
+        probe.reply = RenderBudgetResult::Accepted;
+        // Let the executor observe Stop and publish its exit. Calling PumpOnce
+        // directly would bypass that notification on the terminal iteration.
+        ASSERT_EQ(runtime.TryEnqueueUpload(MakeTransportRequest(runtime, 3, 6)).code,
+                  RenderUploadEnqueueCode::Accepted);
+        EXPECT_EQ(runtime.GetLastRuntimeResult().code, RenderRuntimeCode::OwnershipViolation);
+        EXPECT_EQ(probe.prepared, std::vector<uint64>{1});
+        EXPECT_EQ(probe.processed, std::vector<uint64>{1});
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+    }
+
+    TEST(RenderThreadRuntimeValidation, UploadBusyRetriesAfterIdleWithoutProducerWake)
+    {
+        UploadProbe probe;
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.workBudget.emplace();
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
+                                    CreateDedicatedRenderExecutor(),
+                                    std::make_unique<UploadProbeConsumer>(probe));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        const auto start = runtime.GetDiagnosticsSnapshot();
+        ASSERT_EQ(runtime.TryEnqueueUpload(MakeTransportRequest(runtime, 1, 6)).code,
+                  RenderUploadEnqueueCode::Accepted);
+        const auto deadline = std::chrono::steady_clock::now() + RVX_TEST_TIMEOUT;
+        while (probe.attempts.load() < 3U && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        ASSERT_GE(probe.attempts.load(), 3U);
+        const auto blocked = runtime.GetDiagnosticsSnapshot();
+        EXPECT_GE(blocked.idleWaitCount, start.idleWaitCount + 2U);
+        EXPECT_EQ(blocked.uploadTransport.currentRequestUsage, 1U);
+        EXPECT_EQ(blocked.uploadTransport.currentByteUsage, 6U);
+        EXPECT_EQ(probe.consumed.load(), 0U);
+        probe.reply = RenderBudgetResult::Accepted;
+        while (probe.consumed.load() == 0U && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        EXPECT_EQ(probe.consumed.load(), 1U);
+        ASSERT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+        EXPECT_EQ(probe.owners, std::vector<long>(1, 1));
+    }
+
+    TEST(RenderThreadRuntimeValidation, BusyUploadAllowsFrameReleaseRetirementAndShutdown)
+    {
+        UploadProbe probe;
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.workBudget.emplace();
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::InlineTest,
+                                    CreateInlineRenderExecutor(),
+                                    std::make_unique<UploadProbeConsumer>(probe));
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        auto first = MakeTransportRequest(runtime, 1, 6);
+        auto next = MakeTransportRequest(runtime, 2, 6);
+        ASSERT_TRUE(first && next);
+        const auto handle = first->GetHandle();
+        const auto pending = next->GetHandle();
+        std::weak_ptr<const ResourceUploadRequest> payload = next;
+        ASSERT_EQ(runtime.TryEnqueueUpload(first).code, RenderUploadEnqueueCode::Accepted);
+        ASSERT_EQ(runtime.TryEnqueueUpload(next).code, RenderUploadEnqueueCode::Accepted);
+        first.reset();
+        next.reset();
+        const auto polls = probe.polls;
+        ASSERT_EQ(PublishFrame(runtime, MakePacket(1)).code, RenderFramePublishCode::Accepted);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().lastPresentedFrameSequence, 1U);
+        EXPECT_GT(probe.polls, polls);
+        EXPECT_EQ(probe.retirements, probe.polls);
+        EXPECT_TRUE(probe.processed.empty());
+        ASSERT_EQ(runtime.RequestRelease(handle).code, RenderReleaseCode::Accepted);
+        EXPECT_EQ(probe.releases, 1U);
+        EXPECT_EQ(probe.outcomes, std::vector<RenderBudgetResult>{RenderBudgetResult::Stale});
+        EXPECT_EQ(probe.owners, std::vector<long>{1});
+        EXPECT_EQ(payload.use_count(), 1);
+        EXPECT_EQ(runtime.QueryResourceStatus(pending).state, RenderResourcePublicState::UploadQueued);
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+        EXPECT_TRUE(payload.expired());
+        EXPECT_EQ(runtime.QueryResourceStatus(pending).failure, RenderResourceFailureCode::Cancelled);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().uploadTransport.currentRequestUsage, 0U);
+    }
+
+    TEST(RenderThreadRuntimeValidation, UploadPreparationIsOptInAndOnlyBusyDefers)
+    {
+        for (bool enabled : {false, true})
+        {
+            UploadProbe probe;
+            RenderRuntimeConfig config;
+            config.backendType = RHIBackendType::DX11;
+            if (enabled)
+                config.workBudget.emplace();
+            RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::InlineTest,
+                                        CreateInlineRenderExecutor(),
+                                        std::make_unique<UploadProbeConsumer>(probe));
+            ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+            uint64 sequence = 0;
+            for (auto result : {RenderBudgetResult::TooLarge, RenderBudgetResult::Invalid,
+                                RenderBudgetResult::Stale, RenderBudgetResult::Accepted})
+            {
+                probe.reply = result;
+                ASSERT_EQ(runtime.TryEnqueueUpload(MakeTransportRequest(runtime, ++sequence, 2)).code,
+                          RenderUploadEnqueueCode::Accepted);
+                ASSERT_EQ(probe.processed.size(), sequence);
+                if (enabled)
+                {
+                    ASSERT_EQ(probe.outcomes.size(), sequence);
+                    EXPECT_EQ(probe.outcomes.back(), result);
+                }
+            }
+            EXPECT_EQ(probe.prepared.size(), enabled ? 4U : 0U);
+            EXPECT_EQ(probe.outcomes.size(), enabled ? 4U : 0U);
+            EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+        }
     }
 
     TEST(RenderThreadRuntimeValidation, PumpProcessesReleaseBeforeUpload)
@@ -6185,3 +6880,440 @@ namespace
         });
 } // namespace
 } // namespace RVX
+
+namespace RVX
+{
+namespace
+{
+    // Gate individual successful dequeues without holding either runtime lock.
+    // The owner alone assigns pump indices. The fixture observes the indices
+    // under the gate lock before allowing the owner to resume.
+    class SceneDrainGate final : public IRenderFrameAcquireHook
+    {
+    public:
+        explicit SceneDrainGate(uint64 lastGatedRevision)
+            : m_lastGatedRevision(lastGatedRevision) {}
+
+        void AfterSceneUpdateAcquired(uint64 revision) noexcept override
+        {
+            if (revision >= m_dequeuePump.size())
+                return;
+            std::unique_lock lock(m_mutex);
+            m_dequeuePump[revision] = m_pump;
+            m_changed.notify_all();
+            if (revision >= 2 && revision <= m_lastGatedRevision)
+            {
+                if (!m_changed.wait_for(lock, RVX_TEST_TIMEOUT * 2, [&] {
+                        return m_allReleased || m_released[revision];
+                    }))
+                    m_gateTimedOut = true;
+            }
+        }
+
+        void AfterSceneUpdateApplied(uint64 revision) noexcept override
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_applicationCount < m_applied.size())
+                m_applied[m_applicationCount++] = revision;
+            else
+                m_applicationOverflow = true;
+        }
+
+        void BeforeFrameAcquire() noexcept override
+        {
+            std::lock_guard lock(m_mutex);
+            ++m_pump;
+        }
+
+        bool WaitForDequeue(uint64 revision)
+        {
+            std::unique_lock lock(m_mutex);
+            return m_changed.wait_for(lock, RVX_TEST_TIMEOUT, [&] {
+                return m_dequeuePump[revision] != 0;
+            });
+        }
+
+        uint64 DequeuePump(uint64 revision)
+        {
+            std::lock_guard lock(m_mutex);
+            return m_dequeuePump[revision];
+        }
+
+        void Release(uint64 revision)
+        {
+            {
+                std::lock_guard lock(m_mutex);
+                m_released[revision] = true;
+            }
+            m_changed.notify_all();
+        }
+
+        void ReleaseAll()
+        {
+            {
+                std::lock_guard lock(m_mutex);
+                m_allReleased = true;
+            }
+            m_changed.notify_all();
+        }
+
+        std::vector<uint64> AppliedRevisions()
+        {
+            std::lock_guard lock(m_mutex);
+            return {m_applied.begin(), m_applied.begin() + m_applicationCount};
+        }
+
+        bool ObservationComplete()
+        {
+            std::lock_guard lock(m_mutex);
+            return !m_applicationOverflow && !m_gateTimedOut;
+        }
+
+    private:
+        static constexpr std::size_t RevisionCapacity = 8;
+        std::mutex m_mutex;
+        std::condition_variable m_changed;
+        const uint64 m_lastGatedRevision;
+        std::array<uint64, RevisionCapacity> m_dequeuePump{};
+        std::array<uint64, RevisionCapacity> m_applied{};
+        std::array<bool, RevisionCapacity> m_released{};
+        std::size_t m_applicationCount = 0;
+        uint64 m_pump = 1;
+        bool m_allReleased = false;
+        bool m_applicationOverflow = false;
+        bool m_gateTimedOut = false;
+    };
+
+    struct UnblockSceneDrainOnExit
+    {
+        SceneDrainGate& gate;
+        ~UnblockSceneDrainOnExit() { gate.ReleaseAll(); }
+    };
+
+    struct SceneDrainObservations
+    {
+        std::atomic<uint64> lastResizeGeneration{0};
+        std::atomic<uint64> lastConsumedRevision{0};
+        std::atomic<uint64> viewCount{0};
+        std::atomic<uint64> uploadCount{0};
+        std::atomic<uint64> releaseCount{0};
+        std::atomic<uint64> wrongViewCount{0};
+        std::atomic<uint64> normalShutdownCount{0};
+    };
+
+    class SceneDrainConsumer final : public IRenderFrameConsumer
+    {
+    public:
+        explicit SceneDrainConsumer(SceneDrainObservations& observed) : m_observed(observed) {}
+
+        RenderRuntimeResult Initialize(const RenderRuntimeConfig& config,
+                                       const NativeSurfaceDesc& surface,
+                                       RenderResourceStatusTable& status) override
+        {
+            m_generation = surface.generation;
+            return m_presenting.Initialize(config, surface, status);
+        }
+
+        RenderRuntimeResult ApplySurface(const NativeSurfaceDesc& surface) override
+        {
+            m_generation = surface.generation;
+            m_observed.lastResizeGeneration.store(surface.generation);
+            return m_presenting.ApplySurface(surface);
+        }
+
+        RenderRuntimeResult ConsumeFrameV5(const RenderFramePacketV5& packet,
+                                           const RenderSceneDatabase& database) override
+        {
+            const auto& header = packet.GetHeader();
+            if (header.requiredSceneRevision > database.GetRevision() ||
+                header.surfaceGeneration != m_generation)
+                ++m_observed.wrongViewCount;
+            auto result = m_presenting.ConsumeFrameV5(packet, database);
+            m_observed.lastConsumedRevision.store(database.GetRevision());
+            ++m_observed.viewCount;
+            return result;
+        }
+
+        void ProcessUpload(ResourceUploadRequestRef) override { ++m_observed.uploadCount; }
+        void ProcessRelease(RenderResourceHandle) override { ++m_observed.releaseCount; }
+        void PollCompletion() override {}
+        void RetireCompleted() override {}
+
+        void PopulateDiagnostics(RenderDiagnosticsSnapshot& diagnostics) const override
+        {
+            m_presenting.PopulateDiagnostics(diagnostics);
+        }
+
+        RenderShutdownResult Shutdown(RenderTeardownMode mode) noexcept override
+        {
+            if (mode == RenderTeardownMode::NormalDrain)
+                ++m_observed.normalShutdownCount;
+            return m_presenting.Shutdown(mode);
+        }
+
+    private:
+        SceneDrainObservations& m_observed;
+        PresentingSceneConsumer m_presenting;
+        uint64 m_generation = 0;
+    };
+
+    TEST(RenderThreadRuntimeValidation, ReliableUpdatesYieldWithoutDroppingRevisions)
+    {
+        auto gate = std::make_shared<SceneDrainGate>(5);
+        SceneDrainObservations observed;
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.transports.sceneUpdateCapacity = 2u;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
+            CreateDedicatedRenderExecutor(), std::make_unique<SceneDrainConsumer>(observed),
+            nullptr, nullptr, nullptr, nullptr, nullptr, gate);
+        const UnblockSceneDrainOnExit cleanup{*gate};
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+
+        auto upload = MakeTransportRequest(runtime, 1, 8);
+        ASSERT_TRUE(upload);
+        const auto release = runtime.ReserveResource(AssetId{8100u}, RenderResourceKind::Material);
+        ASSERT_EQ(release.code, RenderResourceReserveCode::Reserved);
+        ASSERT_TRUE(PublishFrame(runtime, MakePacket(1)).sceneUpdateAccepted);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 1));
+
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(2, 2)).sceneUpdateAccepted);
+        ASSERT_TRUE(gate->WaitForDequeue(2));
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(3, 3)).sceneUpdateAccepted);
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(4, 4)).sceneUpdateAccepted);
+        // Capacity two is now full. Rejected offer changes neither revision
+        // nor producer sequence, and the same logical update can be retried.
+        EXPECT_EQ(PublishFrame(runtime, MakeSkyDelta(5, 5)).code,
+                  RenderFramePublishCode::SceneUpdateBackpressure);
+        ASSERT_EQ(runtime.TryEnqueueUpload(std::move(upload)).code, RenderUploadEnqueueCode::Accepted);
+        ASSERT_EQ(runtime.RequestRelease(release.handle).code, RenderReleaseCode::Accepted);
+        gate->Release(2);
+        ASSERT_TRUE(gate->WaitForDequeue(3));
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(5, 5)).sceneUpdateAccepted);
+        gate->Release(3);
+        ASSERT_TRUE(gate->WaitForDequeue(4));
+
+        // Even though the producer kept the queue nonempty, revision 4 must
+        // belong to the next pump, after the release and upload stages ran.
+        EXPECT_EQ(gate->DequeuePump(2), gate->DequeuePump(3));
+        EXPECT_GT(gate->DequeuePump(4), gate->DequeuePump(3));
+        EXPECT_EQ(observed.uploadCount.load(), 1u);
+        EXPECT_EQ(observed.releaseCount.load(), 1u);
+        // Mailbox still had the revision-5 view. The owner cannot consume it
+        // while only revisions 1 through 3 have applied.
+        EXPECT_EQ(observed.viewCount.load(), 1u);
+        EXPECT_EQ(gate->AppliedRevisions(), (std::vector<uint64>{1, 2, 3}));
+
+        // Request resize while the owner is inside the scene stage. The new
+        // generation view requires the last accepted reliable mutation.
+        const auto resized = MakeSurface(2, 96, 80);
+        ASSERT_EQ(runtime.RequestResize(resized).code, RenderResizeCode::Accepted);
+        const auto view = PublishFrame(runtime, MakeViewOnlyPacket(6, 5, resized));
+        ASSERT_TRUE(view.code == RenderFramePublishCode::Accepted ||
+                    view.code == RenderFramePublishCode::ReplacedOlder);
+        ASSERT_FALSE(view.viewDiscardedForSurface);
+        gate->Release(4);
+        ASSERT_TRUE(gate->WaitForDequeue(5));
+        gate->Release(5);
+
+        ASSERT_TRUE(WaitForSurfaceGeneration(runtime, 2));
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 6));
+        const auto diagnostics = runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(observed.lastResizeGeneration.load(), 2u);
+        EXPECT_EQ(observed.lastConsumedRevision.load(), 5u);
+        EXPECT_EQ(observed.viewCount.load(), 2u);
+        EXPECT_EQ(observed.wrongViewCount.load(), 0u);
+        EXPECT_EQ(diagnostics.sceneValues.appliedSceneRevision, 5u);
+        EXPECT_TRUE(diagnostics.mutationEvidence.presentedScene.IsValid());
+        EXPECT_EQ(gate->AppliedRevisions(), (std::vector<uint64>{1, 2, 3, 4, 5}));
+        EXPECT_TRUE(gate->ObservationComplete());
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+        EXPECT_EQ(observed.normalShutdownCount.load(), 1u);
+    }
+
+    TEST(RenderThreadRuntimeValidation, StopDiscardsReliableBacklogAfterTheOwnerSlice)
+    {
+        auto gate = std::make_shared<SceneDrainGate>(3);
+        SceneDrainObservations observed;
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.transports.sceneUpdateCapacity = 2u;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
+            CreateDedicatedRenderExecutor(), std::make_unique<SceneDrainConsumer>(observed),
+            nullptr, nullptr, nullptr, nullptr, nullptr, gate);
+        const UnblockSceneDrainOnExit cleanup{*gate};
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        ASSERT_TRUE(PublishFrame(runtime, MakePacket(1)).sceneUpdateAccepted);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 1));
+
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(2, 2)).sceneUpdateAccepted);
+        ASSERT_TRUE(gate->WaitForDequeue(2));
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(3, 3)).sceneUpdateAccepted);
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(4, 4)).sceneUpdateAccepted);
+        gate->Release(2);
+        ASSERT_TRUE(gate->WaitForDequeue(3));
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(5, 5)).sceneUpdateAccepted);
+
+        RenderShutdownResult shutdown;
+        std::jthread stopper([&] { shutdown = runtime.Stop(); });
+        const UnblockSceneDrainOnExit unblockStop{*gate};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        bool stopPublished = false;
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (runtime.GetLastRuntimeResult().code == RenderRuntimeCode::StopRequested)
+            {
+                stopPublished = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        if (stopPublished)
+        {
+            const auto late = PublishFrame(runtime, MakeSkyDelta(6, 6));
+            EXPECT_EQ(late.code, RenderFramePublishCode::ShuttingDown);
+            EXPECT_FALSE(late.sceneUpdateAccepted);
+        }
+        // Release before joining even if Stop publication timed out. Keep
+        // fatal test assertions outside this blocked-join window.
+        gate->ReleaseAll();
+        stopper.join();
+
+        ASSERT_TRUE(stopPublished);
+        EXPECT_EQ(shutdown.code, RenderShutdownCode::Completed);
+        EXPECT_EQ(observed.normalShutdownCount.load(), 1u);
+        EXPECT_EQ(observed.viewCount.load(), 1u);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().lastPresentedFrameSequence, 1u);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().lastSubmittedFrameSequence, 1u);
+        EXPECT_EQ(gate->DequeuePump(4), 0u);
+        EXPECT_EQ(gate->DequeuePump(5), 0u);
+        // Revision 3 was already owner-owned at Stop. Keeping or abandoning
+        // that popped item is allowed; queued revisions 4 and 5 must never apply.
+        const auto applied = gate->AppliedRevisions();
+        EXPECT_TRUE(applied == (std::vector<uint64>{1, 2}) ||
+                    applied == (std::vector<uint64>{1, 2, 3}));
+        EXPECT_TRUE(gate->ObservationComplete());
+    }
+
+    TEST(RenderThreadRuntimeValidation, RejectedResetNeedsCheckpointAcrossSceneSlices)
+    {
+        auto gate = std::make_shared<SceneDrainGate>(6);
+        SceneDrainObservations observed;
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.transports.sceneUpdateCapacity = 2u;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
+            CreateDedicatedRenderExecutor(), std::make_unique<SceneDrainConsumer>(observed),
+            nullptr, nullptr, nullptr, nullptr, nullptr, gate);
+        const UnblockSceneDrainOnExit cleanup{*gate};
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+
+        // A light exercises the retained source identity check without
+        // introducing an unrelated dependency on a registered mesh.
+        const auto fullScene = [](uint64 revision, uint32 entitySlot)
+        {
+            RenderLightSnapshot light;
+            light.lightId = 11;
+            light.source = {.sceneRuntimeId = 1, .entitySlot = entitySlot, .entityGeneration = 0};
+            light.type = RenderLightType::Point;
+            light.intensityUnit = RenderLightIntensityUnit::Lumen;
+            light.intensity = 12.0F;
+            RenderSceneMutationAccumulator update;
+            update.Begin(0, true);
+            EXPECT_TRUE(update.UpsertLight(light, true));
+            update.UpsertSky({});
+            update.UpsertEnvironment({});
+            auto packet = MakeViewOnlyPacket(revision, revision);
+            packet.sceneUpdate =
+                std::make_unique<const RenderSceneUpdateBatch>(update.Build(revision));
+            return packet;
+        };
+        ASSERT_TRUE(PublishFrame(runtime, fullScene(1, 11)).sceneUpdateAccepted);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 1));
+
+        // Admission succeeds, but changing the source behind a live ID is
+        // rejected by the database. Deltas straddle the end of this slice.
+        ASSERT_TRUE(PublishFrame(runtime, fullScene(2, 12)).sceneUpdateAccepted);
+        ASSERT_TRUE(gate->WaitForDequeue(2));
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(3, 3)).sceneUpdateAccepted);
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(4, 4)).sceneUpdateAccepted);
+        gate->Release(2);
+        ASSERT_TRUE(gate->WaitForDequeue(3));
+        EXPECT_TRUE(PublishFrame(runtime, MakeViewOnlyPacket(5, 4)).sceneCheckpointRequested);
+        gate->Release(3);
+        ASSERT_TRUE(gate->WaitForDequeue(4));
+        EXPECT_GT(gate->DequeuePump(4), gate->DequeuePump(3));
+        EXPECT_EQ(observed.viewCount.load(), 1u);
+
+        const auto retry = PublishFrame(runtime, fullScene(6, 11));
+        ASSERT_TRUE(retry.sceneUpdateAccepted);
+        EXPECT_FALSE(retry.sceneCheckpointRequested);
+        gate->Release(4);
+        ASSERT_TRUE(gate->WaitForDequeue(6));
+        EXPECT_EQ(gate->AppliedRevisions(), (std::vector<uint64>{1}));
+        EXPECT_EQ(observed.viewCount.load(), 1u);
+        gate->Release(6);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 6));
+        const auto restored = runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(restored.mutationEvidence.presentedScene.databaseTransition,
+                  RenderSceneDatabaseTransition::FullReset);
+        EXPECT_EQ(observed.lastConsumedRevision.load(), 6u);
+        EXPECT_EQ(observed.viewCount.load(), 2u);
+        const auto subsequent = PublishFrame(runtime, MakeSkyDelta(7, 7));
+        ASSERT_TRUE(subsequent.sceneUpdateAccepted);
+        EXPECT_FALSE(subsequent.sceneCheckpointRequested);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 7));
+        EXPECT_EQ(gate->AppliedRevisions(), (std::vector<uint64>{1, 6, 7}));
+        EXPECT_EQ(observed.wrongViewCount.load(), 0u);
+        EXPECT_TRUE(gate->ObservationComplete());
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+    }
+
+    TEST(RenderThreadRuntimeValidation, LatestViewWaitsForAllReliableSlices)
+    {
+        auto gate = std::make_shared<SceneDrainGate>(7);
+        SceneDrainObservations observed;
+        RenderRuntimeConfig config;
+        config.backendType = RHIBackendType::DX11;
+        config.transports.sceneUpdateCapacity = 2u;
+        RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
+            CreateDedicatedRenderExecutor(), std::make_unique<SceneDrainConsumer>(observed),
+            nullptr, nullptr, nullptr, nullptr, nullptr, gate);
+        const UnblockSceneDrainOnExit cleanup{*gate};
+        ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
+        ASSERT_TRUE(PublishFrame(runtime, MakePacket(1)).sceneUpdateAccepted);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 1));
+
+        // As soon as one revision is dequeued, keep the FIFO full again.
+        // Only the view may be replaced. Its backing mutations must survive.
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(2, 2)).sceneUpdateAccepted);
+        ASSERT_TRUE(gate->WaitForDequeue(2));
+        ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(3, 3)).sceneUpdateAccepted);
+        for (uint64 revision = 2; revision <= 5; ++revision)
+        {
+            ASSERT_TRUE(gate->WaitForDequeue(revision));
+            ASSERT_TRUE(PublishFrame(runtime, MakeSkyDelta(revision + 2, revision + 2))
+                            .sceneUpdateAccepted);
+            gate->Release(revision);
+        }
+        ASSERT_TRUE(gate->WaitForDequeue(6));
+        EXPECT_GT(gate->DequeuePump(4), gate->DequeuePump(3));
+        EXPECT_GT(gate->DequeuePump(6), gate->DequeuePump(5));
+        const auto waiting = runtime.GetDiagnosticsSnapshot();
+        EXPECT_EQ(waiting.lastAcquiredFrameSequence, 7u);
+        EXPECT_EQ(waiting.lastPresentedFrameSequence, 1u);
+        EXPECT_EQ(observed.viewCount.load(), 1u);
+        gate->Release(6);
+        ASSERT_TRUE(gate->WaitForDequeue(7));
+        EXPECT_EQ(observed.viewCount.load(), 1u);
+        gate->Release(7);
+        ASSERT_TRUE(WaitForPresentedFrame(runtime, 7));
+        EXPECT_EQ(observed.viewCount.load(), 2u);
+        EXPECT_EQ(observed.lastConsumedRevision.load(), 7u);
+        EXPECT_EQ(observed.wrongViewCount.load(), 0u);
+        EXPECT_EQ(gate->AppliedRevisions(), (std::vector<uint64>{1, 2, 3, 4, 5, 6, 7}));
+        EXPECT_TRUE(gate->ObservationComplete());
+        EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
+    }
+}
+}

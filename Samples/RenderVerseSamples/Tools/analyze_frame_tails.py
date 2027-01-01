@@ -189,6 +189,7 @@ def make_frames(summary, run, run_id, rows):
                        presentIntervalMinusAccepted=present_ms - phases["accepted"])
         work_key = json.dumps([work, submission], sort_keys=True, separators=(",", ":"))
         frames.append({"tick": tick, "sourceFrameSequence": sequence, "metrics": metrics,
+                       "presentIntervalNs": present_ns,
                        "overBudget": present_ns > FRAME_BUDGET_NS,
                        "matchKey": (run["scene"], run["backend"], tick, work_key)})
     return frames
@@ -205,19 +206,79 @@ def subtract(left, right):
             for key, value in left.items()}
 
 
+def check_present_clock(recorded, total_ns, p95_ns):
+    # Older studies report only floating-point milliseconds. New studies
+    # include both clock fields and cannot discard just one of them.
+    if "totalPresentIntervalNs" in recorded or "p95PresentIntervalNs" in recorded:
+        for key, expected in (("totalPresentIntervalNs", total_ns), ("p95PresentIntervalNs", p95_ns)):
+            require(type(recorded.get(key)) is int and recorded[key] == expected,
+                    f"{key} disagrees with the measured frame clock")
+
+
 def summarize_intervals(ordered, run, realtime):
-    fps = 1000.0 / statistics.fmean(ordered)
-    p95 = ordered[math.ceil(.95 * len(ordered)) - 1]
-    p99 = ordered[math.ceil(.99 * len(ordered)) - 1]
-    meets = fps >= MINIMUM_REALTIME_FPS and p95 <= FRAME_BUDGET_NS / 1e6 if realtime else None
+    """Compatibility entry for offline callers supplying sorted milliseconds."""
+    return summarize_intervals_ns([round(ms * 1e6) for ms in ordered], run, realtime)
+
+
+def summarize_intervals_ns(ordered, run, realtime):
+    """Evaluate the budget in integer clock units before computing display values."""
+    total_ns = sum(ordered)
+    elapsed_limit = len(ordered) * 1_000_000_000
+    fps = elapsed_limit / total_ns
+    p95_ns = ordered[math.ceil(.95 * len(ordered)) - 1]
+    p95 = p95_ns / 1e6
+    p99 = ordered[math.ceil(.99 * len(ordered)) - 1] / 1e6
+    meets = (elapsed_limit >= MINIMUM_REALTIME_FPS * total_ns and
+             p95_ns <= FRAME_BUDGET_NS) if realtime else None
     if "timings" in run:
         recorded = run["timings"]
+        check_present_clock(recorded, total_ns, p95_ns)
+        if "p99PresentIntervalNs" in recorded or "overRealtimeBudgetFrames" in recorded:
+            require(uint(recorded, "p99PresentIntervalNs", minimum=1) == ordered[math.ceil(.99 * len(ordered)) - 1]
+                    and recorded["presentReturnIntervalMs"]["p99"] == p99
+                    and uint(recorded, "overRealtimeBudgetFrames") ==
+                    sum(x > FRAME_BUDGET_NS for x in ordered), "Reported presentation tail disagrees with frames")
         for actual, claimed in ((fps, recorded["meanFps"]), (p95, recorded["presentReturnIntervalMs"]["p95"])):
             require(type(claimed) in (int, float) and math.isclose(actual, claimed, rel_tol=1e-10),
                     f"Recorded timings disagree with the frames for {run['artifacts']}")
     require(run.get("meetsBudget", meets) is meets,
             f"Recorded budget verdict disagrees with the frames for {run['artifacts']}")
-    return dict(meanFps=fps, p95Ms=p95, p99Ms=p99, maxMs=ordered[-1], recomputedMeetsRealtimeBudget=meets)
+    return dict(meanFps=fps, p95Ms=p95, p99Ms=p99, maxMs=ordered[-1] / 1e6, recomputedMeetsRealtimeBudget=meets)
+
+
+def budget_failures(summary, results=None):
+    """Preserve the historical harness verdict while reporting Vulkan separately in new SceneGI runs."""
+    roles = "sceneGIBudgetPolicy" in summary
+    require(roles == ("referenceMisses" in summary), "Partial timing policy")
+    if roles:
+        require(summary["sceneGIBudgetPolicy"] == "dx12-hard-vulkan-reference-v1" and
+                summary.get("sceneGI") in ("diffuse", "lit") and summary.get("showcaseProfile") == "realtime"
+                and summary.get("evaluatesRealtimeBudget") is True, "Invalid SceneGI budget policy")
+    failures, references = [], []
+    for index, run in enumerate(summary["runs"]):
+        # Some archived runs omit a verdict. Their raw intervals still decide.
+        measured = results[index]["recomputedMeetsRealtimeBudget"] if results is not None else None
+        missing = run.get("meetsBudget", measured) is False
+        if roles:
+            api = run["backend"]
+            times = run["timings"]
+            count = uint(times["presentReturnIntervalMs"], "count", minimum=1)
+            reasons = []
+            if count * 1_000_000_000 < MINIMUM_REALTIME_FPS * uint(times, "totalPresentIntervalNs", minimum=1):
+                reasons.append("meanFps")
+            if uint(times, "p95PresentIntervalNs", minimum=1) > FRAME_BUDGET_NS:
+                reasons.append("presentP95")
+            require(api in ("dx12", "vulkan") and run["budgetRole"] == ("hard" if api == "dx12" else "reference")
+                    and run["meetsBudget"] is (not reasons) and run["budgetMissReasons"] == reasons,
+                    "Wrong SceneGI timing role or budget attribution")
+            if missing and api == "vulkan":
+                references.append(run["artifacts"])
+                continue
+        if missing:
+            failures.append(f"{run['artifacts']} missed the real-time FPS or P95 presentation budget.")
+    if roles:
+        require(summary["referenceMisses"] == references, "Incomplete Vulkan deadline observations")
+    return failures
 
 
 def analyze_summary(path):
@@ -237,12 +298,12 @@ def analyze_summary(path):
         for frame in frames:
             if not frame["overBudget"]:
                 controls[frame["matchKey"]].append(frame["metrics"])
-    results, all_deltas, errors = [], [], []
+    results, all_deltas = [], []
     for run, run_id, frames in runs:
-        ordered = sorted(f["metrics"]["presentInterval"] for f in frames)
-        timing = summarize_intervals(ordered, run, realtime)
-        if timing["recomputedMeetsRealtimeBudget"] is False:
-            errors.append(f"{run['artifacts']} missed the real-time FPS or P95 presentation budget.")
+        ordered = sorted(f["presentIntervalNs"] for f in frames)
+        timing = summarize_intervals_ns(ordered, run, realtime)
+        if "sceneGIBudgetPolicy" in summary:
+            require("p99PresentIntervalNs" in run["timings"], "Missing measured SceneGI tail")
         slow = []
         run_deltas = []
         for frame in frames:
@@ -262,6 +323,7 @@ def analyze_summary(path):
                             unmatchedFrames=len(slow) - len(run_deltas), slowFrames=slow,
                             meanSlowMinusControlMs=mean_metrics(run_deltas) if run_deltas else None, **timing))
     # Keep complete budget misses. A provenance or runner error invalidates the study.
+    errors = budget_failures(summary, results)
     require(summary["errors"] == errors and summary["passed"] is (not errors),
             "Recorded summary result disagrees with the frame budgets or contains a runner error")
     over = sum(run["overBudgetFrames"] for run in results)

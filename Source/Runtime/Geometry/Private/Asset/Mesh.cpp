@@ -2,9 +2,11 @@
 
 #include <mikktspace.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
+#include <span>
 
 namespace RVX
 {
@@ -13,6 +15,71 @@ namespace RVX
         constexpr float RVX_TANGENT_EPSILON = 1.0e-8f;
         constexpr float RVX_UV_DETERMINANT_EPSILON = 1.0e-12f;
         constexpr float RVX_GEOMETRIC_DEGENERACY_RELATIVE_EPSILON = 1.0e-12f;
+
+        struct MeshPositionView
+        {
+            const float* values = nullptr;
+            size_t vertexCount = 0;
+
+            [[nodiscard]] Vec3 Get(size_t vertex) const
+            {
+                const size_t offset = vertex * 3u;
+                return {values[offset], values[offset + 1u], values[offset + 2u]};
+            }
+        };
+
+        [[nodiscard]] MeshPositionView GetPositionView(const Mesh& mesh)
+        {
+            const VertexAttribute* positions = mesh.GetAttribute(VertexBufferNames::Position);
+            if (!positions || positions->GetType() != AttributeType::Float ||
+                positions->GetComponents() != 3u || !positions->GetData())
+            {
+                return {};
+            }
+
+            const size_t count = positions->GetVertexCount();
+            if (count == 0u || count != mesh.GetVertexCount() ||
+                count > std::numeric_limits<size_t>::max() / (3u * sizeof(float)))
+            {
+                return {};
+            }
+
+            return {static_cast<const float*>(positions->GetData()), count};
+        }
+
+        [[nodiscard]] int64 ResolveSubMeshVertex(uint32 index, const SubMesh& subMesh)
+        {
+            return static_cast<int64>(index) + subMesh.baseVertex;
+        }
+
+        [[nodiscard]] bool AreSubMeshIndicesValid(const SubMesh& subMesh,
+                                                 std::span<const uint32> indices,
+                                                 size_t vertexCount)
+        {
+            const size_t offset = subMesh.indexOffset;
+            const size_t count = subMesh.indexCount;
+            if (offset > indices.size() || count > indices.size() - offset)
+            {
+                return false;
+            }
+
+            const auto range = indices.subspan(offset, count);
+            return std::all_of(range.begin(), range.end(), [&](uint32 index)
+            {
+                const int64 resolved = ResolveSubMeshVertex(index, subMesh);
+                return resolved >= 0 && static_cast<uint64>(resolved) < vertexCount;
+            });
+        }
+
+        [[nodiscard]] bool AreSubMeshesValid(std::span<const SubMesh> subMeshes,
+                                            std::span<const uint32> indices,
+                                            size_t vertexCount)
+        {
+            return std::all_of(subMeshes.begin(), subMeshes.end(), [&](const SubMesh& subMesh)
+            {
+                return AreSubMeshIndicesValid(subMesh, indices, vertexCount);
+            });
+        }
 
         bool IsFiniteVec3(const Vec3& value)
         {
@@ -178,16 +245,16 @@ namespace RVX
             {
                 return TangentCornerSplitBuildResult::VertexLimitExceeded;
             }
-            if (!source.ValidateSubMeshes())
-            {
-                return TangentCornerSplitBuildResult::CopyFailed;
-            }
             for (const SubMesh& subMesh : source.GetSubMeshes())
             {
                 if (subMesh.baseVertex != 0)
                 {
                     return TangentCornerSplitBuildResult::BaseVertexUnsupported;
                 }
+            }
+            if (!source.ValidateSubMeshes())
+            {
+                return TangentCornerSplitBuildResult::CopyFailed;
             }
 
             const size_t sourceVertexCount = source.GetVertexCount();
@@ -647,91 +714,99 @@ namespace RVX
 
     bool Mesh::ComputeBoundingBox()
     {
-        const VertexAttribute* posAttr = GetAttribute(VertexBufferNames::Position);
-        if (!posAttr || posAttr->GetVertexCount() == 0)
+        const MeshPositionView positions = GetPositionView(*this);
+        if (positions.vertexCount == 0u)
         {
             return false;
         }
 
-        AABB bbox;
-        const float* data = static_cast<const float*>(posAttr->GetData());
-        size_t vertexCount = posAttr->GetVertexCount();
-
-        for (size_t i = 0; i < vertexCount; ++i)
+        AABB bounds;
+        for (size_t vertex = 0; vertex < positions.vertexCount; ++vertex)
         {
-            Vec3 pos(data[i * 3], data[i * 3 + 1], data[i * 3 + 2]);
-            bbox.Expand(pos);
+            bounds.Expand(positions.Get(vertex));
         }
 
-        m_boundingBox = bbox;
+        m_boundingBox = bounds;
         return true;
     }
 
     bool Mesh::ValidateSubMeshes() const
     {
-        for (const auto& sm : m_subMeshes)
+        if (m_subMeshes.empty())
         {
-            if (sm.indexOffset + sm.indexCount > m_indexCount)
-            {
-                return false;
-            }
+            return true;
         }
-        return true;
+
+        const MeshPositionView positions = GetPositionView(*this);
+        const std::vector<uint32> indices = GetIndices32();
+        return positions.vertexCount != 0u && indices.size() == m_indexCount &&
+            AreSubMeshesValid(m_subMeshes, indices, positions.vertexCount);
     }
 
     void Mesh::ComputeSubMeshBounds()
     {
-        const VertexAttribute* posAttr = GetAttribute(VertexBufferNames::Position);
-        if (!posAttr) return;
-
-        const float* positions = static_cast<const float*>(posAttr->GetData());
-        std::vector<uint32_t> indices = GetIndices32();
-
-        for (auto& sm : m_subMeshes)
+        if (m_subMeshes.empty())
         {
-            if (sm.indexOffset + sm.indexCount > indices.size())
-            {
-                continue;
-            }
+            return;
+        }
 
+        const MeshPositionView positions = GetPositionView(*this);
+        const std::vector<uint32> indices = GetIndices32();
+        // Validate every range before writing any of the bounds.
+        if (positions.vertexCount == 0u || indices.size() != m_indexCount ||
+            !AreSubMeshesValid(m_subMeshes, indices, positions.vertexCount))
+        {
+            return;
+        }
+
+        const std::span<const uint32> indexBuffer(indices);
+        for (SubMesh& subMesh : m_subMeshes)
+        {
             AABB bounds;
-            for (uint32_t i = 0; i < sm.indexCount; ++i)
+            for (const uint32 index : indexBuffer.subspan(subMesh.indexOffset, subMesh.indexCount))
             {
-                uint32_t idx = indices[sm.indexOffset + i];
-                Vec3 pos(positions[idx * 3], positions[idx * 3 + 1], positions[idx * 3 + 2]);
-                bounds.Expand(pos);
+                bounds.Expand(positions.Get(static_cast<size_t>(ResolveSubMeshVertex(index, subMesh))));
             }
             if (bounds.IsValid())
             {
-                sm.localBounds = bounds;
+                subMesh.localBounds = bounds;
             }
         }
     }
 
     bool Mesh::IsValid() const
     {
-        return m_vertexCount > 0 && HasAttribute(VertexBufferNames::Position);
+        return GetPositionView(*this).vertexCount != 0u;
     }
 
     bool Mesh::GenerateNormals()
     {
-        const VertexAttribute* posAttr = GetAttribute(VertexBufferNames::Position);
-        if (!posAttr || m_indexCount == 0)
+        const MeshPositionView positionView = GetPositionView(*this);
+        const std::vector<uint32> indices = GetIndices32();
+        if (positionView.vertexCount == 0u ||
+            m_primitiveType != PrimitiveType::Triangles ||
+            indices.empty() || indices.size() % 3u != 0u ||
+            // A whole-buffer triangle list has no per-submesh vertex offset.
+            std::any_of(m_subMeshes.begin(), m_subMeshes.end(), [](const SubMesh& subMesh)
+            {
+                return subMesh.baseVertex != 0;
+            }) ||
+            !std::all_of(indices.begin(), indices.end(), [&](uint32 index)
+            {
+                return index < positionView.vertexCount;
+            }))
         {
             return false;
         }
 
         std::vector<Vec3> positions;
-        positions.reserve(posAttr->GetVertexCount());
-        const float* data = static_cast<const float*>(posAttr->GetData());
-        for (size_t i = 0; i < posAttr->GetVertexCount(); ++i)
+        positions.reserve(positionView.vertexCount);
+        for (size_t vertex = 0; vertex < positionView.vertexCount; ++vertex)
         {
-            positions.emplace_back(data[i * 3], data[i * 3 + 1], data[i * 3 + 2]);
+            positions.push_back(positionView.Get(vertex));
         }
 
-        std::vector<uint32_t> indices = GetIndices32();
         std::vector<Vec3> normals = ComputeVertexNormalsTriList(positions, indices);
-
         if (normals.empty())
         {
             return false;
@@ -743,13 +818,9 @@ namespace RVX
 
     bool Mesh::GenerateFlatNormalsTriList()
     {
-        const VertexAttribute* positionAttribute =
-            GetAttribute(VertexBufferNames::Position);
+        const MeshPositionView sourcePositions = GetPositionView(*this);
         const std::vector<uint32> sourceIndices = GetIndices32();
-        if (!positionAttribute ||
-            positionAttribute->GetType() != AttributeType::Float ||
-            positionAttribute->GetComponents() != 3u ||
-            positionAttribute->GetVertexCount() == 0u ||
+        if (sourcePositions.vertexCount == 0u ||
             !m_subMeshes.empty() ||
             m_primitiveType != PrimitiveType::Triangles ||
             sourceIndices.empty() || sourceIndices.size() % 3u != 0u)
@@ -757,14 +828,7 @@ namespace RVX
             return false;
         }
 
-        const size_t sourceVertexCount = positionAttribute->GetVertexCount();
-        const float* sourcePositions =
-            static_cast<const float*>(positionAttribute->GetData());
-        if (!sourcePositions)
-        {
-            return false;
-        }
-
+        const size_t sourceVertexCount = sourcePositions.vertexCount;
         std::vector<Vec3> flatNormals(sourceIndices.size());
         for (size_t triangle = 0; triangle < sourceIndices.size(); triangle += 3u)
         {
@@ -777,18 +841,9 @@ namespace RVX
                 return false;
             }
 
-            const Vec3 position0(
-                sourcePositions[index0 * 3u],
-                sourcePositions[index0 * 3u + 1u],
-                sourcePositions[index0 * 3u + 2u]);
-            const Vec3 position1(
-                sourcePositions[index1 * 3u],
-                sourcePositions[index1 * 3u + 1u],
-                sourcePositions[index1 * 3u + 2u]);
-            const Vec3 position2(
-                sourcePositions[index2 * 3u],
-                sourcePositions[index2 * 3u + 1u],
-                sourcePositions[index2 * 3u + 2u]);
+            const Vec3 position0 = sourcePositions.Get(index0);
+            const Vec3 position1 = sourcePositions.Get(index1);
+            const Vec3 position2 = sourcePositions.Get(index2);
             if (!IsFiniteVec3(position0) || !IsFiniteVec3(position1) ||
                 !IsFiniteVec3(position2))
             {

@@ -17,6 +17,10 @@ namespace RVX
 {
     class IFramePublicationGate;
     class RenderSubsystem;
+    struct RenderDiagnosticsSnapshot;
+    struct RenderRuntimeResult;
+    struct RenderFramePublishResult;
+    struct RenderShutdownResult;
 
     /** @brief One immutable candidate transferred to the Render transport. */
     struct EcsRenderFrameTransportCandidate
@@ -87,6 +91,19 @@ namespace RVX
         /** Fresh observation shared by the frame transport and ECS owner. */
         [[nodiscard]] EcsSceneRenderPublicationProgress
         ReadCompletedProgress() const noexcept;
+
+        /** Translate transport acceptance independently from ownership of the view. */
+        [[nodiscard]] static EcsRenderFrameTransportDisposition ResolveDisposition(
+            const RenderFramePublishResult& result) noexcept;
+
+        /** Distinguishes actual device-loss teardown from timeout or join failure. */
+        [[nodiscard]] static bool IsDeviceLostTeardown(
+            const RenderShutdownResult& result) noexcept;
+
+        /** Projects runtime and teardown evidence into the same publication state. */
+        [[nodiscard]] static EcsSceneRenderPublicationProgress ResolveCompletedProgress(
+            const RenderRuntimeResult& runtime,
+            const RenderDiagnosticsSnapshot* diagnostics) noexcept;
 
     private:
         RenderSubsystem& m_render;
@@ -171,7 +188,10 @@ namespace RVX
         [[nodiscard]] bool ObserveCompletedProgress(
             EcsSceneRenderPublicationProgress progress);
 
-        void ConfirmBackendDrained() noexcept { m_proofGateway.ConfirmBackendDrained(); }
+        void ConfirmBackendDrained(bool deviceLost = false) noexcept
+        {
+            m_proofGateway.ConfirmBackendDrained(deviceLost);
+        }
 
         [[nodiscard]] ResourceSceneAdapters::IEcsSceneAssetRetirementProofGateway&
         GetAssetRetirementProofGateway() noexcept

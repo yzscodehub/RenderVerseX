@@ -18,6 +18,28 @@ IDENTITY = ("runId", "sample", "view", "backend", "adapterName", "driverVersion"
             "sourceCommit", "preset", "quality")
 COUNTERS = ("directOpaqueDraws", "indirectOpaqueBatches", "indirectSourcePackets",
             "visibleObjects", "directionalShadowDraws", "localShadowDraws")
+GI_FIELDS = ("sceneGI", "sceneGISamples", "sceneGISamplingFlags")
+# Cache verification permits GraphicsOnly diagnostics. Screen verification
+# and mask audits still require screenshot-only launches.
+GI_TIMING_FLAGS = (0, 1, 2, 3, 16, 17, 18, 19, 64, 65, 192, 193, 320, 321, 576, 577)
+CACHE_MODES = ("source", "fill", "verify", "reuse")
+GI_MODES = {"sceneGISurfaceMode": ((192, 193), CACHE_MODES, "--scene-gi-surface"),
+            "sceneGIRadianceMode": ((320, 321), CACHE_MODES, "--scene-gi-radiance"),
+            "sceneGIAdaptiveMode": ((576, 577), ("observe", "reuse"), "--scene-gi-adaptive")}
+GI_PHASES = {
+    "trace": ("RayTracedDiffuseGI",),
+    "selection": ("DiffuseGIProbeSelection",),
+    "spatial": ("DiffuseGISpatial1", "DiffuseGISpatial2"),
+    "temporal": ("DiffuseGITemporalResolve",),
+    "composite": ("DiffuseGIReplacement",),
+    "clear": ("DiffuseGICounterClear",),
+    "diagnostics": ("DiffuseGIDiagnosticReadback",),
+    "rtBuild": ("RayTracingSceneBuild",),
+}
+GATHER_PHASES = GI_PHASES | {"selection": ("DiffuseGIProbePlan8",), "gather": ("DiffuseGIProbeGather8",)}
+STATIC_VIEWS = {"rainfall-gorge": ("hero", "shore", "forest", "cascade", "vista"),
+                "roadside-station": ("hero", "bay", "detail"), "authored-living-room": ("hero",),
+                "bistro-showcase": ("hero", "street", "overview", "interior")}
 
 
 def require(condition, message):
@@ -66,6 +88,18 @@ def schema_hash(names):
     return value
 
 
+def sampling_mode(record, flags):
+    selected = (None, None)
+    for field, (allowed, modes, _) in GI_MODES.items():
+        if flags in allowed:
+            mode = text(record, field)
+            require(mode in modes, f"Invalid {field}")
+            selected = (field, mode)
+        else:
+            require(field not in record, f"Unexpected {field}")
+    return selected
+
+
 def header(report):
     require(isinstance(report, dict) and report.get("schema") == "RVX.ShowcaseGpuPassReport" and
             uint(report, "schemaVersion") == 1 and report.get("diagnosticOnly") is True and
@@ -91,6 +125,16 @@ def header(report):
     require(uint(report, "warmupFrames") == WARMUP and uint(report, "measuredFrames") == MEASURED and
             isinstance(report.get("frames"), list) and len(report["frames"]) == MEASURED,
             "Expected 60 warmup and 300 measured frames")
+    if any(k in report for k in GI_FIELDS):
+        require(report.get("sceneGI") == "diffuse" and uint(report, "sceneGISamples") == 1 and
+                uint(report, "sceneGISamplingFlags", 32) in GI_TIMING_FLAGS, "Invalid SceneGI mode or audit flags")
+        require(identity["pipeline"] == "deferred" and identity["renderPath"] == "direct" and
+                identity["showcaseProfile"] == "realtime" and identity["view"] in STATIC_VIEWS[identity["sample"]],
+                "SceneGI requires a static Realtime Deferred Direct profile")
+        identity.update({key: report[key] for key in GI_FIELDS})
+    key, mode = sampling_mode(report, identity.get("sceneGISamplingFlags"))
+    if mode:
+        identity[key] = mode
     return identity
 
 
@@ -115,6 +159,123 @@ def distribution(values):
             "p95Ms": ordered[math.ceil(.95 * len(ordered)) - 1]}
 
 
+def validate_scene_gi_passes(names, flags):
+    require(type(flags) is int and flags in GI_TIMING_FLAGS, "Invalid SceneGI timing flags")
+    phases = GATHER_PHASES if flags & 64 else GI_PHASES
+    counts = Counter(names)
+    required = {name for group, group_names in phases.items() if group != "rtBuild"
+                for name in group_names if group != "selection" or flags & (2 | 64)}
+    actual = {n for n in names if n.startswith(("DiffuseGI", "RayTracedDiffuseGI"))}
+    require(actual == required and all(counts[name] == 1 for name in required) and
+            counts["RayTracingSceneBuild"] <= 1,
+            "Missing, repeated or unexpected SceneGI work")
+    # Legacy selection is independent of clear. Plan8 writes diagnostics
+    # after clear, and the atlas must be gathered before either spatial pass.
+    trace = names.index("RayTracedDiffuseGI")
+    require(all(i < trace for i, name in enumerate(names)
+                if name in ("DiffuseGICounterClear", "DiffuseGIProbeSelection", "RayTracingSceneBuild")),
+            "SceneGI prerequisite follows the trace")
+    chain = ("clear", "selection", "trace", "gather") if flags & 64 else ("trace",)
+    chain += ("spatial", "temporal", "composite", "diagnostics")
+    chain = [name for group in chain for name in phases[group]]
+    require(all(names.index(a) < names.index(b) for a, b in zip(chain, chain[1:])),
+            "SceneGI dependency order violated")
+    return phases
+
+
+def scene_gi_timings(names, samples, terminal, phases=GI_PHASES):
+    def measured(count, values):
+        result = dict(measured=bool(count), executionsPerFrame=count)
+        if not count:
+            return dict(result, zeroTickFrames=None, meanMs=None, p50Ms=None, p95Ms=None)
+        require(len(values) == MEASURED, "Incomplete SceneGI interval coverage")
+        return dict(result, zeroTickFrames=values.count(0), **distribution(values))
+
+    groups = {group: measured(sum(names.count(n) for n in passes), samples[group])
+              for group, passes in phases.items()}
+    total = sum(v["executionsPerFrame"] for k, v in groups.items() if k != "rtBuild")
+    groups["total"] = measured(total, samples["total"])
+    groups["terminal"] = measured(1, terminal)
+    return groups
+
+
+def validate_scene_gi_launch(summary, launch, path):
+    """The native report includes zero flags. The launch omits zero flags."""
+    require(isinstance(launch, dict) and launch.get("sceneGI") == "diffuse" and
+            uint(launch, "sceneGISamples") == 1 and launch.get("timedOut") is False and
+            uint(launch, "exitCode") == 0 and launch.get("traceSetup") is False,
+            "Incomplete SceneGI launch")
+    flags = uint(summary, "sceneGISamplingFlags", 32)
+    require(flags in GI_TIMING_FLAGS, "Invalid SceneGI timing flags")
+    field, mode = sampling_mode(summary, flags)
+    require(sampling_mode(launch, flags) == (field, mode), "Wrong SceneGI sampling launch mode")
+    if mode in ("verify", "observe"):
+        require(summary.get("queueMode") == "GraphicsOnly" and summary.get("diagnosticOnly") is True,
+                "Verification or observation requires a dedicated GPU pass diagnostic")
+    require((uint(launch, "sceneGISamplingFlags", 32) == flags if flags else "sceneGISamplingFlags" not in launch),
+            "Wrong SceneGI launch flags")
+    require(launch.get("scene") == summary["sample"] and
+            all(launch.get(k) == summary[k] for k in ("backend", "pipeline", "showcaseProfile", "renderPath")) and
+            text(launch, "manifestSha256").lower() == summary["manifestSha256"] and
+            launch.get("camera") == {"view": summary["view"], "mode": "static", "showcaseTour": False} and
+            launch["camera"]["showcaseTour"] is False, "SceneGI launch identity changed")
+    env = launch.get("environment")
+    require(isinstance(env, dict) and env.get("RVX_VALIDATION_RUN_ID") == summary["runId"] and
+            env.get("RVX_VALIDATION_SOURCE_COMMIT") == summary["sourceCommit"] and
+            env.get("RVX_VALIDATION_PRESET") == summary["preset"] and
+            env.get("RVX_SHOWCASE_PREPARE_AHEAD") == env.get("RVX_SHOWCASE_SETUP_TIMING") == "0" and
+            env.get("RVX_SHOWCASE_WORKER_OBSERVATION") == "", "Unexpected SceneGI launch environment")
+    start = summary["startTick"]
+    require(launch.get("measuredTickRange") == [start + WARMUP + 1, start + WARMUP + MEASURED],
+            "Wrong SceneGI launch ticks")
+    arguments = launch.get("arguments")
+    require(isinstance(arguments, list) and all(type(a) is str for a in arguments), "Invalid SceneGI arguments")
+    values = {"--sample": summary["sample"], "--backend": summary["backend"], "--pipeline": "deferred",
+              "--showcase-profile": "realtime", "--quality": "high", "--render-path": "direct",
+              "--width": "2560", "--height": "1440", "--view": summary["view"],
+              "--report": str(path.with_name("sample.json")), "--showcase-gpu-pass-report": str(path),
+              "--cooked-shader-root": text(launch, "shaderRoot"), "--capture-tick": str(start),
+              "--frames": str(start), "--scene-gi": "diffuse", "--scene-gi-samples": "1"}
+    switches = {"--smoke", "--no-validation", "--wait-ready"}
+    if "--borderless-window" in arguments:
+        switches.add("--borderless-window")
+    if flags & 1:
+        values["--scene-gi-mask"] = "alpha"
+    if flags & 2:
+        switches.add("--scene-gi-probes")
+    if flags & (16 | 64):
+        group = ["--scene-gi", "diffuse", "--scene-gi-samples", "1"]
+        if flags & 1:
+            group.extend(("--scene-gi-mask", "alpha"))
+        if flags & 2:
+            group.append("--scene-gi-probes")
+        if flags & 64:
+            switches.add("--scene-gi-gather")
+            group.append("--scene-gi-gather")
+            if mode:
+                option = GI_MODES[field][2]
+                values[option] = mode
+                group.extend((option, mode))
+        else:
+            values["--scene-gi-screen"] = "trace"
+            group.extend(("--scene-gi-screen", "trace"))
+        start = arguments.index("--scene-gi")
+        require(arguments[start:start + len(group)] == group, "Wrong SceneGI sampling timing launch")
+    limits = {"--ready-timeout-ms": (30000, 3600000), "--ready-max-frames": (512, 10000)}
+    args = iter(arguments)
+    for option in args:
+        if option in switches:
+            switches.remove(option)
+        elif option in limits:
+            low, high = limits.pop(option)
+            raw = next(args, "")
+            require(re.fullmatch("[1-9][0-9]{0,6}", raw) and low <= int(raw) <= high, "Bad " + option)
+        else:
+            require(option in values and next(args, None) == values.pop(option),
+                    "Unexpected, repeated or mismatched SceneGI argument: " + option)
+    require(not values and not switches and not limits, "Missing SceneGI launch arguments")
+
+
 def summarize(raw):
     report = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
     identity = header(report)
@@ -124,6 +285,8 @@ def summarize(raw):
     ordered_names = None
     per_pass, by_name = defaultdict(list), defaultdict(list)
     terminal, graph = [], []
+    scene_gi = "sceneGI" in identity
+    phase_times = defaultdict(list)
     work = {field: [] for field in COUNTERS}
     previous_completion = 0
     previous_terminal_end = 0
@@ -132,6 +295,14 @@ def summarize(raw):
             require(isinstance(frame, dict) and uint(frame, "sampleIndex") == i and
                     uint(frame, "submittedFrame") == uint(frame, "completedFrame") == WARMUP + i + 1,
                     "Incorrect submission or completion ordinal")
+            if scene_gi:
+                require(frame.get("sceneGIExecuted") is True, "Missing actual SceneGI execution")
+                uint(frame, "sceneRevision", minimum=1)
+                for key in ("surfaceGeneration", "configurationRevision"):
+                    require(uint(frame, key, minimum=1) == report["frames"][0][key],
+                            f"SceneGI {key} changed during pass profiling")
+            else:
+                require("sceneGIExecuted" not in frame, "Undeclared SceneGI execution")
             sequence = uint(frame, "sourceFrameSequence", minimum=1)
             completion = uint(frame, "completionValue", minimum=1)
             frequency = uint(frame, "timestampFrequency", minimum=1)
@@ -180,8 +351,24 @@ def summarize(raw):
             require(previous_end == ge, "Graph does not end at the last pass")
             if ordered_names is None:
                 require(schema_hash(names) == identity["passSchemaHash"], "Wrong passSchemaHash")
+                if scene_gi:
+                    phases = validate_scene_gi_passes(names, identity["sceneGISamplingFlags"])
+                else:
+                    require(not {"DiffuseGIProbeSelection", "DiffuseGIProbePlan8", "DiffuseGIProbeGather8"}.intersection(names),
+                            "Undeclared SceneGI probes")
                 ordered_names = names
             require(names == ordered_names, "Pass order or names changed")
+            if scene_gi:
+                # Aggregate integer device ticks inside each frame before
+                # calculating distributions. Do not add independent percentiles.
+                gi_ticks = 0
+                for group, members in phases.items():
+                    ticks = sum(totals.get(n, 0) for n in members)
+                    if group != "rtBuild":
+                        gi_ticks += ticks
+                    if any(n in totals for n in members):
+                        phase_times[group].append(ticks * 1000.0 / frequency)
+                phase_times["total"].append(gi_ticks * 1000.0 / frequency)
             for name, ticks in totals.items():
                 by_name[name].append(ticks * 1000.0 / frequency)
         except ValueError as exc:
@@ -192,7 +379,7 @@ def summarize(raw):
     counts = Counter(ordered_names)
     grouped = [{"passName": name, "executionsPerFrame": counts[name], **distribution(values)}
                for name, values in by_name.items()]
-    return {
+    summary = {
         "schema": "RVX.ShowcaseGpuPassSummary", "schemaVersion": 1, "diagnosticOnly": True,
         "queueMode": "GraphicsOnly", "sourceSha256": hashlib.sha256(raw).hexdigest(), **identity,
         "warmupFrames": WARMUP, "measuredFrames": MEASURED,
@@ -207,6 +394,9 @@ def summarize(raw):
         "perFrameTotalsByName": sorted(grouped, key=lambda p: -p["meanMs"]),
         "work": {k: {"min": min(v), "max": max(v), "mean": statistics.fmean(v)} for k, v in work.items()},
     }
+    if scene_gi:
+        summary["sceneGITimings"] = scene_gi_timings(ordered_names, phase_times, terminal, phases)
+    return summary
 
 
 def main(argv=None):
@@ -216,6 +406,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         summary = summarize(args.report.read_bytes())
+        if "sceneGI" in summary:
+            path = args.report.absolute()
+            launch = json.loads(path.with_name("launch.json").read_text(encoding="utf-8-sig"),
+                                object_pairs_hook=unique_object, parse_constant=reject_constant)
+            validate_scene_gi_launch(summary, launch, path)
         encoded = json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
         with args.output.open("x", encoding="utf-8", newline="\n") as stream:
             stream.write(encoded)

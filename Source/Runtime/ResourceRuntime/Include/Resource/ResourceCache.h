@@ -232,8 +232,19 @@ namespace RVX::Resource
         void RemoveLRU(ResourceId id);
         void NotifyBeforeRemove(IResource* resource) noexcept;
         bool CanRemove(ResourceId id) noexcept;
+        using PreparedReplacements =
+            std::unordered_map<ResourceId, ResourceHandle<IResource>>;
+
+        [[nodiscard]] ResourceHandle<IResource> TryAcquireLoadedForReplacement(ResourceId id);
+        bool ReplacePreparedBatch(const std::vector<IResource*>& resources,
+                                  const PreparedReplacements& replacements,
+                                  const ResourceCacheBatchSnapshot& retirements,
+                                  const ResourceCacheBatchPreCommit& commitRetirements);
         bool StoreBatchInternal(const std::vector<IResource*>& resources,
-                                bool commitLoadedVisibility);
+                                bool commitLoadedVisibility,
+                                const PreparedReplacements* replacements = nullptr,
+                                const ResourceCacheBatchSnapshot* retirements = nullptr,
+                                const ResourceCacheBatchPreCommit* commitRetirements = nullptr);
         void EvictToMemoryLimitLocked() noexcept;
         void ClearInternal(bool ignoreRemovalProtection);
         [[nodiscard]] std::unique_lock<std::shared_mutex>

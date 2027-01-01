@@ -164,6 +164,11 @@ namespace RVX
         RenderPassLaneExecutionReport directLane{};
         uint32 skippedPacketCount = 0;
         bool materialBindingsAvailable = false;
+        // CPU-selected packets using GPU-generated indices are still part of
+        // the Direct plan, but have no corresponding direct API draw. Fixed
+        // command counts include zero-index records and do not imply visibility.
+        uint32 virtualGeometryBatchCount = 0;
+        uint32 virtualGeometryCommandCount = 0;
         uint32 materialBindingCount = 0;
         uint32 materialFallbackBindingCount = 0;
         uint32 materialTextureFlags = 0;
@@ -175,6 +180,10 @@ namespace RVX
         [[nodiscard]] std::optional<uint32> GetCompleteDrawCount() const noexcept
         {
             if (status != RenderExecutionStatus::Completed)
+                return std::nullopt;
+            // A fixed indirect block may be empty. The submission count
+            // is available separately and cannot certify actual raster work.
+            if (virtualGeometryBatchCount || virtualGeometryCommandCount)
                 return std::nullopt;
             uint64 count = 0;
             bool observed = false;

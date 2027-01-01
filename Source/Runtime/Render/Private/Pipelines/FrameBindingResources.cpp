@@ -104,6 +104,7 @@ ViewConstants FrameBindingResources::BuildViewConstantsSnapshot(const ViewData& 
             : view.viewProjectionMatrix;
     constants.viewProjection = ApplyBackendClipConvention(
         rasterViewProjection, backend);
+    constants.opaqueSceneColorUVTransform.z = RasterClipYSign(backend);
     constants.cameraPosition = view.cameraPosition;
     constants.time = view.time;
     constants.currentVegetationWind = view.currentVegetationWind;
@@ -1508,8 +1509,8 @@ bool FrameBindingResources::CreateLightingBindingSnapshot(
     }
     ViewConstants constants = BuildViewConstantsSnapshot(
         view, m_device->GetBackendType(), m_reverseZ);
-    constants.opaqueSceneColorUVTransform =
-        Vec4(request.opaqueSceneColorRasterToUV, 0.0f, 0.0f);
+    constants.opaqueSceneColorUVTransform.x = request.opaqueSceneColorRasterToUV.x;
+    constants.opaqueSceneColorUVTransform.y = request.opaqueSceneColorRasterToUV.y;
     LightingBindingSnapshot snapshot;
     snapshot.lightingPlanIdentity = request.lightingPlanIdentity;
     constexpr const char* viewName = "LightingBindingSnapshotViewConstants";

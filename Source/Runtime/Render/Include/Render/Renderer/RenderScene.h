@@ -209,6 +209,7 @@ namespace RVX
             const RenderFramePacketV5& frame,
             const RenderSceneDatabase& scene,
             const RenderResourceRegistry& registry);
+        /** Commit the accepted frame after presentation and history qualification. */
         void MarkAcceptedFrameRendered();
         void SetSurfaceCompatibilityKey(uint64 key) noexcept;
 
@@ -303,9 +304,10 @@ namespace RVX
         {
             return m_features;
         }
+        /** Physical presentation advances even if the frame cannot supply history. */
         [[nodiscard]] uint64 GetLastRenderedFrameSequence() const noexcept
         {
-            return m_lastRenderedHeader.sequence;
+            return m_lastPhysicalPresentationSequence;
         }
         [[nodiscard]] const RenderViewSnapshot& GetLastRenderedView() const
         {
@@ -391,6 +393,17 @@ namespace RVX
         }
 
     private:
+        friend class SceneRenderer;
+        friend class RenderSceneTestAccess;
+
+        void MarkPhysicalPresentationRejected() noexcept;
+        [[nodiscard]] bool CanReuseFrozenObjects(const RenderSceneDatabase& scene) const noexcept;
+        [[nodiscard]] bool HasPendingObjectHistory() const noexcept
+        {
+            return m_fullRenderedObjectRefresh || !m_pendingRenderedObjectIds.empty() ||
+                   !m_pendingRemovedObjectIds.empty();
+        }
+
         struct RenderedSkinningPalette
         {
             std::vector<Mat4> matrices;
@@ -425,6 +438,7 @@ namespace RVX
             const RenderPrimitiveSnapshot& primitive,
             bool resetHistory,
             RenderObject& object) const;
+        void SettleUnchangedObjects(const std::vector<uint64>& changed);
         void CommitAcceptedSkinningPaletteHistory();
         void StagePresentedSceneReceipt(
             const RenderFrameHeaderV5& header,
@@ -511,9 +525,11 @@ namespace RVX
         bool m_fullRenderedObjectRefresh = false;
         bool m_hasAcceptedFrame = false;
         bool m_temporalHistoryReset = true;
-        bool m_requiresTemporalSettle = false;
         bool m_acceptedSceneMutated = false;
 
+        // A sequence mismatch invalidates temporal reads until a qualified
+        // presentation commits a new header, view and object history together.
+        uint64 m_lastPhysicalPresentationSequence = 0;
         RenderFrameHeaderV5 m_lastRenderedHeader{};
         RenderViewSnapshot m_lastRenderedView{};
         std::unordered_map<uint64, RenderObjectMotionHistory> m_lastRenderedObjectTransforms;

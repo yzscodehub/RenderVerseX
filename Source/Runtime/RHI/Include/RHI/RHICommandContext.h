@@ -138,6 +138,12 @@ namespace RVX
         virtual void End() = 0;
         virtual void Reset() = 0;
 
+        // End the current native submission segment and begin the next one
+        // within the same logical recording. Rebind native state after a split.
+        // Call outside render and debug scopes. Return false if the split fails
+        // or is unsupported. A caller that requires the split must abort on false.
+        virtual bool TryFinishSubmissionSegment() { return false; }
+
         // =========================================================================
         // Debug Markers (PIX/RenderDoc support)
         // =========================================================================

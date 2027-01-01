@@ -8,6 +8,17 @@ namespace RVX
     // =============================================================================
     // SwapChain Description
     // =============================================================================
+    /** Resize confirms a usable native extent, not a presentation or a GPU fence.
+     * Retry retains the request for the render owner. Failed needs explicit
+     * error handling; neither outcome may advance the published generation.
+     */
+    enum class RHISwapChainResizeResult : uint8
+    {
+        Failed = 0,
+        Applied,
+        Retry
+    };
+
     struct RHISwapChainDesc
     {
         HAL::NativeSurfaceDesc surface;
@@ -79,7 +90,7 @@ namespace RVX
         }
 
         // Resize
-        virtual void Resize(uint32 width, uint32 height) = 0;
+        [[nodiscard]] virtual RHISwapChainResizeResult Resize(uint32 width, uint32 height) = 0;
 
         // Properties
         virtual uint32 GetWidth() const = 0;

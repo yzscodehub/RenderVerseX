@@ -83,9 +83,35 @@ namespace
         return developer && (group == Group::Showcase || group == Group::Benchmark);
     }
 
-    size_t RouteCount(const SceneEntry& scene, bool developer, bool cinematic, bool vulkan)
+    struct GalleryProfile
     {
-        if (!ShowRouteControl(scene.group, developer) || cinematic || vulkan ||
+        const wchar_t* label;
+        const wchar_t* presentation;
+        const wchar_t* sceneGI;
+        const wchar_t* samples;
+    };
+
+    // Keep the original profiles first. The new choices append only Scene GI
+    // arguments to a live showcase, never a benchmark or a named lab preset.
+    constexpr std::array<GalleryProfile, 4> Profiles{{
+        {L"Realtime", L"realtime", nullptr, nullptr},
+        {L"Cinematic", L"cinematic", nullptr, nullptr},
+        {L"Realtime + Scene GI", L"realtime", L"diffuse", L"1"},
+        {L"Cinematic + Scene GI", L"cinematic", L"lit", L"2"}
+    }};
+
+    size_t ProfileCount(const SceneEntry& scene, size_t route)
+    {
+        const bool showcase = scene.group == Group::Showcase && scene.id == scene.sample &&
+            !scene.package.empty() && (scene.id == L"authored-living-room" || scene.id == L"roadside-station" ||
+                                      scene.id == L"rainfall-gorge" || scene.id == L"bistro-showcase");
+        return showcase && scene.pipeline == L"deferred" && scene.quality == L"high" && route == 0
+            ? Profiles.size() : 2u;
+    }
+
+    size_t RouteCount(const SceneEntry& scene, bool developer, size_t profile, bool vulkan)
+    {
+        if (!ShowRouteControl(scene.group, developer) || profile != 0 || vulkan ||
             (scene.group == Group::Showcase && scene.id != scene.sample) || scene.pipeline != L"deferred")
             return 1;
         if (scene.sample == L"bistro-showcase" || scene.sample == L"roadside-station" ||
@@ -264,11 +290,15 @@ namespace
     }
 
     std::vector<std::wstring> LaunchArguments(const SceneEntry& scene, std::size_t view,
-        bool cinematic, bool tour, bool vulkan, unsigned int width, unsigned int height,
+        size_t profile, bool tour, bool vulkan, unsigned int width, unsigned int height,
         const FS::path& shaderRoot, const FS::path& reportRoot,
         bool developer = false, size_t selectedRoute = 0)
     {
-        if (selectedRoute >= RouteCount(scene, developer, cinematic, vulkan))
+        if (profile >= ProfileCount(scene, selectedRoute))
+            throw std::invalid_argument("The selected profile is unavailable for this scene and route.");
+        if (Profiles[profile].sceneGI && tour && scene.sample == L"rainfall-gorge")
+            throw std::invalid_argument("Rainfall Gorge does not support showcase tours. Choose the Walkthrough camera.");
+        if (selectedRoute >= RouteCount(scene, developer, profile, vulkan))
             throw std::invalid_argument("The selected pipeline and submission path are unavailable for this scene.");
         const auto& route = Routes.at(selectedRoute);
         const bool benchmark = scene.group == Group::Benchmark;
@@ -287,7 +317,7 @@ namespace
         if (!scene.package.empty())
             result.insert(result.end(), {L"--cooked-shader-root", shaderRoot.native()});
         if (scene.group == Group::Showcase)
-            result.insert(result.end(), {L"--showcase-profile", cinematic ? L"cinematic" : L"realtime"});
+            result.insert(result.end(), {L"--showcase-profile", Profiles[profile].presentation});
         else if (benchmark || (scene.group == Group::Lab && scene.id != L"room-gi"))
             result.insert(result.end(), {L"--showcase-profile", L"realtime"});
         if (scene.id == L"room-gi")
@@ -296,6 +326,9 @@ namespace
             result.push_back(L"--showcase-tour");
         else
             result.insert(result.end(), {L"--view", scene.views.at(view)});
+        const auto& selected = Profiles[profile];
+        if (selected.sceneGI)
+            result.insert(result.end(), {L"--scene-gi", selected.sceneGI, L"--scene-gi-samples", selected.samples});
         if (benchmark)
         {
             result.insert(result.end(), {L"--smoke", L"--frames", L"300", L"--wait-ready",
@@ -834,14 +867,12 @@ namespace
             const std::array<const wchar_t*, 4> labels{L"Camera", L"Profile", L"Backend", L"Resolution"};
             for (size_t index = 0; index < labels.size(); ++index)
                 m_labels[index] = CreateControl(L"STATIC", labels[index], SS_LEFT);
-            AddChoice(m_profile, L"Realtime");
-            AddChoice(m_profile, L"Cinematic");
             AddChoice(m_backend, L"DirectX 12");
             AddChoice(m_backend, L"Vulkan");
             AddChoice(m_resolution, L"2560 × 1440");
             AddChoice(m_resolution, L"1920 × 1080");
             AddChoice(m_resolution, L"1280 × 720");
-            for (HWND combo : {m_profile, m_backend, m_resolution})
+            for (HWND combo : {m_backend, m_resolution})
                 SendMessageW(combo, CB_SETCURSEL, 0, 0);
             EnableWindow(m_openResults, FALSE);
             SetFonts();
@@ -856,6 +887,7 @@ namespace
 
         void SetStatus(const std::wstring& value)
         {
+            m_profileHint = false;
             if (m_status)
                 SetWindowTextW(m_status, value.c_str());
         }
@@ -873,7 +905,7 @@ namespace
             const int side = Scale(252);
             const int left = x + side + inset;
             const int right = width - x;
-            const int settingsWidth = Scale(210);
+            const int settingsWidth = Scale(224);
             const int settings = right - settingsWidth;
             const int bottom = height - Scale(40);
             const auto layout = SettingsFor(m_developer, m_showRoute);
@@ -991,6 +1023,38 @@ namespace
             SelectScene();
         }
 
+        void RefreshProfiles(const SceneEntry& scene, size_t route, bool changingScene)
+        {
+            const auto count = ProfileCount(scene, route);
+            auto selected = SendMessageW(m_profile, CB_GETCURSEL, 0, 0);
+            if (scene.group != Group::Showcase)
+                selected = scene.group == Group::Validation || scene.id == L"room-gi" ? CB_ERR : 0;
+            else if (static_cast<size_t>(selected) >= count)
+                selected = changingScene ? 0 : CB_ERR;
+            if (SendMessageW(m_profile, CB_GETCOUNT, 0, 0) != static_cast<LRESULT>(count))
+            {
+                SendMessageW(m_profile, CB_RESETCONTENT, 0, 0);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    if (SendMessageW(m_profile, CB_ADDSTRING, 0,
+                            reinterpret_cast<LPARAM>(Profiles[i].label)) != static_cast<LRESULT>(i))
+                        throw std::runtime_error("Unable to populate the profile choices.");
+                }
+            }
+            SendMessageW(m_profile, CB_SETCURSEL, static_cast<WPARAM>(selected), 0);
+            EnableWindow(m_profile, scene.group == Group::Showcase);
+            const bool sceneGI = static_cast<size_t>(selected) < count &&
+                                 Profiles[static_cast<size_t>(selected)].sceneGI;
+            SetWindowTextW(m_labels[1], sceneGI ? L"Profile (experimental RT)" : L"Profile");
+            if (sceneGI && !m_process)
+            {
+                SetStatus(L"Scene GI requires hardware ray tracing. The four-scene 2K 60 FPS target is unmet.");
+                m_profileHint = true;
+            }
+            else if (m_profileHint)
+                SetStatus(L"");
+        }
+
         void RefreshRoutes()
         {
             if (!m_route)
@@ -1001,9 +1065,9 @@ namespace
             SendMessageW(m_route, CB_RESETCONTENT, 0, 0);
             if (show)
             {
-                const bool cinematic = SendMessageW(m_profile, CB_GETCURSEL, 0, 0) != 0;
+                const auto profile = static_cast<size_t>(SendMessageW(m_profile, CB_GETCURSEL, 0, 0));
                 const bool vulkan = SendMessageW(m_backend, CB_GETCURSEL, 0, 0) != 0;
-                const auto count = RouteCount(*scene, m_developer, cinematic, vulkan);
+                const auto count = RouteCount(*scene, m_developer, profile, vulkan);
                 for (size_t i = 0; i < count; ++i)
                 {
                     if (SendMessageW(m_route, CB_ADDSTRING, 0,
@@ -1048,12 +1112,7 @@ namespace
             const bool showcase = entry.group == Group::Showcase;
             const bool benchmark = entry.group == Group::Benchmark;
             EnableWindow(m_view, entry.views.size() > 1);
-            EnableWindow(m_profile, showcase);
-            if (!showcase)
-                SendMessageW(m_profile, CB_SETCURSEL,
-                    entry.group == Group::Validation || entry.id == L"room-gi" ? -1 : 0, 0);
-            else if (SendMessageW(m_profile, CB_GETCURSEL, 0, 0) == CB_ERR)
-                SendMessageW(m_profile, CB_SETCURSEL, 0, 0);
+            RefreshProfiles(entry, 0, true);
             if (benchmark)
                 SendMessageW(m_resolution, CB_SETCURSEL, 0, 0);
             EnableWindow(m_resolution, !benchmark);
@@ -1092,7 +1151,13 @@ namespace
                 SetStatus(L"Stage " + assetRoot.filename().wstring() + L" beside the scene host.");
                 return;
             }
-            const bool vulkan = SendMessageW(m_backend, CB_GETCURSEL, 0, 0) == 1;
+            const auto backend = SendMessageW(m_backend, CB_GETCURSEL, 0, 0);
+            if (backend != 0 && backend != 1)
+            {
+                SetStatus(L"Choose DirectX 12 or Vulkan before launching.");
+                return;
+            }
+            const bool vulkan = backend == 1;
             const auto shaderRoot = m_buildRoot / L"Tests" / L"Fixtures" / L"Gfx25CandidateShaders" /
                 (vulkan ? L"Vulkan" : L"DX12");
             if (!entry->package.empty() && !ExistingDirectory(shaderRoot))
@@ -1101,32 +1166,36 @@ namespace
                     L"Cook the DX12 shader catalog for this build.");
                 return;
             }
-            int resolution = static_cast<int>(SendMessageW(m_resolution, CB_GETCURSEL, 0, 0));
+            const auto resolution = static_cast<size_t>(SendMessageW(m_resolution, CB_GETCURSEL, 0, 0));
             const std::array<unsigned int, 3> widths{2560, 1920, 1280};
             const std::array<unsigned int, 3> heights{1440, 1080, 720};
-            resolution = std::clamp(resolution, 0, 2);
             const auto view = static_cast<size_t>(SendMessageW(m_view, CB_GETCURSEL, 0, 0));
-            const bool cinematic = SendMessageW(m_profile, CB_GETCURSEL, 0, 0) == 1;
+            const auto selection = SendMessageW(m_profile, CB_GETCURSEL, 0, 0);
+            const bool noProfile = entry->group == Group::Validation || entry->id == L"room-gi";
+            const auto profile = noProfile && selection == CB_ERR ? 0u : static_cast<size_t>(selection);
             const bool tour = entry->group == Group::Showcase && entry->id != L"rainfall-gorge" &&
                 SendMessageW(m_tour, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
-            if (ShowRouteControl(entry->group, m_developer) &&
-                (SendMessageW(m_profile, CB_GETCURSEL, 0, 0) == CB_ERR ||
-                 SendMessageW(m_backend, CB_GETCURSEL, 0, 0) == CB_ERR))
+            if (resolution >= widths.size() || (!tour && view >= entry->views.size()))
             {
-                SetStatus(L"Choose a profile and backend before launching.");
+                SetStatus(L"Choose a camera and resolution before launching.");
                 return;
             }
             const auto selectedRoute = ShowRouteControl(entry->group, m_developer)
                 ? static_cast<size_t>(SendMessageW(m_route, CB_GETCURSEL, 0, 0)) : 0u;
-            if (selectedRoute >= RouteCount(*entry, m_developer, cinematic, vulkan))
+            if (profile >= ProfileCount(*entry, selectedRoute))
+            {
+                SetStatus(L"Choose a valid profile. Scene GI requires a High showcase with Deferred / Direct.");
+                return;
+            }
+            if (selectedRoute >= RouteCount(*entry, m_developer, profile, vulkan))
             {
                 SetStatus(L"Choose a valid pipeline and submission path before launching.");
                 return;
             }
             m_lastOutput = NewRunDirectory(m_buildRoot);
             EnableWindow(m_openResults, TRUE);
-            const auto arguments = LaunchArguments(*entry, view, cinematic, tour, vulkan,
+            const auto arguments = LaunchArguments(*entry, view, profile, tour, vulkan,
                 widths[resolution], heights[resolution], shaderRoot, m_lastOutput, m_developer, selectedRoute);
             std::ofstream launch(m_lastOutput / L"command.txt", std::ios::binary);
             launch << ToUtf8(CommandLine(host, arguments)) << '\n';
@@ -1287,9 +1356,25 @@ namespace
                     return 0;
                 }
                 case WM_COMMAND:
-                    if (HIWORD(wParam) == CBN_SELCHANGE &&
-                        (LOWORD(wParam) == Profile || LOWORD(wParam) == Backend))
-                        RefreshRoutes();
+                    if (HIWORD(wParam) == CBN_SELCHANGE && CurrentScene())
+                    {
+                        const auto& scene = *CurrentScene();
+                        const auto route = ShowRouteControl(scene.group, m_developer)
+                            ? static_cast<size_t>(SendMessageW(m_route, CB_GETCURSEL, 0, 0)) : 0u;
+                        if (LOWORD(wParam) == PipelineSubmission)
+                            RefreshProfiles(scene, route, false);
+                        if (LOWORD(wParam) == Profile || LOWORD(wParam) == Backend)
+                        {
+                            const auto profile = static_cast<size_t>(SendMessageW(m_profile, CB_GETCURSEL, 0, 0));
+                            if (scene.group == Group::Showcase && profile >= ProfileCount(scene, route))
+                            {
+                                SetStatus(L"Select Deferred / Direct before choosing Scene GI.");
+                                return 0;
+                            }
+                            RefreshRoutes();
+                            RefreshProfiles(scene, 0, false);
+                        }
+                    }
                     if (LOWORD(wParam) == Launch || LOWORD(wParam) == IDOK)
                         StartScene();
                     if (LOWORD(wParam) == Tour && CurrentScene() && CurrentScene()->group == Group::Showcase)
@@ -1349,6 +1434,7 @@ namespace
         HWND m_description = nullptr;
         HWND m_view = nullptr;
         HWND m_profile = nullptr;
+        bool m_profileHint = false;
         HWND m_backend = nullptr;
         HWND m_resolution = nullptr;
         HWND m_routeLabel = nullptr;
@@ -1489,7 +1575,7 @@ namespace
 
         for (const auto& entry : entries)
         {
-            const auto direct = LaunchArguments(entry, 0, false, false, false, 2560, 1440,
+            const auto direct = LaunchArguments(entry, 0, 0, false, false, 2560, 1440,
                 L"C:\\Local shaders\\DX12", L"C:\\Test directory");
             Require(hasValue(direct, L"--sample", entry.sample) &&
                     hasValue(direct, L"--pipeline", entry.pipeline) &&
@@ -1505,12 +1591,12 @@ namespace
                 size_t allowed = 1;
                 if (comparison && entry.sample != L"rainfall-gorge")
                     allowed = 4;
-                Require(RouteCount(entry, developer, cinematic, vulkan) == allowed);
+                Require(RouteCount(entry, developer, cinematic ? 1u : 0u, vulkan) == allowed);
                 for (size_t index = 0; index <= Routes.size(); ++index)
                 {
                     const auto launch = [&]
                     {
-                        return LaunchArguments(entry, 0, cinematic, false, vulkan, 2560, 1440,
+                        return LaunchArguments(entry, 0, cinematic ? 1u : 0u, false, vulkan, 2560, 1440,
                             L"shaders", L"results", developer, index);
                     };
                     if (index >= allowed)
@@ -1532,6 +1618,7 @@ namespace
                     for (const auto& argument : args)
                         if (argument.starts_with(L"--"))
                             Require(flags.insert(argument).second);
+                    Require(!flags.contains(L"--scene-gi") && !flags.contains(L"--scene-gi-samples"));
                     Require(hasValue(args, L"--sample", entry.sample) &&
                             hasValue(args, L"--quality", entry.quality) &&
                             hasValue(args, L"--view", entry.views.front()) &&
@@ -1547,6 +1634,84 @@ namespace
                                 hasValue(args, L"--assessment-profile", L"benchmark") &&
                                 flags.contains(L"--benchmark-frame-series") && !flags.contains(L"--showcase-tour"));
                 }
+            }
+            // Profile selection and command generation must independently refuse
+            // stale indices, aliases and incompatible developer submissions.
+            const auto rejectProfile = [](const SceneEntry& candidate, size_t profile, size_t route,
+                                          bool tour = false, bool vulkan = false, bool developer = true)
+            {
+                try
+                {
+                    static_cast<void>(LaunchArguments(candidate, 0, profile, tour, vulkan, 2560, 1440,
+                        L"shaders", L"results", developer, route));
+                }
+                catch (const std::invalid_argument&)
+                {
+                    return;
+                }
+                Require(false);
+            };
+            rejectProfile(entry, Profiles.size(), 0);
+            rejectProfile(entry, (std::numeric_limits<size_t>::max)(), 0);
+            const bool publicScene = entry.group == Group::Showcase && expected.contains(entry.id);
+            Require(ProfileCount(entry, 0) == (publicScene ? Profiles.size() : 2u));
+            for (size_t profile = 2; profile < Profiles.size(); ++profile)
+            {
+                if (!publicScene)
+                {
+                    rejectProfile(entry, profile, 0);
+                    continue;
+                }
+                rejectProfile(entry, profile, (std::numeric_limits<size_t>::max)());
+                for (size_t route = 1; route <= Routes.size(); ++route)
+                {
+                    Require(ProfileCount(entry, route) == 2);
+                    rejectProfile(entry, profile, route);
+                }
+                for (const bool developer : {false, true})
+                for (const bool vulkan : {false, true})
+                for (const bool tour : {false, true})
+                {
+                    if (tour && entry.id == L"rainfall-gorge")
+                    {
+                        rejectProfile(entry, profile, 0, tour, vulkan, developer);
+                        continue;
+                    }
+                    Require(RouteCount(entry, developer, profile, vulkan) == 1);
+                    const auto args = LaunchArguments(entry, 0, profile, tour, vulkan, 2560, 1440,
+                        L"shaders", L"results", developer);
+                    const bool lit = profile == 3;
+                    auto original = LaunchArguments(entry, 0, lit ? 1u : 0u, tour, vulkan, 2560, 1440,
+                        L"shaders", L"results", developer);
+                    original.insert(original.end(), {L"--scene-gi", lit ? L"lit" : L"diffuse",
+                                                      L"--scene-gi-samples", lit ? L"2" : L"1"});
+                    Require(args == original && hasValue(args, L"--sample", entry.id) &&
+                        hasValue(args, L"--showcase-profile", lit ? L"cinematic" : L"realtime") &&
+                        hasValue(args, L"--backend", vulkan ? L"vulkan" : L"dx12") &&
+                        hasValue(args, L"--scene-gi", lit ? L"lit" : L"diffuse") &&
+                        hasValue(args, L"--scene-gi-samples", lit ? L"2" : L"1") &&
+                        hasValue(args, L"--pipeline", L"deferred") && hasValue(args, L"--quality", L"high") &&
+                        hasValue(args, L"--render-path", L"direct"));
+                    for (const auto& arg : args)
+                        Require(!arg.starts_with(L"--scene-gi-") || arg == L"--scene-gi-samples");
+                    for (const auto* flag : {L"--room-gi", L"--frames", L"--smoke", L"--wait-ready",
+                                             L"--assessment-profile", L"--benchmark-frame-series", L"--screenshot"})
+                        Require(std::find(args.begin(), args.end(), flag) == args.end());
+                }
+                auto invalid = entry;
+                invalid.quality = L"medium";
+                rejectProfile(invalid, profile, 0);
+                invalid = entry;
+                invalid.pipeline = L"forward-plus";
+                rejectProfile(invalid, profile, 0);
+                invalid = entry;
+                invalid.id = L"alias";
+                rejectProfile(invalid, profile, 0);
+                invalid.sample = invalid.id;
+                rejectProfile(invalid, profile, 0);
+                invalid = entry;
+                invalid.package.clear();
+                rejectProfile(invalid, profile, 0);
             }
             Require(ShowGroup(entry.group, true));
             Require(ShowGroup(entry.group, false) == (entry.group == Group::Showcase));
@@ -1570,14 +1735,14 @@ namespace
                 Require(entry.quality == L"high" && entry.pipeline == L"deferred" &&
                         hasValue(direct, L"--showcase-profile", L"realtime"));
                 Require(entry.views.front() == L"hero" && IsPreviewPath(entry.preview));
-                const auto args = LaunchArguments(entry, 0, true, false, true, 2560, 1440,
+                const auto args = LaunchArguments(entry, 0, 1, false, true, 2560, 1440,
                     L"C:\\Local shaders\\Vulkan", L"C:\\Test directory");
                 for (const auto* value : {L"--showcase-profile", L"cinematic", L"--view", L"hero",
                         L"--backend", L"vulkan", L"2560", L"1440"})
                     Require(std::find(args.begin(), args.end(), value) != args.end());
                 if (entry.id != L"rainfall-gorge")
                 {
-                    const auto tour = LaunchArguments(entry, 0, false, true, false, 2560, 1440,
+                    const auto tour = LaunchArguments(entry, 0, 0, true, false, 2560, 1440,
                         L"C:\\Local shaders\\DX12", L"C:\\Test directory");
                     Require(std::find(tour.begin(), tour.end(), L"--showcase-tour") != tour.end());
                     Require(std::find(tour.begin(), tour.end(), L"--view") == tour.end());
@@ -1605,7 +1770,7 @@ namespace
                 {
                     Require(benchmarks.insert(entry.sample).second);
                     // An earlier UI selection must not change the fixed benchmark contract.
-                    const auto run = LaunchArguments(entry, 0, true, true, false, 1280, 720,
+                    const auto run = LaunchArguments(entry, 0, 1, true, false, 1280, 720,
                         L"C:\\Local shaders\\DX12", L"C:\\Test directory");
                     Require(run == direct && hasValue(run, L"--view", L"hero") &&
                             hasValue(run, L"--width", L"2560") && hasValue(run, L"--height", L"1440") &&

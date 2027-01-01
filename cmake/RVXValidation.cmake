@@ -192,12 +192,20 @@ function(_rvx_validation_attach_gtest_metadata target_name)
         PROCESSORS
     )
         if(RVX_GTEST_METADATA_${_rvx_validation_property})
-            _rvx_validation_escape_property_value(
-                _rvx_validation_escaped_value
-                "${RVX_GTEST_METADATA_${_rvx_validation_property}}"
-            )
+            # This include passes a single literal property value straight
+            # to CTest. Keep list separators intact. Escaping them as for
+            # discovery labels would turn multiple fixtures into one name.
+            set(_value "${RVX_GTEST_METADATA_${_rvx_validation_property}}")
+            # The suffix of a value can also form a closing delimiter
+            # together with the first closing bracket we append.
+            set(_delimiter "==")
+            string(FIND "${_value}]" "]${_delimiter}]" _closing_bracket)
+            while(NOT _closing_bracket EQUAL -1)
+                string(APPEND _delimiter "=")
+                string(FIND "${_value}]" "]${_delimiter}]" _closing_bracket)
+            endwhile()
             string(APPEND _rvx_validation_property_lines
-                "        ${_rvx_validation_property} \"${_rvx_validation_escaped_value}\"\n")
+                "        ${_rvx_validation_property} [${_delimiter}[${_value}]${_delimiter}]\n")
         endif()
     endforeach()
     if(RVX_GTEST_METADATA_WILL_FAIL)

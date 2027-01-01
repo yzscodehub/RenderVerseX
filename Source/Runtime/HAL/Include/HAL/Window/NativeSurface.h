@@ -57,34 +57,51 @@ namespace RVX::HAL
     {
         Reject = 0,
         Resize,
-        Replace
+        Replace,
+        MetadataOnly
     };
+
+    /** @brief Compare platform ownership independently of dimensions and DPI. */
+    [[nodiscard]] inline bool HasSameNativeSurfaceBinding(const NativeSurfaceDesc& left,
+                                                          const NativeSurfaceDesc& right) noexcept
+    {
+        return left.platform == right.platform &&
+               left.nativeWindow == right.nativeWindow &&
+               left.nativeDisplay == right.nativeDisplay &&
+               left.nativeLayer == right.nativeLayer &&
+               left.backendWindow == right.backendWindow;
+    }
+
+    /** @brief Compare the observed fields carried by a generation. */
+    [[nodiscard]] inline bool HasSameNativeSurfaceProperties(const NativeSurfaceDesc& left,
+                                                             const NativeSurfaceDesc& right) noexcept
+    {
+        return HasSameNativeSurfaceBinding(left, right) &&
+               left.width == right.width && left.height == right.height &&
+               left.contentScale == right.contentScale;
+    }
 
     /** @brief Classify a newer complete surface snapshot for lifecycle routing. */
     [[nodiscard]] inline NativeSurfaceUpdateKind ClassifyNativeSurfaceUpdate(
         const NativeSurfaceDesc& current,
         const NativeSurfaceDesc& update) noexcept
     {
-        if (update.generation <= current.generation)
+        if (update.generation <= current.generation || !update.IsValid())
         {
             return NativeSurfaceUpdateKind::Reject;
         }
-
-        const bool sameBinding =
-            update.platform == current.platform &&
-            update.nativeWindow == current.nativeWindow &&
-            update.nativeDisplay == current.nativeDisplay &&
-            update.nativeLayer == current.nativeLayer &&
-            update.backendWindow == current.backendWindow &&
-            update.contentScale == current.contentScale;
-        const bool extentChanged =
-            update.width != current.width || update.height != current.height;
-
-        if (sameBinding && extentChanged)
+        if (!HasSameNativeSurfaceBinding(current, update))
+        {
+            return NativeSurfaceUpdateKind::Replace;
+        }
+        if (update.width != current.width || update.height != current.height)
         {
             return NativeSurfaceUpdateKind::Resize;
         }
-        return NativeSurfaceUpdateKind::Replace;
+        // Identical observations with a new generation can follow a
+        // suspension. Preserve the explicit rebind contract for that case.
+        return update.contentScale != current.contentScale
+            ? NativeSurfaceUpdateKind::MetadataOnly : NativeSurfaceUpdateKind::Replace;
     }
 
 } // namespace RVX::HAL

@@ -131,9 +131,11 @@ TEST(LocalShadowAtlasValidation,
      PublishesFullCapacityD32Texture2DArrayAndExactLayerViews)
 {
     const ShadowPlans plans = BuildRepresentativePlans();
+    auto control = MakeAtlasRequest();
+    control.fullCapacity = true;
     const RVX::LocalShadowAtlasPlanBuildResult result =
         RVX::LocalShadowAtlasPlanBuilder{}.Build(
-            plans.lighting, plans.localShadow, MakeAtlasRequest());
+            plans.lighting, plans.localShadow, control);
     ASSERT_TRUE(result.Succeeded()) << result.diagnostic;
     ASSERT_TRUE(result.plan.IsValid());
 
@@ -189,6 +191,133 @@ TEST(LocalShadowAtlasValidation,
     EXPECT_FALSE(evidence.gpuResourceCreated);
     EXPECT_FALSE(evidence.gpuCommandsRecorded);
     EXPECT_FALSE(evidence.gpuExecuted);
+}
+
+TEST(LocalShadowAtlasValidation, RightSizesMixedFacesWithoutRenumberingTheLightRowsOrHandles)
+{
+    const ShadowPlans plans = BuildRepresentativePlans();
+    RVX::LocalShadowAtlasPlanBuilder builder;
+    auto request = MakeAtlasRequest();
+    const auto compact = builder.Build(plans.lighting, plans.localShadow, request);
+    ASSERT_TRUE(compact.Succeeded()) << compact.diagnostic;
+    request.fullCapacity = true;
+    const auto control = builder.Build(plans.lighting, plans.localShadow, request);
+    ASSERT_TRUE(control.Succeeded()) << control.diagnostic;
+    EXPECT_EQ(plans.localShadow.GetAtlasConfig().pageCapacity, 16u);
+    EXPECT_EQ(compact.evidence.pageCapacity, 16u);
+    EXPECT_EQ(compact.evidence.pageCount, 7u);
+    EXPECT_EQ(compact.evidence.physicalLayerCount, 7u);
+    EXPECT_EQ(control.evidence.physicalLayerCount, 16u);
+    EXPECT_EQ(compact.evidence.estimatedAllocationBytes, 7ull * 256 * 256 * 4);
+    EXPECT_NE(compact.plan.GetIdentityHash(), control.plan.GetIdentityHash());
+    EXPECT_EQ(compact.plan.GetAtlasGeneration(), control.plan.GetAtlasGeneration());
+    ASSERT_EQ(compact.plan.GetPages().size(), control.plan.GetPages().size());
+    ASSERT_EQ(compact.plan.GetPages().size(), 7u);
+    // The highest-priority spot consumes a light row but casts no shadow.
+    EXPECT_EQ(compact.plan.GetPages()[0].lightBufferIndex, 1u);
+    const auto& texture = compact.plan.GetTextureContract();
+    ASSERT_TRUE(texture.MakeShaderResourceViewDesc());
+    EXPECT_EQ(texture.MakeShaderResourceViewDesc()->subresourceRange.arrayLayerCount, 7u);
+    EXPECT_FALSE(texture.MakeDepthViewDesc(7));
+    for (RVX::uint32 i = 0; i < 7; ++i)
+    {
+        const auto& page = compact.plan.GetPages()[i];
+        const auto& old = control.plan.GetPages()[i];
+        EXPECT_EQ(page.pageIndex, i);
+        EXPECT_EQ(page.lightId, old.lightId);
+        EXPECT_EQ(page.lightBufferIndex, old.lightBufferIndex);
+        EXPECT_EQ(page.allocationHandle, old.allocationHandle);
+        EXPECT_EQ(page.projection, old.projection);
+        EXPECT_EQ(page.viewProjection, old.viewProjection);
+        ASSERT_TRUE(texture.MakeDepthViewDesc(i));
+        EXPECT_EQ(texture.MakeDepthViewDesc(i)->subresourceRange.baseArrayLayer, i);
+    }
+    request.expectedIdentityHash = compact.plan.GetIdentityHash();
+    EXPECT_EQ(builder.Build(plans.lighting, plans.localShadow, request).code,
+              RVX::LocalShadowAtlasPlanCode::IdentityMismatch);
+    auto invalid = texture;
+    invalid.descriptor.arraySize = 16;
+    EXPECT_FALSE(invalid.IsValid());
+    EXPECT_FALSE(invalid.MakeShaderResourceViewDesc());
+}
+
+TEST(LocalShadowAtlasValidation, SpotDemandUsesArrayCompatibleStorageAndNeverAllocatesForNoWork)
+{
+    for (RVX::uint32 count = 0; count <= 3; ++count)
+    {
+        std::vector<RVX::LightingLightCandidate> lights;
+        for (RVX::uint32 i = 0; i < 3; ++i)
+            lights.push_back(MakeLocalLight(10 + i, RVX::RenderLightType::Spot, 3 - i, i < count));
+        const auto lighting = BuildLightingPlan(std::move(lights));
+        const auto local = BuildLocalShadowPlan(lighting, 1024, 32, 4, 8);
+        const auto atlas = RVX::LocalShadowAtlasPlanBuilder{}.Build(lighting, local, MakeAtlasRequest());
+        ASSERT_TRUE(atlas.Succeeded()) << atlas.diagnostic;
+        const auto& texture = atlas.plan.GetTextureContract();
+        const RVX::uint32 layers = count == 1 ? 2u : count;
+        EXPECT_EQ(atlas.evidence.pageCapacity, 32u);
+        EXPECT_EQ(atlas.evidence.pageCount, count);
+        EXPECT_EQ(atlas.evidence.physicalLayerCount, layers);
+        EXPECT_EQ(texture.pageCapacity, layers);
+        EXPECT_EQ(texture.estimatedAllocationBytes, layers * 4ull * 1024 * 1024);
+        EXPECT_EQ(texture.textureRequired, count != 0);
+        EXPECT_EQ(texture.GetTextureDesc() != nullptr, count != 0);
+        EXPECT_EQ(texture.MakeShaderResourceViewDesc().has_value(), count != 0);
+        EXPECT_EQ(atlas.plan.FindPage(count), nullptr);
+        if (count)
+        {
+            ASSERT_NE(texture.GetTextureDesc(), nullptr);
+            EXPECT_EQ(texture.GetTextureDesc()->arraySize, layers);
+            ASSERT_TRUE(texture.MakeShaderResourceViewDesc());
+            EXPECT_EQ(texture.MakeShaderResourceViewDesc()->subresourceRange.arrayLayerCount, layers);
+        }
+    }
+}
+
+TEST(LocalShadowAtlasValidation, SizingUsesLastReferencedSliceAndRejectsInvalidRanges)
+{
+    using Contract = RVX::LocalShadowAtlasTextureContract;
+    std::array<RVX::LocalShadowAllocation, 2> ranges{};
+    ranges[0].type = RVX::RenderLightType::Spot;
+    ranges[0].firstPage = 2;
+    ranges[0].pageCount = 1;
+    ranges[1].type = RVX::RenderLightType::Point;
+    ranges[1].firstPage = 9;
+    ranges[1].pageCount = 6;
+    EXPECT_EQ(Contract::ComputeLayerCount(ranges, 32), 15u);
+    EXPECT_EQ(Contract::ComputeLayerCount(ranges, 32, true), 32u);
+    EXPECT_FALSE(Contract::ComputeLayerCount(ranges, 14));
+    ranges[1].firstPage = 2;
+    EXPECT_FALSE(Contract::ComputeLayerCount(ranges, 32));
+    ranges[1].firstPage = std::numeric_limits<RVX::uint32>::max() - 3u;
+    EXPECT_FALSE(Contract::ComputeLayerCount(ranges, std::numeric_limits<RVX::uint32>::max()));
+    ranges[1].firstPage = 3;
+    ranges[1].pageCount = 5;
+    EXPECT_FALSE(Contract::ComputeLayerCount(ranges, 32));
+    ranges[1].type = RVX::RenderLightType::Directional;
+    ranges[1].pageCount = 1;
+    EXPECT_FALSE(Contract::ComputeLayerCount(ranges, 32));
+}
+
+TEST(LocalShadowAtlasValidation, OneLayerBudgetDoesNotAdmitAnotherLightThroughPadding)
+{
+    const auto lighting = BuildLightingPlan({
+        MakeLocalLight(1, RVX::RenderLightType::Spot, 3, true),
+        MakeLocalLight(2, RVX::RenderLightType::Spot, 2, true)});
+    RVX::LocalShadowFramePlanRequest request;
+    request.atlas = {.pageResolution = 256, .pageCapacity = 1, .pointLightCapacity = 0,
+                     .spotLightCapacity = 2,
+                     .overflowPolicy = RVX::LocalShadowOverflowPolicy::StableUnshadowedFallback};
+    request.atlasGeneration = 17;
+    const auto local = RVX::LocalShadowFramePlanBuilder{}.Build(lighting, request);
+    ASSERT_TRUE(local.Succeeded()) << local.diagnostic;
+    EXPECT_EQ(local.evidence.overflowPageCount, 1u);
+    const auto atlas = RVX::LocalShadowAtlasPlanBuilder{}.Build(lighting, local.plan, MakeAtlasRequest());
+    ASSERT_TRUE(atlas.Succeeded()) << atlas.diagnostic;
+    EXPECT_EQ(atlas.evidence.pageCapacity, 1u);
+    EXPECT_EQ(atlas.evidence.physicalLayerCount, 2u);
+    EXPECT_EQ(atlas.evidence.pageCount, 1u);
+    EXPECT_EQ(atlas.plan.FindPage(1), nullptr);
+    EXPECT_EQ(local.plan.FindAllocation(2), nullptr);
 }
 
 TEST(LocalShadowAtlasValidation,

@@ -25,6 +25,12 @@
 
 namespace RVX
 {
+    class IShaderProgramProvider;
+    class VirtualGeometryCapture;
+    class VirtualGeometryRaster;
+    class VirtualGeometrySurfaceCapture;
+    struct RenderFrameCaptureResult;
+    struct RenderPassExecutionData;
     class RenderResourceRegistry;
     // Forward declarations
     class ClusteredLighting;
@@ -157,6 +163,11 @@ namespace RVX
 
         void OnAdd(IRHIDevice* device) override;
         void OnRemove() override;
+        void SetVirtualGeometryProvider(IShaderProgramProvider* provider);
+        [[nodiscard]] bool CompleteVirtualGeometryCapture(RenderFrameCaptureResult& result);
+        [[nodiscard]] bool AddGeometrySurfaceReadback(
+            RenderGraph& graph, const std::array<RGTextureHandle, 6>& views,
+            uint64 frame, uint64 request, uint32 width, uint32 height);
 
         void AddToGraph(RenderGraph& graph,
                         const RenderPassRecordContext& context) override;
@@ -380,6 +391,15 @@ namespace RVX
         OpaqueForwardSurfaceTargets m_forwardSurfaceTargets{};
 
         // Resource dependencies
+        struct VirtualGeometryDraw;
+        [[nodiscard]] std::shared_ptr<VirtualGeometryDraw> PrepareVirtualGeometry(
+            RenderGraph& graph, const RenderPassExecutionData& execution);
+        IRHIDevice* m_virtualDevice = nullptr;
+        IShaderProgramProvider* m_virtualProvider = nullptr;
+        std::shared_ptr<VirtualGeometryRaster> m_virtualRaster;
+        std::shared_ptr<VirtualGeometryDraw> m_pendingVirtualCapture;
+        std::shared_ptr<VirtualGeometrySurfaceCapture> m_pendingGeometrySurfaces;
+        std::shared_ptr<VirtualGeometryDraw> m_virtualDraw;
         const RenderResourceRegistry* m_resourceRegistry = nullptr;
         PipelineCache* m_pipelineCache = nullptr;
         MaterialSystem* m_materialSystem = nullptr;

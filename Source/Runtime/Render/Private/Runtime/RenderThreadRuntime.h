@@ -5,6 +5,7 @@
  * @brief Private render-thread runtime shell and frame-consumer seam.
  */
 
+#include "RHI/RHIDeviceStatus.h"
 #include "Render/RenderDiagnostics.h"
 #include "Render/RenderRuntimeTypes.h"
 #include "Render/Renderer/RenderSceneDatabase.h"
@@ -12,6 +13,7 @@
 #include "RenderContracts/IRenderResourceGateway.h"
 #include "RenderContracts/RenderFramePacketV5.h"
 #include "HAL/Window/NativeSurface.h"
+#include "Resources/RenderUploadAdmission.h"
 #include "Runtime/IRenderExecutor.h"
 #include "Runtime/RenderControlMailbox.h"
 #include "Runtime/RenderDiagnosticsPublisher.h"
@@ -24,11 +26,37 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <utility>
 
 namespace RVX
 {
 namespace RenderRuntimeDetail
 {
+    [[nodiscard]] constexpr RenderRuntimeCode ClassifyNativeRuntimeStatus(
+        RHIDeviceRuntimeStatus status) noexcept
+    {
+        switch (status)
+        {
+        case RHIDeviceRuntimeStatus::Ready:
+            return RenderRuntimeCode::Running;
+        case RHIDeviceRuntimeStatus::DeviceLost:
+            return RenderRuntimeCode::DeviceLost;
+        default:
+            return RenderRuntimeCode::OwnershipViolation;
+        }
+    }
+
+    [[nodiscard]] constexpr RenderShutdownCode ClassifyFailedNativeDrain(
+        RHIDeviceRuntimeStatus status) noexcept
+    {
+        // A lost completion token alone says nothing about native device
+        // health. ECS backend-drain proof requires confirmed device loss.
+        return status == RHIDeviceRuntimeStatus::DeviceLost
+            ? RenderShutdownCode::DeviceLost
+            : RenderShutdownCode::ExecutorJoinFailed;
+    }
+
     struct ReleaseDiagnosticsObservation
     {
         uint32 currentUsage = 0;
@@ -64,6 +92,18 @@ namespace RenderRuntimeDetail
             const HAL::NativeSurfaceDesc& surface) = 0;
         virtual void ProcessRelease(RenderResourceHandle handle) = 0;
         virtual void ProcessUpload(ResourceUploadRequestRef request) = 0;
+        /** A retirement failure retains its resources for terminal teardown. */
+        [[nodiscard]] virtual bool HasRetirementFailure() const noexcept { return false; }
+        /** Called outside transport locks. Busy retains the original FIFO head. */
+        virtual RenderUploadAdmission PrepareUpload(const ResourceUploadRequest&)
+        {
+            return {};
+        }
+        virtual void ProcessBudgetedUpload(ResourceUploadRequestRef request,
+                                           RenderUploadAdmission)
+        {
+            ProcessUpload(std::move(request));
+        }
         /**
          * @brief Consume a v5 frame against the already-applied persistent scene.
          *
@@ -266,12 +306,14 @@ namespace RenderRuntimeDetail
         virtual void AfterFalseWaitPredicate() noexcept = 0;
     };
 
-    /** @brief Private owner-side latch immediately before frame acquisition. */
+    /** @brief Private owner-side observations of scene update and frame acquisition. */
     class IRenderFrameAcquireHook
     {
     public:
         virtual ~IRenderFrameAcquireHook() = default;
 
+        virtual void AfterSceneUpdateAcquired(uint64 /*revision*/) noexcept {}
+        virtual void AfterSceneUpdateApplied(uint64 /*revision*/) noexcept {}
         virtual void BeforeFrameAcquire() noexcept = 0;
     };
 
@@ -446,6 +488,7 @@ namespace RenderRuntimeDetail
         RenderPumpDecision FinishTimedOutStartupOnRenderThread();
         RenderPumpDecision StopOnRenderThread();
         RenderPumpDecision FailOnRenderThread(RenderRuntimeResult result);
+        [[nodiscard]] bool ProcessUploadsOnRenderThread();
         [[nodiscard]] RenderRuntimeResult
             QueryConsumerRuntimeStatusOnRenderThread() const;
         void DiscardPendingWorkOnRenderThread(
@@ -555,10 +598,21 @@ namespace RenderRuntimeDetail
         mutable std::mutex m_publicationMutex;
         HAL::NativeSurfaceDesc m_currentSurface;
         uint64 m_latestResizeGeneration = 0;
-        uint64 m_pendingResizeGeneration = 0;
+        // The descriptor remains pending while the owner tries to apply it.
+        // Frame publication uses it to keep only views the new surface can use.
+        std::optional<HAL::NativeSurfaceDesc> m_pendingResizeSurface;
         // Serialized with frame publication. Frames at or below this sequence
         // were authored for the surface superseded by the pending resize.
         uint64 m_pendingResizeFrameSequenceCutoff = 0;
+        // Render-thread-only resize awaiting its next native attempt. A
+        // newer mailbox value replaces it, with that value's publication cutoff.
+        struct PendingSurfaceApplication
+        {
+            HAL::NativeSurfaceDesc surface;
+            uint64 frameSequenceCutoff = 0;
+            std::chrono::steady_clock::time_point retryAt{};
+        };
+        std::optional<PendingSurfaceApplication> m_pendingSurfaceApplication;
         // Render-thread-only compatibility barrier for the active surface.
         uint64 m_surfaceFrameSequenceCutoff = 0;
         // Protected by m_publicationMutex. The one-shot Toon request belongs

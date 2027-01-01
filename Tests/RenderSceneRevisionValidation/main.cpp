@@ -924,6 +924,159 @@ TEST(RenderSceneRevisionValidation,
               71U);
 }
 
+TEST(RenderSceneRevisionValidation, ASourceSlotCannotAcceptTwoIdsInOneBatch)
+{
+    using namespace RVX;
+    RenderSceneDatabase database;
+    RenderSceneMutationAccumulator pending;
+    pending.Begin(0, true);
+    ASSERT_TRUE(pending.UpsertPrimitive(MakePrimitive(41, MakeSource(7, 9, 1))));
+    ASSERT_TRUE(pending.UpsertPrimitive(MakePrimitive(42, MakeSource(7, 9, 2))));
+    const auto objects = pending.Build(1);
+    ASSERT_TRUE(objects.IsStructurallyValid());
+    EXPECT_EQ(database.Apply(objects).code, RenderSceneUpdateApplyCode::InvalidMutation);
+
+    pending.Begin(0, true);
+    ASSERT_TRUE(pending.UpsertParticle(MakeParticle(41, 7, 9, 1, 4)));
+    ASSERT_TRUE(pending.UpsertParticle(MakeParticle(42, 7, 9, 1, 5)));
+    const auto particles = pending.Build(1);
+    ASSERT_TRUE(particles.IsStructurallyValid());
+    EXPECT_EQ(database.Apply(particles).code, RenderSceneUpdateApplyCode::InvalidMutation);
+
+    // The accumulator coalesces by ID. Submit conflicting owners directly to
+    // exercise the structural check even on an initially empty database.
+    auto duplicateId = objects;
+    duplicateId.primitives[1].objectId = 41;
+    duplicateId.primitives[1].state = MakePrimitive(41, MakeSource(8, 3));
+    EXPECT_EQ(database.Apply(duplicateId).code, RenderSceneUpdateApplyCode::InvalidMutation);
+    duplicateId = particles;
+    duplicateId.particles[1].instanceId = 41;
+    duplicateId.particles[1].state = MakeParticle(41, 8, 3, 1, 5);
+    EXPECT_EQ(database.Apply(duplicateId).code, RenderSceneUpdateApplyCode::InvalidMutation);
+    EXPECT_EQ(database.GetRevision(), 0U);
+    EXPECT_TRUE(database.GetPrimitives().empty());
+    EXPECT_TRUE(database.GetParticles().empty());
+}
+
+TEST(RenderSceneRevisionValidation, TombstonesSurviveFullResetAndRejectCrossSlotClaims)
+{
+    using namespace RVX;
+    RenderSceneDatabase database;
+    RenderSceneMutationAccumulator batch;
+    batch.Begin(0, true);
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(101, MakeSource(7, 1, 3))));
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(201, 7, 1, 3, 5)));
+    ASSERT_TRUE(database.Apply(batch.Build(1)).IsApplied());
+    ASSERT_TRUE(database.Apply(MakeFullReset(2)).IsApplied());
+
+    // A replacement in this transaction must not release an old ID early.
+    batch.Begin(2);
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(102, MakeSource(7, 1, 4)), true));
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(101, MakeSource(8, 1, 0)), true));
+    EXPECT_EQ(database.Apply(batch.Build(3)).code, RenderSceneUpdateApplyCode::InvalidMutation);
+
+    batch.Begin(0, true);
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(202, 7, 1, 4, 1)));
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(201, 8, 1, 0, 1)));
+    EXPECT_EQ(database.Apply(batch.Build(3)).code, RenderSceneUpdateApplyCode::InvalidMutation);
+    EXPECT_EQ(database.GetRevision(), 2U);
+    EXPECT_NE(database.FindPrimitive(11), nullptr);
+    EXPECT_TRUE(database.GetParticles().empty());
+
+    batch.Begin(2);
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(102, MakeSource(7, 1, 4)), true));
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(202, 7, 1, 4, 1), true));
+    ASSERT_TRUE(database.Apply(batch.Build(3)).IsApplied());
+    database.Clear();
+    batch.Begin(0, true);
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(102, MakeSource(8, 1, 0))));
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(202, 8, 1, 0, 1)));
+    EXPECT_TRUE(database.Apply(batch.Build(1)).IsApplied());
+}
+
+TEST(RenderSceneRevisionValidation, RejectedMixedReplacementKeepsPriorGenerationAndJournal)
+{
+    using namespace RVX;
+    RenderSceneDatabase database;
+    RenderSceneMutationAccumulator batch;
+    batch.Begin(0, true);
+    for (uint32 slot = 1; slot <= 32; ++slot)
+    {
+        ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(100 + slot, MakeSource(5, slot, 2))));
+        ASSERT_TRUE(batch.UpsertParticle(MakeParticle(200 + slot, 5, slot, 2, 8)));
+    }
+    ASSERT_TRUE(database.Apply(batch.Build(1)).IsApplied());
+    batch.Begin(1);
+    ASSERT_TRUE(batch.RemoveParticle(232));
+    ASSERT_TRUE(database.Apply(batch.Build(2)).IsApplied());
+
+    batch.Begin(2);
+    for (uint32 slot = 1; slot < 32; ++slot)
+    {
+        ASSERT_TRUE(batch.RemovePrimitive(100 + slot));
+        ASSERT_TRUE(batch.RemoveParticle(200 + slot));
+        ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(300 + slot, MakeSource(5, slot, 3)), true));
+        ASSERT_TRUE(batch.UpsertParticle(MakeParticle(400 + slot, 5, slot, 3, 1), true));
+    }
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(132, MakeSource(5, 32, 2), 99)));
+    const auto valid = batch.Build(3);
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(232, 5, 33, 3, 9), true));
+    const auto invalid = batch.Build(3);
+    ASSERT_TRUE(invalid.IsStructurallyValid());
+    EXPECT_EQ(database.Apply(invalid).code, RenderSceneUpdateApplyCode::InvalidMutation);
+    EXPECT_EQ(database.GetRevision(), 2U);
+    EXPECT_TRUE(database.CollectChangesSince(2).Empty());
+    ASSERT_NE(database.FindPrimitive(132), nullptr);
+    EXPECT_EQ(database.FindPrimitive(132)->sortKey, 0U);
+    EXPECT_EQ(database.GetPrimitiveRevision(132), 1U);
+    EXPECT_TRUE(database.GetParticles().contains(201));
+    EXPECT_FALSE(database.GetParticles().contains(401));
+
+    ASSERT_TRUE(database.Apply(valid).IsApplied());
+    EXPECT_EQ(database.GetPrimitiveCount(), 32U);
+    EXPECT_EQ(database.GetParticles().size(), 31U);
+    EXPECT_EQ(database.GetPrimitiveRevision(132), 3U);
+    EXPECT_FALSE(database.GetParticles().contains(201));
+    EXPECT_EQ(database.GetParticles().at(401).header.captureSequence, 1U);
+    EXPECT_EQ(database.FindPrimitive(101), nullptr);
+    ASSERT_NE(database.FindPrimitive(301), nullptr);
+    EXPECT_EQ(database.FindPrimitive(301)->source.entityGeneration, 3U);
+}
+
+TEST(RenderSceneRevisionValidation, SourceOwnershipIsScopedByChannelAndScene)
+{
+    using namespace RVX;
+    RenderSceneDatabase database;
+    RenderSceneMutationAccumulator batch;
+    batch.Begin(0, true);
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(41, MakeSource(7, 6, 1))));
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(42, MakeSource(8, 6, 1))));
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(41, 7, 6, 2, 9)));
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(42, 8, 6, 0, 1)));
+    VegetationRenderSnapshotItem vegetation;
+    vegetation.componentId = 41;
+    vegetation.header.source = {.sceneRuntimeId = 8, .entitySlot = 6, .entityGeneration = 4};
+    vegetation.header.configurationRevision = 1;
+    vegetation.header.captureSequence = 1;
+    ASSERT_TRUE(batch.UpsertVegetation(vegetation));
+    ASSERT_TRUE(database.Apply(batch.Build(1)).IsApplied());
+    // Replaying the same live generation/sequence is legal only on reset.
+    ASSERT_TRUE(database.Apply(batch.Build(2)).IsApplied());
+
+    batch.Begin(2);
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(41, 7, 6, 2, 10)));
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(42, 8, 6, 0, 2)));
+    vegetation.header.captureSequence = 2;
+    ASSERT_TRUE(batch.UpsertVegetation(vegetation));
+    ASSERT_TRUE(database.Apply(batch.Build(3)).IsApplied());
+    batch.Begin(3);
+    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(41, 7, 6, 3, 11)));
+    EXPECT_EQ(database.Apply(batch.Build(4)).code, RenderSceneUpdateApplyCode::InvalidMutation);
+    EXPECT_EQ(database.GetParticles().at(41).header.captureSequence, 10U);
+    EXPECT_EQ(database.GetParticles().at(42).header.captureSequence, 2U);
+    EXPECT_EQ(database.GetVegetation().at(41).header.source.entityGeneration, 4U);
+}
+
 TEST(RenderSceneRevisionValidation, DecalAndProbeMutationsArePersistentAndGenerationSafe)
 {
     const RVX::RenderSceneObjectSourceIdentity decalSource =

@@ -5,6 +5,8 @@
 #include "MetalConversions.h"
 
 #include <algorithm>
+#include <exception>
+#include <utility>
 
 namespace RVX
 {
@@ -75,6 +77,18 @@ namespace RVX
                     return nullptr;
                 }
 
+                // Check the drawable delivered by the compositor. Retain an
+                // incompatible acquisition for the frame's abort/retirement.
+                auto& buffer = m_backBuffers[m_currentBackBufferIndex];
+                auto& view = m_backBufferViews[m_currentBackBufferIndex];
+                view.Reset();
+                buffer.Reset();
+                const id<MTLTexture> texture = [m_currentDrawable texture];
+                if (texture == nil || texture.width != m_width || texture.height != m_height)
+                {
+                    return nullptr;
+                }
+
                 // Create texture wrapper for current drawable
                 RHITextureDesc texDesc;
                 texDesc.width = m_width;
@@ -87,16 +101,19 @@ namespace RVX
                 texDesc.arraySize = 1;
 
                 // Wrap drawable texture
-                m_backBuffers[m_currentBackBufferIndex] = MakeRef<MetalTexture>(
-                    [m_currentDrawable texture], texDesc);
+                auto candidate = MakeRef<MetalTexture>(texture, texDesc);
 
                 // Create view
                 RHITextureViewDesc viewDesc;
                 viewDesc.format = m_format;
                 viewDesc.type = RHITextureViewType::RenderTarget;
-                m_backBufferViews[m_currentBackBufferIndex] = MakeRef<MetalTextureView>(
-                    static_cast<MetalTexture*>(m_backBuffers[m_currentBackBufferIndex].Get()),
-                    viewDesc);
+                auto candidateView = m_device->CreateTextureView(candidate.Get(), viewDesc);
+                if (!candidateView)
+                {
+                    return nullptr;
+                }
+                buffer = std::move(candidate);
+                view = std::move(candidateView);
             }
         }
 
@@ -109,8 +126,10 @@ namespace RVX
 
     RHITextureView* MetalSwapChain::GetCurrentBackBufferView()
     {
-        // Ensure drawable is acquired
-        GetCurrentBackBuffer();
+        if (!GetCurrentBackBuffer())
+        {
+            return nullptr;
+        }
 
         if (m_currentBackBufferIndex < m_backBufferViews.size() && m_backBufferViews[m_currentBackBufferIndex])
         {
@@ -119,19 +138,52 @@ namespace RVX
         return nullptr;
     }
 
-    void MetalSwapChain::Resize(uint32 width, uint32 height)
+    RHISwapChainResizeResult MetalSwapChain::Resize(uint32 width, uint32 height)
     {
-        if (width == m_width && height == m_height)
-            return;
+        if (!IsValid() || m_device == nullptr ||
+            m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready ||
+            m_device->GetMTLDevice() == nil || m_metalLayer.device != m_device->GetMTLDevice())
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+
+        if (width == 0 || height == 0 || HasAcquiredPresentationImage())
+        {
+            return RHISwapChainResizeResult::Retry;
+        }
+
+        const CGSize requestedSize = CGSizeMake(width, height);
+        if (width == m_width && height == m_height &&
+            CGSizeEqualToSize(m_metalLayer.drawableSize, requestedSize))
+        {
+            return RHISwapChainResizeResult::Applied;
+        }
+
+        // Build the replacement slots first. Drawable acquisition belongs to
+        // the normal frame path and can still be temporarily unavailable.
+        try
+        {
+            std::vector<RHITextureRef> buffers(m_bufferCount);
+            std::vector<RHITextureViewRef> views(m_bufferCount);
+            m_metalLayer.drawableSize = requestedSize;
+            if (!CGSizeEqualToSize(m_metalLayer.drawableSize, requestedSize))
+            {
+                return RHISwapChainResizeResult::Retry;
+            }
+            m_backBuffers.swap(buffers);
+            m_backBufferViews.swap(views);
+        }
+        catch (const std::exception& error)
+        {
+            RVX_RHI_ERROR("Metal back buffer slot resize failed: {}", error.what());
+            return RHISwapChainResizeResult::Failed;
+        }
 
         m_width = width;
         m_height = height;
-
-        m_metalLayer.drawableSize = CGSizeMake(width, height);
-
-        CreateBackBuffers();
-
+        m_currentBackBufferIndex = 0;
         RVX_RHI_INFO("Resized Metal SwapChain to {}x{}", width, height);
+        return RHISwapChainResizeResult::Applied;
     }
 
     RHIPresentResult MetalSwapChain::Present()
@@ -152,9 +204,10 @@ namespace RVX
             return RHIPresentResult::Failed;
         }
         presentationContext.SetPresentationDrawable(m_currentDrawable);
-        presentationContext.Submit(nullptr);
+        m_device->SubmitCommandContext(&presentationContext, nullptr);
         AdvanceFrame();
-        return RHIPresentResult::Presented;
+        return m_device->QueryRuntimeStatus() == RHIDeviceRuntimeStatus::Ready
+            ? RHIPresentResult::Presented : RHIPresentResult::Failed;
     }
 
     bool MetalSwapChain::RecordAbortPresentationImageRetirement(

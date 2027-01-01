@@ -34,7 +34,12 @@ namespace RVX::HAL
         bool fullscreen = false;
         WindowGraphicsApi graphicsApi = WindowGraphicsApi::None;
         bool decorated = true;
+        // On Windows, a non-focusing windowed surface first appears behind
+        // other applications. Interactive windows retain the platform default.
         bool focusOnShow = true;
+        // Standalone HAL windows report native framebuffer events directly.
+        // A managed window publishes once after committing its surface snapshot.
+        bool publishFramebufferResizeEvents = true;
     };
 
     /**

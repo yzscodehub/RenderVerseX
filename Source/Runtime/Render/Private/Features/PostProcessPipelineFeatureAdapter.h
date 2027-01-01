@@ -15,7 +15,6 @@
 namespace RVX
 {
     class OpaqueSceneColorHistory;
-    class DiffuseGIHistory;
     /**
      * @brief Value-owned presentation inputs frozen for one graph recording.
      *
@@ -38,8 +37,7 @@ namespace RVX
     {
     public:
         explicit PostProcessPipelineFeatureAdapter(
-            PostProcessStack* stack, OpaqueSceneColorHistory* opaqueHistory = nullptr,
-            DiffuseGIHistory* diffuseHistory = nullptr) noexcept;
+            PostProcessStack* stack, OpaqueSceneColorHistory* opaqueHistory = nullptr) noexcept;
 
         void SetRecordContext(PostProcessPipelineRecordContext context);
         /**
@@ -93,7 +91,12 @@ namespace RVX
          * before advancing either temporal owner.
          */
         [[nodiscard]] bool CanCommitTemporalHistoryAfterPresent(
-            const RenderViewHistoryIdentity& identity) noexcept;
+            const RenderViewHistoryIdentity& identity) const noexcept;
+
+        /** Rebuild the fingerprint with only the exact pending candidates committed. */
+        [[nodiscard]] bool ProjectTemporalHistoryAfterPresent(
+            const RenderViewHistoryIdentity& identity,
+            RenderPostProcessExecutionReceipt& receipt) const;
 
         /** @brief Discard unpresented TAA/exposure candidates without advancing history. */
         void AbandonTemporalHistoryCandidate() noexcept;
@@ -116,6 +119,8 @@ namespace RVX
         [[nodiscard]] bool HasMatchingFinalizedEvidence(
             const RenderFeatureGraphExecutionEvidence& evidence) const noexcept;
         void SetCompositionFailure(std::string diagnostic);
+        [[nodiscard]] RenderPostProcessExecutionReceipt BuildExecutionReceipt(
+            bool projectCommit) const;
         void RefreshExecutionReceipt();
         void RefreshToonOutlineExecutionReceipt();
         void SnapshotExposureProbeSourceReceipt() noexcept;
@@ -123,7 +128,6 @@ namespace RVX
 
         PostProcessStack* m_stack = nullptr;
         OpaqueSceneColorHistory* m_opaqueHistory = nullptr;
-        DiffuseGIHistory* m_diffuseHistory = nullptr;
         PostProcessPipelineRecordContext m_recordContext{};
         RenderFeatureContext m_preparedContext{};
         PostProcessStackExecuteStats m_lastPlanStats{};

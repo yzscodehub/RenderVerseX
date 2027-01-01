@@ -30,7 +30,7 @@ public:
     using WeakPtr = std::weak_ptr<Widget>;
 
     Widget() = default;
-    virtual ~Widget() = default;
+    virtual ~Widget();
 
     // =========================================================================
     // Identity

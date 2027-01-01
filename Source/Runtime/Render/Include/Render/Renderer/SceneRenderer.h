@@ -58,7 +58,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -73,6 +72,8 @@ namespace RVX
     enum class GPUDrivenFrameFailureStage : uint8;
     enum class GPUDrivenGraphFailureInjection : uint8;
     class ReflectionFrameOwner;
+    class RenderWorkBudget;
+    class StaticLocalShadowCache;
     class SceneRendererEvidence;
     struct PreparedSceneDraws;
     /**
@@ -118,6 +119,12 @@ namespace RVX
                         RenderRetirementQueue* retirementQueue = nullptr,
                         bool graphicsOnlyForPassDiagnostics = false);
 
+        void Initialize(RenderContext* renderContext,
+                        RenderResourceRegistry* resourceRegistry,
+                        RenderRetirementQueue* retirementQueue,
+                        bool graphicsOnlyForPassDiagnostics,
+                        std::shared_ptr<RenderWorkBudget> workBudget);
+
         /** @brief Bind optional validation build identity before frame execution. */
         void SetExecutionBuildIdentity(RenderExecutionBuildIdentity identity)
         {
@@ -146,6 +153,11 @@ namespace RVX
 
         /** @brief Record the currently accepted packet into the active frame. */
         [[nodiscard]] RenderFrameExecutionResult RenderAcceptedFrame();
+
+        /** @brief Collect the optional generated index and command evidence after an accepted capture. */
+        [[nodiscard]] bool CompleteVirtualGeometryCapture(RenderFrameCaptureResult& result);
+        /** Match optional display inputs after the same accepted Present and WaitIdle. */
+        [[nodiscard]] bool CompleteDisplayCapture(RenderFrameCaptureResult& result);
 
         /** @brief Map the optional ToneMapping probe after its exact frame completes. */
         [[nodiscard]] bool CompleteToneMappingPixelProbe(
@@ -316,6 +328,9 @@ namespace RVX
          * renderer has accepted the recording's exact submission token.
          */
         [[nodiscard]] GPUSceneDiagnostics GetGPUSceneDiagnostics() const noexcept;
+        [[nodiscard]] GPUSceneBudgetDiagnostics GetGPUSceneBudgetDiagnostics() const noexcept;
+        [[nodiscard]] bool HasPendingGPUSceneBudgetCompletion() const noexcept;
+        void PollGPUSceneBudgetCompletions() noexcept;
 
         /** @brief Value-only retained-scene work counters for scale probes. */
         [[nodiscard]] RenderSceneRetainedStats
@@ -735,6 +750,8 @@ namespace RVX
         void PublishProvisionalFrameAccessSnapshots(
             const RHITextureAccessSnapshot* depthAccess,
             const RHITextureAccessSnapshot* backBufferAccess) noexcept;
+        void ClearRecordingSubmissionBoundary() noexcept;
+        void ClearBackBufferState() noexcept;
         void ConfirmProvisionalFrameAccessSnapshots() noexcept;
         void RestoreProvisionalFrameAccessSnapshots() noexcept;
         void UpdateEnvironmentIBLBindingDiagnostics(
@@ -762,8 +779,6 @@ namespace RVX
         void MarkGPUDrivenFrameFailure(GPUDrivenFrameFailureStage stage) noexcept;
         [[nodiscard]] static const char* GetGPUDrivenFrameFailureStageName(
             GPUDrivenFrameFailureStage stage) noexcept;
-        void ApplyObjectMotionHistory();
-        void UpdateObjectMotionHistory();
         void FinalizeFramePresentation(bool presentationAccepted,
                                        bool externalQualificationAccepted);
         void PreparePassesForFrame();
@@ -873,7 +888,16 @@ namespace RVX
         std::unique_ptr<MaterialSystem> m_materialSystem;
         std::unique_ptr<LightManager> m_lightManager;
         std::unique_ptr<ClusteredLighting> m_clusteredLighting;
+        // A retained shadow texture is owned by the renderer, never by a
+        // temporary graph recorder. The default remains transient.
+        struct LocalShadowCapture;
+        std::unique_ptr<LocalShadowCapture> m_localShadowCapture;
+        std::unique_ptr<StaticLocalShadowCache> m_staticLocalShadows;
+        std::shared_ptr<RenderWorkBudget> m_localShadowWorkBudget;
+        uint64 m_localShadowBudgetEpoch = 0;
+        uint32 m_localShadowSlotCount = 0;
         std::unique_ptr<TransientResourcePool> m_transientResourcePool;
+        bool m_loggedInitialRenderGraphStats = false;
         std::unique_ptr<ResourceViewCache> m_resourceViewCache;
         std::unique_ptr<DefaultRenderComposition> m_defaultRenderComposition;
         std::unique_ptr<GPUDrivenFrameOwner> m_gpuDrivenFrameOwner;
@@ -1055,7 +1079,6 @@ namespace RVX
         GPUDrivenPolicyDecision m_gpuDrivenPolicyDecision;
         bool m_gpuDrivenCullingEnabled = false;
         RenderPolicyDiagnostics m_renderPolicyDiagnostics;
-        std::unordered_map<uint64, RenderObjectMotionHistory> m_previousObjectWorldMatrices;
         PostProcessSettings m_postProcessSettings;
         ShadowPassConfig m_shadowPassConfig;
         std::unique_ptr<SceneDrawPreparation> m_sceneDrawPreparation;

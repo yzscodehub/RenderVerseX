@@ -599,7 +599,8 @@ namespace RVX::ResourceSceneAdapters
                  "Resource closure reported retained failure.");
             return false;
         }
-        if (receipt->state == Resource::ResourceSceneClosureReleaseState::DeviceLost)
+        if (receipt->state == Resource::ResourceSceneClosureReleaseState::DeviceLost &&
+            !m_retirementProofGateway->HasConfirmedDeviceLostTeardown())
         {
             Fail(entry, EcsEnvironmentLoadState::DeviceLost,
                  "Resource closure reported Render device loss.");
@@ -771,6 +772,21 @@ namespace RVX::ResourceSceneAdapters
         {
             return false;
         }
+        // A lost owner may already hold an exact Render or Resource token.
+        // Continue the same operation after terminal teardown, without issuing
+        // a second destruction request or moving the residency lease again.
+        if (entry->status.state == EcsEnvironmentLoadState::DeviceLost &&
+            (entry->retirementAdmission.IsAccepted() || entry->status.closureRelease.token.IsValid()))
+        {
+            if (!m_retirementProofGateway->HasConfirmedDeviceLostTeardown())
+            {
+                return false;
+            }
+            entry->status.state = entry->status.closureRelease.token.IsValid()
+                ? EcsEnvironmentLoadState::AwaitingResourceClosure
+                : EcsEnvironmentLoadState::AwaitingRenderProof;
+            return true;
+        }
         if (entry->status.state == EcsEnvironmentLoadState::Cancelled ||
             entry->status.state == EcsEnvironmentLoadState::Retiring ||
             entry->status.state == EcsEnvironmentLoadState::AwaitingRenderProof ||
@@ -799,10 +815,15 @@ namespace RVX::ResourceSceneAdapters
             return false;
         }
         m_hostShutdown = true;
+        const bool deviceLostTeardownConfirmed =
+            m_retirementProofGateway != nullptr &&
+            m_retirementProofGateway->HasConfirmedDeviceLostTeardown();
         bool clean = true;
         for (const std::unique_ptr<Entry>& entry : m_entries)
         {
-            if (entry != nullptr && !entry->status.IsTerminal())
+            if (entry != nullptr &&
+                     (!entry->status.IsTerminal() ||
+                      (deviceLostTeardownConfirmed && entry->status.state == EcsEnvironmentLoadState::DeviceLost)))
             {
                 clean = Cancel(entry->handle) && clean;
             }

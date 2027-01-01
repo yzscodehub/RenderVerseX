@@ -76,6 +76,7 @@ namespace RVX
         /** @brief Drop queued request ownership, then publish terminal cancellation. */
         [[nodiscard]] uint32 CancelPendingUploadsOnRenderThread(
             RenderResourceFailureCode failure) noexcept;
+        [[nodiscard]] ResourceUploadRequestRef PeekUpload() const noexcept;
         [[nodiscard]] ResourceUploadRequestRef TryDequeueUpload() noexcept;
         [[nodiscard]] RenderResourceHandle TryDequeueRelease() noexcept;
         [[nodiscard]] RenderGatewayUploadEnqueueResult

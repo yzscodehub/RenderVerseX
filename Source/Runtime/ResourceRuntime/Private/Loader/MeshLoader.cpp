@@ -5,9 +5,11 @@
 #include "Core/Hash/SHA256.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -182,14 +184,14 @@ namespace
                         std::vector<uint8_t>& outPayload,
                         std::string& outError)
     {
-        if (offset + byteSize > bytes.size())
+        if (offset > bytes.size() || byteSize > bytes.size() - offset)
         {
             outError = "Mesh artifact payload is truncated";
             return false;
         }
 
         const size_t endOffset = offset + byteSize;
-        if (endOffset + endMarker.size() > bytes.size() ||
+        if (endMarker.size() > bytes.size() - endOffset ||
             bytes.substr(endOffset, endMarker.size()) != endMarker)
         {
             outError = "Mesh artifact marker mismatch near payload boundary";
@@ -291,7 +293,14 @@ namespace
                 return false;
             }
 
-            const size_t expectedSize = vertexCount * (*components) * GetAttributeTypeSize(*attributeType);
+            const size_t elementSize = GetAttributeTypeSize(*attributeType);
+            if (!vertexCount || !*components || !elementSize ||
+                vertexCount > (std::numeric_limits<size_t>::max)() / elementSize / *components)
+            {
+                outError = "Mesh artifact has invalid vertex attribute dimensions";
+                return false;
+            }
+            const size_t expectedSize = vertexCount * (*components) * elementSize;
             if (expectedSize != *byteSize)
             {
                 outError = "Mesh artifact attribute payload size does not match metadata";
@@ -326,6 +335,22 @@ namespace
                                                                  *normalized));
         }
 
+        // Both LOD paths compute bounds by reading three packed float values
+        // per vertex. Validate the actual stored attribute before that read.
+        const auto* position = mesh.GetAttribute(VertexBufferNames::Position);
+        if (!position || !position->GetData() || !vertexCount ||
+            position->GetType() != AttributeType::Float || position->GetComponents() != 3 ||
+            position->IsNormalized() || position->GetVertexCount() != vertexCount)
+        {
+            outError = "Mesh artifact requires float3 positions for bounds";
+            return false;
+        }
+        const auto* values = static_cast<const float*>(position->GetData());
+        if (!std::all_of(values, values + 3 * vertexCount, [](float value) { return std::isfinite(value); }))
+        {
+            outError = "Mesh artifact positions must be finite";
+            return false;
+        }
         return true;
     }
 
@@ -367,6 +392,11 @@ namespace
             return nullptr;
         }
 
+        if (*indexCount > (std::numeric_limits<size_t>::max)() / sizeof(uint32_t))
+        {
+            outError = "Mesh artifact LOD index range is too large";
+            return nullptr;
+        }
         const size_t indexByteSize = static_cast<size_t>(*indexCount) * sizeof(uint32_t);
         const size_t indexPayloadOffset = indexMarkerOffset + indexBeginMarker.size();
         const std::string indexEndMarker = "\n" + lodMarker + "_INDEX_DATA_END\n";
@@ -472,6 +502,11 @@ namespace
         {
             return nullptr;
         }
+        if (mesh->GetIndexCount() != *indexCount)
+        {
+            outError = "Mesh artifact index count does not match its payload";
+            return nullptr;
+        }
 
         size_t cursor = indexPayloadOffset + *indexDataSize + indexEndMarker.size();
         if (!AddAttributesFromFields(*mesh,
@@ -552,6 +587,14 @@ namespace
             return false;
         }
 
+        // Even the shortest record must have a complete begin marker.
+        // Do not reserve based solely on a declared count in the file header.
+        constexpr size_t markerBytes = sizeof("RVX_MESH_0_BEGIN\n") - 1;
+        if (*meshCount > (bytes.size() - firstMeshOffset) / markerBytes)
+        {
+            outError = "Mesh count exceeds available record bytes";
+            return false;
+        }
         outMeshes.reserve(*meshCount);
         for (uint32 meshIndex = 0; meshIndex < *meshCount; ++meshIndex)
         {
@@ -619,6 +662,22 @@ bool CookedMeshArtifactReader::ReadFile(
 {
     std::vector<uint8_t> bytes = ReadFileBytes(path, outError);
     return !bytes.empty() && ReadBytes(bytes, outMeshes, outError);
+}
+
+bool CookedMeshArtifactReader::ReadFileWithDigest(
+    const std::string& path,
+    std::vector<CookedMeshRecord>& outMeshes,
+    Hash::SHA256Digest& outDigest,
+    std::string& outError)
+{
+    outDigest = {};
+    outMeshes.clear();
+    const auto bytes = ReadFileBytes(path, outError);
+    if (bytes.empty() || !ReadBytes(bytes, outMeshes, outError))
+        return false;
+
+    outDigest = Hash::ComputeSHA256(bytes.data(), bytes.size());
+    return true;
 }
 
 bool CookedMeshArtifactReader::ReadBytes(

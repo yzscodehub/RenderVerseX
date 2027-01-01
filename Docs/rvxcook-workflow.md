@@ -1,5 +1,93 @@
 # RVXCook Workflow
 
+## Optional static geometry companion
+
+The explicit geometry mode consumes a single cooked mesh artifact. Keep its output
+in a new directory outside the published model package. The parent directory must
+already exist. The ordinary V3 model and V4 catalog, materials and load path are unchanged.
+
+```powershell
+build/win_x64_release/Source/Programs/RVXCook/Release/RVXCook.exe --virtual-geometry build/VG/smoke/package/cooked/vg-32-2-2-v1/scene.rvdeps/meshes.rva build/VG/example 128
+```
+
+Use 64 or 128 triangles per leaf. The offline builder accepts nonempty input up to
+512 MiB, static indexed LOD0 triangles, unnormalized float3 positions and contiguous
+zero-base sections. It groups triangle centroids in Morton order within each section
+and uses the original triangle ordinal to break ties. The original VB and IB remain
+the exact, stable ray tracing proxy in this experiment. No simplified proxy or new
+BLAS is generated. Material identifiers refer to section slots on the source mesh.
+Consumers still need to check instance materials, opacity, deformation and feature
+support before choosing the cluster path.
+
+The new file is `geometry.rvvg`. V1 integers and float32 bit patterns are little endian.
+
+| Byte offset | Data |
+|---|---|
+| 0 | Eight bytes `RVXVGEO\0` |
+| 8 | Six uint32 values for version 1, flags 0, leaf limit, cluster count C, triangle count T, reserved 0 |
+| 32 | 32-byte SHA-256 of the complete source mesh artifact |
+| 64 | C records of 44 bytes. Mesh, section, material, first ordinal offset, triangle count, then AABB minimum and maximum float3 |
+| 64 + 44C | T uint32 mesh-local triangle ordinals. Fetch all three original indices in order |
+| 64 + 44C + 4T | 32-byte SHA-256 of all preceding companion bytes |
+
+The runtime decoder receives the expected source digest and the corresponding decoded
+mesh records. It rejects unknown versions, invalid lengths, mismatched material ranges,
+missing or duplicate triangles and bounds that exclude geometry. A failed decode clears
+the candidate. A missing or rejected companion leaves the original geometry available.
+There is no automatic discovery, packaging or streaming of these experimental files.
+An interrupted write can leave a private `geometry.partial` file. Use a new output
+directory for a retry.
+
+### Optional paged companion
+
+Use the explicit page command to retain the same LOD0 clusters and group their
+original index triplets into independently readable pages. This is an alternative
+output for the standalone geometry mode. Both modes accept the same leaf limits.
+
+```powershell
+build/win_x64_release/Source/Programs/RVXCook/Release/RVXCook.exe --virtual-geometry-pages build/VG/smoke/package/cooked/vg-32-2-2-v1/scene.rvdeps/meshes.rva build/VG/pages-example 128
+```
+
+The output is `geometry.rvpages`. Record both SHA-256 values printed by the
+successful cook in the trusted asset record. Supply those two expected values
+to `Resource::VirtualGeometryPageArchive::Open` from
+`Resource/Cooked/VirtualGeometryPages.h`. Opening reads the header and directory.
+Keep the archive alive and immutable during concurrent calls to `ReadPage`.
+Every call reads at most 64 KiB of payload and verifies its page digest, section
+ordinals and vertex bounds. Check the returned boolean before using the decoded
+triangles. A rejected read clears its output. All other pages remain addressable.
+
+For bounded CPU residency, include `Resource/Cooked/VirtualGeometryPageCache.h`.
+Pass the same path and trusted digests plus a positive slot limit to
+`Resource::VirtualGeometryPageCache::Open`. Each open owns a separate archive,
+LRU and quarantine set. Keep the source immutable until teardown. The cache
+has a single consumer. Run `Acquire` on the IO worker since a miss performs
+synchronous file IO. Consume or copy the returned span before the next
+`Acquire` or cache destruction. `GetResidency` leaves the LRU order unchanged.
+
+The archive's `ReadPageChecked` and the cache's `Acquire` return
+`VirtualGeometryPageReadStatus`. Only `Ready` publishes triangles. Treat
+`InvalidPage` as a caller error. Retry `Unavailable` after storage recovers.
+The cache quarantines `Corrupt` pages after a complete read fails content
+validation. A failed acquisition clears the borrow and retains good pages.
+Open a new cache with independently verified digests after replacing an asset.
+The existing boolean `ReadPage` API still accepts only `Ready`.
+
+The slot limit is clamped to the directory page count. Each resident slot
+holds at most 64 KiB of decoded triangles. `GetResidentPayloadBytes` counts
+those triangles only. Budget separately for directory and slot metadata,
+allocator overhead, transient read and decode buffers and consumer copies.
+No GPU resource is created by opening or reading this cache.
+
+V2 uses a 128-byte header, 80 bytes per page, 44 bytes per cluster and 16 bytes
+per source triangle. A page contains whole clusters from one mesh section.
+Its payload records each original mesh-local triangle ordinal and three uint32
+vertex indices. The directory, including both tables, is limited to 64 MiB and
+the file to 1 GiB. Directory hashing covers the header and both tables with bytes
+88 through 119 set to zero. The vertex streams, material slots and stable proxy
+still come from the original model. Page lookup and optional main-view drawing
+are explicit consumer responsibilities. See the [live Gorge experiment](../ArchitectureReview/LiveClusters.md).
+
 This document describes the current RenderVerseX asset cook workflow for engineers and CI jobs. It records the implemented command line contract, profile syntax, output layout, and validation gates for cooked runtime assets.
 
 ## Command
@@ -87,6 +175,18 @@ Rules:
 Current automatic texture selection keeps existing behavior: normal maps use BC5, alpha color textures use BC3, opaque RGBA color/data textures use BC1, and unsupported texture layouts fall back to uncompressed payloads with a manifest warning. BC7 is explicit opt-in through the CLI or profile.
 
 ## Outputs
+
+A directory cook commits when the new output directory and, if requested,
+its separate external manifest have both been published. A manifest inside
+the directory moves with it. Publication failures before that point attempt
+to restore the previous generation. If restoration fails, the diagnostic
+reports incomplete rollback and identifies the affected paths.
+
+After commit, failure to remove an old backup produces a warning with its
+path. The new package remains published and the other backup is cleaned up
+independently. Inspect any retained backup before removing it. The two
+renames do not guarantee uninterrupted access for concurrent readers or
+crash recovery.
 
 For each importable source file, `RVXCook` writes a sibling cooked artifact under `--output` with the same relative path and a `.rva` extension. The manifest records source path, output path, asset type, success/failure, warnings, timestamps, and output size.
 

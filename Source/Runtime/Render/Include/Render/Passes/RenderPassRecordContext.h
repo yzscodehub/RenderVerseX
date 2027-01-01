@@ -358,6 +358,8 @@ namespace RVX
         uint32 plannedInstancingBatchCount = 0;
         uint32 directDrawCount = 0;
         uint32 submittedDrawCount = 0;
+        uint32 virtualGeometryBatchCount = 0;
+        uint32 virtualGeometryCommandCount = 0;
         uint32 submittedInstanceCount = 0;
         uint32 instancedBatchCount = 0;
         uint32 instancingFallbackBatchCount = 0;
@@ -418,6 +420,10 @@ namespace RVX
             RenderPolicyReason::ConservativeDefault;
         /** Ordered object/submesh selections observed on non-instanced Direct draws. */
         uint64 directObjectSequenceHash = 0;
+        /** Recorded object/submesh order before splitting a source draw into page commands. */
+        uint64 recordedOpaqueSourceOrderHash = 0;
+        /** Recorded non-instanced source packets with both cooked order hints. */
+        uint32 recordedCookedOrderPackets = 0;
 
         /** Count-buffer submissions are real recorded commands. Their GPU
          * draw count remains unavailable until a matching readback exists. */
@@ -1317,6 +1323,10 @@ namespace RVX
         SceneRenderInstanceBatchPlans instanceBatchPlans{};
         RenderVisibilityResult visibility{};
         RenderScene scene{};
+        // CaptureDrawObjects deliberately omits settings and requests.
+        // Freeze both per submission, including for a reused packet batch.
+        bool enableVirtualGeometry = false;
+        RenderFrameCaptureRequest captureRequest{};
         // Skybox recording must consume the frame-owned value rather than the
         // mutable SkyboxPass compatibility setters used before graph recording.
         RenderSkySnapshot sky{};
@@ -1785,8 +1795,7 @@ namespace RVX
         {
             return material.IsValid() && contentRevision != 0 &&
                    descriptorContentKey != 0 && descriptorRevision != 0 &&
-                   parameterLayoutHash == GetMaterialParameterLayoutHashV2() &&
-                   (featureMask & ~RVX_MATERIAL_FEATURE_MASK_V2) == 0 &&
+                   MatchesMaterialParameterLayout(parameterLayoutHash, featureMask) &&
                    shadingModel <= MaterialShadingModel::ThinTransmission &&
                    IsValidMaterialReceiptRoute(
                        shadingModel, blendMode, surfacePathEligibility) &&
@@ -1847,6 +1856,43 @@ namespace RVX
         /** Recorded Forward+ commands with unknown draw counts, kept
          * separate from known draw/packet and deferred dispatch counts. */
         uint32 recordedIndirectBatchCount = 0;
+        /** Physical texture sampled by the receiver, excluding fallback SRVs. */
+        uint64 localShadowAtlasResourceInstanceId = 0;
+
+        [[nodiscard]] bool CaptureLocalShadowBinding(
+            const LocalShadowFrameResources& declared,
+            const LightingBindingSnapshot& bindings) noexcept
+        {
+            if (!declared.IsValid() || declared.enabled != bindings.localShadowEnabled)
+            {
+                return false;
+            }
+
+            uint64 resourceId = 0;
+            if (bindings.localShadowEnabled)
+            {
+                // Staged draws may reuse a snapshot across distinct graph views.
+                const RHITexture* const atlas = bindings.localShadowAtlasView
+                    ? bindings.localShadowAtlasView->GetTexture() : nullptr;
+                if (!atlas || atlas != declared.depthAtlasView->GetTexture())
+                {
+                    return false;
+                }
+                resourceId = atlas->GetResourceInstanceId().value;
+                if (resourceId == 0)
+                {
+                    return false;
+                }
+            }
+
+            localShadowBound = bindings.localShadowEnabled;
+            localShadowPlanIdentity = declared.localShadowPlanIdentity;
+            localShadowAtlasPlanIdentity = declared.atlasPlanIdentity;
+            localShadowAtlasGeneration = declared.atlasGeneration;
+            localShadowPageCount = declared.pageCount;
+            localShadowAtlasResourceInstanceId = resourceId;
+            return true;
+        }
 
         void SetOpaqueWork(const OpaquePassDrawStats& stats) noexcept
         {
@@ -1866,11 +1912,13 @@ namespace RVX
                 ? localShadowPlanIdentity != 0 &&
                     localShadowAtlasPlanIdentity != 0 &&
                     localShadowAtlasGeneration != 0 &&
-                    localShadowPageCount != 0
+                    localShadowPageCount != 0 &&
+                    localShadowAtlasResourceInstanceId != 0
                 : localShadowPlanIdentity == 0 &&
                     localShadowAtlasPlanIdentity == 0 &&
                     localShadowAtlasGeneration == 0 &&
-                    localShadowPageCount == 0;
+                    localShadowPageCount == 0 &&
+                    localShadowAtlasResourceInstanceId == 0;
             return lightingPlanIdentity != 0 &&
                 route < RenderLightingSurfaceRoute::Count &&
                 frozenBufferMask == 0x3fu && executed &&
@@ -1881,6 +1929,12 @@ namespace RVX
                 (requiresAmbientOcclusion
                      ? ambientOcclusionFieldContentHash != 0
                      : ambientOcclusionFieldContentHash == 0);
+        }
+
+        [[nodiscard]] bool MatchesLocalShadowAtlas(uint64 expected) const noexcept
+        {
+            return localShadowBound && IsValid() &&
+                localShadowAtlasResourceInstanceId == expected;
         }
     };
 
@@ -2218,6 +2272,10 @@ namespace RVX
         uint32 diffuseGISamplesPerPixel = 1;
         RenderDiffuseGIDiagnosticView diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::Beauty;
         std::optional<RenderPointBounceProbe> pointBounceProbe;
+        bool enablePointLightDiffuseGI = false;
+        bool enableSceneGI = false;
+        RenderSceneGISamplingSettings sceneGISampling{};
+        bool enableSplitPointLightGIHistory = false;
         /**
          * A complete visual qualification bundle requires the Forward+
          * normal attachment even when no reflection or Toon consumer is
@@ -2230,6 +2288,16 @@ namespace RVX
         /// True only for the legacy ViewData adapter.  Migrated scene passes
         /// reject it and require a renderer-issued recording epoch.
         bool legacyAdapter = false;
+
+        [[nodiscard]] bool HasValidSceneGISampling() const noexcept
+        {
+            const uint32 flags = sceneGISampling.Flags();
+            return !flags || (sceneGISampling.HasValidCacheModes() &&
+                RenderSceneGISamplingSettings::ValidFlags(flags) &&
+                enableSceneGI && requiresDiffuseSurfaceData && !litReflections &&
+                !pointBounceProbe && !enablePointLightDiffuseGI && !enableSplitPointLightGIHistory &&
+                diffuseGISamplesPerPixel == 1u && diffuseGIDiagnosticView == RenderDiffuseGIDiagnosticView::Beauty);
+        }
 
         [[nodiscard]] bool MatchesTargetGraph(
             const RenderGraph& targetGraph) const noexcept
@@ -2609,6 +2677,8 @@ namespace RVX
         if (context.renderScene != nullptr)
         {
             snapshot->sky = context.renderScene->GetSky();
+            snapshot->enableVirtualGeometry = context.renderScene->GetSettings().enableVirtualGeometry;
+            snapshot->captureRequest = context.renderScene->GetCaptureRequest();
             snapshot->scene = context.renderScene->CaptureDrawObjects();
         }
 

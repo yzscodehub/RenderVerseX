@@ -1195,12 +1195,15 @@ namespace RVX
                     data.ambientOcclusion.fieldContentHash;
 
                 LightingBindingSnapshot lightingSnapshot;
+                RenderLightingSurfaceExecutionEvidence evidence;
                 if (data.execution.view.rayTracedShadowEnabled != 0 ||
                     !data.execution.pipelineCache->CreateLightingBindingSnapshot(
                         data.execution.view, snapshotRequest, lightingSnapshot, &context) ||
                     !lightingSnapshot.IsValid() ||
                     !lightingSnapshot.MatchesLightingPlan(
-                        data.lighting.lightingPlanIdentity))
+                        data.lighting.lightingPlanIdentity) ||
+                    !evidence.CaptureLocalShadowBinding(
+                        snapshotRequest.localShadow, lightingSnapshot))
                 {
                     data.executionDiagnostic =
                         "Deferred lighting could not seal its record-owned LightingFramePlan snapshot";
@@ -1404,7 +1407,6 @@ namespace RVX
                 data.stats.dispatchRecorded = true;
                 if (data.lighting.recordResults != nullptr)
                 {
-                    RenderLightingSurfaceExecutionEvidence evidence;
                     evidence.lightingPlanIdentity =
                         data.lighting.lightingPlanIdentity;
                     evidence.route =
@@ -1412,19 +1414,6 @@ namespace RVX
                     evidence.frozenBufferMask = 0x3fu;
                     evidence.directionalShadowBound =
                         data.lighting.directionalShadowEnabled;
-                    evidence.localShadowBound =
-                        data.lighting.localShadowEnabled;
-                    if (data.lighting.localShadowEnabled)
-                    {
-                        evidence.localShadowPlanIdentity =
-                            data.lighting.localShadowPlanIdentity;
-                        evidence.localShadowAtlasPlanIdentity =
-                            data.lighting.localShadowAtlasPlanIdentity;
-                        evidence.localShadowAtlasGeneration =
-                            data.lighting.localShadowAtlasGeneration;
-                        evidence.localShadowPageCount =
-                            data.lighting.localShadowPageCount;
-                    }
                     evidence.textureIBLBound =
                         data.lighting.textureIBLEnabled;
                     evidence.exactIBLViews = exactIBLViews;

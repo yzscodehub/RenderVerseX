@@ -19,6 +19,17 @@ namespace RVX::Resource
     inline constexpr std::string_view RVX_MATERIAL_ARTIFACT_WRITER_ABI =
         "RVX_MATERIAL_ARTIFACT_WRITER_ABI_V2";
 
+    // Existing products keep the V2 wire identity above. Only an explicitly
+    // selected transport model introduces the additional block in V3.
+    inline constexpr std::string_view RVX_MATERIAL_ARTIFACT_MAGIC_V3 =
+        "RVX_MATERIAL_ARTIFACT_V3";
+    inline constexpr uint32 RVX_MATERIAL_ARTIFACT_SCHEMA_VERSION_V3 = 3;
+    inline constexpr std::string_view RVX_MATERIAL_ARTIFACT_WRITER_ABI_V3 =
+        "RVX_MATERIAL_ARTIFACT_WRITER_ABI_V3";
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_BLOCK_VERSION = 1;
+    // Flags and 19 binary32 scalars, excluding the version/length/layout header.
+    inline constexpr uint32 RVX_MATERIAL_TRANSPORT_BLOCK_BYTES = 80;
+
     /** @brief One typed material slot and its contained cooked dependency. */
     struct CookedMaterialTextureBinding
     {

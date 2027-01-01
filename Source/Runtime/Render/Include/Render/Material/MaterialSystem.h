@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <span>
@@ -66,6 +67,7 @@ namespace RVX
 
     class RenderRetirementQueue;
     class FrameConstantUploadArena;
+    class PipelineCache;
     class RenderResourceRegistry;
     class RenderSubmissionTracker;
     class ResourceViewCache;
@@ -125,7 +127,7 @@ namespace RVX
         uint64 descriptorContentKey = 0;
         /** Owner-monotonic revision advanced only when that semantic key changes. */
         uint64 descriptorRevision = 0;
-        /** Frozen V2 material ABI identity consumed by this recorded draw. */
+        /** Frozen direct material ABI identity consumed by this recorded draw. */
         uint64 parameterLayoutHash = GetMaterialParameterLayoutHashV2();
         uint64 featureMask = 0;
         MaterialShadingModel shadingModel = MaterialShadingModel::StandardLit;
@@ -150,7 +152,7 @@ namespace RVX
         {
             return constantsUpdated &&
                    descriptorSet &&
-                   parameterLayoutHash == GetMaterialParameterLayoutHashV2() &&
+                   MatchesMaterialParameterLayout(parameterLayoutHash, featureMask) &&
                    surfacePathEligibility != SurfacePathEligibility::Unsupported &&
                    (status == MaterialBindingStatus::Ready ||
                     status == MaterialBindingStatus::Fallback);
@@ -169,6 +171,8 @@ namespace RVX
         bool allowNormalMap = true;
         /** Optional frame-owned table used by an instanced material draw. */
         RHIBuffer* materialParameterTable = nullptr;
+        /** Certified per-draw box for guarded solid translucency. Copied synchronously. */
+        const MaterialSolidBoxGPUParameters* solidBox = nullptr;
     };
 
     struct MaterialParameterTableEntryRequest
@@ -527,7 +531,8 @@ namespace RVX
             SurfacePathEligibility& outSurfacePathEligibility,
             MaterialBlendMode& outBlendMode,
             MaterialShadingModel& outShadingModel,
-            int32& outSortPriority) const noexcept;
+            int32& outSortPriority,
+            bool* outMaterialTransport = nullptr) const noexcept;
 
         /**
          * @brief Materialize exact-generation parameters at stable handle slots.
@@ -557,6 +562,7 @@ namespace RVX
 
     private:
         friend struct TransparentMaterialBindingSnapshot;
+        friend struct VelocityMaterialBindingSnapshot;
         struct TransparentSnapshotCache;
         std::unique_ptr<TransparentSnapshotCache> m_transparentSnapshots;
         bool m_transparentRecordingActive = false;
@@ -564,7 +570,8 @@ namespace RVX
                                           ResourceViewCache* viewCache,
                                           MaterialBindingOptions options,
                                           MaterialBindingSnapshot& outSnapshot,
-                                          bool transparentRecording);
+                                          bool transparentRecording,
+                                          const PipelineCache* velocityRecording = nullptr);
         void QueueMaterialDescriptorCacheRetirement();
         static uint64 AlignConstantBufferSize(uint64 size);
         static uint32 ToRHIConstantDynamicOffset(uint64 offset)
@@ -693,8 +700,9 @@ namespace RVX
 
         static MaterialDescriptorKey MakeDescriptorKey(const ResolvedMaterialTextures& textures);
         bool CreateSnapshotResources(const ResolvedMaterialTextures& textures,
-                                     const MaterialGPUConstants& constants,
+                                     std::span<const std::byte> constants,
                                      uint64 stride,
+                                     const PipelineCache* velocityRecording,
                                      RHIBufferRef& constantBuffer,
                                      RHIDescriptorSetRef& descriptorSet);
 
@@ -768,18 +776,21 @@ namespace RVX
         void FinalizeSemanticDescriptorEvidence(
             MaterialBindingResult& result,
             RenderResourceHandle requestedMaterial,
-            const MaterialGPUConstants& constants,
-            const ResolvedMaterialTextures& textures);
+            const MaterialGPUConstantsV3& constants,
+            const ResolvedMaterialTextures& textures,
+            const MaterialSolidBoxGPUParameters* solidBox = nullptr);
         [[nodiscard]] uint64 ResolveSemanticDescriptorRevision(
             RenderResourceHandle material,
             uint64 descriptorContentKey);
         [[nodiscard]] uint64 BuildSemanticDescriptorContentKey(
             RenderResourceHandle requestedMaterial,
             const MaterialGPUConstants& constants,
-            const std::vector<MaterialBindingTextureEntry>& textureEntries) const noexcept;
+            const std::vector<MaterialBindingTextureEntry>& textureEntries,
+            const MaterialTransportGPUParameters* transport = nullptr) const noexcept;
         [[nodiscard]] uint64 BuildMaterialClassificationSemanticKey(
             RenderResourceHandle material,
-            const MaterialGPUConstants& constants) const noexcept;
+            const MaterialGPUConstants& constants,
+            const MaterialSourceData& source) const noexcept;
         MaterialSetResolveResult GetOrCreateMaterialSetForResolved(
             const ResolvedMaterialTextures& textures,
             const RHIBufferRef& constantBuffer);

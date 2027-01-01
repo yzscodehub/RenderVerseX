@@ -63,6 +63,16 @@ std::unique_ptr<const RenderFramePacketV5> RenderFramePacketV5::Create(
         return {};
     }
 
+    // Intermediate-input diagnostics require a full, one-to-one copy.
+    // The same settings may remain present during non-capture warmup.
+    if (settings.postProcess.captureDisplayInput && captureRequest.kind != RenderFrameCaptureKind::None &&
+        (captureRequest.kind != RenderFrameCaptureKind::Color || captureRequest.pixelProbeEnabled ||
+         header.outputWidth != 2560 || header.outputHeight != 1440 ||
+         captureRequest.width != header.outputWidth || captureRequest.height != header.outputHeight ||
+         viewFamily.views.front().viewportWidth != header.outputWidth ||
+         viewFamily.views.front().viewportHeight != header.outputHeight))
+        return {};
+
     RenderViewHistoryIdentity historyIdentity = MakeRenderViewHistoryIdentity(
         viewFamily,
         header.worldRevision,

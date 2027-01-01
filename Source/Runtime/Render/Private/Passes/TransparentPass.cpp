@@ -15,17 +15,20 @@
 #include "Render/Lighting/LightingFramePlan.h"
 #include "Render/Lighting/LightManager.h"
 #include "Render/Lighting/LocalShadowAtlas.h"
+#include "Render/Material/MaterialGPUEncoding.h"
 #include "Render/Material/MaterialSystem.h"
 #include "Render/PipelineCache.h"
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/ViewData.h"
 #include "Render/Resources/RenderResourceTypes.h"
+#include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderResourceResolver.h"
 #include "RHI/RHIRenderPass.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -205,6 +208,7 @@ namespace RVX
             bool recordingPrepared = false;
             bool weightedBlendedStage = false;
             bool stagedRecording = false;
+            uint64 captureRequestId = 0;
             bool publishLightingEvidence = true;
             uint64 translucencyPlanIdentityHash = 0;
             // The staged state owns this prepared payload. Keep the reverse
@@ -541,6 +545,38 @@ namespace RVX
                 return DrawPreparationResult::SkippedResource;
             }
 
+            MaterialSolidBoxGPUParameters solid{};
+            const bool volume = item.packet.pipelineKey.materialTransport;
+            if (volume)
+            {
+                // The exit proof is local to this draw, not to a shared
+                // material. Match the frozen mesh generation, revision,
+                // triangle range and the index type actually bound below.
+                const auto* registry = data.resourceRegistry;
+                const auto* mesh = registry ? registry->ResolveMesh(object.mesh) : nullptr;
+                const auto* material = registry ? registry->ResolveMaterial(item.material) : nullptr;
+                const AABB* box = mesh ? mesh->FindSolidBox(item.submeshIndex) : nullptr;
+                if (!mesh || !material || !material->metadataValid ||
+                    material->sourceData.transport.flags != RVX_MATERIAL_TRANSPORT_SOLID ||
+                    !box || skinned || translucencyRoute != TranslucencyRoute::SortedRefraction ||
+                    item.packet.geometryKey.mesh != object.mesh || item.packet.materialKey.material != item.material ||
+                    item.packet.geometryKey.submeshIndex != item.submeshIndex ||
+                    mesh->createInfo.indexType != MeshUploadIndexType::UInt32 ||
+                    item.packet.geometryKey.indexType != MeshUploadIndexType::UInt32 ||
+                    object.meshContentRevision == 0 ||
+                    registry->GetContentRevision(object.mesh) != object.meshContentRevision ||
+                    item.packet.arguments.firstIndex != submesh.indexOffset ||
+                    item.packet.arguments.indexCount != submesh.indexCount ||
+                    item.packet.arguments.vertexOffset != submesh.baseVertex ||
+                    !EncodeMaterialSolidBox(*box, object.worldMatrix, data.execution.view.cameraPosition, solid) ||
+                    (solid.maximumOrientation.w < 0.0f) != item.packet.pipelineKey.reverseWinding)
+                {
+                    RVX_CORE_ERROR("Cannot prove a measured glass exit for object {} and submesh {}",
+                                   object.entityId, item.submeshIndex);
+                    return DrawPreparationResult::SkippedResource;
+                }
+            }
+
             DrawRecord record;
             record.submesh = submesh;
             record.skinned = skinned;
@@ -570,7 +606,8 @@ namespace RVX
                                 : DefaultLitDirectVertexInputMode::Rigid,
                         item.packet.pipelineKey.cullMode,
                         item.packet.pipelineKey.reverseWinding,
-                        item.packet.pipelineKey.blendMode));
+                        item.packet.pipelineKey.blendMode,
+                        item.packet.pipelineKey.materialTransport));
             }
             if (!record.pipeline)
             {
@@ -578,7 +615,8 @@ namespace RVX
             }
             MaterialBindingOptions materialOptions;
             materialOptions.allowNormalMap = buffers.HasNormalMapTangentBasis();
-            const auto existing = materialSnapshots.find(item.material);
+            materialOptions.solidBox = volume ? &solid : nullptr;
+            const auto existing = volume ? materialSnapshots.end() : materialSnapshots.find(item.material);
             if (existing != materialSnapshots.end() &&
                 existing->second.parameterTable == materialOptions.materialParameterTable &&
                 existing->second.allowNormalMap == materialOptions.allowNormalMap)
@@ -682,7 +720,7 @@ namespace RVX
             record.objectDynamicOffsets = PipelineCache::BuildSingleDynamicOffset(
                 static_cast<uint64>(objectSlot) * data.bindings.objectConstantStride);
             record.buffers = std::move(buffers);
-            if (material.status == MaterialBindingStatus::Ready && !material.usedFallback)
+            if (!volume && material.status == MaterialBindingStatus::Ready && !material.usedFallback)
             {
                 materialSnapshots.try_emplace(item.material, LastPreparedMaterial{
                     materialOptions.materialParameterTable, materialOptions.allowNormalMap,
@@ -692,28 +730,41 @@ namespace RVX
             return DrawPreparationResult::Prepared;
         }
 
+        [[nodiscard]] bool OwnsMeshResults(const GraphPassMetadata& data) noexcept
+        {
+            return data.results && data.results->identity == data.identity;
+        }
+
+        // A staged plan shares one sorted mesh inventory between weighted and
+        // direct passes. Attribute it once, before either pass selects a subset.
+        void BeginMeshAccounting(GraphPassData& data)
+        {
+            auto& stats = data.results->transparentStats;
+            stats = {};
+            stats.requested = data.requestedEnabled;
+            if (!data.frameSnapshot)
+                return;
+            const auto& items = data.frameSnapshot->transparentDrawItems;
+            stats.candidateDrawItemCount = static_cast<uint32>(items.size());
+            stats.transparentOrderHash = BuildTransparentDrawOrderHash(items);
+            // HasExactStagedPlanInventory already checked the immutable order.
+            stats.transparentOrderValid = data.stagedRecording ||
+                IsTransparentDrawListStrictlyOrdered(items);
+            for (size_t index = 0; index < items.size(); ++index)
+            {
+                if (index == 0 || items[index].translucencySortPriority !=
+                                      items[index - 1].translucencySortPriority)
+                    ++stats.translucencyPriorityBucketCount;
+            }
+        }
+
         [[nodiscard]] bool PrepareRecording(GraphPassData& data,
                                             RenderGraphBuilder& builder)
         {
-            if (!data.stagedRecording && data.results != nullptr)
-            {
-                data.results->transparentStats = {};
-                data.results->transparentStats.requested = data.requestedEnabled;
-                data.results->transparentStats.candidateDrawItemCount =
-                    data.frameSnapshot != nullptr
-                    ? static_cast<uint32>(
-                          data.frameSnapshot->transparentDrawItems.size())
-                    : 0;
-                data.results->transparentStats.transparentOrderHash =
-                    data.frameSnapshot != nullptr
-                    ? BuildTransparentDrawOrderHash(
-                          data.frameSnapshot->transparentDrawItems)
-                    : 0;
-                data.results->transparentStats.transparentOrderValid =
-                    data.frameSnapshot != nullptr &&
-                    IsTransparentDrawListStrictlyOrdered(
-                        data.frameSnapshot->transparentDrawItems);
-            }
+            if (!OwnsMeshResults(data))
+                return false;
+            if (!data.stagedRecording)
+                BeginMeshAccounting(data);
             if (!data.contextValid || !data.results || !data.frameSnapshot ||
                 !data.requestedEnabled || !data.pipelineCache ||
                 !data.materialSystem || !data.resourceRegistry)
@@ -875,16 +926,6 @@ namespace RVX
                 MarkTransparentPreflightFailure(
                     data, RenderPolicyReason::ResourcesUnavailable);
                 return false;
-            }
-            int32 lastPriority = std::numeric_limits<int32>::min();
-            for (const RenderDrawItem& item :
-                 data.frameSnapshot->transparentDrawItems)
-            {
-                if (item.translucencySortPriority != lastPriority)
-                {
-                    ++data.results->transparentStats.translucencyPriorityBucketCount;
-                    lastPriority = item.translucencySortPriority;
-                }
             }
             data.results->transparentStats.opaqueSceneColorPyramidReady = true;
             data.depthAvailable = view.depthTarget.IsValid();
@@ -1475,12 +1516,41 @@ namespace RVX
             return true;
         }
 
+        // The public order hash includes process-local handles even when
+        // neither handle decided a tie. On image captures, preserve both the
+        // raw comparison key and the observed draw for later verification.
+        // A recorded command still needs the matching Present and capture.
+        void TraceCapturedDraw(const GraphPassData& data, const DrawRecord& draw, uint32 ordinal)
+        {
+            if (draw.sourceOrdinal >= data.frameSnapshot->transparentDrawItems.size())
+                return;
+            const auto& item = data.frameSnapshot->transparentDrawItems[draw.sourceOrdinal];
+            const auto& world = data.frameSnapshot->scene.GetObject(item.objectIndex).worldMatrix;
+            const auto& material = draw.material->binding;
+            const auto bits = [](float32 value) { return std::bit_cast<uint32>(value); };
+            RVX_RENDER_DEBUG(
+                "RVX_TRANSPARENT_DRAW frame={} request={} ordinal={} source={} weighted={} "
+                "priority={} depth={} object={} submesh={} material={} materialGen={} mesh={} meshGen={} "
+                "primitive={} objectIndex={} key={} descriptor={} layout={} textures={} first={} count={} base={} "
+                "world={},{},{},{},{},{},{},{},{},{},{},{}",
+                data.identity.frameSequence, data.captureRequestId, ordinal, draw.sourceOrdinal,
+                static_cast<uint32>(data.weightedBlendedStage), static_cast<uint32>(item.translucencySortPriority),
+                bits(item.viewSpaceDepth), item.packet.objectId, item.submeshIndex, item.material.slot,
+                item.material.generation, item.mesh.slot, item.mesh.generation, item.packet.primitiveData,
+                item.objectIndex, BuildTransparentDrawSortKey(item), material.descriptorContentKey,
+                material.parameterLayoutHash, material.textureEntries.size(), draw.submesh.indexOffset,
+                draw.submesh.indexCount, draw.submesh.baseVertex,
+                bits(world[0][0]), bits(world[0][1]), bits(world[0][2]),
+                bits(world[1][0]), bits(world[1][1]), bits(world[1][2]),
+                bits(world[2][0]), bits(world[2][1]), bits(world[2][2]),
+                bits(world[3][0]), bits(world[3][1]), bits(world[3][2]));
+        }
+
         [[nodiscard]] bool ExecuteRecording(const GraphPassData& data,
                                             RenderGraphPassContext& context)
         {
             RHICommandContext& ctx = context.Commands();
-            if (!data.contextValid || !data.results ||
-                data.results->identity != data.identity || !data.recordingPrepared ||
+            if (!data.contextValid || !OwnsMeshResults(data) || !data.recordingPrepared ||
                 data.draws.empty() ||
                 !data.bindings.IsValid() ||
                 data.execution.lightingPlan == nullptr ||
@@ -1885,7 +1955,10 @@ namespace RVX
                        drawView, lightingRequest, lightingBindings, &context) &&
                    lightingBindings.MatchesLightingPlan(lightingPlanIdentity) &&
                    RetainLightingBindingSnapshot(context, lightingBindings));
-            if (!lightingBindingsReady)
+            RenderLightingSurfaceExecutionEvidence evidence;
+            if (!lightingBindingsReady ||
+                !evidence.CaptureLocalShadowBinding(
+                    lightingRequest.localShadow, lightingBindings))
             {
                 RVX_CORE_WARN(
                     "TransparentPass: could not create record-owned lighting bindings ({})",
@@ -1988,6 +2061,8 @@ namespace RVX
                                 0);
                 static_cast<void>(data.results->RecordSuccessfulMaterialBinding(
                     draw.material->binding));
+                if (data.captureRequestId)
+                    TraceCapturedDraw(data, draw, stats.executedDrawCount);
                 ++stats.executedPacketCount;
                 ++stats.executedDrawCount;
                 ++executedStageDrawCount;
@@ -2020,23 +2095,11 @@ namespace RVX
             if (succeeded && executedStageDrawCount != 0 &&
                 data.publishLightingEvidence)
             {
-                RenderLightingSurfaceExecutionEvidence evidence;
                 evidence.lightingPlanIdentity = lightingPlanIdentity;
                 evidence.route = RenderLightingSurfaceRoute::Transparent;
                 evidence.frozenBufferMask = 0x3fu;
                 evidence.directionalShadowBound =
                     directionalShadowResources.enabled;
-                evidence.localShadowBound = localShadowResources.enabled;
-                if (localShadowResources.enabled)
-                {
-                    evidence.localShadowPlanIdentity =
-                        localShadow.localShadowPlanIdentity;
-                    evidence.localShadowAtlasPlanIdentity =
-                        localShadow.atlasPlanIdentity;
-                    evidence.localShadowAtlasGeneration =
-                        localShadow.atlasGeneration;
-                    evidence.localShadowPageCount = localShadow.pageCount;
-                }
                 evidence.textureIBLBound =
                     data.execution.lightingResources->textureIBLEnabled;
                 evidence.exactIBLViews = exactIBLViews;
@@ -2156,6 +2219,13 @@ namespace RVX
             std::lock_guard lock(state->mutex);
             state->stats.prepared = false;
             state->stats.preparationFailed = true;
+            // Only a validated plan may write to the supplied results owner.
+            if (OwnsMeshResults(state->prepared))
+            {
+                auto& stats = state->prepared.results->transparentStats;
+                stats.preflightFailed = true;
+                stats.failureReason = RenderPolicyReason::ResourcesUnavailable;
+            }
         }
 
         [[nodiscard]] bool HasExactStagedPlanInventory(
@@ -2237,6 +2307,12 @@ namespace RVX
             if (!succeeded)
             {
                 state->stats.executionFailed = true;
+                if (!OwnsMeshResults(state->prepared))
+                    return;
+                auto& stats = state->prepared.results->transparentStats;
+                stats.executionFailed = true;
+                if (!stats.preflightFailed)
+                    stats.failureReason = RenderPolicyReason::UnexpectedRecordingFailure;
                 return;
             }
             if (weightedBlended)
@@ -2343,14 +2419,21 @@ namespace RVX
         prepared.requestedEnabled = true;
         prepared.contextValid = true;
         prepared.stagedRecording = true;
+        if (context.renderScene &&
+            context.renderScene->GetAcceptedHeader().sequence == execution.identity.frameSequence)
+            prepared.captureRequestId = context.renderScene->GetCaptureRequest().requestId;
         prepared.translucencyPlanIdentityHash = plan.GetIdentityHash();
         prepared.stagedState = state;
         state->weightedBlendedEnabled =
             plan.GetWeightedBlendedResolution() ==
             WeightedBlendedOITCapabilityResolution::Enabled;
 
+        BeginMeshAccounting(prepared);
+        auto& workload = prepared.results->transparentStats;
         if (context.frameSnapshot->transparentDrawItems.empty())
         {
+            workload.noWork = true;
+            workload.failureReason = RenderPolicyReason::None;
             state->stats.noWork = true;
             state->stats.prepared = true;
             return PreparedTranslucencyRecording(std::move(state));
@@ -2382,11 +2465,16 @@ namespace RVX
                 context.frameSnapshot->transparentDrawItems[sourceOrdinal];
             const TranslucencyPlanEntry* const entry = plan.FindEntry(
                 TranslucencySourceKind::Mesh, sourceOrdinal);
-            if (entry == nullptr ||
-                PrepareDrawRecord(
-                    prepared, materialSnapshots, item, entry->route, sourceOrdinal, &staged) !=
-                    DrawPreparationResult::Prepared)
+            const auto result = entry
+                ? PrepareDrawRecord(prepared, materialSnapshots, item, entry->route,
+                                    sourceOrdinal, &staged)
+                : DrawPreparationResult::SkippedResource;
+            if (result != DrawPreparationResult::Prepared)
             {
+                if (result == DrawPreparationResult::SkippedMaterial)
+                    ++workload.skippedMaterialBindingCount;
+                else
+                    ++workload.skippedResourceCount;
                 FailStagedPreparation(state);
                 return PreparedTranslucencyRecording(std::move(state));
             }
@@ -2409,6 +2497,8 @@ namespace RVX
             }
         }
 
+        workload.preparedDrawItemCount = static_cast<uint32>(prepared.draws.size());
+        workload.failureReason = RenderPolicyReason::None;
         state->stats.noWork = prepared.draws.empty();
         state->stats.prepared = true;
         return PreparedTranslucencyRecording(std::move(state));
@@ -2434,7 +2524,7 @@ namespace RVX
             std::lock_guard lock(state->mutex);
             if (!state->stats.prepared || state->stats.preparationFailed ||
                 state->weightedBlendedRecorded ||
-                !state->prepared.identity.Matches(graph))
+                !state->prepared.execution.MatchesTargetGraph(graph))
             {
                 return false;
             }
@@ -2503,7 +2593,7 @@ namespace RVX
         {
             std::lock_guard lock(state->mutex);
             if (!state->stats.prepared || state->stats.preparationFailed ||
-                state->directRecorded || !state->prepared.identity.Matches(graph) ||
+                state->directRecorded || !state->prepared.execution.MatchesTargetGraph(graph) ||
                 (state->stats.weightedBlendedDrawCount != 0 &&
                  !state->weightedBlendedRecorded))
             {
@@ -2562,7 +2652,7 @@ namespace RVX
         std::lock_guard lock(state->mutex);
         if (!state->stats.prepared || state->stats.preparationFailed ||
             state->temporalRecorded || state->prepared.draws.empty() ||
-            !state->prepared.identity.Matches(graph)) return false;
+            !state->prepared.execution.MatchesTargetGraph(graph)) return false;
 
         GraphPassData frozen = state->prepared;
         const auto depth = frozen.execution.view.depthTarget;
@@ -2624,7 +2714,7 @@ namespace RVX
                 data.frame = std::move(frame);
                 data.extent = extent;
                 data.receipt = receipt;
-                if (data.frozen.results == nullptr ||
+                if (!OwnsMeshResults(data.frozen) ||
                     !RetainDrawResources(builder, data.frozen)) return;
                 for (const DrawRecord& draw : data.frozen.draws)
                 {
@@ -2667,7 +2757,7 @@ namespace RVX
                 for (size_t i = 0; i < colors.size(); ++i)
                     colors[i] = context.GetTextureView(data.colors[i]);
                 auto* depthView = context.GetTextureView(data.depth);
-                if (!data.valid || !depthView ||
+                if (!data.valid || !OwnsMeshResults(data.frozen) || !depthView ||
                     std::any_of(colors.begin(), colors.end(), [](auto* view) { return view == nullptr; }))
                 {
                     data.receipt->failed.store(true);
@@ -2887,10 +2977,10 @@ namespace RVX
             [](const GraphPassData& data,
                RenderGraphPassContext& context)
             {
-                if (data.results == nullptr)
+                if (!OwnsMeshResults(data))
                 {
                     context.MarkExecutionFailed(
-                        "TransparentPass has no recording-results owner");
+                        "TransparentPass lost its recording-results owner");
                     return;
                 }
                 if (data.results->transparentStats.noWork)

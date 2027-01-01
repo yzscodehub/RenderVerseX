@@ -10,9 +10,9 @@ namespace RVX
 {
 namespace
 {
-    constexpr uint64 Fnv1a64(std::string_view value) noexcept
+    constexpr uint64 Fnv1a64(
+        std::string_view value, uint64 hash = 14695981039346656037ull) noexcept
     {
-        uint64 hash = 14695981039346656037ull;
         for (const char character : value)
         {
             hash ^= static_cast<uint8>(character);
@@ -45,6 +45,60 @@ namespace
     bool IsInRange(float32 value, float32 minimum, float32 maximum) noexcept
     {
         return IsFinite(value) && value >= minimum && value <= maximum;
+    }
+
+    bool IsSupportedTransport(uint32 flags) noexcept
+    {
+        constexpr uint32 fabric = RVX_MATERIAL_TRANSPORT_ANISOTROPY | RVX_MATERIAL_TRANSPORT_SHEEN;
+        return (flags & ~fabric) == 0u || flags == RVX_MATERIAL_TRANSPORT_LEAF ||
+               flags == RVX_MATERIAL_TRANSPORT_SOLID || flags == RVX_MATERIAL_TRANSPORT_SUBSURFACE ||
+               flags == RVX_MATERIAL_TRANSPORT_FIBER;
+    }
+
+    bool ValidateTransport(const MaterialTransportParameters& p, std::string& error)
+    {
+        const MaterialTransportParameters defaults{};
+        if (p.flags == 0u && p == defaults)
+            return true;
+
+        if (!IsSupportedTransport(p.flags))
+        {
+            error = "Unknown or incompatible transport material flags";
+            return false;
+        }
+        const auto matches = [&](uint32 kind, bool valid, bool unchanged)
+        {
+            return (p.flags & kind) != 0u ? valid : unchanged;
+        };
+        const auto unit = [](float32 f) { return IsInRange(f, 0.0f, 1.0f); };
+        const auto color = [&](const Vec3& v) { return unit(v.x) && unit(v.y) && unit(v.z); };
+        const auto& length = p.meanFreePathMeters;
+        const auto& absorption = p.fiberAbsorption;
+        if (!matches(RVX_MATERIAL_TRANSPORT_ANISOTROPY,
+                     unit(p.anisotropyStrength) && IsFinite(p.anisotropyRotation),
+                     p.anisotropyStrength == defaults.anisotropyStrength &&
+                         p.anisotropyRotation == defaults.anisotropyRotation) ||
+            !matches(RVX_MATERIAL_TRANSPORT_SHEEN,
+                     color(p.sheenColor) && unit(p.sheenRoughness),
+                     p.sheenColor == defaults.sheenColor && p.sheenRoughness == defaults.sheenRoughness) ||
+            !matches(RVX_MATERIAL_TRANSPORT_LEAF,
+                     color(p.leafColor) && unit(p.leafWeight),
+                     p.leafColor == defaults.leafColor && p.leafWeight == defaults.leafWeight) ||
+            !matches(RVX_MATERIAL_TRANSPORT_SUBSURFACE,
+                     IsFinite(length) && length.x > 0 && length.y > 0 && length.z > 0 &&
+                         unit(p.subsurfaceWeight),
+                     length == defaults.meanFreePathMeters && p.subsurfaceWeight == defaults.subsurfaceWeight) ||
+            !matches(RVX_MATERIAL_TRANSPORT_FIBER,
+                     IsFinite(absorption) && absorption.x >= 0 && absorption.y >= 0 && absorption.z >= 0 &&
+                         unit(p.longitudinalRoughness) && unit(p.azimuthalRoughness),
+                     absorption == defaults.fiberAbsorption &&
+                         p.longitudinalRoughness == defaults.longitudinalRoughness &&
+                         p.azimuthalRoughness == defaults.azimuthalRoughness))
+        {
+            error = "Material transport has invalid values or data in an undeclared field";
+            return false;
+        }
+        return true;
     }
 
     template <typename Enum>
@@ -121,6 +175,41 @@ uint64 GetMaterialFeatureMaskV2(
     return result;
 }
 
+uint64 GetMaterialParameterLayoutHashV3() noexcept
+{
+    // Bind both the unchanged V2 prefix and the independently versioned
+    // extension. This is a logical field schema, not a host struct dump.
+    constexpr uint64 layoutHash = Fnv1a64(
+        "MaterialTransportV1:flags=u32;anisotropyStrength=f32;anisotropyRotation=f32;"
+        "sheenColor=rgb;sheenRoughness=f32;leafColor=rgb;leafWeight=f32;"
+        "meanFreePathMeters=rgb;subsurfaceWeight=f32;fiberAbsorption=rgb;"
+        "longitudinalRoughness=f32;azimuthalRoughness=f32",
+        Fnv1a64(RVX_MATERIAL_PARAMETER_LAYOUT_SCHEMA_V2));
+    return layoutHash;
+}
+
+bool MatchesMaterialParameterLayout(uint64 layoutHash, uint64 featureMask) noexcept
+{
+    const uint32 flags = static_cast<uint32>(
+        (featureMask & RVX_MATERIAL_TRANSPORT_FEATURE_MASK) >> RVX_MATERIAL_TRANSPORT_FEATURE_SHIFT);
+    return (featureMask & ~RVX_MATERIAL_FEATURE_MASK_V3) == 0u && IsSupportedTransport(flags) &&
+           layoutHash == (flags ? GetMaterialParameterLayoutHashV3() : GetMaterialParameterLayoutHashV2());
+}
+
+uint64 GetMaterialParameterLayoutHash(const MaterialSourceData& source) noexcept
+{
+    return source.transport.flags ? GetMaterialParameterLayoutHashV3()
+                                  : GetMaterialParameterLayoutHashV2();
+}
+
+uint64 GetMaterialFeatureMask(
+    const MaterialSourceData& source,
+    std::span<const MaterialTextureSlotDefinition> slots) noexcept
+{
+    return GetMaterialFeatureMaskV2(source, slots) |
+           (static_cast<uint64>(source.transport.flags) << RVX_MATERIAL_TRANSPORT_FEATURE_SHIFT);
+}
+
 std::string_view GetMaterialProgramFamily(
     MaterialShadingModel shadingModel) noexcept
 {
@@ -164,7 +253,7 @@ SurfacePathEligibility ClassifySurfacePathEligibility(
                 (1ull << static_cast<uint8>(MaterialTextureSlot::Clearcoat)) |
                 (1ull << static_cast<uint8>(MaterialTextureSlot::ClearcoatRoughness)) |
                 (1ull << static_cast<uint8>(MaterialTextureSlot::ClearcoatNormal));
-            return (descriptor.featureMask & forwardSpecialTextureMask) != 0u
+            return (descriptor.featureMask & (forwardSpecialTextureMask | RVX_MATERIAL_TRANSPORT_FEATURE_MASK)) != 0u
                 ? SurfacePathEligibility::ForwardSpecialOpaque
                 : SurfacePathEligibility::DeferredOpaque;
         }
@@ -261,7 +350,7 @@ bool ValidateMaterialDefinition(
             "Material feature masks do not match the declared texture slots";
         return false;
     }
-    const uint64 expectedFeatureMask = GetMaterialFeatureMaskV2(
+    const uint64 expectedFeatureMask = GetMaterialFeatureMask(
         parameters, definition.textureSlots);
     if (descriptor.featureMask != expectedFeatureMask)
     {
@@ -322,9 +411,12 @@ bool ValidateMaterialStaticDescriptor(
         outError = "Material definition contains an unknown static enum";
         return false;
     }
+    const uint32 flags = static_cast<uint32>(
+        (descriptor.featureMask & RVX_MATERIAL_TRANSPORT_FEATURE_MASK) >> RVX_MATERIAL_TRANSPORT_FEATURE_SHIFT);
+    const uint64 expectedLayout = flags ? GetMaterialParameterLayoutHashV3() : GetMaterialParameterLayoutHashV2();
     if (descriptor.programFamily !=
             GetMaterialProgramFamily(descriptor.shadingModel) ||
-        descriptor.parameterLayoutHash != GetMaterialParameterLayoutHashV2())
+        descriptor.parameterLayoutHash != expectedLayout)
     {
         outError = "Material program family or parameter layout hash is invalid";
         return false;
@@ -344,7 +436,20 @@ bool ValidateMaterialStaticDescriptor(
         outError = "Thin transmission requires a translucent blend mode";
         return false;
     }
-    if ((descriptor.featureMask & ~RVX_MATERIAL_FEATURE_MASK_V2) != 0)
+    if (flags != 0u)
+    {
+        const bool solid = flags == RVX_MATERIAL_TRANSPORT_SOLID;
+        const bool correctModel = solid
+            ? descriptor.shadingModel == MaterialShadingModel::ThinTransmission && !opaquePhase
+            : descriptor.shadingModel == MaterialShadingModel::StandardLit && opaquePhase;
+        if (!IsSupportedTransport(flags) || !correctModel ||
+            (flags == RVX_MATERIAL_TRANSPORT_LEAF && descriptor.cullMode != MaterialCullMode::NoCull))
+        {
+            outError = "Transport model, culling or surface phase is incompatible";
+            return false;
+        }
+    }
+    if ((descriptor.featureMask & ~RVX_MATERIAL_FEATURE_MASK_V3) != 0)
     {
         outError = "Material descriptor contains unsupported feature bits";
         return false;
@@ -392,6 +497,25 @@ bool ValidateMaterialSourceData(
         outError = "Material parameter block contains an invalid value";
         return false;
     }
+    if (!ValidateTransport(sourceData.transport, outError))
+        return false;
+    if (sourceData.transport.flags != 0u && sourceData.workflow != MaterialSourceWorkflow::MetallicRoughness)
+    {
+        outError = "Transport extensions require the metallic-roughness workflow";
+        return false;
+    }
+    if (sourceData.transport.flags == RVX_MATERIAL_TRANSPORT_SOLID &&
+        (sourceData.textureFlags & (1u << static_cast<uint8>(MaterialTextureSlot::Thickness))) != 0u)
+    {
+        outError = "Measured solid volumes cannot use a thickness texture to override geometry";
+        return false;
+    }
+    if (sourceData.transport.flags == RVX_MATERIAL_TRANSPORT_SOLID &&
+        (!(sourceData.thickness > 0.0f) || !(sourceData.transmission > 0.0f)))
+    {
+        outError = "Solid transmission requires positive thickness and transmission";
+        return false;
+    }
     if (sourceData.alphaMode > MaterialSourceAlphaMode::Blend ||
         sourceData.workflow > MaterialSourceWorkflow::Unlit)
     {
@@ -408,6 +532,13 @@ bool ValidateMaterialDescriptorSourceCompatibility(
     const MaterialSourceData& sourceData,
     std::string& outError)
 {
+    const uint64 flags = static_cast<uint64>(sourceData.transport.flags) << RVX_MATERIAL_TRANSPORT_FEATURE_SHIFT;
+    if ((descriptor.featureMask & RVX_MATERIAL_TRANSPORT_FEATURE_MASK) != flags ||
+        descriptor.parameterLayoutHash != GetMaterialParameterLayoutHash(sourceData))
+    {
+        outError = "Material transport feature bits or layout disagree with source parameters";
+        return false;
+    }
     const bool descriptorOpaque =
         descriptor.blendMode == MaterialBlendMode::Opaque;
     const bool descriptorMasked =

@@ -116,7 +116,9 @@ namespace RVX
         HasNormalTexture = 1 << 5,
         HasEmissiveTexture = 1 << 6,
         Unlit = 1 << 7,
-        ShadowCaster = 1 << 8
+        ShadowCaster = 1 << 8,
+        // Keep existing metadata and zero-initialized rows receiving shadows.
+        DisableShadowReception = 1 << 9
     };
 
     inline RayTracingMaterialMetadataFlags operator|(

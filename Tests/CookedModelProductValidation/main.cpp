@@ -1,6 +1,7 @@
 #include "Common/FilesystemLinkTestSupport.h"
 #include "Core/Diagnostics/ContentHash.h"
 #include "Core/Hash/SHA256.h"
+#include "Core/Job/JobSystem.h"
 #include "Core/Log.h"
 #include "Geometry/Asset/Mesh.h"
 #include "Geometry/Asset/Model.h"
@@ -10,29 +11,43 @@
 #include "AssetImport/GLTFImporter.h"
 #include "AssetImport/TextureLoader.h"
 #include "Resource/Cooked/CookedTextureArtifact.h"
+#include "Resource/Cooked/VirtualGeometryArtifact.h"
+#include "Resource/Cooked/VirtualGeometryPageCache.h"
+#include "Resource/Cooked/VirtualGeometryPageStream.h"
+#include "Resource/Cooked/VirtualGeometryPages.h"
 #include "Resource/Loader/CookedModelLoader.h"
+#include "Resource/Loader/MeshLoader.h"
+#include "Resource/RenderUploadRequestBuilder.h"
 #include "Resource/ResourceManager.h"
+#include "Resource/Types/MeshResource.h"
 #include "Resource/Types/ModelResource.h"
 #include "Resource/Types/TextureResource.h"
 #include "Tools/AssetPipeline.h"
+#include "Tools/VirtualGeometryBuilder.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
+#include <variant>
 #include <vector>
 
 namespace
@@ -345,6 +360,1560 @@ namespace
     }
 } // namespace
 
+TEST(CookedModelProductValidation, RepairMeshRejectsInvalidPositionStreams)
+{
+    for (const int layout : {0, 1, 2})
+    {
+        SCOPED_TRACE(layout);
+        RVX::Mesh mesh;
+        mesh.SetBoundingBox(RVX::Vec3(-1.0f), RVX::Vec3(1.0f));
+        mesh.SetIndices(std::vector<RVX::uint32>{0, 1, 2});
+        switch (layout)
+        {
+        case 0:
+            mesh.AddAttribute(RVX::VertexBufferNames::Position,
+                              std::vector<RVX::Vec2>(3, RVX::Vec2(0.0f)));
+            break;
+        case 1:
+            mesh.AddAttribute(RVX::VertexBufferNames::Position,
+                              std::vector<RVX::int32>(9, 0), size_t{3});
+            break;
+        default:
+            mesh.AddAttribute(RVX::VertexBufferNames::Position,
+                              std::make_unique<RVX::VertexAttribute>(
+                                  nullptr, 3, 3, RVX::AttributeType::Float));
+            break;
+        }
+
+        // Ensure the unfixed implementation fails before an unsafe consumer runs.
+        ASSERT_FALSE(mesh.IsValid());
+        EXPECT_FALSE(mesh.ComputeBoundingBox());
+        EXPECT_FALSE(mesh.GenerateNormals());
+        EXPECT_FALSE(mesh.GenerateFlatNormalsTriList());
+        ASSERT_TRUE(mesh.GetBoundingBox().has_value());
+        EXPECT_EQ(mesh.GetBoundingBox()->GetMin(), RVX::Vec3(-1.0f));
+        EXPECT_EQ(mesh.GetBoundingBox()->GetMax(), RVX::Vec3(1.0f));
+        EXPECT_FALSE(mesh.HasAttribute(RVX::VertexBufferNames::Normal));
+    }
+}
+
+TEST(CookedModelProductValidation, RepairMeshRejectsBadIndicesWithoutPartialBounds)
+{
+    RVX::Mesh mesh;
+    mesh.SetPositions({{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}});
+    mesh.SetNormals(std::vector<RVX::Vec3>(3, RVX::Vec3(1.0f, 0.0f, 0.0f)));
+    mesh.SetIndices(std::vector<RVX::uint32>{0, 1, 2, 0, 1, 3});
+    RVX::SubMesh first;
+    first.indexCount = 3;
+    first.localBounds = RVX::AABB(RVX::Vec3(-2.0f), RVX::Vec3(-1.0f));
+    RVX::SubMesh last;
+    last.indexOffset = 3;
+    last.indexCount = 3;
+    mesh.SetSubMeshes({first, last});
+
+    ASSERT_FALSE(mesh.ValidateSubMeshes());
+    mesh.ComputeSubMeshBounds();
+    ASSERT_TRUE(mesh.GetSubMeshes()[0].localBounds.has_value());
+    EXPECT_EQ(mesh.GetSubMeshes()[0].localBounds->GetMin(), RVX::Vec3(-2.0f));
+    EXPECT_FALSE(mesh.GetSubMeshes()[1].localBounds.has_value());
+
+    EXPECT_FALSE(mesh.GenerateNormals());
+    const auto* normals = mesh.GetAttribute(RVX::VertexBufferNames::Normal);
+    ASSERT_NE(normals, nullptr);
+    EXPECT_EQ(normals->GetVector<RVX::Vec3>(0), (RVX::Vec3{1.0f, 0.0f, 0.0f}));
+
+    mesh.SetIndices(std::vector<RVX::uint32>{0, 1, 2});
+    first.indexOffset = std::numeric_limits<RVX::uint32>::max();
+    mesh.SetSubMeshes({first});
+    EXPECT_FALSE(mesh.ValidateSubMeshes());
+}
+
+TEST(CookedModelProductValidation, RepairMeshSubMeshBoundsResolveSignedBaseVertex)
+{
+    struct Case
+    {
+        RVX::int32 baseVertex;
+        std::array<RVX::uint32, 3> rawIndices;
+    };
+    const std::array cases{
+        Case{1, {0, 1, 2}},
+        Case{-1, {2, 3, 4}},
+    };
+
+    for (const Case& test : cases)
+    {
+        SCOPED_TRACE(test.baseVertex);
+        RVX::Mesh mesh;
+        mesh.SetPositions({{9.0f, 9.0f, 9.0f}, {0.0f, 0.0f, 0.0f},
+                           {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}});
+        mesh.SetNormals(std::vector<RVX::Vec3>(4, RVX::Vec3(1.0f, 0.0f, 0.0f)));
+        mesh.SetIndices(std::vector<RVX::uint32>(test.rawIndices.begin(), test.rawIndices.end()));
+        RVX::SubMesh subMesh;
+        subMesh.indexCount = 3;
+        subMesh.baseVertex = test.baseVertex;
+        mesh.AddSubMesh(subMesh);
+
+        ASSERT_TRUE(mesh.ValidateSubMeshes());
+        mesh.ComputeSubMeshBounds();
+        const auto& bounds = mesh.GetSubMeshes().front().localBounds;
+        ASSERT_TRUE(bounds.has_value());
+        EXPECT_EQ(bounds->GetMin(), RVX::Vec3(0.0f));
+        EXPECT_EQ(bounds->GetMax(), (RVX::Vec3{1.0f, 1.0f, 0.0f}));
+
+        // Smooth normal generation uses the whole index stream and rejects
+        // per-submesh offsets instead of computing normals for other faces.
+        EXPECT_FALSE(mesh.GenerateNormals());
+        const auto* normals = mesh.GetAttribute(RVX::VertexBufferNames::Normal);
+        ASSERT_NE(normals, nullptr);
+        EXPECT_EQ(normals->GetVector<RVX::Vec3>(1), (RVX::Vec3{1.0f, 0.0f, 0.0f}));
+    }
+}
+
+TEST(CookedModelProductValidation, RepairMeshRejectsExcessiveBaseVertexWithValidRawIndices)
+{
+    RVX::Mesh mesh;
+    mesh.SetPositions({{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}});
+    mesh.SetIndices(std::vector<RVX::uint32>{0, 1, 2});
+
+    for (const RVX::int32 baseVertex : {-1, 1})
+    {
+        SCOPED_TRACE(baseVertex);
+        RVX::SubMesh subMesh;
+        subMesh.indexCount = 3;
+        subMesh.baseVertex = baseVertex;
+        subMesh.localBounds = RVX::AABB(RVX::Vec3(-2.0f), RVX::Vec3(-1.0f));
+        mesh.SetSubMeshes({subMesh});
+
+        ASSERT_FALSE(mesh.ValidateSubMeshes());
+        mesh.ComputeSubMeshBounds();
+        const auto& bounds = mesh.GetSubMeshes().front().localBounds;
+        ASSERT_TRUE(bounds.has_value());
+        EXPECT_EQ(bounds->GetMin(), RVX::Vec3(-2.0f));
+        EXPECT_EQ(bounds->GetMax(), RVX::Vec3(-1.0f));
+        EXPECT_FALSE(mesh.GenerateNormals());
+        EXPECT_FALSE(mesh.HasAttribute(RVX::VertexBufferNames::Normal));
+    }
+}
+
+TEST(CookedModelProductValidation, RepairMeshTriangleBoundsAndNormalsRemainValid)
+{
+    RVX::Mesh mesh;
+    mesh.SetPositions({{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}});
+    mesh.SetIndices(std::vector<RVX::uint16>{0, 1, 2});
+    RVX::SubMesh subMesh;
+    subMesh.indexCount = 3;
+    mesh.AddSubMesh(subMesh);
+
+    ASSERT_TRUE(mesh.IsValid());
+    ASSERT_TRUE(mesh.ValidateSubMeshes());
+    ASSERT_TRUE(mesh.ComputeBoundingBox());
+    mesh.ComputeSubMeshBounds();
+    ASSERT_TRUE(mesh.GenerateNormals());
+    const auto& bounds = mesh.GetBoundingBox();
+    const auto& localBounds = mesh.GetSubMeshes().front().localBounds;
+    ASSERT_TRUE(bounds.has_value());
+    ASSERT_TRUE(localBounds.has_value());
+    EXPECT_EQ(bounds->GetMin(), RVX::Vec3(0.0f));
+    EXPECT_EQ(bounds->GetMax(), (RVX::Vec3{1.0f, 1.0f, 0.0f}));
+    EXPECT_EQ(localBounds->GetMin(), bounds->GetMin());
+    EXPECT_EQ(localBounds->GetMax(), bounds->GetMax());
+    const auto* normals = mesh.GetAttribute(RVX::VertexBufferNames::Normal);
+    ASSERT_NE(normals, nullptr);
+    EXPECT_EQ(normals->GetVector<RVX::Vec3>(2), (RVX::Vec3{0.0f, 0.0f, 1.0f}));
+}
+
+TEST(CookedModelProductValidation, VirtualGeometryUsesTheCookedMeshIdentityAndKeepsModelLoadable)
+{
+    TemporaryDirectory temporary;
+    const auto output = temporary.Get() / "Cube.rva";
+    RVX::Tools::ModelImporter importer;
+    const auto result = importer.Import(
+        fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/Samples/PBRMaterialTextureCube.gltf", output);
+    ASSERT_TRUE(result.success) << result.error;
+    const auto original = ReadBytes(output);
+    RVX::Resource::CookedModelArtifact model;
+    std::string error;
+    ASSERT_TRUE(RVX::Resource::DeserializeCookedModelArtifact(original, model, error)) << error;
+    const auto meshBytes = ReadBytes(output.parent_path() / model.meshArtifactPath);
+    const auto identity = RVX::Hash::ComputeSHA256(meshBytes.data(), meshBytes.size());
+    std::vector<RVX::Resource::CookedMeshRecord> meshes;
+    ASSERT_TRUE(RVX::Resource::CookedMeshArtifactReader::ReadBytes(meshBytes, meshes, error)) << error;
+    ASSERT_EQ(meshes.size(), 5u);
+    for (const auto limit : {64u, 128u})
+    {
+        std::vector<RVX::uint8> bytes;
+        std::vector<RVX::uint8> repeated;
+        ASSERT_TRUE(RVX::Tools::BuildVirtualGeometry(meshBytes, limit, bytes, error)) << error;
+        ASSERT_TRUE(RVX::Tools::BuildVirtualGeometry(meshBytes, limit, repeated, error)) << error;
+        EXPECT_EQ(bytes, repeated);
+        RVX::Resource::VirtualGeometryArtifact decoded;
+        ASSERT_TRUE(RVX::Resource::DeserializeVirtualGeometryArtifact(
+            bytes, identity, meshes, decoded, error)) << error;
+        EXPECT_EQ(decoded.clusterSize, limit);
+        EXPECT_GE(decoded.clusters.size(), meshes.size());
+        size_t triangles = 0;
+        for (const auto& record : meshes)
+            triangles += record.lodMeshes.front()->GetIndexCount() / 3;
+        EXPECT_EQ(decoded.sourceTriangles.size(), triangles);
+    }
+    EXPECT_EQ(original, ReadBytes(output));
+    RVX::Resource::CookedModelLoader loader;
+    ASSERT_TRUE(PrepareCookedModel(loader, output));
+}
+
+namespace
+{
+    using Archive = RVX::Resource::VirtualGeometryPageArchive;
+    using PageCache = RVX::Resource::VirtualGeometryPageCache;
+    using PageStatus = RVX::Resource::VirtualGeometryPageReadStatus;
+    using Residency = RVX::Resource::VirtualGeometryPageResidency;
+    using Triangle = RVX::Resource::VirtualGeometryPageTriangle;
+    using Bytes = std::vector<RVX::uint8>;
+    using Digest = RVX::Hash::SHA256Digest;
+    namespace Format = RVX::Resource::VirtualGeometryPageFormat;
+
+    bool WriteGeometryFixture(const fs::path& path, const Bytes& bytes)
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        file.close();
+        return static_cast<bool>(file);
+    }
+
+    void StorePageWord(Bytes& bytes, size_t offset, RVX::uint32 value)
+    {
+        for (size_t i = 0; i != 4; ++i)
+            bytes.at(offset+i) = static_cast<RVX::uint8>(value >> (8*i));
+    }
+
+    Digest RefreshDirectoryHash(Bytes& bytes, size_t size)
+    {
+        auto destination = bytes.begin() + Format::RVX_DIRECTORY_HASH_OFFSET;
+        std::fill_n(destination, Digest{}.size(), 0);
+        const auto hash = RVX::Hash::ComputeSHA256(bytes.data(), size);
+        std::copy(hash.begin(), hash.end(), destination);
+        return hash;
+    }
+
+    class VirtualGeometryPageValidation : public testing::Test
+    {
+    protected:
+        void SetUp() override
+        {
+            const auto output = directory.Get() / "Cube.rva";
+            RVX::Tools::ModelImporter importer;
+            const auto result = importer.Import(
+                fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/Samples/PBRMaterialTextureCube.gltf", output);
+            ASSERT_TRUE(result.success) << result.error;
+            RVX::Resource::CookedModelArtifact model;
+            ASSERT_TRUE(RVX::Resource::DeserializeCookedModelArtifact(ReadBytes(output), model, error)) << error;
+            meshBytes = ReadBytes(output.parent_path() / model.meshArtifactPath);
+            source = RVX::Hash::ComputeSHA256(meshBytes.data(), meshBytes.size());
+            ASSERT_TRUE(RVX::Resource::CookedMeshArtifactReader::ReadBytes(meshBytes, meshes, error)) << error;
+            ASSERT_TRUE(RVX::Tools::BuildVirtualGeometryPages(meshBytes, 128, bytes, pin, error)) << error;
+            ASSERT_TRUE(WriteGeometryFixture(path, bytes));
+            ASSERT_TRUE(Archive::Open(path, source, pin, archive, error)) << error;
+            ASSERT_GE(archive.GetPages().size(), 2u);
+        }
+
+        TemporaryDirectory directory;
+        fs::path path = directory.Get() / "geometry.rvpages";
+        Bytes meshBytes;
+        Bytes bytes;
+        std::vector<RVX::Resource::CookedMeshRecord> meshes;
+        Digest source{};
+        Digest pin{};
+        Archive archive;
+        std::string error;
+    };
+}
+
+TEST_F(VirtualGeometryPageValidation, IndependentReadsReconstructEverySourceTriangle)
+{
+    using namespace RVX;
+    for (const auto limit : {64u, 128u})
+    {
+        Bytes data;
+        Digest identity{};
+        ASSERT_TRUE(Tools::BuildVirtualGeometryPages(meshBytes, limit, data, identity, error)) << error;
+        if (limit == 128u)
+        {
+            EXPECT_EQ(identity, pin);
+            EXPECT_EQ(data, bytes);
+        }
+        ASSERT_TRUE(WriteGeometryFixture(path, data));
+        ASSERT_TRUE(Archive::Open(path, source, identity, archive, error)) << error;
+        EXPECT_EQ(archive.GetClusterSize(), limit);
+        EXPECT_EQ(archive.GetArchiveSize(), data.size());
+        ASSERT_GE(archive.GetPages().size(), 2u);
+        EXPECT_EQ(archive.GetDirectorySize(), archive.GetPages().front().fileOffset);
+        std::vector<std::vector<uint8>> seen;
+        for (const auto& mesh : meshes)
+            seen.emplace_back(mesh.lodMeshes.front()->GetIndexCount()/3, 0);
+        std::vector<Triangle> entries;
+        for (size_t i = archive.GetPages().size(); i-- > 0;)
+        {
+            const auto& page = archive.GetPages()[i];
+            ASSERT_LT(page.meshIndex, meshes.size());
+            const auto& mesh = *meshes[page.meshIndex].lodMeshes.front();
+            ASSERT_LT(page.sectionIndex, mesh.GetSubMeshes().size());
+            const auto section = mesh.GetSubMeshes()[page.sectionIndex];
+            EXPECT_EQ(page.materialId, section.materialId);
+            EXPECT_EQ(page.sectionFirstTriangle, section.indexOffset/3);
+            EXPECT_EQ(page.sectionTriangleCount, section.indexCount/3);
+            EXPECT_EQ(page.vertexCount, mesh.GetVertexCount());
+            EXPECT_LE(page.byteCount, 65536u);
+            ASSERT_TRUE(archive.ReadPage(static_cast<uint32>(i), entries, error)) << error;
+            ASSERT_EQ(entries.size(), page.triangleCount);
+            const auto indices = mesh.GetIndices32();
+            for (const auto& t : entries)
+            {
+                ASSERT_LT(t.sourceTriangle, seen[page.meshIndex].size());
+                EXPECT_EQ(seen[page.meshIndex][t.sourceTriangle]++, 0u);
+                for (size_t corner = 0; corner != 3; ++corner)
+                    EXPECT_EQ(t.indices[corner], indices[3*t.sourceTriangle+corner]);
+            }
+        }
+        for (const auto& mask : seen)
+            EXPECT_TRUE(std::all_of(mask.begin(), mask.end(), [](uint8 value) { return value == 1; }));
+        EXPECT_FALSE(archive.ReadPage(static_cast<uint32>(archive.GetPages().size()), entries, error));
+        EXPECT_TRUE(entries.empty());
+        EXPECT_FALSE(error.empty());
+    }
+}
+
+TEST_F(VirtualGeometryPageValidation, CorruptPageIsLazyAndIsolated)
+{
+    auto damaged = bytes;
+    damaged.at(static_cast<size_t>(archive.GetPages()[0].fileOffset)) ^= 1u;
+    ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+    Archive reader;
+    ASSERT_TRUE(Archive::Open(path, source, pin, reader, error)) << error;
+    std::vector<Triangle> out(1);
+    EXPECT_FALSE(reader.ReadPage(0, out, error));
+    EXPECT_TRUE(out.empty());
+    EXPECT_FALSE(error.empty());
+    ASSERT_TRUE(reader.ReadPage(1, out, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_FALSE(out.empty());
+    damaged.pop_back();
+    ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+    EXPECT_FALSE(reader.ReadPage(1, out, error));
+    EXPECT_TRUE(out.empty());
+    EXPECT_FALSE(Archive::Open(path, source, pin, reader, error));
+    EXPECT_TRUE(reader.GetPages().empty());
+    EXPECT_TRUE(reader.GetClusters().empty());
+    EXPECT_FALSE(reader.ReadPage(0, out, error));
+}
+
+TEST_F(VirtualGeometryPageValidation, ConcurrentReadsDoNotShareSeekState)
+{
+    const auto read = [this](RVX::uint32 page)
+    {
+        std::string localError;
+        std::vector<Triangle> entries;
+        for (int i = 0; i != 32; ++i)
+        {
+            if (!archive.ReadPage(page, entries, localError) ||
+                entries.size() != archive.GetPages()[page].triangleCount || !localError.empty())
+                return false;
+        }
+        return true;
+    };
+    auto other = std::async(std::launch::async, read, 0u);
+    EXPECT_TRUE(read(1u));
+    EXPECT_TRUE(other.get());
+}
+
+TEST_F(VirtualGeometryPageValidation, RejectsStalePinsAndMalformedDirectoryBeforeReads)
+{
+    auto wrong = source;
+    wrong.back() ^= 1u;
+    Archive reader;
+    EXPECT_FALSE(Archive::Open(path, wrong, pin, reader, error));
+    EXPECT_FALSE(error.empty());
+    wrong = pin;
+    wrong[0] ^= 1u;
+    EXPECT_FALSE(Archive::Open(path, source, wrong, reader, error));
+    const size_t size = static_cast<size_t>(archive.GetDirectorySize());
+    const size_t page = Format::RVX_HEADER_BYTES;
+    const size_t cluster = page + archive.GetPages().size()*Format::RVX_PAGE_RECORD_BYTES;
+    // Re-hash malformed records so that structural checks must reject them.
+    for (const auto [offset,value] : std::vector<std::pair<size_t,RVX::uint32>>{
+             {8,3}, {16,65535}, {20,96}, {24,0xffffffffu}, {28,0xffffffffu},
+             {40,0xffffffffu}, {48,0}, {120,1}, {page+12,1}, {page+16,0},
+             {page+20,0}, {page+32,1}, {page+40,65537}, {page+44,0},
+             {cluster+12,1}, {cluster+16,0}, {cluster+20,0x7fc00000u}})
+    {
+        SCOPED_TRACE(offset);
+        auto damaged = bytes;
+        StorePageWord(damaged, offset, value);
+        const auto fresh = RefreshDirectoryHash(damaged, size);
+        ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+        EXPECT_FALSE(Archive::Open(path, source, fresh, reader, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_TRUE(reader.GetPages().empty());
+    }
+}
+
+TEST_F(VirtualGeometryPageValidation, PageDecoderChecksBoundsBeyondDigest)
+{
+    const auto& page = archive.GetPages().front();
+    const auto offset = static_cast<size_t>(page.fileOffset);
+    const auto size = static_cast<size_t>(archive.GetDirectorySize());
+    ASSERT_GE(page.triangleCount, 2u);
+    for (const auto lane : {0u, 1u, 2u})
+    {
+        auto damaged = bytes;
+        if (lane == 2u)
+            std::copy_n(damaged.begin()+offset, 4, damaged.begin()+offset+Format::RVX_TRIANGLE_BYTES);
+        else
+            StorePageWord(damaged, offset+4*lane, 0xffffffffu);
+        const auto digest = RVX::Hash::ComputeSHA256(damaged.data()+offset, page.byteCount);
+        std::copy(digest.begin(), digest.end(), damaged.begin()+Format::RVX_HEADER_BYTES+48);
+        const auto fresh = RefreshDirectoryHash(damaged, size);
+        ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+        Archive reader;
+        ASSERT_TRUE(Archive::Open(path, source, fresh, reader, error)) << error;
+        std::vector<Triangle> out(1);
+        EXPECT_FALSE(reader.ReadPage(0, out, error));
+        EXPECT_TRUE(out.empty());
+        EXPECT_FALSE(error.empty());
+    }
+}
+
+TEST_F(VirtualGeometryPageValidation, FailedCookClearsAllOutputs)
+{
+    EXPECT_FALSE(RVX::Tools::BuildVirtualGeometryPages(meshBytes, 0, bytes, pin, error));
+    EXPECT_TRUE(bytes.empty());
+    EXPECT_EQ(pin, Digest{});
+    EXPECT_FALSE(error.empty());
+    bytes.push_back(1u);
+    pin.front() = 1u;
+    EXPECT_FALSE(RVX::Tools::BuildVirtualGeometryPages({}, 128, bytes, pin, error));
+    EXPECT_TRUE(bytes.empty());
+    EXPECT_EQ(pin, Digest{});
+    EXPECT_FALSE(error.empty());
+}
+
+namespace
+{
+    // Two sections deliberately share a material. The short second section
+    // must have its own page even when the previous page has free space.
+    Bytes MakePageMesh(RVX::uint32 triangles, unsigned baseWidth = 3, unsigned lodWidth = 3,
+                       bool wrongCount = false, int nonfiniteLod = -1)
+    {
+        std::ostringstream data;
+        data << "RVX_MESH_PREBAKE_V1\nmeshCount=1\nwrittenLODCount=2\n";
+        const auto record = [&](const std::string& prefix, const std::string& tag, unsigned width,
+                                RVX::uint32 count, bool base)
+        {
+            const size_t size = 3u * width * sizeof(float);
+            data << tag << "_BEGIN\n"
+                 << prefix << ".vertexCount=3\n"
+                 << prefix << ".indexCount=" << (3*count + (base && wrongCount ? 1 : 0)) << "\n"
+                 << prefix << ".attributeCount=1\n"
+                 << prefix << ".attribute.0.name=position\n"
+                 << prefix << ".attribute.0.components=" << width << "\n"
+                 << prefix << ".attribute.0.type=Float\n"
+                 << prefix << ".attribute.0.normalized=0\n"
+                 << prefix << ".attribute.0.byteSize=" << size << "\n";
+            if (base)
+            {
+                data << "mesh.0.name=Pages\nmesh.0.indexType=UInt32\nmesh.0.primitive=Triangles\n"
+                     << "mesh.0.subMeshCount=2\nmesh.0.writtenLODCount=2\n"
+                     << "mesh.0.subMesh.0.indexOffset=0\nmesh.0.subMesh.0.indexCount=" << 3*triangles << "\n"
+                     << "mesh.0.subMesh.0.baseVertex=0\nmesh.0.subMesh.0.materialId=5\n"
+                     << "mesh.0.subMesh.1.indexOffset=" << 3*triangles << "\nmesh.0.subMesh.1.indexCount=3\n"
+                     << "mesh.0.subMesh.1.baseVertex=0\nmesh.0.subMesh.1.materialId=5\n"
+                     << "mesh.0.indexDataSize=" << 3*count*sizeof(RVX::uint32) << "\n";
+            }
+            data << tag << "_INDEX_DATA_BEGIN\n";
+            const std::array<RVX::uint32,3> indices{0,1,2};
+            for (RVX::uint32 tri = 0; tri < count; ++tri)
+                data.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+            data << "\n" << tag << "_INDEX_DATA_END\n" << tag << "_ATTRIBUTE_0_DATA_BEGIN name=position\n";
+            std::vector<float> values(3u*width);
+            values.at(width) = 1.f;
+            values.at(2*width+1) = 1.f;
+            if (nonfiniteLod == (base ? 0 : 1))
+                values.front() = (std::numeric_limits<float>::infinity)();
+            data.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(size));
+            data << "\n" << tag << "_ATTRIBUTE_0_DATA_END\n" << tag << "_END\n";
+        };
+        record("mesh.0", "RVX_MESH_0", baseWidth, triangles+1, true);
+        record("mesh.0.lod.1", "RVX_MESH_0_LOD_1", lodWidth, 1, false);
+        data << "RVX_MESH_PREBAKE_END\n";
+        const auto text = data.str();
+        return Bytes(text.begin(), text.end());
+    }
+}
+
+TEST_F(VirtualGeometryPageValidation, CacheChecksIdentityCapacityAndInvalidRequests)
+{
+    EXPECT_FALSE(PageCache::Open(path, source, pin, 0, error));
+    EXPECT_FALSE(error.empty());
+    auto wrong = source;
+    wrong.front() ^= 1u;
+    EXPECT_FALSE(PageCache::Open(path, wrong, pin, 1, error));
+    EXPECT_FALSE(error.empty());
+    wrong = pin;
+    wrong.back() ^= 1u;
+    EXPECT_FALSE(PageCache::Open(path, source, wrong, 1, error));
+    EXPECT_FALSE(error.empty());
+
+    constexpr auto maximum = (std::numeric_limits<RVX::uint32>::max)();
+    auto cache = PageCache::Open(path, source, pin, maximum, error);
+    ASSERT_TRUE(cache) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(cache->GetPageLimit(), archive.GetPages().size());
+    EXPECT_EQ(cache->GetArchive().GetArchiveSize(), bytes.size());
+    EXPECT_EQ(cache->GetArchive().GetClusterSize(), 128u);
+    EXPECT_EQ(cache->GetResidentPageCount(), 0u);
+    EXPECT_EQ(cache->GetResidentPayloadBytes(), 0u);
+    EXPECT_EQ(cache->GetResidency(0), Residency::Missing);
+
+    std::span<const Triangle> view;
+    std::vector<Triangle> decoded;
+    for (const auto invalid : {cache->GetPageLimit(), maximum})
+    {
+        ASSERT_EQ(cache->Acquire(0, view, error), PageStatus::Ready) << error;
+        ASSERT_FALSE(view.empty());
+        EXPECT_TRUE(error.empty());
+        EXPECT_EQ(cache->GetResidency(invalid), Residency::InvalidPage);
+        EXPECT_EQ(cache->Acquire(invalid, view, error), PageStatus::InvalidPage);
+        EXPECT_TRUE(view.empty());
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(cache->GetResidency(0), Residency::Resident);
+        EXPECT_EQ(cache->GetResidentPageCount(), 1u);
+        EXPECT_EQ(cache->GetResidentPayloadBytes(), archive.GetPages()[0].byteCount);
+
+        ASSERT_EQ(archive.ReadPageChecked(0, decoded, error), PageStatus::Ready) << error;
+        ASSERT_FALSE(decoded.empty());
+        EXPECT_TRUE(error.empty());
+        EXPECT_EQ(archive.ReadPageChecked(invalid, decoded, error), PageStatus::InvalidPage);
+        EXPECT_TRUE(decoded.empty());
+        EXPECT_FALSE(error.empty());
+    }
+    auto malformed = bytes;
+    malformed.front() ^= 1u;
+    ASSERT_TRUE(WriteGeometryFixture(path, malformed));
+    EXPECT_FALSE(PageCache::Open(path, source, pin, 1, error));
+    EXPECT_FALSE(error.empty());
+}
+
+TEST_F(VirtualGeometryPageValidation, CacheUsesAccessOrderAndChargesOnlyResidentTriangleBytes)
+{
+    // Two complete pages, seven triangles, then a separate one-triangle section.
+    const auto input = MakePageMesh(8199);
+    const auto meshDigest = RVX::Hash::ComputeSHA256(input.data(), input.size());
+    const auto file = directory.Get() / "lru.rvpages";
+    for (const auto limit : {64u, 128u})
+    {
+        SCOPED_TRACE(limit);
+        Bytes encoded;
+        Digest identity{};
+        ASSERT_TRUE(RVX::Tools::BuildVirtualGeometryPages(input, limit, encoded, identity, error)) << error;
+        ASSERT_TRUE(WriteGeometryFixture(file, encoded));
+        auto cache = PageCache::Open(file, meshDigest, identity, 2, error);
+        ASSERT_TRUE(cache) << error;
+        const auto pages = cache->GetArchive().GetPages();
+        ASSERT_EQ(pages.size(), 4u);
+        EXPECT_EQ(cache->GetPageLimit(), 2u);
+        std::span<const Triangle> view;
+        ASSERT_EQ(cache->Acquire(0, view, error), PageStatus::Ready) << error;
+        EXPECT_EQ(view.size(), 4096u);
+        ASSERT_EQ(cache->Acquire(1, view, error), PageStatus::Ready) << error;
+        EXPECT_EQ(view.size(), 4096u);
+        EXPECT_EQ(cache->GetResidentPayloadBytes(), 2ull * Format::RVX_MAX_PAGE_BYTES);
+        // A real hit protects 0. Merely inspecting 1 must not protect it.
+        ASSERT_EQ(cache->Acquire(0, view, error), PageStatus::Ready) << error;
+        EXPECT_EQ(cache->GetResidency(1), Residency::Resident);
+        EXPECT_EQ(cache->GetResidency(1), Residency::Resident);
+        ASSERT_EQ(cache->Acquire(2, view, error), PageStatus::Ready) << error;
+        ASSERT_EQ(view.size(), 7u);
+        EXPECT_EQ(cache->GetResidency(0), Residency::Resident);
+        EXPECT_EQ(cache->GetResidency(1), Residency::Missing);
+        EXPECT_EQ(cache->GetResidency(2), Residency::Resident);
+        EXPECT_EQ(cache->GetResidentPayloadBytes(), Format::RVX_MAX_PAGE_BYTES + 7u * Format::RVX_TRIANGLE_BYTES);
+        // Querying 0 cannot move it ahead of 2, despite its larger payload.
+        EXPECT_EQ(cache->GetResidency(0), Residency::Resident);
+        ASSERT_EQ(cache->Acquire(3, view, error), PageStatus::Ready) << error;
+        ASSERT_EQ(view.size(), 1u);
+        EXPECT_EQ(view.front().sourceTriangle, 8199u);
+        EXPECT_EQ(view.front().indices, (std::array<RVX::uint32, 3>{0, 1, 2}));
+        EXPECT_EQ(cache->GetResidency(0), Residency::Missing);
+        EXPECT_EQ(cache->GetResidency(2), Residency::Resident);
+        EXPECT_EQ(cache->GetResidency(3), Residency::Resident);
+        EXPECT_EQ(cache->GetResidentPageCount(), 2u);
+        EXPECT_EQ(cache->GetResidentPayloadBytes(), 8u * Format::RVX_TRIANGLE_BYTES);
+
+        ASSERT_EQ(cache->Acquire(1, view, error), PageStatus::Ready) << error;
+        EXPECT_EQ(cache->GetResidency(2), Residency::Missing);
+        EXPECT_EQ(cache->GetResidentPayloadBytes(), pages[1].byteCount + pages[3].byteCount);
+        std::vector<Triangle> expected;
+        ASSERT_TRUE(cache->GetArchive().ReadPage(1, expected, error)) << error;
+        ASSERT_EQ(view.size(), expected.size());
+        EXPECT_TRUE(std::equal(view.begin(), view.end(), expected.begin(), [](const Triangle& a, const Triangle& b) {
+            return a.sourceTriangle == b.sourceTriangle && a.indices == b.indices;
+        }));
+
+        // Move the middle slot to the front, hit it again, and force two
+        // evictions. This exercises both links of a nonterminal LRU entry.
+        auto three = PageCache::Open(file, meshDigest, identity, 3, error);
+        ASSERT_TRUE(three) << error;
+        for (const auto page : {0u, 1u, 2u, 1u, 1u, 3u})
+        {
+            ASSERT_EQ(three->Acquire(page, view, error), PageStatus::Ready) << error;
+            EXPECT_EQ(view.size(), pages[page].triangleCount);
+        }
+        EXPECT_EQ(three->GetResidency(0), Residency::Missing);
+        ASSERT_EQ(three->Acquire(0, view, error), PageStatus::Ready) << error;
+        EXPECT_EQ(three->GetResidency(2), Residency::Missing);
+        EXPECT_EQ(three->GetResidency(1), Residency::Resident);
+        EXPECT_EQ(three->GetResidency(3), Residency::Resident);
+        EXPECT_EQ(three->GetResidentPageCount(), 3u);
+        EXPECT_EQ(three->GetResidentPayloadBytes(), 2ull * Format::RVX_MAX_PAGE_BYTES + Format::RVX_TRIANGLE_BYTES);
+    }
+}
+
+TEST_F(VirtualGeometryPageValidation, CacheRetriesUnavailableWithoutEvictingAResidentPage)
+{
+    auto cache = PageCache::Open(path, source, pin, 1, error);
+    ASSERT_TRUE(cache) << error;
+    std::span<const Triangle> view;
+    ASSERT_EQ(cache->Acquire(0, view, error), PageStatus::Ready) << error;
+    const auto saved = directory.Get() / "offline.rvpages";
+    fs::rename(path, saved);
+    for (const bool truncated : {false, true})
+    {
+        SCOPED_TRACE(truncated);
+        if (truncated)
+        {
+            auto shortFile = bytes;
+            shortFile.pop_back();
+            ASSERT_TRUE(WriteGeometryFixture(path, shortFile));
+        }
+        // A cache hit is still readable without reopening the backing file.
+        ASSERT_EQ(cache->Acquire(0, view, error), PageStatus::Ready) << error;
+        ASSERT_FALSE(view.empty());
+        EXPECT_TRUE(error.empty());
+        EXPECT_EQ(cache->Acquire(1, view, error), PageStatus::Unavailable);
+        EXPECT_TRUE(view.empty());
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(cache->GetResidency(0), Residency::Resident);
+        EXPECT_EQ(cache->GetResidency(1), Residency::Missing);
+        EXPECT_EQ(cache->GetResidentPageCount(), 1u);
+        EXPECT_EQ(cache->GetResidentPayloadBytes(), archive.GetPages()[0].byteCount);
+        std::vector<Triangle> decoded(1);
+        EXPECT_EQ(archive.ReadPageChecked(1, decoded, error), PageStatus::Unavailable);
+        EXPECT_TRUE(decoded.empty());
+        EXPECT_FALSE(error.empty());
+        decoded.resize(1);
+        EXPECT_FALSE(archive.ReadPage(1, decoded, error));
+        EXPECT_TRUE(decoded.empty());
+        EXPECT_FALSE(error.empty());
+    }
+    ASSERT_TRUE(WriteGeometryFixture(path, bytes));
+    ASSERT_EQ(cache->Acquire(1, view, error), PageStatus::Ready) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(view.size(), archive.GetPages()[1].triangleCount);
+    EXPECT_EQ(cache->GetResidency(0), Residency::Missing);
+    EXPECT_EQ(cache->GetResidency(1), Residency::Resident);
+    EXPECT_EQ(cache->GetResidentPayloadBytes(), archive.GetPages()[1].byteCount);
+}
+
+TEST_F(VirtualGeometryPageValidation, QuarantineIsLocalToOneOpenAndDoesNotEvictGoodData)
+{
+    auto damaged = bytes;
+    damaged.at(static_cast<size_t>(archive.GetPages()[0].fileOffset)) ^= 1u;
+    ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+    auto cache = PageCache::Open(path, source, pin, 1, error);
+    ASSERT_TRUE(cache) << error;
+    EXPECT_EQ(cache->GetResidency(0), Residency::Missing);
+    std::span<const Triangle> view;
+    ASSERT_EQ(cache->Acquire(1, view, error), PageStatus::Ready) << error;
+    ASSERT_FALSE(view.empty());
+    EXPECT_EQ(cache->Acquire(0, view, error), PageStatus::Corrupt);
+    EXPECT_TRUE(view.empty());
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(cache->GetResidency(0), Residency::Quarantined);
+    EXPECT_EQ(cache->GetResidency(1), Residency::Resident);
+    EXPECT_EQ(cache->GetResidentPageCount(), 1u);
+    EXPECT_EQ(cache->GetResidentPayloadBytes(), archive.GetPages()[1].byteCount);
+    std::vector<Triangle> decoded(1);
+    EXPECT_EQ(archive.ReadPageChecked(0, decoded, error), PageStatus::Corrupt);
+    EXPECT_TRUE(decoded.empty());
+    EXPECT_FALSE(error.empty());
+
+    ASSERT_TRUE(WriteGeometryFixture(path, bytes));
+    ASSERT_EQ(archive.ReadPageChecked(0, decoded, error), PageStatus::Ready) << error;
+    EXPECT_TRUE(error.empty());
+    ASSERT_EQ(cache->Acquire(1, view, error), PageStatus::Ready) << error;
+    EXPECT_EQ(cache->Acquire(0, view, error), PageStatus::Corrupt);
+    EXPECT_TRUE(view.empty());
+    EXPECT_FALSE(error.empty());
+    auto reopened = PageCache::Open(path, source, pin, 1, error);
+    ASSERT_TRUE(reopened) << error;
+    EXPECT_EQ(reopened->GetResidentPageCount(), 0u);
+    EXPECT_EQ(reopened->GetResidentPayloadBytes(), 0u);
+    EXPECT_EQ(reopened->GetResidency(1), Residency::Missing);
+    EXPECT_EQ(reopened->GetResidency(0), Residency::Missing);
+    ASSERT_EQ(reopened->Acquire(0, view, error), PageStatus::Ready) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(view.size(), decoded.size());
+    EXPECT_EQ(cache->GetResidency(0), Residency::Quarantined);
+    EXPECT_EQ(cache->GetResidency(1), Residency::Resident);
+}
+
+TEST_F(VirtualGeometryPageValidation, CheckedReadsQuarantineMalformedPayloadWithMatchingDigest)
+{
+    const auto& page = archive.GetPages().front();
+    const auto offset = static_cast<size_t>(page.fileOffset);
+    auto damaged = bytes;
+    StorePageWord(damaged, offset+4, page.vertexCount);
+    const auto digest = RVX::Hash::ComputeSHA256(damaged.data()+offset, page.byteCount);
+    std::copy(digest.begin(), digest.end(), damaged.begin()+Format::RVX_HEADER_BYTES+48);
+    const auto newPin = RefreshDirectoryHash(damaged, static_cast<size_t>(archive.GetDirectorySize()));
+    ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+    auto cache = PageCache::Open(path, source, newPin, 1, error);
+    ASSERT_TRUE(cache) << error;
+    std::vector<Triangle> decoded(1);
+    EXPECT_EQ(cache->GetArchive().ReadPageChecked(0, decoded, error), PageStatus::Corrupt);
+    EXPECT_TRUE(decoded.empty());
+    EXPECT_FALSE(error.empty());
+    std::span<const Triangle> view;
+    EXPECT_EQ(cache->Acquire(0, view, error), PageStatus::Corrupt);
+    EXPECT_TRUE(view.empty());
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(cache->GetResidency(0), Residency::Quarantined);
+    EXPECT_EQ(cache->GetResidentPayloadBytes(), 0u);
+    EXPECT_EQ(cache->GetResidentPageCount(), 0u);
+    ASSERT_EQ(cache->Acquire(1, view, error), PageStatus::Ready) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_FALSE(view.empty());
+}
+
+namespace RVX::Resource
+{
+    class VirtualGeometryPageStreamTestAccess final
+    {
+    public:
+        struct Gate
+        {
+            std::promise<bool> entered;
+            std::promise<void> resume;
+            std::atomic_bool used{false};
+        };
+
+        // Pause after the actual read but before the worker can surrender
+        // its reservation. A second worker may complete a newer request.
+        static std::shared_ptr<Gate> PauseFirstRead(VirtualGeometryPageStream& stream)
+        {
+            auto gate = std::make_shared<Gate>();
+            stream.m_read = [gate](const VirtualGeometryPageArchive& archive, uint32 index,
+                                   std::vector<VirtualGeometryPageTriangle>& decoded, std::string& error)
+            {
+                const auto status = archive.ReadPageChecked(index, decoded, error);
+                if (!gate->used.exchange(true))
+                {
+                    gate->entered.set_value(JobSystem::Get().IsCurrentThreadWorker());
+                    if (gate->resume.get_future().wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+                        throw std::runtime_error("Timed out waiting for page stream test owner");
+                }
+                return status;
+            };
+            return gate;
+        }
+
+        static void ThrowDuringRead(VirtualGeometryPageStream& stream)
+        {
+            stream.m_read = [](const auto&, uint32, auto&, auto&) -> VirtualGeometryPageReadStatus
+            {
+                throw std::runtime_error("Injected page read failure");
+            };
+        }
+
+        static void RestoreReader(VirtualGeometryPageStream& stream)
+        {
+            stream.m_read = &VirtualGeometryPageArchive::ReadPageChecked;
+        }
+    };
+}
+
+namespace
+{
+    using PageStream = RVX::Resource::VirtualGeometryPageStream;
+    using StreamAccess = RVX::Resource::VirtualGeometryPageStreamTestAccess;
+    using StreamResult = RVX::Resource::VirtualGeometryPageResult;
+    using StreamStatus = RVX::Resource::VirtualGeometryPageStatus;
+
+    // Both pool workers depend on an owner signal. The timeout is a safety
+    // fuse for a broken Stop, not the means by which the test orders the jobs.
+    class SaturatedPageWorkers
+    {
+    public:
+        bool OccupyBoth()
+        {
+            auto signal = m_release.get_future().share();
+            for (auto& job : m_blockers)
+            {
+                std::promise<void> entered;
+                auto ready = entered.get_future();
+                job = RVX::JobSystem::Get().SubmitWithResult(
+                    [started = std::move(entered), signal]() mutable
+                    {
+                        started.set_value();
+                        return signal.wait_for(std::chrono::seconds(5));
+                    });
+                if (ready.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+                    return false;
+            }
+            return true;
+        }
+
+        ~SaturatedPageWorkers()
+        {
+            m_release.set_value();
+            for (auto& job : m_blockers)
+            {
+                if (job.valid())
+                    EXPECT_EQ(job.get(), std::future_status::ready);
+            }
+        }
+
+    private:
+        std::promise<void> m_release;
+        std::array<std::future<std::future_status>, 2> m_blockers;
+    };
+
+    class VirtualGeometryPageStreamValidation : public testing::Test
+    {
+    protected:
+        void SetUp() override
+        {
+            ASSERT_FALSE(RVX::JobSystem::Get().IsInitialized());
+            RVX::JobSystem::Get().Initialize(2);
+            ownsPool = true;
+            const auto mesh = MakePageMesh(4097);
+            source = RVX::Hash::ComputeSHA256(mesh.data(), mesh.size());
+            ASSERT_TRUE(RVX::Tools::BuildVirtualGeometryPages(mesh, 128, bytes, pin, error)) << error;
+            ASSERT_TRUE(WriteGeometryFixture(path, bytes));
+            ASSERT_TRUE(Archive::Open(path, source, pin, archive, error)) << error;
+            ASSERT_EQ(archive.GetPages().size(), 3u);
+            ASSERT_EQ(archive.GetPages()[0].triangleCount, 4096u);
+            ASSERT_EQ(archive.GetPages()[1].triangleCount, 1u);
+            ASSERT_EQ(archive.GetPages()[2].triangleCount, 1u);
+        }
+
+        void TearDown() override
+        {
+            if (ownsPool)
+                RVX::JobSystem::Get().Shutdown();
+        }
+
+        static StreamResult Next(PageStream& stream)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            StreamResult result;
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                if (stream.Poll(result))
+                    return result;
+                std::this_thread::yield();
+            }
+            ADD_FAILURE() << "Page stream did not return a completion";
+            return {};
+        }
+
+        static StreamResult Read(PageStream& stream, RVX::uint32 page)
+        {
+            auto request = stream.Request(page);
+            if (request.status != StreamStatus::Pending)
+                return request;
+            auto result = Next(stream);
+            EXPECT_EQ(result.ticket, request.ticket);
+            return result;
+        }
+
+        static bool Entered(const std::shared_ptr<StreamAccess::Gate>& gate)
+        {
+            auto entered = gate->entered.get_future();
+            return entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready && entered.get();
+        }
+
+        bool ownsPool = false;
+        TemporaryDirectory directory;
+        fs::path path = directory.Get() / "stream.rvpages";
+        Archive archive;
+        Digest source{};
+        Digest pin{};
+        Bytes bytes;
+        std::string error;
+        std::shared_ptr<RVX::RenderWorkBudget> budget = std::make_shared<RVX::RenderWorkBudget>();
+    };
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, RequiresBudgetBoundsAndWorkersWithoutInlineFallback)
+{
+    EXPECT_FALSE(PageStream(nullptr, 1, 1).Open(path, source, pin, error));
+    EXPECT_FALSE(PageStream(budget, 0, 1).Open(path, source, pin, error));
+    EXPECT_FALSE(PageStream(budget, 1, 0).Open(path, source, pin, error));
+    PageStream stream(budget, 2, 1);
+    EXPECT_EQ(stream.Request(0).status, StreamStatus::Closed);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    EXPECT_EQ(stream.Request(3).status, StreamStatus::InvalidPage);
+    RVX::JobSystem::Get().Shutdown();
+    ownsPool = false;
+    EXPECT_EQ(stream.Request(0).status, StreamStatus::NoWorkers);
+    EXPECT_EQ(stream.GetStats().submitted, 0u);
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, ReconstructsCookedSourceAcrossConcurrentPageReads)
+{
+    PageStream stream(budget, 3, 3);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    for (RVX::uint32 page : {2u, 0u, 1u})
+        ASSERT_EQ(stream.Request(page).status, StreamStatus::Pending);
+    std::set<RVX::uint32> seen;
+    for (int i = 0; i < 3; ++i)
+    {
+        auto result = Next(stream);
+        ASSERT_EQ(result.status, StreamStatus::Ready);
+        ASSERT_TRUE(result.payload);
+        ASSERT_TRUE(stream.IsCurrent(result.ticket));
+        std::vector<Triangle> expected;
+        ASSERT_TRUE(archive.ReadPage(result.ticket.pageIndex, expected, error)) << error;
+        const auto& actual = result.payload->GetTriangles();
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t j = 0; j < expected.size(); ++j)
+        {
+            EXPECT_EQ(actual[j].sourceTriangle, expected[j].sourceTriangle);
+            EXPECT_EQ(actual[j].indices, expected[j].indices);
+            EXPECT_TRUE(seen.insert(actual[j].sourceTriangle).second);
+        }
+    }
+    ASSERT_EQ(seen.size(), 4098u);
+    EXPECT_EQ(*seen.begin(), 0u);
+    EXPECT_EQ(*seen.rbegin(), 4097u);
+    EXPECT_EQ(stream.GetStats().published, 3u);
+    EXPECT_EQ(budget->GetSnapshot().used.decoded, 4098u * sizeof(Triangle));
+    EXPECT_EQ(budget->GetSnapshot().used.io, 0u);
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, BoundsReadAndDecodeScratchBeforeSubmission)
+{
+    PageStream stream(budget, 1, 2);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    budget->SetLimits({.io = 65535, .decoded = 81920});
+    EXPECT_EQ(stream.Request(0).status, StreamStatus::TooLarge);
+    budget->SetLimits({.io = 65536, .decoded = 81919});
+    EXPECT_EQ(stream.Request(0).status, StreamStatus::TooLarge);
+    EXPECT_EQ(stream.GetStats().submitted, 0u);
+    budget->SetLimits({.io = 65536, .decoded = 81920});
+    const auto gate = StreamAccess::PauseFirstRead(stream);
+    const auto pending = stream.Request(0);
+    ASSERT_EQ(pending.status, StreamStatus::Pending);
+    ASSERT_TRUE(Entered(gate));
+    const auto peak = budget->GetSnapshot();
+    EXPECT_EQ(peak.used.io, 65536u);
+    EXPECT_EQ(peak.used.decoded, 81920u);
+    EXPECT_EQ(peak.activeLeases, 1u);
+    EXPECT_EQ(stream.Request(1).status, StreamStatus::Busy);
+    EXPECT_EQ(stream.Request(0).ticket, pending.ticket);
+    EXPECT_EQ(stream.GetStats().coalesced, 1u);
+    StreamResult unchanged = pending;
+    EXPECT_FALSE(stream.Poll(unchanged));
+    EXPECT_EQ(unchanged.ticket, pending.ticket);
+    gate->resume.set_value();
+    auto page = Next(stream);
+    ASSERT_EQ(page.status, StreamStatus::Ready);
+    EXPECT_EQ(budget->GetSnapshot().used.io, 0u);
+    EXPECT_EQ(budget->GetSnapshot().used.decoded, 65536u);
+    budget->SetLimits({.decoded = 65536});
+    EXPECT_EQ(stream.Request(1).status, StreamStatus::Busy);
+    EXPECT_EQ(stream.Request(0).payload, page.payload);
+    EXPECT_TRUE(stream.EvictLeastRecentlyUsed());
+    EXPECT_FALSE(stream.EvictLeastRecentlyUsed());
+    EXPECT_EQ(stream.Request(1).status, StreamStatus::Busy);
+    page = {};
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+    EXPECT_EQ(Read(stream, 1).status, StreamStatus::Ready);
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, CancelledSharedRequestCannotOverwriteItsReplacement)
+{
+    PageStream stream(budget, 1, 2);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    const auto gate = StreamAccess::PauseFirstRead(stream);
+    const auto prior = stream.Request(0);
+    ASSERT_TRUE(Entered(gate));
+    const auto duplicate = stream.Request(0);
+    ASSERT_EQ(duplicate.ticket, prior.ticket);
+    EXPECT_TRUE(stream.Cancel(duplicate.ticket));
+    EXPECT_FALSE(stream.Cancel(prior.ticket));
+    EXPECT_FALSE(stream.IsCurrent(prior.ticket));
+    EXPECT_EQ(budget->GetSnapshot().used.io, 65536u);
+    const auto next = stream.Request(0);
+    ASSERT_EQ(next.status, StreamStatus::Pending);
+    EXPECT_NE(next.ticket, prior.ticket);
+    EXPECT_EQ(stream.Request(2).status, StreamStatus::Busy);
+    const auto ready = Next(stream);
+    ASSERT_EQ(ready.status, StreamStatus::Ready);
+    ASSERT_EQ(ready.ticket, next.ticket);
+    gate->resume.set_value();
+    const auto cancelled = Next(stream);
+    EXPECT_EQ(cancelled.status, StreamStatus::Cancelled);
+    EXPECT_EQ(cancelled.ticket, prior.ticket);
+    EXPECT_FALSE(cancelled.payload);
+    EXPECT_EQ(stream.Request(0).payload, ready.payload);
+    EXPECT_EQ(stream.GetStats().cancelled, 1u);
+    EXPECT_EQ(stream.GetStats().published, 1u);
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 1u);
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, ReopenDropsLateCorruptionAndFailedOpenPreservesSession)
+{
+    PageStream stream(budget, 1, 2);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    const auto archiveBefore = stream.GetArchive();
+    auto damaged = bytes;
+    damaged.at(static_cast<size_t>(archive.GetPages()[0].fileOffset)) ^= 1;
+    ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+    const auto gate = StreamAccess::PauseFirstRead(stream);
+    const auto old = stream.Request(0);
+    ASSERT_TRUE(Entered(gate));
+    ASSERT_TRUE(WriteGeometryFixture(path, bytes));
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    ASSERT_NE(stream.GetArchive(), archiveBefore);
+    EXPECT_EQ(archiveBefore->GetPages().size(), 3u);
+    const auto newer = Read(stream, 0);
+    ASSERT_EQ(newer.status, StreamStatus::Ready);
+    EXPECT_NE(newer.ticket.generation, old.ticket.generation);
+    gate->resume.set_value();
+    const auto stale = Next(stream);
+    EXPECT_EQ(stale.status, StreamStatus::Stale);
+    EXPECT_FALSE(stale.payload);
+    EXPECT_EQ(stream.GetStats().corrupt, 0u);
+    EXPECT_EQ(stream.GetStats().stale, 1u);
+    auto wrong = pin;
+    wrong.front() ^= 1u;
+    EXPECT_FALSE(stream.Open(path, source, wrong, error));
+    EXPECT_EQ(stream.Request(0).payload, newer.payload);
+    EXPECT_TRUE(stream.IsCurrent(newer.ticket));
+    EXPECT_FALSE(stream.Cancel(old.ticket));
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, InvalidatedBudgetCannotRepublishOrReleaseNewLeases)
+{
+    PageStream stream(budget, 2, 2);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    auto held = Read(stream, 1);
+    ASSERT_TRUE(held.payload);
+    const auto gate = StreamAccess::PauseFirstRead(stream);
+    const auto old = stream.Request(0);
+    ASSERT_TRUE(Entered(gate));
+    budget->Invalidate();
+    EXPECT_EQ(stream.Request(1).status, StreamStatus::Stale);
+    EXPECT_FALSE(stream.IsCurrent(held.ticket));
+    EXPECT_EQ(held.payload->GetTriangles().size(), 1u);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    ASSERT_EQ(Read(stream, 2).status, StreamStatus::Ready);
+    held = {};
+    gate->resume.set_value();
+    const auto late = Next(stream);
+    EXPECT_EQ(late.ticket, old.ticket);
+    EXPECT_EQ(late.status, StreamStatus::Stale);
+    EXPECT_FALSE(late.payload);
+    EXPECT_EQ(budget->GetSnapshot().used.decoded, sizeof(Triangle));
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 1u);
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, UnavailableAndExceptionsRetryButCorruptionIsQuarantined)
+{
+    PageStream stream(budget, 1, 1);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    const auto good = Read(stream, 1);
+    ASSERT_TRUE(good.payload);
+    fs::resize_file(path, bytes.size() - 1);
+    EXPECT_EQ(Read(stream, 0).status, StreamStatus::Unavailable);
+    ASSERT_TRUE(WriteGeometryFixture(path, bytes));
+    StreamAccess::ThrowDuringRead(stream);
+    EXPECT_EQ(Read(stream, 0).status, StreamStatus::Unavailable);
+    EXPECT_EQ(stream.Request(1).payload, good.payload);
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 1u);
+    StreamAccess::RestoreReader(stream);
+    auto damaged = bytes;
+    damaged.at(static_cast<size_t>(archive.GetPages()[0].fileOffset)) ^= 1;
+    ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+    EXPECT_EQ(Read(stream, 0).status, StreamStatus::Corrupt);
+    ASSERT_TRUE(WriteGeometryFixture(path, bytes));
+    EXPECT_EQ(stream.Request(0).status, StreamStatus::Corrupt);
+    EXPECT_EQ(stream.Request(1).payload, good.payload);
+    EXPECT_EQ(stream.GetStats().submitted, 4u);
+    EXPECT_EQ(stream.GetStats().evicted, 0u);
+    EXPECT_EQ(stream.GetStats().unavailable, 2u);
+    EXPECT_EQ(stream.GetStats().corrupt, 1u);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    EXPECT_EQ(Read(stream, 0).status, StreamStatus::Ready);
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, LruHitAndExternalOwnershipSurviveEvictionAndShutdown)
+{
+    PageStream stream(budget, 2, 2);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    auto held = Read(stream, 0);
+    ASSERT_TRUE(held.payload);
+    const auto prior = Read(stream, 1).ticket;
+    EXPECT_EQ(stream.Request(0).payload, held.payload);
+    ASSERT_EQ(Read(stream, 2).status, StreamStatus::Ready);
+    EXPECT_FALSE(stream.IsCurrent(prior));
+    EXPECT_TRUE(stream.IsCurrent(held.ticket));
+    ASSERT_EQ(Read(stream, 1).status, StreamStatus::Ready);
+    EXPECT_FALSE(stream.IsCurrent(held.ticket));
+    EXPECT_EQ(stream.GetStats().evicted, 2u);
+    EXPECT_EQ(stream.GetStats().submitted, 4u);
+    EXPECT_EQ(stream.GetStats().residentPages, 2u);
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 3u);
+    stream.Close();
+    EXPECT_EQ(stream.GetStats().residentPages, 0u);
+    EXPECT_EQ(budget->GetSnapshot().used.decoded, 65536u);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    ASSERT_EQ(stream.Request(0).status, StreamStatus::Pending);
+    stream.Stop();
+    stream.Stop();
+    EXPECT_EQ(stream.GetStats().inFlight, 0u);
+    EXPECT_EQ(stream.Request(0).status, StreamStatus::Closed);
+    EXPECT_FALSE(stream.Open(path, source, pin, error));
+    EXPECT_EQ(held.payload->GetTriangles().size(), 4096u);
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 1u);
+    held = {};
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, StopDoesNotDrainUnrelatedPoolWork)
+{
+    PageStream stream(budget, 1, 1);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    std::promise<void> release;
+    auto other = RVX::JobSystem::Get().SubmitWithResult([signal = release.get_future()]() mutable
+    {
+        return signal.wait_for(std::chrono::seconds(5));
+    });
+    EXPECT_EQ(stream.Request(0).status, StreamStatus::Pending);
+    stream.Stop();
+    release.set_value();
+    EXPECT_EQ(other.get(), std::future_status::ready);
+    EXPECT_TRUE(RVX::JobSystem::Get().IsInitialized());
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, StopReleasesUnclaimedInputsBeforeSharedWorkersCanRun)
+{
+    SaturatedPageWorkers blockers;
+    ASSERT_TRUE(blockers.OccupyBoth());
+    std::weak_ptr<const Archive> archived;
+    std::weak_ptr<StreamAccess::Gate> reader;
+    {
+        PageStream stream(budget, 2, 2);
+        ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+        archived = stream.GetArchive();
+        reader = StreamAccess::PauseFirstRead(stream);
+        ASSERT_EQ(stream.Request(0).status, StreamStatus::Pending);
+        ASSERT_EQ(stream.Request(1).status, StreamStatus::Pending);
+        ASSERT_EQ(budget->GetSnapshot().activeLeases, 2u);
+        stream.Stop();
+        EXPECT_EQ(stream.GetStats().inFlight, 0u);
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+        EXPECT_TRUE(archived.expired());
+    }
+    EXPECT_TRUE(reader.expired());
+    // Only now may the skipped callbacks execute, after the stream died.
+}
+
+TEST_F(VirtualGeometryPageStreamValidation, CancelDropsQueuedLeaseButBoundsCallbacksUntilCollected)
+{
+    PageStream stream(budget, 2, 1);
+    ASSERT_TRUE(stream.Open(path, source, pin, error)) << error;
+    const auto gate = StreamAccess::PauseFirstRead(stream);
+    StreamResult submission;
+    {
+        SaturatedPageWorkers blockers;
+        ASSERT_TRUE(blockers.OccupyBoth());
+        submission = stream.Request(0);
+        ASSERT_EQ(submission.status, StreamStatus::Pending);
+        ASSERT_EQ(budget->GetSnapshot().used.io, 65536u);
+        EXPECT_TRUE(stream.Cancel(submission.ticket));
+        EXPECT_FALSE(stream.Cancel(submission.ticket));
+        EXPECT_FALSE(stream.IsCurrent(submission.ticket));
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+        EXPECT_EQ(budget->GetSnapshot().used.decoded, 0u);
+        for (int i = 0; i < 16; ++i)
+        {
+            StreamResult unused;
+            EXPECT_FALSE(stream.Poll(unused));
+            EXPECT_EQ(stream.Request(0).status, StreamStatus::Busy);
+        }
+        EXPECT_EQ(stream.GetStats().submitted, 1u);
+        EXPECT_EQ(stream.GetStats().inFlight, 1u);
+    }
+    const auto cancelled = Next(stream);
+    EXPECT_EQ(cancelled.ticket, submission.ticket);
+    EXPECT_EQ(cancelled.status, StreamStatus::Cancelled);
+    EXPECT_FALSE(cancelled.payload);
+    EXPECT_FALSE(gate->used.load());
+    EXPECT_EQ(stream.GetStats().cancelled, 1u);
+    StreamAccess::RestoreReader(stream);
+    EXPECT_EQ(Read(stream, 0).status, StreamStatus::Ready);
+}
+
+TEST(CookedModelProductValidation, VirtualPagesKeepSectionBoundariesAtExactPageCapacity)
+{
+    TemporaryDirectory folder;
+    const auto path = folder.Get() / "multi.rvpages";
+    std::string error;
+    for (auto triangles : {4095u,4096u,4097u})
+    {
+        const auto mesh = MakePageMesh(triangles);
+        const auto source = RVX::Hash::ComputeSHA256(mesh.data(), mesh.size());
+        for (auto size : {64u,128u})
+        {
+            SCOPED_TRACE(triangles);
+            Bytes bytes;
+            Digest pin{};
+            ASSERT_TRUE(RVX::Tools::BuildVirtualGeometryPages(mesh, size, bytes, pin, error)) << error;
+            ASSERT_TRUE(WriteGeometryFixture(path, bytes));
+            Archive archive;
+            ASSERT_TRUE(Archive::Open(path, source, pin, archive, error)) << error;
+            const auto pages = archive.GetPages();
+            ASSERT_EQ(pages.size(), triangles > 4096 ? 3u : 2u);
+            EXPECT_EQ(pages.front().triangleCount, (std::min)(4096u,triangles));
+            EXPECT_EQ(pages.back().materialId, pages.front().materialId);
+            EXPECT_EQ(pages.back().sectionIndex, 1u);
+            EXPECT_EQ(pages.back().triangleCount, 1u);
+            EXPECT_EQ(pages.back().sectionFirstTriangle, triangles);
+            std::vector<Triangle> entries;
+            std::set<RVX::uint32> all;
+            for (size_t i = pages.size(); i-- > 0;)
+            {
+                ASSERT_TRUE(archive.ReadPage(static_cast<RVX::uint32>(i), entries, error)) << error;
+                for (const auto& entry : entries)
+                    EXPECT_TRUE(all.insert(entry.sourceTriangle).second);
+            }
+            EXPECT_EQ(all.size(), triangles + 1);
+            if (pages.size() == 3)
+            {
+                auto damaged = bytes;
+                StorePageWord(damaged, Format::RVX_HEADER_BYTES + Format::RVX_PAGE_RECORD_BYTES + 20, 4u);
+                const auto fresh = RefreshDirectoryHash(damaged, static_cast<size_t>(archive.GetDirectorySize()));
+                ASSERT_TRUE(WriteGeometryFixture(path, damaged));
+                EXPECT_FALSE(Archive::Open(path, source, fresh, archive, error));
+            }
+        }
+    }
+}
+
+TEST(CookedModelProductValidation, ReaderChecksBaseAndLodPositionsAndIndexShapeBeforeCook)
+{
+    std::vector<RVX::Resource::CookedMeshRecord> meshes;
+    std::string error;
+    ASSERT_TRUE(RVX::Resource::CookedMeshArtifactReader::ReadBytes(MakePageMesh(1), meshes, error)) << error;
+    ASSERT_EQ(meshes.size(), 1u);
+    ASSERT_EQ(meshes.front().lodMeshes.size(), 2u);
+    for (const auto& bytes : {MakePageMesh(1,2), MakePageMesh(1,3,2), MakePageMesh(1,3,3,true),
+                              MakePageMesh(1,3,3,false,0), MakePageMesh(1,3,3,false,1)})
+    {
+        EXPECT_FALSE(RVX::Resource::CookedMeshArtifactReader::ReadBytes(bytes, meshes, error));
+        EXPECT_TRUE(meshes.empty());
+        EXPECT_FALSE(error.empty());
+        Bytes result;
+        Digest pin{};
+        EXPECT_FALSE(RVX::Tools::BuildVirtualGeometryPages(bytes, 128, result, pin, error));
+        EXPECT_TRUE(result.empty());
+        EXPECT_EQ(pin, Digest{});
+    }
+}
+
+TEST(CookedModelProductValidation, RejectsImpossibleMeshRecordCount)
+{
+    const std::string data = "RVX_MESH_PREBAKE_V1\nmeshCount=4294967295\nRVX_MESH_0_BEGIN\n";
+    std::vector<RVX::Resource::CookedMeshRecord> meshes;
+    std::string error;
+    EXPECT_FALSE(RVX::Resource::CookedMeshArtifactReader::ReadBytes(
+        std::vector<RVX::uint8>(data.begin(), data.end()), meshes, error));
+    EXPECT_TRUE(meshes.empty());
+    EXPECT_NE(error.find("count exceeds"), std::string::npos);
+}
+
+TEST(CookedModelProductValidation, CookedMeshSourcesTrackExactFilesAndRecordOrder)
+{
+    using namespace RVX;
+    TemporaryDirectory temporary;
+    const fs::path output = temporary.Get() / "PBRMaterialTextureCube.rva";
+    Tools::ModelImporter importer;
+    const auto cook = importer.Import(
+        fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/Samples/PBRMaterialTextureCube.gltf", output);
+    ASSERT_TRUE(cook.success) << cook.error;
+
+    Bytes modelBytes = ReadBytes(output);
+    Resource::CookedModelArtifact model;
+    std::string error;
+    ASSERT_TRUE(Resource::DeserializeCookedModelArtifact(modelBytes, model, error)) << error;
+    const fs::path meshPath = output.parent_path() / model.meshArtifactPath;
+    Bytes meshBytes = ReadBytes(meshPath);
+    ASSERT_FALSE(meshBytes.empty());
+    const auto digest = [](const Bytes& data) { return Hash::ComputeSHA256(data.data(), data.size()); };
+    const Digest originalModel = digest(modelBytes);
+    const Digest originalMesh = digest(meshBytes);
+
+    Resource::CookedModelLoader loader;
+    const auto verify = [](const Resource::ModelHandle& loaded, const Digest& root, const Digest& package)
+    {
+        ASSERT_TRUE(loaded);
+        ASSERT_EQ(loaded->GetMeshCount(), 5u);
+        for (size_t i = 0; i < loaded->GetMeshCount(); ++i)
+        {
+            const auto mesh = loaded->GetMesh(i);
+            ASSERT_TRUE(mesh);
+            const auto source = mesh->GetCookedSourceIdentity();
+            ASSERT_TRUE(source);
+            EXPECT_EQ(source->modelDigest, root);
+            EXPECT_EQ(source->meshDigest, package);
+            EXPECT_EQ(source->meshIndex, i);
+        }
+    };
+    const auto first = PrepareCookedModel(loader, output);
+    ASSERT_NO_FATAL_FAILURE(verify(first, originalModel, originalMesh));
+
+    // Change only the first mesh's metadata, preserving every geometry stream.
+    // The entire package digest must change for all five records at this path.
+    constexpr std::string_view field = "mesh.0.name=";
+    const auto name = std::search(meshBytes.begin(), meshBytes.end(), field.begin(), field.end());
+    ASSERT_NE(name, meshBytes.end());
+    meshBytes.insert(name + static_cast<std::ptrdiff_t>(field.size()), static_cast<uint8>('X'));
+    ASSERT_TRUE(WriteGeometryFixture(meshPath, meshBytes));
+    const Digest changedMesh = digest(ReadBytes(meshPath));
+    ASSERT_NE(originalMesh, changedMesh);
+    const auto second = PrepareCookedModel(loader, output);
+    ASSERT_NO_FATAL_FAILURE(verify(second, originalModel, changedMesh));
+
+    // Then change just the root artifact at the same path, with a valid checksum.
+    model.logicalAssetId = "Models/Renamed.gltf";
+    ASSERT_TRUE(Resource::SerializeCookedModelArtifact(model, modelBytes, error)) << error;
+    ASSERT_TRUE(WriteGeometryFixture(output, modelBytes));
+    const Digest changedModel = digest(ReadBytes(output));
+    ASSERT_NE(originalModel, changedModel);
+    const auto third = PrepareCookedModel(loader, output);
+    ASSERT_NO_FATAL_FAILURE(verify(third, changedModel, changedMesh));
+    ASSERT_NO_FATAL_FAILURE(verify(first, originalModel, originalMesh));
+    ASSERT_NO_FATAL_FAILURE(verify(second, originalModel, changedMesh));
+
+    // Even assigning the same objects again invalidates the original binding.
+    const auto a = third->GetMesh(0);
+    const auto b = third->GetMesh(1);
+    a->SetMesh(a->GetMesh());
+    b->SetLODMeshes(b->GetLODMeshes());
+    EXPECT_FALSE(a->GetCookedSourceIdentity());
+    EXPECT_FALSE(b->GetCookedSourceIdentity());
+    EXPECT_TRUE(third->GetMesh(2)->GetCookedSourceIdentity());
+
+    meshBytes.front() ^= 1u;
+    ASSERT_TRUE(WriteGeometryFixture(meshPath, meshBytes));
+    Resource::PreparedResourceBundle rejected;
+    Resource::ResourceLoadError failure;
+    EXPECT_FALSE(PrepareCookedModelBundle(loader, output, rejected, &failure));
+    EXPECT_FALSE(rejected.IsValid());
+    EXPECT_TRUE(rejected.GetEntries().empty());
+    EXPECT_FALSE(failure.message.empty());
+    ASSERT_NO_FATAL_FAILURE(verify(first, originalModel, originalMesh));
+}
+
+TEST(CookedModelProductValidation, RootEvictionOnlyRebindsMatchingCookedMeshSources)
+{
+    using namespace RVX::Resource;
+    TemporaryDirectory temporary;
+    const auto output = temporary.Get() / "model.rva";
+    RVX::Tools::ModelImporter importer;
+    const auto cook = importer.Import(
+        fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/Samples/PBRMaterialTextureCube.gltf", output);
+    ASSERT_TRUE(cook.success) << cook.error;
+    const Bytes rootBytes = ReadBytes(output);
+    CookedModelArtifact artifact;
+    std::string error;
+    ASSERT_TRUE(DeserializeCookedModelArtifact(rootBytes, artifact, error)) << error;
+    const auto meshPath = output.parent_path() / artifact.meshArtifactPath;
+    const Bytes meshBytes = ReadBytes(meshPath);
+
+    ResourceManagerConfig config;
+    config.asyncThreadCount = 0;
+    config.runtimePolicy.mode = ResourceRuntimeMode::CookedRuntime;
+    config.runtimePolicy.allowSourceAssetReads = false;
+    config.runtimePolicy.requireCookedArtifacts = true;
+    config.runtimePolicy.cookedRoot = temporary.Get().string();
+    LogGuard logGuard;
+    ResourceManagerGuard guard(config, CreateRuntimeResourceManagerDependencies());
+    auto& manager = guard.Get();
+    ASSERT_TRUE(manager.IsInitialized());
+    const auto load = [&]()
+    {
+        auto request = manager.RequestAsync<ModelResource>("cooked://model.rva");
+        manager.ProcessCompletedLoads();
+        return request;
+    };
+    auto first = load();
+    ASSERT_TRUE(first);
+    const auto key = first.GetSnapshot().assetKey;
+    const auto root = first.TryGet();
+    ASSERT_TRUE(root) << first.GetSnapshot().error.message;
+    ASSERT_EQ(root->GetMeshCount(), 5u);
+    const auto meshes = root->GetMeshes();
+    for (const auto& mesh : meshes)
+    {
+        ASSERT_TRUE(mesh);
+        ASSERT_TRUE(mesh->GetCookedSourceIdentity());
+    }
+    EXPECT_NE(meshes.front()->GetCookedSourceIdentity(), meshes.back()->GetCookedSourceIdentity());
+    const auto verifyEvicted = [&]()
+    {
+        EXPECT_FALSE(manager.GetCache().Contains(root.GetId()));
+        EXPECT_FALSE(manager.IsLoaded(key));
+        EXPECT_EQ(manager.FindPublishedAssetKey(root.GetId()), key);
+        for (const auto& mesh : meshes)
+            EXPECT_EQ(manager.GetCache().Get(mesh.GetId()), mesh.Get());
+    };
+    const auto reloadSame = [&]()
+    {
+        auto request = load();
+        ASSERT_TRUE(request);
+        const auto current = request.TryGet();
+        ASSERT_TRUE(current) << request.GetSnapshot().error.message;
+        EXPECT_NE(current.Get(), root.Get());
+        EXPECT_EQ(current.GetId(), root.GetId());
+        ASSERT_EQ(current->GetMeshCount(), meshes.size());
+        for (size_t i = 0; i < meshes.size(); ++i)
+            EXPECT_EQ(current->GetMesh(i).Get(), meshes[i].Get());
+        ASSERT_EQ(manager.Evict(key), AssetResidencyReleaseResult::Unloaded);
+        verifyEvicted();
+    };
+    ASSERT_EQ(manager.Evict(key), AssetResidencyReleaseResult::Unloaded);
+    verifyEvicted();
+    ASSERT_NO_FATAL_FAILURE(reloadSame());
+
+    const auto rejectConflict = [&]()
+    {
+        const auto cached = manager.GetCache().GetStats().totalResources;
+        const auto registered = manager.GetRegistry()->GetCount();
+        const auto metadata = manager.GetRegistry()->FindById(root.GetId());
+        ASSERT_TRUE(metadata);
+        auto rejected = load();
+        ASSERT_TRUE(rejected);
+        EXPECT_FALSE(rejected.TryGet());
+        const auto snapshot = rejected.GetSnapshot();
+        EXPECT_EQ(snapshot.assetKey, key);
+        EXPECT_EQ(snapshot.state, ResourceLoadState::Failed);
+        EXPECT_EQ(snapshot.error.code, ResourceLoadErrorCode::PublishFailure) << snapshot.error.message;
+        EXPECT_NE(snapshot.error.message.find("cached cooked source identity"), std::string::npos);
+        verifyEvicted();
+        EXPECT_EQ(manager.GetCache().GetStats().totalResources, cached);
+        EXPECT_EQ(manager.GetRegistry()->GetCount(), registered);
+        const auto after = manager.GetRegistry()->FindById(root.GetId());
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->dependencies, metadata->dependencies);
+    };
+
+    // A valid mesh with two indices exchanged has the same path, id and root bytes.
+    const auto geometry = meshes.front()->GetMesh();
+    ASSERT_TRUE(geometry);
+    const auto original = meshes.front()->GetCookedSourceIdentity();
+    const auto indices = geometry->GetIndexData();
+    ASSERT_GE(geometry->GetIndexCount(), 3u);
+    const auto stride = indices.size() / geometry->GetIndexCount();
+    ASSERT_TRUE(stride == 1u || stride == 2u || stride == 4u);
+    constexpr std::string_view marker = "RVX_MESH_0_INDEX_DATA_BEGIN\n";
+    Bytes changed = meshBytes;
+    const auto start = std::search(changed.begin(), changed.end(), marker.begin(), marker.end());
+    ASSERT_NE(start, changed.end());
+    const size_t offset = static_cast<size_t>(start - changed.begin()) + marker.size();
+    ASSERT_LE(offset + indices.size(), changed.size());
+    ASSERT_TRUE(std::equal(indices.begin(), indices.end(), changed.data() + offset));
+    for (size_t i = 0; i < stride; ++i)
+        std::swap(changed[offset + i], changed[offset + stride + i]);
+    ASSERT_NE(changed, meshBytes);
+    ASSERT_TRUE(WriteGeometryFixture(meshPath, changed));
+    ASSERT_NO_FATAL_FAILURE(rejectConflict());
+    EXPECT_EQ(geometry->GetIndexData(), indices);
+    EXPECT_EQ(meshes.front()->GetCookedSourceIdentity(), original);
+    ASSERT_TRUE(WriteGeometryFixture(meshPath, meshBytes));
+    ASSERT_NO_FATAL_FAILURE(reloadSame());
+
+    // The root digest also participates even if the dependency bytes are unchanged.
+    artifact.logicalAssetId = "Models/Renamed.gltf";
+    Bytes otherRoot;
+    ASSERT_TRUE(SerializeCookedModelArtifact(artifact, otherRoot, error)) << error;
+    ASSERT_NE(otherRoot, rootBytes);
+    ASSERT_TRUE(WriteGeometryFixture(output, otherRoot));
+    ASSERT_NO_FATAL_FAILURE(rejectConflict());
+    ASSERT_TRUE(WriteGeometryFixture(output, rootBytes));
+    ASSERT_NO_FATAL_FAILURE(reloadSame());
+
+    // Fail late in the list. An unmarked dependency cannot acquire a new
+    // identity by rebinding, even if it still has the original geometry.
+    const auto retained = meshes.back()->GetCookedSourceIdentity();
+    meshes.back()->SetLODMeshes(meshes.back()->GetLODMeshes());
+    ASSERT_FALSE(meshes.back()->GetCookedSourceIdentity());
+    ASSERT_NO_FATAL_FAILURE(rejectConflict());
+    EXPECT_TRUE(retained.has_value());
+    EXPECT_FALSE(meshes.back()->GetCookedSourceIdentity());
+    EXPECT_EQ(meshes.front()->GetCookedSourceIdentity(), original);
+}
+
+TEST(CookedModelProductValidation, StandaloneMeshesHaveNoModelSourceAndFailedReadsClearBothOutputs)
+{
+    using namespace RVX;
+    Resource::MeshResource ordinary;
+    EXPECT_FALSE(ordinary.GetCookedSourceIdentity());
+    TemporaryDirectory temporary;
+    const fs::path file = temporary.Get() / "standalone.rva";
+    const Bytes valid = MakePageMesh(2);
+    ASSERT_TRUE(WriteGeometryFixture(file, valid));
+
+    Resource::MeshLoader loader;
+    Resource::ResourceLoadPreparationContext context;
+    context.requestedPath = context.resolvedPath = file.string();
+    context.assetKey = Resource::MakeAssetKey(context.requestedPath, Resource::ResourceType::Mesh);
+    context.resourceIdentityPath = context.assetKey.canonicalPath;
+    context.rootResourceId = Resource::GenerateResourceId(context.resourceIdentityPath);
+    Resource::PreparedResourceBundle bundle;
+    Resource::ResourceLoadError failure;
+    ASSERT_TRUE(loader.Prepare(context, bundle, failure)) << failure.message;
+    const auto* single = dynamic_cast<const Resource::MeshResource*>(bundle.GetRoot().Get());
+    ASSERT_NE(single, nullptr);
+    EXPECT_EQ(single->GetLODCount(), 2u);
+    EXPECT_FALSE(single->GetCookedSourceIdentity());
+
+    std::vector<Resource::CookedMeshRecord> records;
+    Digest digest{};
+    std::string error;
+    ASSERT_TRUE(Resource::CookedMeshArtifactReader::ReadFileWithDigest(
+        file.string(), records, digest, error)) << error;
+    ASSERT_EQ(records.size(), 1u);
+    const Digest good = Hash::ComputeSHA256(valid.data(), valid.size());
+    ASSERT_EQ(digest, good);
+    ASSERT_TRUE(WriteGeometryFixture(file, MakePageMesh(2, 3, 2)));
+    for (const auto& path : {file, temporary.Get() / "missing.rva"})
+    {
+        digest = good;
+        records.resize(1);
+        error.clear();
+        EXPECT_FALSE(Resource::CookedMeshArtifactReader::ReadFileWithDigest(
+            path.string(), records, digest, error));
+        EXPECT_TRUE(records.empty());
+        EXPECT_EQ(digest, Digest{});
+        EXPECT_FALSE(error.empty());
+    }
+}
+
 TEST(CookedModelProductValidation, DeterministicRoundTripLoadsWithoutSourceParsing)
 {
     const fs::path source =
@@ -430,6 +1999,296 @@ TEST(CookedModelProductValidation, DeterministicRoundTripLoadsWithoutSourceParsi
 }
 
 TEST(CookedModelProductValidation,
+     VerifiedCookedRasterOrderSurvivesRelocationWithoutChangingAssetIds)
+{
+    using namespace RVX;
+    using namespace RVX::Resource;
+    TemporaryDirectory temporary;
+    const auto original = temporary.Get() / "original";
+    const auto relocated = temporary.Get() / "relocated";
+    const auto output = original / "model.rva";
+    Tools::ModelImporter importer;
+    const auto cooked = importer.Import(
+        fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/Samples/PBRMaterialTextureCube.gltf", output);
+    ASSERT_TRUE(cooked.success) << cooked.error;
+    fs::copy(original, relocated, fs::copy_options::recursive);
+    const auto expected = MakeCookedArtifactIdentity(ReadBytes(output));
+    ASSERT_TRUE(expected.IsValid());
+
+    struct RasterOrders
+    {
+        std::vector<ResourceId> meshIds;
+        std::vector<ResourceId> materialIds;
+        std::vector<uint64> meshKeys;
+        std::vector<uint64> materialKeys;
+    };
+
+    LogGuard logGuard;
+    const auto capture = [&](const fs::path& root, bool enabled, bool verifyContent,
+                             ResourceRuntimeMode mode, RasterOrders& orders)
+    {
+        ResourceManagerConfig config;
+        config.asyncThreadCount = 0;
+        config.runtimePolicy.mode = mode;
+        config.runtimePolicy.allowSourceAssetReads = false;
+        config.runtimePolicy.requireCookedArtifacts = true;
+        config.runtimePolicy.cookedRoot = root.string();
+        config.useCookedRasterOrder = enabled;
+        ResourceManagerGuard guard(config, CreateRuntimeResourceManagerDependencies());
+        auto& manager = guard.Get();
+        ASSERT_TRUE(manager.IsInitialized());
+        ModelHandle model;
+        if (verifyContent)
+        {
+            ResourceLoadOptions options;
+            options.expectedContentIdentity = expected;
+            const auto request = manager.RequestAsync<ModelResource>("cooked://model.rva", options);
+            ASSERT_TRUE(request);
+            manager.ProcessCompletedLoads();
+            model = request.TryGet();
+            ASSERT_TRUE(model) << request.GetSnapshot().error.message;
+            ASSERT_TRUE(model->GetContentVerificationReceipt().IsVerified());
+        }
+        else
+        {
+            model = manager.Load<ModelResource>("cooked://model.rva");
+            ASSERT_TRUE(model);
+            EXPECT_FALSE(model->GetContentVerificationReceipt().IsVerified());
+        }
+        ASSERT_EQ(model->GetMeshCount(), 5u);
+        ASSERT_EQ(model->GetMaterialCount(), 5u);
+
+        for (const auto& mesh : model->GetMeshes())
+        {
+            ASSERT_TRUE(mesh);
+            const auto build = RenderUploadRequestBuilder::Build(*mesh, {1, 1}, 1, {});
+            ASSERT_TRUE(build.request);
+            const auto* payload = std::get_if<MeshUploadPayload>(&build.request->GetPayload());
+            ASSERT_NE(payload, nullptr);
+            EXPECT_EQ(build.request->GetAssetId(), AssetId{mesh.GetId()});
+            EXPECT_EQ(payload->cookedRasterOrderKey, mesh->GetCookedRasterOrderKey());
+            orders.meshIds.push_back(mesh.GetId());
+            orders.meshKeys.push_back(payload->cookedRasterOrderKey);
+        }
+        const auto resolveTexture = [](AssetId asset, RenderResourceKind kind)
+        {
+            return asset.IsValid() && kind == RenderResourceKind::Texture
+                ? RenderResourceHandle{2, 1} : RenderResourceHandle{};
+        };
+        for (const auto& material : model->GetMaterials())
+        {
+            ASSERT_TRUE(material);
+            const auto build = RenderUploadRequestBuilder::Build(*material, {1, 1}, 1, resolveTexture);
+            ASSERT_TRUE(build.request);
+            const auto* payload = std::get_if<MaterialUploadPayload>(&build.request->GetPayload());
+            ASSERT_NE(payload, nullptr);
+            EXPECT_EQ(build.request->GetAssetId(), AssetId{material.GetId()});
+            EXPECT_EQ(payload->cookedRasterOrderKey, material->GetCookedRasterOrderKey());
+            orders.materialIds.push_back(material.GetId());
+            orders.materialKeys.push_back(payload->cookedRasterOrderKey);
+        }
+    };
+
+    RasterOrders source, moved, disabled, unverified, editor;
+    capture(original, true, true, ResourceRuntimeMode::CookedRuntime, source);
+    capture(relocated, true, true, ResourceRuntimeMode::CookedRuntime, moved);
+    capture(original, false, true, ResourceRuntimeMode::CookedRuntime, disabled);
+    capture(original, true, false, ResourceRuntimeMode::CookedRuntime, unverified);
+    capture(original, true, true, ResourceRuntimeMode::Editor, editor);
+    EXPECT_EQ(source.meshIds, disabled.meshIds);
+    EXPECT_EQ(source.materialIds, disabled.materialIds);
+    EXPECT_NE(source.meshIds, moved.meshIds);
+    EXPECT_NE(source.materialIds, moved.materialIds);
+    EXPECT_EQ(source.meshKeys, moved.meshKeys);
+    EXPECT_EQ(source.materialKeys, moved.materialKeys);
+    EXPECT_EQ(std::set<uint64>(source.meshKeys.begin(), source.meshKeys.end()).size(), 5u);
+    EXPECT_EQ(std::count(source.meshKeys.begin(), source.meshKeys.end(), 0u), 0);
+    EXPECT_EQ(std::count(source.materialKeys.begin(), source.materialKeys.end(), 0u), 0);
+    for (const RasterOrders* stock : {&disabled, &unverified, &editor})
+    {
+        EXPECT_EQ(stock->meshKeys, std::vector<uint64>(5, 0));
+        EXPECT_EQ(stock->materialKeys, std::vector<uint64>(5, 0));
+    }
+}
+
+TEST(CookedModelProductValidation,
+     VerifiedCookedOrderRejectsPreviouslyLoadedUnkeyedMaterial)
+{
+    using namespace RVX::Resource;
+    TemporaryDirectory temporary;
+    const auto output = temporary.Get() / "model.rva";
+    RVX::Tools::ModelImporter importer;
+    const auto cooked = importer.Import(
+        fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/ModelViewer/R7Triangle.gltf", output);
+    ASSERT_TRUE(cooked.success) << cooked.error;
+    ResourceLoadOptions options;
+    options.expectedContentIdentity = MakeCookedArtifactIdentity(ReadBytes(output));
+
+    LogGuard logGuard;
+    for (const bool enabled : {false, true})
+    {
+        SCOPED_TRACE(enabled);
+        size_t lifecycleEvents = 0;
+        ResourceManagerConfig config;
+        config.asyncThreadCount = 0;
+        config.runtimePolicy.mode = ResourceRuntimeMode::CookedRuntime;
+        config.runtimePolicy.allowSourceAssetReads = false;
+        config.runtimePolicy.requireCookedArtifacts = true;
+        config.runtimePolicy.cookedRoot = temporary.Get().string();
+        config.useCookedRasterOrder = enabled;
+        ResourceManagerGuard guard(config, CreateRuntimeResourceManagerDependencies());
+        auto& manager = guard.Get();
+        ASSERT_TRUE(manager.IsInitialized());
+        manager.SetLifecycleEventCallback([&lifecycleEvents](const ResourceLifecycleEvent&)
+        {
+            ++lifecycleEvents;
+        });
+        const auto legacy = manager.Load<ModelResource>("cooked://model.rva");
+        ASSERT_TRUE(legacy);
+        manager.ProcessCompletedLoads();
+        ASSERT_EQ(legacy->GetMaterialCount(), 1u);
+        const auto material = legacy->GetMaterial(0);
+        ASSERT_TRUE(material);
+        ASSERT_EQ(material->GetCookedRasterOrderKey(), 0u);
+        const auto count = manager.GetCache().GetStats().totalResources;
+        const auto registrations = manager.GetRegistry()->GetCount();
+        const auto priorEvents = lifecycleEvents;
+
+        const auto request = manager.RequestAsync<ModelResource>("cooked://model.rva", options);
+        ASSERT_TRUE(request);
+        manager.ProcessCompletedLoads();
+        const auto status = request.GetSnapshot();
+        if (enabled)
+        {
+            EXPECT_EQ(status.state, ResourceLoadState::Failed);
+            EXPECT_EQ(status.error.code, ResourceLoadErrorCode::PublishFailure);
+            EXPECT_NE(status.error.message.find("missing or different cooked raster order key"), std::string::npos);
+            EXPECT_FALSE(request.TryGet());
+            EXPECT_FALSE(manager.IsLoaded(status.assetKey));
+            EXPECT_EQ(manager.GetCache().GetStats().totalResources, count);
+            EXPECT_EQ(manager.GetRegistry()->GetCount(), registrations);
+            EXPECT_EQ(lifecycleEvents, priorEvents);
+        }
+        else
+        {
+            const auto verified = request.TryGet();
+            ASSERT_TRUE(verified) << status.error.message;
+            EXPECT_TRUE(verified->GetContentVerificationReceipt().IsVerified());
+            EXPECT_EQ(verified->GetMaterial(0).Get(), material.Get());
+            EXPECT_NE(verified.GetId(), legacy.GetId());
+        }
+
+        EXPECT_EQ(manager.GetCache().Get(legacy.GetId()), legacy.Get());
+        EXPECT_EQ(manager.GetCache().Get(material.GetId()), material.Get());
+        EXPECT_EQ(legacy->GetMaterial(0).Get(), material.Get());
+        EXPECT_EQ(material->GetCookedRasterOrderKey(), 0u);
+    }
+}
+
+TEST(CookedModelProductValidation,
+     VerifiedCookedOrderReusesOnlyMatchingCanonicalMaterial)
+{
+    using namespace RVX::Resource;
+    TemporaryDirectory temporary;
+    const auto output = temporary.Get() / "model.rva";
+    RVX::Tools::ModelImporter importer;
+    const auto cooked = importer.Import(
+        fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/ModelViewer/R7Triangle.gltf", output);
+    ASSERT_TRUE(cooked.success) << cooked.error;
+    ASSERT_TRUE(fs::copy_file(output, temporary.Get() / "alias.rva"));
+
+    ResourceManagerConfig config;
+    config.asyncThreadCount = 0;
+    config.runtimePolicy.mode = ResourceRuntimeMode::CookedRuntime;
+    config.runtimePolicy.allowSourceAssetReads = false;
+    config.runtimePolicy.requireCookedArtifacts = true;
+    config.runtimePolicy.cookedRoot = temporary.Get().string();
+    config.useCookedRasterOrder = true;
+    LogGuard logGuard;
+    size_t lifecycleEvents = 0;
+    ResourceManagerGuard guard(config, CreateRuntimeResourceManagerDependencies());
+    auto& manager = guard.Get();
+    ASSERT_TRUE(manager.IsInitialized());
+    manager.SetLifecycleEventCallback([&lifecycleEvents](const ResourceLifecycleEvent&)
+    {
+        ++lifecycleEvents;
+    });
+    const auto requestVerified = [&manager](const char* path, const Bytes& bytes)
+    {
+        ResourceLoadOptions options;
+        options.expectedContentIdentity = MakeCookedArtifactIdentity(bytes);
+        auto request = manager.RequestAsync<ModelResource>(path, options);
+        manager.ProcessCompletedLoads();
+        return request;
+    };
+    const auto modelBytes = ReadBytes(output);
+    const auto first = requestVerified("cooked://model.rva", modelBytes);
+    const auto model = first.TryGet();
+    ASSERT_TRUE(model) << first.GetSnapshot().error.message;
+    ASSERT_EQ(model->GetMaterialCount(), 1u);
+    const auto material = model->GetMaterial(0);
+    ASSERT_TRUE(material);
+    const auto originalKey = material->GetCookedRasterOrderKey();
+    const auto originalColor = material->GetBaseColor();
+    ASSERT_NE(originalKey, 0u);
+
+    const auto aliasRequest = requestVerified("cooked://alias.rva", modelBytes);
+    const auto alias = aliasRequest.TryGet();
+    ASSERT_TRUE(alias) << aliasRequest.GetSnapshot().error.message;
+    EXPECT_NE(alias.GetId(), model.GetId());
+    EXPECT_EQ(alias->GetMaterial(0).Get(), material.Get());
+
+    // A different, valid .rvmat at the same contained path keeps the physical
+    // AssetId. The newly verified model must not rewrite the canonical material.
+    CookedModelArtifact replacement;
+    std::string error;
+    ASSERT_TRUE(DeserializeCookedModelArtifact(modelBytes, replacement, error)) << error;
+    ASSERT_EQ(replacement.materialArtifacts.size(), 1u);
+    auto& reference = replacement.materialArtifacts.front();
+    const auto materialPath = temporary.Get() / reference.packageRelativePath;
+    CookedMaterialArtifact changedMaterial;
+    ASSERT_TRUE(DeserializeCookedMaterialArtifact(ReadBytes(materialPath), changedMaterial, error)) << error;
+    changedMaterial.material.parameters.baseColorFactor.x = originalColor.x * 0.5f;
+    ASSERT_TRUE(FinalizeCookedMaterialArtifact(changedMaterial, error)) << error;
+    Bytes changedMaterialBytes;
+    ASSERT_TRUE(SerializeCookedMaterialArtifact(changedMaterial, changedMaterialBytes, error)) << error;
+    const auto changedDigest = RVX::Hash::ComputeSHA256(
+        changedMaterialBytes.data(), changedMaterialBytes.size());
+    ASSERT_NE(changedDigest, reference.expectedContentHash);
+    reference.expectedContentHash = changedDigest;
+    Bytes replacementBytes;
+    ASSERT_TRUE(SerializeCookedModelArtifact(replacement, replacementBytes, error)) << error;
+    const auto write = [](const fs::path& path, const Bytes& bytes)
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        return static_cast<bool>(out);
+    };
+    ASSERT_TRUE(write(materialPath, changedMaterialBytes));
+    ASSERT_TRUE(write(temporary.Get() / "replacement.rva", replacementBytes));
+    const auto count = manager.GetCache().GetStats().totalResources;
+    const auto registrations = manager.GetRegistry()->GetCount();
+    const auto priorEvents = lifecycleEvents;
+
+    const auto conflict = requestVerified("cooked://replacement.rva", replacementBytes);
+    const auto status = conflict.GetSnapshot();
+    EXPECT_EQ(status.state, ResourceLoadState::Failed);
+    EXPECT_EQ(status.error.code, ResourceLoadErrorCode::PublishFailure);
+    EXPECT_NE(status.error.message.find("missing or different cooked raster order key"), std::string::npos);
+    EXPECT_FALSE(conflict.TryGet());
+    EXPECT_FALSE(manager.IsLoaded(status.assetKey));
+    EXPECT_EQ(manager.GetCache().GetStats().totalResources, count);
+    EXPECT_EQ(manager.GetRegistry()->GetCount(), registrations);
+    EXPECT_EQ(lifecycleEvents, priorEvents);
+    EXPECT_EQ(manager.GetCache().Get(material.GetId()), material.Get());
+    EXPECT_EQ(model->GetMaterial(0).Get(), material.Get());
+    EXPECT_EQ(alias->GetMaterial(0).Get(), material.Get());
+    EXPECT_EQ(material->GetCookedRasterOrderKey(), originalKey);
+    EXPECT_EQ(material->GetBaseColor(), originalColor);
+}
+
+TEST(CookedModelProductValidation,
      ResourceManagerVerifiesOnlyObservedRootModelArtifactIdentity)
 {
     const fs::path source =
@@ -450,6 +2309,7 @@ TEST(CookedModelProductValidation,
     config.runtimePolicy.allowSourceAssetReads = false;
     config.runtimePolicy.requireCookedArtifacts = true;
     config.runtimePolicy.cookedRoot = temporary.Get().string();
+    config.useCookedRasterOrder = true;
     LogGuard logGuard;
     RVX::Resource::ResourceManagerDependencies dependencies =
         RVX::Resource::CreateRuntimeResourceManagerDependencies();
@@ -474,6 +2334,8 @@ TEST(CookedModelProductValidation,
     EXPECT_EQ(receipt.observed.scope,
               RVX::Resource::ResourceContentIdentityScope::SelfContainedArtifact);
     EXPECT_EQ(receipt.observed.fileCount, 1u);
+    ASSERT_TRUE(model->GetMesh(0));
+    EXPECT_NE(model->GetMesh(0)->GetCookedRasterOrderKey(), 0u);
 
     RVX::Resource::ResourceContentIdentity mismatch = expected;
     mismatch.digest[0] = mismatch.digest[0] == '0' ? '1' : '0';
@@ -2359,6 +4221,264 @@ TEST(CookedModelProductValidation,
     ASSERT_FALSE(cookedMeshes[0].lodMeshes.empty());
     ASSERT_NE(cookedMeshes[0].lodMeshes[0], nullptr);
     expectUV1Tangent(*cookedMeshes[0].lodMeshes[0]);
+}
+
+namespace
+{
+    // Two primitives, one generated normal-map tangent and one authored
+    // tangent. Swapping the material assignment must change eligibility.
+    bool WriteTransportModel(const fs::path& path, bool bothDirectional = false,
+                             float tangentX = 1.0f, float tangentZ = 0.0f, float handedness = 1.0f)
+    {
+        const float attributes[] = {
+            0,0,0, 1,0,0, 0,1,0,
+            0,0,1, 0,0,1, 0,0,1,
+            0,0, 1,0, 0,1,
+            tangentX,0,tangentZ,handedness, 1,0,0,1, 1,0,0,-1
+        };
+        std::ofstream mesh(path.parent_path() / "Basis.bin", std::ios::binary);
+        mesh.write(reinterpret_cast<const char*>(attributes), sizeof(attributes));
+        mesh.close();
+        if (!mesh)
+            return false;
+        std::ofstream out(path, std::ios::binary);
+        out << R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[
+              {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":)" << (bothDirectional ? 1 : 0)
+            << R"(},
+              {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TANGENT":3},"material":1}]}],
+            "materials":[{"name":"Base","normalTexture":{"index":0}},{"name":"Cloth","normalTexture":{"index":0}}],
+            "images":[{"uri":"data:image/png;base64,)" << CoveragePng4x4 << R"("}],"textures":[{"source":0}],
+            "buffers":[{"byteLength":144,"uri":"Basis.bin"}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},
+                           {"buffer":0,"byteOffset":36,"byteLength":36},
+                           {"buffer":0,"byteOffset":72,"byteLength":24},
+                           {"buffer":0,"byteOffset":96,"byteLength":48}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+                         {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+                         {"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"},
+                         {"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}]})";
+        out.close();
+        return static_cast<bool>(out);
+    }
+}
+
+TEST(CookedModelProductValidation, TransportRequiresAuthoredBasisOnEveryAffectedPrimitive)
+{
+    using namespace RVX;
+    TemporaryDirectory temporary;
+    const auto source = temporary.Get() / "Basis.gltf";
+    const auto output = temporary.Get() / "Basis.rva";
+    ASSERT_TRUE(WriteTransportModel(source));
+    Resource::GLTFImporter gltf;
+    auto imported = gltf.Import(source.string());
+    ASSERT_TRUE(imported.success) << imported.errorMessage;
+    ASSERT_EQ(imported.authoredTangentBases, (std::vector<bool>{false, true}));
+    ASSERT_EQ(imported.meshes.size(), 2u);
+    EXPECT_TRUE(imported.meshes[0]->HasAttribute(VertexBufferNames::Tangent));
+    imported.Clear();
+    EXPECT_TRUE(imported.authoredTangentBases.empty());
+
+    Tools::ModelImporter importer;
+    Tools::ModelImportOptions options;
+    auto& item = options.materialOverrides.emplace_back();
+    item.materialName = "Cloth";
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_ANISOTROPY | RVX_MATERIAL_TRANSPORT_SHEEN;
+    item.transport.anisotropyStrength = 0.7f;
+    item.transport.anisotropyRotation = -0.5f;
+    item.transport.sheenColor = Vec3(0.3f, 0.2f, 0.1f);
+    item.transport.sheenRoughness = 0.25f;
+    auto cooked = importer.Import(source, output, &options);
+    ASSERT_TRUE(cooked.success) << cooked.error;
+    EXPECT_TRUE(ReadPrefix(temporary.Get() / "Basis.rvdeps/material_0.rvmat").starts_with(
+        Resource::RVX_MATERIAL_ARTIFACT_MAGIC));
+    const auto material = temporary.Get() / "Basis.rvdeps/material_1.rvmat";
+    Resource::CookedMaterialArtifact decoded;
+    std::string error;
+    ASSERT_TRUE(Resource::DeserializeCookedMaterialArtifact(ReadBytes(material), decoded, error)) << error;
+    EXPECT_EQ(decoded.material.parameters.transport, item.transport);
+    EXPECT_EQ(decoded.material.descriptor.parameterLayoutHash, GetMaterialParameterLayoutHashV3());
+    EXPECT_EQ(decoded.material.descriptor.featureMask & RVX_MATERIAL_TRANSPORT_FEATURE_MASK,
+              static_cast<uint64>(item.transport.flags) << RVX_MATERIAL_TRANSPORT_FEATURE_SHIFT);
+
+    item.transport = {};
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_FIBER;
+    item.transport.fiberAbsorption = Vec3(1.0f, 0.2f, 3.0f);
+    item.transport.longitudinalRoughness = 0.2f;
+    item.transport.azimuthalRoughness = 0.65f;
+    cooked = importer.Import(source, output, &options);
+    ASSERT_TRUE(cooked.success) << cooked.error;
+    ASSERT_TRUE(Resource::DeserializeCookedMaterialArtifact(ReadBytes(material), decoded, error)) << error;
+    EXPECT_EQ(decoded.material.parameters.transport, item.transport);
+    const auto good = ReadBytes(material);
+    const auto original = ReadBytes(output);
+    item.materialName = "Base";
+    EXPECT_FALSE(importer.Import(source, output, &options).success);
+    item.materialName = "Cloth";
+    ASSERT_TRUE(WriteTransportModel(source, true));
+    const auto mixed = importer.Import(source, output, &options);
+    EXPECT_FALSE(mixed.success);
+    EXPECT_NE(mixed.error.find("Cloth"), std::string::npos) << mixed.error;
+    ASSERT_TRUE(WriteTransportModel(source, false, 0, 1));
+    EXPECT_FALSE(importer.Import(source, output, &options).success);
+    ASSERT_TRUE(WriteTransportModel(source, false, 1, 0, 0));
+    EXPECT_FALSE(importer.Import(source, output, &options).success);
+    const auto invalid = gltf.Import(source.string());
+    EXPECT_FALSE(invalid.success);
+    EXPECT_TRUE(invalid.authoredTangentBases.empty());
+    EXPECT_TRUE(invalid.meshes.empty());
+    EXPECT_EQ(ReadBytes(output), original);
+    EXPECT_EQ(ReadBytes(material), good);
+}
+
+TEST(CookedModelProductValidation, TransportChangesOnlyExplicitMaterialAndCookRecipe)
+{
+    using namespace RVX;
+    TemporaryDirectory temporary;
+    const auto source = temporary.Get() / "input";
+    const auto output = temporary.Get() / "cooked";
+    fs::create_directory(source);
+    fs::copy_file(fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/ModelViewer/R7Triangle.gltf", source / "Plane.gltf");
+    Tools::AssetPipeline pipeline;
+    pipeline.RegisterImporter(std::make_unique<Tools::ModelImporter>());
+    Tools::ModelImportOptions options;
+    const auto cook = [&]()
+    {
+        return pipeline.CookDirectory(source, output, true, {}, nullptr,
+            [&](const fs::path&, Tools::AssetType) -> const void* { return &options; });
+    };
+    const auto baseline = cook();
+    ASSERT_EQ(baseline.entries.size(), 1u) << baseline.manifestError;
+    ASSERT_TRUE(baseline.entries[0].success) << baseline.entries[0].error;
+    const auto root = output / "Plane.rva";
+    const auto path = output / "Plane.rvdeps/material_0.rvmat";
+    const auto original = ReadBytes(root);
+    const auto v2 = ReadBytes(path);
+    ASSERT_TRUE(ReadPrefix(path).starts_with(Resource::RVX_MATERIAL_ARTIFACT_MAGIC));
+    ASSERT_EQ(baseline.entries[0].canonicalCookSettings.find("transport"), std::string::npos);
+    auto& item = options.materialOverrides.emplace_back();
+    item.materialName = "R7Red";
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_SHEEN;
+    item.transport.sheenColor = Vec3(0.25f, 0.5f, 1.0f);
+    const auto sheen = cook();
+    ASSERT_EQ(sheen.entries.size(), 1u) << sheen.manifestError;
+    ASSERT_TRUE(sheen.entries[0].success) << sheen.entries[0].error;
+    EXPECT_NE(sheen.entries[0].canonicalCookSettings.find(Resource::RVX_MATERIAL_ARTIFACT_WRITER_ABI_V3),
+              std::string::npos);
+    EXPECT_NE(sheen.entries[0].recipeHash, baseline.entries[0].recipeHash);
+    EXPECT_TRUE(ReadPrefix(path).starts_with(Resource::RVX_MATERIAL_ARTIFACT_MAGIC_V3));
+    EXPECT_TRUE(ReadPrefix(root).starts_with(Resource::RVX_MODEL_ARTIFACT_MAGIC));
+    const auto first = ReadBytes(path);
+    item.transport.sheenColor.z = 0.75f;
+    const auto changed = cook();
+    ASSERT_EQ(changed.entries.size(), 1u);
+    ASSERT_TRUE(changed.entries[0].success) << changed.entries[0].error;
+    EXPECT_NE(changed.entries[0].cookSettingsHash, sheen.entries[0].cookSettingsHash);
+    EXPECT_NE(changed.entries[0].recipeHash, sheen.entries[0].recipeHash);
+    EXPECT_NE(ReadBytes(path), first);
+    options.materialOverrides.clear();
+    const auto restored = cook();
+    ASSERT_EQ(restored.entries.size(), 1u);
+    ASSERT_TRUE(restored.entries[0].success) << restored.entries[0].error;
+    EXPECT_EQ(restored.entries[0].recipeHash, baseline.entries[0].recipeHash);
+    EXPECT_EQ(restored.entries[0].cookSettingsHash, baseline.entries[0].cookSettingsHash);
+    EXPECT_EQ(ReadBytes(root), original);
+    EXPECT_EQ(ReadBytes(path), v2);
+}
+
+TEST(CookedModelProductValidation, TransportRejectsWrongModelsRangesAndDisabledFields)
+{
+    using namespace RVX;
+    TemporaryDirectory temporary;
+    const auto source = fs::path(RVX_SOURCE_DIR) / "Tests/Fixtures/ModelViewer/R7Triangle.gltf";
+    const auto root = temporary.Get() / "Panel.rva";
+    const auto path = temporary.Get() / "Panel.rvdeps/material_0.rvmat";
+    Tools::ModelImporter importer;
+    Tools::ModelImportOptions options;
+    auto& item = options.materialOverrides.emplace_back();
+    item.materialName = "R7Red";
+    const auto reject = [&]()
+    {
+        const auto result = importer.Import(source, root, &options);
+        EXPECT_FALSE(result.success);
+        EXPECT_FALSE(result.error.empty());
+    };
+    const auto accept = [&](SurfacePathEligibility route)
+    {
+        const auto result = importer.Import(source, root, &options);
+        ASSERT_TRUE(result.success) << result.error;
+        Resource::CookedMaterialArtifact material;
+        std::string error;
+        ASSERT_TRUE(Resource::DeserializeCookedMaterialArtifact(ReadBytes(path), material, error)) << error;
+        EXPECT_EQ(material.material.parameters.transport, item.transport);
+        EXPECT_EQ(ClassifySurfacePathEligibility(material.material.descriptor), route);
+    };
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_ANISOTROPY;
+    reject(); // No authored tangent on the source triangle.
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_LEAF;
+    item.transport.leafColor = Vec3(0.2f, 0.9f, 0.1f);
+    item.transport.leafWeight = 0.75f;
+    reject(); // Leaf transport requires a double-sided source or explicit override.
+    item.cullMode = MaterialCullMode::NoCull;
+    accept(SurfacePathEligibility::ForwardSpecialOpaque);
+    item.transport.leafWeight = 1.01f;
+    reject();
+    item.transport.leafWeight = 0.5f;
+    item.transport.flags |= RVX_MATERIAL_TRANSPORT_SHEEN;
+    reject();
+    item.transport = {};
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_SUBSURFACE;
+    item.transport.subsurfaceWeight = 0.7f;
+    item.transport.meanFreePathMeters = Vec3(0.002f, 0.001f, 0.0005f);
+    accept(SurfacePathEligibility::ForwardSpecialOpaque);
+    item.transport.meanFreePathMeters.x = 0.0f;
+    reject();
+    item.transport.meanFreePathMeters.x = std::numeric_limits<float>::quiet_NaN();
+    reject();
+    item.transport = {};
+    item.transport.flags = 1u << 31u;
+    reject();
+    item.transport.flags = 0;
+    item.transport.anisotropyStrength = 0.4f;
+    reject();
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_SHEEN;
+    reject(); // Data in an inactive anisotropy field.
+    item.transport.anisotropyStrength = 0;
+    item.shadingModel = MaterialShadingModel::Unlit;
+    reject();
+    item.shadingModel = MaterialShadingModel::ToonLit;
+    reject();
+    item.shadingModel.reset();
+    options.overrideAllMaterialsToToonLit = true;
+    reject();
+    options.overrideAllMaterialsToToonLit = false;
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_SOLID;
+    item.transmission = 0.8f;
+    item.indexOfRefraction = 1.4f;
+    item.thickness = 0.02f;
+    reject(); // No implicit conversion from StandardLit.
+    item.shadingModel = MaterialShadingModel::ThinTransmission;
+    item.blendMode = MaterialBlendMode::AlphaBlend;
+    item.translucencyPhase = MaterialTranslucencyPhase::Standard;
+    item.shadowPolicy = MaterialShadowPolicy::Receive;
+    accept(SurfacePathEligibility::ForwardTranslucency);
+    item.thickness = 0.0f;
+    reject();
+    item.thickness = 0.01f;
+    item.transmission = 0.0f;
+    reject();
+
+    // Even an explicit profile cannot claim support for an unimplemented
+    // source extension, including a payload omitted from extensionsUsed.
+    const auto unsupported = temporary.Get() / "Unsupported.gltf";
+    item = {};
+    item.materialName = "R7Red";
+    item.transport.flags = RVX_MATERIAL_TRANSPORT_SHEEN;
+    ASSERT_TRUE(WriteCoverageGltf(unsupported, CoveragePng4x4,
+        R"({"name":"R7Red","extensions":{"KHR_materials_sheen":{"sheenRoughnessFactor":0.5}}})"));
+    const auto result = importer.Import(unsupported, root, &options);
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.error.find("KHR_materials_sheen"), std::string::npos) << result.error;
 }
 
 TEST(CookedModelProductValidation, TextureProductsUseModelPlatformCompressionContract)

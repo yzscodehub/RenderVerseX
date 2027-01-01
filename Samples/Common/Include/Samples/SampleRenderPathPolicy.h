@@ -79,4 +79,10 @@ namespace RVX
     [[nodiscard]] bool IsSampleRenderPathExecutionQualified(
         SampleRenderPath requestedPath,
         const SampleRenderDiagnostics& diagnostics);
+
+    /** A mixed submission can make an opted-in showcase ready without
+     * claiming pure Direct execution or non-empty geometry readback. */
+    [[nodiscard]] bool IsSampleShowcaseSubmissionReady(
+        SampleRenderPath requestedPath,
+        const SampleRenderDiagnostics& diagnostics);
 } // namespace RVX

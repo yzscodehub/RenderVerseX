@@ -1128,6 +1128,13 @@ namespace RVX
             m_presentationDrawable != nil
                 ? RHIDeviceFaultOperation::Present
                 : RHIDeviceFaultOperation::CommandSubmission;
+        if (m_commandBuffer == nil ||
+            m_commandBuffer.status != MTLCommandBufferStatusNotEnqueued ||
+            (signalFence && static_cast<MetalFence*>(signalFence)->GetMTLSharedEvent() == nil))
+        {
+            m_device->ObserveCommandBuffer(nil, operation);
+            return 0;
+        }
 
         // Present drawable through command buffer for optimal scheduling
         // This allows Metal to schedule the present at the optimal time

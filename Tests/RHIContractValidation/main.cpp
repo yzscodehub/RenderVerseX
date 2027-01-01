@@ -1179,7 +1179,16 @@ namespace RVX::Tests
         expectReplacement(update);
         update = current;
         update.contentScale = 2.0f;
-        expectReplacement(update);
+        update.generation = 43;
+        EXPECT_EQ(NativeSurfaceUpdateKind::MetadataOnly,
+                  HAL::ClassifyNativeSurfaceUpdate(current, update));
+        auto invalid = update;
+        invalid.contentScale = 0.0f;
+        EXPECT_EQ(NativeSurfaceUpdateKind::Reject,
+                  HAL::ClassifyNativeSurfaceUpdate(current, invalid));
+        update.width = 1920;
+        EXPECT_EQ(NativeSurfaceUpdateKind::Resize,
+                  HAL::ClassifyNativeSurfaceUpdate(current, update));
 
         update = current;
         update.generation = 43;
@@ -1427,6 +1436,129 @@ namespace RVX::Tests
 
         EXPECT_FALSE(result);
         EXPECT_NE(result.message.find("concrete backend"), std::string::npos);
+    }
+
+    // Set 0 contributes six SRVs of each kind, one buffer and one texture
+    // UAV, two constant buffers, one sampler and one AS. Sets 1 and 2
+    // hold five fixed arrays. Every descriptor is visible to the same stage.
+    constexpr RHIDescriptorArrayRequirements RVX_WIDE_ARRAYS{
+        .sampledTextures = 646,
+        .readOnlyBuffers = 2566,
+        .readWriteBuffers = 1,
+        .storageTextures = 1,
+        .uniformBuffers = 2,
+        .samplers = 1,
+        .accelerationStructures = 1,
+        .sets = 3};
+
+    TEST(RHIContractValidation, NonUniformResourceArraysRejectMissingFactsWithoutChangingSmallLayouts)
+    {
+        RHIDescriptorSetLayoutDesc small;
+        small.AddBinding(10, RHIBindingType::SampledTexture, RHIShaderStage::Pixel, 256);
+        for (uint32 binding : {266u, 394u, 522u, 650u})
+            small.AddBinding(binding, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Pixel, 128);
+        for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan, RHIBackendType::DX11})
+        {
+            const auto caps = MakeValidCapabilities(backend);
+            EXPECT_TRUE(ValidateRHIDescriptorSetLayoutCapabilities(small, caps));
+            EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+        }
+    }
+
+    TEST(RHIContractValidation, NonUniformResourceArraysCheckEveryVulkanLimit)
+    {
+        auto caps = MakeValidCapabilities(RHIBackendType::Vulkan);
+        caps.maxDescriptorSets = 3;
+        auto& vk = caps.vulkan;
+        vk.supportsDescriptorIndexing = true;
+        vk.sampledImageNonUniformIndexing = true;
+        vk.storageBufferNonUniformIndexing = true;
+        vk.maxSampledImages = 646;
+        vk.maxStorageBuffers = 2567;
+        vk.maxStorageImages = 1;
+        vk.maxUniformBuffers = 2;
+        vk.maxSamplers = 1;
+        vk.maxAccelerationStructures = 1;
+        vk.maxStageResources = 3218;
+        EXPECT_FALSE(caps.supportsBindless);
+        EXPECT_FALSE(caps.supportsRaytracingPipeline);
+        ASSERT_TRUE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+        // Each static set fits by itself even when a mixed SRV/UAV stage
+        // cannot accommodate all three sets together.
+        const RHIDescriptorArrayRequirements images{.sampledTextures = 640, .sets = 1};
+        const RHIDescriptorArrayRequirements mesh{.readOnlyBuffers = 2560, .sets = 1};
+        vk.maxStorageBuffers = 2566;
+        EXPECT_TRUE(caps.SupportsNonUniformResourceArrays(images));
+        EXPECT_TRUE(caps.SupportsNonUniformResourceArrays(mesh));
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+        vk.maxStorageBuffers = 2567;
+        vk.maxStageResources = 3217;
+        EXPECT_TRUE(caps.SupportsNonUniformResourceArrays(images));
+        EXPECT_TRUE(caps.SupportsNonUniformResourceArrays(mesh));
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+        vk.maxStageResources = 3218;
+        for (auto* limit : {&caps.maxDescriptorSets, &vk.maxSampledImages, &vk.maxStorageBuffers,
+                            &vk.maxStorageImages, &vk.maxUniformBuffers, &vk.maxSamplers,
+                            &vk.maxAccelerationStructures, &vk.maxStageResources})
+        {
+            --*limit;
+            EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+            ++*limit;
+        }
+        for (auto* enabled : {&caps.supportsDescriptorSets, &vk.supportsDescriptorIndexing,
+                              &vk.sampledImageNonUniformIndexing, &vk.storageBufferNonUniformIndexing})
+        {
+            *enabled = false;
+            EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+            *enabled = true;
+        }
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays({}));
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays({.sets = 1}));
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays({.sampledTextures = 640}));
+        EXPECT_TRUE(caps.SupportsNonUniformResourceArrays({.sampledTextures = 640, .sets = 1}));
+        constexpr auto maxCount = (std::numeric_limits<uint32>::max)();
+        vk.maxStageResources = maxCount;
+        vk.maxStorageBuffers = maxCount;
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(
+            {.readOnlyBuffers = maxCount, .readWriteBuffers = 1, .sets = 1}));
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(
+            {.sampledTextures = 1, .readOnlyBuffers = maxCount, .sets = 1}));
+    }
+
+    TEST(RHIContractValidation, NonUniformResourceArraysKeepDx12SrvAndUavQuotasSeparate)
+    {
+        auto caps = MakeValidCapabilities(RHIBackendType::DX12);
+        caps.maxDescriptorSets = 3;
+        auto& dx = caps.dx12;
+        dx.maxResourceDescriptors = 3215;
+        dx.maxUnorderedAccessViews = 2;
+        dx.maxUniformBuffers = 2;
+        dx.maxSamplers = 1;
+        ASSERT_TRUE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+        for (auto* limit : {&caps.maxDescriptorSets, &dx.resourceBindingTier,
+                            &dx.maxResourceDescriptors, &dx.maxUnorderedAccessViews,
+                            &dx.maxUniformBuffers, &dx.maxSamplers})
+        {
+            --*limit;
+            EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+            ++*limit;
+        }
+        dx.resourceBindingTier = 3;
+        EXPECT_TRUE(caps.SupportsNonUniformResourceArrays(RVX_WIDE_ARRAYS));
+        constexpr auto maxCount = (std::numeric_limits<uint32>::max)();
+        dx.maxResourceDescriptors = maxCount;
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(
+            {.sampledTextures = maxCount, .readOnlyBuffers = 1, .sets = 1}));
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(
+            {.readWriteBuffers = maxCount, .storageTextures = 1, .sets = 1}));
+        dx.maxResourceDescriptors = 1000000;
+        dx.maxSamplers = 2048;
+        EXPECT_TRUE(caps.SupportsNonUniformResourceArrays(
+            {.sampledTextures = 640, .readOnlyBuffers = 999360, .samplers = 2048, .sets = 1}));
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(
+            {.sampledTextures = 640, .readOnlyBuffers = 999361, .sets = 1}));
+        EXPECT_FALSE(caps.SupportsNonUniformResourceArrays(
+            {.sampledTextures = 640, .samplers = 2049, .sets = 1}));
     }
 
     TEST(RHIContractValidation, RejectsDescriptorSetContradictions)

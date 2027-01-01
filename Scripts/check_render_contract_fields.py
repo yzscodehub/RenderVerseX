@@ -54,8 +54,10 @@ DEFAULT_ENTRIES = tuple(
     for entry in _DEFAULT_ENTRIES
 )
 
+# Keep comparison tokens intact. In particular, the second character of
+# operator== must not be parsed as the start of a field initializer.
 TOKEN_PATTERN = re.compile(
-    r"::|&&|<=>|->|[A-Za-z_]\w*|0[xX][0-9A-Fa-f]+|\d+(?:\.\d*)?|"
+    r"::|&&|<=>|==|!=|->|[A-Za-z_]\w*|0[xX][0-9A-Fa-f]+|\d+(?:\.\d*)?|"
     r"[{}()\[\];,:<>=*&~]"
 )
 QUOTED_INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)

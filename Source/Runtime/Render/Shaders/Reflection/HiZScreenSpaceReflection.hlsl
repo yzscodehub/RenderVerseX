@@ -5,6 +5,24 @@
 
 #include "../Include/Exposure.hlsli"
 
+#ifndef RVX_HYBRID_COAT_ROUTE
+#define RVX_HYBRID_COAT_ROUTE 0
+#endif
+#if RVX_HYBRID_COAT_ROUTE == 2
+#include "HybridCoatConfidence.hlsli"
+#elif RVX_HYBRID_COAT_ROUTE == 1
+#include "HybridCoatRoute.hlsli"
+#elif RVX_HYBRID_COAT_ROUTE != 0
+#error Unknown coat routing policy
+#endif
+
+#ifndef RVX_SSR_GRID_WALK
+#define RVX_SSR_GRID_WALK 0
+#endif
+#if RVX_SSR_GRID_WALK != 0 && RVX_SSR_GRID_WALK != 1
+#error Unknown SSR traversal mode
+#endif
+
 cbuffer SSRConstants : register(b0, space0)
 {
     float4 RenderSize;              // xy extent, zw inverse extent
@@ -283,6 +301,10 @@ float RVX_ConfirmedSSRHitConfidence(float2 hitUV, float hitDistance, float rough
     return RVX_EdgeConfidence(hitUV) * roughnessCoverage;
 }
 
+#if RVX_SSR_GRID_WALK
+#include "SSRGridWalk.hlsli"
+#endif
+
 SSRTraceOutput PSTrace(FullscreenInput input)
 {
     SSRTraceOutput output;
@@ -297,7 +319,11 @@ SSRTraceOutput PSTrace(FullscreenInput input)
     const uint2 traceExtent = max(uint2(SourceSize.xy), uint2(1u, 1u));
     const uint2 tracePixel = min(uint2(input.Position.xy), traceExtent - 1u);
     const float2 uv = RVX_TexelCenterUV(tracePixel, traceExtent);
+#if RVX_SSR_GRID_WALK
+    const uint2 sourcePixel = RVX_RouteReceiver(tracePixel, renderExtent, traceExtent);
+#else
     const uint2 sourcePixel = RVX_TexelFromUV(uv, renderExtent);
+#endif
     const float deviceDepth = StageSource.Load(int3(sourcePixel, 0));
     if (RVX_IsBackgroundDepth(deviceDepth))
     {
@@ -333,6 +359,13 @@ SSRTraceOutput PSTrace(FullscreenInput input)
         return output;
     }
 
+#if RVX_SSR_GRID_WALK
+    precise float3 rayOrigin = world + normal * (TraceParameters.y * 2.0);
+    float2 hitUV;
+    float hitDistance;
+    if (!RVX_GridTrace(rayOrigin, rayDirection, renderExtent, hitUV, hitDistance))
+        return output;
+#else
     const uint maxSteps = clamp(TraceControl.x, 1u, 256u);
     const uint refinementSteps = min(TraceControl.y, 16u);
     const uint mipCount = max(TraceControl.z, 1u);
@@ -555,6 +588,7 @@ SSRTraceOutput PSTrace(FullscreenInput input)
     {
         return output;
     }
+#endif
 
     const float confidence = RVX_ConfirmedSSRHitConfidence(hitUV, hitDistance, roughness);
     output.radiance.rgb = max(
@@ -774,8 +808,13 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
                 ReflectionConfidence.Load(int3(candidate, 0)));
             const float2 candidateUV =
                 RVX_TexelCenterUV(candidate, traceExtent);
+#if RVX_SSR_GRID_WALK
+            const uint2 candidateFullPixel =
+                RVX_RouteReceiver(candidate, renderExtent, traceExtent);
+#else
             const uint2 candidateFullPixel =
                 RVX_TexelFromUV(candidateUV, renderExtent);
+#endif
             const float4 candidateGuide =
                 NormalRoughness.Load(int3(candidateFullPixel, 0));
             const float3 candidateNormal =
@@ -1004,6 +1043,11 @@ SSRResolveOutput PSResolve(FullscreenInput input)
     // response. Local cubemap radiance above receives both response and the
     // producer pre-exposure. Only the selected lobe's exact baseline is
     // subtracted once; the unselected layer's IBL remains in scene unchanged.
+#if RVX_HYBRID_COAT_ROUTE == 2
+    confidence = RVX_CoatScreenConfidence(
+        confidence, reflectionGuide.w, SpecularResponse.Load(int3(pixel,0)).a,
+        probeTotal > RVX_SSR_EPSILON, qualificationRadianceRoute);
+#endif
     const float3 ssr = screenSpaceRadiance * specularResponse;
     const float3 routed = lerp(probeSpecular, ssr, confidence);
     const float3 resolved = max(
@@ -1034,5 +1078,15 @@ SSRResolveOutput PSResolve(FullscreenInput input)
     output.route = screenSpaceRoute
         ? 0.33333334
         : (probeTotal > RVX_SSR_EPSILON ? 0.66666667 : 1.0);
+#if RVX_HYBRID_COAT_ROUTE
+    // Keep the ordinary RGB, alpha and qualification routes intact. Only the
+    // paired second dispatch consumes these tagged, post-reconstruction weights.
+    if (!qualificationRadianceRoute && RVX_IsSelectedCoat(
+            reflectionGuide.w, SpecularResponse.Load(int3(pixel, 0)).a))
+    {
+        const float localWeight = probeTotal > RVX_SSR_EPSILON ? probeTotal : 0.0;
+        output.route = RVX_EncodeCoatFallback((1.0 - confidence) * (1.0 - localWeight));
+    }
+#endif
     return output;
 }

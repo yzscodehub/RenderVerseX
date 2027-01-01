@@ -1,6 +1,7 @@
 #include "Renderer/SceneDrawPreparation.h"
 
 #include "Core/Assert.h"
+#include "Core/Log.h"
 #include "Graph/RenderSetupRecorder.h"
 #include "Render/Material/MaterialClassification.h"
 #include "Render/Material/MaterialSystem.h"
@@ -96,6 +97,7 @@ namespace
             ? materialSystem->ResolveInstanceBindingKey(
                   packet.materialKey.material)
             : MaterialInstanceBindingKey{};
+        packet.pipelineKey.materialTransport = false;
         if (packet.materialKey.material.IsValid())
         {
             packet.pipelineKey.materialPolicyValid = materialSystem != nullptr &&
@@ -107,7 +109,42 @@ namespace
                     packet.pipelineKey.surfacePathEligibility,
                     packet.pipelineKey.blendMode,
                     packet.pipelineKey.shadingModel,
-                    packet.translucencySortPriority);
+                    packet.translucencySortPriority,
+                    &packet.pipelineKey.materialTransport);
+            if (packet.pipelineKey.materialPolicyValid && packet.pipelineKey.materialTransport)
+            {
+                const auto* material = registry ? registry->ResolveMaterial(packet.materialKey.material) : nullptr;
+                if (!material || !material->metadataValid)
+                {
+                    packet.pipelineKey.materialPolicyValid = false;
+                }
+                else
+                {
+                    const auto flags = material->sourceData.transport.flags;
+                    constexpr uint32 directional = RVX_MATERIAL_TRANSPORT_ANISOTROPY |
+                                                   RVX_MATERIAL_TRANSPORT_FIBER;
+                    if ((flags & directional) && !buffers.HasNormalMapTangentBasis())
+                    {
+                        RVX_CORE_ERROR("Material {} requires a valid authored tangent frame",
+                                       packet.materialKey.material.slot);
+                        packet.pipelineKey.materialPolicyValid = false;
+                    }
+                    if (flags & RVX_MATERIAL_TRANSPORT_SOLID)
+                    {
+                        const auto* mesh = registry->ResolveMesh(packet.geometryKey.mesh);
+                        if (!mesh || packet.pipelineKey.skinned ||
+                            packet.geometryKey.indexType != MeshUploadIndexType::UInt32 ||
+                            mesh->createInfo.indexType != MeshUploadIndexType::UInt32 ||
+                            !mesh->FindSolidBox(packet.geometryKey.submeshIndex))
+                        {
+                            RVX_CORE_ERROR("Solid material {} requires a verified rigid closed box "
+                                           "with matching 32-bit triangle indices",
+                                           packet.materialKey.material.slot);
+                            packet.pipelineKey.materialPolicyValid = false;
+                        }
+                    }
+                }
+            }
             packet.flags = ApplyMaterialShadowPolicy(
                 packet.flags,
                 packet.pipelineKey.materialPolicyValid,
@@ -211,6 +248,9 @@ namespace
                 registry->GetExactAssetId(packet.geometryKey.mesh);
             input.materialAssetId =
                 registry->GetExactAssetId(packet.materialKey.material);
+            // Presence is independent of any numeric coincidence with a physical AssetId.
+            input.geometryRasterOrderKey = registry->GetCookedRasterOrderKey(packet.geometryKey.mesh);
+            input.materialRasterOrderKey = registry->GetCookedRasterOrderKey(packet.materialKey.material);
         }
         input.availability.pipeline = MeshPassResourceAvailability::Ready;
         input.availability.geometry = ResolvePassResourceAvailability(
@@ -304,6 +344,28 @@ namespace
         return batch;
     }
 
+    struct RasterAssetOrder
+    {
+        uint64 material = 0;
+        uint64 mesh = 0;
+
+        [[nodiscard]] bool IsValid() const noexcept { return material != 0 && mesh != 0; }
+    };
+
+    [[nodiscard]] RasterAssetOrder ResolveRasterAssetOrder(
+        const RenderResourceRegistry& resources, const RenderDrawItem& item) noexcept
+    {
+        return {resources.GetRasterOrderKey(item.material), resources.GetRasterOrderKey(item.mesh)};
+    }
+
+    using RasterProjectionOrderKey = std::tuple<uint64, uint64, uint32, RenderObjectId>;
+
+    [[nodiscard]] RasterProjectionOrderKey MakeRasterProjectionOrderKey(
+        const RenderDrawItem& item, const RasterAssetOrder& order) noexcept
+    {
+        return {order.material, order.mesh, item.submeshIndex, item.packet.objectId};
+    }
+
 } // namespace
 
 void Detail::OrderAssetBackedRasterDraws(
@@ -315,15 +377,10 @@ void Detail::OrderAssetBackedRasterDraws(
         return;
     }
 
-    // Split Direct routes keep projection order. Slot allocation can race between
-    // uploads, so a depth tie must be resolved by authored identities. Keep the
-    // original generation-qualified handles and classification indices intact.
-    struct AssetPair
-    {
-        AssetId material{};
-        AssetId mesh{};
-    };
-    std::vector<AssetPair> assets(state.classification.entries.size());
+    // Split Direct routes keep projection order. Cooked keys survive relocation,
+    // and legacy resources keep their exact asset ordering. The original handles
+    // and classification indices still identify the actual draw.
+    std::vector<RasterAssetOrder> assets(state.classification.entries.size());
     const auto order = [&](std::vector<RenderDrawItem>& coarse,
                            std::vector<RenderDrawItem>& visible)
     {
@@ -339,10 +396,9 @@ void Detail::OrderAssetBackedRasterDraws(
             {
                 return;
             }
-            AssetPair& key = assets[item.classificationIndex];
-            key.material = resources->GetExactAssetId(item.material);
-            key.mesh = resources->GetExactAssetId(item.mesh);
-            if (!key.material.IsValid() || !key.mesh.IsValid())
+            auto& resolved = assets[item.classificationIndex];
+            resolved = ResolveRasterAssetOrder(*resources, item);
+            if (!resolved.IsValid())
             {
                 return;
             }
@@ -350,8 +406,7 @@ void Detail::OrderAssetBackedRasterDraws(
         for (const RenderDrawItem& item : visible)
         {
             if (item.classificationIndex >= assets.size() ||
-                !assets[item.classificationIndex].material.IsValid() ||
-                !assets[item.classificationIndex].mesh.IsValid())
+                !assets[item.classificationIndex].IsValid())
             {
                 return;
             }
@@ -359,9 +414,7 @@ void Detail::OrderAssetBackedRasterDraws(
 
         const auto keyOf = [&assets](const RenderDrawItem& item)
         {
-            const AssetPair& key = assets[item.classificationIndex];
-            return std::tie(key.material.value, key.mesh.value,
-                            item.submeshIndex, item.packet.objectId);
+            return MakeRasterProjectionOrderKey(item, assets[item.classificationIndex]);
         };
         const auto before = [&keyOf](const RenderDrawItem& lhs, const RenderDrawItem& rhs)
         {
@@ -488,23 +541,21 @@ struct SceneDrawPreparation::FrozenSceneInputs
                 (void)objectCandidates.Add(candidate);
             (void)rasterCandidates.Add(candidate);
         }
-        // A subset of a strictly ordered asset list has the same order as
-        // an independent sort. Missing assets and equal keys need the legacy
+        // A subset of a strictly ordered raster list has the same order as
+        // an independent sort. Missing keys and equal keys need the legacy
         // two-stage sort, whose tie order can depend on the visible set.
         const auto capture = [&](const std::vector<RenderDrawItem>& items,
                                  std::vector<uint32>& indices)
         {
             indices.reserve(items.size());
-            using AssetKey = std::tuple<AssetId, AssetId, uint32, RenderObjectId>;
-            std::optional<AssetKey> previous;
+            std::optional<RasterProjectionOrderKey> previous;
             for (const auto& item : items)
             {
                 if (items.size() > 1)
                 {
-                    const auto material = resources.GetExactAssetId(item.material);
-                    const auto mesh = resources.GetExactAssetId(item.mesh);
-                    const AssetKey key{material, mesh, item.submeshIndex, item.packet.objectId};
-                    if (!material.IsValid() || !mesh.IsValid() || item.packet.objectId == 0 ||
+                    const auto order = ResolveRasterAssetOrder(resources, item);
+                    const auto key = MakeRasterProjectionOrderKey(item, order);
+                    if (!order.IsValid() || item.packet.objectId == 0 ||
                         (previous && !(*previous < key)))
                         return false;
                     previous = key;
@@ -609,6 +660,8 @@ std::shared_ptr<const PreparedSceneDraws> SceneDrawPreparation::Prepare(
             header.sequence <= 1 || input.scene.GetLastRenderedFrameSequence() != header.sequence - 1 ||
             m_previous->drawPlan.frameSequence != header.sequence - 1)
             return "View.Rebuild.History";
+        // Both the frozen projection and its packets use keys from the
+        // committed resource generations captured by this revision.
         if (m_key->resourceRevision != key.resourceRevision) return "View.Rebuild.ResourceRevision";
         if (&m_frozen->objects.GetObjects() != &input.scene.GetObjects())
             return "View.Rebuild.Objects";

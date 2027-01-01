@@ -94,6 +94,8 @@ namespace RVX
         Vec4 directionalShadowCascadeSplits;
         Vec4 directionalShadowCascadeFadeDistances;
         Vec4 rayTracedShadowParams;
+        // xy shifts raster UV to stable scene color. z maps uploaded clip Y
+        // back to semantic clip Y when projecting a refracted world point.
         Vec4 opaqueSceneColorUVTransform{0.0f};
         Vec4 currentVegetationWind{0.0f};
         Vec4 previousVegetationWind{0.0f};

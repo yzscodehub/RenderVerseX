@@ -17,13 +17,16 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace RVX
 {
@@ -135,6 +138,14 @@ namespace
         longRangePayload.uv1Range = UploadByteRange{36U, 25U, 8U};
         longRangeInfo.declaredPayloadBytes = 61U;
         EXPECT_EQ(ResourceUploadRequest::Create(std::move(longRangeInfo)).code,
+                  ResourceUploadRequestCreateCode::InvalidPayload);
+
+        auto missingAuthoredUVs = MakeValidMeshRequestInfo();
+        auto& missingPayload = std::get<MeshUploadPayload>(missingAuthoredUVs.payload);
+        EXPECT_FALSE(missingPayload.createInfo.hasAuthoredUV0);
+        missingPayload.uvRange = {};
+        missingPayload.createInfo.hasAuthoredUV0 = true;
+        EXPECT_EQ(ResourceUploadRequest::Create(std::move(missingAuthoredUVs)).code,
                   ResourceUploadRequestCreateCode::InvalidPayload);
 
         auto wrongUV0StrideInfo = MakeValidMeshRequestInfo();
@@ -532,6 +543,600 @@ namespace
         EXPECT_FALSE(IsValidRenderFrameSettings(settings));
     }
 
+    TEST(RenderContractsValidation, SceneSamplingExperimentsAreExplicitAndRequireOneSampleDiffuseBeauty)
+    {
+        RenderFrameSettings settings;
+        auto& rt = settings.rayTracing;
+        EXPECT_EQ(rt.sceneGISampling.Flags(), 0u);
+        EXPECT_FALSE(RenderSceneGIStats{}.sampling.has_value());
+        settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        settings.postProcess.enabled = settings.postProcess.enableVelocityOutput = true;
+        settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        rt.enabled = rt.enableDiffuseGI = true;
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        for (uint32 mode = 0; mode < 128u; ++mode)
+        {
+            SCOPED_TRACE(mode);
+            rt.sceneGISampling = {bool(mode & 1), bool(mode & 2), bool(mode & 4), bool(mode & 8),
+                                  bool(mode & 16), bool(mode & 32), bool(mode & 64)};
+            const bool accepted = mode < 8 || mode == 13 || mode == 15 ||
+                                  (mode >= 16 && mode <= 19) || (mode >= 48 && mode <= 51) ||
+                                  mode == 64 || mode == 65;
+            EXPECT_EQ(rt.sceneGISampling.Flags(), mode);
+            EXPECT_EQ(RenderSceneGISamplingSettings::ValidFlags(mode), accepted);
+            EXPECT_EQ(IsValidRenderFrameSettings(settings), mode == 0);
+            rt.enableSceneGI = true;
+            EXPECT_EQ(IsValidRenderFrameSettings(settings), accepted);
+            rt.enableSceneGI = false;
+        }
+        EXPECT_FALSE(RenderSceneGISamplingSettings::ValidFlags(128u));
+        EXPECT_FALSE(RenderSceneGISamplingSettings::ValidFlags(0x80000010u));
+        rt.enableSceneGI = true;
+        rt.sceneGISampling = {.shareReceivers = true, .screenTrace = true, .verifyScreen = true};
+        ASSERT_TRUE(IsValidRenderFrameSettings(settings));
+        settings.pipelineRequest.quality = RenderQualityTier::Medium;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::Auto;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceEnabled;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        ASSERT_TRUE(IsValidRenderFrameSettings(settings));
+        rt.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::RawDiffuse;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::Beauty;
+        rt.enableLitReflections = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.enableLitReflections = false;
+        rt.maxRaysPerPixel = 2;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.sceneGISampling = {};
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+    }
+
+    TEST(RenderContractsValidation, GatherRequiresHighDirectWithoutChangingLegacySceneGI)
+    {
+        RenderFrameSettings settings;
+        auto& rt = settings.rayTracing;
+        settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        settings.postProcess.enabled = settings.postProcess.enableVelocityOutput = true;
+        settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        rt.enabled = rt.enableDiffuseGI = rt.enableSceneGI = true;
+        rt.sceneGISampling.opacityOnly = true;
+        ASSERT_TRUE(IsValidRenderFrameSettings(settings));
+        rt.sceneGISampling.gatherProbes = true;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        ASSERT_TRUE(IsValidRenderFrameSettings(settings));
+        for (const auto mode : {RenderGPUDrivenMode::Auto, RenderGPUDrivenMode::ForceEnabled})
+        {
+            settings.gpuCulling.mode = mode;
+            EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        }
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        rt.enableLitReflections = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.enableLitReflections = false;
+        rt.maxRaysPerPixel = 2;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.maxRaysPerPixel = 1;
+        rt.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::RawDiffuse;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+    }
+
+    TEST(RenderContractsValidation, SurfaceModeIsExplicitAndExclusiveToTheGatherProgram)
+    {
+        using Mode = RenderSceneGISurfaceMode;
+        using Settings = RenderSceneGISamplingSettings;
+        RenderFrameSettings settings;
+        settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        settings.postProcess.enabled = settings.postProcess.enableVelocityOutput = true;
+        settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        auto& rt = settings.rayTracing;
+        rt.enabled = rt.enableDiffuseGI = rt.enableSceneGI = true;
+        auto& s = rt.sceneGISampling;
+        EXPECT_EQ(s.surfaceMode, Mode::Disabled);
+        EXPECT_TRUE(s.HasValidSurfaceMode());
+        for (uint32 flags = 128; flags < 256; ++flags)
+        {
+            SCOPED_TRACE(flags);
+            s = {bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8),
+                 bool(flags & 16), bool(flags & 32), bool(flags & 64), Mode::Fill};
+            const bool valid = flags == 192 || flags == 193;
+            EXPECT_EQ(s.Flags(), flags);
+            EXPECT_EQ(Settings::ValidFlags(flags), valid);
+            EXPECT_EQ(s.HasValidSurfaceMode(), valid);
+            EXPECT_EQ(IsValidRenderFrameSettings(settings), valid);
+        }
+        EXPECT_FALSE(Settings::ValidFlags(0x800000c0u));
+        EXPECT_FALSE(Settings::ValidSurfaceMode(192u, Mode::Disabled));
+        EXPECT_FALSE(Settings::ValidSurfaceMode(64u, Mode::Source));
+        s = {.gatherProbes = true};
+        for (uint32 i = 0; i < 256; ++i)
+        {
+            SCOPED_TRACE(i);
+            s.surfaceMode = static_cast<Mode>(i);
+            EXPECT_EQ(s.HasValidSurfaceMode(), i <= 4);
+            EXPECT_EQ(IsValidRenderFrameSettings(settings), i <= 4);
+        }
+        s.surfaceMode = Mode::Verify;
+        EXPECT_EQ(Settings::VersionForFlags(s.Flags()), 3u);
+        settings.pipelineRequest.quality = RenderQualityTier::Medium;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::Auto;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        rt.maxRaysPerPixel = 2;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.maxRaysPerPixel = 1;
+        rt.enableLitReflections = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+    }
+
+    TEST(RenderContractsValidation, RadianceCacheUsesAnIndependentNineBitSamplingDomain)
+    {
+        using Settings = RenderSceneGISamplingSettings;
+        using Mode = RenderSceneGICacheMode;
+        static_assert(std::is_same_v<RenderSceneGISurfaceMode, RenderSceneGIRadianceMode>);
+        static_assert(Settings::VersionForFlags(193) == 3 && Settings::VersionForFlags(320) == 4 &&
+                      Settings::VersionForFlags(321) == 4);
+        EXPECT_STREQ(GetRenderSceneGIRadianceModeName(Mode::Source), "source");
+        EXPECT_STREQ(GetRenderSceneGIRadianceModeName(Mode::Fill), "fill");
+        EXPECT_STREQ(GetRenderSceneGIRadianceModeName(Mode::Verify), "verify");
+        EXPECT_STREQ(GetRenderSceneGIRadianceModeName(Mode::Reuse), GetRenderSceneGISurfaceModeName(Mode::Reuse));
+        EXPECT_STREQ(GetRenderSceneGIRadianceModeName(static_cast<Mode>(255)), "unknown");
+        RenderFrameSettings settings;
+        settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        settings.postProcess.enabled = settings.postProcess.enableVelocityOutput = true;
+        settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        auto& rt = settings.rayTracing;
+        rt.enabled = rt.enableDiffuseGI = rt.enableSceneGI = true;
+        auto& s = rt.sceneGISampling;
+        EXPECT_EQ(s.CacheMode(), Mode::Disabled);
+        EXPECT_TRUE(s.HasValidCacheModes());
+        for (uint32 flags = 256; flags < 512; ++flags)
+        {
+            SCOPED_TRACE(flags);
+            s = {bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8), bool(flags & 16),
+                 bool(flags & 32), bool(flags & 64), (flags & 128) ? Mode::Fill : Mode::Disabled, Mode::Reuse};
+            const bool valid = flags == 320 || flags == 321;
+            EXPECT_EQ(s.Flags(), flags);
+            EXPECT_EQ(Settings::ValidFlags(flags), valid);
+            EXPECT_EQ(s.HasValidCacheModes(), valid);
+            EXPECT_EQ(s.CacheMode(), valid ? Mode::Reuse : Mode::Disabled);
+            EXPECT_EQ(IsValidRenderFrameSettings(settings), valid);
+        }
+        EXPECT_FALSE(Settings::ValidFlags(0x80000140u));
+        EXPECT_FALSE(Settings::ValidCacheModes(320, Mode::Disabled, Mode::Disabled));
+        EXPECT_FALSE(Settings::ValidCacheModes(192, Mode::Disabled, Mode::Verify));
+        EXPECT_FALSE(Settings::ValidCacheModes(64, Mode::Disabled, Mode::Source));
+        s = {.gatherProbes = true};
+        for (uint32 i = 0; i < 256; ++i)
+        {
+            s.radianceMode = static_cast<Mode>(i);
+            EXPECT_EQ(s.HasValidCacheModes(), i <= 4);
+            EXPECT_EQ(IsValidRenderFrameSettings(settings), i <= 4);
+        }
+        s.radianceMode = Mode::Verify;
+        settings.pipelineRequest.quality = RenderQualityTier::Medium;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceEnabled;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        rt.maxRaysPerPixel = 2;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.maxRaysPerPixel = 1;
+        rt.enableLitReflections = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+    }
+
+    TEST(RenderContractsValidation, AdaptiveRequiresGatherWithoutScreenAuditOrCaches)
+    {
+        using Settings = RenderSceneGISamplingSettings;
+        using Adaptive = RenderSceneGIAdaptiveMode;
+        using Cache = RenderSceneGICacheMode;
+        static_assert(Settings::VersionForFlags(321) == 4u && Settings::VersionForFlags(576) == 5u &&
+                      Settings::VersionForFlags(577) == 5u);
+        EXPECT_STREQ(GetRenderSceneGIAdaptiveModeName(Adaptive::Observe), "observe");
+        EXPECT_STREQ(GetRenderSceneGIAdaptiveModeName(Adaptive::Reuse), "reuse");
+        EXPECT_STREQ(GetRenderSceneGIAdaptiveModeName(static_cast<Adaptive>(255)), "unknown");
+        RenderFrameSettings settings;
+        settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        settings.postProcess.enabled = settings.postProcess.enableVelocityOutput = true;
+        settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        auto& rt = settings.rayTracing;
+        rt.enabled = rt.enableDiffuseGI = rt.enableSceneGI = true;
+        auto& s = rt.sceneGISampling;
+        EXPECT_EQ(s.adaptiveMode, Adaptive::Disabled);
+        for (uint32 flags = 512; flags < 1024; ++flags)
+        {
+            SCOPED_TRACE(flags);
+            s = {bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8), bool(flags & 16),
+                 bool(flags & 32), bool(flags & 64), (flags & 128) ? Cache::Fill : Cache::Disabled,
+                 (flags & 256) ? Cache::Source : Cache::Disabled, Adaptive::Observe};
+            const bool valid = flags == 576 || flags == 577;
+            EXPECT_EQ(s.Flags(), flags);
+            EXPECT_EQ(Settings::ValidFlags(flags), valid);
+            EXPECT_EQ(s.HasValidAdaptiveMode(), valid);
+            EXPECT_EQ(s.HasValidCacheModes(), valid);
+            EXPECT_EQ(s.CacheMode(), Cache::Disabled);
+            EXPECT_EQ(IsValidRenderFrameSettings(settings), valid);
+        }
+        EXPECT_FALSE(Settings::ValidFlags(0x80000240u));
+        EXPECT_FALSE(Settings::ValidAdaptiveMode(576, Adaptive::Disabled));
+        EXPECT_FALSE(Settings::ValidAdaptiveMode(64, Adaptive::Observe));
+        EXPECT_FALSE(Settings::ValidCacheModes(576, Cache::Disabled, Cache::Disabled));
+        EXPECT_FALSE(Settings::ValidCacheModes(577, Cache::Reuse, Cache::Disabled, Adaptive::Reuse));
+        s = {.gatherProbes = true};
+        for (uint32 i = 0; i < 256; ++i)
+        {
+            s.adaptiveMode = static_cast<Adaptive>(i);
+            EXPECT_EQ(s.HasValidCacheModes(), i <= 2);
+            EXPECT_EQ(IsValidRenderFrameSettings(settings), i <= 2);
+        }
+        s.adaptiveMode = Adaptive::Reuse;
+        settings.pipelineRequest.quality = RenderQualityTier::Medium;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.pipelineRequest.quality = RenderQualityTier::High;
+        settings.gpuCulling.mode = RenderGPUDrivenMode::Auto;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+        rt.maxRaysPerPixel = 2;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.maxRaysPerPixel = 1;
+        rt.enableLitReflections = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+    }
+
+    TEST(RenderContractsValidation, AdaptiveKeepsOriginalPlanAndBudgetsOnlyPhysicalDirections)
+    {
+        using Adaptive = RenderSceneGIAdaptiveMode;
+        constexpr uint64 frame = uint64{11} << 32u;
+        RenderSceneGISamplingStats s{5, 577, 1, 64, 28, 92};
+        s.gather = RenderSceneGIGatherStats{2560, 1440, 1280, 180, 2, 8, 32, 32, 88, 32, 8, 26, 2, 120, 0};
+        EXPECT_FALSE(s.adaptive);
+        EXPECT_FALSE(s.Matches(120, 577));
+        auto& a = s.adaptive.emplace();
+        a = {Adaptive::Reuse, frame - 1, 8, 1, 1, 1, 0, 5, 3, 5, 1, 1, 3, 2, 3, 26, 0};
+        ASSERT_TRUE(s.Matches(120, 577));
+        ASSERT_TRUE(a.MatchesFrame(frame));
+        EXPECT_FALSE(a.MatchesFrame(0));
+        EXPECT_FALSE(a.MatchesFrame(frame - 1));
+        EXPECT_FALSE(a.MatchesFrame(frame + 1));
+        EXPECT_EQ(s.DirectionCount(), 34u);
+        EXPECT_TRUE(s.MatchesPhysicalRays(34, 0));
+        EXPECT_FALSE(s.MatchesPhysicalRays(40, 0));
+        const auto reject = [&](auto edit)
+        {
+            auto bad = s;
+            edit(bad, *bad.adaptive);
+            EXPECT_FALSE(bad.Matches(120, bad.flags));
+        };
+        reject([](auto& v, auto&) { v.version = 2; });
+        reject([](auto& v, auto&) { v.gather.reset(); });
+        reject([](auto& v, auto&) { v.radianceCache.emplace(); });
+        reject([](auto& v, auto&) { v.surfaceCache.emplace(); });
+        reject([](auto& v, auto&) { ++v.tracedReceivers; --v.sharedReceivers; });
+        reject([](auto& v, auto&) { --v.gather->resolvedFallback; });
+        reject([](auto& v, auto&) { ++v.gather->plannedFallback; });
+        reject([](auto& v, auto&) { --v.gather->fallbackRays; });
+        reject([](auto& v, auto&) { v.gather->fallbackRays = 26u * 128u + 1u; });
+        reject([](auto&, auto& q) { q.mode = Adaptive::Disabled; });
+        reject([](auto&, auto& q) { q.mode = static_cast<Adaptive>(255); });
+        reject([](auto&, auto& q) { q.mode = Adaptive::Observe; });
+        reject([](auto&, auto& q) { q.sourceFrame = 0; });
+        reject([](auto&, auto& q) { ++q.failures; });
+        reject([](auto&, auto& q) { ++q.fullQuads; ++q.historyRejected; });
+        reject([](auto&, auto& q) { ++q.motionRejected; });
+        reject([](auto&, auto& q) { ++q.surfaceRejected; });
+        reject([](auto&, auto& q) { --q.materialRejected; });
+        reject([](auto&, auto& q) { q.plannedMasked = 6; });
+        reject([](auto&, auto& q) { ++q.testedQuads; });
+        reject([](auto&, auto& q) { --q.contactRejected; });
+        reject([](auto&, auto& q) { ++q.varianceRejected; });
+        reject([](auto&, auto& q) { q.safeMasked = 0; });
+        reject([](auto&, auto& q) { q.safeMasked = 4; });
+        reject([](auto&, auto& q) { q.plannedMasked = 1; });
+        reject([](auto&, auto& q) { ++q.sharedQuads; });
+        reject([](auto&, auto& q) { --q.physicalFallback; });
+        reject([](auto&, auto& q) { q.historyRejected = 0xffffffffu; ++q.motionRejected; });
+        reject([](auto&, auto& q) { q.varianceRejected = 0xffffffffu; q.contactRejected = 3u; });
+        reject([](auto&, auto& q) { q.fullQuads = 0x40000008u; q.historyRejected = 0x40000000u; });
+        s.flags = 576;
+        a.mode = Adaptive::Observe;
+        a.sharedQuads = 0;
+        s.gather->fallbackRays = a.physicalFallback = 32;
+        s.tracedReceivers = 34;
+        s.sharedReceivers = 86;
+        ASSERT_TRUE(s.Matches(120, 576));
+        EXPECT_EQ(s.DirectionCount(), 40u);
+        EXPECT_TRUE(s.MatchesPhysicalRays(40, 0));
+        a = {Adaptive::Reuse, 0, 8, 1, 1, 1, 5};
+        a.physicalFallback = 32;
+        EXPECT_TRUE(a.MatchesFrame(frame));
+        ASSERT_TRUE(s.Matches(120, 576));
+        s.gather->width = 7;
+        EXPECT_FALSE(a.Matches(*s.gather)); // No full tile in this extent.
+    }
+
+    TEST(RenderContractsValidation, RadianceQueriesFreshTailsAndWritesAreDisjoint)
+    {
+        using Mode = RenderSceneGIRadianceMode;
+        constexpr uint64 frame = (uint64{9} << 32u) + 4u;
+        RenderSceneGISamplingStats s{4, 321, 1, 64, 6, 114};
+        s.gather = RenderSceneGIGatherStats{2560, 1440, 1280, 180, 2, 8, 4, 4, 116, 4, 16, 7, 2, 120, 0};
+        EXPECT_FALSE(s.radianceCache);
+        EXPECT_FALSE(s.Matches(120, 321));
+        auto& c = s.radianceCache.emplace();
+        c = {Mode::Reuse, 11, frame - 8, 131072, 32, 11, 11, 5, 4, 1, 1, 1, 4, 1, 1, 1, 8, 1, 2, 3, 0};
+        ASSERT_TRUE(s.Matches(120, 321));
+        EXPECT_FALSE(s.Matches(120, 65));
+        EXPECT_TRUE(c.MatchesFrame(frame));
+        EXPECT_FALSE(c.MatchesFrame(0));
+        EXPECT_FALSE(c.MatchesFrame(frame + 1));
+        EXPECT_FALSE(c.MatchesFrame(frame - 8));
+        EXPECT_FALSE(c.MatchesFrame(frame - 9));
+        const auto reject = [&](auto edit)
+        {
+            auto bad = s;
+            edit(bad, *bad.radianceCache);
+            EXPECT_FALSE(bad.Matches(120, bad.flags));
+        };
+        reject([](auto& v, auto&) { v.version = 3; });
+        reject([](auto& v, auto&) { v.version = 2; v.flags = 65; });
+        reject([](auto& v, auto&) { v.surfaceCache.emplace(); });
+        reject([](auto& v, auto&) { v.screen.emplace(); });
+        reject([](auto& v, auto&) { v.gather.reset(); });
+        reject([](auto&, auto& v) { v.mode = Mode::Disabled; });
+        reject([](auto&, auto& v) { v.mode = static_cast<Mode>(99); });
+        reject([](auto&, auto& v) { v.generation = 0; });
+        reject([](auto&, auto& v) { v.capacity = 65536; });
+        reject([](auto&, auto& v) { v.stride = 48; });
+        reject([](auto&, auto& v) { v.sourceFrame = 0; });
+        reject([](auto&, auto& v) { ++v.failures; });
+        reject([](auto&, auto& v) { ++v.highResiduals; });
+        reject([](auto&, auto& v) { ++v.verified; });
+        reject([](auto&, auto& v) { ++v.queries; });
+        reject([](auto&, auto& v) { ++v.poisoned; });
+        reject([](auto&, auto& v) { --v.underfilled; });
+        reject([](auto&, auto& v) { ++v.keyMisses; });
+        reject([](auto&, auto& v) { ++v.collisions; });
+        reject([](auto&, auto& v) { --v.rejected; });
+        reject([](auto&, auto& v) { ++v.overflow; });
+        reject([](auto&, auto& v) { ++v.refreshed; });
+        reject([](auto&, auto& v) { v.tailSegments = 6; });
+        reject([](auto&, auto& v) { v.tailSegments = 7 * 63 + 1; });
+        reject([](auto& v, auto& r) { v.segmentLimit = 32; r.tailSegments = 7 * 31 + 1; });
+        reject([](auto&, auto& v) { v.hits = 7; v.keyMisses = 0xffffffffu; v.refreshed = v.verified = 3; });
+        reject([](auto&, auto& v) { v.written = 6; v.overflow = 0xffffffffu; });
+        reject([](auto&, auto& v) { v.reused = 0xffffffffu; v.refreshed = v.verified = 6; });
+        s.flags = 320;
+        c = {Mode::Source, 1, 0, 131072, 32, 12};
+        c.tailSegments = 12;
+        ASSERT_TRUE(s.Matches(120, 320));
+        reject([](auto&, auto& v) { v.written = 1; });
+        reject([](auto&, auto& v) { v.sourceFrame = 1; v.queries = v.keyMisses = v.eligible; });
+        reject([](auto&, auto& v) { ++v.eligible; ++v.tailSegments; });
+        c.written = c.eligible;
+        for (auto mode : {Mode::Fill, Mode::Verify, Mode::Reuse})
+        {
+            c.mode = mode;
+            EXPECT_TRUE(s.Matches(120, 320)); // Cold frame, no prior table.
+        }
+        c.mode = Mode::Fill;
+        reject([](auto&, auto& v) { v.sourceFrame = 1; v.queries = v.keyMisses = v.eligible; });
+        c.mode = Mode::Verify;
+        c.sourceFrame = frame - 1;
+        c.queries = c.hits = c.verified = c.highResiduals = c.eligible;
+        ASSERT_TRUE(s.Matches(120, 320));
+        reject([](auto&, auto& v) { ++v.reused; --v.written; });
+        reject([](auto&, auto& v) { --v.verified; v.highResiduals = 0; });
+        c = {Mode::Fill, 2, 0, 131072, 32, 131073};
+        c.written = c.tailSegments = c.eligible;
+        EXPECT_TRUE(c.Matches()); // Multiple contributions per occupied cell.
+    }
+
+    TEST(RenderContractsValidation, SurfaceCountersRequireExactFreshRawTriangleAccounting)
+    {
+        using Mode = RenderSceneGISurfaceMode;
+        const uint64 frame = (uint64{3} << 32) + 4;
+        RenderSceneGISamplingStats s{3, 193, 1, 64, 1, 63};
+        s.gather = RenderSceneGIGatherStats{8, 8, 4, 1, 1, 4, 0, 0, 64, 0, 8, 0, 1, 64, 0};
+        EXPECT_FALSE(s.surfaceCache);
+        EXPECT_FALSE(s.Matches(64, 193));
+        auto& cache = s.surfaceCache.emplace();
+        cache = {Mode::Reuse, 9, frame - 8, 65536, 48, 5, 5, 4, 3, 2, 3, 1, 1};
+        ASSERT_TRUE(s.Matches(64, 193));
+        EXPECT_TRUE(cache.MatchesFrame(frame));
+        EXPECT_FALSE(cache.MatchesFrame(0));
+        EXPECT_FALSE(cache.MatchesFrame(frame + 1));
+        EXPECT_FALSE(cache.MatchesFrame(frame - 8));
+        EXPECT_FALSE(cache.MatchesFrame(frame - 9));
+        const auto reject = [&](auto edit)
+        {
+            auto bad = s;
+            edit(bad, *bad.surfaceCache);
+            EXPECT_FALSE(bad.Matches(64, bad.flags));
+        };
+        reject([](auto& v, auto&) { v.gather.reset(); });
+        reject([](auto& v, auto&) { v.version = 2; });
+        reject([](auto& v, auto&) { v.version = 2; v.flags = 65; });
+        reject([](auto&, auto& c) { c.mode = Mode::Disabled; });
+        reject([](auto&, auto& c) { c.mode = static_cast<Mode>(255); });
+        reject([](auto&, auto& c) { c.generation = 0; });
+        reject([](auto&, auto& c) { --c.capacity; });
+        reject([](auto&, auto& c) { ++c.stride; });
+        reject([](auto&, auto& c) { c.sourceFrame = 0; });
+        reject([](auto&, auto& c) { --c.queries; });
+        reject([](auto&, auto& c) { c.hits = 6; c.reused = 5; });
+        reject([](auto&, auto& c) { c.written = 6; c.contended = 0xffffffffu; });
+        reject([](auto&, auto& c) { c.reused = 0xffffffffu; c.refreshed = c.verified = 5; });
+        reject([](auto&, auto& c) { ++c.verified; });
+        reject([](auto&, auto& c) { ++c.mismatches; });
+        reject([](auto&, auto& c) { ++c.failures; });
+        reject([](auto&, auto& c) { c.written = c.eligible = c.queries = 65537; c.contended = 0; });
+        s.flags = 192;
+        cache = {Mode::Source, 7, 0, 65536, 48, 5};
+        ASSERT_TRUE(s.Matches(64, 192));
+        EXPECT_TRUE(cache.MatchesFrame(frame));
+        reject([](auto&, auto& c) { ++c.written; });
+        reject([](auto&, auto& c) { c.sourceFrame = 1; c.queries = c.eligible; });
+        cache = {Mode::Fill, 7, 0, 65536, 48, 5, 0, 0, 3, 2};
+        ASSERT_TRUE(s.Matches(64, 192));
+        reject([](auto&, auto& c) { c.sourceFrame = 1; c.queries = c.eligible; });
+        for (const auto mode : {Mode::Reuse, Mode::Verify})
+        {
+            cache.mode = mode;
+            EXPECT_TRUE(s.Matches(64, 192)); // Honest cold miss, no queries.
+        }
+        cache.sourceFrame = frame - 1;
+        cache.queries = 5;
+        cache.hits = cache.verified = 4;
+        EXPECT_TRUE(s.Matches(64, 192));
+        reject([](auto&, auto& c) { --c.verified; });
+        reject([](auto&, auto& c) { ++c.reused; });
+    }
+
+    TEST(RenderContractsValidation, GatherBindsPlanCompactDispatchAndNativeResolve)
+    {
+        using Settings = RenderSceneGISamplingSettings;
+        static_assert(Settings::VersionForFlags(0) == 1 && Settings::VersionForFlags(51) == 1);
+        static_assert(Settings::VersionForFlags(64) == 2 && Settings::VersionForFlags(65) == 2);
+        RenderSceneGISamplingStats sampling{2, 64, 1, 64, 2, 126};
+        EXPECT_FALSE(sampling.gather);
+        EXPECT_FALSE(sampling.Matches(128, 64));
+        auto& g = sampling.gather.emplace();
+        // Two complete cells, one partial column and one partial row.
+        g = {17, 9, 12, 2, 2, 8, 0, 0, 128, 0, 8, 0, 2, 128, 0};
+        ASSERT_TRUE(sampling.Matches(128, 64));
+        EXPECT_EQ(sampling.DirectionCount(), 8u);
+        EXPECT_FALSE(sampling.Matches(128, 65));
+        const auto reject = [&](auto edit)
+        {
+            auto bad = sampling;
+            edit(bad, *bad.gather);
+            EXPECT_FALSE(bad.Matches(128, bad.flags));
+        };
+        reject([](auto& s, auto&) { s.version = 1; });
+        reject([](auto& s, auto&) { s.flags = 2; s.version = 1; });
+        reject([](auto& s, auto&) { s.screen.emplace(); });
+        reject([](auto& s, auto&) { s.maskCandidates = 1; });
+        reject([](auto& s, auto&) { ++s.tracedReceivers; --s.sharedReceivers; });
+        reject([](auto&, auto& v) { v.width = 0; });
+        reject([](auto&, auto& v) { v.height = 0; });
+        reject([](auto&, auto& v) { v.dispatchWidth = v.width; v.dispatchHeight = v.height; });
+        reject([](auto&, auto& v) { --v.dispatchWidth; });
+        reject([](auto&, auto& v) { --v.dispatchHeight; });
+        reject([](auto&, auto& v) { v.width = 0xffffffffu; v.dispatchWidth = 0; });
+        reject([](auto&, auto& v) { v.width = v.height = 8; v.dispatchWidth = 4; v.dispatchHeight = 1; });
+        reject([](auto&, auto& v) { ++v.plannedProbes; });
+        reject([](auto&, auto& v) { ++v.plannedReceivers; });
+        reject([](auto&, auto& v) { ++v.plannedFallback; });
+        reject([](auto&, auto& v) { ++v.resolvedFallback; });
+        reject([](auto&, auto& v) { ++v.invalidPlans; });
+        reject([](auto&, auto& v) { ++v.probeDirections; });
+        reject([](auto&, auto& v) { --v.probeRays; });
+        reject([](auto&, auto& v) { ++v.fallbackRays; });
+        reject([](auto&, auto& v) { v.probeRays = 1025; });
+        sampling.flags = 65;
+        ASSERT_TRUE(sampling.Matches(128, 65));
+        g = {2560, 1440, 1280, 180, 1, 4, 0, 0, 4, 0, 4, 0, 1, 4, 0};
+        sampling.tracedReceivers = 1;
+        sampling.sharedReceivers = 3;
+        EXPECT_TRUE(sampling.Matches(4, 65));
+        g.gatheredReceivers = g.plannedReceivers = 3;
+        sampling.sharedReceivers = 2;
+        EXPECT_FALSE(sampling.Matches(3, 65));
+        g.gatheredReceivers = g.plannedReceivers = 65;
+        sampling.sharedReceivers = 64;
+        EXPECT_FALSE(sampling.Matches(65, 65));
+    }
+
+    TEST(RenderContractsValidation, PartialTileCanDispatchButCannotSupplyAProbe)
+    {
+        RenderSceneGISamplingStats sampling{2, 64, 1, 64, 1, 3};
+        auto& g = sampling.gather.emplace();
+        g = {7, 7, 4, 1, 1, 4, 0, 0, 4, 0, 4, 0, 1, 4, 0};
+        EXPECT_FALSE(sampling.Matches(4, 64));
+        g.width = g.height = 8;
+        EXPECT_TRUE(sampling.Matches(4, 64));
+    }
+
+    TEST(RenderContractsValidation, GatherCountsDoNotWrapAt32Bits)
+    {
+        RenderSceneGISamplingStats sampling{2, 64, 1, 64, 1, 0};
+        auto& g = sampling.gather.emplace();
+        // Four times the probe count cannot wrap back into four directions.
+        g = {524288, 524288, 262144, 65536, 0x40000001u, 4, 0, 0, 4, 0, 4, 0, 0x40000001u, 4, 0};
+        sampling.tracedReceivers = g.activeProbes;
+        sampling.sharedReceivers = 0xc0000003u;
+        EXPECT_FALSE(sampling.Matches(4, 64));
+        g = {65536, 65536, 32768, 8192, 1, 4, 0xfffffffbu, 0xfffffffbu, 4, 0xfffffffbu,
+             5, 0xfffffffbu, 1, 0xffffffffu, 0};
+        sampling.tracedReceivers = 0xfffffffcu;
+        sampling.sharedReceivers = 3;
+        EXPECT_FALSE(sampling.Matches(0xffffffffu, 64));
+        EXPECT_FALSE(g.MatchesPhysicalRays(0, 0, 64));
+        g.fallbackReceivers = 0xffffffffu;
+        EXPECT_EQ(sampling.DirectionCount(), 0x100000003ull);
+    }
+
+    TEST(RenderContractsValidation, ScreenSamplingConservesFirstSegmentsAndVerificationOutcomes)
+    {
+        RenderSceneGISamplingStats sampling{1, 19, 1, 64, 12, 8};
+        EXPECT_FALSE(sampling.Matches(20, 19));
+        auto& screen = sampling.screen.emplace();
+        screen = {.attempted = 12, .proposed = 5, .reused = 5, .hardwareFirst = 7, .eligibleSlots = 2};
+        ASSERT_TRUE(sampling.Matches(20, 19));
+        EXPECT_FALSE(sampling.Matches(20, 18));
+        const auto reject = [&](auto edit)
+        {
+            auto bad = sampling;
+            edit(*bad.screen);
+            EXPECT_FALSE(bad.Matches(20, bad.flags));
+        };
+        reject([](auto& s) { ++s.attempted; });
+        reject([](auto& s) { --s.reused; });
+        reject([](auto& s) { --s.hardwareFirst; });
+        reject([](auto& s) { s.matched = 1; });
+        reject([](auto& s) { s.eligibleSlots = 0; });
+        reject([](auto& s) { s.sceneBlocked = 1; });
+        sampling.flags = 3;
+        EXPECT_FALSE(sampling.Matches(20, 3));
+        sampling.flags = 51;
+        EXPECT_FALSE(sampling.Matches(20, 51));
+        screen = {.attempted = 12, .proposed = 5, .hardwareFirst = 12, .matched = 1,
+                  .differentMaterial = 1, .differentPosition = 1, .differentNormal = 1,
+                  .differentTransport = 1, .eligibleSlots = 1};
+        ASSERT_TRUE(sampling.Matches(20, 51));
+        reject([](auto& s) { s.differentTransport = 0; });
+        reject([](auto& s) { ++s.differentNormal; });
+        reject([](auto& s) { s.proposed = 13; s.matched = 9; });
+        reject([](auto& s) { s.differentMaterial = 0xffffffffu; s.differentPosition = 3; });
+        screen = {.attempted = 12, .hardwareFirst = 12, .sceneBlocked = 1};
+        EXPECT_TRUE(sampling.Matches(20, 51));
+        reject([](auto& s) { s.sceneBlocked = 2; });
+        screen.sceneBlocked = 0;
+        EXPECT_TRUE(sampling.Matches(20, 51));
+        // Exercise both the largest legal total and a sum beyond that total.
+        screen = {.attempted = 0xffffffffu, .proposed = 0xffffffffu, .reused = 0xffffffffu,
+                  .hardwareFirst = 0u, .eligibleSlots = 1u};
+        EXPECT_TRUE(screen.Matches(0xffffffffu, false));
+        screen.hardwareFirst = 1;
+        EXPECT_FALSE(screen.Matches(0xffffffffu, false));
+    }
+
     TEST(RenderContractsValidation, PointBounceRequiresRawDiffuseAndValidReceiverGeometry)
     {
         RenderFrameSettings settings;
@@ -588,6 +1193,18 @@ namespace
         settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
         settings.postProcess.enableVelocityOutput = true;
         EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        EXPECT_FALSE(settings.rayTracing.enablePointLightDiffuseGI);
+        settings.rayTracing.enablePointLightDiffuseGI = true;
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.enableDiffuseGI = false;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.enabled = false;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.enabled = true;
+        settings.rayTracing.enableDiffuseGI = true;
+        settings.rayTracing.enableLitReflections = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.rayTracing.enablePointLightDiffuseGI = false;
         settings.rayTracing.enableLitReflections=true;
         EXPECT_TRUE(IsValidRenderFrameSettings(settings));
         settings.postProcess.enableSSR=true;
@@ -612,6 +1229,45 @@ namespace
         settings.rayTracing.budgetEnabled = false;
         settings.postProcess.enableVelocityOutput = false;
         EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+    }
+
+    TEST(RenderContractsValidation, SplitPointLightHistoryRequiresSupportedDiffuseGI)
+    {
+        RenderFrameSettings settings;
+        auto& rt = settings.rayTracing;
+        EXPECT_FALSE(rt.enableSplitPointLightGIHistory);
+        settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+        settings.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        settings.postProcess.enableVelocityOutput = true;
+        rt.enabled = true;
+        rt.enableDiffuseGI = true;
+        rt.enableSplitPointLightGIHistory = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+
+        rt.enablePointLightDiffuseGI = true;
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        rt.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::TemporalDiffuse;
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
+        for (auto view : {RenderDiffuseGIDiagnosticView::RawDiffuse,
+                          RenderDiffuseGIDiagnosticView::SpatialDiffuse,
+                          RenderDiffuseGIDiagnosticView::RasterDiffuse,
+                          RenderDiffuseGIDiagnosticView::SelectedSpecular,
+                          RenderDiffuseGIDiagnosticView::Residual})
+        {
+            rt.diffuseGIDiagnosticView = view;
+            EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        }
+        rt.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::Beauty;
+        settings.postProcess.exposureSettings.mode = RenderExposureMode::HistogramAuto;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        settings.postProcess.exposureSettings.mode = RenderExposureMode::ManualEV100;
+        rt.enableLitReflections = true;
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.enableLitReflections = false;
+        rt.pointBounceProbe = RenderPointBounceProbe{};
+        EXPECT_FALSE(IsValidRenderFrameSettings(settings));
+        rt.pointBounceProbe.reset();
+        EXPECT_TRUE(IsValidRenderFrameSettings(settings));
     }
 
     TEST(RenderContractsValidation,
@@ -2713,6 +3369,56 @@ namespace
                            ResourceUploadRequestCreateCode::InvalidPayload);
     }
 
+    TEST(RenderContractsValidation, DisplayStudyRequiresAFullNativeNonProbeColorRequest)
+    {
+        auto header = MakeValidFrameHeader();
+        auto view = MakeValidView();
+        header.outputWidth = view.viewportWidth = 2560;
+        header.outputHeight = view.viewportHeight = 1440;
+        RenderFrameSettings settings;
+        auto& post = settings.postProcess;
+        post.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        post.enableVelocityOutput = true;
+        post.captureDisplayInput = true;
+        RenderFrameCaptureRequest capture;
+        const auto prepare = [&]
+        {
+            return RenderFramePacketV5::Create(header,view,settings,capture,MakeCompleteDiagnostics());
+        };
+        ASSERT_NE(prepare(), nullptr);
+        capture.kind = RenderFrameCaptureKind::Color;
+        capture.requestId = 1;
+        capture.width = 2560;
+        capture.height = 1440;
+        ASSERT_NE(prepare(), nullptr);
+        capture.pixelProbeEnabled = true;
+        EXPECT_EQ(prepare(), nullptr);
+        post.captureDisplayInput = false;
+        EXPECT_NE(prepare(), nullptr);
+        post.captureDisplayInput = true;
+        capture.pixelProbeEnabled = false;
+        capture.kind = RenderFrameCaptureKind::Depth;
+        EXPECT_EQ(prepare(), nullptr);
+        capture.kind = RenderFrameCaptureKind::Color;
+        capture.height = 720;
+        EXPECT_EQ(prepare(), nullptr);
+        capture.height = 1440;
+        header.outputWidth = view.viewportWidth = capture.width = 1920;
+        EXPECT_EQ(prepare(), nullptr);
+        header.outputWidth = view.viewportWidth = capture.width = 2560;
+        post.enableColorGrading = false;
+        EXPECT_EQ(prepare(), nullptr);
+        post.enableColorGrading = true;
+        post.displayResponse = {1.0f,0.9f,1.1f,0.6f};
+        EXPECT_NE(prepare(), nullptr);
+        post.displayResponse[2] = 0.0f;
+        EXPECT_EQ(prepare(), nullptr);
+        post.displayResponse = {0.0f,0.0f,0.0f,1.0f};
+        EXPECT_NE(prepare(), nullptr);
+        post.displayResponse[3] = std::numeric_limits<float32>::quiet_NaN();
+        EXPECT_EQ(prepare(), nullptr);
+    }
+
     TEST(RenderContractsValidation,
          ViewClearPolicyIsVersionedCopiedAndRejectsInvalidValues)
     {
@@ -3487,6 +4193,445 @@ namespace
             settings, neutralLuminance, 1.0f / 60.0f, &invalidPrevious);
         EXPECT_EQ(invalid.code, RenderExposureResolveCode::InvalidPreviousState);
         EXPECT_FALSE(invalid.Succeeded());
+    }
+
+    MaterialDefinition MakeTransportFixture(uint32 flags)
+    {
+        MaterialDefinition material;
+        auto& source = material.parameters;
+        auto& descriptor = material.descriptor;
+        source.metallicFactor = 0.0f;
+        source.transport.flags = flags;
+        if (flags == RVX_MATERIAL_TRANSPORT_LEAF)
+        {
+            source.doubleSided = true;
+            source.transport.leafWeight = 0.4f;
+            descriptor.cullMode = MaterialCullMode::NoCull;
+        }
+        if (flags == RVX_MATERIAL_TRANSPORT_SOLID)
+        {
+            source.alphaMode = MaterialSourceAlphaMode::Blend;
+            source.thickness = 0.02f;
+            source.transmission = 0.9f;
+            descriptor.shadingModel = MaterialShadingModel::ThinTransmission;
+            descriptor.programFamily = GetMaterialProgramFamily(descriptor.shadingModel);
+            descriptor.blendMode = MaterialBlendMode::AlphaBlend;
+            descriptor.translucencyPhase = MaterialTranslucencyPhase::Standard;
+        }
+        descriptor.parameterLayoutHash = GetMaterialParameterLayoutHash(source);
+        descriptor.featureMask = GetMaterialFeatureMask(source, material.textureSlots);
+        return material;
+    }
+
+    TEST(RenderContractsValidation, MaterialTransportPreservesV2IdentityAndOpaqueRoute)
+    {
+        auto legacy = MakeTransportFixture(0);
+        std::string error;
+        ASSERT_TRUE(ValidateMaterialDefinition(legacy, error)) << error;
+        EXPECT_EQ(legacy.descriptor.parameterLayoutHash, GetMaterialParameterLayoutHashV2());
+        EXPECT_EQ(legacy.descriptor.featureMask, GetMaterialFeatureMaskV2(legacy.parameters, {}));
+        EXPECT_NE(GetMaterialParameterLayoutHashV3(), GetMaterialParameterLayoutHashV2());
+        EXPECT_EQ(ClassifySurfacePathEligibility(legacy.descriptor), SurfacePathEligibility::DeferredOpaque);
+        // An explicit zero-strength extension still has a different identity.
+        const auto fabric = MakeTransportFixture(RVX_MATERIAL_TRANSPORT_ANISOTROPY);
+        EXPECT_NE(fabric.descriptor.featureMask, legacy.descriptor.featureMask);
+        EXPECT_EQ(GetMaterialFeatureMaskV2(fabric.parameters, {}), legacy.descriptor.featureMask);
+        legacy.parameters.transport.sheenRoughness = 0.2f;
+        EXPECT_FALSE(ValidateMaterialDefinition(legacy, error));
+        EXPECT_FALSE(error.empty());
+    }
+
+    TEST(RenderContractsValidation, MaterialTransportRequiresExactLayoutMaskAndDedicatedSurfaceRoute)
+    {
+        for (uint32 flags : {RVX_MATERIAL_TRANSPORT_ANISOTROPY, RVX_MATERIAL_TRANSPORT_SHEEN,
+                RVX_MATERIAL_TRANSPORT_ANISOTROPY | RVX_MATERIAL_TRANSPORT_SHEEN,
+                RVX_MATERIAL_TRANSPORT_LEAF, RVX_MATERIAL_TRANSPORT_SOLID,
+                RVX_MATERIAL_TRANSPORT_SUBSURFACE, RVX_MATERIAL_TRANSPORT_FIBER})
+        {
+            SCOPED_TRACE(flags);
+            std::string error;
+            auto fixture = MakeTransportFixture(flags);
+            ASSERT_TRUE(ValidateMaterialDefinition(fixture, error)) << error;
+            EXPECT_EQ(fixture.descriptor.parameterLayoutHash, GetMaterialParameterLayoutHashV3());
+            EXPECT_EQ(ClassifySurfacePathEligibility(fixture.descriptor),
+                flags == RVX_MATERIAL_TRANSPORT_SOLID ? SurfacePathEligibility::ForwardTranslucency
+                                                      : SurfacePathEligibility::ForwardSpecialOpaque);
+            auto broken = fixture;
+            broken.descriptor.parameterLayoutHash = GetMaterialParameterLayoutHashV2();
+            EXPECT_FALSE(ValidateMaterialStaticDescriptor(broken.descriptor, error));
+            broken = fixture;
+            broken.descriptor.featureMask &= ~RVX_MATERIAL_TRANSPORT_FEATURE_MASK;
+            EXPECT_FALSE(ValidateMaterialDefinition(broken, error));
+            broken = fixture;
+            broken.parameters.transport = {};
+            EXPECT_FALSE(ValidateMaterialDescriptorSourceCompatibility(
+                broken.descriptor, broken.parameters, error));
+        }
+    }
+
+    TEST(RenderContractsValidation, MaterialTransportRejectsUnknownInactiveOrNonfiniteParameters)
+    {
+        const auto invalid = [](uint32 flags, auto mutate)
+        {
+            auto fixture = MakeTransportFixture(flags);
+            mutate(fixture.parameters.transport);
+            std::string error;
+            EXPECT_FALSE(ValidateMaterialSourceData(fixture.parameters, error));
+            EXPECT_FALSE(error.empty());
+        };
+        invalid(1u << 31u, [](auto&) {});
+        invalid(RVX_MATERIAL_TRANSPORT_LEAF | RVX_MATERIAL_TRANSPORT_SHEEN, [](auto&) {});
+        invalid(RVX_MATERIAL_TRANSPORT_ANISOTROPY, [](auto& p) {
+            p.anisotropyRotation = std::numeric_limits<float32>::quiet_NaN();
+        });
+        invalid(RVX_MATERIAL_TRANSPORT_ANISOTROPY, [](auto& p) { p.anisotropyStrength = 1.01f; });
+        invalid(RVX_MATERIAL_TRANSPORT_SHEEN, [](auto& p) { p.sheenColor.g = -0.01f; });
+        invalid(RVX_MATERIAL_TRANSPORT_SHEEN, [](auto& p) { p.leafColor.b = 0.1f; });
+        invalid(RVX_MATERIAL_TRANSPORT_LEAF, [](auto& p) { p.leafWeight = 1.1f; });
+        invalid(RVX_MATERIAL_TRANSPORT_SUBSURFACE, [](auto& p) { p.meanFreePathMeters.z = 0.0f; });
+        invalid(RVX_MATERIAL_TRANSPORT_FIBER, [](auto& p) { p.azimuthalRoughness = -1.0f; });
+        invalid(RVX_MATERIAL_TRANSPORT_FIBER, [](auto& p) { p.fiberAbsorption.x = -1.0f; });
+        invalid(RVX_MATERIAL_TRANSPORT_FIBER, [](auto& p) {
+            p.longitudinalRoughness = std::numeric_limits<float32>::infinity();
+        });
+    }
+
+    TEST(RenderContractsValidation, MaterialTransportRejectsUnsupportedSurfaceAndMissingVolume)
+    {
+        auto leaf = MakeTransportFixture(RVX_MATERIAL_TRANSPORT_LEAF);
+        leaf.descriptor.cullMode = MaterialCullMode::Back;
+        leaf.parameters.doubleSided = false;
+        std::string error;
+        EXPECT_FALSE(ValidateMaterialDefinition(leaf, error));
+        auto solid = MakeTransportFixture(RVX_MATERIAL_TRANSPORT_SOLID);
+        solid.parameters.thickness = 0.0f;
+        solid.descriptor.featureMask = GetMaterialFeatureMask(solid.parameters, {});
+        EXPECT_FALSE(ValidateMaterialDefinition(solid, error));
+        auto cloth = MakeTransportFixture(RVX_MATERIAL_TRANSPORT_SHEEN);
+        cloth.descriptor.shadingModel = MaterialShadingModel::ToonLit;
+        cloth.descriptor.programFamily = GetMaterialProgramFamily(cloth.descriptor.shadingModel);
+        EXPECT_FALSE(ValidateMaterialDefinition(cloth, error));
+        cloth = MakeTransportFixture(RVX_MATERIAL_TRANSPORT_SHEEN);
+        cloth.parameters.workflow = MaterialSourceWorkflow::SpecularGlossiness;
+        EXPECT_FALSE(ValidateMaterialDefinition(cloth, error));
+    }
+
+    ResourceUploadRequestCreateInfo MakeGeometryUpload(
+        uint32 leafCount = 3, uint32 facesPerLeaf = 2, bool singlePage = false,
+        uint32 meshIndex = 2, uint32 firstPage = 11)
+    {
+        auto info = MakeValidMeshRequestInfo();
+        info.schemaVersion = RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6;
+        auto& mesh = std::get<MeshUploadPayload>(info.payload);
+        auto& vg = mesh.virtualGeometry.emplace();
+        vg.modelDigest[0] = 1;
+        vg.meshDigest[1] = 2;
+        vg.directoryDigest[2] = 3;
+        vg.streamGeneration = 7;
+        vg.meshIndex = meshIndex;
+        vg.materialId = 0;
+        vg.firstPage = firstPage;
+        vg.pageCount = singlePage || leafCount == 1 ? 1u : 2u;
+
+        // A fan in source order. Each successive face belongs to a different
+        // leaf; multiple leaves may share a page. The final leaf ends the mesh.
+        const uint32 faces = leafCount * facesPerLeaf;
+        std::vector<std::array<float32, 3>> positions(faces + 2);
+        std::vector<uint32> indices;
+        std::vector<VirtualGeometryUploadLeaf> leaves;
+        std::vector<VirtualGeometryUploadTriangle> triangles;
+        for (uint32 i = 0; i <= faces; ++i)
+            positions[i + 1] = {1.0f, static_cast<float32>(i) / faces, 0.0f};
+        for (uint32 i = 0; i < faces; ++i)
+        {
+            indices.insert(indices.end(), {0, i + 1, i + 2});
+            triangles.push_back({{0, i + 1, i + 2}, i % leafCount});
+        }
+        for (uint32 i = 0; i < leafCount; ++i)
+        {
+            const auto page = vg.firstPage + (i + 1 == leafCount ? vg.pageCount - 1u : 0u);
+            leaves.push_back({{}, facesPerLeaf, {1.0f, 1.0f, 0.0f}, page});
+        }
+
+        mesh.createInfo.vertexCount = positions.size();
+        mesh.createInfo.indexCount = indices.size();
+        mesh.submeshes.push_back({0, faces * 3, 0});
+        mesh.bytes.clear();
+        const auto append = [&mesh]<typename T>(const std::vector<T>& rows)
+        {
+            const size_t offset = mesh.bytes.size(), bytes = rows.size() * sizeof(T);
+            mesh.bytes.resize(offset + bytes);
+            std::memcpy(mesh.bytes.data() + offset, rows.data(), bytes);
+            return UploadByteRange{offset, bytes, sizeof(T)};
+        };
+        mesh.indexRange = append(indices);
+        mesh.positionRange = append(positions);
+        vg.leaves = append(leaves);
+        vg.triangles = append(triangles);
+        info.declaredPayloadBytes = mesh.bytes.size() + sizeof(MeshUploadSubmesh);
+        return info;
+    }
+
+    TEST(RenderContractsValidation, VirtualGeometryUploadV6OwnsAndChargesOneSuffix)
+    {
+        using Code = ResourceUploadRequestCreateCode;
+        auto info = MakeGeometryUpload();
+        auto& mesh = std::get<MeshUploadPayload>(info.payload);
+        const uint64 suffix = mesh.virtualGeometry->leaves.size + mesh.virtualGeometry->triangles.size;
+        EXPECT_EQ(GetResourceUploadRequestSchemaVersion(info.payload), 6u);
+        const auto created = ResourceUploadRequest::Create(info);
+        ASSERT_TRUE(created.request);
+        EXPECT_EQ(created.request->GetSchemaVersion(), 6u);
+        EXPECT_EQ(created.request->GetDerivedPayloadBytes(), info.declaredPayloadBytes);
+        info.declaredPayloadBytes -= suffix;
+        ExpectCreationCode(info, Code::DiagnosticByteCountMismatch);
+        info.declaredPayloadBytes += 2 * suffix;
+        ExpectCreationCode(info, Code::DiagnosticByteCountMismatch);
+        info.declaredPayloadBytes -= suffix;
+        for (auto version : {4u, 5u})
+        {
+            info.schemaVersion = version;
+            ExpectCreationCode(info, Code::InvalidSchema);
+        }
+        info.schemaVersion = 6;
+        mesh.virtualGeometry.reset();
+        ExpectCreationCode(info, Code::InvalidSchema);
+        mesh.bytes.clear();
+        const auto& owned = std::get<MeshUploadPayload>(created.request->GetPayload());
+        ASSERT_TRUE(owned.virtualGeometry);
+        EXPECT_EQ(owned.virtualGeometry->materialId, 0u);
+        EXPECT_EQ(owned.virtualGeometry->firstPage, 11u);
+        EXPECT_EQ(owned.bytes.size() + sizeof(MeshUploadSubmesh), info.declaredPayloadBytes);
+
+        for (auto ordinary : {MakeValidMeshRequestInfo(), MakeValidTextureRequestInfo(), MakeValidMaterialRequestInfo()})
+        {
+            ExpectCreationCode(ordinary, Code::Created);
+            ordinary.schemaVersion = 6;
+            ExpectCreationCode(ordinary, Code::InvalidSchema);
+        }
+        auto material = MakeValidMaterialRequestInfo();
+        const auto fixture = MakeTransportFixture(RVX_MATERIAL_TRANSPORT_FIBER);
+        auto& value = std::get<MaterialUploadPayload>(material.payload);
+        value.sourceData = fixture.parameters;
+        value.staticDescriptor = fixture.descriptor;
+        material.schemaVersion = 5;
+        material.declaredPayloadBytes = sizeof(MaterialTransportParameters);
+        ExpectCreationCode(material, Code::Created);
+        material.schemaVersion = 6;
+        ExpectCreationCode(material, Code::InvalidSchema);
+    }
+
+    TEST(RenderContractsValidation, VirtualGeometryUploadRequiresStaticFiniteUVStreams)
+    {
+        using Code = ResourceUploadRequestCreateCode;
+        using UV = std::array<float32, 2>;
+        ExpectCreationCode(MakeGeometryUpload(), Code::Created); // Neither stream is required.
+        for (const bool second : {false, true})
+        for (const bool both : {false, true})
+        {
+            auto info = MakeGeometryUpload();
+            auto& mesh = std::get<MeshUploadPayload>(info.payload);
+            auto& vg = *mesh.virtualGeometry;
+            const auto append = [&](UploadByteRange& range)
+            {
+                const uint64 bytes = mesh.createInfo.vertexCount * sizeof(UV);
+                range = {vg.leaves.offset, bytes, sizeof(UV)};
+                mesh.bytes.insert(mesh.bytes.begin() + static_cast<std::ptrdiff_t>(range.offset),
+                                  static_cast<size_t>(bytes), uint8{0});
+                vg.leaves.offset += bytes;
+                vg.triangles.offset += bytes;
+                info.declaredPayloadBytes += bytes;
+            };
+            if (!second || both) append(mesh.uvRange);
+            if (second || both) append(mesh.uv1Range);
+            auto& uv = second ? mesh.uv1Range : mesh.uvRange;
+            ExpectCreationCode(info, Code::Created); // Includes synthesized zero UV0.
+
+            // Remove the final vertex from both source-order copies. A check
+            // limited to indexed corners would miss a bad last UV.
+            const uint32 other = 4;
+            const uint64 lastIndex = mesh.indexRange.offset + mesh.indexRange.size - sizeof(uint32);
+            const uint64 lastFace = vg.triangles.offset + vg.triangles.size - sizeof(VirtualGeometryUploadTriangle);
+            std::memcpy(mesh.bytes.data() + lastIndex, &other, sizeof(other));
+            std::memcpy(mesh.bytes.data() + lastFace + 2 * sizeof(uint32), &other, sizeof(other));
+            const auto put = [&](UV value)
+            {
+                std::memcpy(mesh.bytes.data() + uv.offset + uv.size - sizeof(UV), value.data(), sizeof(UV));
+            };
+            for (const UV value : {UV{-32768.0f, 0.0f}, UV{-32768.0f, -1.0f}, UV{-32767.99f, 1.0f}})
+            {
+                put(value);
+                ExpectCreationCode(info, Code::Created);
+            }
+            uv.stride = sizeof(float32);
+            ExpectCreationCode(info, Code::InvalidPayload);
+            uv.stride = sizeof(UV);
+            uv.size -= sizeof(UV);
+            ExpectCreationCode(info, Code::InvalidPayload);
+            uv.size += sizeof(UV);
+            for (const UV value : {UV{std::numeric_limits<float32>::quiet_NaN(), 0.0f},
+                                   UV{0.0f, std::numeric_limits<float32>::infinity()}, UV{-32768.0f, 0.125f}})
+            {
+                put(value);
+                ExpectCreationCode(info, Code::InvalidPayload);
+            }
+
+            // An ordinary mesh may still carry vegetation weights.
+            mesh.bytes.resize(static_cast<size_t>(vg.leaves.offset));
+            mesh.virtualGeometry.reset();
+            info.schemaVersion = RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION;
+            info.declaredPayloadBytes = mesh.bytes.size() + sizeof(MeshUploadSubmesh);
+            ExpectCreationCode(info, Code::Created);
+        }
+    }
+
+    TEST(RenderContractsValidation, VirtualGeometryUploadRequiresBoundedIdentityAndExactMeshLayout)
+    {
+        using Code = ResourceUploadRequestCreateCode;
+        const auto reject = [](auto mutate, Code code = Code::InvalidPayload)
+        {
+            auto info = MakeGeometryUpload();
+            auto& mesh = std::get<MeshUploadPayload>(info.payload);
+            mutate(mesh, *mesh.virtualGeometry);
+            info.declaredPayloadBytes = mesh.bytes.size() + mesh.submeshes.size() * sizeof(MeshUploadSubmesh);
+            ExpectCreationCode(info, code);
+        };
+        reject([](auto&, auto& v) { v.modelDigest = {}; });
+        reject([](auto&, auto& v) { v.meshDigest = {}; });
+        reject([](auto&, auto& v) { v.directoryDigest = {}; });
+        reject([](auto&, auto& v) { v.streamGeneration = 0; });
+        reject([](auto&, auto& v) { v.meshIndex = RVX_INVALID_INDEX; });
+        reject([](auto&, auto& v) { v.materialId = RVX_INVALID_INDEX; });
+        // Construct matching absolute leaf IDs even in the invalid cases so
+        // a directory/leaf mismatch cannot hide a missing mesh identity check.
+        ExpectCreationCode(MakeGeometryUpload(3, 2, false, 0, 0), Code::Created);
+        ExpectCreationCode(MakeGeometryUpload(3, 2, false, 1, 1), Code::Created);
+        ExpectCreationCode(MakeGeometryUpload(3, 2, false, 0, 1), Code::InvalidPayload);
+        ExpectCreationCode(MakeGeometryUpload(3, 2, false, 1, 0), Code::InvalidPayload);
+        ExpectCreationCode(MakeGeometryUpload(3, 2, false, 3, 2), Code::InvalidPayload);
+        // The largest V2 page table has one leaf per page.
+        constexpr uint32 maxPages = (64u * 1024 * 1024 - 128u) / (80u + 44u);
+        ExpectCreationCode(MakeGeometryUpload(1, 1, true, maxPages - 1, maxPages - 1), Code::Created);
+        ExpectCreationCode(MakeGeometryUpload(1, 1, true, maxPages, maxPages), Code::InvalidPayload);
+        ExpectCreationCode(MakeGeometryUpload(1, 1, true, 1, RVX_INVALID_INDEX), Code::InvalidPayload);
+        ExpectCreationCode(MakeGeometryUpload(3, 2, false, 1, RVX_INVALID_INDEX - 1u), Code::InvalidPayload);
+        reject([](auto&, auto& v) { v.pageCount = 0; });
+        reject([](auto&, auto& v) { v.pageCount = 3; });
+        reject([](auto&, auto& v) { v.leaves = {}; });
+        reject([](auto&, auto& v) { v.triangles = {}; });
+        reject([](auto&, auto& v) { ++v.leaves.offset; });
+        reject([](auto&, auto& v) { v.triangles.offset -= 4; });
+        reject([](auto&, auto& v) { --v.leaves.size; });
+        reject([](auto&, auto& v) { ++v.triangles.stride; });
+        reject([](auto&, auto& v) { ++v.leaves.stride; });
+        reject([](auto& m, auto& v) {
+            m.bytes.insert(m.bytes.begin() + static_cast<std::ptrdiff_t>(v.leaves.offset), 4, 0);
+            v.leaves.offset += 4;
+            v.triangles.offset += 4;
+        });
+        reject([](auto&, auto& v) { v.leaves.offset = std::numeric_limits<uint64>::max(); },
+               Code::PayloadRangeOverflow);
+        reject([](auto& m, auto&) { m.bytes.push_back(0); });
+        reject([](auto& m, auto&) { m.bytes.pop_back(); });
+        reject([](auto& m, auto& v) { m.normalRange = {v.leaves.offset, 96, 12}; });
+        reject([](auto& m, auto& v) { m.indexRange.offset = v.triangles.offset; });
+        reject([](auto& m, auto&) { m.boneWeightRange = m.boneIndexRange = m.positionRange; });
+        reject([](auto& m, auto&) { m.positionRange.stride = 8; });
+        reject([](auto& m, auto&) { m.indexRange = {}; });
+        reject([](auto& m, auto&) { m.createInfo.boundsMax.x = 0.75f; });
+        reject([](auto& m, auto&) { m.createInfo.indexType = MeshUploadIndexType::UInt16; m.indexRange.stride = 2; });
+        reject([](auto& m, auto&) { m.createInfo.topology = MeshUploadPrimitiveTopology::TriangleFan; });
+        reject([](auto& m, auto&) { m.submeshes.clear(); });
+        reject([](auto& m, auto&) { m.submeshes.push_back(m.submeshes.front()); });
+        reject([](auto& m, auto&) { m.submeshes[0].baseVertex = 1; });
+        reject([](auto& m, auto&) { m.submeshes[0].topology = MeshUploadPrimitiveTopology::Lines; });
+        reject([](auto& m, auto&) { --m.submeshes[0].indexCount; });
+        reject([](auto& m, auto&) { ++m.submeshes[0].indexOffset; --m.submeshes[0].indexCount; });
+    }
+
+    TEST(RenderContractsValidation, VirtualGeometryUploadRejectsCorruptLeavesAndSourceFaces)
+    {
+        using Code = ResourceUploadRequestCreateCode;
+        using Leaf = VirtualGeometryUploadLeaf;
+        const auto reject = [](auto corrupt)
+        {
+            auto info = MakeGeometryUpload();
+            auto& mesh = std::get<MeshUploadPayload>(info.payload);
+            const auto& vg = *mesh.virtualGeometry;
+            const auto put = [&](uint64 offset, const auto& value)
+            {
+                ASSERT_LE(offset + sizeof(value), mesh.bytes.size());
+                std::memcpy(mesh.bytes.data() + offset, &value, sizeof(value));
+            };
+            corrupt(put, mesh, vg);
+            ExpectCreationCode(info, Code::InvalidPayload);
+        };
+        reject([](auto put, auto&, auto& v) { put(v.leaves.offset + offsetof(Leaf, pageIndex), 0u); });
+        reject([](auto put, auto&, auto& v) { put(v.leaves.offset + sizeof(Leaf) + offsetof(Leaf, pageIndex), 13u); });
+        reject([](auto put, auto&, auto& v) { put(v.leaves.offset + offsetof(Leaf, triangleCount), 0u); });
+        reject([](auto put, auto&, auto& v) {
+            put(v.leaves.offset + 2 * sizeof(Leaf) + offsetof(Leaf, pageIndex), v.firstPage);
+        });
+        reject([](auto put, auto&, auto& v) {
+            const auto offset = v.leaves.offset + offsetof(Leaf, triangleCount);
+            put(offset, 1u);
+            put(offset + sizeof(Leaf), 3u); // Same total, wrong per-leaf counts.
+        });
+        reject([](auto put, auto&, auto& v) { put(v.leaves.offset, std::numeric_limits<float32>::infinity()); });
+        reject([](auto put, auto&, auto& v) { put(v.leaves.offset, 2.0f); });
+        reject([](auto put, auto&, auto& v) { put(v.leaves.offset + offsetof(Leaf, boundsMax), 0.5f); });
+        reject([](auto put, auto& m, auto&) { put(m.positionRange.offset, std::numeric_limits<float32>::quiet_NaN()); });
+        reject([](auto put, auto&, auto& v) { put(v.triangles.offset + offsetof(VirtualGeometryUploadTriangle, leafIndex), 3u); });
+        reject([](auto put, auto&, auto& v) { put(v.triangles.offset, VirtualGeometryUploadTriangle{{0, 2, 1}, 0}); });
+        reject([](auto put, auto&, auto& v) {
+            // Duplicate the second face in the first slot, preserving leaf counts.
+            put(v.triangles.offset, VirtualGeometryUploadTriangle{{0, 2, 3}, 0});
+        });
+        reject([](auto put, auto& m, auto& v) {
+            put(m.indexRange.offset, 8u);
+            put(v.triangles.offset, 8u); // Both agree but the vertex does not exist.
+        });
+
+        ExpectCreationCode(MakeGeometryUpload(1, 1), Code::Created);
+        ExpectCreationCode(MakeGeometryUpload(1, 129), Code::InvalidPayload);
+        ExpectCreationCode(MakeGeometryUpload(32, 128, true), Code::Created);
+        ExpectCreationCode(MakeGeometryUpload(33, 128, true), Code::InvalidPayload);
+    }
+
+    TEST(RenderContractsValidation, VersionedMaterialUploadRejectsDowngradeAndAccountsOwnedParameters)
+    {
+        for (auto info : {MakeValidMeshRequestInfo(), MakeValidTextureRequestInfo(), MakeValidMaterialRequestInfo()})
+        {
+            EXPECT_EQ(GetResourceUploadRequestSchemaVersion(info.payload), 4u);
+            info.schemaVersion = RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V5;
+            ExpectCreationCode(info, ResourceUploadRequestCreateCode::InvalidSchema);
+        }
+
+        auto info = MakeValidMaterialRequestInfo();
+        auto& payload = std::get<MaterialUploadPayload>(info.payload);
+        const auto fixture = MakeTransportFixture(RVX_MATERIAL_TRANSPORT_FIBER);
+        payload.sourceData = fixture.parameters;
+        payload.staticDescriptor = fixture.descriptor;
+        EXPECT_EQ(GetResourceUploadRequestSchemaVersion(info.payload), 5u);
+        ExpectCreationCode(info, ResourceUploadRequestCreateCode::InvalidSchema);
+        info.schemaVersion = RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V5;
+        ExpectCreationCode(info, ResourceUploadRequestCreateCode::DiagnosticByteCountMismatch);
+        info.declaredPayloadBytes = sizeof(MaterialTransportParameters);
+        const auto created = ResourceUploadRequest::Create(info);
+        ASSERT_TRUE(created.request);
+        EXPECT_EQ(created.request->GetDerivedPayloadBytes(), sizeof(MaterialTransportParameters));
+        EXPECT_EQ(created.request->GetSchemaVersion(), 5u);
+        info.operation = RenderResourceContentOperation::Replace;
+        info.sourceRevision = 9;
+        ExpectCreationCode(info, ResourceUploadRequestCreateCode::Created);
+        payload.staticDescriptor.parameterLayoutHash = GetMaterialParameterLayoutHashV2();
+        ExpectCreationCode(info, ResourceUploadRequestCreateCode::InvalidPayload);
+        payload.staticDescriptor = fixture.descriptor;
+        payload.staticDescriptor.featureMask = RVX_MATERIAL_TRANSPORT_FEATURE_MASK;
+        ExpectCreationCode(info, ResourceUploadRequestCreateCode::InvalidPayload);
+        payload.staticDescriptor = fixture.descriptor;
+        payload.sourceData.transport.sheenColor = Vec3{1.0f};
+        ExpectCreationCode(info, ResourceUploadRequestCreateCode::InvalidPayload);
     }
 
 TEST(TransparentTemporalHistory, RequiresExactPresentedDrawAndView)

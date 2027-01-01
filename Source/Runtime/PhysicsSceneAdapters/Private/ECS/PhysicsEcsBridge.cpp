@@ -811,6 +811,42 @@ struct PhysicsEcsBridge::State
         return true;
     }
 
+    enum class MotionOrder : uint8 { Next, Replay, Gap };
+
+    [[nodiscard]] static MotionOrder CheckMotionOrder(const Binding& binding, uint64 sequence)
+    {
+        if (binding.rootMotionSequenceBaselinePending)
+        {
+            const uint64 baseline = binding.pendingBaselineRootMotionSequence;
+            if (baseline == 0 || sequence == baseline)
+            {
+                return MotionOrder::Next;
+            }
+            return sequence < baseline ? MotionOrder::Replay : MotionOrder::Gap;
+        }
+        if (sequence <= binding.lastConsumedRootMotionSequence)
+        {
+            return MotionOrder::Replay;
+        }
+        // The strict greater-than check above also rules out overflow.
+        return sequence == binding.lastConsumedRootMotionSequence + 1u
+            ? MotionOrder::Next : MotionOrder::Gap;
+    }
+
+    [[nodiscard]] bool MatchesRootMotionStep(
+        const Binding& binding,
+        const SceneECS::RootMotionIntent& intent,
+        uint64 fixedStepSequence) const
+    {
+        return binding.body.IsValid() && intent.pending && !intent.sequenceRejected &&
+               intent.sourcePoseSequence != 0 && intent.rootMotionSequence != 0 &&
+               intent.sceneRuntimeIdValue == sceneRuntimeId.GetValue() &&
+               intent.targetEntity == binding.entity &&
+               intent.physicsBodyHandlePacked == binding.body.GetPackedValue() &&
+               intent.fixedStepSequence == fixedStepSequence &&
+               IsFinite(intent.translationDelta) && IsFinite(intent.rotationDelta);
+    }
+
     [[nodiscard]] RootMotionApplyResult ApplyPendingRootMotion(
         ECS::ProcessorExecutionContext& context,
         Binding& binding,
@@ -869,13 +905,7 @@ struct PhysicsEcsBridge::State
         }
 
         if (!binding.rootMotionRetryPending &&
-            (intent.sequenceRejected || intent.sourcePoseSequence == 0 ||
-             intent.rootMotionSequence == 0 ||
-             intent.sceneRuntimeIdValue != sceneRuntimeId.GetValue() ||
-             intent.targetEntity != binding.entity ||
-             intent.physicsBodyHandlePacked != binding.body.GetPackedValue() ||
-             intent.fixedStepSequence != context.fixedStepSequence ||
-             !IsFinite(intent.translationDelta) || !IsFinite(intent.rotationDelta)))
+            !MatchesRootMotionStep(binding, intent, context.fixedStepSequence))
         {
             return reject();
         }
@@ -883,37 +913,20 @@ struct PhysicsEcsBridge::State
         {
             return reject();
         }
-        if (binding.rootMotionSequenceBaselinePending)
+        switch (CheckMotionOrder(binding, intent.rootMotionSequence))
         {
-            if (binding.pendingBaselineRootMotionSequence == 0)
-            {
-                // Lock the first well-formed intent for this exact body epoch
-                // before any fallible pose/body write.  A failed apply may be
-                // retried with the same value, but a later root-motion stream
-                // sequence can never silently skip it.
-                binding.pendingBaselineRootMotionSequence = intent.rootMotionSequence;
-            }
-            else if (intent.rootMotionSequence < binding.pendingBaselineRootMotionSequence)
-            {
-                ++rootMotionReplayCount;
-                return reject();
-            }
-            else if (intent.rootMotionSequence > binding.pendingBaselineRootMotionSequence)
-            {
-                ++rootMotionGapCount;
-                return reject();
-            }
-        }
-        else if (intent.rootMotionSequence <= binding.lastConsumedRootMotionSequence)
-        {
+        case MotionOrder::Replay:
             ++rootMotionReplayCount;
             return reject();
-        }
-        else if (binding.lastConsumedRootMotionSequence == std::numeric_limits<uint64>::max() ||
-                 intent.rootMotionSequence != binding.lastConsumedRootMotionSequence + 1u)
-        {
+        case MotionOrder::Gap:
             ++rootMotionGapCount;
             return reject();
+        case MotionOrder::Next:
+            break;
+        }
+        if (binding.rootMotionSequenceBaselinePending)
+        {
+            binding.pendingBaselineRootMotionSequence = intent.rootMotionSequence;
         }
 
         // Lock the exact value before the first fallible body/pose
@@ -1512,6 +1525,41 @@ Physics::BodyHandle PhysicsEcsBridge::FindBody(ECS::SceneRuntimeId sceneRuntimeI
     const uint32 index = m_state->FindBindingIndex(entity);
     return index != RVX_INVALID_INDEX ? m_state->bindings[index].body :
                                         Physics::BodyHandle::Invalid();
+}
+
+void PhysicsEcsBridge::RetainUnadvancedFixedStep(uint64 fixedStepSequence) noexcept
+{
+    if (!IsRegistered() || !m_state->runtime->IsProcessorRegistrationSafe() ||
+        fixedStepSequence == 0)
+    {
+        return;
+    }
+    // RootMotion may have published before a later processor interrupted
+    // the step. Lock the exact value now, before the next attempt advances
+    // its sequence. Never replace an already claimed retry.
+    const auto& registry = m_state->runtime->GetRegistry();
+    for (auto& binding : m_state->bindings)
+    {
+        if (binding.rootMotionRetryPending || !binding.body.IsValid() ||
+            !registry.IsFragmentEnabled<SceneECS::RootMotionIntent>(binding.entity))
+        {
+            continue;
+        }
+        const auto* intent = registry.TryGet<SceneECS::RootMotionIntent>(binding.entity);
+        const auto* rigidBody = registry.TryGet<SceneECS::RigidBody>(binding.entity);
+        if (intent && rigidBody &&
+            rigidBody->motionType == SceneECS::RigidBodyMotionType::Kinematic &&
+            m_state->MatchesRootMotionStep(binding, *intent, fixedStepSequence) &&
+            State::CheckMotionOrder(binding, intent->rootMotionSequence) == State::MotionOrder::Next)
+        {
+            if (binding.rootMotionSequenceBaselinePending)
+            {
+                binding.pendingBaselineRootMotionSequence = intent->rootMotionSequence;
+            }
+            binding.pendingRootMotionRetry = *intent;
+            binding.rootMotionRetryPending = true;
+        }
+    }
 }
 
 PhysicsEcsBridgeDiagnosticsSnapshot PhysicsEcsBridge::GetDiagnosticsSnapshot() const

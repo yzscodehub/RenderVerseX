@@ -76,6 +76,13 @@ namespace RVX
         bool reusedStaticPreparation = false;
         bool reusedCameraIndependentPackets = false;
 
+        // A camera can see only sky, and a removal frame has no objects.
+        // Neither supplies a surface on which a transport dispatch can run.
+        [[nodiscard]] bool HasSceneGIReceivers() const noexcept
+        {
+            return !opaqueDrawItems.empty() || !maskedDrawItems.empty();
+        }
+
         [[nodiscard]] const SceneMeshPassPreparation& GetMeshPassPreparation() const noexcept
         {
             static const SceneMeshPassPreparation empty;
@@ -102,7 +109,8 @@ namespace RVX
 
     namespace Detail
     {
-        /** Preserve the legacy order for a projection pair without complete asset identities. */
+        /** Use the same cooked or legacy asset ordering for both projections.
+         * Keep their original order when a key is missing. */
         void OrderAssetBackedRasterDraws(
             PreparedSceneDraws& state, const RenderResourceRegistry* resources);
 

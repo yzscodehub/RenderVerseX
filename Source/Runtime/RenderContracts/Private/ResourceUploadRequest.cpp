@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -274,6 +275,8 @@ namespace
                 return ResourceUploadRequestCreateCode::InvalidPayload;
             }
         }
+        if (createInfo.hasAuthoredUV0 && !IsNonempty(payload.uvRange))
+            return ResourceUploadRequestCreateCode::InvalidPayload;
         const ResourceUploadRequestCreateCode uvCode =
             ValidateTextureCoordinateShape(payload.uvRange,
                                            createInfo.vertexCount);
@@ -321,6 +324,159 @@ namespace
             }
         }
         return ResourceUploadRequestCreateCode::Created;
+    }
+
+    // All source and suffix ranges must pass ValidateRange before these
+    // copies. Byte ownership does not imply alignment or a live typed object.
+    template<typename T>
+    T ReadUploadValue(const MeshUploadPayload& payload, const UploadByteRange& range, uint64 ordinal)
+    {
+        static_assert(std::is_trivially_copyable_v<T>);
+        T value{};
+        std::memcpy(&value, payload.bytes.data() + range.offset + ordinal * sizeof(T), sizeof(T));
+        return value;
+    }
+
+    ResourceUploadRequestCreateCode ValidateVirtualGeometry(const MeshUploadPayload& payload)
+    {
+        using Code = ResourceUploadRequestCreateCode;
+        using Leaf = VirtualGeometryUploadLeaf;
+        using Triangle = VirtualGeometryUploadTriangle;
+        using Position = std::array<float32, 3>;
+        const auto& geometry = *payload.virtualGeometry;
+        const auto& mesh = payload.createInfo;
+        const auto& leaves = geometry.leaves;
+        const auto& triangles = geometry.triangles;
+        for (const auto* range : {&leaves, &triangles})
+        {
+            const auto code = ValidateRange(*range, payload.bytes.size(), true);
+            if (code != Code::Created) return code;
+        }
+
+        if (mesh.topology != MeshUploadPrimitiveTopology::Triangles ||
+            mesh.indexType != MeshUploadIndexType::UInt32 || mesh.indexCount % 3u != 0 ||
+            mesh.vertexCount > std::numeric_limits<uint32>::max() ||
+            payload.submeshes.size() != 1 || IsNonempty(payload.boneIndexRange) ||
+            IsNonempty(payload.boneWeightRange))
+            return Code::InvalidPayload;
+
+        const auto& section = payload.submeshes.front();
+        if (section.topology != MeshUploadPrimitiveTopology::Triangles ||
+            section.indexOffset != 0 || section.baseVertex != 0 || section.indexCount != mesh.indexCount ||
+            payload.indexRange.size != mesh.indexCount * sizeof(uint32) ||
+            payload.positionRange.stride != sizeof(Position) ||
+            payload.positionRange.size != mesh.vertexCount * sizeof(Position))
+            return Code::InvalidPayload;
+
+        // V6 owns a single aligned suffix. All preceding range ends were
+        // checked for overflow and containment by ValidateMeshRanges.
+        uint64 end = 0;
+        for (const auto* range : {&payload.indexRange, &payload.positionRange, &payload.normalRange,
+                                  &payload.uvRange, &payload.uv1Range, &payload.tangentRange})
+            end = std::max(end, range->offset + range->size);
+        const uint64 faceCount = mesh.indexCount / 3u;
+        const uint64 leafCount = leaves.size / sizeof(Leaf);
+        if (leaves.offset % 4u || leaves.offset < end || leaves.offset - end >= 4u ||
+            leaves.stride != sizeof(Leaf) || leaves.size % sizeof(Leaf) ||
+            triangles.offset != leaves.offset + leaves.size || triangles.stride != sizeof(Triangle) ||
+            triangles.size != faceCount * sizeof(Triangle) ||
+            triangles.offset + triangles.size != payload.bytes.size() ||
+            !leafCount || leafCount > faceCount || faceCount > 128u * leafCount)
+            return Code::InvalidPayload;
+
+        // Authentication belongs to the producer. The boundary still checks
+        // nonempty identities and the minimum V2 footprint before allocating
+        // one counter byte per leaf (at most 64 MiB / 44).
+        const uint64 pageEnd = uint64{geometry.firstPage} + geometry.pageCount;
+        constexpr uint64 maxDirectory = 64ull * 1024 * 1024;
+        constexpr uint64 maxArchive = 1024ull * 1024 * 1024;
+        constexpr uint32 maxPageFaces = 65536u / 16u;
+        const uint64 minDirectory = 128u + pageEnd * 80u + (geometry.firstPage + leafCount) * 44u;
+        if (geometry.modelDigest == Hash::SHA256Digest{} || geometry.meshDigest == Hash::SHA256Digest{} ||
+            geometry.directoryDigest == Hash::SHA256Digest{} || !geometry.streamGeneration ||
+            geometry.meshIndex == RVX_INVALID_INDEX || geometry.materialId == RVX_INVALID_INDEX ||
+            geometry.firstPage == RVX_INVALID_INDEX || !geometry.pageCount || geometry.pageCount > leafCount ||
+            // V2 starts at mesh/page zero. Every prior mesh occupies at least one page.
+            pageEnd > RVX_INVALID_INDEX || geometry.meshIndex > geometry.firstPage ||
+            (geometry.meshIndex == 0u) != (geometry.firstPage == 0u) ||
+            minDirectory > maxDirectory || minDirectory + (geometry.firstPage + faceCount) * 16u > maxArchive)
+            return Code::InvalidPayload;
+
+        // Slot 7 can use UV0 when the draw does not request UV1. Inspect
+        // both complete streams, including unreferenced vertices, before
+        // admitting a static V6 mesh. Missing UVs have no wind weights.
+        using WindUV = std::array<float32, 2>;
+        for (const auto* range : {&payload.uvRange, &payload.uv1Range})
+        {
+            if (!IsNonempty(*range)) continue;
+            if (range->stride != sizeof(WindUV) || range->size != mesh.vertexCount * sizeof(WindUV))
+                return Code::InvalidPayload;
+            for (uint64 i = 0; i < mesh.vertexCount; ++i)
+            {
+                const auto uv = ReadUploadValue<WindUV>(payload, *range, i);
+                // NatureWind.hlsli tests the marker exactly and saturates the weight.
+                if (!IsFinite(uv[0]) || !IsFinite(uv[1]) || (uv[0] == -32768.0f && uv[1] > 0.0f))
+                    return Code::InvalidPayload;
+            }
+        }
+
+        for (uint64 i = 0; i < mesh.vertexCount; ++i)
+        {
+            const auto v = ReadUploadValue<Position>(payload, payload.positionRange, i);
+            for (uint32 axis = 0; axis < 3; ++axis)
+                if (!IsFinite(v[axis]) || v[axis] < mesh.boundsMin[axis] || v[axis] > mesh.boundsMax[axis])
+                    return Code::InvalidPayload;
+        }
+
+        std::vector<uint8> remaining(static_cast<size_t>(leafCount));
+        uint32 page = geometry.firstPage, pageFaces = 0;
+        uint64 declaredFaces = 0;
+        for (size_t i = 0; i < remaining.size(); ++i)
+        {
+            const auto leaf = ReadUploadValue<Leaf>(payload, leaves, i);
+            if (leaf.pageIndex != page)
+            {
+                if (!i || leaf.pageIndex != page + 1u || leaf.pageIndex >= pageEnd)
+                    return Code::InvalidPayload;
+                ++page;
+                pageFaces = 0;
+            }
+            if (!leaf.triangleCount || leaf.triangleCount > 128u ||
+                leaf.triangleCount > maxPageFaces - pageFaces)
+                return Code::InvalidPayload;
+            for (uint32 axis = 0; axis < 3; ++axis)
+                if (!IsFinite(leaf.boundsMin[axis]) || !IsFinite(leaf.boundsMax[axis]) ||
+                    leaf.boundsMin[axis] > leaf.boundsMax[axis])
+                    return Code::InvalidPayload;
+            remaining[i] = static_cast<uint8>(leaf.triangleCount);
+            pageFaces += leaf.triangleCount;
+            declaredFaces += leaf.triangleCount;
+        }
+        if (page + 1u != pageEnd || declaredFaces != faceCount)
+            return Code::InvalidPayload;
+
+        // Triangle order is independent of directory order. Exactly one
+        // debit per source face, with no underflow, exhausts every count.
+        for (uint64 i = 0; i < faceCount; ++i)
+        {
+            const auto face = ReadUploadValue<Triangle>(payload, triangles, i);
+            if (face.leafIndex >= leafCount || !remaining[face.leafIndex])
+                return Code::InvalidPayload;
+            --remaining[face.leafIndex];
+            const auto leaf = ReadUploadValue<Leaf>(payload, leaves, face.leafIndex);
+            for (uint32 corner = 0; corner < 3; ++corner)
+            {
+                const uint32 index = face.indices[corner];
+                if (index >= mesh.vertexCount ||
+                    index != ReadUploadValue<uint32>(payload, payload.indexRange, 3u * i + corner))
+                    return Code::InvalidPayload;
+                const auto v = ReadUploadValue<Position>(payload, payload.positionRange, index);
+                for (uint32 axis = 0; axis < 3; ++axis)
+                    if (v[axis] < leaf.boundsMin[axis] || v[axis] > leaf.boundsMax[axis])
+                        return Code::InvalidPayload;
+            }
+        }
+        return Code::Created;
     }
 
     ResourceUploadRequestCreateCode ValidateMeshRanges(
@@ -384,7 +540,8 @@ namespace
                 }
             }
         }
-        return ResourceUploadRequestCreateCode::Created;
+        return payload.virtualGeometry ? ValidateVirtualGeometry(payload)
+                                       : ResourceUploadRequestCreateCode::Created;
     }
 
     ResourceUploadRequestCreateCode ValidateTextureShape(
@@ -497,14 +654,6 @@ namespace
         {
             return false;
         }
-        if ((payload.staticDescriptor.featureMask &
-             ~RVX_MATERIAL_FEATURE_MASK_V2) != 0)
-        {
-            outError =
-                "Material descriptor enables features outside the v2 upload contract";
-            return false;
-        }
-
         MaterialDefinition definition;
         definition.descriptor = payload.staticDescriptor;
         definition.parameters = source;
@@ -673,6 +822,14 @@ namespace
                     result = Detail::AccumulateOwnedBytes(
                         static_cast<uint64>(payload.textureBindings.size()),
                         sizeof(MaterialUploadTextureBinding), total);
+                    // A V5 request owns its extended parameter block even
+                    // when it has no texture or dependency array.
+                    if (result == ResourceUploadRequestCreateCode::Created &&
+                        payload.sourceData.transport.flags != 0u)
+                    {
+                        result = Detail::AccumulateOwnedBytes(
+                            1u, sizeof(MaterialTransportParameters), total);
+                    }
                 }
                 return result;
             },
@@ -686,6 +843,16 @@ namespace
             sizeof(RenderResourceHandle), total);
     }
 } // namespace
+
+uint32 GetResourceUploadRequestSchemaVersion(const ResourceUploadPayload& payload) noexcept
+{
+    if (const auto* mesh = std::get_if<MeshUploadPayload>(&payload); mesh && mesh->virtualGeometry)
+        return RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6;
+    const auto* material = std::get_if<MaterialUploadPayload>(&payload);
+    return material && material->sourceData.transport.flags != 0u
+        ? RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V5
+        : RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION;
+}
 
 bool ValidateMaterialUploadPayload(
     const MaterialUploadPayload& payload,
@@ -725,7 +892,7 @@ ResourceUploadRequestCreateResult ResourceUploadRequest::Create(
     };
 
     if (info.schemaId != RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_ID ||
-        info.schemaVersion != RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION)
+        info.schemaVersion != GetResourceUploadRequestSchemaVersion(info.payload))
     {
         return fail(ResourceUploadRequestCreateCode::InvalidSchema);
     }

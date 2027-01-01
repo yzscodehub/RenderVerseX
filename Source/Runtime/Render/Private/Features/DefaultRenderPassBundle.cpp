@@ -216,6 +216,7 @@ std::unique_ptr<DefaultRenderPassBundle> CreateDefaultRenderPassBundle(
         dependencies.lightManager,
         dependencies.clusteredLighting);
     opaquePass->SetResourceRegistry(dependencies.resourceRegistry);
+    opaquePass->SetVirtualGeometryProvider(dependencies.shaderProgramProvider);
     bundle->AddPass(std::move(opaquePass), dependencies.device);
 
     auto skyboxPass = std::make_unique<SkyboxPass>();

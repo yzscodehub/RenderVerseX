@@ -1,6 +1,10 @@
 #include "GPUScene/GPUSceneUploader.h"
 #include "../Common/RenderGraphValidationAccess.h"
+#include "Context/RenderContextInternal.h"
+#include "Core/Log.h"
 #include "Render/Graph/RenderGraph.h"
+#include "Render/Graph/RenderGraphExecution.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderSubmissionResourceBatch.h"
 #include "Resources/RenderSubmissionTracker.h"
@@ -18,6 +22,37 @@
 #include <vector>
 
 using namespace RVX;
+
+namespace RVX
+{
+    // The same adoption and submission transitions used by RenderContext.
+    struct RenderGraphExecutionTestAccess
+    {
+        static bool MarkAdopted(RenderGraphExecution& execution)
+        {
+            return execution.MarkAdopted();
+        }
+
+        static bool Commit(RenderGraphExecution& execution,
+                           const GPUCompletionToken& completion)
+        {
+            return execution.Commit(completion);
+        }
+
+        static bool InstallSubmittedSlot(RenderContext& context, uint32 slot,
+                                         RenderGraphExecution&& execution, GPUCompletionPoint point)
+        {
+            GPUCompletionToken token;
+            if (!InsertGPUCompletionPoint(token, point) || !execution.MarkAdopted() ||
+                !execution.Commit(token))
+                return false;
+            context.GetFrameSynchronizer()->SignalFrame(slot, point);
+            context.m_inFlightGraphExecutions[slot] =
+                std::make_unique<RenderGraphExecution>(std::move(execution));
+            return true;
+        }
+    };
+}
 
 namespace
 {
@@ -269,7 +304,16 @@ namespace
         RHITextureRef CreatePlacedTexture(RHIHeap*, uint64, const RHITextureDesc&) override { return {}; }
         RHIBufferRef CreatePlacedBuffer(RHIHeap*, uint64, const RHIBufferDesc&) override { return {}; }
         MemoryRequirements GetTextureMemoryRequirements(const RHITextureDesc&) override { return {}; }
-        MemoryRequirements GetBufferMemoryRequirements(const RHIBufferDesc& desc) override { return {desc.size, 256}; }
+        MemoryRequirements GetBufferMemoryRequirements(const RHIBufferDesc& desc) override
+        {
+            ++requirementQueries;
+            if (missingRequirements)
+                return {};
+            return {desc.size + requirementPadding, 256};
+        }
+        uint32 requirementQueries = 0;
+        uint64 requirementPadding = 0;
+        bool missingRequirements = false;
         RHIDescriptorSetLayoutRef CreateDescriptorSetLayout(const RHIDescriptorSetLayoutDesc&) override { return {}; }
         RHIPipelineLayoutRef CreatePipelineLayout(const RHIPipelineLayoutDesc&) override { return {}; }
         RHIPipelineRef CreateGraphicsPipeline(const RHIGraphicsPipelineDesc&) override { return {}; }
@@ -726,6 +770,9 @@ namespace
         // Only the bounds row changed; an unchanged table is not rewritten.
         EXPECT_EQ(before, primitive->Bytes());
         EXPECT_NE(boundsBefore, bounds->Bytes());
+        EXPECT_EQ(device.requirementQueries, 0u);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().residentBytes, 0u);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().stagingBytes, 0u);
     }
 
     TEST(GPUSceneUploadValidation,
@@ -1898,6 +1945,455 @@ namespace
         EXPECT_EQ(1U, uploader.GetDiagnostics().bufferSetCount);
         EXPECT_TRUE(uploader.QueryExactVersionReadiness(database.GetCommittedVersion()).IsReady());
         CompleteToken(device, retry);
+    }
+
+    class GPUSceneBudgetValidation : public ::testing::Test
+    {
+    protected:
+        void SetUp() override
+        {
+            ASSERT_TRUE(tracker.Initialize(&device));
+            ASSERT_TRUE(uploader.Initialize(&device, &tracker, budget));
+            GPUSceneTransaction add;
+            add.Add(MakeObject(1, 1.0F));
+            ASSERT_TRUE(database.Commit(add).Succeeded());
+            uploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+        }
+
+        void TearDown() override
+        {
+            uploader.Shutdown();
+            EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+            EXPECT_EQ(budget->GetSnapshot().used, RenderWorkBytes{});
+        }
+
+        void Record()
+        {
+            RecordAndExecute(uploader, device, graphics);
+        }
+
+        GPUCompletionToken Submit()
+        {
+            GPUCompletionToken token;
+            EXPECT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&graphics)));
+            EXPECT_TRUE(uploader.NotifySubmission(token));
+            return token;
+        }
+
+        void Poll()
+        {
+            static_cast<void>(uploader.PollSafeReclaimVersion());
+        }
+
+        FakeDevice device;
+        RenderSubmissionTracker tracker;
+        GPUSceneDatabase database;
+        FakeCommandContext graphics;
+        std::shared_ptr<RenderWorkBudget> budget = std::make_shared<RenderWorkBudget>();
+        GPUSceneUploader uploader;
+    };
+
+    TEST_F(GPUSceneBudgetValidation, DenialBeforeCreationAndPartialAllocationFailurePreserveRetry)
+    {
+        budget->SetLimits({.device = 1});
+        RenderGraph rejected;
+        RenderGraphValidationAccess::SetDevice(rejected, &device);
+        uploader.BuildRenderGraph(rejected, nullptr);
+        EXPECT_EQ(uploader.GetDiagnostics().failureReason, GPUSceneUploadFailureReason::BudgetExceeded);
+        budget->SetLimits({.staging = 0});
+        uploader.BuildRenderGraph(rejected, nullptr);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().rejections, 2u);
+        EXPECT_EQ(device.DefaultBufferCount(), 0u);
+        EXPECT_EQ(device.UploadCommitCalls(), 0u);
+        EXPECT_EQ(budget->GetSnapshot().used, RenderWorkBytes{});
+        EXPECT_FALSE(uploader.QueryExactVersionReadiness(database.GetCommittedVersion()).IsReady());
+
+        budget->SetLimits({});
+        device.FailCreateAfter(3);
+        uploader.BuildRenderGraph(rejected, nullptr);
+        EXPECT_EQ(uploader.GetDiagnostics().failureReason, GPUSceneUploadFailureReason::BufferCreationFailed);
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+        device.FailUploadCommitAfter(1);
+        uploader.BuildRenderGraph(rejected, nullptr);
+        EXPECT_EQ(uploader.GetDiagnostics().failureReason, GPUSceneUploadFailureReason::StagingCommitFailed);
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 1u);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().stagingBytes, 0u);
+        const auto buffers = device.DefaultBufferCount();
+        Record();
+        CompleteToken(device, Submit());
+        Poll();
+        EXPECT_EQ(device.DefaultBufferCount(), buffers);
+        EXPECT_TRUE(uploader.GetDiagnostics().fullUpload);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().residentBytes, uploader.GetDiagnostics().gpuAllocationBytes);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().stagingBytes, 0u);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, QueriedChargesSurviveRejectedTokenAndEndBeforeLaterReads)
+    {
+        device.requirementPadding = 32;
+        GPUCompletionToken prior;
+        ASSERT_TRUE(InsertGPUCompletionPoint(prior, tracker.Submit(&graphics)));
+        Record();
+        const uint64 logical = uploader.GetDiagnostics().gpuAllocationBytes;
+        ASSERT_GT(logical, 0u);
+        const uint64 charged = logical + 32u * GPU_SCENE_RESIDENT_TABLE_COUNT;
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().residentBytes, charged);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().stagingBytes, charged);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().estimatedResidentBytes, 0u);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().estimatedStagingBytes, 0u);
+        EXPECT_FALSE(uploader.NotifySubmission(prior));
+        Poll();
+        EXPECT_FALSE(uploader.HasPendingBudgetCompletion());
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 2u);
+        FakeCommandContext compute(RHICommandQueueType::Compute);
+        FakeCommandContext copy(RHICommandQueueType::Copy);
+        const std::array<FakeCommandContext*, 3> contexts = {&graphics, &compute, &copy};
+        const GPUCompletionToken upload = SubmitToken(tracker, contexts);
+        ASSERT_TRUE(uploader.NotifySubmission(upload));
+        ASSERT_TRUE(RecordExactLeaseRead(uploader, device, graphics, database.GetCommittedVersion()));
+        const auto read = Submit();
+        device.Fence(0)->Complete(upload.points[0].value);
+        device.Fence(1)->Complete(upload.points[1].value);
+        uploader.PollBudgetCompletions();
+        EXPECT_TRUE(uploader.HasPendingBudgetCompletion());
+        EXPECT_EQ(budget->GetSnapshot().used.staging, charged);
+        device.Fence(2)->Complete(upload.points[2].value);
+        uploader.PollBudgetCompletions();
+        EXPECT_FALSE(uploader.HasPendingBudgetCompletion());
+        EXPECT_EQ(tracker.Query(read), GPUCompletionStatus::Pending);
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 0u);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().stagingBytes, 0u);
+        EXPECT_EQ(budget->GetSnapshot().byClass[static_cast<size_t>(RenderWorkClass::Geometry)].resident, charged);
+        EXPECT_EQ(uploader.GetDiagnostics().cumulativeUploadBytes, logical);
+        CompleteToken(device, read);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, EstimatedChargesFollowGraphAndRetirementOwners)
+    {
+        device.missingRequirements = true;
+        device.SetQueueSubmissionPlanSupported(false);
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        RenderSubmissionResourceBatch batch;
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        uploader.BuildRenderGraph(graph, &batch);
+        RenderGraphValidationAccess::Compile(graph);
+        RenderGraphValidationAccess::Execute(graph, graphics);
+        uploader.CommitRealizedAccess(graph);
+        const auto token = Submit();
+        batch.SealAndTransfer(token, queue);
+        const auto bytes = uploader.GetDiagnostics().gpuAllocationBytes;
+        EXPECT_GT(bytes, 0u);
+        CompleteToken(device, token);
+        Poll();
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().estimatedResidentBytes, bytes);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().estimatedStagingBytes, bytes);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_EQ(budget->GetSnapshot().used.staging, bytes);
+        RenderGraphValidationAccess::Reset(graph);
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 0u);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().estimatedStagingBytes, 0u);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, GrowthNeedsTemporaryHeadroomAndUnsubmittedRetryReusesCapacity)
+    {
+        Record();
+        CompleteToken(device, Submit());
+        Poll();
+        const auto before = uploader.GetDiagnostics();
+        GPUSceneTransaction grow;
+        grow.Add(MakeObject(2, 2.0F)).Add(MakeObject(3, 3.0F));
+        ASSERT_TRUE(database.Commit(grow).Succeeded());
+        uploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+        budget->SetLimits({.device = 2 * before.gpuAllocationBytes});
+        RenderGraph denied;
+        RenderGraphValidationAccess::SetDevice(denied, &device);
+        uploader.BuildRenderGraph(denied, nullptr);
+        EXPECT_EQ(uploader.GetDiagnostics().failureReason, GPUSceneUploadFailureReason::BudgetBusy);
+        EXPECT_EQ(uploader.GetDiagnostics().residentVersion, before.residentVersion);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().residentBytes, before.gpuAllocationBytes);
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 0u);
+        budget->SetLimits({});
+        Record();
+        uploader.ReleaseUnsubmittedFrame();
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 0u);
+        const auto after = uploader.GetDiagnostics();
+        EXPECT_GT(after.gpuAllocationBytes, before.gpuAllocationBytes);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().residentBytes, after.gpuAllocationBytes);
+        EXPECT_EQ(after.bufferSetCount, 1u);
+        const auto buffers = device.DefaultBufferCount();
+        Record();
+        const auto upload = Submit();
+        EXPECT_EQ(device.DefaultBufferCount(), buffers);
+        EXPECT_TRUE(uploader.GetDiagnostics().fullUpload);
+        device.SetDeviceLost(true);
+        Poll();
+        EXPECT_FALSE(uploader.HasPendingBudgetCompletion());
+        EXPECT_EQ(tracker.Query(upload), GPUCompletionStatus::Lost);
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 2u);
+        uploader.Shutdown();
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, BusySetRetriesOnlyTheDirtyRangeAfterCompletion)
+    {
+        Record();
+        const auto token = Submit();
+        const auto capacity = uploader.GetDiagnostics().gpuAllocationBytes;
+        const auto buffers = device.DefaultBufferCount();
+        budget->SetLimits({.device = 2 * capacity});
+        GPUSceneTransaction update;
+        update.Update(database.FindPrimitive(1).value(), MakeObject(1, 5.0F));
+        ASSERT_TRUE(database.Commit(update).Succeeded());
+        uploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+        RenderGraph denied;
+        RenderGraphValidationAccess::SetDevice(denied, &device);
+        uploader.BuildRenderGraph(denied, nullptr);
+        EXPECT_EQ(uploader.GetDiagnostics().failureReason, GPUSceneUploadFailureReason::BudgetBusy);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().rejections, 1u);
+        EXPECT_EQ(device.DefaultBufferCount(), buffers);
+        CompleteToken(device, token);
+        Record();
+        const auto delta = uploader.GetBudgetDiagnostics().stagingBytes;
+        EXPECT_GT(delta, 0u);
+        EXPECT_LT(delta, capacity);
+        EXPECT_EQ(device.DefaultBufferCount(), buffers);
+        CompleteToken(device, Submit());
+        EXPECT_EQ(uploader.GetDiagnostics().frameUploadBytes, delta);
+        const auto queries = device.requirementQueries;
+        RenderGraph warm;
+        RenderGraphValidationAccess::SetDevice(warm, &device);
+        uploader.BuildRenderGraph(warm, nullptr);
+        EXPECT_EQ(device.requirementQueries, queries);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().stagingBytes, 0u);
+        EXPECT_EQ(uploader.GetDiagnostics().frameUploadBytes, 0u);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, UnsubmittedGraphAndBatchEachKeepTheirOwnStrongReference)
+    {
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        RenderSubmissionResourceBatch batch;
+        {
+            RenderGraph graph;
+            RenderGraphValidationAccess::SetDevice(graph, &device);
+            uploader.BuildRenderGraph(graph, &batch);
+            uploader.ReleaseUnsubmittedFrame();
+        }
+        EXPECT_GT(uploader.GetBudgetDiagnostics().stagingBytes, 0u);
+        batch.ReleaseUnsubmitted(queue);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().stagingBytes, 0u);
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 1u);
+        Record();
+        const auto token = Submit();
+        uploader.Shutdown();
+        EXPECT_EQ(tracker.Query(token), GPUCompletionStatus::Completed);
+        EXPECT_EQ(budget->GetSnapshot().used, RenderWorkBytes{});
+    }
+
+    TEST_F(GPUSceneBudgetValidation, RecordedExecutionKeepsItsChargeAfterDefinitionReset)
+    {
+        device.SetQueueSubmissionPlanSupported(false);
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        uploader.BuildRenderGraph(graph, nullptr);
+        RenderGraphValidationAccess::Compile(graph);
+        RenderGraphValidationAccess::Execute(graph, graphics);
+        uploader.CommitRealizedAccess(graph);
+        auto execution = RenderGraphValidationAccess::TakeExecution(graph);
+        ASSERT_TRUE(execution);
+        uploader.ReleaseUnsubmittedFrame();
+        RenderGraphValidationAccess::Reset(graph);
+        EXPECT_GT(budget->GetSnapshot().used.staging, 0u);
+        ASSERT_TRUE(execution.AbortUnsubmitted());
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 0u);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, IdleCompletionAndRetirementReleaseStagingWithoutAnotherFrame)
+    {
+        device.SetQueueSubmissionPlanSupported(false);
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        uploader.BuildRenderGraph(graph, nullptr);
+        RenderGraphValidationAccess::Compile(graph);
+        RenderGraphValidationAccess::Execute(graph, graphics);
+        uploader.CommitRealizedAccess(graph);
+        auto execution = RenderGraphValidationAccess::TakeExecution(graph);
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::MarkAdopted(execution));
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&graphics)));
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::Commit(execution, token));
+        EXPECT_TRUE(uploader.NotifySubmission(token));
+        EXPECT_TRUE(uploader.HasPendingBudgetCompletion());
+        uploader.PollBudgetCompletions();
+        EXPECT_TRUE(uploader.HasPendingBudgetCompletion());
+        CompleteToken(device, token);
+        uploader.PollBudgetCompletions();
+        EXPECT_FALSE(uploader.HasPendingBudgetCompletion());
+        EXPECT_GT(budget->GetSnapshot().used.staging, 0u);
+        EXPECT_TRUE(execution.Retire());
+        // Leave the original graph definition intact. Its pass callbacks
+        // must not retain buffers after the physical execution has retired.
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().stagingBytes, 0u);
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 0u);
+        EXPECT_GT(budget->GetSnapshot().used.resident, 0u);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, IdleContextReclaimsOnlyCompletedGraphSlots)
+    {
+        struct LogScope
+        {
+            bool owned = !Log::GetCoreLogger();
+            LogScope() { if (owned) Log::Initialize(); }
+            ~LogScope() { if (owned) Log::Shutdown(); }
+        } logging;
+        FakeDevice slotDevice;
+        slotDevice.SetQueueSubmissionPlanSupported(false);
+        RenderContext context;
+        ASSERT_TRUE(context.GetFrameSynchronizer()->Initialize(&slotDevice, 2));
+        auto* submit = RenderContextInternalAccess::GetSubmissionTracker(context);
+        ASSERT_NE(submit, nullptr);
+        GPUSceneUploader slots;
+        ASSERT_TRUE(slots.Initialize(&slotDevice, submit, budget));
+        std::array<RenderGraph, 2> graphs;
+        std::array<GPUCompletionToken, 2> tokens;
+        std::array<uint64, 2> held{};
+        for (uint32 i = 0; i < 2; ++i)
+        {
+            if (i != 0)
+            {
+                GPUSceneTransaction grow;
+                grow.Add(MakeObject(2, 2.0F));
+                ASSERT_TRUE(database.Commit(grow).Succeeded());
+            }
+            slots.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+            auto& graph = graphs[i];
+            RenderGraphValidationAccess::SetDevice(graph, &slotDevice);
+            slots.BuildRenderGraph(graph, nullptr);
+            RenderGraphValidationAccess::Compile(graph);
+            RenderGraphValidationAccess::Execute(graph, graphics);
+            slots.CommitRealizedAccess(graph);
+            const auto point = submit->Submit(&graphics);
+            ASSERT_TRUE(InsertGPUCompletionPoint(tokens[i], point));
+            ASSERT_TRUE(RenderGraphExecutionTestAccess::InstallSubmittedSlot(
+                context, i, RenderGraphValidationAccess::TakeExecution(graph), point));
+            ASSERT_TRUE(slots.NotifySubmission(tokens[i]));
+            held[i] = budget->GetSnapshot().used.staging;
+        }
+        ASSERT_GT(held[0], 0u);
+        ASSERT_GT(held[1], held[0]);
+        // Neither BeginFrame nor the global wait/idle path may be needed.
+        const auto poll = [&]()
+        {
+            slots.PollBudgetCompletions();
+            RenderContextInternalAccess::PollCompletedFrameGraphExecutions(context);
+            EXPECT_EQ(slots.GetBudgetDiagnostics().stagingBytes, budget->GetSnapshot().used.staging);
+        };
+        poll();
+        EXPECT_EQ(budget->GetSnapshot().used.staging, held[1]);
+        // A signal racing the two queries must not strand a graph while
+        // dropping the last reason to poll. Finish may occur at either call.
+        slots.PollBudgetCompletions();
+        CompleteToken(slotDevice, tokens[0]);
+        RenderContextInternalAccess::PollCompletedFrameGraphExecutions(context);
+        EXPECT_TRUE(slots.HasPendingBudgetCompletion());
+        poll();
+        EXPECT_EQ(budget->GetSnapshot().used.staging, held[1] - held[0]);
+        EXPECT_TRUE(slots.HasPendingBudgetCompletion());
+        slots.PollBudgetCompletions();
+        CompleteToken(slotDevice, tokens[1]);
+        RenderContextInternalAccess::PollCompletedFrameGraphExecutions(context);
+        EXPECT_TRUE(slots.HasPendingBudgetCompletion());
+        EXPECT_EQ(budget->GetSnapshot().used.staging, held[1] - held[0]);
+        poll();
+        poll();
+        EXPECT_EQ(budget->GetSnapshot().used.staging, 0u);
+        EXPECT_FALSE(slots.HasPendingBudgetCompletion());
+        slots.Shutdown();
+        context.GetFrameSynchronizer()->Shutdown();
+    }
+
+    TEST_F(GPUSceneBudgetValidation, CancelledReadGraphKeepsOldResidentChargeThroughGrowth)
+    {
+        Record();
+        CompleteToken(device, Submit());
+        Poll();
+        const auto oldBytes = budget->GetSnapshot().used.resident;
+        ASSERT_GT(oldBytes, 0u);
+        RenderGraph readGraph;
+        RenderGraphValidationAccess::SetDevice(readGraph, &device);
+        {
+            auto lease = uploader.AcquireCurrentGraphLease(readGraph, nullptr, database.GetCommittedVersion());
+            ASSERT_TRUE(lease);
+            ASSERT_TRUE(uploader.CancelCurrentGraphLease());
+        }
+
+        GPUSceneTransaction grow;
+        grow.Add(MakeObject(2, 2.0F)).Add(MakeObject(3, 3.0F));
+        ASSERT_TRUE(database.Commit(grow).Succeeded());
+        uploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
+        Record();
+        uploader.ReleaseUnsubmittedFrame();
+        const auto current = uploader.GetDiagnostics().gpuAllocationBytes;
+        ASSERT_GT(current, oldBytes);
+        EXPECT_EQ(uploader.GetDiagnostics().bufferSetCount, 1u);
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().residentBytes, current + oldBytes);
+        EXPECT_EQ(budget->GetSnapshot().used.resident, current + oldBytes);
+        RenderGraphValidationAccess::Reset(readGraph);
+        EXPECT_EQ(budget->GetSnapshot().used.resident, current);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, ReadExecutionRetainsChargeAfterLeaseAndUploaderRelease)
+    {
+        Record();
+        CompleteToken(device, Submit());
+        Poll();
+        const auto bytes = budget->GetSnapshot().used.resident;
+        ASSERT_GT(bytes, 0u);
+        RenderGraph readGraph;
+        RenderGraphValidationAccess::SetDevice(readGraph, &device);
+        {
+            auto lease = uploader.AcquireCurrentGraphLease(readGraph, nullptr, database.GetCommittedVersion());
+            ASSERT_TRUE(lease);
+            // Pass data deliberately contains handles only, never a copy of the lease.
+            readGraph.AddPass<GPUSceneLeaseReadPassData>(
+                "BudgetedResidentRead", RenderGraphPassType::Compute,
+                [handles = lease->handles](RenderGraphBuilder& builder, GPUSceneLeaseReadPassData& data)
+                {
+                    for (uint32 i = 0; i < GPU_SCENE_RESIDENT_TABLE_COUNT; ++i)
+                        data.handles[i] = builder.Read(handles[i],
+                            MakeRHIAccessSnapshot(RHIResourceState::ShaderResource, RHIShaderStage::Compute));
+                },
+                [](const GPUSceneLeaseReadPassData&, RHICommandContext&) {});
+        }
+        RenderGraphValidationAccess::Compile(readGraph);
+        ASSERT_TRUE(readGraph.GetCompileStats().compileValid);
+        RenderGraphValidationAccess::Execute(readGraph, graphics);
+        uploader.CommitRealizedAccess(readGraph);
+        auto execution = RenderGraphValidationAccess::TakeExecution(readGraph);
+        ASSERT_TRUE(execution);
+        uploader.ReleaseUnsubmittedFrame();
+        uploader.Shutdown();
+        RenderGraphValidationAccess::Reset(readGraph);
+        EXPECT_EQ(budget->GetSnapshot().used.resident, bytes);
+        ASSERT_TRUE(execution.AbortUnsubmitted());
+        EXPECT_EQ(budget->GetSnapshot().used.resident, 0u);
+    }
+
+    TEST_F(GPUSceneBudgetValidation, InvalidationBlocksUnchargedWarmReuse)
+    {
+        Record();
+        CompleteToken(device, Submit());
+        Poll();
+        budget->Invalidate();
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        uploader.BuildRenderGraph(graph, nullptr);
+        EXPECT_EQ(uploader.GetDiagnostics().failureReason, GPUSceneUploadFailureReason::BudgetInvalid);
+        EXPECT_FALSE(uploader.AcquireCurrentGraphLease(graph, nullptr, database.GetCommittedVersion()));
+        EXPECT_EQ(uploader.GetBudgetDiagnostics().residentBytes, 0u);
+        EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
     }
 
     TEST(GPUSceneUploadValidation, MultiDomainCompletionAndFutureReadUseBlockReuseUntilAllDomainsComplete)

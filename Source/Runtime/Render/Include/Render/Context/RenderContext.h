@@ -112,7 +112,10 @@ namespace RVX
          */
         bool CreateSwapChain(const HAL::NativeSurfaceDesc& surface);
 
-        /** @brief Apply a newer extent-only complete surface snapshot. */
+        /** @brief Commit scale metadata for an unchanged, usable native surface. */
+        [[nodiscard]] bool UpdateSurfaceMetadata(const HAL::NativeSurfaceDesc& surface);
+
+        /** @brief Apply a new extent, with the matching scale when it changed too. */
         bool ResizeSwapChain(const HAL::NativeSurfaceDesc& surface);
 
         /**
@@ -121,6 +124,13 @@ namespace RVX
          * @param height New height
          */
         bool ResizeSwapChain(uint32_t width, uint32_t height);
+
+        [[nodiscard]] HAL::NativeSurfaceUpdateKind ClassifyNativeSurfaceUpdate(
+            const HAL::NativeSurfaceDesc& surface) const noexcept;
+
+        /** Owner-side variants preserve the distinction between deferred and failed. */
+        [[nodiscard]] RHISwapChainResizeResult TryResizeSwapChain(const HAL::NativeSurfaceDesc& surface);
+        [[nodiscard]] RHISwapChainResizeResult TryResizeSwapChain(uint32 width, uint32 height);
 
         /**
          * @brief Check if swap chain exists
@@ -272,9 +282,11 @@ namespace RVX
 
     private:
         friend struct RenderContextInternalAccess;
+        friend struct RenderGraphExecutionTestAccess;
 
         void CreateCommandContexts();
         void DestroyCommandContexts();
+        void PollCompletedFrameGraphExecutions() noexcept;
         [[nodiscard]] bool RetireCompletedFrameGraphExecutions();
 
         RenderContextConfig m_config;
@@ -307,6 +319,7 @@ namespace RVX
         uint64_t m_frameNumber = 0;
         bool m_supportsAsyncCompute = false;
         HAL::NativeSurfaceDesc m_surface;
+        HAL::NativeSurfaceDesc m_deferredResize{};
         RHINativeValidationDiagnostics m_shutdownNativeValidation{};
     };
 

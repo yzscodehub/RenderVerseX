@@ -284,9 +284,7 @@ namespace
         const Vec3 overlapMin = glm::max(aabbA.min, aabbB.min);
         const Vec3 overlapMax = glm::min(aabbA.max, aabbB.max);
 
-        if (overlapMin.x > overlapMax.x ||
-            overlapMin.y > overlapMax.y ||
-            overlapMin.z > overlapMax.z)
+        if (!AABB(aabbA.min, aabbA.max).Overlaps(AABB(aabbB.min, aabbB.max)))
         {
             return false;
         }
@@ -314,7 +312,9 @@ namespace
         }
 
         contact.point = (overlapMin + overlapMax) * 0.5f;
-        return contact.depth > 0.0f;
+        // Touching faces count as an overlapping pair, just as they do in
+        // UpdateCollisionEvents. Only penetration needs a constraint.
+        return true;
     }
 
     uint8 ConstraintMaskForAxis(const Vec3& axis)
@@ -957,6 +957,12 @@ bool PhysicsWorld::Initialize(const PhysicsWorldConfig& config)
     m_accumulatedTime = 0.0f;
     m_lastStepCount = 0;
     m_fixedStepSequence = 0;
+    m_scannedSolverPairs = 0;
+    m_admittedSolverPairs = 0;
+    m_submittedContactConstraints = 0;
+    m_solverPairLimitHit = false;
+    m_contactLimitHit = false;
+    m_eventPairLimitHit = false;
     m_droppedSimulationTimeSeconds = 0.0f;
     m_substepClampCount = 0;
     m_createCount = 0;
@@ -1113,6 +1119,12 @@ PhysicsRuntimeDiagnosticsSnapshot PhysicsWorld::GetRuntimeDiagnosticsSnapshot() 
 {
     PhysicsRuntimeDiagnosticsSnapshot snapshot;
     snapshot.fixedStepSequence = m_fixedStepSequence;
+    snapshot.scannedSolverPairs = m_scannedSolverPairs;
+    snapshot.admittedSolverPairs = m_admittedSolverPairs;
+    snapshot.submittedContactConstraints = m_submittedContactConstraints;
+    snapshot.solverPairLimitHit = m_solverPairLimitHit;
+    snapshot.contactLimitHit = m_contactLimitHit;
+    snapshot.eventPairLimitHit = m_eventPairLimitHit;
     snapshot.lastSubstepCount = m_lastStepCount;
     snapshot.droppedSimulationTimeSeconds = m_droppedSimulationTimeSeconds;
     snapshot.substepClampCount = m_substepClampCount;
@@ -1327,8 +1339,12 @@ void PhysicsWorld::UpdateSleepStates(float deltaTime)
 
 void PhysicsWorld::ResolveBodyCollisions()
 {
-    uint32 processedBodyPairs = 0;
-    uint32 resolvedContacts = 0;
+    m_scannedSolverPairs = 0;
+    m_admittedSolverPairs = 0;
+    m_submittedContactConstraints = 0;
+    m_solverPairLimitHit = false;
+    m_contactLimitHit = false;
+    m_eventPairLimitHit = false;
 
     for (size_t i = 0; i < m_bodies.size(); ++i)
     {
@@ -1346,27 +1362,31 @@ void PhysicsWorld::ResolveBodyCollisions()
                 continue;
             }
 
-            if (!BodiesCanCollide(*bodyA, *bodyB))
+            ++m_scannedSolverPairs;
+            AABBContact contact;
+            if (!BodiesCanCollide(*bodyA, *bodyB) ||
+                !TryBuildAABBContact(*bodyA, *bodyB, contact))
             {
                 continue;
             }
 
-            if (processedBodyPairs >= m_config.maxBodyPairs)
+            if (m_admittedSolverPairs >= m_config.maxBodyPairs)
             {
+                m_solverPairLimitHit = true;
                 return;
             }
-            ++processedBodyPairs;
-
-            AABBContact contact;
-            if (TryBuildAABBContact(*bodyA, *bodyB, contact))
+            ++m_admittedSolverPairs;
+            if (contact.depth <= 0.0f || bodyA->IsTrigger() || bodyB->IsTrigger())
             {
-                if (resolvedContacts >= m_config.maxContactConstraints)
-                {
-                    return;
-                }
-                ResolveAABBContact(*bodyA, *bodyB, contact);
-                ++resolvedContacts;
+                continue;
             }
+            if (m_submittedContactConstraints >= m_config.maxContactConstraints)
+            {
+                m_contactLimitHit = true;
+                return;
+            }
+            ResolveAABBContact(*bodyA, *bodyB, contact);
+            ++m_submittedContactConstraints;
         }
     }
 }
@@ -1927,9 +1947,19 @@ void PhysicsWorld::UpdateCollisionEvents()
         return BodyPairKey{bodyIdA, bodyIdB};
     };
 
-    uint32 processedBodyPairs = 0;
+    // Existing overlaps have priority over new entrants. A dense frame
+    // must never synthesize Exit merely because traversal ran out of slots.
+    for (const auto& key : m_activeCollisionPairs)
+    {
+        const auto* a = GetBody(BodyHandle(key.bodyA));
+        const auto* b = GetBody(BodyHandle(key.bodyB));
+        if (a && b && BodiesCanCollide(*a, *b) && BodyAABBsOverlap(*a, *b))
+        {
+            currentPairs.insert(key);
+        }
+    }
 
-    for (size_t i = 0; i < m_bodies.size(); ++i)
+    for (size_t i = 0; i < m_bodies.size() && !m_eventPairLimitHit; ++i)
     {
         const auto& bodyA = m_bodies[i];
         if (!bodyA)
@@ -1950,19 +1980,19 @@ void PhysicsWorld::UpdateCollisionEvents()
                 continue;
             }
 
-            if (processedBodyPairs >= m_config.maxBodyPairs)
+            const BodyPairKey key = makeKey(bodyA->GetId(), bodyB->GetId());
+            if (currentPairs.contains(key))
             {
+                continue;
+            }
+            if (currentPairs.size() >= m_config.maxBodyPairs)
+            {
+                m_eventPairLimitHit = true;
                 break;
             }
-            ++processedBodyPairs;
-
-            const BodyPairKey key = makeKey(bodyA->GetId(), bodyB->GetId());
             currentPairs.insert(key);
-            if (m_activeCollisionPairs.find(key) == m_activeCollisionPairs.end())
-            {
-                const CollisionEvent event = MakeCollisionEvent(*bodyA, *bodyB);
-                pendingEvents.push_back({event, event.isTrigger, true});
-            }
+            const CollisionEvent event = MakeCollisionEvent(*bodyA, *bodyB);
+            pendingEvents.push_back({event, event.isTrigger, true});
         }
     }
 

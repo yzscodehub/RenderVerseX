@@ -270,6 +270,7 @@ namespace RVX
         int32 vertexOffset = 0;
         uint32 flags = 0;
         uint8 usesMaterialParameterTable = 0;
+        uint8 materialTransport = 0;
 
         auto operator<=>(const CanonicalRasterGroupOrderKey&) const = default;
     };
@@ -278,7 +279,9 @@ namespace RVX
         MakeCanonicalRasterGroupOrderKey(
             const RenderDrawGroupKey& key,
             AssetId geometryAssetId,
-            AssetId materialAssetId) noexcept;
+            AssetId materialAssetId,
+            uint64 geometryRasterOrderKey = 0,
+            uint64 materialRasterOrderKey = 0) noexcept;
 
     struct MeshPassAvailabilityFacts
     {
@@ -301,6 +304,9 @@ namespace RVX
         float32 viewDepth = 0.0f;
         /// Stable source in the view-independent scene classification.
         uint32 classificationIndex = RVX_INVALID_INDEX;
+        /// Optional cooked ordering overrides. Zero uses the corresponding AssetId.
+        uint64 geometryRasterOrderKey = 0;
+        uint64 materialRasterOrderKey = 0;
     };
 
     struct MeshPassProcessorResult
@@ -320,6 +326,9 @@ namespace RVX
         float32 viewDepth = 0.0f;
         /// Stable source in the view-independent scene classification.
         uint32 classificationIndex = RVX_INVALID_INDEX;
+        /// Sort metadata carried with the prepared packet and its Direct projection.
+        uint64 geometryRasterOrderKey = 0;
+        uint64 materialRasterOrderKey = 0;
 
         [[nodiscard]] bool IsRelevant() const noexcept
         {

@@ -4,11 +4,27 @@
  */
 
 #include "Debug/MemoryTracker.h"
+
 #include "Core/Log.h"
+
 #include <algorithm>
+#include <utility>
 
 namespace RVX
 {
+    namespace
+    {
+        void PrintLeak(const AllocationInfo& info)
+        {
+            RVX_CORE_WARN("  LEAK: {} bytes at {} [{}]",
+                          info.size, info.address, GetMemoryCategoryName(info.category));
+            if (!info.file.empty())
+                RVX_CORE_WARN("    Location: {}:{}", info.file, info.line);
+            if (!info.function.empty())
+                RVX_CORE_WARN("    Function: {}", info.function);
+        }
+    }
+
     // =========================================================================
     // Category Names
     // =========================================================================
@@ -50,38 +66,54 @@ namespace RVX
 
     void MemoryTracker::Initialize(bool trackCallStack)
     {
-        if (m_initialized)
         {
-            return;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_initialized)
+                return;
+
+            m_trackCallStack = trackCallStack;
+            m_allocations.reserve(1024);
+            m_initialized = true;
         }
-
-        m_trackCallStack = trackCallStack;
-        m_allocations.reserve(1024);
-
-        m_initialized = true;
         RVX_CORE_INFO("MemoryTracker initialized (callstack tracking: {})", trackCallStack);
     }
 
     void MemoryTracker::Shutdown()
     {
-        if (!m_initialized)
+        decltype(m_allocations) leaks;
+        CallbackSnapshot retiredCallbacks;
         {
-            return;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_initialized)
+                return;
+
+            m_initialized = false;
+            leaks.swap(m_allocations);
+            m_snapshots.clear();
+            retiredCallbacks.swap(m_callbacks);
+            // Lifetime totals and peaks survive, while live records are gone.
+            m_currentBytes = 0;
+            for (auto& stats : m_categoryStats)
+                stats.currentBytes = 0;
         }
 
-        // Report any remaining allocations as leaks
-        if (HasLeaks())
+        if (Log::GetCoreLogger())
         {
-            RVX_CORE_WARN("MemoryTracker: {} memory leaks detected!", m_allocations.size());
-            PrintLeaks();
+            if (!leaks.empty())
+            {
+                RVX_CORE_WARN("MemoryTracker: {} memory leaks detected!", leaks.size());
+                for (const auto& [ptr, info] : leaks)
+                    PrintLeak(info);
+            }
+            RVX_CORE_INFO("MemoryTracker shutdown");
         }
+        // Callback targets may run user code on destruction.
+    }
 
-        m_allocations.clear();
-        m_snapshots.clear();
-        m_callbacks.clear();
-
-        m_initialized = false;
-        RVX_CORE_INFO("MemoryTracker shutdown");
+    bool MemoryTracker::IsInitialized() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_initialized;
     }
 
     // =========================================================================
@@ -96,80 +128,85 @@ namespace RVX
         MemoryCategory category,
         const char* function)
     {
-        if (!m_initialized || !m_enabled || ptr == nullptr)
-        {
+        if (!ptr)
             return;
-        }
+        if (category >= MemoryCategory::Count)
+            category = MemoryCategory::General;
 
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        // Check for duplicate tracking
-        if (m_allocations.find(ptr) != m_allocations.end())
+        AllocationInfo notification;
+        CallbackSnapshot callbacks;
         {
-            RVX_CORE_WARN("MemoryTracker: Duplicate allocation tracking for ptr {}", ptr);
-            return;
+            std::unique_lock<std::mutex> lock(m_mutex);
+            if (!m_initialized || !m_enabled)
+                return;
+            if (m_allocations.contains(ptr))
+            {
+                lock.unlock();
+                RVX_CORE_WARN("MemoryTracker: Duplicate allocation tracking for ptr {}", ptr);
+                return;
+            }
+
+            AllocationInfo info;
+            info.address = ptr;
+            info.size = size;
+            if (file)
+                info.file = file;
+            info.line = line;
+            if (function)
+                info.function = function;
+            info.category = category;
+            info.frameIndex = m_currentFrame;
+            info.allocationIndex = m_nextAllocationIndex;
+            info.threadId = std::this_thread::get_id();
+
+            // Snapshot the selected callbacks without copying user callables.
+            // Prepare all potentially throwing copies before committing counts.
+            if (m_callbacks)
+            {
+                callbacks = m_callbacks;
+                notification = info;
+            }
+            m_allocations.emplace(ptr, std::move(info));
+            ++m_nextAllocationIndex;
+
+            m_currentBytes += size;
+            m_peakBytes = std::max(m_peakBytes, m_currentBytes);
+            auto& stats = m_categoryStats[static_cast<size_t>(category)];
+            stats.currentBytes += size;
+            stats.peakBytes = std::max(stats.peakBytes, stats.currentBytes);
+            stats.totalAllocated += size;
+            ++stats.allocationCount;
         }
-
-        AllocationInfo info;
-        info.address = ptr;
-        info.size = size;
-        info.file = file;
-        info.line = line;
-        info.function = function;
-        info.category = category;
-        info.frameIndex = m_currentFrame;
-        info.allocationIndex = m_nextAllocationIndex++;
-        info.threadId = std::this_thread::get_id();
-
-        m_allocations[ptr] = info;
-
-        // Update statistics
-        m_currentBytes += size;
-        m_peakBytes = std::max(m_peakBytes, m_currentBytes);
-
-        auto catIndex = static_cast<size_t>(category);
-        m_categoryStats[catIndex].currentBytes += size;
-        m_categoryStats[catIndex].peakBytes = std::max(
-            m_categoryStats[catIndex].peakBytes,
-            m_categoryStats[catIndex].currentBytes
-        );
-        m_categoryStats[catIndex].totalAllocated += size;
-        m_categoryStats[catIndex].allocationCount++;
-
-        // Notify callbacks
-        NotifyCallbacks(info, true);
+        NotifyCallbacks(callbacks, notification, true);
     }
 
     bool MemoryTracker::TrackDeallocation(void* ptr)
     {
-        if (!m_initialized || !m_enabled || ptr == nullptr)
-        {
+        if (!ptr)
             return false;
-        }
 
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        auto it = m_allocations.find(ptr);
-        if (it == m_allocations.end())
+        AllocationInfo notification;
+        CallbackSnapshot callbacks;
         {
-            // Unknown allocation - might be from before tracking started
-            return false;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_initialized)
+                return false;
+
+            const auto it = m_allocations.find(ptr);
+            if (it == m_allocations.end())
+                return false;
+
+            callbacks = m_callbacks;
+            notification = std::move(it->second);
+            m_allocations.erase(it);
+
+            m_currentBytes -= notification.size;
+            auto& stats = m_categoryStats[static_cast<size_t>(notification.category)];
+            stats.currentBytes -= notification.size;
+            stats.totalFreed += notification.size;
+            ++stats.freeCount;
         }
-
-        const AllocationInfo& info = it->second;
-
-        // Update statistics
-        m_currentBytes -= info.size;
-
-        auto catIndex = static_cast<size_t>(info.category);
-        m_categoryStats[catIndex].currentBytes -= info.size;
-        m_categoryStats[catIndex].totalFreed += info.size;
-        m_categoryStats[catIndex].freeCount++;
-
-        // Notify callbacks
-        NotifyCallbacks(info, false);
-
-        m_allocations.erase(it);
+        NotifyCallbacks(callbacks, notification, false);
         return true;
     }
 
@@ -181,6 +218,9 @@ namespace RVX
         int32 line,
         MemoryCategory category)
     {
+        if (newPtr == nullptr && newSize != 0)
+            return;
+
         if (oldPtr != nullptr)
         {
             TrackDeallocation(oldPtr);
@@ -196,17 +236,12 @@ namespace RVX
     // Queries
     // =========================================================================
 
-    const AllocationInfo* MemoryTracker::GetAllocationInfo(void* ptr) const
+    std::optional<AllocationInfo> MemoryTracker::GetAllocationInfo(void* ptr) const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-
-        auto it = m_allocations.find(ptr);
-        if (it != m_allocations.end())
-        {
-            return &it->second;
-        }
-
-        return nullptr;
+        if (const auto it = m_allocations.find(ptr); it != m_allocations.end())
+            return it->second;
+        return std::nullopt;
     }
 
     std::vector<AllocationInfo> MemoryTracker::GetActiveAllocations() const
@@ -251,7 +286,8 @@ namespace RVX
     MemoryCategoryStats MemoryTracker::GetCategoryStats(MemoryCategory category) const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        return m_categoryStats[static_cast<size_t>(category)];
+        return category < MemoryCategory::Count
+            ? m_categoryStats[static_cast<size_t>(category)] : MemoryCategoryStats{};
     }
 
     // =========================================================================
@@ -274,6 +310,12 @@ namespace RVX
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_currentBytes;
+    }
+
+    size_t MemoryTracker::GetPeakAllocatedBytes() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_peakBytes;
     }
 
     void MemoryTracker::PrintSummary() const
@@ -315,7 +357,7 @@ namespace RVX
                 info.size,
                 info.address,
                 GetMemoryCategoryName(info.category),
-                info.file ? info.file : "unknown",
+                info.file.empty() ? "unknown" : info.file,
                 info.line);
         }
     }
@@ -326,43 +368,80 @@ namespace RVX
 
         RVX_CORE_WARN("=== Memory Leaks ({}) ===", leaks.size());
         for (const auto& info : leaks)
-        {
-            RVX_CORE_WARN("  LEAK: {} bytes at {} [{}]",
-                info.size,
-                info.address,
-                GetMemoryCategoryName(info.category));
-            if (info.file)
-            {
-                RVX_CORE_WARN("    Location: {}:{}", info.file, info.line);
-            }
-            if (info.function)
-            {
-                RVX_CORE_WARN("    Function: {}", info.function);
-            }
-        }
+            PrintLeak(info);
     }
 
     // =========================================================================
-    // Callbacks
+    // Configuration and callbacks
     // =========================================================================
+
+    void MemoryTracker::SetEnabled(bool enabled)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_enabled = enabled;
+    }
+
+    bool MemoryTracker::IsEnabled() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_enabled;
+    }
+
+    void MemoryTracker::SetFrameIndex(uint64 frame)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_currentFrame = frame;
+    }
 
     void MemoryTracker::RegisterCallback(MemoryEventCallback callback)
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_callbacks.push_back(std::move(callback));
+        if (!callback)
+            return;
+
+        const auto owned = std::make_shared<const MemoryEventCallback>(std::move(callback));
+        CallbackSnapshot retiredCallbacks;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto updated = m_callbacks ? std::make_shared<CallbackList>(*m_callbacks)
+                                       : std::make_shared<CallbackList>();
+            updated->push_back(owned);
+            retiredCallbacks = std::exchange(m_callbacks, std::move(updated));
+        }
     }
 
     void MemoryTracker::ClearCallbacks()
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_callbacks.clear();
+        CallbackSnapshot retiredCallbacks;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            retiredCallbacks.swap(m_callbacks);
+        }
     }
 
-    void MemoryTracker::NotifyCallbacks(const AllocationInfo& info, bool isAllocation)
+    void MemoryTracker::NotifyCallbacks(const CallbackSnapshot& callbacks,
+                                        const AllocationInfo& info, bool isAllocation) noexcept
     {
-        for (const auto& callback : m_callbacks)
+        if (!callbacks)
+            return;
+
+        for (const auto& callback : *callbacks)
         {
-            callback(info, isAllocation);
+            try
+            {
+                (*callback)(info, isAllocation);
+            }
+            catch (...)
+            {
+                try
+                {
+                    if (const auto& logger = Log::GetCoreLogger())
+                        logger->warn("MemoryTracker: memory-event callback threw");
+                }
+                catch (...)
+                {
+                    // Notification failure must never prevent tracked delete.
+                }
+            }
         }
     }
 

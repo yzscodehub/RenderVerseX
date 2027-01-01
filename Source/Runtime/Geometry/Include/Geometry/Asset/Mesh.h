@@ -238,6 +238,20 @@ namespace RVX
         std::vector<uint32_t> GetIndices32() const
         {
             std::vector<uint32_t> indices;
+            size_t elementSize = 0;
+            switch (m_indexType)
+            {
+                case IndexType::UInt8:  elementSize = sizeof(uint8_t); break;
+                case IndexType::UInt16: elementSize = sizeof(uint16_t); break;
+                case IndexType::UInt32: elementSize = sizeof(uint32_t); break;
+            }
+
+            // A moved-from mesh or mismatched index storage must not be decoded.
+            if (elementSize == 0u || m_indexData.size() % elementSize != 0u ||
+                m_indexData.size() / elementSize != m_indexCount)
+            {
+                return indices;
+            }
             indices.reserve(m_indexCount);
 
             switch (m_indexType)
@@ -301,13 +315,16 @@ namespace RVX
         void ClearSubMeshes() { m_subMeshes.clear(); }
         bool HasSubMeshes() const { return !m_subMeshes.empty(); }
         bool ValidateSubMeshes() const;
+        /** @brief Leave existing bounds untouched if any index or position stream is invalid. */
         void ComputeSubMeshBounds();
 
         // =====================================================================
         // Geometry Generation
         // =====================================================================
 
+        /** @brief Check the packed float3 position stream and its vertex count. */
         bool IsValid() const;
+        /** @brief Generate smooth normals for an indexed triangle list with zero base vertices. */
         bool GenerateNormals();
         /**
          * @brief Expand an indexed triangle list to face corners and generate

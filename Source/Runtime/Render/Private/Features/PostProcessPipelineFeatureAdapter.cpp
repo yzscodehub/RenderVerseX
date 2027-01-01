@@ -5,7 +5,6 @@
 
 #include "Features/PostProcessPipelineFeatureAdapter.h"
 #include "Features/OpaqueSceneColorHistory.h"
-#include "Features/DiffuseGIHistory.h"
 
 #include "Core/Diagnostics/ContentHash.h"
 #include "Render/PostProcess/Bloom.h"
@@ -169,6 +168,22 @@ namespace
         return PostProcessTransfer::None;
     }
 
+    [[nodiscard]] bool NeedsTAACommit(
+        const RenderPostProcessExecutionReceipt& receipt) noexcept
+    {
+        return receipt.taaRequested && receipt.taaExecuted &&
+               receipt.historyCandidateProduced && !receipt.historyCommitted &&
+               !receipt.historyAbandoned;
+    }
+
+    [[nodiscard]] bool NeedsExposureCommit(
+        const RenderPostProcessExecutionReceipt& receipt) noexcept
+    {
+        return receipt.exposureRequested && receipt.exposureExecuted &&
+               receipt.exposureHistoryCandidateProduced &&
+               !receipt.exposureHistoryCommitted && !receipt.exposureHistoryAbandoned;
+    }
+
     void MixFloat(uint64& hash, float32 value) noexcept
     {
         // Diagnostics must distinguish all temporal jitter samples while
@@ -203,11 +218,9 @@ namespace
 } // namespace
 
 PostProcessPipelineFeatureAdapter::PostProcessPipelineFeatureAdapter(
-    PostProcessStack* stack, OpaqueSceneColorHistory* opaqueHistory,
-    DiffuseGIHistory* diffuseHistory) noexcept
+    PostProcessStack* stack, OpaqueSceneColorHistory* opaqueHistory) noexcept
     : m_stack(stack)
     , m_opaqueHistory(opaqueHistory)
-    , m_diffuseHistory(diffuseHistory)
 {
 }
 
@@ -215,9 +228,6 @@ void PostProcessPipelineFeatureAdapter::SetRecordContext(
     PostProcessPipelineRecordContext context)
 {
     m_recordContext = std::move(context);
-    if (m_diffuseHistory)
-        m_diffuseHistory->Prepare(m_recordContext.frameIdentity,
-            m_recordContext.viewIdentity,m_recordContext.frameInputs);
     if (m_opaqueHistory)
         m_opaqueHistory->Prepare(m_recordContext.frameIdentity,
             m_recordContext.viewIdentity, m_recordContext.frameInputs);
@@ -537,16 +547,8 @@ bool PostProcessPipelineFeatureAdapter::CommitTemporalHistoryAfterPresent(
         return false;
     }
 
-    const bool requiresTAA =
-        m_lastExecutionReceipt.taaRequested &&
-        m_lastExecutionReceipt.taaExecuted &&
-        m_lastExecutionReceipt.historyCandidateProduced &&
-        !m_lastExecutionReceipt.historyCommitted;
-    const bool requiresExposure =
-        m_lastExecutionReceipt.exposureRequested &&
-        m_lastExecutionReceipt.exposureExecuted &&
-        m_lastExecutionReceipt.exposureHistoryCandidateProduced &&
-        !m_lastExecutionReceipt.exposureHistoryCommitted;
+    const bool requiresTAA = NeedsTAACommit(m_lastExecutionReceipt);
+    const bool requiresExposure = NeedsExposureCommit(m_lastExecutionReceipt);
 
     if (requiresTAA)
     {
@@ -562,8 +564,6 @@ bool PostProcessPipelineFeatureAdapter::CommitTemporalHistoryAfterPresent(
 
     if (m_opaqueHistory && !m_opaqueHistory->Commit(identity))
         return false;
-    if (m_diffuseHistory && !m_diffuseHistory->Commit(identity))
-        return false;
     RefreshExecutionReceipt();
     SnapshotExposureProbeSourceReceipt();
     return (!requiresTAA || m_lastExecutionReceipt.historyCommitted) &&
@@ -572,27 +572,22 @@ bool PostProcessPipelineFeatureAdapter::CommitTemporalHistoryAfterPresent(
 }
 
 bool PostProcessPipelineFeatureAdapter::CanCommitTemporalHistoryAfterPresent(
-    const RenderViewHistoryIdentity& identity) noexcept
+    const RenderViewHistoryIdentity& identity) const noexcept
 {
+    if (m_lastExecutionReceipt.historyAbandoned ||
+        m_lastExecutionReceipt.exposureHistoryAbandoned)
+        return false;
+
     if (!RequiresTemporalHistoryCommit())
         return true;
 
     if (m_stack == nullptr || !identity.IsValid())
         return false;
 
-    const bool requiresTAA =
-        m_lastExecutionReceipt.taaRequested &&
-        m_lastExecutionReceipt.taaExecuted &&
-        m_lastExecutionReceipt.historyCandidateProduced &&
-        !m_lastExecutionReceipt.historyCommitted;
-    const bool requiresExposure =
-        m_lastExecutionReceipt.exposureRequested &&
-        m_lastExecutionReceipt.exposureExecuted &&
-        m_lastExecutionReceipt.exposureHistoryCandidateProduced &&
-        !m_lastExecutionReceipt.exposureHistoryCommitted;
+    const bool requiresTAA = NeedsTAACommit(m_lastExecutionReceipt);
+    const bool requiresExposure = NeedsExposureCommit(m_lastExecutionReceipt);
     const TAA* const taa = requiresTAA ? m_stack->GetEffect<TAA>() : nullptr;
     return (m_opaqueHistory == nullptr || m_opaqueHistory->CanCommit(identity)) &&
-           (m_diffuseHistory == nullptr || m_diffuseHistory->CanCommit(identity)) &&
            (!requiresTAA ||
             (taa != nullptr &&
              taa->CanCommitHistoryAfterPresent(identity))) &&
@@ -600,9 +595,37 @@ bool PostProcessPipelineFeatureAdapter::CanCommitTemporalHistoryAfterPresent(
             m_stack->GetExposureController().CanCommitAfterPresent(identity));
 }
 
+bool PostProcessPipelineFeatureAdapter::ProjectTemporalHistoryAfterPresent(
+    const RenderViewHistoryIdentity& identity,
+    RenderPostProcessExecutionReceipt& receipt) const
+{
+    // Exposure is required even in manual mode. A pending receipt must still
+    // name the exact graph output owned by this adapter, before either commit.
+    if (identity != m_lastPlanStats.frameInputs.historyIdentity ||
+        !receipt.IsStructurallyValid() ||
+        receipt.postProcessContentHash != m_lastExecutionReceipt.postProcessContentHash ||
+        receipt.exposureStateContentHash != m_lastExecutionReceipt.exposureStateContentHash ||
+        receipt.taaRequested != m_lastExecutionReceipt.taaRequested ||
+        !NeedsExposureCommit(receipt) || !NeedsExposureCommit(m_lastExecutionReceipt) ||
+        (receipt.taaRequested &&
+         (!NeedsTAACommit(receipt) || !NeedsTAACommit(m_lastExecutionReceipt))) ||
+        !CanCommitTemporalHistoryAfterPresent(identity))
+    {
+        return false;
+    }
+
+    const auto projected = BuildExecutionReceipt(true);
+    if (!projected.exposureHistoryCommitted ||
+        projected.historyCommitted != receipt.taaRequested)
+    {
+        return false;
+    }
+    receipt = projected;
+    return true;
+}
+
 void PostProcessPipelineFeatureAdapter::AbandonTemporalHistoryCandidate() noexcept
 {
-    if (m_diffuseHistory) m_diffuseHistory->Abandon();
     if (m_opaqueHistory)
         m_opaqueHistory->Abandon();
     if (m_stack == nullptr)
@@ -636,18 +659,8 @@ void PostProcessPipelineFeatureAdapter::AbandonTemporalHistoryCandidate() noexce
 
 bool PostProcessPipelineFeatureAdapter::RequiresTemporalHistoryCommit() const noexcept
 {
-    const bool taaRequiresCommit =
-        m_lastExecutionReceipt.taaRequested &&
-        m_lastExecutionReceipt.taaExecuted &&
-        m_lastExecutionReceipt.historyCandidateProduced &&
-        !m_lastExecutionReceipt.historyCommitted;
-    const bool exposureRequiresCommit =
-        m_lastExecutionReceipt.exposureRequested &&
-        m_lastExecutionReceipt.exposureExecuted &&
-        m_lastExecutionReceipt.exposureHistoryCandidateProduced &&
-        !m_lastExecutionReceipt.exposureHistoryCommitted;
-    return taaRequiresCommit || exposureRequiresCommit ||
-        (m_diffuseHistory && m_diffuseHistory->RequiresCommit()) ||
+    return NeedsTAACommit(m_lastExecutionReceipt) ||
+        NeedsExposureCommit(m_lastExecutionReceipt) ||
         (m_opaqueHistory && m_opaqueHistory->RequiresCommit());
 }
 
@@ -815,6 +828,12 @@ void PostProcessPipelineFeatureAdapter::SetCompositionFailure(
 
 void PostProcessPipelineFeatureAdapter::RefreshExecutionReceipt()
 {
+    m_lastExecutionReceipt = BuildExecutionReceipt(false);
+}
+
+RenderPostProcessExecutionReceipt PostProcessPipelineFeatureAdapter::BuildExecutionReceipt(
+    bool projectCommit) const
+{
     if (!m_hasComposedPresentationPlan || !m_lastPlanStats.planValid ||
         m_lastPlanStats.planContract !=
             PostProcessPlanContract::Presentation ||
@@ -822,8 +841,7 @@ void PostProcessPipelineFeatureAdapter::RefreshExecutionReceipt()
         m_lastPlanStats.scheduledToneMappingEffectCount != 1 ||
         m_lastPlanStats.fallbackCopyApplied)
     {
-        m_lastExecutionReceipt = {};
-        return;
+        return {};
     }
 
     RenderPostProcessExecutionReceipt receipt;
@@ -843,8 +861,7 @@ void PostProcessPipelineFeatureAdapter::RefreshExecutionReceipt()
 
     if (m_stack == nullptr || !m_lastPlanStats.exposureOutputs.IsValid())
     {
-        m_lastExecutionReceipt = {};
-        return;
+        return {};
     }
     const ExposureControllerStats& exposureStats =
         m_stack->GetExposureController().GetLastStats();
@@ -868,7 +885,8 @@ void PostProcessPipelineFeatureAdapter::RefreshExecutionReceipt()
     receipt.exposureHistorySampled = exposureStats.usedCommittedHistory;
     receipt.exposureHistoryCandidateProduced =
         exposureStats.candidatePrepared || exposureStats.candidateAbandoned;
-    receipt.exposureHistoryCommitted = exposureStats.candidateCommitted;
+    receipt.exposureHistoryCommitted = exposureStats.candidateCommitted ||
+        (projectCommit && NeedsExposureCommit(m_lastExecutionReceipt));
     receipt.exposureHistoryAbandoned = exposureStats.candidateAbandoned;
     receipt.exposureHistoryResetReasons = exposureStats.historyResetReasons;
     receipt.exposureProbeRequested =
@@ -967,8 +985,7 @@ void PostProcessPipelineFeatureAdapter::RefreshExecutionReceipt()
             : nullptr;
         if (taa == nullptr)
         {
-            m_lastExecutionReceipt = {};
-            return;
+            return {};
         }
 
         const TAAResolveStats& taaStats = taa->GetLastResolveStats();
@@ -983,7 +1000,8 @@ void PostProcessPipelineFeatureAdapter::RefreshExecutionReceipt()
         // mutable pending slot while abandoning it.
         receipt.historyCandidateProduced =
             taaStats.historyCandidatePrepared || taaStats.historyAbandoned;
-        receipt.historyCommitted = taaStats.historyCommitted;
+        receipt.historyCommitted = taaStats.historyCommitted ||
+            (projectCommit && NeedsTAACommit(m_lastExecutionReceipt));
         receipt.historyAbandoned = taaStats.historyAbandoned;
         receipt.historyResetReasons = taaStats.historyResetReasons;
         receipt.currentJitterPixels = taaStats.currentJitterPixels;
@@ -1086,7 +1104,7 @@ void PostProcessPipelineFeatureAdapter::RefreshExecutionReceipt()
         m_lastPlanStats.outputColorDomain ==
             PostProcessColorDomain::DisplayEncodedLDR;
     receipt.fallbackUsed = m_lastPlanStats.fallbackCopyApplied;
-    m_lastExecutionReceipt = receipt.IsStructurallyValid()
+    return receipt.IsStructurallyValid()
         ? std::move(receipt)
         : RenderPostProcessExecutionReceipt{};
 }

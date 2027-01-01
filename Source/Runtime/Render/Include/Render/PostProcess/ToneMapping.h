@@ -12,6 +12,7 @@
 
 namespace RVX
 {
+    class DisplayReadback;
     class IToneBloomPipelineProvider;
     class ResourceViewCache;
 
@@ -38,6 +39,9 @@ namespace RVX
         }
         const char* GetName() const override { return "ToneMapping"; }
         int32 GetPriority() const override { return 900; }  // Near the end
+
+        void SetDisplayRequest(uint64 frame, uint64 request);
+        [[nodiscard]] bool CompleteDisplayRequest(RenderFrameCaptureResult& result);
 
         void Configure(const PostProcessSettings& settings) override;
         void AddToGraph(RenderGraph& graph, RGTextureHandle input, RGTextureHandle output) override;
@@ -113,6 +117,10 @@ namespace RVX
         RHISamplerRef m_sampler;
         uint64 m_lastExposureStateContentHash = 0;
         PixelProbeReadback m_pixelProbe{};
+        std::array<float32, 4> m_displayResponse{};
+        uint64 m_displayFrame = 0;
+        uint64 m_displayRequest = 0;
+        std::shared_ptr<DisplayReadback> m_displayReadback;
     };
 
 } // namespace RVX

@@ -33,6 +33,10 @@ namespace RVX
         }
     };
 
+    [[nodiscard]] bool BuildVulkanDepthAttachment(
+        const RHIDepthStencilAttachment& attachment,
+        VkRenderingAttachmentInfo& info) noexcept;
+
     [[nodiscard]] VulkanTextureCopyContract ResolveVulkanTextureCopyContract(
         RHIFormat sourceFormat,
         RHIFormat destinationFormat) noexcept;
@@ -49,6 +53,7 @@ namespace RVX
         void Begin() override;
         void End() override;
         void Reset() override;
+        bool TryFinishSubmissionSegment() override;
 
         void BeginEvent(const char* name, uint32 color) override;
         void EndEvent() override;
@@ -160,6 +165,21 @@ namespace RVX
         void WaitFence(RHIFence* fence, uint64 value) override;
 
         VkCommandBuffer GetCommandBuffer() const { return m_commandBuffer; }
+        std::span<const VkCommandBuffer> GetSubmissionSegments() const noexcept
+        {
+            return m_submissionSegments;
+        }
+        bool HasAttemptedSubmissionSegmentation() const noexcept
+        {
+            return m_submissionSegmentationAttempted;
+        }
+        bool HasFailedRecording() const noexcept
+        {
+            return m_recordingFailed;
+        }
+        // Replace an active, unsubmitted recording with the swap-chain
+        // discard transition. The caller must not submit on failure.
+        [[nodiscard]] bool TryBeginAcquireRetirement() noexcept;
         RHICommandQueueType GetQueueType() const override { return m_queueType; }
 
         // Flush pending barriers before draw/dispatch/copy operations
@@ -224,11 +244,15 @@ namespace RVX
             RHIQueryPool* pool, TimestampCommandType type,
             uint32 firstQuery, uint32 queryCount,
             RHIBuffer* destination = nullptr) noexcept;
+        void ReleaseSubmissionSegments() noexcept;
+        void ClearRecordingState() noexcept;
+        void FailRecording(VkResult result, const char* operation) noexcept;
 
         VulkanDevice* m_device;
         RHICommandQueueType m_queueType;
         VkCommandPool m_commandPool = VK_NULL_HANDLE;
         VkCommandBuffer m_commandBuffer = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> m_submissionSegments;
 
         VulkanPipeline* m_currentPipeline = nullptr;
         std::vector<VulkanDescriptorSetLayout*>
@@ -247,6 +271,10 @@ namespace RVX
         std::vector<RHIBufferRef> m_timestampResolveBuffers;
         bool m_isRecording = false;
         bool m_inRenderPass = false;
+        bool m_submissionSegmentationAttempted = false;
+        bool m_recordingFailed = false;
+        bool m_recordingAcquireRetirement = false;
+        uint32 m_debugLabelDepth = 0;
 
         // Pending barriers for batch submission (matching DX12 design)
         std::vector<VkImageMemoryBarrier2> m_pendingImageBarriers;

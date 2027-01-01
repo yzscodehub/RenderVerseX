@@ -32,7 +32,7 @@ namespace
     {
         return request.GetSchemaId() == RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_ID &&
                request.GetSchemaVersion() ==
-                   RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION &&
+                   GetResourceUploadRequestSchemaVersion(request.GetPayload()) &&
                request.GetSequence() != 0 && request.GetAssetId().IsValid() &&
                request.GetHandle().IsValid() &&
                request.GetKind() != RenderResourceKind::Invalid &&
@@ -928,6 +928,7 @@ namespace
         m_statusTable = statusTable;
         m_registry = registry;
         m_submissionTracker = submissionTracker;
+        m_failedRetirement = {};
         return true;
     }
 
@@ -939,18 +940,28 @@ namespace
             {
                 const GPUCompletionStatus status =
                     m_submissionTracker->Wait(m_inFlight.back().completion);
-                CompleteInFlight(m_inFlight.size() - 1U, status);
+                if (!HasRetirementFailure())
+                    CompleteInFlight(m_inFlight.size() - 1U, status);
+                // A failed transfer leaves the original entry intact. Drain
+                // its GPU work without retrying publication during teardown.
+                if (HasRetirementFailure())
+                    m_inFlight.pop_back();
             }
             while (!m_pendingReleases.empty())
             {
                 const GPUCompletionStatus status =
                     m_submissionTracker->Wait(
                         m_pendingReleases.back().completion);
-                CompleteRelease(m_pendingReleases.size() - 1U, status);
+                if (!HasRetirementFailure())
+                    CompleteRelease(m_pendingReleases.size() - 1U, status);
+                if (HasRetirementFailure())
+                    m_pendingReleases.pop_back();
             }
         }
         m_inFlight.clear();
         m_pendingReleases.clear();
+        m_failedRequest.reset();
+        m_workBudget.reset();
         m_stats = {};
         m_submissionTracker = nullptr;
         m_registry = nullptr;
@@ -960,16 +971,20 @@ namespace
 
     void RenderUploadProcessor::ShutdownDeviceLost()
     {
-        while (!m_inFlight.empty())
+        while (!m_inFlight.empty() && !HasRetirementFailure())
         {
             CompleteInFlight(m_inFlight.size() - 1U,
                              GPUCompletionStatus::Lost);
         }
-        while (!m_pendingReleases.empty())
+        while (!m_pendingReleases.empty() && !HasRetirementFailure())
         {
             CompleteRelease(m_pendingReleases.size() - 1U,
                             GPUCompletionStatus::Lost);
         }
+        m_inFlight.clear();
+        m_pendingReleases.clear();
+        m_failedRequest.reset();
+        m_workBudget.reset();
         m_stats = {};
         m_submissionTracker = nullptr;
         m_registry = nullptr;
@@ -977,9 +992,110 @@ namespace
         m_device = nullptr;
     }
 
-    RenderUploadProcessCode RenderUploadProcessor::ProcessUpload(
-        ResourceUploadRequestRef request)
+    void RenderUploadProcessor::SetWorkBudget(std::shared_ptr<RenderWorkBudget> budget) noexcept
     {
+        m_workBudget = std::move(budget);
+    }
+
+    RenderUploadAdmission RenderUploadProcessor::PrepareUpload(const ResourceUploadRequest& request)
+    {
+        RenderUploadAdmission admission;
+        if (HasRetirementFailure())
+        {
+            admission.result = RenderBudgetResult::Invalid;
+            return admission;
+        }
+        if (!m_workBudget)
+            return admission;
+
+        admission.requestIdentity = &request;
+        admission.budgetIdentity = m_workBudget.get();
+        admission.sequence = request.GetSequence();
+        admission.handle = request.GetHandle();
+        admission.sourceRevision = request.GetSourceRevision();
+        admission.result = RenderBudgetResult::Invalid;
+        if (!m_device || !m_registry || !m_statusTable || !IsRequestHeaderValid(request))
+            return admission;
+        const auto status = m_statusTable->Query(admission.handle);
+        const bool replacing = request.GetOperation() == RenderResourceContentOperation::Replace;
+        if (status.code != RenderResourceStatusCode::Current ||
+            status.state != (replacing ? RenderResourcePublicState::ReplacementQueued
+                                       : RenderResourcePublicState::UploadQueued))
+        {
+            admission.result = RenderBudgetResult::Stale;
+            return admission;
+        }
+
+        // Reserve the destination and the temporary copy separately. The old
+        // generation must stay live throughout a replacement, even at zero
+        // unrelated load. A request larger than that headroom cannot retry.
+        try
+        {
+            const auto snapshot = m_workBudget->GetSnapshot();
+            if (!ValidateDependencies(request) || !MeasureUpload(request, admission))
+                return admission;
+            uint64 available = snapshot.limits.device;
+            const auto fits = [&](uint64 bytes)
+            {
+                if (bytes > available)
+                    return false;
+                available -= bytes;
+                return true;
+            };
+            // ResourceUploadRequest::Create guarantees distinct, non-self
+            // dependencies. Multiple material slots can bind the same texture.
+            // Only the dependencies required by ValidateDependencies and the
+            // prior target must coexist. Other live work may free its charge.
+            if (admission.stagingBytes > snapshot.limits.staging ||
+                !fits(admission.deviceBytes) || !fits(admission.stagingBytes) ||
+                (replacing && !fits(m_registry->GetCommittedDeviceBytes(admission.handle))) ||
+                !std::all_of(request.GetDependencies().begin(), request.GetDependencies().end(),
+                             [&](RenderResourceHandle dependency)
+                             {
+                                 return fits(m_registry->GetCommittedDeviceBytes(dependency));
+                             }))
+            {
+                admission.result = RenderBudgetResult::TooLarge;
+                return admission;
+            }
+            const auto kind = request.GetKind() == RenderResourceKind::Mesh
+                ? RenderWorkClass::Geometry : RenderWorkClass::Texture;
+            auto device = std::make_shared<RenderWorkLease>();
+            admission.result = m_workBudget->TryAcquire(kind, {.resident = admission.deviceBytes}, *device);
+            if (admission.result != RenderBudgetResult::Accepted)
+                return admission;
+            RenderWorkLease staging;
+            admission.result = m_workBudget->TryAcquire(kind, {.staging = admission.stagingBytes}, staging);
+            if (admission.result != RenderBudgetResult::Accepted)
+                return admission;
+            if (m_workBudget->GetSnapshot().epoch != snapshot.epoch)
+            {
+                admission.result = RenderBudgetResult::Stale;
+                return admission;
+            }
+            admission.device = std::move(device);
+            admission.staging = std::move(staging);
+        }
+        catch (...)
+        {
+            admission.result = RenderBudgetResult::Invalid;
+        }
+        return admission;
+    }
+
+    RenderUploadProcessCode RenderUploadProcessor::ProcessUpload(ResourceUploadRequestRef request)
+    {
+        // Legacy callers have already dequeued. Only the owner pump may defer
+        // a Busy admission while keeping the request at the head of the FIFO.
+        auto admission = request && m_workBudget ? PrepareUpload(*request) : RenderUploadAdmission{};
+        return ProcessBudgetedUpload(std::move(request), std::move(admission));
+    }
+
+    RenderUploadProcessCode RenderUploadProcessor::ProcessBudgetedUpload(
+        ResourceUploadRequestRef request, RenderUploadAdmission admission)
+    {
+        if (HasRetirementFailure())
+            return RenderUploadProcessCode::RetirementFailed;
         if (m_device == nullptr || m_statusTable == nullptr ||
             m_registry == nullptr || m_submissionTracker == nullptr ||
             request == nullptr || !IsRequestHeaderValid(*request))
@@ -1021,6 +1137,38 @@ namespace
                 RenderResourceFailureCode::DependencyUnavailable,
                 RenderUploadProcessCode::DependencyUnavailable);
         }
+        if (admission.result != RenderBudgetResult::Accepted ||
+            admission.budgetIdentity != m_workBudget.get() ||
+            (m_workBudget && (admission.requestIdentity != request.get() ||
+                              admission.sequence != request->GetSequence() || admission.handle != handle ||
+                              admission.sourceRevision != request->GetSourceRevision() ||
+                              !admission.device || !admission.deviceBytes || !admission.stagingBytes ||
+                              admission.device->GetBytes() != RenderWorkBytes{.resident = admission.deviceBytes} ||
+                              admission.staging.GetBytes() != RenderWorkBytes{.staging = admission.stagingBytes})))
+        {
+            return FailBeforeSubmission(request, RenderResourceFailureCode::BudgetExceeded,
+                                        RenderUploadProcessCode::BudgetExceeded);
+        }
+        return RecordUpload(request, admission);
+    }
+
+    RenderUploadProcessCode RenderUploadProcessor::RecordUpload(
+        ResourceUploadRequestRef& request, RenderUploadAdmission& admission)
+    try
+    {
+        const auto handle = request->GetHandle();
+        // Once submitted, all owners must move into the in-flight list without
+        // allocation, including on the failure path of a later publication.
+        static_assert(std::is_nothrow_move_constructible_v<InFlightUpload>);
+        if (m_inFlight.size() == m_inFlight.capacity())
+        {
+            const auto size = m_inFlight.size();
+            const auto growth = (std::min)(m_inFlight.max_size() - size, size / 2 + 1);
+            if (growth == 0)
+                return FailBeforeSubmission(request, RenderResourceFailureCode::ResourceCreationFailed,
+                                            RenderUploadProcessCode::ResourceCreationFailed);
+            m_inFlight.reserve(size + growth);
+        }
         if (!m_registry->BeginPending(handle,
                                       request->GetKind(),
                                       request->GetDependencies(),
@@ -1033,6 +1181,9 @@ namespace
                 RenderResourceFailureCode::RuntimeFailure,
                 RenderUploadProcessCode::ResourceCreationFailed);
         }
+        if (m_workBudget && !m_registry->SetPendingDeviceLease(handle, std::move(admission.device)))
+            return FailBeforeSubmission(request, RenderResourceFailureCode::BudgetExceeded,
+                                        RenderUploadProcessCode::BudgetExceeded);
 
         RHICommandContextRef context =
             m_device->CreateCommandContext(GetUploadQueueType(m_device));
@@ -1097,6 +1248,22 @@ namespace
         }
 
         context->End();
+        if (m_workBudget)
+        {
+            uint64 actual = 0;
+            for (const auto& staging : stagingBuffers)
+            {
+                const uint64 size = staging ? staging->GetSize() : 0;
+                if (!size || size > (std::numeric_limits<uint64>::max)() - actual)
+                    return FailBeforeSubmission(request, RenderResourceFailureCode::BudgetExceeded,
+                                                RenderUploadProcessCode::BudgetExceeded);
+                actual += size;
+            }
+            if (actual < admission.stagingBytes ||
+                admission.staging.TryResize({.staging = actual}) != RenderBudgetResult::Accepted)
+                return FailBeforeSubmission(request, RenderResourceFailureCode::BudgetExceeded,
+                                            RenderUploadProcessCode::BudgetExceeded);
+        }
         RHICommandContextRef acquireContext;
         GPUCompletionPoint point;
         if (!ownershipTransfers.Empty())
@@ -1123,6 +1290,8 @@ namespace
         if (point.value == 0 || !InsertGPUCompletionPoint(completion, point) ||
             !m_registry->SetPendingCompletion(handle, completion))
         {
+            if (point.value)
+                static_cast<void>(m_submissionTracker->Wait(point));
             return FailBeforeSubmission(
                 request,
                 RenderResourceFailureCode::UploadSubmissionFailed,
@@ -1130,6 +1299,7 @@ namespace
         }
 
         InFlightUpload inFlight;
+        inFlight.stagingLease = std::move(admission.staging);
         inFlight.handle = handle;
         inFlight.request = std::move(request);
         inFlight.completion = completion;
@@ -1139,13 +1309,35 @@ namespace
         inFlight.retainedBytes = inFlight.request->GetDerivedPayloadBytes();
         m_stats.inFlightBytes += inFlight.retainedBytes;
         ++m_stats.accepted;
+        if (m_workBudget)
+        {
+            if (admission.estimatedDeviceBytes)
+                ++m_stats.estimatedDeviceUploads;
+            else
+                ++m_stats.queriedDeviceUploads;
+        }
         m_inFlight.push_back(std::move(inFlight));
         return RenderUploadProcessCode::Accepted;
+    }
+    catch (...)
+    {
+        return FailBeforeSubmission(request, RenderResourceFailureCode::ResourceCreationFailed,
+                                    RenderUploadProcessCode::ResourceCreationFailed);
+    }
+
+    bool RenderUploadProcessor::TryRetire(RenderResourceHandle handle, bool releaseAll)
+    {
+        if (releaseAll ? m_registry->Release(handle) : m_registry->RetirePending(handle))
+            return true;
+        // Registry retirement is transactional. Keep its ownership and the
+        // exact failed handle until the host tears down the unhealthy owner.
+        m_failedRetirement = handle;
+        return false;
     }
 
     void RenderUploadProcessor::ProcessRelease(RenderResourceHandle handle)
     {
-        if (m_statusTable == nullptr || m_registry == nullptr ||
+        if (HasRetirementFailure() || m_statusTable == nullptr || m_registry == nullptr ||
             m_submissionTracker == nullptr || !handle.IsValid())
         {
             return;
@@ -1191,7 +1383,7 @@ namespace
             return;
         }
 
-        if (m_registry->Release(handle))
+        if (TryRetire(handle, true))
         {
             static_cast<void>(PublishTerminal(
                 handle,
@@ -1202,7 +1394,7 @@ namespace
 
     GPUCompletionStatus RenderUploadProcessor::PollCompletion()
     {
-        if (m_submissionTracker == nullptr)
+        if (HasRetirementFailure() || m_submissionTracker == nullptr)
         {
             return GPUCompletionStatus::Lost;
         }
@@ -1237,6 +1429,8 @@ namespace
                 aggregate = status;
             }
             CompleteInFlight(index, status);
+            if (HasRetirementFailure())
+                return GPUCompletionStatus::Lost;
         }
 
         index = 0;
@@ -1251,6 +1445,8 @@ namespace
                 continue;
             }
             CompleteRelease(index, status);
+            if (HasRetirementFailure())
+                return GPUCompletionStatus::Lost;
         }
         return aggregate;
     }
@@ -1297,6 +1493,75 @@ namespace
         return true;
     }
 
+    namespace
+    {
+        bool AddBytes(uint64& total, uint64 bytes) noexcept
+        {
+            if (bytes > (std::numeric_limits<uint64>::max)() - total)
+                return false;
+            total += bytes;
+            return true;
+        }
+
+        struct BufferSpec
+        {
+            RenderMeshBufferSemantic semantic;
+            RHIBufferUsage usage;
+            UploadByteRange range;
+        };
+
+        std::array<BufferSpec, 10> MeshBufferSpecs(const MeshUploadPayload& payload)
+        {
+            const auto structured = RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource;
+            const auto& vg = payload.virtualGeometry;
+            return {{
+                {RenderMeshBufferSemantic::Position, RHIBufferUsage::Vertex, payload.positionRange},
+                {RenderMeshBufferSemantic::Normal, RHIBufferUsage::Vertex, payload.normalRange},
+                {RenderMeshBufferSemantic::UV, RHIBufferUsage::Vertex, payload.uvRange},
+                {RenderMeshBufferSemantic::UV1, RHIBufferUsage::Vertex, payload.uv1Range},
+                {RenderMeshBufferSemantic::Tangent, RHIBufferUsage::Vertex, payload.tangentRange},
+                {RenderMeshBufferSemantic::BoneIndices, RHIBufferUsage::Vertex, payload.boneIndexRange},
+                {RenderMeshBufferSemantic::BoneWeights, RHIBufferUsage::Vertex, payload.boneWeightRange},
+                {RenderMeshBufferSemantic::Index, RHIBufferUsage::Index, payload.indexRange},
+                {RenderMeshBufferSemantic::VirtualGeometryLeaves, structured,
+                 vg ? vg->leaves : UploadByteRange{}},
+                {RenderMeshBufferSemantic::VirtualGeometryTriangles, structured,
+                 vg ? vg->triangles : UploadByteRange{}},
+            }};
+        }
+
+        RHIBufferDesc MeshBufferDesc(const IRHIDevice& device, RHIBufferUsage usage,
+                                     UploadByteRange range)
+        {
+            RHIBufferDesc bufferDesc;
+            bufferDesc.size = range.size;
+            bufferDesc.usage = usage | RHIBufferUsage::CopyDst;
+            // Only the original vertex/index streams participate in BLAS construction.
+            if (device.GetCapabilities().supportsRaytracing &&
+                (usage == RHIBufferUsage::Vertex || usage == RHIBufferUsage::Index))
+            {
+                bufferDesc.usage =
+                    bufferDesc.usage |
+                    RHIBufferUsage::AccelerationStructureInput |
+                    RHIBufferUsage::DeviceAddress |
+                    RHIBufferUsage::ShaderResource;
+            }
+            bufferDesc.memoryType = RHIMemoryType::Default;
+            bufferDesc.stride = range.stride;
+            return bufferDesc;
+        }
+
+        RHIBufferDesc MaterialBufferDesc(uint64 size)
+        {
+            const uint64 constantBytes = AlignUp(size, 256);
+            RHIBufferDesc bufferDesc;
+            bufferDesc.size = constantBytes;
+            bufferDesc.usage = RHIBufferUsage::Constant | RHIBufferUsage::CopyDst;
+            bufferDesc.memoryType = RHIMemoryType::Default;
+            return bufferDesc;
+        }
+    }
+
     bool RenderUploadProcessor::BuildMesh(
         RenderResourceHandle handle,
         const MeshUploadPayload& payload,
@@ -1317,22 +1582,7 @@ namespace
         {
             return false;
         }
-        const struct BufferSpec
-        {
-            RenderMeshBufferSemantic semantic;
-            RHIBufferUsage usage;
-            UploadByteRange range;
-        } specs[] = {
-            {RenderMeshBufferSemantic::Position, RHIBufferUsage::Vertex, payload.positionRange},
-            {RenderMeshBufferSemantic::Normal, RHIBufferUsage::Vertex, payload.normalRange},
-            {RenderMeshBufferSemantic::UV, RHIBufferUsage::Vertex, payload.uvRange},
-            {RenderMeshBufferSemantic::UV1, RHIBufferUsage::Vertex, payload.uv1Range},
-            {RenderMeshBufferSemantic::Tangent, RHIBufferUsage::Vertex, payload.tangentRange},
-            {RenderMeshBufferSemantic::BoneIndices, RHIBufferUsage::Vertex, payload.boneIndexRange},
-            {RenderMeshBufferSemantic::BoneWeights, RHIBufferUsage::Vertex, payload.boneWeightRange},
-            {RenderMeshBufferSemantic::Index, RHIBufferUsage::Index, payload.indexRange},
-        };
-        for (const BufferSpec& spec : specs)
+        for (const BufferSpec& spec : MeshBufferSpecs(payload))
         {
             if (!RecordMeshBuffer(handle,
                                   spec.semantic,
@@ -1349,15 +1599,13 @@ namespace
         return true;
     }
 
-    bool RenderUploadProcessor::BuildTexture(
-        RenderResourceHandle handle,
-        const TextureUploadPayload& payload,
-        RHICommandContext& context,
-        std::vector<RHIStagingBufferRef>& stagingBuffers,
-        UploadOwnershipTransfers& ownershipTransfers)
+    // One description drives admission and recording. Planning computes byte
+    // counts without retaining a second vector of copy commands.
+    static bool TextureLayout(const TextureUploadPayload& payload, RHIFormat format,
+                              const IRHIDevice& device, RHITextureDesc& desc, uint64& uploadSize,
+                              uint64& logicalBytes, std::vector<PreparedTextureSlice>* layouts)
     {
-        const std::span<const uint8> bytes = GetUploadPayloadBytes(payload);
-        const RHIFormat format = ToRHIFormat(payload.createInfo);
+        const auto bytes = GetUploadPayloadBytes(payload);
         if (format == RHIFormat::Unknown || bytes.empty() ||
             payload.subresources.empty())
         {
@@ -1376,8 +1624,8 @@ namespace
             return false;
         }
 
-        std::vector<PreparedTextureSlice> layouts;
-        uint64 uploadSize = 0;
+        uploadSize = 0;
+        logicalBytes = 0;
         for (const TextureUploadSubresource& subresource :
              payload.subresources)
         {
@@ -1434,7 +1682,7 @@ namespace
 
             const bool requiresTightRows =
                 compressed &&
-                m_device->GetBackendType() == RHIBackendType::OpenGL;
+                device.GetBackendType() == RHIBackendType::OpenGL;
             if (!requiresTightRows &&
                 destinationTightRowPitch >
                     std::numeric_limits<uint64>::max() - 255U)
@@ -1465,33 +1713,37 @@ namespace
                 {
                     return false;
                 }
-                layouts.push_back(PreparedTextureSlice{
-                    EncodeTextureSubresource(
-                        subresource.mipLevel,
-                        subresource.arrayLayer,
-                        payload.createInfo.mipLevels),
-                    width,
-                    height,
-                    depthSlice,
-                    static_cast<uint32>(rowCount),
-                    subresource.bytes.offset +
-                        subresource.slicePitch * depthSlice,
-                    subresource.rowPitch,
-                    sourceTightRowPitch,
-                    uploadOffset,
-                    uploadRowPitch,
-                    expandRGB8,
-                });
+                if (!AddBytes(logicalBytes, destinationTightRowPitch * rowCount))
+                    return false;
+                if (layouts)
+                {
+                    layouts->push_back(PreparedTextureSlice{
+                        EncodeTextureSubresource(
+                            subresource.mipLevel,
+                            subresource.arrayLayer,
+                            payload.createInfo.mipLevels),
+                        width,
+                        height,
+                        depthSlice,
+                        static_cast<uint32>(rowCount),
+                        subresource.bytes.offset +
+                            subresource.slicePitch * depthSlice,
+                        subresource.rowPitch,
+                        sourceTightRowPitch,
+                        uploadOffset,
+                        uploadRowPitch,
+                        expandRGB8,
+                    });
+                }
                 uploadSize = uploadOffset + uploadSlicePitch;
             }
         }
-        if (layouts.empty() ||
+        if (uploadSize == 0 ||
             uploadSize > std::numeric_limits<size_t>::max())
         {
             return false;
         }
 
-        RHITextureDesc desc;
         desc.width = payload.createInfo.width;
         desc.height = payload.createInfo.height;
         desc.depth = payload.createInfo.depth;
@@ -1506,6 +1758,69 @@ namespace
                              : (payload.createInfo.depth > 1
                                     ? RHITextureDimension::Texture3D
                                     : RHITextureDimension::Texture2D);
+        return true;
+    }
+
+    bool RenderUploadProcessor::MeasureUpload(const ResourceUploadRequest& request,
+                                              RenderUploadAdmission& admission) const
+    {
+        // The RHI reports descriptor allocation requirements, not allocator
+        // overhead. A backend without a query still charges at least the full
+        // destination payload, including all physical layers and expanded RGB.
+        const auto addDevice = [&](IRHIDevice::MemoryRequirements memory, uint64 logicalBytes)
+        {
+            if (!logicalBytes || memory.size == (std::numeric_limits<uint64>::max)())
+                return false;
+            admission.estimatedDeviceBytes |= memory.size < logicalBytes;
+            return AddBytes(admission.deviceBytes, (std::max)(logicalBytes, memory.size));
+        };
+        if (const auto* mesh = std::get_if<MeshUploadPayload>(&request.GetPayload()))
+        {
+            for (const auto& spec : MeshBufferSpecs(*mesh))
+            {
+                if (!spec.range.size)
+                    continue;
+                const auto desc = MeshBufferDesc(*m_device, spec.usage, spec.range);
+                if (!AddBytes(admission.stagingBytes, desc.size) ||
+                    !addDevice(m_device->GetBufferMemoryRequirements(desc), desc.size))
+                    return false;
+            }
+        }
+        else if (const auto* texture = std::get_if<TextureUploadPayload>(&request.GetPayload()))
+        {
+            RHITextureDesc desc;
+            uint64 logicalBytes = 0;
+            if (!TextureLayout(*texture, ToRHIFormat(texture->createInfo), *m_device,
+                               desc, admission.stagingBytes, logicalBytes, nullptr) ||
+                !addDevice(m_device->GetTextureMemoryRequirements(desc), logicalBytes))
+                return false;
+        }
+        else if (const auto* material = std::get_if<MaterialUploadPayload>(&request.GetPayload()))
+        {
+            admission.stagingBytes = GetMaterialGPUConstantBytes(material->sourceData.transport.flags);
+            const auto desc = MaterialBufferDesc(admission.stagingBytes);
+            if (!addDevice(m_device->GetBufferMemoryRequirements(desc), desc.size))
+                return false;
+        }
+        return admission.deviceBytes && admission.stagingBytes &&
+               admission.deviceBytes <= (std::numeric_limits<uint64>::max)() - admission.stagingBytes;
+    }
+
+    bool RenderUploadProcessor::BuildTexture(
+        RenderResourceHandle handle,
+        const TextureUploadPayload& payload,
+        RHICommandContext& context,
+        std::vector<RHIStagingBufferRef>& stagingBuffers,
+        UploadOwnershipTransfers& ownershipTransfers)
+    {
+        const std::span<const uint8> bytes = GetUploadPayloadBytes(payload);
+        const RHIFormat format = ToRHIFormat(payload.createInfo);
+        RHITextureDesc desc;
+        std::vector<PreparedTextureSlice> layouts;
+        uint64 uploadSize = 0;
+        uint64 logicalBytes = 0;
+        if (!TextureLayout(payload, format, *m_device, desc, uploadSize, logicalBytes, &layouts))
+            return false;
         RHITextureRef texture = m_device->CreateTexture(desc);
         if (!texture ||
             !m_registry->SetPendingTexture(handle,
@@ -1524,7 +1839,7 @@ namespace
         stagingDesc.size = uploadSize;
         RHIStagingBufferRef staging =
             m_device->CreateStagingBuffer(stagingDesc);
-        if (!staging)
+        if (!staging || (m_workBudget && staging->GetSize() < uploadSize))
         {
             return false;
         }
@@ -1647,19 +1962,7 @@ namespace
             return false;
         }
 
-        RHIBufferDesc bufferDesc;
-        bufferDesc.size = range.size;
-        bufferDesc.usage = usage | RHIBufferUsage::CopyDst;
-        if (m_device->GetCapabilities().supportsRaytracing)
-        {
-            bufferDesc.usage =
-                bufferDesc.usage |
-                RHIBufferUsage::AccelerationStructureInput |
-                RHIBufferUsage::DeviceAddress |
-                RHIBufferUsage::ShaderResource;
-        }
-        bufferDesc.memoryType = RHIMemoryType::Default;
-        bufferDesc.stride = range.stride;
+        const auto bufferDesc = MeshBufferDesc(*m_device, usage, range);
         RHIBufferRef buffer = m_device->CreateBuffer(bufferDesc);
         if (!buffer ||
             !m_registry->AddPendingMeshBuffer(handle,
@@ -1679,7 +1982,7 @@ namespace
         stagingDesc.size = range.size;
         RHIStagingBufferRef staging =
             m_device->CreateStagingBuffer(stagingDesc);
-        if (!staging)
+        if (!staging || (m_workBudget && staging->GetSize() < range.size))
         {
             return false;
         }
@@ -1718,17 +2021,15 @@ namespace
         std::vector<RHIStagingBufferRef>& stagingBuffers,
         UploadOwnershipTransfers& ownershipTransfers)
     {
-        static_assert(std::is_trivially_copyable_v<MaterialGPUConstants>);
-        const MaterialGPUConstants constants = EncodeMaterialGPUConstants(
-            payload.staticDescriptor,
-            payload.sourceData,
-            payload.textureBindings,
-            handle.slot);
-        const uint64 constantBytes = AlignUp(sizeof(MaterialGPUConstants), 256);
-        RHIBufferDesc bufferDesc;
-        bufferDesc.size = constantBytes;
-        bufferDesc.usage = RHIBufferUsage::Constant | RHIBufferUsage::CopyDst;
-        bufferDesc.memoryType = RHIMemoryType::Default;
+        static_assert(std::is_trivially_copyable_v<MaterialGPUConstantsV3>);
+        const uint64 byteCount = GetMaterialGPUConstantBytes(payload.sourceData.transport.flags);
+        MaterialGPUConstantsV3 constants;
+        constants.base = EncodeMaterialGPUConstants(
+            payload.staticDescriptor, payload.sourceData, payload.textureBindings, handle.slot);
+        if (payload.sourceData.transport.flags)
+            constants.transport = EncodeMaterialTransportParameters(payload.sourceData);
+        const auto bufferDesc = MaterialBufferDesc(byteCount);
+        const uint64 constantBytes = bufferDesc.size;
         RHIBufferRef buffer = m_device->CreateBuffer(bufferDesc);
         if (!buffer ||
             !m_registry->SetPendingMaterialConstants(handle,
@@ -1744,19 +2045,19 @@ namespace
         }
 
         RHIStagingBufferDesc stagingDesc;
-        stagingDesc.size = sizeof(MaterialGPUConstants);
+        stagingDesc.size = byteCount;
         RHIStagingBufferRef staging =
             m_device->CreateStagingBuffer(stagingDesc);
-        if (!staging)
+        if (!staging || (m_workBudget && staging->GetSize() < byteCount))
         {
             return false;
         }
-        void* mapped = staging->Map(0, sizeof(MaterialGPUConstants));
+        void* mapped = staging->Map(0, byteCount);
         if (mapped == nullptr)
         {
             return false;
         }
-        std::memcpy(mapped, &constants, sizeof(MaterialGPUConstants));
+        std::memcpy(mapped, &constants, byteCount);
         if (!staging->CommitMappedWrite())
         {
             return false;
@@ -1765,7 +2066,7 @@ namespace
                            buffer.Get(),
                            0,
                            0,
-                           sizeof(MaterialGPUConstants));
+                           byteCount);
         const RHIBufferBarrier finalBarrier =
             MakeUploadFinalBarrier(m_device, buffer.Get());
         context.BufferBarrier(finalBarrier);
@@ -1787,23 +2088,18 @@ namespace
         const bool replacement = request != nullptr &&
                                  request->GetOperation() ==
                                      RenderResourceContentOperation::Replace;
-        if (handle.IsValid() && m_registry->HasPending(handle))
+        ++m_stats.failed;
+        const RenderResourceStatus status = m_statusTable->Query(handle);
+        const bool cancelled = status.code == RenderResourceStatusCode::Current &&
+                               status.state == RenderResourcePublicState::Evicting;
+        if ((cancelled || m_registry->HasPending(handle)) && !TryRetire(handle, cancelled))
         {
-            RVX_ASSERT_MSG(m_registry->RetirePending(handle),
-                           "Failed to retire partial render resource");
+            m_failedRequest = std::move(request);
+            return RenderUploadProcessCode::RetirementFailed;
         }
         request.reset();
-        ++m_stats.failed;
-
-        const RenderResourceStatus status = m_statusTable->Query(handle);
-        if (status.code == RenderResourceStatusCode::Current &&
-            status.state == RenderResourcePublicState::Evicting)
+        if (cancelled)
         {
-            if (m_registry->HasExactEntry(handle))
-            {
-                RVX_ASSERT_MSG(m_registry->Release(handle),
-                               "Failed to retire cancelled committed content");
-            }
             ++m_stats.cancelled;
             static_cast<void>(PublishTerminal(
                 handle,
@@ -1843,21 +2139,16 @@ namespace
         bool publishCommittedContentRevision = false;
         if (cancelled)
         {
-            RVX_ASSERT_MSG(m_registry->RetirePending(handle),
-                           "Failed to retire cancelled render upload");
-            if (m_registry->HasExactEntry(handle))
-            {
-                RVX_ASSERT_MSG(m_registry->Release(handle),
-                               "Failed to retire cancelled committed content");
-            }
+            if (!TryRetire(handle, true))
+                return;
             terminalState = RenderResourcePublicState::Released;
             failure = RenderResourceFailureCode::Cancelled;
             ++m_stats.cancelled;
         }
         else if (completionStatus == GPUCompletionStatus::Lost)
         {
-            RVX_ASSERT_MSG(m_registry->RetirePending(handle),
-                           "Failed to retire device-lost render resource");
+            if (!TryRetire(handle, false))
+                return;
             failure = RenderResourceFailureCode::DeviceLost;
             ++m_stats.failed;
         }
@@ -1871,8 +2162,8 @@ namespace
         }
         else
         {
-            RVX_ASSERT_MSG(m_registry->RetirePending(handle),
-                           "Failed to retire failed render upload");
+            if (!TryRetire(handle, false))
+                return;
             if (replacement && completionStatus != GPUCompletionStatus::Lost)
             {
                 terminalState = RenderResourcePublicState::GPUReady;
@@ -1882,6 +2173,9 @@ namespace
 
         m_stats.inFlightBytes -= upload.retainedBytes;
         upload.request.reset();
+        // Swap-removal assigns members in declaration order. Drop the staging
+        // references before move-assigning the lease of the last live request.
+        upload.stagingBuffers.clear();
         if (index + 1U != m_inFlight.size())
         {
             m_inFlight[index] = std::move(m_inFlight.back());
@@ -1898,21 +2192,17 @@ namespace
         GPUCompletionStatus)
     {
         const RenderResourceHandle handle = m_pendingReleases[index].handle;
-        const bool released = m_registry->Release(handle);
-        RVX_ASSERT_MSG(released,
-                       "Failed to retire released render resource");
+        if (!TryRetire(handle, true))
+            return;
         if (index + 1U != m_pendingReleases.size())
         {
             m_pendingReleases[index] = m_pendingReleases.back();
         }
         m_pendingReleases.pop_back();
-        if (released)
-        {
-            static_cast<void>(PublishTerminal(
-                handle,
-                RenderResourcePublicState::Released,
-                RenderResourceFailureCode::Cancelled));
-        }
+        static_cast<void>(PublishTerminal(
+            handle,
+            RenderResourcePublicState::Released,
+            RenderResourceFailureCode::Cancelled));
     }
 
     bool RenderUploadProcessor::PublishTerminal(

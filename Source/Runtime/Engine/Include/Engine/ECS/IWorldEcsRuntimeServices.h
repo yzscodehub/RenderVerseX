@@ -12,6 +12,7 @@
 #include "ResourceSceneAdapters/ECS/EcsSceneAssetLoadCoordinator.h"
 
 #include <optional>
+#include <span>
 #include <string>
 
 namespace RVX
@@ -216,6 +217,19 @@ namespace RVX
             auto result = ResourceSceneAdapters::EcsSceneAssetLoadStateSnapshot::FromStatus(*status);
             result.canReuseResidentStatus = false;
             return result;
+        }
+
+        /** @brief Join newly requested models for ordered adoption and one visibility update.
+         *
+         * Call on the World owner thread before advancing the requests. A rejected group
+         * leaves the individual requests with the caller, including on legacy services.
+         */
+        [[nodiscard]] virtual bool GroupModelActivation(
+            std::span<const ResourceSceneAdapters::EcsModelAssetLoadRef>,
+            std::string& outError)
+        {
+            outError = "This World does not support grouped model activation.";
+            return false;
         }
     };
 } // namespace RVX

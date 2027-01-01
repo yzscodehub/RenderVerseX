@@ -91,6 +91,7 @@ bool RenderContext::Initialize(const RenderContextConfig& config,
     m_frameIndex = 0;
     m_frameNumber = 0;
     m_surface = {};
+    m_deferredResize = {};
     m_shutdownNativeValidation = {};
 
     RVX_CORE_INFO("RenderContext initialized successfully");
@@ -155,6 +156,7 @@ void RenderContext::Shutdown(bool waitForIdle)
     m_pendingQueueContexts.clear();
     m_pendingGraphicsGateway.Reset();
     m_surface = {};
+    m_deferredResize = {};
 
     RVX_CORE_INFO("RenderContext shutdown complete");
 }
@@ -218,32 +220,52 @@ bool RenderContext::CreateSwapChain(const HAL::NativeSurfaceDesc& surface)
     }
 
     m_surface = surface;
+    m_deferredResize = {};
     RVX_CORE_INFO("RenderContext: Created swap chain {}x{}",
                   surface.width,
                   surface.height);
     return true;
 }
 
-bool RenderContext::ResizeSwapChain(const HAL::NativeSurfaceDesc& surface)
+HAL::NativeSurfaceUpdateKind RenderContext::ClassifyNativeSurfaceUpdate(
+    const HAL::NativeSurfaceDesc& surface) const noexcept
 {
-    if (!m_swapChain || !m_device)
+    using Kind = HAL::NativeSurfaceUpdateKind;
+    const auto& prior = m_deferredResize;
+    if (prior.generation != 0)
     {
-        RVX_CORE_ERROR("RenderContext: Cannot update a missing swap chain");
-        return false;
+        if (surface.generation < prior.generation)
+        {
+            return Kind::Reject;
+        }
+        if (surface.generation == prior.generation && prior.generation > m_surface.generation)
+        {
+            return HAL::HasSameNativeSurfaceProperties(prior, surface) ? Kind::Resize : Kind::Reject;
+        }
+        // A scale-only successor cannot acknowledge a deferred native
+        // operation or the first clear of an already resized generation.
+        if (surface.generation > prior.generation && surface.IsValid() &&
+            HAL::HasSameNativeSurfaceBinding(prior, surface))
+        {
+            return Kind::Resize;
+        }
     }
-    if (!IsNativeSurfaceValidFor(surface, m_device->GetBackendType()))
+    const Kind kind = HAL::ClassifyNativeSurfaceUpdate(m_surface, surface);
+    if (kind == Kind::MetadataOnly &&
+        (!m_swapChain || m_swapChain->NeedsSurfaceRebuild() || m_swapChain->GetBufferCount() == 0 ||
+         m_swapChain->GetWidth() != surface.width || m_swapChain->GetHeight() != surface.height))
     {
-        RVX_CORE_ERROR("RenderContext: Invalid native surface resize update");
-        return false;
+        return Kind::Resize;
     }
-    if (HAL::ClassifyNativeSurfaceUpdate(m_surface, surface) !=
-        HAL::NativeSurfaceUpdateKind::Resize)
-    {
-        RVX_CORE_WARN("RenderContext: Surface update is not a newer extent-only change");
-        return false;
-    }
+    return kind;
+}
 
-    if (!ResizeSwapChain(surface.width, surface.height))
+bool RenderContext::UpdateSurfaceMetadata(const HAL::NativeSurfaceDesc& surface)
+{
+    if (!m_device || !m_swapChain || m_frameActive || HasAcquiredPresentationImage() ||
+        !IsNativeSurfaceValidFor(surface, m_device->GetBackendType()) ||
+        ClassifyNativeSurfaceUpdate(surface) != HAL::NativeSurfaceUpdateKind::MetadataOnly ||
+        m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
     {
         return false;
     }
@@ -251,38 +273,76 @@ bool RenderContext::ResizeSwapChain(const HAL::NativeSurfaceDesc& surface)
     return true;
 }
 
+bool RenderContext::ResizeSwapChain(const HAL::NativeSurfaceDesc& surface)
+{
+    return TryResizeSwapChain(surface) == RHISwapChainResizeResult::Applied;
+}
+
 bool RenderContext::ResizeSwapChain(uint32_t width, uint32_t height)
 {
-    if (!m_swapChain)
+    return TryResizeSwapChain(width, height) == RHISwapChainResizeResult::Applied;
+}
+
+RHISwapChainResizeResult RenderContext::TryResizeSwapChain(const HAL::NativeSurfaceDesc& surface)
+{
+    if (!m_swapChain || !m_device || !IsNativeSurfaceValidFor(surface, m_device->GetBackendType()))
     {
-        RVX_CORE_WARN("RenderContext: No swap chain to resize");
-        return false;
+        RVX_CORE_ERROR("RenderContext: Invalid native surface resize update");
+        return RHISwapChainResizeResult::Failed;
+    }
+    if (surface.generation < m_deferredResize.generation ||
+        ClassifyNativeSurfaceUpdate(surface) != HAL::NativeSurfaceUpdateKind::Resize)
+    {
+        RVX_CORE_WARN("RenderContext: Surface update does not require a native resize");
+        return RHISwapChainResizeResult::Failed;
     }
 
-    if (width == 0 || height == 0)
+    const auto result = TryResizeSwapChain(surface.width, surface.height);
+    if (result == RHISwapChainResizeResult::Applied)
     {
-        RVX_CORE_WARN("RenderContext: Invalid resize dimensions {}x{}", width, height);
-        return false;
+        m_surface = surface;
+        m_deferredResize = {};
     }
+    else if (result == RHISwapChainResizeResult::Retry)
+    {
+        m_deferredResize = surface;
+    }
+    return result;
+}
 
-    RVX_CORE_INFO("RenderContext: Resizing swap chain to {}x{}", width, height);
-
-    // Retire the old surface generation from exact Graphics completion evidence.
+RHISwapChainResizeResult RenderContext::TryResizeSwapChain(uint32 width, uint32 height)
+{
+    if (!m_swapChain || !m_device || !width || !height ||
+        m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+    {
+        return RHISwapChainResizeResult::Failed;
+    }
     if (!WaitForSurfaceGeneration())
     {
         RVX_CORE_ERROR("RenderContext: Swap-chain resize completion was lost");
-        return false;
+        return RHISwapChainResizeResult::Failed;
     }
 
-    m_swapChain->Resize(width, height);
-    if (!m_device ||
-        m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+    const auto outcome = m_swapChain->Resize(width, height);
+    if (m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
     {
-        return false;
+        return RHISwapChainResizeResult::Failed;
     }
+    if (outcome != RHISwapChainResizeResult::Applied)
+    {
+        return outcome;
+    }
+    // Acquiring an image here would consume platform-owned presentation state.
+    // Backends must validate native buffers/views before reporting Applied.
+    if (m_swapChain->NeedsSurfaceRebuild() || m_swapChain->GetBufferCount() == 0 ||
+        m_swapChain->GetWidth() != width || m_swapChain->GetHeight() != height)
+    {
+        return RHISwapChainResizeResult::Retry;
+    }
+
     m_surface.width = width;
     m_surface.height = height;
-    return true;
+    return RHISwapChainResizeResult::Applied;
 }
 
 bool RenderContext::BeginFrame()
@@ -985,6 +1045,28 @@ bool RenderContext::WaitForSurfaceGeneration()
     }
 
     return RetireCompletedFrameGraphExecutions();
+}
+
+void RenderContext::PollCompletedFrameGraphExecutions() noexcept
+{
+    if (!m_frameSynchronizer.m_submissionTracker)
+        return;
+    // SignalFrame and Commit both use the exact terminal graphics submission
+    // after the queue join. Poll each slot separately: the next frame may
+    // never arrive to reclaim a completed graph's last staging reference.
+    for (uint32 slot = 0; slot < m_frameSynchronizer.GetFrameCount(); ++slot)
+    {
+        auto& execution = m_inFlightGraphExecutions[slot];
+        if (!execution)
+            continue;
+        const auto point = m_frameSynchronizer.GetFrameCompletionPoint(slot);
+        if (point.domain == GPUQueueDomain::Graphics && point.value != 0 &&
+            m_frameSynchronizer.IsFrameComplete(slot) && execution->Retire())
+        {
+            execution.reset();
+            m_inFlightQueueContexts[slot].clear();
+        }
+    }
 }
 
 bool RenderContext::RetireCompletedFrameGraphExecutions()

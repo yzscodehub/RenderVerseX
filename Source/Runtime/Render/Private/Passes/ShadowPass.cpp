@@ -6,6 +6,8 @@
 #include "Render/Passes/ShadowPass.h"
 #include "Render/Animation/RenderDeformationFrameResources.h"
 #include "Graph/RenderSetupRecorder.h"
+#include "Lighting/DirectionalShadowRange.h"
+#include "Lighting/StaticLocalShadowCache.h"
 #include "Passes/MaterialTextureGraphBindings.h"
 #include "Passes/RigidObjectBatch.h"
 #include "Passes/ShadowCasterVisibility.h"
@@ -18,22 +20,29 @@
 #include "Render/Renderer/RenderScene.h"
 #include "Render/Renderer/ViewData.h"
 #include "Resources/RenderResourceResolver.h"
+#include "RHI/RHIDescriptor.h"
+#include "RHI/RHIPipeline.h"
 #include "RHI/RHIRenderPass.h"
+#include "RHI/RHISampler.h"
 #include "Submission/ResidentShadowStream.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <type_traits>
+#include <unordered_set>
 
 namespace RVX
 {
 namespace
 {
     constexpr float RVX_SHADOW_EPSILON = 0.0001f;
+    constexpr float RVX_DIRECTIONAL_SHADOW_CLEAR_DEPTH = 1.0f;
 
     [[nodiscard]] bool SamePaletteMetadata(
         const RenderSkinningPaletteMetadata& left,
@@ -535,6 +544,405 @@ struct ShadowPass::PlannedShadowDraw
     bool skinned = false;
 };
 
+namespace
+{
+    // Only value fields belong here. Never hash C++ padding, transient descriptors,
+    // graph handles, packet epochs, upload-ring offsets or frame-qualified plan hashes.
+    struct StaticShadowDigest
+    {
+        Hash::SHA256Hasher hash;
+        bool valid = true;
+
+        template<class T> void Put(T value)
+        {
+            static_assert(std::is_enum_v<T> || std::is_integral_v<T>);
+            const auto word = static_cast<uint64>(value);
+            hash.Update(&word, sizeof(word));
+        }
+
+        void Put(float32 value)
+        {
+            valid &= std::isfinite(value);
+            Put(std::bit_cast<uint32>(value));
+        }
+
+        template<class... Args> void Add(const Args&... args) { (Put(args), ...); }
+        void Put(const Vec2& v) { Add(v.x, v.y); }
+        void Put(const Vec3& v) { Add(v.x, v.y, v.z); }
+        void Put(const Vec4& v) { Add(v.x, v.y, v.z, v.w); }
+        void Put(const Mat4& matrix) { Add(matrix[0], matrix[1], matrix[2], matrix[3]); }
+        void Put(RenderResourceHandle handle) { Add(handle.slot, handle.generation); }
+
+        bool Physical(const RHIResource* resource)
+        {
+            if (!resource || !resource->GetResourceInstanceId().IsValid())
+                return false;
+            Put(resource->GetResourceInstanceId().value);
+            return true;
+        }
+    };
+
+    bool AddStaticShadowPages(StaticShadowDigest& key, const LocalShadowAtlasPlan& atlas,
+                              const LightingFramePlan& lighting, const ShadowPassConfig& config)
+    {
+        const auto& frame = atlas.GetFrameIdentity();
+        const auto& view = atlas.GetViewIdentity();
+        const auto& texture = atlas.GetTextureContract();
+        if (!atlas.IsValid() || !lighting.IsValid() || !texture.IsValid() || !texture.textureRequired ||
+            atlas.GetPages().empty() || frame != lighting.GetFrameIdentity() || view != lighting.GetViewIdentity() ||
+            atlas.GetLightingPlanIdentity() != lighting.GetIdentityHash() || !view.IsValid() ||
+            view.role != ViewRole::Main || view.subViewIndex != 0)
+            return false;
+
+        key.Add(view.sceneRuntimeId, view.cameraEntityPacked, view.role, view.subViewIndex,
+                frame.surfaceGeneration, frame.configurationRevision, lighting.GetQuality(),
+                lighting.GetQualityRevision(), lighting.GetLightingConfigurationRevision(),
+                atlas.GetAtlasGeneration(), atlas.GetCoordinateSystem(), atlas.GetDepthConvention(),
+                atlas.GetNearPlane(), texture.pageCapacity, texture.pageResolution, texture.descriptor.format,
+                texture.estimatedAllocationBytes);
+        key.Add(config.shadowMapSize, config.numCascades, config.maxDistance, config.cascadeSplitLambda,
+                config.shadowBias, config.normalBias, config.filterRadiusTexels, config.stabilizeCascades,
+                config.cascadeBlendRatio, config.casterDepthBias, config.casterSlopeScaledDepthBias,
+                config.casterDepthBiasClamp, config.rayTracedShadowMode,
+                config.rayTracedTemporalAccumulation, config.rayTracedLightAngularRadius,
+                config.rayTracedSamplesPerPixel, config.rayTracedTemporalBlendFactor,
+                config.rayTracedHistoryDepthThreshold, config.rayTracedHistoryNormalThreshold,
+                config.rayTracedHistoryVelocityRejectionScale, config.rayTracedInstanceMask);
+
+        // Per-type buffer ordinals, not the position in the interleaved light array.
+        const auto& lights = lighting.GetLocalLights();
+        key.Put(lights.size());
+        for (const auto& light : lights)
+            key.Add(light.lightId, light.type, light.priority, light.position, light.direction, light.color,
+                    light.normalizedIntensity, light.range, light.innerConeRadians, light.outerConeRadians,
+                    light.layerMask, light.castsShadows);
+
+        key.Put(atlas.GetPages().size());
+        for (const auto& page : atlas.GetPages())
+        {
+            const auto& allocation = page.allocationHandle;
+            if (!page.lightId || page.pageIndex >= texture.pageCapacity ||
+                !allocation.Matches(atlas.GetLocalShadowPlanIdentity(), atlas.GetAtlasGeneration(), page.lightType))
+                return false;
+            uint32 ordinal = 0;
+            bool found = false;
+            for (const auto& light : lights)
+            {
+                if (light.type != page.lightType)
+                    continue;
+                if (light.lightId == page.lightId)
+                {
+                    if (found || !light.castsShadows || light.position != page.lightPosition ||
+                        ordinal != page.lightBufferIndex)
+                        return false;
+                    found = true;
+                }
+                ++ordinal;
+            }
+            if (!found)
+                return false;
+            key.Add(page.pageIndex, page.lightId, page.lightType, page.lightBufferIndex, allocation.slot,
+                    allocation.generation, allocation.type, page.projection, page.lightPosition, page.forward,
+                    page.up, page.fieldOfViewRadians, page.nearPlane, page.farPlane, page.view,
+                    page.projectionMatrix, page.viewProjection);
+        }
+        return key.valid;
+    }
+
+    bool AddStaticShadowMaterial(StaticShadowDigest& key, const RenderResourceRegistry& registry,
+                                 const RenderDrawPacket& packet, AssetId materialId,
+                                 const RenderMaterialResourceData& material)
+    {
+        const auto handle = packet.materialKey.material;
+        const auto revision = registry.GetContentRevision(handle);
+        const auto& policy = material.staticDescriptor;
+        if (!material.metadataValid || !materialId.IsValid() || !revision ||
+            registry.GetExactAssetId(handle) != materialId ||
+            policy.shadowPolicy != packet.pipelineKey.shadowPolicy ||
+            policy.cullMode != packet.pipelineKey.cullMode ||
+            material.samplers.size() != material.textureBindings.size())
+            return false;
+        key.Add(handle, revision, materialId.value, policy.parameterLayoutHash, policy.featureMask,
+                policy.shadowPolicy, policy.blendMode, policy.cullMode, policy.shadingModel,
+                material.sourceData.baseColorFactor, material.sourceData.alphaMode,
+                material.sourceData.alphaCutoff, material.sourceData.textureFlags, material.textureBindings.size());
+        for (size_t i = 0; i < material.textureBindings.size(); ++i)
+        {
+            const auto& source = material.textureBindings[i];
+            const auto asset = registry.GetExactAssetId(source.texture);
+            const auto content = registry.GetContentRevision(source.texture);
+            if (!asset.IsValid() || !content || source.isDefaultFallback ||
+                !key.Physical(registry.ResolveTextureObject(source.texture)) ||
+                !key.Physical(material.samplers[i].Get()))
+                return false;
+            key.Add(source.slot, source.texture, asset.value, content, source.uvSet, source.offset,
+                    source.scale, source.rotation, source.wrapS, source.wrapT, source.minFilter, source.magFilter);
+        }
+        return key.valid;
+    }
+
+    bool AddStaticShadowMask(StaticShadowDigest& key, const RenderResourceRegistry& registry,
+                             const RenderDrawPacket& packet, const MeshGPUBuffers& buffers,
+                             const MaterialBindingResult& binding)
+    {
+        const auto* material = registry.ResolveMaterial(packet.materialKey.material);
+        const auto* mesh = registry.ResolveMesh(packet.geometryKey.mesh);
+        if (!material || !mesh || !binding.IsDrawable() || !binding.descriptorSet->IsReadyForBinding() ||
+            binding.material != packet.materialKey.material ||
+            binding.contentRevision != registry.GetContentRevision(binding.material) ||
+            !binding.descriptorContentKey || !binding.descriptorRevision ||
+            binding.textureEntries.size() != material->textureBindings.size() ||
+            binding.parameterLayoutHash != material->staticDescriptor.parameterLayoutHash ||
+            binding.featureMask != material->staticDescriptor.featureMask)
+            return false;
+
+        // Shadow preflight explicitly sets allowNormalMap=false. DepthOnly.PSMainMasked
+        // samples BaseColor only. Never excuse a missing texture or sampler because a
+        // normal map was also disabled. All source generations were checked above.
+        constexpr auto normal = static_cast<uint32>(MaterialTextureFlags::HasNormal);
+        constexpr auto color = static_cast<uint32>(MaterialTextureFlags::HasBaseColor);
+        if ((binding.fallbackTextureFlags & ~normal) ||
+            binding.usedFallback != (binding.fallbackTextureFlags == normal))
+            return false;
+
+        bool hasColor = false, disabledNormal = false;
+        for (size_t i = 0; i < material->textureBindings.size(); ++i)
+        {
+            const auto& source = material->textureBindings[i];
+            const auto it = std::find_if(binding.textureEntries.begin(), binding.textureEntries.end(),
+                [&](const auto& entry) { return entry.slot == source.slot; });
+            if (it == binding.textureEntries.end() || !it->IsValid() || it->texture != source.texture ||
+                it->contentRevision != registry.GetContentRevision(it->texture) ||
+                it->sampler != MaterialBindingSamplerPolicy{source.wrapS, source.wrapT, source.minFilter, source.magFilter})
+                return false;
+            if (it->fallbackUsed)
+            {
+                if (source.slot != MaterialUploadTextureSlot::Normal || disabledNormal)
+                    return false;
+                disabledNormal = true;
+            }
+            if (source.slot != MaterialUploadTextureSlot::BaseColor)
+                continue;
+            if (hasColor || (source.uvSet != 0 && source.uvSet != 1) ||
+                (source.uvSet == 0 && !mesh->createInfo.hasAuthoredUV0) ||
+                (source.uvSet == 1 && (!packet.pipelineKey.requiresUV1 || buffers.uv1Buffer == buffers.uvBuffer)) ||
+                !buffers.HasTextureCoordinateSet(static_cast<uint32>(source.uvSet)) ||
+                !key.Physical(source.uvSet ? buffers.uv1Buffer : buffers.uvBuffer))
+                return false;
+            hasColor = true;
+            bool srv = false, sampler = false;
+            for (const auto& entry : binding.descriptorSet->GetDescriptorSnapshot())
+            {
+                if (entry.binding == GetMaterialTextureDescriptorBinding(source.slot))
+                {
+                    if (srv || entry.arrayElement || !entry.textureView ||
+                        entry.textureView->GetTexture() != registry.ResolveTextureObject(source.texture))
+                        return false;
+                    const auto& range = entry.textureView->GetSubresourceRange();
+                    key.Add(entry.textureView->GetFormat(), range.baseMipLevel, range.mipLevelCount,
+                            range.baseArrayLayer, range.arrayLayerCount, range.aspect);
+                    srv = true;
+                }
+                if (entry.binding == GetMaterialSamplerDescriptorBinding(source.slot))
+                {
+                    if (sampler || entry.arrayElement || !entry.sampler ||
+                        entry.sampler != material->samplers[i].Get())
+                        return false;
+                    sampler = true;
+                }
+            }
+            if (!srv || !sampler)
+                return false;
+        }
+
+        // Descriptor pages and dynamic offsets are transient. The content key,
+        // immutable material revision and actual texture resources identify the draw.
+        key.Add(binding.descriptorContentKey, binding.textureFlags, binding.fallbackTextureFlags);
+        return hasColor == ((binding.textureFlags & color) != 0) &&
+               hasColor == ((material->sourceData.textureFlags & color) != 0) &&
+               disabledNormal == binding.usedFallback;
+    }
+} // namespace
+
+void ShadowPass::SetStaticLocalShadowCache(StaticLocalShadowCache* cache, uint32 frameSlot) noexcept
+{
+    m_staticLocalShadowCache = cache;
+    m_staticLocalShadowFrameSlot = cache ? frameSlot : RVX_INVALID_INDEX;
+}
+
+bool ShadowPass::BuildStaticLocalShadowKey(const RenderPassExecutionData& execution,
+                                           const CasterPreflight& preflight,
+                                           StaticLocalShadowKey& output) const
+{
+    const auto* snapshot = execution.frameSnapshot.get();
+    const auto& view = execution.view;
+    if (!snapshot || !execution.lightingPlan || !execution.localShadowAtlasPlan ||
+        !m_pipelineCache || !m_resourceRegistry || m_renderScene != &snapshot->scene ||
+        !HasPreparedLocalShadowCasterState() || m_plannedShadowDraws.empty() ||
+        m_directInstancingPreflightFailed || m_stats.instancingFallbackBatchCount ||
+        view.natureAttributeFlags || view.currentVegetationWind != Vec4(0.0f) ||
+        view.previousVegetationWind != Vec4(0.0f))
+        return false;
+    const auto& atlas = *execution.localShadowAtlasPlan;
+    const auto& registry = *m_resourceRegistry;
+    const auto* direct = snapshot->GetFrozenShadowBatch(view);
+    if (!direct || !direct->succeeded || direct->batch.packets.empty() ||
+        !preflight.Matches(*m_renderScene, registry, view, direct->batch) ||
+        !preflight.revision || execution.identity.frameSequence != atlas.GetFrameIdentity().frameSequence ||
+        m_localShadowAtlasPlanIdentity != atlas.GetIdentityHash() ||
+        m_localShadowAtlasGeneration != atlas.GetAtlasGeneration() ||
+        atlas.GetPages().size() != m_localShadowPageIndices.size())
+        return false;
+
+    StaticShadowDigest key;
+    key.hash.Update("RVX.StaticLocalShadowInputs.v1");
+    key.Add(preflight.revision, m_pipelineCache->GetConfig().reverseZ, view.instancingMode);
+    if (!AddStaticShadowPages(key, atlas, *execution.lightingPlan, m_config))
+        return false;
+
+    // The original shadow processor records one entry per authoritative batch
+    // (including skips); camera visibility is intentionally absent from this join.
+    const auto& stream = snapshot->GetMeshPassPreparation().shadow.packets;
+    const auto& packets = direct->batch.packets;
+    std::vector<bool> covered(stream.size(), false);
+    for (const auto& draw : packets)
+    {
+        const size_t source = draw.sourcePacketIndex;
+        if (source >= stream.size() || covered[source] || draw.packet != stream[source].packet ||
+            draw.geometryAssetId != stream[source].geometryAssetId ||
+            draw.materialAssetId != stream[source].materialAssetId)
+            return false;
+        covered[source] = true;
+    }
+    size_t source = 0;
+    const auto& objects = m_renderScene->GetObjects();
+    key.Add(objects.size(), stream.size(), packets.size());
+    std::unordered_set<RenderResourceHandle, RenderResourceHandleHash> materials;
+    for (size_t index = 0; index < objects.size(); ++index)
+    {
+        const auto& object = objects[index];
+        if (!object.entityId || !object.drawable || !object.meshBatchesAuthoritative ||
+            object.meshBatches.empty() || object.HasSkinningData() || object.previousSkinningPaletteValid ||
+            !object.previousSkinningMatrices.empty() ||
+            (object.previousWorldMatrixValid && object.worldMatrix != object.previousWorldMatrix) ||
+            !object.meshContentRevision || object.meshContentRevision != registry.GetContentRevision(object.mesh))
+            return false;
+        const auto* mesh = registry.ResolveMesh(object.mesh);
+        if (!mesh || !ShadowCasterVisibility::HasBounds(mesh->uploadedPositionBounds) ||
+            object.mesh == object.fallbackMesh)
+            return false;
+        key.Add(object.entityId, object.objectRevision, object.mesh, object.meshContentRevision,
+                object.flags, object.layerMask, object.visible, object.castsShadow,
+                object.worldMatrix, object.meshBatches.size());
+        for (const auto& batch : object.meshBatches)
+        {
+            if (source >= stream.size())
+                return false;
+            const auto& prepared = stream[source];
+            const auto& packet = prepared.packet;
+            const auto& pipeline = packet.pipelineKey;
+            const auto material = packet.materialKey.material;
+            const auto* data = registry.ResolveMaterial(material);
+            if (batch.mesh != object.mesh || batch.objectId != object.entityId ||
+                packet.objectId != object.entityId || packet.primitiveData != index ||
+                packet.geometryKey.mesh != object.mesh || packet.geometryKey.submeshIndex != batch.submeshIndex ||
+                packet.submeshIndex != batch.submeshIndex || mesh->HasVegetationWindWeights(batch.submeshIndex) ||
+                !pipeline.materialPolicyValid || IsSkinnedPacket(packet) ||
+                !material.IsValid() || material != batch.material || material == object.fallbackMaterial ||
+                HasDrawFlag(packet.flags, RenderDrawFlags::MissingMaterial) ||
+                !data || !data->metadataValid || data->staticDescriptor.shadowPolicy != pipeline.shadowPolicy)
+                return false;
+            const bool casts = object.castsShadow && MaterialShadowPolicyCasts(pipeline.shadowPolicy);
+            if (covered[source] != casts || HasDrawFlag(packet.flags, RenderDrawFlags::CastsShadow) != casts ||
+                prepared.disposition != (casts ? MeshPassDisposition::Direct : MeshPassDisposition::Skip))
+                return false;
+            ++source;
+            if (!casts)
+                continue;
+            if (!prepared.geometryAssetId.IsValid() ||
+                prepared.geometryAssetId != registry.GetExactAssetId(object.mesh) ||
+                !prepared.materialAssetId.IsValid() || prepared.materialAssetId != registry.GetExactAssetId(material) ||
+                pipeline.cullMode != data->staticDescriptor.cullMode ||
+                (pipeline.materialVariant != MaterialPipelineVariant::Opaque &&
+                 pipeline.materialVariant != MaterialPipelineVariant::Masked))
+                return false;
+            if (materials.insert(material).second &&
+                !AddStaticShadowMaterial(key, registry, packet, prepared.materialAssetId, *data))
+                return false;
+            key.Add(prepared.geometryAssetId.value, prepared.materialAssetId.value, material, packet.submeshIndex,
+                    pipeline.materialVariant, pipeline.cullMode, pipeline.reverseWinding, pipeline.requiresUV1,
+                    packet.arguments.indexCount, packet.arguments.firstIndex, packet.arguments.vertexOffset);
+        }
+    }
+    if (source != stream.size())
+        return false;
+
+    // The instance stream may rotate physical upload slots. Bind the exact
+    // validated source membership and group order, not the transient addresses.
+    const bool grouped = std::any_of(m_plannedShadowDraws.begin(), m_plannedShadowDraws.end(),
+                                       [](const auto& draw) { return draw.instanced; });
+    if (grouped && (!view.instanceBatchPlans || !view.instanceBatchPlans->shadowValid ||
+                    view.instanceBatchPlans->shadow.batches.size() != m_plannedShadowDraws.size() ||
+                    !m_directInstanceStream.IsValid()))
+        return false;
+    std::vector<bool> consumed(packets.size(), false);
+    key.Put(m_plannedShadowDraws.size());
+    for (size_t i = 0; i < m_plannedShadowDraws.size(); ++i)
+    {
+        const auto& draw = m_plannedShadowDraws[i];
+        const auto& packet = draw.packet.packet;
+        const auto& args = packet.arguments;
+        if (draw.skinned || !draw.objectBinding.descriptorSet || !draw.representedPacketCount ||
+            draw.representedPacketCount != args.instanceCount || !args.indexCount ||
+            !ShadowCasterVisibility::HasBounds(draw.casterBounds) ||
+            !key.Physical(draw.buffers.positionBuffer) || !key.Physical(draw.buffers.indexBuffer) ||
+            !key.Physical(draw.localShadowPipeline) ||
+            (draw.instanced && (!draw.instanceIndexBuffer || draw.masked)) ||
+            (draw.masked && !AddStaticShadowMask(key, registry, packet, draw.buffers, draw.materialBinding)))
+            return false;
+        key.Add(draw.instanced, draw.masked, draw.representedPacketCount, draw.casterBounds.GetMin(),
+                draw.casterBounds.GetMax(), args.indexCount, args.firstIndex, args.vertexOffset);
+        const auto* group = grouped ? &view.instanceBatchPlans->shadow.batches[i] : nullptr;
+        if (group && (group->instanced != draw.instanced ||
+                      group->members.size() != draw.representedPacketCount))
+            return false;
+        for (uint32 j = 0; j < draw.representedPacketCount; ++j)
+        {
+            const size_t member = group ? group->members[j].directPacketIndex : i;
+            if (member >= packets.size() || consumed[member])
+                return false;
+            const auto& sourceDraw = packets[member];
+            if ((!j && draw.packet.sourcePacketIndex != sourceDraw.sourcePacketIndex) ||
+                (group && group->members[j].packetId != sourceDraw.packetId))
+                return false;
+            consumed[member] = true;
+            key.Put(sourceDraw.sourcePacketIndex);
+        }
+    }
+    if (!key.valid || std::find(consumed.begin(), consumed.end(), false) != consumed.end())
+        return false;
+
+    bool anyDraw = false;
+    for (size_t i = 0; i < atlas.GetPages().size(); ++i)
+    {
+        const auto& page = atlas.GetPages()[i];
+        if (page.pageIndex != m_localShadowPageIndices[i])
+            return false;
+        const ShadowCasterVisibility::SidePlanes sides(page.viewProjection);
+        anyDraw |= std::any_of(m_plannedShadowDraws.begin(), m_plannedShadowDraws.end(),
+            [&](const auto& draw) { return !sides.Excludes(draw.casterBounds); });
+    }
+    if (!anyDraw)
+        return false;
+
+    auto frozen = std::make_shared<const RenderScene>(m_renderScene->CaptureDrawObjects());
+    if (&frozen->GetObjects() != &objects || registry.GetContentRevision() != preflight.revision)
+        return false;
+    output.digest = key.hash.FinalizeDigest();
+    output.objects = std::move(frozen);
+    return true;
+}
+
 ShadowPass::ShadowPass()
 {
     m_cascades.resize(4);  // Default 4 cascades
@@ -684,7 +1092,9 @@ void ShadowPass::AddToGraph(
     const bool localShadowWorkRequested = localShadowRequested &&
         !execution.localShadowAtlasPlan->GetPages().empty();
 
-    if (results != nullptr && !primaryLight.IsShadowEligible() &&
+    const bool recordDirectional = primaryLight.IsShadowEligible() &&
+        !IsDirectionalShadowRangeEmpty(execution.view.nearPlane, config.maxDistance);
+    if (results != nullptr && !recordDirectional &&
         !localShadowWorkRequested)
     {
         m_casterPreflight.reset();
@@ -715,13 +1125,14 @@ void ShadowPass::AddToGraph(
     const std::shared_ptr<GraphPassData> sharedState =
         std::make_shared<GraphPassData>();
     graph.AddPass<std::shared_ptr<GraphPassData>>(
-        primaryLight.IsShadowEligible() ? GetName() : "LocalShadowCasterPreflight",
+        recordDirectional ? GetName() : "LocalShadowCasterPreflight",
         GetPassType(),
         [sharedState,
          execution,
          contextValid,
          config,
          primaryLight,
+         recordDirectional,
          requestedEnabled,
          pipelineCache,
          materialSystem,
@@ -804,7 +1215,7 @@ void ShadowPass::AddToGraph(
                     continue;
                 }
                 materials.push_back(material);
-                if (primaryLight.IsShadowEligible() &&
+                if (recordDirectional &&
                     !DeclareMaterialTextureGraphReads(builder, resourceRegistry, material, *results))
                 {
                     data->contextValid = false;
@@ -820,7 +1231,7 @@ void ShadowPass::AddToGraph(
                         : 0,
                     *data->recorder);
         },
-        [results, primaryLight](const std::shared_ptr<GraphPassData>& data,
+        [results, primaryLight, recordDirectional](const std::shared_ptr<GraphPassData>& data,
                                 RenderGraphPassContext& context)
         {
             if (data == nullptr || !data->contextValid || !data->recorder ||
@@ -830,7 +1241,7 @@ void ShadowPass::AddToGraph(
                     "ShadowPass graph recording prerequisites are unavailable");
                 return;
             }
-            if (!primaryLight.IsShadowEligible())
+            if (!recordDirectional)
             {
                 return;
             }
@@ -899,6 +1310,24 @@ void ShadowPass::AddToGraph(
         return sharedState->recorder->RecordLocalShadowPage(
             commands, page, outDrawCount, outDiagnostic);
     };
+    if (m_staticLocalShadowCache && m_casterPreflight)
+    {
+        StaticLocalShadowKey key;
+        bool admitted = false;
+        try
+        {
+            admitted = sharedState->recorder->BuildStaticLocalShadowKey(
+                execution, *m_casterPreflight, key);
+        }
+        catch (const std::bad_alloc&)
+        {
+            // No graph import has occurred. The ordinary atlas remains valid.
+        }
+        if (admitted)
+            localRequest.retainedAtlas = m_staticLocalShadowCache->Acquire(
+                graph, *execution.localShadowAtlasPlan, execution.identity.frameSequence,
+                m_staticLocalShadowFrameSlot, key);
+    }
     const LocalShadowPassOutput localOutput =
         execution.localShadowPass->AddToGraph(graph, localRequest);
     results->localShadowOutput = MakeLocalShadowRecordOutput(
@@ -1085,7 +1514,8 @@ void ShadowPass::Setup(
     m_localShadowPipelinePreflightValid = false;
     m_cascades.resize(std::max(1u, m_config.numCascades));
 
-    const bool directionalShadowRequested = primaryLight.IsShadowEligible();
+    const bool directionalShadowRequested = primaryLight.IsShadowEligible() &&
+        !IsDirectionalShadowRangeEmpty(view.nearPlane, m_config.maxDistance);
     const bool localShadowRequested = localShadowAtlasPlan != nullptr &&
         localShadowAtlasPlan->IsValid() &&
         !localShadowAtlasPlan->GetPages().empty();
@@ -1131,9 +1561,9 @@ void ShadowPass::Setup(
     shadowDesc.arraySize = std::max(RVX_MIN_DIRECTIONAL_SHADOW_ARRAY_LAYERS,
                                     static_cast<uint32>(m_cascades.size()));
     shadowDesc.debugName = "DirectionalShadowCascadeArray";
-    shadowDesc.SetOptimizedClearDepthStencil({m_pipelineCache->GetDepthClearValue(), 0});
+    shadowDesc.SetOptimizedClearDepthStencil({RVX_DIRECTIONAL_SHADOW_CLEAR_DEPTH, 0});
 
-    m_shadowMapTextureHandle = builder.CreateTexture(shadowDesc);
+    m_shadowMapTextureHandle = builder.CreateTexture(shadowDesc, RenderWorkClass::Shadow);
     builder.SetExportState(
         m_shadowMapTextureHandle, RHIResourceState::ShaderResource);
 
@@ -2180,7 +2610,7 @@ void ShadowPass::RenderCascade(
     // Begin shadow render pass for this cascade
     RHIRenderPassDesc rpDesc;
     rpDesc.SetDepthStencil(cascadeView,
-                           RHILoadOp::Clear, RHIStoreOp::Store, m_pipelineCache->GetDepthClearValue(), 0);
+                           RHILoadOp::Clear, RHIStoreOp::Store, RVX_DIRECTIONAL_SHADOW_CLEAR_DEPTH, 0);
 
     ctx.BeginRenderPass(rpDesc);
 

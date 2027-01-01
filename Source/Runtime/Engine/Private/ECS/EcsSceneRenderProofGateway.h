@@ -69,7 +69,11 @@ namespace RVX
             EcsSceneRenderPublicationProgress progress);
 
         /** @brief Seal the proof gateway after a completed normal backend shutdown. */
-        void ConfirmBackendDrained() noexcept;
+        void ConfirmBackendDrained(bool deviceLost = false) noexcept;
+        [[nodiscard]] bool HasConfirmedDeviceLostTeardown() const noexcept override
+        {
+            return m_deviceLostTeardownConfirmed;
+        }
 
         /**
          * @brief Build exact activation evidence for a subset carried by one
@@ -218,6 +222,7 @@ namespace RVX
         bool m_historyContinuityLost = false;
         bool m_presentationHistoryContinuityLost = false;
         bool m_backendDrained = false;
+        bool m_deviceLostTeardownConfirmed = false;
         uint64 m_nextCorrelation = 1;
     };
 } // namespace RVX

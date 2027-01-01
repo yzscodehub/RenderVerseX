@@ -1,8 +1,13 @@
 #include "Common/GpuTestUtils.h"
 #include "Common/RenderGraphValidationAccess.h"
+#include "Render/Features/RenderGraphBlackboard.h"
 #include "Render/Graph/RenderGraph.h"
+#include "Render/Lighting/LightingFramePlan.h"
+#include "Render/Lighting/VolumetricLightingFramePlan.h"
 #include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/RenderPassRecordContext.h"
+#include "Render/PipelineCache.h"
+#include "Render/PostProcess/Exposure.h"
 #include "RHI/RHI.h"
 #include "RHI/RHICommandContext.h"
 #include "ShaderContracts/ShaderArtifact.h"
@@ -227,6 +232,18 @@ namespace
             << RVX::ToString(backend)
             << " resolved to a software adapter without explicit validation-host opt-in";
 
+        const RVX::RHINativeValidationDiagnostics nativeValidationBefore =
+            device->GetNativeValidationDiagnostics();
+        ASSERT_TRUE(nativeValidationBefore.available)
+            << RVX::ToString(backend)
+            << " native validation telemetry is required for the particle proof";
+        ASSERT_TRUE(nativeValidationBefore.enabled)
+            << RVX::ToString(backend)
+            << " native validation must be enabled for the particle proof";
+        ASSERT_TRUE(nativeValidationBefore.readComplete)
+            << RVX::ToString(backend)
+            << " native validation telemetry was incomplete before particle execution";
+
         auto shaderProvider = RVX::CreateCookedShaderProgramProviderFactory(
             shaderRoot)();
         ASSERT_NE(shaderProvider.get(), nullptr);
@@ -245,23 +262,17 @@ namespace
             ASSERT_TRUE(item.HasValidCpuPacket());
         }
 
+        RVX::PipelineCache pipelines(*shaderProvider);
+        ASSERT_TRUE(pipelines.Initialize(device.get(), shaderRoot.string())) << pipelines.GetLastError();
+        RVX::ExposureController exposure;
+        exposure.SetResources(&pipelines);
+
         RVX::ParticleFeaturePass pass;
+        pass.SetPipelineCache(&pipelines);
         pass.SetShaderProgramProvider(shaderProvider.get());
         pass.SetReverseZ(true);
         pass.OnAdd(device.get());
         pass.SetSnapshot(&snapshot);
-
-        const RVX::RHINativeValidationDiagnostics nativeValidationBefore =
-            device->GetNativeValidationDiagnostics();
-        ASSERT_TRUE(nativeValidationBefore.available)
-            << RVX::ToString(backend)
-            << " native validation telemetry is required for the particle proof";
-        ASSERT_TRUE(nativeValidationBefore.enabled)
-            << RVX::ToString(backend)
-            << " native validation must be enabled for the particle proof";
-        ASSERT_TRUE(nativeValidationBefore.readComplete)
-            << RVX::ToString(backend)
-            << " native validation telemetry was incomplete before particle execution";
 
         RVX::RHITextureDesc colorDesc = RVX::RHITextureDesc::RenderTarget(
             kTargetExtent, kTargetExtent, RVX::RHIFormat::RGBA16_FLOAT);
@@ -367,13 +378,78 @@ namespace
         graph.SetExportState(compositedSceneColor,
                              RVX::RHIResourceState::RenderTarget);
 
+        // Use the same bootstrap exposure and no-fog plan that a first
+        // production view would bind. The controller owns the imported
+        // state through submission and readback.
+        RVX::RenderViewHistoryIdentity history;
+        history.previousFrame = {.frameSequence = view.frameNumber, .sceneRevision = 1,
+                                 .surfaceGeneration = 1, .configurationRevision = 1};
+        history.view = {.sceneRuntimeId = 0xA11CEu, .cameraEntityPacked = 1,
+                        .subViewIndex = 0, .role = RVX::ViewRole::Main};
+        history.extent = {kTargetExtent, kTargetExtent};
+        history.familyId = 1;
+        history.worldRevision = 1;
+        history.temporalEpoch = 1;
+        history.formatRevision = 1;
+        history.surfaceGeneration = 1;
+        history.cameraCutRevision = 1;
+        ASSERT_TRUE(history.IsValid());
+        const RVX::RenderExposureSettings settings{};
+        const auto prepared = exposure.PrepareFrameInput(
+            settings, history, false, RVX::RenderHistoryResetReason::FirstFrame);
+        ASSERT_TRUE(prepared.IsValid()) << exposure.GetLastStats().fallbackReason;
+        view.exposureState = RVX::RenderGraphValidationAccess::ImportBuffer(
+            graph, prepared.stateBuffer.Get(), RVX::RHIResourceState::ShaderResource);
+        ASSERT_TRUE(view.exposureState.IsValid());
+        view.exposureStateSchemaVersion = RVX::SceneTextures::ExposureStateSchemaVersion;
+        view.exposureStateStride = RVX::SceneTextures::ExposureStateStride;
+        view.exposureStateMode = settings.mode;
+        view.exposureStateConfigurationHash = prepared.configurationHash;
+        view.exposureStateContentHash = prepared.contentHash;
+
+        RVX::LightingFramePlanRequest lightingRequest;
+        lightingRequest.frameIdentity = history.previousFrame;
+        lightingRequest.viewIdentity = history.view;
+        lightingRequest.sceneLightStateHash = 1;
+        lightingRequest.lightingConfigurationRevision = 1;
+        lightingRequest.qualityRevision = 1;
+        lightingRequest.quality = RVX::RenderQualityTier::High;
+        lightingRequest.pointLightCapacity = 4;
+        lightingRequest.spotLightCapacity = 4;
+        const auto lighting = RVX::LightingFramePlanBuilder{}.Build(lightingRequest);
+        ASSERT_TRUE(lighting.Succeeded()) << lighting.diagnostic;
+        RVX::VolumetricLightingFramePlanRequest fogRequest;
+        fogRequest.frameIdentity = lightingRequest.frameIdentity;
+        fogRequest.viewIdentity = history.view;
+        fogRequest.outputExtent = history.extent;
+        fogRequest.quality = lightingRequest.quality;
+        fogRequest.settings.enabled = true;
+        fogRequest.settings.density = 0.0f;
+        const auto fog = RVX::VolumetricLightingFramePlanBuilder{}.Build(lighting.plan, fogRequest);
+        ASSERT_TRUE(fog.Succeeded()) << fog.diagnostic;
+        ASSERT_TRUE(fog.plan.IsIdentityOutput());
+
         RVX::RenderPassRecordContext particleContext =
             RVX::MakeRenderPassRecordContext(graph, view);
+        particleContext.volumetricLighting = {
+            .identity = particleContext.identity,
+            .planIdentity = fog.plan.GetIdentityHash(),
+            .froxelGrid = fog.plan.GetFroxelGrid(),
+            .identityRoute = fog.plan.IsIdentityOutput(),
+        };
+        const auto requirements = pass.GetVfxRequirements();
+        ASSERT_TRUE(requirements.requested && requirements.exposureStateRequired);
+        ASSERT_TRUE(requirements.reactiveMaskRequested && requirements.distortionRequested);
         particleContext.particleVfx = {
             .identity = particleContext.identity,
             .distortionVectors = distortionVectors,
             .compositedSceneColor = compositedSceneColor,
-            .distortionRequested = true,
+            .exposureState = view.exposureState,
+            .exposureStateContentHash = view.exposureStateContentHash,
+            .softDepthRequested = requirements.softDepthRequested,
+            .softDepthRequired = requirements.softDepthRequired,
+            .reactiveMaskRequested = requirements.reactiveMaskRequested,
+            .distortionRequested = requirements.distortionRequested,
         };
         pass.AddToGraph(graph, particleContext);
         const RVX::ParticleFeaturePassStats preparedStats = pass.GetStats();

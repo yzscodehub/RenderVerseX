@@ -88,6 +88,8 @@ public:
     bool renderReady = true;
     bool assetsReady = true;
     uint32 injectedGatewayCount = 0;
+    bool acceptWorkBudget = true;
+    std::shared_ptr<RenderWorkBudget> workBudget;
     uint32 configureCount = 0;
     EcsSceneRenderPublicationProgress completedProgress{};
     NativeSurfaceDesc surface{
@@ -110,13 +112,24 @@ public:
     RenderFrameCaptureResult captureResult{};
     std::vector<std::string> shutdownOrder;
 
+    bool InjectRenderWorkBudget(std::shared_ptr<RenderWorkBudget> budget) override
+    {
+        EXPECT_EQ(injectedGatewayCount, 0u);
+        if (!acceptWorkBudget)
+            return false;
+        workBudget = std::move(budget);
+        return true;
+    }
     void InjectRenderResourceGateway() override { ++injectedGatewayCount; }
     bool IsWindowInitialized() const noexcept override { return windowInitialized; }
     NativeSurfaceDesc CaptureRenderSurface() override { return surface; }
     void ReleaseGraphicsContextFromUpdateThread() override {}
-    void ConfigureRender(const RenderRuntimeConfig&,
+    void ConfigureRender(const RenderRuntimeConfig& config,
                          const NativeSurfaceDesc&) override
     {
+        EXPECT_EQ(static_cast<bool>(workBudget), config.workBudget.has_value());
+        if (workBudget)
+            EXPECT_EQ(workBudget->GetSnapshot().limits, config.workBudget.value());
         ++configureCount;
     }
     bool IsRenderReady() const noexcept override { return renderReady; }
@@ -160,13 +173,17 @@ public:
         shutdownOrder.emplace_back("render");
         return stopResult;
     }
-    void DrainTerminalRenderRequests() override { shutdownOrder.emplace_back("drain"); }
+    void DrainTerminalRenderRequests(bool deviceLost) override
+    {
+        shutdownOrder.emplace_back(deviceLost ? "lost-drain" : "drain");
+    }
     bool ConfirmResourceBackendDrained() noexcept override
     {
-        resourceBackendDrained = true;
-        return true;
+        resourceBackendDrained = allowResourceBackendDrain;
+        return resourceBackendDrained;
     }
 
+    bool allowResourceBackendDrain = true;
     bool resourceBackendDrained = false;
 };
 
@@ -332,6 +349,35 @@ TEST(EcsRenderRuntimeCompositionValidation,
     EXPECT_FALSE(effectClock.Tick(*composition, &snapshot, 1.0f / 60.0f, 2.0f));
     EXPECT_EQ(services->transport.publishCount, 0U);
     EXPECT_TRUE(composition->TryShutdown());
+}
+
+TEST(EcsRenderRuntimeCompositionValidation,
+     OptionalWorkBudgetPrecedesGatewayAndSurvivesWindowInitialization)
+{
+    auto owner = std::make_unique<FakeServices>();
+    auto* services = owner.get();
+    RenderRuntimeConfig config;
+    config.backendType = RHIBackendType::DX12;
+    config.workBudget = RenderWorkBudgetLimits{.decoded = 17, .device = 23};
+    EcsRenderRuntimeComposition composition(config, RenderFrameSettings{}, std::move(owner));
+    services->acceptWorkBudget = false;
+    EXPECT_FALSE(composition.PrepareBeforeSubsystemInitialization());
+    EXPECT_EQ(services->injectedGatewayCount, 0u);
+    EXPECT_FALSE(services->workBudget);
+    services->acceptWorkBudget = true;
+    ASSERT_TRUE(composition.PrepareBeforeSubsystemInitialization());
+    ASSERT_TRUE(services->workBudget);
+    const auto budget = services->workBudget;
+    RenderWorkLease lease;
+    ASSERT_EQ(budget->TryAcquire(RenderWorkClass::Texture, {.decoded = 17}, lease),
+              RenderBudgetResult::Accepted);
+    EXPECT_FALSE(composition.PrepareBeforeSubsystemInitialization());
+    composition.BeforeRenderSubsystemInitialize();
+    EXPECT_EQ(services->configureCount, 1u);
+    EXPECT_EQ(services->workBudget.get(), budget.get());
+    EXPECT_EQ(budget->GetSnapshot().used.decoded, 17u);
+    lease.Reset();
+    EXPECT_TRUE(composition.TryShutdown());
 }
 
 TEST(EcsRenderRuntimeCompositionValidation,
@@ -509,6 +555,33 @@ TEST(EcsRenderRuntimeCompositionValidation,
     EXPECT_EQ(composition->GetStats().surfaceGeneration, 2U);
     EXPECT_EQ(composition->GetStats().worldRevision, 2U);
     EXPECT_EQ(composition->GetStats().temporalEpoch, 5U);
+    EXPECT_TRUE(composition->TryShutdown());
+}
+
+TEST(EcsRenderRuntimeCompositionValidation, ContentScaleRequiresItsOwnSurfaceGeneration)
+{
+    FakeServices* services = nullptr;
+    auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
+    Prepare(*composition);
+    const ECS::SceneRuntimeId runtime{1049};
+    const auto initial = services->surface;
+    FrozenSceneSnapshot snapshot = MakeSnapshot(runtime, 1, 1);
+    services->surface.contentScale = 1.5f;
+    EXPECT_FALSE(effectClock.Tick(*composition, &snapshot, 0.01f, 1.0f).has_value());
+    EXPECT_EQ(services->renderResizeRequestCount, 0u);
+    EXPECT_EQ(composition->GetStats().surfaceGeneration, initial.generation);
+    ++services->surface.generation;
+    services->transport.progress = {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1};
+    const auto frame = effectClock.Tick(*composition, &snapshot, 0.01f, 2.0f);
+    ASSERT_TRUE(frame.has_value());
+    EXPECT_EQ(services->renderResizeRequestCount, 1u);
+    EXPECT_EQ(services->lastRenderResizeSurface.width, initial.width);
+    EXPECT_EQ(services->lastRenderResizeSurface.height, initial.height);
+    EXPECT_EQ(services->lastRenderResizeSurface.contentScale, 1.5f);
+    EXPECT_EQ(services->lastRenderResizeSurface.generation, 2u);
+    EXPECT_EQ(composition->GetStats().surfaceGeneration, 2u);
+    services->completedProgress = services->transport.progress;
     EXPECT_TRUE(composition->TryShutdown());
 }
 
@@ -1029,6 +1102,125 @@ TEST(EcsRenderRuntimeCompositionValidation,
               EcsSceneAssetRetirementProofState::BackendDrained);
     EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 1U);
     EXPECT_TRUE(proof.AcknowledgeRetirementProof(begin.token));
+}
+
+TEST(EcsRenderRuntimeCompositionValidation,
+     DeviceLostDrainsRetirementsAfterTerminalStopAndResourceConfirmation)
+{
+    FakeServices* services = nullptr;
+    auto composition = MakeComposition(services);
+    TestEffectFrameClock effectClock;
+    Prepare(*composition);
+    const ECS::SceneRuntimeId runtime{1043};
+    FrozenSceneSnapshot snapshot = MakeSnapshot(runtime, 1, 1);
+    services->transport.progress = {.appliedRenderSceneRevision = 1,
+                                    .presentedFrameSequence = 1};
+    ASSERT_TRUE(effectClock.Tick(*composition, &snapshot, 0.01f, 1.0f).has_value());
+    services->completedProgress = services->transport.progress;
+    auto& proof = composition->GetPipeline().GetAssetRetirementProofGateway();
+    const auto entity = ECS::EntityHandle::Create(11, 1);
+    const auto begin = proof.BeginRetirement({
+        .sceneRuntimeId = runtime, .rootEntity = entity, .members = {entity},
+    });
+    ASSERT_TRUE(begin.IsAccepted());
+    EXPECT_FALSE(composition->TryDrainDeviceLostRender());
+    EXPECT_TRUE(services->shutdownOrder.empty());
+    EXPECT_FALSE(composition->IsPresentationSurfaceUnavailable());
+
+    // The first frame error stays an ownership violation. Device loss is
+    // learned later from the shutdown result, after the final native idle.
+    const RenderRuntimeResult originalFrameFailure{
+        .code = RenderRuntimeCode::OwnershipViolation,
+        .resultClass = RenderResultClass::RuntimeFatal,
+        .lifecycle = RenderLifecycleState::Failed,
+        .terminalCause = RenderTerminalCause::OwnershipViolation,
+        .teardownMode = RenderTeardownMode::NormalDrain,
+        .message = "Frame retirement failed",
+    };
+    RenderDiagnosticsSnapshot afterFailure;
+    afterFailure.sceneValues.available = true;
+    afterFailure.sceneValues.appliedSceneRevision = 1;
+    afterFailure.lastPresentedFrameSequence = 1;
+    afterFailure.lastFailure.available = true;
+    afterFailure.lastFailure.runtime = originalFrameFailure;
+    afterFailure.lastFailure.context = "Frame retirement failed | device lost";
+    afterFailure.lastFailure.shutdown = {
+        .code = RenderShutdownCode::TimedOut,
+        .resultClass = RenderResultClass::RuntimeFatal,
+        .lifecycle = RenderLifecycleState::Failed,
+        .terminalCause = RenderTerminalCause::WatchdogTimeout,
+        .teardownMode = RenderTeardownMode::FatalTimeout,
+    };
+    const auto observeProgress = [&]
+    {
+        services->completedProgress =
+            EcsRenderSubsystemFrameTransport::ResolveCompletedProgress(
+                originalFrameFailure, &afterFailure);
+    };
+    observeProgress();
+    EXPECT_FALSE(composition->IsRenderDeviceLost());
+    EXPECT_FALSE(composition->TryDrainDeviceLostRender());
+    EXPECT_TRUE(services->shutdownOrder.empty());
+
+    // A code with inconsistent teardown evidence must also fail closed.
+    afterFailure.lastFailure.shutdown.code = RenderShutdownCode::DeviceLost;
+    observeProgress();
+    EXPECT_FALSE(composition->IsRenderDeviceLost());
+    EXPECT_FALSE(composition->TryDrainDeviceLostRender());
+    EXPECT_TRUE(services->shutdownOrder.empty());
+
+    afterFailure.lastFailure.shutdown = {
+        .code = RenderShutdownCode::DeviceLost,
+        .resultClass = RenderResultClass::RuntimeFatal,
+        .lifecycle = RenderLifecycleState::Failed,
+        .terminalCause = RenderTerminalCause::DeviceLost,
+        .teardownMode = RenderTeardownMode::DeviceLostTeardown,
+        .backend = RHIBackendType::Vulkan,
+        .nativeError = 0xfffffffcU,
+        .message = "Native idle confirmed device loss",
+    };
+    observeProgress();
+    ASSERT_TRUE(composition->IsRenderDeviceLost());
+    services->renderReady = false;
+    services->stopResult = {.code = RenderShutdownCode::TimedOut,
+                            .terminalCause = RenderTerminalCause::WatchdogTimeout,
+                            .teardownMode = RenderTeardownMode::FatalTimeout};
+    ASSERT_TRUE(composition->PollCompletedProgress());
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
+              EcsSceneAssetRetirementProofState::DeviceLost);
+    EXPECT_FALSE(composition->TryDrainDeviceLostRender());
+    EXPECT_EQ(services->shutdownOrder, (std::vector<std::string>{"resource", "render"}));
+    EXPECT_FALSE(proof.HasConfirmedDeviceLostTeardown());
+
+    services->stopResult = afterFailure.lastFailure.shutdown;
+    services->renderReady = true;
+    EXPECT_FALSE(composition->TryDrainDeviceLostRender());
+    EXPECT_EQ(composition->GetStats().terminalDrainAttempts, 0u);
+
+    services->renderReady = false;
+    services->allowResourceBackendDrain = false;
+    EXPECT_FALSE(composition->TryDrainDeviceLostRender());
+    EXPECT_FALSE(proof.AcknowledgeRetirementProof(begin.token));
+
+    services->allowResourceBackendDrain = true;
+    ASSERT_TRUE(composition->TryDrainDeviceLostRender());
+    ASSERT_TRUE(proof.HasConfirmedDeviceLostTeardown());
+    const auto terminal = proof.QueryRetirementProof(begin.token);
+    EXPECT_EQ(terminal.state, EcsSceneAssetRetirementProofState::BackendDrained);
+    EXPECT_EQ(terminal.appliedRenderSceneRevision, 0u);
+    EXPECT_EQ(terminal.presentedFrameSequence, 0u);
+    EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 1u);
+    EXPECT_FALSE(composition->TryShutdown());
+    EXPECT_TRUE(proof.AcknowledgeRetirementProof(begin.token));
+    EXPECT_TRUE(composition->TryShutdown());
+    EXPECT_EQ(composition->GetStats().lastShutdownResult.code, RenderShutdownCode::DeviceLost);
+    EXPECT_EQ(composition->GetStats().lastShutdownResult.nativeError, 0xfffffffcU);
+    EXPECT_EQ(composition->GetStats().lastShutdownResult.message, "Native idle confirmed device loss");
+    EXPECT_EQ(afterFailure.lastFailure.runtime.code, RenderRuntimeCode::OwnershipViolation);
+    EXPECT_EQ(afterFailure.lastFailure.runtime.message, "Frame retirement failed");
+    EXPECT_EQ(services->shutdownOrder,
+              (std::vector<std::string>{"resource", "render", "render", "render", "lost-drain",
+                                        "render", "lost-drain"}));
 }
 
 TEST(EcsRenderRuntimeCompositionValidation,

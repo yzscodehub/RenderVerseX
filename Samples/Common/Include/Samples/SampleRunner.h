@@ -14,6 +14,11 @@
 
 namespace RVX
 {
+    namespace HAL
+    {
+        struct NativeSurfaceDesc;
+    }
+
     struct EngineRenderRuntimeDiagnostics;
     class SampleRegistry;
     struct SampleAssessmentContract;
@@ -40,6 +45,10 @@ namespace RVX
         SampleShowcaseProfile showcaseProfile = SampleShowcaseProfile::Legacy;
         bool showcaseTour = false;
         bool roomGI = false;
+        std::optional<std::string> sceneGI;
+        uint32 sceneGISamples = 1;
+        RenderSceneGISamplingSettings sceneGISampling{};
+        bool sceneGIGraphicsOnly = false;
         std::optional<uint32> roomGISeed;
         RenderDiffuseGIDiagnosticView roomGIView = RenderDiffuseGIDiagnosticView::Beauty;
         std::optional<float32> roomExposureEV100;
@@ -109,9 +118,20 @@ namespace RVX
         bool listSamples = false;
         bool roomGISsr = false;
         bool roomGlobalIBL = false;
+        std::optional<uint32> renderBudgetMiB;
+        /** Select one authenticated V2 companion. Never inferred from a scene name. */
+        std::filesystem::path virtualGeometryDescriptor;
+        bool captureGeometrySurfaces = false;
+        RenderLocalShadowStudy localShadowStudy = RenderLocalShadowStudy::Disabled;
+        std::optional<std::string> displayStudy;
+        std::optional<std::string> mediumStudy;
+        bool internalMixedWorld = false;
         uint32 captureWindow = 1;
         bool deferredDirectInstancing = false;
         std::optional<SampleRoomPointBounce> roomPointBounce;
+        std::optional<std::string> roomGILights;
+        bool roomGILayers = false;
+        std::optional<uint32> roomGISamples;
 
         [[nodiscard]] RenderInstancingMode ResolveInstancingMode(const SampleInfo& info) const noexcept
         {
@@ -139,10 +159,17 @@ namespace RVX
                 ? qualificationPerformancePath : showcaseGpuPassReportPath;
         }
 
+        [[nodiscard]] bool ShouldFocusWindowOnShow() const noexcept
+        {
+            return !common.smoke && common.frames == 0 && !captureTickResolved &&
+                   common.screenshotPath.empty() && benchmarkFrameSeriesPath.empty() &&
+                   !HasLifetimeQualification() && !HasPerformanceSession();
+        }
+
         /** @brief Captures and qualification runs may only finish on Ready. */
         [[nodiscard]] bool RequiresReadinessWait() const noexcept
         {
-            return waitReady || showcaseTour || (roomGISsr && common.frames > 0) || !common.screenshotPath.empty() ||
+            return waitReady || showcaseTour || ((roomGISsr || sceneGI) && common.frames > 0) || !common.screenshotPath.empty() ||
                    !qualificationBundlePath.empty() ||
                    !qualificationSeriesPath.empty() ||
                    HasPerformanceSession() ||
@@ -188,6 +215,30 @@ namespace RVX
         int Run(int argc, char* argv[]) const;
 
     private:
+        [[nodiscard]] static bool RequiresSceneGIWindowCompletion(
+            const SampleRunnerCLIOptions& options) noexcept;
+
+        enum class SceneGIFrameCheck : uint8 { Presentation, Readback, WindowHistory };
+        [[nodiscard]] static bool ValidateSceneGIFrame(
+            const RenderDiagnosticsSnapshot& diagnostics, uint64 target,
+            bool lit, uint32 samplingFlags, RenderSceneGISurfaceMode surfaceMode,
+            RenderSceneGIRadianceMode radianceMode, RenderSceneGIAdaptiveMode adaptiveMode,
+            SceneGIFrameCheck check, std::string& error);
+
+        // Both cleanup loops depend on the same ability to publish removal
+        // snapshots. One further owner tick can recover a transient resize.
+        struct RetirementSurfaceGuard final
+        {
+            [[nodiscard]] bool CanRetry(
+                const HAL::NativeSurfaceDesc& surface,
+                RHIBackendType backend,
+                SampleReport& report,
+                std::string& error);
+
+            bool unavailableOnce = false;
+            std::string failure;
+        };
+
         [[nodiscard]] static uint64 ResolveFrameWaitTargetSequence(
             uint64 publishedBeforeOuterTick,
             uint64 publishedAfterOuterTick) noexcept;

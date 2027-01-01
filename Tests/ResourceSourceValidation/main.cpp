@@ -7,6 +7,7 @@
 #include "Resource/Loader/CookedTextureLoader.h"
 #include "Resource/ResourceManager.h"
 #include "Resource/ResourceSubsystem.h"
+#include "Resource/Types/TextureResource.h"
 #include "ResourceSource/PollingResourceChangeMonitor.h"
 
 #include <gtest/gtest.h>
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <type_traits>
 
 namespace
@@ -213,4 +215,98 @@ TEST(ResourceSourceValidation, DevelopmentSubsystemReceivesChangeMonitor)
         subsystem.GetManager().GetHotReloadDiagnostic().watcherInitialized);
     subsystem.Deinitialize();
     EXPECT_FALSE(subsystem.GetManager().IsInitialized());
+}
+
+TEST(ResourceSourceValidation, DamagedTextureRecoversOnTheNextFileEdit)
+{
+    using namespace RVX::Resource;
+    TemporaryDirectory root;
+    const auto path = root.Get() / "watch.tga";
+    // Minimal uncompressed, top-origin BGR texture with one row.
+    const auto pixels = [](unsigned char width) {
+        std::string bytes(18, '\0');
+        bytes[2] = 2;
+        bytes[12] = static_cast<char>(width);
+        bytes[14] = 1;
+        bytes[16] = 24;
+        bytes[17] = 32;
+        bytes.append(static_cast<size_t>(width) * 3, '\x65');
+        return bytes;
+    };
+    WriteFile(path, pixels(2));
+    const auto originalTime = fs::last_write_time(path);
+    ResourceManagerConfig config;
+    config.asyncThreadCount = 0;
+    config.enableHotReload = true;
+    config.runtimePolicy.mode = ResourceRuntimeMode::Editor;
+    config.runtimePolicy.allowSourceAssetReads = true;
+    config.runtimePolicy.sourceRoot = root.Get().string();
+    ResourceManager manager;
+    manager.Initialize(config, RVX::CreateDevelopmentResourceManagerDependencies());
+    ASSERT_TRUE(manager.IsHotReloadEnabled());
+    const auto* initial = manager.LoadResource("source://watch.tga");
+    ASSERT_NE(initial, nullptr);
+    const auto id = initial->GetId();
+    const auto previous = manager.TryAcquireLoaded<TextureResource>(id);
+    ASSERT_TRUE(previous);
+    ASSERT_EQ(previous->GetWidth(), 2u);
+    const auto key = manager.FindPublishedAssetKey(id);
+    ASSERT_TRUE(key);
+    ASSERT_EQ(manager.GetHotReloadDiagnostic().watchedFileCount, 1u);
+
+    WriteFile(path, "truncated");
+    fs::last_write_time(path, originalTime + std::chrono::seconds(2));
+    manager.CheckForChanges();
+    manager.ProcessCompletedLoads();
+    const auto failed = manager.GetHotReloadDiagnostic();
+    EXPECT_EQ(failed.failedReloadCount, 1u);
+    EXPECT_EQ(failed.watchedFileCount, 1u);
+    EXPECT_EQ(manager.TryAcquireLoaded<TextureResource>(id).Get(), previous.Get());
+    EXPECT_EQ(manager.FindPublishedAssetKey(id), key);
+
+    WriteFile(path, pixels(3));
+    fs::last_write_time(path, originalTime + std::chrono::seconds(4));
+    manager.CheckForChanges();
+    manager.ProcessCompletedLoads();
+    const auto replacement = manager.TryAcquireLoaded<TextureResource>(id);
+    ASSERT_TRUE(replacement);
+    EXPECT_NE(replacement.Get(), previous.Get());
+    EXPECT_EQ(previous->GetWidth(), 2u);
+    EXPECT_EQ(replacement->GetWidth(), 3u);
+    EXPECT_EQ(manager.FindPublishedAssetKey(id), key);
+    manager.CheckForChanges();
+    const auto restored = manager.GetHotReloadDiagnostic();
+    EXPECT_EQ(restored.totalReloadCount, 2u);
+    EXPECT_EQ(restored.successfulReloadCount, 1u);
+    EXPECT_EQ(restored.failedReloadCount, 1u);
+    EXPECT_EQ(restored.watchedFileCount, 1u);
+    // Poll consumes the notification even while a generation is leased.
+    // Keep a single dirty record and apply the latest complete edit after release.
+    auto lease = manager.AcquireAssetResidencyLease(*key);
+    ASSERT_TRUE(lease.IsValid());
+    WriteFile(path, pixels(4));
+    fs::last_write_time(path, originalTime + std::chrono::seconds(6));
+    std::thread nonOwner([&] { manager.CheckForChanges(); });
+    nonOwner.join();
+    EXPECT_EQ(manager.GetHotReloadDiagnostic().pendingReloadCount, 0u);
+    manager.CheckForChanges();
+    EXPECT_EQ(manager.GetHotReloadDiagnostic().pendingReloadCount, 1u);
+    WriteFile(path, pixels(5));
+    fs::last_write_time(path, originalTime + std::chrono::seconds(8));
+    manager.CheckForChanges();
+    EXPECT_EQ(manager.GetHotReloadDiagnostic().pendingReloadCount, 1u);
+    EXPECT_EQ(manager.TryAcquireLoaded<TextureResource>(id).Get(), replacement.Get());
+    lease.Reset();
+    manager.ProcessCompletedLoads();
+    manager.CheckForChanges();
+    const auto latest = manager.TryAcquireLoaded<TextureResource>(id);
+    ASSERT_TRUE(latest);
+    EXPECT_EQ(latest->GetWidth(), 5u);
+    EXPECT_EQ(replacement->GetWidth(), 3u);
+    const auto done = manager.GetHotReloadDiagnostic();
+    EXPECT_EQ(done.pendingReloadCount, 0u);
+    EXPECT_EQ(done.totalReloadCount, 3u);
+    EXPECT_EQ(done.successfulReloadCount, 2u);
+    EXPECT_EQ(done.failedReloadCount, 1u);
+    manager.Shutdown();
 }

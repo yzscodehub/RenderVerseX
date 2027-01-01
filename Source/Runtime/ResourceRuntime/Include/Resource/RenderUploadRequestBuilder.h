@@ -9,9 +9,13 @@
 #include "Resource/IResource.h"
 
 #include <functional>
+#include <string>
 
 namespace RVX::Resource
 {
+    class MeshResource;
+    class VirtualGeometryMeshStream;
+
     /** @brief Stable result for update-side upload request construction. */
     enum class RenderUploadRequestBuildCode : uint8
     {
@@ -53,6 +57,18 @@ namespace RVX::Resource
             uint64 sourceRevision = 0,
             RenderResourceContentOperation operation =
                 RenderResourceContentOperation::Create);
+
+        /** Copy an authenticated, ready mesh into a V6 Create. A nonempty
+         * diagnostic describes why the ordinary request was used instead. */
+        static RenderUploadRequestBuildResult BuildVirtualGeometry(
+            const MeshResource& resource,
+            RenderResourceHandle handle,
+            uint64 sequence,
+            const VirtualGeometryMeshStream& stream,
+            std::string& diagnostic,
+            RenderUploadPriority priority = RenderUploadPriority::Normal,
+            uint64 sourceRevision = 0,
+            RenderResourceContentOperation operation = RenderResourceContentOperation::Create);
     };
 } // namespace RVX::Resource
 

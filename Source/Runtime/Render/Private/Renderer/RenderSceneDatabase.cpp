@@ -625,6 +625,34 @@ namespace
         }
     }
 
+    // A live ID is checked against its exact source at current.find(). Only
+    // absent IDs can collide with tombstones. Check those together against
+    // the pre-transaction generations, including slots replaced by this batch.
+    // Same-slot tombstones cannot be reused either, even by a newer generation.
+    class NewRenderIdClaims
+    {
+    public:
+        bool Insert(uint64 renderId)
+        {
+            if (!m_ids)
+                m_ids.emplace();
+            return m_ids->insert(renderId).second;
+        }
+
+        template<typename Generations>
+        bool ConflictsWith(const Generations& acceptedSources) const
+        {
+            if (!m_ids)
+                return false;
+            return std::any_of(acceptedSources.begin(), acceptedSources.end(),
+                [this](const auto& entry) { return m_ids->contains(entry.second.renderId); });
+        }
+
+    private:
+        // Keep ordinary motion updates free of extra hash-table allocation.
+        std::optional<std::unordered_set<uint64>> m_ids;
+    };
+
     /**
      * Render IDs are opaque keys produced by the bridge. Source slot reuse is
      * governed only by the explicit provenance copied into each snapshot; do
@@ -638,6 +666,9 @@ namespace
         uint64 Mutation::* idMember,
         bool fullReset)
     {
+        if (mutations.empty())
+            return true;
+
         using SourceSlot = typename SourceGenerations::key_type;
         struct PendingUpsert
         {
@@ -645,6 +676,7 @@ namespace
             RenderSceneObjectSourceIdentity source{};
         };
 
+        NewRenderIdClaims claims;
         std::unordered_set<uint64> removals;
         std::map<SourceSlot, PendingUpsert> upsertsBySource;
         removals.reserve(mutations.size());
@@ -673,6 +705,11 @@ namespace
             {
                 return false;
             }
+            if (retainedById == current.end() && !acceptedSources.empty() &&
+                !claims.Insert(renderId))
+            {
+                return false;
+            }
 
             const SourceSlot slot{source.sceneRuntimeId, source.entitySlot};
             const auto [upsert, inserted] = upsertsBySource.emplace(
@@ -683,15 +720,6 @@ namespace
 
         for (const auto& [slot, pending] : upsertsBySource)
         {
-            for (const auto& [acceptedSlot, acceptedSource] : acceptedSources)
-            {
-                if (acceptedSlot != slot &&
-                    acceptedSource.renderId == pending.renderId)
-                {
-                    return false;
-                }
-            }
-
             const auto accepted = acceptedSources.find(slot);
             if (accepted == acceptedSources.end())
                 continue;
@@ -732,7 +760,7 @@ namespace
                 return false;
             }
         }
-        return true;
+        return !claims.ConflictsWith(acceptedSources);
     }
 
     template<typename Mutation, typename SourceGenerations>
@@ -768,6 +796,9 @@ namespace
         RenderFeatureChannelId expectedChannel,
         bool fullReset)
     {
+        if (mutations.empty())
+            return true;
+
         using SourceSlot = typename FeatureGenerations::key_type;
         struct PendingUpsert
         {
@@ -776,6 +807,7 @@ namespace
             uint64 captureSequence = 0;
         };
 
+        NewRenderIdClaims claims;
         std::unordered_set<uint64> removals;
         std::map<SourceSlot, PendingUpsert> upsertsBySource;
         removals.reserve(mutations.size());
@@ -812,6 +844,11 @@ namespace
             {
                 return false;
             }
+            if (retainedById == current.end() && !acceptedSources.empty() &&
+                !claims.Insert(renderId))
+            {
+                return false;
+            }
             const SourceSlot slot{source.sceneRuntimeId, source.entitySlot};
             const auto [upsert, inserted] = upsertsBySource.emplace(
                 slot,
@@ -824,19 +861,6 @@ namespace
 
         for (const auto& [slot, pending] : upsertsBySource)
         {
-            // Render IDs are opaque bridge keys, but they retain exclusive
-            // source ownership across accepted snapshots. Tombstones remain
-            // in acceptedSources after removal so a different source cannot
-            // reuse an ID once it has been observed by this database.
-            for (const auto& [acceptedSlot, acceptedSource] : acceptedSources)
-            {
-                if (acceptedSlot != slot &&
-                    acceptedSource.renderId == pending.renderId)
-                {
-                    return false;
-                }
-            }
-
             const auto accepted = acceptedSources.find(slot);
             if (accepted == acceptedSources.end())
                 continue;
@@ -887,7 +911,7 @@ namespace
                 !removals.contains(acceptedSource.renderId))
                 return false;
         }
-        return true;
+        return !claims.ConflictsWith(acceptedSources);
     }
 
     template<typename State>

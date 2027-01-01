@@ -126,6 +126,11 @@ void MaterialBinder::Bind(RHICommandContext& ctx, const MaterialSourceData& mate
         return;
     }
 
+    if (material.transport.flags)
+    {
+        SetBindResult(MaterialBindStatus::Unsupported, "V3 requires a typed MaterialSystem binding");
+        return;
+    }
     MaterialGPUConstants constants = ConvertToGPU(material);
     if (!UpdateConstantBuffer(constants))
     {
@@ -175,6 +180,11 @@ void MaterialBinder::Bind(RHICommandContext& ctx,
         return;
     }
 
+    if (materialData->sourceData.transport.flags)
+    {
+        SetBindResult(MaterialBindStatus::Unsupported, "V3 requires a typed MaterialSystem binding");
+        return;
+    }
     const MaterialGPUConstants constants = ConvertToGPU(
         materialData->staticDescriptor,
         materialData->sourceData,

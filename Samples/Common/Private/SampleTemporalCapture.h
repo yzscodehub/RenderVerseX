@@ -1,11 +1,14 @@
 #pragma once
 
+#include "SampleVirtualGeometry.h"
 #include "Core/Hash/SHA256.h"
 #include "Engine/RenderRuntimeDiagnostics.h"
+#include "Render/Features/RenderFeatureTypes.h"
 #include "Render/RenderDiagnostics.h"
 #include "RenderContracts/RenderPipelineProfile.h"
 #include "Samples/SampleRunner.h"
 #include "Samples/SampleScreenshotWriter.h"
+#include "Samples/ShowcaseGpuPassReport.h"
 
 #include <nlohmann/json.hpp>
 
@@ -15,6 +18,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,6 +26,29 @@
 
 namespace RVX
 {
+    namespace SampleTemporalDetail
+    {
+        // Repeated queries may share one slot. A hit and an underfilled
+        // observation must use different slots in the same freshly cleared table.
+        [[nodiscard]] constexpr bool SupportsRadianceQueries(
+            uint64 written, uint64 overflow, uint32 hits, uint32 underfilled, uint32 poisoned) noexcept
+        {
+            const uint64 minimum = (hits ? 4u : 0u) + (underfilled ? 1u : 0u);
+            return written >= minimum && (!poisoned || overflow != 0u);
+        }
+
+        static_assert(SupportsRadianceQueries(0, 0, 0, 0, 0));
+        static_assert(!SupportsRadianceQueries(0, 0, 0, 1, 0));
+        static_assert(SupportsRadianceQueries(1, 0, 0, 9, 0));
+        static_assert(!SupportsRadianceQueries(3, 0, 1, 0, 0));
+        static_assert(SupportsRadianceQueries(4, 0, 9, 0, 0));
+        static_assert(!SupportsRadianceQueries(4, 1, 1, 1, 0));
+        static_assert(SupportsRadianceQueries(5, 0, 1, 1, 0));
+        static_assert(!SupportsRadianceQueries(5, 0, 1, 1, 1));
+        static_assert(SupportsRadianceQueries(5, 1, 9, 9, 9));
+        static_assert(SupportsRadianceQueries(0, 1, 0, 0, 1));
+    }
+
     [[nodiscard]] inline nlohmann::json SerializeDeferredDirectWork(
         const DeferredDirectInstancingDiagnostics& work)
     {
@@ -48,8 +75,18 @@ namespace RVX
             m_lastTick = options.captureTick;
             m_width = options.common.width;
             m_height = options.common.height;
+            m_requestedBackend = options.common.backend;
             m_deferredInstancing = options.deferredDirectInstancing;
+            m_virtualGeometry = !options.virtualGeometryDescriptor.empty();
+            m_geometrySurfaces = options.captureGeometrySurfaces;
+            m_internalMixedWorld = options.internalMixedWorld;
             m_roomGIHistory = options.roomGI && options.roomGIView == RenderDiffuseGIDiagnosticView::TemporalDiffuse;
+            m_sceneGI = options.sceneGI;
+            m_sceneGISamples = options.sceneGISamples;
+            m_sceneGISamplingFlags = options.sceneGISampling.Flags();
+            m_sceneGISurfaceMode = options.sceneGISampling.surfaceMode;
+            m_sceneGIRadianceMode = options.sceneGISampling.radianceMode;
+            m_sceneGIAdaptiveMode = options.sceneGISampling.adaptiveMode;
             m_finalImage = options.common.screenshotPath;
             m_manifest = Sibling("-window.json");
             std::vector<std::filesystem::path> paths{m_manifest, m_finalImage};
@@ -109,6 +146,11 @@ namespace RVX
         {
             return Enabled() && tick >= m_firstTick && tick <= m_lastTick;
         }
+        void SelectVirtualGeometry(const Resource::VirtualGeometryStreamDesc& desc)
+        {
+            m_geometry = desc;
+        }
+
         [[nodiscard]] uint64 RequestId(uint64 tick) const noexcept
         {
             return Contains(tick) ? tick - m_firstTick + 1 : 1;
@@ -197,57 +239,208 @@ namespace RVX
                  !culling.opaqueGpuDrivenSubmittedSourcePacketCount))
                 return reject("missing indirect work for the selected submission tier");
 
+            if (m_internalMixedWorld)
+            {
+                const auto& order = feature.instancing;
+                if (order.recordedOpaqueSourceOrderHash == 0 || (m_virtualGeometry
+                        ? order.directOpaqueObjectSequenceHash != 0
+                        : order.directOpaqueObjectSequenceHash != order.recordedOpaqueSourceOrderHash))
+                    return reject("incomplete or contradictory mixed source packet order");
+            }
+            if (m_geometrySurfaces &&
+                !SampleVirtualGeometry::MatchingSurfaces(capture, target, RequestId(tick)))
+                return reject("missing same-frame GBuffer, depth or velocity evidence");
+            if (m_virtualGeometry)
+            {
+                const auto pass = std::find_if(report.passes.begin(), report.passes.end(),
+                    [](const auto& p) { return p.pass == RenderPassKind::Opaque; });
+                if (pass == report.passes.end() || pass->status != RenderExecutionStatus::Completed ||
+                    policy.selectedPlan.viewPolicy.selectedTier != GPUDrivenTier::Direct ||
+                    report.executedTier != GPUDrivenTier::Direct ||
+                    pass->directLane.executedDrawCount != culling.opaqueDirectDrawCount ||
+                    !pass->directLane.executedCountsAvailable ||
+                    !SampleVirtualGeometry::Matches(capture, target, RequestId(tick),
+                        pass->virtualGeometryBatchCount, pass->virtualGeometryCommandCount) ||
+                    !m_geometry || capture.virtualGeometry->meshIndex != m_geometry->source.meshIndex ||
+                    capture.virtualGeometry->modelDigest != m_geometry->source.modelDigest ||
+                    capture.virtualGeometry->meshDigest != m_geometry->source.meshDigest ||
+                    capture.virtualGeometry->directoryDigest != m_geometry->directoryDigest ||
+                    !capture.virtualGeometry->visibleTriangles || !capture.virtualGeometry->nonEmptyCommands)
+                    return reject("empty, missing or mismatched virtual geometry draw");
+            }
+
             nlohmann::json giEvidence;
             if (m_roomGIHistory)
             {
                 const auto& gi = feature.diffuseGI;
-                if (receipt.backend != RHIBackendType::DX12 ||
+                if (receipt.backend != m_requestedBackend ||
+                    (receipt.backend != RHIBackendType::DX12 && receipt.backend != RHIBackendType::Vulkan) ||
                     policy.selectedPlan.viewPolicy.selectedTier != GPUDrivenTier::Direct ||
                     report.executedTier != GPUDrivenTier::Direct ||
                     feature.instancing.requestedMode != RenderInstancingMode::Auto ||
                     receipt.postProcess.exposureMode != RenderExposureMode::ManualEV100 ||
                     !receipt.postProcess.exposureRequested || !receipt.postProcess.exposureExecuted)
-                    return reject("GI history requires DX12 Direct, automatic instancing and manual exposure");
+                    return reject("GI history requires the requested DX12 or Vulkan backend, Direct, "
+                                  "automatic instancing and manual exposure");
                 if (!feature.diffuseGIRequested || !gi.completed || gi.frameSequence != target ||
                     gi.historyFrameSequence != target || !gi.historySampled || !gi.historyCommitted ||
                     !gi.rays || !gi.hits || gi.hits > gi.rays ||
                     gi.invalidSamples || gi.failureMask || gi.reflectedRays)
                     return reject("missing or invalid same-frame diffuse GI history readback");
 
+                constexpr std::array<std::string_view, 7> required{
+                    "DiffuseGICounterClear", "RayTracedDiffuseGI", "DiffuseGISpatial1",
+                    "DiffuseGISpatial2", "DiffuseGITemporalResolve",
+                    "DiffuseGIReplacement", "DiffuseGIDiagnosticReadback"};
+                const RenderFeatureExecutionReceipt* diffuse = nullptr;
                 const RenderFeatureExecutionReceipt* reflection = nullptr;
                 for (const auto& entry : receipt.features)
                 {
-                    if (entry.phase != RenderFeaturePhase::Reflection)
+                    const bool ownsGI = entry.featureId == BuiltinRenderFeatureIds::DiffuseGI;
+                    const bool ownsReflection = entry.featureId == BuiltinRenderFeatureIds::ReflectionResolve;
+                    for (const auto& name : entry.graphPassNames)
+                    {
+                        if (name.starts_with("SSR") || (!ownsGI &&
+                            (name.starts_with("DiffuseGI") || name == "RayTracedDiffuseGI")))
+                            return reject("unexpected SSR or misplaced GI work in history capture");
+                    }
+                    if (!ownsGI && !ownsReflection)
                         continue;
-                    if (reflection || !entry.selected || !entry.readiness.executed || entry.fallbackUsed ||
+                    auto& owner = ownsGI ? diffuse : reflection;
+                    if (owner || entry.phase != (ownsGI ? RenderFeaturePhase::Lighting : RenderFeaturePhase::Reflection) ||
+                        entry.requirement != RenderFeatureRequirement::Required || entry.featureSchemaVersion != 1 ||
+                        !entry.selected || !entry.readiness.executed || entry.fallbackUsed ||
+                        entry.contractCompletedWithoutGraphWork != !ownsGI ||
                         entry.executedGraphPassCount != entry.graphPassCount ||
                         entry.graphPassNames.size() != entry.graphPassCount)
-                        return reject("ambiguous or incomplete GI reflection feature execution");
-                    reflection = &entry;
+                        return reject("ambiguous or incomplete history feature execution");
+                    owner = &entry;
                 }
-                if (!reflection)
-                    return reject("missing GI reflection feature");
-                const auto& names = reflection->graphPassNames;
-                nlohmann::json executed = nlohmann::json::array();
-                for (const std::string_view required : {"DiffuseGICounterClear", "RayTracedDiffuseGI",
-                    "DiffuseGISpatial1", "DiffuseGISpatial2", "DiffuseGITemporalResolve",
-                    "DiffuseGIReplacement", "DiffuseGIDiagnosticReadback"})
-                {
-                    const auto pass = std::find(names.begin(), names.end(), required);
-                    if (pass == names.end() || std::find(pass + 1, names.end(), required) != names.end())
-                        return reject("missing or duplicate diffuse GI graph pass");
-                    executed.push_back(*pass);
-                }
-                if (names.size() != executed.size())
-                    return reject("unexpected additional GI reflection work");
+                if (!diffuse || !reflection || reflection->graphPassCount != 0 ||
+                    !std::equal(required.begin(), required.end(),
+                                diffuse->graphPassNames.begin(), diffuse->graphPassNames.end()))
+                    return reject("expected only ordered diffuse GI execution and idle reflection");
                 giEvidence = {
+                    {"featureId", diffuse->featureId.value},
                     {"view", "history"}, {"requested", feature.diffuseGIRequested},
                     {"completed", gi.completed}, {"frameSequence", gi.frameSequence},
                     {"historyFrameSequence", gi.historyFrameSequence}, {"historySampled", gi.historySampled},
                     {"historyCommitted", gi.historyCommitted}, {"rays", gi.rays}, {"hits", gi.hits},
                     {"invalidSamples", gi.invalidSamples}, {"failureMask", gi.failureMask},
-                    {"reflectedRays", gi.reflectedRays}, {"executedPasses", std::move(executed)}
+                    {"reflectedRays", gi.reflectedRays}, {"executedPasses", diffuse->graphPassNames}
                 };
+            }
+
+            if (m_sceneGI)
+            {
+                const auto& gi = feature.diffuseGI;
+                if (!feature.diffuseGIRequested || !gi.completed || gi.frameSequence != target ||
+                    !gi.historyCommitted || gi.historyFrameSequence != target ||
+                    !gi.sceneGI || gi.sceneGI->litReflections != (*m_sceneGI == "lit") ||
+                    gi.sceneGI->shadowTruncated || gi.invalidSamples || gi.failureMask)
+                    return reject("missing or rejected same-frame scene GI readback");
+                const auto& sceneGI = *gi.sceneGI;
+                if (!MatchesSampleSceneGISampling(sceneGI, m_sceneGISamplingFlags, capture.width, capture.height,
+                                                  m_sceneGISurfaceMode, target, m_sceneGIRadianceMode,
+                                                  m_sceneGIAdaptiveMode,
+                                                  HasSampleSceneGIAdaptiveHistory(gi.historySampled, receipt.postProcess)) ||
+                    (m_sceneGISamplingFlags && (*m_sceneGI != "diffuse" || m_sceneGISamples != 1 ||
+                     gi.reflectedRays || !HasSampleSceneGISamplingBudget(
+                         sceneGI, gi.rays, gi.hits, gi.transmissionSegments))))
+                    return reject("missing or mismatched same-frame scene GI sampling evidence");
+                giEvidence = {
+                    {"lightContentKey", sceneGI.lightContentKey}, {"directionalCount", sceneGI.directionalCount},
+                    {"pointCount", sceneGI.pointCount}, {"spotCount", sceneGI.spotCount},
+                    {"receivers", sceneGI.receivers}, {"lightEvaluations", sceneGI.lightEvaluations},
+                    {"shadowRays", sceneGI.shadowRays}, {"shadowVisible", sceneGI.shadowVisible},
+                    {"shadowTruncated", sceneGI.shadowTruncated}, {"materials", sceneGI.materials},
+                    {"textures", sceneGI.textures}, {"indexBuffers", sceneGI.indexBuffers},
+                    {"normalBuffers", sceneGI.normalBuffers}, {"tangentBuffers", sceneGI.tangentBuffers},
+                    {"uvBuffers", sceneGI.uvBuffers}, {"tablesReused", sceneGI.tablesReused},
+                    {"litReflections", sceneGI.litReflections}
+                };
+                if (sceneGI.sampling)
+                {
+                    const auto& sampling = *sceneGI.sampling;
+                    giEvidence["sampling"] = {
+                        {"version", sampling.version}, {"flags", sampling.flags},
+                        {"samples", sampling.samples}, {"segmentLimit", sampling.segmentLimit},
+                        {"tracedReceivers", sampling.tracedReceivers}, {"sharedReceivers", sampling.sharedReceivers},
+                        {"maskCandidates", sampling.maskCandidates}, {"fastMaskCandidates", sampling.fastMaskCandidates},
+                        {"ignoredMaskCandidates", sampling.ignoredMaskCandidates}
+                    };
+                    if (sampling.screen)
+                    {
+                        const auto& screen = *sampling.screen;
+                        giEvidence["sampling"]["screen"] = {
+                            {"attempted", screen.attempted}, {"proposed", screen.proposed},
+                            {"reused", screen.reused}, {"hardwareFirst", screen.hardwareFirst},
+                            {"matched", screen.matched}, {"differentMaterial", screen.differentMaterial},
+                            {"differentPosition", screen.differentPosition}, {"differentNormal", screen.differentNormal},
+                            {"differentTransport", screen.differentTransport}, {"eligibleSlots", screen.eligibleSlots},
+                            {"sceneBlocked", screen.sceneBlocked}
+                        };
+                    }
+                    if (sampling.gather)
+                    {
+                        const auto& required = RVX_SAMPLE_SCENE_GI_GATHER_PASSES;
+                        const auto owner = std::find_if(receipt.features.begin(), receipt.features.end(),
+                            [](const auto& entry) { return entry.featureId == BuiltinRenderFeatureIds::DiffuseGI; });
+                        if (owner == receipt.features.end() || owner->executedGraphPassCount != required.size() ||
+                            !std::equal(required.begin(), required.end(),
+                                        owner->graphPassNames.begin(), owner->graphPassNames.end()))
+                            return reject("incorrect scene GI gather pass sequence");
+                        auto& gather = giEvidence["sampling"]["gather"];
+                        for (const auto& [name, value] : SampleSceneGIGatherFields(*sampling.gather))
+                            gather[name] = value;
+                    }
+                    if (sampling.surfaceCache)
+                    {
+                        const auto& cache = *sampling.surfaceCache;
+                        auto& observed = giEvidence["sampling"]["surfaceCache"];
+                        observed["mode"] = GetRenderSceneGISurfaceModeName(cache.mode);
+                        for (const auto& [name, value] : SampleSceneGISurfaceFields(cache))
+                            observed[name] = value;
+                    }
+                    if (sampling.radianceCache)
+                    {
+                        const auto& cache = *sampling.radianceCache;
+                        // An older source can predate the window. When recorded here its
+                        // generation and minimum population are independently observable.
+                        if (cache.sourceFrame && target - cache.sourceFrame <= m_frames.size())
+                        {
+                            const size_t age = static_cast<size_t>(target - cache.sourceFrame);
+                            const auto& prior = m_frames.at(m_frames.size() - age);
+                            const auto& source = prior.at("sceneGI").at("sampling").at("radianceCache");
+                            if (prior.at("frameSequence") != cache.sourceFrame ||
+                                source.at("generation") != cache.generation ||
+                                !SampleTemporalDetail::SupportsRadianceQueries(
+                                    source.at("written").get<uint64>(), source.at("overflow").get<uint64>(),
+                                    cache.hits, cache.underfilled, cache.poisoned))
+                                return reject("inconsistent scene GI radiance cache source");
+                        }
+                        auto& observed = giEvidence["sampling"]["radianceCache"];
+                        observed["mode"] = GetRenderSceneGIRadianceModeName(cache.mode);
+                        for (const auto& [name, value] : SampleSceneGIRadianceFields(cache))
+                            observed[name] = value;
+                    }
+                    if (sampling.adaptive)
+                    {
+                        const auto& stats = *sampling.adaptive;
+                        if (stats.sourceFrame && !m_frames.empty())
+                        {
+                            const auto& previous = m_frames.back();
+                            if (previous.at("frameSequence") != stats.sourceFrame ||
+                                previous.at("sourceSceneRevision") != identity.sceneRevision ||
+                                previous.at("sceneGI").at("lightContentKey") != sceneGI.lightContentKey)
+                                return reject("adaptive GI used a different presentation, scene revision or light set");
+                        }
+                        auto& observed = giEvidence["sampling"]["adaptive"];
+                        observed["mode"] = GetRenderSceneGIAdaptiveModeName(stats.mode);
+                        for (const auto& [name, value] : SampleSceneGIAdaptiveFields(stats))
+                            observed[name] = value;
+                    }
+                }
             }
 
             const auto image = ImagePath(tick);
@@ -301,10 +494,46 @@ namespace RVX
                     : nlohmann::json(nullptr)},
                 {"transparentOrderHash", feature.transparent.orderHash},
                 {"drawPlanHash", policy.measurement.drawPlanHash}});
+            if (m_internalMixedWorld)
+                m_frames.back()["recordedOpaqueSourceOrderHash"] = feature.instancing.recordedOpaqueSourceOrderHash;
+            if (m_virtualGeometry)
+            {
+                m_frames.back()["virtualGeometry"] = SampleVirtualGeometry::Serialize(*capture.virtualGeometry);
+                m_frames.back()["virtualGeometryBinding"] = SampleVirtualGeometry::Binding(*capture.virtualGeometry);
+            }
+            if (m_geometrySurfaces)
+                m_frames.back()["geometrySurfaces"] = SampleVirtualGeometry::Surfaces(*capture.geometrySurfaces);
             if (m_deferredInstancing)
                 m_frames.back()["deferredInstancing"] = SerializeDeferredDirectWork(work);
             if (m_roomGIHistory)
                 m_frames.back()["diffuseGI"] = std::move(giEvidence);
+            if (m_sceneGI)
+            {
+                const auto& gi = feature.diffuseGI;
+                auto& row = m_frames.back();
+                row["sceneGI"] = std::move(giEvidence);
+                row["sceneGIRequest"] = *m_sceneGI;
+                row["sceneGISamples"] = m_sceneGISamples;
+                if (m_sceneGISamplingFlags)
+                    row["sceneGISamplingFlags"] = m_sceneGISamplingFlags;
+                if (m_sceneGISurfaceMode != RenderSceneGISurfaceMode::Disabled)
+                    row["sceneGISurfaceMode"] = GetRenderSceneGISurfaceModeName(m_sceneGISurfaceMode);
+                if (m_sceneGIRadianceMode != RenderSceneGIRadianceMode::Disabled)
+                    row["sceneGIRadianceMode"] = GetRenderSceneGIRadianceModeName(m_sceneGIRadianceMode);
+                if (m_sceneGIAdaptiveMode != RenderSceneGIAdaptiveMode::Disabled)
+                    row["sceneGIAdaptiveMode"] = GetRenderSceneGIAdaptiveModeName(m_sceneGIAdaptiveMode);
+                row["diffuseGI"] = {
+                    {"featureId", BuiltinRenderFeatureIds::DiffuseGI.value},
+                    {"requested", feature.diffuseGIRequested}, {"completed", gi.completed},
+                    {"frameSequence", gi.frameSequence}, {"historyFrameSequence", gi.historyFrameSequence},
+                    {"historySampled", gi.historySampled}, {"historyCommitted", gi.historyCommitted},
+                    {"rays", gi.rays}, {"hits", gi.hits}, {"reflectedRays", gi.reflectedRays},
+                    {"invalidSamples", gi.invalidSamples}, {"failureMask", gi.failureMask},
+                    {"exposureStateContentHash", receipt.postProcess.exposureStateContentHash}
+                };
+                if (gi.sceneGI->sampling && (gi.sceneGI->sampling->screen || gi.sceneGI->sampling->gather))
+                    row["diffuseGI"]["transmissionSegments"] = gi.transmissionSegments;
+            }
             m_previousSequence = target;
             m_epoch = engine.temporalEpoch;
             m_surface = identity.surfaceGeneration;
@@ -420,8 +649,19 @@ namespace RVX
         uint64 m_camera = 0;
         uint32 m_width = 0;
         uint32 m_height = 0;
+        RHIBackendType m_requestedBackend = RHIBackendType::Auto;
         bool m_deferredInstancing = false;
+        bool m_virtualGeometry = false;
+        bool m_geometrySurfaces = false;
+        bool m_internalMixedWorld = false;
+        std::optional<Resource::VirtualGeometryStreamDesc> m_geometry;
         bool m_roomGIHistory = false;
+        std::optional<std::string> m_sceneGI;
+        uint32 m_sceneGISamples = 1;
+        uint32 m_sceneGISamplingFlags = 0;
+        RenderSceneGISurfaceMode m_sceneGISurfaceMode = RenderSceneGISurfaceMode::Disabled;
+        RenderSceneGIRadianceMode m_sceneGIRadianceMode = RenderSceneGIRadianceMode::Disabled;
+        RenderSceneGIAdaptiveMode m_sceneGIAdaptiveMode = RenderSceneGIAdaptiveMode::Disabled;
         nlohmann::json m_frames = nlohmann::json::array();
     };
 } // namespace RVX

@@ -7,10 +7,16 @@ it.
 ## Current contracts
 
 Only the files listed in `documentationClasses.currentContracts` describe the
-implemented repository contract. They cover the build and test entry points,
-module boundaries, capability status, asset cooking, and Shipping validation.
-When code and prose disagree, the Manifest, configured CMake inventory,
-Presets, capability JSON, and validation artifacts are authoritative.
+implemented repository contract. They cover the agent harness, build and test
+entry points, module boundaries, capability status, asset cooking, and
+Shipping validation. When code and prose disagree, the Manifest, configured
+CMake inventory, Presets, capability JSON, and validation artifacts are
+authoritative.
+
+The root `AGENTS.md` is the coding-agent entry point. `Docs/agent-harness.md`
+defines how its work state and lifecycle use the current contracts without
+replacing them. Root `feature_list.json` is a short-lived work-control ledger;
+it is not a product capability source.
 
 ## Future proposals
 

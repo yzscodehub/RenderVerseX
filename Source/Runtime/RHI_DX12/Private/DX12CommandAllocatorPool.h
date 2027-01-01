@@ -46,20 +46,14 @@ namespace RVX
          */
         ComPtr<ID3D12CommandAllocator> Acquire(D3D12_COMMAND_LIST_TYPE type);
         
-        /**
-         * @brief Release an allocator back to the pool
-         * @param allocator The allocator to release
-         * @param type The command list type
-         * @param fenceValue The fence value that signals when this allocator's work is complete
-         */
-        void Release(ComPtr<ID3D12CommandAllocator> allocator,
-                     D3D12_COMMAND_LIST_TYPE type,
-                     ID3D12CommandQueue* queue);
-        
-        /**
-         * @brief Recycle allocators whose work has completed
-         * @param completedFenceValue Current completed fence value
-         */
+        // Keep the caller's reference intact until the queue accepted the
+        // signal and the pending list owns the allocator. Failure requires a
+        // device drain outside the pool lock before releasing that reference.
+        [[nodiscard]] HRESULT Release(ComPtr<ID3D12CommandAllocator>& allocator,
+                                      D3D12_COMMAND_LIST_TYPE type,
+                                      ID3D12CommandQueue* queue);
+
+        // Recycle allocators whose work has completed.
         void Tick();
 
         /**

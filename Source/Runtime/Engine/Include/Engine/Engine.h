@@ -184,6 +184,8 @@ namespace RVX
 
         /**
          * @brief Reuse a live World by name or create one with the default features.
+         * The default World leaves the optional Audio and Scripting ECS gateways unbound.
+         * Query their availability through GetWorldEcsRuntimeServices().
          * @param name Name of the world (default: "Main")
          * @return Pointer to the created world
          */
@@ -255,18 +257,19 @@ namespace RVX
         void TickFixed(float32 deltaTime, float64 absoluteTimeSeconds, IFramePublicationGate& gate);
 
         /**
-         * @brief Process simulation without a separate legacy render call.
+         * @brief Advance the normal Engine frame path using internal time tracking.
          *
-         * The production ECS path still publishes the active immutable Scene
-         * snapshot through its Engine-owned frame pipeline.  Publication and
-         * completion observation are required to advance exact presentation
-         * proof, including asynchronous World removal.  This method therefore
-         * must not be paired with direct RenderSubsystem calls.
+         * With a render runtime available, this path drives Engine-owned Scene
+         * snapshot publication and presentation proof, including asynchronous
+         * World removal. Without a render runtime, it advances the Engine frame
+         * without publishing a Scene snapshot to Render. Call this method on its
+         * own, without separate RenderSubsystem calls.
          */
         void TickWithoutRender();
 
         /**
-         * @brief Process one frame without rendering, with explicit delta time
+         * @brief Advance the same Engine frame path with an explicit delta time.
+         * @see TickWithoutRender()
          */
         void TickWithoutRender(float deltaTime);
 

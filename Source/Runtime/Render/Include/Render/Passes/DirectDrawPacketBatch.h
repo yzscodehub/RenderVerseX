@@ -23,6 +23,8 @@ namespace RVX
         uint32 sourcePacketIndex = 0;
         uint32 sourceOrdinal = 0;
         RenderDrawPacketId packetId{};
+        uint64 geometryRasterOrderKey = 0;
+        uint64 materialRasterOrderKey = 0;
 
         bool operator==(const DirectDrawPacket&) const = default;
     };

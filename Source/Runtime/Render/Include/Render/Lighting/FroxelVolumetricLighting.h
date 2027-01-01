@@ -43,6 +43,16 @@ namespace RVX
                           0.5f / static_cast<float32>(slices), 0.0f, 1.0f);
     }
 
+    /** Value-frozen suffix of FroxelConstants b0. Split distances are in
+     * camera-forward metres, not normalized CSM splits or fog slice indices. */
+    struct FroxelDirectionalShadowConstants
+    {
+        std::array<Mat4, 4> directionalViewProjections{
+            Mat4(0.0f), Mat4(0.0f), Mat4(0.0f), Mat4(0.0f)};
+        Vec4 directionalSplitDepths{0.0f};
+        Vec4 directionalParams{0.0f}; // count, depth bias, cascade blend ratio, reserved
+    };
+
     /** Exact graph resources consumed by one sealed froxel-plan execution. */
     struct FroxelVolumetricLightingInputs
     {
@@ -68,6 +78,35 @@ namespace RVX
         RenderViewHistoryIdentity historyCandidate{};
         /** True only when composition offered a compatible prior-presented source. */
         bool historyAvailable = false;
+
+        FroxelDirectionalShadowConstants directional{};
+        uint32 directionalResolution = 0;
+        uint32 localPageCount = 0;
+        uint32 localResolution = 0;
+        uint64 localPlanIdentity = 0;
+        uint64 localAtlasIdentity = 0;
+        uint64 localAtlasGeneration = 0;
+
+        /** The HDR producer state imported by SceneRenderer. The logical
+         * content hash belongs to this view, not the next adaptation buffer. */
+        RGBufferHandle exposureState{};
+        SceneTextures::ExposureStateMetadata exposureMetadata{};
+        uint64 exposureStateContentHash = 0;
+        [[nodiscard]] bool BindProducerExposure(
+            const RenderGraph& graph, const ViewData& view,
+            const VolumetricLightingFramePlan& plan) noexcept;
+        [[nodiscard]] bool MatchesProducerExposure(
+            const RenderGraph& graph, const ViewData& view,
+            const VolumetricLightingFramePlan& plan) const noexcept;
+
+        /** Seal only the shadow resources requested for this medium. Empty
+         * branches leave neither a texture handle nor active constants. */
+        [[nodiscard]] bool BindShadowSources(
+            const LightingFramePlan& lighting, const RenderPassRecordIdentity& identity,
+            const ViewData& view, const DirectionalShadowRecordOutput& csm,
+            const LocalShadowOutputs& local, VolumetricLightingFramePlanRequest& request) noexcept;
+        [[nodiscard]] bool MatchesShadowPlan(
+            const RenderGraph& graph, const VolumetricLightingFramePlan& plan) const noexcept;
 
         [[nodiscard]] bool HasCompleteLightingResources() const noexcept
         {
@@ -192,6 +231,11 @@ namespace RVX
             return m_historyValid && identity.IsValid() &&
                    m_committedHistoryIdentity == identity;
         }
+        /** History may survive a new graph recording, but not a change in
+         * participating medium, froxel resolution or effective shadow policy. */
+        [[nodiscard]] bool HasCompatibleHistoryPolicy(
+            const VolumetricLightingFramePlan& plan) const noexcept;
+
         [[nodiscard]] const FroxelVolumetricLightingStats& GetLastStats() const
             noexcept
         {
@@ -204,6 +248,11 @@ namespace RVX
 
     private:
         friend class FroxelVolumetricLightingTestAccess;
+        [[nodiscard]] static uint64 HistoryPolicy(const VolumetricLightingFramePlan& plan) noexcept;
+
+        static void ExportPersistentTextures(
+            RenderGraphBuilder& builder, RGTextureHandle historyRead, RGTextureHandle historyWrite,
+            RGTextureHandle neutralShadow, bool usesNeutralShadow);
         [[nodiscard]] bool EnsurePipelineResources();
         [[nodiscard]] bool EnsureHistoryResources(const FroxelGridMetadata& grid);
         [[nodiscard]] bool IsCandidateIdentityCompatible(
@@ -243,6 +292,8 @@ namespace RVX
         RenderViewHistoryIdentity m_pendingHistoryIdentity{};
         uint64 m_committedVolumetricPlanIdentity = 0;
         uint64 m_pendingVolumetricPlanIdentity = 0;
+        uint64 m_committedHistoryPolicy = 0;
+        uint64 m_pendingHistoryPolicy = 0;
         std::shared_ptr<FroxelVolumetricLightingExecutionState>
             m_pendingExecutionState{};
         FroxelVolumetricLightingStats m_lastStats{};

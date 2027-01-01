@@ -1,8 +1,22 @@
+#include "Common/AmbientProjectionNative.h"
+#include "Common/CameraVelocityNative.h"
 #include "Common/GpuTestUtils.h"
+#include "Common/LayeredSpecularNative.h"
 #include "Common/MaterialCopyProbe.h"
 #include "Common/RenderGraphConstantRangeNative.h"
 #include "Common/RenderGraphValidationAccess.h"
 #include "Common/SSRSpatialResolveNative.h"
+#include "Common/SceneGIAdaptiveNative.h"
+#include "Common/SceneGIGatherNative.h"
+#include "Common/SceneGIProbeNative.h"
+#include "Common/SceneGIRadianceCacheNative.h"
+#include "Common/SceneGIScreenRayNative.h"
+#include "Common/SceneGIStorageNative.h"
+#include "Common/SceneGISurfaceCacheNative.h"
+#include "Common/SceneGITransportNative.h"
+#include "Common/SceneMaterialTablesNative.h"
+#include "Common/SolidVolumeNative.h"
+#include "Common/SurfaceTransportNative.h"
 #include "Core/Core.h"
 #include "Render/Context/RenderContext.h"
 #include "Render/Graph/RenderGraph.h"
@@ -1640,6 +1654,23 @@ TEST(VulkanValidation, F3RawPresentThenIdleCanAcquireAgainWithoutAFrameSlot)
     ASSERT_TRUE(chain);
     auto completion = owner->CreateFence(0);
     ASSERT_TRUE(completion);
+    auto* backend = dynamic_cast<VulkanDevice*>(owner.get());
+    ASSERT_NE(backend, nullptr);
+    struct DiscardMarker
+    {
+        VkDevice device;
+        VkEvent event = VK_NULL_HANDLE;
+        ~DiscardMarker()
+        {
+            if (event)
+            {
+                (void)vkDeviceWaitIdle(device);
+                vkDestroyEvent(device, event, nullptr);
+            }
+        }
+    } discarded{backend->GetDevice()};
+    const VkEventCreateInfo eventInfo{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    ASSERT_EQ(vkCreateEvent(discarded.device, &eventInfo, nullptr, &discarded.event), VK_SUCCESS);
     for (uint32 iteration = 0; iteration < 3; ++iteration)
     {
         SCOPED_TRACE(iteration);
@@ -1647,7 +1678,20 @@ TEST(VulkanValidation, F3RawPresentThenIdleCanAcquireAgainWithoutAFrameSlot)
         auto command = owner->CreateCommandContext(RHICommandQueueType::Graphics);
         ASSERT_TRUE(command);
         command->Begin();
+        auto* native = dynamic_cast<VulkanCommandContext*>(command.Get());
+        ASSERT_NE(native, nullptr);
+        // Both the prefix of a cut recording and an abandoned recording
+        // that never reached its first cut must stay off the native queue.
+        if (iteration < 2u)
+            vkCmdSetEvent(native->GetCommandBuffer(), discarded.event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        if (iteration == 1u)
+        {
+            ASSERT_TRUE(command->TryFinishSubmissionSegment());
+            ASSERT_EQ(native->GetSubmissionSegments().size(), 1u);
+        }
         ASSERT_TRUE(chain->RecordAbortPresentationImageRetirement(*command));
+        EXPECT_TRUE(native->GetSubmissionSegments().empty());
+        EXPECT_FALSE(native->HasAttemptedSubmissionSegmentation());
         command->End();
         const auto submitted = owner->SubmitCommandContext(command.Get(), completion.Get());
         ASSERT_NE(submitted, 0u);
@@ -1655,9 +1699,123 @@ TEST(VulkanValidation, F3RawPresentThenIdleCanAcquireAgainWithoutAFrameSlot)
         ASSERT_TRUE(presented == RHIPresentResult::Presented ||
                     presented == RHIPresentResult::PresentedSuboptimal);
         owner->WaitIdle();
+        EXPECT_EQ(vkGetEventStatus(discarded.device, discarded.event), VK_EVENT_RESET);
         EXPECT_EQ(completion->GetCompletedValue(), submitted);
         EXPECT_EQ(owner->QueryRuntimeStatus(), RHIDeviceRuntimeStatus::Ready);
     }
+    chain.Reset();
+    const auto diagnostics = owner->GetNativeValidationDiagnostics();
+    if (diagnostics.enabled)
+    {
+        EXPECT_TRUE(diagnostics.readComplete);
+        EXPECT_EQ(diagnostics.warningCount, 0u);
+        EXPECT_EQ(diagnostics.errorCount, 0u);
+    }
+}
+
+TEST(VulkanValidation, RepairSurfaceDistinguishesTransientAndUnsupportedExtents)
+{
+    using Resize = RHISwapChainResizeResult;
+    VkSurfaceCapabilitiesKHR caps{};
+    caps.currentExtent = {512, 384};
+    EXPECT_EQ(VulkanSwapChain::ClassifyExtent(caps, 512, 384), Resize::Applied);
+    EXPECT_EQ(VulkanSwapChain::ClassifyExtent(caps, 513, 384), Resize::Retry);
+    caps.currentExtent = {UINT32_MAX, UINT32_MAX};
+    EXPECT_EQ(VulkanSwapChain::ClassifyExtent(caps, 512, 384), Resize::Retry);
+    caps.minImageExtent = {32, 32};
+    caps.maxImageExtent = {1024, 768};
+    EXPECT_EQ(VulkanSwapChain::ClassifyExtent(caps, 0, 768), Resize::Retry);
+    EXPECT_EQ(VulkanSwapChain::ClassifyExtent(caps, 31, 768), Resize::Failed);
+    EXPECT_EQ(VulkanSwapChain::ClassifyExtent(caps, 1024, 769), Resize::Failed);
+    EXPECT_EQ(VulkanSwapChain::ClassifyExtent(caps, 32, 768), Resize::Applied);
+}
+
+TEST(VulkanValidation, RepairSurfaceFixedExtentRejectsMismatchedResize)
+{
+    HiddenVulkanPresentationWindow window;
+    if (!window.Initialize(64u, 64u))
+    {
+        GTEST_SKIP() << "A hidden Vulkan presentation surface is unavailable";
+    }
+    RHIDeviceDesc desc;
+    desc.initialSurface = window.Capture(1u);
+    desc.enableDebugLayer = true;
+    auto owner = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(owner, RHIBackendType::Vulkan);
+    auto* backend = dynamic_cast<VulkanDevice*>(owner.get());
+    ASSERT_NE(backend, nullptr);
+
+    // Query this platform's native extent contract without taking ownership
+    // of a renderable image. Some window systems allow client-chosen extents.
+    VkSurfaceKHR probeSurface = VK_NULL_HANDLE;
+    ASSERT_EQ(glfwCreateWindowSurface(
+                  backend->GetInstance(),
+                  reinterpret_cast<GLFWwindow*>(desc.initialSurface.backendWindow),
+                  nullptr, &probeSurface), VK_SUCCESS);
+    VkSurfaceCapabilitiesKHR caps{};
+    const VkResult query = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+        backend->GetPhysicalDevice(), probeSurface, &caps);
+    vkDestroySurfaceKHR(backend->GetInstance(), probeSurface, nullptr);
+    ASSERT_EQ(query, VK_SUCCESS);
+
+    RHISwapChainDesc swap;
+    swap.surface = desc.initialSurface;
+    auto chain = owner->CreateSwapChain(swap);
+    ASSERT_TRUE(chain);
+    auto* native = dynamic_cast<VulkanSwapChain*>(chain.Get());
+    ASSERT_NE(native, nullptr);
+    const VkSwapchainKHR previous = native->GetSwapchain();
+    const uint32 width = chain->GetWidth();
+    const uint32 height = chain->GetHeight();
+    const uint32 bufferCount = chain->GetBufferCount();
+    ASSERT_GT(bufferCount, 0u);
+
+    EXPECT_EQ(chain->Resize(0u, height), RHISwapChainResizeResult::Retry);
+    EXPECT_EQ(native->GetSwapchain(), previous);
+    EXPECT_EQ(chain->GetWidth(), width);
+    EXPECT_EQ(chain->GetHeight(), height);
+    EXPECT_EQ(chain->GetBufferCount(), bufferCount);
+
+    if (caps.currentExtent.width != std::numeric_limits<uint32>::max())
+    {
+        EXPECT_EQ(chain->Resize(width + 1u, height), RHISwapChainResizeResult::Retry);
+        EXPECT_TRUE(chain->NeedsSurfaceRebuild());
+        EXPECT_EQ(native->GetSwapchain(), previous);
+        EXPECT_EQ(chain->GetWidth(), width);
+        EXPECT_EQ(chain->GetHeight(), height);
+        EXPECT_EQ(chain->GetBufferCount(), bufferCount);
+        EXPECT_FALSE(chain->HasAcquiredPresentationImage());
+        EXPECT_EQ(owner->QueryRuntimeStatus(), RHIDeviceRuntimeStatus::Ready);
+    }
+
+    EXPECT_EQ(chain->Resize(width, height), RHISwapChainResizeResult::Applied);
+    EXPECT_FALSE(chain->NeedsSurfaceRebuild());
+    EXPECT_EQ(chain->GetWidth(), width);
+    EXPECT_EQ(chain->GetHeight(), height);
+    EXPECT_GT(chain->GetBufferCount(), 0u);
+    ASSERT_NE(chain->GetCurrentBackBuffer(), nullptr);
+    ASSERT_NE(chain->GetCurrentBackBufferView(), nullptr);
+    ASSERT_NE(native->GetCurrentRenderFinishedSemaphore(), VK_NULL_HANDLE);
+
+    // An applied extent has an image and a synchronization slot. An in-flight
+    // acquisition survives a competing resize until the original frame retires.
+    const VkSwapchainKHR acquiredChain = native->GetSwapchain();
+    EXPECT_EQ(chain->Resize(width, height), RHISwapChainResizeResult::Retry);
+    EXPECT_TRUE(chain->HasAcquiredPresentationImage());
+    EXPECT_EQ(native->GetSwapchain(), acquiredChain);
+    auto command = owner->CreateCommandContext(RHICommandQueueType::Graphics);
+    auto completion = owner->CreateFence(0);
+    ASSERT_TRUE(command && completion);
+    command->Begin();
+    ASSERT_TRUE(chain->RecordAbortPresentationImageRetirement(*command));
+    command->End();
+    ASSERT_NE(owner->SubmitCommandContext(command.Get(), completion.Get()), 0u);
+    EXPECT_TRUE(IsRHIPresentAccepted(chain->Present()));
+    owner->WaitIdle();
+    command.Reset();
+    completion.Reset();
+    EXPECT_FALSE(chain->HasAcquiredPresentationImage());
+    EXPECT_EQ(chain->Resize(width, height), RHISwapChainResizeResult::Applied);
     chain.Reset();
     const auto diagnostics = owner->GetNativeValidationDiagnostics();
     if (diagnostics.enabled)
@@ -2553,6 +2711,135 @@ TEST(VulkanValidation, ValidationLayerCleanForRawGraphicsSubmitAndPlacedBuffer)
     EXPECT_EQ(messages.warnings, 0u);
 }
 
+TEST(VulkanValidation, DynamicDepthAttachmentFollowsBarrierLayout)
+{
+    RHIDepthStencilAttachment attachment;
+    attachment.clearValue.depth = 0.375f;
+    VkRenderingAttachmentInfo native{};
+    ASSERT_TRUE(BuildVulkanDepthAttachment(attachment, native));
+    EXPECT_EQ(native.sType, VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    EXPECT_EQ(native.imageLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(native.imageLayout, ToVkImageLayout(RHIResourceState::DepthWrite));
+    EXPECT_EQ(native.loadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
+    EXPECT_EQ(native.storeOp, VK_ATTACHMENT_STORE_OP_STORE);
+    EXPECT_FLOAT_EQ(native.clearValue.depthStencil.depth, 0.375f);
+
+    attachment.readOnly = true;
+    attachment.depthLoadOp = RHILoadOp::Load;
+    ASSERT_TRUE(BuildVulkanDepthAttachment(attachment, native));
+    EXPECT_EQ(native.imageLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(native.imageLayout, ToVkImageLayout(RHIResourceLayout::DepthStencilRead));
+    EXPECT_EQ(native.loadOp, VK_ATTACHMENT_LOAD_OP_LOAD);
+    EXPECT_EQ(native.storeOp, VK_ATTACHMENT_STORE_OP_NONE);
+    attachment.depthStoreOp = RHIStoreOp::DontCare;
+    ASSERT_TRUE(BuildVulkanDepthAttachment(attachment, native));
+    EXPECT_EQ(native.storeOp, VK_ATTACHMENT_STORE_OP_NONE);
+
+    attachment.depthLoadOp = RHILoadOp::Clear;
+    EXPECT_FALSE(BuildVulkanDepthAttachment(attachment, native));
+    attachment.depthLoadOp = RHILoadOp::DontCare;
+    EXPECT_FALSE(BuildVulkanDepthAttachment(attachment, native));
+    attachment.readOnly = false;
+    attachment.depthLoadOp = RHILoadOp::DontCare;
+    attachment.depthStoreOp = RHIStoreOp::DontCare;
+    ASSERT_TRUE(BuildVulkanDepthAttachment(attachment, native));
+    EXPECT_EQ(native.imageLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(native.loadOp, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    EXPECT_EQ(native.storeOp, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+}
+
+TEST(VulkanValidation, ReadOnlyDepthPassPreservesD32AfterClear)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    constexpr uint32 width = 16;
+    constexpr uint32 height = 8;
+    constexpr uint32 pitch = 256;
+    constexpr float clearDepth = 0.375f;
+    auto depthDesc = RHITextureDesc::DepthStencil(width, height, RHIFormat::D32_FLOAT);
+    depthDesc.usage = depthDesc.usage | RHITextureUsage::CopySrc;
+    auto depth = device->CreateTexture(depthDesc);
+    ASSERT_NE(depth.Get(), nullptr);
+    auto dsv = CreateVulkanDepthStencilView(*device, depth.Get());
+    ASSERT_NE(dsv.Get(), nullptr);
+
+    RHIBufferDesc bufferDesc;
+    bufferDesc.size = pitch * height;
+    bufferDesc.memoryType = RHIMemoryType::Readback;
+    bufferDesc.usage = RHIBufferUsage::CopyDst;
+    bufferDesc.debugName = "VulkanReadOnlyDepthContents";
+    auto buffer = device->CreateBuffer(bufferDesc);
+    auto commands = device->CreateCommandContext(RHICommandQueueType::Graphics);
+    auto fence = device->CreateFence(0);
+    ASSERT_NE(buffer.Get(), nullptr);
+    ASSERT_NE(commands.Get(), nullptr);
+    ASSERT_NE(fence.Get(), nullptr);
+
+    RHIRenderPassDesc write;
+    write.SetDepthStencil(dsv.Get(), RHILoadOp::Clear, RHIStoreOp::Store, clearDepth);
+    RHIRenderPassDesc read;
+    read.SetDepthStencil(dsv.Get(), RHILoadOp::Load, RHIStoreOp::Store);
+    read.depthStencilAttachment.readOnly = true;
+    auto* native = dynamic_cast<VulkanCommandContext*>(commands.Get());
+    ASSERT_NE(native, nullptr);
+    // A read-only clear must not leave a submittable recording, even when
+    // normal draw calls follow the rejected BeginRenderPass.
+    RHIRenderPassDesc invalid = write;
+    invalid.depthStencilAttachment.readOnly = true;
+    commands->Begin();
+    commands->BeginRenderPass(invalid);
+    ASSERT_TRUE(native->HasFailedRecording());
+    commands->Draw(3, 1, 0, 0);
+    commands->DrawIndexed(3, 1, 0, 0, 0);
+    commands->EndRenderPass();
+    commands->End();
+    EXPECT_TRUE(native->HasFailedRecording());
+    EXPECT_EQ(device->SubmitCommandContext(commands.Get(), fence.Get()), 0u);
+    EXPECT_EQ(fence->GetCompletedValue(), 0u);
+    EXPECT_EQ(device->QueryRuntimeStatus(), RHIDeviceRuntimeStatus::Ready);
+
+    commands->Begin();
+    ASSERT_FALSE(native->HasFailedRecording());
+    commands->TextureBarrier(depth.Get(), RHIResourceState::Undefined, RHIResourceState::DepthWrite);
+    commands->BeginRenderPass(write);
+    commands->EndRenderPass();
+    commands->TextureBarrier(depth.Get(), RHIResourceState::DepthWrite, RHIResourceState::DepthRead);
+    commands->BeginRenderPass(read);
+    commands->EndRenderPass();
+    commands->TextureBarrier(depth.Get(), RHIResourceState::DepthRead, RHIResourceState::CopySource);
+    commands->BufferBarrier({buffer.Get(), RHIResourceState::Common, RHIResourceState::CopyDest});
+    RHIBufferTextureCopyDesc copy;
+    copy.bufferRowPitch = pitch;
+    copy.textureRegion = {0, 0, width, height};
+    commands->CopyTextureToBuffer(depth.Get(), buffer.Get(), copy);
+    commands->BufferBarrier({buffer.Get(), RHIResourceState::CopyDest, RHIResourceState::Common});
+    commands->End();
+    const uint64 value = device->SubmitCommandContext(commands.Get(), fence.Get());
+    ASSERT_NE(value, 0u);
+    device->WaitForFence(fence.Get(), value);
+    ASSERT_GE(fence->GetCompletedValue(), value);
+
+    const auto* bytes = static_cast<const uint8*>(buffer->Map());
+    ASSERT_NE(bytes, nullptr);
+    for (uint32 y = 0; y < height; ++y)
+    {
+        for (uint32 x = 0; x < width; ++x)
+        {
+            float actual = 0.0f;
+            std::memcpy(&actual, bytes + y * pitch + x * sizeof(float), sizeof(actual));
+            EXPECT_EQ(actual, clearDepth) << x << ", " << y;
+        }
+    }
+    buffer->Unmap();
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
 TEST(VulkanValidation, DynamicRenderingHonorsAndBoundsChecksRenderArea)
 {
     RHIDeviceDesc deviceDesc;
@@ -3004,6 +3291,246 @@ TEST(VulkanValidation,
     EXPECT_LT(coveredPixelCount,
               NativeSurfaceAlphaMaskReadback::Extent *
                   (NativeSurfaceAlphaMaskReadback::Extent - 1u));
+}
+
+TEST(VulkanValidation, NativeSceneMaterialTablesPreserveHighIndicesAndGenerations)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    if (!SupportsSceneGI(device->GetCapabilities()))
+        GTEST_SKIP() << "Device cannot admit the full scene transport layout";
+    RVX::Test::ValidateSceneMaterialTablesNative(*device);
+}
+
+TEST(VulkanValidation, NativeSceneGIHalfStoragePreservesLinearTransport)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* native = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(native, nullptr);
+    const auto before = native->GetValidationMessageCounts();
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSceneGIStorageNative(*device, directory);
+    device->WaitIdle();
+    const auto after = native->GetValidationMessageCounts();
+    EXPECT_EQ(after.errors, before.errors);
+    EXPECT_EQ(after.warnings, before.warnings);
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(VulkanValidation, NativeSceneGIAdaptivePlanAndDecisions)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    RVX::Test::ValidateSceneGIAdaptiveNative(*device, FindRenderShaderDirectory());
+}
+
+TEST(VulkanValidation, NativeSceneGIGatherPlanAndResolve)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    RVX::Test::ValidateSceneGIGatherNative(*device, FindRenderShaderDirectory());
+}
+
+TEST(VulkanValidation, NativeSceneGIProbePlanAndRecovery)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* native = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(native, nullptr);
+    const auto before = native->GetValidationMessageCounts();
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSceneGIProbeNative(*device, directory);
+    device->WaitIdle();
+    const auto after = native->GetValidationMessageCounts();
+    EXPECT_EQ(after.errors, before.errors);
+    EXPECT_EQ(after.warnings, before.warnings);
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(VulkanValidation, NativeSceneGIScreenFirstHitAndFallback)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    RVX::Test::ValidateSceneGIScreenRayNative(*device, FindRenderShaderDirectory());
+}
+
+TEST(VulkanValidation, NativeSceneGIRadianceCacheDiffuseTails)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    RVX::Test::ValidateSceneGIRadianceCacheNative(*device, FindRenderShaderDirectory());
+}
+
+TEST(VulkanValidation, NativeSceneGISurfaceCacheTriangleHistory)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    ASSERT_TRUE(RVX::Test::IsHardwareGpuDevice(device));
+    RVX::Test::ValidateSceneGISurfaceCacheNative(*device, FindRenderShaderDirectory());
+}
+
+TEST(VulkanValidation, NativeAmbientProjection)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* native = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(native, nullptr);
+    const auto before = native->GetValidationMessageCounts();
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateAmbientProjectionNative(*device, directory);
+    device->WaitIdle();
+    const auto after = native->GetValidationMessageCounts();
+    EXPECT_EQ(after.errors, before.errors);
+    EXPECT_EQ(after.warnings, before.warnings);
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(VulkanValidation, NativeCameraVelocityProjection)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* native = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(native, nullptr);
+    const auto before = native->GetValidationMessageCounts();
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateCameraVelocityNative(*device, directory);
+    device->WaitIdle();
+    const auto after = native->GetValidationMessageCounts();
+    EXPECT_EQ(after.errors, before.errors);
+    EXPECT_EQ(after.warnings, before.warnings);
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(VulkanValidation, NativeSceneGITransportSelectionAndShadows)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* native = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(native, nullptr);
+    const auto before = native->GetValidationMessageCounts();
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSceneGITransportNative(*device, directory);
+    device->WaitIdle();
+    const auto after = native->GetValidationMessageCounts();
+    EXPECT_EQ(after.errors, before.errors);
+    EXPECT_EQ(after.warnings, before.warnings);
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(VulkanValidation, NativeSolidVolumeUsesMeasuredExits)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* native = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(native, nullptr);
+    const auto before = native->GetValidationMessageCounts();
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSolidVolumeNative(*device, directory);
+    device->WaitIdle();
+    const auto after = native->GetValidationMessageCounts();
+    EXPECT_EQ(after.errors, before.errors);
+    EXPECT_EQ(after.warnings, before.warnings);
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(VulkanValidation, NativeSurfaceTransportPreservesEnergyAndAttenuation)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* native = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(native, nullptr);
+    const auto before = native->GetValidationMessageCounts();
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateSurfaceTransportNative(*device, directory);
+    device->WaitIdle();
+    const auto after = native->GetValidationMessageCounts();
+    EXPECT_EQ(after.errors, before.errors);
+    EXPECT_EQ(after.warnings, before.warnings);
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(VulkanValidation, NativeLayeredIndirectSpecularPreservesIndependentLobes)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    auto* native = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(native, nullptr);
+    const auto before = native->GetValidationMessageCounts();
+    const auto directory = FindRenderShaderDirectory();
+    ASSERT_FALSE(directory.empty());
+    RVX::Test::ValidateLayeredSpecularNative(*device, directory);
+    device->WaitIdle();
+    const auto after = native->GetValidationMessageCounts();
+    EXPECT_EQ(after.errors, before.errors);
+    EXPECT_EQ(after.warnings, before.warnings);
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
+    EXPECT_EQ(validation.warningCount, 0u);
+    EXPECT_EQ(validation.corruptionCount, 0u);
 }
 
 TEST(VulkanValidation, NativeDefaultLitDecodesBC5NormalsAndPreservesRGB)

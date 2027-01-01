@@ -1,14 +1,22 @@
 #pragma once
 
 #include "Core/Types.h"
+#include "RenderContracts/RenderFrameTypes.h"
 
+#include <array>
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace RVX
 {
     struct RenderQualityPerformanceEvidence;
+
+    inline constexpr std::array<std::string_view, 9> RVX_SAMPLE_SCENE_GI_GATHER_PASSES{
+        "DiffuseGICounterClear", "DiffuseGIProbePlan8", "RayTracedDiffuseGI", "DiffuseGIProbeGather8",
+        "DiffuseGISpatial1", "DiffuseGISpatial2", "DiffuseGITemporalResolve", "DiffuseGIReplacement",
+        "DiffuseGIDiagnosticReadback"};
 
     /** The standalone Graphics-only probe never qualifies normal queue scheduling. */
     struct ShowcaseGpuPassIdentity
@@ -32,6 +40,12 @@ namespace RVX
         uint32 fixedNumerator = 0;
         uint32 fixedDenominator = 0;
         uint64 startTick = 0;
+        std::string sceneGI{};
+        uint32 sceneGISamples = 0;
+        uint32 sceneGISamplingFlags = 0;
+        RenderSceneGISurfaceMode sceneGISurfaceMode = RenderSceneGISurfaceMode::Disabled;
+        RenderSceneGIRadianceMode sceneGIRadianceMode = RenderSceneGIRadianceMode::Disabled;
+        RenderSceneGIAdaptiveMode sceneGIAdaptiveMode = RenderSceneGIAdaptiveMode::Disabled;
     };
 
     /** Presented work is joined by source frame, never by last observed timing. */
@@ -47,6 +61,7 @@ namespace RVX
         uint32 visibleObjects = 0;
         uint32 directionalShadowDraws = 0;
         uint32 localShadowDraws = 0;
+        bool sceneGIExecuted = false;
     };
 
     [[nodiscard]] bool WriteShowcaseGpuPassReport(

@@ -70,7 +70,7 @@ namespace RVX::Resource
         /// The imported model with Node tree
         Model::Ptr model;
 
-        /// All meshes extracted from the file (indexed by glTF mesh index)
+        /// One mesh per primitive, in glTF mesh and primitive order.
         std::vector<Mesh::Ptr> meshes;
 
         /// All materials extracted from the file (indexed by glTF material index)
@@ -107,6 +107,10 @@ namespace RVX::Resource
          */
         ResourceContentIdentity observedContentIdentity;
 
+        /// Parallel to meshes. Both source NORMAL and TANGENT were authored,
+        /// independently of whether import generated a usable fallback basis.
+        std::vector<bool> authoredTangentBases;
+
         /// Clear all data
         void Clear()
         {
@@ -115,6 +119,7 @@ namespace RVX::Resource
             warnings.clear();
             model.reset();
             meshes.clear();
+            authoredTangentBases.clear();
             materials.clear();
             textures.clear();
             textureAlphaCoverage.clear();

@@ -10,6 +10,7 @@
 #include "Resource/Loader/ShaderLoader.h"
 #include "Resource/Types/MaterialResource.h"
 #include "Resource/Types/MaterialInstanceResource.h"
+#include "Resource/Types/MeshResource.h"
 #include "Resource/Types/ModelResource.h"
 #include "Resource/Types/TextureResource.h"
 #include "Resource/Cooked/CookedAudioArtifact.h"
@@ -778,6 +779,30 @@ namespace
         return true;
     }
 
+    bool UseCookedRasterOrder(const ResourceManagerConfig& config,
+                              const ResourcePathResolution& resolution,
+                              const AssetKey& assetKey)
+    {
+        return config.useCookedRasterOrder &&
+               config.runtimePolicy.mode == ResourceRuntimeMode::CookedRuntime &&
+               resolution.domain == ResourceLoadDomain::CookedArtifact &&
+               assetKey.resourceType == ResourceType::Model &&
+               assetKey.expectedContentIdentity.IsValid();
+    }
+
+    uint64 ReadCookedRasterOrderKey(const IResource& resource) noexcept
+    {
+        if (const auto* material = dynamic_cast<const MaterialResource*>(&resource))
+        {
+            return material->GetCookedRasterOrderKey();
+        }
+        if (const auto* mesh = dynamic_cast<const MeshResource*>(&resource))
+        {
+            return mesh->GetCookedRasterOrderKey();
+        }
+        return 0;
+    }
+
     std::string BuildAssetResourceIdentity(const AssetKey& assetKey)
     {
         // Preserve the established path-only ResourceId for the default
@@ -897,6 +922,19 @@ bool SaveResourceHotReloadDiagnosticJson(const char* filename,
     return file.good();
 }
 
+bool ResourceManager::SetRenderWorkBudget(std::shared_ptr<RenderWorkBudget> budget)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_loadMutex);
+    if (m_shuttingDown || (m_initialized && !IsOwnerThread()))
+        return false;
+    if (budget == m_renderWorkBudget)
+        return true;
+    if (m_modelTextureStreaming && !m_modelTextureStreaming->SetRenderWorkBudget(budget))
+        return false;
+    m_renderWorkBudget = std::move(budget);
+    return true;
+}
+
 void ResourceManager::Initialize(
     const ResourceManagerConfig& config,
     ResourceManagerDependencies dependencies)
@@ -927,7 +965,7 @@ void ResourceManager::Initialize(
         std::lock_guard<std::mutex> hotReloadLock(m_hotReloadMutex);
         m_hotReloadSourcePaths.clear();
         m_hotReloadRequestPaths.clear();
-        m_pendingHotReloadCount = 0;
+        m_dirtyHotReloads.clear();
         m_totalHotReloadCount = 0;
         m_successfulHotReloadCount = 0;
         m_failedHotReloadCount = 0;
@@ -986,7 +1024,8 @@ void ResourceManager::Initialize(
             std::make_unique<ModelTextureStreamingService>(
                 m_config.modelTextureDecodedByteBudget,
                 m_config.modelTextureMaxConcurrentDecodes,
-                std::move(dependencies.textureSourceDecoder));
+                std::move(dependencies.textureSourceDecoder),
+                m_renderWorkBudget);
     }
     // Publish admission only after every object observed by RequestAsync is
     // initialized. This release pairs with request-side acquire checks.
@@ -1021,6 +1060,8 @@ void ResourceManager::Shutdown()
 {
     {
         std::lock_guard<std::recursive_mutex> lock(m_loadMutex);
+        if (!m_initialized && !m_shuttingDown)
+            m_renderWorkBudget.reset();
         if (!m_initialized || m_shuttingDown)
         {
             return;
@@ -1080,6 +1121,7 @@ void ResourceManager::Shutdown()
     m_dependencyGraph->Clear();
     m_publishedAssetKeys.clear();
     m_modelTextureStreaming.reset();
+    m_renderWorkBudget.reset();
     if (m_assetResidencyControl)
     {
         m_assetResidencyControl->StopAcceptingLeases();
@@ -1376,6 +1418,7 @@ IResource* ResourceManager::LoadPreparedSynchronously(
     context.rootResourceId = GetResourceIdForAssetKey(assetKey);
     context.traceContext = m_config.startupTraceContext;
     context.loaderState = std::move(loaderState);
+    context.useCookedRasterOrder = UseCookedRasterOrder(m_config, resolution, assetKey);
 
     PreparedResourceBundle bundle;
     ResourceLoadError error;
@@ -1461,7 +1504,7 @@ void ResourceManager::SetHotReloadDiagnostic(ResourceHotReloadStatus status,
     m_hotReloadDiagnostic.watcherInitialized = m_changeMonitor != nullptr;
     m_hotReloadDiagnostic.watchedFileCount = m_hotReloadSourcePaths.size();
     m_hotReloadDiagnostic.registeredResourceCount = m_hotReloadSourcePaths.size();
-    m_hotReloadDiagnostic.pendingReloadCount = m_pendingHotReloadCount;
+    m_hotReloadDiagnostic.pendingReloadCount = m_dirtyHotReloads.size();
     m_hotReloadDiagnostic.totalReloadCount = m_totalHotReloadCount;
     m_hotReloadDiagnostic.successfulReloadCount = m_successfulHotReloadCount;
     m_hotReloadDiagnostic.failedReloadCount = m_failedHotReloadCount;
@@ -1519,8 +1562,7 @@ void ResourceManager::RegisterHotReloadResource(IResource* resource, const Resou
     }
 
     // An expected consumed-byte identity pins this publication to the exact
-    // verified artifact. Hot reload's unload-first replacement semantics
-    // cannot preserve that contract, so this root is deliberately untracked.
+    // verified artifact. A changed source cannot supersede that identity.
     if (!resource->GetContentVerificationReceipt().expected.IsEmpty())
     {
         return;
@@ -1590,6 +1632,8 @@ void ResourceManager::UnregisterHotReloadResource(ResourceId resourceId) noexcep
             return;
         }
         m_hotReloadRequestPaths.erase(resourceId);
+        m_dirtyHotReloads.erase(resourceId);
+        m_hotReloadDiagnostic.pendingReloadCount = m_dirtyHotReloads.size();
         m_hotReloadDiagnostic.watchedFileCount =
             m_hotReloadSourcePaths.size();
         m_hotReloadDiagnostic.registeredResourceCount =
@@ -1620,7 +1664,7 @@ void ResourceManager::ClearHotReloadResources() noexcept
         }
         m_hotReloadSourcePaths.clear();
         m_hotReloadRequestPaths.clear();
-        m_pendingHotReloadCount = 0;
+        m_dirtyHotReloads.clear();
         m_hotReloadDiagnostic.watchedFileCount = 0;
         m_hotReloadDiagnostic.registeredResourceCount = 0;
         m_hotReloadDiagnostic.pendingReloadCount = 0;
@@ -3056,10 +3100,16 @@ bool ResourceManager::SaveHotReloadDiagnosticJson(const char* filename) const
 
 void ResourceManager::CheckForChanges()
 {
-    if (!IsHotReloadEnabled())
+    if (!IsOwnerThread() || !IsHotReloadEnabled() || m_pollingHotReload)
     {
         return;
     }
+    struct PollGuard
+    {
+        bool& active;
+        ~PollGuard() { active = false; }
+    } guard{m_pollingHotReload};
+    m_pollingHotReload = true;
 
     std::vector<ResourceSourceChange> changes;
     try
@@ -3085,66 +3135,41 @@ void ResourceManager::CheckForChanges()
         return;
     }
 
-    std::sort(
-        changes.begin(),
-        changes.end(),
-        [](const ResourceSourceChange& left, const ResourceSourceChange& right)
-        {
-            if (left.resourceId != right.resourceId)
-            {
-                return left.resourceId < right.resourceId;
-            }
-            return left.path < right.path;
-        });
-    changes.erase(
-        std::unique(
-            changes.begin(),
-            changes.end(),
-            [](const ResourceSourceChange& left, const ResourceSourceChange& right)
-            {
-                return left.resourceId == right.resourceId &&
-                    left.path == right.path;
-            }),
-        changes.end());
-
     {
         std::lock_guard<std::mutex> lock(m_hotReloadMutex);
-        m_pendingHotReloadCount = changes.size();
-    }
-
-    for (const ResourceSourceChange& change : changes)
-    {
-        bool tracked = false;
+        for (const auto& change : changes)
         {
-            std::lock_guard<std::mutex> lock(m_hotReloadMutex);
-            const auto found = m_hotReloadSourcePaths.find(change.resourceId);
-            tracked = found != m_hotReloadSourcePaths.end() &&
-                found->second == change.path;
-            if (tracked)
-            {
-                ++m_totalHotReloadCount;
-            }
+            const auto file = m_hotReloadSourcePaths.find(change.resourceId);
+            if (file != m_hotReloadSourcePaths.end() && file->second == change.path)
+                m_dirtyHotReloads.insert(change.resourceId);
         }
-        if (!tracked)
+        changes.clear();
+        changes.reserve(m_dirtyHotReloads.size());
+        for (ResourceId id : m_dirtyHotReloads)
         {
+            const auto file = m_hotReloadSourcePaths.find(id);
+            if (file != m_hotReloadSourcePaths.end())
+                changes.push_back({id, file->second});
+        }
+    }
+    std::sort(changes.begin(), changes.end(), [](const auto& left, const auto& right)
+    {
+        return left.resourceId < right.resourceId;
+    });
+
+    for (const auto& change : changes)
+    {
+        const ReloadResult result = ReloadChangedResource(change);
+        if (result == ReloadResult::Deferred)
             continue;
-        }
 
-        const bool reloaded = ReloadChangedResource(change);
         std::lock_guard<std::mutex> lock(m_hotReloadMutex);
-        if (reloaded)
-        {
+        m_dirtyHotReloads.erase(change.resourceId);
+        ++m_totalHotReloadCount;
+        if (result == ReloadResult::Applied)
             ++m_successfulHotReloadCount;
-        }
         else
-        {
             ++m_failedHotReloadCount;
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(m_hotReloadMutex);
-        m_pendingHotReloadCount = 0;
     }
     SetHotReloadDiagnostic(ResourceHotReloadStatus::Active,
                            true,
@@ -3152,61 +3177,117 @@ void ResourceManager::CheckForChanges()
                            "Hot reload update processed.");
 }
 
-bool ResourceManager::ReloadChangedResource(const ResourceSourceChange& change)
+bool ResourceManager::IsReloadBlockedLocked(const AssetKey& key, const IResource& current) const
+{
+    if (m_inFlightLoads.contains(key) ||
+        (m_assetResidencyControl &&
+         m_assetResidencyControl->HasLiveLeaseForResource(current.GetId(), false)))
+    {
+        return true;
+    }
+    if (const auto* model = dynamic_cast<const ModelResource*>(&current))
+    {
+        const auto stage = model->GetTextureStreamingSnapshot().stage;
+        return stage == ModelTextureStreamingStage::Decoding ||
+               stage == ModelTextureStreamingStage::Uploading;
+    }
+    return false;
+}
+
+ResourceManager::ReloadResult ResourceManager::ReloadChangedResource(const ResourceSourceChange& change)
 {
     if (change.resourceId == InvalidResourceId || change.path.empty())
     {
-        return false;
+        return ReloadResult::Rejected;
     }
 
     std::string requestedPath;
     {
         std::lock_guard<std::mutex> lock(m_hotReloadMutex);
         const auto found = m_hotReloadRequestPaths.find(change.resourceId);
-        if (found == m_hotReloadRequestPaths.end() || found->second.empty())
+        const auto file = m_hotReloadSourcePaths.find(change.resourceId);
+        if (found == m_hotReloadRequestPaths.end() || found->second.empty() ||
+            file == m_hotReloadSourcePaths.end() || file->second != change.path ||
+            !m_dirtyHotReloads.contains(change.resourceId))
         {
-            return false;
+            return ReloadResult::Rejected;
         }
         requestedPath = found->second;
     }
 
-    const AssetResidencyReleaseResult unloadResult = Unload(change.resourceId);
-    if (unloadResult != AssetResidencyReleaseResult::Unloaded)
-    {
-        RVX_RESOURCE_WARN(
-            "ResourceManager: source reload retained resource {} (result={})",
-            change.resourceId,
-            static_cast<uint32>(unloadResult));
-        return false;
-    }
-
-    IResource* replacement = nullptr;
     try
     {
-        replacement = LoadResource(requestedPath);
+        AssetKey assetKey;
+        ResourceHandle<IResource> previous;
+        std::shared_ptr<IResourceLoader> loader;
+        const ResourcePathResolution resolution =
+            ResolveRuntimeResourcePath(m_config.runtimePolicy, m_config.basePath, requestedPath);
+        if (!resolution.allowed || resolution.domain != ResourceLoadDomain::SourceAsset)
+            return ReloadResult::Rejected;
+
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_loadMutex);
+            const auto published = m_publishedAssetKeys.find(change.resourceId);
+            if (published == m_publishedAssetKeys.end() ||
+                published->second.ownership != RootOwnershipState::Active ||
+                !published->second.assetKey.expectedContentIdentity.IsEmpty())
+            {
+                return ReloadResult::Rejected;
+            }
+            assetKey = published->second.assetKey;
+            previous = m_cache->TryAcquireLoadedForReplacement(change.resourceId);
+            if (previous && IsReloadBlockedLocked(assetKey, *previous.Get()))
+                return ReloadResult::Deferred;
+            loader = m_loaderCatalog.Resolve(
+                {assetKey.resourceType, resolution.domain, resolution.resolvedPath}).loader;
+        }
+        if (!previous || !loader)
+            return ReloadResult::Rejected;
+
+        ResourceLoadPreparationStateRef loaderState;
+        ResourceLoadError error;
+        uint64 capturedOptions = 0;
+        if (!loader->CapturePreparationState(assetKey.importOptionsHash,
+                                             loaderState, capturedOptions, error) ||
+            MakeAssetKey(resolution.resolvedPath, assetKey.resourceType, capturedOptions,
+                         assetKey.platformProfileHash, assetKey.loaderSchemaVersion) != assetKey)
+        {
+            return ReloadResult::Rejected;
+        }
+
+        ResourceLoadPreparationContext context;
+        context.assetKey = assetKey;
+        context.resourceIdentityPath = BuildAssetResourceIdentity(assetKey);
+        context.requestedPath = requestedPath;
+        context.resolvedPath = resolution.resolvedPath;
+        context.rootResourceId = change.resourceId;
+        context.traceContext = m_config.startupTraceContext;
+        context.loaderState = std::move(loaderState);
+        PreparedResourceBundle bundle;
+        SourceReloadAttempt attempt{previous};
+        if (!loader->Prepare(context, bundle, error) ||
+            !PublishPreparedBundle(resolution, requestedPath, assetKey, bundle, error, &attempt))
+        {
+            if (attempt.deferred)
+                return ReloadResult::Deferred;
+            RVX_RESOURCE_WARN("ResourceManager: source reload retained '{}': {}",
+                              change.path, error.message);
+            return ReloadResult::Rejected;
+        }
+
+        return ReloadResult::Applied;
     }
     catch (const std::exception& error)
     {
-        RVX_RESOURCE_ERROR(
-            "ResourceManager: source reload failed for {}: {}",
-            change.path,
-            error.what());
-        return false;
+        RVX_RESOURCE_ERROR("ResourceManager: source reload failed for {}: {}",
+                           change.path, error.what());
+        return ReloadResult::Rejected;
     }
     catch (...)
     {
-        RVX_RESOURCE_ERROR(
-            "ResourceManager: source reload failed for {} with an unknown exception",
-            change.path);
-        return false;
+        RVX_RESOURCE_ERROR("ResourceManager: source reload failed for {}", change.path);
+        return ReloadResult::Rejected;
     }
-
-    if (replacement == nullptr)
-    {
-        return false;
-    }
-    QueueLifecycleEvent(ResourceLifecycleEventType::Reloaded, replacement);
-    return true;
 }
 
 void ResourceManager::OnResourceReloaded(std::function<void(ResourceId, IResource*)> callback)
@@ -3259,11 +3340,28 @@ void ResourceManager::ProcessCompletedLoads()
     DrainLifecycleEvents();
 }
 
+ResourceHandle<IResource> ResourceManager::AcquireReloadSuccessor(ResourceId id)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_loadMutex);
+    return m_cache ? m_cache->TryAcquireLoadedForReplacement(id) : ResourceHandle<IResource>{};
+}
+
+bool ResourceManager::IsCurrentStreamingModel(const ModelResource& model)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_loadMutex);
+    const auto published = m_publishedAssetKeys.find(model.GetId());
+    // Explicit non-cached programmatic models remain supported. A handle
+    // to a displaced source generation may not replace the current stream.
+    return published == m_publishedAssetKeys.end() ||
+        (published->second.ownership == RootOwnershipState::Active &&
+         m_cache->TryAcquireLoadedForReplacement(model.GetId()).Get() == &model);
+}
+
 bool ResourceManager::BeginModelTextureStreaming(
     ResourceHandle<ModelResource> model)
 {
     if (!m_initialized || !IsOwnerThread() || !m_modelTextureStreaming ||
-        !model || !model->IsLoaded())
+        !model || !model->IsLoaded() || !IsCurrentStreamingModel(*model.Get()))
     {
         return false;
     }
@@ -3276,6 +3374,24 @@ ResourceManager::GetPendingModelTexturePublications() const
     return m_modelTextureStreaming
                ? m_modelTextureStreaming->GetPendingPublications()
                : std::vector<ResourceHandle<TextureResource>>{};
+}
+
+std::vector<ModelTexturePublication>
+ResourceManager::GetPendingModelTexturePublicationTickets() const
+{
+    return m_modelTextureStreaming
+               ? m_modelTextureStreaming->GetPendingPublicationTickets()
+               : std::vector<ModelTexturePublication>{};
+}
+
+bool ResourceManager::CompleteModelTexturePublication(
+    const ModelTexturePublication& ticket,
+    bool succeeded,
+    std::string error)
+{
+    if (!m_initialized || !IsOwnerThread() || !m_modelTextureStreaming)
+        return false;
+    return m_modelTextureStreaming->CompletePublication(ticket, succeeded, std::move(error));
 }
 
 bool ResourceManager::CompleteModelTexturePublication(
@@ -3533,6 +3649,7 @@ ResourceLoadHandle<IResource> ResourceManager::RequestPreparedLoad(
     context.rootResourceId = rootResourceId;
     context.traceContext = operation.GetSnapshot().options.traceContext;
     context.loaderState = std::move(loaderState);
+    context.useCookedRasterOrder = UseCookedRasterOrder(m_config, resolution, assetKey);
     context.isCancellationRequested = [operation]()
     {
         return operation.IsCancellationRequested();
@@ -3573,6 +3690,48 @@ ResourceLoadHandle<IResource> ResourceManager::RequestPreparedLoad(
         m_preparedJobs.push_back(std::move(job));
     }
     return subscription;
+}
+
+bool ResourceManager::GroupPreparedPublications(std::span<const ResourceLoadRequestId> requests)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_loadMutex);
+    if (!m_initialized || !IsOwnerThread() || m_drainingPreparedCompletions ||
+        requests.size() < 2 || requests.size() > m_inFlightLoads.size())
+        return false;
+
+    std::unordered_map<ResourceLoadRequestId, size_t> positions;
+    for (size_t i = 0; i < requests.size(); ++i)
+    {
+        if (!requests[i] || !positions.emplace(requests[i], i).second)
+            return false;
+    }
+    for (const auto& group : m_preparedPublicationGroups)
+    {
+        for (const auto& operation : group)
+        {
+            if (positions.contains(operation.GetRequestId()))
+                return false;
+        }
+    }
+
+    PreparedPublicationGroup group(requests.size());
+    for (const auto& [key, operation] : m_inFlightLoads)
+    {
+        (void)key;
+        const auto position = positions.find(operation.GetRequestId());
+        if (position == positions.end())
+            continue;
+        const auto snapshot = operation.GetSnapshot();
+        if (snapshot.IsTerminal() || snapshot.cancellationRequested)
+            return false;
+        group[position->second] = operation;
+        positions.erase(position);
+    }
+    if (!positions.empty())
+        return false;
+
+    m_preparedPublicationGroups.push_back(std::move(group));
+    return true;
 }
 
 bool IResourceLoader::ValidatePreparationState(
@@ -3691,13 +3850,88 @@ void ResourceManager::ExecutePreparedLoad(ResourceLoadOperationOwner operation,
     }
 }
 
+void ResourceManager::CollectGroupedCompletions(std::vector<PreparedLoadCompletion>& completions)
+{
+    // The queue mutex protects both the slot hints and the payloads. A new
+    // generation of the same asset cannot satisfy an older group's slot.
+    auto queued = [this](const ResourceLoadOperationOwner& operation) -> PreparedLoadCompletion*
+    {
+        const size_t index = operation.GetCompletionIndex();
+        if (index >= m_preparedCompletions.size())
+            return nullptr;
+        auto& candidate = m_preparedCompletions[index];
+        return candidate.operation.GetRequestId() == operation.GetRequestId() ? &candidate : nullptr;
+    };
+
+    completions.reserve(m_preparedCompletions.size());
+    std::vector<bool> held(m_preparedCompletions.size());
+    std::erase_if(m_preparedPublicationGroups, [&](const PreparedPublicationGroup& group)
+    {
+        bool complete = true;
+        bool interrupted = false;
+        for (const auto& operation : group)
+        {
+            const auto* item = queued(operation);
+            if (!item)
+                complete = false;
+            if (operation.IsCancellationRequested() || (item && (item->cancelled || item->error.HasError())))
+                interrupted = true;
+        }
+        // An interrupted group must not wait for a slow or non-interruptible job.
+        if (!complete && interrupted)
+            return true;
+        for (const auto& operation : group)
+        {
+            if (complete)
+                completions.push_back(std::move(m_preparedCompletions[operation.GetCompletionIndex()]));
+            else if (queued(operation))
+                held[operation.GetCompletionIndex()] = true;
+        }
+        return complete;
+    });
+
+    // Ready groups have been moved out. Drain other requests in queue order
+    // and keep held payloads reachable by the existing cancellation/retry path.
+    size_t retained = 0;
+    for (size_t i = 0; i < m_preparedCompletions.size(); ++i)
+    {
+        auto& item = m_preparedCompletions[i];
+        if (held[i])
+        {
+            item.operation.SetCompletionIndex(retained);
+            if (retained != i)
+                m_preparedCompletions[retained] = std::move(item);
+            ++retained;
+        }
+        else if (item.operation)
+        {
+            completions.push_back(std::move(item));
+        }
+    }
+    m_preparedCompletions.resize(retained);
+}
+
 void ResourceManager::DrainPreparedLoadCompletions(bool shutdownCancellation)
 {
     std::vector<PreparedLoadCompletion> completions;
     {
         std::lock_guard<std::mutex> lock(m_preparedCompletionMutex);
-        completions.swap(m_preparedCompletions);
+        if (shutdownCancellation)
+            m_preparedPublicationGroups.clear();
+        if (m_preparedPublicationGroups.empty())
+            completions.swap(m_preparedCompletions);
+        else
+            CollectGroupedCompletions(completions);
     }
+
+    // Observers can reenter the manager while dequeued operations are still
+    // in flight. Their publication order is already fixed for this drain.
+    struct DrainScope
+    {
+        bool& draining;
+        bool previous;
+        ~DrainScope() { draining = previous; }
+    } scope{m_drainingPreparedCompletions, std::exchange(m_drainingPreparedCompletions, true)};
 
     for (PreparedLoadCompletion& completion : completions)
     {
@@ -3840,8 +4074,10 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
                                             const std::string& requestedPath,
                                             const AssetKey& assetKey,
                                             PreparedResourceBundle& bundle,
-                                            ResourceLoadError& outError)
+                                            ResourceLoadError& outError,
+                                            SourceReloadAttempt* reload)
 {
+    const auto expectedReloadRoot = reload ? reload->previous : ResourceHandle<IResource>{};
     Diagnostics::TraceSpan publishSpan;
     try
     {
@@ -3920,12 +4156,74 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
     // cache object before registering this transaction. A prepared worker owns
     // duplicate temporary objects by design; allowing Model/Material to retain
     // them would create two live meanings for one ResourceId.
+    ResourceCache::PreparedReplacements replacements;
+    ResourceCacheBatchSnapshot obsoleteOwnedChildren;
+    std::vector<ResourceId> previousRemovalOrder;
+    std::unordered_set<ResourceId> replaceableIds;
+    if (expectedReloadRoot)
+    {
+        const ResourceId id = root.GetId();
+        const auto plan = BuildClosureUnloadPlan(id);
+        if (!IsOwnerThread() || !IsHotReloadEnabled() ||
+            resolution.domain != ResourceLoadDomain::SourceAsset ||
+            !assetKey.expectedContentIdentity.IsEmpty() || expectedReloadRoot.GetId() != id ||
+            !IsPublishedRootActive(id, assetKey) ||
+            !plan || std::find(plan->removalOrder.begin(), plan->removalOrder.end(), id) ==
+                plan->removalOrder.end())
+        {
+            outError = {ResourceLoadErrorCode::PublishFailure,
+                        "Source replacement lost the exact published root or has shared owners."};
+            return false;
+        }
+        // Return the admission decision while holding the publication lock.
+        // A lease may disappear immediately after this observation.
+        if (IsReloadBlockedLocked(assetKey, *expectedReloadRoot.Get()))
+        {
+            reload->deferred = true;
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> watchLock(m_hotReloadMutex);
+            const auto watch = m_hotReloadRequestPaths.find(id);
+            if (watch == m_hotReloadRequestPaths.end() || watch->second != requestedPath)
+            {
+                outError = {ResourceLoadErrorCode::PublishFailure,
+                            "Source replacement lost its tracked request."};
+                return false;
+            }
+        }
+        // The ordinary release plan protects active external owners and
+        // shared descendants. Protect independently published pending roots
+        // and all their descendants here as well.
+        std::unordered_set<ResourceId> independentClosure;
+        for (ResourceId candidate : plan->removalOrder)
+        {
+            if (candidate == id || !m_publishedAssetKeys.contains(candidate))
+                continue;
+            independentClosure.insert(candidate);
+            const auto descendants = m_dependencyGraph->GetAllDependencies(candidate);
+            independentClosure.insert(descendants.begin(), descendants.end());
+        }
+        previousRemovalOrder = plan->removalOrder;
+        for (ResourceId candidate : previousRemovalOrder)
+        {
+            if (!independentClosure.contains(candidate))
+                replaceableIds.insert(candidate);
+        }
+        replacements.emplace(id, expectedReloadRoot);
+    }
+
+    const bool checkCookedRasterOrder = contentVerificationReceipt.IsVerified() &&
+        UseCookedRasterOrder(m_config, resolution, assetKey);
     std::unordered_map<ResourceId, ResourceHandle<IResource>> cachedResources;
     cachedResources.reserve(bundle.GetEntries().size());
     for (const PreparedResourceEntry& entry : bundle.GetEntries())
     {
         IResource* prepared = entry.isRoot ? root.Get() : entry.resource.Get();
-        IResource* cached = m_cache->Get(prepared->GetId());
+        ResourceHandle<IResource> retained;
+        if (expectedReloadRoot)
+            retained = m_cache->TryAcquireLoadedForReplacement(prepared->GetId());
+        IResource* cached = expectedReloadRoot ? retained.Get() : m_cache->Get(prepared->GetId());
         const auto publishedRoot = m_publishedAssetKeys.find(prepared->GetId());
         if (!entry.isRoot && publishedRoot != m_publishedAssetKeys.end())
         {
@@ -3975,9 +4273,30 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
             }
             if (entry.isRoot)
             {
-                outError = {ResourceLoadErrorCode::PublishFailure,
-                            "A prepared root collides with an existing cache entry; its AssetKey identity is stale."};
-                return false;
+                if (expectedReloadRoot.Get() != cached)
+                {
+                    outError = {ResourceLoadErrorCode::PublishFailure,
+                                "A prepared root collides with another cache generation."};
+                    return false;
+                }
+                continue;
+            }
+            if (replaceableIds.contains(prepared->GetId()))
+            {
+                replacements.emplace(prepared->GetId(), std::move(retained));
+                continue;
+            }
+            if (checkCookedRasterOrder)
+            {
+                const uint64 preparedKey = ReadCookedRasterOrderKey(*prepared);
+                if (preparedKey != 0 && ReadCookedRasterOrderKey(*cached) != preparedKey)
+                {
+                    // A canonical resource may already have a committed GPU upload.
+                    // Keep it intact and reject this bundle before rebinding dependencies.
+                    outError = {ResourceLoadErrorCode::PublishFailure,
+                                "Canonical cached dependency has a missing or different cooked raster order key."};
+                    return false;
+                }
             }
             cachedResources.emplace(prepared->GetId(), ResourceHandle<IResource>(cached));
         }
@@ -4110,7 +4429,16 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
             }
             if (canonical)
             {
-                mesh = ResourceHandle<MeshResource>(static_cast<MeshResource*>(canonical.Get()));
+                // Evicting just the root leaves canonical dependencies cached. A
+                // path-based mesh id alone cannot prove the same cooked record.
+                auto* cachedMesh = dynamic_cast<MeshResource*>(canonical.Get());
+                if (!cachedMesh || cachedMesh->GetCookedSourceIdentity() != mesh->GetCookedSourceIdentity())
+                {
+                    outError = {ResourceLoadErrorCode::PublishFailure,
+                                "A prepared model mesh conflicts with the cached cooked source identity."};
+                    return false;
+                }
+                mesh = ResourceHandle<MeshResource>(cachedMesh);
             }
         }
         model->SetMeshes(std::move(meshes));
@@ -4136,6 +4464,22 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
             }
         }
         model->SetMaterials(std::move(materials));
+        if (expectedReloadRoot)
+        {
+            if (const auto animation = model->GetAnimationResource())
+            {
+                ResourceHandle<IResource> canonical;
+                if (!lookupCached(animation.GetId(), ResourceType::Animation, canonical))
+                {
+                    outError = {ResourceLoadErrorCode::PublishFailure,
+                                "A prepared animation conflicts with its canonical dependency."};
+                    return false;
+                }
+                if (canonical)
+                    model->SetAnimationResource(AnimationHandle(
+                        static_cast<AnimationResource*>(canonical.Get())));
+            }
+        }
         for (const auto& [resourceId, canonical] : cachedResources)
         {
             if (canonical && canonical->GetType() == ResourceType::Texture)
@@ -4216,6 +4560,116 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
         outError = {ResourceLoadErrorCode::PublishFailure,
                     "An unknown error interrupted prepared resource validation."};
         return false;
+    }
+
+    if (expectedReloadRoot)
+    {
+        // Validate the new closure before mutating either owner database.
+        // Existing shared dependencies use their canonical graph entries.
+        std::unordered_map<ResourceId, const std::vector<ResourceId>*> candidateEdges;
+        for (const auto& publication : staged)
+            candidateEdges.emplace(publication.metadata.id, &publication.metadata.dependencies);
+
+        struct Visit
+        {
+            ResourceId id;
+            bool completed = false;
+        };
+        std::vector<Visit> work{{root.GetId()}};
+        std::unordered_map<ResourceId, bool> visited;
+        while (!work.empty())
+        {
+            const Visit visit = work.back();
+            work.pop_back();
+            if (visit.completed)
+            {
+                visited.at(visit.id) = true;
+                continue;
+            }
+            const auto [position, inserted] = visited.emplace(visit.id, false);
+            if (!inserted)
+            {
+                if (!position->second)
+                {
+                    outError = {ResourceLoadErrorCode::PublishFailure,
+                                "Source replacement introduces a dependency cycle."};
+                    return false;
+                }
+                continue;
+            }
+            work.push_back({visit.id, true});
+            const auto edges = candidateEdges.find(visit.id);
+            const auto enqueue = [&work](const std::vector<ResourceId>& dependencies)
+            {
+                for (ResourceId id : dependencies)
+                    work.push_back({id});
+            };
+            if (edges != candidateEdges.end())
+                enqueue(*edges->second);
+            else
+                enqueue(m_dependencyGraph->GetDependencies(visit.id));
+        }
+        for (const auto& [id, edges] : candidateEdges)
+        {
+            (void)edges;
+            if (!visited.contains(id))
+            {
+                outError = {ResourceLoadErrorCode::PublishFailure,
+                            "Source replacement contains a resource outside its root closure."};
+                return false;
+            }
+        }
+
+        // Retire only old exclusively owned children that the complete new
+        // graph no longer reaches. Preserve dependent-before-dependency order.
+        for (ResourceId id : previousRemovalOrder)
+        {
+            if (id == root.GetId() || !replaceableIds.contains(id) || visited.contains(id))
+                continue;
+            obsoleteOwnedChildren.emplace_back(id, m_cache->TryAcquireLoadedForReplacement(id));
+        }
+    }
+
+    // Ready and Reloaded remain post-commit observations. Stage relinquished
+    // child events before the cache first consumes any old entry. This gate
+    // runs under cache -> lifecycle lock order, as in closure retirement.
+    ResourceCacheBatchPreCommit commitObsoleteEvents;
+    if (!obsoleteOwnedChildren.empty())
+    {
+        commitObsoleteEvents = [this](const ResourceCacheBatchSnapshot& children)
+        {
+            std::vector<ResourceLifecycleEvent> beforeUnload;
+            beforeUnload.reserve(children.size());
+            for (const auto& [id, resource] : children)
+            {
+                if (!resource)
+                    continue;
+                ResourceLifecycleEvent event;
+                event.type = ResourceLifecycleEventType::BeforeUnload;
+                event.resourceId = id;
+                event.resource = resource;
+                event.sourceDependencyRemoved = true;
+                beforeUnload.push_back(std::move(event));
+            }
+            std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+            if (beforeUnload.size() > m_lifecycleEvents.max_size() - m_lifecycleEvents.size())
+                return false;
+            m_lifecycleEvents.reserve(m_lifecycleEvents.size() + beforeUnload.size());
+
+            // The cache has already preflighted exact identities and allocated
+            // all insertions. These owner-database erases cannot allocate.
+            // No fallible publication work follows this commit boundary.
+            for (const auto& [id, resource] : children)
+            {
+                (void)resource;
+                m_registry->Unregister(id);
+                m_dependencyGraph->RemoveResource(id);
+            }
+            static_assert(std::is_nothrow_move_constructible_v<ResourceLifecycleEvent>);
+            for (auto& event : beforeUnload)
+                m_lifecycleEvents.push_back(std::move(event));
+            return true;
+        };
     }
 
     auto rollbackMetadata = [&]() noexcept
@@ -4327,8 +4781,9 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
         cacheBatch.reserve(staged.size());
         for (StagedPublication& publication : staged)
         {
-            m_registry->Register(publication.metadata);
             publication.registryChanged = true;
+            m_registry->Register(publication.metadata);
+            publication.graphChanged = true;
             if (publication.graphExisted)
             {
                 m_dependencyGraph->UpdateDependencies(publication.metadata.id,
@@ -4339,10 +4794,13 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
                 m_dependencyGraph->AddResource(publication.metadata.id,
                                                publication.metadata.dependencies);
             }
-            publication.graphChanged = true;
             cacheBatch.push_back(publication.resource.Get());
         }
-        if (!m_cache->StorePreparedBatch(cacheBatch))
+        const bool published = expectedReloadRoot
+            ? m_cache->ReplacePreparedBatch(cacheBatch, replacements, obsoleteOwnedChildren,
+                                             commitObsoleteEvents)
+            : m_cache->StorePreparedBatch(cacheBatch);
+        if (!published)
         {
             rollbackMetadata();
             rollbackRootOwnership();
@@ -4384,7 +4842,8 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
 
     // Re-publication after cache eviction also supersedes a pending closure.
     // Signal only after commit so failed publications leave it untouched.
-    static_cast<void>(ReactivatePublishedRoot(rootResourceId, assetKey));
+    if (!expectedReloadRoot)
+        static_cast<void>(ReactivatePublishedRoot(rootResourceId, assetKey));
 
     // No rollback-capable work remains. Release admission serialization before
     // calling arbitrary observers so callbacks may safely enqueue another load
@@ -4395,7 +4854,7 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
     // observers, not transaction participants: isolate exceptions so a bad
     // callback cannot roll back visible resources or leak contradictory Ready
     // events. Dependencies are still announced before the root.
-    auto notifyCommitted = [this](const ResourceHandle<IResource>& resource)
+    auto notifyCommitted = [this, &replacements](const ResourceHandle<IResource>& resource)
     {
         if (!resource)
             return;
@@ -4417,7 +4876,10 @@ bool ResourceManager::PublishPreparedBundle(const ResourcePathResolution& resolu
 
         try
         {
-            QueueLifecycleEvent(ResourceLifecycleEventType::Ready, resource.Get());
+            QueueLifecycleEvent(replacements.contains(resource.GetId())
+                                    ? ResourceLifecycleEventType::Reloaded
+                                    : ResourceLifecycleEventType::Ready,
+                                resource.Get());
         }
         catch (...)
         {

@@ -73,6 +73,7 @@ namespace RVX
         bool reverseWinding = false;
         bool skinned = false;
         bool usesMaterialParameterTable = false;
+        bool materialTransport = false;
 
         [[nodiscard]] bool IsValid() const noexcept;
     };

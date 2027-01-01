@@ -239,6 +239,8 @@ namespace RVX
         const Input& GetInput() const { return m_input; }
 
     private:
+        friend struct RuntimeServicesInputTestAccess;
+
         // =====================================================================
         // Internal Data
         // =====================================================================

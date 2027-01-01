@@ -7,6 +7,7 @@
 
 #include "Core/Subsystem/EngineSubsystem.h"
 #include "RenderContracts/IRenderResourceGateway.h"
+#include "Resource/Cooked/VirtualGeometryMeshStream.h"
 #include "Resource/ResourceDiagnosticsView.h"
 #include "Resource/ResourceHandle.h"
 #include "Resource/ResourceManager.h"
@@ -16,6 +17,7 @@
 
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -24,8 +26,34 @@
 #include <unordered_set>
 #include <vector>
 
+namespace RVX
+{
+    class RenderWorkBudget;
+}
+
 namespace RVX::Resource
 {
+    /** Frozen page-stream counters for one successfully copied V6 Create.
+     * No payload ownership, GPU submission or presentation is implied. */
+    struct VirtualGeometryPageActivity
+    {
+        AssetId assetId{};
+        uint64 sourceRevision = 0;
+        uint64 streamGeneration = 0;
+        uint64 epoch = 0;
+        uint32 meshIndex = RVX_INVALID_INDEX;
+        uint32 firstPage = RVX_INVALID_INDEX;
+        uint32 pageCount = 0;
+        uint32 waitTicks = 0;
+        bool copied = false;
+        VirtualGeometryPageStreamStats pages{};
+        // Live query fields, never a prediction from the CPU source revision.
+        RenderResourceHandle handle{};
+        uint64 committedContentRevision = 0;
+        // Actual gateway calls after the first attempt to enqueue this suffix.
+        uint32 enqueueRetries = 0;
+    };
+
     enum class RenderResourceResolveCode : uint8
     {
         Resolved = 0,
@@ -64,6 +92,12 @@ namespace RVX::Resource
         size_t pendingResourceCount = 0;
         size_t pendingUploadCount = 0;
         size_t retainedRequestCount = 0;
+        uint64 uploadBudgetAdmissions = 0;
+        uint64 uploadBudgetBusy = 0;
+        uint64 uploadBudgetTooLarge = 0;
+        uint64 uploadBudgetStale = 0;
+        uint64 uploadQueueTooLarge = 0;
+        uint64 uploadDependencyFailures = 0;
     };
 
     /** @brief Immutable evidence retained after ResourceSubsystem shutdown. */
@@ -126,8 +160,39 @@ namespace RVX::Resource
         bool ShouldTick() const override { return true; }
         void Tick(float deltaTime) override;
 
-        /** @brief Inject Render's non-owning narrow gateway. */
+        /**
+         * @brief Inject Render's non-owning gateway during composition.
+         * Use TrySetRenderResourceGateway for a checked replacement or detach.
+         */
         void SetRenderResourceGateway(IRenderResourceGateway* gateway);
+
+        /**
+         * @brief Leave the current gateway in place on rejection.
+         * Keep it alive until every reserved generation has been released
+         * or superseded and all pending uploads and retirements have drained.
+         * During shutdown only detachment is permitted.
+         */
+        [[nodiscard]] bool TrySetRenderResourceGateway(IRenderResourceGateway* gateway);
+
+        /**
+         * Configure the shared budget before the first render publication.
+         * The constructing thread owns setup until the registered update
+         * thread takes over. A null budget preserves unmetered operation.
+         */
+        [[nodiscard]] bool SetRenderWorkBudget(std::shared_ptr<RenderWorkBudget> budget);
+
+        /** Update owner only, after initialization and before any render publication.
+         * One static cooked mesh may opt in to a V6 Create. Ready describes CPU
+         * assembly or the copied upload, never GPU residency or drawing. */
+        [[nodiscard]] bool ConfigureVirtualGeometry(const VirtualGeometryStreamDesc& desc,
+                                                    std::string& error);
+        [[nodiscard]] VirtualGeometryMeshState GetVirtualGeometryState() const;
+        [[nodiscard]] std::string GetVirtualGeometryDiagnostic() const;
+        /** Update-thread CPU receipt. Remains available after normal request
+         * reclamation only while this exact asset generation is current.
+         * A nonzero committedContentRevision requires a current GPUReady
+         * observation for handle. It does not establish a visible draw. */
+        [[nodiscard]] std::optional<VirtualGeometryPageActivity> GetVirtualGeometryPageActivity() const;
 
         /** @brief Resolve the current generation. A new publication waiting for
          * an old handle to retire returns NotFound without exposing that handle. */
@@ -391,6 +456,8 @@ namespace RVX::Resource
             RenderResourceContentOperation operation =
                 RenderResourceContentOperation::Create;
             DeferredCreateSource deferredSource = DeferredCreateSource::None;
+            uint64 budgetEpoch = 0;
+            ModelTexturePublication publication{};
         };
 
         struct PendingUpload
@@ -401,6 +468,15 @@ namespace RVX::Resource
             ResourceUploadRequestRef request{};
             RenderUploadPriority priority = RenderUploadPriority::Normal;
             uint64 fifoOrder = 0;
+            uint64 budgetEpoch = 0;
+            ModelTexturePublication publication{};
+            // Retained only until the gateway admits V6 or refuses its extra bytes.
+            ResourceHandle<IResource> virtualSource{};
+            // Identity only. A rejected replacement must not displace the live source.
+            const IResource* replacementSource = nullptr;
+            // Count actual retries after the initial attempt, not update ticks.
+            uint32 virtualEnqueueRetries = 0;
+            bool virtualEnqueueDeferred = false;
         };
 
         struct TrackedResource
@@ -408,6 +484,10 @@ namespace RVX::Resource
             RenderResourceKind kind = RenderResourceKind::Invalid;
             RenderResourceHandle handle{};
             ResourceRetirementToken retirement{};
+            uint64 publicationEpoch = 0;
+            uint64 publicationRequestId = 0;
+            // Identity only. The CPU owner and unload event retain the object.
+            const IResource* publicationSource = nullptr;
         };
 
         struct RetainedRequest
@@ -415,11 +495,35 @@ namespace RVX::Resource
             AssetId assetId{};
             RenderResourceHandle handle{};
             ResourceUploadRequestRef request{};
+            const IResource* replacementSource = nullptr;
         };
 
         // =====================================================================
         // Internal Methods
         // =====================================================================
+        struct VirtualGeometrySelection
+        {
+            VirtualGeometryMeshStream stream;
+            CookedMeshSourceIdentity source{};
+            AssetId assetId{};
+            uint64 epoch = 0;
+            uint64 sourceRevision = 0;
+            uint32 waitTicks = 0;
+            uint32 maxEnqueueRetries = 0;
+            // Owned only by this gateway, source revision and budget epoch.
+            RenderResourceHandle reservedHandle{};
+            IRenderResourceGateway* reservationGateway = nullptr;
+            bool copied = false;
+            std::optional<VirtualGeometryPageActivity> activity;
+            RenderResourceHandle activityHandle{};
+            uint64 committedRevision = 0;
+            VirtualGeometryMeshState state = VirtualGeometryMeshState::Closed;
+            std::string diagnostic;
+        };
+
+        void PumpVirtualGeometry();
+        void FallBackVirtualGeometry(const char* reason);
+        [[nodiscard]] bool IsVirtualGeometryCandidate(const PendingResource& pending) const;
         bool IsOnUpdateThread() const;
         bool RequireUpdateThread(const char* operation);
         void HandleLifecycleEvent(const ResourceLifecycleEvent& event);
@@ -432,17 +536,20 @@ namespace RVX::Resource
             bool publishedRoot = false);
         void ProcessPendingResources();
         void ProcessPendingUploads();
+        void FailPendingTextureDependents(AssetId texture, uint64 budgetEpoch);
         void ProcessModelTextureStreaming();
         void TrackModelTextureStreaming(
             ResourceHandle<ModelResource> model);
-        void FailModelTextureStreamingForAsset(
-            AssetId assetId,
+        void FailModelTexturePublication(
+            const ModelTexturePublication& publication,
             const std::string& reason);
         void RetireModelTextureStreamingRequest(
             const RenderResourceHandle& handle);
         bool TryBuildPendingResource(PendingResource& pending);
         RenderResourceHandle ResolveDependency(AssetId assetId,
                                                RenderResourceKind kind) const;
+        [[nodiscard]] bool GatewayResourcesReleased() const;
+        [[nodiscard]] bool IsSupersededUnload(AssetId assetId, const IResource* source) const;
         void ReleaseAsset(AssetId assetId);
         void RemovePendingAsset(AssetId assetId, const IResource* unloaded = nullptr);
         [[nodiscard]] ResourceClosureRetirementAdmission
@@ -476,8 +583,11 @@ namespace RVX::Resource
         // resource maps so a tooling thread can be rejected safely while the
         // subsystem enters or leaves its owner-thread lifetime.
         mutable std::mutex m_publicationViewMutex;
-        std::thread::id m_publicationViewOwner{};
+        std::thread::id m_publicationViewOwner = std::this_thread::get_id();
         bool m_publicationViewAvailable = false;
+        std::shared_ptr<RenderWorkBudget> m_renderWorkBudget;
+        std::unique_ptr<VirtualGeometrySelection> m_virtualGeometry;
+        bool m_renderPublicationStarted = false;
         bool m_initialized = false;
         bool m_renderShuttingDown = false;
         bool m_renderBackendDrained = false;
@@ -493,6 +603,9 @@ namespace RVX::Resource
                            RetainedRequest,
                            RenderResourceHandleHash>
             m_retainedRequests{};
+        // One generation per slot, including releases no longer in the asset lookup.
+        // Only a gateway change needs to query this set.
+        std::unordered_map<uint32, uint32> m_gatewayGenerations{};
         std::vector<ResourceUploadRequestRef> m_localTerminalRequests{};
         std::vector<ResourceHandle<ModelResource>> m_streamingModels{};
         std::unordered_map<ResourceId,

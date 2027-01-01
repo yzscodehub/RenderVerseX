@@ -3,6 +3,7 @@
 #include "Render/GPUDriven/GPUCulling.h"
 #include "Render/Graph/RenderGraph.h"
 #include "Render/Material/MaterialClassification.h"
+#include "Render/Material/MaterialGPUEncoding.h"
 #include "RHI/RHI.h"
 
 #include <algorithm>
@@ -45,8 +46,10 @@
 #include "Passes/RigidRasterTranscript.h"
 #include "Passes/ShadowCasterVisibility.h"
 #include "Passes/ShadowPipelineBatch.h"
+#include "PostProcess/DisplayReadback.h"
 #include "RayTracing/DiffuseGICompletion.h"
 #include "RayTracing/PointBounceDiagnostics.h"
+#include "RayTracing/PointLightGI.h"
 #include "Render/Submission/RasterInstanceStream.h"
 #include "Render/Submission/RenderInstanceBatchPlan.h"
 #include "Render/Submission/RenderSubmissionStrategy.h"
@@ -106,6 +109,7 @@
 #include "Render/PostProcess/TAA.h"
 #include "Render/PostProcess/ToneMapping.h"
 #include "Render/PostProcess/Vignette.h"
+#include "Render/RayTracing/DiffuseGI.h"
 #include "Render/RayTracing/RayTracingResourceBindings.h"
 #include "Render/RayTracing/RayTracingScene.h"
 #include "Render/RayTracing/RayTracingSceneManager.h"
@@ -120,6 +124,7 @@
 #include "Context/RenderFrameTimingHistory.h"
 #include "Context/RenderFrameTimingOwner.h"
 #include "Diagnostics/FrameFeatureUploads.h"
+#include "Lighting/StaticLocalShadowCache.h"
 #include "Renderer/RenderPassRegistry.h"
 #include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderResourceResolver.h"
@@ -128,6 +133,7 @@
 #include "Resources/RenderSubmissionTracker.h"
 #include "Runtime/RenderResourceStatusTable.h"
 #include "Runtime/RenderViewHistoryCoordinator.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include "Resource/Types/MaterialResource.h"
 #include "Resource/Types/MeshResource.h"
 #include "Resource/Types/TextureResource.h"
@@ -138,6 +144,58 @@
 
 namespace RVX
 {
+    struct DiffuseGIHistoryTestAccess
+    {
+        static void Prime(DiffuseGIHistory& history, const DiffuseGIHistoryFrame& candidate)
+        {
+            history.m_candidate = candidate;
+            history.m_recorded = true;
+            history.m_graphExecutionAccepted = true;
+            for (auto* resolve : {&history.m_resolve, &history.m_environmentResolve})
+            {
+                resolve->m_hasPendingHistory = true;
+                resolve->m_pendingHistoryIndex = 1;
+                resolve->m_pendingHistoryIdentity = candidate.identity;
+                resolve->m_lastResolveStats.historyIdentity = candidate.identity;
+                resolve->m_lastResolveStats.executed = true;
+                resolve->m_lastResolveStats.historyCandidatePrepared = true;
+            }
+        }
+
+        static void RejectOne(DiffuseGIHistory& history, bool environment, bool wrongIdentity)
+        {
+            auto& resolve = environment ? history.m_environmentResolve : history.m_resolve;
+            if (wrongIdentity)
+                ++resolve.m_pendingHistoryIdentity.surfaceGeneration;
+            else
+                resolve.m_lastResolveStats.executed = false;
+        }
+
+        static uint32 CommittedAge(const DiffuseGIHistory& history)
+        {
+            return history.m_committed.irradianceAge;
+        }
+
+        static void InterruptRecording(DiffuseGIHistory& history)
+        {
+            history.m_recordAttempted = true;
+            history.m_recorded = false;
+            history.m_graphExecutionAccepted = false;
+        }
+
+        static bool BothMatch(const DiffuseGIHistory& history, bool committed, bool pending)
+        {
+            for (const auto* resolve : {&history.m_resolve, &history.m_environmentResolve})
+            {
+                if (resolve->m_committedHistoryIndex != (committed ? 1u : 0u) ||
+                    resolve->m_hasPendingHistory != pending ||
+                    resolve->m_lastResolveStats.historyCommitted != committed)
+                    return false;
+            }
+            return true;
+        }
+    };
+
     struct GroundTruthAmbientOcclusionTestAccess
     {
         static void PrimePendingHistory(
@@ -439,29 +497,6 @@ namespace RVX
                 *frame, sceneDatabase, *registry).IsApplied();
             renderer.SetGPUDrivenCullingMode(requestedGPUDrivenMode);
             return accepted;
-        }
-
-        static bool CommitPendingTemporalPresentationForTesting(
-            SceneRenderer& renderer)
-        {
-            if (!renderer.m_viewHistoryCoordinator ||
-                !renderer.m_activeViewHistoryCandidate.has_value() ||
-                !renderer.m_pendingTemporalPresentationState.has_value() ||
-                renderer.m_pendingTemporalPresentationState->historyIdentity !=
-                    *renderer.m_activeViewHistoryCandidate ||
-                !renderer.m_viewHistoryCoordinator->CommitPresented(
-                    *renderer.m_activeViewHistoryCandidate))
-            {
-                return false;
-            }
-
-            renderer.m_renderScene.MarkAcceptedFrameRendered();
-            renderer.m_presentedTemporalPresentationState =
-                renderer.m_pendingTemporalPresentationState;
-            renderer.m_activeViewHistoryCandidate.reset();
-            renderer.m_activeViewHistoryAvailability.reset();
-            renderer.m_pendingTemporalPresentationState.reset();
-            return true;
         }
 
         static ScreenSpaceOutlinePass*
@@ -1326,6 +1361,15 @@ namespace RVX
             renderer.m_frameAccessSnapshotRollback.pending = true;
         }
 
+        static void MarkProvisionalTextureForTesting(
+            SceneRenderer& renderer, RenderResourceRegistry& registry,
+            RenderResourceHandle resource, const RHITextureAccessSnapshot& previous)
+        {
+            renderer.m_renderResourceRegistry = &registry;
+            renderer.m_frameAccessSnapshotRollback.pending = true;
+            renderer.m_frameAccessSnapshotRollback.resourceTextures.push_back({resource, previous});
+        }
+
         static bool HasProvisionalAccessForTesting(
             const SceneRenderer& renderer)
         {
@@ -1360,6 +1404,29 @@ namespace RVX
             RenderExecutionReceipt receipt)
         {
             renderer.m_pendingRenderExecutionReceipt = std::move(receipt);
+        }
+
+        static uint64 CommittedViewSequence(const SceneRenderer& renderer)
+        {
+            const auto& view = renderer.m_viewHistoryCoordinator->GetLastPresentedIdentity();
+            return view ? view->previousFrame.frameSequence : 0;
+        }
+
+        static bool HasPendingViewReset(const SceneRenderer& renderer)
+        {
+            return renderer.m_viewHistoryCoordinator->HasPendingReset();
+        }
+
+        static DiffuseGIHistory& PrimeSplitIrradiance(SceneRenderer& renderer)
+        {
+            auto& composition = EnsureDefaultRenderComposition(renderer);
+            auto& history = *composition.GetDiffuseGIHistory();
+            DiffuseGIHistoryFrame frame{};
+            frame.identity = renderer.m_activeViewHistoryCandidate.value();
+            frame.splitPointLight = true;
+            frame.irradianceAge = 3;
+            DiffuseGIHistoryTestAccess::Prime(history, frame);
+            return history;
         }
 
         static void SetPendingReflectionForTesting(
@@ -1778,6 +1845,8 @@ namespace
     public:
         explicit FakePipeline(const RHIGraphicsPipelineDesc& desc)
             : debugName(desc.debugName ? desc.debugName : "")
+            , depthStencilState(desc.depthStencilState)
+            , depthStencilFormat(desc.depthStencilFormat)
         {
         }
 
@@ -1826,6 +1895,8 @@ namespace
         }
 
         std::string debugName;
+        RHIDepthStencilState depthStencilState{};
+        RHIFormat depthStencilFormat = RHIFormat::Unknown;
 
     private:
         bool m_compute = false;
@@ -2742,6 +2813,9 @@ namespace
         bool requestCSM = false;
         bool requestTextureIBL = false;
         std::vector<LightingLightCandidate> localLightCandidates{};
+        bool emptyCSMRange = false;
+        uint64 stableSceneRevision = 0;
+        uint64 stableCameraEntity = 0;
     };
 
     void RebuildTestRecordFrameSnapshot(RenderPassRecordContext& context)
@@ -2774,12 +2848,12 @@ namespace
 
         context.featureFrameIdentity = {
             context.identity.frameSequence,
-            context.identity.frameSequence + 1000u,
+            options.stableSceneRevision ? options.stableSceneRevision : context.identity.frameSequence + 1000u,
             1u,
             1u};
         context.featureViewIdentity = {
             1u,
-            context.identity.frameSequence + 2000u,
+            options.stableCameraEntity ? options.stableCameraEntity : context.identity.frameSequence + 2000u,
             context.identity.viewOrdinal,
             ViewRole::Main};
 
@@ -2793,7 +2867,7 @@ namespace
         request.pointLightCapacity = LightManager::MaxPointLights;
         request.spotLightCapacity = LightManager::MaxSpotLights;
         request.csm.requested = options.requestCSM;
-        request.csm.inputsReady = options.requestCSM;
+        request.csm.inputsReady = options.requestCSM && !options.emptyCSMRange;
         request.csm.cascadeCount = options.requestCSM ? 1u : 0u;
         request.csm.configurationRevision = options.requestCSM ? 1u : 0u;
         request.ibl.requested = options.requestTextureIBL;
@@ -5106,6 +5180,8 @@ namespace
     class RenderPassValidationFixture : public ::testing::Test
     {
     protected:
+        void CheckPointShadowFaces(bool emptyCSMRange);
+
         static void SetUpTestSuite()
         {
             Log::Initialize();
@@ -5211,7 +5287,9 @@ namespace
             return item;
         }
 
-        void VerifyStagedLighting(bool injectFailure, bool retry = false);
+        enum class RebindResults : uint8 { Never, BeforeRegistration, BeforeExecution };
+        void VerifyStagedLighting(bool injectFailure, bool retry = false,
+                                  RebindResults rebind = RebindResults::Never);
 
         void VerifyTransparentMaterialSequence(bool failFirstView)
         {
@@ -7363,6 +7441,62 @@ TEST(RenderPassStatusValidation, BuiltInProductionPassStatusesAreHonest)
     EXPECT_TRUE(transparentPass.IsRequestedEnabled());
     EXPECT_TRUE(transparentPass.IsSupported());
     EXPECT_TRUE(transparentPass.IsEnabled());
+}
+
+TEST(RenderPassStatusValidation, DisplayReadbackRejectsWrongOwnersAndClosesFailedRequests)
+{
+    FakeDevice device;
+    device.EnableRayTracing(); // Select a supported fake DX12 device on all hosts.
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+
+    auto texture = RHITextureDesc::RenderTarget(2560, 1440, RHIFormat::RGBA16_FLOAT);
+    texture.usage = texture.usage | RHITextureUsage::ShaderResource | RHITextureUsage::CopySrc;
+    const auto hdr = graph.CreateTexture(texture);
+    const auto sibling = graph.CreateTexture(texture);
+    texture.format = RHIFormat::BGRA8_UNORM;
+    const auto tone = graph.CreateTexture(texture);
+    RHIBufferDesc desc;
+    desc.size = desc.stride = 48;
+    desc.memoryType = RHIMemoryType::Default;
+    desc.usage = RHIBufferUsage::Structured | RHIBufferUsage::UnorderedAccess |
+                 RHIBufferUsage::ShaderResource | RHIBufferUsage::CopySrc;
+    const auto exposure = graph.CreateBuffer(desc);
+    const auto prior = graph.CreateBuffer(desc);
+    struct Inputs {};
+    graph.AddPass<Inputs>("ExposureAdaptation", RenderGraphPassType::Compute,
+        [exposure](RenderGraphBuilder& builder, Inputs&)
+        {
+            builder.Write(exposure, MakeRGAccessDesc(RHIResourceState::UnorderedAccess, RHIShaderStage::Compute));
+        },
+        [](const Inputs&, RHICommandContext&) {});
+    graph.AddPass<Inputs>("ToneMapping", RenderGraphPassType::Graphics,
+        [hdr, exposure, tone](RenderGraphBuilder& builder, Inputs&)
+        {
+            builder.Read(hdr, RHIResourceState::ShaderResource, RHIShaderStage::Pixel);
+            builder.Read(exposure, RHIResourceState::ShaderResource, RHIShaderStage::Pixel);
+            builder.Write(tone, RHIResourceState::RenderTarget);
+        },
+        [](const Inputs&, RHICommandContext&) {});
+
+    auto wrong = std::make_shared<DisplayReadback>();
+    EXPECT_FALSE(wrong->AddReadback(graph, device, sibling, exposure, tone, 9, 1, 42));
+    EXPECT_FALSE(wrong->AddReadback(graph, device, hdr, exposure, tone, 9, 1, 42));
+    auto stale = std::make_shared<DisplayReadback>();
+    EXPECT_FALSE(stale->AddReadback(graph, device, hdr, prior, tone, 9, 1, 42));
+    EXPECT_EQ(graph.GetRecordedPassCount(), 2u);
+
+    auto owner = std::make_shared<DisplayReadback>();
+    ASSERT_TRUE(owner->AddReadback(graph, device, hdr, exposure, tone, 9, 1, 42));
+    EXPECT_EQ(graph.GetRecordedPassCount(), 3u);
+    RenderDisplayCapture out;
+    out.requestId = 17;
+    out.hdrRGBA16F.push_back(11);
+    EXPECT_FALSE(owner->ResolveAfterIdle(9, 1, out));
+    EXPECT_TRUE(out.hdrRGBA16F.empty());
+    EXPECT_EQ(out.requestId, 0u);
+    EXPECT_FALSE(owner->AddReadback(graph, device, hdr, exposure, tone, 9, 1, 42));
+    EXPECT_EQ(graph.GetRecordedPassCount(), 3u);
 }
 
 TEST(RenderPassStatusValidation, DefaultGraphAdapterValueCapturesViewsAcrossGraphsAndFrames)
@@ -11604,6 +11738,22 @@ TEST_F(RenderPassValidationFixture,
     RenderGraphValidationAccess::Compile(invalidGraph);
     EXPECT_FALSE(invalidResults->directionalShadowOutput.enabled);
     EXPECT_EQ(0u, invalidResults->shadowStats.configuredCascadeCount);
+    EXPECT_EQ(0u, invalidGraph.GetCompileStats().totalPasses);
+
+    // A distant model-inspection camera may have no overlap with CSM at all.
+    view.nearPlane = 350.0f;
+    view.farPlane = 1600.0f;
+    pass.SetConfig(config);
+    RenderGraph distantGraph;
+    RenderGraphValidationAccess::SetDevice(distantGraph, &device);
+    RenderFrameExecutionReport distantReport = MakeExecutionReport(compiled.plan);
+    const auto distant = AddTypedShadowRecording(
+        distantGraph, pass, view, drawItems, drawItems, compiled.plan,
+        preparation, distantReport, MakeShadowPrimaryLight());
+    RenderGraphValidationAccess::Compile(distantGraph);
+    EXPECT_FALSE(distant->directionalShadowOutput.enabled);
+    EXPECT_EQ(0u, distant->shadowStats.declaredCascadeResourceCount);
+    EXPECT_EQ(0u, distantGraph.GetCompileStats().totalPasses);
 }
 
 TEST_F(RenderPassValidationFixture, ShadowPassStabilizesCascadeCentersToShadowTexels)
@@ -11805,7 +11955,7 @@ TEST_F(RenderPassValidationFixture, ShadowPassSingleCascadeStillDeclaresArrayCom
     ASSERT_NE(desc, nullptr);
     EXPECT_EQ(desc->arraySize, RVX_MIN_DIRECTIONAL_SHADOW_ARRAY_LAYERS);
     EXPECT_EQ(desc->optimizedClearValue.type, RHIOptimizedClearValueType::DepthStencil);
-    EXPECT_FLOAT_EQ(desc->optimizedClearValue.depthStencil.depth, pipelineCache.GetDepthClearValue());
+    EXPECT_FLOAT_EQ(desc->optimizedClearValue.depthStencil.depth, 1.0f);
     EXPECT_EQ(desc->optimizedClearValue.depthStencil.stencil, 0u);
     ASSERT_EQ(results->directionalShadowOutput.cascadeViewProjections.size(),
               static_cast<size_t>(1));
@@ -11998,6 +12148,8 @@ TEST_F(RenderPassValidationFixture, ShadowPipelineBatchSeparatesVariantsAndRetri
     EXPECT_EQ(rigid(), nullptr);
     RHIPipeline* const first = rigid();
     ASSERT_NE(first, nullptr);
+    EXPECT_EQ(static_cast<const FakePipeline*>(first)->depthStencilState.depthCompareOp,
+              RHICompareOp::Less);
     EXPECT_EQ(retains, 2u);
     EXPECT_EQ(queries() - initial, 2u);
 
@@ -12007,6 +12159,8 @@ TEST_F(RenderPassValidationFixture, ShadowPipelineBatchSeparatesVariantsAndRetri
         const auto held = retains;
         auto* selected = batch.Resolve(usage, path, masked, cull, reverse);
         ASSERT_NE(selected, nullptr);
+        EXPECT_EQ(static_cast<const FakePipeline*>(selected)->depthStencilState.depthCompareOp,
+                  usage == Usage::LocalForwardZ ? RHICompareOp::LessEqual : RHICompareOp::Less);
         EXPECT_NE(selected, first);
         EXPECT_EQ(rigid(), first);
         EXPECT_EQ(batch.Resolve(usage, path, masked, cull, reverse), selected);
@@ -12413,6 +12567,8 @@ TEST_F(RenderPassValidationFixture, ShadowPassExecuteResolvesCascadeViewsAndDraw
         DefaultLitDirectVertexInputMode::Rigid);
     ASSERT_NE(shadowPipeline, nullptr);
     EXPECT_NE(shadowPipeline, pipelineCache.GetDepthOnlyPipeline());
+    EXPECT_EQ(static_cast<const FakePipeline*>(shadowPipeline)->depthStencilState.depthCompareOp,
+              RHICompareOp::Less);
     ASSERT_EQ(ctx.pipelineSequence.size(), static_cast<size_t>(config.numCascades));
     for (RHIPipeline* const pipeline : ctx.pipelineSequence)
     {
@@ -12459,10 +12615,100 @@ TEST_F(RenderPassValidationFixture, ShadowPassExecuteResolvesCascadeViewsAndDraw
         EXPECT_EQ(renderPass.colorAttachmentCount, 0u);
         EXPECT_TRUE(renderPass.hasDepthStencil);
         ASSERT_NE(renderPass.depthStencilAttachment.view, nullptr);
+        EXPECT_EQ(renderPass.depthStencilAttachment.depthLoadOp, RHILoadOp::Clear);
+        EXPECT_FLOAT_EQ(renderPass.depthStencilAttachment.clearValue.depth, 1.0f);
         EXPECT_EQ(renderPass.depthStencilAttachment.view->GetSubresourceRange().baseArrayLayer, i);
         EXPECT_EQ(renderPass.depthStencilAttachment.view->GetSubresourceRange().arrayLayerCount, 1u);
         EXPECT_EQ(renderPass.depthStencilAttachment.view->GetSubresourceRange().aspect, RHITextureAspect::Depth);
     }
+}
+
+TEST_F(RenderPassValidationFixture, DirectionalShadowPassUsesForwardDepthWithReverseZCamera)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE(true, false, true);
+    ASSERT_TRUE(pipelineCache.GetConfig().reverseZ);
+    ASSERT_FLOAT_EQ(pipelineCache.GetDepthClearValue(), 0.0f);
+    const auto* cameraPipeline = static_cast<const FakePipeline*>(pipelineCache.GetDepthOnlyPipeline());
+    ASSERT_NE(cameraPipeline, nullptr);
+    EXPECT_EQ(cameraPipeline->depthStencilState.depthCompareOp, RHICompareOp::GreaterEqual);
+
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+    view.viewportWidth = 320;
+    view.viewportHeight = 180;
+    view.aspectRatio = 16.0f / 9.0f;
+    view.fieldOfView = 1.0472f;
+    view.nearPlane = 0.1f;
+    view.farPlane = 100.0f;
+    view.cameraPosition = Vec3(0.0f, 0.0f, 5.0f);
+    view.cameraForward = Vec3(0.0f, 0.0f, -1.0f);
+    view.viewMatrix = glm::lookAt(view.cameraPosition, view.cameraPosition + view.cameraForward,
+                                  Vec3(0.0f, 1.0f, 0.0f));
+    view.inverseViewMatrix = glm::inverse(view.viewMatrix);
+    view.projectionMatrix = MakePerspective(view.fieldOfView, view.aspectRatio,
+                                            view.farPlane, view.nearPlane);
+    view.viewProjectionMatrix = view.projectionMatrix * view.viewMatrix;
+    const Vec4 cameraNear = view.projectionMatrix * Vec4(0.0f, 0.0f, -view.nearPlane, 1.0f);
+    const Vec4 cameraFar = view.projectionMatrix * Vec4(0.0f, 0.0f, -view.farPlane, 1.0f);
+    ASSERT_NEAR(cameraNear.z / cameraNear.w, 1.0f, 0.00001f);
+    ASSERT_NEAR(cameraFar.z / cameraFar.w, 0.0f, 0.00001f);
+
+    const auto meshBuffers = gpuResources.GetMeshBuffers(meshResource->GetId());
+    ASSERT_TRUE(meshBuffers.IsValid());
+    auto caster = MakeDrawItem(MaterialRenderMode::Opaque);
+    caster.packet = MakeDepthPacket(scene, 0, 0, meshBuffers, caster.material,
+                                    RenderMaterialMode::Opaque, RenderDrawFlags::CastsShadow);
+    const std::vector<RenderDrawItem> opaque{caster}, masked;
+    const auto preparation = PrepareShadowPackets(opaque);
+    const auto compiled = CompileForcedDirectPlan(preparation, 0x19D0u);
+    ASSERT_TRUE(compiled.succeeded);
+    auto report = MakeExecutionReport(compiled.plan);
+
+    ShadowPassConfig config;
+    config.numCascades = 1;
+    config.shadowMapSize = 64;
+    ShadowPass pass;
+    ConfigureResources(pass, gpuResources, pipelineCache);
+    pass.SetConfig(config);
+    pass.SetEnabled(true);
+    const auto light = MakeShadowPrimaryLight();
+    const auto results = AddTypedShadowRecording(graph, pass, view, opaque, masked,
+                                                  compiled.plan, preparation, report, light);
+    RenderGraphValidationAccess::Compile(graph);
+    ASSERT_TRUE(graph.GetCompileStats().compileValid);
+    const auto& output = results->directionalShadowOutput;
+    ASSERT_TRUE(output.enabled);
+    ASSERT_EQ(output.cascadeViewProjections.size(), 1u);
+    const Mat4& lightViewProjection = output.cascadeViewProjections.front();
+    const Vec4 nearer = lightViewProjection * Vec4(0.0f, 0.0f, 0.0f, 1.0f);
+    const Vec4 farther = lightViewProjection * Vec4(light.direction, 1.0f);
+    EXPECT_GT(farther.z / farther.w, nearer.z / nearer.w);
+
+    const auto* texture = graph.GetTextureDesc(output.shadowMap);
+    ASSERT_NE(texture, nullptr);
+    EXPECT_EQ(texture->format, pipelineCache.GetConfig().depthStencilFormat);
+    ASSERT_EQ(texture->optimizedClearValue.type, RHIOptimizedClearValueType::DepthStencil);
+    EXPECT_FLOAT_EQ(texture->optimizedClearValue.depthStencil.depth, 1.0f);
+
+    RecordingCommandContext commands;
+    RenderGraphValidationAccess::Execute(graph, commands);
+    ASSERT_EQ(commands.renderPasses.size(), 1u);
+    ASSERT_TRUE(commands.renderPasses.front().hasDepthStencil);
+    const auto& depth = commands.renderPasses.front().depthStencilAttachment;
+    ASSERT_NE(depth.view, nullptr);
+    EXPECT_EQ(depth.view->GetFormat(), texture->format);
+    EXPECT_EQ(depth.depthLoadOp, RHILoadOp::Clear);
+    EXPECT_EQ(depth.depthStoreOp, RHIStoreOp::Store);
+    EXPECT_FLOAT_EQ(depth.clearValue.depth, 1.0f);
+    ASSERT_EQ(commands.drawIndexedCount, 1u);
+    ASSERT_EQ(commands.pipelineSequence.size(), 1u);
+    const auto* shadowPipeline = static_cast<const FakePipeline*>(commands.pipelineSequence.front());
+    ASSERT_NE(shadowPipeline, nullptr);
+    EXPECT_NE(shadowPipeline, cameraPipeline);
+    EXPECT_EQ(shadowPipeline->depthStencilFormat, texture->format);
+    EXPECT_TRUE(shadowPipeline->depthStencilState.depthTestEnable);
+    EXPECT_TRUE(shadowPipeline->depthStencilState.depthWriteEnable);
+    EXPECT_EQ(shadowPipeline->depthStencilState.depthCompareOp, RHICompareOp::Less);
 }
 
 TEST_F(RenderPassValidationFixture,
@@ -12578,6 +12824,8 @@ TEST_F(RenderPassValidationFixture,
     ASSERT_TRUE(graph.GetCompileStats().compileValid);
     ASSERT_EQ(1u, graph.GetDiagnostics().passes.size());
     EXPECT_TRUE(graph.GetDiagnostics().passes[0].usages.empty());
+    EXPECT_EQ(graph.GetCompileStats().emptyPassUsageCount, 1u);
+    EXPECT_EQ(graph.GetCompileStats().validationWarningCount, 0u);
 
     statuses = registry.GetPassStatuses();
     ASSERT_EQ(1u, statuses.size());
@@ -12661,6 +12909,8 @@ TEST_F(RenderPassValidationFixture,
     ASSERT_TRUE(graph.GetCompileStats().compileValid);
     ASSERT_EQ(graph.GetDiagnostics().passes.size(), 1U);
     EXPECT_TRUE(graph.GetDiagnostics().passes[0].usages.empty());
+    EXPECT_EQ(graph.GetCompileStats().emptyPassUsageCount, 1u);
+    EXPECT_EQ(graph.GetCompileStats().validationWarningCount, 0u);
 
     RecordingCommandContext commands;
     RenderGraphValidationAccess::Execute(graph, commands);
@@ -13755,6 +14005,7 @@ TEST_F(RenderPassValidationFixture,
     pass.AddToGraph(missingColorGraph, missingColor);
     RecordingCommandContext missingColorCommands;
     expectNoUsageOrCommands(missingColorGraph, missingColorCommands);
+    EXPECT_EQ(missingColorGraph.GetCompileStats().validationWarningCount, 1u);
 
     pass.SetEnabled(false);
     RenderGraph disabledGraph;
@@ -14070,9 +14321,8 @@ TEST(RenderPassValidation,
         RenderAntiAliasingMode::TAA,
         true));
     EXPECT_EQ(renderer.GetViewData().currentTemporalJitter.phaseIndex, 0u);
-    ASSERT_TRUE(
-        SceneRendererTestAccess::CommitPendingTemporalPresentationForTesting(
-            renderer));
+    renderer.MarkAcceptedFramePresented();
+    ASSERT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), 101u);
 
     ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(
         renderer,
@@ -18176,11 +18426,27 @@ TEST(RenderPassValidation,
     EXPECT_FALSE(outline->HasPendingQualificationProbe());
 }
 
+TEST(DiffuseGIFrameRecorderValidation, ShutdownDetachesBorrowedSceneResources)
+{
+    DiffuseGI transport;
+    EXPECT_EQ(transport.GetResourceContentRevision(), 0u);
+    {
+        RenderResourceRegistry resources;
+        transport.Initialize(nullptr, nullptr, nullptr, &resources, nullptr, nullptr);
+        ASSERT_NE(resources.GetContentRevision(), 0u);
+        EXPECT_EQ(transport.GetResourceContentRevision(), resources.GetContentRevision());
+        transport.Shutdown();
+        ASSERT_EQ(transport.GetResourceContentRevision(), 0u);
+    }
+    transport.Shutdown();
+    EXPECT_EQ(transport.GetResourceContentRevision(), 0u);
+}
+
 TEST(DiffuseGIFrameRecorderValidation, ReceiptRequiresExactRecordedWork)
 {
     const RenderFrameIdentity frame{23, 3, 1, 2};
     const RenderViewIdentity view{5, 1};
-    const DiffuseGIFrameRecording recording{7, 9, frame, view, 6};
+    const ReflectionRecording recording{7, 9, frame, view, 6};
     const RenderFeatureGraphExecutionEvidence complete{
         .featureId = BuiltinRenderFeatureIds::ReflectionResolve,
         .graphIdentity = 7,
@@ -18192,7 +18458,22 @@ TEST(DiffuseGIFrameRecorderValidation, ReceiptRequiresExactRecordedWork)
         .semanticExecutionSucceeded = true,
     };
     EXPECT_TRUE(recording.MatchesExecution(complete));
-    EXPECT_FALSE(DiffuseGIFrameRecording{}.MatchesExecution(complete));
+    EXPECT_FALSE(ReflectionRecording{}.MatchesExecution(complete));
+
+    auto indirect = recording;
+    indirect.owner = BuiltinRenderFeatureIds::DiffuseGI;
+    auto gi = complete;
+    gi.featureId = BuiltinRenderFeatureIds::DiffuseGI;
+    EXPECT_FALSE(indirect.MatchesExecution(complete));
+    EXPECT_FALSE(recording.MatchesExecution(gi));
+    EXPECT_FALSE(indirect.MatchesExecution(gi)); // Extra passes cannot substitute for a GI chain.
+    gi.graphPassCount = gi.executedGraphPassCount = 6;
+    EXPECT_TRUE(indirect.MatchesExecution(gi));
+    gi.contractCompletedWithoutGraphWork = true;
+    EXPECT_FALSE(indirect.MatchesExecution(gi));
+    gi.contractCompletedWithoutGraphWork = false;
+    gi.graphPassCount = gi.executedGraphPassCount = 5;
+    EXPECT_FALSE(indirect.MatchesExecution(gi));
 
     auto stale = complete;
     ++stale.recordingGeneration;
@@ -18255,6 +18536,73 @@ TEST(DiffuseGIFrameRecorderValidation, PointBounceHistoryIsIsolatedAcrossLightin
     EXPECT_EQ(select(), Mode::Disabled);
     second.pointLight.lightId = 0;
     EXPECT_EQ(select(), Mode::Disabled);
+}
+
+TEST(VirtualGeometryFrameValidation, FreezesSubmissionSettingsAndCaptureOutsideDrawTable)
+{
+    RenderSceneDatabase database;
+    const auto empty = SceneRendererTestAccess::MakeEmptyFrameForTesting(
+        database, 121, RenderPipelineRecipe::DeferredQuality, RenderAntiAliasingMode::TAA);
+    ASSERT_NE(empty, nullptr);
+    auto settings = empty->GetSettings();
+    EXPECT_FALSE(settings.enableVirtualGeometry);
+    settings.enableVirtualGeometry = true;
+    settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+    RenderFrameCaptureRequest request;
+    request.requestId = 912;
+    request.kind = RenderFrameCaptureKind::Color;
+    request.width = empty->GetHeader().outputWidth;
+    request.height = empty->GetHeader().outputHeight;
+    const auto make = [&]
+    {
+        return RenderFramePacketV5::Create(empty->GetHeader(), empty->GetView(),
+            settings, request, empty->GetExtractionDiagnostics());
+    };
+    const auto packet = make();
+    ASSERT_NE(packet, nullptr);
+    settings.deferredDirectInstancing = true;
+    EXPECT_EQ(nullptr, make());
+    settings.deferredDirectInstancing = false;
+    settings.instancingMode = RenderInstancingMode::Disabled;
+    EXPECT_NE(nullptr, make());
+    settings.captureGeometrySurfaces = true;
+    EXPECT_NE(nullptr, make());
+    settings.enableVirtualGeometry = false;
+    EXPECT_NE(nullptr, make());
+    settings.instancingMode = static_cast<RenderInstancingMode>(255);
+    EXPECT_EQ(nullptr, make());
+    settings.instancingMode = RenderInstancingMode::Auto;
+    settings.captureGeometrySurfaces = false;
+    settings.enableVirtualGeometry = true;
+    settings.gpuCulling.mode = RenderGPUDrivenMode::Auto;
+    EXPECT_EQ(nullptr, make());
+    settings.gpuCulling.mode = RenderGPUDrivenMode::ForceDisabled;
+    settings.pipelineRequest.recipe = RenderPipelineRecipe::ForwardStandard;
+    EXPECT_EQ(nullptr, make());
+
+    RenderScene scene;
+    RenderResourceRegistry registry;
+    ASSERT_TRUE(scene.ApplyFrameV5(*packet, database, registry).IsApplied());
+    RenderPassRecordContext context;
+    context.renderScene = &scene;
+    context.identity.frameSequence = 121;
+    RenderPassRecordResults results;
+    const auto frozen = MakeRenderPassFrameSnapshot(context, results);
+    ASSERT_TRUE(frozen);
+    EXPECT_FALSE(frozen->scene.GetSettings().enableVirtualGeometry);
+    EXPECT_EQ(frozen->scene.GetCaptureRequest().requestId, 0u);
+    scene.Clear();
+    const auto next = MakeRenderPassFrameSnapshot(context, results);
+    EXPECT_FALSE(next->enableVirtualGeometry);
+    EXPECT_EQ(next->captureRequest.requestId, 0u);
+    EXPECT_TRUE(frozen->enableVirtualGeometry);
+    EXPECT_EQ(frozen->captureRequest.requestId, 912u);
+    EXPECT_EQ(frozen->captureRequest.kind, RenderFrameCaptureKind::Color);
+    EXPECT_EQ(frozen->captureRequest.width, request.width);
+    EXPECT_EQ(frozen->captureRequest.height, request.height);
+    const auto copy = *frozen;
+    EXPECT_TRUE(copy.enableVirtualGeometry);
+    EXPECT_EQ(copy.captureRequest.requestId, 912u);
 }
 
 TEST(DiffuseGIFrameRecorderValidation, PointBounceAdmitsOnlyVisibleZeroCandelaControls)
@@ -18336,6 +18684,34 @@ TEST(DiffuseGIFrameRecorderValidation, PointBounceMatchesOnlyTheCommittedPresent
         if (bad == 4) stats.completed = false;
         DiffuseGICompletion::MatchPresentation(stats, bad != 5, bad == 6 ? 18 : 17);
         EXPECT_FALSE(stats.pointBounce) << bad;
+    }
+}
+
+TEST(DiffuseGIFrameRecorderValidation, StaleOrDisabledPointLightsCannotBeReportedOnAnotherPresentation)
+{
+    RenderDiffuseGIStats active;
+    active.frameSequence = active.historyFrameSequence = 17;
+    active.completed = active.historyCommitted = active.pointLightsEnabled = true;
+    active.pointLightCount = 2;
+    active.pointLightRays = 14;
+    active.pointLightVisible = 6;
+    active.pointLightTruncated = 1;
+    DiffuseGICompletion::MatchPresentation(active, false, 17, true);
+    ASSERT_TRUE(active.pointLightsEnabled);
+    ASSERT_EQ(active.pointLightVisible, 6u);
+    for (uint32 bad = 0; bad < 8; ++bad)
+    {
+        auto stats = active;
+        if (bad == 0) ++stats.frameSequence;
+        if (bad == 1) ++stats.historyFrameSequence;
+        if (bad == 2) stats.failureMask = 1;
+        if (bad == 3) stats.historyCommitted = false;
+        if (bad == 4) stats.completed = false;
+        if (bad == 5) stats.invalidSamples = 1;
+        DiffuseGICompletion::MatchPresentation(stats, false, bad == 6 ? 18 : 17, bad != 7);
+        EXPECT_FALSE(stats.pointLightsEnabled);
+        EXPECT_EQ(stats.pointLightCount | stats.pointLightRays | stats.pointLightVisible |
+                  stats.pointLightTruncated, 0u);
     }
 }
 
@@ -18625,11 +19001,132 @@ TEST(DiffuseGIFrameRecorderValidation, PointBounceRequiresOneCurrentAdmittedLigh
     request.lightCandidates.push_back(candidate);
     ASSERT_TRUE(setPlan());
     EXPECT_EQ(PointBounce::SelectLight(ctx).lightId, 0u);
+    PointLightGI::Snapshot selected;
+    ctx.enablePointLightDiffuseGI = true;
+    EXPECT_FALSE(PointLightGI::Select(ctx, selected));
+    const auto probe = ctx.pointBounceProbe;
+    ctx.pointBounceProbe.reset();
+    ASSERT_TRUE(PointLightGI::Select(ctx, selected));
+    EXPECT_TRUE(selected.enabled);
+    EXPECT_EQ(selected.count, 2u);
+    EXPECT_NE(selected.ids[0], selected.ids[1]);
+    EXPECT_EQ(selected.positionRange[1], Vec4(candidate.position, candidate.range));
+    EXPECT_EQ(selected.colorCandela[1], Vec4(candidate.color, 20.0f));
+    ++ctx.featureViewIdentity.cameraEntityPacked;
+    EXPECT_FALSE(PointLightGI::Select(ctx, selected));
+    EXPECT_FALSE(selected.enabled);
+    ctx.featureViewIdentity = request.viewIdentity;
+    ++ctx.featureFrameIdentity.sceneRevision;
+    EXPECT_FALSE(PointLightGI::Select(ctx, selected));
+    ctx.featureFrameIdentity = request.frameIdentity;
+    ctx.litReflections = true;
+    EXPECT_FALSE(PointLightGI::Select(ctx, selected));
+    ctx.litReflections = false;
     request.pointLightCapacity = 1;
     request.allowLocalLightTruncation = true;
     ASSERT_TRUE(setPlan());
     ASSERT_EQ(ctx.lightingPlan->GetLocalLights().size(), 1u);
+    EXPECT_FALSE(PointLightGI::Select(ctx, selected));
+    ctx.pointBounceProbe = probe;
     EXPECT_EQ(PointBounce::SelectLight(ctx).lightId, 0u);
+    ctx.pointBounceProbe.reset();
+    request.pointLightCapacity = 3;
+    request.allowLocalLightTruncation = false;
+    candidate.lightId = 21;
+    request.lightCandidates.push_back(candidate);
+    ASSERT_TRUE(setPlan());
+    EXPECT_FALSE(PointLightGI::Select(ctx, selected));
+    request.lightCandidates.clear();
+    ASSERT_TRUE(setPlan());
+    ASSERT_TRUE(PointLightGI::Select(ctx, selected));
+    EXPECT_TRUE(selected.enabled);
+    EXPECT_EQ(selected.count, 0u);
+    ctx.enablePointLightDiffuseGI = false;
+    EXPECT_TRUE(PointLightGI::Select(ctx, selected));
+    EXPECT_FALSE(selected.enabled);
+}
+
+TEST(DiffuseGIFrameRecorderValidation, PointLightTransportRequiresMatchingShaderAndFrameEcho)
+{
+    constexpr uint64 frame = 0x200000003ull;
+    PointLightGI::Snapshot lights;
+    lights.enabled = true;
+    lights.count = 2;
+    const auto packed = PointLightGI::Pack(lights, frame);
+    PointBounce::Counters words{};
+    EXPECT_FALSE(PointLightGI::Matches(words, frame, 2));
+    std::copy(packed.header.begin(), packed.header.end(), words.begin()+11);
+    words[0] = 20;
+    words[15] = 10;
+    words[16] = 7;
+    words[17] = 1;
+    EXPECT_TRUE(PointLightGI::Matches(words, frame, 2));
+    EXPECT_FALSE(PointLightGI::Matches(words, 3, 2));
+    EXPECT_FALSE(PointLightGI::Matches(words, frame+1, 2));
+    EXPECT_FALSE(PointLightGI::Matches(words, frame, 1));
+    words[17] = 4;
+    EXPECT_FALSE(PointLightGI::Matches(words, frame, 2));
+    words[17] = 0;
+    words[14] = 0;
+    EXPECT_FALSE(PointLightGI::Matches(words, frame, 0));
+    words[15] = words[16] = 0;
+    EXPECT_TRUE(PointLightGI::Matches(words, frame, 0));
+}
+
+TEST(DiffuseGIFrameRecorderValidation, CameraMotionPreservesNearPlaneDepthPrecision)
+{
+    // Actual adjacent 2K room-tour frames, 1 cm near plane. The small
+    // difference between the z and w rows is essential for linear depth.
+    const RenderViewHistoryIdentity identity{
+        .previousFrame = {120, 3, 1, 3}, .view = {1, 1}, .extent = {2560, 1440},
+        .familyId = 1, .worldRevision = 1, .temporalEpoch = 5, .formatRevision = 1,
+        .surfaceGeneration = 1, .cameraCutRevision = 2};
+    DiffuseGIHistoryFrame previous{};
+    previous.identity = identity;
+    previous.depthProjection = Vec4(-1.00010002f, -0.010001f, -1.0f, 0.0f);
+    previous.jitteredViewProjection = Mat4(
+        -0.271286309f, 0.183053151f, -0.956995726f, -0.956900001f,
+        -0.0000313184755f, 1.76757395f, 0.106955595f, 0.106944896f,
+        -0.962498605f, -0.0516522601f, 0.27003625f, 0.270009249f,
+        -0.825320303f, -2.3646307f, 5.27845669f, 5.28792906f);
+    previous.viewProjection = previous.jitteredViewProjection;
+    auto next = previous;
+    ++next.identity.previousFrame.frameSequence;
+    next.jitteredViewProjection = Mat4(
+        -0.271979988f, 0.184142232f, -0.956932068f, -0.956836343f,
+        0.000036683432f, 1.76745129f, 0.107335977f, 0.107325241f,
+        -0.962302864f, -0.0519773997f, 0.270110935f, 0.270083934f,
+        -0.821271181f, -2.37087154f, 5.27655172f, 5.28602409f);
+    next.viewProjection = next.jitteredViewProjection;
+    PostProcessFrameInputs inputs;
+    inputs.historyAvailable = true;
+    inputs.historyResetReasons = RenderHistoryResetReason::None;
+    inputs.historyIdentity = next.identity;
+    inputs.previousViewProjectionValid = true;
+    inputs.previousViewProjection = previous.jitteredViewProjection;
+    const auto inverse = glm::inverse(next.jitteredViewProjection);
+    const auto value = SelectDiffuseGIReprojection(previous, next, inputs, inverse);
+    ASSERT_EQ(value.mode, DiffuseGIReprojection::Mode::CameraMotion);
+    // Independent double-precision solve of the original, rounded clip
+    // coordinates followed by projection into the preceding view.
+    constexpr float device[] = {0.9900990166f, 0.9950995166f, 0.9980998166f, 0.9990999166f};
+    constexpr double expected[] = {1.001450676, 2.001443289, 5.001338868, 10.001188618};
+    for (size_t i = 0; i < std::size(device); ++i)
+    {
+        const Vec4 clip = value.currentClipToPreviousClip * Vec4(0.0f, 0.0f, device[i], 1.0f);
+        ASSERT_GT(clip.w, 0.0f);
+        const float z = clip.z / clip.w;
+        const auto p = value.previousDepthProjection;
+        const float depth = std::abs((p.y - z * p.w) / (z * p.z - p.x));
+        EXPECT_NEAR(depth, expected[i], expected[i] * 0.001);
+    }
+    auto invalid = inverse;
+    invalid[0][0] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(SelectDiffuseGIReprojection(previous, next, inputs, invalid).mode, DiffuseGIReprojection::Mode::Disabled);
+    next.jitteredViewProjection = Mat4(0.0f);
+    EXPECT_EQ(SelectDiffuseGIReprojection(previous, next, inputs, inverse).mode, DiffuseGIReprojection::Mode::Disabled);
+    next.jitteredViewProjection = invalid;
+    EXPECT_EQ(SelectDiffuseGIReprojection(previous, next, inputs, inverse).mode, DiffuseGIReprojection::Mode::Disabled);
 }
 
 TEST(DiffuseGIFrameRecorderValidation, CameraMotionRequiresCompatiblePresentedIrradiance)
@@ -18663,7 +19160,25 @@ TEST(DiffuseGIFrameRecorderValidation, CameraMotionRequiresCompatiblePresentedIr
     using Mode = DiffuseGIReprojection::Mode;
     EXPECT_EQ(SelectDiffuseGIReprojection(committed, candidate, inputs, Mat4Identity()).mode,
               Mode::StaticGrid);
+    auto previousLights = committed;
+    auto nextLights = candidate;
+    previousLights.pointLights.enabled = true;
+    previousLights.pointLights.count = 1;
+    previousLights.pointLights.ids[0] = 42;
+    EXPECT_EQ(SelectDiffuseGIReprojection(previousLights, nextLights, inputs, Mat4Identity()).mode,
+              Mode::Disabled);
+    nextLights.pointLights = previousLights.pointLights;
+    EXPECT_EQ(SelectDiffuseGIReprojection(previousLights, nextLights, inputs, Mat4Identity()).mode,
+              Mode::StaticGrid);
+    nextLights.pointLights.positionRange[0].x += 0.01f;
+    EXPECT_EQ(SelectDiffuseGIReprojection(previousLights, nextLights, inputs, Mat4Identity()).mode,
+              Mode::Disabled);
+    nextLights.pointLights = previousLights.pointLights;
+    nextLights.pointLights.colorCandela[0].w = 20.0f;
+    EXPECT_EQ(SelectDiffuseGIReprojection(previousLights, nextLights, inputs, Mat4Identity()).mode,
+              Mode::Disabled);
     candidate.viewProjection[3][0] = 0.02f;
+    candidate.jitteredViewProjection = candidate.viewProjection;
     Mat4 inverseCurrent = Mat4Identity();
     inverseCurrent[3][0] = -0.02f;
     const auto moving = SelectDiffuseGIReprojection(committed, candidate, inputs, inverseCurrent);
@@ -18700,6 +19215,672 @@ TEST(DiffuseGIFrameRecorderValidation, CameraMotionRequiresCompatiblePresentedIr
     materialized.materialized = candidate.materialized = true;
     EXPECT_EQ(SelectDiffuseGIReprojection(materialized, candidate, inputs, inverseCurrent).mode,
               Mode::Disabled);
+}
+
+namespace
+{
+    struct SplitDiffuseGIHistoryCase
+    {
+        DiffuseGIHistoryFrame committed;
+        DiffuseGIHistoryFrame candidate;
+
+        SplitDiffuseGIHistoryCase()
+        {
+            committed.identity = {
+                .previousFrame = {10, 7, 3, 2},
+                .view = {5, 1},
+                .extent = {64, 64},
+                .familyId = 1,
+                .worldRevision = 1,
+                .temporalEpoch = 1,
+                .formatRevision = 1,
+                .surfaceGeneration = 3,
+                .cameraCutRevision = 1,
+            };
+            committed.depthProjection = Vec4(0.8f, -0.2f, -1.0f, 0.0f);
+            committed.iblRevision = 4;
+            committed.iblIntensity = 1.f;
+            committed.resourceRevision = 71;
+            committed.environmentTexture = RHIResourceInstanceId{140};
+            committed.exposureConfigurationHash = 58;
+            committed.splitPointLight = true;
+            committed.fixedReceiverInputs = true;
+            committed.pointLights.enabled = true;
+            committed.pointLights.count = 1;
+            committed.pointLights.ids[0] = 42;
+            committed.pointLights.positionRange[0] = Vec4(1.f, 2.f, 3.f, 8.f);
+            committed.pointLights.colorCandela[0] = Vec4(1.f, 1.f, 1.f, 20.f);
+            committed.sceneReceipt.databaseInstanceId = 9;
+            committed.sceneReceipt.completedPresentedFrameSequence = 10;
+            committed.sceneReceipt.requiredSceneRevision = 7;
+            committed.sceneReceipt.baseSceneRevision = 7;
+            committed.sceneReceipt.appliedSceneRevision = 7;
+            committed.sceneReceipt.canonicalMutationDigest = 53;
+            candidate = committed;
+            ++candidate.identity.previousFrame.frameSequence;
+            ++candidate.sceneReceipt.completedPresentedFrameSequence;
+        }
+
+        void MovePointLight()
+        {
+            ++candidate.identity.previousFrame.sceneRevision;
+            ++candidate.sceneReceipt.requiredSceneRevision;
+            ++candidate.sceneReceipt.appliedSceneRevision;
+            candidate.sceneReceipt.databaseTransition = RenderSceneDatabaseTransition::Incremental;
+            candidate.sceneReceipt.realizationMode = RenderSceneRealizationMode::Incremental;
+            candidate.sceneReceipt.mutations.lights.upsertCount = 1;
+            candidate.pointLights.positionRange[0].x += 0.5f;
+        }
+
+        PostProcessFrameInputs Inputs() const
+        {
+            PostProcessFrameInputs inputs;
+            inputs.historyIdentity = candidate.identity;
+            inputs.historyAvailable = true;
+            inputs.historyResetReasons = RenderHistoryResetReason::None;
+            inputs.previousViewProjection = committed.jitteredViewProjection;
+            inputs.previousViewProjectionValid = true;
+            return inputs;
+        }
+
+        SplitDiffuseGIReprojection Select() const
+        {
+            return SelectSplitDiffuseGIReprojection(committed, candidate, Inputs());
+        }
+    };
+
+    void ExpectBothSplitHistoriesDisabled(const SplitDiffuseGIReprojection& result)
+    {
+        EXPECT_EQ(result.environment.mode, DiffuseGIReprojection::Mode::Disabled);
+        EXPECT_EQ(result.pointLight.mode, DiffuseGIReprojection::Mode::Disabled);
+    }
+}
+
+TEST(DiffuseGIFrameRecorderValidation, RecoveryUsesOnlyPresentedHistory)
+{
+    SplitDiffuseGIHistoryCase scene;
+    scene.candidate.splitPointLight = false;
+    scene.candidate.irradianceAge = 1;
+    const auto& identity = scene.candidate.identity;
+    DiffuseGIHistory history;
+    EXPECT_FALSE(history.IrradianceRecoveryEnabled());
+    EXPECT_EQ(history.CandidateAge(), 0u);
+    history.EnableIrradianceRecovery(true);
+    EXPECT_TRUE(history.IrradianceRecoveryEnabled());
+    DiffuseGIHistoryTestAccess::Prime(history, scene.candidate);
+    ASSERT_EQ(history.CandidateAge(), 1u);
+    EXPECT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(history), 0u);
+    history.FinalizeGraphExecution(false);
+    EXPECT_FALSE(history.Commit(identity));
+    history.Abandon();
+    EXPECT_EQ(history.CandidateAge(), 0u);
+    EXPECT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(history), 0u);
+
+    DiffuseGIHistoryTestAccess::Prime(history, scene.candidate);
+    ASSERT_TRUE(history.Commit(identity));
+    EXPECT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(history), 1u);
+    history.Abandon();
+    EXPECT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(history), 1u);
+    history.ReleaseResources();
+    EXPECT_TRUE(history.IrradianceRecoveryEnabled());
+    EXPECT_EQ(history.CandidateAge(), 0u);
+    EXPECT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(history), 0u);
+    history.Shutdown();
+    EXPECT_FALSE(history.IrradianceRecoveryEnabled());
+    EXPECT_EQ(history.CandidateAge(), 0u);
+    EXPECT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(history), 0u);
+}
+
+TEST(DiffuseGIFrameRecorderValidation, SplitHistoryPreflightsBothCandidatesBeforePromotingEither)
+{
+    const SplitDiffuseGIHistoryCase scene;
+    const auto& identity = scene.candidate.identity;
+    for (const bool environment : {false, true})
+    {
+        for (const bool wrongIdentity : {false, true})
+        {
+            DiffuseGIHistory history;
+            DiffuseGIHistoryTestAccess::Prime(history, scene.candidate);
+            DiffuseGIHistoryTestAccess::RejectOne(history, environment, wrongIdentity);
+            EXPECT_FALSE(history.CanCommit(identity));
+            EXPECT_FALSE(history.Commit(identity));
+            EXPECT_TRUE(DiffuseGIHistoryTestAccess::BothMatch(history, false, true));
+            history.Abandon();
+            EXPECT_TRUE(DiffuseGIHistoryTestAccess::BothMatch(history, false, false));
+        }
+    }
+    DiffuseGIHistory history;
+    DiffuseGIHistoryTestAccess::Prime(history, scene.candidate);
+    ASSERT_TRUE(history.CanCommit(identity));
+    ASSERT_TRUE(history.Commit(identity));
+    EXPECT_TRUE(DiffuseGIHistoryTestAccess::BothMatch(history, true, false));
+    EXPECT_EQ(history.GetStats().historyIdentity, identity);
+    EXPECT_EQ(history.GetEnvironmentStats().historyIdentity, identity);
+    history.Prepare({}, {}, {});
+    history.Abandon();
+    EXPECT_EQ(history.GetStats().historyIdentity, identity);
+    EXPECT_EQ(history.GetEnvironmentStats().historyIdentity, identity);
+}
+
+TEST(DiffuseGIFrameRecorderValidation, SplitHistoryRejectsMismatchedTraceExposure)
+{
+    RenderPassRecordContext context;
+    context.identity.graphIdentity = 81;
+    context.identity.graphRecordingGeneration = 9;
+    context.view.exposureState = {
+        .index = 13, .graphIdentity = 81, .recordingGeneration = 9};
+    context.view.exposureStateSchemaVersion = SceneTextures::ExposureStateSchemaVersion;
+    context.view.exposureStateStride = SceneTextures::ExposureStateStride;
+    context.view.exposureStateMode = RenderExposureMode::ManualEV100;
+    context.view.exposureStateConfigurationHash = 127;
+    context.view.exposureStateContentHash = 981;
+    LightingOutputs lighting;
+    lighting.exposureState = context.view.exposureState;
+    lighting.exposureStateMetadata = {
+        SceneTextures::ExposureStateSchemaVersion, SceneTextures::ExposureStateStride,
+        RenderExposureMode::ManualEV100, context.view.exposureStateConfigurationHash};
+    lighting.exposureStateContentHash = context.view.exposureStateContentHash;
+    ASSERT_TRUE(MatchesIncidentExposure(context, lighting));
+    auto other = lighting;
+    ++other.exposureState.index;
+    EXPECT_FALSE(MatchesIncidentExposure(context, other));
+    other = lighting;
+    ++other.exposureState.recordingGeneration;
+    EXPECT_FALSE(MatchesIncidentExposure(context, other));
+    other = lighting;
+    other.exposureState.hasRange = true;
+    EXPECT_FALSE(MatchesIncidentExposure(context, other));
+    other = lighting;
+    ++other.exposureStateMetadata.configurationHash;
+    EXPECT_FALSE(MatchesIncidentExposure(context, other));
+    other = lighting;
+    ++other.exposureStateContentHash;
+    EXPECT_FALSE(MatchesIncidentExposure(context, other));
+    ++context.view.exposureState.graphIdentity;
+    EXPECT_FALSE(MatchesIncidentExposure(context, lighting));
+}
+
+TEST(DiffuseGIFrameRecorderValidation, SplitHistoryRejectsDriftInPreparedExposure)
+{
+    RenderGraph graph;
+    RenderFeatureGraphBuilder builder(graph);
+    const SplitDiffuseGIHistoryCase scene;
+    auto inputs = scene.Inputs();
+    RenderPassRecordContext context;
+    context.enablePointLightDiffuseGI = true;
+    context.diffuseGIDiagnosticView = RenderDiffuseGIDiagnosticView::TemporalDiffuse;
+    context.enableSplitPointLightGIHistory = true;
+    context.featureFrameIdentity = inputs.historyIdentity.previousFrame;
+    context.featureViewIdentity = inputs.historyIdentity.view;
+    context.identity.graph = &graph;
+    context.identity.graphIdentity = graph.GetGraphIdentity();
+    context.identity.graphRecordingGeneration = graph.GetRecordingGeneration();
+    context.identity.frameSequence = context.featureFrameIdentity.frameSequence;
+    context.identity.recordEpoch = 1;
+    context.view.exposureState = {
+        .index = 13, .graphIdentity = graph.GetGraphIdentity(),
+        .recordingGeneration = graph.GetRecordingGeneration()};
+    context.view.exposureStateSchemaVersion = SceneTextures::ExposureStateSchemaVersion;
+    context.view.exposureStateStride = SceneTextures::ExposureStateStride;
+    context.view.exposureStateMode = RenderExposureMode::ManualEV100;
+    context.view.exposureStateConfigurationHash = 127;
+    context.view.exposureStateContentHash = 981;
+    LightingOutputs lighting;
+    lighting.frameIdentity = context.featureFrameIdentity;
+    lighting.viewIdentity = context.featureViewIdentity;
+    lighting.exposureState = inputs.exposureState = context.view.exposureState;
+    lighting.exposureStateMetadata = {
+        SceneTextures::ExposureStateSchemaVersion, SceneTextures::ExposureStateStride,
+        RenderExposureMode::ManualEV100, context.view.exposureStateConfigurationHash};
+    lighting.exposureStateContentHash = inputs.exposureStateContentHash = context.view.exposureStateContentHash;
+    ASSERT_TRUE(context.MatchesTargetGraph(graph));
+    ASSERT_TRUE(MatchesIncidentExposure(context, lighting));
+
+    // A matching producer and view must not mask a stale history preparation.
+    // No device or pipelines are installed, so a transport failure is distinct.
+    DiffuseGI transport;
+    DiffuseGIHistory history;
+    DiffuseGIFrameRecorder recorder(&transport, &history);
+    history.Prepare(lighting.frameIdentity, lighting.viewIdentity, inputs);
+    ASSERT_TRUE(history.MatchesPreparedExposure(context));
+    RGTextureHandle baseline;
+    std::string transportFailure;
+    ASSERT_FALSE(recorder.Record(builder, context, RenderPipelineRecipe::DeferredQuality, lighting,
+                                 baseline, transportFailure));
+    ASSERT_EQ(transportFailure, "Required GI scene, diffuse surface, exposure or environment input is unavailable");
+    const auto reject = [&](PostProcessFrameInputs prepared)
+    {
+        history.Prepare(lighting.frameIdentity, lighting.viewIdentity, prepared);
+        EXPECT_FALSE(history.MatchesPreparedExposure(context));
+        recorder.BeginRecording();
+        const auto before = graph.GetRecordedPassCount();
+        RGTextureHandle color;
+        std::string failure;
+        EXPECT_FALSE(recorder.Record(builder, context, RenderPipelineRecipe::DeferredQuality, lighting,
+                                     color, failure));
+        EXPECT_EQ(failure, "Separate GI requires identical graph exposure and producer metadata for both histories");
+        EXPECT_EQ(graph.GetRecordedPassCount(), before);
+        EXPECT_FALSE(color.IsValid());
+        EXPECT_FALSE(history.RequiresCommit());
+    };
+    auto other = inputs;
+    ++other.exposureState.index;
+    reject(other);
+    other = inputs;
+    ++other.exposureState.graphIdentity;
+    reject(other);
+    other = inputs;
+    ++other.exposureState.recordingGeneration;
+    reject(other);
+    other = inputs;
+    other.exposureState.hasRange = true;
+    reject(other);
+    other = inputs;
+    ++other.exposureStateContentHash;
+    reject(other);
+    other = inputs;
+    other.exposureState = {};
+    reject(other);
+}
+
+TEST(DiffuseGIFrameRecorderValidation, SplitHistoryKeepsOnlyEnvironmentAcrossProvenPointMotion)
+{
+    using Mode = DiffuseGIReprojection::Mode;
+    SplitDiffuseGIHistoryCase proof;
+    auto stable = proof.Select();
+    EXPECT_EQ(stable.environment.mode, Mode::StaticGrid);
+    EXPECT_EQ(stable.pointLight.mode, Mode::StaticGrid);
+
+    proof.MovePointLight();
+    const auto moved = proof.Select();
+    EXPECT_EQ(moved.environment.mode, Mode::StaticGrid);
+    EXPECT_EQ(moved.pointLight.mode, Mode::Disabled);
+    EXPECT_EQ(SelectDiffuseGIReprojection(proof.committed, proof.candidate, proof.Inputs(), Mat4Identity()).mode,
+              Mode::Disabled);
+
+    // An equivalent next presentation carries the reset light's new history.
+    proof.committed = proof.candidate;
+    ++proof.candidate.identity.previousFrame.frameSequence;
+    ++proof.candidate.sceneReceipt.completedPresentedFrameSequence;
+    proof.candidate.sceneReceipt.baseSceneRevision = proof.committed.sceneReceipt.appliedSceneRevision;
+    proof.candidate.sceneReceipt.databaseTransition = RenderSceneDatabaseTransition::None;
+    proof.candidate.sceneReceipt.mutations = {};
+    stable = proof.Select();
+    EXPECT_EQ(stable.environment.mode, Mode::StaticGrid);
+    EXPECT_EQ(stable.pointLight.mode, Mode::StaticGrid);
+}
+
+TEST(DiffuseGIFrameRecorderValidation, SplitHistoryRejectsChangedTransportAndUnprovenSceneTransition)
+{
+    SplitDiffuseGIHistoryCase original;
+    original.MovePointLight();
+    const auto reject = [&](const auto& mutate)
+    {
+        auto test = original;
+        mutate(test);
+        ExpectBothSplitHistoriesDisabled(test.Select());
+    };
+    reject([](auto& t) { ++t.candidate.resourceRevision; });
+    reject([](auto& t) { ++t.candidate.iblRevision; });
+    reject([](auto& t) { ++t.candidate.environmentTexture.value; });
+    reject([](auto& t) { ++t.candidate.environmentRange.baseMipLevel; });
+    reject([](auto& t) { t.candidate.iblIntensity = 0.8f; });
+    reject([](auto& t) { t.candidate.fixedReceiverInputs = false; });
+    reject([](auto& t) { t.committed.splitPointLight = false; });
+    reject([](auto& t) { t.candidate.materialized = true; });
+    reject([](auto& t) { ++t.candidate.sceneReceipt.mutations.primitives.upsertCount; });
+    reject([](auto& t) { ++t.candidate.sceneReceipt.mutations.decals.removeCount; });
+    reject([](auto& t) { ++t.candidate.sceneReceipt.databaseInstanceId; });
+    reject([](auto& t) { --t.candidate.sceneReceipt.baseSceneRevision; });
+    reject([](auto& t) { t.candidate.sceneReceipt = {}; });
+    reject([](auto& t) { t.candidate.sceneReceipt.databaseTransition = RenderSceneDatabaseTransition::FullReset; });
+    reject([](auto& t) { t.candidate.sceneReceipt.realizationMode = RenderSceneRealizationMode::FullRebuild; });
+    reject([](auto& t) { ++t.candidate.sceneReceipt.mutations.lights.removeCount; });
+    reject([](auto& t) { ++t.candidate.pointLights.ids[0]; });
+    reject([](auto& t) { t.candidate.pointLights.colorCandela[0].w = 10.f; });
+    reject([](auto& t) { t.candidate.pointLights.positionRange[0].w = 5.f; });
+}
+
+TEST(DiffuseGIFrameRecorderValidation, SplitHistoryRejectsIncompatibleViewAndExposure)
+{
+    SplitDiffuseGIHistoryCase original;
+    original.MovePointLight();
+    const auto reject = [&](const auto& mutate)
+    {
+        auto test = original;
+        mutate(test);
+        ExpectBothSplitHistoriesDisabled(test.Select());
+    };
+    reject([](auto& t) { ++t.candidate.exposureConfigurationHash; });
+    reject([](auto& t) { ++t.candidate.identity.previousFrame.configurationRevision; });
+    reject([](auto& t) { ++t.candidate.identity.cameraCutRevision; });
+    reject([](auto& t) { ++t.candidate.identity.temporalEpoch; });
+    reject([](auto& t) { ++t.candidate.identity.extent.width; });
+    reject([](auto& t) { ++t.candidate.identity.previousFrame.frameSequence; });
+    reject([](auto& t) { t.candidate.viewProjection[3][0] = 0.1f; });
+    reject([](auto& t) { t.candidate.cameraPosition.y = 0.1f; });
+    reject([](auto& t) { t.candidate.depthProjection.y = 0.1f; });
+    auto reset = original.Inputs();
+    reset.historyResetReasons = RenderHistoryResetReason::ExplicitDiscontinuity;
+    ExpectBothSplitHistoriesDisabled(
+        SelectSplitDiffuseGIReprojection(original.committed, original.candidate, reset));
+    reset = original.Inputs();
+    reset.previousViewProjectionValid = false;
+    ExpectBothSplitHistoriesDisabled(
+        SelectSplitDiffuseGIReprojection(original.committed, original.candidate, reset));
+}
+
+namespace
+{
+    RenderExecutionReceipt PendingViewReceipt(const SceneRenderer& renderer)
+    {
+        RenderExecutionReceipt receipt;
+        receipt.schemaVersion = 2;
+        receipt.available = true;
+        receipt.graphComposed = true;
+        receipt.executionSucceeded = true;
+        receipt.backend = RHIBackendType::DX12;
+        receipt.frameIdentity = renderer.GetRenderScene().GetViewFamily().identity;
+        receipt.viewIdentity = renderer.GetRenderScene().GetView().identity;
+        receipt.profileHash = ComputeRenderPipelineProfileHash(receipt.resolvedRecipe, receipt.quality);
+        RenderFeatureExecutionReceipt feature;
+        feature.featureId = BuiltinRenderFeatureIds::ReflectionResolve;
+        feature.featureSchemaVersion = 1;
+        feature.phase = RenderFeaturePhase::Reflection;
+        feature.selected = true;
+        feature.requirement = RenderFeatureRequirement::Required;
+        feature.readiness = {.compiled = true, .hardwareSupported = true,
+                             .implementationSupported = true, .pipelineReady = true,
+                             .inputsReady = true, .executed = true};
+        feature.contractCompletedWithoutGraphWork = true;
+        receipt.features.push_back(std::move(feature));
+        return receipt;
+    }
+}
+
+TEST(SceneRendererReflectionQualificationValidation, ApplyOnlyPresentationRetainsTheCorrectJitterPhase)
+{
+    ScopedCoreLogForTest log;
+    SceneRenderer renderer;
+    const auto accept = [&](uint64 sequence)
+    {
+        return SceneRendererTestAccess::AcceptEmptyFrameForTesting(
+            renderer, sequence, RenderPipelineRecipe::ForwardStandard, RenderAntiAliasingMode::TAA);
+    };
+    ASSERT_TRUE(accept(111));
+    SceneRendererTestAccess::SetPendingExecutionReceiptForTesting(renderer, PendingViewReceipt(renderer));
+    renderer.MarkAcceptedFramePresented();
+    ASSERT_TRUE(accept(112));
+    ASSERT_EQ(renderer.GetViewData().currentTemporalJitter.phaseIndex, 1u);
+    renderer.MarkAcceptedFramePresented();
+    EXPECT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), 112u);
+    EXPECT_EQ(renderer.GetFrameDiagnostics().presentedExecutionReceipt.frameIdentity.frameSequence, 111u);
+    EXPECT_EQ(renderer.GetFrameDiagnostics().attemptedExecutionReceipt.frameIdentity.frameSequence, 111u);
+    EXPECT_TRUE(renderer.GetFrameDiagnostics().attemptedExecutionReceipt.succeeded);
+
+    ASSERT_TRUE(accept(113));
+    EXPECT_EQ(renderer.GetViewData().previousTemporalJitter.phaseIndex, 1u);
+    EXPECT_EQ(renderer.GetViewData().currentTemporalJitter.phaseIndex, 2u);
+    renderer.MarkAcceptedFramePresented(false);
+    EXPECT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), 112u);
+    ASSERT_TRUE(accept(114));
+    EXPECT_FALSE(renderer.GetViewData().previousTemporalJitter.IsValid());
+    EXPECT_EQ(renderer.GetViewData().currentTemporalJitter.phaseIndex, 0u);
+    renderer.DiscardUnpresentedFrame();
+    EXPECT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), 112u);
+    ASSERT_TRUE(accept(115));
+    EXPECT_FALSE(renderer.GetViewData().previousTemporalJitter.IsValid());
+    EXPECT_EQ(renderer.GetViewData().currentTemporalJitter.phaseIndex, 0u);
+    renderer.MarkAcceptedFramePresented();
+    ASSERT_TRUE(accept(116));
+    EXPECT_EQ(renderer.GetViewData().currentTemporalJitter.phaseIndex, 1u);
+}
+
+TEST(SceneRendererReflectionQualificationValidation, WrongReceiptCannotAdvanceViewWithoutEffects)
+{
+    ScopedCoreLogForTest log;
+    for (unsigned fault = 0; fault < 5; ++fault)
+    {
+        SCOPED_TRACE(fault);
+        SceneRenderer renderer;
+        ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(renderer, 91));
+        SceneRendererTestAccess::SetPendingExecutionReceiptForTesting(renderer, PendingViewReceipt(renderer));
+        renderer.MarkAcceptedFramePresented();
+        ASSERT_EQ(91u, SceneRendererTestAccess::CommittedViewSequence(renderer));
+        ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(renderer, 92));
+        auto receipt = PendingViewReceipt(renderer);
+        switch (fault)
+        {
+            case 0: ++receipt.frameIdentity.frameSequence; break;
+            case 1: ++receipt.frameIdentity.sceneRevision; break;
+            case 2: ++receipt.frameIdentity.surfaceGeneration; break;
+            case 3: ++receipt.frameIdentity.configurationRevision; break;
+            case 4: ++receipt.viewIdentity.cameraEntityPacked; break;
+        }
+        ASSERT_TRUE(receipt.IsStructurallyValid());
+        SceneRendererTestAccess::SetPendingExecutionReceiptForTesting(renderer, std::move(receipt));
+        renderer.MarkAcceptedFramePresented();
+        EXPECT_EQ(92u, renderer.GetLastPresentedFrameSequence());
+        EXPECT_EQ(91u, SceneRendererTestAccess::CommittedViewSequence(renderer));
+        EXPECT_TRUE(SceneRendererTestAccess::HasPendingViewReset(renderer));
+        EXPECT_FALSE(renderer.GetFrameDiagnostics().attemptedExecutionReceipt.presented);
+        EXPECT_EQ(91u, renderer.GetFrameDiagnostics().presentedExecutionReceipt.frameIdentity.frameSequence);
+        EXPECT_FALSE(renderer.GetFrameDiagnostics().mutationEvidence.presentedScene.IsValid());
+        ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(renderer, 93));
+        SceneRendererTestAccess::SetPendingExecutionReceiptForTesting(renderer, PendingViewReceipt(renderer));
+        renderer.MarkAcceptedFramePresented();
+        EXPECT_EQ(93u, SceneRendererTestAccess::CommittedViewSequence(renderer));
+        EXPECT_FALSE(SceneRendererTestAccess::HasPendingViewReset(renderer));
+    }
+}
+
+TEST(SceneRendererReflectionQualificationValidation, MissingExposureParticipantRejectsBeforeViewCommit)
+{
+    ScopedCoreLogForTest log;
+    SceneRenderer renderer;
+    ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(renderer, 101));
+    auto candidate = PendingViewReceipt(renderer);
+    candidate.schemaVersion = 13;
+    candidate.lighting.lightingPlanIdentity = 11;
+    candidate.lighting.sceneLightStateHash = 12;
+    candidate.deformation.deformationContentHash = 13;
+    auto& post = candidate.postProcess;
+    post.postProcessContentHash = 14;
+    post.toneMapPassCount = 1;
+    post.inputColorDomain = PostProcessColorDomain::SceneLinearHDR;
+    post.plannedOutputColorDomain = PostProcessColorDomain::DisplayEncodedLDR;
+    post.storedOutputColorDomain = PostProcessColorDomain::DisplayEncodedLDR;
+    post.finalOutputFormat = RHIFormat::RGBA8_UNORM;
+    post.toneMappingTransfer = PostProcessTransfer::SceneLinearToDisplayEncoded;
+    post.presentationTransfer = PostProcessTransfer::SceneLinearToDisplayEncoded;
+    post.hdrInputReady = true;
+    post.encodedOutputReady = true;
+    post.exposureStateContentHash = 15;
+    post.toneMapExposureStateHash = 15;
+    post.exposureMode = RenderExposureMode::ManualEV100;
+    post.exposureRequested = true;
+    post.exposurePipelineReady = true;
+    post.exposureInputsReady = true;
+    post.exposureExecuted = true;
+    post.exposureAdaptationPassCount = 1;
+    post.exposureHistoryCandidateProduced = true;
+    post.exposureHistoryResetReasons = RenderHistoryResetReason::FirstFrame;
+    ASSERT_TRUE(candidate.IsStructurallyValid());
+    auto& irradiance = SceneRendererTestAccess::PrimeSplitIrradiance(renderer);
+    SceneRendererTestAccess::SetPendingExecutionReceiptForTesting(renderer, std::move(candidate));
+    renderer.MarkAcceptedFramePresented();
+    EXPECT_EQ(101u, renderer.GetLastPresentedFrameSequence());
+    EXPECT_EQ(0u, SceneRendererTestAccess::CommittedViewSequence(renderer));
+    EXPECT_TRUE(SceneRendererTestAccess::HasPendingViewReset(renderer));
+    EXPECT_FALSE(renderer.GetFrameDiagnostics().attemptedExecutionReceipt.presented);
+    EXPECT_FALSE(renderer.GetFrameDiagnostics().mutationEvidence.presentedScene.IsValid());
+    EXPECT_TRUE(DiffuseGIHistoryTestAccess::BothMatch(irradiance, false, false));
+    EXPECT_FALSE(irradiance.RequiresCommit());
+}
+
+TEST(SceneRendererReflectionQualificationValidation, IndirectHistoryParticipatesWithoutBorrowingPostProcess)
+{
+    ScopedCoreLogForTest log;
+    enum class Result : uint8 { Present, Reject, Stale, Interrupted, Discard, Unsubmitted };
+    for (const auto outcome : {Result::Present, Result::Reject, Result::Stale,
+                               Result::Interrupted, Result::Discard, Result::Unsubmitted})
+    {
+        SCOPED_TRACE(static_cast<int>(outcome));
+        SceneRenderer renderer;
+        ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(renderer, 101));
+        auto& history = SceneRendererTestAccess::PrimeSplitIrradiance(renderer);
+        if (outcome == Result::Stale)
+            DiffuseGIHistoryTestAccess::RejectOne(history, true, true);
+        if (outcome == Result::Interrupted)
+            DiffuseGIHistoryTestAccess::InterruptRecording(history);
+        ASSERT_TRUE(history.RequiresCommit());
+        auto receipt = PendingViewReceipt(renderer);
+        auto& feature = receipt.features.front();
+        feature.featureId = BuiltinRenderFeatureIds::DiffuseGI;
+        feature.phase = RenderFeaturePhase::Lighting;
+        feature.contractCompletedWithoutGraphWork = false;
+        feature.graphPassNames = {"RayTracedDiffuseGI", "DiffuseGITemporalResolve", "DiffuseGIReplacement"};
+        feature.graphPassCount = feature.executedGraphPassCount = 3;
+        ASSERT_TRUE(receipt.IsStructurallyValid());
+        SceneRendererTestAccess::SetPendingExecutionReceiptForTesting(renderer, std::move(receipt));
+        if (outcome == Result::Discard)
+            renderer.DiscardUnpresentedFrame();
+        else if (outcome == Result::Unsubmitted)
+            renderer.ReleaseUnsubmittedFrame();
+        else
+            renderer.MarkAcceptedFramePresented(outcome != Result::Reject);
+
+        const bool committed = outcome == Result::Present;
+        EXPECT_FALSE(history.RequiresCommit());
+        EXPECT_TRUE(DiffuseGIHistoryTestAccess::BothMatch(history, committed, false));
+        EXPECT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(history), committed ? 3u : 0u);
+        EXPECT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), committed ? 101u : 0u);
+        EXPECT_EQ(renderer.GetFrameDiagnostics().presentedExecutionReceipt.succeeded, committed);
+    }
+}
+
+TEST(SceneRendererReflectionQualificationValidation, DeviceLossClearsPendingAndPresentedIrradiance)
+{
+    ScopedCoreLogForTest log;
+    SceneRenderer renderer;
+    RenderMutationCompletionWatermark previous;
+    for (const uint64 sequence : {61u, 62u})
+    {
+        ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(renderer, sequence));
+        auto& history = SceneRendererTestAccess::PrimeSplitIrradiance(renderer);
+        auto receipt = PendingViewReceipt(renderer);
+        auto& feature = receipt.features.front();
+        feature.featureId = BuiltinRenderFeatureIds::DiffuseGI;
+        feature.phase = RenderFeaturePhase::Lighting;
+        feature.contractCompletedWithoutGraphWork = false;
+        feature.graphPassNames = {"RayTracedDiffuseGI", "DiffuseGITemporalResolve", "DiffuseGIReplacement"};
+        feature.graphPassCount = feature.executedGraphPassCount = 3;
+        SceneRendererTestAccess::SetPendingExecutionReceiptForTesting(renderer, std::move(receipt));
+        if (sequence == 61)
+        {
+            renderer.MarkAcceptedFramePresented();
+            ASSERT_TRUE(renderer.GetFrameDiagnostics().presentedExecutionReceipt.succeeded);
+            ASSERT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), sequence);
+            ASSERT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(history), 3u);
+            previous = renderer.GetFrameDiagnostics().mutationEvidence.completion;
+            ASSERT_TRUE(previous.available);
+            ASSERT_NE(previous.evidenceEpoch, 0u);
+        }
+        else
+        {
+            ASSERT_TRUE(history.RequiresCommit());
+            ASSERT_TRUE(DiffuseGIHistoryTestAccess::BothMatch(history, true, true));
+        }
+    }
+
+    renderer.Shutdown(true);
+    EXPECT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), 0u);
+    EXPECT_FALSE(renderer.GetFrameDiagnostics().presentedExecutionReceipt.succeeded);
+    EXPECT_FALSE(renderer.GetToolDiagnosticsSnapshot().frame.presentedExecutionReceipt.succeeded);
+    auto& fresh = SceneRendererTestAccess::EnsureDefaultRenderComposition(renderer);
+    auto& irradiance = *fresh.GetDiffuseGIHistory();
+    EXPECT_FALSE(irradiance.RequiresCommit());
+    EXPECT_TRUE(DiffuseGIHistoryTestAccess::BothMatch(irradiance, false, false));
+    EXPECT_EQ(DiffuseGIHistoryTestAccess::CommittedAge(irradiance), 0u);
+    ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(renderer, 62));
+    EXPECT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), 0u);
+    EXPECT_FALSE(renderer.GetFrameDiagnostics().presentedExecutionReceipt.succeeded);
+    renderer.RefreshFrameDiagnosticsForTesting();
+    for (const auto* frame : {&renderer.GetFrameDiagnostics(), &renderer.GetToolDiagnosticsSnapshot().frame})
+    {
+        EXPECT_FALSE(frame->mutationEvidence.completion.available);
+        EXPECT_FALSE(frame->mutationEvidence.presentedScene.IsValid());
+        EXPECT_FALSE(frame->presentedExecutionReceipt.succeeded);
+    }
+    renderer.MarkAcceptedFramePresented();
+    const auto& current = renderer.GetFrameDiagnostics().mutationEvidence.completion;
+    ASSERT_TRUE(current.available);
+    EXPECT_NE(previous.evidenceEpoch, current.evidenceEpoch);
+    EXPECT_EQ(previous.completedPresentationCount + 1u, current.completedPresentationCount);
+    EXPECT_EQ(62u, current.completedFrameSequence);
+}
+
+TEST(SceneRendererReflectionQualificationValidation, IndirectWorkAndPresentationOwnerMustAgree)
+{
+    ScopedCoreLogForTest log;
+    enum class Mismatch : uint8 { OtherOwner, Passthrough, UnownedWork, WrongPhase };
+    for (auto mismatch : {Mismatch::OtherOwner, Mismatch::Passthrough,
+                          Mismatch::UnownedWork, Mismatch::WrongPhase})
+    {
+        SCOPED_TRACE(static_cast<int>(mismatch));
+        SceneRenderer renderer;
+        ASSERT_TRUE(SceneRendererTestAccess::AcceptEmptyFrameForTesting(renderer, 87));
+        auto& composition = SceneRendererTestAccess::EnsureDefaultRenderComposition(renderer);
+        if (mismatch != Mismatch::UnownedWork)
+            SceneRendererTestAccess::PrimeSplitIrradiance(renderer);
+        auto receipt = PendingViewReceipt(renderer);
+        auto& feature = receipt.features.front();
+        if (mismatch != Mismatch::OtherOwner)
+        {
+            feature.featureId = BuiltinRenderFeatureIds::DiffuseGI;
+            if (mismatch != Mismatch::WrongPhase)
+                feature.phase = RenderFeaturePhase::Lighting;
+        }
+        if (mismatch != Mismatch::Passthrough)
+        {
+            feature.contractCompletedWithoutGraphWork = false;
+            feature.graphPassNames = {"RayTracedDiffuseGI", "DiffuseGITemporalResolve", "DiffuseGIReplacement"};
+            feature.graphPassCount = feature.executedGraphPassCount = 3;
+        }
+        ASSERT_TRUE(receipt.IsStructurallyValid());
+        SceneRendererTestAccess::SetPendingExecutionReceiptForTesting(renderer, std::move(receipt));
+        renderer.MarkAcceptedFramePresented();
+        EXPECT_EQ(renderer.GetLastPresentedFrameSequence(), 87u);
+        EXPECT_EQ(SceneRendererTestAccess::CommittedViewSequence(renderer), 0u);
+        EXPECT_FALSE(renderer.GetFrameDiagnostics().presentedExecutionReceipt.succeeded);
+        EXPECT_TRUE(DiffuseGIHistoryTestAccess::BothMatch(*composition.GetDiffuseGIHistory(), false, false));
+    }
+}
+
+TEST(SceneRendererReflectionQualificationValidation, CoatHistoryRequiresTwoDistinctPhysicalOwners)
+{
+    SceneRenderer renderer;
+    auto receipt = PendingViewReceipt(renderer);
+    const RenderHistoryParticipants paired{.diffuseGI = true, .coat = true};
+    EXPECT_FALSE(paired.MatchesIndirectWork(receipt));
+    auto gi = receipt.features.front();
+    gi.featureId = BuiltinRenderFeatureIds::DiffuseGI;
+    gi.phase = RenderFeaturePhase::Lighting;
+    gi.contractCompletedWithoutGraphWork = false;
+    gi.graphPassNames = {"RayTracedDiffuseGI", "DiffuseGIReplacement"};
+    gi.graphPassCount = gi.executedGraphPassCount = 2;
+    receipt.features.push_back(gi);
+    EXPECT_FALSE(paired.MatchesIndirectWork(receipt));
+    auto& reflection = receipt.features.front();
+    reflection.contractCompletedWithoutGraphWork = false;
+    reflection.graphPassNames = {"SSRProbeIBLResolve", "CoatTrace", "CoatFilterResolve"};
+    reflection.graphPassCount = reflection.executedGraphPassCount = 3;
+    EXPECT_TRUE(paired.MatchesIndirectWork(receipt));
+    reflection.executedGraphPassCount = 2;
+    EXPECT_FALSE(paired.MatchesIndirectWork(receipt));
+    reflection.executedGraphPassCount = 3;
+    reflection.fallbackUsed = true;
+    EXPECT_FALSE(paired.MatchesIndirectWork(receipt));
 }
 
 TEST(SceneRendererReflectionQualificationValidation,
@@ -19406,12 +20587,17 @@ TEST_F(RenderPassValidationFixture,
         objectPass, gpuResources, pipelineCache, viewCache, materialSystem);
     objectPass.SetEnabled(true);
     ASSERT_TRUE(objectPass.IsSupported()) << objectPass.GetUnsupportedReason();
+    const auto buffersBefore = device.createdBufferDescs.size();
+    const auto descriptorsBefore = device.createdDescriptorSetDescs.size();
     objectPass.AddToGraph(graph, context);
+    EXPECT_EQ(device.createdBufferDescs.size(), buffersBefore);
+    EXPECT_EQ(device.createdDescriptorSetDescs.size(), descriptorsBefore);
 
     RenderGraphValidationAccess::Compile(graph);
     ASSERT_TRUE(graph.GetCompileStats().compileValid);
     EXPECT_EQ(2u, graph.GetCompileStats().totalPasses);
     EXPECT_EQ(1u, graph.GetCompileStats().culledPasses);
+    EXPECT_EQ(0u, graph.GetCompileStats().validationWarningCount);
 
     RecordingCommandContext commands;
     RenderGraphValidationAccess::Execute(graph, commands);
@@ -19429,6 +20615,71 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_EQ(0u, objectStats.drawCount);
     EXPECT_FALSE(objectStats.outputDeclared);
     EXPECT_FALSE(objectStats.velocityRecorded);
+}
+
+TEST_F(RenderPassValidationFixture, ObjectVelocityPreservesMovingSuffixAndInvalidItemAfterCameraOnlyPrefix)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
+    RenderObject stationary = scene.GetObject(0);
+    stationary.previousWorldMatrix = stationary.worldMatrix;
+    stationary.previousWorldMatrixValid = 1;
+    RenderObject moving = stationary;
+    moving.previousWorldMatrix[3][0] -= 1.0f;
+    RenderObject fresh = stationary;
+    fresh.previousWorldMatrixValid = 0;
+    RenderScene batch;
+    batch.AddObject(stationary);
+    batch.AddObject(fresh);
+    batch.AddObject(moving);
+    std::vector<RenderDrawItem> opaque(4, MakeDrawItem(MaterialRenderMode::Opaque));
+    opaque[0].objectIndex = 0;
+    opaque[1].objectIndex = 1;
+    opaque[2].objectIndex = 99;
+    opaque[3].objectIndex = 2;
+    const std::vector<RenderDrawItem> masked;
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+    const auto velocity = device.CreateTexture(RHITextureDesc::RenderTarget(64, 64, RHIFormat::RG16_FLOAT));
+    const auto depth = device.CreateTexture(RHITextureDesc::DepthStencil(
+        64, 64, PipelineCache::GetDefaultDepthStencilFormat()));
+    RenderPassRecordContext context;
+    context.view = view;
+    context.view.velocityTarget = RenderGraphValidationAccess::ImportTexture(
+        graph, velocity.Get(), RHIResourceState::RenderTarget);
+    context.view.depthTarget = RenderGraphValidationAccess::ImportTexture(
+        graph, depth.Get(), RHIResourceState::DepthRead);
+    context.view.viewportWidth = context.view.viewportHeight = 64;
+    context.view.previousViewProjectionMatrix = Mat4Identity();
+    context.view.previousViewProjectionValid = 1;
+    context.view.resetTemporalHistory = false;
+    context.identity.graph = &graph;
+    context.identity.graphIdentity = graph.GetGraphIdentity();
+    context.identity.graphRecordingGeneration = graph.GetRecordingGeneration();
+    context.identity.frameSequence = 411;
+    context.identity.viewOrdinal = 0;
+    context.identity.recordEpoch = 411;
+    context.renderScene = &batch;
+    context.opaqueDrawItems = &opaque;
+    context.maskedDrawItems = &masked;
+    context.results = std::make_shared<RenderPassRecordResults>();
+    context.frameSnapshot = MakeRenderPassFrameSnapshot(context, *context.results);
+    ObjectVelocityPass pass;
+    ConfigureResources(pass, gpuResources, pipelineCache, viewCache, materialSystem);
+    pass.SetEnabled(true);
+    ASSERT_TRUE(pass.IsSupported()) << pass.GetUnsupportedReason();
+    pass.AddToGraph(graph, context);
+    RenderGraphValidationAccess::Compile(graph);
+    ASSERT_TRUE(graph.GetCompileStats().compileValid);
+    RecordingCommandContext commands;
+    RenderGraphValidationAccess::Execute(graph, commands);
+    pass.PublishRecordResults(context.results, context.identity);
+    const auto& stats = pass.GetStats();
+    EXPECT_EQ(stats.skippedStaticRigidCount, 1u);
+    EXPECT_EQ(stats.skippedNoHistoryCount, 1u);
+    EXPECT_EQ(stats.skippedMissingResourceCount, 1u);
+    EXPECT_EQ(commands.drawIndexedCount, 1u);
+    EXPECT_EQ(stats.drawCount, 1u);
+    EXPECT_TRUE(stats.velocityRecorded);
 }
 
 TEST(RenderResourceRegistryValidation, DirectReceiptRejectsInvalidDuplicateAndOwnsTextureList)
@@ -19909,6 +21160,269 @@ TEST_F(RenderPassValidationFixture, ObjectVelocityCountsOnlyDrawnWeightedRigidSu
     masked[2].material = {materialHandle.slot, materialHandle.generation + 1u};
     masked[2].packet.materialKey.material = masked[2].material;
     record(wind, Vec4(0.0f), 2, {0, 1, 2, 0});
+}
+
+TEST_F(RenderPassValidationFixture, C7ObjectVelocityReusesOnlyRetiredUnownedMaterialConstants)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
+    device.SetFenceAutoComplete(false);
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    pipelineCache.SetObjectConstantSubmissionTracker(&tracker);
+
+    auto& object = scene.GetMutableObject(0);
+    object.previousWorldMatrix = Mat4Identity();
+    object.previousWorldMatrix[3][0] = -1.0f;
+    object.previousWorldMatrixValid = 1;
+
+    Resource::MaterialResource materialA;
+    Resource::MaterialResource materialB;
+    const auto upload = [&](Resource::MaterialResource& resource, uint64 id, float cutoff)
+    {
+        resource.SetId(id);
+        auto material = std::make_shared<Material>();
+        material->SetAlphaMode(Material::AlphaMode::Mask);
+        material->SetAlphaCutoff(cutoff);
+        ASSERT_TRUE(resource.SetMaterialData(material));
+        ASSERT_TRUE(gpuResources.UploadImmediate(&resource));
+    };
+    ASSERT_NO_FATAL_FAILURE(upload(materialA, 6830, 0.25f));
+    ASSERT_NO_FATAL_FAILURE(upload(materialB, 6831, 0.75f));
+    const auto handleA = gpuResources.GetHandle(materialA.GetId());
+    const auto handleB = gpuResources.GetHandle(materialB.GetId());
+    ASSERT_TRUE(handleA.IsValid() && handleB.IsValid());
+
+    ObjectVelocityPass pass;
+    ConfigureResources(pass, gpuResources, pipelineCache, viewCache, materialSystem);
+    pass.SetEnabled(true);
+    ASSERT_TRUE(pass.IsSupported()) << pass.GetUnsupportedReason();
+
+    struct Recording
+    {
+        explicit Recording(RenderSubmissionTracker& owner) : tracker(owner) {}
+        ~Recording()
+        {
+            if (execution.GetState() == RenderGraphExecutionState::Submitted)
+            {
+                // Drain on an assertion failure before a submitted execution is destroyed.
+                static_cast<void>(tracker.Wait(completion));
+                static_cast<void>(execution.Retire());
+            }
+        }
+
+        RenderSubmissionTracker& tracker;
+        RHITextureRef velocity;
+        RHITextureRef depth;
+        RenderGraph graph;
+        RenderGraphExecution execution;
+        RecordingCommandContext commands;
+        GPUCompletionToken completion{};
+        RHIBufferRef material;
+        RHIResourceInstanceId descriptorId{};
+    };
+
+    uint64 sequence = 0;
+    const auto record = [&](Recording& frame, RenderResourceHandle material, bool shouldDraw = true)
+    {
+        pipelineCache.BeginFrame();
+        RenderGraphValidationAccess::SetDevice(frame.graph, &device);
+        frame.velocity = device.CreateTexture(
+            RHITextureDesc::RenderTarget(64, 64, RHIFormat::RG16_FLOAT));
+        frame.depth = device.CreateTexture(RHITextureDesc::DepthStencil(
+            64, 64, PipelineCache::GetDefaultDepthStencilFormat()));
+        ASSERT_TRUE(frame.velocity && frame.depth);
+
+        auto item = MakeDrawItem(MaterialRenderMode::Masked);
+        item.material = material;
+        item.packet.materialKey.material = material;
+        const std::vector<RenderDrawItem> masked{item};
+        const std::vector<RenderDrawItem> opaque;
+        RenderPassRecordContext context;
+        context.view = view;
+        context.view.velocityTarget = RenderGraphValidationAccess::ImportTexture(
+            frame.graph, frame.velocity.Get(), RHIResourceState::RenderTarget);
+        context.view.depthTarget = RenderGraphValidationAccess::ImportTexture(
+            frame.graph, frame.depth.Get(), RHIResourceState::DepthRead);
+        context.view.viewportWidth = context.view.viewportHeight = 64;
+        context.view.previousViewProjectionMatrix = Mat4Identity();
+        context.view.previousViewProjectionValid = 1;
+        context.view.resetTemporalHistory = false;
+        context.identity.graph = &frame.graph;
+        context.identity.graphIdentity = frame.graph.GetGraphIdentity();
+        context.identity.graphRecordingGeneration = frame.graph.GetRecordingGeneration();
+        context.identity.frameSequence = ++sequence;
+        context.identity.recordEpoch = sequence;
+        context.renderScene = &scene;
+        context.opaqueDrawItems = &opaque;
+        context.maskedDrawItems = &masked;
+        context.results = std::make_shared<RenderPassRecordResults>();
+        context.frameSnapshot = MakeRenderPassFrameSnapshot(context, *context.results);
+
+        pass.AddToGraph(frame.graph, context);
+        RenderGraphValidationAccess::Compile(frame.graph);
+        ASSERT_TRUE(frame.graph.GetCompileStats().compileValid);
+        RenderGraphValidationAccess::Execute(frame.graph, frame.commands);
+        frame.execution = RenderGraphValidationAccess::TakeExecution(frame.graph);
+        const auto& stats = context.results->objectVelocityStats;
+        EXPECT_EQ(shouldDraw ? 1u : 0u, frame.commands.drawIndexedCount);
+        EXPECT_EQ(shouldDraw ? 0u : 1u, stats.skippedMaterialBindingCount);
+        EXPECT_EQ(shouldDraw, stats.velocityRecorded);
+
+        const auto& sets = frame.commands.descriptorSetSequence;
+        const auto set = std::find(sets.begin(), sets.end(), 2u);
+        if (!shouldDraw)
+        {
+            EXPECT_EQ(sets.end(), set);
+            return;
+        }
+        ASSERT_EQ(RenderGraphExecutionState::Recorded, frame.execution.GetState());
+        ASSERT_NE(sets.end(), set);
+        const auto* descriptor = frame.commands.descriptorSetPointers[set - sets.begin()];
+        ASSERT_NE(descriptor, nullptr);
+        frame.descriptorId = descriptor->GetResourceInstanceId();
+        const auto& bindings = descriptor->GetDescriptorSnapshot();
+        const auto binding = std::find_if(bindings.begin(), bindings.end(),
+            [](const RHIDescriptorBinding& entry)
+            {
+                return entry.binding == RVX_MATERIAL_DESCRIPTOR_CONSTANT_BUFFER_BINDING &&
+                       entry.arrayElement == 0;
+            });
+        ASSERT_NE(bindings.end(), binding);
+        ASSERT_NE(nullptr, binding->buffer);
+        EXPECT_EQ(0u, binding->offset);
+        EXPECT_EQ(binding->buffer->GetSize(), binding->range);
+        ASSERT_GT(binding->range, sizeof(MaterialGPUConstants));
+        frame.material = RHIBufferRef(binding->buffer);
+    };
+
+    const auto submit = [&](Recording& frame)
+    {
+        ASSERT_TRUE(InsertGPUCompletionPoint(frame.completion, tracker.Submit(&frame.commands)));
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::MarkAdopted(frame.execution));
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::Commit(frame.execution, frame.completion));
+        ASSERT_TRUE(pipelineCache.NotifyObjectConstantSubmission(frame.completion));
+        RenderGraphValidationAccess::Reset(frame.graph);
+    };
+    const auto abort = [&](Recording& frame)
+    {
+        if (frame.execution.GetState() == RenderGraphExecutionState::Recorded)
+            EXPECT_TRUE(frame.execution.AbortUnsubmitted());
+        RenderGraphValidationAccess::Reset(frame.graph);
+        pipelineCache.ReleaseUnsubmittedObjectConstants();
+    };
+    const auto buffer = [](const Recording& frame)
+    {
+        return static_cast<FakeBuffer*>(frame.material.Get());
+    };
+    const auto checkMaterial = [&](const Recording& frame, RenderResourceHandle handle, float cutoff)
+    {
+        const auto& bytes = buffer(frame)->GetStorage();
+        MaterialGPUConstants constants{};
+        ASSERT_GE(bytes.size(), sizeof(constants));
+        std::memcpy(&constants, bytes.data(), sizeof(constants));
+        EXPECT_EQ(handle.slot, constants.materialTableIndex);
+        EXPECT_FLOAT_EQ(cutoff, constants.alphaCutoff);
+    };
+
+    Recording first(tracker);
+    ASSERT_NO_FATAL_FAILURE(record(first, handleA));
+    ASSERT_NO_FATAL_FAILURE(checkMaterial(first, handleA, 0.25f));
+    const auto firstId = first.material->GetResourceInstanceId();
+    const auto firstBytes = buffer(first)->GetStorage();
+    ASSERT_NO_FATAL_FAILURE(submit(first));
+    FakeFence* const fence = device.FindFenceWithSignal(first.completion.points[0].value);
+    ASSERT_NE(nullptr, fence);
+    EXPECT_EQ(GPUCompletionStatus::Pending, tracker.Query(first.completion));
+
+    Recording abandoned(tracker);
+    ASSERT_NO_FATAL_FAILURE(record(abandoned, handleB));
+    const auto abandonedId = abandoned.material->GetResourceInstanceId();
+    EXPECT_NE(firstId, abandonedId);
+    EXPECT_EQ(firstBytes, buffer(first)->GetStorage());
+    abort(abandoned);
+    abandoned.material.Reset();
+
+    fence->Complete(first.completion.points[0].value);
+    ASSERT_EQ(GPUCompletionStatus::Completed, tracker.Query(first.completion));
+    ASSERT_TRUE(first.execution.Retire());
+
+    Recording second(tracker);
+    ASSERT_NO_FATAL_FAILURE(record(second, handleB));
+    EXPECT_NE(firstId, second.material->GetResourceInstanceId());
+    EXPECT_NE(abandonedId, second.material->GetResourceInstanceId());
+    EXPECT_EQ(firstBytes, buffer(first)->GetStorage());
+    ASSERT_NO_FATAL_FAILURE(submit(second));
+
+    // Simulate stale aligned bytes only after this buffer's GPU reads have finished.
+    auto* tail = static_cast<uint8*>(first.material->Map());
+    ASSERT_NE(nullptr, tail);
+    std::memset(tail + sizeof(MaterialGPUConstants), 0xA5,
+                static_cast<size_t>(first.material->GetSize() - sizeof(MaterialGPUConstants)));
+    ASSERT_TRUE(first.material->CommitMappedWrite());
+    first.material.Reset();
+
+    const auto allocationCount = [&]()
+    {
+        return std::count_if(device.createdBufferDescs.begin(), device.createdBufferDescs.end(),
+            [](const RHIBufferDesc& desc)
+            {
+                return desc.debugName &&
+                       std::string_view(desc.debugName) == "ObjectVelocityRecordMaterialConstants";
+            });
+    };
+    const auto countBeforeReuse = allocationCount();
+    Recording reused(tracker);
+    ASSERT_NO_FATAL_FAILURE(record(reused, handleB));
+    EXPECT_EQ(GPUCompletionStatus::Pending, tracker.Query(second.completion));
+    EXPECT_EQ(firstId, reused.material->GetResourceInstanceId());
+    EXPECT_NE(first.descriptorId, reused.descriptorId);
+    EXPECT_NE(second.descriptorId, reused.descriptorId);
+    EXPECT_EQ(countBeforeReuse, allocationCount());
+    ASSERT_NO_FATAL_FAILURE(checkMaterial(reused, handleB, 0.75f));
+    const auto& reusedBytes = buffer(reused)->GetStorage();
+    EXPECT_EQ(0, std::memcmp(reusedBytes.data(), buffer(second)->GetStorage().data(),
+                            sizeof(MaterialGPUConstants)));
+    EXPECT_TRUE(std::all_of(reusedBytes.begin() + sizeof(MaterialGPUConstants),
+                            reusedBytes.end(), [](uint8 value) { return value == 0; }));
+    ASSERT_NO_FATAL_FAILURE(submit(reused));
+
+    fence->Complete(reused.completion.points[0].value);
+    ASSERT_EQ(GPUCompletionStatus::Completed, tracker.Query(reused.completion));
+    ASSERT_EQ(GPUCompletionStatus::Completed, tracker.Query(second.completion));
+    ASSERT_TRUE(reused.execution.Retire());
+    ASSERT_TRUE(second.execution.Retire());
+    // The explicit owner of second keeps that page occupied.
+    const auto rejectedId = reused.material->GetResourceInstanceId();
+    buffer(reused)->SetCommitSucceeds(false);
+    reused.material.Reset();
+
+    Recording rejected(tracker);
+    ASSERT_NO_FATAL_FAILURE(record(rejected, handleA, false));
+    abort(rejected);
+    Recording retried(tracker);
+    ASSERT_NO_FATAL_FAILURE(record(retried, handleA));
+    EXPECT_NE(rejectedId, retried.material->GetResourceInstanceId());
+    ASSERT_NO_FATAL_FAILURE(checkMaterial(retried, handleA, 0.25f));
+    ASSERT_NO_FATAL_FAILURE(submit(retried));
+    fence->Complete(retried.completion.points[0].value);
+    ASSERT_TRUE(retried.execution.Retire());
+
+    // The rest of a frame can still submit when a masked material fails to map.
+    const auto failedMapId = retried.material->GetResourceInstanceId();
+    buffer(retried)->SetMapSucceeds(false);
+    retried.material.Reset();
+    Recording unmapped(tracker);
+    ASSERT_NO_FATAL_FAILURE(record(unmapped, handleB, false));
+    ASSERT_NO_FATAL_FAILURE(submit(unmapped));
+    fence->Complete(unmapped.completion.points[0].value);
+    ASSERT_TRUE(unmapped.execution.Retire());
+    Recording recovered(tracker);
+    ASSERT_NO_FATAL_FAILURE(record(recovered, handleB));
+    ASSERT_NE(nullptr, recovered.material.Get());
+    EXPECT_NE(failedMapId, recovered.material->GetResourceInstanceId());
+    ASSERT_NO_FATAL_FAILURE(checkMaterial(recovered, handleB, 0.75f));
+    abort(recovered);
+    pipelineCache.SetObjectConstantSubmissionTracker(nullptr);
 }
 
 TEST_F(RenderPassValidationFixture, ObjectVelocityPassDrawsMaskedItemsWithMaterialSet)
@@ -22838,6 +24352,93 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_EQ(0u, opaqueReport->materialFallbackTextureFlags);
 }
 
+TEST(MaterialSolidBoxValidation, PreservesMetricPathUnderMirroredNonuniformAffineTransform)
+{
+    Mat4 world(1.0f);
+    world[0] = Vec4(0.0f, 2.0f, 0.0f, 0.0f);
+    world[1] = Vec4(-3.0f, 0.0f, 0.0f, 0.0f);
+    world[2] = Vec4(0.0f, 0.0f, -0.5f, 0.0f);
+    world[3] = Vec4(1.0f, 4.0f, -2.0f, 1.0f);
+    const AABB box(Vec3(-0.4f, -0.25f, -0.01f), Vec3(0.4f, 0.25f, 0.01f));
+    MaterialSolidBoxGPUParameters gpu;
+    ASSERT_TRUE(EncodeMaterialSolidBox(box, world, Vec3(1.0f, 4.0f, 2.0f), gpu));
+    EXPECT_EQ(gpu.minimumVersion, Vec4(box.GetMin(), 1.0f));
+    EXPECT_EQ(gpu.maximumOrientation, Vec4(box.GetMax(), -1.0f));
+    const Vec4 local(0.2f, 0.05f, -0.01f, 1.0f);
+    for (int axis = 0; axis < 3; ++axis)
+        EXPECT_NEAR(glm::dot(gpu.worldToLocal[axis], world * local), local[axis], 1.0e-6f);
+    const float speed = glm::dot(gpu.worldToLocal[2], Vec4(0.0f, 0.0f, -1.0f, 0.0f));
+    EXPECT_NEAR((box.GetMax().z - box.GetMin().z) / speed, 0.010f, 1.0e-7f);
+}
+
+TEST(MaterialSolidBoxValidation, RejectsInvalidOrInsideFramesAndClearsOldEvidence)
+{
+    const AABB box(Vec3(-1.0f), Vec3(1.0f));
+    const Vec3 eye(0.0f, 0.0f, 2.0f);
+    const Mat4 identity(1.0f);
+    MaterialSolidBoxGPUParameters gpu;
+    const auto reject = [&](const AABB& bounds, const Mat4& transform, const Vec3& view)
+    {
+        ASSERT_TRUE(EncodeMaterialSolidBox(box, identity, eye, gpu));
+        EXPECT_FALSE(EncodeMaterialSolidBox(bounds, transform, view, gpu));
+        EXPECT_EQ(gpu.minimumVersion.w, 0.0f);
+    };
+    reject(AABB{}, identity, eye);
+    reject(AABB(Vec3(-1.0f), Vec3(-1.0f, 1.0f, 1.0f)), identity, eye);
+    reject(box, identity, Vec3(0.0f));
+    reject(box, identity, Vec3(1.0f));
+    auto bad = identity;
+    bad[1] = bad[0];
+    reject(box, bad, eye);
+    bad = identity;
+    bad[0].w = 0.001f;
+    reject(box, bad, eye);
+    bad = identity;
+    bad[2] = Vec4(1.0f, 1.0f, 1.0e-4f, 0.0f);
+    reject(box, bad, eye);
+    bad = identity;
+    bad[2].z = std::numeric_limits<float>::quiet_NaN();
+    reject(box, bad, eye);
+    reject(box, identity, Vec3(std::numeric_limits<float>::infinity()));
+}
+
+TEST_F(RenderPassValidationFixture, TransportRequestCannotReuseLegacyDirectBatch)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
+    OpaqueRasterPipelineRequest plain;
+    plain.colorTargetFormat = RHIFormat::RGBA16_FLOAT;
+    auto extended = plain;
+    extended.materialTransport = true;
+    ASSERT_TRUE(extended.IsValid());
+    const OpaqueRasterPipelineSelector selector(pipelineCache);
+    uint32 calls = 0;
+    const auto prepare = [&](const OpaqueRasterPipelineRequest& request)
+    {
+        ++calls;
+        return request.materialTransport ? OpaqueRasterPreparedSubmission{} : selector.Prepare(request);
+    };
+    const auto retain = [](const OpaqueRasterPreparedSubmission&) { return true; };
+    DirectOpaquePipelineBatch batch(prepare, retain);
+    ASSERT_TRUE(batch.Resolve(plain).IsReady());
+    EXPECT_FALSE(batch.Resolve(extended).IsReady());
+    EXPECT_TRUE(batch.Resolve(plain).IsReady());
+    EXPECT_EQ(calls, 2u);
+    extended.usesMaterialParameterTable = true;
+    EXPECT_FALSE(extended.IsValid());
+    extended.usesMaterialParameterTable = false;
+    for (auto route : {OpaqueRasterSubmissionRoute::Instanced, OpaqueRasterSubmissionRoute::GPUDriven,
+                       OpaqueRasterSubmissionRoute::GPUScene})
+    {
+        extended.route = route;
+        EXPECT_FALSE(extended.IsValid());
+    }
+    extended.route = OpaqueRasterSubmissionRoute::Direct;
+    extended.outputFamily = OpaqueRasterOutputFamily::DeferredGBuffer;
+    extended.surfaceRoute = OpaqueRasterSurfaceRoute::DeferredOpaque;
+    extended.colorTargetFormat = RHIFormat::RGBA8_UNORM_SRGB;
+    EXPECT_FALSE(extended.IsValid());
+}
+
 TEST_F(RenderPassValidationFixture, OpaqueDirectBatchReplacementClearsStalePipelines)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
@@ -23202,6 +24803,7 @@ TEST_F(RenderPassValidationFixture, OpaqueDirectReusesMaterialSlotsWithDistinctO
         expectedOrder = (expectedOrder ^ item.packet.submeshIndex) * 1099511628211ull;
     }
     EXPECT_EQ(pass.GetDrawStats().directObjectSequenceHash, expectedOrder);
+    EXPECT_EQ(pass.GetDrawStats().recordedOpaqueSourceOrderHash, expectedOrder);
     const std::vector<uint32> sets{0u, 1u, 2u, 1u};
     ASSERT_EQ(ctx.descriptorSetSequence, sets);
     EXPECT_EQ(ctx.descriptorSetPointers[2], materialSystem.GetLastBindingResult().descriptorSet);
@@ -25891,6 +27493,66 @@ TEST(SceneRendererDiagnosticsValidation, VegetationVelocityEvidenceRequiresTheEx
     EXPECT_EQ(0u, observed());
 }
 
+TEST(SceneRendererDiagnosticsValidation, MixedSourceOrderRequiresCompleteNonInstancedRecording)
+{
+    RenderGraph graph;
+    RenderPassRecordResults results;
+    results.identity = {&graph, graph.GetGraphIdentity(), graph.GetRecordingGeneration(), 27, 0, 2};
+    RenderInstancingDiagnostics stale;
+    stale.recordedOpaqueSourceOrderHash = 0xbad;
+    RasterFrameInput input{results.identity, stale, &results};
+    input.rendered = true;
+    input.submissionQualified = true;
+    auto& draw = results.opaqueStats;
+    draw.failureReason = RenderPolicyReason::None;
+    draw.directPacketPathUsed = true;
+    draw.directDrawCount = 4;
+    draw.virtualGeometryBatchCount = 1;
+    draw.virtualGeometryCommandCount = 37;
+    draw.submittedDrawCount = draw.executedPacketCount = 5;
+    draw.directObjectSequenceHash = 0x12345;
+    draw.recordedOpaqueSourceOrderHash = 0xabcde;
+    draw.recordedCookedOrderPackets = 4;
+    stale.recordedCookedOrderPackets = 99;
+    const auto project = [&] { return RasterFrameDiagnostics::Project(input, {}).instancing; };
+    EXPECT_EQ(0u, project().directOpaqueObjectSequenceHash);
+    EXPECT_EQ(draw.recordedOpaqueSourceOrderHash, project().recordedOpaqueSourceOrderHash);
+
+    EXPECT_EQ(4u, project().recordedCookedOrderPackets);
+    const auto good = draw;
+    const auto rejected = [&](auto change)
+    {
+        draw = good;
+        change(draw);
+        EXPECT_EQ(0u, project().recordedOpaqueSourceOrderHash);
+    };
+    rejected([](auto& stats) { stats.directPacketPathUsed = false; });
+    rejected([](auto& stats) { stats.gpuDrivenSubmitted = true; });
+    rejected([](auto& stats) { stats.instancedBatchCount = 1; });
+    rejected([](auto& stats) { stats.skippedMaterialBindingCount = 1; });
+    rejected([](auto& stats) { stats.failureReason = RenderPolicyReason::ResourcesUnavailable; });
+    rejected([](auto& stats) { stats.executedPacketCount = 4; });
+    rejected([](auto& stats) { stats.submittedDrawCount = 4; });
+    rejected([](auto& stats) { stats.virtualGeometryCommandCount = 0; });
+    rejected([](auto& stats) { stats.virtualGeometryBatchCount = 0; });
+    rejected([](auto& stats) { stats.directDrawCount = 5; });
+    rejected([](auto& stats) { stats.recordedOpaqueSourceOrderHash = 0; });
+    rejected([](auto& stats) { stats.recordedCookedOrderPackets = 6; });
+    EXPECT_EQ(0u, project().recordedCookedOrderPackets);
+
+    draw = good;
+    input.submissionQualified = false;
+    EXPECT_EQ(0u, project().recordedOpaqueSourceOrderHash);
+    EXPECT_EQ(0u, project().recordedCookedOrderPackets);
+    input.submissionQualified = true;
+    draw.directDrawCount = 5;
+    draw.virtualGeometryCommandCount = draw.virtualGeometryBatchCount = 0;
+    EXPECT_EQ(0u, project().recordedOpaqueSourceOrderHash);
+    draw.recordedOpaqueSourceOrderHash = draw.directObjectSequenceHash;
+    EXPECT_EQ(project().directOpaqueObjectSequenceHash, project().recordedOpaqueSourceOrderHash);
+    EXPECT_EQ(draw.directObjectSequenceHash, project().recordedOpaqueSourceOrderHash);
+}
+
 TEST(SceneRendererDiagnosticsValidation, OrderedObjectHashRequiresCompleteUninstancedDirectOpaqueWork)
 {
     RenderGraph graph;
@@ -25964,6 +27626,74 @@ TEST(SceneRendererSubmissionValidation,
     EXPECT_FALSE(SceneRendererTestAccess::HasPendingSubmissionForTesting(renderer));
     EXPECT_FALSE(SceneRendererTestAccess::HasProvisionalAccessForTesting(renderer));
     EXPECT_FALSE(renderer.NotifySubmission(p1Token));
+}
+
+TEST(SceneRendererSubmissionValidation,
+     ShutdownInvalidatesUnsubmittedRecordingAndProvisionalTargetState)
+{
+    ScopedCoreLogForTest log;
+    for (bool lost : {false, true})
+    {
+        SCOPED_TRACE(lost);
+        FakeDevice device;
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue retirement;
+        ASSERT_TRUE(retirement.Initialize(&tracker));
+        RecordingCommandContext commands;
+        ASSERT_NE(0u, tracker.Submit(&commands).value);
+        SceneRenderer renderer;
+        SceneRendererExternalTargetDesc target;
+        target.colorTarget = device.CreateTexture(RHITextureDesc::Texture2D(
+            32u, 32u, RHIFormat::RGBA16_FLOAT,
+            RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource));
+        ASSERT_TRUE(target.colorTarget);
+        RenderResourceStatusTable statuses(1024);
+        RenderResourceRegistry registry;
+        ASSERT_TRUE(registry.Initialize(&statuses, &retirement));
+        struct ShutdownRegistry
+        {
+            RenderResourceRegistry& registry;
+            ~ShutdownRegistry() { registry.Shutdown(); }
+        } cleanup{registry};
+        using State = RenderResourcePublicState;
+        using Writer = RenderStatusWriter;
+        const RenderResourceHandle texture{3u, 1u};
+        ASSERT_TRUE(statuses.CompareExchange({texture.slot, 0}, {0, State::Released},
+                                             {1, State::Reserved}, Writer::Update));
+        ASSERT_TRUE(statuses.CompareExchange(texture, {1, State::Reserved},
+                                             {1, State::UploadQueued}, Writer::Update));
+        ASSERT_TRUE(statuses.CompareExchange(texture, {1, State::UploadQueued},
+                                             {1, State::Uploading}, Writer::Render));
+        const auto provisional = MakeRHITextureAccessSnapshot(RHIResourceState::RenderTarget);
+        const auto prior = MakeRHITextureAccessSnapshot(RHIResourceState::ShaderResource);
+        ASSERT_TRUE(registry.BeginPending(texture, RenderResourceKind::Texture, {}));
+        ASSERT_TRUE(registry.SetPendingTexture(texture, target.colorTarget, 32u * 32u * 8u, provisional));
+        ASSERT_TRUE(registry.Commit(texture));
+        ASSERT_TRUE(statuses.CompareExchange(texture, {1, State::Uploading},
+                                             {1, State::GPUReady}, Writer::Render));
+        ASSERT_NE(registry.ResolveTexture(texture), nullptr);
+        renderer.SetExternalRenderTarget(target);
+        SceneRendererTestAccess::ConfigurePendingSubmissionForTesting(renderer, tracker, retirement);
+        SceneRendererTestAccess::MarkProvisionalTextureForTesting(renderer, registry, texture, prior);
+        EXPECT_TRUE(SceneRendererTestAccess::HasPendingSubmissionForTesting(renderer));
+        EXPECT_TRUE(SceneRendererTestAccess::HasProvisionalAccessForTesting(renderer));
+        EXPECT_TRUE(renderer.HasExternalRenderTarget());
+        renderer.Shutdown(lost);
+        ASSERT_NE(registry.ResolveTexture(texture), nullptr);
+        EXPECT_EQ(lost ? provisional : prior, registry.ResolveTexture(texture)->accessSnapshot);
+        EXPECT_FALSE(SceneRendererTestAccess::HasPendingSubmissionForTesting(renderer));
+        EXPECT_FALSE(SceneRendererTestAccess::HasProvisionalAccessForTesting(renderer));
+        EXPECT_FALSE(renderer.HasExternalRenderTarget());
+
+        // Keep the old tracker alive so a stale callback has a valid token.
+        // It must not refine any diagnostics after the renderer has shut down.
+        GPUCompletionToken late;
+        ASSERT_TRUE(InsertGPUCompletionPoint(late, tracker.Submit(&commands)));
+        EXPECT_FALSE(renderer.NotifySubmission(late));
+        EXPECT_FALSE(renderer.GetToolDiagnosticsSnapshot().frameDiagnosticsAvailable);
+        renderer.Shutdown(lost);
+    }
 }
 
 TEST(SceneRendererSubmissionValidation,
@@ -28815,7 +30545,16 @@ TEST_F(RenderPassValidationFixture,
     ASSERT_EQ(SurfacePathEligibility::DeferredOpaque,
               deferredItem.packet.pipelineKey.surfacePathEligibility);
 
+    // Use a distinct source so a swapped route order cannot pass by symmetry.
+    auto secondObject = scene.GetObject(0);
+    secondObject.entityId = 812;
+    scene.AddObject(secondObject);
     RenderDrawItem forwardSpecialItem = deferredItem;
+    forwardSpecialItem.objectIndex = 1;
+    forwardSpecialItem.packet = MakeOpaquePacket(
+        scene, 1, 0, buffers, forwardSpecialItem.material,
+        RenderMaterialMode::Opaque, RenderDrawFlags::None);
+    ASSERT_NE(forwardSpecialItem.packet.objectId, deferredItem.packet.objectId);
     forwardSpecialItem.packet.pipelineKey.surfacePathEligibility =
         SurfacePathEligibility::ForwardSpecialOpaque;
     ASSERT_TRUE(forwardSpecialItem.packet.pipelineKey.materialPolicyValid);
@@ -28943,6 +30682,19 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_EQ(2u, context.results->opaqueStats.plannedPacketCount);
     EXPECT_EQ(2u, context.results->opaqueStats.executedPacketCount);
     EXPECT_EQ(2u, context.results->opaqueStats.directDrawCount);
+    const auto sourceOrder = [](const RenderDrawPacket& packet)
+    {
+        const uint64 first = (14695981039346656037ull ^ packet.objectId) * 1099511628211ull;
+        return (first ^ packet.submeshIndex) * 1099511628211ull;
+    };
+    const uint64 deferredOrder = sourceOrder(deferredItem.packet);
+    const uint64 forwardOrder = sourceOrder(forwardSpecialItem.packet);
+    const uint64 aggregateOrder = ((deferredOrder ^ 1ull) * 1099511628211ull) ^ forwardOrder;
+    ASSERT_NE(aggregateOrder, ((forwardOrder ^ 1ull) * 1099511628211ull) ^ deferredOrder);
+    EXPECT_EQ(deferredOrder, context.results->deferredOpaqueRoute.drawStats.recordedOpaqueSourceOrderHash);
+    EXPECT_EQ(forwardOrder, context.results->forwardSpecialOpaqueRoute.drawStats.recordedOpaqueSourceOrderHash);
+    EXPECT_EQ(aggregateOrder, context.results->opaqueStats.recordedOpaqueSourceOrderHash);
+    EXPECT_EQ(aggregateOrder, context.results->opaqueStats.directObjectSequenceHash);
 
     // Deferred GBuffer validates plan identity but does not consume surface
     // lighting. The ForwardSpecial consumer does, and therefore publishes
@@ -28951,6 +30703,12 @@ TEST_F(RenderPassValidationFixture,
         context.results->lightingSurfaceEvidence[static_cast<size_t>(
             RenderLightingSurfaceRoute::ForwardSpecialOpaque)];
     EXPECT_TRUE(forwardSpecialEvidence.IsValid());
+    EXPECT_FALSE(forwardSpecialEvidence.localShadowBound);
+    EXPECT_EQ(forwardSpecialEvidence.localShadowAtlasResourceInstanceId, 0u);
+    auto unexpectedAtlas = forwardSpecialEvidence;
+    unexpectedAtlas.localShadowAtlasResourceInstanceId = 1u;
+    EXPECT_FALSE(unexpectedAtlas.IsValid());
+    EXPECT_FALSE(unexpectedAtlas.MatchesLocalShadowAtlas(1u));
     EXPECT_EQ(context.lightingPlan->GetIdentityHash(),
               forwardSpecialEvidence.lightingPlanIdentity);
     EXPECT_EQ(0x3fu, forwardSpecialEvidence.frozenBufferMask);
@@ -31619,7 +33377,19 @@ TEST_F(RenderPassValidationFixture, StagedLightingDoesNotRetryFailedViewWritesIn
     VerifyStagedLighting(false, true);
 }
 
-void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool retry)
+TEST_F(RenderPassValidationFixture, TransparentPassStagedRejectsForeignResultsBeforeRegistration)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
+    VerifyStagedLighting(false, false, RebindResults::BeforeRegistration);
+}
+
+TEST_F(RenderPassValidationFixture, TransparentPassStagedNeverWritesForeignResultsDuringExecution)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
+    VerifyStagedLighting(false, false, RebindResults::BeforeExecution);
+}
+
+void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool retry, RebindResults rebind)
 {
     SCOPED_TRACE(injectFailure);
     device.createdDescriptorSetDescs.clear();
@@ -31630,6 +33400,9 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     RenderDrawItem weighted = MakeDrawItem(MaterialRenderMode::Transparent);
     weighted.classificationIndex = 41u;
     weighted.viewSpaceDepth = 8.0f;
+    const bool distinctPriorities = rebind == RebindResults::BeforeRegistration;
+    if (distinctPriorities)
+        weighted.translucencySortPriority = std::numeric_limits<int32>::min();
     weighted.sortKey = BuildTransparentDrawSortKey(weighted);
 
     RenderDrawItem refraction = MakeDrawItem(MaterialRenderMode::Transparent);
@@ -31825,6 +33598,16 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     ASSERT_TRUE(prepared.IsPrepared());
     const TransparentStagedRecordingStats preparedStats = prepared.GetStats();
     EXPECT_EQ(planResult.plan.GetIdentityHash(), prepared.GetPlanIdentityHash());
+    const auto& workload = context.results->transparentStats;
+    EXPECT_TRUE(workload.requested);
+    EXPECT_FALSE(workload.noWork);
+    EXPECT_EQ(2u, workload.candidateDrawItemCount);
+    EXPECT_EQ(2u, workload.preparedDrawItemCount);
+    EXPECT_EQ(0u, workload.executedPacketCount);
+    EXPECT_EQ(0u, workload.executedDrawCount);
+    EXPECT_TRUE(workload.transparentOrderValid);
+    EXPECT_EQ(BuildTransparentDrawOrderHash(transparentItems), workload.transparentOrderHash);
+    EXPECT_EQ(distinctPriorities ? 2u : 1u, workload.translucencyPriorityBucketCount);
     EXPECT_EQ(1u, preparedStats.preparationCount);
     EXPECT_EQ(2u, preparedStats.plannedMeshDrawCount);
     EXPECT_EQ(1u, preparedStats.weightedBlendedDrawCount);
@@ -31838,6 +33621,13 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     EXPECT_FALSE(pass.RecordDirect(
         graph, prepared, inPlaceCompositeHDR,
         context.view.reactiveMaskTarget));
+    if (rebind == RebindResults::BeforeRegistration)
+    {
+        ++context.results->identity.recordEpoch;
+        ASSERT_FALSE(pass.RecordWeightedBlended(graph, prepared, accumulation, revealage));
+        EXPECT_FALSE(prepared.GetStats().weightedBlendedPassRecorded);
+        context.results->identity = context.identity;
+    }
     EXPECT_TRUE(pass.RecordWeightedBlended(
         graph, prepared, accumulation, revealage));
     EXPECT_FALSE(pass.RecordWeightedBlended(
@@ -31873,6 +33663,13 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
 
     // The weighted pass and in-place composite must be registered before the
     // direct stage may consume its one-shot token on the same HDR handle.
+    if (rebind == RebindResults::BeforeRegistration)
+    {
+        ++context.results->identity.frameSequence;
+        ASSERT_FALSE(pass.RecordDirect(graph, prepared, inPlaceCompositeHDR, context.view.reactiveMaskTarget));
+        EXPECT_FALSE(prepared.GetStats().directPassRecorded);
+        context.results->identity = context.identity;
+    }
     EXPECT_TRUE(pass.RecordDirect(
         graph, prepared, inPlaceCompositeHDR,
         context.view.reactiveMaskTarget));
@@ -31891,6 +33688,13 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     {
         EXPECT_FALSE(pass.RecordTemporalCandidates(graph, prepared, candidates));
         device.EnableTransparentTemporalMrt();
+    }
+    if (rebind == RebindResults::BeforeRegistration)
+    {
+        ++context.results->identity.recordEpoch;
+        ASSERT_FALSE(pass.RecordTemporalCandidates(graph, prepared, candidates));
+        EXPECT_FALSE(candidates.receipt);
+        context.results->identity = context.identity;
     }
     ASSERT_TRUE(pass.RecordTemporalCandidates(graph, prepared, candidates));
     ASSERT_TRUE(candidates.receipt);
@@ -31957,6 +33761,21 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
 
     RecordingCommandContext commands;
     commands.captureObjectSets = true;
+    if (rebind == RebindResults::BeforeExecution)
+    {
+        ++context.results->identity.viewOrdinal;
+        context.results->transparentStats = {};
+        context.results->transparentStats.candidateDrawItemCount = 73u;
+        RenderGraphValidationAccess::Execute(graph, commands);
+        EXPECT_TRUE(prepared.GetStats().executionFailed);
+        EXPECT_FALSE(workload.executionFailed);
+        EXPECT_FALSE(workload.preflightFailed);
+        EXPECT_EQ(73u, workload.candidateDrawItemCount);
+        EXPECT_EQ(0u, workload.executedDrawCount);
+        EXPECT_EQ(RenderPolicyReason::ConservativeDefault, workload.failureReason);
+        EXPECT_EQ(0u, commands.drawIndexedCount);
+        return;
+    }
     RenderGraphValidationAccess::Execute(graph, commands);
 
     if (injectFailure)
@@ -31969,6 +33788,9 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
         EXPECT_FALSE(stats.directExecuted);
         EXPECT_EQ(stats.weightedBlendedExecutedDrawCount, 0u);
         EXPECT_EQ(stats.sortedRefractionExecutedDrawCount, 0u);
+        EXPECT_TRUE(workload.executionFailed);
+        EXPECT_EQ(2u, workload.preparedDrawItemCount);
+        EXPECT_EQ(0u, workload.executedDrawCount);
         return;
     }
     std::vector<const RHIRenderPassDesc*> sharedOITPasses;
@@ -32069,6 +33891,13 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
         EXPECT_EQ(RHILoadOp::Clear, temporalPass->colorAttachments[i].loadOp);
 
     const TransparentStagedRecordingStats executedStats = prepared.GetStats();
+    EXPECT_FALSE(workload.executionFailed);
+    EXPECT_EQ(2u, workload.candidateDrawItemCount);
+    EXPECT_EQ(2u, workload.preparedDrawItemCount);
+    EXPECT_EQ(2u, workload.executedPacketCount);
+    EXPECT_EQ(2u, workload.executedDrawCount);
+    // Both stages consume the same immutable list. Count its priorities once.
+    EXPECT_EQ(distinctPriorities ? 2u : 1u, workload.translucencyPriorityBucketCount);
     EXPECT_EQ(1u, executedStats.preparationCount);
     EXPECT_TRUE(executedStats.weightedBlendedPassRecorded);
     EXPECT_TRUE(executedStats.directPassRecorded);
@@ -32284,6 +34113,7 @@ TEST_F(RenderPassValidationFixture,
     RenderDrawItem sorted = MakeDrawItem(MaterialRenderMode::Transparent);
     sorted.classificationIndex = 51u;
     sorted.viewSpaceDepth = 4.0f;
+    sorted.translucencySortPriority = std::numeric_limits<int32>::min();
     sorted.sortKey = BuildTransparentDrawSortKey(sorted);
     std::vector<RenderDrawItem> transparentItems = {sorted};
 
@@ -32374,6 +34204,38 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_EQ(0u, stats.weightedBlendedExecutedDrawCount);
     EXPECT_EQ(1u, stats.sortedRefractionExecutedDrawCount);
     EXPECT_FALSE(stats.executionFailed);
+    const auto& workload = context.results->transparentStats;
+    EXPECT_EQ(1u, workload.candidateDrawItemCount);
+    EXPECT_EQ(1u, workload.preparedDrawItemCount);
+    EXPECT_EQ(1u, workload.translucencyPriorityBucketCount);
+    EXPECT_EQ(1u, workload.executedDrawCount);
+}
+
+TEST_F(RenderPassValidationFixture,
+       TransparentPassStagedEmptyInventoryDoesNotClaimDraws)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
+    RenderGraph graph;
+    RenderGraphValidationAccess::SetDevice(graph, &device);
+    const std::vector<RenderDrawItem> empty;
+    auto context = MakeTransparentRecordContext(graph, view, scene, empty, 2204u, 2204u);
+    AttachDefaultTestLighting(context);
+    const auto plan = BuildTestMeshTranslucencyPlan(context, empty, {});
+    ASSERT_TRUE(plan.Succeeded()) << plan.diagnostic;
+    TransparentPass pass;
+    ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
+    auto prepared = pass.PrepareTranslucencyRecording(plan.plan, context);
+    ASSERT_TRUE(prepared.IsPrepared());
+    EXPECT_TRUE(prepared.GetStats().noWork);
+    const auto& workload = context.results->transparentStats;
+    EXPECT_TRUE(workload.requested);
+    EXPECT_TRUE(workload.noWork);
+    EXPECT_EQ(0u, workload.candidateDrawItemCount);
+    EXPECT_EQ(0u, workload.preparedDrawItemCount);
+    EXPECT_EQ(0u, workload.translucencyPriorityBucketCount);
+    EXPECT_EQ(0u, workload.executedDrawCount);
+    EXPECT_TRUE(workload.transparentOrderValid);
+    EXPECT_EQ(BuildTransparentDrawOrderHash(empty), workload.transparentOrderHash);
 }
 
 TEST_F(RenderPassValidationFixture,
@@ -32423,9 +34285,12 @@ TEST_F(RenderPassValidationFixture,
     ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
     RenderPassRecordContext staleContext = context;
     ++staleContext.featureFrameIdentity.configurationRevision;
+    context.results->transparentStats.candidateDrawItemCount = 17u;
     auto stalePrepared = pass.PrepareTranslucencyRecording(
         planResult.plan, staleContext);
     EXPECT_FALSE(stalePrepared.IsPrepared());
+    EXPECT_EQ(17u, context.results->transparentStats.candidateDrawItemCount);
+    EXPECT_EQ(0u, context.results->transparentStats.preparedDrawItemCount);
     const TransparentStagedRecordingStats staleStats = stalePrepared.GetStats();
     EXPECT_EQ(planResult.plan.GetIdentityHash(), staleStats.planIdentityHash);
     EXPECT_EQ(1u, staleStats.preparationCount);
@@ -38561,6 +40426,16 @@ TEST_F(RenderPassValidationFixture,
 TEST_F(RenderPassValidationFixture,
        ShadowPassClearsAllPointLightFacesWhenOnlyOneContainsTheCaster)
 {
+    CheckPointShadowFaces(false);
+}
+
+TEST_F(RenderPassValidationFixture, DistantViewKeepsLocalShadowPagesWhenCSMRangeIsEmpty)
+{
+    CheckPointShadowFaces(true);
+}
+
+void RenderPassValidationFixture::CheckPointShadowFaces(bool emptyCSMRange)
+{
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
     auto& object = scene.GetMutableObject(0);
     object.bounds = meshResource->GetBounds();
@@ -38588,12 +40463,14 @@ TEST_F(RenderPassValidationFixture,
     RenderGraph graph;
     RenderGraphValidationAccess::SetDevice(graph, &device);
     view.viewportWidth = view.viewportHeight = 64;
-    view.nearPlane = 0.1f;
-    view.farPlane = 100.0f;
+    view.nearPlane = emptyCSMRange ? 350.0f : 0.1f;
+    view.farPlane = emptyCSMRange ? 1600.0f : 100.0f;
     view.cameraPosition = Vec3(0, 0, 5);
     view.cameraForward = Vec3(0, 0, -1);
     auto context = MakeMainSceneRecordContext(
         graph, view, scene, casters, masked, compiled.plan, preparation, report, 0x19B1u);
+    if (emptyCSMRange)
+        context.primaryDirectionalLight = MakeShadowPrimaryLight();
     LightingLightCandidate point;
     point.lightId = 0x19B2u;
     point.type = RenderLightType::Point;
@@ -38602,7 +40479,8 @@ TEST_F(RenderPassValidationFixture,
     point.normalizedIntensity = 12.0f;
     point.range = 15.0f;
     point.castsShadows = true;
-    AttachDefaultTestLighting(context, {.localLightCandidates = {point}});
+    AttachDefaultTestLighting(context, {.requestCSM = emptyCSMRange, .localLightCandidates = {point},
+                                        .emptyCSMRange = emptyCSMRange});
     ASSERT_TRUE(context.lightingPlan && context.lightingResources);
     LocalShadowFramePlanRequest local;
     local.atlas = {.pageResolution = 64u,
@@ -38641,6 +40519,7 @@ TEST_F(RenderPassValidationFixture,
     pass.SetEnabled(true);
     pass.AddToGraph(graph, context);
     ASSERT_TRUE(context.results->localShadowOutput.enabled);
+    EXPECT_FALSE(context.results->directionalShadowOutput.enabled);
     RenderGraphValidationAccess::Compile(graph);
     ASSERT_TRUE(graph.GetCompileStats().compileValid);
     RecordingCommandContext commands;
@@ -38858,10 +40737,413 @@ TEST_F(RenderPassValidationFixture,
     const LocalShadowPassExecutionEvidence evidence =
         context.localShadowPass->GetLastExecutionEvidence();
     EXPECT_TRUE(evidence.HasExactGpuExecution()) << evidence.diagnostic;
+    ASSERT_NE(evidence.atlasResourceInstanceId, 0u);
+    EXPECT_TRUE(receiverEvidence.MatchesLocalShadowAtlas(evidence.atlasResourceInstanceId));
+    auto mismatched = receiverEvidence;
+    mismatched.localShadowAtlasResourceInstanceId = evidence.atlasResourceInstanceId == 1u ? 2u : 1u;
+    EXPECT_TRUE(mismatched.IsValid());
+    EXPECT_FALSE(mismatched.MatchesLocalShadowAtlas(evidence.atlasResourceInstanceId));
+    mismatched.localShadowAtlasResourceInstanceId = 0;
+    EXPECT_FALSE(mismatched.IsValid());
+    EXPECT_FALSE(mismatched.MatchesLocalShadowAtlas(0));
     EXPECT_EQ(RVX_LOCAL_SHADOW_POINT_PAGE_COUNT,
               evidence.recordedPageCount);
     EXPECT_EQ(RVX_LOCAL_SHADOW_POINT_PAGE_COUNT,
               evidence.casterDrawCount);
+}
+
+TEST_F(RenderPassValidationFixture, StaticLocalShadowCacheUsesProductionCasterAndProjectionKey)
+{
+    RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
+
+    auto albedoA = CreateTextureResource(0x19C1u);
+    auto albedoB = CreateTextureResource(0x19C2u);
+    Resource::TextureMetadata metadata;
+    metadata.width = metadata.height = 1;
+    metadata.format = Resource::TextureFormat::RGBA8;
+    metadata.isSRGB = false;
+    albedoB->SetData({255, 255, 255, 0}, metadata);
+    ASSERT_TRUE(gpuResources.UploadImmediate(albedoA.Get()));
+    ASSERT_TRUE(gpuResources.UploadImmediate(albedoB.Get()));
+
+    Resource::MaterialResource materialA, materialB;
+    const auto uploadMask = [&](Resource::MaterialResource& material, uint64 assetId,
+                                const Resource::TextureHandle& albedo)
+    {
+        material.SetId(assetId);
+        auto parameters = std::make_shared<Material>();
+        parameters->SetAlphaMode(Material::AlphaMode::Mask);
+        parameters->SetAlphaCutoff(0.5f);
+        ASSERT_TRUE(material.SetMaterialData(parameters));
+        ASSERT_TRUE(material.SetTexture("albedo", albedo));
+        ASSERT_TRUE(gpuResources.UploadImmediate(&material));
+    };
+    ASSERT_NO_FATAL_FAILURE(uploadMask(materialA, 0x19C3u, albedoA));
+    ASSERT_NO_FATAL_FAILURE(uploadMask(materialB, 0x19C4u, albedoB));
+    const auto& registry = gpuResources.GetRegistry();
+    const auto materialHandleA = gpuResources.GetHandle(materialA.GetId());
+    const auto materialHandleB = gpuResources.GetHandle(materialB.GetId());
+    ASSERT_TRUE(materialHandleA.IsValid() && materialHandleB.IsValid());
+    ASSERT_NE(materialHandleA, materialHandleB);
+    ASSERT_NE(gpuResources.GetTexture(albedoA->GetId()),
+              gpuResources.GetTexture(albedoB->GetId()));
+
+    auto* sourceMesh = meshResource.get();
+    auto buffers = gpuResources.GetMeshBuffers(sourceMesh->GetId());
+    ASSERT_TRUE(buffers.IsValid());
+    ASSERT_TRUE(buffers.HasTextureCoordinateSet(0));
+    ASSERT_EQ(buffers.submeshes.size(), 1u);
+    const RenderObject casterTemplate = scene.GetObject(0);
+    const auto installCaster = [&](float x, float priorX, RenderResourceHandle material, uint64 revision)
+    {
+        buffers = gpuResources.GetMeshBuffers(sourceMesh->GetId());
+        ASSERT_TRUE(buffers.IsValid());
+        ASSERT_EQ(buffers.submeshes.size(), 1u);
+        const auto& submesh = buffers.submeshes.front();
+        auto object = casterTemplate;
+        object.mesh = gpuResources.GetHandle(sourceMesh->GetId());
+        object.meshContentRevision = registry.GetContentRevision(object.mesh);
+        ASSERT_NE(object.meshContentRevision, 0u);
+        object.objectRevision = revision;
+        object.material = material;
+        object.worldMatrix[3].x = x;
+        object.previousWorldMatrix = object.worldMatrix;
+        object.previousWorldMatrix[3].x = priorX;
+        object.previousWorldMatrixValid = 1;
+        object.bounds = sourceMesh->GetBounds().Transformed(object.worldMatrix);
+        object.meshBatchesAuthoritative = true;
+        MeshBatch batch;
+        batch.objectId = object.entityId;
+        batch.mesh = object.mesh;
+        batch.material = material;
+        batch.primitiveData = 0;
+        batch.geometry = {submesh.indexOffset, submesh.indexCount, submesh.baseVertex};
+        batch.materialMode = MaterialRenderMode::Masked;
+        batch.flags = RenderBatchFlags::Masked | RenderBatchFlags::CastsShadow;
+        batch.objectRevision = revision;
+        object.meshBatches = {batch};
+        // Publish a new immutable object table, as the renderer would. A
+        // test-side mutable object accessor would permanently defeat sharing.
+        scene.Clear();
+        scene.AddObject(object);
+    };
+    ASSERT_NO_FATAL_FAILURE(installCaster(0.0f, 0.0f, materialHandleA, 1u));
+
+    RenderSubmissionTracker tracker;
+    ASSERT_TRUE(tracker.Initialize(&device));
+    RenderRetirementQueue retirement;
+    ASSERT_TRUE(retirement.Initialize(&tracker));
+    auto budget = std::make_shared<RenderWorkBudget>();
+    StaticLocalShadowCache cache(device, tracker, retirement, budget, 1u);
+    ShadowPass pass;
+    ConfigureResources(pass, gpuResources, pipelineCache, &materialSystem);
+    pass.SetEnabled(true);
+    pass.SetStaticLocalShadowCache(&cache, 0u);
+
+    enum class AtlasUse { DrawAndRetain, Reuse, DrawWithoutRetention };
+    uint64 retainedInstance = 0;
+    const auto record = [&](uint64 sequence, float lightX, AtlasUse use, uint64 sourceFrame = 0,
+                            bool vegetationWind = false)
+    {
+        SCOPED_TRACE(sequence);
+        const auto& object = scene.GetObject(0);
+        auto caster = MakeDrawItem(MaterialRenderMode::Masked);
+        caster.mesh = object.mesh;
+        caster.material = object.material;
+        caster.packet = MakeDepthPacket(
+            scene, 0u, 0u, buffers, caster.material, MaterialRenderMode::Masked,
+            RenderDrawFlags::CastsShadow);
+        const auto* committed = registry.ResolveMaterial(caster.material);
+        ASSERT_NE(committed, nullptr);
+        ASSERT_TRUE(committed->metadataValid);
+        ASSERT_EQ(committed->staticDescriptor.blendMode, MaterialBlendMode::Masked);
+        caster.packet.pipelineKey.requiresUV1 = buffers.HasTextureCoordinateSet(1);
+        caster.packet.pipelineKey.blendMode = committed->staticDescriptor.blendMode;
+        caster.packet.pipelineKey.cullMode = committed->staticDescriptor.cullMode;
+        caster.packet.pipelineKey.shadowPolicy = committed->staticDescriptor.shadowPolicy;
+        ASSERT_TRUE(MaterialShadowPolicyCasts(caster.packet.pipelineKey.shadowPolicy));
+
+        SceneMeshPassPreparation preparation;
+        MeshPassProcessorInput input;
+        input.packet = caster.packet;
+        input.availability.pipeline = MeshPassResourceAvailability::Ready;
+        input.availability.geometry = MeshPassResourceAvailability::Ready;
+        input.availability.material = MeshPassResourceAvailability::Ready;
+        input.geometryAssetId = registry.GetExactAssetId(object.mesh);
+        input.materialAssetId = registry.GetExactAssetId(caster.material);
+        ASSERT_TRUE(input.geometryAssetId.IsValid() && input.materialAssetId.IsValid());
+        preparation.shadow.Record(ShadowMeshPassProcessor{}.Process(input));
+        preparation.depth.FinalizeGroups();
+        preparation.opaque.FinalizeGroups();
+        preparation.shadow.FinalizeGroups();
+        preparation.transparent.FinalizeGroups();
+
+        const auto compiled = CompileForcedDirectPlan(preparation, sequence);
+        ASSERT_TRUE(compiled.succeeded);
+        auto report = MakeExecutionReport(compiled.plan);
+        RenderGraph graph;
+        RenderGraphValidationAccess::SetDevice(graph, &device);
+        ViewData recordView;
+        recordView.viewportWidth = recordView.viewportHeight = 64;
+        recordView.aspectRatio = 1.0f;
+        recordView.fieldOfView = 1.0472f;
+        recordView.nearPlane = 0.1f;
+        recordView.farPlane = 100.0f;
+        recordView.cameraPosition = Vec3(0.0f, 0.0f, 5.0f);
+        recordView.cameraForward = Vec3(0.0f, 0.0f, -1.0f);
+        recordView.instancingMode = RenderInstancingMode::Disabled;
+        if (vegetationWind)
+            recordView.currentVegetationWind = Vec4(1.0f, 0.0f, 0.0f, 1.0f);
+        const std::vector<RenderDrawItem> opaque, masked{caster};
+        auto context = MakeMainSceneRecordContext(graph, recordView, scene, opaque, masked,
+            compiled.plan, preparation, report, sequence);
+        LightingLightCandidate point;
+        point.lightId = 0x19C5u;
+        point.type = RenderLightType::Point;
+        point.position = Vec3(lightX, 0.0f, 5.0f);
+        point.color = Vec3(1.0f);
+        point.normalizedIntensity = 12.0f;
+        point.range = 15.0f;
+        point.castsShadows = true;
+        // Keep the outer lifetime identities fixed. Changing the light
+        // projection must invalidate the content key within that lifetime.
+        ASSERT_NO_FATAL_FAILURE(AttachDefaultTestLighting(context,
+            {.localLightCandidates = {point}, .stableSceneRevision = 17u, .stableCameraEntity = 19u}));
+
+        LocalShadowFramePlanRequest local;
+        local.atlas = {.pageResolution = 64u,
+                       .pageCapacity = RVX_LOCAL_SHADOW_POINT_PAGE_COUNT,
+                       .pointLightCapacity = 1u, .spotLightCapacity = 0u,
+                       .overflowPolicy = LocalShadowOverflowPolicy::Fail};
+        local.atlasGeneration = 23u;
+        const auto frame = LocalShadowFramePlanBuilder{}.Build(*context.lightingPlan, local);
+        ASSERT_TRUE(frame.Succeeded()) << frame.diagnostic;
+        LocalShadowAtlasPlanRequest atlasRequest;
+        atlasRequest.atlasGeneration = local.atlasGeneration;
+        const auto atlas = LocalShadowAtlasPlanBuilder{}.Build(*context.lightingPlan, frame.plan, atlasRequest);
+        ASSERT_TRUE(atlas.Succeeded()) << atlas.diagnostic;
+        ASSERT_EQ(atlas.plan.GetPages().size(), RVX_LOCAL_SHADOW_POINT_PAGE_COUNT);
+        context.localShadowAtlasPlan = std::make_shared<const LocalShadowAtlasPlan>(atlas.plan);
+        context.localShadowPass = std::make_shared<LocalShadowPass>();
+        auto lighting = std::make_shared<RenderLightingFrameResourceSnapshot>(*context.lightingResources);
+        auto& frozen = lighting->frozenLightResources;
+        LightConstants constants;
+        void* mapped = frozen.lightConstantsBuffer->Map();
+        ASSERT_NE(mapped, nullptr);
+        std::memcpy(&constants, mapped, sizeof(constants));
+        for (const auto& page : atlas.plan.GetPages())
+            constants.localShadowViewProjections[page.pageIndex] = page.viewProjection;
+        constants.localShadowPageCount = RVX_LOCAL_SHADOW_POINT_PAGE_COUNT;
+        constants.localShadowInvResolution = 1.0f / 64.0f;
+        std::memcpy(mapped, &constants, sizeof(constants));
+        frozen.lightConstantsBuffer->Unmap();
+        frozen.localShadowPageCount = constants.localShadowPageCount;
+        context.lightingResources = std::move(lighting);
+        RebuildTestRecordFrameSnapshot(context);
+        ASSERT_TRUE(context.IsFrameIdentityValid());
+
+        materialSystem.BeginFrame();
+        pass.AddToGraph(graph, context);
+        const auto depthAtlas = context.results->localShadowOutput.depthAtlas;
+        ASSERT_TRUE(context.results->localShadowOutput.enabled && depthAtlas.IsValid());
+        const auto imported = graph.GetImportedTextureInstanceId(depthAtlas);
+        ASSERT_EQ(imported.IsValid(), use != AtlasUse::DrawWithoutRetention);
+        const bool reused = use == AtlasUse::Reuse;
+        if (reused)
+            EXPECT_EQ(imported.value, retainedInstance);
+        else if (imported.IsValid())
+            EXPECT_NE(imported.value, retainedInstance);
+
+        // Give the atlas a real graph consumer and record its physical
+        // identity. The recording backend does not evaluate shadow pixels.
+        const auto target = graph.CreateTexture(RHITextureDesc::RenderTarget(4, 4, RHIFormat::RGBA8_UNORM));
+        ASSERT_TRUE(target.IsValid());
+        graph.SetExportState(target, RHIResourceState::ShaderResource);
+        struct Receiver
+        {
+            RGTextureHandle atlas;
+            RGTextureViewHandle target;
+        };
+        uint64 receiverInstance = 0;
+        graph.AddPass<Receiver>("StaticCasterShadowReceiver", RenderGraphPassType::Graphics,
+            [depthAtlas, target](RenderGraphBuilder& builder, Receiver& data)
+            {
+                data.atlas = builder.Read(depthAtlas, RHIResourceState::ShaderResource, RHIShaderStage::Pixel);
+                RHITextureViewDesc desc;
+                desc.format = RHIFormat::RGBA8_UNORM;
+                desc.type = RHITextureViewType::RenderTarget;
+                data.target = builder.Write(builder.CreateTextureView(target, desc),
+                    MakeRGAccessDesc(RHIResourceState::RenderTarget, RHIShaderStage::Pixel, RHIDiscardIntent::Discard));
+            },
+            [&receiverInstance](const Receiver& data, RenderGraphPassContext& commands)
+            {
+                auto* depth = commands.GetTexture(data.atlas);
+                auto* color = commands.GetTextureView(data.target);
+                if (!depth || !color)
+                {
+                    commands.MarkExecutionFailed("Local shadow receiver could not resolve the recorded atlas");
+                    return;
+                }
+                receiverInstance = depth->GetResourceInstanceId().value;
+                RHIRenderPassDesc pass;
+                pass.AddColorAttachment(color, RHILoadOp::Clear, RHIStoreOp::Store).SetRenderArea(0, 0, 4, 4);
+                commands.Commands().BeginRenderPass(pass);
+                commands.Commands().EndRenderPass();
+            });
+
+        RenderGraphValidationAccess::Compile(graph);
+        ASSERT_TRUE(graph.GetCompileStats().compileValid);
+        RecordingCommandContext commands;
+        commands.Begin();
+        RenderGraphValidationAccess::Execute(graph, commands);
+        commands.End();
+        ASSERT_NE(receiverInstance, 0u);
+        context.localShadowPass->FinalizeGraphExecution(true);
+        const auto evidence = context.localShadowPass->GetLastExecutionEvidence();
+        EXPECT_EQ(evidence.atlasResourceInstanceId, receiverInstance);
+        if (imported.IsValid())
+            EXPECT_EQ(evidence.atlasResourceInstanceId, imported.value);
+        EXPECT_EQ(evidence.reuseSourceFrame, sourceFrame);
+        EXPECT_EQ(evidence.HasExactGpuReuse(), reused) << evidence.diagnostic;
+        EXPECT_EQ(evidence.HasExactGpuExecution(), !reused) << evidence.diagnostic;
+        EXPECT_EQ(evidence.recordedPageCount, reused ? 0u : RVX_LOCAL_SHADOW_POINT_PAGE_COUNT);
+        EXPECT_EQ(evidence.reusedPageCount, reused ? RVX_LOCAL_SHADOW_POINT_PAGE_COUNT : 0u);
+        EXPECT_EQ(evidence.casterDrawCount, commands.drawIndexedCount);
+        if (buffers.HasTextureCoordinateSet(1))
+        {
+            ASSERT_FALSE(commands.drawIndexedVertexBuffers.empty());
+            for (const auto& streams : commands.drawIndexedVertexBuffers)
+            {
+                EXPECT_EQ(streams[2], buffers.uvBuffer);
+                EXPECT_EQ(streams[7], buffers.uv1Buffer);
+            }
+        }
+        if (reused)
+            EXPECT_EQ(commands.drawIndexedCount, 0u);
+        else
+            EXPECT_GT(commands.drawIndexedCount, 0u);
+
+        if (use == AtlasUse::DrawWithoutRetention)
+        {
+            EXPECT_EQ(evidence.retainedBytes, 0u);
+            // The renderer drops a previous cohort when this view did not
+            // retain its atlas. Preserve that policy in the fixture.
+            cache.Discard();
+            return;
+        }
+
+        EXPECT_GT(evidence.retainedBytes, 0u);
+        ASSERT_TRUE(cache.FinalizeGraph(graph, true));
+        auto execution = RenderGraphValidationAccess::TakeExecution(graph);
+        ASSERT_TRUE(execution);
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::MarkAdopted(execution));
+        GPUCompletionToken completion{};
+        ASSERT_TRUE(InsertGPUCompletionPoint(completion, tracker.Submit(&commands)));
+        ASSERT_TRUE(RenderGraphExecutionTestAccess::Commit(execution, completion));
+        EXPECT_EQ(tracker.Query(completion), GPUCompletionStatus::Completed);
+        EXPECT_TRUE(cache.NotifySubmission(completion));
+        EXPECT_TRUE(cache.FinalizePresentation(sequence, true));
+        EXPECT_TRUE(execution.Retire());
+        retainedInstance = imported.value;
+    };
+
+    ASSERT_NO_FATAL_FAILURE(record(0x19C6u, 0.0f, AtlasUse::DrawAndRetain));
+    ASSERT_NO_FATAL_FAILURE(record(0x19C7u, 0.0f, AtlasUse::Reuse, 0x19C6u));
+    // Only the point light changes. Both the caster table and the view
+    // identity stay the same, so this case specifically requires a new key.
+    ASSERT_NO_FATAL_FAILURE(record(0x19C8u, 1.0f, AtlasUse::DrawAndRetain));
+    ASSERT_NO_FATAL_FAILURE(record(0x19C9u, 1.0f, AtlasUse::Reuse, 0x19C8u));
+
+    ASSERT_NO_FATAL_FAILURE(installCaster(0.25f, 0.0f, materialHandleA, 2u));
+    ASSERT_NO_FATAL_FAILURE(record(0x19CAu, 1.0f, AtlasUse::DrawWithoutRetention));
+    ASSERT_NO_FATAL_FAILURE(installCaster(0.25f, 0.25f, materialHandleA, 3u));
+    ASSERT_NO_FATAL_FAILURE(record(0x19CBu, 1.0f, AtlasUse::DrawAndRetain));
+    ASSERT_NO_FATAL_FAILURE(record(0x19CCu, 1.0f, AtlasUse::Reuse, 0x19CBu));
+
+    // An independently uploaded alpha mask reaches ShadowPass through the
+    // real material, view and sampler bindings on the same mesh and pose.
+    ASSERT_NO_FATAL_FAILURE(installCaster(0.25f, 0.25f, materialHandleB, 4u));
+    ASSERT_NO_FATAL_FAILURE(record(0x19CDu, 1.0f, AtlasUse::DrawAndRetain));
+    ASSERT_NO_FATAL_FAILURE(record(0x19CEu, 1.0f, AtlasUse::Reuse, 0x19CDu));
+
+    const auto* const stableTable = &scene.GetObjects();
+    const uint64 stableObjectRevision = scene.GetObject(0).objectRevision;
+    const uint64 stableRegistryRevision = registry.GetContentRevision();
+    const auto expectSameInputs = [&]()
+    {
+        EXPECT_EQ(&scene.GetObjects(), stableTable);
+        EXPECT_EQ(scene.GetObject(0).objectRevision, stableObjectRevision);
+        EXPECT_EQ(scene.GetObject(0).material, materialHandleB);
+        EXPECT_EQ(registry.GetContentRevision(), stableRegistryRevision);
+    };
+
+    // Keep the frozen caster, material and point-light plan. A change in
+    // view deformation state alone must bypass the static atlas.
+    ASSERT_NO_FATAL_FAILURE(record(0x19CFu, 1.0f, AtlasUse::DrawWithoutRetention, 0, true));
+    expectSameInputs();
+    ASSERT_NO_FATAL_FAILURE(record(0x19D0u, 1.0f, AtlasUse::DrawAndRetain));
+    ASSERT_NO_FATAL_FAILURE(record(0x19D1u, 1.0f, AtlasUse::Reuse, 0x19D0u));
+    expectSameInputs();
+
+    // One unavailable BaseColor SRV causes the real masked binding to fall
+    // back, without changing the logical material, texture or caster object.
+    auto* const maskTexture = gpuResources.GetTexture(albedoB->GetId());
+    ASSERT_NE(maskTexture, nullptr);
+    const auto stableTextureInstance = maskTexture->GetResourceInstanceId();
+    viewCache.InvalidateTexture(maskTexture);
+    device.failNextMaterialSrv = maskTexture;
+    ASSERT_NO_FATAL_FAILURE(record(0x19D2u, 1.0f, AtlasUse::DrawWithoutRetention));
+    EXPECT_EQ(device.failNextMaterialSrv, nullptr);
+    const auto& maskedFallback = materialSystem.GetLastBindingResult();
+    EXPECT_EQ(maskedFallback.material, materialHandleB);
+    EXPECT_TRUE(maskedFallback.usedFallback);
+    EXPECT_NE(maskedFallback.fallbackTextureFlags & static_cast<uint32>(MaterialTextureFlags::HasBaseColor), 0u);
+    expectSameInputs();
+
+    ASSERT_NO_FATAL_FAILURE(record(0x19D3u, 1.0f, AtlasUse::DrawAndRetain));
+    EXPECT_FALSE(materialSystem.GetLastBindingResult().usedFallback);
+    ASSERT_NO_FATAL_FAILURE(record(0x19D4u, 1.0f, AtlasUse::Reuse, 0x19D3u));
+    EXPECT_EQ(maskTexture->GetResourceInstanceId(), stableTextureInstance);
+    expectSameInputs();
+    // A referenced, positive bend weight disqualifies the actual caster
+    // independently of whether this particular frame publishes wind.
+    auto foliage = CreateMeshResource(0x19D5u);
+    foliage->GetMesh()->SetUVs(
+        {{-32768.0f, 1.0f}, {-32768.0f, 0.0f}, {-32768.0f, 0.5f}}, VertexBufferNames::UV1);
+    ASSERT_TRUE(gpuResources.UploadImmediate(foliage.get()));
+    sourceMesh = foliage.get();
+    ASSERT_NO_FATAL_FAILURE(installCaster(0.25f, 0.25f, materialHandleB, 5u));
+    ASSERT_TRUE(buffers.HasTextureCoordinateSet(1));
+    ASSERT_NE(buffers.uvBuffer, buffers.uv1Buffer);
+    const auto* weighted = registry.ResolveMesh(scene.GetObject(0).mesh);
+    ASSERT_NE(weighted, nullptr);
+    ASSERT_TRUE(weighted->HasVegetationWindWeights(0));
+    ASSERT_NO_FATAL_FAILURE(record(0x19D5u, 1.0f, AtlasUse::DrawWithoutRetention));
+    ASSERT_NO_FATAL_FAILURE(record(0x19D6u, 1.0f, AtlasUse::DrawWithoutRetention, 0, true));
+
+    // The upload builder synthesizes a zero UV0 stream for a legacy mesh.
+    // It is drawable, but that fallback cannot admit a cached opacity mask.
+    Resource::MeshResource missingUV;
+    missingUV.SetId(0x19D6u);
+    auto plain = std::make_shared<Mesh>();
+    plain->SetPositions({{0.0f, 0.5f, 0.0f}, {-0.5f, -0.5f, 0.0f}, {0.5f, -0.5f, 0.0f}});
+    plain->SetNormals(std::vector<Vec3>(3, Vec3(0.0f, 0.0f, 1.0f)));
+    plain->SetIndices({0u, 1u, 2u});
+    plain->ComputeBoundingBox();
+    missingUV.SetMesh(plain);
+    ASSERT_TRUE(gpuResources.UploadImmediate(&missingUV));
+    sourceMesh = &missingUV;
+    ASSERT_NO_FATAL_FAILURE(installCaster(0.25f, 0.25f, materialHandleB, 6u));
+    ASSERT_TRUE(buffers.HasTextureCoordinateSet(0));
+    const auto* synthesized = registry.ResolveMesh(scene.GetObject(0).mesh);
+    ASSERT_NE(synthesized, nullptr);
+    ASSERT_FALSE(synthesized->createInfo.hasAuthoredUV0);
+    ASSERT_FALSE(synthesized->HasVegetationWindWeights(0));
+    ASSERT_NO_FATAL_FAILURE(record(0x19D7u, 1.0f, AtlasUse::DrawWithoutRetention));
+    ASSERT_NO_FATAL_FAILURE(record(0x19D8u, 1.0f, AtlasUse::DrawWithoutRetention));
+
+    cache.Shutdown(false);
+    EXPECT_EQ(budget->GetSnapshot().activeLeases, 0u);
 }
 
 TEST_F(RenderPassValidationFixture,

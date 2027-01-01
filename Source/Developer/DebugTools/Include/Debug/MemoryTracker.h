@@ -15,7 +15,9 @@
 #include "Core/Types.h"
 
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -53,9 +55,10 @@ namespace RVX
     {
         void* address = nullptr;
         size_t size = 0;
-        const char* file = nullptr;
+        // Empty means the caller did not provide source metadata.
+        std::string file;
         int32 line = 0;
-        const char* function = nullptr;
+        std::string function;
         MemoryCategory category = MemoryCategory::General;
         uint64 frameIndex = 0;
         uint64 allocationIndex = 0;
@@ -139,14 +142,14 @@ namespace RVX
         /**
          * @brief Check if tracker is initialized
          */
-        bool IsInitialized() const { return m_initialized; }
+        bool IsInitialized() const;
 
         // =========================================================================
         // Allocation Tracking
         // =========================================================================
 
         /**
-         * @brief Track a memory allocation
+         * @brief Track a memory allocation. Unknown categories count as General.
          * @param ptr Allocated pointer
          * @param size Allocation size in bytes
          * @param file Source file (use __FILE__)
@@ -166,12 +169,15 @@ namespace RVX
         /**
          * @brief Track a memory deallocation
          * @param ptr Pointer being freed
+         * Existing records are retired even while new tracking is disabled.
          * @return true if the allocation was found, false if unknown
          */
         bool TrackDeallocation(void* ptr);
 
         /**
          * @brief Track a reallocation
+         * A null result for a nonzero size leaves the original allocation
+         * tracked. Report a release as a null result with size zero.
          * @param oldPtr Old pointer
          * @param newPtr New pointer
          * @param newSize New size
@@ -195,9 +201,10 @@ namespace RVX
         /**
          * @brief Get information about a specific allocation
          * @param ptr Pointer to query
-         * @return Allocation info, or nullptr if not found
+         * @return An owning snapshot, or std::nullopt if not found.
+         * The address is an identity token and does not keep its memory alive.
          */
-        const AllocationInfo* GetAllocationInfo(void* ptr) const;
+        [[nodiscard]] std::optional<AllocationInfo> GetAllocationInfo(void* ptr) const;
 
         /**
          * @brief Get all active allocations
@@ -217,6 +224,7 @@ namespace RVX
         /**
          * @brief Get statistics for a specific category
          */
+        /// Invalid categories return an empty snapshot.
         MemoryCategoryStats GetCategoryStats(MemoryCategory category) const;
 
         // =========================================================================
@@ -241,7 +249,7 @@ namespace RVX
         /**
          * @brief Get peak memory usage
          */
-        size_t GetPeakAllocatedBytes() const { return m_peakBytes; }
+        size_t GetPeakAllocatedBytes() const;
 
         /**
          * @brief Print a memory summary to the log
@@ -263,23 +271,33 @@ namespace RVX
         // =========================================================================
 
         /**
-         * @brief Enable/disable tracking
+         * @brief Enable or disable tracking of new allocations.
+         * Releases of known allocations keep their accounting and notifications.
          */
-        void SetEnabled(bool enabled) { m_enabled = enabled; }
-        bool IsEnabled() const { return m_enabled; }
+        void SetEnabled(bool enabled);
+        bool IsEnabled() const;
 
         /**
          * @brief Set the current frame index (for tracking allocation age)
          */
-        void SetFrameIndex(uint64 frame) { m_currentFrame = frame; }
+        void SetFrameIndex(uint64 frame);
 
         /**
-         * @brief Register a callback for memory events
+         * @brief Register a callback for committed memory events.
+         * Callbacks for each event run in registration order, outside the tracker
+         * lock. Reentrant calls may dispatch nested events before the next
+         * listener receives the outer event. Events on different threads can
+         * overlap, so callbacks must synchronize any shared mutable state.
+         * Empty callbacks are ignored. Exceptions from individual callbacks
+         * are isolated so later subscribers and real deallocation can proceed.
+         * The AllocationInfo reference is valid during the notification.
          */
         void RegisterCallback(MemoryEventCallback callback);
 
         /**
-         * @brief Clear all registered callbacks
+         * @brief Remove callbacks from future notifications.
+         * ClearCallbacks and Shutdown do not wait for already captured
+         * notifications. Their callbacks remain alive until dispatch ends.
          */
         void ClearCallbacks();
 
@@ -312,7 +330,11 @@ namespace RVX
         MemoryTracker(const MemoryTracker&) = delete;
         MemoryTracker& operator=(const MemoryTracker&) = delete;
 
-        void NotifyCallbacks(const AllocationInfo& info, bool isAllocation);
+        using CallbackList = std::vector<std::shared_ptr<const MemoryEventCallback>>;
+        using CallbackSnapshot = std::shared_ptr<const CallbackList>;
+
+        static void NotifyCallbacks(const CallbackSnapshot& callbacks,
+                                    const AllocationInfo& info, bool isAllocation) noexcept;
 
         // =========================================================================
         // Internal State
@@ -342,7 +364,7 @@ namespace RVX
         uint32 m_nextSnapshotId = 0;
 
         // Callbacks
-        std::vector<MemoryEventCallback> m_callbacks;
+        CallbackSnapshot m_callbacks;
 
         // Thread safety
         mutable std::mutex m_mutex;

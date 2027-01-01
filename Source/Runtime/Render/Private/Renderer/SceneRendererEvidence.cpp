@@ -129,6 +129,25 @@ namespace
     }
 } // namespace
 
+void SceneRendererEvidence::AdvanceMutationEpoch() noexcept
+{
+    if (++m_mutationEvidenceEpoch == 0)
+        ++m_mutationEvidenceEpoch;
+}
+
+void SceneRendererEvidence::ResetDeviceEvidence() noexcept
+{
+    // The lifetime presentation count survives a device reset. No resource
+    // total or scene receipt from the retired device may be projected again.
+    if (m_completedMutationEvidence.completion.available)
+        AdvanceMutationEpoch();
+    m_liveMutationEvidence = {};
+    m_lastObservedMutationEvidence = {};
+    m_completedMutationEvidence = {};
+    m_directTotalsSaturated = false;
+    ClearPresentedBindings();
+}
+
 void SceneRendererEvidence::ClearPresentedBindings()
 {
     m_completedPresentedMaterialBindingsAvailable = false;
@@ -209,11 +228,7 @@ void SceneRendererEvidence::UpdateLiveMutationEvidence(
 
     if (MutationEvidenceDecreased(current, m_lastObservedMutationEvidence))
     {
-        ++m_mutationEvidenceEpoch;
-        if (m_mutationEvidenceEpoch == 0)
-        {
-            ++m_mutationEvidenceEpoch;
-        }
+        AdvanceMutationEpoch();
     }
     current.completion.saturated = saturated;
     m_lastObservedMutationEvidence = current;

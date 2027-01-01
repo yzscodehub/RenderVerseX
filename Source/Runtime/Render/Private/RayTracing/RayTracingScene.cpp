@@ -338,6 +338,54 @@ namespace
         return metadata;
     }
 
+    // The current hit record can describe one UV stream. A shared set is
+    // valid regardless of which slot needs it, including extension-only
+    // materials. A base-color cutout is handled separately below.
+    void SelectHitUV(const RenderMaterialResourceData* material,
+                     const MeshGPUBuffers& buffers, RayTracingAlphaTestMetadata& metadata)
+    {
+        if (material && material->metadataValid && !material->textureBindings.empty())
+        {
+            const auto& bindings = material->textureBindings;
+            const int32 uv = bindings.front().uvSet;
+            if (std::all_of(bindings.begin(), bindings.end(),
+                            [uv](const auto& binding) { return binding.uvSet == uv; }))
+            {
+                metadata.baseColorUVSet = static_cast<uint32>(uv);
+            }
+            else
+            {
+                // Keep the established opaque hit stream for older consumers.
+                // Scene GI verifies *every* binding against this set and rejects
+                // mixed sets. Never invent a stream for newly covered cases.
+                if (metadata.enabled)
+                    return;
+                const MaterialUploadTextureBinding* previous = nullptr;
+                for (const auto slot : {MaterialUploadTextureSlot::BaseColor,
+                    MaterialUploadTextureSlot::Normal, MaterialUploadTextureSlot::MetallicRoughness,
+                    MaterialUploadTextureSlot::Emissive})
+                {
+                    previous = FindMaterialBinding(*material, slot);
+                    if (previous)
+                        break;
+                }
+                if (!previous)
+                    return;
+                metadata.baseColorUVSet = static_cast<uint32>(previous->uvSet);
+            }
+        }
+        else if (metadata.enabled)
+        {
+            // An untextured factor-only mask has no UV requirement.
+            return;
+        }
+        if (buffers.HasTextureCoordinateSet(metadata.baseColorUVSet))
+        {
+            metadata.uvBuffer = SelectTextureCoordinateBuffer(buffers, metadata.baseColorUVSet);
+            metadata.hasUVBuffer = metadata.uvBuffer != nullptr;
+        }
+    }
+
     RayTracingAlphaTestMetadata BuildAlphaTestMetadata(
         const RenderDrawItem& item,
         const MeshGPUBuffers& buffers,
@@ -362,24 +410,7 @@ namespace
             // Hit geometry is shared by all ray transport. Only alpha-cutout
             // texture admission remains mask-specific; opaque materials must
             // never fall back to a representative texel or invented normal.
-            const auto* material = registry.ResolveMaterial(item.material);
-            const MaterialUploadTextureBinding* binding = nullptr;
-            if (material && material->metadataValid)
-            {
-                for (const auto slot : {MaterialUploadTextureSlot::BaseColor,
-                    MaterialUploadTextureSlot::Normal, MaterialUploadTextureSlot::MetallicRoughness,
-                    MaterialUploadTextureSlot::Emissive})
-                {
-                    binding = FindMaterialBinding(*material, slot);
-                    if (binding) break;
-                }
-            }
-            metadata.baseColorUVSet = binding ? static_cast<uint32>(std::max(binding->uvSet,0)) : 0u;
-            if (metadata.baseColorUVSet <= 1u && buffers.HasTextureCoordinateSet(metadata.baseColorUVSet))
-            {
-                metadata.uvBuffer = SelectTextureCoordinateBuffer(buffers,metadata.baseColorUVSet);
-                metadata.hasUVBuffer = metadata.uvBuffer != nullptr;
-            }
+            SelectHitUV(registry.ResolveMaterial(item.material), buffers, metadata);
             return metadata;
         }
         metadata.status = RayTracingMaskedMetadataStatus::MissingMaterial;
@@ -409,6 +440,7 @@ namespace
             *material, MaterialUploadTextureSlot::BaseColor);
         if (binding == nullptr)
         {
+            SelectHitUV(material, buffers, metadata);
             metadata.status = RayTracingMaskedMetadataStatus::Complete;
             return metadata;
         }
@@ -776,6 +808,11 @@ RayTracingSceneBuildPlan BuildRayTracingSceneBuildPlan(
         {
             instance.material.flags |= static_cast<uint32>(
                 RayTracingMaterialMetadataFlags::ShadowCaster);
+        }
+        if (!object.receivesShadow)
+        {
+            instance.material.flags |= static_cast<uint32>(
+                RayTracingMaterialMetadataFlags::DisableShadowReception);
         }
         instance.alphaTest = std::move(alphaTest);
         WriteRowMajor3x4(instance.desc.transform, object.worldMatrix);

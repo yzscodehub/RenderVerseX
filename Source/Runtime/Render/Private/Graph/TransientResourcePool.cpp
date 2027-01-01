@@ -4,6 +4,7 @@
 
 #include "Core/Assert.h"
 #include "Core/Log.h"
+#include "RenderGraphInternal.h"
 #include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderSubmissionTracker.h"
 
@@ -17,12 +18,68 @@ namespace RVX
 {
     namespace
     {
+        constexpr uint32 RVX_TRANSIENT_EVICTION_INTERVAL = 60;
+        constexpr uint32 RVX_TRANSIENT_EVICTION_AGE = 3;
         std::atomic<uint64> s_nextTransientPoolIdentity{1};
+
+        struct SlotCharge
+        {
+            uint64 bytes = 0;
+            bool estimated = false;
+        };
+
+        // The RHI can return its own fallback. Only a report below the logical
+        // payload is replaced by a pool-side estimate.
+        SlotCharge MeasureSlot(IRHIDevice& device, const RHITextureDesc& desc)
+        {
+            if (!desc.width || !desc.height || !desc.depth || !desc.arraySize ||
+                !desc.mipLevels || desc.mipLevels > static_cast<uint32>(std::bit_width(
+                    std::max({desc.width, desc.height, desc.depth}))) ||
+                (desc.dimension == RHITextureDimension::TextureCube &&
+                 desc.arraySize > std::numeric_limits<uint32>::max() / 6u))
+                return {};
+
+            const uint64 block = IsCompressedFormat(desc.format) ? 4u : 1u;
+            uint64 stride = SaturatingMultiplyRenderGraphEstimatedMemory(
+                GetFormatBytesPerPixel(desc.format), GetTexturePhysicalLayerCount(desc));
+            stride = SaturatingMultiplyRenderGraphEstimatedMemory(
+                stride, static_cast<uint32>(desc.sampleCount));
+            uint64 size = 0;
+            for (uint32 mip = 0; mip < desc.mipLevels; ++mip)
+            {
+                const uint64 width = std::max(1u, desc.width >> mip);
+                const uint64 height = std::max(1u, desc.height >> mip);
+                const uint64 depth = std::max(1u, desc.depth >> mip);
+                uint64 level = SaturatingMultiplyRenderGraphEstimatedMemory(
+                    (width + block - 1) / block, (height + block - 1) / block);
+                level = SaturatingMultiplyRenderGraphEstimatedMemory(level, depth);
+                level = SaturatingMultiplyRenderGraphEstimatedMemory(level, stride);
+                size = SaturatingAddRenderGraphEstimatedMemory(size, level);
+            }
+            if (!size || size == RVX_RENDER_GRAPH_ESTIMATED_MEMORY_SATURATED)
+                return {};
+            const uint64 native = device.GetTextureMemoryRequirements(desc).size;
+            return {std::max(native, size), native < size};
+        }
+
+        SlotCharge MeasureSlot(IRHIDevice& device, const RHIBufferDesc& desc)
+        {
+            if (!desc.size || desc.size == RVX_RENDER_GRAPH_ESTIMATED_MEMORY_SATURATED)
+                return {};
+            const uint64 native = device.GetBufferMemoryRequirements(desc).size;
+            return {std::max(native, desc.size), native < desc.size};
+        }
 
         bool IsCompletionSatisfied(GPUCompletionStatus status)
         {
             return status == GPUCompletionStatus::Completed ||
                    status == GPUCompletionStatus::CompatibilityWaitIdle;
+        }
+
+        bool SameBufferAllocation(const RHIBufferDesc& left, const RHIBufferDesc& right) noexcept
+        {
+            return left.size == right.size && left.usage == right.usage &&
+                   left.memoryType == right.memoryType && left.stride == right.stride;
         }
 
         uint32 AdvanceLeaseGeneration(uint32 generation)
@@ -155,7 +212,16 @@ namespace RVX
             }
         };
 
-        struct PooledTexture
+        // The charge stays with the physical slot across abort, completion and
+        // reuse. Declare it before the RHI reference so unwinding releases it last.
+        struct BudgetedSlot
+        {
+            std::shared_ptr<RenderWorkLease> deviceLease;
+            RenderWorkClass workClass = RenderWorkClass::Texture;
+            SlotCharge charge{};
+        };
+
+        struct PooledTexture : BudgetedSlot
         {
             RHITextureRef texture;
             RHITextureDesc desc;
@@ -173,9 +239,10 @@ namespace RVX
                                TextureViewKeyHash> views;
         };
 
-        struct PooledBuffer
+        struct PooledBuffer : BudgetedSlot
         {
             RHIBufferRef buffer;
+            RHIBufferDesc desc;
             RHIBufferAccessSnapshot accessSnapshot;
             GPUCompletionToken availableAfter;
             uint64 descHash = 0;
@@ -186,6 +253,83 @@ namespace RVX
             TransientResourceLeaseState state =
                 TransientResourceLeaseState::Free;
         };
+
+        uint64& ChargeTotal(SlotCharge charge) noexcept
+        {
+            return charge.estimated ? stats.budgetEstimatedBytes : stats.budgetRequirementBytes;
+        }
+
+        void RecordAllocation(SlotCharge charge) noexcept
+        {
+            if (budget)
+            {
+                ChargeTotal(charge) += charge.bytes;
+                stats.budgetReserveSkips = SaturatingAddRenderGraphEstimatedMemory(
+                    stats.budgetReserveSkips, frameCapacity - 1u);
+            }
+        }
+
+        bool Admit(BudgetedSlot& slot, RenderWorkClass kind, SlotCharge charge)
+        {
+            if (!budget)
+                return true;
+            RenderWorkLease lease;
+            const auto acquire = [&]()
+            {
+                return budget->TryAcquire(kind, {.resident = charge.bytes}, lease);
+            };
+            auto result = !charge.bytes || charge.bytes == RVX_RENDER_GRAPH_ESTIMATED_MEMORY_SATURATED
+                ? RenderBudgetResult::Invalid : acquire();
+            // A free slot of another descriptor or class must not prevent the
+            // next mandatory allocation. Never wait or retire a pending token.
+            const auto trim = [&](auto& entries, uint32& inFlight, auto retire)
+            {
+                for (auto it = entries.begin(); it != entries.end() && result == RenderBudgetResult::Busy;)
+                {
+                    auto& candidate = it->second;
+                    if (candidate.state == TransientResourceLeaseState::InFlight &&
+                        submissionTracker && candidate.availableAfter.count != 0 &&
+                        IsCompletionSatisfied(submissionTracker->Query(candidate.availableAfter)))
+                    {
+                        candidate.state = TransientResourceLeaseState::Free;
+                        candidate.availableAfter = {};
+                        --inFlight;
+                        ++stats.completionRetirementCount;
+                    }
+                    if (candidate.state != TransientResourceLeaseState::Free)
+                    {
+                        ++it;
+                        continue;
+                    }
+                    retire(candidate);
+                    it = entries.erase(it);
+                    result = acquire();
+                }
+            };
+            if (result == RenderBudgetResult::Busy)
+            {
+                trim(texturePool, stats.inFlightTextureLeases,
+                     [this](PooledTexture& entry) { RetireTexture(entry, {}); });
+                trim(bufferPool, stats.inFlightBufferLeases,
+                     [this](PooledBuffer& entry) { RetireBuffer(entry, {}); });
+            }
+            if (result != RenderBudgetResult::Accepted || budget->GetSnapshot().epoch != budgetEpoch)
+            {
+                ++stats.budgetRejections;
+                return false;
+            }
+            try
+            {
+                slot.deviceLease = std::make_shared<RenderWorkLease>(std::move(lease));
+            }
+            catch (const std::bad_alloc&)
+            {
+                return false;
+            }
+            slot.workClass = kind;
+            slot.charge = charge;
+            return true;
+        }
 
         PooledTexture* FindTexture(uint64 slotId)
         {
@@ -475,7 +619,7 @@ namespace RVX
             for (auto it = cohort.first; it != cohort.second; ++it)
             {
                 PooledTexture& reserve = it->second;
-                if (&reserve == pooled || !reserve.texture ||
+                if (&reserve == pooled || !reserve.texture || reserve.workClass != pooled->workClass ||
                     !AreRHITextureDescsEquivalent(
                         reserve.desc, pooled->desc))
                 {
@@ -568,7 +712,8 @@ namespace RVX
         template<typename T>
         void Retire(Ref<T>& resource,
                     const GPUCompletionToken& token,
-                    uint64 estimatedBytes)
+                    uint64 estimatedBytes,
+                    std::shared_ptr<RenderWorkLease> deviceLease = {})
         {
             if (!resource)
             {
@@ -580,8 +725,15 @@ namespace RVX
                 return;
             }
 
+            if (deviceLease && token.count != 0)
+            {
+                const auto bytes = deviceLease->GetBytes().resident;
+                const auto result = deviceLease->TryResize({.retiring = bytes});
+                RVX_ASSERT_MSG(result == RenderBudgetResult::Accepted || result == RenderBudgetResult::Stale,
+                               "Transient slot failed to transfer its device charge");
+            }
             Ref<RefCounted> object(std::move(resource));
-            RenderRetirementEntry entry{token, std::move(object), estimatedBytes};
+            RenderRetirementEntry entry{token, std::move(object), estimatedBytes, std::move(deviceLease)};
             RVX_ASSERT_MSG(retirementQueue->Enqueue(std::move(entry)),
                            "Transient pool retirement transfer failed");
         }
@@ -589,6 +741,7 @@ namespace RVX
         void RetireTexture(PooledTexture& pooled,
                            const GPUCompletionToken& token)
         {
+            ChargeTotal(pooled.charge) -= pooled.charge.bytes;
             // Retire views before the source texture. Commit 4 additionally
             // makes source ownership an invariant of RHITextureView itself.
             for (auto& [key, view] : pooled.views)
@@ -597,10 +750,18 @@ namespace RVX
                 Retire(view, token, 0);
             }
             pooled.views.clear();
-            Retire(pooled.texture, token, pooled.memorySize);
+            Retire(pooled.texture, token, pooled.memorySize, std::move(pooled.deviceLease));
+        }
+
+        void RetireBuffer(PooledBuffer& pooled, const GPUCompletionToken& token)
+        {
+            ChargeTotal(pooled.charge) -= pooled.charge.bytes;
+            Retire(pooled.buffer, token, pooled.memorySize, std::move(pooled.deviceLease));
         }
 
         IRHIDevice* device = nullptr;
+        std::shared_ptr<RenderWorkBudget> budget;
+        uint64 budgetEpoch = 0;
         RenderSubmissionTracker* submissionTracker = nullptr;
         RenderRetirementQueue* retirementQueue = nullptr;
         GPUCompletionToken lastSubmission;
@@ -610,6 +771,8 @@ namespace RVX
         uint32 frameCapacity = 1;
         bool active = false;
         uint32 currentFrame = 0;
+        uint32 endedFramesSinceEviction = 0;
+        bool frameOpen = false;
         std::unordered_multimap<uint64, PooledTexture> texturePool;
         std::unordered_multimap<uint64, PooledBuffer> bufferPool;
         Stats stats;
@@ -884,7 +1047,8 @@ namespace RVX
         IRHIDevice* device,
         RenderSubmissionTracker* submissionTracker,
         RenderRetirementQueue* retirementQueue,
-        uint32 frameCapacity)
+        uint32 frameCapacity,
+        std::shared_ptr<RenderWorkBudget> workBudget)
     {
         if (m_impl->device)
         {
@@ -893,10 +1057,14 @@ namespace RVX
         }
 
         m_impl->device = device;
+        m_impl->budget = std::move(workBudget);
+        m_impl->budgetEpoch = m_impl->budget ? m_impl->budget->GetSnapshot().epoch : 0;
         m_impl->submissionTracker = submissionTracker;
         m_impl->retirementQueue = retirementQueue;
         m_impl->lastSubmission = {};
         m_impl->currentFrame = 0;
+        m_impl->endedFramesSinceEviction = 0;
+        m_impl->frameOpen = false;
         m_impl->frameCapacity = std::max(1U, frameCapacity);
         m_impl->stats = {};
         m_impl->active = true;
@@ -939,11 +1107,12 @@ namespace RVX
         {
             static_cast<void>(hash);
             const auto completion = m_impl->ShutdownCompletion(pooled.state, pooled.availableAfter);
-            m_impl->Retire(pooled.buffer, completion, pooled.memorySize);
+            m_impl->RetireBuffer(pooled, completion);
         }
         m_impl->texturePool.clear();
         m_impl->bufferPool.clear();
         m_impl->device = nullptr;
+        m_impl->budget.reset();
         m_impl->submissionTracker = nullptr;
         m_impl->retirementQueue = nullptr;
         m_impl->lastSubmission = {};
@@ -951,6 +1120,11 @@ namespace RVX
         m_impl->active = false;
         m_impl->stats = {};
         RVX_CORE_DEBUG("TransientResourcePool: Shutdown");
+    }
+
+    bool TransientResourcePool::HasWorkBudget() const noexcept
+    {
+        return m_impl->budget != nullptr;
     }
 
     bool TransientResourcePool::IsInitialized() const
@@ -970,11 +1144,23 @@ namespace RVX
     void TransientResourcePool::BeginFrame()
     {
         ++m_impl->currentFrame;
+        m_impl->frameOpen = m_impl->active;
         ResetFrameStats();
     }
 
     void TransientResourcePool::EndFrame()
     {
+        // Only this pool's completed recording passes advance its cadence.
+        // BeginFrame still tracks resource age even if recording aborts.
+        const bool completed = m_impl->frameOpen;
+        m_impl->frameOpen = false;
+        if (completed && m_impl->active &&
+            ++m_impl->endedFramesSinceEviction == RVX_TRANSIENT_EVICTION_INTERVAL)
+        {
+            m_impl->endedFramesSinceEviction = 0;
+            EvictUnused(RVX_TRANSIENT_EVICTION_AGE);
+        }
+
         m_impl->stats.texturePoolSize =
             static_cast<uint32>(m_impl->texturePool.size());
         m_impl->stats.bufferPoolSize =
@@ -1017,42 +1203,51 @@ namespace RVX
     }
 
     TransientTextureLease TransientResourcePool::AcquireTextureLease(
-        const RHITextureDesc& desc)
+        const RHITextureDesc& desc, RenderWorkClass workClass)
     {
-        return AcquireTextureLease(desc, false);
+        return AcquireTextureLease(desc, workClass, false);
     }
 
     TransientTextureLease
     TransientResourcePool::AcquireTextureLeaseFromGraphicsBoundary(
-        const RHITextureDesc& desc)
+        const RHITextureDesc& desc, RenderWorkClass workClass)
     {
-        return AcquireTextureLease(desc, true);
+        return AcquireTextureLease(desc, workClass, true);
     }
 
     TransientTextureLease TransientResourcePool::AcquireTextureLease(
-        const RHITextureDesc& desc, bool requireGraphicsBoundary)
+        const RHITextureDesc& desc, RenderWorkClass workClass, bool requireGraphicsBoundary)
     {
         if (!m_impl->device)
         {
             return {};
         }
 
+        if (!m_impl->budget)
+            workClass = RenderWorkClass::Texture;
+        else if (m_impl->budget->GetSnapshot().epoch != m_impl->budgetEpoch)
+        {
+            ++m_impl->stats.budgetRejections;
+            return {};
+        }
         const uint64 hash = HashTextureDesc(desc);
         const auto control =
             std::static_pointer_cast<TransientResourceLeaseControl>(m_impl);
         const auto range = m_impl->texturePool.equal_range(hash);
-        for (auto it = range.first; it != range.second; ++it)
+        for (auto it = range.first; !m_impl->budget && it != range.second; ++it)
         {
             // A descriptor match alone cannot keep an unusable queue
             // boundary alive. Preserve reserve slots that this acquisition
             // can actually use after normal completion.
-            if (AreRHITextureDescsEquivalent(it->second.desc, desc) &&
+            if (it->second.workClass == workClass &&
+                AreRHITextureDescsEquivalent(it->second.desc, desc) &&
                 (!requireGraphicsBoundary || IsGraphicsTextureBoundary(it->second.accessSnapshot)))
                 it->second.lastUsedFrame = m_impl->currentFrame;
         }
         for (auto it = range.first; it != range.second; ++it)
         {
-            if (!AreRHITextureDescsEquivalent(it->second.desc, desc))
+            if (it->second.workClass != workClass ||
+                !AreRHITextureDescsEquivalent(it->second.desc, desc))
                 continue;
             // Keep the complete frame-capacity cohort alive while this
             // descriptor remains active. Otherwise periodic eviction can
@@ -1089,6 +1284,10 @@ namespace RVX
             }
         }
 
+        const SlotCharge charge = m_impl->budget ? MeasureSlot(*m_impl->device, desc) : SlotCharge{};
+        Impl::PooledTexture pooled;
+        if (!m_impl->Admit(pooled, workClass, charge))
+            return {};
         RHITextureRef texture = m_impl->device->CreateTexture(desc);
         if (!texture)
         {
@@ -1096,7 +1295,6 @@ namespace RVX
             return {};
         }
 
-        Impl::PooledTexture pooled;
         pooled.texture = std::move(texture);
         pooled.desc = desc;
         pooled.descHash = hash;
@@ -1115,10 +1313,12 @@ namespace RVX
         const uint64 slotId = pooled.slotId;
         const uint32 generation = pooled.generation;
         m_impl->texturePool.emplace(hash, std::move(pooled));
+        m_impl->RecordAllocation(charge);
         for (uint32 reserveIndex = 1U;
-             reserveIndex < m_impl->frameCapacity;
+             !m_impl->budget && reserveIndex < m_impl->frameCapacity;
              ++reserveIndex)
         {
+            Impl::PooledTexture reserve;
             RHITextureRef reserveTexture =
                 m_impl->device->CreateTexture(desc);
             if (!reserveTexture)
@@ -1128,7 +1328,6 @@ namespace RVX
                     desc.debugName != nullptr ? desc.debugName : "");
                 break;
             }
-            Impl::PooledTexture reserve;
             reserve.texture = std::move(reserveTexture);
             reserve.desc = desc;
             reserve.descHash = hash;
@@ -1177,21 +1376,31 @@ namespace RVX
     }
 
     TransientBufferLease TransientResourcePool::AcquireBufferLease(
-        const RHIBufferDesc& desc)
+        const RHIBufferDesc& desc, RenderWorkClass workClass)
     {
         if (!m_impl->device)
         {
             return {};
         }
 
+        if (!m_impl->budget)
+            workClass = RenderWorkClass::Texture;
+        else if (m_impl->budget->GetSnapshot().epoch != m_impl->budgetEpoch)
+        {
+            ++m_impl->stats.budgetRejections;
+            return {};
+        }
         const uint64 hash = HashBufferDesc(desc);
         const auto control =
             std::static_pointer_cast<TransientResourceLeaseControl>(m_impl);
         const auto range = m_impl->bufferPool.equal_range(hash);
-        for (auto it = range.first; it != range.second; ++it)
-            it->second.lastUsedFrame = m_impl->currentFrame;
+        for (auto it = range.first; !m_impl->budget && it != range.second; ++it)
+            if (it->second.workClass == workClass && SameBufferAllocation(it->second.desc, desc))
+                it->second.lastUsedFrame = m_impl->currentFrame;
         for (auto it = range.first; it != range.second; ++it)
         {
+            if (it->second.workClass != workClass || !SameBufferAllocation(it->second.desc, desc))
+                continue;
             if (it->second.state == TransientResourceLeaseState::InFlight &&
                 m_impl->CanReuse(it->second.availableAfter))
             {
@@ -1221,6 +1430,10 @@ namespace RVX
             }
         }
 
+        const SlotCharge charge = m_impl->budget ? MeasureSlot(*m_impl->device, desc) : SlotCharge{};
+        Impl::PooledBuffer pooled;
+        if (!m_impl->Admit(pooled, workClass, charge))
+            return {};
         RHIBufferRef buffer = m_impl->device->CreateBuffer(desc);
         if (!buffer)
         {
@@ -1228,8 +1441,8 @@ namespace RVX
             return {};
         }
 
-        Impl::PooledBuffer pooled;
         pooled.buffer = std::move(buffer);
+        pooled.desc = desc;
         pooled.descHash = hash;
         pooled.lastUsedFrame = m_impl->currentFrame;
         pooled.memorySize = EstimateBufferMemory(desc);
@@ -1246,10 +1459,12 @@ namespace RVX
         const uint64 slotId = pooled.slotId;
         const uint32 generation = pooled.generation;
         m_impl->bufferPool.emplace(hash, std::move(pooled));
+        m_impl->RecordAllocation(charge);
         for (uint32 reserveIndex = 1U;
-             reserveIndex < m_impl->frameCapacity;
+             !m_impl->budget && reserveIndex < m_impl->frameCapacity;
              ++reserveIndex)
         {
+            Impl::PooledBuffer reserve;
             RHIBufferRef reserveBuffer = m_impl->device->CreateBuffer(desc);
             if (!reserveBuffer)
             {
@@ -1258,8 +1473,8 @@ namespace RVX
                     desc.debugName != nullptr ? desc.debugName : "");
                 break;
             }
-            Impl::PooledBuffer reserve;
             reserve.buffer = std::move(reserveBuffer);
+            reserve.desc = desc;
             reserve.descHash = hash;
             reserve.lastUsedFrame = m_impl->currentFrame;
             reserve.memorySize = EstimateBufferMemory(desc);
@@ -1452,9 +1667,7 @@ namespace RVX
                 m_impl->CanEvict(pooled.state, pooled.availableAfter))
             {
                 freedMemory += pooled.memorySize;
-                m_impl->Retire(pooled.buffer,
-                               pooled.availableAfter,
-                               pooled.memorySize);
+                m_impl->RetireBuffer(pooled, pooled.availableAfter);
                 if (pooled.state == TransientResourceLeaseState::InFlight &&
                     m_impl->stats.inFlightBufferLeases > 0)
                 {
@@ -1481,7 +1694,13 @@ namespace RVX
 
     TransientResourcePool::Stats TransientResourcePool::GetStats() const
     {
-        return m_impl->stats;
+        auto stats = m_impl->stats;
+        if (m_impl->budget && m_impl->budget->GetSnapshot().epoch != m_impl->budgetEpoch)
+        {
+            stats.budgetRequirementBytes = 0;
+            stats.budgetEstimatedBytes = 0;
+        }
+        return stats;
     }
 
     void TransientResourcePool::ResetFrameStats()

@@ -139,6 +139,13 @@ for the same input sequence. Check the crops and object order as well.
 The object ID hash covers a complete single-draw Direct sequence within
 one process. A missing hash means the sequence was unavailable.
 
+For the room GI history diagnostic, select the stationary Cinematic hero,
+Deferred High Direct and an explicit DX12 or Vulkan backend. Use
+`-RoomGI -RoomGIView history -CaptureWindow 8` without SSR or an instancing
+override. Vulkan requires its own clean native validation report and a
+matching diffuse GI owner on every frame. See the
+[history tests](../../ArchitectureReview/RenderingHistory.md).
+
 For the moving control, give the capture a separate run ID and add
 `-ShowcaseTour`. Inspect the actual frames and the `stationaryRasterCoverage`
 flag. Active camera motion, deforming surfaces and discontinuities must
@@ -200,6 +207,15 @@ Present-return intervals include host waits. GPU timestamps measure graphics
 work separately. A realtime run needs both 60 mean FPS and P95 intervals at
 or below 16.67 ms. A timing miss keeps the remaining pairs running. Missing
 evidence aborts the series. Use `-Motion` for the opening 360 ticks of a tour.
+The [delivery matrix](../../ArchitectureReview/RenderingDelivery.md) applies
+the hard realtime gate to Windows DX12. The measurement script still records
+all misses on Vulkan for comparison. Run each backend separately. Check
+every round using the sum of integer nanoseconds and the nearest-rank P95.
+For 300 intervals, the sum must be at most 5,000,000,000 ns and the 285th
+sorted interval at most 16,670,000 ns. New reports include
+`totalPresentIntervalNs` and `p95PresentIntervalNs` in each timing record.
+Replays of older reports recover both values from the frame series.
+
 Use `-BorderlessWindow` consistently across a comparison if desktop borders
 would interfere. Minimized or zero-sized surfaces invalidate a run.
 Do not combine diagnostic and qualification results. `-TraceSetup` runs one

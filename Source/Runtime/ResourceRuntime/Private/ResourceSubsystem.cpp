@@ -2,7 +2,10 @@
 
 #include "Core/Assert.h"
 #include "Core/Log.h"
+#include "RenderContracts/RenderWorkBudget.h"
 #include "Resource/RenderUploadRequestBuilder.h"
+#include "Resource/Types/MaterialResource.h"
+#include "Resource/Types/MeshResource.h"
 #include "Resource/Types/ModelResource.h"
 
 #include <algorithm>
@@ -11,11 +14,20 @@
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 namespace RVX::Resource
 {
 namespace
 {
+    // The alias points at the unchanged immutable request. Destroy that
+    // request before refunding its bytes on the last strong reference.
+    struct QueuedUploadOwner
+    {
+        RenderWorkLease lease;
+        ResourceUploadRequestRef request;
+    };
+
     static_assert(
         std::is_nothrow_move_constructible_v<
             ResourceSceneClosureReleaseReceipt>);
@@ -213,6 +225,7 @@ namespace
         m_pendingUploads.clear();
         m_localTerminalRequests.clear();
         m_retainedRequests.clear();
+        m_gatewayGenerations.clear();
         m_pendingModelTextureRetirements.clear();
         m_retainedModelTextureLeases.clear();
         m_sceneClosureReleases.clear();
@@ -230,6 +243,12 @@ namespace
                          !HasOutstandingShutdownWork(
                              shutdown.afterManagerShutdown);
         m_lastShutdownDiagnostics = std::move(shutdown);
+        m_renderWorkBudget.reset();
+        m_renderPublicationStarted = false;
+        {
+            std::lock_guard lock(m_publicationViewMutex);
+            m_publicationViewOwner = std::this_thread::get_id();
+        }
     }
 
     void ResourceSubsystem::Tick(float deltaTime)
@@ -250,25 +269,296 @@ namespace
         PollClosureRetirements();
         if (!m_renderShuttingDown)
         {
+            PumpVirtualGeometry();
+            const auto dependencyFailures = m_renderStats.uploadDependencyFailures;
             ProcessPendingResources();
             ProcessPendingUploads();
+            if (m_renderStats.uploadDependencyFailures != dependencyFailures)
+            {
+                std::erase_if(m_pendingResources, [](const PendingResource& pending)
+                {
+                    return !pending.resource;
+                });
+            }
             ProcessModelTextureStreaming();
+        }
+    }
+
+    bool ResourceSubsystem::SetRenderWorkBudget(std::shared_ptr<RenderWorkBudget> budget)
+    {
+        std::lock_guard lock(m_publicationViewMutex);
+        if (m_publicationViewOwner != std::this_thread::get_id() ||
+            (m_initialized && m_renderShuttingDown) ||
+            ((m_renderPublicationStarted || m_virtualGeometry) && budget != m_renderWorkBudget))
+        {
+            return false;
+        }
+        if (!m_manager.SetRenderWorkBudget(budget))
+            return false;
+        m_renderWorkBudget = std::move(budget);
+        return true;
+    }
+
+    bool ResourceSubsystem::ConfigureVirtualGeometry(
+        const VirtualGeometryStreamDesc& desc, std::string& error)
+    {
+        if (!m_initialized || !RequireUpdateThread("ConfigureVirtualGeometry") ||
+            m_renderShuttingDown || m_renderPublicationStarted || !m_renderWorkBudget || m_virtualGeometry)
+        {
+            error = "Virtual geometry requires one budgeted configuration before render publication";
+            return false;
+        }
+        constexpr uint32 RVX_MAX_VIRTUAL_GEOMETRY_ENQUEUE_RETRIES = 120;
+        if (desc.maxEnqueueRetries > RVX_MAX_VIRTUAL_GEOMETRY_ENQUEUE_RETRIES)
+        {
+            error = "Virtual geometry enqueue retry limit exceeds 120 attempts";
+            return false;
+        }
+        auto selection = std::make_unique<VirtualGeometrySelection>();
+        selection->source = desc.source;
+        selection->epoch = m_renderWorkBudget->GetSnapshot().epoch;
+        selection->maxEnqueueRetries = desc.maxEnqueueRetries;
+        const bool opened = selection->stream.Open(m_renderWorkBudget, desc, error);
+        selection->state = selection->stream.GetState();
+        selection->diagnostic = error;
+        m_virtualGeometry = std::move(selection);
+        return opened;
+    }
+
+    VirtualGeometryMeshState ResourceSubsystem::GetVirtualGeometryState() const
+    {
+        if (!IsOnUpdateThread() || !m_virtualGeometry)
+            return VirtualGeometryMeshState::Closed;
+        return m_virtualGeometry->epoch == m_renderWorkBudget->GetSnapshot().epoch
+            ? m_virtualGeometry->state : VirtualGeometryMeshState::Fallback;
+    }
+
+    std::string ResourceSubsystem::GetVirtualGeometryDiagnostic() const
+    {
+        if (!IsOnUpdateThread() || !m_virtualGeometry)
+            return {};
+        if (m_virtualGeometry->epoch != m_renderWorkBudget->GetSnapshot().epoch)
+            return "Virtual geometry budget epoch expired";
+        return m_virtualGeometry->diagnostic;
+    }
+
+    std::optional<VirtualGeometryPageActivity> ResourceSubsystem::GetVirtualGeometryPageActivity() const
+    {
+        // Match the publication query admission barrier. Reject foreign threads
+        // before touching update-owned fields during setup or teardown.
+        {
+            std::lock_guard lock(m_publicationViewMutex);
+            if (!m_publicationViewAvailable || m_publicationViewOwner != std::this_thread::get_id())
+                return std::nullopt;
+        }
+        if (m_renderShuttingDown || !m_renderWorkBudget || !m_gateway || !m_virtualGeometry ||
+            m_virtualGeometry->state != VirtualGeometryMeshState::Ready || !m_virtualGeometry->copied ||
+            !m_virtualGeometry->activity)
+            return std::nullopt;
+        const auto& selection = *m_virtualGeometry;
+        const auto& activity = *selection.activity;
+        const auto tracked = m_trackedResources.find(activity.assetId);
+        if (!selection.activityHandle.IsValid() || tracked == m_trackedResources.end() ||
+            tracked->second.kind != RenderResourceKind::Mesh || tracked->second.retirement.IsValid() ||
+            tracked->second.handle != selection.activityHandle ||
+            activity.epoch != m_renderWorkBudget->GetSnapshot().epoch)
+            return std::nullopt;
+
+        const auto status = m_gateway->QueryResourceStatus(selection.activityHandle);
+        if (status.code != RenderResourceStatusCode::Current ||
+            status.failure != RenderResourceFailureCode::None ||
+            status.replacementState != RenderResourceReplacementState::None ||
+            status.pendingSourceRevision != 0 ||
+            (selection.committedRevision && (status.state != RenderResourcePublicState::GPUReady ||
+             selection.committedRevision != status.committedContentRevision)))
+            return std::nullopt;
+        if (status.state == RenderResourcePublicState::Reserved)
+        {
+            // An earlier unrelated upload can hold off this gateway attempt.
+            // Report a local copy only while its exact immutable request exists.
+            const auto queued = std::find_if(m_pendingUploads.begin(), m_pendingUploads.end(),
+                [&](const PendingUpload& item)
+                {
+                    const auto* source = dynamic_cast<const MeshResource*>(item.virtualSource.Get());
+                    return item.handle == selection.activityHandle && item.assetId == activity.assetId &&
+                           source && source->GetCookedSourceIdentity() == selection.source && item.request &&
+                           item.request->GetSourceRevision() == activity.sourceRevision &&
+                           item.request->GetSchemaVersion() == RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6;
+                });
+            if (queued == m_pendingUploads.end())
+                return std::nullopt;
+        }
+        else if (status.state != RenderResourcePublicState::UploadQueued &&
+                 status.state != RenderResourcePublicState::Uploading &&
+                 status.state != RenderResourcePublicState::GPUReady)
+            return std::nullopt;
+        // The gateway publishes pendingSourceRevision only for replacements.
+        // Initial Create receives a registry content revision at GPUReady. Use
+        // the same status snapshot as the state check, not a second lookup.
+        auto result = activity;
+        result.handle = selection.activityHandle;
+        if (status.state == RenderResourcePublicState::GPUReady)
+        {
+            if (status.committedContentRevision == 0)
+                return std::nullopt;
+            result.committedContentRevision = status.committedContentRevision;
+        }
+        return result;
+    }
+
+    void ResourceSubsystem::FallBackVirtualGeometry(const char* reason)
+    {
+        auto& selection = *m_virtualGeometry;
+        // Cancel the inner stream before exposing fallback. Otherwise a later
+        // drain could submit more pages for a mesh we have already abandoned.
+        selection.stream.Cancel();
+        selection.activity.reset();
+        selection.state = VirtualGeometryMeshState::Fallback;
+        selection.diagnostic = reason;
+        if (!selection.stream.GetPageStats().inFlight)
+            selection.stream.Stop();
+    }
+
+    bool ResourceSubsystem::IsVirtualGeometryCandidate(const PendingResource& pending) const
+    {
+        return m_virtualGeometry && !m_virtualGeometry->copied &&
+               m_virtualGeometry->sourceRevision && m_virtualGeometry->assetId == pending.assetId &&
+               m_virtualGeometry->sourceRevision == pending.sourceRevision &&
+               m_virtualGeometry->epoch == pending.budgetEpoch &&
+               pending.operation == RenderResourceContentOperation::Create &&
+               pending.deferredSource == DeferredCreateSource::None &&
+               pending.kind == RenderResourceKind::Mesh;
+    }
+
+    void ResourceSubsystem::PumpVirtualGeometry()
+    {
+        using State = VirtualGeometryMeshState;
+        if (!m_virtualGeometry)
+            return;
+        auto& selection = *m_virtualGeometry;
+        if (selection.state == State::Fallback)
+        {
+            if (selection.stream.GetState() == State::Fallback)
+            {
+                // FallBackVirtualGeometry has already closed page admission.
+                static_cast<void>(selection.stream.Pump());
+                if (!selection.stream.GetPageStats().inFlight)
+                    selection.stream.Stop();
+            }
+            return;
+        }
+        if (selection.epoch != m_renderWorkBudget->GetSnapshot().epoch)
+        {
+            FallBackVirtualGeometry("Virtual geometry budget epoch expired");
+            return;
+        }
+        // Open authenticates only the directory. Do not charge assembly
+        // against unrelated loads before the selected mesh is published.
+        if (!selection.sourceRevision || selection.copied)
+            return;
+        const auto pending = std::find_if(m_pendingResources.begin(), m_pendingResources.end(),
+            [this](const PendingResource& item) { return IsVirtualGeometryCandidate(item); });
+        const auto* mesh = pending == m_pendingResources.end()
+            ? nullptr : dynamic_cast<const MeshResource*>(pending->resource.Get());
+        if (!mesh || mesh->GetCookedSourceIdentity() != selection.source)
+        {
+            FallBackVirtualGeometry("Selected mesh was cancelled or superseded");
+            return;
+        }
+        // The normal sorted build traversal grants the fresh reservation before
+        // this selection can start page jobs or consume its wait limit.
+        if (!selection.reservedHandle.IsValid())
+            return;
+        const auto tracked = m_trackedResources.find(selection.assetId);
+        if (!m_gateway || selection.reservationGateway != m_gateway ||
+            tracked == m_trackedResources.end() ||
+            tracked->second.handle != selection.reservedHandle ||
+            tracked->second.retirement.IsValid() || tracked->second.publicationSource != mesh)
+        {
+            FallBackVirtualGeometry("Selected mesh lost its reservation before page assembly");
+            return;
+        }
+        const auto status = m_gateway->QueryResourceStatus(selection.reservedHandle);
+        if (status.code != RenderResourceStatusCode::Current ||
+            status.state != RenderResourcePublicState::Reserved ||
+            status.failure != RenderResourceFailureCode::None)
+        {
+            FallBackVirtualGeometry("Selected mesh reservation is no longer unused");
+            return;
+        }
+        constexpr uint32 RVX_MAX_WAIT_TICKS = 120;
+        if (++selection.waitTicks > RVX_MAX_WAIT_TICKS)
+        {
+            FallBackVirtualGeometry("Virtual geometry creation exceeded the update wait limit");
+            return;
+        }
+        selection.state = selection.stream.Pump();
+        if (selection.state == State::Fallback)
+        {
+            const auto reason = selection.stream.GetLastStatus();
+            FallBackVirtualGeometry("Virtual geometry page assembly failed");
+            selection.diagnostic += " (page status " + std::to_string(static_cast<uint32>(reason)) + ")";
         }
     }
 
     void ResourceSubsystem::SetRenderResourceGateway(
         IRenderResourceGateway* gateway)
     {
+        static_cast<void>(TrySetRenderResourceGateway(gateway));
+    }
+
+    bool ResourceSubsystem::TrySetRenderResourceGateway(
+        IRenderResourceGateway* gateway)
+    {
         if (m_initialized && !RequireUpdateThread("SetRenderResourceGateway"))
-            return;
+            return false;
         if (m_renderShuttingDown && gateway != nullptr)
         {
             ++m_renderStats.gatewayRejections;
             RVX_VERIFY(false,
                        "ResourceSubsystem rejected a gateway mutation after render shutdown began");
-            return;
+            return false;
+        }
+        if (m_gateway == gateway)
+            return true;
+        if (m_gateway)
+        {
+            // The asset lookup can disappear when release is submitted, well
+            // before the issuing gateway has actually retired that generation.
+            const bool busy = !m_pendingUploads.empty() || !m_retainedRequests.empty() ||
+                !m_pendingModelTextureRetirements.empty() || !m_retainedModelTextureLeases.empty() ||
+                m_retirementLedger.GetOutstandingGpuRetirementCount() != 0 ||
+                std::any_of(m_trackedResources.begin(), m_trackedResources.end(),
+                    [](const auto& entry) { return entry.second.retirement.IsValid(); });
+            if (busy || (!m_renderBackendDrained && !GatewayResourcesReleased()))
+            {
+                ++m_renderStats.gatewayRejections;
+                return false;
+            }
+            m_gatewayGenerations.clear();
+            m_trackedResources.clear();
+            if (m_virtualGeometry && m_virtualGeometry->reservationGateway == m_gateway)
+            {
+                if (m_virtualGeometry->state != VirtualGeometryMeshState::Fallback)
+                    FallBackVirtualGeometry("Virtual geometry render gateway changed");
+                m_virtualGeometry->reservationGateway = nullptr;
+            }
         }
         m_gateway = gateway;
+        return true;
+    }
+
+    bool ResourceSubsystem::GatewayResourcesReleased() const
+    {
+        for (const auto& [slot, generation] : m_gatewayGenerations)
+        {
+            const auto status = m_gateway->QueryResourceStatus({slot, generation});
+            if (status.code != RenderResourceStatusCode::StaleGeneration &&
+                (status.code != RenderResourceStatusCode::Current ||
+                 status.state != RenderResourcePublicState::Released))
+                return false;
+        }
+        return true;
     }
 
     RenderResourceResolveResult ResourceSubsystem::ResolveRenderResource(
@@ -435,6 +725,12 @@ namespace
             return;
 
         m_renderShuttingDown = true;
+        if (m_virtualGeometry)
+        {
+            m_virtualGeometry->stream.Cancel();
+            m_virtualGeometry->stream.Stop();
+            m_virtualGeometry.reset();
+        }
         for (const ResourceHandle<ModelResource>& model : m_streamingModels)
         {
             if (model)
@@ -481,7 +777,10 @@ namespace
         {
             const RenderResourceStatus status =
                 m_gateway->QueryResourceStatus(request->second.handle);
-            if (!IsTerminalStatus(status))
+            // An unavailable status is not an acknowledgement. The stopped
+            // renderer can discard its status table during ordered teardown.
+            if ((!m_renderShuttingDown && status.code == RenderResourceStatusCode::InvalidHandle) ||
+                !IsTerminalStatus(status))
             {
                 ++request;
                 continue;
@@ -498,6 +797,27 @@ namespace
                 {
                     m_trackedResources.erase(tracked);
                 }
+            }
+            else if (request->second.replacementSource &&
+                     status.state == RenderResourcePublicState::GPUReady &&
+                     status.failure == RenderResourceFailureCode::None)
+            {
+                const auto tracked = m_trackedResources.find(request->second.assetId);
+                if (tracked != m_trackedResources.end() && tracked->second.handle == request->second.handle &&
+                    !tracked->second.retirement.IsValid())
+                    tracked->second.publicationSource = request->second.replacementSource;
+            }
+            if (m_virtualGeometry && m_virtualGeometry->activity &&
+                request->second.handle == m_virtualGeometry->activityHandle)
+            {
+                if (status.code == RenderResourceStatusCode::Current &&
+                    status.state == RenderResourcePublicState::GPUReady &&
+                    status.failure == RenderResourceFailureCode::None &&
+                    status.replacementState == RenderResourceReplacementState::None &&
+                    !status.pendingSourceRevision && status.committedContentRevision)
+                    m_virtualGeometry->committedRevision = status.committedContentRevision;
+                else
+                    m_virtualGeometry->activity.reset();
             }
             RetireModelTextureStreamingRequest(request->second.handle);
             request = m_retainedRequests.erase(request);
@@ -713,6 +1033,8 @@ namespace
         {
             return;
         }
+        if (m_virtualGeometry)
+            FallBackVirtualGeometry("Virtual geometry device lost");
         m_retirementLedger.NotifyDeviceLost();
         PollClosureRetirements();
     }
@@ -1336,7 +1658,8 @@ namespace
         ResourceHandle<ModelResource> model)
     {
         if (!m_initialized || m_renderShuttingDown || m_gateway == nullptr ||
-            !model || !RequireUpdateThread("BeginModelTextureStreaming"))
+            !model || !RequireUpdateThread("BeginModelTextureStreaming") ||
+            !m_manager.IsCurrentStreamingModel(*model.Get()))
         {
             return false;
         }
@@ -1503,12 +1826,48 @@ namespace
                 break;
             case ResourceLifecycleEventType::Reloaded:
                 ++m_renderStats.reloadEvents;
+                if (event.resource && event.resource->GetType() == ResourceType::Model)
+                {
+                    // Source replacement retains the AssetId. Stop tracking
+                    // the old object without cancelling the new ID's work.
+                    std::erase_if(m_streamingModels, [&](const ResourceHandle<ModelResource>& model)
+                    {
+                        if (!model || model.GetId() != event.resourceId ||
+                            model.Get() == event.resource.Get())
+                        {
+                            return false;
+                        }
+                        model->CancelTextureStreaming();
+                        return true;
+                    });
+                }
                 QueueReadyResource(
                     event,
                     RenderResourceContentOperation::Replace);
                 break;
             case ResourceLifecycleEventType::BeforeUnload:
                 ++m_renderStats.unloadEvents;
+                if (event.sourceDependencyRemoved)
+                {
+                    // After a failed replacement the tracked GPU content may
+                    // predate the last CPU object. A subsequent re-publication
+                    // must reuse that handle and replace its contents instead.
+                    const AssetId asset{event.resourceId};
+                    if (auto current = m_manager.AcquireReloadSuccessor(event.resourceId))
+                    {
+                        if (!m_renderShuttingDown && m_trackedResources.contains(asset))
+                        {
+                            static_cast<void>(QueueRenderResourceTree(
+                                std::move(current), RenderResourceContentOperation::Replace, true));
+                        }
+                    }
+                    else
+                    {
+                        RemovePendingAsset(asset);
+                        ReleaseAsset(asset);
+                    }
+                    break;
+                }
                 if (event.resource &&
                     event.resource->GetType() == ResourceType::Model)
                 {
@@ -1526,6 +1885,8 @@ namespace
                             return !value || value.GetId() == id;
                         });
                 }
+                if (event.resource && IsSupersededUnload(AssetId{event.resourceId}, event.resource.Get()))
+                    break;
                 // A delayed cache eviction and a closure event both name a
                 // specific CPU object. Preserve a later same-ID publication.
                 RemovePendingAsset(AssetId{event.resourceId}, event.resource.Get());
@@ -1568,6 +1929,22 @@ namespace
         }
 
         const ResourceId rootResourceId = rootResource.GetId();
+        const uint64 budgetEpoch = m_renderWorkBudget ? m_renderWorkBudget->GetSnapshot().epoch : 0;
+        ModelTexturePublication rootPublication{};
+        if (publishedRoot && operation == RenderResourceContentOperation::Replace &&
+            rootResource->GetType() == ResourceType::Texture)
+        {
+            // Bind the manager's exact publication while its Reloaded event is
+            // dispatched. A later failure must never look up a ticket by ID.
+            for (const auto& ticket : m_manager.GetPendingModelTexturePublicationTickets())
+            {
+                if (ticket.texture.Get() == rootResource.Get())
+                {
+                    rootPublication = ticket;
+                    break;
+                }
+            }
+        }
 
         const uint64 sourceRevision = m_nextSourceRevision++;
         std::vector<ResourceHandle<IResource>> resourcesToQueue{
@@ -1604,6 +1981,7 @@ namespace
             if (kind == RenderResourceKind::Invalid)
                 continue;
             renderResourceFound = true;
+            m_renderPublicationStarted = true;
 
             // A Reloaded lifecycle event belongs only to its root resource.
             // Dependencies are ensured/create-if-missing; replacing them here
@@ -1615,27 +1993,97 @@ namespace
                     : RenderResourceContentOperation::Create;
 
             const AssetId assetId{resource.GetId()};
+            const auto publication = resource.GetId() == rootResourceId
+                ? rootPublication : ModelTexturePublication{};
             const auto tracked = m_trackedResources.find(assetId);
             const bool retiring = tracked != m_trackedResources.end() &&
                                   tracked->second.retirement.IsValid();
-            if (tracked != m_trackedResources.end())
+            const bool replacingVirtualSource =
+                resourceOperation == RenderResourceContentOperation::Replace &&
+                m_virtualGeometry && m_virtualGeometry->assetId == assetId;
+            if (replacingVirtualSource)
             {
-                if (tracked->second.kind != kind)
-                {
-                    ++m_renderStats.gatewayRejections;
-                    continue;
-                }
-                if (!retiring && resourceOperation !=
-                    RenderResourceContentOperation::Replace)
-                    continue;
+                if (!m_virtualGeometry->copied &&
+                    m_virtualGeometry->state != VirtualGeometryMeshState::Fallback)
+                    FallBackVirtualGeometry("Selected mesh source was replaced before virtual geometry enqueue");
+                else
+                    m_virtualGeometry->activity.reset();
             }
-            const auto pending = std::find_if(
+            if (m_virtualGeometry && m_virtualGeometry->state == VirtualGeometryMeshState::Streaming &&
+                !m_virtualGeometry->sourceRevision && kind == RenderResourceKind::Mesh)
+            {
+                const auto* mesh = dynamic_cast<const MeshResource*>(resource.Get());
+                if (mesh && mesh->GetCookedSourceIdentity() == m_virtualGeometry->source)
+                {
+                    // Claim the original intent, before Replace or a retiring
+                    // generation can be normalized into a deferred Create.
+                    if (operation != RenderResourceContentOperation::Create ||
+                        tracked != m_trackedResources.end() ||
+                        std::any_of(m_pendingResources.begin(), m_pendingResources.end(),
+                            [assetId](const PendingResource& item) { return item.assetId == assetId; }))
+                        FallBackVirtualGeometry("Selected mesh was not a fresh creation");
+                    else
+                    {
+                        m_virtualGeometry->assetId = assetId;
+                        m_virtualGeometry->sourceRevision = sourceRevision;
+                    }
+                }
+            }
+            if (tracked != m_trackedResources.end() && tracked->second.kind != kind)
+            {
+                ++m_renderStats.gatewayRejections;
+                continue;
+            }
+
+            // A reservation can outlive its unsubmitted CPU work. Transfer
+            // that reservation to the new publication before the tracked-ID
+            // fast path, without touching a request already accepted by Render.
+            bool resumeCreate = false;
+            const auto superseded = [&](const auto& pending)
+            {
+                return pending.budgetEpoch != budgetEpoch ||
+                       (publication.requestId != 0 && pending.publication.requestId != 0 &&
+                        pending.publication.requestId != publication.requestId);
+            };
+            if (m_renderWorkBudget || publication.requestId != 0)
+            {
+                std::erase_if(m_pendingUploads, [&](const PendingUpload& upload)
+                {
+                    const bool replacesQueuedSuffix =
+                        replacingVirtualSource && upload.virtualSource && upload.assetId == assetId;
+                    if (upload.assetId != assetId || upload.kind != kind ||
+                        (!superseded(upload) && !replacesQueuedSuffix))
+                        return false;
+                    resumeCreate = resumeCreate ||
+                        upload.request->GetOperation() == RenderResourceContentOperation::Create;
+                    if (superseded(upload))
+                        ++m_renderStats.uploadBudgetStale;
+                    else
+                        ++m_renderStats.replacementsCoalesced;
+                    if (replacesQueuedSuffix && m_virtualGeometry->state != VirtualGeometryMeshState::Fallback)
+                        FallBackVirtualGeometry("Selected mesh source was replaced before virtual geometry enqueue");
+                    m_localTerminalRequests.push_back(upload.request);
+                    return true;
+                });
+            }
+            auto pending = std::find_if(
                 m_pendingResources.begin(),
                 m_pendingResources.end(),
                 [assetId](const PendingResource& value)
                 {
                     return value.assetId == assetId;
                 });
+            if (pending != m_pendingResources.end() && pending->kind == kind &&
+                superseded(*pending))
+            {
+                resumeCreate = resumeCreate || pending->operation == RenderResourceContentOperation::Create;
+                ++m_renderStats.uploadBudgetStale;
+                m_pendingResources.erase(pending);
+                pending = m_pendingResources.end();
+            }
+            if (tracked != m_trackedResources.end() && !retiring && !resumeCreate &&
+                resourceOperation != RenderResourceContentOperation::Replace)
+                continue;
             // Draining an old terminal handle and consuming the waiting
             // create are separate operations. Coalesce across that gap too.
             const bool deferred = retiring ||
@@ -1662,12 +2110,16 @@ namespace
                     pending->sourceRevision = sourceRevision;
                     pending->operation = RenderResourceContentOperation::Create;
                     pending->deferredSource = source;
+                    pending->budgetEpoch = budgetEpoch;
+                    pending->publication = publication;
                 }
                 else if (resourceOperation ==
                     RenderResourceContentOperation::Replace)
                 {
                     pending->resource = resource;
                     pending->sourceRevision = sourceRevision;
+                    pending->budgetEpoch = budgetEpoch;
+                    pending->publication = publication;
                     if (pending->operation !=
                         RenderResourceContentOperation::Create)
                     {
@@ -1686,7 +2138,7 @@ namespace
             }
 
             const RenderResourceContentOperation effectiveOperation =
-                retiring || tracked == m_trackedResources.end()
+                retiring || resumeCreate || tracked == m_trackedResources.end()
                     ? RenderResourceContentOperation::Create
                     : resourceOperation;
             m_pendingResources.push_back(PendingResource{
@@ -1697,7 +2149,9 @@ namespace
                 m_nextFifoOrder++,
                 sourceRevision,
                 effectiveOperation,
-                source});
+                source,
+                budgetEpoch,
+                publication});
             if (effectiveOperation ==
                 RenderResourceContentOperation::Replace)
             {
@@ -1726,34 +2180,12 @@ namespace
             m_streamingModels.push_back(std::move(model));
     }
 
-    void ResourceSubsystem::FailModelTextureStreamingForAsset(
-        AssetId assetId,
+    void ResourceSubsystem::FailModelTexturePublication(
+        const ModelTexturePublication& publication,
         const std::string& reason)
     {
-        for (const ResourceHandle<ModelResource>& model : m_streamingModels)
-        {
-            if (!model)
-                continue;
-            const std::vector<ResourceHandle<TextureResource>> textures =
-                model->GetStreamingTextures();
-            const bool referencesAsset = std::any_of(
-                textures.begin(),
-                textures.end(),
-                [assetId](const ResourceHandle<TextureResource>& texture)
-                {
-                    return texture && texture.GetId() == assetId.value;
-                });
-            if (referencesAsset)
-            {
-                if (!m_manager
-                         .CompleteModelTexturePublication(assetId.value,
-                                                          false,
-                                                          reason))
-                {
-                    model->MarkTextureStreamingFailed(reason);
-                }
-            }
-        }
+        if (publication.requestId != 0)
+            static_cast<void>(m_manager.CompleteModelTexturePublication(publication, false, reason));
     }
 
     void ResourceSubsystem::RetireModelTextureStreamingRequest(
@@ -1831,10 +2263,9 @@ namespace
         };
 
         ResourceManager& manager = m_manager;
-        const std::vector<ResourceHandle<TextureResource>> publications =
-            manager.GetPendingModelTexturePublications();
-        for (const ResourceHandle<TextureResource>& texture : publications)
+        for (const auto& ticket : manager.GetPendingModelTexturePublicationTickets())
         {
+            const auto& texture = ticket.texture;
             if (!texture)
                 continue;
             const AssetId textureAsset{texture.GetId()};
@@ -1844,12 +2275,16 @@ namespace
             const RenderResourceResolveResult resolved =
                 ResolveRenderResource(textureAsset,
                                       RenderResourceKind::Texture);
-            if (resolved.code == RenderResourceResolveCode::NotFound)
+            const auto tracked = m_trackedResources.find(textureAsset);
+            if (resolved.code == RenderResourceResolveCode::NotFound ||
+                tracked == m_trackedResources.end() ||
+                tracked->second.publicationEpoch != ticket.epoch ||
+                tracked->second.publicationRequestId != ticket.requestId)
             {
                 static_cast<void>(manager.CompleteModelTexturePublication(
-                    texture.GetId(),
+                    ticket,
                     false,
-                    "A streamed texture publication lost its render resource"));
+                    "A streamed texture publication lost its matching render handoff"));
                 continue;
             }
 
@@ -1861,14 +2296,14 @@ namespace
             if (failed)
             {
                 static_cast<void>(manager.CompleteModelTexturePublication(
-                    texture.GetId(),
+                    ticket,
                     false,
                     "A streamed texture replacement failed on Render"));
             }
             else if (ready)
             {
                 static_cast<void>(manager.CompleteModelTexturePublication(
-                    texture.GetId(), true));
+                    ticket, true));
             }
         }
 
@@ -1889,6 +2324,37 @@ namespace
                        stage == ModelTextureStreamingStage::FullyResident ||
                        stage == ModelTextureStreamingStage::None;
             });
+    }
+
+    void ResourceSubsystem::FailPendingTextureDependents(AssetId texture, uint64 budgetEpoch)
+    {
+        // A permanently refused create cannot satisfy a waiting material.
+        // Mark only this epoch's actual consumers. Defer vector compaction
+        // because the failed texture can itself still be under construction.
+        for (PendingResource& pending : m_pendingResources)
+        {
+            if (pending.kind != RenderResourceKind::Material || pending.budgetEpoch != budgetEpoch)
+                continue;
+            const auto* material = dynamic_cast<const MaterialResource*>(pending.resource.Get());
+            if (!material)
+                continue;
+            const auto& bindings = material->GetTextures();
+            if (std::none_of(bindings.begin(), bindings.end(), [texture](const auto& binding)
+                { return binding.second.GetId() == texture.value; }))
+                continue;
+            if (pending.operation == RenderResourceContentOperation::Replace)
+                ++m_renderStats.replacementFailures;
+            else
+            {
+                const auto tracked = m_trackedResources.find(pending.assetId);
+                if (tracked != m_trackedResources.end() && !tracked->second.retirement.IsValid() &&
+                    m_gateway->QueryResourceStatus(tracked->second.handle).state == RenderResourcePublicState::Reserved)
+                    ReleaseAsset(pending.assetId);
+            }
+            ++m_renderStats.uploadDependencyFailures;
+            ++m_renderStats.buildFailures;
+            pending.resource = nullptr;
+        }
     }
 
     void ResourceSubsystem::ProcessPendingResources()
@@ -1936,10 +2402,121 @@ namespace
         while (index < m_pendingUploads.size())
         {
             PendingUpload& pending = m_pendingUploads[index];
-            const RenderUploadEnqueueResult result =
-                m_gateway->TryEnqueueUpload(pending.request);
+            const bool stale = m_renderWorkBudget &&
+                pending.budgetEpoch != m_renderWorkBudget->GetSnapshot().epoch;
+            // A prior upload can defer this request across ticks. Do not hand
+            // off the suffix after its tagged CPU source has been replaced.
+            const auto* candidate = dynamic_cast<const MeshResource*>(pending.virtualSource.Get());
+            const auto* selection = pending.virtualSource ? m_virtualGeometry.get() : nullptr;
+            const auto virtualOwner = selection
+                ? m_trackedResources.find(pending.assetId) : m_trackedResources.end();
+            const bool ownsReservation = selection && selection->reservationGateway == m_gateway &&
+                selection->reservedHandle == pending.handle &&
+                virtualOwner != m_trackedResources.end() &&
+                virtualOwner->second.handle == pending.handle &&
+                !virtualOwner->second.retirement.IsValid() &&
+                virtualOwner->second.publicationSource == pending.virtualSource.Get();
+            const RenderResourceStatus reservation = ownsReservation
+                ? m_gateway->QueryResourceStatus(pending.handle) : RenderResourceStatus{};
+            if (!stale && ownsReservation && reservation.code == RenderResourceStatusCode::InvalidHandle)
+            {
+                // Preserve a release route and the exact deferred request.
+                // An unavailable lookup is neither a retry nor a lost generation.
+                ++index;
+                continue;
+            }
+            const bool unusedReservation = ownsReservation &&
+                reservation.code == RenderResourceStatusCode::Current &&
+                reservation.state == RenderResourcePublicState::Reserved &&
+                reservation.failure == RenderResourceFailureCode::None;
+            const bool liveSource = unusedReservation && candidate && pending.request &&
+                selection->activity && selection->state == VirtualGeometryMeshState::Ready &&
+                selection->assetId == pending.assetId && selection->activityHandle == pending.handle &&
+                selection->epoch == pending.budgetEpoch &&
+                selection->sourceRevision == pending.request->GetSourceRevision();
+            const bool changedCookedTag = liveSource && candidate->GetCookedSourceIdentity() != selection->source;
+            const bool lostSource = pending.virtualSource && (!liveSource || changedCookedTag);
+            if (pending.virtualSource && !stale && !lostSource && pending.virtualEnqueueDeferred)
+                m_virtualGeometry->activity->enqueueRetries = ++pending.virtualEnqueueRetries;
+            const RenderUploadEnqueueResult result = stale
+                ? RenderUploadEnqueueResult{RenderUploadEnqueueCode::Cancelled}
+                : lostSource ? RenderUploadEnqueueResult{RenderUploadEnqueueCode::InvalidRequest}
+                             : m_gateway->TryEnqueueUpload(pending.request);
+            const bool queueFull = result.code == RenderUploadEnqueueCode::QueueFullByBytes ||
+                                   result.code == RenderUploadEnqueueCode::QueueFullByCount;
+            if (pending.virtualSource && !stale && !lostSource && (queueFull || pending.virtualEnqueueDeferred))
+                RVX_CORE_DEBUG("Virtual geometry enqueue asset={} handle={}:{} attempt={} retry={} code={}",
+                               pending.assetId.value, pending.handle.slot, pending.handle.generation,
+                               pending.virtualEnqueueRetries + 1u, pending.virtualEnqueueRetries,
+                               static_cast<uint32>(result.code));
+            if (pending.virtualSource && result.code != RenderUploadEnqueueCode::Accepted)
+            {
+                if (!stale && !lostSource && queueFull &&
+                    pending.virtualEnqueueRetries < m_virtualGeometry->maxEnqueueRetries)
+                {
+                    // Keep the exact request, lease and FIFO position for the next update.
+                    // A later, smaller upload may fit the currently free space.
+                    pending.virtualEnqueueDeferred = true;
+                    if (result.code == RenderUploadEnqueueCode::QueueFullByCount)
+                        ++m_renderStats.queueFullByCount;
+                    else
+                        ++m_renderStats.queueFullByBytes;
+                    ++m_renderStats.retryAttempts;
+                    ++index;
+                    continue;
+                }
+                if (m_virtualGeometry && m_virtualGeometry->state != VirtualGeometryMeshState::Fallback)
+                {
+                    const char* reason = "Render gateway refused the virtual geometry suffix";
+                    if (stale)
+                        reason = "Virtual geometry enqueue budget epoch expired";
+                    else if (changedCookedTag)
+                        reason = "Selected mesh lost its cooked identity before enqueue";
+                    else if (lostSource)
+                        reason = "Virtual geometry source or reservation expired before enqueue";
+                    else if (queueFull && m_virtualGeometry->maxEnqueueRetries != 0)
+                        reason = "Virtual geometry enqueue retry limit exhausted";
+                    else if (result.code == RenderUploadEnqueueCode::PayloadTooLarge)
+                        reason = "Virtual geometry upload exceeded the render gateway payload limit";
+                    else if (result.code == RenderUploadEnqueueCode::InvalidRequest)
+                        reason = "Render gateway rejected the virtual geometry upload as invalid";
+                    FallBackVirtualGeometry(reason);
+                }
+                // Rebuild L0 from the current CPU mesh, including when its cooked
+                // tag changed, while this exact Create reservation is still unused.
+                if (!stale && liveSource &&
+                    (changedCookedTag || queueFull || result.code == RenderUploadEnqueueCode::PayloadTooLarge ||
+                     result.code == RenderUploadEnqueueCode::InvalidRequest) &&
+                    std::none_of(m_pendingResources.begin(), m_pendingResources.end(),
+                        [&pending](const PendingResource& item) { return item.assetId == pending.assetId; }))
+                {
+                    m_pendingResources.push_back(PendingResource{
+                        pending.assetId, pending.kind, pending.virtualSource, pending.priority,
+                        pending.fifoOrder, pending.request->GetSourceRevision(),
+                        RenderResourceContentOperation::Create, DeferredCreateSource::None,
+                        pending.budgetEpoch, pending.publication});
+                    m_pendingUploads.erase(m_pendingUploads.begin() + index);
+                    ++m_renderStats.retryAttempts;
+                    continue;
+                }
+                if (!unusedReservation)
+                {
+                    // There is no exact unused Create reservation left to release.
+                    if (ownsReservation && reservation.code == RenderResourceStatusCode::StaleGeneration)
+                        m_trackedResources.erase(virtualOwner);
+                    m_localTerminalRequests.push_back(std::move(pending.request));
+                    m_pendingUploads.erase(m_pendingUploads.begin() + index);
+                    continue;
+                }
+            }
             if (result.code == RenderUploadEnqueueCode::Accepted)
             {
+                const auto tracked = m_trackedResources.find(pending.assetId);
+                if (tracked != m_trackedResources.end() && tracked->second.handle == pending.handle)
+                {
+                    tracked->second.publicationEpoch = pending.publication.epoch;
+                    tracked->second.publicationRequestId = pending.publication.requestId;
+                }
                 // This instant is emitted only after the narrow render gateway
                 // has accepted ownership of the immutable request.  It is not
                 // inferred from later status polling.
@@ -1956,13 +2533,13 @@ namespace
                     pending.handle,
                     RetainedRequest{pending.assetId,
                                     pending.handle,
-                                    std::move(pending.request)});
+                                    std::move(pending.request),
+                                    pending.replacementSource});
                 m_pendingUploads.erase(m_pendingUploads.begin() + index);
                 ++m_renderStats.enqueueAccepted;
                 continue;
             }
-            if (result.code == RenderUploadEnqueueCode::QueueFullByCount ||
-                result.code == RenderUploadEnqueueCode::QueueFullByBytes)
+            if (queueFull && !pending.virtualSource)
             {
                 if (result.code == RenderUploadEnqueueCode::QueueFullByCount)
                     ++m_renderStats.queueFullByCount;
@@ -1972,7 +2549,13 @@ namespace
                 break;
             }
 
-            ++m_renderStats.gatewayRejections;
+            const bool tooLarge = result.code == RenderUploadEnqueueCode::PayloadTooLarge;
+            if (tooLarge)
+                ++m_renderStats.uploadQueueTooLarge;
+            if (stale)
+                ++m_renderStats.uploadBudgetStale;
+            else
+                ++m_renderStats.gatewayRejections;
             const RenderResourceStatus status =
                 m_gateway->QueryResourceStatus(pending.handle);
             const bool replacement = pending.request != nullptr &&
@@ -1981,12 +2564,12 @@ namespace
             if (replacement)
             {
                 ++m_renderStats.replacementFailures;
-                FailModelTextureStreamingForAsset(
-                    pending.assetId,
+                FailModelTexturePublication(
+                    pending.publication,
                     "A streamed texture replacement was rejected by the render gateway");
-                if (status.code != RenderResourceStatusCode::Current ||
-                    status.state == RenderResourcePublicState::Failed ||
-                    status.state == RenderResourcePublicState::Released)
+                if (status.code == RenderResourceStatusCode::StaleGeneration ||
+                    (status.code == RenderResourceStatusCode::Current &&
+                     status.state == RenderResourcePublicState::Released))
                 {
                     const auto tracked =
                         m_trackedResources.find(pending.assetId);
@@ -2001,21 +2584,30 @@ namespace
                 m_pendingUploads.erase(m_pendingUploads.begin() + index);
                 continue;
             }
-            bool waitForTerminal = IsTerminalStatus(status) ||
-                                   status.state ==
-                                       RenderResourcePublicState::Evicting;
-            if (!waitForTerminal)
+            if (tooLarge && pending.kind == RenderResourceKind::Texture)
+                FailPendingTextureDependents(pending.assetId, pending.budgetEpoch);
+            // Keep the asset mapping when release was not admitted. This also
+            // lets a later unload retire a temporarily unqueryable reservation.
+            bool forgetMapping = status.code == RenderResourceStatusCode::StaleGeneration ||
+                (status.code == RenderResourceStatusCode::Current &&
+                 (status.state == RenderResourcePublicState::Released ||
+                  status.state == RenderResourcePublicState::Evicting));
+            bool waitForTerminal = forgetMapping;
+            if (!waitForTerminal && !IsTerminalStatus(status))
             {
                 const RenderReleaseResult release =
                     m_gateway->RequestRelease(pending.handle);
                 waitForTerminal =
                     release.code == RenderReleaseCode::Accepted ||
                     release.code == RenderReleaseCode::AlreadyPending;
+                forgetMapping = waitForTerminal || release.code == RenderReleaseCode::StaleGeneration;
                 if (release.code == RenderReleaseCode::Accepted)
                     ++m_renderStats.releasesAccepted;
             }
 
-            if (waitForTerminal)
+            // Neither case submitted any work to Render. Retiring the
+            // reservation must not pin a rejected payload behind a GPU fence.
+            if (waitForTerminal && !tooLarge && !stale && !pending.virtualSource)
             {
                 m_retainedRequests.emplace(
                     pending.handle,
@@ -2028,7 +2620,7 @@ namespace
                 m_localTerminalRequests.push_back(std::move(pending.request));
             }
             const auto tracked = m_trackedResources.find(pending.assetId);
-            if (tracked != m_trackedResources.end() &&
+            if (forgetMapping && tracked != m_trackedResources.end() &&
                 tracked->second.handle == pending.handle)
             {
                 m_trackedResources.erase(tracked);
@@ -2044,6 +2636,17 @@ namespace
 
         RenderResourceReserveResult reserve;
         const auto tracked = m_trackedResources.find(pending.assetId);
+        if (m_renderWorkBudget && pending.budgetEpoch != m_renderWorkBudget->GetSnapshot().epoch)
+        {
+            ++m_renderStats.uploadBudgetStale;
+            if (pending.operation == RenderResourceContentOperation::Replace)
+                ++m_renderStats.replacementFailures;
+            else if (tracked != m_trackedResources.end() && !tracked->second.retirement.IsValid() &&
+                     m_gateway->QueryResourceStatus(tracked->second.handle).state == RenderResourcePublicState::Reserved)
+                ReleaseAsset(pending.assetId);
+            FailModelTexturePublication(pending.publication, "Upload budget epoch expired");
+            return true;
+        }
         if (tracked != m_trackedResources.end() && tracked->second.retirement.IsValid())
             return false;
         if (pending.deferredSource == DeferredCreateSource::Cache &&
@@ -2071,6 +2674,9 @@ namespace
                 ++m_renderStats.reservations;
             else
                 ++m_renderStats.existingReservations;
+            // A newer reservation of this slot supersedes the old generation.
+            // Record Existing as well: its handle belongs to the same issuer.
+            m_gatewayGenerations[reserve.handle.slot] = reserve.handle.generation;
             m_trackedResources[pending.assetId] =
                 TrackedResource{pending.kind, reserve.handle};
             pending.deferredSource = DeferredCreateSource::None;
@@ -2090,6 +2696,41 @@ namespace
 
         const RenderResourceStatus status =
             m_gateway->QueryResourceStatus(reserve.handle);
+        if (status.code == RenderResourceStatusCode::InvalidHandle)
+        {
+            ++m_renderStats.gatewayRejections;
+            return false;
+        }
+        bool ownsVirtualReservation = false;
+        if (IsVirtualGeometryCandidate(pending) &&
+            (m_virtualGeometry->state == VirtualGeometryMeshState::Streaming ||
+             m_virtualGeometry->state == VirtualGeometryMeshState::Ready))
+        {
+            auto& selection = *m_virtualGeometry;
+            const auto owner = m_trackedResources.find(pending.assetId);
+            ownsVirtualReservation =
+                status.code == RenderResourceStatusCode::Current &&
+                status.state == RenderResourcePublicState::Reserved &&
+                status.failure == RenderResourceFailureCode::None &&
+                owner != m_trackedResources.end() &&
+                (selection.reservedHandle.IsValid()
+                     ? selection.reservationGateway == m_gateway &&
+                       selection.reservedHandle == reserve.handle &&
+                       owner->second.publicationSource == pending.resource.Get()
+                     : reserve.code == RenderResourceReserveCode::Reserved);
+            if (!ownsVirtualReservation)
+                FallBackVirtualGeometry("Selected mesh reservation is not a new current generation");
+            else
+            {
+                // Claim its ordinary FIFO slot now. Only the upload waits for
+                // asynchronous pages, so unrelated resources can still advance.
+                selection.reservedHandle = reserve.handle;
+                selection.reservationGateway = m_gateway;
+                owner->second.publicationSource = pending.resource.Get();
+                if (selection.state == VirtualGeometryMeshState::Streaming)
+                    return false;
+            }
+        }
         if (status.code != RenderResourceStatusCode::Current)
         {
             m_trackedResources.erase(pending.assetId);
@@ -2099,6 +2740,22 @@ namespace
         }
         if (pending.operation == RenderResourceContentOperation::Replace)
         {
+            if (status.state == RenderResourcePublicState::Failed)
+            {
+                // Initial creation failed. This generation has no committed
+                // content and can never accept Replace. Keep the new payload
+                // through release backpressure, then reserve a fresh handle.
+                ReleaseAsset(pending.assetId);
+                if (!m_trackedResources.contains(pending.assetId))
+                {
+                    pending.operation = RenderResourceContentOperation::Create;
+                    pending.deferredSource =
+                        m_manager.GetCache().Get(pending.assetId.value) == pending.resource.Get()
+                            ? DeferredCreateSource::Cache : DeferredCreateSource::Explicit;
+                }
+                ++m_renderStats.retryAttempts;
+                return false;
+            }
             if (status.state != RenderResourcePublicState::GPUReady ||
                 status.replacementState !=
                     RenderResourceReplacementState::None)
@@ -2125,52 +2782,174 @@ namespace
             return true;
         }
 
-        const RenderUploadRequestBuildResult build =
-            RenderUploadRequestBuilder::Build(
-                *pending.resource,
-                reserve.handle,
-                m_nextRequestSequence++,
+        const uint64 sequence = m_nextRequestSequence++;
+        const auto ordinary = [&]()
+        {
+            return RenderUploadRequestBuilder::Build(
+                *pending.resource, reserve.handle, sequence,
                 [this](AssetId assetId, RenderResourceKind kind)
                 {
                     return ResolveDependency(assetId, kind);
                 },
-                pending.priority,
-                pending.sourceRevision,
-                pending.operation);
+                pending.priority, pending.sourceRevision, pending.operation);
+        };
+        RenderUploadRequestBuildResult build;
+        bool virtualUpload = false;
+        std::optional<VirtualGeometryPageActivity> activity;
+        if (IsVirtualGeometryCandidate(pending) &&
+            m_virtualGeometry->state == VirtualGeometryMeshState::Ready)
+        {
+            auto& selection = *m_virtualGeometry;
+            const auto* mesh = dynamic_cast<const MeshResource*>(pending.resource.Get());
+            const auto* prepared = selection.stream.GetReady(selection.source);
+            // The contract allocates one per-leaf counter to validate the
+            // source mapping. Keep the stream's own arrays charged throughout.
+            RenderWorkLease scratch;
+            if (!mesh || !prepared || !ownsVirtualReservation)
+                FallBackVirtualGeometry("Mesh creation lost its source or fresh reservation");
+            else if (m_renderWorkBudget->TryAcquire(RenderWorkClass::Geometry,
+                        {.decoded = prepared->leaves.size()}, scratch) != RenderBudgetResult::Accepted)
+                FallBackVirtualGeometry("No decoded budget for virtual geometry validation");
+            else
+            {
+                std::string diagnostic;
+                build = RenderUploadRequestBuilder::BuildVirtualGeometry(
+                    *mesh, reserve.handle, sequence, selection.stream, diagnostic,
+                    pending.priority, pending.sourceRevision, pending.operation);
+                if (!diagnostic.empty())
+                    FallBackVirtualGeometry(diagnostic.c_str());
+                else
+                {
+                    // BuildVirtualGeometry only succeeds after the V6 contract
+                    // validates both owned suffix ranges and their LOD0 mapping.
+                    const auto* payload = build.request
+                        ? std::get_if<MeshUploadPayload>(&build.request->GetPayload()) : nullptr;
+                    if (!payload || !payload->virtualGeometry ||
+                        build.request->GetSchemaVersion() != RVX_RESOURCE_UPLOAD_REQUEST_SCHEMA_VERSION_V6 ||
+                        build.request->GetOperation() != RenderResourceContentOperation::Create ||
+                        build.request->GetSourceRevision() != selection.sourceRevision ||
+                        build.request->GetAssetId() != selection.assetId ||
+                        build.request->GetHandle() != reserve.handle ||
+                        payload->virtualGeometry->streamGeneration != prepared->metadata.streamGeneration)
+                    {
+                        build.request.reset();
+                        FallBackVirtualGeometry("Virtual geometry request did not own the selected suffix");
+                    }
+                    else
+                    {
+                        const auto& metadata = *payload->virtualGeometry;
+                        activity = VirtualGeometryPageActivity{
+                            selection.assetId, selection.sourceRevision, metadata.streamGeneration,
+                            selection.epoch, metadata.meshIndex, metadata.firstPage, metadata.pageCount,
+                            selection.waitTicks, true, selection.stream.GetPageStats()};
+                        selection.copied = true;
+                        virtualUpload = true;
+                        selection.stream.Stop(); // Freeze stats before the stream and its leases are released.
+                    }
+                }
+            }
+        }
+        if (!build.request)
+            build = ordinary();
         if (build.code ==
             RenderUploadRequestBuildCode::DependencyUnavailable)
         {
             ++m_renderStats.retryAttempts;
             return false;
         }
-        if (build.code != RenderUploadRequestBuildCode::Built ||
-            !build.request)
+        const auto failBuild = [&](const char* reason)
         {
             ++m_renderStats.buildFailures;
             if (pending.operation ==
                 RenderResourceContentOperation::Replace)
             {
                 ++m_renderStats.replacementFailures;
-                FailModelTextureStreamingForAsset(
-                    pending.assetId,
-                    "A streamed texture replacement request could not be built");
+                FailModelTexturePublication(pending.publication, reason);
                 return true;
             }
             const RenderReleaseResult release =
                 m_gateway->RequestRelease(reserve.handle);
             if (release.code == RenderReleaseCode::Accepted)
                 ++m_renderStats.releasesAccepted;
-            m_trackedResources.erase(pending.assetId);
+            if (release.code != RenderReleaseCode::ShuttingDown)
+                m_trackedResources.erase(pending.assetId);
             return true;
+        };
+        if (build.code != RenderUploadRequestBuildCode::Built || !build.request)
+            return failBuild("A streamed texture replacement request could not be built");
+
+        // The builder owns a temporary copy until its exact derived size is
+        // known. Only retained queue payloads are bounded here. A material
+        // without bindings or dependencies has zero derived payload bytes.
+        uint64 bytes = build.request->GetDerivedPayloadBytes();
+        if (m_renderWorkBudget && bytes != 0)
+        {
+            RenderWorkLease lease;
+            const RenderWorkClass kind = pending.kind == RenderResourceKind::Mesh
+                ? RenderWorkClass::Geometry : RenderWorkClass::Texture;
+            RenderBudgetResult admission =
+                m_renderWorkBudget->TryAcquire(kind, {.queued = bytes}, lease);
+            if (virtualUpload && admission != RenderBudgetResult::Accepted)
+            {
+                FallBackVirtualGeometry("Virtual geometry exceeds the available queued budget");
+                virtualUpload = false;
+                build.request.reset();
+                build = ordinary();
+                if (!build.request)
+                    return failBuild("The ordinary mesh upload could not be rebuilt");
+                bytes = build.request->GetDerivedPayloadBytes();
+                admission = m_renderWorkBudget->TryAcquire(kind, {.queued = bytes}, lease);
+            }
+            if (admission == RenderBudgetResult::Busy)
+            {
+                // Keep the original CPU resource and reservation for retry,
+                // dropping the temporary request before processing the next item.
+                ++m_renderStats.uploadBudgetBusy;
+                ++m_renderStats.retryAttempts;
+                return false;
+            }
+            if (admission != RenderBudgetResult::Accepted)
+            {
+                if (admission == RenderBudgetResult::TooLarge)
+                {
+                    ++m_renderStats.uploadBudgetTooLarge;
+                    if (pending.kind == RenderResourceKind::Texture &&
+                        pending.operation == RenderResourceContentOperation::Create)
+                        FailPendingTextureDependents(pending.assetId, pending.budgetEpoch);
+                }
+                return failBuild("A streamed texture payload was refused by the upload budget");
+            }
+            auto owner = std::make_shared<QueuedUploadOwner>();
+            owner->lease = std::move(lease);
+            owner->request = std::move(build.request);
+            build.request = ResourceUploadRequestRef(owner, owner->request.get());
+            ++m_renderStats.uploadBudgetAdmissions;
         }
 
         m_pendingUploads.push_back(PendingUpload{
             pending.assetId,
             pending.kind,
             reserve.handle,
-            build.request,
+            std::move(build.request),
             pending.priority,
-            pending.fifoOrder});
+            pending.fifoOrder,
+            pending.budgetEpoch,
+            pending.publication,
+            virtualUpload ? pending.resource : ResourceHandle<IResource>{},
+            pending.operation == RenderResourceContentOperation::Replace ? pending.resource.Get() : nullptr});
+        if (pending.operation == RenderResourceContentOperation::Create)
+        {
+            const auto owner = m_trackedResources.find(pending.assetId);
+            if (owner != m_trackedResources.end() && owner->second.handle == reserve.handle)
+                owner->second.publicationSource = pending.resource.Get();
+        }
+        if (virtualUpload)
+        {
+            // A failed queued-budget admission may already have downgraded
+            // to L0. Only publish once the actual retained request is queued.
+            m_virtualGeometry->activityHandle = reserve.handle;
+            m_virtualGeometry->activity = activity;
+        }
         return true;
     }
 
@@ -2195,6 +2974,44 @@ namespace
                        status.state == RenderResourcePublicState::GPUReady
                    ? tracked->second.handle
                    : RenderResourceHandle{};
+    }
+
+    bool ResourceSubsystem::IsSupersededUnload(AssetId assetId, const IResource* source) const
+    {
+        const auto pending = std::find_if(m_pendingResources.begin(), m_pendingResources.end(),
+            [assetId](const PendingResource& item) { return item.assetId == assetId; });
+        if (pending != m_pendingResources.end())
+            return pending->resource && pending->resource.Get() != source;
+
+        const auto tracked = m_trackedResources.find(assetId);
+        if (tracked == m_trackedResources.end())
+            return false;
+        const auto& owner = tracked->second;
+        const IResource* current = owner.publicationSource;
+        const auto retained = m_retainedRequests.find(owner.handle);
+        if (retained != m_retainedRequests.end() && retained->second.assetId == assetId &&
+            retained->second.replacementSource && m_gateway)
+        {
+            // BeforeUnload may precede the normal Tick drain. Consult only
+            // this generation on the issuer, without consuming the request.
+            const auto status = m_gateway->QueryResourceStatus(owner.handle);
+            if (status.code == RenderResourceStatusCode::Current && IsTerminalStatus(status))
+            {
+                if (status.state == RenderResourcePublicState::GPUReady &&
+                    status.failure == RenderResourceFailureCode::None)
+                    current = retained->second.replacementSource;
+            }
+            else if (retained->second.replacementSource == source)
+                return false;
+        }
+
+        if (!current || current == source)
+            return false;
+        return std::none_of(m_pendingUploads.begin(), m_pendingUploads.end(),
+            [assetId, source](const PendingUpload& upload)
+            {
+                return upload.assetId == assetId && upload.replacementSource == source;
+            });
     }
 
     void ResourceSubsystem::ReleaseAsset(AssetId assetId)
@@ -2228,6 +3045,8 @@ namespace
 
     void ResourceSubsystem::RemovePendingAsset(AssetId assetId, const IResource* unloaded)
     {
+        if (m_virtualGeometry && m_virtualGeometry->assetId == assetId)
+            FallBackVirtualGeometry("Selected mesh was unloaded");
         std::erase_if(m_pendingResources,
                       [assetId, unloaded](const PendingResource& pending)
                       {

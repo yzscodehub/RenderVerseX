@@ -297,16 +297,16 @@ void StackAllocator::FreeToMarker(Marker marker)
 }
 
 // ============================================================================
-// MemoryTracker
+// CoreAllocationTracker
 // ============================================================================
 
-MemoryTracker& MemoryTracker::Get()
+CoreAllocationTracker& CoreAllocationTracker::Get()
 {
-    static MemoryTracker instance;
+    static CoreAllocationTracker instance;
     return instance;
 }
 
-void* MemoryTracker::TrackAllocation(size_t size, const char* file, int line)
+void* CoreAllocationTracker::TrackAllocation(size_t size, const char* file, int line)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -321,7 +321,7 @@ void* MemoryTracker::TrackAllocation(size_t size, const char* file, int line)
     return ptr;
 }
 
-void MemoryTracker::TrackDeallocation(void* ptr)
+void CoreAllocationTracker::TrackDeallocation(void* ptr)
 {
     if (!ptr) return;
 
@@ -335,7 +335,7 @@ void MemoryTracker::TrackDeallocation(void* ptr)
     }
 }
 
-void MemoryTracker::PrintSummary() const
+void CoreAllocationTracker::PrintSummary() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     
@@ -346,7 +346,7 @@ void MemoryTracker::PrintSummary() const
     RVX_CORE_INFO("  Outstanding Allocations: {}", m_allocations.size());
 }
 
-bool MemoryTracker::CheckForLeaks() const
+bool CoreAllocationTracker::CheckForLeaks() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     

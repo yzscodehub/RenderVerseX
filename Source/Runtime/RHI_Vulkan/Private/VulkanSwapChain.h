@@ -31,7 +31,7 @@ namespace RVX
         }
         bool RecordAbortPresentationImageRetirement(
             RHICommandContext& context) noexcept override;
-        void Resize(uint32 width, uint32 height) override;
+        [[nodiscard]] RHISwapChainResizeResult Resize(uint32 width, uint32 height) override;
 
         uint32 GetWidth() const override { return m_width; }
         uint32 GetHeight() const override { return m_height; }
@@ -47,7 +47,10 @@ namespace RVX
         {
             return m_surface != VK_NULL_HANDLE &&
                    m_swapchain != VK_NULL_HANDLE &&
-                   !m_backBuffers.empty();
+                   !m_backBuffers.empty() &&
+                   m_backBufferViews.size() == m_backBuffers.size() &&
+                   m_renderFinishedSemaphores.size() == m_backBuffers.size() &&
+                   m_imagesInFlight.size() == m_backBuffers.size();
         }
         bool AcquireNextImage();
         bool HasAcquiredImage() const { return m_hasAcquiredImage; }
@@ -57,16 +60,15 @@ namespace RVX
         }
         VkSemaphore GetCurrentRenderFinishedSemaphore() const;
         static RHIPresentResult ClassifyPresentResult(VkResult result) noexcept;
+        static RHISwapChainResizeResult ClassifyExtent(const VkSurfaceCapabilitiesKHR& capabilities,
+                                                       uint32 width, uint32 height) noexcept;
 
     private:
-        void CreateSwapchain();
-        void CreateImageViews();
+        RHISwapChainResizeResult CreateSwapchain(uint32 width, uint32 height);
         bool CleanupSwapchain();
 
         VkSurfaceFormatKHR ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& formats);
         VkPresentModeKHR ChoosePresentMode(const std::vector<VkPresentModeKHR>& modes);
-        VkExtent2D ChooseExtent(const VkSurfaceCapabilitiesKHR& capabilities);
-
         VulkanDevice* m_device;
         VkSurfaceKHR m_surface = VK_NULL_HANDLE;
         VkSwapchainKHR m_swapchain = VK_NULL_HANDLE;

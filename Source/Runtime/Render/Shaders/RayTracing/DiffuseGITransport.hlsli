@@ -1,6 +1,14 @@
 #ifndef RVX_DIFFUSE_GI_TRANSPORT_HLSLI
 #define RVX_DIFFUSE_GI_TRANSPORT_HLSLI
 
+// Only the SPIR-V SceneGI path needs the explicit evaluation order.
+// Keep the previously matched DXIL Gather and Observe operations identical.
+#if defined(__spirv__) && defined(RVX_SCENE_GI) && RVX_SCENE_GI
+#define RVX_SCENE_GI_ORDERED_MATH 1
+#else
+#define RVX_SCENE_GI_ORDERED_MATH 0
+#endif
+
 // Physical scene-linear transport only. No exposure, ambient floor, screen
 // color reuse, tone mapping or AO belongs in these estimators. The caller
 // must supply actually evaluated incident radiance and visibility.
@@ -80,8 +88,18 @@ float3 RVX_SampleCosineGI(float3 normal, float2 u)
     float3 axis = abs(normal.z) < 0.999 ? float3(0,0,1) : float3(0,1,0);
     float3 tangent = normalize(cross(axis, normal));
     float angle = 2.0 * RVX_DIFFUSE_GI_PI * u.y;
+#if RVX_SCENE_GI_ORDERED_MATH
+    // Preserve the cosine distribution and the exact sample phase. Keep the
+    // basis expansion in one order on primary, continuation and gather paths.
+    precise float radial = sqrt(u.x);
+    precise float3 z = normal * sqrt(1.0 - u.x);
+    precise float3 y = mad(cross(normal, tangent), radial * sin(angle), z);
+    precise float3 direction = mad(tangent, radial * cos(angle), y);
+    return direction;
+#else
     return tangent * (sqrt(u.x) * cos(angle)) + cross(normal, tangent) *
         (sqrt(u.x) * sin(angle)) + normal * sqrt(1.0 - u.x);
+#endif
 }
 
 float3 RVX_ProgressiveDiffuseGIDirection(float3 normal, uint sequenceIndex,

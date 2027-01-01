@@ -36,13 +36,44 @@ bool ResourceCache::StorePreparedBatch(const std::vector<IResource*>& resources)
     return StoreBatchInternal(resources, true);
 }
 
+ResourceHandle<IResource> ResourceCache::TryAcquireLoadedForReplacement(ResourceId id)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto found = m_resources.find(id);
+    if (found == m_resources.end() || !found->second ||
+        found->second->GetId() != id || !found->second->IsLoaded())
+    {
+        return {};
+    }
+    TouchLRU(id);
+    return ResourceHandle<IResource>(found->second);
+}
+
+bool ResourceCache::ReplacePreparedBatch(const std::vector<IResource*>& resources,
+                                         const PreparedReplacements& replacements,
+                                         const ResourceCacheBatchSnapshot& retirements,
+                                         const ResourceCacheBatchPreCommit& commitRetirements)
+{
+    if (replacements.empty() || (!retirements.empty() && !commitRetirements))
+        return false;
+    return StoreBatchInternal(resources, true, &replacements, &retirements, &commitRetirements);
+}
+
 bool ResourceCache::StoreBatchInternal(const std::vector<IResource*>& resources,
-                                       bool commitLoadedVisibility)
+                                       bool commitLoadedVisibility,
+                                       const PreparedReplacements* replacements,
+                                       const ResourceCacheBatchSnapshot* retirements,
+                                       const ResourceCacheBatchPreCommit* commitRetirements)
 {
     if (resources.empty())
-        return true;
+        return replacements == nullptr;
 
-    std::shared_lock<std::shared_mutex> removalLock(m_removalBarrier);
+    std::shared_lock insertLock(m_removalBarrier, std::defer_lock);
+    std::unique_lock replaceLock(m_removalBarrier, std::defer_lock);
+    if (replacements)
+        replaceLock.lock();
+    else
+        insertLock.lock();
     std::lock_guard<std::mutex> lock(m_mutex);
 
     std::unordered_set<ResourceId> batchIds;
@@ -56,13 +87,44 @@ bool ResourceCache::StoreBatchInternal(const std::vector<IResource*>& resources,
             {
                 return false;
             }
-            if (commitLoadedVisibility && m_resources.contains(resource->GetId()))
+            const auto existing = m_resources.find(resource->GetId());
+            if (replacements && replacements->contains(resource->GetId()))
             {
-                // ResourceManager canonicalizes existing dependencies before
-                // forming this batch. Seeing an entry now means another writer
-                // raced the transaction; fail closed instead of publishing two
-                // objects with one identity.
+                const auto& expected = replacements->at(resource->GetId());
+                if (existing == m_resources.end() || existing->second != expected.Get() ||
+                    existing->second == resource || !CanRemove(resource->GetId()))
+                {
+                    return false;
+                }
+            }
+            else if (commitLoadedVisibility && existing != m_resources.end())
+            {
+                // A prepared insertion must not overwrite a competing publication.
                 return false;
+            }
+        }
+        if (replacements)
+        {
+            for (const auto& [id, expected] : *replacements)
+            {
+                if (!expected || !batchIds.contains(id))
+                    return false;
+            }
+        }
+
+        if (retirements)
+        {
+            std::unordered_set<ResourceId> retiringIds;
+            retiringIds.reserve(retirements->size());
+            for (const auto& [id, expected] : *retirements)
+            {
+                const auto existing = m_resources.find(id);
+                if (id == InvalidResourceId || batchIds.contains(id) ||
+                    !retiringIds.insert(id).second || !CanRemove(id) ||
+                    (existing == m_resources.end() ? nullptr : existing->second) != expected.Get())
+                {
+                    return false;
+                }
             }
         }
 
@@ -80,6 +142,15 @@ bool ResourceCache::StoreBatchInternal(const std::vector<IResource*>& resources,
         IResource* resource = nullptr;
     };
     std::vector<InsertedResource> inserted;
+    const auto undoInsertions = [&]() noexcept
+    {
+        for (auto it = inserted.rbegin(); it != inserted.rend(); ++it)
+        {
+            RemoveLRU(it->id);
+            m_resources.erase(it->id);
+            it->resource->Release();
+        }
+    };
     try
     {
         inserted.reserve(resources.size());
@@ -88,7 +159,8 @@ bool ResourceCache::StoreBatchInternal(const std::vector<IResource*>& resources,
             const ResourceId id = resource->GetId();
             if (m_resources.contains(id))
             {
-                TouchLRU(id);
+                if (!replacements)
+                    TouchLRU(id);
                 continue;
             }
 
@@ -131,16 +203,54 @@ bool ResourceCache::StoreBatchInternal(const std::vector<IResource*>& resources,
             }
             inserted.push_back({id, resource});
         }
+        if (retirements && !retirements->empty() && !(*commitRetirements)(*retirements))
+        {
+            undoInsertions();
+            return false;
+        }
     }
     catch (...)
     {
-        for (auto it = inserted.rbegin(); it != inserted.rend(); ++it)
-        {
-            RemoveLRU(it->id);
-            m_resources.erase(it->id);
-            it->resource->Release();
-        }
+        undoInsertions();
         return false;
+    }
+
+    // All allocations and guard checks are complete. The expected map
+    // retains each old object until the owner leaves this critical section.
+    if (replacements)
+    {
+        for (IResource* resource : resources)
+        {
+            const ResourceId id = resource->GetId();
+            if (!replacements->contains(id))
+                continue;
+            auto installed = m_resources.find(id);
+            IResource* old = installed->second;
+            resource->AddRef();
+            resource->CommitLoadedState();
+            installed->second = resource;
+            TouchLRU(id);
+            if (old->Release())
+            {
+                delete old;
+            }
+        }
+    }
+
+    if (retirements)
+    {
+        for (const auto& [id, expected] : *retirements)
+        {
+            if (expected)
+            {
+                m_resources.erase(id);
+                RemoveLRU(id);
+                // The exact retirement snapshot and lifecycle event retain
+                // the object across this cache commit and observer delivery.
+                if (expected->Release())
+                    delete expected.Get();
+            }
+        }
     }
 
     // Cache readers take the same mutex. Committing the state here closes the

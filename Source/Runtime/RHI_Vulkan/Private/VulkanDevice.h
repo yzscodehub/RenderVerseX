@@ -11,6 +11,36 @@
 namespace RVX
 {
     class VulkanSwapChain;
+    class VulkanDescriptorSetLayout;
+
+    /** The current wait or final proof on the first terminal-failure path. */
+    enum class VulkanFailureDrainStage : uint8
+    {
+        Idle = 0,
+        DeviceIdle,
+        QueueIdle,
+        Acquires,
+        RetryDelay,
+        Drained,
+        DeviceLost,
+    };
+
+    struct VulkanFailureDrainSnapshot
+    {
+        VulkanFailureDrainStage stage = VulkanFailureDrainStage::Idle;
+        uint32 attempts = 0;
+        VkResult firstFailure = VK_SUCCESS;
+        RHIDeviceFaultOperation firstOperation = RHIDeviceFaultOperation::None;
+        VkResult lastWaitFailure = VK_SUCCESS;
+    };
+
+    /** Each page serves sets with identical descriptor counts per native type. */
+    struct VulkanDescriptorPoolPage
+    {
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        std::vector<VkDescriptorPoolSize> sizes;
+        uint32 liveSets = 0;
+    };
 
     /** @brief Native Vulkan entry point selected for indexed indirect-count draws. */
     enum class VulkanIndexedIndirectCountDispatch : uint8
@@ -179,6 +209,7 @@ namespace RVX
         PFN_vkGetFenceStatus getFenceStatus = vkGetFenceStatus;
         PFN_vkAcquireNextImageKHR acquireNextImage = vkAcquireNextImageKHR;
         PFN_vkWaitForFences waitForFences = vkWaitForFences;
+        PFN_vkWaitSemaphores waitSemaphores = vkWaitSemaphores;
     };
 
     // =============================================================================
@@ -293,6 +324,9 @@ namespace RVX
 
         VkCommandPool GetCommandPool(RHICommandQueueType type);
         VkDescriptorPool GetDescriptorPool() const { return m_descriptorPool; }
+        [[nodiscard]] bool AllocateDescriptorSet(const VulkanDescriptorSetLayout& layout,
+                                                 VkDescriptorPool& owner, VkDescriptorSet& set);
+        void ReleaseDescriptorSet(VkDescriptorPool owner, VkDescriptorSet set) noexcept;
         VkPipelineCache GetPipelineCache() const { return m_pipelineCache; }
 
         VulkanIndexedIndirectCountDispatch GetIndexedIndirectCountDispatch() const
@@ -392,6 +426,15 @@ namespace RVX
                                   RHIDeviceFaultOperation operation,
                                   const char* message) noexcept;
 
+        /**
+         * Observe failure drain progress without allocation or the queue mutex.
+         * The first fault is latched for this device lifetime. Attempts count
+         * device-idle rounds and saturate. The latest failed wait survives later
+         * success. Terminal stages describe the drain proof, which can precede
+         * publishing the full fault. Use QueryRuntimeStatus for retirement.
+         */
+        [[nodiscard]] VulkanFailureDrainSnapshot GetFailureDrainSnapshot() const noexcept;
+
         void SetPrimarySwapChain(VulkanSwapChain* swapChain) { m_primarySwapChain = swapChain; }
         VulkanSwapChain* GetPrimarySwapChain() const { return m_primarySwapChain; }
 
@@ -424,10 +467,16 @@ namespace RVX
         bool CreateAllocator();
         bool CreateCommandPools();
         bool CreateDescriptorPool();
+        VulkanDescriptorPoolPage* FindLargeDescriptorPool(const VulkanDescriptorSetLayout& layout);
         bool CreatePipelineCache();
         bool LoadRayTracingFunctions();
         void SavePipelineCache();
-        VkResult DrainFailedDeviceLocked() noexcept;
+        VkResult DrainFailedDeviceLocked(VulkanFailureDrainSnapshot& progress) noexcept;
+        void PublishFailureDrainProgress(const VulkanFailureDrainSnapshot& progress) noexcept;
+        void SettleRuntimeFailureLocked(VkResult result,
+                                        RHIDeviceFaultOperation operation,
+                                        const char* message,
+                                        bool lossObservedByDeviceIdle) noexcept;
         void ProcessDeferredSemaphoreDestroys(bool force);
 
         QueueFamilyIndices FindQueueFamilies(VkPhysicalDevice device);
@@ -457,6 +506,10 @@ namespace RVX
 
         // Descriptor pool
         VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
+        // Allocate lazily. Only a page without any live sets can change shape.
+        static constexpr uint32 RVX_LARGE_SETS_PER_POOL = 8;
+        std::array<VulkanDescriptorPoolPage, 8> m_largeDescriptorPools{};
+        std::mutex m_descriptorPoolMutex;
 
         // Pipeline cache for faster pipeline creation
         VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
@@ -480,6 +533,8 @@ namespace RVX
         bool m_enabledDrawIndirectCount = false;
         bool m_enabledDrawIndirectCountKHR = false;
         bool m_enabledDescriptorIndexing = false;
+        bool m_enabledSampledImageNonUniformIndexing = false;
+        bool m_enabledStorageBufferNonUniformIndexing = false;
         bool m_enabledBufferDeviceAddress = false;
         bool m_enabledGeometryShader = false;
         bool m_enabledTessellationShader = false;
@@ -508,6 +563,12 @@ namespace RVX
         std::atomic<RHIDeviceFaultOperation> m_lastFaultOperation{
             RHIDeviceFaultOperation::None};
         std::atomic<uint64> m_faultSequence{0};
+
+        // Set once under the queue lock, before publishing non-idle progress.
+        VkResult m_drainFirstFailure = VK_SUCCESS;
+        RHIDeviceFaultOperation m_drainFirstOperation = RHIDeviceFaultOperation::None;
+        // One word keeps stage, attempts and the latest wait failure coherent.
+        std::atomic<uint64> m_failureDrainProgress{0};
         mutable std::mutex m_deviceFaultMutex;
         std::string m_deviceFaultMessage;
         bool m_deviceFaultEnabled = false;

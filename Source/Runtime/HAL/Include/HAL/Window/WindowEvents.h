@@ -69,6 +69,25 @@ namespace RVX::HAL
     };
 
     /**
+     * @brief A managed window changed scale without resizing its framebuffer.
+     *
+     * For a simultaneous size change, the host receives WindowResizedEvent
+     * and can read the complete committed snapshot from its window instead.
+     */
+    struct WindowContentScaleChangedEvent : public RVX::Event
+    {
+        RVX_EVENT_TYPE(WindowContentScaleChangedEvent)
+
+        uintptr_t backendWindow = 0;
+        uint64 generation = 0;
+        float32 contentScale = 1.0f;
+
+        WindowContentScaleChangedEvent() = default;
+        WindowContentScaleChangedEvent(uintptr_t window, uint64 serial, float32 scale)
+            : backendWindow(window), generation(serial), contentScale(scale) {}
+    };
+
+    /**
      * @brief Window closed event (EventBus compatible)
      */
     struct WindowClosedEvent : public RVX::Event

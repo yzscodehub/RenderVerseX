@@ -5,6 +5,7 @@
 
 #include "Render/PostProcess/ToneMapping.h"
 #include "Core/Log.h"
+#include "PostProcess/DisplayReadback.h"
 #include "Render/Graph/ResourceViewCache.h"
 #include "Render/Pipelines/ToneBloomPipelines.h"
 
@@ -25,7 +26,7 @@ namespace
         uint32 outputColorSpace = static_cast<uint32>(ToneMappingOutputColorSpace::SRGB);
         float textureSize[2] = {1.0f, 1.0f};
         float invTextureSize[2] = {1.0f, 1.0f};
-        float padding[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        std::array<float32, 4> displayResponse{};
     };
 
     static_assert(sizeof(ToneMappingGPUConstants) == 48,
@@ -52,6 +53,7 @@ void ToneMappingPass::Configure(const PostProcessSettings& settings)
     m_gamma = settings.gamma;
     m_operator = settings.toneMappingOperator;
     m_outputColorSpace = settings.toneMappingOutputColorSpace;
+    m_displayResponse = settings.displayResponse;
 }
 
 void ToneMappingPass::SetResources(
@@ -92,6 +94,32 @@ void ToneMappingPass::SetResources(
 
     m_supported = true;
     m_unsupportedReason.clear();
+}
+
+void ToneMappingPass::SetDisplayRequest(uint64 frame, uint64 request)
+{
+    m_displayReadback.reset();
+    m_displayFrame = request ? frame : 0;
+    m_displayRequest = request;
+}
+
+bool ToneMappingPass::CompleteDisplayRequest(RenderFrameCaptureResult& result)
+{
+    if (!m_displayRequest)
+        return true;
+    const auto readback = std::move(m_displayReadback);
+    const bool matches = result.IsComplete() && result.kind == RenderFrameCaptureKind::Color &&
+        m_displayRequest == result.requestId && m_displayFrame == result.frameSequence;
+    m_displayFrame = m_displayRequest = 0;
+    if (!matches || !readback)
+        return false;
+    auto output = std::make_shared<RenderDisplayCapture>();
+    if (!readback->ResolveAfterIdle(result.frameSequence, result.requestId, *output) ||
+        output->width != result.width || output->height != result.height ||
+        output->exposureIdentity != m_lastExposureStateContentHash)
+        return false;
+    result.displayInput = std::move(output);
+    return true;
 }
 
 void ToneMappingPass::SetPixelProbeRequest(
@@ -381,6 +409,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
         uint64 exposureStateContentHash = 0;
         float gamma;
         float whitePoint;
+        std::array<float32, 4> displayResponse{};
     };
 
     graph.AddPass<ToneMappingData>(
@@ -434,6 +463,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
             data.exposureStateContentHash = exposureStateContentHash;
             data.gamma = m_gamma;
             data.whitePoint = m_whitePoint;
+            data.displayResponse = m_displayResponse;
         },
         [this](const ToneMappingData& data, RenderGraphPassContext& context)
         {
@@ -490,6 +520,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
             ToneMappingGPUConstants constants;
             constants.gamma = data.gamma;
             constants.whitePoint = data.whitePoint;
+            constants.displayResponse = data.displayResponse;
             constants.operatorType = static_cast<uint32>(data.op);
             constants.outputColorSpace = static_cast<uint32>(data.outputColorSpace);
             constants.textureSize[0] = static_cast<float>(inputTexture->GetWidth());
@@ -562,6 +593,13 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
             ctx.EndRenderPass();
             m_lastExposureStateContentHash = data.exposureStateContentHash;
         });
+    if (m_displayRequest && m_resourceDevice)
+    {
+        auto readback = std::make_shared<DisplayReadback>();
+        if (readback->AddReadback(graph, *m_resourceDevice, input, exposureState, output,
+                                  m_displayFrame, m_displayRequest, exposureStateContentHash))
+            m_displayReadback = std::move(readback);
+    }
 }
 
 bool ToneMappingPass::EnsureRuntimeResources()

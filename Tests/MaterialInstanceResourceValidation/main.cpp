@@ -1,5 +1,6 @@
 #include "Core/Log.h"
 #include "Resource/PreparedResourceBundle.h"
+#include "Resource/RenderUploadRequestBuilder.h"
 #include "Resource/ResourceManager.h"
 #include "Resource/Types/MaterialInstanceResource.h"
 #include "Resource/Types/TextureResource.h"
@@ -25,8 +26,10 @@ namespace
     {
     public:
         explicit PreparedMaterialLoader(
-            std::shared_ptr<Material>* retainedPrimarySource = nullptr)
+            std::shared_ptr<Material>* retainedPrimarySource = nullptr,
+            const MaterialTransportParameters* transport = nullptr)
             : m_retainedPrimarySource(retainedPrimarySource)
+            , m_transport(transport)
         {
         }
 
@@ -87,6 +90,17 @@ namespace
                 return false;
             }
 
+            if (m_transport && m_transport->flags)
+            {
+                auto definition = material->GetMaterialDefinition();
+                definition.parameters.transport = *m_transport;
+                definition.descriptor.parameterLayoutHash = GetMaterialParameterLayoutHash(definition.parameters);
+                definition.descriptor.featureMask = GetMaterialFeatureMask(definition.parameters, definition.textureSlots);
+                definition.descriptor.shadowPolicy = MaterialShadowPolicy::Receive;
+                definition.textureSlots.front().rotation = 0.25f;
+                if (!material->SetMaterialDefinition(definition))
+                    return false;
+            }
             if (!outBundle.AddDependency(ResourceHandle<IResource>(texture)) ||
                 !outBundle.SetRoot(ResourceHandle<IResource>(material)))
             {
@@ -99,6 +113,7 @@ namespace
 
     private:
         std::shared_ptr<Material>* m_retainedPrimarySource = nullptr;
+        const MaterialTransportParameters* m_transport = nullptr;
     };
 
     class ForgedTextureResource final : public TextureResource
@@ -178,7 +193,7 @@ namespace
             ResourceManagerDependencies dependencies;
             std::string error;
             ASSERT_TRUE(dependencies.loaderCatalog.Add(
-                std::make_unique<PreparedMaterialLoader>(&m_retainedPrimarySource), error)) << error;
+                std::make_unique<PreparedMaterialLoader>(&m_retainedPrimarySource, &m_transport), error)) << error;
             m_manager.Initialize(config, std::move(dependencies));
             m_primary = m_manager.Load<MaterialResource>("primary.mat");
             m_alternate = m_manager.Load<MaterialResource>("alternate.mat");
@@ -203,6 +218,7 @@ namespace
             return m_manager.CreateMaterialInstance(m_primary, key);
         }
 
+        MaterialTransportParameters m_transport;
         ResourceManager m_manager;
         MaterialHandle m_primary;
         MaterialHandle m_alternate;
@@ -311,6 +327,110 @@ namespace
         EXPECT_EQ(created.instance->GetAlbedoTexture().Get(),
                   m_alternate->GetAlbedoTexture().Get());
         ExpectCanonicalDefinitionMatchesCompatibilityProjection(*created.instance);
+    }
+
+    TEST_F(MaterialInstanceResourceFixture, TransportIdentitySurvivesClonePatchAndReplacementUpload)
+    {
+        m_transport.flags = RVX_MATERIAL_TRANSPORT_FIBER;
+        m_transport.fiberAbsorption = {0.7f, 0.3f, 0.1f};
+        m_transport.longitudinalRoughness = 0.21f;
+        m_transport.azimuthalRoughness = 0.42f;
+        const auto parent = m_manager.Load<MaterialResource>("authored.mat");
+        ASSERT_TRUE(parent.IsLoaded());
+        const auto original = parent->GetMaterialDefinition();
+        const auto created = m_manager.CreateMaterialInstance(parent, "authored-instance");
+        ASSERT_TRUE(created.receipt.Succeeded()) << created.receipt.message;
+        ASSERT_TRUE(created.instance);
+        EXPECT_EQ(created.instance->GetMaterialSourceData().transport, m_transport);
+
+        MaterialInstancePatch patch;
+        patch.roughnessFactor = 0.35f;
+        patch.textureOverrides.emplace("normal", m_alternate->GetAlbedoTexture());
+        ASSERT_EQ(m_manager.UpdateMaterialInstance(created.instance, patch).code,
+                  MaterialInstanceMutationCode::Applied);
+        EXPECT_EQ(created.instance->GetMaterialDefinition().textureSlots.size(), 2u);
+        EXPECT_EQ(created.instance->GetMaterialSourceData().transport, m_transport);
+        MaterialInstancePatch clear;
+        clear.textureOverrides.emplace("normal", std::nullopt);
+        ASSERT_EQ(m_manager.UpdateMaterialInstance(created.instance, clear).code,
+                  MaterialInstanceMutationCode::Applied);
+        const auto& value = created.instance->GetMaterialDefinition();
+        EXPECT_EQ(value.descriptor.featureMask, original.descriptor.featureMask);
+        EXPECT_EQ(value.descriptor.parameterLayoutHash, GetMaterialParameterLayoutHashV3());
+        EXPECT_EQ(value.descriptor.shadowPolicy, MaterialShadowPolicy::Receive);
+        EXPECT_EQ(value.parameters.transport, m_transport);
+        EXPECT_FLOAT_EQ(value.parameters.roughnessFactor, 0.35f);
+        EXPECT_FLOAT_EQ(parent->GetRoughnessFactor(), 0.7f);
+        ASSERT_EQ(value.textureSlots.size(), 1u);
+        EXPECT_FLOAT_EQ(value.textureSlots.front().rotation, 0.25f);
+
+        const auto upload = RenderUploadRequestBuilder::Build(
+            *created.instance, RenderResourceHandle{901u, 1u}, 5u,
+            [](AssetId, RenderResourceKind) { return RenderResourceHandle{902u, 1u}; },
+            RenderUploadPriority::Normal, created.instance->GetRevision(), RenderResourceContentOperation::Replace);
+        ASSERT_EQ(upload.code, RenderUploadRequestBuildCode::Built);
+        ASSERT_TRUE(upload.request);
+        EXPECT_EQ(upload.request->GetSchemaVersion(), 5u);
+        const auto& payload = std::get<MaterialUploadPayload>(upload.request->GetPayload());
+        EXPECT_EQ(payload.sourceData.transport, m_transport);
+        EXPECT_EQ(payload.staticDescriptor.featureMask, original.descriptor.featureMask);
+        EXPECT_EQ(payload.staticDescriptor.shadowPolicy, original.descriptor.shadowPolicy);
+        ASSERT_EQ(payload.textureBindings.size(), 1u);
+        EXPECT_FLOAT_EQ(payload.textureBindings.front().rotation, 0.25f);
+
+        MaterialResource prepared;
+        ASSERT_TRUE(prepared.SetMaterialDefinition(original));
+        EXPECT_FALSE(prepared.SetMaterialData(parent->GetMaterial()->Clone()));
+        EXPECT_EQ(prepared.GetMaterialSourceData().transport, m_transport);
+    }
+
+    TEST_F(MaterialInstanceResourceFixture, PreparedTransportTextureChangesValidateBeforePublication)
+    {
+        MaterialResource prepared;
+        prepared.SetId(501);
+        auto original = m_primary->GetMaterialDefinition();
+        original.parameters.transport.flags = RVX_MATERIAL_TRANSPORT_FIBER;
+        original.parameters.transport.fiberAbsorption = {0.2f, 0.4f, 0.6f};
+        original.descriptor.parameterLayoutHash = GetMaterialParameterLayoutHash(original.parameters);
+        original.descriptor.featureMask = GetMaterialFeatureMask(original.parameters, original.textureSlots);
+        original.textureSlots.front().rotation = 0.37f;
+        ASSERT_TRUE(prepared.SetMaterialDefinition(original));
+        ASSERT_TRUE(prepared.SetTexture("albedo", m_primary->GetAlbedoTexture()));
+        const auto before = prepared.GetMaterial();
+        for (const auto* name : {"transmission", "thickness", "clearcoat", "toon_ramp"})
+        {
+            SCOPED_TRACE(name);
+            EXPECT_FALSE(prepared.SetTexture(name, m_alternate->GetAlbedoTexture()));
+            EXPECT_FALSE(prepared.GetTexture(name));
+            ASSERT_EQ(prepared.GetTextures().size(), 1u);
+            EXPECT_EQ(prepared.GetAlbedoTexture().Get(), m_primary->GetAlbedoTexture().Get());
+            EXPECT_EQ(prepared.GetMaterial(), before);
+            const auto& value = prepared.GetMaterialDefinition();
+            std::string error;
+            EXPECT_TRUE(ValidateMaterialDefinition(value, error)) << error;
+            EXPECT_EQ(value.descriptor.featureMask, original.descriptor.featureMask);
+            EXPECT_EQ(value.descriptor.parameterLayoutHash, original.descriptor.parameterLayoutHash);
+            EXPECT_EQ(value.parameters.transport, original.parameters.transport);
+            EXPECT_EQ(value.parameters.textureFlags, original.parameters.textureFlags);
+            ASSERT_EQ(value.textureSlots.size(), 1u);
+            EXPECT_FLOAT_EQ(value.textureSlots.front().rotation, 0.37f);
+        }
+        ASSERT_TRUE(prepared.SetTexture("albedo", m_alternate->GetAlbedoTexture()));
+        EXPECT_EQ(prepared.GetAlbedoTexture().Get(), m_alternate->GetAlbedoTexture().Get());
+        EXPECT_FLOAT_EQ(prepared.GetMaterialDefinition().textureSlots.front().rotation, 0.37f);
+        ASSERT_TRUE(prepared.SetTexture("albedo", {}));
+        EXPECT_FALSE(prepared.GetAlbedoTexture());
+        EXPECT_EQ(prepared.GetMaterialDefinition().descriptor.featureMask, original.descriptor.featureMask);
+        const auto missing = RenderUploadRequestBuilder::Build(
+            prepared, RenderResourceHandle{901u, 1u}, 8u, {});
+        EXPECT_EQ(missing.code, RenderUploadRequestBuildCode::InvalidResource);
+        EXPECT_FALSE(missing.request);
+
+        ASSERT_TRUE(prepared.SetTexture("albedo", m_primary->GetAlbedoTexture()));
+        ASSERT_TRUE(prepared.SetTexture("normal", m_alternate->GetAlbedoTexture()));
+        EXPECT_EQ(prepared.GetMaterialDefinition().textureSlots.size(), 2u);
+        EXPECT_EQ(prepared.GetMaterialSourceData().transport, original.parameters.transport);
+        EXPECT_TRUE(prepared.GetMaterial()->GetNormalTexture().has_value());
     }
 
     TEST_F(MaterialInstanceResourceFixture, RuntimeKeyCollisionFailsClosed)

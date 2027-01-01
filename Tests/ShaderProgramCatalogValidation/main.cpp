@@ -13,6 +13,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -100,6 +101,109 @@ namespace
         return false;
     }
 
+    // These catalog assets are small, explicit shader variants. Check the
+    // selecting define and actual implementation, not arbitrary transitive
+    // includes. In particular the legacy GI #else has identically named hits.
+    std::vector<std::string> ShaderLines(std::string_view source)
+    {
+        std::istringstream input{std::string(source)};
+        std::vector<std::string> lines;
+        bool blockComment = false;
+        for (std::string line; std::getline(input, line); )
+        {
+            for (size_t i = 0; i < line.size(); )
+            {
+                if (blockComment)
+                {
+                    const auto end = line.find("*/", i);
+                    if (end == std::string::npos)
+                    {
+                        line.resize(i);
+                        break;
+                    }
+                    line.replace(i, end + 2 - i, " ");
+                    blockComment = false;
+                }
+                else if (line.compare(i, 2, "//") == 0)
+                {
+                    line.resize(i);
+                    break;
+                }
+                else if (line.compare(i, 2, "/*") == 0)
+                    blockComment = true;
+                else
+                    ++i;
+            }
+            const auto start = line.find_first_not_of(" \t\r");
+            if (start != std::string::npos)
+                lines.emplace_back(line.substr(start, line.find_last_not_of(" \t\r") - start + 1));
+        }
+        if (blockComment) return {};
+        return lines;
+    }
+
+    bool ContainsProgramEntry(const fs::path& path, std::string_view source,
+                              std::string_view entry)
+    {
+        const auto asset = path.filename();
+        if (asset == "DefaultLitTransport.hlsl")
+        {
+            const auto lines = ShaderLines(source);
+            return lines.size() == 5 && lines[0] == "#if defined(RVX_GPU_SCENE_RASTER)" &&
+                   lines[1].starts_with("#error ") && lines[2] == "#endif" &&
+                   lines[3] == "#define RVX_MATERIAL_TRANSPORT_V3 1" &&
+                   lines[4] == "#include \"DefaultLit.hlsl\"" &&
+                   ContainsIdentifierCall(ReadText(path.parent_path() / "DefaultLit.hlsl"), entry);
+        }
+        if (asset == "SceneGIAdaptivePlan8.hlsl")
+        {
+            const auto lines = ShaderLines(source);
+            return lines.size() == 2 && lines[0] == "#define RVX_SCENE_GI_ADAPTIVE 1" &&
+                   lines[1] == "#include \"SceneGIProbePlan8.hlsl\"" && entry == "CSMain" &&
+                   ContainsIdentifierCall(ReadText(path.parent_path() / "SceneGIProbePlan8.hlsl"), entry);
+        }
+        const bool screen = asset == "ScreenDiffuseGI.hlsl";
+        const bool gather = asset == "GatherDiffuseGI.hlsl";
+        const bool surface = asset == "SurfaceDiffuseGI.hlsl";
+        const bool radiance = asset == "RadianceDiffuseGI.hlsl";
+        const bool adaptive = asset == "AdaptiveDiffuseGI.hlsl";
+        const bool extendedGather = surface || radiance || adaptive;
+        if (!screen && !gather && !extendedGather && asset != "SceneDiffuseGI.hlsl")
+            return ContainsIdentifierCall(source, entry);
+
+        const auto lines = ShaderLines(source);
+        const size_t first = extendedGather ? 2 : (screen || gather ? 1 : 0);
+        const bool bands = asset == "SceneDiffuseGI.hlsl";
+        const size_t includeLine = first + (bands ? 4 : 1);
+        if (lines.size() != includeLine + 1 ||
+            (bands && (lines[1] != "#if defined(__spirv__)" ||
+                       lines[2] != "#define RVX_SCENE_GI_BANDS 1" ||
+                       lines[3] != "#endif")) ||
+            (screen && lines[0] != "#define RVX_SCENE_GI_SCREEN 1") ||
+            (surface && lines[0] != "#define RVX_SCENE_GI_SURFACE_CACHE 1") ||
+            (radiance && lines[0] != "#define RVX_SCENE_GI_RADIANCE_CACHE 1") ||
+            (adaptive && lines[0] != "#define RVX_SCENE_GI_ADAPTIVE 1") ||
+            ((gather || extendedGather) && lines[first - 1] != "#define RVX_SCENE_GI_GATHER 1") ||
+            lines[first] != "#define RVX_SCENE_GI 1" ||
+            lines[includeLine] != "#include \"RayTracedDiffuseGI.hlsl\"")
+            return false;
+        const auto shared = ReadText(path.parent_path() / "RayTracedDiffuseGI.hlsl");
+        if (entry == "DiffuseGIRayGen")
+            return ContainsIdentifierCall(shared, entry);
+
+        bool sceneBranch = false;
+        for (const auto& line : ShaderLines(shared))
+        {
+            if (line == "#if RVX_SCENE_GI")
+                sceneBranch = true;
+            else if (sceneBranch && line == "#include \"SceneGIHits.hlsli\"")
+                return ContainsIdentifierCall(ReadText(path.parent_path() / "SceneGIHits.hlsli"), entry);
+            else if (!line.starts_with("#include "))
+                sceneBranch = false;
+        }
+        return false;
+    }
+
     fs::path RepositoryCatalogPath()
     {
         return fs::path(RVX_SOURCE_DIR) /
@@ -111,6 +215,245 @@ namespace
         return fs::path(RVX_SOURCE_DIR) / "Source/Runtime/Render/Shaders";
     }
 } // namespace
+
+TEST(ShaderProgramCatalogValidation, SceneHitCannotBeSatisfiedByLegacyEntryOrDisabledWrapper)
+{
+    TemporaryDirectory staging("rvx_catalog_variants");
+    const auto folder = staging.Path();
+    const auto path = folder / "SceneDiffuseGI.hlsl";
+    const auto shared = folder / "RayTracedDiffuseGI.hlsl";
+    constexpr auto wrapper = "#define RVX_SCENE_GI 1\n#if defined(__spirv__)\n"
+                             "#define RVX_SCENE_GI_BANDS 1\n#endif\n"
+                             "#include \"RayTracedDiffuseGI.hlsl\"\n";
+    constexpr auto entry = "DiffuseGIAnyHit";
+    ASSERT_TRUE(WriteText(shared, "#if RVX_SCENE_GI\n#include \"SceneGIHits.hlsli\"\n"
+                                  "#else\nvoid DiffuseGIAnyHit() {}\n#endif\n"));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, entry));
+    ASSERT_TRUE(WriteText(folder / "SceneGIHits.hlsli", "void DiffuseGIAnyHit() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, entry));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, "DiffuseGIClosestHit"));
+    EXPECT_FALSE(ContainsProgramEntry(path, std::string("#if 0\n") + wrapper + "#endif\n", entry));
+    ASSERT_TRUE(WriteText(shared, "#if RVX_SCENE_GI\n#else\n#include \"SceneGIHits.hlsli\"\n#endif\n"));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, entry));
+}
+
+TEST(ShaderProgramCatalogValidation, SceneDiffuseGIRequiresExactlyOneVulkanOnlyBandSelector)
+{
+    TemporaryDirectory staging("rvx_catalog_vulkan_bands");
+    const auto folder = staging.Path();
+    const auto path = folder / "SceneDiffuseGI.hlsl";
+    const std::string scene = "#define RVX_SCENE_GI 1\n";
+    const std::string spirv = "#if defined(__spirv__)\n";
+    const std::string enable = "#define RVX_SCENE_GI_BANDS 1\n";
+    const std::string tail = "#endif\n#include \"RayTracedDiffuseGI.hlsl\"\n";
+    ASSERT_TRUE(WriteText(folder / "RayTracedDiffuseGI.hlsl", "void DiffuseGIRayGen() {}\n"));
+    const auto wrapper = scene + spirv + enable + tail;
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, "DiffuseGIAnyHit"));
+    for (const auto& invalid : {
+             scene + "#include \"RayTracedDiffuseGI.hlsl\"\n",
+             scene + enable + "#include \"RayTracedDiffuseGI.hlsl\"\n",
+             scene + "#if !defined(__spirv__)\n" + enable + tail,
+             scene + "#if defined(__DXIL__)\n" + enable + tail,
+             scene + spirv + "#define RVX_SCENE_GI_BANDS 0\n" + tail,
+             scene + spirv + enable + enable + tail,
+             scene + spirv + enable + "#else\n" + enable + tail,
+             scene + spirv + enable + "#include \"RayTracedDiffuseGI.hlsl\"\n",
+             scene + spirv + enable + "#endif\n#include \"SceneGIHits.hlsli\"\n"})
+        EXPECT_FALSE(ContainsProgramEntry(path, invalid, "DiffuseGIRayGen")) << invalid;
+    for (const auto* other : {"ScreenDiffuseGI.hlsl", "GatherDiffuseGI.hlsl", "SurfaceDiffuseGI.hlsl",
+                              "RadianceDiffuseGI.hlsl", "AdaptiveDiffuseGI.hlsl"})
+        EXPECT_FALSE(ContainsProgramEntry(folder / other, wrapper, "DiffuseGIRayGen"));
+}
+
+TEST(ShaderProgramCatalogValidation, ScreenDiffuseGIRequiresBothDefinesAndSceneImplementations)
+{
+    TemporaryDirectory staging("rvx_catalog_screen");
+    const auto folder = staging.Path();
+    const auto path = folder / "ScreenDiffuseGI.hlsl";
+    constexpr auto screen = "#define RVX_SCENE_GI_SCREEN 1\n";
+    constexpr auto scene = "#define RVX_SCENE_GI 1\n";
+    constexpr auto include = "#include \"RayTracedDiffuseGI.hlsl\"\n";
+    const std::string wrapper = std::string(screen) + scene + include;
+    ASSERT_TRUE(WriteText(folder / "RayTracedDiffuseGI.hlsl",
+        "#if RVX_SCENE_GI\n#include \"SceneGIHits.hlsli\"\n#else\nvoid DiffuseGIMiss() {}\n#endif\n"
+        "void DiffuseGIRayGen() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, "/* test */\n" + wrapper + "// end\n", "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, "DiffuseGIMiss"));
+    ASSERT_TRUE(WriteText(folder / "SceneGIHits.hlsli", "void DiffuseGIMiss() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "DiffuseGIMiss"));
+    EXPECT_FALSE(ContainsProgramEntry(path, std::string(scene) + include, "DiffuseGIMiss"));
+    EXPECT_FALSE(ContainsProgramEntry(path, std::string(screen) + include, "DiffuseGIMiss"));
+    EXPECT_FALSE(ContainsProgramEntry(path, std::string(scene) + screen + include, "DiffuseGIMiss"));
+    EXPECT_FALSE(ContainsProgramEntry(path, "#if 0\n" + wrapper + "#endif\n", "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(folder / "SceneDiffuseGI.hlsl", wrapper, "DiffuseGIRayGen"));
+}
+
+TEST(ShaderProgramCatalogValidation, GatherDiffuseGIRequiresItsOwnSelectorAndSceneImplementations)
+{
+    TemporaryDirectory staging("rvx_catalog_gather");
+    const auto folder = staging.Path();
+    const auto path = folder / "GatherDiffuseGI.hlsl";
+    const std::string gather = "#define RVX_SCENE_GI_GATHER 1\n";
+    const std::string screen = "#define RVX_SCENE_GI_SCREEN 1\n";
+    const std::string scene = "#define RVX_SCENE_GI 1\n";
+    const std::string include = "#include \"RayTracedDiffuseGI.hlsl\"\n";
+    const auto wrapper = gather + scene + include;
+    ASSERT_TRUE(WriteText(folder / "RayTracedDiffuseGI.hlsl",
+        "#if RVX_SCENE_GI\n#include \"SceneGIHits.hlsli\"\n#else\nvoid DiffuseGIAnyHit() {}\n#endif\n"
+        "void DiffuseGIRayGen() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, "DiffuseGIAnyHit"));
+    ASSERT_TRUE(WriteText(folder / "SceneGIHits.hlsli", "void DiffuseGIAnyHit() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "DiffuseGIAnyHit"));
+    for (const auto& invalid : {scene + include, gather + include, scene + gather + include,
+                                screen + scene + include, screen + wrapper, "#if 0\n" + wrapper + "#endif\n"})
+        EXPECT_FALSE(ContainsProgramEntry(path, invalid, "DiffuseGIRayGen")) << invalid;
+    EXPECT_FALSE(ContainsProgramEntry(folder / "ScreenDiffuseGI.hlsl", wrapper, "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(folder / "SceneDiffuseGI.hlsl", wrapper, "DiffuseGIRayGen"));
+}
+
+TEST(ShaderProgramCatalogValidation, SurfaceDiffuseGIRequiresOrderedSelectorsAndSceneHitPrograms)
+{
+    TemporaryDirectory staging("rvx_catalog_surface");
+    const auto folder = staging.Path();
+    const auto path = folder / "SurfaceDiffuseGI.hlsl";
+    const std::string surface = "#define RVX_SCENE_GI_SURFACE_CACHE 1\n";
+    const std::string gather = "#define RVX_SCENE_GI_GATHER 1\n";
+    const std::string scene = "#define RVX_SCENE_GI 1\n";
+    const std::string include = "#include \"RayTracedDiffuseGI.hlsl\"\n";
+    const auto wrapper = surface + gather + scene + include;
+    ASSERT_TRUE(WriteText(folder / "RayTracedDiffuseGI.hlsl",
+        "#if RVX_SCENE_GI\n#include \"SceneGIHits.hlsli\"\n#else\nvoid DiffuseGIClosestHit() {}\n#endif\n"
+        "void DiffuseGIRayGen() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, "DiffuseGIClosestHit"));
+    ASSERT_TRUE(WriteText(folder / "SceneGIHits.hlsli", "void DiffuseGIClosestHit() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "DiffuseGIClosestHit"));
+    for (const auto& invalid : {gather + scene + include, surface + scene + include, surface + gather + include,
+                                gather + surface + scene + include, surface + scene + gather + include,
+                                "#define RVX_SCENE_GI_SCREEN 1\n" + wrapper, "#if 0\n" + wrapper + "#endif\n"})
+        EXPECT_FALSE(ContainsProgramEntry(path, invalid, "DiffuseGIRayGen")) << invalid;
+    for (const auto* other : {"SceneDiffuseGI.hlsl", "ScreenDiffuseGI.hlsl", "GatherDiffuseGI.hlsl"})
+        EXPECT_FALSE(ContainsProgramEntry(folder / other, wrapper, "DiffuseGIRayGen"));
+}
+
+TEST(ShaderProgramCatalogValidation, RadianceDiffuseGIRejectsSurfaceSelectorsAndLegacyHits)
+{
+    TemporaryDirectory staging("rvx_catalog_radiance");
+    const auto folder = staging.Path();
+    const auto path = folder / "RadianceDiffuseGI.hlsl";
+    const std::string radiance = "#define RVX_SCENE_GI_RADIANCE_CACHE 1\n";
+    const std::string surface = "#define RVX_SCENE_GI_SURFACE_CACHE 1\n";
+    const std::string gather = "#define RVX_SCENE_GI_GATHER 1\n";
+    const std::string scene = "#define RVX_SCENE_GI 1\n";
+    const std::string include = "#include \"RayTracedDiffuseGI.hlsl\"\n";
+    const auto wrapper = radiance + gather + scene + include;
+    ASSERT_TRUE(WriteText(folder / "RayTracedDiffuseGI.hlsl",
+        "#if RVX_SCENE_GI\n#include \"SceneGIHits.hlsli\"\n#else\nvoid DiffuseGIClosestHit() {}\n#endif\n"
+        "void DiffuseGIRayGen() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, "DiffuseGIClosestHit"));
+    ASSERT_TRUE(WriteText(folder / "SceneGIHits.hlsli", "void DiffuseGIClosestHit() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "DiffuseGIClosestHit"));
+    for (const auto& invalid : {gather + scene + include, radiance + scene + include, radiance + gather + include,
+                                gather + radiance + scene + include, radiance + scene + gather + include,
+                                surface + gather + scene + include, surface + wrapper, "#if 0\n" + wrapper + "#endif\n"})
+        EXPECT_FALSE(ContainsProgramEntry(path, invalid, "DiffuseGIRayGen")) << invalid;
+    for (const auto* other : {"SceneDiffuseGI.hlsl", "ScreenDiffuseGI.hlsl",
+                              "GatherDiffuseGI.hlsl", "SurfaceDiffuseGI.hlsl"})
+        EXPECT_FALSE(ContainsProgramEntry(folder / other, wrapper, "DiffuseGIRayGen"));
+}
+
+TEST(ShaderProgramCatalogValidation, AdaptiveDiffuseGIRequiresItsOwnTraceAndPlanSelectors)
+{
+    TemporaryDirectory staging("rvx_catalog_adaptive");
+    const auto folder = staging.Path();
+    const auto trace = folder / "AdaptiveDiffuseGI.hlsl";
+    const auto plan = folder / "SceneGIAdaptivePlan8.hlsl";
+    const std::string adaptive = "#define RVX_SCENE_GI_ADAPTIVE 1\n";
+    const std::string gather = "#define RVX_SCENE_GI_GATHER 1\n";
+    const std::string scene = "#define RVX_SCENE_GI 1\n";
+    const std::string include = "#include \"RayTracedDiffuseGI.hlsl\"\n";
+    const std::string planner = "#include \"SceneGIProbePlan8.hlsl\"\n";
+    const auto wrapper = adaptive + gather + scene + include;
+    ASSERT_TRUE(WriteText(folder / "RayTracedDiffuseGI.hlsl",
+        "#if RVX_SCENE_GI\n#include \"SceneGIHits.hlsli\"\n#else\nvoid DiffuseGIMiss() {}\n#endif\n"
+        "void DiffuseGIRayGen() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(trace, wrapper, "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(trace, wrapper, "DiffuseGIMiss"));
+    ASSERT_TRUE(WriteText(folder / "SceneGIHits.hlsli", "void DiffuseGIMiss() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(trace, wrapper, "DiffuseGIMiss"));
+    for (const auto& invalid : {gather + scene + include, adaptive + scene + include, adaptive + gather + include,
+                                gather + adaptive + scene + include, adaptive + scene + gather + include,
+                                "#define RVX_SCENE_GI_RADIANCE_CACHE 1\n" + gather + scene + include,
+                                "#define RVX_SCENE_GI_SURFACE_CACHE 1\n" + wrapper})
+        EXPECT_FALSE(ContainsProgramEntry(trace, invalid, "DiffuseGIRayGen")) << invalid;
+    for (const auto* other : {"GatherDiffuseGI.hlsl", "SurfaceDiffuseGI.hlsl", "RadianceDiffuseGI.hlsl"})
+        EXPECT_FALSE(ContainsProgramEntry(folder / other, wrapper, "DiffuseGIRayGen"));
+    EXPECT_FALSE(ContainsProgramEntry(plan, adaptive + planner, "CSMain"));
+    ASSERT_TRUE(WriteText(folder / "SceneGIProbePlan8.hlsl", "void CSMain() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(plan, adaptive + planner, "CSMain"));
+    EXPECT_FALSE(ContainsProgramEntry(plan, planner, "CSMain"));
+    EXPECT_FALSE(ContainsProgramEntry(plan, gather + planner, "CSMain"));
+    EXPECT_FALSE(ContainsProgramEntry(plan, adaptive + "#include \"SceneGIProbeGather8.hlsl\"\n", "CSMain"));
+    EXPECT_FALSE(ContainsProgramEntry(plan, adaptive + planner, "DiffuseGIRayGen"));
+}
+
+TEST(ShaderProgramCatalogValidation, SceneAndScreenProgramsHaveDistinctFourStageArtifacts)
+{
+    using Stage = RVX::RHIShaderStage;
+    using Backend = RVX::RHIBackendType;
+    std::vector<RVX::Tools::ShaderProgramCatalogEntry> entries;
+    std::string error;
+    ASSERT_TRUE(RVX::Tools::LoadShaderProgramCatalog(RepositoryCatalogPath(), entries, error)) << error;
+    const std::map<Stage, std::string> expected{
+        {Stage::RayGeneration, "DiffuseGIRayGen"}, {Stage::Miss, "DiffuseGIMiss"},
+        {Stage::AnyHit, "DiffuseGIAnyHit"}, {Stage::ClosestHit, "DiffuseGIClosestHit"}};
+    std::set<std::string> artifacts;
+    const std::map<Stage, std::string> compute{{Stage::Compute, "CSMain"}};
+    const auto check = [&](const char* asset, const std::map<Stage, std::string>& stages)
+    {
+        SCOPED_TRACE(asset);
+        std::map<Stage, std::string> actual;
+        for (const auto& entry : entries)
+        {
+            if (entry.logicalAssetId != asset) continue;
+            ASSERT_TRUE(actual.emplace(entry.stage, entry.entryPoint).second);
+            EXPECT_TRUE(entry.defines.empty());
+            ASSERT_EQ(entry.backends.size(), 2u);
+            for (auto backend : {Backend::DX12, Backend::Vulkan})
+            {
+                ASSERT_NE(std::find(entry.backends.begin(), entry.backends.end(), backend), entry.backends.end());
+                RVX::ShaderProgramRequest request;
+                ASSERT_TRUE(RVX::Tools::ResolveShaderProgramCatalogEntry(entry, backend, request, error)) << error;
+                EXPECT_TRUE(artifacts.insert(RVX::BuildShaderArtifactRelativePath(request).generic_string()).second);
+            }
+        }
+        EXPECT_EQ(actual, stages);
+    };
+    check("RayTracing/SceneDiffuseGI.hlsl", expected);
+    check("RayTracing/ScreenDiffuseGI.hlsl", expected);
+    check("RayTracing/GatherDiffuseGI.hlsl", expected);
+    check("RayTracing/SurfaceDiffuseGI.hlsl", expected);
+    check("RayTracing/RadianceDiffuseGI.hlsl", expected);
+    check("RayTracing/AdaptiveDiffuseGI.hlsl", expected);
+    check("RayTracing/SceneGIAdaptivePlan8.hlsl", compute);
+    check("RayTracing/SceneGIProbePlan8.hlsl", compute);
+    check("RayTracing/SceneGIProbeGather8.hlsl", compute);
+    EXPECT_EQ(artifacts.size(), 54u);
+}
+
+TEST(ShaderProgramCatalogValidation, TransportVariantRequiresBothMaterialSelectionAndPixelEntry)
+{
+    TemporaryDirectory staging("rvx_catalog_transport");
+    const auto path = staging.Path() / "DefaultLitTransport.hlsl";
+    const auto wrapper = ReadText(RepositoryShaderRoot() / path.filename());
+    ASSERT_TRUE(WriteText(staging.Path() / "DefaultLit.hlsl", "void PSMain() {}\n"));
+    EXPECT_TRUE(ContainsProgramEntry(path, wrapper, "PSMain"));
+    EXPECT_FALSE(ContainsProgramEntry(path, wrapper, "PSForwardSurfaceData"));
+    EXPECT_FALSE(ContainsProgramEntry(path, "#include \"DefaultLit.hlsl\"\n", "PSMain"));
+}
 
 TEST(ShaderProgramCatalogValidation,
      RepositoryCatalogReferencesExistingProgramsAndUniqueArtifacts)
@@ -140,7 +483,7 @@ TEST(ShaderProgramCatalogValidation,
         const std::string& source = sourceCache.try_emplace(
             key, ReadText(sourcePath)).first->second;
         ASSERT_FALSE(source.empty()) << sourcePath;
-        EXPECT_TRUE(ContainsIdentifierCall(source, entry.entryPoint))
+        EXPECT_TRUE(ContainsProgramEntry(sourcePath, source, entry.entryPoint))
             << sourcePath << ": " << entry.entryPoint;
 
         for (RVX::RHIBackendType backend : backends)

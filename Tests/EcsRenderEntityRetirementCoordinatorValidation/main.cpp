@@ -74,7 +74,8 @@ namespace
             Entry* entry = Find(token);
             if (entry == nullptr ||
                 (entry->state != EcsSceneAssetRetirementProofState::Presented &&
-                 entry->state != EcsSceneAssetRetirementProofState::NeverPublished))
+                 entry->state != EcsSceneAssetRetirementProofState::NeverPublished &&
+                 entry->state != EcsSceneAssetRetirementProofState::BackendDrained))
             {
                 return false;
             }
@@ -107,6 +108,13 @@ namespace
             ASSERT_EQ(m_entries.size(), 1u);
             m_entries.front().state = state;
         }
+        bool HasConfirmedDeviceLostTeardown() const noexcept override
+        {
+            return m_deviceLostTeardownConfirmed;
+        }
+
+        void ConfirmDeviceLostTeardown() noexcept { m_deviceLostTeardownConfirmed = true; }
+
         void RejectNextProofAcknowledgement() noexcept
         {
             m_rejectNextProofAcknowledgement = true;
@@ -161,6 +169,7 @@ namespace
         uint32 m_beginCallCount = 0;
         uint32 m_proofAcknowledgementCallCount = 0;
         bool m_rejectNextProofAcknowledgement = false;
+        bool m_deviceLostTeardownConfirmed = false;
         bool m_sceneAcknowledgedBeforeProofAcknowledgement = false;
     };
 
@@ -392,6 +401,34 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     EXPECT_EQ(coordinator.GetDiagnostics().deviceLostCount, 1u);
     EXPECT_EQ(gateway.GetProofAcknowledgementCallCount(), 0u);
     EXPECT_TRUE(runtime.GetRegistry().IsAlive(entity));
+}
+
+TEST(EcsRenderEntityRetirementCoordinatorValidation,
+     DeviceLostCleanupResumesThePreviouslyAdmittedToken)
+{
+    SceneEcsRuntime runtime;
+    FakeProofGateway gateway(runtime);
+    EcsRenderEntityRetirementCoordinator coordinator(runtime, gateway);
+    const ECS::EntityHandle entity = CreateDirectRenderable(runtime);
+    RequestRenderRetirement(runtime, entity);
+    TickSuccessfully(runtime);
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::DeviceLost);
+    TickSuccessfully(runtime);
+    ASSERT_EQ(gateway.GetBeginCallCount(), 1u);
+
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::BackendDrained);
+    TickSuccessfully(runtime);
+    EXPECT_TRUE(coordinator.HasOutstandingRetirements());
+    EXPECT_TRUE(runtime.GetRegistry().IsAlive(entity));
+    EXPECT_EQ(gateway.GetProofAcknowledgementCallCount(), 0u);
+
+    gateway.ConfirmDeviceLostTeardown();
+    TickSuccessfully(runtime);
+    TickSuccessfully(runtime);
+    EXPECT_FALSE(coordinator.HasOutstandingRetirements());
+    EXPECT_FALSE(runtime.GetRegistry().IsAlive(entity));
+    EXPECT_EQ(gateway.GetBeginCallCount(), 1u);
+    EXPECT_EQ(gateway.GetProofAcknowledgementCallCount(), 1u);
 }
 
 TEST(EcsRenderEntityRetirementCoordinatorValidation,

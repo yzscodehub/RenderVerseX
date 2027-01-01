@@ -2,6 +2,12 @@
 #include "OpenGLDevice.h"
 #include "Core/Log.h"
 
+#include <exception>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace RVX
 {
     OpenGLSwapChain::OpenGLSwapChain(OpenGLDevice* device, const RHISwapChainDesc& desc)
@@ -24,7 +30,7 @@ namespace RVX
         glfwSwapInterval(m_vsync ? 1 : 0);
 
         // Create proxy textures for the back buffers
-        CreateBackBufferProxies();
+        CreateBackBufferProxies(m_width, m_height);
 
         if (desc.debugName)
         {
@@ -41,14 +47,16 @@ namespace RVX
         RVX_RHI_DEBUG("Destroyed OpenGL SwapChain");
     }
 
-    void OpenGLSwapChain::CreateBackBufferProxies()
+    void OpenGLSwapChain::CreateBackBufferProxies(uint32 width, uint32 height)
     {
-        DestroyBackBufferProxies();
+        std::vector<Ref<OpenGLTexture>> textures;
+        std::vector<Ref<OpenGLTextureView>> views;
+        textures.reserve(m_bufferCount);
+        views.reserve(m_bufferCount);
 
-        // Create proxy texture descriptions
         RHITextureDesc texDesc;
-        texDesc.width = m_width;
-        texDesc.height = m_height;
+        texDesc.width = width;
+        texDesc.height = height;
         texDesc.depth = 1;
         texDesc.mipLevels = 1;
         texDesc.arraySize = 1;
@@ -68,7 +76,7 @@ namespace RVX
             // In OpenGL, we render to FBO 0 for the swap chain
             // Note: OpenGLTexture with handle 0 represents the default framebuffer
             auto texture = OpenGLTexture::CreateFromExisting(m_device, 0, GL_TEXTURE_2D, texDesc);
-            m_backBufferTextures.push_back(texture);
+            textures.push_back(texture);
 
             RHITextureViewDesc viewDesc;
             viewDesc.format = m_format;
@@ -77,10 +85,11 @@ namespace RVX
             
             // Create a view that just wraps the texture
             auto view = MakeRef<OpenGLTextureView>(m_device, texture.Get(), viewDesc);
-            m_backBufferViews.push_back(view);
+            views.push_back(view);
         }
 
-        RVX_RHI_DEBUG("Created {} back buffer proxies", m_bufferCount);
+        m_backBufferTextures.swap(textures);
+        m_backBufferViews.swap(views);
     }
 
     void OpenGLSwapChain::DestroyBackBufferProxies()
@@ -154,29 +163,75 @@ namespace RVX
         return RHIPresentResult::Presented;
     }
 
-    void OpenGLSwapChain::Resize(uint32 width, uint32 height)
+    RHISwapChainResizeResult OpenGLSwapChain::Resize(uint32 width, uint32 height)
     {
+        if (!IsValid() || m_device == nullptr ||
+            m_device->QueryRuntimeStatus() != RHIDeviceRuntimeStatus::Ready)
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+
+        if (!m_device->IsOnGLThread() || glfwGetCurrentContext() != m_window)
+        {
+            RVX_RHI_ERROR("OpenGL swap chain resize requires its current context on the GL thread");
+            return RHISwapChainResizeResult::Failed;
+        }
+
         if (width == 0 || height == 0)
         {
-            RVX_RHI_WARN("SwapChain::Resize: Invalid size {}x{}", width, height);
-            return;
+            return RHISwapChainResizeResult::Retry;
+        }
+
+#if defined(_WIN32)
+        // A complete default framebuffer does not prove the requested extent.
+        // Check the client area of the current WGL drawable without invoking
+        // any window-owner-only GLFW functions on the render thread.
+        const HDC dc = wglGetCurrentDC();
+        const HWND window = dc != nullptr ? WindowFromDC(dc) : nullptr;
+        RECT client{};
+        if (!window || !GetClientRect(window, &client))
+        {
+            return RHISwapChainResizeResult::Failed;
+        }
+        if (IsIconic(window) ||
+            client.right - client.left != static_cast<int64>(width) ||
+            client.bottom - client.top != static_cast<int64>(height))
+        {
+            return RHISwapChainResizeResult::Retry;
+        }
+#endif
+        // The proxy still uses the extent captured by HAL.
+        const GLenum status = glCheckNamedFramebufferStatus(0, GL_DRAW_FRAMEBUFFER);
+        if (status == GL_FRAMEBUFFER_UNDEFINED)
+        {
+            return RHISwapChainResizeResult::Retry;
+        }
+        if (status != GL_FRAMEBUFFER_COMPLETE)
+        {
+            RVX_RHI_ERROR("OpenGL default framebuffer is incomplete during resize ({})", status);
+            return RHISwapChainResizeResult::Failed;
         }
 
         if (width == m_width && height == m_height)
         {
-            return;  // No change
+            return RHISwapChainResizeResult::Applied;
         }
 
-        RVX_RHI_INFO("SwapChain resizing: {}x{} -> {}x{}", m_width, m_height, width, height);
+        try
+        {
+            CreateBackBufferProxies(width, height);
+        }
+        catch (const std::exception& error)
+        {
+            RVX_RHI_ERROR("OpenGL back buffer proxy resize failed: {}", error.what());
+            return RHISwapChainResizeResult::Failed;
+        }
 
         m_width = width;
         m_height = height;
-
-        // Recreate proxy textures with new size
-        CreateBackBufferProxies();
-
-        // Reset current buffer index
         m_currentBufferIndex = 0;
+        RVX_RHI_INFO("Resized OpenGL SwapChain to {}x{}", width, height);
+        return RHISwapChainResizeResult::Applied;
     }
 
 } // namespace RVX

@@ -134,6 +134,7 @@ namespace
             key.pipeline.materialPolicyValid,
             key.pipeline.requiresUV1,
             key.pipeline.reverseWinding,
+            key.pipeline.materialTransport,
             key.geometry.mesh.slot,
             key.geometry.mesh.generation,
             key.geometry.submeshIndex,
@@ -196,8 +197,17 @@ CanonicalRasterPacketOrderKey MakeCanonicalRasterPacketOrderKey(
 CanonicalRasterGroupOrderKey MakeCanonicalRasterGroupOrderKey(
     const RenderDrawGroupKey& key,
     AssetId geometryAssetId,
-    AssetId materialAssetId) noexcept
+    AssetId materialAssetId,
+    uint64 geometryRasterOrderKey,
+    uint64 materialRasterOrderKey) noexcept
 {
+    const uint64 geometryOrder = geometryRasterOrderKey != 0 ? geometryRasterOrderKey : geometryAssetId.value;
+    const uint64 materialOrder = materialRasterOrderKey != 0 ? materialRasterOrderKey
+        : (key.usesMaterialParameterTable ? 0U : materialAssetId.value);
+    // A parameter-table batch can contain several materials. Its first
+    // ordered packet supplies the cooked key, while the actual texture hash
+    // still separates batches with incompatible bindings.
+    const bool cookedTableOrder = key.usesMaterialParameterTable && materialRasterOrderKey != 0;
     return CanonicalRasterGroupOrderKey{
         static_cast<uint8>(key.pass),
         static_cast<uint8>(key.pipeline.materialVariant),
@@ -209,12 +219,12 @@ CanonicalRasterGroupOrderKey MakeCanonicalRasterGroupOrderKey(
         static_cast<uint8>(key.pipeline.materialPolicyValid),
         static_cast<uint8>(key.pipeline.requiresUV1),
         static_cast<uint8>(key.pipeline.reverseWinding),
-        geometryAssetId.value,
+        geometryOrder,
         key.geometry.submeshIndex,
         static_cast<uint8>(key.geometry.indexType),
-        key.usesMaterialParameterTable ? 0U : materialAssetId.value,
+        materialOrder,
         static_cast<uint8>(key.material.materialMode),
-        key.instanceMaterial.textureBindingHash,
+        cookedTableOrder ? 0U : key.instanceMaterial.textureBindingHash,
         static_cast<uint8>(key.instanceMaterial.parameterTableCompatible),
         static_cast<uint32>(key.layout.vertexStreams),
         static_cast<uint32>(key.layout.bindings),
@@ -223,7 +233,8 @@ CanonicalRasterGroupOrderKey MakeCanonicalRasterGroupOrderKey(
         key.firstIndex,
         key.vertexOffset,
         static_cast<uint32>(key.flags),
-        static_cast<uint8>(key.usesMaterialParameterTable)};
+        static_cast<uint8>(key.usesMaterialParameterTable),
+        static_cast<uint8>(key.pipeline.materialTransport)};
 }
 
 uint64 GetStableHash(const RenderSubmissionLayout& layout) noexcept
@@ -440,12 +451,16 @@ void BuildDeterministicRenderDrawGroups(
                       MakeCanonicalRasterGroupOrderKey(
                           lhs.key,
                           lhsFirst.geometryAssetId,
-                          lhsFirst.materialAssetId);
+                          lhsFirst.materialAssetId,
+                          lhsFirst.geometryRasterOrderKey,
+                          lhsFirst.materialRasterOrderKey);
                   const CanonicalRasterGroupOrderKey rhsKey =
                       MakeCanonicalRasterGroupOrderKey(
                           rhs.key,
                           rhsFirst.geometryAssetId,
-                          rhsFirst.materialAssetId);
+                          rhsFirst.materialAssetId,
+                          rhsFirst.geometryRasterOrderKey,
+                          rhsFirst.materialRasterOrderKey);
                   if (lhsKey != rhsKey)
                   {
                       return lhsKey < rhsKey;
@@ -493,6 +508,8 @@ MeshPassProcessorResult MeshPassProcessor::MakeSkipped(
     result.packet.pass = GetPassKind();
     result.geometryAssetId = input.geometryAssetId;
     result.materialAssetId = input.materialAssetId;
+    result.geometryRasterOrderKey = input.geometryRasterOrderKey;
+    result.materialRasterOrderKey = input.materialRasterOrderKey;
     result.sourceOrdinal = input.sourceOrdinal;
     result.viewDepth = input.viewDepth;
     result.classificationIndex = input.classificationIndex;
@@ -511,6 +528,8 @@ MeshPassProcessorResult MeshPassProcessor::MakeRelevant(
     result.packet.pass = pass;
     result.geometryAssetId = input.geometryAssetId;
     result.materialAssetId = input.materialAssetId;
+    result.geometryRasterOrderKey = input.geometryRasterOrderKey;
+    result.materialRasterOrderKey = input.materialRasterOrderKey;
     result.sourceOrdinal = input.sourceOrdinal;
     result.viewDepth = input.viewDepth;
     result.classificationIndex = input.classificationIndex;

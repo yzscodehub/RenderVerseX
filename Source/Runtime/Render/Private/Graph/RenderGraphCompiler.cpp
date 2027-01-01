@@ -867,10 +867,18 @@ namespace RVX
                 if (pass.usages.empty())
                 {
                     graph.stats.emptyPassUsageCount++;
+                    if (pass.declaredNoWork)
+                        continue;
                     graph.stats.validationWarningCount++;
                     AddCompileWarning(graph,
                                       "RenderGraph pass '" + pass.name +
                                           "' declares no resource usage and may be culled");
+                }
+                else if (pass.declaredNoWork)
+                {
+                    graph.stats.validationErrorCount++;
+                    AddCompileError(graph, "RenderGraph pass '" + pass.name +
+                                           "' declares both no work and resource access");
                 }
 
                 for (const auto& usage : pass.usages)

@@ -107,6 +107,38 @@ def write_fixture(root, profile="realtime"):
     return path
 
 
+class SceneBudgetPolicyTest(unittest.TestCase):
+    def test_role_depends_on_backend_and_preserves_legacy_results(self):
+        timing = dict(totalPresentIntervalNs=5_000_000_001, p95PresentIntervalNs=16_670_001,
+                      presentReturnIntervalMs=dict(count=300))
+        run = dict(artifacts="vk", backend="vulkan", timings=timing, meetsBudget=False, budgetRole="reference",
+                   budgetMissReasons=["meanFps", "presentP95"])
+        legacy = dict(runs=[run])
+        self.assertEqual(tool.budget_failures(legacy), ["vk missed the real-time FPS or P95 presentation budget."])
+        stage = dict(legacy, sceneGIBudgetPolicy="dx12-hard-vulkan-reference-v1", sceneGI="diffuse",
+                     evaluatesRealtimeBudget=True, showcaseProfile="realtime", referenceMisses=["vk"])
+        self.assertEqual(tool.budget_failures(stage), [])
+        hard = dict(run, artifacts="dx", backend="dx12", budgetRole="hard")
+        self.assertEqual(tool.budget_failures(dict(stage, runs=[hard, run])),
+                         ["dx missed the real-time FPS or P95 presentation budget."])
+        for bad in (dict(referenceMisses=[]), dict(sceneGIBudgetPolicy="ignore"), dict(showcaseProfile="cinematic"),
+                    dict(runs=[dict(run, budgetMissReasons=[])]), dict(runs=[dict(hard, budgetRole="reference")]),
+                    dict(runs=[dict(run, meetsBudget=True)])):
+            with self.assertRaises(ValueError):
+                tool.budget_failures(dict(stage, **bad))
+
+    def test_tail_counts_use_the_original_interval_clock(self):
+        values = [16_670_000] * 296 + [16_670_001] * 4
+        timing = dict(totalPresentIntervalNs=sum(values), p95PresentIntervalNs=16_670_000, p99PresentIntervalNs=16_670_001,
+                      overRealtimeBudgetFrames=4, meanFps=300e9 / sum(values),
+                      presentReturnIntervalMs=dict(p95=16.67, p99=16.670001))
+        run = dict(artifacts="clock", timings=timing, meetsBudget=False)
+        tool.summarize_intervals_ns(values, run, True)
+        for key in ("p99PresentIntervalNs", "overRealtimeBudgetFrames"):
+            with self.assertRaises(ValueError):
+                tool.summarize_intervals_ns(values, dict(run, timings=dict(timing, **{key:timing[key]+1})), True)
+
+
 class FrameTailsTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -186,12 +218,34 @@ class FrameTailsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Recorded summary result"):
             tool.analyze_summary(self.path)
 
+    def test_exact_integer_nanosecond_budget(self):
+        intervals = [16_666_666] * 100 + [16_666_667] * 200
+        def check():
+            return tool.summarize_intervals([v / 1e6 for v in intervals], {"artifacts": "threshold"}, True)
+        self.assertEqual(check()["meanFps"], 60)
+        self.assertTrue(check()["recomputedMeetsRealtimeBudget"])
+        intervals[-1] += 1
+        self.assertFalse(check()["recomputedMeetsRealtimeBudget"])
+
     def test_mean_fps_can_fail_when_p95_fits_budget(self):
         ordered = [16.0] * 19 + [60.0]
         timing = tool.summarize_intervals(ordered, dict(artifacts="fps-miss"), True)
         self.assertEqual(timing["p95Ms"], 16.0)
         self.assertLess(timing["meanFps"], 60)
         self.assertFalse(timing["recomputedMeetsRealtimeBudget"])
+
+    def test_clock_evidence_must_match_frames_exactly(self):
+        run = {"artifacts": "clock", "timings": {
+            "meanFps": 100, "presentReturnIntervalMs": {"p95": 10},
+            "totalPresentIntervalNs": 30_000_000, "p95PresentIntervalNs": 10_000_000}}
+        ticks = [10_000_000] * 3
+        self.assertTrue(tool.summarize_intervals_ns(ticks, run, True)["recomputedMeetsRealtimeBudget"])
+        run["timings"]["totalPresentIntervalNs"] += 1
+        with self.assertRaises(ValueError):
+            tool.summarize_intervals_ns(ticks, run, True)
+        del run["timings"]["totalPresentIntervalNs"]
+        with self.assertRaises(ValueError):
+            tool.summarize_intervals_ns(ticks, run, True)
 
     def test_cinematic_uses_matching_threshold_without_realtime_verdict(self):
         directory = self.path.parent / "cinematic"

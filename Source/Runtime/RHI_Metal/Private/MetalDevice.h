@@ -1,6 +1,8 @@
 #pragma once
 
 #include "MetalCommon.h"
+#include "MetalFrameSlots.h"
+#include "MetalSynchronization.h"
 #include "RHI/RHIDevice.h"
 #include <atomic>
 #include <memory>
@@ -86,8 +88,7 @@ namespace RVX
     private:
         struct RuntimeFaultState
         {
-            std::atomic<RHIDeviceRuntimeStatus> status{
-                RHIDeviceRuntimeStatus::Ready};
+            MetalFenceWaitState fenceWait;
             std::atomic<bool> claimed{false};
             std::atomic<uint32> nativeError{0};
             std::atomic<RHIDeviceFaultOperation> operation{
@@ -96,6 +97,7 @@ namespace RVX
         };
 
         void QueryCapabilities();
+        [[nodiscard]] bool PrepareFrameSubmission();
         static void PublishRuntimeFault(
             const std::shared_ptr<RuntimeFaultState>& faultState,
             RHIDeviceRuntimeStatus status,
@@ -111,10 +113,14 @@ namespace RVX
             std::make_shared<RuntimeFaultState>();
 
         std::mutex m_submitMutex;
+        dispatch_group_t m_pendingSubmissions = dispatch_group_create();
 
         // Triple buffering synchronization
         dispatch_semaphore_t m_frameSemaphore = nullptr;
+        // Guarded by m_submitMutex. Allocate completion state on the first
+        // native submission, so an abandoned frame needs no allocation.
         bool m_frameInFlight = false;
+        std::shared_ptr<MetalFrameSlot> m_frameSlot;
     };
 
 } // namespace RVX

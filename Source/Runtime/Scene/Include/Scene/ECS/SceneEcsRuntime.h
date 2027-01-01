@@ -18,6 +18,7 @@
 #include "Scene/ECS/TransformHierarchy.h"
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -334,9 +335,9 @@ namespace RVX::SceneECS
     /**
      * @brief Opaque local identifier for one entity recorded in a Scene spawn transaction.
      *
-     * This identity only selects a pending entity while the transaction is
-     * being built. It never aliases an ECS handle and cannot expose a Registry
-     * entity before the transaction commits.
+     * This identity selects one slot within its issuing transaction. A stable
+     * copy can also select that slot in the matching commit result. Validity
+     * indicates issuance and carries no guarantee about Scene or entity liveness.
      */
     class SceneSpawnEntityId final
     {
@@ -345,7 +346,7 @@ namespace RVX::SceneECS
 
         [[nodiscard]] constexpr bool IsValid() const
         {
-            return m_index != RVX_INVALID_INDEX;
+            return m_transactionId != 0 && m_index != RVX_INVALID_INDEX;
         }
 
         friend constexpr bool operator==(SceneSpawnEntityId, SceneSpawnEntityId) = default;
@@ -354,11 +355,13 @@ namespace RVX::SceneECS
         friend class SceneSpawnTransaction;
         friend class SceneSpawnCommitResult;
 
-        explicit constexpr SceneSpawnEntityId(uint32 index)
-            : m_index(index)
+        constexpr SceneSpawnEntityId(uint64 transactionId, uint32 index)
+            : m_transactionId(transactionId)
+            , m_index(index)
         {
         }
 
+        uint64 m_transactionId = 0;
         uint32 m_index = RVX_INVALID_INDEX;
     };
 
@@ -393,6 +396,38 @@ namespace RVX::SceneECS
     class SceneSpawnCommitResult final
     {
     public:
+        SceneSpawnCommitResult() = default;
+        SceneSpawnCommitResult(const SceneSpawnCommitResult&) = default;
+        SceneSpawnCommitResult& operator=(const SceneSpawnCommitResult& other)
+        {
+            if (this != &other)
+            {
+                // Both mappings must be copied before the identity changes.
+                // A failed allocation leaves the old transaction intact.
+                SceneSpawnCommitResult copy(other);
+                *this = std::move(copy);
+            }
+            return *this;
+        }
+
+        SceneSpawnCommitResult(SceneSpawnCommitResult&& other) noexcept
+        {
+            *this = std::move(other);
+        }
+
+        SceneSpawnCommitResult& operator=(SceneSpawnCommitResult&& other) noexcept
+        {
+            if (this != &other)
+            {
+                m_transactionId = std::exchange(other.m_transactionId, 0);
+                m_status = std::exchange(other.m_status, ECS::CommandStatus::Rejected);
+                m_error = std::exchange(other.m_error, ECS::CommandError::InvalidTarget);
+                m_entities = std::move(other.m_entities);
+                m_entityRefs = std::move(other.m_entityRefs);
+            }
+            return *this;
+        }
+
         [[nodiscard]] ECS::CommandStatus GetStatus() const { return m_status; }
         [[nodiscard]] ECS::CommandError GetError() const { return m_error; }
         [[nodiscard]] bool IsApplied() const { return m_status == ECS::CommandStatus::Applied; }
@@ -401,14 +436,14 @@ namespace RVX::SceneECS
 
         [[nodiscard]] ECS::EntityHandle GetEntity(SceneSpawnEntityId entity) const
         {
-            return IsApplied() && entity.IsValid() && entity.m_index < m_entities.size()
+            return IsApplied() && MatchesTransaction(entity) && entity.m_index < m_entities.size()
                 ? m_entities[entity.m_index]
                 : ECS::EntityHandle::Invalid();
         }
 
         [[nodiscard]] SceneEntityRef GetEntityRef(SceneSpawnEntityId entity) const
         {
-            return IsApplied() && entity.IsValid() && entity.m_index < m_entityRefs.size()
+            return IsApplied() && MatchesTransaction(entity) && entity.m_index < m_entityRefs.size()
                 ? m_entityRefs[entity.m_index]
                 : SceneEntityRef{};
         }
@@ -416,20 +451,28 @@ namespace RVX::SceneECS
     private:
         friend class SceneSpawnTransaction;
 
+        [[nodiscard]] bool MatchesTransaction(SceneSpawnEntityId entity) const
+        {
+            return entity.IsValid() && entity.m_transactionId == m_transactionId;
+        }
+
         void SetRejected(ECS::CommandError error)
         {
+            m_transactionId = 0;
             m_status = ECS::CommandStatus::Rejected;
             m_error = error;
             m_entities.clear();
             m_entityRefs.clear();
         }
 
-        void SetApplied()
+        void SetApplied(uint64 transactionId)
         {
+            m_transactionId = transactionId;
             m_status = ECS::CommandStatus::Applied;
             m_error = ECS::CommandError::None;
         }
 
+        uint64 m_transactionId = 0;
         ECS::CommandStatus m_status = ECS::CommandStatus::Rejected;
         ECS::CommandError m_error = ECS::CommandError::InvalidTarget;
         std::vector<ECS::EntityHandle> m_entities;
@@ -647,6 +690,7 @@ namespace RVX::SceneECS
         bool succeeded = false;
         uint64 frameSequence = 0;
         uint64 lastFixedStepSequence = 0;
+        /** Attempts allocated a sequence, including a step that reported failure. */
         uint32 fixedStepsExecuted = 0;
         std::array<SceneCommandBarrierExecution, RVX_SCENE_COMMAND_BARRIER_COUNT> commandBarriers{};
         TransformResolveStats beginSimulationTransforms;
@@ -663,6 +707,10 @@ namespace RVX::SceneECS
         uint64 sceneSnapshotRevision = 0;
         /** @brief Exact first processor fault that aborted this frame, if any. */
         std::optional<ECS::ProcessorExecutionFailure> processorFailure;
+        /** Number of fixed steps past the simulation phase, including an empty phase. */
+        uint32 fixedSimulationPhasesCompleted = 0;
+        /** Number of complete substeps including their end command barriers. */
+        uint32 fixedStepsCompleted = 0;
     };
 
     /** @brief Cumulative hits at owner-thread Scene phase boundaries. */
@@ -831,6 +879,9 @@ namespace RVX::SceneECS
         /**
          * @brief Register an ECS processor into its explicit phase and clock.
          *
+         * Processor registrations and registration scopes may change only on the
+         * owner thread between ticks.
+         *
          * RenderExtraction is intentionally excluded because render extraction
          * may only observe FrozenSceneSnapshot values; use the dedicated method.
          */
@@ -871,7 +922,7 @@ namespace RVX::SceneECS
          */
         [[nodiscard]] bool RemoveProcessorRegistrationScope(
             ProcessorRegistrationScope& scope);
-        /** @brief Check owner affinity and whether processor callbacks are inactive. */
+        /** @brief Check that the caller is the Scene owner and no tick or processor is executing. */
         [[nodiscard]] bool IsProcessorRegistrationSafe() const;
         /**
          * @brief Register value-only render extraction work after Freeze.
@@ -882,7 +933,9 @@ namespace RVX::SceneECS
             std::string name,
             uint32 order,
             std::function<void(const FrozenSceneSnapshot&)> run);
+        /** @brief Clear the schedule at an owner-thread frame boundary. */
         void ClearProcessors();
+        /** @brief Compile the schedule at an owner-thread frame boundary. */
         [[nodiscard]] bool CompileProcessors();
         [[nodiscard]] const std::string& GetLastProcessorCompileError() const
         {
@@ -893,7 +946,11 @@ namespace RVX::SceneECS
             return m_processorConflicts;
         }
 
-        /** @brief Drive one complete owner-thread simulation-to-presentation frame. */
+        /**
+         * @brief Drive one complete owner-thread simulation-to-presentation frame.
+         *
+         * A nested Tick returns an unsuccessful result before allocating a frame sequence.
+         */
         [[nodiscard]] SceneEcsTickResult Tick(const SceneEcsTickRequest& request = {});
         /**
          * @brief Retain the immutable snapshot published by the latest Tick.
@@ -963,10 +1020,10 @@ namespace RVX::SceneECS
         /**
          * @brief Begin an owner-thread-only atomic pure-ECS Scene spawn batch.
          *
-         * The returned move-only builder is bound to this runtime and must be
-         * committed or discarded before this runtime is destroyed. It offers no
-         * Registry access and publishes no EntityHandle or EntityRef before a
-         * successful commit.
+         * The returned move-only builder is bound to this runtime and its owner
+         * thread. It rejects operations after the runtime closes or is destroyed.
+         * As with other owner-thread Scene operations, destruction must not race
+         * publication. Nothing is published before a successful commit.
          */
         [[nodiscard]] SceneSpawnTransaction BeginSpawnTransaction();
         [[nodiscard]] ECS::EntityHandle CreateEntity(const RuntimeEntityDesc& desc = {});
@@ -1175,7 +1232,7 @@ namespace RVX::SceneECS
                                              uint64 variableStepSequence,
                                              uint64 fixedStepSequence,
                                              std::optional<ECS::ProcessorExecutionFailure>& outFailure);
-        [[nodiscard]] bool ValidateAndBuildProcessorSchedulers();
+        [[nodiscard]] bool EnsureCompiledProcessorSchedulers();
         [[nodiscard]] bool BuildProcessorSchedulers(
             const std::vector<RegisteredProcessor>& processors,
             std::array<ECS::ProcessorScheduler, ProcessorPhaseCount>& outVariableSchedulers,
@@ -1258,6 +1315,8 @@ namespace RVX::SceneECS
         SceneSpawnTransaction(SceneSpawnTransaction&& other) noexcept
             : m_runtime(std::exchange(other.m_runtime, nullptr))
             , m_originRuntimeId(std::exchange(other.m_originRuntimeId, {}))
+            , m_lifetime(std::move(other.m_lifetime))
+            , m_transactionId(std::exchange(other.m_transactionId, 0))
             , m_entities(std::move(other.m_entities))
             , m_fragmentRecorders(std::move(other.m_fragmentRecorders))
             , m_requiredCleanupDomains(other.m_requiredCleanupDomains)
@@ -1274,6 +1333,8 @@ namespace RVX::SceneECS
                 DiscardRecordedValues();
                 m_runtime = std::exchange(other.m_runtime, nullptr);
                 m_originRuntimeId = std::exchange(other.m_originRuntimeId, {});
+                m_lifetime = std::move(other.m_lifetime);
+                m_transactionId = std::exchange(other.m_transactionId, 0);
                 m_entities = std::move(other.m_entities);
                 m_fragmentRecorders = std::move(other.m_fragmentRecorders);
                 m_requiredCleanupDomains = other.m_requiredCleanupDomains;
@@ -1304,17 +1365,16 @@ namespace RVX::SceneECS
         template<ECS::Fragment T>
         [[nodiscard]] bool Add(SceneSpawnEntityId entity, T value = {})
         {
+            if (!CanRecord() || !Contains(entity))
+            {
+                return RejectRecording(ECS::CommandError::InvalidTarget);
+            }
             if constexpr (Detail::IsSceneAuthorityFragment<T>)
             {
                 return RejectRecording(ECS::CommandError::OperationRejected);
             }
             else
             {
-                if (!CanRecord() || !Contains(entity))
-                {
-                    return RejectRecording(ECS::CommandError::InvalidTarget);
-                }
-
                 try
                 {
                     m_fragmentRecorders.emplace_back(
@@ -1351,7 +1411,7 @@ namespace RVX::SceneECS
         struct ParentTarget
         {
             ParentKind kind = ParentKind::None;
-            SceneSpawnEntityId localParent;
+            uint32 localParentIndex = RVX_INVALID_INDEX;
             ECS::EntityHandle externalParent = ECS::EntityHandle::Invalid();
         };
 
@@ -1365,21 +1425,18 @@ namespace RVX::SceneECS
             ECS::EntityTransaction&,
             const std::vector<ECS::EntityReceipt>&)>;
 
-        SceneSpawnTransaction(SceneEcsRuntime& runtime, ECS::SceneRuntimeId originRuntimeId)
-            : m_runtime(&runtime)
-            , m_originRuntimeId(originRuntimeId)
-        {
-        }
+        SceneSpawnTransaction(SceneEcsRuntime& runtime, uint64 transactionId);
+        [[nodiscard]] bool HasLiveOwner() const;
 
         [[nodiscard]] bool CanRecord() const
         {
-            return m_runtime != nullptr && !m_committed &&
-                   m_recordingError == ECS::CommandError::None;
+            return !m_committed && m_recordingError == ECS::CommandError::None && HasLiveOwner();
         }
 
         [[nodiscard]] bool Contains(SceneSpawnEntityId entity) const
         {
-            return entity.IsValid() && entity.m_index < m_entities.size();
+            return entity.IsValid() && entity.m_transactionId == m_transactionId &&
+                   entity.m_index < m_entities.size();
         }
 
         [[nodiscard]] bool RejectRecording(ECS::CommandError error)
@@ -1397,6 +1454,8 @@ namespace RVX::SceneECS
 
         SceneEcsRuntime* m_runtime = nullptr;
         ECS::SceneRuntimeId m_originRuntimeId;
+        std::weak_ptr<const Detail::SceneCommandSubmissionState> m_lifetime;
+        uint64 m_transactionId = 0;
         std::vector<PendingEntity> m_entities;
         std::vector<FragmentRecorder> m_fragmentRecorders;
         CleanupDomainMask m_requiredCleanupDomains = 0;
@@ -1800,7 +1859,8 @@ namespace RVX::SceneECS
             }
 
             mutable std::mutex mutex;
-            bool closed = false;
+            std::atomic_bool closed = false;
+            const std::thread::id ownerThread = std::this_thread::get_id();
             ECS::SceneRuntimeId runtimeId;
             std::array<std::vector<QueuedCommandBuffer>, RVX_SCENE_COMMAND_BARRIER_COUNT>
                 commandBuffers;

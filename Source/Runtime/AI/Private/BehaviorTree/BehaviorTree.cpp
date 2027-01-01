@@ -4,7 +4,6 @@
  */
 
 #include "AI/BehaviorTree/BehaviorTree.h"
-#include "Core/Log.h"
 
 namespace RVX::AI
 {
@@ -132,19 +131,9 @@ BTNode* BehaviorTree::FindNode(uint32 nodeId) const
 
 std::unique_ptr<BehaviorTree> BehaviorTree::Clone() const
 {
-    // Note: Full cloning would require serialization/deserialization
-    // or a virtual Clone method on each node type.
-    // For now, we create an empty tree with the same name.
-    
-    auto clone = std::make_unique<BehaviorTree>(m_name + "_clone");
-    
-    // In a real implementation, you would deep clone the node hierarchy
-    // clone->SetRoot(CloneNode(m_root));
-    
-    RVX_CORE_WARN("BehaviorTree::Clone - Full cloning not implemented, "
-                  "returning empty tree. Implement node cloning for production use.");
-    
-    return clone;
+    // Nodes carry execution state. Cloning requires an independent copy of
+    // every node, with a separate tree and blackboard.
+    return nullptr;
 }
 
 // =========================================================================

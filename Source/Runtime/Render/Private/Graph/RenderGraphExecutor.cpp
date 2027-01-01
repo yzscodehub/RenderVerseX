@@ -28,8 +28,8 @@ namespace RVX
 
             TransientTextureLease lease = resource.requireGraphicsPoolBoundary
                 ? graph.transientResourcePool->AcquireTextureLeaseFromGraphicsBoundary(
-                      resource.desc)
-                : graph.transientResourcePool->AcquireTextureLease(resource.desc);
+                      resource.desc, resource.workClass)
+                : graph.transientResourcePool->AcquireTextureLease(resource.desc, resource.workClass);
             if (!lease)
             {
                 return false;
@@ -53,7 +53,7 @@ namespace RVX
             }
 
             TransientBufferLease lease =
-                graph.transientResourcePool->AcquireBufferLease(resource.desc);
+                graph.transientResourcePool->AcquireBufferLease(resource.desc, resource.workClass);
             if (!lease)
             {
                 return false;
@@ -533,6 +533,7 @@ namespace RVX
                 }
                 ctx.Barriers(bufferBarriers, textureBarriers);
             }
+            bool finishSegment = false;
             if (pass.execute)
             {
                 RVX_ASSERT_MSG(graph.owner != nullptr,
@@ -544,6 +545,7 @@ namespace RVX
                     &pass.semanticExecutionDiagnostic);
                 const ScopedRenderSetupMeasurement measure(pass.name, RenderSetupScope::Record);
                 pass.execute(passContext);
+                finishSegment = passContext.RequiresSubmissionSegment();
             }
             if (!pass.postBufferBarriers.empty() ||
                 !pass.postTextureBarriers.empty())
@@ -579,6 +581,12 @@ namespace RVX
             {
                 throw std::runtime_error(
                     "RenderGraph pass timestamp recorder rejected a pass end boundary");
+            }
+
+            if (finishSegment && !ctx.TryFinishSubmissionSegment())
+            {
+                throw std::runtime_error(
+                    "RenderGraph could not record the required GPU completion boundary");
             }
 
             const auto endTime = std::chrono::steady_clock::now();
@@ -811,6 +819,12 @@ namespace RVX
     // =============================================================================
     bool RealizeRenderGraphResources(RenderGraphImpl& graph)
     {
+        const bool budgeted = graph.transientResourcePool && graph.transientResourcePool->HasWorkBudget();
+        if (budgeted && graph.memoryAliasingRequested)
+        {
+            RVX_CORE_ERROR("RenderGraph: a budgeted transient pool cannot back alias heaps");
+            return false;
+        }
         if (graph.runtimeState ==
             RenderGraphRuntimeState::ResourcesRealized)
             return true;
@@ -938,6 +952,12 @@ namespace RVX
                 {
                     if (!AcquireTransientTexture(graph, texture))
                     {
+                        if (budgeted)
+                        {
+                            RVX_CORE_ERROR("RenderGraph: budgeted transient texture acquisition failed");
+                            RollbackRealizedResources(graph);
+                            return false;
+                        }
                         texture.strongBinding =
                             graph.device->CreateTexture(texture.desc);
                         if (texture.strongBinding)
@@ -958,6 +978,12 @@ namespace RVX
                 {
                     if (!AcquireTransientBuffer(graph, buffer))
                     {
+                        if (budgeted)
+                        {
+                            RVX_CORE_ERROR("RenderGraph: budgeted transient buffer acquisition failed");
+                            RollbackRealizedResources(graph);
+                            return false;
+                        }
                         buffer.strongBinding =
                             graph.device->CreateBuffer(buffer.desc);
                         if (buffer.strongBinding)

@@ -11,6 +11,11 @@ namespace RVX
 {
     bool OpaqueRasterPipelineRequest::IsValid() const noexcept
     {
+        if (materialTransport && (route != OpaqueRasterSubmissionRoute::Direct ||
+                                  usesMaterialParameterTable ||
+                                  outputFamily == OpaqueRasterOutputFamily::DeferredGBuffer ||
+                                  surfaceRoute == OpaqueRasterSurfaceRoute::DeferredOpaque))
+            return false;
         if (colorTargetFormat == RHIFormat::Unknown ||
             materialVariant == MaterialPipelineVariant::Transparent)
         {
@@ -108,7 +113,7 @@ namespace RVX
                                 ? DefaultLitDirectVertexInputMode::Skinned
                                 : DefaultLitDirectVertexInputMode::Rigid,
                             request.cullMode,
-                            request.reverseWinding);
+                            request.reverseWinding, request.materialTransport);
                     break;
                 case OpaqueRasterSubmissionRoute::Instanced:
                 case OpaqueRasterSubmissionRoute::GPUDriven:
@@ -158,7 +163,7 @@ namespace RVX
                         ? DefaultLitDirectVertexInputMode::Skinned
                         : DefaultLitDirectVertexInputMode::Rigid,
                     request.cullMode,
-                    request.reverseWinding);
+                    request.reverseWinding, request.materialTransport);
                 break;
 
             case OpaqueRasterSubmissionRoute::Instanced:

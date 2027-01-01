@@ -273,6 +273,8 @@ struct MaterialCookOverride
     std::optional<float> attenuationColorBlue;
     std::optional<float> attenuationDistance;
     std::optional<float> emissiveStrength;
+    /** Opt-in V3 transport. No flags and default parameters retain the V2 recipe. */
+    MaterialTransportParameters transport{};
 };
 
 /** @brief Static glTF model product options. */

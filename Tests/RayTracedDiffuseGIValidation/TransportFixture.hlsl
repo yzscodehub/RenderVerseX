@@ -17,10 +17,18 @@ cbuffer FixtureConstants : register(b2)
     float4 CompositeScene; // rgb: pre-exposed scene, a: pre-exposure
     float4 CompositeBaseline;
     float4 CompositeReflectance;
-    float4 PointPosition;
-    float4 RadiantIntensity;
+    float4 PointPosition[2];
+    float4 RadiantIntensity[2];
 };
-StructuredBuffer<float3> Vertices : register(t3);
+// A scalar element stride keeps the packed XYZ geometry portable between DXIL
+// and SPIR-V storage buffers. The acceleration structure consumes 12-byte vertices.
+StructuredBuffer<float> VertexComponents : register(t3);
+
+float3 LoadPosition(uint vertexIndex)
+{
+    const uint first = 3u * vertexIndex;
+    return float3(VertexComponents[first], VertexComponents[first + 1u], VertexComponents[first + 2u]);
+}
 
 struct Payload
 {
@@ -42,13 +50,14 @@ Payload Trace(float3 origin, float3 direction, float maximumDistance = 100.0)
     return payload;
 }
 
-// A controlled one-bounce point-light reference. Both the receiver ray
-// and the finite shadow segment originate in ray generation (depth one).
+// One first hit feeds both independent light segments. The receiver ray and
+// the finite segments all originate in ray generation (recursion depth one).
 Result TracePointBounce()
 {
     Result result = (Result)0;
-    if (Options.x == 0u || Options.x > 1024u || !all(isfinite(PointPosition.xyz)) ||
-        !RVX_IsDiffuseGIRadiance(RadiantIntensity.rgb))
+    if (Options.x == 0u || Options.x > 1024u ||
+        !all(isfinite(PointPosition[0].xyz)) || !RVX_IsDiffuseGIRadiance(RadiantIntensity[0].rgb) ||
+        !all(isfinite(PointPosition[1].xyz)) || !RVX_IsDiffuseGIRadiance(RadiantIntensity[1].rgb))
     {
         result.counters.z = 1;
         return result;
@@ -69,53 +78,57 @@ Result TracePointBounce()
         }
         ++result.counters.x;
 
-        const float3 delta = PointPosition.xyz - first.position;
-        const float distance2 = dot(delta, delta);
-        if (distance2 <= 1.0e-6 || !isfinite(distance2))
+        [unroll]
+        for (uint light = 0; light < 2u; ++light)
         {
-            result.counters.z = 1;
-            return result;
-        }
-        const float cosine = saturate(dot(first.normal, delta * rsqrt(distance2)));
-        if (cosine <= 0 || !any(RadiantIntensity.rgb > 0))
-            continue;
+            const float3 delta = PointPosition[light].xyz - first.position;
+            const float distance2 = dot(delta, delta);
+            if (distance2 <= 1.0e-6 || !isfinite(distance2))
+            {
+                result.counters.z = 1;
+                return result;
+            }
+            const float cosine = saturate(dot(first.normal, delta * rsqrt(distance2)));
+            if (cosine <= 0 || !any(RadiantIntensity[light].rgb > 0))
+                continue;
 
-        const float3 start = first.position + first.normal * 0.002;
-        const float3 segment = PointPosition.xyz - start;
-        const float distanceToLight = length(segment);
-        if (distanceToLight <= 0.002)
-        {
-            result.counters.z = 1;
-            return result;
-        }
-        const Payload blocker = Trace(start, segment / distanceToLight, distanceToLight - 0.001);
-        ++result.counters.y;
-        if (blocker.valid == 0)
-        {
-            result.counters.z = 1;
-            return result;
-        }
-        if (blocker.hit != 0)
-        {
-            ++result.counters.w;
-            continue;
-        }
+            const float3 start = first.position + first.normal * 0.002;
+            const float3 segment = PointPosition[light].xyz - start;
+            const float distanceToLight = length(segment);
+            if (distanceToLight <= 0.002)
+            {
+                result.counters.z = 1;
+                return result;
+            }
+            const Payload blocker = Trace(start, segment / distanceToLight, distanceToLight - 0.001);
+            ++result.counters.y;
+            if (blocker.valid == 0)
+            {
+                result.counters.z = 1;
+                return result;
+            }
+            if (blocker.hit != 0)
+            {
+                ++result.counters.w;
+                continue;
+            }
 
-        // The point light is sampled explicitly. Its irradiance at the
-        // diffuse hit is I*cos/r^2, multiplied by the Lambert BRDF here.
-        const float3 radiance = first.reflectance * RadiantIntensity.rgb *
-            (cosine / (RVX_DIFFUSE_GI_PI * distance2));
-        float3 sampleValue;
-        if (!RVX_TryDiffuseGIIrradianceSample(radiance, sampleValue))
-        {
-            result.counters.z = 1;
-            return result;
-        }
-        sum += sampleValue;
-        if (!RVX_IsDiffuseGIRadiance(sum))
-        {
-            result.counters.z = 1;
-            return result;
+            // The point light is sampled explicitly. Its irradiance at the
+            // diffuse hit is I*cos/r^2, multiplied by the Lambert BRDF here.
+            const float3 radiance = first.reflectance * RadiantIntensity[light].rgb *
+                (cosine / (RVX_DIFFUSE_GI_PI * distance2));
+            float3 sampleValue;
+            if (!RVX_TryDiffuseGIIrradianceSample(radiance, sampleValue))
+            {
+                result.counters.z = 1;
+                return result;
+            }
+            sum += sampleValue;
+            if (!RVX_IsDiffuseGIRadiance(sum))
+            {
+                result.counters.z = 1;
+                return result;
+            }
         }
     }
     result.irradiance = float4(sum / Options.x, 1);
@@ -237,7 +250,7 @@ void DiffuseGIClosestHit(inout Payload payload, BuiltInTriangleIntersectionAttri
     if (payload.valid == 0u || id >= 2u) { payload.valid = 0u; return; }
     payload.hit = 1u;
     payload.position = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
-    const float3 objectNormal = normalize(cross(Vertices[1] - Vertices[0], Vertices[2] - Vertices[0]));
+    const float3 objectNormal = normalize(cross(LoadPosition(1) - LoadPosition(0), LoadPosition(2) - LoadPosition(0)));
     payload.normal = normalize(mul(objectNormal, (float3x3)WorldToObject3x4()));
     if (dot(payload.normal, WorldRayDirection()) > 0.0) payload.normal = -payload.normal;
     payload.reflectance = ReflectanceOpacity[id].rgb;

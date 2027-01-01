@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <span>
 #include <sstream>
 
@@ -420,6 +421,9 @@ namespace RVX
             // names, resource usages or reverse edges for this path.
             const auto& passes = graph.passes;
             const auto& executionOrder = graph.executionOrder;
+            if (executionOrder.empty())
+                return {};
+
             const auto dependencies = [&graph](uint32 index) -> std::span<const uint32>
             {
                 if (index >= graph.passDependencies.size())
@@ -427,120 +431,75 @@ namespace RVX
                 return graph.passDependencies[index];
             };
             RenderGraph::SubmissionPlan plan;
-            std::vector<uint32> plannedDependencyLevels(passes.size(), 0);
-            std::vector<uint8> plannedLevelResolved(passes.size(), 0);
+            // Count first. A compiled pass appears once in execution order.
+            // The same per-level table becomes a batch index after allocation.
+            constexpr size_t queueKinds =
+                static_cast<size_t>(RenderGraph::DiagnosticExecutionQueue::Copy) + 1;
+            using QueueSlots = std::array<uint32, queueKinds>;
+            std::vector<QueueSlots> levels;
+            levels.reserve(executionOrder.size());
+            std::vector<uint32> passLevels(passes.size(), RVX_INVALID_INDEX);
+            size_t batchCount = 0;
             for (uint32 passIndex : executionOrder)
             {
-                if (passIndex >= passes.size())
+                if (passIndex >= passes.size() || passes[passIndex].culled)
                     continue;
 
-                const Pass& pass = passes[passIndex];
-                if (pass.culled)
-                    continue;
-
-                uint32 dependencyLevel = 0;
-                for (uint32 dependencyIndex : dependencies(passIndex))
+                uint32 level = 0;
+                for (uint32 predecessor : dependencies(passIndex))
                 {
-                    if (dependencyIndex >= passes.size() ||
-                        passes[dependencyIndex].culled ||
-                        !plannedLevelResolved[dependencyIndex])
-                    {
-                        continue;
-                    }
-
-                    dependencyLevel = std::max(dependencyLevel, plannedDependencyLevels[dependencyIndex] + 1u);
+                    if (predecessor < passLevels.size() && passLevels[predecessor] != RVX_INVALID_INDEX)
+                        level = std::max(level, passLevels[predecessor] + 1u);
                 }
-
-                plannedDependencyLevels[passIndex] = dependencyLevel;
-                plannedLevelResolved[passIndex] = 1;
-
-                const RenderGraph::DiagnosticExecutionQueue queue =
-                    pass.plannedExecutionQueue;
-                auto batchIt = std::find_if(
-                    plan.queueBatches.begin(),
-                    plan.queueBatches.end(),
-                    [&](const RenderGraph::PlannedQueueBatchDiagnostic& batch)
-                    {
-                        return batch.dependencyLevel == dependencyLevel && batch.queue == queue;
-                    });
-
-                if (batchIt == plan.queueBatches.end())
-                {
-                    RenderGraph::PlannedQueueBatchDiagnostic batch;
-                    batch.batchIndex = static_cast<uint32>(plan.queueBatches.size());
-                    batch.dependencyLevel = dependencyLevel;
-                    batch.queue = queue;
-                    batch.passIndices.push_back(passIndex);
-                    plan.queueBatches.push_back(std::move(batch));
-                }
-                else
-                {
-                    batchIt->passIndices.push_back(passIndex);
-                }
+                passLevels[passIndex] = level;
+                if (levels.size() <= level)
+                    levels.resize(static_cast<size_t>(level) + 1);
+                const size_t queue = static_cast<size_t>(passes[passIndex].plannedExecutionQueue);
+                if (queue >= queueKinds)
+                    return {};
+                if (levels[level][queue]++ == 0)
+                    ++batchCount;
             }
 
-            std::stable_sort(
-                plan.queueBatches.begin(),
-                plan.queueBatches.end(),
-                [](const RenderGraph::PlannedQueueBatchDiagnostic& left,
-                   const RenderGraph::PlannedQueueBatchDiagnostic& right)
-                {
-                    if (left.dependencyLevel != right.dependencyLevel)
-                    {
-                        return left.dependencyLevel < right.dependencyLevel;
-                    }
-                    return left.queue < right.queue;
-                });
-            for (uint32 batchIndex = 0;
-                 batchIndex < static_cast<uint32>(plan.queueBatches.size());
-                 ++batchIndex)
-            {
-                plan.queueBatches[batchIndex].batchIndex = batchIndex;
-            }
-
-            uint32 maxPlannedDependencyLevel = 0;
-            bool hasPlannedDependencyLevel = false;
-            for (const RenderGraph::PlannedQueueBatchDiagnostic& batch : plan.queueBatches)
-            {
-                hasPlannedDependencyLevel = true;
-                maxPlannedDependencyLevel = std::max(maxPlannedDependencyLevel, batch.dependencyLevel);
-                if (batch.queue == RenderGraph::DiagnosticExecutionQueue::Compute)
-                {
-                    plan.computeBatchCount++;
-                }
-                else if (batch.queue == RenderGraph::DiagnosticExecutionQueue::Copy)
-                {
-                    plan.copyBatchCount++;
-                }
-            }
-            const uint32 passDependencyLevelCount =
-                hasPlannedDependencyLevel ? (maxPlannedDependencyLevel + 1u) : 0u;
-
-            for (uint32 level = 0; level < passDependencyLevelCount; ++level)
+            // Emit in the previous stable order: dependency level, then queue.
+            // Reserve one extra slot for a possible terminal Graphics join.
+            plan.queueBatches.reserve(batchCount + 1u);
+            for (uint32 level = 0; level < levels.size(); ++level)
             {
                 uint32 queueCount = 0;
-                for (const RenderGraph::PlannedQueueBatchDiagnostic& batch : plan.queueBatches)
+                for (size_t queue = 0; queue < queueKinds; ++queue)
                 {
-                    if (batch.dependencyLevel != level)
+                    uint32& slot = levels[level][queue];
+                    if (slot == 0)
                         continue;
+                    auto& batch = plan.queueBatches.emplace_back();
+                    batch.batchIndex = static_cast<uint32>(plan.queueBatches.size() - 1);
+                    batch.dependencyLevel = level;
+                    batch.queue = static_cast<RenderGraph::DiagnosticExecutionQueue>(queue);
+                    batch.passIndices.reserve(slot);
+                    slot = batch.batchIndex;
                     ++queueCount;
+                    if (batch.queue == RenderGraph::DiagnosticExecutionQueue::Compute)
+                        ++plan.computeBatchCount;
+                    else if (batch.queue == RenderGraph::DiagnosticExecutionQueue::Copy)
+                        ++plan.copyBatchCount;
                 }
                 if (queueCount > 1)
-                {
-                    plan.asyncOverlapCandidateLevelCount++;
-                }
+                    ++plan.asyncOverlapCandidateLevelCount;
             }
+            const uint32 maxPlannedDependencyLevel =
+                levels.empty() ? 0u : static_cast<uint32>(levels.size() - 1);
 
+            // Fill each batch in the compiler's original execution order.
             std::vector<uint32> plannedBatchIndexByPass(passes.size(), RVX_INVALID_INDEX);
-            for (const RenderGraph::PlannedQueueBatchDiagnostic& batch : plan.queueBatches)
+            for (uint32 passIndex : executionOrder)
             {
-                for (uint32 passIndex : batch.passIndices)
-                {
-                    if (passIndex < plannedBatchIndexByPass.size())
-                    {
-                        plannedBatchIndexByPass[passIndex] = batch.batchIndex;
-                    }
-                }
+                if (passIndex >= passLevels.size() || passLevels[passIndex] == RVX_INVALID_INDEX)
+                    continue;
+                const size_t queue = static_cast<size_t>(passes[passIndex].plannedExecutionQueue);
+                const uint32 batchIndex = levels[passLevels[passIndex]][queue];
+                plan.queueBatches[batchIndex].passIndices.push_back(passIndex);
+                plannedBatchIndexByPass[passIndex] = batchIndex;
             }
 
             const auto addPrerequisite =
@@ -1322,13 +1281,14 @@ namespace RVX
         return true;
     }
 
-    RGTextureHandle RenderGraph::CreateTexture(const RHITextureDesc& desc)
+    RGTextureHandle RenderGraph::CreateTexture(const RHITextureDesc& desc, RenderWorkClass workClass)
     {
         if (!CanMutateDefinition(*m_impl, "texture creation"))
             return {};
 
         TextureResource resource;
         resource.desc = desc;
+        resource.workClass = workClass;
         resource.initialState = RHIResourceState::Undefined;
         resource.currentState = resource.initialState;
         resource.initialAccessSnapshot = MakeRHITextureAccessSnapshot(
@@ -1347,13 +1307,14 @@ namespace RVX
             m_impl->recordingGeneration};
     }
 
-    RGBufferHandle RenderGraph::CreateBuffer(const RHIBufferDesc& desc)
+    RGBufferHandle RenderGraph::CreateBuffer(const RHIBufferDesc& desc, RenderWorkClass workClass)
     {
         if (!CanMutateDefinition(*m_impl, "buffer creation"))
             return {};
 
         BufferResource resource;
         resource.desc = desc;
+        resource.workClass = workClass;
         resource.initialState = RHIResourceState::Undefined;
         resource.currentState = resource.initialState;
         resource.initialAccessSnapshot = MakeRHIBufferAccessSnapshot(
@@ -1734,6 +1695,25 @@ namespace RVX
         return m_impl->buffers[handle.index].GetBuffer();
     }
 
+    RHIResourceInstanceId RenderGraph::GetImportedTextureInstanceId(
+        RGTextureHandle handle) const noexcept
+    {
+        const auto& range = handle.subresourceRange;
+        if (!handle.IsValid() || handle.hasSubresourceRange ||
+            range.baseMipLevel || range.baseArrayLayer ||
+            range.mipLevelCount != RVX_ALL_MIPS || range.arrayLayerCount != RVX_ALL_LAYERS ||
+            range.aspect != RHISubresourceRange::All().aspect ||
+            !HasCurrentHandleProvenance(handle.graphIdentity, handle.recordingGeneration,
+                                        m_impl->graphIdentity, m_impl->recordingGeneration) ||
+            handle.index >= m_impl->textures.size())
+            return {};
+        const auto& texture = m_impl->textures[handle.index];
+        if (!texture.imported || texture.binding != RGPhysicalBinding::Imported ||
+            !texture.strongBinding)
+            return {};
+        return texture.strongBinding->GetResourceInstanceId();
+    }
+
     const RHITextureDesc* RenderGraph::GetTextureDesc(RGTextureHandle handle) const
     {
         if (!handle.IsValid() ||
@@ -1773,6 +1753,21 @@ namespace RVX
             return nullptr;
         }
         return m_impl->textureViews[handle.index].realizedView.Get();
+    }
+
+    bool RenderGraph::RetainImportedResourceOwner(Ref<RefCounted> owner)
+    {
+        if (!owner || !CanMutateDefinition(*m_impl, "resource owner import"))
+            return false;
+        try
+        {
+            m_impl->importedResourceOwners.push_back(std::move(owner));
+            return true;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return false;
+        }
     }
 
     bool RenderGraph::RetainExecutionResource(Ref<RefCounted> resource)
@@ -1870,18 +1865,18 @@ namespace RVX
     }
 
     RGTextureHandle RenderGraphBuilder::CreateTexture(
-        const RHITextureDesc& desc)
+        const RHITextureDesc& desc, RenderWorkClass workClass)
     {
         return m_impl && m_impl->graph
-            ? m_impl->graph->CreateTexture(desc)
+            ? m_impl->graph->CreateTexture(desc, workClass)
             : RGTextureHandle{};
     }
 
     RGBufferHandle RenderGraphBuilder::CreateBuffer(
-        const RHIBufferDesc& desc)
+        const RHIBufferDesc& desc, RenderWorkClass workClass)
     {
         return m_impl && m_impl->graph
-            ? m_impl->graph->CreateBuffer(desc)
+            ? m_impl->graph->CreateBuffer(desc, workClass)
             : RGBufferHandle{};
     }
 
@@ -2566,6 +2561,12 @@ namespace RVX
         return m_impl->graph->CreateTextureView(texture, desc);
     }
 
+    void RenderGraphBuilder::DeclareNoWork()
+    {
+        if (m_impl && m_impl->pass)
+            m_impl->pass->declaredNoWork = true;
+    }
+
     bool RenderGraphBuilder::RetainSubmissionResource(
         Ref<RefCounted> resource)
     {
@@ -2850,6 +2851,9 @@ namespace RVX
         }
         m_impl->executionResources.clear();
         m_impl->ForgetConstantPage();
+        for (auto& owner : m_impl->importedResourceOwners)
+            execution.RetainResource(std::move(owner));
+        m_impl->importedResourceOwners.clear();
         if (!execution.MarkRecorded())
             return {};
         m_impl->runtimeState = RenderGraphRuntimeState::Transferred;
@@ -3934,6 +3938,7 @@ namespace RVX
         m_impl->passes.clear();
         m_impl->textures.clear();
         m_impl->buffers.clear();
+        m_impl->importedResourceOwners.clear();
         m_impl->textureDescSnapshots.clear();
         m_impl->bufferDescSnapshots.clear();
         m_impl->executionOrder.clear();

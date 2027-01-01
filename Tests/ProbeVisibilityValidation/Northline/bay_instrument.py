@@ -9,21 +9,49 @@ def replace(source, before, after):
     return source.replace(before, after)
 
 
+def trace_bindings(path, source):
+    """Specialize the current shared implementation inside the private Bay TU.
+
+    Bay links a replacement DiffuseGI object but the normal Render library
+    still owns IncidentTrace. A distinct class avoids overriding that ABI.
+    """
+    trace = path.with_name("IncidentTrace.cpp")
+    body = descriptors.transform(trace, trace.read_text(encoding="utf-8-sig"))
+    header = trace.with_suffix(".h").read_text(encoding="utf-8-sig")
+    declaration = header[header.index("    class IncidentTrace final"):].rstrip()
+    body = body[body.index("namespace RVX\n{") + len("namespace RVX\n{"):].rstrip()
+    if not declaration.endswith("};\n}") or not body.endswith("}\n}"):
+        raise ValueError("Unexpected incident trace class or namespace")
+    local = (declaration[:-1] + body[:-1]).replace("IncidentTrace", "BayIncidentTrace")
+    if local.count("const IncidentScene& scene") != 4:
+        raise ValueError("Unexpected shared incident trace signatures")
+    local = local.replace("const IncidentScene& scene", "DiffuseGIFrame& scene")
+    local = replace(local, "commands.DispatchRays({dispatch.table.Get(), scene.width, scene.height, 1});",
+                    """if (!scene.bay.Dispatch(commands, dispatch.table.Get(), scene.width, scene.height))
+            return fail("Bay trace timestamp unavailable");""")
+    source = replace(source, "Ref<IncidentTrace> trace;", "Ref<BayIncidentTrace> trace;")
+    source = replace(source, "MakeRef<IncidentTrace>(dispatch)", "MakeRef<BayIncidentTrace>(dispatch)")
+    anchor = "    namespace\n    {\n        bool EnvironmentOnly("
+    return replace(source, anchor, local + "\n" + anchor)
+
+
 def coverage_bindings(path, source):
     """Read the same frame's GBuffer material slot through a graph-owned view."""
     if path.name == "RayTracingPipelines.cpp":
-        anchor = "bindings.AddBinding(781,RHIBindingType::SampledTexture,visibility);"
-        return replace(source, anchor, anchor + "\n    " + anchor.replace("781", "782"))
+        anchor = "        bindings.AddBinding(782, RHIBindingType::StorageTexture, visibility);"
+        return replace(source, anchor, anchor + """
+    else
+        bindings.AddBinding(782, RHIBindingType::SampledTexture, visibility);""")
     for before, after in (
-        ("RGTextureHandle output{}, depth{}", "RGTextureHandle material{}, output{}, depth{}"),
-        ("RGTextureViewHandle outputView{}", "RGTextureViewHandle materialView{}, outputView{}"),
+        ("RGTextureHandle output{}, response{}", "RGTextureHandle material{}, output{}, response{}"),
+        ("RGTextureViewHandle m_depth{}", "RGTextureViewHandle m_material{}, m_depth{}"),
         ("!lighting.worldNormal.IsValid()", "!lighting.materialIdentity.IsValid() || !lighting.worldNormal.IsValid()"),
         ("frame->normal=lighting.worldNormal;", "frame->normal=lighting.worldNormal; frame->material=lighting.materialIdentity;"),
-        ("frame->normalView=ReadTexture(b,frame->normal);", """frame->normalView=ReadTexture(b,frame->normal);
-                frame->materialView=ReadTexture(b,frame->material);"""),
-        ("if(!depth||!normal||!response", """auto* material=c.GetTextureView(f.materialView);
-                if(!material||!depth||!normal||!response"""),
-        (".BindTexture(781,specular);", ".BindTexture(781,specular).BindTexture(782,material);"),
+        ("m_normal = read(scene.normal);", """m_normal = read(scene.normal);
+        m_material = read(scene.material);"""),
+        ("if (!depth || !normal || !response", """auto* material = context.GetTextureView(m_material);
+        if (!material || !depth || !normal || !response"""),
+        (".BindTexture(781, specular);", ".BindTexture(781, specular).BindTexture(782, material);"),
         ("sizeof(GIConstants) == 208", "sizeof(GIConstants) == 256"),
         # Reuse the compute descriptor layout, but finish partials on a
         # dedicated graph edge before any spatial or history consumer.
@@ -45,8 +73,8 @@ def coverage_bindings(path, source):
         ("resources.frame=*pending;", """resources.frame=*pending;
         resources.reduction=resources.frame->bay.reductionPending;"""),
         ("context.litReflections?1u:0u,0,0}};", "context.litReflections?1u:0u,resources.reduction?1u:0u,0}};"),
-        ("output=graph.CreateTexture(desc);\n        if(!output.IsValid()) {error=\"GI replacement",
-         "output=resources.reduction ? resources.frame->output : graph.CreateTexture(desc);\n"
+        ("output = graph.CreateTexture(desc, RenderWorkClass::Lighting);\n        if(!output.IsValid()) {error=\"GI replacement",
+         "output=resources.reduction ? resources.frame->output : graph.CreateTexture(desc, RenderWorkClass::Lighting);\n"
          "        if(!output.IsValid()) {error=\"GI replacement"),
         (" view.format=RHIFormat::RGBA16_FLOAT;\n                d.outputView=b.Write(b.CreateTextureView(output,view),MakeRGAccessDesc(RHIResourceState::UnorderedAccess,RHIShaderStage::Compute));",
          """ view.format=RHIFormat::RGBA16_FLOAT;
@@ -149,6 +177,7 @@ bool ApplyBayLampTick(SampleContext& context, uint64 tick)""")
         return coverage_bindings(path, source) if coverage else source
     if path.name != "DiffuseGI.cpp":
         raise ValueError(path)
+    source = trace_bindings(path, source)
     source = replace(source, "namespace RVX\n{", """#include "BayCache.h"
 namespace RVX
 {""")
@@ -173,6 +202,13 @@ namespace RVX
         "return pointLight.lightId != 0 ? sizeof(PointBounce::Counters) : PointBounce::RVX_GI_BASE_BYTES;",
         "return bay.readbackBytes;")
     source = replace(source, "PointBounce::Constants pointBounce{};", "Bay::Constants bay{};")
+    # Bay owns the mutually exclusive b6 tail, so no point-light payload
+    # may overwrite it. Preserve the ordinary producer in the Render library.
+    start = source.index("        if (frame->pointLights.enabled)\n        {\n            // b6")
+    end = source.index("        frame->constants=Upload(", start)
+    source = source[:start] + """        if (frame->pointLights.enabled || context.pointBounceProbe || split)
+            return fail("Bay cannot share the point-light constant tail");
+""" + source[end:]
     source = replace(source, "offsetof(GIConstants, pointBounce)", "offsetof(GIConstants, bay)")
     source = replace(source, "sizeof(GIConstants) == 224", "sizeof(GIConstants) == 208")
     start = source.index("        if (context.pointBounceProbe)\n        {\n            // For a world-space point")
@@ -207,9 +243,6 @@ namespace RVX
                 }
             });
         })) return fail""")
-    source = replace(source, "c.Commands().DispatchRays({f.table.Get(),f.width,f.height,1}); f.dispatched=true;",
-        """f.dispatched=f.bay.Dispatch(c.Commands(),f.table.Get(),f.width,f.height);
-                if (!f.dispatched) c.MarkExecutionFailed("Bay trace timestamp unavailable");""")
     source = replace(source, 'return graph.AddPass<ReadbackData>("DiffuseGIDiagnosticReadback",RenderGraphPassType::Copy,',
         '''return graph.AddGraphCallback("BayPublish", context, [&](RenderGraph& owner) {
             owner.AddPass<ReadbackData>("DiffuseGIDiagnosticReadback",RenderGraphPassType::Copy,RenderGraphQueueAffinity::Graphics,''')
@@ -242,9 +275,9 @@ namespace RVX
                     counts[4] |= 0x8000000;
                     frame->bay.Abandon();
                 }""")
-    source = replace(source, "{ m_pending.clear(); m_completed={};", """{
-        if (Bay::session && Bay::session->owner==this) Bay::session.reset();
-        m_pending.clear(); m_completed={};""")
+    shutdown = "    void DiffuseGI::Shutdown()\n    {"
+    source = replace(source, shutdown, shutdown+
+        "\n        if (Bay::session && Bay::session->owner==this) Bay::session.reset();")
     if coverage:
         source = coverage_bindings(path, source)
     if motion:
