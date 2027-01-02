@@ -1,3 +1,4 @@
+#include "Features/TransparentDrawQueue.h"
 #include "Features/TranslucencyFeatureAdapter.h"
 
 #include "Features/DefaultRenderPassBundle.h"
@@ -993,26 +994,31 @@ void TranslucencyFeatureAdapter::AddPasses(
         return;
     }
 
+    std::shared_ptr<TransparentDrawQueue> featureDraws;
+    if (auto draws = blackboard.TakeTransparentDraws(); !draws.empty())
+        featureDraws = std::make_shared<TransparentDrawQueue>(std::move(draws), inputs->reactiveMask,
+                                                              m_preparedContext.outputExtent);
     if (meshRecording.IsPrepared())
     {
         bool meshDirectRecorded = false;
-        if (!builder.AddGraphCallback(
-                "TransparentSortedAndAdditive",
-                context,
-                [&](RenderGraph& graph)
-                {
-                    meshDirectRecorded = transparentPass->RecordDirect(
-                        graph,
-                        meshRecording,
-                        activeSceneColor,
-                        meshReactive);
-                }) ||
+        if (!builder.AddGraphCallback("TransparentSortedAndAdditive", context,
+                                      [&](RenderGraph& graph)
+                                      {
+                                          meshDirectRecorded = transparentPass->RecordDirect(
+                                              graph, meshRecording, activeSceneColor, meshReactive, featureDraws);
+                                      }) ||
             !meshDirectRecorded)
         {
             SetCompositionFailure(
                 "TransparentPass sorted/additive recording failed");
             return;
         }
+    }
+    if (featureDraws && !featureDraws->WasSetUp() &&
+        !AddTransparentDrawPass(builder, featureDraws, activeSceneColor, inputs->deviceDepth))
+    {
+        SetCompositionFailure("The transparent draws of the features could not be recorded");
+        return;
     }
 
     if (particlePreparation.recording != nullptr)

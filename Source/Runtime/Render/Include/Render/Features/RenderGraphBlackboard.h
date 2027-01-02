@@ -6,6 +6,7 @@
  */
 
 #include "Render/Features/RenderFeatureTypes.h"
+#include "Render/Features/TransparentDraw.h"
 #include "Render/Graph/RenderGraph.h"
 #include "Render/Graph/RenderGraphExecutionReceipt.h"
 #include "Render/Lighting/VolumetricLightingFramePlan.h"
@@ -19,6 +20,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace RVX
 {
@@ -905,6 +907,13 @@ namespace RVX
         /** @brief A later feature of this frame reads SceneDepthSnapshot. */
         void RequestSceneDepthSnapshot() noexcept { m_sceneDepthSnapshotRequested = true; }
         [[nodiscard]] bool IsSceneDepthSnapshotRequested() const noexcept { return m_sceneDepthSnapshotRequested; }
+
+        /** @brief Draw something among the transparent objects of this frame. */
+        void SubmitTransparentDraw(TransparentDraw draw) { m_transparentDraws.push_back(std::move(draw)); }
+        [[nodiscard]] std::vector<TransparentDraw> TakeTransparentDraws()
+        {
+            return std::exchange(m_transparentDraws, {});
+        }
 
         template<typename Entry>
         [[nodiscard]] RenderGraphBlackboardCode Publish(
@@ -1962,6 +1971,7 @@ namespace RVX
 
         RenderGraphBlackboardProvenance m_provenance{};
         bool m_sceneDepthSnapshotRequested = false;
+        std::vector<TransparentDraw> m_transparentDraws;
         Entries m_entries{};
         std::array<RenderFeatureId,
                    static_cast<size_t>(RenderBlackboardResourceId::Count)>

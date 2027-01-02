@@ -3,6 +3,7 @@
  * @brief Recording-isolated transparent geometry pass implementation.
  */
 
+#include "Features/TransparentDrawQueue.h"
 #include "Render/Passes/TransparentPass.h"
 #include "Render/Animation/RenderDeformationFrameResources.h"
 
@@ -170,6 +171,7 @@ namespace RVX
             PipelineCache* pipelineCache = nullptr;
             MaterialSystem* materialSystem = nullptr;
             RasterObjectBindingSnapshot bindings{};
+            std::shared_ptr<TransparentDrawQueue> featureDraws;
             RGTextureHandle colorHandle{};
             RGTextureHandle depthHandle{};
             RGTextureHandle opaqueSceneColorPyramidReadHandle{};
@@ -1921,6 +1923,16 @@ namespace RVX
                     continue;
                 }
 
+                const RenderDrawItem& item = data.frameSnapshot->transparentDrawItems[draw.sourceOrdinal];
+                if (data.featureDraws && data.featureDraws->HasDrawBehind(item))
+                {
+                    ctx.EndRenderPass();
+                    data.featureDraws->DrawBehind(item, context);
+                    ctx.BeginRenderPass(renderPassDesc);
+                    ctx.SetViewport(viewport);
+                    ctx.SetScissor(scissor);
+                    currentPipeline = nullptr;
+                }
                 RHIPipeline* pipeline = draw.pipeline.Get();
                 if (pipeline != currentPipeline)
                 {
@@ -1986,6 +1998,8 @@ namespace RVX
                 }
             }
             ctx.EndRenderPass();
+            if (data.featureDraws)
+                data.featureDraws->DrawRest(context);
             const bool succeeded = !executionFailed &&
                 (data.stagedRecording
                      ? executedStageDrawCount == data.draws.size()
@@ -2353,11 +2367,9 @@ namespace RVX
         return PreparedTranslucencyRecording(std::move(state));
     }
 
-    bool TransparentPass::RecordDirect(
-        RenderGraph& graph,
-        PreparedTranslucencyRecording& prepared,
-        RGTextureHandle sceneHDR,
-        RGTextureHandle reactiveMask)
+    bool TransparentPass::RecordDirect(RenderGraph& graph, PreparedTranslucencyRecording& prepared,
+                                       RGTextureHandle sceneHDR, RGTextureHandle reactiveMask,
+                                       std::shared_ptr<TransparentDrawQueue> featureDraws)
     {
         const std::shared_ptr<TransparentStagedRecordingState>& state =
             prepared.m_state;
@@ -2381,6 +2393,7 @@ namespace RVX
             static_cast<GraphPassMetadata&>(passData) = state->prepared;
             passData.draws = state->prepared.draws;
             passData.publishLightingEvidence = true;
+            passData.featureDraws = std::move(featureDraws);
             drawCount = static_cast<uint32>(passData.draws.size());
         }
         if (drawCount == 0)
@@ -2396,9 +2409,10 @@ namespace RVX
                 data.execution.view.colorTarget = sceneHDR;
                 data.execution.view.reactiveMaskTarget = reactiveMask;
                 if (!PrepareRecording(data, builder))
-                {
                     data.draws.clear();
-                }
+                else if (data.featureDraws)
+                    data.featureDraws->Setup(builder, data.colorViewHandle, data.depthViewHandle,
+                                             data.reactiveMaskHandle, data.reactiveMaskViewHandle);
             },
             [state](const GraphPassData& data, RenderGraphPassContext& context)
             {

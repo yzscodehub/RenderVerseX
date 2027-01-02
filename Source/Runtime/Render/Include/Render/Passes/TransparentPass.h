@@ -18,6 +18,7 @@
 
 namespace RVX
 {
+    class TransparentDrawQueue;
     class RenderResourceRegistry;
     class ClusteredLighting;
     class LightManager;
@@ -145,11 +146,9 @@ namespace RVX
          * `sceneHDR`. The method keeps the order of the prepared list and may be
          * called once per recording.
          */
-        [[nodiscard]] bool RecordDirect(
-            RenderGraph& graph,
-            PreparedTranslucencyRecording& prepared,
-            RGTextureHandle sceneHDR,
-            RGTextureHandle reactiveMask);
+        [[nodiscard]] bool RecordDirect(RenderGraph& graph, PreparedTranslucencyRecording& prepared,
+                                        RGTextureHandle sceneHDR, RGTextureHandle reactiveMask,
+                                        std::shared_ptr<TransparentDrawQueue> featureDraws = {});
 
         /** Records the sealed draws once, without altering color-route receipts.
          * Raw flags retain the unadmitted marker until material/LOD and overlap
