@@ -125,7 +125,7 @@ def capture_one(config: str, item: dict, folder: Path) -> str:
                "--pipeline", item["pipeline"], "--width", str(item.get("width", 1280)),
                "--height", str(item.get("height", 720)), "--frames", str(tick + 1),
                "--fixed-delta", FIXED_DELTA, "--capture-tick", str(tick), "--wait-ready",
-               "--ready-timeout-ms", "45000", "--no-validation", "--screenshot", str(image),
+               "--ready-timeout-ms", "45000", "--ready-max-frames", "10000", "--no-validation", "--screenshot", str(image),
                "--report", str(folder / f"{item['id']}.json"), *item.get("args", [])]
     if "renderPath" in item:
         command += ["--render-path", item["renderPath"]]
@@ -141,7 +141,9 @@ def capture_one(config: str, item: dict, folder: Path) -> str:
     if code == 0 and image.is_file():
         return ""
     lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-    reason = next((line for line in lines if "[error]" in line), lines[0] if lines else "no output")
+    notable = [line for line in lines if line.strip() and "[info]" not in line and "[debug]" not in line]
+    reason = next((line for line in notable if "[error]" in line),
+                  notable[0] if notable else "no error message")
     return reason.strip()[:300]
 
 

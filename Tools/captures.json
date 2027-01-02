@@ -14,6 +14,12 @@
     {"id": "temporal-aa", "sample": "temporal-aa", "pipeline": "forward-plus", "tolerance": {"max": 255, "mean": 0.3}},
     {"id": "render-pipeline", "sample": "render-pipeline", "pipeline": "forward-plus"},
     {"id": "room", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "direct", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 8, "mean": 0.001}},
-    {"id": "room-gpu-driven", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "gpu-driven", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}}
+    {"id": "room-gpu-driven", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "gpu-driven", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}},
+    {"id": "pbr", "sample": "pbr-materials", "pipeline": "deferred"},
+    {"id": "pbr-forward", "sample": "pbr-materials", "pipeline": "forward-plus"},
+    {"id": "gpu-driven", "sample": "gpu-driven", "pipeline": "forward-plus"},
+    {"id": "smoke", "sample": "particle-smoke", "pipeline": "forward-plus", "tick": 180},
+    {"id": "interior", "sample": "interior-rendering", "pipeline": "deferred"},
+    {"id": "character", "sample": "animation-character", "pipeline": "forward-plus"}
   ]
 }
