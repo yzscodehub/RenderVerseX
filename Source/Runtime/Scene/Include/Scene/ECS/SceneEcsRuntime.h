@@ -9,6 +9,7 @@
 #include "ECS/ProcessorScheduler.h"
 #include "ECS/Registry.h"
 #include "Scene/ECS/AnimationFragments.h"
+#include "Scene/ECS/FragmentOwners.h"
 #include "Scene/ECS/FrozenSceneSnapshot.h"
 #include "Scene/ECS/Fragments.h"
 #include "Scene/ECS/RetirementFragments.h"
@@ -906,6 +907,12 @@ namespace RVX::SceneECS
          */
         [[nodiscard]] bool RemoveProcessorRegistrationScope(
             ProcessorRegistrationScope& scope);
+        /** @brief Name the owner of fragments until the open scope is removed. Returns its domain, 0 on failure. */
+        [[nodiscard]] CleanupDomainMask RegisterFragmentOwner(std::string name, std::vector<OwnedFragment> fragments);
+        /** @brief Entities that wait until the owner of the domain has released them. */
+        [[nodiscard]] std::vector<ECS::EntityHandle> GetEntitiesToRelease(CleanupDomainMask domain) const;
+        /** @brief Names of the fragment owners that entities wait for, empty if there are none. */
+        [[nodiscard]] std::string GetAwaitedFragmentOwners() const;
         /** @brief Check that the caller is the Scene owner and no tick or processor is executing. */
         [[nodiscard]] bool IsProcessorRegistrationSafe() const;
         /**
@@ -1051,6 +1058,11 @@ namespace RVX::SceneECS
             }
             else
             {
+                if constexpr (ModuleFragment<T>)
+                {
+                    if (!m_fragmentOwners.Accepts(typeid(T)))
+                        return false;
+                }
                 const EntityLifecycleState* lifecycle =
                     m_registry.TryGet<EntityLifecycleState>(entity);
                 return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
@@ -1254,6 +1266,7 @@ namespace RVX::SceneECS
         std::optional<uint64> m_activeProcessorRegistrationScope;
         uint64 m_cleanupConsumerScopeId = 0;
         CleanupDomainMask m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
+        FragmentOwners m_fragmentOwners;
         uint64 m_nextProcessorRegistrationScopeId = 1;
         std::vector<ECS::ProcessorConflict> m_processorConflicts;
         std::string m_processorCompileError;
@@ -1359,6 +1372,11 @@ namespace RVX::SceneECS
             }
             else
             {
+                if constexpr (ModuleFragment<T>)
+                {
+                    if (!m_runtime->m_fragmentOwners.Accepts(typeid(T)))
+                        return RejectRecording(ECS::CommandError::OperationRejected);
+                }
                 try
                 {
                     m_fragmentRecorders.emplace_back(

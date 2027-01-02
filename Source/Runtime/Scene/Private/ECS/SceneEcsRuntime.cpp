@@ -113,7 +113,7 @@ CleanupDomainMask SceneEcsRuntime::InferRequiredCleanupDomains(
         domains |= ToCleanupDomainMask(CleanupDomain::Render);
     }
 
-    return domains;
+    return domains | m_fragmentOwners.FindDomains(m_registry, entity);
 }
 
 std::optional<CleanupDomainMask> SceneEcsRuntime::ResolveDestroyCleanupDomains(
@@ -130,7 +130,8 @@ std::optional<CleanupDomainMask> SceneEcsRuntime::ResolveDestroyCleanupDomains(
     // Ask every registered consumer even if inference no longer sees it.
     const CleanupDomainMask domains = InferRequiredCleanupDomains(entity, m_cleanupConsumers);
     if (m_cleanupConsumerScopeId != 0 &&
-        (domains != m_cleanupConsumers || m_registry.HasTag<SpecializedRenderRetirement>(entity)))
+        ((domains & ~RVX_MODULE_CLEANUP_DOMAINS) != m_cleanupConsumers ||
+         m_registry.HasTag<SpecializedRenderRetirement>(entity)))
     {
         return std::nullopt;
     }
@@ -490,6 +491,7 @@ bool SceneEcsRuntime::RemoveProcessorRegistrationScope(
             m_cleanupConsumerScopeId = 0;
             m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
         }
+        m_fragmentOwners.RemoveScope(scope.m_scopeId);
         m_processorRegistrationScopes.erase(scope.m_scopeId);
         scope.m_sceneRuntimeId = {};
         scope.m_scopeId = 0;
@@ -583,6 +585,7 @@ void SceneEcsRuntime::ClearProcessors()
     m_activeProcessorRegistrationScope.reset();
     m_cleanupConsumerScopeId = 0;
     m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
+    m_fragmentOwners.Clear();
     for (ECS::ProcessorScheduler& scheduler : m_variableSchedulers)
     {
         scheduler.Clear();

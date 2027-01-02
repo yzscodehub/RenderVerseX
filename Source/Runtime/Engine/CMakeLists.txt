@@ -18,6 +18,8 @@ target_sources(RVX_Engine PRIVATE
     Private/ECS/EcsSceneRenderProofGateway.cpp
     Private/ECS/EcsRenderRuntimeComposition.cpp
     Private/ECS/WorldEcsRuntimeComposition.cpp
+    Private/Modules/ModuleHost.cpp
+    Private/Modules/WorldModules.cpp
 )
 
 target_include_directories(RVX_Engine PUBLIC
@@ -38,6 +40,7 @@ target_link_libraries(RVX_Engine PUBLIC
 
     # World & Scene
     RVX_World
+    RVX::ModuleApi
 
     # Rendering
     RVX::Render

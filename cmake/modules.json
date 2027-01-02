@@ -32,6 +32,7 @@
     {"id": "ResourceRuntime", "path": "Source/Runtime/ResourceRuntime", "layer": "scene", "prefixes": ["Resource", "ResourceRuntime"], "also": ["Animation"]},
     {"id": "Scene", "path": "Source/Runtime/Scene", "layer": "scene"},
     {"id": "AnimationSceneAdapters", "path": "Source/Runtime/AnimationSceneAdapters", "layer": "adapter", "also": ["ResourceSceneAdapters"]},
+    {"id": "ModuleApi", "path": "Source/Runtime/ModuleApi", "layer": "adapter"},
     {"id": "RenderExtraction", "path": "Source/Runtime/RenderExtraction", "layer": "adapter"},
     {"id": "ResourceSceneAdapters", "path": "Source/Runtime/ResourceSceneAdapters", "layer": "adapter"},
     {"id": "RuntimeServices", "path": "Source/Runtime/RuntimeServices", "layer": "adapter", "prefixes": ["Runtime"], "also": ["HAL"]},

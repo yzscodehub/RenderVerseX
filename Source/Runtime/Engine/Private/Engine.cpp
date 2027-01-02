@@ -7,6 +7,7 @@
 
 #include "ECS/EcsRenderRuntimeComposition.h"
 #include "ECS/WorldEcsRuntimeComposition.h"
+#include "Modules/ModuleHost.h"
 #include "Core/Job/JobSystem.h"
 #include "Core/Log.h"
 #include "Particle/ECS/ParticleEcsRuntimeGateway.h"
@@ -73,7 +74,7 @@ namespace
 } // namespace
 
 Engine::Engine(EngineRuntimeDependencies dependencies)
-    : m_runtimeDependencies(std::move(dependencies))
+    : m_runtimeDependencies(std::move(dependencies)), m_modules(std::make_unique<ModuleHost>())
 {
     if (s_instance == nullptr)
     {
@@ -168,6 +169,14 @@ bool Engine::Initialize()
         return fail("invalid-render-frame-settings");
     }
 
+    // A missing module is a mistake in the application. Say so before anything starts.
+    std::string moduleError;
+    if (!m_modules->Register(moduleError))
+    {
+        RVX_CORE_ERROR("{}", moduleError);
+        return fail("module-registration-failed");
+    }
+
     const char* stage = "runtime-initialization-failed";
     try
     {
@@ -219,6 +228,13 @@ bool Engine::Initialize()
             m_particleEcsGateway = std::make_unique<Particle::ParticleEcsRuntimeGateway>(
                 resources->GetManager(), resources);
             m_waterEcsGateway = std::make_unique<Water::WaterEcsRuntimeGateway>();
+        }
+
+        stage = "module-start-failed";
+        if (!m_modules->Start(moduleError))
+        {
+            RVX_CORE_ERROR("{}", moduleError);
+            return fail(stage);
         }
     }
     catch (const std::exception& exception)
@@ -429,6 +445,7 @@ void Engine::Shutdown()
     // Every World composition has completed its owner-thread drain, including feature bridge
     // side tables and frozen feature snapshots. The Engine-global gateways can now release their
     // final Resource leases while ResourceSubsystem is still initialized.
+    m_modules->Stop();
     m_waterEcsGateway.reset();
     m_particleEcsGateway.reset();
 
@@ -461,6 +478,16 @@ void Engine::Shutdown()
     m_lastShutdownDiagnostics = std::move(shutdown);
     RVX_CORE_INFO("=== RenderVerseX Engine Shutdown Complete ===");
 }
+
+void Engine::AddModule(std::unique_ptr<IModule> module)
+{
+    if (!m_modules->Add(std::move(module)))
+    {
+        RVX_CORE_ERROR("Add modules before the engine is initialized");
+    }
+}
+
+const ModuleServices& Engine::GetModuleServices() const { return m_modules->GetServices(); }
 
 World* Engine::CreateWorld(const std::string& name)
 {
@@ -548,6 +575,7 @@ World* Engine::CreateWorld(const WorldConfig& config)
         }
         options.particleGateway = config.features.particles ? m_particleEcsGateway.get() : nullptr;
         options.waterGateway = config.features.water ? m_waterEcsGateway.get() : nullptr;
+        options.modules = m_modules.get();
         Resource::ResourceSubsystem* resources = GetSubsystem<Resource::ResourceSubsystem>();
         entry.ecsRuntime = std::make_unique<WorldEcsRuntimeComposition>(
             entry.world->GetSceneEcsRuntime(),
@@ -556,7 +584,8 @@ World* Engine::CreateWorld(const WorldConfig& config)
             std::move(options));
         if (!entry.ecsRuntime->Initialize())
         {
-            RVX_CORE_ERROR("Failed to initialize ECS composition for World '{}'", config.name);
+            RVX_CORE_ERROR("Failed to initialize ECS composition for World '{}': {}", config.name,
+                           entry.ecsRuntime->GetDiagnostics().lastDiagnostic);
             return nullptr;
         }
 
@@ -1033,6 +1062,7 @@ bool Engine::DrainFailedInitialization(EngineShutdownDiagnostics& shutdown)
 
     // Failed initialization never publishes a World, so no bridge consumer can retain these
     // owners. Release them before ResourceSubsystem is deinitialized.
+    m_modules->Stop();
     m_waterEcsGateway.reset();
     m_particleEcsGateway.reset();
 

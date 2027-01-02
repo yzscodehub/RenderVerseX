@@ -4,6 +4,7 @@
 add_library(RVX_Scene STATIC)
 
 target_sources(RVX_Scene PRIVATE
+    Private/ECS/FragmentOwners.cpp
     Private/ECS/FrozenSceneSnapshot.cpp
     Private/ECS/SceneFeatureSnapshotStore.cpp
     Private/ECS/SceneSkinningSnapshotStore.cpp

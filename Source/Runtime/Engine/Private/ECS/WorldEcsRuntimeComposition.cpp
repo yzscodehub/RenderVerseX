@@ -166,12 +166,19 @@ bool WorldEcsRuntimeComposition::Initialize()
         // Direct retirements must be answerable by this scope's actual processors.
         using SceneECS::CleanupDomain;
         SceneECS::CleanupDomainMask consumers = ToCleanupDomainMask(CleanupDomain::Render);
+        std::string moduleError;
+        if (m_options.modules != nullptr && !m_worldModules.Create(*m_options.modules, m_runtime, moduleError))
+        {
+            RollBackInitialization(std::move(moduleError));
+            return false;
+        }
         if (!m_genericRetirement->GetDiagnostics().processorRegistered ||
             !RegisterProcessors(consumers) ||
             !m_runtime.CompileProcessors() ||
             !m_runtime.CloseProcessorScopeWithCleanupConsumers(*m_processorRegistrationScope, consumers))
         {
-            RollBackInitialization("ECS bridge processor registration or unified compilation failed.");
+            RollBackInitialization("ECS bridge processor registration or unified compilation failed. " +
+                                   m_runtime.GetLastProcessorCompileError());
             return false;
         }
         if (m_resources != nullptr)
@@ -801,6 +808,7 @@ void WorldEcsRuntimeComposition::RollBackInitialization(std::string diagnostic) 
     m_modelCoordinator.reset();
     m_environmentCoordinator.reset();
     m_genericRetirement.reset();
+    m_worldModules.Clear();
     m_waterBridge.reset();
     m_particleBridge.reset();
     m_animationBridge.reset();
@@ -1047,7 +1055,9 @@ bool WorldEcsRuntimeComposition::IsShutdownDrained() noexcept
     }
     if (!sceneDrained)
     {
-        SetDiagnostic("Scene ECS lifecycle cleanup remains active during shutdown drain.");
+        const std::string owners = m_runtime.GetAwaitedFragmentOwners();
+        SetDiagnostic(owners.empty() ? "Scene ECS lifecycle cleanup remains active during shutdown drain."
+                                     : "Entities wait until these modules release them: " + owners);
         return false;
     }
     return true;
@@ -1068,6 +1078,7 @@ bool WorldEcsRuntimeComposition::ReleaseRuntimeStateAfterDrain() noexcept
     m_modelCoordinator.reset();
     m_environmentCoordinator.reset();
     m_genericRetirement.reset();
+    m_worldModules.Clear();
     m_waterBridge.reset();
     m_particleBridge.reset();
     if (m_options.resourceAnimationEvaluator != nullptr)

@@ -136,6 +136,22 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
+    NAME ModuleInterfaceValidation
+    LANE integration
+    SOURCES ModuleInterfaceValidation/main.cpp
+    LIBS
+        RVX::Engine
+        RVX::EngineDevelopmentComposition
+        RVX::ModuleApi
+    INCLUDES
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private/ECS
+    TAGS subsystem.engine subsystem.world subsystem.scene subsystem.ecs
+    TIMEOUT 30
+)
+
+rvx_add_gtest(
     NAME EcsRenderEntityRetirementCoordinatorValidation
     LANE integration
     SOURCES EcsRenderEntityRetirementCoordinatorValidation/main.cpp

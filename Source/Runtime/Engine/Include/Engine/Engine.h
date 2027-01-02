@@ -26,6 +26,9 @@ namespace RVX
 {
     // Forward declarations
     class EcsRenderRuntimeComposition;
+    class IModule;
+    class ModuleHost;
+    class ModuleServices;
     class WorldEcsRuntimeComposition;
     class World;
     struct WorldConfig;
@@ -177,6 +180,20 @@ namespace RVX
         {
             return m_subsystems.HasSubsystem<T>();
         }
+
+        // =====================================================================
+        // Modules
+        // =====================================================================
+
+        /**
+         * @brief Add an optional module. Call it before Initialize.
+         *
+         * Initialize fails if a module that it needs is missing. The order of the calls
+         * does not matter, the modules start in the order of their dependencies.
+         */
+        void AddModule(std::unique_ptr<IModule> module);
+        /** @brief Services of the modules, available between Initialize and Shutdown. */
+        [[nodiscard]] const ModuleServices& GetModuleServices() const;
 
         // =====================================================================
         // World Management
@@ -392,6 +409,8 @@ namespace RVX
         // before the resource-owning Particle gateway or value-only Water gateway resets.
         std::unique_ptr<Particle::ParticleEcsRuntimeGateway> m_particleEcsGateway;
         std::unique_ptr<Water::WaterEcsRuntimeGateway> m_waterEcsGateway;
+        // Worlds hold parts of the modules, so the modules go after them.
+        std::unique_ptr<ModuleHost> m_modules;
         std::map<std::string, WorldEntry> m_worlds;
         World* m_activeWorld = nullptr;
         RenderShutdownResult m_lastRenderShutdownResult{};

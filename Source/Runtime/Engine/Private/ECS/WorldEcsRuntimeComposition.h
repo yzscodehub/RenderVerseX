@@ -10,6 +10,7 @@
 #include "AnimationSceneAdapters/ECS/AnimationEcsBridge.h"
 #include "AnimationSceneAdapters/ECS/EcsAnimationAssetService.h"
 #include "AnimationSceneAdapters/ECS/ResourceAnimationEcsEvaluator.h"
+#include "../Modules/WorldModules.h"
 #include "Engine/ECS/IWorldEcsRuntimeServices.h"
 #include "ResourceSceneAdapters/ECS/EcsEnvironmentLoadCoordinator.h"
 #include "ResourceSceneAdapters/ECS/EcsSceneAssetLoadCoordinator.h"
@@ -67,6 +68,8 @@ namespace RVX
         Particle::IParticleEcsGateway* particleGateway = nullptr;
         /** Optional Engine-global gateway which must outlive this composition. */
         Water::IWaterEcsGateway* waterGateway = nullptr;
+        /** The modules of the engine, already started. They must outlive this composition. */
+        const ModuleHost* modules = nullptr;
     };
 
     /** @brief Per-frame Scene input owned by the World clock. Render publishes separately. */
@@ -238,6 +241,7 @@ namespace RVX
         std::unique_ptr<AnimationSceneAdapters::AnimationEcsBridge> m_animationBridge;
         std::unique_ptr<Particle::ParticleEcsBridge> m_particleBridge;
         std::unique_ptr<Water::WaterEcsBridge> m_waterBridge;
+        WorldModules m_worldModules;
         std::unique_ptr<EcsRenderEntityRetirementCoordinator> m_genericRetirement;
         std::unique_ptr<ResourceSceneAdapters::EcsSceneAssetLoadCoordinator> m_modelCoordinator;
         std::unique_ptr<ResourceSceneAdapters::EcsEnvironmentLoadCoordinator>

@@ -272,6 +272,7 @@ add_subdirectory(Source/Runtime/AnimationSceneAdapters) # Animation runtime to S
 add_subdirectory(Source/Runtime/World)      # World owns the single Scene ECS runtime
 add_subdirectory(Source/Runtime/RenderExtraction) # Frozen ECS values to render contracts
 add_subdirectory(Source/Runtime/Render)       # Render module (includes RenderGraph)
+add_subdirectory(Source/Runtime/ModuleApi)    # How optional modules join the engine
 add_subdirectory(Source/Runtime/Nature)
 add_subdirectory(Source/Runtime/Engine)
 if(RVX_BUILD_DEVELOPER)
