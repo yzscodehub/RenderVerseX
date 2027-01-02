@@ -15,12 +15,8 @@
           "value": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
           "type": "FILEPATH"
         },
-        "RVX_ENABLE_DX11": "ON",
         "RVX_ENABLE_DX12": "ON",
         "RVX_ENABLE_VULKAN": "ON",
-        "RVX_ENABLE_METAL": "OFF",
-        "RVX_ENABLE_OPENGL": "ON",
-        "RVX_BUILD_EDITOR": "OFF",
         "RVX_BUILD_SAMPLES": "ON",
         "RVX_BUILD_TESTS": "ON",
         "RVX_BUILD_DEVELOPER": "ON",
@@ -47,12 +43,8 @@
           "value": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
           "type": "FILEPATH"
         },
-        "RVX_ENABLE_DX11": "OFF",
         "RVX_ENABLE_DX12": "OFF",
         "RVX_ENABLE_VULKAN": "ON",
-        "RVX_ENABLE_METAL": "OFF",
-        "RVX_ENABLE_OPENGL": "ON",
-        "RVX_BUILD_EDITOR": "OFF",
         "RVX_BUILD_SAMPLES": "ON",
         "RVX_BUILD_TESTS": "ON",
         "RVX_BUILD_DEVELOPER": "ON",
@@ -67,38 +59,6 @@
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
-      }
-    },
-    {
-      "name": "mac_arm64_base",
-      "hidden": true,
-      "generator": "Ninja",
-      "cacheVariables": {
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "CMAKE_TOOLCHAIN_FILE": {
-          "value": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
-          "type": "FILEPATH"
-        },
-        "RVX_ENABLE_DX11": "OFF",
-        "RVX_ENABLE_DX12": "OFF",
-        "RVX_ENABLE_VULKAN": "OFF",
-        "RVX_ENABLE_METAL": "ON",
-        "RVX_BUILD_EDITOR": "OFF",
-        "CMAKE_OSX_ARCHITECTURES": "arm64",
-        "VCPKG_TARGET_TRIPLET": "arm64-osx",
-        "RVX_BUILD_SAMPLES": "ON",
-        "RVX_BUILD_TESTS": "ON",
-        "RVX_BUILD_DEVELOPER": "ON",
-        "RVX_BUILD_PROGRAMS": "ON",
-        "RVX_BUILD_SHIPPING_PRODUCTS": "OFF",
-        "RVX_BUILD_SHIPPING_TESTS": "OFF",
-        "RVX_ENABLE_FBX": "ON",
-        "VCPKG_MANIFEST_FEATURES": "fbx"
-      },
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Darwin"
       }
     },
     {
@@ -137,7 +97,6 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_CXX_COMPILER": "clang++",
         "RVX_ENABLE_TSAN": "ON",
-        "RVX_BUILD_EDITOR": "OFF",
         "RVX_BUILD_SAMPLES": "OFF"
       }
     },
@@ -151,40 +110,18 @@
       }
     },
     {
-      "name": "mac_arm64_debug",
-      "displayName": "macOS arm64 Debug",
-      "inherits": "mac_arm64_base",
-      "binaryDir": "${sourceDir}/build/mac_arm64_debug",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
-      }
-    },
-    {
-      "name": "mac_arm64_release",
-      "displayName": "macOS arm64 Release",
-      "inherits": "mac_arm64_base",
-      "binaryDir": "${sourceDir}/build/mac_arm64_release",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      }
-    },
-    {
       "name": "win_x64_shipping_host_release",
       "displayName": "Windows x64 Shipping Host Tools Release",
       "inherits": "win_x64_base",
       "binaryDir": "${sourceDir}/build/win_x64_shipping_host_release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "RVX_ENABLE_DX11": "OFF",
         "RVX_ENABLE_DX12": "ON",
         "RVX_ENABLE_VULKAN": "OFF",
-        "RVX_ENABLE_METAL": "OFF",
-        "RVX_ENABLE_OPENGL": "OFF",
         "RVX_BUILD_DEVELOPER": "ON",
         "RVX_BUILD_PROGRAMS": "ON",
         "RVX_BUILD_SHIPPING_PRODUCTS": "OFF",
         "RVX_BUILD_SHIPPING_TESTS": "OFF",
-        "RVX_BUILD_EDITOR": "OFF",
         "RVX_BUILD_SAMPLES": "OFF",
         "RVX_BUILD_TESTS": "OFF",
         "RVX_ENABLE_FBX": "OFF",
@@ -198,39 +135,12 @@
       "binaryDir": "${sourceDir}/build/linux_x64_shipping_host_release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "RVX_ENABLE_DX11": "OFF",
         "RVX_ENABLE_DX12": "OFF",
         "RVX_ENABLE_VULKAN": "ON",
-        "RVX_ENABLE_METAL": "OFF",
-        "RVX_ENABLE_OPENGL": "OFF",
         "RVX_BUILD_DEVELOPER": "ON",
         "RVX_BUILD_PROGRAMS": "ON",
         "RVX_BUILD_SHIPPING_PRODUCTS": "OFF",
         "RVX_BUILD_SHIPPING_TESTS": "OFF",
-        "RVX_BUILD_EDITOR": "OFF",
-        "RVX_BUILD_SAMPLES": "OFF",
-        "RVX_BUILD_TESTS": "OFF",
-        "RVX_ENABLE_FBX": "OFF",
-        "VCPKG_MANIFEST_FEATURES": ""
-      }
-    },
-    {
-      "name": "mac_arm64_shipping_host_release",
-      "displayName": "macOS arm64 Shipping Host Tools Release",
-      "inherits": "mac_arm64_base",
-      "binaryDir": "${sourceDir}/build/mac_arm64_shipping_host_release",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "RVX_ENABLE_DX11": "OFF",
-        "RVX_ENABLE_DX12": "OFF",
-        "RVX_ENABLE_VULKAN": "OFF",
-        "RVX_ENABLE_METAL": "ON",
-        "RVX_ENABLE_OPENGL": "OFF",
-        "RVX_BUILD_DEVELOPER": "ON",
-        "RVX_BUILD_PROGRAMS": "ON",
-        "RVX_BUILD_SHIPPING_PRODUCTS": "OFF",
-        "RVX_BUILD_SHIPPING_TESTS": "OFF",
-        "RVX_BUILD_EDITOR": "OFF",
         "RVX_BUILD_SAMPLES": "OFF",
         "RVX_BUILD_TESTS": "OFF",
         "RVX_ENABLE_FBX": "OFF",
@@ -244,11 +154,8 @@
       "binaryDir": "${sourceDir}/build/win_x64_shipping_release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "RVX_ENABLE_DX11": "OFF",
         "RVX_ENABLE_DX12": "ON",
         "RVX_ENABLE_VULKAN": "OFF",
-        "RVX_ENABLE_METAL": "OFF",
-        "RVX_ENABLE_OPENGL": "OFF",
         "RVX_BUILD_DEVELOPER": "OFF",
         "RVX_BUILD_PROGRAMS": "OFF",
         "RVX_BUILD_SHIPPING_PRODUCTS": "ON",
@@ -257,7 +164,6 @@
           "value": "${sourceDir}/build/win_x64_shipping_host_release/Source/Programs/RVXCook/Release/RVXCook.exe",
           "type": "FILEPATH"
         },
-        "RVX_BUILD_EDITOR": "OFF",
         "RVX_BUILD_SAMPLES": "OFF",
         "RVX_BUILD_TESTS": "OFF",
         "RVX_ENABLE_FBX": "OFF",
@@ -271,11 +177,8 @@
       "binaryDir": "${sourceDir}/build/linux_x64_shipping_release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "RVX_ENABLE_DX11": "OFF",
         "RVX_ENABLE_DX12": "OFF",
         "RVX_ENABLE_VULKAN": "ON",
-        "RVX_ENABLE_METAL": "OFF",
-        "RVX_ENABLE_OPENGL": "OFF",
         "RVX_BUILD_DEVELOPER": "OFF",
         "RVX_BUILD_PROGRAMS": "OFF",
         "RVX_BUILD_SHIPPING_PRODUCTS": "ON",
@@ -284,34 +187,6 @@
           "value": "${sourceDir}/build/linux_x64_shipping_host_release/Source/Programs/RVXCook/RVXCook",
           "type": "FILEPATH"
         },
-        "RVX_BUILD_EDITOR": "OFF",
-        "RVX_BUILD_SAMPLES": "OFF",
-        "RVX_BUILD_TESTS": "OFF",
-        "RVX_ENABLE_FBX": "OFF",
-        "VCPKG_MANIFEST_FEATURES": ""
-      }
-    },
-    {
-      "name": "mac_arm64_shipping_release",
-      "displayName": "macOS arm64 Shipping Release",
-      "inherits": "mac_arm64_base",
-      "binaryDir": "${sourceDir}/build/mac_arm64_shipping_release",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "RVX_ENABLE_DX11": "OFF",
-        "RVX_ENABLE_DX12": "OFF",
-        "RVX_ENABLE_VULKAN": "OFF",
-        "RVX_ENABLE_METAL": "ON",
-        "RVX_ENABLE_OPENGL": "OFF",
-        "RVX_BUILD_DEVELOPER": "OFF",
-        "RVX_BUILD_PROGRAMS": "OFF",
-        "RVX_BUILD_SHIPPING_PRODUCTS": "ON",
-        "RVX_BUILD_SHIPPING_TESTS": "ON",
-        "RVX_SHIPPING_HOST_COOK_EXECUTABLE": {
-          "value": "${sourceDir}/build/mac_arm64_shipping_host_release/Source/Programs/RVXCook/RVXCook",
-          "type": "FILEPATH"
-        },
-        "RVX_BUILD_EDITOR": "OFF",
         "RVX_BUILD_SAMPLES": "OFF",
         "RVX_BUILD_TESTS": "OFF",
         "RVX_ENABLE_FBX": "OFF",
@@ -343,14 +218,6 @@
       "configurePreset": "linux_x64_tsan"
     },
     {
-      "name": "mac_arm64_debug",
-      "configurePreset": "mac_arm64_debug"
-    },
-    {
-      "name": "mac_arm64_release",
-      "configurePreset": "mac_arm64_release"
-    },
-    {
       "name": "win_x64_shipping_host_release",
       "configurePreset": "win_x64_shipping_host_release",
       "configuration": "Release",
@@ -366,13 +233,6 @@
       ]
     },
     {
-      "name": "mac_arm64_shipping_host_release",
-      "configurePreset": "mac_arm64_shipping_host_release",
-      "targets": [
-        "RVXCook"
-      ]
-    },
-    {
       "name": "win_x64_shipping_release",
       "configurePreset": "win_x64_shipping_release",
       "configuration": "Release",
@@ -383,13 +243,6 @@
     {
       "name": "linux_x64_shipping_release",
       "configurePreset": "linux_x64_shipping_release",
-      "targets": [
-        "RVXValidationShipping"
-      ]
-    },
-    {
-      "name": "mac_arm64_shipping_release",
-      "configurePreset": "mac_arm64_shipping_release",
       "targets": [
         "RVXValidationShipping"
       ]
@@ -434,29 +287,6 @@
     {
       "name": "linux_x64_shipping_release_shipping",
       "inherits": "linux_x64_shipping_release_lane_base",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "^lane\\.shipping$"
-        }
-      }
-    },
-    {
-      "name": "mac_arm64_shipping_release_lane_base",
-      "hidden": true,
-      "configurePreset": "mac_arm64_shipping_release",
-      "execution": {
-        "noTestsAction": "error"
-      },
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "mac_arm64_shipping_release_shipping",
-      "inherits": "mac_arm64_shipping_release_lane_base",
       "output": {
         "outputOnFailure": true
       },
@@ -735,65 +565,6 @@
       "filter": {
         "include": {
           "label": "^trait\\.tsan$"
-        }
-      }
-    },
-    {
-      "name": "mac_arm64_debug_lane_base",
-      "hidden": true,
-      "configurePreset": "mac_arm64_debug",
-      "execution": {
-        "noTestsAction": "error"
-      },
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "mac_arm64_debug_architecture",
-      "inherits": "mac_arm64_debug_lane_base",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "^lane\\.architecture$"
-        }
-      }
-    },
-    {
-      "name": "mac_arm64_debug_unit",
-      "inherits": "mac_arm64_debug_lane_base",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "^lane\\.unit$"
-        }
-      }
-    },
-    {
-      "name": "mac_arm64_debug_integration",
-      "inherits": "mac_arm64_debug_lane_base",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "^lane\\.integration$"
-        }
-      }
-    },
-    {
-      "name": "mac_arm64_debug_native",
-      "inherits": "mac_arm64_debug_lane_base",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "^suite\\.primary-native$"
         }
       }
     }

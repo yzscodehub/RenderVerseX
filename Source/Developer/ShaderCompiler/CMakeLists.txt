@@ -36,15 +36,12 @@ target_sources(RVX_ShaderCompiler PRIVATE
 if(WIN32)
     target_sources(RVX_ShaderCompiler PRIVATE
         Private/DXCCompiler.cpp
-        Private/DX11SlotMapper.cpp
-        Private/SPIRVCrossTranslator.cpp
         Private/TrackingIncludeHandler.h
         Private/TrackingIncludeHandler.cpp
     )
 else()
     target_sources(RVX_ShaderCompiler PRIVATE
-        Private/DXCCompiler_Apple.cpp
-        Private/SPIRVCrossTranslator.cpp
+        Private/GlslangCompiler.cpp
     )
 endif()
 
@@ -59,21 +56,15 @@ target_link_libraries(RVX_ShaderCompiler PUBLIC
     RVX::ShaderContracts
 )
 
-# Windows: Link DirectX Shader Compiler, D3DCompiler, and SPIRV-Cross for OpenGL support
+# Windows: DirectX Shader Compiler
 if(WIN32)
-    find_package(spirv_cross_core CONFIG REQUIRED)
-    find_package(spirv_cross_glsl CONFIG REQUIRED)
 
     target_link_libraries(RVX_ShaderCompiler PRIVATE
         Microsoft::DirectXShaderCompiler
-        d3dcompiler
-        spirv-cross-core
-        spirv-cross-glsl
     )
 endif()
 
-# Non-Windows: Use glslang for HLSL -> SPIR-V. Apple additionally translates
-# SPIR-V to MSL through SPIRV-Cross.
+# Linux: glslang for HLSL -> SPIR-V. Nobody builds this at the moment.
 if(NOT WIN32)
     # Link glslang for HLSL compilation (HLSL support is built into main library)
     # glslang guards its HLSL-specific consumer API with the same feature
@@ -86,18 +77,8 @@ if(NOT WIN32)
         glslang::glslang
         glslang::glslang-default-resource-limits
         glslang::SPIRV
-        spirv-cross-core
-        spirv-cross-glsl
     )
 
-endif()
-
-if(APPLE)
-    # Link SPIRV-Cross libraries for MSL translation
-    target_link_libraries(RVX_ShaderCompiler PRIVATE
-        spirv-cross-hlsl
-        spirv-cross-msl
-    )
 endif()
 
 # DXC on Windows may emit SPIR-V even in a DX12-only host-tools composition;

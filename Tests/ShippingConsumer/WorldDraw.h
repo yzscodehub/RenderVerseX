@@ -196,7 +196,7 @@ namespace
             rgb.reserve(RequiredWidth * RequiredHeight * 3);
             for (uint32 y = 0; y < RequiredHeight; ++y)
             {
-                const auto row = capture.originBottomLeft ? RequiredHeight - 1 - y : y;
+                const auto row = y;
                 const auto* pixel = capture.bytes.data() + uint64{row} * capture.rowPitch;
                 for (uint32 x = 0; x < RequiredWidth; ++x, pixel += 4)
                 {

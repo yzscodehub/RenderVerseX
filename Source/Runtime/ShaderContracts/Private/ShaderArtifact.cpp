@@ -54,19 +54,15 @@ namespace
 
     bool IsConcreteBackend(RHIBackendType backend) noexcept
     {
-        return backend >= RHIBackendType::DX11 &&
-            backend <= RHIBackendType::OpenGL;
+        return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan;
     }
 
     const char* BackendIdentifier(RHIBackendType backend) noexcept
     {
         switch (backend)
         {
-            case RHIBackendType::DX11: return "DX11";
             case RHIBackendType::DX12: return "DX12";
             case RHIBackendType::Vulkan: return "Vulkan";
-            case RHIBackendType::Metal: return "Metal";
-            case RHIBackendType::OpenGL: return "OpenGL";
             default: return "Unknown";
         }
     }

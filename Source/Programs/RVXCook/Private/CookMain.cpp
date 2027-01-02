@@ -312,11 +312,6 @@ namespace
                             RVX::RHIBackendType& outBackend)
     {
         const std::string backend = ToLower(value);
-        if (backend == "dx11")
-        {
-            outBackend = RVX::RHIBackendType::DX11;
-            return true;
-        }
         if (backend == "dx12")
         {
             outBackend = RVX::RHIBackendType::DX12;
@@ -325,16 +320,6 @@ namespace
         if (backend == "vulkan")
         {
             outBackend = RVX::RHIBackendType::Vulkan;
-            return true;
-        }
-        if (backend == "metal")
-        {
-            outBackend = RVX::RHIBackendType::Metal;
-            return true;
-        }
-        if (backend == "opengl")
-        {
-            outBackend = RVX::RHIBackendType::OpenGL;
             return true;
         }
         return false;
@@ -1736,11 +1721,13 @@ namespace
             << "  --output <dir>        Cooked asset output directory\n"
             << "  --manifest <path>     Manifest path, defaults to <output>/CookManifest.rvxmanifest\n"
             << "  --profile <path>      Versioned cook profile with path-specific options\n"
-            << "    model.material.<ExactName>.transport=anisotropy|sheen|anisotropy+sheen|leaf|solid|subsurface|fiber\n"
+            << "    "
+               "model.material.<ExactName>.transport=anisotropy|sheen|anisotropy+sheen|leaf|solid|subsurface|fiber\n"
             << "    model.material.<ExactName>.transport.<field>=<number> (RGB suffix .red/.green/.blue)\n"
             << "  --shader-catalog <path>\n"
-            << "                        Cook the versioned shader program catalog instead of inferring programs from file names\n"
-            << "  --shader-backend <DX11|DX12|Vulkan|Metal|OpenGL>\n"
+            << "                        Cook the versioned shader program catalog instead of inferring programs from "
+               "file names\n"
+            << "  --shader-backend <DX12|Vulkan>\n"
             << "                        Concrete backend selected for --shader-catalog\n"
             << "  --texture-compression <auto|none|bc1|bc3|bc5|bc7>\n"
             << "                        Texture compression profile, defaults to auto\n"
@@ -1748,7 +1735,8 @@ namespace
             << "                        mesh.optimizeMesh, mesh.generateLODs, mesh.lodCount,\n"
             << "                        mesh.lodReductionFactor, and model.material.* ToonLit overrides\n"
             << "  --rewrite-gltf-texture-uris\n"
-            << "                        Emit runtime .gltf copies with external image URIs redirected to cooked .rva textures\n"
+            << "                        Emit runtime .gltf copies with external image URIs redirected to cooked .rva "
+               "textures\n"
             << "  --model-only          Cook complete glTF model products and their owned dependencies only\n"
             << "  --non-recursive       Only cook files directly under --source\n"
             << "  --fail-on-errors      Return non-zero when any asset fails to cook\n"

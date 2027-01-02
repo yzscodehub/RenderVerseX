@@ -31,8 +31,7 @@ struct PointLight
     float intensity;
     int shadowMapIndex;
     // Keep the 48-byte CPU ABI while avoiding a vec3 at byte offset 36.
-    // That offset is legal in HLSL structured buffers but cannot be emitted
-    // as std430/std140 by SPIRV-Cross for the OpenGL compatibility path.
+    // That offset is legal in HLSL structured buffers but not in std430.
     float padding0;
     float padding1;
     float padding2;

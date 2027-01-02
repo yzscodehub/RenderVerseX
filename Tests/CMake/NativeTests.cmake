@@ -4,9 +4,6 @@ set(RVX_NATIVE_LIFECYCLE_DEFINE "")
 if(WIN32 AND RVX_ENABLE_DX12)
     set(RVX_NATIVE_LIFECYCLE_BACKEND "DX12")
     set(RVX_NATIVE_LIFECYCLE_DEFINE RVX_NATIVE_BACKEND_DX12=1)
-elseif(APPLE AND RVX_ENABLE_METAL)
-    set(RVX_NATIVE_LIFECYCLE_BACKEND "Metal")
-    set(RVX_NATIVE_LIFECYCLE_DEFINE RVX_NATIVE_BACKEND_METAL=1)
 elseif(UNIX AND RVX_ENABLE_VULKAN)
     set(RVX_NATIVE_LIFECYCLE_BACKEND "Vulkan")
     set(RVX_NATIVE_LIFECYCLE_DEFINE RVX_NATIVE_BACKEND_VULKAN=1)
@@ -66,38 +63,6 @@ if(RVX_NATIVE_LIFECYCLE_BACKEND)
         SUITE required-native-lifecycle
         TIMEOUT 180
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        RESOURCE_LOCK rvx_gpu
-    )
-endif()
-
-if(APPLE AND RVX_ENABLE_METAL)
-    rvx_add_gtest(
-        NAME MetalSubmissionValidation
-        LANE native
-        SOURCES
-            NativeRenderLifecycleValidation/MetalSubmission.cpp
-            NativeRenderLifecycleValidation/MetalCompletion.mm
-        LIBS RVX::Core RVX::RHI RVX::RHI_BackendFactory RVX::RHI_Metal
-        INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI_Metal/Private
-        TAGS backend.metal trait.gpu suite.primary-native
-        TIMEOUT 60
-        RESOURCE_LOCK rvx_gpu
-    )
-    set_source_files_properties(NativeRenderLifecycleValidation/MetalCompletion.mm
-        PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-    set_target_properties(MetalSubmissionValidation PROPERTIES OBJCXX_STANDARD 20)
-endif()
-
-# Native compatibility coverage, intentionally outside the primary platform lane.
-if(RVX_ENABLE_OPENGL)
-    rvx_add_gtest(
-        NAME OpenGLSurfaceValidation
-        LANE native
-        SOURCES NativeRenderLifecycleValidation/OpenGLResize.cpp
-        LIBS RVX::Core RVX::RHI RVX::RHI_BackendFactory RVX::RHI_OpenGL glfw
-        INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-        TAGS backend.opengl trait.gpu
-        TIMEOUT 60
         RESOURCE_LOCK rvx_gpu
     )
 endif()
@@ -573,28 +538,6 @@ if(RVX_ENABLE_DX12 OR RVX_ENABLE_VULKAN)
         RESOURCE_LOCK rvx_gpu
         FIXTURES_REQUIRED ${RVX_PARTICLE_NATIVE_FIXTURES}
         ENVIRONMENT ${RVX_PARTICLE_NATIVE_ENVIRONMENT}
-    )
-endif()
-
-if(RVX_ENABLE_DX11)
-    rvx_add_gtest(
-        NAME DX11Validation
-        LANE native
-        SOURCES DX11Validation/main.cpp
-        LIBS
-            RVX::Core
-            RVX::RenderGraph
-            RVX::RHI
-            RVX::ShaderCompiler
-            RVX::RHI_BackendFactory
-            ${RVX_ALL_BACKENDS}
-            glfw
-        INCLUDES
-            ${CMAKE_CURRENT_SOURCE_DIR}
-            ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI_DX11/Private
-        TAGS backend.dx11 trait.gpu
-        TIMEOUT 120
-        RESOURCE_LOCK rvx_gpu
     )
 endif()
 

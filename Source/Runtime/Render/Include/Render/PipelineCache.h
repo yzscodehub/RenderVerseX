@@ -386,7 +386,7 @@ namespace RVX
          * @brief Return the deferred opaque-lighting compute pipeline.
          *
          * The pipeline is created lazily so compatibility-path startup never
-         * requests a compute pipeline.  DX12, Vulkan, and Metal callers must
+         * requests a compute pipeline.  Callers must
          * treat a null result as a required deferred-recipe failure.
          */
         [[nodiscard]] IDeferredLightingPipelineProvider* GetDeferredLightingPipelines() noexcept

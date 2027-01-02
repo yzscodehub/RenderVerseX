@@ -980,22 +980,13 @@ namespace
             capabilities.supportsExplicitQueueFenceSignal = true;
             capabilities.dx12.resourceBindingTier = 2;
             capabilities.queueTopology.completionMode = RHIQueueCompletionMode::NativeTimeline;
-#if defined(__APPLE__)
-            capabilities.supportsAsyncCompute = false;
-            capabilities.queueTopology.logicalQueueDomains = {
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics};
-            capabilities.queueTopology.activeDomainCount = 1;
-#else
             capabilities.supportsAsyncCompute = true;
             capabilities.queueTopology.logicalQueueDomains = {
                 GPUQueueDomain::Graphics,
                 GPUQueueDomain::Compute,
                 GPUQueueDomain::Copy};
             capabilities.queueTopology.activeDomainCount = 3;
-#endif
-#if !defined(__APPLE__) && !defined(_WIN32)
+#if !defined(_WIN32)
             capabilities.vulkan.apiVersion = 1;
 #endif
         }
@@ -1016,9 +1007,7 @@ namespace
         }
 
         RHICapabilities capabilities;
-#if defined(__APPLE__)
-        RHIBackendType backendType = RHIBackendType::Metal;
-#elif defined(_WIN32)
+#if defined(_WIN32)
         RHIBackendType backendType = RHIBackendType::DX12;
 #else
         RHIBackendType backendType = RHIBackendType::Vulkan;
@@ -1069,8 +1058,7 @@ namespace
                 return result;
             }
             if (request.encodedCommandBuffer.commandBuffer == nullptr ||
-                request.encodedCommandBuffer.commandBuffer->GetBackendType() !=
-                    RHIBackendType::Metal)
+                request.encodedCommandBuffer.commandBuffer->GetBackendType() != RHIBackendType::Vulkan)
             {
                 result.validationCode = RenderSubmissionValidationCode::InvalidRequest;
                 return result;
@@ -1581,9 +1569,6 @@ TEST_F(GPUDrivenValidationFixture,
 TEST_F(GPUDrivenValidationFixture, RemainingBackendsRemainUnqualified)
 {
     for (RHIBackendType backend : {
-             RHIBackendType::Metal,
-             RHIBackendType::DX11,
-             RHIBackendType::OpenGL,
              RHIBackendType::Auto,
              RHIBackendType::None})
     {
@@ -5003,7 +4988,7 @@ TEST(RenderSubmissionStrategyValidation, IndexedStrategyZeroAndInvalidRequestsNe
 TEST(RenderSubmissionStrategyValidation, EncodedExtensionUsesFrozenTypedRequestBoundary)
 {
     FakeCommandContext context;
-    FakeEncodedCommandBuffer encodedCommandBuffer(RHIBackendType::Metal);
+    FakeEncodedCommandBuffer encodedCommandBuffer(RHIBackendType::Vulkan);
     RenderSubmissionRequest request;
     request.kind = RenderSubmissionKind::EncodedCommandBuffer;
     request.encodedCommandBuffer.commandBuffer = &encodedCommandBuffer;

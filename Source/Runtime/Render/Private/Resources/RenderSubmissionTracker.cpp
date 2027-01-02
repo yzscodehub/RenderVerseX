@@ -22,11 +22,8 @@ namespace RVX
         {
             switch (backendType)
             {
-                case RHIBackendType::DX11:
                 case RHIBackendType::DX12:
                 case RHIBackendType::Vulkan:
-                case RHIBackendType::Metal:
-                case RHIBackendType::OpenGL:
                     return true;
                 case RHIBackendType::None:
                 case RHIBackendType::Auto:

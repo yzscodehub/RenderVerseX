@@ -4947,51 +4947,6 @@ TEST_F(PipelineCacheValidationFixture,
 }
 
 TEST_F(PipelineCacheValidationFixture,
-       DX11DefaultLitLayoutUsesCompactMaterialSamplersAndRetainsAllTextureSRVs)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    FakeDevice device(RVX::RHIBackendType::DX11);
-    PipelineCacheForValidation cache;
-    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
-        << cache.GetLastError();
-
-    const auto materialLayout = std::find_if(
-        device.capturedSetLayouts.begin(), device.capturedSetLayouts.end(),
-        [](const RVX::RHIDescriptorSetLayoutDesc& layout)
-        {
-            return layout.debugName != nullptr &&
-                std::string_view(layout.debugName) == "DefaultMaterialSetLayout";
-        });
-    ASSERT_NE(materialLayout, device.capturedSetLayouts.end());
-    for (RVX::uint32 binding = 1;
-         binding <= RVX::RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT;
-         ++binding)
-    {
-        const auto* entry = FindBinding(*materialLayout, binding);
-        ASSERT_NE(entry, nullptr) << "missing V2 material texture binding " << binding;
-        EXPECT_EQ(entry->type, RVX::RHIBindingType::SampledTexture);
-    }
-    for (RVX::uint32 binding = 14; binding <= 21; ++binding)
-    {
-        const auto* entry = FindBinding(*materialLayout, binding);
-        ASSERT_NE(entry, nullptr) << "missing compact primary sampler " << binding;
-        EXPECT_EQ(entry->type, RVX::RHIBindingType::Sampler);
-    }
-    for (RVX::uint32 binding = 22; binding <= 26; ++binding)
-    {
-        EXPECT_EQ(FindBinding(*materialLayout, binding), nullptr)
-            << "DX11 must not bind an extension sampler independently";
-    }
-    const auto* table = FindBinding(*materialLayout, 27);
-    ASSERT_NE(table, nullptr);
-    EXPECT_EQ(table->type, RVX::RHIBindingType::ShaderResourceBuffer);
-}
-
-TEST_F(PipelineCacheValidationFixture,
        RelativeShaderRootProducesCanonicalCookedProgramIds)
 {
     RecordingShaderProgramProvider provider;
@@ -5007,53 +4962,6 @@ TEST_F(PipelineCacheValidationFixture,
         EXPECT_FALSE(request.logicalAssetId.starts_with(".\\"))
             << request.logicalAssetId << ':' << request.entryPoint;
     }
-}
-
-TEST_F(PipelineCacheValidationFixture, DX11DefaultLitContractBuildsLocalLightBindings)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    FakeDevice device(RVX::RHIBackendType::DX11);
-    PipelineCacheForValidation cache;
-
-    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
-    ASSERT_FALSE(device.capturedSetLayouts.empty());
-
-    const auto& frameLayout = device.capturedSetLayouts[0];
-    const auto* frameLightConstants = FindBinding(frameLayout, 3);
-    ASSERT_NE(frameLightConstants, nullptr);
-    EXPECT_EQ(frameLightConstants->type, RVX::RHIBindingType::UniformBuffer);
-    const auto* framePointLights = FindBinding(frameLayout, 4);
-    ASSERT_NE(framePointLights, nullptr);
-    EXPECT_EQ(framePointLights->type, RVX::RHIBindingType::ShaderResourceBuffer);
-    const auto* frameSpotLights = FindBinding(frameLayout, 5);
-    ASSERT_NE(frameSpotLights, nullptr);
-    EXPECT_EQ(frameSpotLights->type, RVX::RHIBindingType::ShaderResourceBuffer);
-    const auto* frameRayTracedShadowMask = FindBinding(frameLayout, 6);
-    ASSERT_NE(frameRayTracedShadowMask, nullptr);
-    EXPECT_EQ(frameRayTracedShadowMask->type, RVX::RHIBindingType::SampledTexture);
-    const auto* frameClusterConstants = FindBinding(frameLayout, 7);
-    ASSERT_NE(frameClusterConstants, nullptr);
-    EXPECT_EQ(frameClusterConstants->type, RVX::RHIBindingType::UniformBuffer);
-    const auto* frameClusterData = FindBinding(frameLayout, 8);
-    ASSERT_NE(frameClusterData, nullptr);
-    EXPECT_EQ(frameClusterData->type, RVX::RHIBindingType::ShaderResourceBuffer);
-    const auto* frameClusterLightIndices = FindBinding(frameLayout, 9);
-    ASSERT_NE(frameClusterLightIndices, nullptr);
-    EXPECT_EQ(frameClusterLightIndices->type, RVX::RHIBindingType::ShaderResourceBuffer);
-    for (RVX::uint32 binding = 10; binding <= 12; ++binding)
-    {
-        const auto* frameIBLTexture = FindBinding(frameLayout, binding);
-        ASSERT_NE(frameIBLTexture, nullptr);
-        EXPECT_EQ(
-            frameIBLTexture->type, RVX::RHIBindingType::SampledTexture);
-    }
-    const auto* frameIBLSampler = FindBinding(frameLayout, 13);
-    ASSERT_NE(frameIBLSampler, nullptr);
-    EXPECT_EQ(frameIBLSampler->type, RVX::RHIBindingType::Sampler);
 }
 
 TEST_F(PipelineCacheValidationFixture, ViewConstantsLayoutMatchesDefaultLitCBufferPacking)
@@ -7617,19 +7525,13 @@ TEST_F(PipelineCacheValidationFixture, LightManagerReportsSameFrameLocalLightAdm
         lights.AddSpotLight({}, {0.0f, -1.0f, 0.0f}, {}, 1.0f, 10.0f, 0.1f, 0.2f);
     }
 
-    EXPECT_EQ(RVX::LightManager::MaxPointLights + 2,
-              lights.GetPointLightRequestedCount());
-    EXPECT_EQ(RVX::LightManager::MaxPointLights,
-              lights.GetPointLightAdmittedCount());
-    EXPECT_EQ(RVX::LightManager::MaxPointLights,
-              lights.GetPointLightCapacity());
+    EXPECT_EQ(RVX::LightManager::MaxPointLights + 2, lights.GetPointLightRequestedCount());
+    EXPECT_EQ(RVX::LightManager::MaxPointLights, lights.GetPointLightAdmittedCount());
+    EXPECT_EQ(RVX::LightManager::MaxPointLights, lights.GetPointLightCapacity());
     EXPECT_EQ(2u, lights.GetPointLightOverflowCount());
-    EXPECT_EQ(RVX::LightManager::MaxSpotLights + 3,
-              lights.GetSpotLightRequestedCount());
-    EXPECT_EQ(RVX::LightManager::MaxSpotLights,
-              lights.GetSpotLightAdmittedCount());
-    EXPECT_EQ(RVX::LightManager::MaxSpotLights,
-              lights.GetSpotLightCapacity());
+    EXPECT_EQ(RVX::LightManager::MaxSpotLights + 3, lights.GetSpotLightRequestedCount());
+    EXPECT_EQ(RVX::LightManager::MaxSpotLights, lights.GetSpotLightAdmittedCount());
+    EXPECT_EQ(RVX::LightManager::MaxSpotLights, lights.GetSpotLightCapacity());
     EXPECT_EQ(3u, lights.GetSpotLightOverflowCount());
 
     lights.Clear();
@@ -10437,22 +10339,8 @@ TEST_F(PipelineCacheValidationFixture, DirectMaterialTransportRejectsMissingProg
     }
 }
 
-TEST_F(PipelineCacheValidationFixture, DirectMaterialTransportRejectsUnsupportedRoutesBeforeLoadingShaders)
+TEST_F(PipelineCacheValidationFixture, DirectMaterialTransportRejectsTransparentRoutesBeforeLoadingShaders)
 {
-    for (const auto backend : {RVX::RHIBackendType::DX11, RVX::RHIBackendType::OpenGL, RVX::RHIBackendType::Metal})
-    {
-        RecordingShaderProgramProvider provider;
-        FakeDevice device(backend);
-        PipelineCacheForValidation cache(provider);
-        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
-        const auto before = provider.requests.size();
-        for (auto route : RVX_TRANSPORT_ROUTES)
-        {
-            EXPECT_EQ(RequestTransportRoute(cache, route, true), nullptr);
-            EXPECT_NE(cache.GetLastError().find("DX12 or Vulkan"), std::string::npos);
-        }
-        EXPECT_EQ(provider.requests.size(), before);
-    }
     RecordingShaderProgramProvider provider;
     FakeDevice device;
     PipelineCacheForValidation cache(provider);
@@ -10741,66 +10629,6 @@ TEST_F(PipelineCacheValidationFixture,
                   RVX::DefaultLitDirectVertexInputMode::Rigid,
                   static_cast<RVX::MaterialCullMode>(255)));
     EXPECT_NE(cache.GetLastError().find("cull mode"), std::string::npos);
-}
-
-TEST_F(PipelineCacheValidationFixture,
-       OpenGLSurfaceWindingUsesItsBackendFrontFaceConvention)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    FakeDevice device(RVX::RHIBackendType::OpenGL);
-    PipelineCacheForValidation cache;
-    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
-        << cache.GetLastError();
-
-    RVX::RHIPipeline* const canonical = cache.GetPipelineForVariant(
-        RVX::MaterialPipelineVariant::Opaque,
-        RVX::RHIFormat::RGBA8_UNORM,
-        RVX::DefaultLitDirectVertexInputMode::Rigid,
-        RVX::MaterialCullMode::Back,
-        false);
-    ASSERT_NE(nullptr, canonical);
-    ASSERT_FALSE(device.capturedGraphicsPipelines.empty());
-    EXPECT_EQ(RVX::RHIFrontFace::CounterClockwise,
-              device.capturedGraphicsPipelines.back()
-                  .rasterizerState.frontFace);
-
-    RVX::RHIPipeline* const mirrored = cache.GetPipelineForVariant(
-        RVX::MaterialPipelineVariant::Opaque,
-        RVX::RHIFormat::RGBA8_UNORM,
-        RVX::DefaultLitDirectVertexInputMode::Rigid,
-        RVX::MaterialCullMode::Back,
-        true);
-    ASSERT_NE(nullptr, mirrored);
-    EXPECT_NE(canonical, mirrored);
-    EXPECT_EQ(RVX::RHIFrontFace::Clockwise,
-              device.capturedGraphicsPipelines.back()
-                  .rasterizerState.frontFace);
-
-    RVX::RHIPipeline* const noCull = cache.GetPipelineForVariant(
-        RVX::MaterialPipelineVariant::Opaque,
-        RVX::RHIFormat::RGBA8_UNORM,
-        RVX::DefaultLitDirectVertexInputMode::Rigid,
-        RVX::MaterialCullMode::NoCull,
-        false);
-    RVX::RHIPipeline* const mirroredNoCull = cache.GetPipelineForVariant(
-        RVX::MaterialPipelineVariant::Opaque,
-        RVX::RHIFormat::RGBA8_UNORM,
-        RVX::DefaultLitDirectVertexInputMode::Rigid,
-        RVX::MaterialCullMode::NoCull,
-        true);
-    ASSERT_NE(nullptr, noCull);
-    ASSERT_NE(nullptr, mirroredNoCull);
-    EXPECT_NE(noCull, mirroredNoCull);
-    EXPECT_EQ(RVX::RHICullMode::None,
-              device.capturedGraphicsPipelines.back()
-                  .rasterizerState.cullMode);
-    EXPECT_EQ(RVX::RHIFrontFace::Clockwise,
-              device.capturedGraphicsPipelines.back()
-                  .rasterizerState.frontFace);
 }
 
 TEST_F(PipelineCacheValidationFixture,
@@ -11649,51 +11477,6 @@ TEST_F(PipelineCacheValidationFixture,
 }
 
 TEST_F(PipelineCacheValidationFixture,
-       CompatibilityBackendsDoNotLoadOrCreateDeferredGBufferPipelines)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const std::array<RVX::RHIBackendType, 2> compatibilityBackends = {
-        RVX::RHIBackendType::DX11, RVX::RHIBackendType::OpenGL};
-    for (const RVX::RHIBackendType backend : compatibilityBackends)
-    {
-        RecordingShaderProgramProvider provider;
-        FakeDevice device(backend);
-        PipelineCacheForValidation cache(provider);
-        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
-            << cache.GetLastError();
-        EXPECT_FALSE(cache.IsGBufferPipelineFamilyReady());
-        EXPECT_EQ(provider.requests.end(), std::find_if(
-                                              provider.requests.begin(),
-                                              provider.requests.end(),
-                                              [](const RVX::ShaderProgramRequest& request)
-                                              {
-                                                  return request.stage ==
-                                                             RVX::RHIShaderStage::Pixel &&
-                                                         request.entryPoint == "PSGBuffer";
-                                              }));
-
-        const size_t pipelineCount = device.capturedGraphicsPipelines.size();
-        EXPECT_EQ(nullptr, cache.GetGBufferPipelineForVariant(
-                               RVX::MaterialPipelineVariant::Opaque,
-                               RVX::DefaultLitDirectVertexInputMode::Rigid));
-        EXPECT_EQ(nullptr, cache.GetGPUDrivenGBufferPipelineForVariant(
-                               RVX::MaterialPipelineVariant::Opaque));
-        EXPECT_EQ(nullptr, cache.GetInstancedMaterialGBufferPipelineForVariant(
-                               RVX::MaterialPipelineVariant::Opaque));
-        EXPECT_EQ(nullptr, cache.GetGPUSceneGBufferPipelineForVariant(
-                               RVX::MaterialPipelineVariant::Opaque));
-        EXPECT_EQ(nullptr,
-                  cache.GetGPUSceneInstancedMaterialGBufferPipelineForVariant(
-                      RVX::MaterialPipelineVariant::Opaque));
-        EXPECT_EQ(pipelineCount, device.capturedGraphicsPipelines.size());
-    }
-}
-
-TEST_F(PipelineCacheValidationFixture,
        ProductionDeferredBackendsLoadDeferredLightingShaderAndLazilyCreateComputePipeline)
 {
     if (!HasShaderFixtures())
@@ -11701,10 +11484,8 @@ TEST_F(PipelineCacheValidationFixture,
         GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
     }
 
-    const std::array<RVX::RHIBackendType, 3> productionBackends = {
-        RVX::RHIBackendType::DX12,
-        RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal};
+    const std::array<RVX::RHIBackendType, 2> productionBackends = {RVX::RHIBackendType::DX12,
+                                                                   RVX::RHIBackendType::Vulkan};
     for (const RVX::RHIBackendType backend : productionBackends)
     {
         RecordingShaderProgramProvider provider;
@@ -11815,43 +11596,6 @@ TEST_F(PipelineCacheValidationFixture,
             EXPECT_EQ(1u, output->count);
             EXPECT_FALSE(output->isDynamic);
         }
-    }
-}
-
-TEST_F(PipelineCacheValidationFixture,
-       CompatibilityBackendsDoNotLoadOrCreateDeferredLightingResources)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const std::array<RVX::RHIBackendType, 2> compatibilityBackends = {
-        RVX::RHIBackendType::DX11, RVX::RHIBackendType::OpenGL};
-    for (const RVX::RHIBackendType backend : compatibilityBackends)
-    {
-        RecordingShaderProgramProvider provider;
-        FakeDevice device(backend);
-        device.EnableNativeTimelineCompletion();
-        PipelineCacheForValidation cache(provider);
-        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string()))
-            << cache.GetLastError();
-
-        EXPECT_EQ(provider.requests.end(), std::find_if(
-                                              provider.requests.begin(),
-                                              provider.requests.end(),
-                                              [](const RVX::ShaderProgramRequest& request)
-                                              {
-                                                  return request.logicalAssetId ==
-                                                             "DeferredLighting.hlsl" ||
-                                                         request.entryPoint == "CSMain";
-                                              }));
-        const size_t setLayoutCount = device.capturedSetLayouts.size();
-        EXPECT_EQ(nullptr, cache.GetDeferredLightingSetLayout());
-        EXPECT_EQ(nullptr, cache.GetDeferredLightingPipeline());
-        EXPECT_FALSE(cache.IsDeferredLightingPipelineReady());
-        EXPECT_EQ(setLayoutCount, device.capturedSetLayouts.size());
-        EXPECT_TRUE(device.capturedComputePipelines.empty());
     }
 }
 

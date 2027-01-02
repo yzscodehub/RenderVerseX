@@ -68,20 +68,12 @@
       "platform": "windows"
     },
     {
-      "name": "spirv-cross",
-      "platform": "osx | linux | windows"
-    },
-    {
       "name": "glslang",
-      "platform": "osx | linux"
-    },
-    {
-      "name": "glad",
-      "platform": "linux | windows"
+      "platform": "linux"
     },
     {
       "name": "joltphysics",
-      "platform": "windows | linux | osx"
+      "platform": "windows | linux"
     },
     "nlohmann-json"
   ]

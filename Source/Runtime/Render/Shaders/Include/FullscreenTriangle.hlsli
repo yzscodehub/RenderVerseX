@@ -20,8 +20,8 @@ float2 RVX_GetFullscreenTriangleSemanticNdc(float2 texCoord)
 
 float4 RVX_GetFullscreenTrianglePosition(float2 texCoord)
 {
-    // Vulkan/OpenGL viewport mapping requires clip Y to follow texture Y;
-    // DX11/DX12/Metal consume semantic NDC directly.
+    // Vulkan viewport mapping requires clip Y to follow texture Y;
+    // DX12 consumes semantic NDC directly.
 #if RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y
     return float4(texCoord * 2.0 - 1.0, 0.0, 1.0);
 #else

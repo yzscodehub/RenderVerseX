@@ -143,12 +143,7 @@ namespace
 
                 while (true)
                 {
-                    RenderPumpDecision decision = RenderPumpDecision::Idle;
-                    {
-                        RenderThreadPlatformIterationScope iterationScope;
-                        decision = pump->PumpOnce();
-                    }
-
+                    const RenderPumpDecision decision = pump->PumpOnce();
                     if (decision == RenderPumpDecision::Stop)
                     {
                         break;

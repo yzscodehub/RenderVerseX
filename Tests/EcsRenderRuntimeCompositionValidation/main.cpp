@@ -123,7 +123,6 @@ public:
     void InjectRenderResourceGateway() override { ++injectedGatewayCount; }
     bool IsWindowInitialized() const noexcept override { return windowInitialized; }
     NativeSurfaceDesc CaptureRenderSurface() override { return surface; }
-    void ReleaseGraphicsContextFromUpdateThread() override {}
     void ConfigureRender(const RenderRuntimeConfig& config,
                          const NativeSurfaceDesc&) override
     {

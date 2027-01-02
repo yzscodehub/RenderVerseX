@@ -326,7 +326,7 @@ namespace RVX::Tests
         EXPECT_EQ(token.count, 0);
     }
 
-    TEST(RenderSubmissionValidation, ValidatesDistinctCollapsedAndCompatibilityTopologies)
+    TEST(RenderSubmissionValidation, ValidatesDistinctAndCollapsedTopologies)
     {
         EXPECT_TRUE(ValidateRHICapabilities(MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
@@ -334,15 +334,9 @@ namespace RVX::Tests
         RHICapabilities collapsed = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        collapsed.backendType = RHIBackendType::Metal;
+        collapsed.backendType = RHIBackendType::Vulkan;
+        collapsed.vulkan.apiVersion = 1;
         EXPECT_TRUE(ValidateRHICapabilities(collapsed));
-
-        RHICapabilities compatibility = MakeCapabilities(
-            RHIQueueCompletionMode::CompatibilityWaitIdle,
-            {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        compatibility.backendType = RHIBackendType::DX11;
-        compatibility.supportsComputePipeline = true;
-        EXPECT_TRUE(ValidateRHICapabilities(compatibility));
     }
 
     TEST(RenderSubmissionValidation, RejectsFailClosedAndContradictoryTopologies)
@@ -386,18 +380,6 @@ namespace RVX::Tests
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
         EXPECT_FALSE(ValidateRHICapabilities(dx12));
 
-        RHICapabilities dx11 = MakeCapabilities(
-            RHIQueueCompletionMode::NativeTimeline,
-            {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        dx11.backendType = RHIBackendType::DX11;
-        EXPECT_FALSE(ValidateRHICapabilities(dx11));
-
-        RHICapabilities metal = MakeCapabilities(
-            RHIQueueCompletionMode::NativeTimeline,
-            {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Graphics}, 2);
-        metal.backendType = RHIBackendType::Metal;
-        EXPECT_FALSE(ValidateRHICapabilities(metal));
-
         RHICapabilities vulkan = MakeCapabilities(
             RHIQueueCompletionMode::CompatibilityWaitIdle,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
@@ -425,13 +407,7 @@ namespace RVX::Tests
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy}, 3);
         vulkan.backendType = RHIBackendType::Vulkan;
-        expectRejectedBeforeAllocation(vulkan, RHIBackendType::DX11);
-
-        RHICapabilities metal = MakeCapabilities(
-            RHIQueueCompletionMode::NativeTimeline,
-            {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        metal.backendType = RHIBackendType::Metal;
-        expectRejectedBeforeAllocation(metal, RHIBackendType::DX11);
+        expectRejectedBeforeAllocation(vulkan, RHIBackendType::DX12);
 
         const RHIBackendType unknownBackend = static_cast<RHIBackendType>(0xFF);
         RHICapabilities validDX12 = MakeCapabilities(
@@ -517,7 +493,8 @@ namespace RVX::Tests
         RHICapabilities capabilities = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::Metal;
+        capabilities.backendType = RHIBackendType::Vulkan;
+        capabilities.vulkan.apiVersion = 1;
         FakeDevice device(capabilities);
         RenderSubmissionTracker tracker;
         ASSERT_TRUE(tracker.Initialize(&device));
@@ -582,7 +559,8 @@ namespace RVX::Tests
         RHICapabilities capabilities = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::Metal;
+        capabilities.backendType = RHIBackendType::Vulkan;
+        capabilities.vulkan.apiVersion = 1;
         FakeDevice device(capabilities);
         RenderSubmissionTracker tracker;
         ASSERT_TRUE(tracker.Initialize(&device));
@@ -730,33 +708,13 @@ namespace RVX::Tests
         EXPECT_EQ(device.GetFence(0)->waitCount, 0u);
     }
 
-    TEST(RenderSubmissionValidation, CompatibilitySubmissionUsesExplicitWaitIdleWithoutFence)
-    {
-        RHICapabilities capabilities = MakeCapabilities(
-            RHIQueueCompletionMode::CompatibilityWaitIdle,
-            {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::DX11;
-        FakeDevice device(capabilities);
-        RenderSubmissionTracker tracker;
-        ASSERT_TRUE(tracker.Initialize(&device));
-        EXPECT_TRUE(device.fences.empty());
-
-        FakeCommandContext graphics(RHICommandQueueType::Graphics);
-        const GPUCompletionPoint point = tracker.Submit(&graphics);
-        EXPECT_GT(point.value, 0u);
-        EXPECT_EQ(device.lastSignalFence, nullptr);
-        EXPECT_EQ(tracker.Query(point), GPUCompletionStatus::Pending);
-        EXPECT_EQ(tracker.Wait(point), GPUCompletionStatus::CompatibilityWaitIdle);
-        EXPECT_EQ(device.waitIdleCount, 1u);
-        EXPECT_EQ(tracker.Query(point), GPUCompletionStatus::CompatibilityWaitIdle);
-    }
-
     TEST(RenderSubmissionValidation, NativeFenceDeviceRemovalIsStickyLoss)
     {
         RHICapabilities capabilities = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::Metal;
+        capabilities.backendType = RHIBackendType::Vulkan;
+        capabilities.vulkan.apiVersion = 1;
         FakeDevice device(capabilities);
         RenderSubmissionTracker tracker;
         ASSERT_TRUE(tracker.Initialize(&device));
@@ -790,7 +748,8 @@ namespace RVX::Tests
         RHICapabilities capabilities = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::Metal;
+        capabilities.backendType = RHIBackendType::Vulkan;
+        capabilities.vulkan.apiVersion = 1;
         FakeDevice device(capabilities);
         FrameSynchronizer synchronizer;
         ASSERT_TRUE(synchronizer.Initialize(&device, 2));
@@ -814,29 +773,6 @@ namespace RVX::Tests
         }
     }
 
-    TEST(RenderSubmissionValidation, CompatibilityTokenPerformsOneExplicitWaitIdle)
-    {
-        RHICapabilities capabilities = MakeCapabilities(
-            RHIQueueCompletionMode::CompatibilityWaitIdle,
-            {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::DX11;
-        FakeDevice device(capabilities);
-        RenderSubmissionTracker tracker;
-        ASSERT_TRUE(tracker.Initialize(&device));
-
-        FakeCommandContext graphics(RHICommandQueueType::Graphics);
-        FakeCommandContext copy(RHICommandQueueType::Copy);
-        GPUCompletionToken token;
-        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&graphics)));
-        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&copy)));
-        ASSERT_EQ(token.count, 1);
-
-        EXPECT_EQ(tracker.Wait(token), GPUCompletionStatus::CompatibilityWaitIdle);
-        EXPECT_EQ(device.waitIdleCount, 1u);
-        EXPECT_EQ(tracker.Wait(token), GPUCompletionStatus::CompatibilityWaitIdle);
-        EXPECT_EQ(device.waitIdleCount, 1u);
-    }
-
     TEST(RenderSubmissionValidation, FrameSynchronizerStoresPointAndWaitsSharedGraphicsTimeline)
     {
         const bool initializedLog = !Log::GetCoreLogger();
@@ -848,7 +784,8 @@ namespace RVX::Tests
         RHICapabilities capabilities = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::Metal;
+        capabilities.backendType = RHIBackendType::Vulkan;
+        capabilities.vulkan.apiVersion = 1;
         FakeDevice device(capabilities);
         FrameSynchronizer synchronizer;
         ASSERT_TRUE(synchronizer.Initialize(&device, 2));
@@ -1036,7 +973,8 @@ namespace RVX::Tests
         RHICapabilities capabilities = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::Metal;
+        capabilities.backendType = RHIBackendType::Vulkan;
+        capabilities.vulkan.apiVersion = 1;
         FakeDevice device(capabilities);
         RenderSubmissionTracker tracker;
         ASSERT_TRUE(tracker.Initialize(&device));
@@ -1214,39 +1152,13 @@ namespace RVX::Tests
         EXPECT_EQ(queue.GetDiagnostics().entryCount, 0u);
     }
 
-    TEST(RenderSubmissionValidation, CompatibilityRetirementPerformsOneBoundedWaitIdle)
-    {
-        RHICapabilities capabilities = MakeCapabilities(
-            RHIQueueCompletionMode::CompatibilityWaitIdle,
-            {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::DX11;
-        FakeDevice device(capabilities);
-        RenderSubmissionTracker tracker;
-        ASSERT_TRUE(tracker.Initialize(&device));
-        RenderRetirementQueue queue;
-        ASSERT_TRUE(queue.Initialize(&tracker));
-
-        FakeCommandContext graphics(RHICommandQueueType::Graphics);
-        FakeCommandContext copy(RHICommandQueueType::Copy);
-        GPUCompletionToken token;
-        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&graphics)));
-        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&copy)));
-        const auto state = std::make_shared<RetirementProbeState>();
-        ASSERT_TRUE(queue.Enqueue({token, MakeRetirementProbe(state), 128}));
-
-        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::CompatibilityWaitIdle);
-        EXPECT_EQ(device.waitIdleCount, 1u);
-        EXPECT_TRUE(state->destroyed);
-        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
-        EXPECT_EQ(device.waitIdleCount, 1u);
-    }
-
     TEST(RenderSubmissionValidation, DeviceLostRetirementRequiresExplicitLostTeardown)
     {
         RHICapabilities capabilities = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::Metal;
+        capabilities.backendType = RHIBackendType::Vulkan;
+        capabilities.vulkan.apiVersion = 1;
         FakeDevice device(capabilities);
         RenderSubmissionTracker tracker;
         ASSERT_TRUE(tracker.Initialize(&device));
@@ -1274,7 +1186,8 @@ namespace RVX::Tests
         RHICapabilities capabilities = MakeCapabilities(
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        capabilities.backendType = RHIBackendType::Metal;
+        capabilities.backendType = RHIBackendType::Vulkan;
+        capabilities.vulkan.apiVersion = 1;
         FakeDevice device(capabilities);
         RenderSubmissionTracker tracker;
         ASSERT_TRUE(tracker.Initialize(&device));

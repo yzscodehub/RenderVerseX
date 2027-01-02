@@ -45,7 +45,6 @@ namespace RVX
             void* GetNativeHandle() const override { return nullptr; }
             void* GetInternalHandle() const override { return nullptr; }
             HAL::WindowRenderSurfaceHandles CaptureRenderSurfaceHandles() override { return observed; }
-            void ReleaseGraphicsContextFromCurrentThread() override {}
 
             HAL::WindowRenderSurfaceHandles observed{
                 .nativeWindow = 1, .backendWindow = 1, .width = 320, .height = 200

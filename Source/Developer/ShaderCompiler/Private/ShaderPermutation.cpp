@@ -30,43 +30,6 @@ namespace RVX
         {
             return a ^ (b + 0x9e3779b9ull + (a << 6) + (a >> 2));
         }
-
-        bool PopulateShaderDescBytecode(
-            const ShaderCompileResult& result,
-            RHIBackendType backend,
-            RHIShaderDesc& shaderDesc,
-            std::string& errorMessage)
-        {
-            if (backend == RHIBackendType::OpenGL)
-            {
-                if (result.glslSource.empty())
-                {
-                    errorMessage = "OpenGL shader variant compilation failed: no GLSL source generated";
-                    return false;
-                }
-
-                shaderDesc.bytecode = result.glslSource.data();
-                shaderDesc.bytecodeSize = result.glslSource.size();
-                return true;
-            }
-
-            if (backend == RHIBackendType::Metal)
-            {
-                if (result.mslSource.empty())
-                {
-                    errorMessage = "Metal shader variant compilation failed: no MSL source generated";
-                    return false;
-                }
-
-                shaderDesc.bytecode = result.mslSource.data();
-                shaderDesc.bytecodeSize = result.mslSource.size();
-                return true;
-            }
-
-            shaderDesc.bytecode = result.bytecode.data();
-            shaderDesc.bytecodeSize = result.bytecode.size();
-            return true;
-        }
     }
 
     // =========================================================================
@@ -347,12 +310,8 @@ namespace RVX
                             result.reflection);
                     shaderDesc.shaderInterface = &shaderInterface;
 
-                    std::string shaderError;
-                    if (!PopulateShaderDescBytecode(result, entry->baseDesc.backend, shaderDesc, shaderError))
-                    {
-                        RVX_CORE_ERROR("ShaderPermutationSystem: {}", shaderError);
-                        return nullptr;
-                    }
+                    shaderDesc.bytecode = result.bytecode.data();
+                    shaderDesc.bytecodeSize = result.bytecode.size();
 
                     RHIShaderRef shader = device->CreateShader(shaderDesc);
                     if (shader)
@@ -398,12 +357,8 @@ namespace RVX
                 result.reflection);
         shaderDesc.shaderInterface = &shaderInterface;
 
-        std::string shaderError;
-        if (!PopulateShaderDescBytecode(result, entry->baseDesc.backend, shaderDesc, shaderError))
-        {
-            RVX_CORE_ERROR("ShaderPermutationSystem: {}", shaderError);
-            return nullptr;
-        }
+        shaderDesc.bytecode = result.bytecode.data();
+        shaderDesc.bytecodeSize = result.bytecode.size();
 
         RHIShaderRef shader = device->CreateShader(shaderDesc);
         if (shader)
@@ -494,18 +449,8 @@ namespace RVX
                             result.reflection);
                     shaderDesc.shaderInterface = &shaderInterface;
 
-                    std::string shaderError;
-                    if (!PopulateShaderDescBytecode(result, entryPtr->baseDesc.backend, shaderDesc, shaderError))
-                    {
-                        RVX_CORE_ERROR("ShaderPermutationSystem: {}", shaderError);
-                        std::lock_guard<std::mutex> lock(entryPtr->mutex);
-                        entryPtr->pendingCompiles.erase(variantKey);
-                        if (callback)
-                        {
-                            callback(nullptr);
-                        }
-                        return;
-                    }
+                    shaderDesc.bytecode = result.bytecode.data();
+                    shaderDesc.bytecodeSize = result.bytecode.size();
 
                     RHIShaderRef shader = devicePtr->CreateShader(shaderDesc);
                     if (shader)
@@ -711,5 +656,4 @@ namespace RVX
         outSource = buffer.str();
         return true;
     }
-
 } // namespace RVX

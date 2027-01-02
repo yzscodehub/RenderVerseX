@@ -10,7 +10,7 @@ namespace RVX
     // Cache File Magic and Version
     // =========================================================================
     constexpr uint32 RVX_SHADER_CACHE_MAGIC = 0x52565853; // "RVXS"
-    constexpr uint32 RVX_SHADER_CACHE_VERSION = 2;
+    constexpr uint32 RVX_SHADER_CACHE_VERSION = 3;
     constexpr uint64 RVX_SHADER_COMPILER_CACHE_ABI_VERSION = 18;
 
     // =========================================================================
@@ -23,8 +23,6 @@ namespace RVX
         Optimized = 1 << 1,
         HasReflection = 1 << 2,
         HasSourceInfo = 1 << 3,
-        HasMSLSource = 1 << 4,    // Metal
-        HasGLSLSource = 1 << 5,   // OpenGL
     };
 
     inline ShaderCacheFlags operator|(ShaderCacheFlags a, ShaderCacheFlags b)
@@ -73,10 +71,6 @@ namespace RVX
         uint32 reflectionSize = 0;
         uint32 sourceInfoOffset = 0;
         uint32 sourceInfoSize = 0;
-        uint32 mslSourceOffset = 0;        // Metal MSL source
-        uint32 mslSourceSize = 0;
-        uint32 glslSourceOffset = 0;       // OpenGL GLSL source
-        uint32 glslSourceSize = 0;
 
         uint32 reserved[8] = {};           // Reserved for future expansion
 
@@ -101,7 +95,4 @@ namespace RVX
     // [Bytecode - variable]
     // [Reflection - variable, serialized]
     // [SourceInfo - variable, serialized]
-    // [MSL Source - variable, optional]
-    // [GLSL Source - variable, optional]
-
 } // namespace RVX

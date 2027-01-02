@@ -36,7 +36,6 @@
 
 namespace RVX
 {
-
 namespace
 {
     class ClearPresentFrameConsumer final : public IRenderFrameConsumer,
@@ -2476,11 +2475,7 @@ namespace
             const uint64 tightPitch =
                 static_cast<uint64>(request.width) *
                 capture.bytesPerPixel;
-            const uint64 alignment =
-                backend == RHIBackendType::DX12 ||
-                        backend == RHIBackendType::Metal
-                    ? 256U
-                    : 1U;
+            const uint64 alignment = backend == RHIBackendType::DX12 ? 256U : 1U;
             const uint64 rowPitch =
                 (tightPitch + alignment - 1U) & ~(alignment - 1U);
             if (rowPitch > std::numeric_limits<uint32>::max() ||
@@ -2495,8 +2490,6 @@ namespace
             }
 
             capture.rowPitch = static_cast<uint32>(rowPitch);
-            capture.originBottomLeft =
-                backend == RHIBackendType::OpenGL;
             readback.byteSize = rowPitch * request.height;
 
             RHIBufferDesc bufferDesc;
@@ -2663,11 +2656,7 @@ namespace
                 return;
             }
 
-            const uint32 sourceY = m_lastCaptureResult.originBottomLeft
-                                       ? m_lastCaptureResult.height - 1U - probe.y
-                                       : probe.y;
-            const uint64 byteOffset =
-                static_cast<uint64>(sourceY) * m_lastCaptureResult.rowPitch +
+            const uint64 byteOffset = static_cast<uint64>(probe.y) * m_lastCaptureResult.rowPitch +
                 static_cast<uint64>(probe.x) * m_lastCaptureResult.bytesPerPixel;
             if (byteOffset > m_lastCaptureResult.bytes.size() ||
                 m_lastCaptureResult.bytes.size() - byteOffset < 4U)
@@ -3032,5 +3021,4 @@ bool RenderSubsystem::IsReady() const
 {
     return m_runtime != nullptr && m_runtime->IsReady();
 }
-
 } // namespace RVX

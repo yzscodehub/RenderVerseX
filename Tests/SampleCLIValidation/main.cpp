@@ -688,7 +688,7 @@ namespace
         const char* argv[] = {
             "BasicRHI",
             "--backend",
-            "dx11",
+            "vulkan",
             "--smoke",
             "--frames",
             "1",
@@ -720,7 +720,7 @@ namespace
             &error))
             << error;
 
-        EXPECT_EQ(options.backend, RVX::RHIBackendType::DX11);
+        EXPECT_EQ(options.backend, RVX::RHIBackendType::Vulkan);
         EXPECT_TRUE(options.smoke);
         EXPECT_EQ(options.frames, 1u);
         EXPECT_EQ(options.screenshotPath, "actual.ppm");
@@ -1346,8 +1346,7 @@ namespace
         EXPECT_FALSE(capture.HasMatchingCompletedPixelProbe());
     }
 
-    TEST(SampleCLIValidation,
-         ScreenshotWriterNormalizesBottomLeftCaptureRowsToTopDownPpm)
+    TEST(SampleCLIValidation, ScreenshotWriterKeepsTheOrderOfRowsAndColors)
     {
         RVX::RenderFrameCaptureResult capture;
         capture.code = RVX::RenderFrameCaptureResultCode::Completed;
@@ -1358,15 +1357,12 @@ namespace
         capture.rowPitch = 8;
         capture.bytesPerPixel = 4;
         capture.format = RVX::RHIFormat::RGBA8_UNORM;
-        capture.originBottomLeft = true;
         capture.bytes = {
             0, 0, 255, 255, 0, 255, 0, 255,
             255, 0, 0, 255, 255, 255, 255, 255,
         };
 
-        const std::filesystem::path output =
-            std::filesystem::path(::testing::TempDir()) /
-            "rvx-screenshot-bottom-left-normalization.ppm";
+        const std::filesystem::path output = std::filesystem::path(::testing::TempDir()) / "rvx-screenshot-rows.ppm";
         std::error_code removeError;
         std::filesystem::remove(output, removeError);
 
@@ -1387,10 +1383,10 @@ namespace
             expected.push_back(static_cast<char>(g));
             expected.push_back(static_cast<char>(b));
         };
-        appendPixel(255, 0, 0);
-        appendPixel(255, 255, 255);
         appendPixel(0, 0, 255);
         appendPixel(0, 255, 0);
+        appendPixel(255, 0, 0);
+        appendPixel(255, 255, 255);
         EXPECT_EQ(actual, expected);
 
         stream.close();
@@ -2115,10 +2111,14 @@ namespace
             args.insert(args.end(), extra.begin(), extra.end());
             EXPECT_FALSE(parse(args));
         }
-        for (const auto& [key, value] : std::vector<std::pair<std::string_view, const char*>>{
-                 {"--room-gi-lights", "invalid"}, {"--backend", "dx11"}, {"--room-gi-view", "beauty"},
-                 {"--pipeline", "forward-plus"}, {"--width", "1920"}, {"--room-exposure-ev100", "2"},
-                 {"--sample", "bistro-showcase"}, {"--render-path", "gpu-driven"}})
+        for (const auto& [key, value] :
+             std::vector<std::pair<std::string_view, const char*>>{{"--room-gi-lights", "invalid"},
+                                                                   {"--room-gi-view", "beauty"},
+                                                                   {"--pipeline", "forward-plus"},
+                                                                   {"--width", "1920"},
+                                                                   {"--room-exposure-ev100", "2"},
+                                                                   {"--sample", "bistro-showcase"},
+                                                                   {"--render-path", "gpu-driven"}})
         {
             auto args = recipe;
             const auto it = std::find(args.begin(), args.end(), key);
@@ -2672,9 +2672,8 @@ namespace
             RVX::SampleRunnerCLIOptions options;
             EXPECT_FALSE(parse(invalid, options)) << value;
         }
-        for (const auto& change :
-             {std::pair{2, "stylized-materials"}, std::pair{4, "forward-plus"}, std::pair{6, "low"},
-              std::pair{8, "dx11"}, std::pair{10, "auto"}, std::pair{12, "other"}})
+        for (const auto& change : {std::pair{2, "stylized-materials"}, std::pair{4, "forward-plus"},
+                                   std::pair{6, "low"}, std::pair{10, "auto"}, std::pair{12, "other"}})
         {
             auto invalid = common;
             invalid[change.first] = change.second;
@@ -6646,7 +6645,7 @@ namespace
         desc.enabledFeatures = {"BackendSelection"};
 
         RVX::SampleRunContext context;
-        context.resolvedBackend = RVX::RHIBackendType::DX11;
+        context.resolvedBackend = RVX::RHIBackendType::Vulkan;
         context.frameCount = 2;
         context.options.width = 320;
         context.options.height = 180;
@@ -6656,7 +6655,7 @@ namespace
         const RVX::SampleReport report = RVX::BuildSampleReport(desc, context);
         EXPECT_EQ(report.sampleName, "BackendInfoSample");
         EXPECT_EQ(report.category, "basic");
-        EXPECT_EQ(report.backend, RVX::RHIBackendType::DX11);
+        EXPECT_EQ(report.backend, RVX::RHIBackendType::Vulkan);
         EXPECT_EQ(report.frameCount, 2u);
         EXPECT_EQ(report.width, 320u);
         EXPECT_EQ(report.height, 180u);

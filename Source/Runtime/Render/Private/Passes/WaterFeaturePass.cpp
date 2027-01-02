@@ -525,12 +525,8 @@ private:
             request.stage = stage;
             request.entryPoint = entryPoint;
             request.backend = m_device->GetBackendType();
-            request.defines = {{
-                "RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y",
-                request.backend == RHIBackendType::Vulkan ||
-                        request.backend == RHIBackendType::OpenGL
-                    ? "1"
-                    : "0"}};
+            request.defines = {
+                {"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y", request.backend == RHIBackendType::Vulkan ? "1" : "0"}};
             return m_shaderProgramProvider->Load(*m_device, request);
         };
         ShaderProgramResult vertex = loadProgram(RHIShaderStage::Vertex, "VSMain");

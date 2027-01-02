@@ -431,8 +431,7 @@ namespace
             const NativeSurfaceDesc& surface) override
         {
             m_surfaceGeneration = surface.generation;
-            RenderRuntimeResult result = MakeRunning(RHIBackendType::DX11,
-                                                     surface.generation);
+            RenderRuntimeResult result = MakeRunning(RHIBackendType::DX12, surface.generation);
             if (ShouldFail(RenderRuntimeFaultPoint::Resize))
             {
                 return MakeDeviceLost(surface.generation,
@@ -472,9 +471,7 @@ namespace
             {
                 m_deviceLost.store(true, std::memory_order_release);
             }
-            RenderRuntimeResult result = MakeRunning(
-                RHIBackendType::DX11,
-                m_surfaceGeneration);
+            RenderRuntimeResult result = MakeRunning(RHIBackendType::DX12, m_surfaceGeneration);
             result.frameSequence = packet.GetHeader().sequence;
             return result;
         }
@@ -497,9 +494,8 @@ namespace
 
         RenderRuntimeResult QueryRuntimeStatus() const override
         {
-            return m_deviceLost.load(std::memory_order_acquire)
-                       ? MakeDeviceLost(0, "Injected asynchronous device loss")
-                       : MakeRunning(RHIBackendType::DX11, 0);
+            return m_deviceLost.load(std::memory_order_acquire) ? MakeDeviceLost(0, "Injected asynchronous device loss")
+                                                                : MakeRunning(RHIBackendType::DX12, 0);
         }
 
         RenderShutdownResult Shutdown(
@@ -508,7 +504,7 @@ namespace
             m_probe->RecordShutdown(mode);
             RenderShutdownResult result;
             result.code = RenderShutdownCode::Completed;
-            result.backend = RHIBackendType::DX11;
+            result.backend = RHIBackendType::DX12;
             if (m_plan.point ==
                 RenderRuntimeFaultPoint::DeviceLossDuringShutdown)
             {
@@ -548,7 +544,7 @@ namespace
         {
             RenderRuntimeResult result;
             result.code = RenderRuntimeCode::DeviceLost;
-            result.backend = RHIBackendType::DX11;
+            result.backend = RHIBackendType::DX12;
             result.surfaceGeneration = surfaceGeneration;
             result.nativeError = m_plan.nativeError;
             result.message = message;

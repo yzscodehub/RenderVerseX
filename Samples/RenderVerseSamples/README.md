@@ -136,7 +136,7 @@ Reports distinguish requested policy from realized execution. GPU-driven
 success requires a recorded GPU culling graph pass and an indirect submission;
 Direct success requires a Direct execution report and no indirect submission.
 DX12/Vulkan parity gates render the same `gpu-driven` scene twice and require
-zero differing pixels. Metal registers the same gates when built on Apple.
+zero differing pixels.
 
 The GFX17 fire/smoke 640×360 DX12/Vulkan Forward+/Deferred matrix is a
 functional gate: it proves a presentation-aligned particle packet, atlas,

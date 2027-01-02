@@ -24,11 +24,8 @@ namespace
     {
         switch (backend)
         {
-            case RHIBackendType::DX11: return "dx11";
             case RHIBackendType::DX12: return "dx12";
             case RHIBackendType::Vulkan: return "vulkan";
-            case RHIBackendType::Metal: return "metal";
-            case RHIBackendType::OpenGL: return "opengl";
             case RHIBackendType::None: break;
         }
         return "invalid";

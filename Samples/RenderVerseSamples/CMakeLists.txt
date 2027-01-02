@@ -503,10 +503,6 @@ rvx_assert_gfx_sample_scenario_closure(
         "${CMAKE_CURRENT_SOURCE_DIR}/../Common/Include/Samples/SampleModelLoader.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Common/Include/Samples/SampleRenderPathPolicy.h")
 
-if(RVX_ENABLE_DX11)
-    target_link_libraries(RenderVerseSamples PRIVATE RVX::RHI_DX11)
-    target_link_libraries(RenderVerseSamplesCooked PRIVATE RVX::RHI_DX11)
-endif()
 if(RVX_ENABLE_DX12)
     target_link_libraries(RenderVerseSamples PRIVATE RVX::RHI_DX12)
     target_link_libraries(RenderVerseSamplesCooked PRIVATE RVX::RHI_DX12)
@@ -515,15 +511,6 @@ if(RVX_ENABLE_VULKAN)
     target_link_libraries(RenderVerseSamples PRIVATE RVX::RHI_Vulkan)
     target_link_libraries(RenderVerseSamplesCooked PRIVATE RVX::RHI_Vulkan)
 endif()
-if(RVX_ENABLE_METAL)
-    target_link_libraries(RenderVerseSamples PRIVATE RVX::RHI_Metal)
-    target_link_libraries(RenderVerseSamplesCooked PRIVATE RVX::RHI_Metal)
-endif()
-if(RVX_ENABLE_OPENGL)
-    target_link_libraries(RenderVerseSamples PRIVATE RVX::RHI_OpenGL)
-    target_link_libraries(RenderVerseSamplesCooked PRIVATE RVX::RHI_OpenGL)
-endif()
-
 file(GLOB_RECURSE RVX_SAMPLE_ASSET_INPUTS CONFIGURE_DEPENDS
     LIST_DIRECTORIES FALSE
     "${CMAKE_CURRENT_SOURCE_DIR}/Assets/models/water-bottle/*"

@@ -1378,7 +1378,7 @@ namespace
             probe->startupCode = mapping.code;
             probe->startupNativeError = 73U;
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -1392,7 +1392,7 @@ namespace
             EXPECT_EQ(result.terminalCause, mapping.terminalCause);
             EXPECT_EQ(result.teardownMode, mapping.teardownMode);
             EXPECT_EQ(result.executor, RenderExecutorKind::InlineTest);
-            EXPECT_EQ(result.backend, RHIBackendType::DX11);
+            EXPECT_EQ(result.backend, RHIBackendType::DX12);
             EXPECT_EQ(result.surfaceGeneration, 1U);
             EXPECT_EQ(result.nativeError, 73U);
             if (mapping.code == RenderRuntimeCode::Running)
@@ -1427,7 +1427,7 @@ namespace
             probe->shutdownCode = mapping.code;
             probe->shutdownNativeError = 91U;
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -1441,7 +1441,7 @@ namespace
             EXPECT_EQ(result.lifecycle, mapping.lifecycle);
             EXPECT_EQ(result.terminalCause, mapping.terminalCause);
             EXPECT_EQ(result.teardownMode, mapping.teardownMode);
-            EXPECT_EQ(result.backend, RHIBackendType::DX11);
+            EXPECT_EQ(result.backend, RHIBackendType::DX12);
             EXPECT_EQ(result.surfaceGeneration, 1U);
             EXPECT_EQ(result.nativeError, 91U);
         }
@@ -1452,7 +1452,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -1532,7 +1532,7 @@ namespace
         probe->frameDiagnostics.gpuScene.uploadWork.gpuCopyRangeCount = 1;
 
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -1582,7 +1582,7 @@ namespace
         auto consumer = std::make_unique<PresentingSceneConsumer>();
         auto* presentation = consumer.get();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::InlineTest,
             CreateInlineRenderExecutor(), std::move(consumer));
@@ -1624,7 +1624,7 @@ namespace
         auto* presentation = consumer.get();
         presentation->present = false;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::InlineTest,
             CreateInlineRenderExecutor(), std::move(consumer));
@@ -1694,7 +1694,7 @@ namespace
         auto consumer = std::make_unique<PresentingSceneConsumer>();
         auto* presentation = consumer.get();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::InlineTest,
             CreateInlineRenderExecutor(), std::move(consumer));
@@ -1735,7 +1735,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::InlineTest,
             CreateInlineRenderExecutor(), CreateRecordingRenderFrameConsumer(probe));
@@ -1790,7 +1790,7 @@ namespace
         consumerProbe->SetCpuTiming(71, 71);
 
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2199,7 +2199,7 @@ namespace
         auto consumer = std::make_unique<DelayedRetirementFrameConsumer>();
         DelayedRetirementFrameConsumer* consumerProbe = consumer.get();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2239,7 +2239,7 @@ namespace
         auto consumer = std::make_unique<DelayedRetirementFrameConsumer>();
         DelayedRetirementFrameConsumer* consumerProbe = consumer.get();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2293,7 +2293,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->gpuSceneCullingQualificationAccepted = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2329,7 +2329,7 @@ namespace
             true);
         QualificationBundleLatchFrameConsumer* const probe = consumer.get();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2380,7 +2380,7 @@ namespace
             false);
         QualificationBundleLatchFrameConsumer* const probe = consumer.get();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2417,7 +2417,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->exposureQualificationProbeAccepted = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2452,7 +2452,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->ambientOcclusionQualificationProbeAccepted = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2487,7 +2487,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->hiZReflectionQualificationProbeAccepted = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2563,7 +2563,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2611,7 +2611,7 @@ namespace
         probe->hiZReflectionQualificationProbeAccepted = true;
         auto acquireHook = std::make_shared<BlockingFrameAcquireHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2699,7 +2699,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->hiZReflectionQualificationProbeAccepted = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2743,7 +2743,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->toonOutlineQualificationProbeAccepted = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2817,7 +2817,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2862,7 +2862,7 @@ namespace
         probe->toonOutlineQualificationProbeAccepted = true;
         auto acquireHook = std::make_shared<BlockingFrameAcquireHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2946,7 +2946,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->toonOutlineQualificationProbeAccepted = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -2990,7 +2990,7 @@ namespace
         probe->gpuSceneCullingQualificationAccepted = true;
         auto acquireHook = std::make_shared<BlockingFrameAcquireHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3056,7 +3056,7 @@ namespace
         probe->directOpaqueRasterReadbackQualificationAccepted = true;
         auto acquireHook = std::make_shared<BlockingFrameAcquireHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3116,7 +3116,7 @@ namespace
         probe->exposureQualificationProbeAccepted = true;
         auto acquireHook = std::make_shared<BlockingFrameAcquireHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3175,7 +3175,7 @@ namespace
         probe->ambientOcclusionQualificationProbeAccepted = true;
         auto acquireHook = std::make_shared<BlockingFrameAcquireHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3233,7 +3233,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3362,7 +3362,7 @@ namespace
         probe->frameDiagnostics.rendered = true;
         probe->frameDiagnostics.visibleObjectCount = 31;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3454,7 +3454,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3512,7 +3512,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3538,7 +3538,7 @@ namespace
         probe->shutdownNativeError = 812U;
         probe->shutdownMessage = "device lost during startup cleanup";
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3582,7 +3582,7 @@ namespace
         probe->shutdownMessage = "unhandled cleanup device lost";
         probe->throwOnFrame = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3620,7 +3620,7 @@ namespace
         probe->shutdownNativeError = 902U;
         probe->shutdownMessage = "startup timeout cleanup timed out";
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.startupWatchdog = 20ms;
         config.shutdownWatchdog = RVX_TEST_TIMEOUT;
         RenderThreadRuntime runtime(
@@ -3675,7 +3675,7 @@ namespace
         probe->shutdownNativeError = 903U;
         probe->shutdownMessage = "device-lost cleanup timed out";
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3776,7 +3776,7 @@ namespace
             std::make_shared<BlockingRuntimeBootstrapHook>();
         auto joinProbe = std::make_shared<RenderExecutorJoinTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.startupWatchdog = 20ms;
         config.shutdownWatchdog = RVX_TEST_TIMEOUT;
         RenderThreadRuntime runtime(
@@ -3829,7 +3829,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         auto waitHook = std::make_shared<BlockingWaitPredicateHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3888,7 +3888,7 @@ namespace
         auto publicationHook = std::make_shared<BlockingPublicationHook>(
             RenderPublicationPath::Frame);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3931,7 +3931,7 @@ namespace
         auto publicationHook = std::make_shared<BlockingPublicationHook>(
             RenderPublicationPath::Resize);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -3974,7 +3974,7 @@ namespace
         auto publicationHook = std::make_shared<BlockingPublicationHook>(
             RenderPublicationPath::Upload);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         auto runtime = std::make_unique<RenderThreadRuntime>(
             config,
             MakeSurface(),
@@ -4024,7 +4024,7 @@ namespace
         consumerProbe->BlockStartup();
         auto joinProbe = std::make_shared<RenderExecutorJoinTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.startupWatchdog = 20ms;
         config.shutdownWatchdog = RVX_TEST_TIMEOUT;
         RenderThreadRuntime runtime(
@@ -4087,7 +4087,7 @@ namespace
             std::make_shared<RenderRuntimeLifecycleTestHook>();
         auto joinProbe = std::make_shared<RenderExecutorJoinTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.startupWatchdog = 50ms;
         config.shutdownWatchdog = RVX_TEST_TIMEOUT;
         RenderThreadRuntime runtime(
@@ -4157,7 +4157,7 @@ namespace
         auto fatalPolicy =
             std::make_shared<RenderFatalPolicyTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4211,7 +4211,7 @@ namespace
         auto fatalPolicy =
             std::make_shared<RenderFatalPolicyTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         // Long enough for the render thread to reach the hook on a busy machine.
         config.startupWatchdog = 500ms;
         config.shutdownWatchdog = 50ms;
@@ -4266,7 +4266,7 @@ namespace
         auto fatalPolicy =
             std::make_shared<RenderFatalPolicyTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4319,7 +4319,7 @@ namespace
         auto fatalPolicy =
             std::make_shared<RenderFatalPolicyTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4375,7 +4375,7 @@ namespace
         auto fatalPolicy =
             std::make_shared<RenderFatalPolicyTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4428,7 +4428,7 @@ namespace
         auto lifecycleHook =
             std::make_shared<RenderRuntimeLifecycleTestHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.startupWatchdog = 50ms;
         config.shutdownWatchdog = RVX_TEST_TIMEOUT;
         RenderThreadRuntime runtime(
@@ -4479,7 +4479,7 @@ namespace
         auto consumerProbe =
             std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4512,7 +4512,7 @@ namespace
                 auto probe =
                     std::make_shared<RenderFrameConsumerTestProbe>();
                 RenderRuntimeConfig config;
-                config.backendType = RHIBackendType::DX11;
+                config.backendType = RHIBackendType::DX12;
                 RenderThreadRuntime runtime(
                     config,
                     MakeSurface(),
@@ -4571,7 +4571,7 @@ namespace
         {
             auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             config.frameBuffering = 1;
             RenderThreadRuntime runtime(
                 config,
@@ -4588,7 +4588,7 @@ namespace
         {
             auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             config.swapChain.format = RHIFormat::Unknown;
             RenderThreadRuntime runtime(
                 config,
@@ -4605,7 +4605,7 @@ namespace
         {
             auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             NativeSurfaceDesc invalidSurface = MakeSurface();
             invalidSurface.nativeWindow = 0;
             RenderThreadRuntime runtime(
@@ -4623,7 +4623,7 @@ namespace
         {
             auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -4640,7 +4640,7 @@ namespace
             auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
             probe->startupCode = RenderRuntimeCode::DeviceCreationFailed;
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -4661,7 +4661,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->startupCode = static_cast<RenderRuntimeCode>(255);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4686,7 +4686,7 @@ namespace
         {
             auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -4698,11 +4698,11 @@ namespace
             EXPECT_EQ(result.code,
                       RenderRuntimeCode::InvalidConfiguration);
             EXPECT_EQ(result.executor, RenderExecutorKind::None);
-            EXPECT_EQ(result.backend, RHIBackendType::DX11);
+            EXPECT_EQ(result.backend, RHIBackendType::DX12);
             const RenderDiagnosticsSnapshot diagnostics =
                 runtime.GetDiagnosticsSnapshot();
             EXPECT_EQ(diagnostics.executor, RenderExecutorKind::None);
-            EXPECT_EQ(diagnostics.backend, RHIBackendType::DX11);
+            EXPECT_EQ(diagnostics.backend, RHIBackendType::DX12);
         }
         {
             auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
@@ -4734,7 +4734,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->startupBackend = static_cast<RHIBackendType>(255);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4748,8 +4748,7 @@ namespace
         EXPECT_EQ(result.resultClass, RenderResultClass::RuntimeFatal);
         EXPECT_EQ(result.backend, RHIBackendType::None);
         EXPECT_NE(result.message.find("backend"), std::string::npos);
-        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().backend,
-                  RHIBackendType::DX11);
+        EXPECT_EQ(runtime.GetDiagnosticsSnapshot().backend, RHIBackendType::DX12);
     }
 
     TEST(RenderThreadRuntimeValidation,
@@ -4758,7 +4757,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->shutdownCode = static_cast<RenderShutdownCode>(255);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4788,7 +4787,7 @@ namespace
         probe->shutdownNativeError = 919U;
         probe->shutdownMessage = "cleanup returned unknown backend";
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4820,7 +4819,7 @@ namespace
                     std::make_shared<RenderFrameConsumerTestProbe>();
                 probe->throwOnFrame = true;
                 RenderRuntimeConfig config;
-                config.backendType = RHIBackendType::DX11;
+                config.backendType = RHIBackendType::DX12;
                 RenderThreadRuntime runtime(
                     config,
                     MakeSurface(),
@@ -4869,7 +4868,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->throwOnFrame = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -4979,7 +4978,7 @@ namespace
         auto consumer = std::make_unique<DelayedRetirementFrameConsumer>();
         auto* const probe = consumer.get();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), std::move(consumer));
@@ -5120,7 +5119,7 @@ namespace
     {
         RenderSubsystem subsystem;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         subsystem.Configure(
             config, MakeSurface(), MakeDeterministicShaderProviderFactory());
         IRenderResourceGateway& gateway = subsystem;
@@ -5139,7 +5138,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -5191,7 +5190,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(config,
                                     MakeSurface(),
                                     GetParam().kind,
@@ -5407,7 +5406,7 @@ namespace
         auto observed = std::make_shared<RetryingSurfaceProbe>();
         auto consumer = std::make_unique<RetryingSurfaceConsumer>(observed);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), std::move(consumer),
             nullptr, nullptr, nullptr, nullptr, nullptr, steps);
@@ -5462,7 +5461,7 @@ namespace
         auto observed = std::make_shared<RetryingSurfaceProbe>();
         auto consumer = std::make_unique<RetryingSurfaceConsumer>(observed);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
                                     CreateDedicatedRenderExecutor(), std::move(consumer));
         ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
@@ -5503,7 +5502,7 @@ namespace
         auto observed = std::make_shared<RetryingSurfaceProbe>();
         auto consumer = std::make_unique<RetryingSurfaceConsumer>(observed);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.transports.sceneUpdateCapacity = 8;
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
                                     CreateDedicatedRenderExecutor(), std::move(consumer));
@@ -5563,7 +5562,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->BlockFrames();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(config,
                                     MakeSurface(),
                                     RenderExecutorKind::Dedicated,
@@ -5627,7 +5626,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         auto hook = std::make_shared<BlockingFrameAcquireHook>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), CreateRecordingRenderFrameConsumer(probe),
@@ -5689,7 +5688,7 @@ namespace
         auto steps = std::make_shared<AcquireSteps>();
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), CreateRecordingRenderFrameConsumer(probe),
@@ -5741,7 +5740,7 @@ namespace
         auto consumer = std::make_unique<TimingDiagnosticsFrameConsumer>();
         consumer->SetFrameResult(RenderRuntimeCode::Running, true);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), std::move(consumer),
@@ -5789,7 +5788,7 @@ namespace
     {
         auto consumer = std::make_unique<PresentingSceneConsumer>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config, MakeSurface(), RenderExecutorKind::InlineTest,
             CreateInlineRenderExecutor(), std::move(consumer));
@@ -5834,7 +5833,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(config,
                                     MakeSurface(),
                                     RenderExecutorKind::Dedicated,
@@ -5986,7 +5985,7 @@ namespace
     {
         UploadProbe probe;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.workBudget.emplace();
         config.iterationBudgets.uploadBytes = 8;
         config.iterationBudgets.uploadTime = 1s;
@@ -6023,7 +6022,7 @@ namespace
         UploadProbe probe;
         probe.failFirstRetirement = true;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.workBudget.emplace();
         config.iterationBudgets.uploadTime = 1s;
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::InlineTest,
@@ -6049,7 +6048,7 @@ namespace
     {
         UploadProbe probe;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.workBudget.emplace();
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
                                     CreateDedicatedRenderExecutor(),
@@ -6079,7 +6078,7 @@ namespace
     {
         UploadProbe probe;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.workBudget.emplace();
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::InlineTest,
                                     CreateInlineRenderExecutor(),
@@ -6119,7 +6118,7 @@ namespace
         {
             UploadProbe probe;
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             if (enabled)
                 config.workBudget.emplace();
             RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::InlineTest,
@@ -6151,7 +6150,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->BlockFrames();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(config,
                                     MakeSurface(),
                                     RenderExecutorKind::Dedicated,
@@ -6218,7 +6217,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -6248,7 +6247,7 @@ namespace
     {
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(config,
                                     MakeSurface(),
                                     RenderExecutorKind::Dedicated,
@@ -6295,7 +6294,7 @@ namespace
         probe->BlockFrames();
         auto joinProbe = std::make_shared<RenderExecutorJoinTestProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         auto runtime = std::make_shared<RenderThreadRuntime>(
             config,
             MakeSurface(),
@@ -6357,7 +6356,7 @@ namespace
         auto probe = std::make_shared<RenderFrameConsumerTestProbe>();
         probe->BlockFrames();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(config,
                                     MakeSurface(),
                                     RenderExecutorKind::Dedicated,
@@ -6405,7 +6404,7 @@ namespace
         auto timeoutClock = std::make_shared<FakeRenderMonotonicClock>();
         timeoutClock->Advance(-10ms);
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.startupWatchdog = 1ms;
         config.shutdownWatchdog = 2s;
         RenderThreadRuntime runtime(
@@ -6467,7 +6466,7 @@ namespace
     {
         auto probe = std::make_shared<RenderRuntimeFaultProbe>();
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         RenderThreadRuntime runtime(
             config,
             MakeSurface(),
@@ -6500,7 +6499,7 @@ namespace
             SCOPED_TRACE(static_cast<uint32>(point));
             auto probe = std::make_shared<RenderRuntimeFaultProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -6539,7 +6538,7 @@ namespace
             SCOPED_TRACE(static_cast<uint32>(point));
             auto probe = std::make_shared<RenderRuntimeFaultProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -6573,7 +6572,7 @@ namespace
         {
             auto probe = std::make_shared<RenderRuntimeFaultProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -6597,7 +6596,7 @@ namespace
         {
             auto probe = std::make_shared<RenderRuntimeFaultProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -6621,7 +6620,7 @@ namespace
         {
             auto probe = std::make_shared<RenderRuntimeFaultProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -6644,7 +6643,7 @@ namespace
         {
             auto probe = std::make_shared<RenderRuntimeFaultProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -6674,7 +6673,7 @@ namespace
             SCOPED_TRACE(static_cast<uint32>(point));
             auto probe = std::make_shared<RenderRuntimeFaultProbe>();
             RenderRuntimeConfig config;
-            config.backendType = RHIBackendType::DX11;
+            config.backendType = RHIBackendType::DX12;
             RenderThreadRuntime runtime(
                 config,
                 MakeSurface(),
@@ -6887,7 +6886,7 @@ namespace
         auto gate = std::make_shared<SceneDrainGate>(5);
         SceneDrainObservations observed;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.transports.sceneUpdateCapacity = 2u;
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), std::make_unique<SceneDrainConsumer>(observed),
@@ -6961,7 +6960,7 @@ namespace
         auto gate = std::make_shared<SceneDrainGate>(3);
         SceneDrainObservations observed;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.transports.sceneUpdateCapacity = 2u;
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), std::make_unique<SceneDrainConsumer>(observed),
@@ -7025,7 +7024,7 @@ namespace
         auto gate = std::make_shared<SceneDrainGate>(6);
         SceneDrainObservations observed;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.transports.sceneUpdateCapacity = 2u;
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), std::make_unique<SceneDrainConsumer>(observed),
@@ -7099,7 +7098,7 @@ namespace
         auto gate = std::make_shared<SceneDrainGate>(7);
         SceneDrainObservations observed;
         RenderRuntimeConfig config;
-        config.backendType = RHIBackendType::DX11;
+        config.backendType = RHIBackendType::DX12;
         config.transports.sceneUpdateCapacity = 2u;
         RenderThreadRuntime runtime(config, MakeSurface(), RenderExecutorKind::Dedicated,
             CreateDedicatedRenderExecutor(), std::make_unique<SceneDrainConsumer>(observed),

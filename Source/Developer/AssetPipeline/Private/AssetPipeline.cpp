@@ -135,27 +135,29 @@ namespace
         RHIBackendType backend,
         RHIShaderStage stage)
     {
-        const bool legacy = backend == RHIBackendType::DX11;
         switch (stage)
         {
-            case RHIShaderStage::Vertex: return legacy ? "vs_5_0" : "vs_6_0";
-            case RHIShaderStage::Pixel: return legacy ? "ps_5_0" : "ps_6_0";
-            case RHIShaderStage::Compute: return legacy ? "cs_5_0" : "cs_6_0";
-            case RHIShaderStage::Geometry: return legacy ? "gs_5_0" : "gs_6_0";
-            case RHIShaderStage::Hull: return legacy ? "hs_5_0" : "hs_6_0";
-            case RHIShaderStage::Domain: return legacy ? "ds_5_0" : "ds_6_0";
-            case RHIShaderStage::RayGeneration:
-            case RHIShaderStage::Miss:
-            case RHIShaderStage::ClosestHit:
-            case RHIShaderStage::AnyHit:
-            case RHIShaderStage::Intersection:
-            case RHIShaderStage::Callable:
-                return backend == RHIBackendType::DX12 ||
-                       backend == RHIBackendType::Vulkan
-                    ? "lib_6_3"
-                    : nullptr;
-            default:
-                return nullptr;
+        case RHIShaderStage::Vertex:
+            return "vs_6_0";
+        case RHIShaderStage::Pixel:
+            return "ps_6_0";
+        case RHIShaderStage::Compute:
+            return "cs_6_0";
+        case RHIShaderStage::Geometry:
+            return "gs_6_0";
+        case RHIShaderStage::Hull:
+            return "hs_6_0";
+        case RHIShaderStage::Domain:
+            return "ds_6_0";
+        case RHIShaderStage::RayGeneration:
+        case RHIShaderStage::Miss:
+        case RHIShaderStage::ClosestHit:
+        case RHIShaderStage::AnyHit:
+        case RHIShaderStage::Intersection:
+        case RHIShaderStage::Callable:
+            return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan ? "lib_6_3" : nullptr;
+        default:
+            return nullptr;
         }
     }
 
@@ -422,25 +424,6 @@ namespace
         outHash = hasher.FinalizeDigest();
         outError.clear();
         return true;
-    }
-
-    std::vector<uint8> SelectShaderRuntimeCode(
-        RHIBackendType backend,
-        const ShaderCompileResult& compileResult)
-    {
-        if (backend == RHIBackendType::OpenGL)
-        {
-            return std::vector<uint8>(
-                compileResult.glslSource.begin(),
-                compileResult.glslSource.end());
-        }
-        if (backend == RHIBackendType::Metal)
-        {
-            return std::vector<uint8>(
-                compileResult.mslSource.begin(),
-                compileResult.mslSource.end());
-        }
-        return compileResult.bytecode;
     }
 
     uint64 HashShaderProgramContent(
@@ -1695,13 +1678,8 @@ namespace
         artifact.request.backend = importOptions.targetBackend;
         artifact.request.defines = importOptions.defines;
         artifact.targetProfile = importOptions.targetProfile;
-        artifact.runtimeEntryPoint =
-            importOptions.targetBackend == RHIBackendType::Metal &&
-                !compileResult.mslEntryPoint.empty()
-            ? compileResult.mslEntryPoint
-            : importOptions.entryPoint;
-        artifact.code = SelectShaderRuntimeCode(
-            importOptions.targetBackend, compileResult);
+        artifact.runtimeEntryPoint = importOptions.entryPoint;
+        artifact.code = compileResult.bytecode;
         artifact.reflection = compileResult.reflection;
         artifact.contentHash = HashShaderProgramContent(
             compileResult, artifact.code);
@@ -4384,7 +4362,6 @@ AssetType AssetPipeline::GetAssetTypeFromExtension(const std::string& ext)
         {".glb", AssetType::Model},
         {".dae", AssetType::Mesh},
         {".hlsl", AssetType::Shader},
-        {".glsl", AssetType::Shader},
         {".shader", AssetType::Shader},
         {".mat", AssetType::Material},
         {".material", AssetType::Material},
@@ -5935,9 +5912,7 @@ ImportResult ShaderImporter::Import(const fs::path& sourcePath,
         return result;
     }
 
-    if (compileResult.bytecode.empty() &&
-        compileResult.glslSource.empty() &&
-        compileResult.mslSource.empty())
+    if (compileResult.bytecode.empty())
     {
         result.error = "Shader compilation succeeded without bytecode or translated source";
         return result;

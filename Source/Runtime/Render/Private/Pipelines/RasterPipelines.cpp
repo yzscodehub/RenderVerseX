@@ -40,9 +40,7 @@ namespace
     [[nodiscard]] bool IsProductionDeferredBackend(
         RHIBackendType backend) noexcept
     {
-        return backend == RHIBackendType::DX12 ||
-               backend == RHIBackendType::Vulkan ||
-               backend == RHIBackendType::Metal;
+        return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan;
     }
 
     [[nodiscard]] RHICullMode ToRHICullMode(MaterialCullMode cullMode) noexcept

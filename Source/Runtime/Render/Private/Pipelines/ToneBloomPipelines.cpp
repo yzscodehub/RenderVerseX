@@ -56,10 +56,6 @@ namespace
             RenderShaderLoadDesc pixel = fullscreenVertex;
             pixel.entryPoint = "PSMain";
             pixel.stage = RHIShaderStage::Pixel;
-            if (pixel.backend == RHIBackendType::DX11)
-            {
-                pixel.targetProfile = "ps_5_0";
-            }
             if (!LoadShader(loader, *m_device, pixel, "ToneMapping pixel shader",
                             m_tonePixel, error))
             {

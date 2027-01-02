@@ -246,13 +246,10 @@ TEST(RenderClipConventionValidation, VulkanNegatesOnlyTheOutputClipYRow)
 
     const RVX::Mat4 dx12 = RVX::ApplyBackendClipConvention(
         semantic, RVX::RHIBackendType::DX12);
-    const RVX::Mat4 metal = RVX::ApplyBackendClipConvention(
-        semantic, RVX::RHIBackendType::Metal);
     const RVX::Mat4 vulkan = RVX::ApplyBackendClipConvention(
         semantic, RVX::RHIBackendType::Vulkan);
 
     EXPECT_EQ(dx12, semantic);
-    EXPECT_EQ(metal, semantic);
     for (RVX::uint32 column = 0; column < 4u; ++column)
     {
         for (RVX::uint32 row = 0; row < 4u; ++row)

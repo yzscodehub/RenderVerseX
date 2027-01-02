@@ -930,7 +930,7 @@ TEST_F(RenderHonestyValidationFixture, RepairSurfaceReadyDeviceAloneCannotCommit
     class Device final : public NullDevice
     {
     public:
-        RHIBackendType GetBackendType() const override { return RHIBackendType::DX11; }
+        RHIBackendType GetBackendType() const override { return RHIBackendType::DX12; }
     };
     class Chain final : public RHISwapChain
     {
@@ -3823,10 +3823,7 @@ TEST_F(RenderHonestyValidationFixture, ResourceManagerLoadsCookedShaderArtifactB
     EXPECT_EQ(shaderResource->GetReflectionResourceCount(), 3u);
     EXPECT_EQ(shaderResource->GetMetadata().sourcePath, "Shaders/Fullscreen.ps.hlsl");
     EXPECT_EQ(shaderResource->GetBytecode(), bytecode);
-    EXPECT_TRUE(shaderResource->GetGLSLSource().empty());
-    EXPECT_TRUE(shaderResource->GetMSLSource().empty());
     EXPECT_TRUE(shaderResource->HasBytecode());
-    EXPECT_FALSE(shaderResource->HasTranslatedSource());
 
     manager.Shutdown();
     fs::remove_all(dir);

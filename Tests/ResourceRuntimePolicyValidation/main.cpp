@@ -367,13 +367,8 @@ namespace
                            std::istreambuf_iterator<char>());
     }
 
-    void WriteShaderArtifact(const fs::path& path,
-                             const std::vector<uint8>& bytecode,
-                             const std::string& glsl,
-                             const std::string& msl)
+    void WriteShaderArtifact(const fs::path& path, const std::vector<uint8>& bytecode)
     {
-        (void)glsl;
-        (void)msl;
         ShaderArtifact artifact;
         artifact.request.logicalAssetId = "Shaders/Fullscreen.ps.hlsl";
         artifact.request.backend = RHIBackendType::DX12;
@@ -430,7 +425,6 @@ TEST(ResourceRuntimePolicyValidation, BuiltinLoaderCompositionIsExplicit)
         {ResourceType::Animation,
          ResourceLoadDomain::Cooked,
          "asset.rvxanim"}).Succeeded());
-
 }
 
 TEST(ResourceRuntimePolicyValidation,
@@ -974,9 +968,7 @@ TEST(ResourceRuntimePolicyValidation, CookedShaderArtifactExposesStableRuntimeCo
     const fs::path root = MakeTempDirectory("ShaderContract");
     const fs::path shaderPath = root / "shaders" / "fullscreen.rva";
     const std::vector<uint8> bytecode = {0x44, 0x58, 0x42, 0x43, 0x00, 0x01, 0x02, 0x03};
-    const std::string glsl = "#version 450\nvoid main() {}\n";
-    const std::string msl = "fragment float4 main0() { return float4(1.0); }\n";
-    WriteShaderArtifact(shaderPath, bytecode, glsl, msl);
+    WriteShaderArtifact(shaderPath, bytecode);
 
     ResourceManagerConfig config;
     config.asyncThreadCount = 0;
@@ -1009,8 +1001,6 @@ TEST(ResourceRuntimePolicyValidation, CookedShaderArtifactExposesStableRuntimeCo
     EXPECT_EQ(contract.sourceHash, 123456789u);
     EXPECT_EQ(contract.reflectionResourceCount, 3u);
     EXPECT_EQ(contract.bytecodeSize, bytecode.size());
-    EXPECT_EQ(contract.glslSourceSize, 0u);
-    EXPECT_EQ(contract.mslSourceSize, 0u);
     EXPECT_NE(contract.payloadHash, 0u);
     EXPECT_NE(contract.contractHash, 0u);
     EXPECT_EQ(shader->GetRuntimeContractHash(), contract.contractHash);
@@ -1052,10 +1042,6 @@ TEST(ResourceRuntimePolicyValidation, CookedShaderArtifactExposesStableRuntimeCo
     EXPECT_NE(contractJson.find("\"payloadHash\": " + std::to_string(contract.payloadHash)),
               std::string::npos);
     EXPECT_NE(contractJson.find("\"bytecodeSize\": 8"), std::string::npos);
-    EXPECT_NE(contractJson.find("\"glslSourceSize\": 0"),
-              std::string::npos);
-    EXPECT_NE(contractJson.find("\"mslSourceSize\": 0"),
-              std::string::npos);
     EXPECT_FALSE(shader->SaveRuntimeContractJson(nullptr));
     EXPECT_FALSE(shader->SaveRuntimeContractJson(""));
 
@@ -1089,7 +1075,7 @@ TEST(ResourceRuntimePolicyValidation, ShaderRuntimeContractJsonReportsInvalidCon
     metadata.targetProfile = "ps_6_0";
     metadata.sourceHash = 42;
     metadata.reflectionResourceCount = 1;
-    shader.SetData({0x44, 0x58, 0x42, 0x43}, {}, {}, metadata);
+    shader.SetData({0x44, 0x58, 0x42, 0x43}, metadata);
 
     const ShaderRuntimeContract& contract = shader.GetRuntimeContract();
     EXPECT_FALSE(contract.valid);

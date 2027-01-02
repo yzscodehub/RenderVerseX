@@ -384,22 +384,6 @@ namespace RVX
             entry.sourceInfo = ShaderSourceInfo::Deserialize(sourceInfoData.data(), sourceInfoData.size());
         }
 
-        // Read MSL source
-        if (header.mslSourceSize > 0 && HasFlag(header.flags, ShaderCacheFlags::HasMSLSource))
-        {
-            entry.mslSource.resize(header.mslSourceSize);
-            file.seekg(header.mslSourceOffset);
-            file.read(entry.mslSource.data(), header.mslSourceSize);
-        }
-
-        // Read GLSL source
-        if (header.glslSourceSize > 0 && HasFlag(header.flags, ShaderCacheFlags::HasGLSLSource))
-        {
-            entry.glslSource.resize(header.glslSourceSize);
-            file.seekg(header.glslSourceOffset);
-            file.read(entry.glslSource.data(), header.glslSourceSize);
-        }
-
         entry.backend = header.backend;
         entry.stage = header.stage;
         entry.timestamp = header.timestamp;
@@ -433,8 +417,6 @@ namespace RVX
         if (entry.optimized) header.flags |= ShaderCacheFlags::Optimized;
         if (!reflectionData.empty()) header.flags |= ShaderCacheFlags::HasReflection;
         if (!sourceInfoData.empty()) header.flags |= ShaderCacheFlags::HasSourceInfo;
-        if (!entry.mslSource.empty()) header.flags |= ShaderCacheFlags::HasMSLSource;
-        if (!entry.glslSource.empty()) header.flags |= ShaderCacheFlags::HasGLSLSource;
 
         // Calculate offsets
         uint32 offset = sizeof(ShaderCacheHeader);
@@ -451,13 +433,6 @@ namespace RVX
         header.sourceInfoSize = static_cast<uint32>(sourceInfoData.size());
         offset += header.sourceInfoSize;
 
-        header.mslSourceOffset = offset;
-        header.mslSourceSize = static_cast<uint32>(entry.mslSource.size());
-        offset += header.mslSourceSize;
-
-        header.glslSourceOffset = offset;
-        header.glslSourceSize = static_cast<uint32>(entry.glslSource.size());
-
         // Compute content hash
         header.contentHash = ComputeContentHash(entry);
 
@@ -473,8 +448,6 @@ namespace RVX
         file.write(reinterpret_cast<const char*>(entry.bytecode.data()), entry.bytecode.size());
         file.write(reinterpret_cast<const char*>(reflectionData.data()), reflectionData.size());
         file.write(reinterpret_cast<const char*>(sourceInfoData.data()), sourceInfoData.size());
-        file.write(entry.mslSource.data(), entry.mslSource.size());
-        file.write(entry.glslSource.data(), entry.glslSource.size());
 
         RVX_CORE_DEBUG("ShaderCacheManager: Saved cache file: {}", cachePath.string());
     }
@@ -672,5 +645,4 @@ namespace RVX
 
         return hash;
     }
-
 } // namespace RVX

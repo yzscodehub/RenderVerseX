@@ -21,8 +21,7 @@ namespace
 
     bool IsConcreteBackend(RHIBackendType backend) noexcept
     {
-        return backend >= RHIBackendType::DX11 &&
-            backend <= RHIBackendType::OpenGL;
+        return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan;
     }
 
     bool RequestsMatch(

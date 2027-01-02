@@ -99,10 +99,7 @@ namespace
             return false;
         }
         const uint64 tight = static_cast<uint64>(width) * bytesPerPixel;
-        const uint64 alignment = backend == RHIBackendType::DX12 ||
-                                         backend == RHIBackendType::Metal
-                                     ? 256U
-                                     : 1U;
+        const uint64 alignment = backend == RHIBackendType::DX12 ? 256U : 1U;
         const uint64 aligned = (tight + alignment - 1U) & ~(alignment - 1U);
         if (aligned == 0 || aligned > std::numeric_limits<uint32>::max())
         {
@@ -436,19 +433,6 @@ bool QualificationCaptureBridgeTestAccess::ConvertPixel(
         semantic, format, source, nearPlane, farPlane, reverseZ, destination);
 }
 
-uint32 QualificationCaptureBridgeTestAccess::SourceRowForCanonicalTopLeft(
-    uint32 canonicalTopLeftRow,
-    uint32 height,
-    bool originBottomLeft) noexcept
-{
-    if (height == 0 || canonicalTopLeftRow >= height)
-    {
-        return RVX_INVALID_INDEX;
-    }
-    return originBottomLeft ? height - 1U - canonicalTopLeftRow
-                            : canonicalTopLeftRow;
-}
-
 bool QualificationCaptureBridge::Arm() noexcept
 {
     if (m_armRequested || m_owner.HasPendingCompletion() ||
@@ -466,7 +450,6 @@ bool QualificationCaptureBridge::Arm() noexcept
     m_submissionToken.reset();
     m_recordingNearPlane = 0.0f;
     m_recordingFarPlane = 0.0f;
-    m_recordingOriginBottomLeft = false;
     m_recordingReverseZ = false;
     m_copyExecutionFailed = false;
     m_armRequested = true;
@@ -516,7 +499,6 @@ bool QualificationCaptureBridge::Record(
     m_recordingIdentity = identity;
     m_recordingNearPlane = inputs.nearPlane;
     m_recordingFarPlane = inputs.farPlane;
-    m_recordingOriginBottomLeft = inputs.originBottomLeft;
     m_recordingReverseZ = inputs.reverseZ;
     m_readbacks = {};
     m_copyExecutionFailed = false;
@@ -839,7 +821,6 @@ void QualificationCaptureBridge::ReleaseUnsubmitted() noexcept
     m_submissionToken.reset();
     m_recordingNearPlane = 0.0f;
     m_recordingFarPlane = 0.0f;
-    m_recordingOriginBottomLeft = false;
     m_recordingReverseZ = false;
     m_readbacks = {};
 }
@@ -922,11 +903,7 @@ bool QualificationCaptureBridge::Map(
         const uint8* const sourceBytes = static_cast<const uint8*>(mapped);
         for (uint32 y = 0; y < descriptor.extent.height; ++y)
         {
-            const uint32 sourceY =
-                QualificationCaptureBridgeTestAccess::SourceRowForCanonicalTopLeft(
-                    y, descriptor.extent.height, m_recordingOriginBottomLeft);
-            const uint8* const sourceRow = sourceBytes +
-                static_cast<uint64>(sourceY) * source.sourceRowPitch;
+            const uint8* const sourceRow = sourceBytes + static_cast<uint64>(y) * source.sourceRowPitch;
             uint8* const destinationRow = bytes.data() +
                 static_cast<uint64>(y) * descriptor.rowPitchBytes;
             for (uint32 x = 0; x < descriptor.extent.width; ++x)
@@ -988,7 +965,6 @@ bool QualificationCaptureBridge::RejectRecording() noexcept
     m_submissionToken.reset();
     m_recordingNearPlane = 0.0f;
     m_recordingFarPlane = 0.0f;
-    m_recordingOriginBottomLeft = false;
     m_recordingReverseZ = false;
     m_readbacks = {};
     return false;

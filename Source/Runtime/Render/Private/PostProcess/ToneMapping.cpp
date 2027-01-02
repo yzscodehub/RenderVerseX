@@ -15,7 +15,6 @@
 
 namespace RVX
 {
-
 namespace
 {
     struct ToneMappingGPUConstants
@@ -295,11 +294,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
         }
         else
         {
-            const uint32 alignment =
-                device->GetBackendType() == RHIBackendType::DX12 ||
-                        device->GetBackendType() == RHIBackendType::Metal
-                    ? 256U
-                    : 1U;
+            const uint32 alignment = device->GetBackendType() == RHIBackendType::DX12 ? 256U : 1U;
             m_pixelProbe.rowPitch =
                 (static_cast<uint32>(sizeof(uint16) * 4U) + alignment - 1U) &
                 ~(alignment - 1U);
@@ -328,10 +323,7 @@ void ToneMappingPass::AddToGraphWithExposure(RenderGraph& graph,
                     uint32 rowPitch = 0;
                 };
 
-                const uint32 sourceY =
-                    device->GetBackendType() == RHIBackendType::OpenGL
-                        ? inputDesc->height - 1U - m_pixelProbe.result.y
-                        : m_pixelProbe.result.y;
+                const uint32 sourceY = m_pixelProbe.result.y;
                 const RHIBufferRef readback = m_pixelProbe.buffer;
                 const uint64 requestId = m_pixelProbe.result.requestId;
                 const uint64 frameSequence = m_pixelProbe.result.frameSequence;
@@ -625,5 +617,4 @@ bool ToneMappingPass::EnsureRuntimeResources()
 
     return true;
 }
-
 } // namespace RVX

@@ -1,8 +1,8 @@
 # Script mode only. Ensure is an explicit target, Verify is a read-only consumer.
 cmake_minimum_required(VERSION 3.25)
 if(NOT CMAKE_SCRIPT_MODE_FILE OR NOT RVX_FIXTURE_MODE MATCHES "^(Ensure|Verify)$"
-   OR NOT RVX_BACKEND MATCHES "^(DX12|Vulkan|Metal)$")
-    message(FATAL_ERROR "Expected Ensure|Verify and DX12|Vulkan|Metal")
+   OR NOT RVX_BACKEND MATCHES "^(DX12|Vulkan)$")
+    message(FATAL_ERROR "Expected Ensure|Verify and DX12|Vulkan")
 endif()
 set(target "RVXGfx25CandidateCookedShaders${RVX_BACKEND}")
 function(reject reason)

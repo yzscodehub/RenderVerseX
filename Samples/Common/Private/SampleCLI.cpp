@@ -1958,11 +1958,6 @@ namespace RVX
             outBackend = RHIBackendType::Auto;
             return true;
         }
-        if (value == "dx11" || value == "d3d11" || value == "directx11")
-        {
-            outBackend = RHIBackendType::DX11;
-            return true;
-        }
         if (value == "dx12" || value == "d3d12" || value == "directx12")
         {
             outBackend = RHIBackendType::DX12;
@@ -1971,16 +1966,6 @@ namespace RVX
         if (value == "vulkan" || value == "vk")
         {
             outBackend = RHIBackendType::Vulkan;
-            return true;
-        }
-        if (value == "metal" || value == "mtl")
-        {
-            outBackend = RHIBackendType::Metal;
-            return true;
-        }
-        if (value == "opengl" || value == "gl")
-        {
-            outBackend = RHIBackendType::OpenGL;
             return true;
         }
 
@@ -2004,16 +1989,10 @@ namespace RVX
         {
             case RHIBackendType::Auto:
                 return "auto";
-            case RHIBackendType::DX11:
-                return "dx11";
             case RHIBackendType::DX12:
                 return "dx12";
             case RHIBackendType::Vulkan:
                 return "vulkan";
-            case RHIBackendType::Metal:
-                return "metal";
-            case RHIBackendType::OpenGL:
-                return "opengl";
             case RHIBackendType::None:
                 return "none";
             default:
@@ -2058,10 +2037,6 @@ namespace RVX
                     return false;
                 }
             }
-            else if (arg == "--dx11" || arg == "-d11")
-            {
-                options.backend = RHIBackendType::DX11;
-            }
             else if (arg == "--dx12" || arg == "-d12")
             {
                 options.backend = RHIBackendType::DX12;
@@ -2069,14 +2044,6 @@ namespace RVX
             else if (arg == "--vulkan" || arg == "-vk")
             {
                 options.backend = RHIBackendType::Vulkan;
-            }
-            else if (arg == "--metal" || arg == "-mtl")
-            {
-                options.backend = RHIBackendType::Metal;
-            }
-            else if (arg == "--opengl" || arg == "-gl")
-            {
-                options.backend = RHIBackendType::OpenGL;
             }
             else if (arg == "--smoke")
             {
@@ -2233,27 +2200,26 @@ namespace RVX
 
     void PrintSampleCLIUsage(std::ostream& stream, const char* executableName)
     {
-        stream
-            << executableName << "\n"
-            << "  --backend <auto|dx11|dx12|vulkan|metal|opengl>\n"
-            << "  --smoke\n"
-            << "  --frames <count>\n"
-            << "  --screenshot <path.ppm>\n"
-            << "  --pixel-probe <x> <y>\n"
-            << "  --gpu-scene-culling-qualification\n"
-            << "  --direct-opaque-raster-readback-qualification\n"
-            << "  --exposure-qualification-probe\n"
-            << "  --ambient-occlusion-qualification-probe\n"
-            << "  --require-hiz-reflection-execution\n"
-            << "  --toon-outline-qualification-probe\n"
-            << "  --translucency-qualification-probe\n"
-            << "  --report <path.json>\n"
-            << "  --width <pixels> (default " << RVX_SAMPLE_DEFAULT_WIDTH << ")\n"
-            << "  --height <pixels> (default " << RVX_SAMPLE_DEFAULT_HEIGHT << ")\n"
-            << "  --borderless-window  Create a window without a title bar or borders\n"
-            << "  --quality <name>\n"
-            << "  --diagnostics\n"
-            << "  --validation | --no-validation\n";
+        stream << executableName << "\n"
+               << "  --backend <auto|dx12|vulkan>\n"
+               << "  --smoke\n"
+               << "  --frames <count>\n"
+               << "  --screenshot <path.ppm>\n"
+               << "  --pixel-probe <x> <y>\n"
+               << "  --gpu-scene-culling-qualification\n"
+               << "  --direct-opaque-raster-readback-qualification\n"
+               << "  --exposure-qualification-probe\n"
+               << "  --ambient-occlusion-qualification-probe\n"
+               << "  --require-hiz-reflection-execution\n"
+               << "  --toon-outline-qualification-probe\n"
+               << "  --translucency-qualification-probe\n"
+               << "  --report <path.json>\n"
+               << "  --width <pixels> (default " << RVX_SAMPLE_DEFAULT_WIDTH << ")\n"
+               << "  --height <pixels> (default " << RVX_SAMPLE_DEFAULT_HEIGHT << ")\n"
+               << "  --borderless-window  Create a window without a title bar or borders\n"
+               << "  --quality <name>\n"
+               << "  --diagnostics\n"
+               << "  --validation | --no-validation\n";
     }
 
     void WriteSampleReportJson(std::ostream& stream, const SampleReport& report)

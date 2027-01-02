@@ -54,14 +54,8 @@
 #define MATERIAL_TEXTURE_SLOT_CLEARCOAT_ROUGHNESS 11u
 #define MATERIAL_TEXTURE_SLOT_CLEARCOAT_NORMAL 12u
 
-// Depth and velocity only consume base-color alpha. Keep their declaration
-// macro in this include because DX11 source register flattening only sees the
-// root file before nested includes are expanded.
-#if defined(RVX_DX11_FLATTENED_REGISTER_SPACES)
-#define RVX_MATERIAL_BASE_COLOR_SAMPLER_REGISTER register(s8)
-#else
+// Depth and velocity only consume base-color alpha.
 #define RVX_MATERIAL_BASE_COLOR_SAMPLER_REGISTER register(s14, space2)
-#endif
 
 // Keep this list byte-for-byte compatible with MaterialGPUConstants.
 // Canonical field declaration. Native reconstruction probes derive their

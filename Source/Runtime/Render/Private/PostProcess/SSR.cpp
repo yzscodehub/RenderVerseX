@@ -151,10 +151,7 @@ namespace
         RHIBackendType backend,
         uint32 width) noexcept
     {
-        const uint32 alignment = backend == RHIBackendType::DX12 ||
-                                      backend == RHIBackendType::Metal
-                                  ? 256U
-                                  : 1U;
+        const uint32 alignment = backend == RHIBackendType::DX12 ? 256U : 1U;
         const uint64 aligned =
             (static_cast<uint64>(width) + alignment - 1U) &
             ~static_cast<uint64>(alignment - 1U);

@@ -64,9 +64,7 @@ namespace
     [[nodiscard]] bool IsProductionDeferredBackend(
         RHIBackendType backend) noexcept
     {
-        return backend == RHIBackendType::DX12 ||
-               backend == RHIBackendType::Vulkan ||
-               backend == RHIBackendType::Metal;
+        return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan;
     }
 
     void HashBytes(uint64& hash, const void* data, size_t size)
@@ -957,11 +955,8 @@ bool PipelineCache::CompileShaders()
     RVX_CORE_INFO("  Shader path: {}", shaderPath);
 
     RHIBackendType backend = m_device->GetBackendType();
-    const ShaderMacro fullscreenUVYMappingDefine{
-        "RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y",
-        backend == RHIBackendType::Vulkan || backend == RHIBackendType::OpenGL
-            ? "1"
-            : "0"};
+    const ShaderMacro fullscreenUVYMappingDefine{"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y",
+                                                 backend == RHIBackendType::Vulkan ? "1" : "0"};
     RVX_CORE_INFO("  Backend type: {}", static_cast<int>(backend));
 
     RenderShaderLoadDesc vsDesc;
@@ -970,10 +965,6 @@ bool PipelineCache::CompileShaders()
     vsDesc.stage = RHIShaderStage::Vertex;
     vsDesc.backend = backend;
     vsDesc.enableDebugInfo = true;
-    if (backend == RHIBackendType::DX11)
-    {
-        vsDesc.targetProfile = "vs_5_0";
-    }
 
     auto vsResult = m_shaderProgramLoader->LoadFromFile(m_device, vsDesc);
     if (!vsResult.compileResult.success)
@@ -1049,10 +1040,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc psDesc = vsDesc;
     psDesc.entryPoint = "PSMain";
     psDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        psDesc.targetProfile = "ps_5_0";
-    }
 
     auto psResult = m_shaderProgramLoader->LoadFromFile(m_device, psDesc);
     if (!psResult.compileResult.success)
@@ -1119,8 +1106,7 @@ bool PipelineCache::CompileShaders()
         std::make_unique<ShaderProgramMetadata>(
             std::move(forwardSurfacePsResult.compileResult));
 
-    // Deferred is an explicit production capability of DX12, Vulkan and
-    // Metal. Compatibility backends do not compile or advertise this family.
+    // Deferred is an explicit production capability of DX12 and Vulkan.
     if (IsProductionDeferredBackend(backend))
     {
         RenderShaderLoadDesc gBufferPsDesc = psDesc;
@@ -1162,10 +1148,6 @@ bool PipelineCache::CompileShaders()
         exposureCsDesc.stage = RHIShaderStage::Compute;
         exposureCsDesc.backend = backend;
         exposureCsDesc.enableDebugInfo = true;
-        if (backend == RHIBackendType::DX11)
-        {
-            exposureCsDesc.targetProfile = "cs_5_0";
-        }
 
         const auto loadExposureShader = [this, &exposureCsDesc](
             const char* entryPoint,
@@ -1223,10 +1205,6 @@ bool PipelineCache::CompileShaders()
     depthVsDesc.path = depthOnlyShaderPath;
     depthVsDesc.entryPoint = "VSMain";
     depthVsDesc.stage = RHIShaderStage::Vertex;
-    if (backend == RHIBackendType::DX11)
-    {
-        depthVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto depthVsResult = m_shaderProgramLoader->LoadFromFile(m_device, depthVsDesc);
     if (!depthVsResult.compileResult.success)
@@ -1308,10 +1286,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc maskedDepthPsDesc = depthVsDesc;
     maskedDepthPsDesc.entryPoint = "PSMainMasked";
     maskedDepthPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        maskedDepthPsDesc.targetProfile = "ps_5_0";
-    }
     auto maskedDepthPsResult =
         m_shaderProgramLoader->LoadFromFile(m_device, maskedDepthPsDesc);
     if (!maskedDepthPsResult.compileResult.success)
@@ -1348,10 +1322,7 @@ bool PipelineCache::CompileShaders()
     m_gpuDrivenDepthOnlyVsCompileResult =
         std::make_unique<ShaderProgramMetadata>(std::move(gpuDrivenDepthVsResult.compileResult));
 
-    const bool compileGPUSceneRasterShaders =
-        backend == RHIBackendType::DX12 ||
-        backend == RHIBackendType::Vulkan ||
-        backend == RHIBackendType::Metal;
+    const bool compileGPUSceneRasterShaders = backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan;
     if (!compileGPUSceneRasterShaders)
     {
         DisableGPUSceneRaster(
@@ -1432,10 +1403,6 @@ bool PipelineCache::CompileShaders()
     weightedOITCompositeVsDesc.entryPoint = "VSMain";
     weightedOITCompositeVsDesc.stage = RHIShaderStage::Vertex;
     weightedOITCompositeVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        weightedOITCompositeVsDesc.targetProfile = "vs_5_0";
-    }
     auto weightedOITCompositeVsResult = m_shaderProgramLoader->LoadFromFile(
         m_device, weightedOITCompositeVsDesc);
     if (!weightedOITCompositeVsResult.compileResult.success ||
@@ -1456,10 +1423,6 @@ bool PipelineCache::CompileShaders()
         weightedOITCompositeVsDesc;
     weightedOITCompositePsDesc.entryPoint = "PSMain";
     weightedOITCompositePsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        weightedOITCompositePsDesc.targetProfile = "ps_5_0";
-    }
     auto weightedOITCompositePsResult = m_shaderProgramLoader->LoadFromFile(
         m_device, weightedOITCompositePsDesc);
     if (!weightedOITCompositePsResult.compileResult.success ||
@@ -1481,10 +1444,6 @@ bool PipelineCache::CompileShaders()
     toneMappingVsDesc.entryPoint = "VSMain";
     toneMappingVsDesc.stage = RHIShaderStage::Vertex;
     toneMappingVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        toneMappingVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto toneMappingVsResult = m_shaderProgramLoader->LoadFromFile(m_device, toneMappingVsDesc);
     if (!toneMappingVsResult.compileResult.success)
@@ -1509,10 +1468,6 @@ bool PipelineCache::CompileShaders()
     screenSpaceOutlinePsDesc.path = screenSpaceOutlineShaderPath;
     screenSpaceOutlinePsDesc.entryPoint = "PSMain";
     screenSpaceOutlinePsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        screenSpaceOutlinePsDesc.targetProfile = "ps_5_0";
-    }
 
     auto screenSpaceOutlinePsResult = m_shaderProgramLoader->LoadFromFile(
         m_device, screenSpaceOutlinePsDesc);
@@ -1591,10 +1546,6 @@ bool PipelineCache::CompileShaders()
         opaqueSceneColorPyramidVsDesc;
     opaqueSceneColorPyramidPsDesc.entryPoint = "PSMain";
     opaqueSceneColorPyramidPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        opaqueSceneColorPyramidPsDesc.targetProfile = "ps_5_0";
-    }
     auto opaqueSceneColorPyramidPsResult =
         m_shaderProgramLoader->LoadFromFile(
             m_device, opaqueSceneColorPyramidPsDesc);
@@ -1619,10 +1570,6 @@ bool PipelineCache::CompileShaders()
     gtaoDesc.path = gtaoShaderPath;
     gtaoDesc.stage = RHIShaderStage::Pixel;
     gtaoDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        gtaoDesc.targetProfile = "ps_5_0";
-    }
     if (!m_deferredLighting->GetEffects().LoadGTAOPrograms(
             *m_shaderProgramLoader, gtaoDesc, m_toneMappingVertexShader,
             ComputeShaderHash(m_toneMappingVsCompileResult.get())))
@@ -1643,10 +1590,6 @@ bool PipelineCache::CompileShaders()
             desc.entryPoint = entryPoint;
             desc.stage = RHIShaderStage::Pixel;
             desc.defines.push_back(fullscreenUVYMappingDefine);
-            if (backend == RHIBackendType::DX11)
-            {
-                desc.targetProfile = "ps_5_0";
-            }
 
             auto result = m_shaderProgramLoader->LoadFromFile(m_device, desc);
             if (!result.compileResult.success)
@@ -1688,10 +1631,6 @@ bool PipelineCache::CompileShaders()
     cameraVelocityPsDesc.path = cameraVelocityShaderPath;
     cameraVelocityPsDesc.entryPoint = "PSMain";
     cameraVelocityPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        cameraVelocityPsDesc.targetProfile = "ps_5_0";
-    }
 
     auto cameraVelocityPsResult = m_shaderProgramLoader->LoadFromFile(m_device, cameraVelocityPsDesc);
     if (!cameraVelocityPsResult.compileResult.success)
@@ -1713,10 +1652,6 @@ bool PipelineCache::CompileShaders()
     objectVelocityVsDesc.path = objectVelocityShaderPath;
     objectVelocityVsDesc.entryPoint = "VSMain";
     objectVelocityVsDesc.stage = RHIShaderStage::Vertex;
-    if (backend == RHIBackendType::DX11)
-    {
-        objectVelocityVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto objectVelocityVsResult = m_shaderProgramLoader->LoadFromFile(m_device, objectVelocityVsDesc);
     if (!objectVelocityVsResult.compileResult.success)
@@ -1757,10 +1692,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc objectVelocityPsDesc = objectVelocityVsDesc;
     objectVelocityPsDesc.entryPoint = "PSMain";
     objectVelocityPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        objectVelocityPsDesc.targetProfile = "ps_5_0";
-    }
 
     auto objectVelocityPsResult = m_shaderProgramLoader->LoadFromFile(m_device, objectVelocityPsDesc);
     if (!objectVelocityPsResult.compileResult.success)
@@ -1848,10 +1779,6 @@ bool PipelineCache::CompileShaders()
     colorGradingVsDesc.entryPoint = "VSMain";
     colorGradingVsDesc.stage = RHIShaderStage::Vertex;
     colorGradingVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        colorGradingVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto colorGradingVsResult = m_shaderProgramLoader->LoadFromFile(m_device, colorGradingVsDesc);
     if (!colorGradingVsResult.compileResult.success)
@@ -1871,10 +1798,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc colorGradingPsDesc = colorGradingVsDesc;
     colorGradingPsDesc.entryPoint = "PSMain";
     colorGradingPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        colorGradingPsDesc.targetProfile = "ps_5_0";
-    }
 
     auto colorGradingPsResult = m_shaderProgramLoader->LoadFromFile(m_device, colorGradingPsDesc);
     if (!colorGradingPsResult.compileResult.success)
@@ -1896,10 +1819,6 @@ bool PipelineCache::CompileShaders()
     chromaticAberrationVsDesc.entryPoint = "VSMain";
     chromaticAberrationVsDesc.stage = RHIShaderStage::Vertex;
     chromaticAberrationVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        chromaticAberrationVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto chromaticAberrationVsResult = m_shaderProgramLoader->LoadFromFile(m_device, chromaticAberrationVsDesc);
     if (!chromaticAberrationVsResult.compileResult.success)
@@ -1920,10 +1839,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc chromaticAberrationPsDesc = chromaticAberrationVsDesc;
     chromaticAberrationPsDesc.entryPoint = "PSMain";
     chromaticAberrationPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        chromaticAberrationPsDesc.targetProfile = "ps_5_0";
-    }
 
     auto chromaticAberrationPsResult = m_shaderProgramLoader->LoadFromFile(m_device, chromaticAberrationPsDesc);
     if (!chromaticAberrationPsResult.compileResult.success)
@@ -1946,10 +1861,6 @@ bool PipelineCache::CompileShaders()
     filmGrainVsDesc.entryPoint = "VSMain";
     filmGrainVsDesc.stage = RHIShaderStage::Vertex;
     filmGrainVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        filmGrainVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto filmGrainVsResult = m_shaderProgramLoader->LoadFromFile(m_device, filmGrainVsDesc);
     if (!filmGrainVsResult.compileResult.success)
@@ -1969,10 +1880,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc filmGrainPsDesc = filmGrainVsDesc;
     filmGrainPsDesc.entryPoint = "PSMain";
     filmGrainPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        filmGrainPsDesc.targetProfile = "ps_5_0";
-    }
 
     auto filmGrainPsResult = m_shaderProgramLoader->LoadFromFile(m_device, filmGrainPsDesc);
     if (!filmGrainPsResult.compileResult.success)
@@ -1994,10 +1901,6 @@ bool PipelineCache::CompileShaders()
     fxaaVsDesc.entryPoint = "VSMain";
     fxaaVsDesc.stage = RHIShaderStage::Vertex;
     fxaaVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        fxaaVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto fxaaVsResult = m_shaderProgramLoader->LoadFromFile(m_device, fxaaVsDesc);
     if (!fxaaVsResult.compileResult.success)
@@ -2016,10 +1919,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc fxaaPsDesc = fxaaVsDesc;
     fxaaPsDesc.entryPoint = "PSMain";
     fxaaPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        fxaaPsDesc.targetProfile = "ps_5_0";
-    }
 
     auto fxaaPsResult = m_shaderProgramLoader->LoadFromFile(m_device, fxaaPsDesc);
     if (!fxaaPsResult.compileResult.success)
@@ -2040,10 +1939,6 @@ bool PipelineCache::CompileShaders()
     taaVsDesc.entryPoint = "VSMain";
     taaVsDesc.stage = RHIShaderStage::Vertex;
     taaVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        taaVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto taaVsResult = m_shaderProgramLoader->LoadFromFile(m_device, taaVsDesc);
     if (!taaVsResult.compileResult.success)
@@ -2064,10 +1959,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc taaResolvePsDesc = taaVsDesc;
     taaResolvePsDesc.entryPoint = "PSResolve";
     taaResolvePsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        taaResolvePsDesc.targetProfile = "ps_5_0";
-    }
 
     auto taaResolvePsResult = m_shaderProgramLoader->LoadFromFile(
         m_device, taaResolvePsDesc);
@@ -2091,10 +1982,6 @@ bool PipelineCache::CompileShaders()
     vignetteVsDesc.entryPoint = "VSMain";
     vignetteVsDesc.stage = RHIShaderStage::Vertex;
     vignetteVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        vignetteVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto vignetteVsResult = m_shaderProgramLoader->LoadFromFile(m_device, vignetteVsDesc);
     if (!vignetteVsResult.compileResult.success)
@@ -2114,10 +2001,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc vignettePsDesc = vignetteVsDesc;
     vignettePsDesc.entryPoint = "PSMain";
     vignettePsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        vignettePsDesc.targetProfile = "ps_5_0";
-    }
 
     auto vignettePsResult = m_shaderProgramLoader->LoadFromFile(m_device, vignettePsDesc);
     if (!vignettePsResult.compileResult.success)
@@ -2139,10 +2022,6 @@ bool PipelineCache::CompileShaders()
     skyboxVsDesc.entryPoint = "VSMain";
     skyboxVsDesc.stage = RHIShaderStage::Vertex;
     skyboxVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        skyboxVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto skyboxVsResult = m_shaderProgramLoader->LoadFromFile(m_device, skyboxVsDesc);
     if (!skyboxVsResult.compileResult.success)
@@ -2161,10 +2040,6 @@ bool PipelineCache::CompileShaders()
     RenderShaderLoadDesc skyboxPsDesc = skyboxVsDesc;
     skyboxPsDesc.entryPoint = "PSMain";
     skyboxPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        skyboxPsDesc.targetProfile = "ps_5_0";
-    }
 
     auto skyboxPsResult = m_shaderProgramLoader->LoadFromFile(m_device, skyboxPsDesc);
     if (!skyboxPsResult.compileResult.success)
@@ -5080,8 +4955,6 @@ RHIPipeline* PipelineCache::GetTransparentTemporalRasterPipeline(
         request.entryPoint = entries[index];
         request.stage = index < 2 ? RHIShaderStage::Vertex : RHIShaderStage::Pixel;
         request.backend = m_device->GetBackendType();
-        if (request.backend == RHIBackendType::DX11)
-            request.targetProfile = index < 2 ? "vs_5_0" : "ps_5_0";
         auto loaded = m_shaderProgramLoader->LoadFromFile(m_device, request);
         if (!loaded.compileResult.success || !loaded.shader)
         {

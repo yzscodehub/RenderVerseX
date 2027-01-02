@@ -16,8 +16,6 @@
 
 #if defined(_WIN32)
 #include <Windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
 #else
 #include <unistd.h>
 #endif
@@ -43,17 +41,6 @@ namespace
                     std::wstring(buffer.data(), count));
             }
             buffer.resize(buffer.size() * 2u);
-        }
-#elif defined(__APPLE__)
-        uint32_t size = 0;
-        static_cast<void>(_NSGetExecutablePath(nullptr, &size));
-        if (size != 0)
-        {
-            std::vector<char> buffer(size);
-            if (_NSGetExecutablePath(buffer.data(), &size) == 0)
-            {
-                return std::filesystem::weakly_canonical(buffer.data());
-            }
         }
 #else
         std::vector<char> buffer(4096u);

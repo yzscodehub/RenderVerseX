@@ -49,11 +49,8 @@ namespace
     {
         switch (backend)
         {
-            case RHIBackendType::DX11: return ShaderBackendType::DX11;
             case RHIBackendType::DX12: return ShaderBackendType::DX12;
             case RHIBackendType::Vulkan: return ShaderBackendType::Vulkan;
-            case RHIBackendType::Metal: return ShaderBackendType::Metal;
-            case RHIBackendType::OpenGL: return ShaderBackendType::OpenGL;
             case RHIBackendType::Auto: return ShaderBackendType::Auto;
             default: return ShaderBackendType::None;
         }
@@ -147,8 +144,7 @@ bool ShaderLoader::Prepare(
         artifact.reflection.resources.size());
 
     auto resource = std::make_unique<ShaderResource>();
-    resource->SetData(
-        std::move(artifact.code), {}, {}, metadata);
+    resource->SetData(std::move(artifact.code), metadata);
     resource->SetId(context.rootResourceId);
     resource->SetPath(context.requestedPath);
     resource->SetName(absolutePath.stem().string());

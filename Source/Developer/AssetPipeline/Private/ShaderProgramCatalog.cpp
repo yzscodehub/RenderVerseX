@@ -22,17 +22,14 @@ namespace
 
     bool IsConcreteBackend(RHIBackendType backend) noexcept
     {
-        return backend >= RHIBackendType::DX11 &&
-            backend <= RHIBackendType::OpenGL;
+        return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan;
     }
 
     bool ParseBackend(std::string_view value, RHIBackendType& outBackend)
     {
-        if (value == "DX11") outBackend = RHIBackendType::DX11;
-        else if (value == "DX12") outBackend = RHIBackendType::DX12;
+        if (value == "DX12")
+            outBackend = RHIBackendType::DX12;
         else if (value == "Vulkan") outBackend = RHIBackendType::Vulkan;
-        else if (value == "Metal") outBackend = RHIBackendType::Metal;
-        else if (value == "OpenGL") outBackend = RHIBackendType::OpenGL;
         else return false;
         return true;
     }
@@ -273,11 +270,7 @@ bool ResolveShaderProgramCatalogEntry(
     {
         if (define.value == "$backend.clipY")
         {
-            define.value =
-                backend == RHIBackendType::Vulkan ||
-                    backend == RHIBackendType::OpenGL
-                ? "1"
-                : "0";
+            define.value = backend == RHIBackendType::Vulkan ? "1" : "0";
         }
         else if (!define.value.empty() && define.value.front() == '$')
         {

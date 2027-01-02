@@ -62,7 +62,7 @@
 
 #ifdef _WIN32
 #include <Windows.h>
-#elif defined(__linux__) || defined(__APPLE__)
+#elif defined(__linux__)
 #include <sys/utsname.h>
 #endif
 
@@ -206,7 +206,7 @@ namespace
         return "Windows-" + std::to_string(version.major) + "." +
                std::to_string(version.minor) + "." +
                std::to_string(version.build);
-#elif defined(__linux__) || defined(__APPLE__)
+#elif defined(__linux__)
         struct utsname version{};
         if (uname(&version) != 0 || version.sysname[0] == '\0' ||
             version.release[0] == '\0')
@@ -2033,8 +2033,6 @@ namespace
         {
 #if defined(_WIN32)
             constexpr const char* Platform = "windows";
-#elif defined(__APPLE__)
-            constexpr const char* Platform = "apple";
 #elif defined(__linux__)
             constexpr const char* Platform = "linux";
 #else
@@ -7683,10 +7681,6 @@ namespace
         windowConfig.focusOnShow = options.ShouldFocusWindowOnShow();
         windowConfig.resizable = options.common.frames == 0 &&
                                  !options.HasLifetimeQualification();
-        windowConfig.graphicsApi =
-            options.common.backend == RHIBackendType::OpenGL
-                ? WindowGraphicsApi::OpenGL
-                : WindowGraphicsApi::None;
         window->SetConfig(windowConfig);
 
         auto* resourceSubsystem =

@@ -186,7 +186,7 @@ foreach(_rvx_tool rvx lint modules)
     )
 endforeach()
 set(RVX_VISUAL_GOLDEN_REPORT_SELFTEST_IMAGE
-    "${CMAKE_CURRENT_SOURCE_DIR}/Golden/ModelViewer/R7_DX11_320x180.ppm")
+    "${CMAKE_CURRENT_SOURCE_DIR}/Golden/ModelViewer/R11_GPUDriven_DX12_320x180.ppm")
 if(EXISTS "${RVX_VISUAL_GOLDEN_REPORT_SELFTEST_IMAGE}")
     rvx_add_validation_test(
         LANE unit
@@ -710,16 +710,6 @@ rvx_add_gtest(
     LIBS RVX::Core
     TIMEOUT 30
 )
-
-if(APPLE AND RVX_ENABLE_METAL)
-    rvx_add_gtest(
-        NAME MetalFrameSlotsValidation
-        LANE unit
-        SOURCES NativeRenderLifecycleValidation/MetalFrameSlots.cpp
-        INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI_Metal/Private
-        TIMEOUT 30
-    )
-endif()
 
 rvx_add_gtest(
     NAME RHIContractValidation

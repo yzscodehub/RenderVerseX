@@ -195,10 +195,7 @@ namespace RVX::Tests
         RHICapabilities MakeCapabilities(RHIQueueCompletionMode mode)
         {
             RHICapabilities capabilities;
-            capabilities.backendType =
-                mode == RHIQueueCompletionMode::CompatibilityWaitIdle
-                    ? RHIBackendType::DX11
-                    : RHIBackendType::DX12;
+            capabilities.backendType = RHIBackendType::DX12;
             capabilities.adapterName = "LifetimeFake";
             capabilities.driverVersion = "1";
             capabilities.supportsComputePipeline = true;
@@ -210,8 +207,6 @@ namespace RVX::Tests
                 mode == RHIQueueCompletionMode::NativeTimeline;
             capabilities.supportsExplicitQueueFenceSignal =
                 mode == RHIQueueCompletionMode::NativeTimeline;
-            capabilities.emulatesQueueFences =
-                mode == RHIQueueCompletionMode::CompatibilityWaitIdle;
             capabilities.supportsAsyncCompute =
                 mode == RHIQueueCompletionMode::NativeTimeline;
             capabilities.dx12.resourceBindingTier = 2;
@@ -730,36 +725,5 @@ namespace RVX::Tests
                   std::this_thread::get_id());
         cache.Shutdown();
         texture.Reset();
-    }
-
-    TEST(RenderLifetimeCutoverValidation, CompatibilityPoolReusePerformsOneWaitIdle)
-    {
-        FakeDevice device(RHIQueueCompletionMode::CompatibilityWaitIdle);
-        RenderSubmissionTracker tracker;
-        ASSERT_TRUE(tracker.Initialize(&device));
-        RenderRetirementQueue retirement;
-        ASSERT_TRUE(retirement.Initialize(&tracker));
-        TransientResourcePool pool;
-        pool.Initialize(&device, &tracker, &retirement);
-
-        const RHITextureDesc desc = RHITextureDesc::Texture2D(
-            8, 8, RHIFormat::RGBA8_UNORM,
-            RHITextureUsage::ShaderResource);
-        RHITexture* texture = pool.AcquireTexture(desc);
-        ASSERT_NE(texture, nullptr);
-        FakeCommandContext graphics(RHICommandQueueType::Graphics);
-        GPUCompletionToken completion;
-        ASSERT_TRUE(InsertGPUCompletionPoint(completion,
-                                             tracker.Submit(&graphics)));
-        pool.NotifySubmission(completion);
-        pool.ReleaseTexture(texture);
-
-        EXPECT_EQ(pool.AcquireTexture(desc), texture);
-        EXPECT_EQ(device.waitIdleCount, 1u);
-        pool.ReleaseTexture(texture);
-        pool.Shutdown();
-        EXPECT_EQ(retirement.Poll(),
-                  GPUCompletionStatus::CompatibilityWaitIdle);
-        EXPECT_EQ(device.waitIdleCount, 1u);
     }
 } // namespace RVX::Tests

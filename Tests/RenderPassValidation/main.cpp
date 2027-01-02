@@ -2655,15 +2655,7 @@ namespace
         {
             m_capabilities.queueTopology.completionMode =
                 RHIQueueCompletionMode::NativeTimeline;
-#if defined(__APPLE__)
-            m_capabilities.backendType = RHIBackendType::Metal;
-            m_capabilities.supportsAsyncCompute = false;
-            m_capabilities.queueTopology.logicalQueueDomains = {
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics};
-            m_capabilities.queueTopology.activeDomainCount = 1;
-#elif defined(_WIN32)
+#if defined(_WIN32)
             m_capabilities.backendType = RHIBackendType::DX12;
             m_capabilities.supportsAsyncCompute = true;
             m_capabilities.queueTopology.logicalQueueDomains = {
@@ -2745,21 +2737,6 @@ namespace
                 });
             return it != m_fences.end()
                 ? static_cast<FakeFence*>(it->Get()) : nullptr;
-        }
-
-        void EnableCompatibilityWaitIdleCompletion()
-        {
-            m_capabilities.backendType = RHIBackendType::DX11;
-            m_capabilities.queueTopology.completionMode =
-                RHIQueueCompletionMode::CompatibilityWaitIdle;
-            m_capabilities.queueTopology.logicalQueueDomains = {
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics};
-            m_capabilities.queueTopology.activeDomainCount = 1;
-            m_capabilities.emulatesQueueFences = true;
-            m_capabilities.supportsQueueFenceWait = false;
-            m_capabilities.supportsAsyncCompute = false;
         }
 
         bool bufferMapSucceeds = true;
@@ -10894,14 +10871,11 @@ TEST_F(RenderPassValidationFixture, RayTracedShadowPassScopesSubmissionAndReleas
     EXPECT_FALSE(successor.results->rayTracedShadowStats.historyConfigChanged);
     pass.ReleaseUnsubmittedFrame(successor.identity);
 
-    // Compatibility-only backends report a satisfied completion as
-    // CompatibilityWaitIdle after FrameSynchronizer has waited.  The shadow
-    // timing readback must be consumed just like a native completed fence.
-    FakeDevice compatibilityDevice;
-    compatibilityDevice.EnableCompatibilityWaitIdleCompletion();
-    RenderSubmissionTracker compatibilityTracker;
-    ASSERT_TRUE(compatibilityTracker.Initialize(&compatibilityDevice));
-    pass.SetSubmissionTracker(&compatibilityTracker);
+    FakeDevice timingDevice;
+    timingDevice.SetFenceAutoComplete(false);
+    RenderSubmissionTracker timingTracker;
+    ASSERT_TRUE(timingTracker.Initialize(&timingDevice));
+    pass.SetSubmissionTracker(&timingTracker);
 
     RenderGraph timingGraph;
     RenderGraphValidationAccess::SetDevice(timingGraph, &device);
@@ -10914,12 +10888,10 @@ TEST_F(RenderPassValidationFixture, RayTracedShadowPassScopesSubmissionAndReleas
     RenderGraphValidationAccess::Execute(timingGraph, timingCommands);
     ASSERT_EQ(1u, timingCommands.dispatchRaysCount);
     GPUCompletionToken timingCompletion;
-    ASSERT_TRUE(InsertGPUCompletionPoint(
-        timingCompletion, compatibilityTracker.Submit(&timingCommands)));
+    ASSERT_TRUE(InsertGPUCompletionPoint(timingCompletion, timingTracker.Submit(&timingCommands)));
     pass.NotifySubmission(timing.identity, timingCompletion);
     EXPECT_FALSE(pass.GetStats().gpuTimingResultAvailable);
-    EXPECT_EQ(compatibilityTracker.Wait(timingCompletion),
-              GPUCompletionStatus::CompatibilityWaitIdle);
+    EXPECT_EQ(timingTracker.Wait(timingCompletion), GPUCompletionStatus::Completed);
 
     // The policy path must poll even if the pass is disabled and is therefore
     // absent from the graph registry for this frame.
@@ -10928,7 +10900,7 @@ TEST_F(RenderPassValidationFixture, RayTracedShadowPassScopesSubmissionAndReleas
     EXPECT_TRUE(pass.GetStats().gpuTimingResultAvailable);
     EXPECT_EQ(pass.GetStats().gpuTimingElapsedTicks, 0u);
     pass.SetSubmissionTracker(nullptr);
-    compatibilityTracker.Shutdown();
+    timingTracker.Shutdown();
 
     // The first legacy recording rejects before reserving history.  Its
     // pending legacy record must still block a second legacy Add, and no-id
@@ -16247,7 +16219,6 @@ TEST_F(RenderPassValidationFixture,
     ASSERT_NE(graphColorDesc, nullptr);
     EXPECT_EQ(graphColorDesc->format, RHIFormat::RGBA16_FLOAT);
     EXPECT_NE(graphColorDesc->format, colorTarget->GetFormat());
-
 }
 
 TEST(SceneRendererDeferredPresentationValidation,
@@ -21881,11 +21852,7 @@ TEST_F(RenderPassValidationFixture, ToneMappingPixelProbeAddsOnePreToneCopyPass)
     ASSERT_NE(probeBuffer, device.createdBufferDescs.end());
     EXPECT_EQ(probeBuffer->memoryType, RHIMemoryType::Readback);
     EXPECT_EQ(probeBuffer->usage, RHIBufferUsage::CopyDst);
-    const uint64 expectedRowPitch =
-        device.GetBackendType() == RHIBackendType::DX12 ||
-                device.GetBackendType() == RHIBackendType::Metal
-            ? 256u
-            : 8u;
+    const uint64 expectedRowPitch = device.GetBackendType() == RHIBackendType::DX12 ? 256u : 8u;
     EXPECT_EQ(probeBuffer->size, expectedRowPitch);
 }
 
@@ -22008,7 +21975,7 @@ TEST_F(RenderPassValidationFixture,
     pass.SetEnabled(true);
     ASSERT_TRUE(pass.IsSupported()) << pass.GetUnsupportedReason();
 
-    // DX12/Vulkan/Metal descriptor sets and pipelines currently carry only
+    // Descriptor sets and pipelines currently carry only
     // raw layout identities. Pin probes let this runtime test prove both graph
     // recording and submission retirement keep those layout owners alive.
     ASSERT_EQ(3u, pipelineCache.m_materialLayout.GetSetLayouts().size());
@@ -34471,24 +34438,13 @@ TEST(SceneRendererDiagnosticsValidation, ToolDiagnosticsSnapshotCarriesRHICapabi
     const SceneRendererToolDiagnosticsSnapshot& toolSnapshot = renderer.GetToolDiagnosticsSnapshot();
     const RHIBackendType expectedBackend = device.GetBackendType();
     const std::string expectedBackendName = ToString(expectedBackend);
-    const bool expectedCollapsedGraphicsTopology =
-        expectedBackend == RHIBackendType::Metal;
-    const std::string expectedQueueText = expectedCollapsedGraphicsTopology
-        ? "queueCompletionMode=NativeTimeline, "
-          "logicalQueueDomains=[Graphics,Graphics,Graphics], activeDomainCount=1"
-        : "queueCompletionMode=NativeTimeline, "
-          "logicalQueueDomains=[Graphics,Compute,Copy], activeDomainCount=3";
-    const std::string expectedQueueJson = expectedCollapsedGraphicsTopology
-        ? "\"queueTopology\": {\n"
-          "      \"completionMode\": \"NativeTimeline\",\n"
-          "      \"logicalQueueDomains\": [\"Graphics\", \"Graphics\", \"Graphics\"],\n"
-          "      \"activeDomainCount\": 1\n"
-          "    }"
-        : "\"queueTopology\": {\n"
-          "      \"completionMode\": \"NativeTimeline\",\n"
-          "      \"logicalQueueDomains\": [\"Graphics\", \"Compute\", \"Copy\"],\n"
-          "      \"activeDomainCount\": 3\n"
-          "    }";
+    const std::string expectedQueueText = "queueCompletionMode=NativeTimeline, "
+                                          "logicalQueueDomains=[Graphics,Compute,Copy], activeDomainCount=3";
+    const std::string expectedQueueJson = "\"queueTopology\": {\n"
+                                          "      \"completionMode\": \"NativeTimeline\",\n"
+                                          "      \"logicalQueueDomains\": [\"Graphics\", \"Compute\", \"Copy\"],\n"
+                                          "      \"activeDomainCount\": 3\n"
+                                          "    }";
     ASSERT_TRUE(toolSnapshot.rhiCapabilityReportAvailable);
     EXPECT_EQ(toolSnapshot.rhiCapabilityReport.schemaVersion, RVX_RHI_CAPABILITY_REPORT_SCHEMA_VERSION);
     EXPECT_EQ(toolSnapshot.rhiCapabilityReport.backendType, expectedBackend);
@@ -39738,7 +39694,6 @@ namespace
 TEST(GroundTruthAmbientOcclusionValidation,
      PendingHistoryCannotCommitBeforeExactSubmission)
 {
-
     GroundTruthAmbientOcclusion gtao;
     const RenderViewHistoryIdentity identity = MakeGTAOHistoryIdentity(43);
     ASSERT_TRUE(identity.IsValid());

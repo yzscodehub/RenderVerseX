@@ -159,39 +159,8 @@ namespace RVX
                 shaderDesc.shaderInterface = &shaderInterface;
 
                 // Handle backend-specific bytecode
-                if (desc.backend == RHIBackendType::OpenGL)
-                {
-                    if (cached->glslSource.empty())
-                    {
-                        RVX_CORE_WARN("ShaderManager: Invalidating OpenGL shader cache entry without GLSL source: {:016X}", key);
-                        m_cacheManager->Invalidate(key);
-                        cached.reset();
-                    }
-                    else
-                    {
-                        shaderDesc.bytecode = reinterpret_cast<const uint8*>(cached->glslSource.data());
-                        shaderDesc.bytecodeSize = cached->glslSource.size();
-                    }
-                }
-                else if (desc.backend == RHIBackendType::Metal)
-                {
-                    if (cached->mslSource.empty())
-                    {
-                        RVX_CORE_WARN("ShaderManager: Invalidating Metal shader cache entry without MSL source: {:016X}", key);
-                        m_cacheManager->Invalidate(key);
-                        cached.reset();
-                    }
-                    else
-                    {
-                        shaderDesc.bytecode = reinterpret_cast<const uint8*>(cached->mslSource.data());
-                        shaderDesc.bytecodeSize = cached->mslSource.size();
-                    }
-                }
-                else
-                {
-                    shaderDesc.bytecode = cached->bytecode.data();
-                    shaderDesc.bytecodeSize = cached->bytecode.size();
-                }
+                shaderDesc.bytecode = cached->bytecode.data();
+                shaderDesc.bytecodeSize = cached->bytecode.size();
 
                 if (cached)
                 {
@@ -202,10 +171,6 @@ namespace RVX
                         result.compileResult.bytecode = std::move(cached->bytecode);
                         result.compileResult.reflection = std::move(cached->reflection);
                         result.compileResult.sourceInfo = std::move(cached->sourceInfo);
-                        result.compileResult.glslSource = std::move(cached->glslSource);
-                        result.compileResult.glslVersion = cached->glslVersion;
-                        result.compileResult.mslSource = std::move(cached->mslSource);
-                        result.compileResult.mslEntryPoint = std::move(cached->mslEntryPoint);
 
                         std::lock_guard<std::mutex> lock(m_legacyCacheMutex);
                         m_legacyCache.emplace(key, result.shader);
@@ -267,33 +232,8 @@ namespace RVX
                 result.compileResult.reflection);
         shaderDesc.shaderInterface = &shaderInterface;
 
-        if (desc.backend == RHIBackendType::OpenGL)
-        {
-            if (result.compileResult.glslSource.empty())
-            {
-                result.compileResult.success = false;
-                result.compileResult.errorMessage = "OpenGL shader compilation failed: no GLSL source generated";
-                return result;
-            }
-            shaderDesc.bytecode = reinterpret_cast<const uint8*>(result.compileResult.glslSource.data());
-            shaderDesc.bytecodeSize = result.compileResult.glslSource.size();
-        }
-        else if (desc.backend == RHIBackendType::Metal)
-        {
-            if (result.compileResult.mslSource.empty())
-            {
-                result.compileResult.success = false;
-                result.compileResult.errorMessage = "Metal shader compilation failed: no MSL source generated";
-                return result;
-            }
-            shaderDesc.bytecode = reinterpret_cast<const uint8*>(result.compileResult.mslSource.data());
-            shaderDesc.bytecodeSize = result.compileResult.mslSource.size();
-        }
-        else
-        {
-            shaderDesc.bytecode = result.compileResult.bytecode.data();
-            shaderDesc.bytecodeSize = result.compileResult.bytecode.size();
-        }
+        shaderDesc.bytecode = result.compileResult.bytecode.data();
+        shaderDesc.bytecodeSize = result.compileResult.bytecode.size();
 
         result.shader = device->CreateShader(shaderDesc);
         if (!result.shader)
@@ -313,10 +253,6 @@ namespace RVX
             cacheEntry.stage = desc.stage;
             cacheEntry.debugInfo = desc.enableDebugInfo;
             cacheEntry.optimized = desc.enableOptimization;
-            cacheEntry.glslSource = result.compileResult.glslSource;
-            cacheEntry.glslVersion = result.compileResult.glslVersion;
-            cacheEntry.mslSource = result.compileResult.mslSource;
-            cacheEntry.mslEntryPoint = result.compileResult.mslEntryPoint;
 
             // Set up source info
             if (!result.compileResult.sourceInfo.IsEmpty())
@@ -432,37 +368,8 @@ namespace RVX
                             compileResult.reflection);
                     shaderDesc.shaderInterface = &shaderInterface;
 
-                    if (descCopy.backend == RHIBackendType::OpenGL)
-                    {
-                        if (compileResult.glslSource.empty())
-                        {
-                            result.compileResult.success = false;
-                            result.compileResult.errorMessage = "OpenGL shader compilation failed: no GLSL source generated";
-                        }
-                        else
-                        {
-                            shaderDesc.bytecode = reinterpret_cast<const uint8*>(compileResult.glslSource.data());
-                            shaderDesc.bytecodeSize = compileResult.glslSource.size();
-                        }
-                    }
-                    else if (descCopy.backend == RHIBackendType::Metal)
-                    {
-                        if (compileResult.mslSource.empty())
-                        {
-                            result.compileResult.success = false;
-                            result.compileResult.errorMessage = "Metal shader compilation failed: no MSL source generated";
-                        }
-                        else
-                        {
-                            shaderDesc.bytecode = reinterpret_cast<const uint8*>(compileResult.mslSource.data());
-                            shaderDesc.bytecodeSize = compileResult.mslSource.size();
-                        }
-                    }
-                    else
-                    {
-                        shaderDesc.bytecode = compileResult.bytecode.data();
-                        shaderDesc.bytecodeSize = compileResult.bytecode.size();
-                    }
+                    shaderDesc.bytecode = compileResult.bytecode.data();
+                    shaderDesc.bytecodeSize = compileResult.bytecode.size();
 
                     if (result.compileResult.success)
                     {
@@ -819,5 +726,4 @@ namespace RVX
         permDesc.enableOptimization = desc.enableOptimization;
         return permDesc;
     }
-
 } // namespace RVX

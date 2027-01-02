@@ -654,7 +654,6 @@ namespace RVX
         uint32 rowPitch = 0;
         uint32 bytesPerPixel = 0;
         RHIFormat format = RHIFormat::Unknown;
-        bool originBottomLeft = false;
         std::vector<uint8> bytes{};
         RenderFramePixelProbeResult pixelProbe{};
         std::string message{};

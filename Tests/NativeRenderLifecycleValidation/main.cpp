@@ -18,8 +18,6 @@
 #if defined(RVX_NATIVE_BACKEND_DX12)
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
-#elif defined(RVX_NATIVE_BACKEND_METAL)
-#include "Apple/GLFWMetalLayerBridge.h"
 #endif
 
 #if defined(_WIN32)
@@ -55,8 +53,6 @@ namespace
         return RHIBackendType::DX12;
 #elif defined(RVX_NATIVE_BACKEND_VULKAN)
         return RHIBackendType::Vulkan;
-#elif defined(RVX_NATIVE_BACKEND_METAL)
-        return RHIBackendType::Metal;
 #else
 #error NativeRenderLifecycleValidation requires a platform backend definition
 #endif
@@ -67,11 +63,8 @@ namespace
     {
         switch (backend)
         {
-            case RHIBackendType::DX11: return "DX11";
             case RHIBackendType::DX12: return "DX12";
             case RHIBackendType::Vulkan: return "Vulkan";
-            case RHIBackendType::Metal: return "Metal";
-            case RHIBackendType::OpenGL: return "OpenGL";
             case RHIBackendType::Auto: return "Auto";
             default: return "None";
         }
@@ -188,15 +181,6 @@ namespace
                 glfwGetWin32Window(m_window));
 #elif defined(RVX_NATIVE_BACKEND_VULKAN)
             surface.platform = NativeSurfacePlatform::GLFW;
-#elif defined(RVX_NATIVE_BACKEND_METAL)
-            surface.platform = NativeSurfacePlatform::Cocoa;
-            if (m_nativeLayer == 0U)
-            {
-                m_nativeLayer = HAL::AttachGLFWMetalLayer(
-                    m_window, m_nativeWindow);
-            }
-            surface.nativeWindow = m_nativeWindow;
-            surface.nativeLayer = m_nativeLayer;
 #endif
             return surface;
         }
@@ -217,14 +201,6 @@ namespace
     private:
         void Shutdown()
         {
-#if defined(RVX_NATIVE_BACKEND_METAL)
-            if (m_window != nullptr && m_nativeLayer != 0U)
-            {
-                HAL::DetachGLFWMetalLayer(m_window);
-                m_nativeLayer = 0;
-                m_nativeWindow = 0;
-            }
-#endif
             if (m_window != nullptr)
             {
                 glfwDestroyWindow(m_window);
@@ -239,10 +215,6 @@ namespace
 
         GLFWwindow* m_window = nullptr;
         bool m_glfwInitialized = false;
-#if defined(RVX_NATIVE_BACKEND_METAL)
-        uintptr_t m_nativeWindow = 0;
-        uintptr_t m_nativeLayer = 0;
-#endif
     };
 
     struct NativeFrameSet

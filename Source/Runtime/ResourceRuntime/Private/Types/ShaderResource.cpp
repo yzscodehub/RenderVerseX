@@ -42,17 +42,11 @@ namespace
                   value.size());
     }
 
-    std::uint64_t ComputePayloadHash(const std::vector<std::uint8_t>& bytecode,
-                                     const std::string& glslSource,
-                                     const std::string& mslSource)
+    std::uint64_t ComputePayloadHash(const std::vector<std::uint8_t>& bytecode)
     {
         std::uint64_t hash = RVX_SHADER_CONTRACT_FNV_OFFSET;
         HashString(hash, "bytecode:");
         HashBytes(hash, bytecode.data(), bytecode.size());
-        HashString(hash, "|glsl:");
-        HashString(hash, glslSource);
-        HashString(hash, "|msl:");
-        HashString(hash, mslSource);
         return hash;
     }
 
@@ -68,11 +62,8 @@ namespace
         switch (backend)
         {
             case ShaderBackendType::Auto: return "Auto";
-            case ShaderBackendType::DX11: return "DX11";
             case ShaderBackendType::DX12: return "DX12";
             case ShaderBackendType::Vulkan: return "Vulkan";
-            case ShaderBackendType::Metal: return "Metal";
-            case ShaderBackendType::OpenGL: return "OpenGL";
             case ShaderBackendType::None:
             default: return "None";
         }
@@ -116,7 +107,6 @@ namespace
         }
     }
 
-
     void MarkContractInvalid(ShaderRuntimeContract& contract,
                              ShaderRuntimeContractStatus status,
                              const std::string& message)
@@ -131,28 +121,18 @@ ShaderResource::ShaderResource() = default;
 ShaderResource::~ShaderResource() = default;
 
 void ShaderResource::SetData(std::vector<std::uint8_t> bytecode,
-                             std::string glslSource,
-                             std::string mslSource,
                              const ShaderMetadata& metadata)
 {
     m_bytecode = std::move(bytecode);
-    m_glslSource = std::move(glslSource);
-    m_mslSource = std::move(mslSource);
     m_metadata = metadata;
     RebuildRuntimeContract();
 }
 
 size_t ShaderResource::GetMemoryUsage() const
 {
-    return sizeof(*this) +
-           m_metadata.sourcePath.size() +
-           m_metadata.entryPoint.size() +
-           m_metadata.targetProfile.size() +
-           m_runtimeContract.diagnosticMessage.size() +
-           m_runtimeContract.cacheKey.size() +
-           m_bytecode.size() +
-           m_glslSource.size() +
-           m_mslSource.size();
+    return sizeof(*this) + m_metadata.sourcePath.size() + m_metadata.entryPoint.size() +
+        m_metadata.targetProfile.size() + m_runtimeContract.diagnosticMessage.size() +
+        m_runtimeContract.cacheKey.size() + m_bytecode.size();
 }
 
 size_t ShaderResource::GetGPUMemoryUsage() const
@@ -167,15 +147,12 @@ void ShaderResource::RebuildRuntimeContract()
     contract.sourceHash = m_metadata.sourceHash;
     contract.reflectionResourceCount = m_metadata.reflectionResourceCount;
     contract.bytecodeSize = static_cast<std::uint64_t>(m_bytecode.size());
-    contract.glslSourceSize = static_cast<std::uint64_t>(m_glslSource.size());
-    contract.mslSourceSize = static_cast<std::uint64_t>(m_mslSource.size());
-    contract.payloadHash = ComputePayloadHash(m_bytecode, m_glslSource, m_mslSource);
+    contract.payloadHash = ComputePayloadHash(m_bytecode);
 
-    if (contract.bytecodeSize == 0 && contract.glslSourceSize == 0 && contract.mslSourceSize == 0)
+    if (contract.bytecodeSize == 0)
     {
-        MarkContractInvalid(contract,
-                            ShaderRuntimeContractStatus::MissingRuntimePayload,
-                            "Shader runtime contract has no bytecode or translated source payload.");
+        MarkContractInvalid(contract, ShaderRuntimeContractStatus::MissingRuntimePayload,
+                            "Shader runtime contract has no bytecode.");
         m_runtimeContract = std::move(contract);
         return;
     }
@@ -236,8 +213,6 @@ void ShaderResource::RebuildRuntimeContract()
         << "|sourceHash=" << contract.sourceHash
         << "|reflectionResources=" << contract.reflectionResourceCount
         << "|bytecodeSize=" << contract.bytecodeSize
-        << "|glslSize=" << contract.glslSourceSize
-        << "|mslSize=" << contract.mslSourceSize
         << "|payloadHash=" << contract.payloadHash;
 
     contract.cacheKey = key.str();
@@ -285,9 +260,7 @@ std::string ShaderResource::ExportRuntimeContractJson() const
     ss << "    \"payloadHash\": " << contract.payloadHash << ",\n";
     ss << "    \"sourceHash\": " << contract.sourceHash << ",\n";
     ss << "    \"reflectionResourceCount\": " << contract.reflectionResourceCount << ",\n";
-    ss << "    \"bytecodeSize\": " << contract.bytecodeSize << ",\n";
-    ss << "    \"glslSourceSize\": " << contract.glslSourceSize << ",\n";
-    ss << "    \"mslSourceSize\": " << contract.mslSourceSize << "\n";
+    ss << "    \"bytecodeSize\": " << contract.bytecodeSize << "\n";
     ss << "  }\n";
     ss << "}\n";
     return ss.str();
@@ -309,5 +282,4 @@ bool ShaderResource::SaveRuntimeContractJson(const char* filename) const
     file << ExportRuntimeContractJson();
     return file.good();
 }
-
 } // namespace RVX::Resource

@@ -90,11 +90,6 @@ namespace
             return m_window.CaptureRenderSurface();
         }
 
-        void ReleaseGraphicsContextFromUpdateThread() override
-        {
-            m_window.ReleaseGraphicsContextFromCurrentThread();
-        }
-
         void ConfigureRender(const RenderRuntimeConfig& config,
                              const HAL::NativeSurfaceDesc& surface) override
         {
@@ -273,10 +268,6 @@ void EcsRenderRuntimeComposition::BeforeRenderSubsystemInitialize()
     {
         throw std::runtime_error(
             "WindowSubsystem returned an invalid initial render surface");
-    }
-    if (ResolveBackend() == RHIBackendType::OpenGL)
-    {
-        m_services->ReleaseGraphicsContextFromUpdateThread();
     }
     m_services->ConfigureRender(m_config, surface);
     m_surface = surface;

@@ -33,23 +33,9 @@ target_sources(RVX_RenderRuntimeCore PRIVATE
     Private/Resources/RenderUploadProcessor.cpp
 )
 
-if(APPLE)
-    target_sources(RVX_RenderRuntimeCore PRIVATE
-        Private/Runtime/RenderThreadPlatformApple.mm
-    )
-    set_source_files_properties(
-        Private/Runtime/RenderThreadPlatformApple.mm
-        PROPERTIES COMPILE_OPTIONS "-fno-objc-arc"
-    )
-    find_library(RVX_FOUNDATION_FRAMEWORK Foundation REQUIRED)
-    target_link_libraries(RVX_RenderRuntimeCore PRIVATE
-        ${RVX_FOUNDATION_FRAMEWORK}
-    )
-else()
-    target_sources(RVX_RenderRuntimeCore PRIVATE
-        Private/Runtime/RenderThreadPlatform.cpp
-    )
-endif()
+target_sources(RVX_RenderRuntimeCore PRIVATE
+    Private/Runtime/RenderThreadPlatform.cpp
+)
 
 target_include_directories(RVX_RenderRuntimeCore PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>

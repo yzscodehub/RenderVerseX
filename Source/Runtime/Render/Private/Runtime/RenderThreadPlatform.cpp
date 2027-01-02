@@ -174,10 +174,4 @@ namespace RVX
 
     RenderThreadPlatformBootstrap::~RenderThreadPlatformBootstrap() noexcept =
         default;
-
-    RenderThreadPlatformIterationScope::
-        RenderThreadPlatformIterationScope() noexcept = default;
-
-    RenderThreadPlatformIterationScope::
-        ~RenderThreadPlatformIterationScope() noexcept = default;
 } // namespace RVX

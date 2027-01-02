@@ -532,7 +532,7 @@ namespace RVX
          * @brief Set depth bounds test range (requires caps.supportsDepthBounds)
          * @param minDepth Minimum depth [0.0, 1.0]
          * @param maxDepth Maximum depth [0.0, 1.0]
-         * @note No-op on backends that don't support depth bounds (DX11, OpenGL, Metal)
+         * @note No-op on backends that don't support depth bounds
          */
         virtual void SetDepthBounds(float minDepth, float maxDepth) = 0;
 
@@ -544,9 +544,9 @@ namespace RVX
         virtual void SetStencilReferenceSeparate(uint32 frontRef, uint32 backRef) = 0;
 
         /**
-         * @brief Set line width for line primitives (OpenGL/Vulkan only)
+         * @brief Set line width for line primitives (Vulkan only)
          * @param width Line width in pixels
-         * @note No-op on DX11/DX12/Metal (always 1.0)
+         * @note No-op on DX12 (always 1.0)
          */
         virtual void SetLineWidth(float width) = 0;
 
@@ -570,5 +570,4 @@ namespace RVX
          */
         virtual void WaitFence(RHIFence* fence, uint64 value) = 0;
     };
-
 } // namespace RVX

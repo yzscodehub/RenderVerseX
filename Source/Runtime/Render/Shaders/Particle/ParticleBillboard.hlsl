@@ -43,8 +43,7 @@ Texture3D<float4> gFroxelVolumetricLighting : register(t4, space0);
 // Particle tint/sprite radiance is authored physical HDR; scene, depth and
 // froxel inputs are already in their own established graph domains.
 StructuredBuffer<RVXExposureState> gExposureState : register(t6, space0);
-// s5 is the renderer's portable frame linear-clamp slot. Logical s4 is not
-// representable by the DX11/OpenGL public binding ABI.
+// s5 is the renderer's portable frame linear-clamp slot.
 SamplerState gLinearClamp : register(s5, space0);
 
 float GetParticleVolumetricTransmittance(float4 pixelPosition)

@@ -17,11 +17,8 @@ namespace RVX
         {
             switch (backendType)
             {
-                case RHIBackendType::DX11:
                 case RHIBackendType::DX12:
                 case RHIBackendType::Vulkan:
-                case RHIBackendType::Metal:
-                case RHIBackendType::OpenGL:
                     return true;
                 case RHIBackendType::None:
                 case RHIBackendType::Auto:
@@ -593,11 +590,6 @@ namespace RVX
             }
         }
 
-        const bool collapsedGraphicsTopology =
-            topology.activeDomainCount == 1 &&
-            topology.logicalQueueDomains[0] == GPUQueueDomain::Graphics &&
-            topology.logicalQueueDomains[1] == GPUQueueDomain::Graphics &&
-            topology.logicalQueueDomains[2] == GPUQueueDomain::Graphics;
         const bool distinctDX12Topology =
             topology.activeDomainCount == 3 &&
             topology.logicalQueueDomains[0] == GPUQueueDomain::Graphics &&
@@ -616,21 +608,6 @@ namespace RVX
                 if (topology.completionMode != RHIQueueCompletionMode::NativeTimeline)
                 {
                     fail("Vulkan queue topology must publish native timeline completion");
-                }
-                break;
-            case RHIBackendType::Metal:
-                if (topology.completionMode != RHIQueueCompletionMode::NativeTimeline ||
-                    !collapsedGraphicsTopology)
-                {
-                    fail("Metal queue topology must publish its single native Graphics domain");
-                }
-                break;
-            case RHIBackendType::DX11:
-            case RHIBackendType::OpenGL:
-                if (topology.completionMode != RHIQueueCompletionMode::CompatibilityWaitIdle ||
-                    !collapsedGraphicsTopology)
-                {
-                    fail("compatibility backend queue topology must publish one WaitIdle Graphics domain");
                 }
                 break;
             case RHIBackendType::None:
@@ -694,12 +671,6 @@ namespace RVX
             capabilities.vulkan.apiVersion == 0)
         {
             fail("Vulkan capabilities must report apiVersion");
-        }
-
-        if (capabilities.backendType == RHIBackendType::OpenGL &&
-            capabilities.opengl.majorVersion == 0)
-        {
-            fail("OpenGL capabilities must report majorVersion");
         }
 
         result.message = issues.str();
@@ -1064,5 +1035,4 @@ namespace RVX
         ss << "}\n";
         return ss.str();
     }
-
 } // namespace RVX

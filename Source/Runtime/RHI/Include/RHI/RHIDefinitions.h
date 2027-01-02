@@ -10,13 +10,11 @@ namespace RVX
     // =============================================================================
     enum class RHIBackendType : uint8
     {
+        // Cooked shaders store these values.
         None = 0,
-        Auto,       // Automatically select the best backend for the platform
-        DX11,
-        DX12,
-        Vulkan,
-        Metal,
-        OpenGL
+        Auto = 1, // Select the best backend for the platform
+        DX12 = 3,
+        Vulkan = 4,
     };
 
     inline const char* ToString(RHIBackendType type)
@@ -24,11 +22,8 @@ namespace RVX
         switch (type)
         {
             case RHIBackendType::Auto:   return "Auto";
-            case RHIBackendType::DX11:   return "DirectX 11";
             case RHIBackendType::DX12:   return "DirectX 12";
             case RHIBackendType::Vulkan: return "Vulkan";
-            case RHIBackendType::Metal:  return "Metal";
-            case RHIBackendType::OpenGL: return "OpenGL";
             default:                     return "Unknown";
         }
     }
@@ -41,8 +36,6 @@ namespace RVX
     {
 #if defined(_WIN32)
         return RHIBackendType::DX12;  // Windows优先DX12
-#elif defined(__APPLE__)
-        return RHIBackendType::Metal;
 #else
         return RHIBackendType::Vulkan;
 #endif
@@ -474,5 +467,4 @@ namespace RVX
         Store,
         DontCare,
     };
-
 } // namespace RVX

@@ -145,19 +145,6 @@ TEST(RenderQualityCaptureBridge, DecodesOctNormalAndForwardReverseZDepth)
     EXPECT_NEAR(ReadFloat(forward), ReadFloat(reverse), 1.0e-5f);
 }
 
-TEST(RenderQualityCaptureBridge, UsesTopLeftCanonicalRowsForOpenGLReadback)
-{
-    EXPECT_EQ(0u, QualificationCaptureBridgeTestAccess::SourceRowForCanonicalTopLeft(
-                      0, 3, false));
-    EXPECT_EQ(2u, QualificationCaptureBridgeTestAccess::SourceRowForCanonicalTopLeft(
-                      0, 3, true));
-    EXPECT_EQ(0u, QualificationCaptureBridgeTestAccess::SourceRowForCanonicalTopLeft(
-                      2, 3, true));
-    EXPECT_EQ(RVX_INVALID_INDEX,
-              QualificationCaptureBridgeTestAccess::SourceRowForCanonicalTopLeft(
-                  3, 3, true));
-}
-
 TEST(RenderQualityCaptureBridge, PreservesSelectedLinearDepthWithoutDeviceDepthConversion)
 {
     float32 depth = 12.5f;

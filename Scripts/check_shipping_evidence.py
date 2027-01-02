@@ -21,7 +21,7 @@ from architecture_gate_common import (
 
 REPORT_SCHEMA = "RVX_SHIPPING_EVIDENCE"
 RECEIPT_SCHEMA = "RVX_SHIPPING_FIXTURE_RECEIPT"
-BACKENDS = frozenset({"DX11", "DX12", "Vulkan", "Metal", "OpenGL"})
+BACKENDS = frozenset({"DX12", "Vulkan"})
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ARTIFACT_PATTERN = re.compile(r"^Cooked/[A-Za-z0-9._/-]+$")
 

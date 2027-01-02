@@ -54,7 +54,7 @@
 | 4.1 | 删除认证流程，以及已被新场景替换的五个旧样例：`lighting-shadows`、`pbr-materials`、`gpu-driven`、`interior-rendering`、`post-processing` | 已完成 |
 | 4.2 | 窗口被遮住或屏幕关闭时照常渲染。销毁 World 只等待 GPU 完成，不等待画面呈现 | 已完成 |
 | 4.4 | 移出音频、脚本、UI、地形、AI、网络和编辑器 | 已完成 |
-| 4.3 | 移出 DX11、OpenGL 和 Metal | 未开始 |
+| 4.3 | 移出 DX11、OpenGL 和 Metal | 已完成 |
 | 4.5 | 角色场景，替换旧的 `animation-character` 和 `temporal-aa`，这样物理不再有样例依赖 | 未开始 |
 | 4.6 | [模块接口](architecture/modules.md)：用一个最小测试模块检验。固定步长移到 Engine，处理器阶段改用通用名字。设计先给所有者确认 | 未开始 |
 | 4.7 | 移出物理 | 未开始 |

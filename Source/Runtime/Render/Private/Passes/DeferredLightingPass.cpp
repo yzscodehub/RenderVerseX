@@ -379,8 +379,7 @@ namespace RVX
         }
 
         const RHIBackendType backend = m_device->GetBackendType();
-        if (backend != RHIBackendType::DX12 && backend != RHIBackendType::Vulkan &&
-            backend != RHIBackendType::Metal)
+        if (backend != RHIBackendType::DX12 && backend != RHIBackendType::Vulkan)
         {
             m_unsupportedReason =
                 "Deferred lighting is unsupported on this compatibility backend";

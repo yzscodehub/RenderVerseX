@@ -43,16 +43,6 @@ namespace RVX::Tests
                 result.bytecode.data(), &artifactHash, sizeof(artifactHash));
             result.reflection.valid = true;
 
-            if (options.targetBackend == RHIBackendType::OpenGL)
-            {
-                result.glslSource = "void main() {}";
-            }
-            else if (options.targetBackend == RHIBackendType::Metal)
-            {
-                result.mslSource = "kernel void main0() {}";
-                result.mslEntryPoint = "main0";
-            }
-
             if (options.sourcePath &&
                 std::filesystem::path(options.sourcePath).filename() ==
                     "DefaultLit.hlsl")

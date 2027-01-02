@@ -1,6 +1,5 @@
 #include "ShaderCompiler/ShaderCompiler.h"
 #include "ShaderCompiler/ShaderReflection.h"
-#include "SPIRVCrossTranslator.h"
 #include "Core/Log.h"
 
 #include <glslang/Public/ShaderLang.h>
@@ -289,63 +288,10 @@ namespace RVX
             outSourceInfo.combinedHash =
                 outSourceInfo.ComputeCombinedHash();
         }
-
-        void PopulateGLSLBindings(
-            const SPIRVToGLSLResult& glslResult,
-            ShaderCompileResult& outResult)
-        {
-            for (const GLSLBindingRemap& remap : glslResult.bindingRemaps)
-            {
-                const uint32 key =
-                    ShaderCompileResult::GLSLBindingInfo::MakeKey(
-                        remap.originalSet,
-                        remap.originalBinding);
-                outResult.glslBindings.setBindingToGLBinding[key] =
-                    remap.glBinding;
-
-                switch (remap.type)
-                {
-                    case RHIBindingType::UniformBuffer:
-                        outResult.glslBindings.uboBindings[remap.name] =
-                            remap.glBinding;
-                        break;
-                    case RHIBindingType::StorageBuffer:
-                    case RHIBindingType::ShaderResourceBuffer:
-                        outResult.glslBindings.ssboBindings[remap.name] =
-                            remap.glBinding;
-                        break;
-                    case RHIBindingType::SampledTexture:
-                    case RHIBindingType::CombinedTextureSampler:
-                        outResult.glslBindings.textureBindings[remap.name] =
-                            remap.glBinding;
-                        break;
-                    case RHIBindingType::Sampler:
-                        outResult.glslBindings.samplerBindings[remap.name] =
-                            remap.glBinding;
-                        break;
-                    case RHIBindingType::StorageTexture:
-                        outResult.glslBindings.imageBindings[remap.name] =
-                            remap.glBinding;
-                        break;
-                    default:
-                        break;
-                }
-            }
-
-            if (glslResult.pushConstantInfo)
-            {
-                outResult.glslPushConstant =
-                    ShaderCompileResult::GLSLPushConstant{
-                        glslResult.pushConstantInfo->glBinding,
-                        glslResult.pushConstantInfo->size};
-            }
-        }
     }
 
     // =============================================================================
-    // Portable non-Windows shader compiler using glslang. It emits SPIR-V directly
-    // for Vulkan, translates SPIR-V to GLSL for OpenGL, and on Apple platforms
-    // translates SPIR-V to MSL.
+    // Shader compiler for Linux. It uses glslang to turn HLSL into SPIR-V for Vulkan.
     // =============================================================================
     class GlslangShaderCompiler final : public IShaderCompiler
     {
@@ -362,12 +308,7 @@ namespace RVX
         ShaderCompileSupport QuerySupport(
             const ShaderCompileOptions& options) const override
         {
-            if (options.targetBackend != RHIBackendType::Vulkan &&
-                options.targetBackend != RHIBackendType::OpenGL
-#if defined(__APPLE__)
-                && options.targetBackend != RHIBackendType::Metal
-#endif
-                )
+            if (options.targetBackend != RHIBackendType::Vulkan)
             {
                 return {
                     ShaderCompileSupportCode::BackendUnsupported,
@@ -408,7 +349,6 @@ namespace RVX
                 return result;
             }
 
-            // Step 1: Compile HLSL to SPIR-V using glslang
             std::vector<uint8_t> spirvBytecode;
             std::string compileError;
 
@@ -424,91 +364,14 @@ namespace RVX
 
             RVX_CORE_DEBUG("glslang: Compiled HLSL to {} bytes of SPIR-V", spirvBytecode.size());
 
-            // For Vulkan backend, return SPIR-V directly
-            if (options.targetBackend == RHIBackendType::Vulkan)
+            result.reflection = ReflectShader(RHIBackendType::Vulkan, options.stage, spirvBytecode, options.entryPoint);
+            if (!result.reflection.valid)
             {
-                result.reflection = ReflectShader(
-                    RHIBackendType::Vulkan,
-                    options.stage,
-                    spirvBytecode,
-                    options.entryPoint);
-                if (!result.reflection.valid)
-                {
-                    result.errorMessage = "SPIR-V reflection failed";
-                    return result;
-                }
-                result.success = true;
-                result.bytecode = std::move(spirvBytecode);
+                result.errorMessage = "SPIR-V reflection failed";
                 return result;
             }
-
-            if (options.targetBackend == RHIBackendType::OpenGL)
-            {
-                SPIRVCrossTranslator translator;
-                SPIRVToGLSLOptions glslOptions;
-                glslOptions.glslVersion = 450;
-                glslOptions.es = false;
-                glslOptions.vulkanSemantics = false;
-                glslOptions.enable420Pack = true;
-                glslOptions.emitPushConstantAsUBO = true;
-                glslOptions.forceZeroInit = true;
-
-                SPIRVToGLSLResult glslResult = translator.TranslateToGLSL(
-                    spirvBytecode,
-                    options.stage,
-                    options.entryPoint,
-                    glslOptions);
-                if (!glslResult.success)
-                {
-                    result.errorMessage =
-                        "SPIR-V to GLSL translation failed: " +
-                        glslResult.errorMessage;
-                    return result;
-                }
-
-                result.success = true;
-                result.bytecode = std::move(spirvBytecode);
-                PopulateGLSLBindings(glslResult, result);
-                result.glslSource = std::move(glslResult.glslSource);
-                result.glslVersion = glslOptions.glslVersion;
-                result.reflection = std::move(glslResult.reflection);
-                return result;
-            }
-
-            // Step 2: For Metal backend, translate SPIR-V to MSL.
-#if defined(__APPLE__)
-            if (options.targetBackend == RHIBackendType::Metal)
-            {
-                SPIRVCrossTranslator translator;
-                SPIRVToMSLOptions mslOptions;
-                mslOptions.mslVersionMajor = 2;
-                mslOptions.mslVersionMinor = 1;
-                mslOptions.useArgumentBuffers = false;
-                mslOptions.iOS = false;
-
-                auto mslResult = translator.TranslateToMSL(
-                    spirvBytecode,
-                    options.stage,
-                    options.entryPoint,
-                    mslOptions);
-
-                if (!mslResult.success)
-                {
-                    result.errorMessage = mslResult.errorMessage;
-                    return result;
-                }
-
-                result.success = true;
-                result.bytecode.resize(mslResult.mslSource.size());
-                std::memcpy(result.bytecode.data(), mslResult.mslSource.data(), mslResult.mslSource.size());
-                result.mslSource = std::move(mslResult.mslSource);
-                result.mslEntryPoint = std::move(mslResult.entryPointName);
-                result.reflection = std::move(mslResult.reflection);
-                return result;
-            }
-#endif
-
-            result.errorMessage = "Unsupported target backend for glslang compiler";
+            result.success = true;
+            result.bytecode = std::move(spirvBytecode);
             return result;
         }
 
@@ -557,10 +420,6 @@ namespace RVX
             for (const auto& def : options.defines)
             {
                 preamble += "#define " + def.name + " " + def.value + "\n";
-            }
-            if (options.targetBackend == RHIBackendType::Metal)
-            {
-                preamble += "#define RVX_COMPACT_MATERIAL_SAMPLERS 1\n";
             }
             if (!preamble.empty())
             {
@@ -627,5 +486,4 @@ namespace RVX
     {
         return std::make_unique<GlslangShaderCompiler>();
     }
-
 } // namespace RVX

@@ -493,10 +493,6 @@ bool RayTracingPipelines::LoadReflectionPostPrograms(
     reflectionCompositeVsDesc.entryPoint = "VSMain";
     reflectionCompositeVsDesc.stage = RHIShaderStage::Vertex;
     reflectionCompositeVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        reflectionCompositeVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto reflectionCompositeVsResult = m_shaderProgramLoader->LoadFromFile(m_device, reflectionCompositeVsDesc);
     if (!reflectionCompositeVsResult.compileResult.success)
@@ -517,10 +513,6 @@ bool RayTracingPipelines::LoadReflectionPostPrograms(
     RenderShaderLoadDesc reflectionCompositePsDesc = reflectionCompositeVsDesc;
     reflectionCompositePsDesc.entryPoint = "PSMain";
     reflectionCompositePsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        reflectionCompositePsDesc.targetProfile = "ps_5_0";
-    }
 
     auto reflectionCompositePsResult = m_shaderProgramLoader->LoadFromFile(m_device, reflectionCompositePsDesc);
     if (!reflectionCompositePsResult.compileResult.success)
@@ -543,10 +535,6 @@ bool RayTracingPipelines::LoadReflectionPostPrograms(
     reflectionDenoiseVsDesc.entryPoint = "VSMain";
     reflectionDenoiseVsDesc.stage = RHIShaderStage::Vertex;
     reflectionDenoiseVsDesc.defines.push_back(fullscreenUVYMappingDefine);
-    if (backend == RHIBackendType::DX11)
-    {
-        reflectionDenoiseVsDesc.targetProfile = "vs_5_0";
-    }
 
     auto reflectionDenoiseVsResult = m_shaderProgramLoader->LoadFromFile(m_device, reflectionDenoiseVsDesc);
     if (!reflectionDenoiseVsResult.compileResult.success)
@@ -567,10 +555,6 @@ bool RayTracingPipelines::LoadReflectionPostPrograms(
     RenderShaderLoadDesc reflectionDenoisePsDesc = reflectionDenoiseVsDesc;
     reflectionDenoisePsDesc.entryPoint = "PSMain";
     reflectionDenoisePsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        reflectionDenoisePsDesc.targetProfile = "ps_5_0";
-    }
 
     auto reflectionDenoisePsResult = m_shaderProgramLoader->LoadFromFile(m_device, reflectionDenoisePsDesc);
     if (!reflectionDenoisePsResult.compileResult.success)

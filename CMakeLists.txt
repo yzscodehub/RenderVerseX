@@ -31,11 +31,8 @@ target_compile_definitions(RVX_Options INTERFACE
 # =============================================================================
 # Build Options
 # =============================================================================
-option(RVX_ENABLE_DX11 "Enable DirectX 11 backend" ON)
 option(RVX_ENABLE_DX12 "Enable DirectX 12 backend" ON)
 option(RVX_ENABLE_VULKAN "Enable Vulkan backend" ON)
-option(RVX_ENABLE_METAL "Enable Metal backend (macOS/iOS)" OFF)
-option(RVX_ENABLE_OPENGL "Enable OpenGL backend" OFF)
 option(RVX_BUILD_DEVELOPER "Build developer-only libraries and composition" ON)
 option(RVX_ENABLE_FBX "Enable verified development-only static FBX import" OFF)
 option(RVX_BUILD_PROGRAMS "Build developer command-line programs" ON)
@@ -96,30 +93,10 @@ if(WIN32)
     add_compile_definitions(NOMINMAX)
     add_compile_definitions(WIN32_LEAN_AND_MEAN)
 elseif(APPLE)
-    set(RVX_PLATFORM_APPLE ON)
-    add_compile_definitions(RVX_PLATFORM_APPLE=1)
-    
-    if(IOS)
-        set(RVX_PLATFORM_IOS ON)
-        add_compile_definitions(RVX_PLATFORM_IOS=1)
-    else()
-        set(RVX_PLATFORM_MACOS ON)
-        add_compile_definitions(RVX_PLATFORM_MACOS=1)
-    endif()
-    
-    # Apple platform: disable DirectX backends, enable Metal
-    set(RVX_ENABLE_DX11 OFF)
-    set(RVX_ENABLE_DX12 OFF)
-    set(RVX_ENABLE_METAL ON)
-    
-    # Enable Objective-C++ for Metal implementation
-    enable_language(OBJCXX)
+    message(FATAL_ERROR "macOS is not supported, see Docs/decisions/0003-platform-and-backends.md")
 elseif(UNIX)
     set(RVX_PLATFORM_LINUX ON)
     add_compile_definitions(RVX_PLATFORM_LINUX=1)
-    # DirectX backends are unavailable on Linux. Vulkan/OpenGL remain explicit
-    # component choices so the shipping preset can be Vulkan-only.
-    set(RVX_ENABLE_DX11 OFF)
     set(RVX_ENABLE_DX12 OFF)
 endif()
 
@@ -140,26 +117,6 @@ endif()
 # Vulkan developer builds on other platforms.
 if(RVX_BUILD_DEVELOPER AND (WIN32 OR RVX_ENABLE_VULKAN))
     find_package(unofficial-spirv-reflect CONFIG REQUIRED)
-endif()
-
-# SPIRV-Cross is needed for Metal/OpenGL translation and for portable SPIR-V
-# reflection when non-Windows platforms compile Vulkan shaders with glslang.
-if(RVX_BUILD_DEVELOPER AND
-   (RVX_ENABLE_METAL OR RVX_ENABLE_OPENGL OR
-    (RVX_ENABLE_VULKAN AND NOT WIN32)))
-    # Note: Order matters - glsl must be found before msl due to dependencies
-    find_package(spirv_cross_core CONFIG REQUIRED)
-    find_package(spirv_cross_glsl CONFIG REQUIRED)
-    if(RVX_ENABLE_METAL)
-        find_package(spirv_cross_hlsl CONFIG REQUIRED)
-        find_package(spirv_cross_msl CONFIG REQUIRED)
-    endif()
-endif()
-
-# OpenGL dependencies
-if(RVX_ENABLE_OPENGL)
-    find_package(glad CONFIG REQUIRED)
-    find_package(OpenGL REQUIRED)
 endif()
 
 if(WIN32)
@@ -224,10 +181,7 @@ if(RVX_BUILD_SHIPPING_PRODUCTS)
     if(WIN32 AND NOT RVX_ENABLE_DX12)
         message(FATAL_ERROR
             "Windows shipping products require the DX12 backend")
-    elseif(APPLE AND NOT RVX_ENABLE_METAL)
-        message(FATAL_ERROR
-            "Apple shipping products require the Metal backend")
-    elseif(UNIX AND NOT APPLE AND NOT RVX_ENABLE_VULKAN)
+    elseif(UNIX AND NOT RVX_ENABLE_VULKAN)
         message(FATAL_ERROR
             "Linux shipping products require the Vulkan backend")
     endif()
@@ -283,14 +237,6 @@ else()
         REASON "Developer components are disabled for this configuration")
 endif()
 
-if(RVX_ENABLE_DX11)
-    add_subdirectory(Source/Runtime/RHI_DX11)
-else()
-    rvx_register_disabled_module(
-        MODULE RHI_DX11
-        REASON "DX11 backend is disabled for this configuration")
-endif()
-
 if(RVX_ENABLE_DX12)
     add_subdirectory(Source/Runtime/RHI_DX12)
 else()
@@ -305,22 +251,6 @@ else()
     rvx_register_disabled_module(
         MODULE RHI_Vulkan
         REASON "Vulkan backend is disabled for this configuration")
-endif()
-
-if(RVX_ENABLE_METAL)
-    add_subdirectory(Source/Runtime/RHI_Metal)
-else()
-    rvx_register_disabled_module(
-        MODULE RHI_Metal
-        REASON "Metal backend is disabled for this configuration")
-endif()
-
-if(RVX_ENABLE_OPENGL)
-    add_subdirectory(Source/Runtime/RHI_OpenGL)
-else()
-    rvx_register_disabled_module(
-        MODULE RHI_OpenGL
-        REASON "OpenGL backend is disabled for this configuration")
 endif()
 
 add_subdirectory(Source/Runtime/RHI_BackendFactory) # Enabled RHI backend composition
@@ -421,11 +351,8 @@ message(STATUS "=== RenderVerseX Configuration ===")
 message(STATUS "  Version:      ${PROJECT_VERSION}")
 message(STATUS "  Platform:     ${CMAKE_SYSTEM_NAME}")
 message(STATUS "  Build Type:   ${CMAKE_BUILD_TYPE}")
-message(STATUS "  DX11 Backend: ${RVX_ENABLE_DX11}")
 message(STATUS "  DX12 Backend: ${RVX_ENABLE_DX12}")
 message(STATUS "  Vulkan:       ${RVX_ENABLE_VULKAN}")
-message(STATUS "  Metal:        ${RVX_ENABLE_METAL}")
-message(STATUS "  OpenGL:       ${RVX_ENABLE_OPENGL}")
 message(STATUS "  Developer:    ${RVX_BUILD_DEVELOPER}")
 message(STATUS "  Programs:     ${RVX_BUILD_PROGRAMS}")
 message(STATUS "  Shipping:     ${RVX_BUILD_SHIPPING_PRODUCTS}")

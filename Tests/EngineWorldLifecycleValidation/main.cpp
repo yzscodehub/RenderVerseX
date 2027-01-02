@@ -23,8 +23,6 @@ using namespace std::chrono_literals;
 constexpr auto RVX_REQUIRED_BACKEND = RHIBackendType::DX12;
 #elif defined(RVX_NATIVE_BACKEND_VULKAN)
 constexpr auto RVX_REQUIRED_BACKEND = RHIBackendType::Vulkan;
-#elif defined(RVX_NATIVE_BACKEND_METAL)
-constexpr auto RVX_REQUIRED_BACKEND = RHIBackendType::Metal;
 #else
 #error EngineWorldLifecycleValidation requires a native backend
 #endif

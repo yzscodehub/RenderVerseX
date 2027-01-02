@@ -5,16 +5,12 @@
 
 #ifdef _WIN32
 #define GLFW_EXPOSE_NATIVE_WIN32
-#elif defined(__APPLE__)
-#include "Apple/GLFWMetalLayerBridge.h"
 #else
 #define GLFW_EXPOSE_NATIVE_X11
 #define GLFW_EXPOSE_NATIVE_WAYLAND
 #endif
 
-#if !defined(__APPLE__)
 #include <GLFW/glfw3native.h>
-#endif
 
 #include <limits>
 
@@ -46,21 +42,7 @@ namespace RVX::HAL
 
         // Set window hints
         glfwDefaultWindowHints();
-        if (desc.graphicsApi == WindowGraphicsApi::OpenGL)
-        {
-            glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
-            glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-
-#ifdef __APPLE__
-            glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
-#endif
-        }
-        else
-        {
-            glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-        }
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
 
         glfwWindowHint(GLFW_RESIZABLE, desc.resizable ? GLFW_TRUE : GLFW_FALSE);
         glfwWindowHint(GLFW_DECORATED, desc.decorated ? GLFW_TRUE : GLFW_FALSE);
@@ -104,11 +86,6 @@ namespace RVX::HAL
         }
 #endif
 
-        if (desc.graphicsApi == WindowGraphicsApi::OpenGL)
-        {
-            glfwMakeContextCurrent(m_window);
-        }
-
         // Set user pointer for callbacks
         glfwSetWindowUserPointer(m_window, this);
 
@@ -124,9 +101,6 @@ namespace RVX::HAL
     {
         if (m_window)
         {
-#ifdef __APPLE__
-            DetachGLFWMetalLayer(m_window);
-#endif
             glfwDestroyWindow(m_window);
             m_window = nullptr;
         }
@@ -213,9 +187,6 @@ namespace RVX::HAL
 #ifdef _WIN32
         handles.nativeWindow =
             reinterpret_cast<uintptr_t>(glfwGetWin32Window(m_window));
-#elif defined(__APPLE__)
-        handles.nativeLayer =
-            AttachGLFWMetalLayer(m_window, handles.nativeWindow);
 #else
         if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND)
         {
@@ -234,14 +205,6 @@ namespace RVX::HAL
 #endif
 
         return handles;
-    }
-
-    void GLFWWindow::ReleaseGraphicsContextFromCurrentThread()
-    {
-        if (m_window && m_desc.graphicsApi == WindowGraphicsApi::OpenGL)
-        {
-            glfwMakeContextCurrent(nullptr);
-        }
     }
 
     void GLFWWindow::FramebufferSizeCallback(GLFWwindow* window, int width, int height)
@@ -282,5 +245,4 @@ namespace RVX::HAL
             return nullptr;
         return window;
     }
-
 } // namespace RVX::HAL

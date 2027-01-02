@@ -209,7 +209,6 @@ namespace
             windowConfig.decorated = !capture;
             windowConfig.resizable = !capture;
             windowConfig.focusOnShow = !capture;
-            windowConfig.graphicsApi = WindowGraphicsApi::None;
             window->SetConfig(windowConfig);
             m_engine.AddSubsystem<Resource::ResourceSubsystem>();
             m_input = m_engine.AddSubsystem<InputSubsystem>();
@@ -518,7 +517,7 @@ namespace
             rgb.reserve(size_t{picture.width} * picture.height * 3);
             for (uint32 y = 0; y < picture.height; ++y)
             {
-                const uint32 row = picture.originBottomLeft ? picture.height - 1 - y : y;
+                const uint32 row = y;
                 const uint8* pixel = picture.bytes.data() + size_t{row} * picture.rowPitch;
                 for (uint32 x = 0; x < picture.width; ++x, pixel += 4)
                 {

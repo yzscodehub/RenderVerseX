@@ -292,11 +292,8 @@ namespace
     {
         switch (backend)
         {
-            case RHIBackendType::DX11: return "dx11";
             case RHIBackendType::DX12: return "dx12";
             case RHIBackendType::Vulkan: return "vulkan";
-            case RHIBackendType::Metal: return "metal";
-            case RHIBackendType::OpenGL: return "opengl";
             case RHIBackendType::None: break;
         }
         return "invalid";
@@ -461,10 +458,6 @@ namespace
         return registry;
     }
 
-
-
-
-
     void PopulateSubmissionMeasurement(RenderPolicyDiagnostics& diagnostics)
     {
         RenderPolicyMeasurement& measurement = diagnostics.measurement;
@@ -556,8 +549,6 @@ namespace
             settings.enabled;
         return settings;
     }
-
-
 }
 
 bool SceneRendererExternalTargetDesc::IsValid() const
@@ -633,11 +624,8 @@ bool SceneRenderer::SupportsHDRSceneColor() const
 
     switch (device->GetBackendType())
     {
-        case RHIBackendType::DX11:
         case RHIBackendType::DX12:
         case RHIBackendType::Vulkan:
-        case RHIBackendType::Metal:
-        case RHIBackendType::OpenGL:
             return true;
         case RHIBackendType::Auto:
         case RHIBackendType::None:
@@ -5158,7 +5146,6 @@ void SceneRenderer::BuildMaterialDrawLists()
     m_viewData.meshPassPreparation = nullptr;
 }
 
-
 void SceneRenderer::ClearPreparedDrawState() noexcept
 {
     m_preparedSceneDraws = m_sceneDrawPreparation->BeginNextFrame();
@@ -5166,9 +5153,6 @@ void SceneRenderer::ClearPreparedDrawState() noexcept
     m_viewData.renderDrawPlan = nullptr;
     m_viewData.meshPassPreparation = nullptr;
 }
-
-
-
 
 void SceneRenderer::InvalidateRenderFramePlan()
 {
@@ -7286,13 +7270,11 @@ bool SceneRenderer::PrepareLightingFramePlan(std::string& outDiagnostic)
     return m_lightingFrameOwner->PrepareLighting(input, outDiagnostic);
 }
 
-
 bool SceneRenderer::PrepareLocalShadowPlans(std::string& outDiagnostic)
 {
     return m_lightingFrameOwner->PrepareLocalShadows(outDiagnostic,
         m_renderScene.GetSettings().shadows.localStudy == RenderLocalShadowStudy::FullCapacity);
 }
-
 
 bool SceneRenderer::PrepareReflectionFramePlan(std::string& outDiagnostic)
 {
@@ -7300,7 +7282,6 @@ bool SceneRenderer::PrepareReflectionFramePlan(std::string& outDiagnostic)
         m_lightingFrameOwner->GetLightingPlan(), m_pipelineCache.get()};
     return m_reflectionFrameOwner->Prepare(input, outDiagnostic);
 }
-
 
 void SceneRenderer::PreparePassesForFrame()
 {
@@ -9126,8 +9107,6 @@ void SceneRenderer::BuildRenderGraph()
             captureInputs.viewIdentity = featureContext.viewIdentity;
             captureInputs.nearPlane = acceptedView.nearPlane;
             captureInputs.farPlane = acceptedView.farPlane;
-            captureInputs.originBottomLeft = featureDevice != nullptr &&
-                featureDevice->GetBackendType() == RHIBackendType::OpenGL;
             captureInputs.reverseZ = reverseZ;
             captureInputs.perspectiveProjection = true;
             captureInputs.sources = {{
@@ -9345,5 +9324,4 @@ void SceneRenderer::SetupDefaultPostProcess()
             GetPostProcessStack());
     }
 }
-
 } // namespace RVX

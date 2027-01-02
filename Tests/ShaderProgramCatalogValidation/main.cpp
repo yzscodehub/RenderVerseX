@@ -465,11 +465,8 @@ TEST(ShaderProgramCatalogValidation,
     ASSERT_GE(entries.size(), 80u);
 
     const std::array backends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
     std::map<RVX::RHIBackendType, size_t> backendCounts;
     std::set<std::string> outputIdentities;
@@ -551,11 +548,8 @@ TEST(ShaderProgramCatalogValidation,
         RVX::RHIShaderStage::Pixel, "PSResolve");
     ASSERT_NE(resolve, taaEntries.end());
     const std::array expectedBackends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
     for (const RVX::RHIBackendType backend : expectedBackends)
     {
@@ -652,11 +646,8 @@ TEST(ShaderProgramCatalogValidation,
         << "D32 soft depth must not linearly filter across discontinuities";
 
     const std::array expectedBackends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
 
     const auto findProgram = [&entries](RVX::RHIShaderStage stage,
@@ -754,11 +745,8 @@ TEST(ShaderProgramCatalogValidation,
                         RVX::RHIShaderStage::Pixel, "PSMain", true},
     };
     constexpr std::array expectedBackends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
 
     for (const ExpectedProgram& expected : expectedPrograms)
@@ -836,11 +824,8 @@ TEST(ShaderProgramCatalogValidation,
         RepositoryCatalogPath(), entries, error)) << error;
 
     constexpr std::array expectedBackends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
     for (const auto [stage, entryPoint] : {
              std::pair{RVX::RHIShaderStage::Vertex,

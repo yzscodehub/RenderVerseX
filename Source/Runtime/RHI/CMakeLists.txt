@@ -27,24 +27,12 @@ target_link_libraries(RVX_RHI PUBLIC
 )
 
 # Backend compile definitions
-if(RVX_ENABLE_DX11)
-    target_compile_definitions(RVX_RHI PUBLIC RVX_ENABLE_DX11=1)
-endif()
-
 if(RVX_ENABLE_DX12)
     target_compile_definitions(RVX_RHI PUBLIC RVX_ENABLE_DX12=1)
 endif()
 
 if(RVX_ENABLE_VULKAN)
     target_compile_definitions(RVX_RHI PUBLIC RVX_ENABLE_VULKAN=1)
-endif()
-
-if(RVX_ENABLE_METAL)
-    target_compile_definitions(RVX_RHI PUBLIC RVX_ENABLE_METAL=1)
-endif()
-
-if(RVX_ENABLE_OPENGL)
-    target_compile_definitions(RVX_RHI PUBLIC RVX_ENABLE_OPENGL=1)
 endif()
 
 add_library(RVX::RHI ALIAS RVX_RHI)

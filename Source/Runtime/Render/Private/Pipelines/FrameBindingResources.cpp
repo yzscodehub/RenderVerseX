@@ -710,7 +710,7 @@ bool FrameBindingResources::EnsureFrameAmbientOcclusionFallbackResources()
         m_device->CreateCommandContext(RHICommandQueueType::Graphics);
     if (uploadContext)
     {
-        // D3D12 (and Metal) require texture-buffer rows to use a 256-byte
+        // D3D12 requires texture-buffer rows to use a 256-byte
         // pitch. Keep the portable RHI upload valid on every backend instead
         // of relying on the one-byte logical extent being tightly packed.
         constexpr uint32 NeutralVisibilityRowPitch = 256;

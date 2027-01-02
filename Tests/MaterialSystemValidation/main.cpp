@@ -723,7 +723,7 @@ namespace
         metadata.sourceHash = 0x12345678ull;
         metadata.reflectionResourceCount = 4;
 
-        shader->SetData({0x44, 0x58, 0x42, 0x43}, "", "", metadata);
+        shader->SetData({0x44, 0x58, 0x42, 0x43}, metadata);
         shader->MarkLoaded();
         return Resource::ShaderHandle(shader);
     }
@@ -1931,49 +1931,6 @@ namespace
         ASSERT_TRUE(lostArena.Allocate(&value, sizeof(value), afterLost));
         EXPECT_NE(lost.pageIdentity, afterLost.pageIdentity);
         EXPECT_EQ(1u, lostArena.GetUnusablePageCount());
-    }
-
-    TEST(FrameConstantUploadArenaValidation,
-         CompatibilityWaitIdleCompletionEvidenceRemainsUsable)
-    {
-        FakeDevice device;
-        device.backendType = RHIBackendType::DX11;
-        device.capabilities.backendType = RHIBackendType::DX11;
-        device.capabilities.supportsAsyncCompute = false;
-        device.capabilities.emulatesQueueFences = true;
-        device.capabilities.queueTopology.completionMode =
-            RHIQueueCompletionMode::CompatibilityWaitIdle;
-        device.capabilities.queueTopology.logicalQueueDomains = {
-            GPUQueueDomain::Graphics,
-            GPUQueueDomain::Graphics,
-            GPUQueueDomain::Graphics};
-        device.capabilities.queueTopology.activeDomainCount = 1;
-
-        RenderSubmissionTracker tracker;
-        ASSERT_TRUE(tracker.Initialize(&device));
-        FrameConstantUploadArena arena;
-        ASSERT_TRUE(arena.Initialize(
-            &device, 256, 2, "FrameConstantArenaCompatibility"));
-        arena.SetSubmissionTracker(&tracker);
-        const uint32 value = 1;
-        FrameConstantUploadAllocation first;
-        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), first));
-
-        FakeCommandContext submittedContext;
-        const GPUCompletionPoint submission = tracker.Submit(&submittedContext);
-        ASSERT_EQ(GPUQueueDomain::Graphics, submission.domain);
-        ASSERT_NE(0u, submission.value);
-        GPUCompletionToken completion;
-        ASSERT_TRUE(InsertGPUCompletionPoint(completion, submission));
-        ASSERT_EQ(GPUCompletionStatus::CompatibilityWaitIdle,
-                  tracker.Wait(completion));
-        ASSERT_TRUE(arena.NotifySubmission(completion));
-        arena.PollCompletions();
-
-        FrameConstantUploadAllocation reused;
-        ASSERT_TRUE(arena.Allocate(&value, sizeof(value), reused));
-        EXPECT_EQ(first.pageIdentity, reused.pageIdentity);
-        EXPECT_EQ(0u, reused.dynamicOffset);
     }
 
     TEST(FrameConstantUploadArenaValidation, BufferAndMapFailuresAreFailClosed)
@@ -5355,7 +5312,6 @@ namespace
         viewCache.Shutdown();
         gpuResources.Shutdown();
     }
-
 
     TEST(MaterialSystemValidation,
          MaterialClassificationTableUsesStableSlotsWithoutTextureResolution)

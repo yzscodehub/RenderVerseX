@@ -150,17 +150,7 @@ namespace
 
     [[nodiscard]] bool IsNativeDeferredBackend(RHIBackendType backend) noexcept
     {
-        switch (backend)
-        {
-            case RHIBackendType::DX12:
-            case RHIBackendType::Vulkan:
-            case RHIBackendType::Metal: return true;
-            case RHIBackendType::None:
-            case RHIBackendType::Auto:
-            case RHIBackendType::DX11:
-            case RHIBackendType::OpenGL: return false;
-            default: return false;
-        }
+        return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan;
     }
 
     [[nodiscard]] bool IsValidDeferredTexture(
@@ -561,8 +551,7 @@ void DeferredGeometryFeatureAdapter::Prepare(const RenderFeatureContext& context
 
     if (!m_readiness.hardwareSupported)
     {
-        m_readiness.diagnostic =
-            "DeferredQuality requires the DX12, Vulkan, or Metal renderer path";
+        m_readiness.diagnostic = "DeferredQuality requires the DX12 or Vulkan renderer path";
     }
     else if (!m_readiness.implementationSupported)
     {
@@ -948,8 +937,7 @@ void DeferredLightingFeatureAdapter::Prepare(const RenderFeatureContext& context
 
     if (!m_readiness.hardwareSupported)
     {
-        m_readiness.diagnostic =
-            "DeferredQuality requires the DX12, Vulkan, or Metal renderer path";
+        m_readiness.diagnostic = "DeferredQuality requires the DX12 or Vulkan renderer path";
     }
     else if (!m_readiness.implementationSupported)
     {
@@ -1495,8 +1483,7 @@ void DeferredForwardSpecialFeatureAdapter::Prepare(
         m_pipelineCache != nullptr && opaquePass != nullptr;
     if (!m_readiness.hardwareSupported)
     {
-        m_readiness.diagnostic =
-            "DeferredQuality requires the DX12, Vulkan, or Metal renderer path";
+        m_readiness.diagnostic = "DeferredQuality requires the DX12 or Vulkan renderer path";
     }
     else if (!m_readiness.implementationSupported)
     {

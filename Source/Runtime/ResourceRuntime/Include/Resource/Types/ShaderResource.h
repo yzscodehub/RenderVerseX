@@ -16,17 +16,14 @@ namespace RVX::Resource
     inline constexpr std::uint32_t RVX_SHADER_RESOURCE_METADATA_SCHEMA_VERSION = 2;
     inline constexpr const char* RVX_SHADER_RUNTIME_CONTRACT_SCHEMA_ID =
         "RVX.Resource.ShaderRuntimeContract";
-    inline constexpr std::uint32_t RVX_SHADER_RUNTIME_CONTRACT_SCHEMA_VERSION = 2;
+    inline constexpr std::uint32_t RVX_SHADER_RUNTIME_CONTRACT_SCHEMA_VERSION = 3;
 
     enum class ShaderBackendType : std::uint8_t
     {
         None = 0,
-        Auto,
-        DX11,
-        DX12,
-        Vulkan,
-        Metal,
-        OpenGL
+        Auto = 1,
+        DX12 = 3,
+        Vulkan = 4
     };
 
     enum class ShaderStage : std::uint8_t
@@ -86,8 +83,6 @@ namespace RVX::Resource
         std::uint64_t sourceHash = 0;
         std::uint32_t reflectionResourceCount = 0;
         std::uint64_t bytecodeSize = 0;
-        std::uint64_t glslSourceSize = 0;
-        std::uint64_t mslSourceSize = 0;
     };
 
     /**
@@ -130,14 +125,9 @@ namespace RVX::Resource
         // =====================================================================
 
         const std::vector<std::uint8_t>& GetBytecode() const { return m_bytecode; }
-        const std::string& GetGLSLSource() const { return m_glslSource; }
-        const std::string& GetMSLSource() const { return m_mslSource; }
         bool HasBytecode() const { return !m_bytecode.empty(); }
-        bool HasTranslatedSource() const { return !m_glslSource.empty() || !m_mslSource.empty(); }
 
         void SetData(std::vector<std::uint8_t> bytecode,
-                     std::string glslSource,
-                     std::string mslSource,
                      const ShaderMetadata& metadata);
 
         /// Export the runtime shader contract as a stable machine-readable JSON artifact.
@@ -152,7 +142,5 @@ namespace RVX::Resource
         ShaderMetadata m_metadata;
         ShaderRuntimeContract m_runtimeContract;
         std::vector<std::uint8_t> m_bytecode;
-        std::string m_glslSource;
-        std::string m_mslSource;
     };
 } // namespace RVX::Resource

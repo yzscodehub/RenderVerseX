@@ -81,7 +81,6 @@ namespace RVX
 
         switch (backend)
         {
-            case RHIBackendType::DX11:
             case RHIBackendType::DX12:
                 return surface.platform == HAL::NativeSurfacePlatform::Win32 &&
                        surface.nativeWindow != 0;
@@ -92,14 +91,6 @@ namespace RVX
                         surface.platform == HAL::NativeSurfacePlatform::Wayland ||
                         surface.platform == HAL::NativeSurfacePlatform::GLFW) &&
                        surface.backendWindow != 0;
-
-            case RHIBackendType::Metal:
-                return (surface.platform == HAL::NativeSurfacePlatform::Cocoa ||
-                        surface.platform == HAL::NativeSurfacePlatform::UIKit) &&
-                       surface.nativeLayer != 0;
-
-            case RHIBackendType::OpenGL:
-                return surface.backendWindow != 0;
 
             case RHIBackendType::None:
             case RHIBackendType::Auto:

@@ -14,16 +14,6 @@ namespace RVX
     inline constexpr const char* RVX_RHI_CAPABILITY_REPORT_SCHEMA_ID = "RVX.RHI.CapabilityReport";
     inline constexpr uint32 RVX_RHI_CAPABILITY_REPORT_SCHEMA_VERSION = 7;
 
-    // =============================================================================
-    // DX11 Threading Mode
-    // =============================================================================
-    enum class DX11ThreadingMode : uint8
-    {
-        SingleThreaded,   // Always single-threaded (safest)
-        DeferredContext,  // Use Deferred Context for multi-threading
-        Adaptive,         // Auto-select based on DrawCall count
-    };
-
     /** @brief Native barrier API selected by the DX12 backend. */
     enum class DX12BarrierDialect : uint8
     {
@@ -163,12 +153,12 @@ namespace RVX
 
         // Dynamic state support
         bool supportsDepthBounds = false;           // DX12/Vulkan only
-        bool supportsDynamicLineWidth = false;      // Vulkan/OpenGL only
+        bool supportsDynamicLineWidth = false;      // Vulkan only
         bool supportsSeparateStencilRef = false;    // All modern APIs
 
         // Advanced rendering features
         bool supportsSplitBarrier = false;          // DX12/Vulkan only
-        bool supportsSecondaryCommandBuffer = false;// DX12/Vulkan/Metal
+        bool supportsSecondaryCommandBuffer = false; // DX12/Vulkan
 
         // Descriptor and barrier contract support
         bool supportsDescriptorSets = false;        // Descriptor-set style binding is implemented directly or through backend emulation.
@@ -181,17 +171,8 @@ namespace RVX
 
         // Memory features
         bool supportsMemoryBudgetQuery = false;     // DX12(DXGI)/Vulkan(VK_EXT_memory_budget)
-        bool supportsPersistentMapping = false;     // Vulkan/DX12/OpenGL4.4+
+        bool supportsPersistentMapping = false;     // Vulkan/DX12
         bool supportsExplicitHeapManagement = false;// Explicit heap/placed resource APIs are implemented.
-
-        // DX11-specific
-        struct DX11Specific
-        {
-            DX11ThreadingMode threadingMode = DX11ThreadingMode::Adaptive;
-            uint32 minDrawCallsForMultithread = 500;
-            bool supportsDeferredContext = false;
-            uint32 featureLevel = 0;  // e.g., 0xB000 for 11.0
-        } dx11;
 
         // DX12-specific
         struct DX12Specific
@@ -271,43 +252,6 @@ namespace RVX
             }
             return false;
         }
-
-        // OpenGL-specific
-        struct OpenGLSpecific
-        {
-            // Version info
-            uint32 majorVersion = 0;       // e.g., 4
-            uint32 minorVersion = 0;       // e.g., 5
-            bool coreProfile = true;
-            std::string renderer;          // GPU name
-            std::string vendor;            // Vendor name
-            std::string glslVersion;       // GLSL version string
-
-            // Core feature detection
-            bool hasDSA = false;                    // Direct State Access (4.5+)
-            bool hasARBSpirv = false;               // GL_ARB_gl_spirv (4.6+)
-            bool hasBindlessTexture = false;        // GL_ARB_bindless_texture
-            bool hasComputeShader = false;          // 4.3+
-            bool hasSSBO = false;                   // 4.3+
-            bool hasMultiBind = false;              // 4.4+
-            bool hasTextureView = false;            // GL_ARB_texture_view (4.3+)
-            bool hasBufferStorage = false;          // GL_ARB_buffer_storage (4.4+)
-            bool hasSeparateShaderObjects = false;  // Separate shader objects
-            bool hasDebugOutput = false;            // GL_KHR_debug
-            bool hasPersistentMapping = false;      // Persistent mapping (4.4+)
-
-            // Binding point limits (runtime queried)
-            uint32 maxUniformBufferBindings = 14;   // GL_MAX_UNIFORM_BUFFER_BINDINGS
-            uint32 maxTextureUnits = 16;            // GL_MAX_TEXTURE_IMAGE_UNITS
-            uint32 maxImageUnits = 8;               // GL_MAX_IMAGE_UNITS
-            uint32 maxSSBOBindings = 8;             // GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS
-            uint32 maxVertexAttribs = 16;           // GL_MAX_VERTEX_ATTRIBS
-            uint32 maxUniformBlockSize = 65536;     // GL_MAX_UNIFORM_BLOCK_SIZE
-            uint32 maxSSBOSize = 0;                 // GL_MAX_SHADER_STORAGE_BLOCK_SIZE
-
-            // Compute shader limits
-            uint32 maxComputeSharedMemorySize = 32768;
-        } opengl;
 
         // Offset alignment and maximum binding length for non-dynamic constant
         // descriptors. A zero alignment selects an independent buffer per bind.
@@ -412,5 +356,4 @@ namespace RVX
      * @brief Export a stable machine-readable capability report for tools/CI.
      */
     std::string ExportRHICapabilityReportJson(const RHICapabilityReport& report);
-
 } // namespace RVX

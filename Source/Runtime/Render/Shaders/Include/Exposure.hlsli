@@ -4,8 +4,7 @@
 //
 // This ABI is deliberately shared by the exposure compute controller and every
 // HDR producer/consumer.  Keep every member 16-byte aligned: the state is a
-// StructuredBuffer element on D3D, Vulkan, Metal, and the compatibility
-// backends and must not depend on cbuffer packing rules.
+// StructuredBuffer element on every backend and must not depend on cbuffer packing rules.
 // =============================================================================
 
 #ifndef RVX_EXPOSURE_HLSLI

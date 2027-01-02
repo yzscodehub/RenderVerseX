@@ -80,7 +80,6 @@ namespace
         return MixGPUCullingQualificationIdentity(
             hash, static_cast<uint64>(config.overflowPolicy));
     }
-
 } // namespace
 
 bool LightingFrameOwner::PrepareLighting(
@@ -605,8 +604,7 @@ void LightingFrameOwner::UploadLighting(
                 IsValidRenderTemporalJitter(view.currentTemporalJitter) &&
                 view.currentTemporalJitter.extent ==
                     RenderOutputExtent{view.viewportWidth, view.viewportHeight};
-            // Core camera extraction is canonical [0, 1] NDC for DX12,
-            // Vulkan, Metal, and the engine's OpenGL compatibility projection.
+            // Core camera extraction is canonical [0, 1] NDC.
             clusteredView.ndcDepthRange = ClusterNdcDepthRange::ZeroToOne;
             clusteredView.reverseZ = runtime.pipelines &&
                 runtime.pipelines->IsReverseZ();
