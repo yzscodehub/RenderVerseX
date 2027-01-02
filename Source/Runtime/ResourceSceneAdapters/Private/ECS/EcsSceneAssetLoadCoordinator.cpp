@@ -21,6 +21,7 @@ namespace RVX::ResourceSceneAdapters
         Resource::ResourceLoadHandle<Resource::ModelResource> request;
         Resource::ResourceHandle<Resource::ModelResource> model;
         Resource::AssetResidencyLease residencyLease;
+        ModelAnimationStart animation;
         PreparedModelBatch batch;
         std::vector<ECS::EntityHandle> meshMembers;
         std::vector<PreparedModelNodeId> preparedMeshNodeIds;
@@ -183,6 +184,7 @@ namespace RVX::ResourceSceneAdapters
 
         auto entry = std::make_unique<Entry>();
         entry->request = std::move(request);
+        entry->animation = std::move(desc.animation);
         entry->status.request = entry->request.GetSnapshot();
         entry->status.assetKey = entry->status.request.assetKey;
         entry->status.sceneRuntimeId = desc.expectedSceneRuntimeId.IsValid() ?
@@ -1177,11 +1179,13 @@ namespace RVX::ResourceSceneAdapters
                     }
                     {
                         PreparedModelBatchBuildReceipt built =
-                            PreparedModelBatchBuilder::Build(*entry.model);
+                            PreparedModelBatchBuilder::Build(*entry.model, entry.animation);
                         if (!built.IsPrepared())
                         {
                             Fail(entry, EcsSceneAssetLoadState::Failed,
-                                 "Published ModelResource did not satisfy ECS batch prerequisites.");
+                                 built.error == PreparedModelBuildError::UnknownAnimationClip
+                                     ? "The model has no animation named '" + entry.animation.clip + "'."
+                                     : "Published ModelResource did not satisfy ECS batch prerequisites.");
                             return false;
                         }
                         entry.batch = std::move(built.batch);

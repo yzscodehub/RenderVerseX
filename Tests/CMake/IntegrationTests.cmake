@@ -445,31 +445,6 @@ endif()
 
 if(TARGET RVX_SampleCommon)
 rvx_add_gtest(
-    NAME AnimationCharacterSampleValidation
-    LANE integration
-    SOURCES
-        AnimationCharacterSampleValidation/main.cpp
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/AnimationCharacterSample.cpp
-    LIBS
-        RVX::Animation
-        RVX::AnimationSceneAdapters
-        RVX::Core
-        RVX::Physics
-        RVX::RenderContracts
-        RVX::ResourceRuntime
-        RVX::ResourceSceneAdapters
-        RVX::SampleCommon
-        RVX::Scene
-        RVX::World
-    INCLUDES
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-    TAGS product.samples subsystem.animation subsystem.physics
-    TIMEOUT 60
-)
-endif()
-
-if(TARGET RVX_SampleCommon)
-rvx_add_gtest(
     NAME AssetStreamingSampleValidation
     LANE integration
     SOURCES

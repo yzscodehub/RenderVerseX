@@ -33,6 +33,19 @@ namespace RVX::Viewer
         uint32 moveFrames = 0;
     };
 
+    struct SceneModel
+    {
+        std::filesystem::path file;
+        Vec3 position{0.0f};
+        Quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+        Vec3 scale{1.0f};
+        /** Clip that a skinned model plays. Empty selects the first one by name. */
+        std::string animation;
+        /** The model moves here in a straight line after loading. Zero frames keep it in place. */
+        Vec3 endPosition{0.0f};
+        uint32 moveFrames = 0;
+    };
+
     /** @brief Everything the viewer needs to show one scene. The format is described in Samples/Scenes/README.md. */
     struct SceneFile
     {
@@ -40,7 +53,7 @@ namespace RVX::Viewer
         SceneCamera camera;
         std::vector<SceneLight> lights;
         /** Models to load. The first one holds the shapes of the scene file, if it has any. */
-        std::vector<std::filesystem::path> models;
+        std::vector<SceneModel> models;
         /** HDR image that lights the scene. Empty when @ref sky is used instead. */
         std::filesystem::path environment;
         /** Limits the sun inside the HDR image, because the scene has its own. Zero keeps it. */

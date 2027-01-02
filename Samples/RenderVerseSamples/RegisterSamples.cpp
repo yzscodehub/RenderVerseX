@@ -2,7 +2,6 @@
 
 #include "RegisterSamples.h"
 
-#include "Scenes/AnimationCharacterSample.h"
 #include "Scenes/AutoExposureSample.h"
 #include "Scenes/AssetStreamingSample.h"
 #include "Scenes/AssetGalleryShowcaseSample.h"
@@ -16,7 +15,6 @@
 #include "Scenes/RenderingStressSample.h"
 #include "Scenes/SceneLifecycleSample.h"
 #include "Scenes/StylizedMaterialsSample.h"
-#include "Scenes/TemporalAASample.h"
 #include "Scenes/WaterSurfaceSample.h"
 #include "Samples/SampleManifest.h"
 #include "Samples/SampleRegistry.h"
@@ -90,10 +88,6 @@ namespace RVX
                RegisterBuiltInSample<AssetStreamingSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<PhysicsSandboxSample>(
-                   manifest, registry, outError) &&
-               RegisterBuiltInSample<AnimationCharacterSample>(
-                   manifest, registry, outError) &&
-               RegisterBuiltInSample<TemporalAASample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<StylizedMaterialsSample>(
                    manifest, registry, outError) &&

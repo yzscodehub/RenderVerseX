@@ -2,6 +2,7 @@
 
 #include "Geometry/Asset/Mesh.h"
 #include "Geometry/Asset/Node.h"
+#include "Resource/Types/AnimationResource.h"
 #include "Resource/Types/MaterialResource.h"
 #include "Resource/Types/MeshResource.h"
 #include "Resource/Types/ModelResource.h"
@@ -11,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "Scene/ECS/RetirementFragments.h"
 
@@ -52,6 +54,52 @@ namespace
         material->SetId(id);
         material->MarkLoaded();
         return Resource::ResourceHandle<Resource::MaterialResource>(material);
+    }
+
+    /** Animations are final, so their state is set through the base class. */
+    struct ResourceStateAccess : Resource::IResource
+    {
+        static void MarkLoaded(Resource::IResource& resource)
+        {
+            (resource.*&ResourceStateAccess::SetState)(Resource::ResourceState::Loaded);
+        }
+    };
+
+    /** One bone that moves for half a second, in every clip. */
+    Resource::AnimationHandle MakeLoadedAnimation(Resource::ResourceId id, const std::vector<std::string>& names)
+    {
+        const auto skeleton = Animation::Skeleton::Create();
+        Animation::Bone bone("root", -1);
+        bone.localBindPose = Animation::TransformSample::Identity();
+        skeleton->AddBone(bone);
+        skeleton->BuildHierarchy();
+        skeleton->ComputeInverseBindPoses();
+        Resource::AnimationResource::AnimationClipMap clips;
+        for (const std::string& name : names)
+        {
+            auto clip = Animation::AnimationClip::Create(name);
+            clip->duration = 500'000;
+            clip->metadata.sourceFps = 30;
+            clip->metadata.sourceEndFrame = 15;
+            clip->metadata.sourceFormat = Animation::AnimationSourceFormat::Custom;
+            clip->metadata.sourceFile = "test";
+            clip->skeleton = skeleton;
+            Animation::TransformTrack track;
+            track.targetName = "root";
+            track.targetType = Animation::TrackTargetType::Bone;
+            track.mode = Animation::TransformMode::TRS;
+            track.translationKeyframes.emplace_back(0, Vec3(0.0f));
+            track.translationKeyframes.emplace_back(clip->duration, Vec3(0.0f, 0.0f, 1.0f));
+            track.rotationKeyframes.emplace_back(0, Quat(1.0f, 0.0f, 0.0f, 0.0f));
+            track.scaleKeyframes.emplace_back(0, Vec3(1.0f));
+            clip->transformTracks.push_back(std::move(track));
+            clips.emplace(name, std::move(clip));
+        }
+        auto* animation = new Resource::AnimationResource();
+        animation->SetId(id);
+        EXPECT_TRUE(animation->SetData(skeleton, std::move(clips)));
+        ResourceStateAccess::MarkLoaded(*animation);
+        return Resource::AnimationHandle(animation);
     }
 
     PreparedModelNode MakeNode(PreparedModelNodeId id,
@@ -293,6 +341,35 @@ TEST(EcsModelBatchValidation, PreservesExactMaterialSlotPositionsAndRejectsMissi
         runtime, invalidPosition, runtime.GetSceneRuntimeId());
     EXPECT_EQ(invalidPositionResult.error,
               PreparedModelAdoptionError::InvalidMaterialAssetPrerequisite);
+}
+
+TEST(EcsModelBatchValidation, StartsTheAnimationThatTheOwnerAsksFor)
+{
+    TestModelResource model;
+    model.SetId(9020);
+    model.SetAnimationResource(MakeLoadedAnimation(301, {"Walk", "Idle", "Run"}));
+    auto root = std::make_shared<Node>("Body");
+    root->SetSkinIndex(0);
+    model.SetRootNode(root);
+    model.MarkLoaded();
+
+    const auto standard = PreparedModelBatchBuilder::Build(model);
+    ASSERT_TRUE(standard.IsPrepared());
+    EXPECT_EQ(standard.batch.nodes[0].optionalPayload.animationClipOrdinal, 0u);
+    EXPECT_TRUE(standard.batch.nodes[0].optionalPayload.animationPlaying);
+
+    // Clips are ordered by name: Idle, Run, Walk.
+    const auto walking = PreparedModelBatchBuilder::Build(model, {.clip = "Walk", .playing = false});
+    ASSERT_TRUE(walking.IsPrepared());
+    SceneECS::SceneEcsRuntime runtime;
+    const auto adopted = AdoptPreparedModelBatch(runtime, walking.batch, runtime.GetSceneRuntimeId());
+    ASSERT_TRUE(adopted.IsApplied());
+    const auto& registry = runtime.GetRegistry();
+    EXPECT_EQ(registry.TryGet<SceneECS::AnimationSkeletonBinding>(adopted.rootEntity)->animationClipOrdinal, 2u);
+    EXPECT_FALSE(registry.TryGet<SceneECS::Animator>(adopted.rootEntity)->playing);
+
+    EXPECT_EQ(PreparedModelBatchBuilder::Build(model, {.clip = "walk"}).error,
+              PreparedModelBuildError::UnknownAnimationClip);
 }
 
 TEST(EcsModelBatchValidation, PublishesSkeletonBindingAndRejectsMissingInstancePrerequisites)

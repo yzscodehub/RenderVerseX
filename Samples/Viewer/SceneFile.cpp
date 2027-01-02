@@ -488,6 +488,37 @@ namespace
         return result;
     }
 
+    /** A model is a file name, or an object that also says where it stands and what it does. */
+    [[nodiscard]] SceneModel ReadModel(const Json& node, const std::filesystem::path& folder, const std::string& where)
+    {
+        SceneModel result;
+        if (node.is_object())
+        {
+            CheckNames(node, where, {"file", "position", "rotation", "scale", "animation", "moveTo"});
+            result.position = ReadVec3(node, "position", result.position, where);
+            const Vec3 degrees = ReadVec3(node, "rotation", Vec3(0.0f), where);
+            result.rotation = QuatFromEuler(Vec3(radians(degrees.x), radians(degrees.y), radians(degrees.z)));
+            result.scale = Vec3(ReadNumber(node, "scale", 1.0f, where));
+            if (node.contains("animation"))
+                result.animation = ReadText(node["animation"], where + ".animation");
+            if (node.contains("moveTo"))
+            {
+                const Json& move = node["moveTo"];
+                CheckNames(move, where + ".moveTo", {"position", "frames"});
+                result.endPosition = ReadVec3(move, "position", result.position, where + ".moveTo");
+                const float32 frames = ReadNumber(move, "frames", 0.0f, where + ".moveTo");
+                if (frames < 1.0f)
+                    Fail(where + ".moveTo.frames", "expected at least one frame");
+                result.moveFrames = static_cast<uint32>(frames);
+            }
+        }
+        const Json& name = node.is_object() ? node.value("file", Json()) : node;
+        result.file = (folder / ReadText(name, where)).lexically_normal();
+        if (!std::filesystem::is_regular_file(result.file))
+            Fail(where, "file not found: " + result.file.string());
+        return result;
+    }
+
     void ReadEnvironment(const Json& node, const std::filesystem::path& folder, SceneFile& scene)
     {
         const std::string where = "environment";
@@ -593,15 +624,12 @@ namespace
             for (size_t index = 0; index < objects.size(); ++index)
                 writer.AddObject(objects[index], "objects[" + std::to_string(index) + "]");
             scene.objectCount = writer.GetObjectCount();
-            scene.models.push_back(writer.Write(cacheFolder, file.stem().string()));
+            scene.models.push_back({.file = writer.Write(cacheFolder, file.stem().string())});
         }
-        for (const Json& model : root.value("models", Json::array()))
-        {
-            const auto path = (file.parent_path() / ReadText(model, "models")).lexically_normal();
-            if (!std::filesystem::is_regular_file(path))
-                Fail("models", "file not found: " + path.string());
-            scene.models.push_back(path);
-        }
+        const Json models = root.value("models", Json::array());
+        for (size_t index = 0; index < models.size(); ++index)
+            scene.models.push_back(
+                ReadModel(models[index], file.parent_path(), "models[" + std::to_string(index) + "]"));
         if (scene.models.empty())
             Fail("scene", "needs objects or models");
     }

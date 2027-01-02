@@ -5,7 +5,6 @@
 add_executable(RenderVerseSamples
     main.cpp
     RegisterSamples.cpp
-    Scenes/AnimationCharacterSample.cpp
     Scenes/AutoExposureSample.cpp
     Scenes/AssetGalleryShowcaseSample.cpp
     Scenes/AssetStreamingSample.cpp
@@ -16,7 +15,6 @@ add_executable(RenderVerseSamples
     Scenes/RenderingStressSample.cpp
     Scenes/SceneLifecycleSample.cpp
     Scenes/StylizedMaterialsSample.cpp
-    Scenes/TemporalAASample.cpp
 )
 target_include_directories(RenderVerseSamples PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}

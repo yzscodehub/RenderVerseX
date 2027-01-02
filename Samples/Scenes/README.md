@@ -19,7 +19,7 @@ RenderVerseViewer Samples/Scenes/sponza.json --measure 600
 | `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`reflections`（屏幕空间反射）、`shadowDistance`、`contrast`、`saturation` |
 | `materials` | 命名材质：`color`、`alpha`、`metallic`、`roughness`、`emissive`、`emissiveStrength`、`clearcoat`、`clearcoatRoughness`、`specular`、`ior`、`transmission`、`thickness`、`attenuationColor`、`attenuationDistance`、`doubleSided` |
 | `objects` | 基本形状，见下 |
-| `models` | 要加载的 glTF 文件列表 |
+| `models` | 要加载的 glTF 文件。可以只写文件名，也可以写 `file`、`position`、`rotation`、`scale`、`animation`（播放的动画名）；`moveTo` 让它在 `frames` 帧内直线走到新的 `position` |
 | `captureFrame` | 加载完成后第几帧截图，默认 60 |
 
 `objects` 的每一项：

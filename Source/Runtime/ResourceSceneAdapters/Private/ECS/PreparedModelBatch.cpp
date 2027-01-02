@@ -1,6 +1,7 @@
 #include "ResourceSceneAdapters/ECS/PreparedModelBatch.h"
 
 #include "Geometry/Asset/Node.h"
+#include "Resource/Types/AnimationResource.h"
 #include "Resource/Types/MaterialResource.h"
 #include "Resource/Types/MeshResource.h"
 #include "Resource/Types/ModelResource.h"
@@ -67,6 +68,7 @@ namespace
     struct SourceBuildState
     {
         const Resource::ModelResource& model;
+        const ModelAnimationStart& animation;
         PreparedModelBatch& batch;
         PreparedModelBuildError error = PreparedModelBuildError::None;
         PreparedModelNodeId nextNodeId = 1;
@@ -215,10 +217,19 @@ namespace
                 state.error = PreparedModelBuildError::InvalidOptionalPayloadPrerequisite;
                 return false;
             }
+            const auto& clips = animation->GetClips();
+            const auto clip = state.animation.clip.empty() ? clips.begin() : clips.find(state.animation.clip);
+            if (clip == clips.end() && !state.animation.clip.empty())
+            {
+                state.error = PreparedModelBuildError::UnknownAnimationClip;
+                return false;
+            }
             node.optionalPayload = {
                 .flags = PreparedModelOptionalPayload::SkeletonBinding,
                 .sourceSkinIndex = source.GetSkinIndex(),
                 .animationAssetId = {.value = animation.GetId()},
+                .animationClipOrdinal = static_cast<uint32>(std::distance(clips.begin(), clip)),
+                .animationPlaying = state.animation.playing,
                 .boneCount = static_cast<uint32>(skeleton->bones.size()),
             };
         }
@@ -503,7 +514,8 @@ namespace
     }
 } // namespace
 
-PreparedModelBatchBuildReceipt PreparedModelBatchBuilder::Build(const Resource::ModelResource& model)
+PreparedModelBatchBuildReceipt PreparedModelBatchBuilder::Build(const Resource::ModelResource& model,
+                                                                const ModelAnimationStart& animation)
 {
     PreparedModelBatchBuildReceipt result;
     if (!model.IsLoaded())
@@ -521,6 +533,7 @@ PreparedModelBatchBuildReceipt PreparedModelBatchBuilder::Build(const Resource::
     result.batch.sourceModelAssetId = {.value = model.GetId()};
     SourceBuildState state{
         .model = model,
+        .animation = animation,
         .batch = result.batch,
     };
     if (!AddSourceNode(state, *root, RVX_INVALID_PREPARED_MODEL_NODE_ID))
@@ -666,18 +679,21 @@ PreparedModelAdoptionReceipt AdoptPreparedModelBatch(
         }
         if ((source.optionalPayload.flags & PreparedModelOptionalPayload::SkeletonBinding) != 0)
         {
-            recorded = recorded && transaction.Add<SceneECS::AnimationSkeletonBinding>(
-                                         node.entity,
-                                         {
-                                             .animationAssetValue =
-                                                 source.optionalPayload.animationAssetId.value,
-                                             .sourceModelAssetValue =
-                                                 batch.sourceModelAssetId.value,
-                                             .sourceSkinIndex = source.optionalPayload.sourceSkinIndex,
-                                             .boneCount = source.optionalPayload.boneCount,
-                                         }).IsQueued();
             recorded = recorded &&
-                       transaction.Add<SceneECS::Animator>(node.entity).IsQueued();
+                transaction
+                    .Add<SceneECS::AnimationSkeletonBinding>(
+                        node.entity,
+                        {
+                            .animationAssetValue = source.optionalPayload.animationAssetId.value,
+                            .animationClipOrdinal = source.optionalPayload.animationClipOrdinal,
+                            .sourceModelAssetValue = batch.sourceModelAssetId.value,
+                            .sourceSkinIndex = source.optionalPayload.sourceSkinIndex,
+                            .boneCount = source.optionalPayload.boneCount,
+                        })
+                    .IsQueued();
+            recorded = recorded &&
+                transaction.Add<SceneECS::Animator>(node.entity, {.playing = source.optionalPayload.animationPlaying})
+                    .IsQueued();
             recorded = recorded &&
                        transaction.Add<SceneECS::AnimationPoseState>(node.entity).IsQueued();
         }

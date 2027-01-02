@@ -12,6 +12,7 @@
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Input/InputSubsystem.h"
 #include "Runtime/Window/WindowSubsystem.h"
+#include "Scene/ECS/AnimationFragments.h"
 #include "Scene/ECS/SceneEcsRuntime.h"
 #include "World/World.h"
 
@@ -167,10 +168,11 @@ namespace
             Start(scene);
             CreateScene(scene);
             Load();
+            PlaceModels(scene);
             if (m_options.measureFrames != 0)
                 Measure(scene);
             else if (m_options.capture.empty())
-                Show();
+                Show(scene);
             else
                 Capture(scene);
         }
@@ -226,13 +228,16 @@ namespace
         }
 
         template<typename... Fragments>
-        void Spawn(const SceneECS::RuntimeEntityDesc& desc, const Fragments&... fragments)
+        ECS::EntityHandle Spawn(const SceneECS::RuntimeEntityDesc& desc, const Fragments&... fragments)
         {
             auto transaction = m_world->GetSceneEcsRuntime().BeginSpawnTransaction();
-            const auto entity = transaction.Create(desc);
-            if (!entity.IsValid() || !(transaction.Add<Fragments>(entity, fragments) && ...) ||
-                !transaction.Commit().IsApplied())
+            const auto id = transaction.Create(desc);
+            if (!id.IsValid() || !(transaction.Add<Fragments>(id, fragments) && ...))
+                throw std::runtime_error("an object of the scene could not be described");
+            const auto result = transaction.Commit();
+            if (!result.IsApplied())
                 throw std::runtime_error("an object of the scene could not be created");
+            return result.GetEntity(id);
         }
 
         void CreateScene(const SceneFile& scene)
@@ -279,14 +284,16 @@ namespace
                 if (!m_environment.IsValid())
                     throw std::runtime_error("environment: " + error);
             }
-            for (const auto& path : scene.models)
+            for (const SceneModel& model : scene.models)
             {
                 ResourceSceneAdapters::EcsModelAssetLoadDesc desc;
-                desc.path = path.generic_string();
+                desc.path = model.file.generic_string();
                 desc.expectedSceneRuntimeId = runtime;
+                // Animations start together once everything is loaded, so that a picture can be repeated.
+                desc.animation = {.clip = model.animation, .playing = false};
                 m_models.push_back(m_services->RequestModel(std::move(desc), error));
                 if (!m_models.back().IsValid())
-                    throw std::runtime_error(path.filename().string() + ": " + error);
+                    throw std::runtime_error(model.file.filename().string() + ": " + error);
             }
         }
 
@@ -295,6 +302,68 @@ namespace
             auto& cameras = m_world->GetCameraService();
             return cameras.SetPose(m_camera, {.position = m_position}) &&
                 cameras.LookAt(m_camera, m_position + m_forward);
+        }
+
+        /** Put every model at its place in the scene and start its animation. */
+        void PlaceModels(const SceneFile& scene)
+        {
+            auto& runtime = m_world->GetSceneEcsRuntime();
+            for (size_t index = 0; index < scene.models.size(); ++index)
+            {
+                const auto status = m_services->GetModelStatus(m_models[index]);
+                SceneECS::RuntimeEntityDesc desc;
+                desc.localTransform.translation = scene.models[index].position;
+                desc.localTransform.rotation = scene.models[index].rotation;
+                desc.localTransform.scale = scene.models[index].scale;
+                m_places.push_back(Spawn(desc));
+                if (!status ||
+                    runtime.Reparent(status->rootEntity, m_places.back()) != SceneECS::ReparentResult::Applied)
+                    throw std::runtime_error("a model could not be placed");
+                for (const ECS::EntityHandle member : status->members)
+                {
+                    const auto* animator = runtime.GetRegistry().TryGet<SceneECS::Animator>(member);
+                    if (animator == nullptr)
+                        continue;
+                    SceneECS::Animator playing = *animator;
+                    playing.playing = true;
+                    if (!runtime.SetFragment<SceneECS::Animator>(member, playing))
+                        throw std::runtime_error("an animation could not be started");
+                }
+            }
+        }
+
+        /** Models walk again from the start when the last one has arrived. */
+        void RepeatModelPaths(const SceneFile& scene, float32 seconds)
+        {
+            uint32 frames = 0;
+            for (const SceneModel& model : scene.models)
+                frames = std::max(frames, model.moveFrames);
+            if (frames != 0)
+                MoveModels(scene, std::fmod(seconds / FixedDeltaSeconds, static_cast<float32>(frames)));
+        }
+
+        /** Move the camera and the models to where they are in this frame. */
+        void FollowPaths(const SceneFile& scene, uint32 frame)
+        {
+            MoveModels(scene, static_cast<float32>(frame));
+            FollowPath(scene.camera, frame);
+        }
+
+        void MoveModels(const SceneFile& scene, float32 frame)
+        {
+            for (size_t index = 0; index < scene.models.size(); ++index)
+            {
+                const SceneModel& model = scene.models[index];
+                if (model.moveFrames == 0)
+                    continue;
+                const float32 along = std::min(frame / static_cast<float32>(model.moveFrames), 1.0f);
+                if (!m_world->GetSceneEcsRuntime().SetLocalTransform(
+                        m_places[index],
+                        {.translation = glm::mix(model.position, model.endPosition, along),
+                         .rotation = model.rotation,
+                         .scale = model.scale}))
+                    throw std::runtime_error("a model could not be moved");
+            }
         }
 
         void FollowPath(const SceneCamera& camera, uint32 frame)
@@ -391,8 +460,9 @@ namespace
                       << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count() << " ms\n";
         }
 
-        void Show()
+        void Show(const SceneFile& scene)
         {
+            float32 seconds = 0.0f;
             auto last = Clock::now();
             while (!m_engine.ShouldShutdown())
             {
@@ -400,6 +470,7 @@ namespace
                 const float32 deltaSeconds = std::min(std::chrono::duration<float32>(now - last).count(), 0.1f);
                 last = now;
                 MoveCamera(deltaSeconds);
+                RepeatModelPaths(scene, seconds += deltaSeconds);
                 m_engine.Tick(deltaSeconds);
             }
         }
@@ -411,10 +482,10 @@ namespace
                 throw std::runtime_error("the frame history could not be reset");
             for (uint32 frame = 0; frame < scene.captureFrame; ++frame)
             {
-                FollowPath(scene.camera, frame);
+                FollowPaths(scene, frame);
                 TickAndPresent();
             }
-            FollowPath(scene.camera, scene.captureFrame);
+            FollowPaths(scene, scene.captureFrame);
 
             constexpr uint64 RequestId = 1;
             RenderFrameCaptureRequest request;
@@ -457,7 +528,7 @@ namespace
             auto last = Clock::now();
             for (uint32 frame = 0; frame < WarmUpFrames + m_options.measureFrames; ++frame)
             {
-                FollowPath(scene.camera, frame < WarmUpFrames ? 0 : frame - WarmUpFrames);
+                FollowPaths(scene, frame < WarmUpFrames ? 0 : frame - WarmUpFrames);
                 m_engine.Tick(FixedDeltaSeconds);
                 // One frame may wait while the next is built. Without a limit, frames would be replaced unseen.
                 WaitForPresent(1);
@@ -546,6 +617,8 @@ namespace
         float32 m_speed = 1.0f;
         ResourceSceneAdapters::EcsEnvironmentLoadRef m_environment;
         std::vector<ResourceSceneAdapters::EcsModelAssetLoadRef> m_models;
+        /** One entity per model. It carries the place from the scene file, the model hangs below it. */
+        std::vector<ECS::EntityHandle> m_places;
     };
 
     struct LogLifetime

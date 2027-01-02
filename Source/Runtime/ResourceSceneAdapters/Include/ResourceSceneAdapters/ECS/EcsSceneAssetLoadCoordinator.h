@@ -81,6 +81,7 @@ namespace RVX::ResourceSceneAdapters
          * runtime's identity at request time.
          */
         ECS::SceneRuntimeId expectedSceneRuntimeId;
+        ModelAnimationStart animation;
     };
 
     /** @brief Exact per-renderable Visibility write captured by render extraction. */

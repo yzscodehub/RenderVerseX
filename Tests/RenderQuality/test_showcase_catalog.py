@@ -50,7 +50,7 @@ class ShowcaseCatalogTests(unittest.TestCase):
         self.assertTrue(all(e["id"] == "benchmark-" + e["sample"] and e["views"] == ["hero"]
                             for e in benchmarks))
         self.assertEqual({e["id"] for e in entries if e["group"] == "validation"},
-                         {"render-quality-lab", "scene-lifecycle", "physics-sandbox", "animation-character"})
+                         {"render-quality-lab", "scene-lifecycle", "physics-sandbox"})
         for entry in entries:
             registered = self.samples[entry["sample"]]
             self.assertEqual(entry["pipeline"], registered["defaultRecipe"])
@@ -155,7 +155,7 @@ class ShowcaseCatalogTests(unittest.TestCase):
             entry.clear()
             entry.update(original)
         for key, value in (("defaultRecipe", "unknown"), ("defaultQualityProfile", "default")):
-            sample = self.samples["animation-character"]
+            sample = self.samples["physics-sandbox"]
             original = sample[key]
             with self.subTest(key=key), self.assertRaises(ValueError):
                 sample[key] = value
