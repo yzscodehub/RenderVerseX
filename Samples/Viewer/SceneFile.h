@@ -1,0 +1,55 @@
+#pragma once
+
+/** @file SceneFile.h @brief Reads a scene description and turns its shapes into a glTF model. */
+
+#include "Core/MathTypes.h"
+#include "RenderContracts/RenderFrameTypes.h"
+#include "Scene/ECS/RenderFragments.h"
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace RVX::Viewer
+{
+    struct SceneLight
+    {
+        SceneECS::Light light;
+        Vec3 position{0.0f};
+        Vec3 direction{0.0f, -1.0f, 0.0f};
+    };
+
+    struct SceneCamera
+    {
+        Vec3 position{0.0f, 2.0f, 6.0f};
+        Vec3 target{0.0f};
+        float32 fovDegrees = 45.0f;
+        float32 nearPlane = 0.1f;
+        float32 farPlane = 500.0f;
+    };
+
+    /** @brief Everything the viewer needs to show one scene. The format is described in Samples/Scenes/README.md. */
+    struct SceneFile
+    {
+        std::string title;
+        SceneCamera camera;
+        std::vector<SceneLight> lights;
+        /** Models to load. The first one holds the shapes of the scene file, if it has any. */
+        std::vector<std::filesystem::path> models;
+        /** HDR image that lights the scene. Empty when @ref sky is used instead. */
+        std::filesystem::path environment;
+        std::optional<SceneECS::Skybox> sky;
+        RenderPostProcessSettings postProcess;
+        RenderShadowSettings shadows;
+        /** Frames between the end of loading and the captured picture. */
+        uint32 captureFrame = 60;
+        uint32 objectCount = 0;
+    };
+
+    /** @brief Read a scene file. Generated models are written to @p cacheFolder. */
+    [[nodiscard]] bool LoadSceneFile(const std::filesystem::path& file,
+                                     const std::filesystem::path& cacheFolder,
+                                     SceneFile& scene,
+                                     std::string& error);
+} // namespace RVX::Viewer

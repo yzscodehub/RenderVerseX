@@ -1,0 +1,599 @@
+#include "SceneFile.h"
+
+#include "Core/Hash/SHA256.h"
+#include "Geometry/Asset/Mesh.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <fstream>
+#include <initializer_list>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+
+namespace RVX::Viewer
+{
+namespace
+{
+    using Json = nlohmann::json;
+
+    [[noreturn]] void Fail(const std::string& where, const std::string& what)
+    {
+        throw std::runtime_error(where + ": " + what);
+    }
+
+    /** A misspelled name would otherwise be ignored and the picture would just look wrong. */
+    void CheckNames(const Json& node, const std::string& where, std::initializer_list<std::string_view> allowed)
+    {
+        if (!node.is_object())
+            Fail(where, "expected an object");
+        for (const auto& [name, value] : node.items())
+        {
+            if (std::find(allowed.begin(), allowed.end(), name) == allowed.end())
+                Fail(where, "unknown name '" + name + "'");
+        }
+    }
+
+    [[nodiscard]] float32 ReadNumber(const Json& node, const std::string& where)
+    {
+        if (!node.is_number())
+            Fail(where, "expected a number");
+        return node.get<float32>();
+    }
+
+    [[nodiscard]] float32 ReadNumber(const Json& node, const char* name, float32 fallback, const std::string& where)
+    {
+        return node.contains(name) ? ReadNumber(node[name], where + "." + name) : fallback;
+    }
+
+    [[nodiscard]] bool ReadBool(const Json& node, const char* name, bool fallback, const std::string& where)
+    {
+        if (!node.contains(name))
+            return fallback;
+        if (!node[name].is_boolean())
+            Fail(where + "." + name, "expected true or false");
+        return node[name].get<bool>();
+    }
+
+    [[nodiscard]] std::string ReadText(const Json& node, const std::string& where)
+    {
+        if (!node.is_string())
+            Fail(where, "expected text");
+        return node.get<std::string>();
+    }
+
+    [[nodiscard]] Vec3 ReadVec3(const Json& node, const std::string& where)
+    {
+        if (!node.is_array() || node.size() != 3)
+            Fail(where, "expected three numbers");
+        return {ReadNumber(node[0], where), ReadNumber(node[1], where), ReadNumber(node[2], where)};
+    }
+
+    [[nodiscard]] Vec3 ReadVec3(const Json& node, const char* name, const Vec3& fallback, const std::string& where)
+    {
+        return node.contains(name) ? ReadVec3(node[name], where + "." + name) : fallback;
+    }
+
+    /** "#rrggbb" is sRGB, as in a color picker. Three numbers are linear. */
+    [[nodiscard]] Vec3 ReadColor(const Json& node, const std::string& where)
+    {
+        if (!node.is_string())
+            return ReadVec3(node, where);
+        const std::string text = node.get<std::string>();
+        if (text.size() != 7 || text[0] != '#' || text.find_first_not_of("0123456789abcdefABCDEF", 1) != text.npos)
+            Fail(where, "expected a color like \"#c0a080\"");
+        Vec3 color;
+        for (int channel = 0; channel < 3; ++channel)
+        {
+            const float32 value =
+                static_cast<float32>(std::stoi(text.substr(1 + channel * 2, 2), nullptr, 16)) / 255.0f;
+            color[channel] = value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+        }
+        return color;
+    }
+
+    [[nodiscard]] Vec3 ReadColor(const Json& node, const char* name, const Vec3& fallback, const std::string& where)
+    {
+        return node.contains(name) ? ReadColor(node[name], where + "." + name) : fallback;
+    }
+
+    [[nodiscard]] Json ToJson(const Vec3& value)
+    {
+        return Json::array({value.x, value.y, value.z});
+    }
+
+    /** Repeatable value in [0, 1) for one property of one object. */
+    [[nodiscard]] float32 Random(uint64 seed, uint64 index, uint64 channel)
+    {
+        uint64 value = seed * 0x9E3779B97F4A7C15ull + index * 0xBF58476D1CE4E5B9ull + channel * 0x94D049BB133111EBull;
+        value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ull;
+        value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
+        return static_cast<float32>((value ^ (value >> 31)) >> 40) / static_cast<float32>(1u << 24);
+    }
+
+    /** Collects shapes and materials and writes them as one glTF model. */
+    class ModelWriter
+    {
+    public:
+        explicit ModelWriter(const Json& namedMaterials) : m_namedMaterials(namedMaterials)
+        {
+            m_gltf["asset"] = {{"version", "2.0"}, {"generator", "RenderVerseViewer"}};
+        }
+
+        void AddObject(const Json& object, const std::string& where)
+        {
+            CheckNames(object, where,
+                       {"shape", "material", "position", "rotation", "scale", "onGround", "repeat", "jitter"});
+            const std::vector<Json> shapes = ReadChoices(object, "shape", where);
+            const std::vector<Json> materials = ReadChoices(object, "material", where);
+            const Vec3 position = ReadVec3(object, "position", Vec3(0.0f), where);
+            const Vec3 rotation = ReadVec3(object, "rotation", Vec3(0.0f), where);
+            const bool onGround = ReadBool(object, "onGround", false, where);
+            Vec3 scale(1.0f);
+            if (object.contains("scale"))
+            {
+                scale = object["scale"].is_number() ? Vec3(object["scale"].get<float32>())
+                                                    : ReadVec3(object["scale"], where + ".scale");
+            }
+
+            const Json repeat = object.value("repeat", Json::object());
+            const std::string repeatWhere = where + ".repeat";
+            CheckNames(repeat, repeatWhere, {"count", "step", "vary", "sequence"});
+            const Vec3 count = ReadVec3(repeat, "count", Vec3(1.0f), repeatWhere);
+            const Vec3 step = ReadVec3(repeat, "step", Vec3(1.0f), repeatWhere);
+            const Json vary = repeat.value("vary", Json::object());
+            const Json sequence = repeat.value("sequence", Json::object());
+            if (count.x < 1.0f || count.y < 1.0f || count.z < 1.0f || count.x * count.y * count.z > 1.0e6f)
+                Fail(repeatWhere + ".count", "expected between 1 and 1000000 objects");
+
+            const Json jitter = object.value("jitter", Json::object());
+            const std::string jitterWhere = where + ".jitter";
+            CheckNames(jitter, jitterWhere, {"position", "yaw", "scale", "height", "seed"});
+            const Vec3 jitterPosition = ReadVec3(jitter, "position", Vec3(0.0f), jitterWhere);
+            const float32 jitterYaw = ReadNumber(jitter, "yaw", 0.0f, jitterWhere);
+            const float32 jitterScale = ReadNumber(jitter, "scale", 0.0f, jitterWhere);
+            const float32 jitterHeight = ReadNumber(jitter, "height", 0.0f, jitterWhere);
+            const auto seed = static_cast<uint64>(ReadNumber(jitter, "seed", 1.0f, jitterWhere));
+
+            uint64 index = 0;
+            for (uint32 z = 0; z < static_cast<uint32>(count.z); ++z)
+            for (uint32 y = 0; y < static_cast<uint32>(count.y); ++y)
+            for (uint32 x = 0; x < static_cast<uint32>(count.x); ++x, ++index)
+            {
+                Json material = Pick(materials, seed, index, 0);
+                if (!vary.empty() || !sequence.empty())
+                {
+                    material = Resolve(material, where);
+                    const float32 along = count.x > 1.0f ? static_cast<float32>(x) / (count.x - 1.0f) : 0.0f;
+                    for (const auto& [name, range] : vary.items())
+                    {
+                        if (!range.is_array() || range.size() != 2)
+                            Fail(repeatWhere + ".vary." + name, "expected the first and the last value");
+                        material[name] = glm::mix(ReadNumber(range[0], repeatWhere), ReadNumber(range[1], repeatWhere),
+                                                  along);
+                    }
+                    for (const auto& [name, values] : sequence.items())
+                    {
+                        if (!values.is_array() || values.empty())
+                            Fail(repeatWhere + ".sequence." + name, "expected a list");
+                        material[name] = values[index % values.size()];
+                    }
+                }
+
+                Vec3 objectScale = scale * (1.0f + jitterScale * (Random(seed, index, 1) * 2.0f - 1.0f));
+                objectScale.y *= 1.0f + jitterHeight * Random(seed, index, 2);
+                Vec3 objectPosition = position +
+                    (Vec3(static_cast<float32>(x), static_cast<float32>(y), static_cast<float32>(z)) -
+                     (count - 1.0f) * 0.5f) * step;
+                for (int axis = 0; axis < 3; ++axis)
+                    objectPosition[axis] += jitterPosition[axis] * (Random(seed, index, 3 + axis) * 2.0f - 1.0f);
+                if (onGround)
+                    objectPosition.y += objectScale.y * 0.5f;
+                Vec3 objectRotation = rotation;
+                objectRotation.y += jitterYaw * (Random(seed, index, 6) * 2.0f - 1.0f);
+
+                const Quat turn = QuatFromEuler(Vec3(radians(objectRotation.x), radians(objectRotation.y),
+                                                     radians(objectRotation.z)));
+                m_nodes.push_back({{"mesh", GetMesh(ReadText(Pick(shapes, seed, index, 7), where + ".shape"),
+                                                    GetMaterial(material, where + ".material"), where)},
+                                   {"translation", ToJson(objectPosition)},
+                                   {"rotation", Json::array({turn.x, turn.y, turn.z, turn.w})},
+                                   {"scale", ToJson(objectScale)}});
+            }
+        }
+
+        [[nodiscard]] uint32 GetObjectCount() const { return static_cast<uint32>(m_nodes.size()); }
+
+        /** The name contains a hash, so an unchanged scene reuses its file and two viewers never fight over one. */
+        [[nodiscard]] std::filesystem::path Write(const std::filesystem::path& folder, const std::string& name)
+        {
+            Json roots = Json::array();
+            for (size_t node = 0; node < m_nodes.size(); ++node)
+                roots.push_back(node);
+            m_gltf["nodes"] = std::move(m_nodes);
+            m_gltf["scenes"] = Json::array({{{"nodes", std::move(roots)}}});
+            m_gltf["scene"] = 0;
+            m_gltf["extensionsUsed"] = m_extensions;
+            if (m_extensions.empty())
+                m_gltf.erase("extensionsUsed");
+
+            const std::string binary(reinterpret_cast<const char*>(m_buffer.data()), m_buffer.size());
+            Hash::SHA256Hasher hasher;
+            hasher.Update(m_gltf.dump());
+            hasher.Update(binary);
+            const std::string stem = name + "-" + hasher.FinalizeHex().substr(0, 16);
+            m_gltf["buffers"] = Json::array({{{"uri", stem + ".bin"}, {"byteLength", m_buffer.size()}}});
+
+            const std::filesystem::path model = folder / (stem + ".gltf");
+            if (std::filesystem::exists(model))
+                return model;
+            std::filesystem::create_directories(folder);
+            WriteFile(folder / (stem + ".bin"), binary);
+            // The model appears last and complete, because its presence means the pair can be used.
+            const std::filesystem::path partial = folder / (stem + ".partial");
+            WriteFile(partial, m_gltf.dump());
+            std::filesystem::rename(partial, model);
+            return model;
+        }
+
+    private:
+        static void WriteFile(const std::filesystem::path& path, const std::string& content)
+        {
+            std::ofstream stream(path, std::ios::binary);
+            stream.write(content.data(), static_cast<std::streamsize>(content.size()));
+            if (!stream.good())
+                Fail(path.string(), "could not be written");
+        }
+
+        [[nodiscard]] static std::vector<Json> ReadChoices(const Json& object, const char* name,
+                                                           const std::string& where)
+        {
+            if (!object.contains(name))
+                Fail(where, std::string("needs '") + name + "'");
+            const Json& value = object[name];
+            if (!value.is_array())
+                return {value};
+            if (value.empty())
+                Fail(where + "." + name, "expected at least one entry");
+            return value.get<std::vector<Json>>();
+        }
+
+        [[nodiscard]] static const Json& Pick(const std::vector<Json>& choices, uint64 seed, uint64 index,
+                                              uint64 channel)
+        {
+            const auto last = choices.size() - 1;
+            return choices[std::min(last, static_cast<size_t>(Random(seed, index, channel) *
+                                                              static_cast<float32>(choices.size())))];
+        }
+
+        [[nodiscard]] Json Resolve(const Json& material, const std::string& where) const
+        {
+            if (!material.is_string())
+                return material;
+            const std::string name = material.get<std::string>();
+            if (!m_namedMaterials.contains(name))
+                Fail(where, "no material is called '" + name + "'");
+            return m_namedMaterials[name];
+        }
+
+        [[nodiscard]] size_t GetMaterial(const Json& source, const std::string& where)
+        {
+            const Json material = Resolve(source, where);
+            const auto known = m_materialIndices.find(material.dump());
+            if (known != m_materialIndices.end())
+                return known->second;
+
+            CheckNames(material, where,
+                       {"color", "alpha", "metallic", "roughness", "emissive", "emissiveStrength", "clearcoat",
+                        "clearcoatRoughness", "specular", "ior", "transmission", "thickness", "attenuationColor",
+                        "attenuationDistance", "doubleSided"});
+            const Vec3 color = ReadColor(material, "color", Vec3(0.8f), where);
+            const float32 alpha = ReadNumber(material, "alpha", 1.0f, where);
+            Json result = {
+                {"pbrMetallicRoughness",
+                 {{"baseColorFactor", Json::array({color.x, color.y, color.z, alpha})},
+                  {"metallicFactor", ReadNumber(material, "metallic", 0.0f, where)},
+                  {"roughnessFactor", ReadNumber(material, "roughness", 0.5f, where)}}},
+                {"emissiveFactor", ToJson(ReadColor(material, "emissive", Vec3(0.0f), where))},
+                {"alphaMode", alpha < 1.0f ? "BLEND" : "OPAQUE"},
+                {"doubleSided", ReadBool(material, "doubleSided", false, where)}};
+            const auto extend = [&](const char* extension, const char* field, const char* name)
+            {
+                if (!material.contains(name))
+                    return;
+                result["extensions"][extension][field] = ReadNumber(material[name], where + "." + name);
+                m_extensions.insert(extension);
+            };
+            extend("KHR_materials_emissive_strength", "emissiveStrength", "emissiveStrength");
+            extend("KHR_materials_clearcoat", "clearcoatFactor", "clearcoat");
+            extend("KHR_materials_clearcoat", "clearcoatRoughnessFactor", "clearcoatRoughness");
+            extend("KHR_materials_specular", "specularFactor", "specular");
+            extend("KHR_materials_ior", "ior", "ior");
+            extend("KHR_materials_transmission", "transmissionFactor", "transmission");
+            extend("KHR_materials_volume", "thicknessFactor", "thickness");
+            extend("KHR_materials_volume", "attenuationDistance", "attenuationDistance");
+            if (material.contains("attenuationColor"))
+            {
+                result["extensions"]["KHR_materials_volume"]["attenuationColor"] =
+                    ToJson(ReadColor(material["attenuationColor"], where + ".attenuationColor"));
+                m_extensions.insert("KHR_materials_volume");
+            }
+
+            const size_t index = m_materialIndices.size();
+            m_gltf["materials"].push_back(std::move(result));
+            m_materialIndices.emplace(material.dump(), index);
+            return index;
+        }
+
+        [[nodiscard]] size_t GetMesh(const std::string& shape, size_t material, const std::string& where)
+        {
+            const auto key = std::make_pair(shape, material);
+            const auto known = m_meshIndices.find(key);
+            if (known != m_meshIndices.end())
+                return known->second;
+            const Shape& geometry = GetShape(shape, where);
+            const size_t index = m_meshIndices.size();
+            m_gltf["meshes"].push_back({{"primitives", Json::array({{{"attributes",
+                {{"POSITION", geometry.position}, {"NORMAL", geometry.normal}, {"TEXCOORD_0", geometry.uv}}},
+                {"indices", geometry.index}, {"material", material}}})}});
+            m_meshIndices.emplace(key, index);
+            return index;
+        }
+
+        struct Shape
+        {
+            size_t position = 0;
+            size_t normal = 0;
+            size_t uv = 0;
+            size_t index = 0;
+        };
+
+        /** Every shape fits a unit cube around the origin. */
+        [[nodiscard]] const Shape& GetShape(const std::string& name, const std::string& where)
+        {
+            const auto known = m_shapes.find(name);
+            if (known != m_shapes.end())
+                return known->second;
+            Mesh::Ptr mesh;
+            if (name == "sphere")
+                mesh = MeshFactory::CreateSphere(64, 32);
+            else if (name == "box")
+                mesh = MeshFactory::CreateCube();
+            else if (name == "cylinder")
+                mesh = MeshFactory::CreateCylinder(48, 1.0f);
+            else if (name == "plane")
+                mesh = MeshFactory::CreatePlane(1.0f, 1.0f);
+            else
+                Fail(where + ".shape", "expected sphere, box, cylinder or plane, not '" + name + "'");
+
+            const size_t vertexCount = mesh->GetVertexCount();
+            const auto* positions =
+                static_cast<const float32*>(mesh->GetAttribute(VertexBufferNames::Position)->GetData());
+            const auto* normals =
+                static_cast<const float32*>(mesh->GetAttribute(VertexBufferNames::Normal)->GetData());
+            const auto* uvs = static_cast<const float32*>(mesh->GetAttribute(VertexBufferNames::UV)->GetData());
+            if (mesh->GetIndexType() != IndexType::UInt32)
+                Fail(where, "shape '" + name + "' does not use 32-bit indices");
+            const auto* source = reinterpret_cast<const uint32*>(mesh->GetIndexData().data());
+            std::vector<uint32> indices(source, source + mesh->GetIndexCount());
+
+            // The factory does not use one winding for all shapes. glTF wants counter-clockwise front faces.
+            const auto at = [](const float32* data, uint32 vertex)
+            { return Vec3(data[vertex * 3], data[vertex * 3 + 1], data[vertex * 3 + 2]); };
+            for (size_t corner = 0; corner + 2 < indices.size(); corner += 3)
+            {
+                const Vec3 origin = at(positions, indices[corner]);
+                const Vec3 face = cross(at(positions, indices[corner + 1]) - origin,
+                                        at(positions, indices[corner + 2]) - origin);
+                const Vec3 outward = at(normals, indices[corner]) + at(normals, indices[corner + 1]) +
+                                     at(normals, indices[corner + 2]);
+                if (dot(face, outward) < 0.0f)
+                    std::swap(indices[corner + 1], indices[corner + 2]);
+            }
+
+            Vec3 lower(positions[0], positions[1], positions[2]);
+            Vec3 upper = lower;
+            for (uint32 vertex = 0; vertex < vertexCount; ++vertex)
+            {
+                lower = glm::min(lower, at(positions, vertex));
+                upper = glm::max(upper, at(positions, vertex));
+            }
+            Shape shape;
+            shape.position = AddAccessor(positions, vertexCount * 12, vertexCount, "VEC3", 5126);
+            m_gltf["accessors"][shape.position]["min"] = ToJson(lower);
+            m_gltf["accessors"][shape.position]["max"] = ToJson(upper);
+            shape.normal = AddAccessor(normals, vertexCount * 12, vertexCount, "VEC3", 5126);
+            shape.uv = AddAccessor(uvs, vertexCount * 8, vertexCount, "VEC2", 5126);
+            shape.index = AddAccessor(indices.data(), indices.size() * 4, indices.size(), "SCALAR", 5125);
+            return m_shapes.emplace(name, shape).first->second;
+        }
+
+        [[nodiscard]] size_t AddAccessor(const void* data, size_t bytes, size_t count, const char* type,
+                                         int componentType)
+        {
+            const size_t index = m_gltf.contains("accessors") ? m_gltf["accessors"].size() : 0;
+            m_gltf["bufferViews"].push_back(
+                {{"buffer", 0}, {"byteOffset", m_buffer.size()}, {"byteLength", bytes}});
+            m_gltf["accessors"].push_back(
+                {{"bufferView", index}, {"componentType", componentType}, {"count", count}, {"type", type}});
+            const auto* first = static_cast<const uint8*>(data);
+            m_buffer.insert(m_buffer.end(), first, first + bytes);
+            return index;
+        }
+
+        const Json& m_namedMaterials;
+        Json m_gltf;
+        Json m_nodes = Json::array();
+        std::vector<uint8> m_buffer;
+        std::set<std::string> m_extensions;
+        std::map<std::string, size_t> m_materialIndices;
+        std::map<std::pair<std::string, size_t>, size_t> m_meshIndices;
+        std::map<std::string, Shape> m_shapes;
+    };
+
+    [[nodiscard]] SceneLight ReadLight(const Json& node, const std::string& where)
+    {
+        CheckNames(node, where,
+                   {"type", "position", "target", "direction", "color", "lux", "lumens", "candela", "range",
+                    "innerAngle", "outerAngle", "shadows"});
+        SceneLight result;
+        const std::string type = ReadText(node.value("type", Json()), where + ".type");
+        if (type == "sun")
+            result.light.type = SceneECS::LightType::Directional;
+        else if (type == "point")
+            result.light.type = SceneECS::LightType::Point;
+        else if (type == "spot")
+            result.light.type = SceneECS::LightType::Spot;
+        else
+            Fail(where + ".type", "expected sun, point or spot, not '" + type + "'");
+
+        if (node.contains("lux") + node.contains("lumens") + node.contains("candela") != 1)
+            Fail(where, "needs exactly one of lux, lumens and candela");
+        if (node.contains("lux") != (type == "sun"))
+            Fail(where, "lux belongs to the sun, lumens and candela to the other lights");
+        const char* unit = node.contains("lux") ? "lux" : node.contains("lumens") ? "lumens" : "candela";
+        result.light.intensity = ReadNumber(node[unit], where + "." + unit);
+        result.light.intensityUnit = node.contains("lux")      ? SceneECS::LightIntensityUnit::Lux
+                                     : node.contains("lumens") ? SceneECS::LightIntensityUnit::Lumen
+                                                               : SceneECS::LightIntensityUnit::Candela;
+        result.light.color = ReadColor(node, "color", Vec3(1.0f), where);
+        result.light.range = ReadNumber(node, "range", 10.0f, where);
+        result.light.innerConeRadians = radians(ReadNumber(node, "innerAngle", 20.0f, where));
+        result.light.outerConeRadians = radians(ReadNumber(node, "outerAngle", 30.0f, where));
+        result.light.castsShadows = ReadBool(node, "shadows", true, where);
+        result.position = ReadVec3(node, "position", Vec3(0.0f), where);
+        result.direction = node.contains("target") ? ReadVec3(node["target"], where + ".target") - result.position
+                                                   : ReadVec3(node, "direction", Vec3(0.0f, -1.0f, 0.0f), where);
+        if (length(result.direction) < 1.0e-4f)
+            Fail(where, "the light has no direction");
+        result.direction = normalize(result.direction);
+        return result;
+    }
+
+    void ReadEnvironment(const Json& node, const std::filesystem::path& folder, SceneFile& scene)
+    {
+        const std::string where = "environment";
+        CheckNames(node, where, {"hdr", "zenith", "horizon", "ground", "color"});
+        if (node.contains("hdr"))
+        {
+            if (node.size() != 1)
+                Fail(where, "hdr cannot be combined with other names");
+            scene.environment = (folder / ReadText(node["hdr"], where + ".hdr")).lexically_normal();
+            if (!std::filesystem::is_regular_file(scene.environment))
+                Fail(where + ".hdr", "file not found: " + scene.environment.string());
+            return;
+        }
+        SceneECS::Skybox sky;
+        if (node.contains("color"))
+        {
+            sky.mode = SceneECS::SkyboxMode::SolidColor;
+            sky.solidColor = ReadColor(node["color"], where + ".color");
+        }
+        else
+        {
+            sky.mode = SceneECS::SkyboxMode::Procedural;
+            sky.zenithColor = ReadColor(node, "zenith", sky.zenithColor, where);
+            sky.horizonColor = ReadColor(node, "horizon", sky.horizonColor, where);
+            sky.groundColor = ReadColor(node, "ground", sky.groundColor, where);
+        }
+        scene.sky = sky;
+    }
+
+    void ReadSettings(const Json& node, SceneFile& scene)
+    {
+        const std::string where = "settings";
+        CheckNames(node, where,
+                   {"ev100", "antialiasing", "bloom", "ambientOcclusion", "shadowDistance", "contrast", "saturation"});
+        scene.postProcess.exposureSettings.manualEV100 = ReadNumber(node, "ev100", 0.0f, where);
+        scene.postProcess.enableBloom = node.contains("bloom");
+        scene.postProcess.bloomIntensity = ReadNumber(node, "bloom", 0.0f, where);
+        scene.postProcess.ambientOcclusion.enabled = ReadBool(node, "ambientOcclusion", true, where);
+        scene.postProcess.colorGradingContrast = ReadNumber(node, "contrast", 1.0f, where);
+        scene.postProcess.colorGradingSaturation = ReadNumber(node, "saturation", 1.0f, where);
+        scene.shadows.maxDistance = ReadNumber(node, "shadowDistance", 60.0f, where);
+        const std::string antialiasing = node.contains("antialiasing")
+                                             ? ReadText(node["antialiasing"], where + ".antialiasing")
+                                             : "taa";
+        if (antialiasing == "taa")
+            scene.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
+        else if (antialiasing == "fxaa")
+            scene.postProcess.antiAliasingMode = RenderAntiAliasingMode::FXAA;
+        else if (antialiasing == "none")
+            scene.postProcess.antiAliasingMode = RenderAntiAliasingMode::None;
+        else
+            Fail(where + ".antialiasing", "expected taa, fxaa or none, not '" + antialiasing + "'");
+        scene.postProcess.enableVelocityOutput = antialiasing == "taa";
+    }
+
+    void ReadScene(const Json& root, const std::filesystem::path& file, const std::filesystem::path& cacheFolder,
+                   SceneFile& scene)
+    {
+        CheckNames(root, "scene", {"title", "shows", "camera", "environment", "settings", "materials", "objects",
+                                   "models", "lights", "captureFrame"});
+        scene.title = ReadText(root.value("title", Json(file.stem().string())), "title");
+
+        if (root.contains("camera"))
+        {
+            const Json& camera = root["camera"];
+            CheckNames(camera, "camera", {"position", "target", "fov", "near", "far"});
+            scene.camera.position = ReadVec3(camera, "position", scene.camera.position, "camera");
+            scene.camera.target = ReadVec3(camera, "target", scene.camera.target, "camera");
+            scene.camera.fovDegrees = ReadNumber(camera, "fov", scene.camera.fovDegrees, "camera");
+            scene.camera.nearPlane = ReadNumber(camera, "near", scene.camera.nearPlane, "camera");
+            scene.camera.farPlane = ReadNumber(camera, "far", scene.camera.farPlane, "camera");
+        }
+        ReadEnvironment(root.value("environment", Json::object()), file.parent_path(), scene);
+        ReadSettings(root.value("settings", Json::object()), scene);
+        scene.captureFrame = static_cast<uint32>(ReadNumber(root, "captureFrame", 60.0f, "scene"));
+
+        const Json lights = root.value("lights", Json::array());
+        for (size_t index = 0; index < lights.size(); ++index)
+            scene.lights.push_back(ReadLight(lights[index], "lights[" + std::to_string(index) + "]"));
+
+        const Json materials = root.value("materials", Json::object());
+        const Json objects = root.value("objects", Json::array());
+        if (!objects.empty())
+        {
+            ModelWriter writer(materials);
+            for (size_t index = 0; index < objects.size(); ++index)
+                writer.AddObject(objects[index], "objects[" + std::to_string(index) + "]");
+            scene.objectCount = writer.GetObjectCount();
+            scene.models.push_back(writer.Write(cacheFolder, file.stem().string()));
+        }
+        for (const Json& model : root.value("models", Json::array()))
+        {
+            const auto path = (file.parent_path() / ReadText(model, "models")).lexically_normal();
+            if (!std::filesystem::is_regular_file(path))
+                Fail("models", "file not found: " + path.string());
+            scene.models.push_back(path);
+        }
+        if (scene.models.empty())
+            Fail("scene", "needs objects or models");
+    }
+} // namespace
+
+bool LoadSceneFile(const std::filesystem::path& file, const std::filesystem::path& cacheFolder, SceneFile& scene,
+                   std::string& error)
+{
+    try
+    {
+        std::ifstream stream(file, std::ios::binary);
+        if (!stream)
+            Fail(file.string(), "could not be opened");
+        SceneFile result;
+        ReadScene(Json::parse(stream), std::filesystem::absolute(file), std::filesystem::absolute(cacheFolder),
+                  result);
+        scene = std::move(result);
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        error = file.filename().string() + ": " + exception.what();
+        return false;
+    }
+}
+} // namespace RVX::Viewer
