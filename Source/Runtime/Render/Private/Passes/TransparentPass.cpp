@@ -206,7 +206,6 @@ namespace RVX
             bool requestedEnabled = false;
             bool contextValid = false;
             bool recordingPrepared = false;
-            bool weightedBlendedStage = false;
             bool stagedRecording = false;
             uint64 captureRequestId = 0;
             bool publishLightingEvidence = true;
@@ -588,27 +587,15 @@ namespace RVX
             record.translucencyRoute = translucencyRoute;
             record.sourceOrdinal = sourceOrdinal;
             record.materialHandle = item.material;
-            if (translucencyRoute == TranslucencyRoute::WeightedBlended)
-            {
-                record.pipeline = RHIPipelineRef(
-                    data.pipelineCache->GetWeightedBlendedOITAccumulationPipeline(
-                        skinned ? DefaultLitDirectVertexInputMode::Skinned
-                                : DefaultLitDirectVertexInputMode::Rigid,
-                        item.packet.pipelineKey.cullMode,
-                        item.packet.pipelineKey.reverseWinding));
-            }
-            else
-            {
-                record.pipeline = RHIPipelineRef(
-                    data.pipelineCache->GetTransparentMrtPipeline(
-                        data.colorFormat,
-                        skinned ? DefaultLitDirectVertexInputMode::Skinned
-                                : DefaultLitDirectVertexInputMode::Rigid,
-                        item.packet.pipelineKey.cullMode,
-                        item.packet.pipelineKey.reverseWinding,
-                        item.packet.pipelineKey.blendMode,
-                        item.packet.pipelineKey.materialTransport));
-            }
+            record.pipeline = RHIPipelineRef(
+                data.pipelineCache->GetTransparentMrtPipeline(
+                    data.colorFormat,
+                    skinned ? DefaultLitDirectVertexInputMode::Skinned
+                            : DefaultLitDirectVertexInputMode::Rigid,
+                    item.packet.pipelineKey.cullMode,
+                    item.packet.pipelineKey.reverseWinding,
+                    item.packet.pipelineKey.blendMode,
+                    item.packet.pipelineKey.materialTransport));
             if (!record.pipeline)
             {
                 return DrawPreparationResult::SkippedResource;
@@ -803,7 +790,6 @@ namespace RVX
                     GetTransparentSuccessReason(data.execution));
                 return false;
             }
-            const bool directStage = !data.weightedBlendedStage;
             if (!IsTransparentDrawListStrictlyOrdered(
                     data.frameSnapshot->transparentDrawItems) ||
                 !view.colorTarget.IsValid() ||
@@ -846,7 +832,7 @@ namespace RVX
                     volumetricLighting.integratedScatteringTransmittance);
             const RHITextureDesc* const reactiveMaskDesc =
                 builder.GetTextureDesc(view.reactiveMaskTarget);
-            const bool directTargetsValid = directStage &&
+            const bool targetsValid =
                 data.colorFormat == RHIFormat::RGBA16_FLOAT &&
                 HasFlag(colorDesc->usage, RHITextureUsage::RenderTarget) &&
                 sceneColorPyramid.texture.index != view.colorTarget.index &&
@@ -867,18 +853,6 @@ namespace RVX
                 reactiveMaskDesc->sampleCount == colorDesc->sampleCount &&
                 HasFlag(reactiveMaskDesc->usage,
                         RHITextureUsage::RenderTarget);
-            const bool weightedTargetsValid = !directStage &&
-                data.colorFormat ==
-                    PipelineCache::GetWeightedBlendedOITAccumulationFormat() &&
-                reactiveMaskDesc != nullptr &&
-                reactiveMaskDesc->format ==
-                    PipelineCache::GetWeightedBlendedOITRevealageFormat() &&
-                reactiveMaskDesc->width == colorDesc->width &&
-                reactiveMaskDesc->height == colorDesc->height &&
-                reactiveMaskDesc->sampleCount == colorDesc->sampleCount &&
-                HasFlag(colorDesc->usage, RHITextureUsage::RenderTarget) &&
-                HasFlag(reactiveMaskDesc->usage,
-                        RHITextureUsage::RenderTarget);
             const bool sceneColorPyramidInputsValid =
                 sceneColorPyramid.texture.index !=
                     view.colorTarget.index &&
@@ -893,7 +867,7 @@ namespace RVX
                 sceneColorPyramidDesc->sampleCount == RHISampleCount::Count1 &&
                 HasFlag(sceneColorPyramidDesc->usage,
                         RHITextureUsage::ShaderResource);
-            if ((!directTargetsValid && !weightedTargetsValid) ||
+            if (!targetsValid ||
                 !sceneColorPyramidInputsValid ||
                 (!volumetricLighting.identityRoute &&
                  !IsExactFroxelVolumetricTexture(
@@ -901,13 +875,11 @@ namespace RVX
             {
                 RVX_CORE_WARN(
                     "TransparentPass: target contract unavailable "
-                    "(directStage={}, directTargets={}, weightedTargets={}, "
+                    "(targets={}, "
                     "pyramidInputs={}, volumetricIdentityRoute={}, "
                     "colorFormat={}, colorExtent={}x{}, pyramidExtent={}x{}, "
                     "pyramidMips={}, expectedPyramidMips={})",
-                    directStage,
-                    directTargetsValid,
-                    weightedTargetsValid,
+                    targetsValid,
                     sceneColorPyramidInputsValid,
                     volumetricLighting.identityRoute,
                     static_cast<uint32>(data.colorFormat),
@@ -1433,14 +1405,10 @@ namespace RVX
             }
             data.reactiveMaskHandle = view.reactiveMaskTarget;
             RHITextureViewDesc reactiveViewDesc;
-            reactiveViewDesc.format = data.weightedBlendedStage
-                ? PipelineCache::GetWeightedBlendedOITRevealageFormat()
-                : RHIFormat::R8_UNORM;
+            reactiveViewDesc.format = RHIFormat::R8_UNORM;
             reactiveViewDesc.dimension = colorDesc->dimension;
             reactiveViewDesc.type = RHITextureViewType::RenderTarget;
-            reactiveViewDesc.debugName = data.weightedBlendedStage
-                ? "WeightedBlendedOITRevealageRTV"
-                : "TransparentReactiveMaskRTV";
+            reactiveViewDesc.debugName = "TransparentReactiveMaskRTV";
             data.reactiveMaskViewHandle = builder.CreateTextureView(
                 data.reactiveMaskHandle, reactiveViewDesc);
             data.reactiveMaskViewHandle = builder.ReadWrite(
@@ -1508,10 +1476,7 @@ namespace RVX
                     data, RenderPolicyReason::ResourcesUnavailable);
                 return false;
             }
-            if (directStage)
-            {
-                data.results->transparentStats.reactiveMaskAttachmentBound = true;
-            }
+            data.results->transparentStats.reactiveMaskAttachmentBound = true;
             data.recordingPrepared = true;
             return true;
         }
@@ -1529,12 +1494,12 @@ namespace RVX
             const auto& material = draw.material->binding;
             const auto bits = [](float32 value) { return std::bit_cast<uint32>(value); };
             RVX_RENDER_DEBUG(
-                "RVX_TRANSPARENT_DRAW frame={} request={} ordinal={} source={} weighted={} "
+                "RVX_TRANSPARENT_DRAW frame={} request={} ordinal={} source={} "
                 "priority={} depth={} object={} submesh={} material={} materialGen={} mesh={} meshGen={} "
                 "primitive={} objectIndex={} key={} descriptor={} layout={} textures={} first={} count={} base={} "
                 "world={},{},{},{},{},{},{},{},{},{},{},{}",
                 data.identity.frameSequence, data.captureRequestId, ordinal, draw.sourceOrdinal,
-                static_cast<uint32>(data.weightedBlendedStage), static_cast<uint32>(item.translucencySortPriority),
+                static_cast<uint32>(item.translucencySortPriority),
                 bits(item.viewSpaceDepth), item.packet.objectId, item.submeshIndex, item.material.slot,
                 item.material.generation, item.mesh.slot, item.mesh.generation, item.packet.primitiveData,
                 item.objectIndex, BuildTransparentDrawSortKey(item), material.descriptorContentKey,
@@ -1591,13 +1556,12 @@ namespace RVX
                 data.reactiveMaskHandle.graphIdentity != data.identity.graphIdentity ||
                 data.reactiveMaskHandle.recordingGeneration !=
                     data.identity.graphRecordingGeneration ||
-                (!data.weightedBlendedStage &&
-                 (!data.opaqueSceneColorPyramidReadHandle.IsValid() ||
-                  !data.opaqueSceneColorPyramidViewHandle.IsValid() ||
-                  data.opaqueSceneColorPyramidReadHandle.graphIdentity !=
-                      data.identity.graphIdentity ||
-                  data.opaqueSceneColorPyramidReadHandle.recordingGeneration !=
-                      data.identity.graphRecordingGeneration)) ||
+                !data.opaqueSceneColorPyramidReadHandle.IsValid() ||
+                !data.opaqueSceneColorPyramidViewHandle.IsValid() ||
+                data.opaqueSceneColorPyramidReadHandle.graphIdentity !=
+                    data.identity.graphIdentity ||
+                data.opaqueSceneColorPyramidReadHandle.recordingGeneration !=
+                    data.identity.graphRecordingGeneration ||
                 (!data.execution.volumetricLighting.identityRoute &&
                  (!data.froxelVolumetricLightingReadHandle.IsValid() ||
                   !data.froxelVolumetricLightingViewHandle.IsValid() ||
@@ -1967,23 +1931,10 @@ namespace RVX
             }
 
             RHIRenderPassDesc renderPassDesc;
-            if (data.weightedBlendedStage)
-            {
-                // The composition owns the sole shared Accum/Reveal clear.
-                // Mesh and particle contributors both load these targets so
-                // either contributor may be absent without erasing the other.
-                renderPassDesc.AddColorAttachment(
-                    colorView, RHILoadOp::Load, RHIStoreOp::Store);
-                renderPassDesc.AddColorAttachment(
-                    reactiveMaskView, RHILoadOp::Load, RHIStoreOp::Store);
-            }
-            else
-            {
-                renderPassDesc.AddColorAttachment(
-                    colorView, RHILoadOp::Load, RHIStoreOp::Store);
-                renderPassDesc.AddColorAttachment(
-                    reactiveMaskView, RHILoadOp::Load, RHIStoreOp::Store);
-            }
+            renderPassDesc.AddColorAttachment(
+                colorView, RHILoadOp::Load, RHIStoreOp::Store);
+            renderPassDesc.AddColorAttachment(
+                reactiveMaskView, RHILoadOp::Load, RHIStoreOp::Store);
             if (depthView)
             {
                 renderPassDesc.SetDepthStencil(
@@ -2066,10 +2017,7 @@ namespace RVX
                 ++stats.executedPacketCount;
                 ++stats.executedDrawCount;
                 ++executedStageDrawCount;
-                if (!data.weightedBlendedStage)
-                {
-                    ++stats.reactiveMaskWriteDrawCount;
-                }
+                ++stats.reactiveMaskWriteDrawCount;
                 if (draw.shadingModel == MaterialShadingModel::ThinTransmission)
                 {
                     ++stats.thinTransmissionDrawCount;
@@ -2119,8 +2067,6 @@ namespace RVX
         TransparentStagedRecordingStats stats{};
         LightingBindingSnapshot lightingBindings{};
         bool lightingBindingsAttempted = false;
-        bool weightedBlendedEnabled = false;
-        bool weightedBlendedRecorded = false;
         bool directRecorded = false;
         bool temporalRecorded = false;
         RenderViewIdentity viewIdentity{};
@@ -2261,8 +2207,7 @@ namespace RVX
                             drawItems[sourceOrdinal]) ||
                     entry->firstItem != 0 || entry->itemCount != 1 ||
                     entry->route == TranslucencyRoute::Unsupported ||
-                    (entry->route != TranslucencyRoute::WeightedBlended &&
-                     entry->route != TranslucencyRoute::SortedRefraction &&
+                    (entry->route != TranslucencyRoute::SortedRefraction &&
                      entry->route != TranslucencyRoute::DirectAdditive))
                 {
                     return false;
@@ -2295,9 +2240,7 @@ namespace RVX
 
         void MarkStagedExecution(
             const std::shared_ptr<TransparentStagedRecordingState>& state,
-            bool weightedBlended,
-            bool succeeded,
-            uint32 drawCount) noexcept
+            bool succeeded) noexcept
         {
             if (state == nullptr)
             {
@@ -2315,52 +2258,22 @@ namespace RVX
                     stats.failureReason = RenderPolicyReason::UnexpectedRecordingFailure;
                 return;
             }
-            if (weightedBlended)
+            state->stats.directExecuted = true;
+            for (const DrawRecord& draw : state->prepared.draws)
             {
-                state->stats.weightedBlendedExecuted = true;
-                state->stats.weightedBlendedExecutedDrawCount = drawCount;
-            }
-            else
-            {
-                state->stats.directExecuted = true;
-                for (const DrawRecord& draw : state->prepared.draws)
+                if (draw.translucencyRoute ==
+                    TranslucencyRoute::SortedRefraction)
                 {
-                    if (draw.translucencyRoute ==
-                        TranslucencyRoute::SortedRefraction)
-                    {
-                        ++state->stats.sortedRefractionExecutedDrawCount;
-                    }
-                    else if (draw.translucencyRoute ==
-                             TranslucencyRoute::DirectAdditive)
-                    {
-                        ++state->stats.directAdditiveExecutedDrawCount;
-                    }
+                    ++state->stats.sortedRefractionExecutedDrawCount;
+                }
+                else if (draw.translucencyRoute ==
+                         TranslucencyRoute::DirectAdditive)
+                {
+                    ++state->stats.directAdditiveExecutedDrawCount;
                 }
             }
         }
 
-        [[nodiscard]] std::vector<DrawRecord> SelectStagedDraws(
-            const GraphPassData& prepared,
-            bool weightedBlended)
-        {
-            std::vector<DrawRecord> selected;
-            selected.reserve(prepared.draws.size());
-            for (const DrawRecord& draw : prepared.draws)
-            {
-                const bool select = weightedBlended
-                    ? draw.translucencyRoute ==
-                        TranslucencyRoute::WeightedBlended
-                    : (draw.translucencyRoute ==
-                           TranslucencyRoute::SortedRefraction ||
-                       draw.translucencyRoute ==
-                           TranslucencyRoute::DirectAdditive);
-                if (select)
-                {
-                    selected.push_back(draw);
-                }
-            }
-            return selected;
-        }
     } // namespace
 
     TransparentPass::PreparedTranslucencyRecording
@@ -2424,9 +2337,6 @@ namespace RVX
             prepared.captureRequestId = context.renderScene->GetCaptureRequest().requestId;
         prepared.translucencyPlanIdentityHash = plan.GetIdentityHash();
         prepared.stagedState = state;
-        state->weightedBlendedEnabled =
-            plan.GetWeightedBlendedResolution() ==
-            WeightedBlendedOITCapabilityResolution::Enabled;
 
         BeginMeshAccounting(prepared);
         auto& workload = prepared.results->transparentStats;
@@ -2482,9 +2392,6 @@ namespace RVX
             ++state->stats.plannedMeshDrawCount;
             switch (entry->route)
             {
-                case TranslucencyRoute::WeightedBlended:
-                    ++state->stats.weightedBlendedDrawCount;
-                    break;
                 case TranslucencyRoute::SortedRefraction:
                     ++state->stats.sortedRefractionDrawCount;
                     break;
@@ -2502,76 +2409,6 @@ namespace RVX
         state->stats.noWork = prepared.draws.empty();
         state->stats.prepared = true;
         return PreparedTranslucencyRecording(std::move(state));
-    }
-
-    bool TransparentPass::RecordWeightedBlended(
-        RenderGraph& graph,
-        PreparedTranslucencyRecording& prepared,
-        RGTextureHandle accumulation,
-        RGTextureHandle revealage)
-    {
-        const std::shared_ptr<TransparentStagedRecordingState>& state =
-            prepared.m_state;
-        if (state == nullptr || !accumulation.IsValid() || !revealage.IsValid() ||
-            accumulation.index == revealage.index)
-        {
-            return false;
-        }
-
-        GraphPassData passData;
-        uint32 drawCount = 0;
-        {
-            std::lock_guard lock(state->mutex);
-            if (!state->stats.prepared || state->stats.preparationFailed ||
-                state->weightedBlendedRecorded ||
-                !state->prepared.execution.MatchesTargetGraph(graph))
-            {
-                return false;
-            }
-            state->weightedBlendedRecorded = true;
-            state->stats.weightedBlendedPassRecorded = true;
-            static_cast<GraphPassMetadata&>(passData) = state->prepared;
-            passData.draws = SelectStagedDraws(state->prepared, true);
-            passData.publishLightingEvidence =
-                state->stats.sortedRefractionDrawCount == 0 &&
-                state->stats.directAdditiveDrawCount == 0;
-            drawCount = static_cast<uint32>(passData.draws.size());
-        }
-        if (drawCount == 0)
-        {
-            return true;
-        }
-
-        // AddPass runs setup synchronously. Only graph-owned data and the
-        // shared stage owner survive into execution, never this stack reference.
-        graph.AddPass<GraphPassData>(
-            "TransparentWeightedBlendedOIT",
-            RenderGraphPassType::Graphics,
-            [&passData, accumulation, revealage](RenderGraphBuilder& builder,
-                                                 GraphPassData& data) mutable
-            {
-                data = std::move(passData);
-                data.weightedBlendedStage = true;
-                data.execution.view.colorTarget = accumulation;
-                data.execution.view.reactiveMaskTarget = revealage;
-                if (!PrepareRecording(data, builder))
-                {
-                    data.draws.clear();
-                }
-            },
-            [state, drawCount](const GraphPassData& data,
-                               RenderGraphPassContext& context)
-            {
-                const bool succeeded = data.recordingPrepared &&
-                    ExecuteRecording(data, context);
-                MarkStagedExecution(state, true, succeeded, drawCount);
-                if (!succeeded)
-                {
-                    context.MarkExecutionFailed(
-                        "Transparent weighted-blended OIT recording failed");
-                }
-            });
-        return true;
     }
 
     bool TransparentPass::RecordDirect(
@@ -2593,16 +2430,14 @@ namespace RVX
         {
             std::lock_guard lock(state->mutex);
             if (!state->stats.prepared || state->stats.preparationFailed ||
-                state->directRecorded || !state->prepared.execution.MatchesTargetGraph(graph) ||
-                (state->stats.weightedBlendedDrawCount != 0 &&
-                 !state->weightedBlendedRecorded))
+                state->directRecorded || !state->prepared.execution.MatchesTargetGraph(graph))
             {
                 return false;
             }
             state->directRecorded = true;
             state->stats.directPassRecorded = true;
             static_cast<GraphPassMetadata&>(passData) = state->prepared;
-            passData.draws = SelectStagedDraws(state->prepared, false);
+            passData.draws = state->prepared.draws;
             passData.publishLightingEvidence = true;
             drawCount = static_cast<uint32>(passData.draws.size());
         }
@@ -2618,7 +2453,6 @@ namespace RVX
                                                 GraphPassData& data) mutable
             {
                 data = std::move(passData);
-                data.weightedBlendedStage = false;
                 data.execution.view.colorTarget = sceneHDR;
                 data.execution.view.reactiveMaskTarget = reactiveMask;
                 if (!PrepareRecording(data, builder))
@@ -2626,12 +2460,12 @@ namespace RVX
                     data.draws.clear();
                 }
             },
-            [state, drawCount](const GraphPassData& data,
+            [state](const GraphPassData& data,
                                RenderGraphPassContext& context)
             {
                 const bool succeeded = data.recordingPrepared &&
                     ExecuteRecording(data, context);
-                MarkStagedExecution(state, false, succeeded, drawCount);
+                MarkStagedExecution(state, succeeded);
                 if (!succeeded)
                 {
                     context.MarkExecutionFailed(
@@ -2671,8 +2505,7 @@ namespace RVX
         {
             draw.pipeline = RHIPipelineRef(frozen.pipelineCache->GetTransparentTemporalRasterPipeline(
                 draw.skinned ? DefaultLitDirectVertexInputMode::Skinned : DefaultLitDirectVertexInputMode::Rigid,
-                draw.cullMode, draw.reverseWinding,
-                draw.translucencyRoute == TranslucencyRoute::WeightedBlended));
+                draw.cullMode, draw.reverseWinding));
             if (!draw.pipeline) return false;
         }
         const bool skinned = std::any_of(frozen.draws.begin(), frozen.draws.end(),

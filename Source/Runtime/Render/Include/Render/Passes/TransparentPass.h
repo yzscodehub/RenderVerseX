@@ -47,27 +47,22 @@ namespace RVX
     /**
      * @brief Execution evidence for plan-driven mesh translucency recording.
      *
-     * This intentionally lives beside TransparentPass rather than in the
-     * frame-wide legacy statistics: a staged recording has two graphics
-     * passes and must not allow the latter to overwrite the former's facts.
+     * This lives beside TransparentPass rather than in the frame-wide statistics,
+     * because one prepared recording feeds the color pass and the temporal pass.
      */
     struct TransparentStagedRecordingStats
     {
         bool prepared = false;
         bool noWork = false;
         bool preparationFailed = false;
-        bool weightedBlendedPassRecorded = false;
         bool directPassRecorded = false;
-        bool weightedBlendedExecuted = false;
         bool directExecuted = false;
         bool executionFailed = false;
         uint64 planIdentityHash = 0;
         uint32 preparationCount = 0;
         uint32 plannedMeshDrawCount = 0;
-        uint32 weightedBlendedDrawCount = 0;
         uint32 sortedRefractionDrawCount = 0;
         uint32 directAdditiveDrawCount = 0;
-        uint32 weightedBlendedExecutedDrawCount = 0;
         uint32 sortedRefractionExecutedDrawCount = 0;
         uint32 directAdditiveExecutedDrawCount = 0;
     };
@@ -144,27 +139,11 @@ namespace RVX
             const RenderPassRecordContext& context);
 
         /**
-         * @brief Records only WeightedBlended mesh entries into shared OIT targets.
+         * @brief Draws all transparent meshes back to front, glass included.
          *
-         * Accumulation must be RGBA16_FLOAT and revealage R16_FLOAT with matching
-         * extent/sample count. The composition must clear the shared targets once;
-         * this contributor always loads them, reads depth only, and never writes
-         * HDR or the reactive mask.
-         */
-        [[nodiscard]] bool RecordWeightedBlended(
-            RenderGraph& graph,
-            PreparedTranslucencyRecording& prepared,
-            RGTextureHandle accumulation,
-            RGTextureHandle revealage);
-
-        /**
-         * @brief Records only sorted-refraction and direct-additive mesh entries.
-         *
-         * When weighted OIT is enabled, `sceneHDR` must be the distinct
-         * post-composite HDR texture. The declared disabled/optional-sorted
-         * fallback permits the original HDR target. The method preserves frozen
-         * back-to-front order and writes the supplied reactive mask only for the
-         * direct routes.
+         * Particles that use weighted blending must already be composited into
+         * `sceneHDR`. The method keeps the order of the prepared list and may be
+         * called once per recording.
          */
         [[nodiscard]] bool RecordDirect(
             RenderGraph& graph,

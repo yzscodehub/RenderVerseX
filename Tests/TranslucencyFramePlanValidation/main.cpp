@@ -149,16 +149,17 @@ TEST(TranslucencyFramePlanValidation,
     EXPECT_EQ(4U, summary.meshCandidateCount);
     EXPECT_EQ(3U, summary.particleBatchCandidateCount);
     EXPECT_EQ(9U, summary.particleItemCount);
-    EXPECT_EQ(4U,
+    EXPECT_EQ(2U,
               summary.GetEntryCount(
                   RVX::TranslucencyRoute::WeightedBlended));
-    EXPECT_EQ(7U,
+    EXPECT_EQ(5U,
               summary.GetItemCount(
                   RVX::TranslucencyRoute::WeightedBlended));
-    EXPECT_EQ(1U,
+    // Blended meshes share one back-to-front order with glass.
+    EXPECT_EQ(3U,
               summary.GetEntryCount(
                   RVX::TranslucencyRoute::SortedRefraction));
-    EXPECT_EQ(1U,
+    EXPECT_EQ(3U,
               summary.GetItemCount(
                   RVX::TranslucencyRoute::SortedRefraction));
     EXPECT_EQ(2U,
@@ -277,10 +278,10 @@ TEST(TranslucencyFramePlanValidation,
     EXPECT_TRUE(result.plan.IsStructurallyValid());
     EXPECT_FALSE(result.plan.IsExecutable());
     EXPECT_TRUE(result.plan.HasRequiredCapabilityFailure());
-    EXPECT_EQ(7U,
+    EXPECT_EQ(5U,
               result.plan.GetSummary().GetItemCount(
                   RVX::TranslucencyRoute::Unsupported));
-    EXPECT_EQ(1U,
+    EXPECT_EQ(3U,
               result.plan.GetSummary().GetItemCount(
                   RVX::TranslucencyRoute::SortedRefraction));
     EXPECT_EQ(5U,

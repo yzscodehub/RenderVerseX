@@ -943,30 +943,6 @@ void TranslucencyFeatureAdapter::AddPasses(
         }
         m_lastPassChainStats.accumulationClearRegistered = true;
 
-        if (meshRecording.IsPrepared() &&
-            meshRecording.GetStats().weightedBlendedDrawCount != 0)
-        {
-            bool meshWeightedRecorded = false;
-            if (!builder.AddGraphCallback(
-                    "TransparentWeightedBlendedOIT",
-                    context,
-                    [&](RenderGraph& graph)
-                    {
-                        meshWeightedRecorded =
-                            transparentPass->RecordWeightedBlended(
-                                graph,
-                                meshRecording,
-                                accumulation,
-                                revealage);
-                    }) ||
-                !meshWeightedRecorded)
-            {
-                SetCompositionFailure(
-                    "TransparentPass weighted-blended recording failed");
-                return;
-            }
-        }
-
         if (particlePreparation.recording != nullptr &&
             particlePreparation.weightedBatchCount != 0)
         {
@@ -1246,9 +1222,6 @@ bool TranslucencyFeatureAdapter::BuildFramePlan(
     request.meshSourceIdentityHash =
         BuildTransparentDrawSourceIdentityHash(meshItems);
     request.meshCandidates.reserve(meshItems.size());
-    bool hasWeightedMeshCandidate = false;
-    bool needsRigidMeshPipeline = false;
-    bool needsSkinnedMeshPipeline = false;
     for (uint32 ordinal = 0;
          ordinal < static_cast<uint32>(meshItems.size());
          ++ordinal)
@@ -1262,16 +1235,6 @@ bool TranslucencyFeatureAdapter::BuildFramePlan(
             policy.blendMode,
             policy.surfacePathEligibility,
             policy.materialPolicyValid});
-        const bool weightedEligible = policy.materialPolicyValid &&
-            policy.surfacePathEligibility ==
-                SurfacePathEligibility::ForwardTranslucency &&
-            (policy.shadingModel == MaterialShadingModel::StandardLit ||
-             policy.shadingModel == MaterialShadingModel::Unlit) &&
-            (policy.blendMode == MaterialBlendMode::AlphaBlend ||
-             policy.blendMode == MaterialBlendMode::Premultiplied);
-        hasWeightedMeshCandidate |= weightedEligible;
-        needsSkinnedMeshPipeline |= weightedEligible && policy.skinned;
-        needsRigidMeshPipeline |= weightedEligible && !policy.skinned;
     }
 
     ParticleFeaturePass* const particlePass =
@@ -1327,12 +1290,11 @@ bool TranslucencyFeatureAdapter::BuildFramePlan(
                 ParticleRenderSnapshotBlendMode::Premultiplied;
     }
 
-    const bool hasWeightedCandidate =
-        hasWeightedMeshCandidate || hasWeightedParticleCandidate;
     const bool highQualityRequired =
         context.resolvedQuality == RenderQualityTier::High ||
         context.resolvedQuality == RenderQualityTier::Ultra;
-    const bool policyRequested = hasWeightedCandidate &&
+    // Only particles use weighted blending. Meshes are sorted together with glass.
+    const bool policyRequested = hasWeightedParticleCandidate &&
         context.resolvedQuality != RenderQualityTier::Low;
     if (policyRequested && m_pipelineCache == nullptr)
     {
@@ -1348,19 +1310,6 @@ bool TranslucencyFeatureAdapter::BuildFramePlan(
     const bool hardwareReady =
         (context.hardwareCapabilities &
          ToMask(RenderFeatureCapability::IndependentFloatBlend)) != 0;
-    bool meshPipelinesReady = true;
-    if (policyRequested && hardwareReady && needsRigidMeshPipeline)
-    {
-        meshPipelinesReady =
-            m_pipelineCache->GetWeightedBlendedOITAccumulationPipeline(
-                DefaultLitDirectVertexInputMode::Rigid) != nullptr;
-    }
-    if (policyRequested && hardwareReady && needsSkinnedMeshPipeline)
-    {
-        meshPipelinesReady = meshPipelinesReady &&
-            m_pipelineCache->GetWeightedBlendedOITAccumulationPipeline(
-                DefaultLitDirectVertexInputMode::Skinned) != nullptr;
-    }
     const bool compositePipelineReady =
         !policyRequested || !hardwareReady ||
         m_pipelineCache->GetWeightedBlendedOITCompositePipeline() != nullptr;
@@ -1390,7 +1339,7 @@ bool TranslucencyFeatureAdapter::BuildFramePlan(
             .accumulationFormatBlendSupported = hardwareReady,
             .revealageFormatBlendSupported = hardwareReady,
             .implementationSupported = true,
-            .pipelineReady = meshPipelinesReady && compositePipelineReady &&
+            .pipelineReady = compositePipelineReady &&
                 particleWeightedPipelineReady,
             .inputsReady = context.outputExtent.IsValid()};
 

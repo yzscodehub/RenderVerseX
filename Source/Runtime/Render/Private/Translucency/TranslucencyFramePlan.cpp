@@ -139,7 +139,7 @@ namespace
                blendMode <= ParticleRenderSnapshotBlendMode::Premultiplied;
     }
 
-    [[nodiscard]] TranslucencyRoute ResolveNonRefractiveAlphaRoute(
+    [[nodiscard]] TranslucencyRoute ResolveParticleAlphaRoute(
         WeightedBlendedOITCapabilityResolution capability) noexcept
     {
         switch (capability)
@@ -148,9 +148,7 @@ namespace
                 return TranslucencyRoute::WeightedBlended;
             case WeightedBlendedOITCapabilityResolution::Disabled:
             case WeightedBlendedOITCapabilityResolution::OptionalSortedFallback:
-                // The existing back-to-front path is the only declared
-                // optional fallback. It shares the sorted lane with glass,
-                // while only ThinTransmission uses its refraction inputs.
+                // The back-to-front path is the only declared optional fallback.
                 return TranslucencyRoute::SortedRefraction;
             case WeightedBlendedOITCapabilityResolution::RequiredUnavailable:
             default:
@@ -380,7 +378,9 @@ TranslucencyRoute ResolveTranslucencyRoute(
             if (candidate.blendMode == MaterialBlendMode::AlphaBlend ||
                 candidate.blendMode == MaterialBlendMode::Premultiplied)
             {
-                return ResolveNonRefractiveAlphaRoute(capability);
+                // Share one back-to-front order with glass. Weighted blending is
+                // composited before glass, which then covers surfaces in front of it.
+                return TranslucencyRoute::SortedRefraction;
             }
             if (candidate.shadingModel == MaterialShadingModel::Unlit &&
                 candidate.blendMode == MaterialBlendMode::Additive)
@@ -415,7 +415,7 @@ TranslucencyRoute ResolveTranslucencyRoute(
     {
         case ParticleRenderSnapshotBlendMode::AlphaBlend:
         case ParticleRenderSnapshotBlendMode::Premultiplied:
-            return ResolveNonRefractiveAlphaRoute(capability);
+            return ResolveParticleAlphaRoute(capability);
         case ParticleRenderSnapshotBlendMode::Additive:
             return TranslucencyRoute::DirectAdditive;
         case ParticleRenderSnapshotBlendMode::Multiply:
