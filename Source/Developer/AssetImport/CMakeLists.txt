@@ -5,6 +5,7 @@ add_library(RVX_AssetImport STATIC
     Private/AudioLoader.cpp
     Private/EnvironmentLoader.cpp
     Private/GLTFImporter.cpp
+    Private/HDRImageBasedLighting.cpp
     Private/HDRTextureLoader.cpp
     Private/ModelLoader.cpp
     Private/SourceResourceLoaders.cpp

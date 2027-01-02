@@ -112,11 +112,8 @@ namespace RVX::Resource
     };
 
     /** @brief Resolve one named IBL profile into explicit deterministic bake options. */
-    [[nodiscard]] HDRLoadOptions ResolveHDRIBLQualityProfile(
-        HDRIBLQualityProfile profile,
-        float exposure = 1.0f,
-        bool applyGamma = false,
-        float maxRadiance = 0.0f);
+    [[nodiscard]] HDRLoadOptions ResolveHDRIBLQualityProfile(HDRIBLQualityProfile profile, float exposure = 1.0f,
+                                                             bool applyGamma = false, float maxRadiance = 0.0f);
 
     /**
      * @brief Cubemap face data
