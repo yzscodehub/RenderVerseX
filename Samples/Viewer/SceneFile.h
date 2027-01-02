@@ -3,6 +3,7 @@
 /** @file SceneFile.h @brief Reads a scene description and turns its shapes into a glTF model. */
 
 #include "Core/MathTypes.h"
+#include "Particle/ParticleEmitter.h"
 #include "RenderContracts/RenderFrameTypes.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Water/WaterSurface.h"
@@ -53,6 +54,13 @@ namespace RVX::Viewer
         Water::WaterSurface surface;
     };
 
+    struct SceneParticles
+    {
+        Vec3 position{0.0f};
+        Quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+        Particle::ParticleEmitter emitter;
+    };
+
     /** @brief Everything the viewer needs to show one scene. The format is described in Samples/Scenes/README.md. */
     struct SceneFile
     {
@@ -60,6 +68,7 @@ namespace RVX::Viewer
         SceneCamera camera;
         std::vector<SceneLight> lights;
         std::vector<SceneWater> water;
+        std::vector<SceneParticles> particles;
         /** Models to load. The first one holds the shapes of the scene file, if it has any. */
         std::vector<SceneModel> models;
         /** HDR image that lights the scene. Empty when @ref sky is used instead. */

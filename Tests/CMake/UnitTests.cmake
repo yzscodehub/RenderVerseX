@@ -929,6 +929,19 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
+    NAME ParticleModuleValidation
+    LANE unit
+    SOURCES ParticleModuleValidation/main.cpp
+    LIBS
+        RVX::Particle
+        RVX::Render
+    INCLUDES
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Particle/Private
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
+    TAGS subsystem.particle subsystem.render
+)
+
+rvx_add_gtest(
     NAME WaterModuleValidation
     LANE unit
     SOURCES WaterModuleValidation/main.cpp

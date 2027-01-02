@@ -77,6 +77,9 @@ set(PARTICLE_PRIVATE_HEADERS
 )
 
 set(PARTICLE_SOURCES
+    Private/Emitter/ParticleModule.cpp
+    Private/Emitter/ParticleRenderFeature.cpp
+    Private/Emitter/ParticleSimulation.cpp
     Private/ParticleSystem.cpp
     Private/ParticleSystemInstance.cpp
     Private/ParticleEffectRenderPolicy.cpp
@@ -137,7 +140,10 @@ target_link_libraries(${MODULE_NAME}
         RVX_Core
         RVX::RenderContracts
         RVX_Scene
+        RVX::ModuleApi
         RVX::ResourceRuntime
+    PRIVATE
+        RVX::Render
 )
 
 # ==============================================================================

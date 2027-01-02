@@ -910,6 +910,7 @@ namespace RVX
 
         /** @brief Draw something among the transparent objects of this frame. */
         void SubmitTransparentDraw(TransparentDraw draw) { m_transparentDraws.push_back(std::move(draw)); }
+        [[nodiscard]] size_t GetTransparentDrawCount() const noexcept { return m_transparentDraws.size(); }
         [[nodiscard]] std::vector<TransparentDraw> TakeTransparentDraws()
         {
             return std::exchange(m_transparentDraws, {});

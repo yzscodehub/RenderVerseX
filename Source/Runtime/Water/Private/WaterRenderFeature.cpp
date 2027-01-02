@@ -1,6 +1,7 @@
 #include "WaterRenderFeature.h"
 
 #include "RHI/RHIDevice.h"
+#include "Render/Features/SceneInputs.h"
 #include "Render/PipelineCache.h"
 #include "Render/Renderer/RenderClipConvention.h"
 #include "Render/Renderer/ViewData.h"
@@ -149,29 +150,23 @@ namespace
                 RGTextureViewHandle color;
                 RGTextureViewHandle reactiveMask;
                 RGTextureViewHandle depth;
-                RGTextureViewHandle sceneColor;
-                RGTextureViewHandle sceneDepth;
-                RGTextureViewHandle volumetricLighting;
-                RGTextureViewHandle environment;
-                RGBufferHandle exposure;
+                SceneInputs inputs;
             };
             static_cast<void>(builder.AddPass<PassData>(
                 "Water", RenderGraphPassType::Graphics,
-                [this, constants, scene = *scene, sceneDepth = depthSnapshot->depthSnapshot](RenderGraphBuilder& graph,
-                                                                                             PassData& data)
+                [this, constants, scene = *scene, depthSnapshot = *depthSnapshot](RenderGraphBuilder& graph,
+                                                                                  PassData& data)
                 {
                     for (RefCounted* resource :
                          {static_cast<RefCounted*>(constants.Get()), static_cast<RefCounted*>(m_vertices.Get()),
                           static_cast<RefCounted*>(m_indices.Get()), static_cast<RefCounted*>(m_setLayout.Get()),
-                          static_cast<RefCounted*>(m_sampler.Get()), static_cast<RefCounted*>(m_pipeline.Get()),
-                          static_cast<RefCounted*>(m_pipelineCache.GetNeutralVolumetricLightingView().Get())})
+                          static_cast<RefCounted*>(m_sampler.Get()), static_cast<RefCounted*>(m_pipeline.Get())})
                     {
                         static_cast<void>(graph.RetainSubmissionResource(Ref<RefCounted>(resource)));
                     }
-                    const auto view = [&graph](RGTextureHandle texture, RHIFormat format, RHITextureViewType type,
-                                               RHITextureDimension dimension = RHITextureDimension::Texture2D)
+                    const auto view = [&graph](RGTextureHandle texture, RHIFormat format, RHITextureViewType type)
                     {
-                        RHITextureViewDesc desc{.format = format, .dimension = dimension, .type = type};
+                        RHITextureViewDesc desc{.format = format, .type = type};
                         if (format == RHIFormat::D32_FLOAT)
                         {
                             desc.subresourceRange.aspect = RHITextureAspect::Depth;
@@ -179,8 +174,6 @@ namespace
                         return graph.CreateTextureView(texture, desc);
                     };
                     const RGAccessDesc draw = MakeRGAccessDesc(RHIResourceState::RenderTarget, RHIShaderStage::Pixel);
-                    const RGAccessDesc sample =
-                        MakeRGAccessDesc(RHIResourceState::ShaderResource, RHIShaderStage::Pixel);
                     data.color = graph.ReadWrite(
                         view(scene.hdrSceneColor, RHIFormat::RGBA16_FLOAT, RHITextureViewType::RenderTarget), draw);
                     data.reactiveMask = graph.ReadWrite(
@@ -188,30 +181,7 @@ namespace
                     data.depth = graph.Read(
                         view(scene.deviceDepth, RHIFormat::D32_FLOAT, RHITextureViewType::DepthStencil),
                         MakeRGAccessDesc(RHIResourceState::DepthRead, RHIShaderStage::Vertex | RHIShaderStage::Pixel));
-                    data.sceneColor = graph.Read(view(scene.opaqueSceneColorPyramid.texture, RHIFormat::RGBA16_FLOAT,
-                                                      RHITextureViewType::ShaderResource),
-                                                 sample);
-                    data.sceneDepth =
-                        graph.Read(view(sceneDepth, RHIFormat::D32_FLOAT, RHITextureViewType::ShaderResource), sample);
-                    if (!scene.volumetricIdentityRoute)
-                    {
-                        data.volumetricLighting =
-                            graph.Read(view(scene.integratedScatteringTransmittance, RHIFormat::RGBA16_FLOAT,
-                                            RHITextureViewType::ShaderResource, RHITextureDimension::Texture3D),
-                                       sample);
-                    }
-                    if (HasEnvironment())
-                    {
-                        const RGTextureHandle texture = m_view->environmentPrefilteredTexture;
-                        const RHITextureDesc* desc = graph.GetTextureDesc(texture);
-                        data.environment =
-                            graph.Read(view(texture, desc != nullptr ? desc->format : RHIFormat::Unknown,
-                                            RHITextureViewType::ShaderResource, RHITextureDimension::TextureCube),
-                                       sample);
-                    }
-                    data.exposure =
-                        graph.Read(scene.exposureState,
-                                   MakeRHIAccessSnapshot(RHIResourceState::ShaderResource, RHIShaderStage::Pixel));
+                    data.inputs.Declare(graph, scene, depthSnapshot, *m_view);
                 },
                 [this, constants, view = m_view,
                  count = static_cast<uint32>(m_items.size())](const PassData& data, RenderGraphPassContext& context)
@@ -228,16 +198,8 @@ namespace
             RHITextureView* const color = context.GetTextureView(data.color);
             RHITextureView* const reactiveMask = context.GetTextureView(data.reactiveMask);
             RHITextureView* const depth = context.GetTextureView(data.depth);
-            RHITextureView* const sceneColor = context.GetTextureView(data.sceneColor);
-            RHITextureView* const sceneDepth = context.GetTextureView(data.sceneDepth);
-            RHITextureView* const volumetricLighting = data.volumetricLighting.IsValid()
-                ? context.GetTextureView(data.volumetricLighting)
-                : m_pipelineCache.GetNeutralVolumetricLightingView().Get();
-            RHITextureView* const environment =
-                data.environment.IsValid() ? context.GetTextureView(data.environment) : m_noEnvironment.Get();
-            RHIBuffer* const exposure = context.GetBuffer(data.exposure);
-            if (color == nullptr || reactiveMask == nullptr || depth == nullptr || sceneColor == nullptr ||
-                sceneDepth == nullptr || volumetricLighting == nullptr || environment == nullptr || exposure == nullptr)
+            const SceneInputs::Views scene = data.inputs.Resolve(context, m_pipelineCache);
+            if (color == nullptr || reactiveMask == nullptr || depth == nullptr || !scene.AreComplete())
             {
                 context.MarkExecutionFailed("The water pass did not get its textures");
                 return;
@@ -262,12 +224,12 @@ namespace
                 RHIDescriptorSetDesc setDesc;
                 setDesc.SetLayout(m_setLayout.Get())
                     .BindBuffer(0, constants.Get(), uint64{i} * ConstantsStride, ConstantsStride)
-                    .BindTexture(1, sceneColor)
-                    .BindTexture(2, sceneDepth)
+                    .BindTexture(1, scene.color)
+                    .BindTexture(2, scene.depth)
                     .BindSampler(3, m_sampler.Get())
-                    .BindTexture(4, volumetricLighting)
-                    .BindBuffer(5, exposure)
-                    .BindTexture(6, environment);
+                    .BindTexture(4, scene.volumetricLighting)
+                    .BindBuffer(5, scene.exposure)
+                    .BindTexture(6, scene.environment);
                 RHIDescriptorSetRef set = m_device.CreateDescriptorSet(setDesc);
                 if (!set || !context.RetainSubmissionResource(Ref<RefCounted>(set.Get())))
                 {
@@ -295,11 +257,6 @@ namespace
             m_setLayout = m_device.CreateDescriptorSetLayout(setLayout);
             m_pipelineLayout = m_device.CreatePipelineLayout({.setLayouts = {m_setLayout.Get()}});
             m_sampler = m_device.CreateSampler(RHISamplerDesc::LinearClamp());
-            if (RHITextureRef cubemap = m_pipelineCache.GetFallbackEnvironmentIBLCubemapTexture())
-            {
-                m_noEnvironment = m_device.CreateTextureView(
-                    cubemap.Get(), {.format = cubemap->GetFormat(), .dimension = RHITextureDimension::TextureCube});
-            }
 
             const auto load = [&](RHIShaderStage stage, const char* entryPoint)
             {
@@ -419,8 +376,7 @@ namespace
             constants.shallowColorAndRefraction = Vec4(surface.shallowColor, surface.refraction);
             constants.deepColorAndFoam = Vec4(surface.deepColor, surface.foam);
             constants.foamColorAndHeight = Vec4(surface.foamColor, surface.foamHeight);
-            constants.absorptionAndEnvironment =
-                Vec4(surface.absorption, HasEnvironment() ? view.textureIBLIntensity : 0.0f);
+            constants.absorptionAndEnvironment = Vec4(surface.absorption, SceneInputs::GetEnvironmentIntensity(view));
             constants.sunDirectionAndMips = Vec4(normalize(-view.directionalLightDirection),
                                                  static_cast<float32>(view.textureIBLPrefilteredMipLevels));
             constants.sunIlluminance = Vec4(view.directionalLightColor * view.directionalLightIntensity, 0.0f);
@@ -445,11 +401,6 @@ namespace
             return constants;
         }
 
-        [[nodiscard]] bool HasEnvironment() const
-        {
-            return m_view->textureIBLEnabled != 0 && m_view->environmentPrefilteredTexture.IsValid();
-        }
-
         RenderFeatureId m_id;
         IRHIDevice& m_device;
         PipelineCache& m_pipelineCache;
@@ -461,7 +412,6 @@ namespace
         RHIShaderRef m_vertexShader;
         RHIShaderRef m_pixelShader;
         RHISamplerRef m_sampler;
-        RHITextureViewRef m_noEnvironment;
         RHIPipelineRef m_pipeline;
         RHIBufferRef m_vertices;
         RHIBufferRef m_indices;

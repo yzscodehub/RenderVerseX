@@ -107,6 +107,7 @@ IWorldModule ──Publish<T>(实体, 版本, 值)──▶ 通道 ──随每�
 | 写一个 `IRenderFeature`，声明读写哪些资源 | 需要自己的 Pass | 水、河流、调试画线 |
 
 先后顺序由声明的读写关系决定，不靠优先级数字。没有声明先后的，模块的步骤排在不透明之后、透明之前。
+要和玻璃一起排序的，用 `RenderGraphBlackboard::SubmitTransparentDraw` 提交，不需要自己的 Pass。
 深度快照按需生成，要读它的步骤在 `NeedsSceneDepthSnapshot` 里说明。透明列表由渲染器从远到近统一排序，
 这就解决了现在粒子和玻璃先后顺序不对的问题。
 
@@ -139,7 +140,7 @@ IWorldModule ──Publish<T>(实体, 版本, 值)──▶ 通道 ──随每�
 2. 模块接口、片段归属、公共的运行时对象表，加上最小模块。已完成，在 `Source/Runtime/ModuleApi`。
 3. 通用渲染通道，允许模块登记 `IRenderFeature`，加上最小模块的绘制。已完成。
 4. 水接入，改写成 `IRenderFeature`，验证自己的 Pass。已完成，场景是 `waterside`。
-5. 粒子接入，验证透明列表的排序。
+5. 粒子接入，验证透明列表的排序。已完成，场景是 `fire-and-smoke`。
 6. 植被、地表和河流接入。
 7. 一次删掉旧的固定通道和只用它的旧样例，包括已经没人用的地形通道。
    四种数据走的是同一批代码，逐个删要把同样的地方改四遍。

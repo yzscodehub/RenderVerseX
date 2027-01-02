@@ -13,6 +13,7 @@ target_link_libraries(RenderVerseViewer PRIVATE
     RVX::EngineDevelopmentComposition
     RVX::Geometry
     RVX::HAL
+    RVX::Particle
     RVX::Render
     RVX::ResourceRuntime
     RVX::ResourceSceneAdapters

@@ -824,6 +824,7 @@ namespace RVX
 
         /** @brief Strong neutral cubemap used when no admitted reflection source exists. */
         RHITextureRef GetFallbackEnvironmentIBLCubemapTexture() const;
+        RHITextureView* GetFallbackEnvironmentIBLCubemapView() const;
 
         /** @brief Descriptor layout for screen HDR/depth/normal/material outline inputs. */
         RHIDescriptorSetLayout* GetScreenSpaceOutlineSetLayout() const;

@@ -537,6 +537,55 @@ namespace
         return result;
     }
 
+    [[nodiscard]] SceneParticles ReadParticles(const Json& node, const std::string& where)
+    {
+        CheckNames(node, where, {"position",   "rotation",       "maxParticles",   "rate",         "lifetime",
+                                 "spawnSize",  "velocity",       "velocitySpread", "acceleration", "drag",
+                                 "turbulence", "turbulenceSize", "stretch",        "spin",         "sizeSpread",
+                                 "stages",     "detail",         "softness",       "warmup",       "seed"});
+        SceneParticles result;
+        Particle::ParticleEmitter& emitter = result.emitter;
+        result.position = ReadVec3(node, "position", result.position, where);
+        const Vec3 degrees = ReadVec3(node, "rotation", Vec3(0.0f), where);
+        result.rotation = QuatFromEuler(Vec3(radians(degrees.x), radians(degrees.y), radians(degrees.z)));
+        emitter.maxParticles = static_cast<uint32>(ReadNumber(node, "maxParticles", 256.0f, where));
+        emitter.rate = ReadNumber(node, "rate", emitter.rate, where);
+        if (node.contains("lifetime"))
+            emitter.lifetime = ReadVec2(node["lifetime"], where + ".lifetime");
+        emitter.spawnSize = ReadVec3(node, "spawnSize", emitter.spawnSize, where);
+        emitter.velocity = ReadVec3(node, "velocity", emitter.velocity, where);
+        emitter.velocitySpread = ReadVec3(node, "velocitySpread", emitter.velocitySpread, where);
+        emitter.acceleration = ReadVec3(node, "acceleration", emitter.acceleration, where);
+        emitter.drag = ReadNumber(node, "drag", emitter.drag, where);
+        emitter.turbulence = ReadNumber(node, "turbulence", emitter.turbulence, where);
+        emitter.turbulenceSize = ReadNumber(node, "turbulenceSize", emitter.turbulenceSize, where);
+        emitter.stretch = ReadNumber(node, "stretch", emitter.stretch, where);
+        emitter.spin = radians(ReadNumber(node, "spin", 30.0f, where));
+        emitter.sizeSpread = ReadNumber(node, "sizeSpread", emitter.sizeSpread, where);
+        emitter.detail = ReadNumber(node, "detail", emitter.detail, where);
+        emitter.softness = ReadNumber(node, "softness", emitter.softness, where);
+        emitter.warmup = ReadNumber(node, "warmup", emitter.warmup, where);
+        emitter.seed = static_cast<uint32>(ReadNumber(node, "seed", 1.0f, where));
+        const Json stages = node.value("stages", Json::array());
+        if (stages.empty() || stages.size() > Particle::MaxStages)
+            Fail(where + ".stages", "expected 1 to " + std::to_string(Particle::MaxStages) + " stages");
+        emitter.stageCount = 0;
+        for (const Json& stage : stages)
+        {
+            const std::string stageWhere = where + ".stages[" + std::to_string(emitter.stageCount) + "]";
+            CheckNames(stage, stageWhere, {"time", "size", "opacity", "color", "emission"});
+            Particle::ParticleStage& target = emitter.stages[emitter.stageCount++];
+            target.time = ReadNumber(stage, "time", target.time, stageWhere);
+            target.size = ReadNumber(stage, "size", target.size, stageWhere);
+            target.opacity = ReadNumber(stage, "opacity", target.opacity, stageWhere);
+            target.color = ReadColor(stage, "color", target.color, stageWhere);
+            target.emission = ReadVec3(stage, "emission", target.emission, stageWhere);
+        }
+        if (const std::string problem = Particle::FindProblem(emitter); !problem.empty())
+            Fail(where, problem);
+        return result;
+    }
+
     /** A model is a file name, or an object that also says where it stands and what it does. */
     [[nodiscard]] SceneModel ReadModel(const Json& node, const std::filesystem::path& folder, const std::string& where)
     {
@@ -632,7 +681,7 @@ namespace
     {
         CheckNames(root, "scene",
                    {"title", "shows", "camera", "environment", "settings", "materials", "objects", "models", "lights",
-                    "water", "captureFrame"});
+                    "water", "particles", "captureFrame"});
         scene.title = ReadText(root.value("title", Json(file.stem().string())), "title");
 
         if (root.contains("camera"))
@@ -668,6 +717,10 @@ namespace
         const Json water = root.value("water", Json::array());
         for (size_t index = 0; index < water.size(); ++index)
             scene.water.push_back(ReadWater(water[index], "water[" + std::to_string(index) + "]"));
+
+        const Json particles = root.value("particles", Json::array());
+        for (size_t index = 0; index < particles.size(); ++index)
+            scene.particles.push_back(ReadParticles(particles[index], "particles[" + std::to_string(index) + "]"));
 
         const Json materials = root.value("materials", Json::object());
         const Json objects = root.value("objects", Json::array());

@@ -150,6 +150,7 @@ namespace RVX
             uint32 observedExecutedGraphPassCount = 0;
             std::vector<std::string> observedGraphPassNames{};
             std::string semanticExecutionDiagnostic{};
+            bool completesWithoutPass = false;
             bool executionEvidenceFinalized = false;
         };
 

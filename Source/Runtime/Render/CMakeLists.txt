@@ -351,6 +351,7 @@ target_sources(RVX_RenderComposition PRIVATE
     Private/Features/SceneDepthSnapshotBuilder.cpp
     Private/Features/ReflectionFeatureAdapter.cpp
     Private/Features/TranslucencyFeatureAdapter.cpp
+    Private/Features/SceneInputs.cpp
     Private/Features/TransparentDrawQueue.cpp
     Private/Features/VolumetricLightingFeatureAdapter.cpp
     Private/Features/PostProcessPipelineFeatureAdapter.cpp

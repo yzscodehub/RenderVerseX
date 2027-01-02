@@ -8,6 +8,7 @@
 #include "Engine/Engine.h"
 #include "EngineDevelopmentComposition/EngineDevelopmentComposition.h"
 #include "Render/Policy/RenderPolicyTypes.h"
+#include "Particle/ParticleModule.h"
 #include "Render/RenderSubsystem.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Input/InputSubsystem.h"
@@ -170,6 +171,7 @@ namespace
             CreateScene(scene);
             Load();
             PlaceModels(scene);
+            StartParticles(scene);
             if (m_options.measureFrames != 0)
                 Measure(scene);
             else if (m_options.capture.empty())
@@ -204,6 +206,7 @@ namespace
             config.resourceManager.asyncThreadCount = 4;
             m_engine.SetConfig(config);
             m_engine.AddModule(std::make_unique<Water::WaterModule>());
+            m_engine.AddModule(std::make_unique<Particle::ParticleModule>());
 
             auto* window = m_engine.AddSubsystem<WindowSubsystem>();
             WindowConfig windowConfig;
@@ -310,6 +313,18 @@ namespace
             auto& cameras = m_world->GetCameraService();
             return cameras.SetPose(m_camera, {.position = m_position}) &&
                 cameras.LookAt(m_camera, m_position + m_forward);
+        }
+
+        /** Particles begin when everything is loaded, so that a picture can be repeated. */
+        void StartParticles(const SceneFile& scene)
+        {
+            for (const SceneParticles& particles : scene.particles)
+            {
+                SceneECS::RuntimeEntityDesc desc;
+                desc.localTransform.translation = particles.position;
+                desc.localTransform.rotation = particles.rotation;
+                Spawn(desc, particles.emitter);
+            }
         }
 
         /** Put every model at its place in the scene and start its animation. */

@@ -6379,6 +6379,11 @@ RHIDescriptorSetRef PipelineCache::GetFrameDescriptorSetSnapshot() const
     return m_frameBindings->GetFrameDescriptorSet();
 }
 
+RHITextureView* PipelineCache::GetFallbackEnvironmentIBLCubemapView() const
+{
+    return m_frameBindings->GetFallbackEnvironmentIBLCubemapView().Get();
+}
+
 RHITextureRef PipelineCache::GetFallbackEnvironmentIBLCubemapTexture() const
 {
     return m_frameBindings->GetFallbackEnvironmentIBLCubemapTexture();

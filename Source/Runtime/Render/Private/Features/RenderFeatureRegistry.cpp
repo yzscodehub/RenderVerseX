@@ -872,6 +872,7 @@ RenderFeatureRegistryCode RenderFeatureRegistry::AddPasses(
 
         const ScopedRenderSetupMeasurement featureTiming(entry->descriptor.name, RenderSetupScope::Feature);
         const size_t firstPassIndex = builder.GetGraph().GetRecordedPassCount();
+        const size_t firstTransparentDraw = blackboard.GetTransparentDrawCount();
         {
             const ScopedRenderSetupMeasurement setup("RegisterFeaturePasses");
             entry->feature->AddPasses(builder, blackboard);
@@ -880,6 +881,9 @@ RenderFeatureRegistryCode RenderFeatureRegistry::AddPasses(
 
         FeatureGraphRegistration graphRegistration;
         graphRegistration.featureId = featureId;
+        // The translucency feature runs these, so they need no pass of their own.
+        graphRegistration.completesWithoutPass = blackboard.GetTransparentDrawCount() > firstTransparentDraw ||
+            (entry->descriptor.allowsDataOnlyCompletion && !entry->descriptor.producedResources.empty());
         for (size_t passIndex = firstPassIndex;
              passIndex < endPassIndex;
              ++passIndex)
@@ -1057,18 +1061,11 @@ RenderFeatureRegistryCode RenderFeatureRegistry::FinalizeGraphExecution(
                 return active.featureId == registration.featureId &&
                        active.addPasses;
             });
-        evidence.contractCompletedWithoutGraphWork =
-            entry->descriptor.allowsDataOnlyCompletion &&
-            !entry->descriptor.producedResources.empty() &&
-            registration.passIndices.empty() &&
-            registration.observedGraphPassCount == 0 &&
-            registration.observedExecutedGraphPassCount == 0 &&
-            registration.executionEvidenceFinalized &&
-            registration.semanticExecutionDiagnostic.empty() &&
-            activeIt != m_activeFeatures.end() &&
-            !activeIt->fallbackUsed &&
-            activeIt->readiness.IsReadyToExecute() &&
-            activeIt->readiness.diagnostic.empty();
+        evidence.contractCompletedWithoutGraphWork = registration.completesWithoutPass &&
+            registration.passIndices.empty() && registration.observedGraphPassCount == 0 &&
+            registration.observedExecutedGraphPassCount == 0 && registration.executionEvidenceFinalized &&
+            registration.semanticExecutionDiagnostic.empty() && activeIt != m_activeFeatures.end() &&
+            !activeIt->fallbackUsed && activeIt->readiness.IsReadyToExecute() && activeIt->readiness.diagnostic.empty();
         entry->feature->OnGraphExecutionFinalized(evidence);
     }
 
@@ -1151,16 +1148,11 @@ RenderExecutionReceipt RenderFeatureRegistry::CollectExecutionReceipt(
                     registration->observedExecutedGraphPassCount;
                 featureReceipt.graphPassNames =
                     registration->observedGraphPassNames;
-                featureReceipt.contractCompletedWithoutGraphWork =
-                    entry->descriptor.allowsDataOnlyCompletion &&
-                    !entry->descriptor.producedResources.empty() &&
-                    registration->passIndices.empty() &&
-                    registration->observedGraphPassCount == 0 &&
+                featureReceipt.contractCompletedWithoutGraphWork = registration->completesWithoutPass &&
+                    registration->passIndices.empty() && registration->observedGraphPassCount == 0 &&
                     registration->observedExecutedGraphPassCount == 0 &&
-                    registration->semanticExecutionDiagnostic.empty() &&
-                    !active.fallbackUsed &&
-                    active.readiness.IsReadyToExecute() &&
-                    active.readiness.diagnostic.empty() &&
+                    registration->semanticExecutionDiagnostic.empty() && !active.fallbackUsed &&
+                    active.readiness.IsReadyToExecute() && active.readiness.diagnostic.empty() &&
                     featureReceipt.diagnostic.empty();
                 featureReceipt.readiness.executed =
                     featureReceipt.readiness.IsReadyToExecute() &&
