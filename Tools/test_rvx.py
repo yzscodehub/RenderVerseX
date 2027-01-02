@@ -77,5 +77,27 @@ class CompareResultsTests(unittest.TestCase):
                                        {"captures": {"room": "crash"}}), [])
 
 
+class AcceptBaselineTests(unittest.TestCase):
+    def accept(self, failed: list[str], allow: bool) -> bool:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "latest").mkdir()
+            (root / "latest/result.json").write_text(json.dumps({
+                "commit": "0" * 40, "modified": False,
+                "tests": {"unit": {"total": 1, "failed": failed, "notRun": []}}}), encoding="utf-8")
+            with mock.patch.object(rvx, "BASELINE", root / "baseline"), \
+                    mock.patch.object(rvx, "LATEST", root / "latest"):
+                try:
+                    rvx.accept_baseline(allow)
+                except SystemExit:
+                    pass
+                return (root / "baseline/result.json").is_file()
+
+    def test_failures_need_an_explicit_flag(self) -> None:
+        self.assertTrue(self.accept([], False))
+        self.assertFalse(self.accept(["broken"], False))
+        self.assertTrue(self.accept(["broken"], True))
+
+
 if __name__ == "__main__":
     unittest.main()

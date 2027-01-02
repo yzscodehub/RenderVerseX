@@ -134,7 +134,8 @@ def capture_one(config: str, item: dict, folder: Path) -> str:
     log = folder / f"{item['id']}.log"
     with log.open("wb") as stream:
         try:
-            code = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT,
+            # The shader cache lives in the working directory. Sample tests run here too.
+            code = subprocess.run(command, cwd=host, stdout=stream, stderr=subprocess.STDOUT,
                                   timeout=90).returncode
         except subprocess.TimeoutExpired:
             return "timed out after 90 s"
@@ -246,13 +247,18 @@ def save(config: str, **parts: dict) -> dict:
     return result
 
 
-def accept_baseline() -> int:
+def accept_baseline(allow_failures: bool) -> int:
     path = LATEST / "result.json"
     if not path.is_file():
         sys.exit("Run 'rvx.py check' first.")
     result = json.loads(path.read_text(encoding="utf-8"))
     if result["modified"]:
         sys.exit("The latest results come from uncommitted changes. Commit and run the check again.")
+    failed = [name for lane in result.get("tests", {}).values() for name in lane["failed"]]
+    failed += [name for name, state in result.get("captures", {}).items() if state != "ok"]
+    if failed and not allow_failures:
+        sys.exit("Not accepted, these failed:\n  " + "\n  ".join(failed)
+                 + "\nFix them, or pass --known-failures to record them.")
     if BASELINE.exists():
         shutil.rmtree(BASELINE)
     BASELINE.mkdir(parents=True)
@@ -269,10 +275,12 @@ def main() -> int:
     parser.add_argument("command", choices=("build", "test", "capture", "check", "baseline"))
     parser.add_argument("names", nargs="*", help="build targets or capture ids")
     parser.add_argument("--config", choices=("release", "debug"), default="release")
+    parser.add_argument("--known-failures", action="store_true",
+                        help="let 'baseline' accept results that contain failures")
     options = parser.parse_args()
     targets = ["RVXValidationAll", "RenderVerseSamplesCooked", "RVXCook"]
     if options.command == "baseline":
-        return accept_baseline()
+        return accept_baseline(options.known_failures)
     if options.command == "build":
         return 0 if build(options.config, options.names or targets) else 1
     if options.command == "test":
