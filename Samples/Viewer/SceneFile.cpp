@@ -11,6 +11,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <map>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -232,21 +233,33 @@ namespace
             if (std::filesystem::exists(model))
                 return model;
             std::filesystem::create_directories(folder);
+            // The model comes last, because its presence means that the pair can be used.
             WriteFile(folder / (stem + ".bin"), binary);
-            // The model appears last and complete, because its presence means the pair can be used.
-            const std::filesystem::path partial = folder / (stem + ".partial");
-            WriteFile(partial, m_gltf.dump());
-            std::filesystem::rename(partial, model);
+            WriteFile(model, m_gltf.dump());
             return model;
         }
 
     private:
+        /** Other viewers may write the same file now. The content is the same, so any complete one will do. */
         static void WriteFile(const std::filesystem::path& path, const std::string& content)
         {
-            std::ofstream stream(path, std::ios::binary);
-            stream.write(content.data(), static_cast<std::streamsize>(content.size()));
-            if (!stream.good())
-                Fail(path.string(), "could not be written");
+            std::filesystem::path partial = path;
+            partial += "." + std::to_string(std::random_device{}()) + ".partial";
+            {
+                std::ofstream stream(partial, std::ios::binary);
+                stream.write(content.data(), static_cast<std::streamsize>(content.size()));
+                stream.close();
+                if (!stream.good())
+                    Fail(path.string(), "could not be written");
+            }
+            std::error_code problem;
+            std::filesystem::rename(partial, path, problem);
+            if (!problem)
+                return;
+            std::error_code ignored;
+            std::filesystem::remove(partial, ignored);
+            if (!std::filesystem::exists(path))
+                Fail(path.string(), problem.message());
         }
 
         [[nodiscard]] static std::vector<Json> ReadChoices(const Json& object, const char* name,
