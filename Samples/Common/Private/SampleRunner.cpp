@@ -3553,125 +3553,6 @@ namespace
             return result;
         }
 
-        [[nodiscard]] SampleWeightedBlendedOITExecutionDiagnostics
-            MakeSampleWeightedBlendedOITExecutionDiagnostics(
-                const RenderDiagnosticsSnapshot& renderDiagnostics)
-        {
-            constexpr std::string_view ClearPassName =
-                "WeightedBlendedOITClear";
-            constexpr std::string_view MeshWeightedPassName =
-                "TransparentWeightedBlendedOIT";
-            constexpr std::string_view ParticleWeightedPassName =
-                "ParticleWeightedBlendedOIT";
-            constexpr std::string_view CompositePassName =
-                "WeightedBlendedOITComposite";
-
-            SampleWeightedBlendedOITExecutionDiagnostics result;
-            const RenderFrameFeatureDiagnostics& frameFeatures =
-                renderDiagnostics.frameFeatures;
-            const RenderExecutionReceipt& receipt =
-                frameFeatures.executionReceipt;
-
-            result.available = frameFeatures.available && receipt.available;
-            result.executionReceiptSchemaVersion = receipt.schemaVersion;
-            result.executionReceiptStructurallyValid =
-                receipt.IsStructurallyValid();
-            result.executionReceiptAvailable = receipt.available;
-            result.executionReceiptGraphComposed = receipt.graphComposed;
-            result.executionReceiptExecutionSucceeded =
-                receipt.executionSucceeded;
-            result.executionReceiptPresented = receipt.presented;
-            result.executionReceiptSucceeded = receipt.succeeded;
-            result.frameFeatureSequence = frameFeatures.frameSequence;
-            result.receiptFrameSequence = receipt.frameIdentity.frameSequence;
-            result.lastPresentedFrameSequence =
-                renderDiagnostics.lastPresentedFrameSequence;
-            result.presentedFrameAligned =
-                result.frameFeatureSequence != 0 &&
-                result.frameFeatureSequence == result.receiptFrameSequence &&
-                result.receiptFrameSequence ==
-                    result.lastPresentedFrameSequence;
-            result.mainView = receipt.viewIdentity.role == ViewRole::Main &&
-                receipt.viewIdentity.subViewIndex == 0;
-
-            const auto feature = std::find_if(
-                receipt.features.begin(), receipt.features.end(),
-                [](const RenderFeatureExecutionReceipt& candidate)
-                {
-                    return candidate.featureId ==
-                        BuiltinRenderFeatureIds::Translucency;
-                });
-            if (feature == receipt.features.end())
-            {
-                result.diagnostic = receipt.diagnostic.empty()
-                    ? "Presented render receipt does not contain the translucent feature"
-                    : receipt.diagnostic;
-                return result;
-            }
-
-            result.featureFound = true;
-            result.featureSelected = feature->selected;
-            result.featureRequired =
-                feature->requirement == RenderFeatureRequirement::Required;
-            result.featureExecuted = feature->readiness.executed;
-            result.featureFallbackUsed = feature->fallbackUsed;
-            result.featureGraphPassCount = feature->graphPassCount;
-            result.featureExecutedGraphPassCount =
-                feature->executedGraphPassCount;
-            result.allFeatureGraphPassesExecuted =
-                result.featureGraphPassCount != 0 &&
-                result.featureExecutedGraphPassCount ==
-                    result.featureGraphPassCount;
-            result.diagnostic = feature->diagnostic;
-
-            uint32 clearIndex = std::numeric_limits<uint32>::max();
-            uint32 firstWeightedIndex = std::numeric_limits<uint32>::max();
-            uint32 lastWeightedIndex = 0;
-            uint32 compositeIndex = std::numeric_limits<uint32>::max();
-            for (uint32 index = 0;
-                 index < static_cast<uint32>(feature->graphPassNames.size());
-                 ++index)
-            {
-                const std::string& passName = feature->graphPassNames[index];
-                if (passName == ClearPassName)
-                {
-                    ++result.clearGraphPassCount;
-                    clearIndex = index;
-                }
-                else if (passName == MeshWeightedPassName)
-                {
-                    ++result.meshWeightedGraphPassCount;
-                    firstWeightedIndex = std::min(firstWeightedIndex, index);
-                    lastWeightedIndex = std::max(lastWeightedIndex, index);
-                }
-                else if (passName == ParticleWeightedPassName)
-                {
-                    ++result.particleWeightedGraphPassCount;
-                    firstWeightedIndex = std::min(firstWeightedIndex, index);
-                    lastWeightedIndex = std::max(lastWeightedIndex, index);
-                }
-                else if (passName == CompositePassName)
-                {
-                    ++result.compositeGraphPassCount;
-                    compositeIndex = index;
-                }
-            }
-
-            result.passOrderValid = result.clearGraphPassCount == 1 &&
-                result.meshWeightedGraphPassCount +
-                        result.particleWeightedGraphPassCount !=
-                    0 &&
-                result.compositeGraphPassCount == 1 &&
-                clearIndex < firstWeightedIndex &&
-                lastWeightedIndex < compositeIndex;
-            if (result.diagnostic.empty() && !result.passOrderValid)
-            {
-                result.diagnostic =
-                    "Translucent feature did not record clear, weighted accumulation, and composite in the required order";
-            }
-            return result;
-        }
-
         SampleRenderDiagnostics MakeSampleRenderDiagnostics(
             const RenderDiagnosticsSnapshot& renderDiagnostics,
             const Engine& engine,
@@ -3959,9 +3840,6 @@ namespace
                     renderDiagnostics);
             result.toonOutlineActualExecution =
                 ProjectSampleToonOutlineExecutionDiagnostics(
-                    renderDiagnostics);
-            result.weightedBlendedOITActualExecution =
-                MakeSampleWeightedBlendedOITExecutionDiagnostics(
                     renderDiagnostics);
             result.transparentAlphaBlendDrawCount =
                 diagnostics.transparent.alphaBlendDrawCount;

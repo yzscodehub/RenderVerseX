@@ -23,8 +23,6 @@
 #include "Render/Policy/RenderPolicyDiagnostics.h"
 #include "Render/Passes/CameraVelocityPass.h"
 #include "Render/Passes/ObjectVelocityPass.h"
-#include "Render/Passes/ParticleFeaturePass.h"
-#include "Render/Passes/WaterFeaturePass.h"
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
@@ -76,8 +74,6 @@ namespace RVX
     class IShaderProgramProvider;
     class DepthPrepass;
     class OpaquePass;
-    class ParticleFeaturePass;
-    class WaterFeaturePass;
     class DefaultRenderComposition;
     class ReflectionFramePlan;
     class LocalShadowFramePlan;
@@ -139,9 +135,6 @@ namespace RVX
         size_t providerCount = 0;
         size_t skippedProviderCount = 0;
         size_t particleItemCount = 0;
-        size_t particleMetadataOnlyCount = 0;
-        size_t particleCpuPacketReadyCount = 0;
-        size_t particleSortingSupportedCount = 0;
         size_t waterItemCount = 0;
         size_t terrainItemCount = 0;
         uint64 fallbackOwnerId = 0;

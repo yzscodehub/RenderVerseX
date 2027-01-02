@@ -162,7 +162,6 @@ target_sources(RVX_RenderFoundation PRIVATE
     Private/Lighting/LocalShadowFramePlan.cpp
     Private/Lighting/LocalShadowAtlas.cpp
     Private/Reflection/ReflectionFramePlan.cpp
-    Private/Translucency/TranslucencyFramePlan.cpp
     Private/GPUDriven/GPUCulling.cpp
 )
 
@@ -270,28 +269,6 @@ target_link_libraries(RVX_RenderPostProcess PUBLIC
 )
 add_library(RVX::RenderPostProcess ALIAS RVX_RenderPostProcess)
 
-add_library(RVX_RenderParticles STATIC)
-target_sources(RVX_RenderParticles PRIVATE
-    Private/Particles/ParticleBillboardDrawPlan.cpp
-    Private/Passes/ParticleFeaturePass.cpp
-)
-rvx_configure_render_component(RVX_RenderParticles)
-target_link_libraries(RVX_RenderParticles PUBLIC
-    RVX::RenderFoundation
-    RVX::RenderGraph
-)
-add_library(RVX::RenderParticles ALIAS RVX_RenderParticles)
-
-add_library(RVX_RenderWater STATIC)
-target_sources(RVX_RenderWater PRIVATE
-    Private/Passes/WaterFeaturePass.cpp
-)
-rvx_configure_render_component(RVX_RenderWater)
-target_link_libraries(RVX_RenderWater PUBLIC
-    RVX::RenderFoundation
-    RVX::RenderGraph
-)
-add_library(RVX::RenderWater ALIAS RVX_RenderWater)
 
 add_library(RVX_RenderRayTracing STATIC)
 target_sources(RVX_RenderRayTracing PRIVATE
@@ -362,8 +339,6 @@ target_link_libraries(RVX_RenderComposition PUBLIC
     RVX::RenderLighting
     RVX::RenderAnimationDeform
     RVX::RenderPostProcess
-    RVX::RenderParticles
-    RVX::RenderWater
     RVX::RenderRayTracing
 )
 add_library(RVX::RenderComposition ALIAS RVX_RenderComposition)
@@ -416,16 +391,6 @@ rvx_register_module_target(
     TARGET RVX_RenderPostProcess
     MODULE Render
     ALIASES RVX::RenderPostProcess
-)
-rvx_register_module_target(
-    TARGET RVX_RenderParticles
-    MODULE Render
-    ALIASES RVX::RenderParticles
-)
-rvx_register_module_target(
-    TARGET RVX_RenderWater
-    MODULE Render
-    ALIASES RVX::RenderWater
 )
 rvx_register_module_target(
     TARGET RVX_RenderRayTracing

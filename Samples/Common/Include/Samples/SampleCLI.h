@@ -1167,72 +1167,6 @@ namespace RVX
         }
     };
 
-    /**
-     * @brief Presentation-bound proof that the translucent feature completed
-     *        one weighted-blended OIT transaction.
-     *
-     * The projection deliberately contains only stable receipt facts. Sample
-     * scenarios cannot infer it from quality policy, material authoring, or
-     * graph scheduling: a presented, current renderer receipt must prove the
-     * clear, at least one mesh/particle accumulation contributor, and the
-     * composite in that exact order.
-     */
-    struct SampleWeightedBlendedOITExecutionDiagnostics
-    {
-        bool available = false;
-        uint32 executionReceiptSchemaVersion = 0;
-        bool executionReceiptStructurallyValid = false;
-        bool executionReceiptAvailable = false;
-        bool executionReceiptGraphComposed = false;
-        bool executionReceiptExecutionSucceeded = false;
-        bool executionReceiptPresented = false;
-        bool executionReceiptSucceeded = false;
-        uint64 frameFeatureSequence = 0;
-        uint64 receiptFrameSequence = 0;
-        uint64 lastPresentedFrameSequence = 0;
-        bool presentedFrameAligned = false;
-        bool mainView = false;
-
-        bool featureFound = false;
-        bool featureSelected = false;
-        bool featureRequired = false;
-        bool featureExecuted = false;
-        bool featureFallbackUsed = false;
-        bool allFeatureGraphPassesExecuted = false;
-        uint32 featureGraphPassCount = 0;
-        uint32 featureExecutedGraphPassCount = 0;
-        uint32 clearGraphPassCount = 0;
-        uint32 meshWeightedGraphPassCount = 0;
-        uint32 particleWeightedGraphPassCount = 0;
-        uint32 compositeGraphPassCount = 0;
-        bool passOrderValid = false;
-        std::string diagnostic;
-
-        [[nodiscard]] bool HasQualifiedExecution() const noexcept
-        {
-            const bool presentedMainView =
-                presentedFrameAligned && frameFeatureSequence != 0 &&
-                frameFeatureSequence == receiptFrameSequence &&
-                receiptFrameSequence == lastPresentedFrameSequence && mainView;
-            const uint32 weightedContributorCount =
-                meshWeightedGraphPassCount + particleWeightedGraphPassCount;
-            return available &&
-                   IsCurrentRenderExecutionReceiptSchema(
-                       executionReceiptSchemaVersion) &&
-                   executionReceiptStructurallyValid &&
-                   executionReceiptAvailable && executionReceiptGraphComposed &&
-                   executionReceiptExecutionSucceeded &&
-                   executionReceiptPresented && executionReceiptSucceeded &&
-                   presentedMainView && featureFound && featureSelected &&
-                   featureRequired && featureExecuted && !featureFallbackUsed &&
-                   featureGraphPassCount != 0 &&
-                   featureExecutedGraphPassCount == featureGraphPassCount &&
-                   allFeatureGraphPassesExecuted && clearGraphPassCount == 1 &&
-                   weightedContributorCount != 0 && compositeGraphPassCount == 1 &&
-                   passOrderValid && diagnostic.empty();
-        }
-    };
-
     struct SampleGeometryPageActivity
     {
         uint64 assetId = 0;
@@ -1353,9 +1287,6 @@ namespace RVX
         SampleToonLightingExecutionDiagnostics toonLightingActualExecution{};
         /** Exact, main-view execution projection for HDR Toon outlines. */
         SampleToonOutlineExecutionDiagnostics toonOutlineActualExecution{};
-        /** Exact main-view receipt projection for GFX22 weighted-blended OIT. */
-        SampleWeightedBlendedOITExecutionDiagnostics
-            weightedBlendedOITActualExecution{};
         /** Renderer-owned GFX15 sorted-translucency receipt facts. */
         uint32 transparentAlphaBlendDrawCount = 0;
         uint32 transparentPremultipliedDrawCount = 0;

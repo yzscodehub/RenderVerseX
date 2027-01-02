@@ -119,13 +119,6 @@
     {"asset":"Skybox.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
     {"asset":"Skybox.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
 
-    {"asset":"Particle/ParticleBillboard.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
-    {"asset":"Particle/ParticleBillboard.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
-    {"asset":"Particle/ParticleBillboard.hlsl","stage":"Pixel","entry":"PSWeightedBlendedOIT","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
-    {"asset":"Particle/ParticleBillboard.hlsl","stage":"Vertex","entry":"DistortionVS","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
-    {"asset":"Particle/ParticleBillboard.hlsl","stage":"Pixel","entry":"PSDistortionMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
-    {"asset":"Particle/ParticleBillboard.hlsl","stage":"Vertex","entry":"DistortionCompositeVS","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
-    {"asset":"Particle/ParticleBillboard.hlsl","stage":"Pixel","entry":"DistortionCompositePS","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
 
     {"asset":"Translucency/WeightedBlendedOITComposite.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
     {"asset":"Translucency/WeightedBlendedOITComposite.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
@@ -136,8 +129,6 @@
     {"asset":"Water/River.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"]},
     {"asset":"Water/Water.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"]},
     {"asset":"Water/Water.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"]},
-    {"asset":"Water/WaterSurface.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
-    {"asset":"Water/WaterSurface.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
 
     {"asset":"GPUDriven/GPUCulling.hlsl","stage":"Compute","entry":"CSFrustumCull","backends":["DX12","Vulkan"]},
     {"asset":"Geometry/VirtualGeometry.hlsl","stage":"Compute","entry":"CSCullLeaves","backends":["DX12","Vulkan"]},

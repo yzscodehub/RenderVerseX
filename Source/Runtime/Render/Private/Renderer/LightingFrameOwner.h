@@ -12,7 +12,6 @@ namespace RVX
 {
     class ClusteredLighting;
     class LightManager;
-    class ParticleFeaturePass;
     class PipelineCache;
     class RenderGraph;
     class RenderResourceRegistry;
@@ -44,7 +43,6 @@ namespace RVX
         const ViewData& view;
         const ShadowPassConfig& shadowConfig;
         const RenderResourceRegistry* resources = nullptr;
-        ParticleFeaturePass* particles = nullptr;
         bool environmentIBLRequested = false;
     };
 

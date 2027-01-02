@@ -27,8 +27,6 @@
 #include "Render/Policy/RenderPolicyDiagnostics.h"
 #include "Render/Passes/CameraVelocityPass.h"
 #include "Render/Passes/ObjectVelocityPass.h"
-#include "Render/Passes/ParticleFeaturePass.h"
-#include "Render/Passes/WaterFeaturePass.h"
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
@@ -683,10 +681,6 @@ namespace RVX
         /// Get runtime object velocity pass statistics.
         const ObjectVelocityPassStats& GetObjectVelocityStats() const;
 
-          /// Get runtime particle feature pass statistics.
-          const ParticleFeaturePassStats& GetParticleFeaturePassStats() const;
-          /// Get runtime deterministic water feature pass statistics.
-          const WaterFeaturePassStats& GetWaterFeaturePassStats() const;
 
         /// Get the current frame top-level acceleration structure, if prepared.
         RHIAccelerationStructure* GetRayTracingTopLevelAS() const;

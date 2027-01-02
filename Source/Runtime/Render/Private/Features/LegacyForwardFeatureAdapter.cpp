@@ -9,14 +9,12 @@
 #include "Render/Passes/CameraVelocityPass.h"
 #include "Render/Passes/ObjectVelocityPass.h"
 #include "Render/Passes/OpaquePass.h"
-#include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
 #include "Render/Passes/RayTracedShadowPass.h"
 #include "Render/Passes/ShadowPass.h"
 #include "Render/Passes/TransparentPass.h"
-#include "Render/Passes/WaterFeaturePass.h"
 
 #include <algorithm>
 #include <array>
@@ -26,14 +24,6 @@ namespace RVX
 {
 namespace
 {
-    [[nodiscard]] const ParticleFeaturePass* FindParticleFeaturePass(
-        const DefaultRenderPassBundle* bundle) noexcept
-    {
-        return bundle != nullptr
-            ? bundle->FindPass<ParticleFeaturePass>()
-            : nullptr;
-    }
-
     [[nodiscard]] bool IsHybridRayTracingReflectionPass(
         const IRenderPass& pass) noexcept
     {
@@ -51,69 +41,6 @@ namespace
                dynamic_cast<const ShadowPass*>(&pass) != nullptr;
     }
 
-    [[nodiscard]] const WaterFeaturePass* FindWaterFeaturePass(
-        const DefaultRenderPassBundle* bundle) noexcept
-    {
-        return bundle != nullptr
-            ? bundle->FindPass<WaterFeaturePass>()
-            : nullptr;
-    }
-
-    [[nodiscard]] bool BuildWaterSurfaceRecordInput(
-        RenderFeatureGraphBuilder& builder,
-        const RenderPassRecordContext& context,
-        const DefaultRenderPassBundle& bundle,
-        RenderOutputExtent extent,
-        WaterSurfaceRecordInput& outInput,
-        std::string& outFailure)
-    {
-        outInput = {};
-        const WaterFeaturePass* const water = FindWaterFeaturePass(&bundle);
-        if (water == nullptr || !water->GetRequirements().requested)
-        {
-            return true;
-        }
-        const WaterSurfaceRequirements requirements = water->GetRequirements();
-        if (!requirements.sceneColorPyramidRequired ||
-            !context.opaqueSceneColorPyramid.IsCompatibleWith(context.identity))
-        {
-            outFailure =
-                "Water requires the current graph's completed opaque-scene color pyramid";
-            return false;
-        }
-        if (!requirements.exposureStateRequired ||
-            !context.view.exposureState.IsValid() ||
-            !HasCurrentGraphProvenance(
-                context.view.exposureState, context.identity) ||
-            context.view.exposureStateContentHash == 0)
-        {
-            outFailure =
-                "Water requires the exact committed exposure state paired with the opaque-scene color pyramid";
-            return false;
-        }
-        const RHITextureDesc* const depthSnapshotDesc =
-            builder.GetGraph().GetTextureDesc(context.sceneDepthSnapshot.texture);
-        const bool validDepthSnapshot =
-            context.sceneDepthSnapshot.IsCompatibleWith(context.identity, extent) &&
-            depthSnapshotDesc != nullptr &&
-            depthSnapshotDesc->format == RHIFormat::D32_FLOAT &&
-            depthSnapshotDesc->width == extent.width &&
-            depthSnapshotDesc->height == extent.height &&
-            depthSnapshotDesc->sampleCount == RHISampleCount::Count1 &&
-            HasFlag(depthSnapshotDesc->usage, RHITextureUsage::ShaderResource);
-        if (!validDepthSnapshot)
-        {
-            outFailure =
-                "Water requires the current SceneDepthSnapshot D32 surface at the exact view extent";
-            return false;
-        }
-        outInput.identity = context.identity;
-        outInput.sceneColorPyramid = context.opaqueSceneColorPyramid;
-        outInput.exposureState = context.view.exposureState;
-        outInput.exposureStateContentHash = context.view.exposureStateContentHash;
-        outInput.depthSnapshot = context.sceneDepthSnapshot;
-        return true;
-    }
     [[nodiscard]] uint32 CountEligibleToonOutlineMaterials(
         const MaterialParameterTableSnapshot& table) noexcept
     {
@@ -1324,37 +1251,11 @@ void ForwardSpecialFeatureAdapter::AddPasses(
     bool opaqueSceneColorPyramidRegistered = false;
     SceneDepthSnapshot sceneDepthSnapshot;
     SceneDepthSnapshotRecordInput sceneDepthSnapshotInput;
-    const WaterFeaturePass* const waterPass =
-        FindWaterFeaturePass(m_passBundle);
-    const ParticleFeaturePass* const particlePass =
-        FindParticleFeaturePass(m_passBundle);
-    const WaterSurfaceRequirements waterRequirements = waterPass != nullptr
-        ? waterPass->GetRequirements()
-        : WaterSurfaceRequirements{};
-    const RenderPassStatus waterStatus = waterPass != nullptr
-        ? waterPass->GetStatus() : RenderPassStatus{};
-    const bool waterExecutable = waterPass != nullptr &&
-        waterStatus.requestedEnabled && waterStatus.supported &&
-        waterStatus.enabled;
-    const ParticleVfxRequirements particleRequirements = particlePass != nullptr
-        ? particlePass->GetVfxRequirements()
-        : ParticleVfxRequirements{};
-    const RenderPassStatus particleStatus = particlePass != nullptr
-        ? particlePass->GetStatus() : RenderPassStatus{};
-    const bool particleExecutable = particlePass != nullptr &&
-        particleStatus.requestedEnabled && particleStatus.supported &&
-        particleStatus.enabled;
     const auto* transmissionPass = m_passBundle->FindPass<TransparentPass>();
     const RenderPassStatus transmissionStatus = transmissionPass != nullptr
         ? transmissionPass->GetStatus() : RenderPassStatus{};
     SceneDepthSnapshotDemand depthDemand =
         ResolveSceneDepthSnapshotDemand(
-            waterRequirements.depthSnapshotRequired,
-            waterExecutable,
-            particleRequirements.requested &&
-                particleRequirements.softDepthRequested,
-            particleRequirements.softDepthRequired,
-            particleExecutable,
             HasThinTransmissionDraws(m_recordContext),
             transmissionStatus.requestedEnabled && transmissionStatus.supported &&
                 transmissionStatus.enabled);
@@ -1376,7 +1277,6 @@ void ForwardSpecialFeatureAdapter::AddPasses(
 
     RGTextureHandle activeSceneColor =
         volumetricLighting->resolvedSceneColor;
-    WaterSurfaceRecordInput waterSurface;
 
     const int32 firstLightingConsumerPriority = opaquePass->GetPriority();
     for (const std::unique_ptr<IRenderPass>& pass :
@@ -1411,8 +1311,7 @@ void ForwardSpecialFeatureAdapter::AddPasses(
 
         RenderPassRecordContext passContext = postLightingContext;
         passContext.view.colorTarget = activeSceneColor;
-        if (!opaqueSceneColorPyramidRegistered &&
-            pass->GetPriority() >= PassPriority::Water)
+        if (!opaqueSceneColorPyramidRegistered && pass->GetPriority() >= PassPriority::BeforeTransparent)
         {
             std::string opaqueSceneColorPyramidFailure;
             if (!BuildOpaqueSceneColorPyramid(
@@ -1499,18 +1398,6 @@ void ForwardSpecialFeatureAdapter::AddPasses(
             passContext.opaqueSceneColorPyramid =
                 opaqueSceneColorPyramidInput;
             passContext.sceneDepthSnapshot = sceneDepthSnapshotInput;
-            std::string waterSurfaceFailure;
-            if (!BuildWaterSurfaceRecordInput(
-                    builder,
-                    passContext,
-                    *m_passBundle,
-                    m_preparedContext.outputExtent,
-                    waterSurface,
-                    waterSurfaceFailure))
-            {
-                SetCompositionFailure(std::move(waterSurfaceFailure));
-                return;
-            }
         }
         if (opaqueSceneColorPyramidRegistered)
         {
@@ -1518,7 +1405,6 @@ void ForwardSpecialFeatureAdapter::AddPasses(
                 opaqueSceneColorPyramidInput;
             passContext.sceneDepthSnapshot = sceneDepthSnapshotInput;
         }
-        passContext.waterSurface = waterSurface;
         if (!builder.AddLegacyPass(*pass, passContext))
         {
             SetCompositionFailure(

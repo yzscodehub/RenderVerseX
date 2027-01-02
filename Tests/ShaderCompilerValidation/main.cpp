@@ -562,9 +562,6 @@ namespace
         constexpr std::array cases = {
             ShaderCase{"DefaultLit.hlsl", RVX::RHIShaderStage::Pixel,
                        "PSWeightedBlendedOIT", false},
-            ShaderCase{"Particle/ParticleBillboard.hlsl",
-                       RVX::RHIShaderStage::Pixel,
-                       "PSWeightedBlendedOIT", true},
             ShaderCase{"Translucency/WeightedBlendedOITComposite.hlsl",
                        RVX::RHIShaderStage::Vertex, "VSMain", true},
             ShaderCase{"Translucency/WeightedBlendedOITComposite.hlsl",

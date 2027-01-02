@@ -7,7 +7,6 @@
 #include "Render/Debug/GPUProfiler.h"
 #include "Render/SwapChainManager.h"
 #include "Render/Material/MaterialBinder.h"
-#include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/RayTracedShadowPass.h"
 #include "Render/Passes/SkyboxPass.h"
 #include "Render/PostProcess/Bloom.h"
@@ -38,8 +37,6 @@
 #include "RHI/RHI.h"
 #include "Geometry/Asset/Mesh.h"
 #include "ShaderContracts/ShaderArtifact.h"
-#include "Particle/ParticleSystem.h"
-#include "Particle/ParticleSystemInstance.h"
 #include "Tools/AssetDatabase.h"
 #include "Tools/AssetPipeline.h"
 
@@ -4855,55 +4852,6 @@ TEST_F(RenderHonestyValidationFixture, SkyAndAtmosphereDoNotReportReadyWithoutPi
     EXPECT_LT(transmittance.x, 1.0f);
     EXPECT_LT(transmittance.y, 1.0f);
     EXPECT_LT(transmittance.z, 1.0f);
-}
-
-TEST_F(RenderHonestyValidationFixture, ParticleRenderingAndSimulationExposeDisconnectedState)
-{
-    auto system = RVX::Particle::ParticleSystem::Create("honesty-particles");
-    RVX::Particle::ParticleSystemInstance instance(system);
-    instance.Play();
-    instance.Simulate(0.016f);
-
-    // GFX16 connects its CPU billboard path through the runtime/ECS
-    // composition.  A directly constructed instance has no simulator and
-    // must remain fail-closed instead of advancing a fictitious simulation.
-    EXPECT_FALSE(instance.IsSimulationSupported());
-    EXPECT_FALSE(instance.GetSimulationUnsupportedReason().empty());
-    EXPECT_EQ(instance.GetSimulationTime(), 0.0f);
-
-    RVX::ParticleRenderSnapshot snapshot;
-    snapshot.BeginBuild(1);
-    RVX::ParticleRenderSnapshotItem item;
-    item.instanceId = 1;
-    item.systemId = 1;
-    item.systemName = "honesty-particles";
-    item.header = {
-        .channelId = RVX::RenderFeatureChannelId::Particle,
-        .schemaVersion = RVX::ParticleRenderFeatureChannelDescriptor::SchemaVersion,
-        .captureSequence = 1u,
-        .configurationRevision = 1u,
-        .source = {
-            .sceneRuntimeId = 0x484F4E45535459ull,
-            .entitySlot = 1u,
-            .entityGeneration = 1u,
-        },
-    };
-    item.payloadStatus = RVX::ParticleRenderSnapshotPayloadStatus::MetadataOnly;
-    item.aliveParticleCount = 4;
-    item.maxParticleCount = 4;
-    snapshot.items.push_back(item);
-    snapshot.MarkComplete();
-    ASSERT_TRUE(snapshot.metadata.complete);
-
-    RVX::ParticleFeaturePass pass;
-    pass.SetSnapshot(&snapshot);
-    RVX::RenderPassStatus status = pass.GetStatus();
-    EXPECT_TRUE(status.requestedEnabled);
-    EXPECT_FALSE(status.supported);
-    EXPECT_FALSE(status.enabled);
-    EXPECT_FALSE(status.unsupportedReason.empty());
-    EXPECT_NE(status.unsupportedReason.find("metadata-only"), std::string::npos);
-    EXPECT_FALSE(pass.IsEnabled());
 }
 
 TEST_F(RenderHonestyValidationFixture, RenderGraphCompileDiagnosticsExposeInvalidHandles)

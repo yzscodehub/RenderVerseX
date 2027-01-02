@@ -236,15 +236,6 @@ namespace RVX
                diagnostics.transparentFallbackCount == 0;
     }
 
-    bool HasSampleMixedWeightedBlendedOITExecution(
-        const SampleRenderDiagnostics& diagnostics) noexcept
-    {
-        const auto& execution = diagnostics.weightedBlendedOITActualExecution;
-        return execution.HasQualifiedExecution() &&
-               execution.meshWeightedGraphPassCount >= 1u &&
-               execution.particleWeightedGraphPassCount >= 1u;
-    }
-
     bool HasSampleRenderQualityCompositionExecution(
         const SampleRenderDiagnostics& diagnostics) noexcept
     {

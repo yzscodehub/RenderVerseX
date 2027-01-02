@@ -33,14 +33,7 @@ namespace
     }
 } // namespace
 
-SceneDepthSnapshotDemand ResolveSceneDepthSnapshotDemand(
-    bool waterDepthRequired,
-    bool waterExecutable,
-    bool particleDepthRequested,
-    bool particleDepthRequired,
-    bool particleExecutable,
-    bool transmissionRequired,
-    bool transmissionExecutable)
+SceneDepthSnapshotDemand ResolveSceneDepthSnapshotDemand(bool transmissionRequired, bool transmissionExecutable)
 {
     SceneDepthSnapshotDemand result;
     if (transmissionRequired && !transmissionExecutable)
@@ -48,30 +41,8 @@ SceneDepthSnapshotDemand ResolveSceneDepthSnapshotDemand(
         result.failureReason = "ThinTransmission requires an executable sampled-depth consumer";
         return result;
     }
-    if (waterDepthRequired && !waterExecutable)
-    {
-        result.failureReason =
-            "Water requires an executable sampled-depth consumer";
-        return result;
-    }
-    if (particleDepthRequired && !particleDepthRequested)
-    {
-        result.failureReason =
-            "Required particle soft depth was not requested";
-        return result;
-    }
-    if (particleDepthRequired && !particleExecutable)
-    {
-        result.failureReason =
-            "Particle soft depth requires an executable consumer";
-        return result;
-    }
-
     result.valid = true;
-    result.requested = (waterDepthRequired && waterExecutable) ||
-        (particleDepthRequested && particleExecutable) || transmissionRequired;
-    result.required = waterDepthRequired ||
-        (particleDepthRequired && particleExecutable) || transmissionRequired;
+    result.requested = result.required = transmissionRequired;
     return result;
 }
 

@@ -883,30 +883,12 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME TranslucencyFramePlanValidation
-    LANE unit
-    SOURCES TranslucencyFramePlanValidation/main.cpp
-    LIBS RVX::RenderFoundation
-    TAGS subsystem.render subsystem.translucency suite.contract
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
     NAME RayTracingSceneLifecycleValidation
     LANE unit
     SOURCES RayTracingSceneLifecycleValidation/main.cpp
     LIBS RVX::RenderRayTracing
     INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
     TAGS subsystem.render subsystem.ray-tracing suite.contract
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME ParticleRenderValidation
-    LANE unit
-    SOURCES ParticleRenderValidation/main.cpp
-    LIBS RVX::RenderParticles
-    TAGS subsystem.render subsystem.particle
     TIMEOUT 30
 )
 
@@ -942,16 +924,6 @@ rvx_add_gtest(
     SOURCES WaterValidation/main.cpp
     LIBS RVX::Water
     TAGS subsystem.water subsystem.scene suite.water
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME WaterRenderValidation
-    LANE unit
-    SOURCES WaterRenderValidation/main.cpp
-    LIBS RVX::RenderWater
-    DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-    TAGS subsystem.render subsystem.water suite.water
     TIMEOUT 30
 )
 

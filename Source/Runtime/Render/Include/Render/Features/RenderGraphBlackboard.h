@@ -165,8 +165,6 @@ namespace RVX
         Metadata velocityMetadata{};
         RGTextureHandle reactiveMask{};
         Metadata reactiveMaskMetadata{};
-        RGTextureHandle distortionVectors{};
-        Metadata distortionVectorsMetadata{};
         RGBufferHandle exposureState{};
         ExposureStateMetadata exposureStateMetadata{};
         // Deferred opaque geometry. GBuffer1 carries octahedral normal plus
@@ -810,8 +808,6 @@ namespace RVX
         SceneTextures::Metadata reactiveMaskMetadata{};
         /** Late opaque HDR pyramid retained for refraction-aware consumers. */
         OpaqueSceneColorPyramid opaqueSceneColorPyramid{};
-        RGTextureHandle distortionVectors{};
-        SceneTextures::Metadata distortionVectorsMetadata{};
         /** Committed prior-presented state used by all HDR producers. */
         RGBufferHandle exposureState{};
         SceneTextures::ExposureStateMetadata exposureStateMetadata{};
@@ -1183,7 +1179,6 @@ namespace RVX
                            entry.roughnessMetallic, provenance) &&
                        HandleMatchesGraph(entry.velocity, provenance) &&
                        HandleMatchesGraph(entry.reactiveMask, provenance) &&
-                       HandleMatchesGraph(entry.distortionVectors, provenance) &&
                        HandleMatchesGraph(entry.exposureState, provenance) &&
                        HandleMatchesGraph(entry.gBuffer0, provenance) &&
                        HandleMatchesGraph(entry.gBuffer1, provenance) &&
@@ -1288,7 +1283,6 @@ namespace RVX
                        HandleMatchesGraph(entry.reactiveMask, provenance) &&
                        HandleMatchesGraph(
                            entry.opaqueSceneColorPyramid.texture, provenance) &&
-                       HandleMatchesGraph(entry.distortionVectors, provenance) &&
                        HandleMatchesGraph(entry.exposureState, provenance);
             }
             else if constexpr (std::is_same_v<Entry, AmbientOcclusionOutputs>)
@@ -1544,45 +1538,25 @@ namespace RVX
             const TranslucencyOutputs& outputs,
             const RenderGraphBlackboardProvenance& provenance) noexcept
         {
-            return HasMatchingFrameViewProvenance(
-                       outputs.frameIdentity, outputs.viewIdentity,
-                       provenance) &&
-                   outputs.hdrSceneColor.IsValid() &&
-                   MetadataMatches(outputs.hdrSceneColorMetadata,
-                                   SceneTextures::HDRSceneColorContract) &&
-                   HasValidOpaqueSceneColorPyramid(
-                       outputs.opaqueSceneColorPyramid, provenance) &&
-                   outputs.opaqueSceneColorPyramid.texture.index !=
-                       outputs.hdrSceneColor.index &&
-                   outputs.colorDomain ==
-                       PostProcessColorDomain::SceneLinearHDR &&
-                   outputs.transfer == PostProcessTransfer::None &&
-                   outputs.exposureState.IsValid() &&
-                   outputs.exposureStateMetadata.IsValid() &&
-                   OptionalMetadataMatches(
-                       outputs.deviceDepth, outputs.deviceDepthMetadata,
-                       SceneTextures::DeviceDepthContract) &&
-                   OptionalMetadataMatches(
+            return HasMatchingFrameViewProvenance(outputs.frameIdentity, outputs.viewIdentity, provenance) &&
+                outputs.hdrSceneColor.IsValid() &&
+                MetadataMatches(outputs.hdrSceneColorMetadata, SceneTextures::HDRSceneColorContract) &&
+                HasValidOpaqueSceneColorPyramid(outputs.opaqueSceneColorPyramid, provenance) &&
+                outputs.opaqueSceneColorPyramid.texture.index != outputs.hdrSceneColor.index &&
+                outputs.colorDomain == PostProcessColorDomain::SceneLinearHDR &&
+                outputs.transfer == PostProcessTransfer::None && outputs.exposureState.IsValid() &&
+                outputs.exposureStateMetadata.IsValid() &&
+                OptionalMetadataMatches(outputs.deviceDepth, outputs.deviceDepthMetadata,
+                                        SceneTextures::DeviceDepthContract) &&
+                OptionalMetadataMatches(
                        outputs.worldNormal, outputs.worldNormalMetadata,
-                       SceneTextures::FormatContract{
-                           RHIFormat::RGBA8_UNORM,
-                           RHISampleCount::Count1}) &&
-                   HasValidTranslucencyOutlineInputs(outputs) &&
-                   OptionalMetadataMatches(
-                       outputs.velocity, outputs.velocityMetadata,
-                       SceneTextures::VelocityContract) &&
-                   OptionalMetadataMatches(outputs.temporalLinearDepth,
-                       outputs.temporalLinearDepthMetadata,
-                       SceneTextures::FormatContract{RHIFormat::R32_FLOAT, RHISampleCount::Count1}) &&
-                   OptionalMetadataMatches(
-                       outputs.reactiveMask, outputs.reactiveMaskMetadata,
-                       SceneTextures::ReactiveMaskContract) &&
-                    OptionalMetadataMatches(
-                        outputs.distortionVectors,
-                        outputs.distortionVectorsMetadata,
-                        SceneTextures::FormatContract{
-                            RHIFormat::RG16_FLOAT,
-                            RHISampleCount::Count1});
+                       SceneTextures::FormatContract{RHIFormat::RGBA8_UNORM, RHISampleCount::Count1}) &&
+                HasValidTranslucencyOutlineInputs(outputs) &&
+                OptionalMetadataMatches(outputs.velocity, outputs.velocityMetadata, SceneTextures::VelocityContract) &&
+                OptionalMetadataMatches(outputs.temporalLinearDepth, outputs.temporalLinearDepthMetadata,
+                                        SceneTextures::FormatContract{RHIFormat::R32_FLOAT, RHISampleCount::Count1}) &&
+                OptionalMetadataMatches(outputs.reactiveMask, outputs.reactiveMaskMetadata,
+                                        SceneTextures::ReactiveMaskContract);
         }
 
         [[nodiscard]] static bool HasValidLocalShadowOutputs(
