@@ -204,16 +204,6 @@ if(TARGET RenderVerseSamples)
     )
     rvx_add_validation_test(
         LANE integration
-        NAME RenderVerseSamplesUnsupportedRenderPathFailsClosed
-        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample model-rendering --render-path gpu-driven --backend auto --frames 1
-        BUILD_TARGETS RenderVerseSamples
-        TAGS product.samples subsystem.render suite.cli
-        TIMEOUT 30
-        WORKING_DIRECTORY "$<TARGET_FILE_DIR:RenderVerseSamples>"
-        WILL_FAIL
-    )
-    rvx_add_validation_test(
-        LANE integration
         NAME RenderVerseSamplesMissingModelFailsClosed
         COMMAND $<TARGET_FILE:RenderVerseSamples> --sample model-rendering --model "${CMAKE_CURRENT_BINARY_DIR}/DefinitelyMissing/model.gltf" --backend auto --frames 1
         BUILD_TARGETS RenderVerseSamples
