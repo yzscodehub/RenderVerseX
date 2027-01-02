@@ -958,15 +958,9 @@ namespace
                 services.animationBindingSideTableEntryCount;
             result.resourceAnimationPlaybackSideTableEntryCount =
                 services.resourceAnimationPlaybackSideTableEntryCount;
-            result.audioPlaybackSideTableEntryCount =
-                services.audioPlaybackSideTableEntryCount;
-            result.scriptInstanceSideTableEntryCount =
-                services.scriptInstanceSideTableEntryCount;
             result.particleFeatureSnapshotCount =
                 services.particleFeatureSnapshotCount;
             result.waterFeatureSnapshotCount = services.waterFeatureSnapshotCount;
-            result.terrainFeatureSnapshotCount =
-                services.terrainFeatureSnapshotCount;
             result.trackedModelRequestCount = services.trackedModelRequestCount;
             result.trackedEnvironmentRequestCount =
                 services.trackedEnvironmentRequestCount;

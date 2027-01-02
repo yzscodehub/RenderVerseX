@@ -14,76 +14,35 @@ namespace
 
     bool IsKnownManifestField(const std::string& key)
     {
-        return key == "version" ||
-               key == "backend" ||
-               key == "vertexShaderHash" ||
-               key == "pixelShaderHash" ||
-               key == "weightedBlendedOITAccumulationPixelShaderHash" ||
-               key == "weightedBlendedOITCompositeVertexShaderHash" ||
-               key == "weightedBlendedOITCompositePixelShaderHash" ||
-               key == "toneMappingVertexShaderHash" ||
-               key == "toneMappingPixelShaderHash" ||
-               key == "screenSpaceOutlinePixelShaderHash" ||
-               key == "screenSpaceOutlineVerifierPixelShaderHash" ||
-               key == "bloomVertexShaderHash" ||
-               key == "bloomPixelShaderHash" ||
-               key == "opaqueSceneColorPyramidVertexShaderHash" ||
-               key == "opaqueSceneColorPyramidPixelShaderHash" ||
-               key == "gtaoSurfacePixelShaderHash" ||
-               key == "gtaoHorizonPixelShaderHash" ||
-               key == "gtaoBilateralHorizontalPixelShaderHash" ||
-               key == "gtaoBilateralVerticalPixelShaderHash" ||
-               key == "gtaoTemporalPixelShaderHash" ||
-               key == "ssrHiZBasePixelShaderHash" ||
-               key == "ssrHiZReducePixelShaderHash" ||
-               key == "ssrTracePixelShaderHash" ||
-               key == "ssrResolvePixelShaderHash" ||
-               key == "colorGradingVertexShaderHash" ||
-               key == "colorGradingPixelShaderHash" ||
-               key == "chromaticAberrationVertexShaderHash" ||
-               key == "chromaticAberrationPixelShaderHash" ||
-               key == "filmGrainVertexShaderHash" ||
-               key == "filmGrainPixelShaderHash" ||
-               key == "fxaaVertexShaderHash" ||
-               key == "fxaaPixelShaderHash" ||
-               key == "taaVertexShaderHash" ||
-               key == "taaResolvePixelShaderHash" ||
-               key == "vignetteVertexShaderHash" ||
-               key == "vignettePixelShaderHash" ||
-               key == "skyboxVertexShaderHash" ||
-               key == "skyboxPixelShaderHash" ||
-               key == "uiVertexShaderHash" ||
-               key == "uiPixelShaderHash" ||
-               key == "renderTargetFormat" ||
-               key == "postProcessIntermediateFormat" ||
-               key == "toneMappingOutputFormat" ||
-               key == "depthStencilFormat" ||
-               key == "reverseZ" ||
-               key == "opaquePipelineHash" ||
-               key == "maskedPipelineHash" ||
-               key == "transparentPipelineHash" ||
-               key == "skyboxPipelineHash" ||
-               key == "toneMappingPipelineHash" ||
-               key == "screenSpaceOutlinePipelineHash" ||
-               key == "screenSpaceOutlineVerifierPipelineHash" ||
-               key == "bloomPipelineHash" ||
-               key == "opaqueSceneColorPyramidPipelineHash" ||
-               key == "gtaoSurfacePipelineHash" ||
-               key == "gtaoHorizonPipelineHash" ||
-               key == "gtaoBilateralHorizontalPipelineHash" ||
-               key == "gtaoBilateralVerticalPipelineHash" ||
-               key == "gtaoTemporalPipelineHash" ||
-               key == "ssrHiZBasePipelineHash" ||
-               key == "ssrHiZReducePipelineHash" ||
-               key == "ssrTracePipelineHash" ||
-               key == "ssrResolvePipelineHash" ||
-               key == "colorGradingPipelineHash" ||
-               key == "chromaticAberrationPipelineHash" ||
-               key == "filmGrainPipelineHash" ||
-               key == "fxaaPipelineHash" ||
-               key == "taaResolvePipelineHash" ||
-               key == "vignettePipelineHash" ||
-               key == "uiPipelineHash";
+        return key == "version" || key == "backend" || key == "vertexShaderHash" || key == "pixelShaderHash" ||
+            key == "weightedBlendedOITAccumulationPixelShaderHash" ||
+            key == "weightedBlendedOITCompositeVertexShaderHash" ||
+            key == "weightedBlendedOITCompositePixelShaderHash" || key == "toneMappingVertexShaderHash" ||
+            key == "toneMappingPixelShaderHash" || key == "screenSpaceOutlinePixelShaderHash" ||
+            key == "screenSpaceOutlineVerifierPixelShaderHash" || key == "bloomVertexShaderHash" ||
+            key == "bloomPixelShaderHash" || key == "opaqueSceneColorPyramidVertexShaderHash" ||
+            key == "opaqueSceneColorPyramidPixelShaderHash" || key == "gtaoSurfacePixelShaderHash" ||
+            key == "gtaoHorizonPixelShaderHash" || key == "gtaoBilateralHorizontalPixelShaderHash" ||
+            key == "gtaoBilateralVerticalPixelShaderHash" || key == "gtaoTemporalPixelShaderHash" ||
+            key == "ssrHiZBasePixelShaderHash" || key == "ssrHiZReducePixelShaderHash" ||
+            key == "ssrTracePixelShaderHash" || key == "ssrResolvePixelShaderHash" ||
+            key == "colorGradingVertexShaderHash" || key == "colorGradingPixelShaderHash" ||
+            key == "chromaticAberrationVertexShaderHash" || key == "chromaticAberrationPixelShaderHash" ||
+            key == "filmGrainVertexShaderHash" || key == "filmGrainPixelShaderHash" || key == "fxaaVertexShaderHash" ||
+            key == "fxaaPixelShaderHash" || key == "taaVertexShaderHash" || key == "taaResolvePixelShaderHash" ||
+            key == "vignetteVertexShaderHash" || key == "vignettePixelShaderHash" || key == "skyboxVertexShaderHash" ||
+            key == "skyboxPixelShaderHash" || key == "renderTargetFormat" || key == "postProcessIntermediateFormat" ||
+            key == "toneMappingOutputFormat" || key == "depthStencilFormat" || key == "reverseZ" ||
+            key == "opaquePipelineHash" || key == "maskedPipelineHash" || key == "transparentPipelineHash" ||
+            key == "skyboxPipelineHash" || key == "toneMappingPipelineHash" ||
+            key == "screenSpaceOutlinePipelineHash" || key == "screenSpaceOutlineVerifierPipelineHash" ||
+            key == "bloomPipelineHash" || key == "opaqueSceneColorPyramidPipelineHash" ||
+            key == "gtaoSurfacePipelineHash" || key == "gtaoHorizonPipelineHash" ||
+            key == "gtaoBilateralHorizontalPipelineHash" || key == "gtaoBilateralVerticalPipelineHash" ||
+            key == "gtaoTemporalPipelineHash" || key == "ssrHiZBasePipelineHash" || key == "ssrHiZReducePipelineHash" ||
+            key == "ssrTracePipelineHash" || key == "ssrResolvePipelineHash" || key == "colorGradingPipelineHash" ||
+            key == "chromaticAberrationPipelineHash" || key == "filmGrainPipelineHash" || key == "fxaaPipelineHash" ||
+            key == "taaResolvePipelineHash" || key == "vignettePipelineHash";
     }
 
     bool ParseManifestUint64(const std::string& value, uint64& out)
@@ -174,39 +133,46 @@ namespace
             fields.emplace(std::move(key), std::move(value));
         }
 
-        if (fields.size() != 70)
-        {
-            return false;
-        }
-
         if (!ReadRequiredManifestUint32(fields, "version", manifest.version) ||
             !ReadRequiredManifestUint32(fields, "backend", manifest.backend) ||
             !ReadRequiredManifestUint64(fields, "vertexShaderHash", manifest.vertexShaderHash) ||
             !ReadRequiredManifestUint64(fields, "pixelShaderHash", manifest.pixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "weightedBlendedOITAccumulationPixelShaderHash", manifest.weightedBlendedOITAccumulationPixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "weightedBlendedOITCompositeVertexShaderHash", manifest.weightedBlendedOITCompositeVertexShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "weightedBlendedOITCompositePixelShaderHash", manifest.weightedBlendedOITCompositePixelShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "weightedBlendedOITAccumulationPixelShaderHash",
+                                        manifest.weightedBlendedOITAccumulationPixelShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "weightedBlendedOITCompositeVertexShaderHash",
+                                        manifest.weightedBlendedOITCompositeVertexShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "weightedBlendedOITCompositePixelShaderHash",
+                                        manifest.weightedBlendedOITCompositePixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "toneMappingVertexShaderHash", manifest.toneMappingVertexShaderHash) ||
             !ReadRequiredManifestUint64(fields, "toneMappingPixelShaderHash", manifest.toneMappingPixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "screenSpaceOutlinePixelShaderHash", manifest.screenSpaceOutlinePixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "screenSpaceOutlineVerifierPixelShaderHash", manifest.screenSpaceOutlineVerifierPixelShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "screenSpaceOutlinePixelShaderHash",
+                                        manifest.screenSpaceOutlinePixelShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "screenSpaceOutlineVerifierPixelShaderHash",
+                                        manifest.screenSpaceOutlineVerifierPixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "bloomVertexShaderHash", manifest.bloomVertexShaderHash) ||
             !ReadRequiredManifestUint64(fields, "bloomPixelShaderHash", manifest.bloomPixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "opaqueSceneColorPyramidVertexShaderHash", manifest.opaqueSceneColorPyramidVertexShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "opaqueSceneColorPyramidPixelShaderHash", manifest.opaqueSceneColorPyramidPixelShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "opaqueSceneColorPyramidVertexShaderHash",
+                                        manifest.opaqueSceneColorPyramidVertexShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "opaqueSceneColorPyramidPixelShaderHash",
+                                        manifest.opaqueSceneColorPyramidPixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "gtaoSurfacePixelShaderHash", manifest.gtaoSurfacePixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "gtaoHorizonPixelShaderHash", manifest.gtaoHorizonPixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "gtaoBilateralHorizontalPixelShaderHash", manifest.gtaoBilateralHorizontalPixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "gtaoBilateralVerticalPixelShaderHash", manifest.gtaoBilateralVerticalPixelShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "gtaoBilateralHorizontalPixelShaderHash",
+                                        manifest.gtaoBilateralHorizontalPixelShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "gtaoBilateralVerticalPixelShaderHash",
+                                        manifest.gtaoBilateralVerticalPixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "gtaoTemporalPixelShaderHash", manifest.gtaoTemporalPixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "ssrHiZBasePixelShaderHash", manifest.ssrHiZBasePixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "ssrHiZReducePixelShaderHash", manifest.ssrHiZReducePixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "ssrTracePixelShaderHash", manifest.ssrTracePixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "ssrResolvePixelShaderHash", manifest.ssrResolvePixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "colorGradingVertexShaderHash", manifest.colorGradingVertexShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "colorGradingVertexShaderHash",
+                                        manifest.colorGradingVertexShaderHash) ||
             !ReadRequiredManifestUint64(fields, "colorGradingPixelShaderHash", manifest.colorGradingPixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "chromaticAberrationVertexShaderHash", manifest.chromaticAberrationVertexShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "chromaticAberrationPixelShaderHash", manifest.chromaticAberrationPixelShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "chromaticAberrationVertexShaderHash",
+                                        manifest.chromaticAberrationVertexShaderHash) ||
+            !ReadRequiredManifestUint64(fields, "chromaticAberrationPixelShaderHash",
+                                        manifest.chromaticAberrationPixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "filmGrainVertexShaderHash", manifest.filmGrainVertexShaderHash) ||
             !ReadRequiredManifestUint64(fields, "filmGrainPixelShaderHash", manifest.filmGrainPixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "fxaaVertexShaderHash", manifest.fxaaVertexShaderHash) ||
@@ -217,10 +183,9 @@ namespace
             !ReadRequiredManifestUint64(fields, "vignettePixelShaderHash", manifest.vignettePixelShaderHash) ||
             !ReadRequiredManifestUint64(fields, "skyboxVertexShaderHash", manifest.skyboxVertexShaderHash) ||
             !ReadRequiredManifestUint64(fields, "skyboxPixelShaderHash", manifest.skyboxPixelShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "uiVertexShaderHash", manifest.uiVertexShaderHash) ||
-            !ReadRequiredManifestUint64(fields, "uiPixelShaderHash", manifest.uiPixelShaderHash) ||
             !ReadRequiredManifestUint32(fields, "renderTargetFormat", manifest.renderTargetFormat) ||
-            !ReadRequiredManifestUint32(fields, "postProcessIntermediateFormat", manifest.postProcessIntermediateFormat) ||
+            !ReadRequiredManifestUint32(fields, "postProcessIntermediateFormat",
+                                        manifest.postProcessIntermediateFormat) ||
             !ReadRequiredManifestUint32(fields, "toneMappingOutputFormat", manifest.toneMappingOutputFormat) ||
             !ReadRequiredManifestUint32(fields, "depthStencilFormat", manifest.depthStencilFormat) ||
             !ReadRequiredManifestUint32(fields, "reverseZ", manifest.reverseZ) ||
@@ -229,26 +194,31 @@ namespace
             !ReadRequiredManifestUint64(fields, "transparentPipelineHash", manifest.transparentPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "skyboxPipelineHash", manifest.skyboxPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "toneMappingPipelineHash", manifest.toneMappingPipelineHash) ||
-            !ReadRequiredManifestUint64(fields, "screenSpaceOutlinePipelineHash", manifest.screenSpaceOutlinePipelineHash) ||
-            !ReadRequiredManifestUint64(fields, "screenSpaceOutlineVerifierPipelineHash", manifest.screenSpaceOutlineVerifierPipelineHash) ||
+            !ReadRequiredManifestUint64(fields, "screenSpaceOutlinePipelineHash",
+                                        manifest.screenSpaceOutlinePipelineHash) ||
+            !ReadRequiredManifestUint64(fields, "screenSpaceOutlineVerifierPipelineHash",
+                                        manifest.screenSpaceOutlineVerifierPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "bloomPipelineHash", manifest.bloomPipelineHash) ||
-            !ReadRequiredManifestUint64(fields, "opaqueSceneColorPyramidPipelineHash", manifest.opaqueSceneColorPyramidPipelineHash) ||
+            !ReadRequiredManifestUint64(fields, "opaqueSceneColorPyramidPipelineHash",
+                                        manifest.opaqueSceneColorPyramidPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "gtaoSurfacePipelineHash", manifest.gtaoSurfacePipelineHash) ||
             !ReadRequiredManifestUint64(fields, "gtaoHorizonPipelineHash", manifest.gtaoHorizonPipelineHash) ||
-            !ReadRequiredManifestUint64(fields, "gtaoBilateralHorizontalPipelineHash", manifest.gtaoBilateralHorizontalPipelineHash) ||
-            !ReadRequiredManifestUint64(fields, "gtaoBilateralVerticalPipelineHash", manifest.gtaoBilateralVerticalPipelineHash) ||
+            !ReadRequiredManifestUint64(fields, "gtaoBilateralHorizontalPipelineHash",
+                                        manifest.gtaoBilateralHorizontalPipelineHash) ||
+            !ReadRequiredManifestUint64(fields, "gtaoBilateralVerticalPipelineHash",
+                                        manifest.gtaoBilateralVerticalPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "gtaoTemporalPipelineHash", manifest.gtaoTemporalPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "ssrHiZBasePipelineHash", manifest.ssrHiZBasePipelineHash) ||
             !ReadRequiredManifestUint64(fields, "ssrHiZReducePipelineHash", manifest.ssrHiZReducePipelineHash) ||
             !ReadRequiredManifestUint64(fields, "ssrTracePipelineHash", manifest.ssrTracePipelineHash) ||
             !ReadRequiredManifestUint64(fields, "ssrResolvePipelineHash", manifest.ssrResolvePipelineHash) ||
             !ReadRequiredManifestUint64(fields, "colorGradingPipelineHash", manifest.colorGradingPipelineHash) ||
-            !ReadRequiredManifestUint64(fields, "chromaticAberrationPipelineHash", manifest.chromaticAberrationPipelineHash) ||
+            !ReadRequiredManifestUint64(fields, "chromaticAberrationPipelineHash",
+                                        manifest.chromaticAberrationPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "filmGrainPipelineHash", manifest.filmGrainPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "fxaaPipelineHash", manifest.fxaaPipelineHash) ||
             !ReadRequiredManifestUint64(fields, "taaResolvePipelineHash", manifest.taaResolvePipelineHash) ||
-            !ReadRequiredManifestUint64(fields, "vignettePipelineHash", manifest.vignettePipelineHash) ||
-            !ReadRequiredManifestUint64(fields, "uiPipelineHash", manifest.uiPipelineHash))
+            !ReadRequiredManifestUint64(fields, "vignettePipelineHash", manifest.vignettePipelineHash))
         {
             return false;
         }
@@ -317,8 +287,6 @@ namespace
             file << "vignettePixelShaderHash=" << manifest.vignettePixelShaderHash << '\n';
             file << "skyboxVertexShaderHash=" << manifest.skyboxVertexShaderHash << '\n';
             file << "skyboxPixelShaderHash=" << manifest.skyboxPixelShaderHash << '\n';
-            file << "uiVertexShaderHash=" << manifest.uiVertexShaderHash << '\n';
-            file << "uiPixelShaderHash=" << manifest.uiPixelShaderHash << '\n';
             file << "renderTargetFormat=" << manifest.renderTargetFormat << '\n';
             file << "postProcessIntermediateFormat=" << manifest.postProcessIntermediateFormat << '\n';
             file << "toneMappingOutputFormat=" << manifest.toneMappingOutputFormat << '\n';
@@ -349,7 +317,6 @@ namespace
             file << "fxaaPipelineHash=" << manifest.fxaaPipelineHash << '\n';
             file << "taaResolvePipelineHash=" << manifest.taaResolvePipelineHash << '\n';
             file << "vignettePipelineHash=" << manifest.vignettePipelineHash << '\n';
-            file << "uiPipelineHash=" << manifest.uiPipelineHash << '\n';
             if (!file)
             {
                 return false;
@@ -404,81 +371,60 @@ namespace
 
     bool ManifestsMatch(const PipelineCacheManifest& a, const PipelineCacheManifest& b)
     {
-        return a.version == b.version &&
-               a.backend == b.backend &&
-               a.vertexShaderHash == b.vertexShaderHash &&
-               a.pixelShaderHash == b.pixelShaderHash &&
-               a.weightedBlendedOITAccumulationPixelShaderHash ==
-                   b.weightedBlendedOITAccumulationPixelShaderHash &&
-               a.weightedBlendedOITCompositeVertexShaderHash ==
-                   b.weightedBlendedOITCompositeVertexShaderHash &&
-               a.weightedBlendedOITCompositePixelShaderHash ==
-                   b.weightedBlendedOITCompositePixelShaderHash &&
-               a.toneMappingVertexShaderHash == b.toneMappingVertexShaderHash &&
-               a.toneMappingPixelShaderHash == b.toneMappingPixelShaderHash &&
-               a.screenSpaceOutlinePixelShaderHash == b.screenSpaceOutlinePixelShaderHash &&
-               a.screenSpaceOutlineVerifierPixelShaderHash == b.screenSpaceOutlineVerifierPixelShaderHash &&
-                a.bloomVertexShaderHash == b.bloomVertexShaderHash &&
-                a.bloomPixelShaderHash == b.bloomPixelShaderHash &&
-                a.opaqueSceneColorPyramidVertexShaderHash ==
-                    b.opaqueSceneColorPyramidVertexShaderHash &&
-                a.opaqueSceneColorPyramidPixelShaderHash ==
-                    b.opaqueSceneColorPyramidPixelShaderHash &&
-               a.gtaoSurfacePixelShaderHash == b.gtaoSurfacePixelShaderHash &&
-               a.gtaoHorizonPixelShaderHash == b.gtaoHorizonPixelShaderHash &&
-               a.gtaoBilateralHorizontalPixelShaderHash == b.gtaoBilateralHorizontalPixelShaderHash &&
-               a.gtaoBilateralVerticalPixelShaderHash == b.gtaoBilateralVerticalPixelShaderHash &&
-               a.gtaoTemporalPixelShaderHash == b.gtaoTemporalPixelShaderHash &&
-               a.ssrHiZBasePixelShaderHash == b.ssrHiZBasePixelShaderHash &&
-               a.ssrHiZReducePixelShaderHash == b.ssrHiZReducePixelShaderHash &&
-               a.ssrTracePixelShaderHash == b.ssrTracePixelShaderHash &&
-               a.ssrResolvePixelShaderHash == b.ssrResolvePixelShaderHash &&
-               a.colorGradingVertexShaderHash == b.colorGradingVertexShaderHash &&
-               a.colorGradingPixelShaderHash == b.colorGradingPixelShaderHash &&
-               a.chromaticAberrationVertexShaderHash == b.chromaticAberrationVertexShaderHash &&
-               a.chromaticAberrationPixelShaderHash == b.chromaticAberrationPixelShaderHash &&
-               a.filmGrainVertexShaderHash == b.filmGrainVertexShaderHash &&
-               a.filmGrainPixelShaderHash == b.filmGrainPixelShaderHash &&
-               a.fxaaVertexShaderHash == b.fxaaVertexShaderHash &&
-               a.fxaaPixelShaderHash == b.fxaaPixelShaderHash &&
-               a.taaVertexShaderHash == b.taaVertexShaderHash &&
-                a.taaResolvePixelShaderHash == b.taaResolvePixelShaderHash &&
-               a.vignetteVertexShaderHash == b.vignetteVertexShaderHash &&
-               a.vignettePixelShaderHash == b.vignettePixelShaderHash &&
-               a.skyboxVertexShaderHash == b.skyboxVertexShaderHash &&
-               a.skyboxPixelShaderHash == b.skyboxPixelShaderHash &&
-               a.uiVertexShaderHash == b.uiVertexShaderHash &&
-               a.uiPixelShaderHash == b.uiPixelShaderHash &&
-               a.renderTargetFormat == b.renderTargetFormat &&
-               a.postProcessIntermediateFormat == b.postProcessIntermediateFormat &&
-               a.toneMappingOutputFormat == b.toneMappingOutputFormat &&
-               a.depthStencilFormat == b.depthStencilFormat &&
-               a.reverseZ == b.reverseZ &&
-               a.opaquePipelineHash == b.opaquePipelineHash &&
-               a.maskedPipelineHash == b.maskedPipelineHash &&
-               a.transparentPipelineHash == b.transparentPipelineHash &&
-               a.skyboxPipelineHash == b.skyboxPipelineHash &&
-               a.toneMappingPipelineHash == b.toneMappingPipelineHash &&
-               a.screenSpaceOutlinePipelineHash == b.screenSpaceOutlinePipelineHash &&
-               a.screenSpaceOutlineVerifierPipelineHash == b.screenSpaceOutlineVerifierPipelineHash &&
-                a.bloomPipelineHash == b.bloomPipelineHash &&
-                a.opaqueSceneColorPyramidPipelineHash ==
-                    b.opaqueSceneColorPyramidPipelineHash &&
-               a.gtaoSurfacePipelineHash == b.gtaoSurfacePipelineHash &&
-               a.gtaoHorizonPipelineHash == b.gtaoHorizonPipelineHash &&
-               a.gtaoBilateralHorizontalPipelineHash == b.gtaoBilateralHorizontalPipelineHash &&
-               a.gtaoBilateralVerticalPipelineHash == b.gtaoBilateralVerticalPipelineHash &&
-               a.gtaoTemporalPipelineHash == b.gtaoTemporalPipelineHash &&
-               a.ssrHiZBasePipelineHash == b.ssrHiZBasePipelineHash &&
-               a.ssrHiZReducePipelineHash == b.ssrHiZReducePipelineHash &&
-               a.ssrTracePipelineHash == b.ssrTracePipelineHash &&
-               a.ssrResolvePipelineHash == b.ssrResolvePipelineHash &&
-               a.colorGradingPipelineHash == b.colorGradingPipelineHash &&
-               a.chromaticAberrationPipelineHash == b.chromaticAberrationPipelineHash &&
-               a.filmGrainPipelineHash == b.filmGrainPipelineHash &&
-               a.fxaaPipelineHash == b.fxaaPipelineHash &&
-                a.taaResolvePipelineHash == b.taaResolvePipelineHash &&
-               a.vignettePipelineHash == b.vignettePipelineHash &&
-               a.uiPipelineHash == b.uiPipelineHash;
+        return a.version == b.version && a.backend == b.backend && a.vertexShaderHash == b.vertexShaderHash &&
+            a.pixelShaderHash == b.pixelShaderHash &&
+            a.weightedBlendedOITAccumulationPixelShaderHash == b.weightedBlendedOITAccumulationPixelShaderHash &&
+            a.weightedBlendedOITCompositeVertexShaderHash == b.weightedBlendedOITCompositeVertexShaderHash &&
+            a.weightedBlendedOITCompositePixelShaderHash == b.weightedBlendedOITCompositePixelShaderHash &&
+            a.toneMappingVertexShaderHash == b.toneMappingVertexShaderHash &&
+            a.toneMappingPixelShaderHash == b.toneMappingPixelShaderHash &&
+            a.screenSpaceOutlinePixelShaderHash == b.screenSpaceOutlinePixelShaderHash &&
+            a.screenSpaceOutlineVerifierPixelShaderHash == b.screenSpaceOutlineVerifierPixelShaderHash &&
+            a.bloomVertexShaderHash == b.bloomVertexShaderHash && a.bloomPixelShaderHash == b.bloomPixelShaderHash &&
+            a.opaqueSceneColorPyramidVertexShaderHash == b.opaqueSceneColorPyramidVertexShaderHash &&
+            a.opaqueSceneColorPyramidPixelShaderHash == b.opaqueSceneColorPyramidPixelShaderHash &&
+            a.gtaoSurfacePixelShaderHash == b.gtaoSurfacePixelShaderHash &&
+            a.gtaoHorizonPixelShaderHash == b.gtaoHorizonPixelShaderHash &&
+            a.gtaoBilateralHorizontalPixelShaderHash == b.gtaoBilateralHorizontalPixelShaderHash &&
+            a.gtaoBilateralVerticalPixelShaderHash == b.gtaoBilateralVerticalPixelShaderHash &&
+            a.gtaoTemporalPixelShaderHash == b.gtaoTemporalPixelShaderHash &&
+            a.ssrHiZBasePixelShaderHash == b.ssrHiZBasePixelShaderHash &&
+            a.ssrHiZReducePixelShaderHash == b.ssrHiZReducePixelShaderHash &&
+            a.ssrTracePixelShaderHash == b.ssrTracePixelShaderHash &&
+            a.ssrResolvePixelShaderHash == b.ssrResolvePixelShaderHash &&
+            a.colorGradingVertexShaderHash == b.colorGradingVertexShaderHash &&
+            a.colorGradingPixelShaderHash == b.colorGradingPixelShaderHash &&
+            a.chromaticAberrationVertexShaderHash == b.chromaticAberrationVertexShaderHash &&
+            a.chromaticAberrationPixelShaderHash == b.chromaticAberrationPixelShaderHash &&
+            a.filmGrainVertexShaderHash == b.filmGrainVertexShaderHash &&
+            a.filmGrainPixelShaderHash == b.filmGrainPixelShaderHash &&
+            a.fxaaVertexShaderHash == b.fxaaVertexShaderHash && a.fxaaPixelShaderHash == b.fxaaPixelShaderHash &&
+            a.taaVertexShaderHash == b.taaVertexShaderHash &&
+            a.taaResolvePixelShaderHash == b.taaResolvePixelShaderHash &&
+            a.vignetteVertexShaderHash == b.vignetteVertexShaderHash &&
+            a.vignettePixelShaderHash == b.vignettePixelShaderHash &&
+            a.skyboxVertexShaderHash == b.skyboxVertexShaderHash &&
+            a.skyboxPixelShaderHash == b.skyboxPixelShaderHash && a.renderTargetFormat == b.renderTargetFormat &&
+            a.postProcessIntermediateFormat == b.postProcessIntermediateFormat &&
+            a.toneMappingOutputFormat == b.toneMappingOutputFormat && a.depthStencilFormat == b.depthStencilFormat &&
+            a.reverseZ == b.reverseZ && a.opaquePipelineHash == b.opaquePipelineHash &&
+            a.maskedPipelineHash == b.maskedPipelineHash && a.transparentPipelineHash == b.transparentPipelineHash &&
+            a.skyboxPipelineHash == b.skyboxPipelineHash && a.toneMappingPipelineHash == b.toneMappingPipelineHash &&
+            a.screenSpaceOutlinePipelineHash == b.screenSpaceOutlinePipelineHash &&
+            a.screenSpaceOutlineVerifierPipelineHash == b.screenSpaceOutlineVerifierPipelineHash &&
+            a.bloomPipelineHash == b.bloomPipelineHash &&
+            a.opaqueSceneColorPyramidPipelineHash == b.opaqueSceneColorPyramidPipelineHash &&
+            a.gtaoSurfacePipelineHash == b.gtaoSurfacePipelineHash &&
+            a.gtaoHorizonPipelineHash == b.gtaoHorizonPipelineHash &&
+            a.gtaoBilateralHorizontalPipelineHash == b.gtaoBilateralHorizontalPipelineHash &&
+            a.gtaoBilateralVerticalPipelineHash == b.gtaoBilateralVerticalPipelineHash &&
+            a.gtaoTemporalPipelineHash == b.gtaoTemporalPipelineHash &&
+            a.ssrHiZBasePipelineHash == b.ssrHiZBasePipelineHash &&
+            a.ssrHiZReducePipelineHash == b.ssrHiZReducePipelineHash &&
+            a.ssrTracePipelineHash == b.ssrTracePipelineHash && a.ssrResolvePipelineHash == b.ssrResolvePipelineHash &&
+            a.colorGradingPipelineHash == b.colorGradingPipelineHash &&
+            a.chromaticAberrationPipelineHash == b.chromaticAberrationPipelineHash &&
+            a.filmGrainPipelineHash == b.filmGrainPipelineHash && a.fxaaPipelineHash == b.fxaaPipelineHash &&
+            a.taaResolvePipelineHash == b.taaResolvePipelineHash && a.vignettePipelineHash == b.vignettePipelineHash;
     }
 } // namespace RVX

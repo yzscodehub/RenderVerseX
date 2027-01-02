@@ -61,9 +61,9 @@ if(TARGET RVXSampleCookedCatalogWriter AND TARGET RVXCook)
     )
 endif()
 rvx_add_gtest(
-    NAME CookedEnvironmentAudioArtifactValidation
+    NAME CookedEnvironmentArtifactValidation
     LANE integration
-    SOURCES CookedEnvironmentAudioArtifactValidation/main.cpp
+    SOURCES CookedEnvironmentArtifactValidation/main.cpp
     LIBS RVX::Core RVX::ResourceRuntime RVX::AssetPipeline
     TAGS subsystem.resource suite.cook
     TIMEOUT 120
@@ -128,10 +128,8 @@ rvx_add_gtest(
         RVX::AssetImport
         RVX::Engine
         RVX::AnimationSceneAdapters
-        RVX::Audio
         RVX::PhysicsSceneAdapters
         RVX::ResourceSceneAdapters
-        RVX::Scripting
     INCLUDES
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private/ECS
     TAGS subsystem.engine subsystem.world subsystem.render subsystem.resource subsystem.scene subsystem.ecs
@@ -286,7 +284,6 @@ rvx_add_gtest(
         RVX::ShaderContracts
         RVX::AssetPipeline
         RVX::RHI
-        RVX::Terrain
         Particle
     INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -294,7 +291,6 @@ rvx_add_gtest(
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
         ${CMAKE_SOURCE_DIR}/Source/Runtime/ResourceRuntime/Include
         ${CMAKE_SOURCE_DIR}/Source/Developer/ShaderCompiler/Include
-        ${CMAKE_SOURCE_DIR}/Source/Runtime/Terrain/Private
         ${CMAKE_SOURCE_DIR}/Source/Developer/AssetPipeline/Private
         ${CMAKE_SOURCE_DIR}/Source/Developer/AssetPipeline/Include
         ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI/Include
@@ -356,25 +352,6 @@ rvx_add_gtest(
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Scene/Include
     TIMEOUT 120
 )
-
-if(TARGET RVX::Editor)
-    rvx_add_gtest(
-        NAME EditorContextValidation
-        LANE integration
-        SOURCES EditorContextValidation/main.cpp
-        LIBS
-            RVX::Core
-            RVX::Editor
-            RVX::ResourceSceneAdapters
-            RVX::Scene
-            RVX::RHI_BackendFactory
-            ${RVX_ALL_BACKENDS}
-        INCLUDES
-            ${CMAKE_SOURCE_DIR}/Editor/Include
-        TAGS product.editor
-        TIMEOUT 120
-    )
-endif()
 
 rvx_add_gtest(
     NAME AppModeBoundaryValidation
@@ -572,8 +549,4 @@ if(RVX_ENABLE_FBX AND TARGET RVXCook)
 endif()
 if(MSVC)
     target_compile_options(RenderPassValidation PRIVATE /bigobj)
-endif()
-if(TARGET RVX::Editor)
-    target_compile_options(EditorContextValidation PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 endif()

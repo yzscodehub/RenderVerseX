@@ -2,18 +2,12 @@
 
 /** @file SourceResourceLoaders.h @brief Development source loader adapters */
 
-#include "AssetImport/AudioLoader.h"
 #include "AssetImport/EnvironmentLoader.h"
 #include "AssetImport/ModelLoader.h"
 #include "AssetImport/TextureLoader.h"
 
 namespace RVX::AssetImport
 {
-    /** @brief Audio decoder selected exclusively for Source requests. */
-    class SourceAudioLoader final : public Resource::AudioLoader
-    {
-    };
-
     /** @brief HDR/EXR IBL importer selected exclusively for Source requests. */
     class SourceEnvironmentLoader final : public Resource::EnvironmentLoader
     {

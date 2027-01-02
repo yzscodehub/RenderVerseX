@@ -25,7 +25,6 @@ namespace RVX
 
 namespace RVX::Tools
 {
-
 namespace fs = std::filesystem;
 
 /**
@@ -41,7 +40,6 @@ enum class AssetType : uint8
     Material = 3,
     Shader = 4,
     Animation = 5,
-    Audio = 6,
     Font = 7,
     Prefab = 8,
     Scene = 9,
@@ -324,18 +322,6 @@ struct EnvironmentImportOptions
     fs::path sourceRoot;
 };
 
-/** @brief Deterministic PCM16 audio cook settings. */
-struct AudioCookOptions
-{
-    uint32 targetSampleRate = 0;
-    bool forceMono = false;
-    bool forceStereo = false;
-    bool looping = false;
-    uint64 loopStartFrame = 0;
-    uint64 loopEndFrame = 0;
-    std::string artifactSourcePath;
-};
-
 /**
  * @brief Shader import options
  */
@@ -531,25 +517,4 @@ public:
                         const fs::path& outputPath,
                         const void* options = nullptr) override;
 };
-
-/**
- * @brief Audio importer
- */
-class AudioImporter : public IAssetImporter
-{
-public:
-    const char* GetName() const override { return "AudioImporter"; }
-
-    std::vector<std::string> GetSupportedExtensions() const override
-    {
-        return {".wav", ".mp3", ".ogg", ".flac"};
-    }
-
-    AssetType GetAssetType() const override { return AssetType::Audio; }
-
-    ImportResult Import(const fs::path& sourcePath,
-                        const fs::path& outputPath,
-                        const void* options = nullptr) override;
-};
-
 } // namespace RVX::Tools

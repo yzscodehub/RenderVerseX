@@ -5,13 +5,11 @@
 
 #include "Tools/AssetPipeline.h"
 #include "CookPublication.h"
-#include "AssetImport/AudioLoader.h"
 #include "Core/Diagnostics/ContentHash.h"
 #include "Core/Hash/SHA256.h"
 #include "Core/Log.h"
 #include "Resource/CookManifest.h"
 #include "Resource/Cooked/CookedAnimationArtifact.h"
-#include "Resource/Cooked/CookedAudioArtifact.h"
 #include "Resource/Cooked/CookedEnvironmentArtifact.h"
 #include "Resource/Cooked/CookedMaterialArtifact.h"
 #include "Resource/Cooked/CookedModelArtifact.h"
@@ -171,7 +169,6 @@ namespace
             case AssetType::Material:  return "Material";
             case AssetType::Shader:    return "Shader";
             case AssetType::Animation: return "Animation";
-            case AssetType::Audio:     return "Audio";
             case AssetType::Environment: return "Environment";
             case AssetType::Effect:    return "Effect";
             case AssetType::Font:      return "Font";
@@ -2598,19 +2595,6 @@ namespace
                     settings += "environment.localIrradiance=" + *resolved.localIrradiance + '\n';
                 break;
             }
-            case AssetType::Audio:
-            {
-                const AudioCookOptions resolved = options
-                    ? *static_cast<const AudioCookOptions*>(options)
-                    : AudioCookOptions{};
-                AppendCanonicalInteger(settings, "audio.targetSampleRate", resolved.targetSampleRate);
-                AppendCanonicalBool(settings, "audio.forceMono", resolved.forceMono);
-                AppendCanonicalBool(settings, "audio.forceStereo", resolved.forceStereo);
-                AppendCanonicalBool(settings, "audio.looping", resolved.looping);
-                AppendCanonicalUInt64(settings, "audio.loopStartFrame", resolved.loopStartFrame);
-                AppendCanonicalUInt64(settings, "audio.loopEndFrame", resolved.loopEndFrame);
-                break;
-            }
             case AssetType::Effect:
             {
                 settings += "effect.schema=RVX_PARTICLE_EFFECT_AUTHORING_V1\n";
@@ -4142,7 +4126,6 @@ CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
                         std::optional<ModelImportOptions> canonicalModelOptions;
                         std::optional<ShaderImportOptions> canonicalShaderOptions;
                         std::optional<EnvironmentImportOptions> canonicalEnvironmentOptions;
-                        std::optional<AudioCookOptions> canonicalAudioOptions;
                         const void* importOptions = requestedImportOptions;
                         if (assetType == AssetType::Model)
                         {
@@ -4171,15 +4154,6 @@ CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
                                 relativePath.generic_string();
                             canonicalEnvironmentOptions->sourceRoot = canonicalSourceRoot;
                             importOptions = &*canonicalEnvironmentOptions;
-                        }
-                        else if (assetType == AssetType::Audio)
-                        {
-                            canonicalAudioOptions = requestedImportOptions
-                                ? *static_cast<const AudioCookOptions*>(requestedImportOptions)
-                                : AudioCookOptions{};
-                            canonicalAudioOptions->artifactSourcePath =
-                                relativePath.generic_string();
-                            importOptions = &*canonicalAudioOptions;
                         }
                         const bool isExternalGltf =
                             ToLower(filePath.extension().string()) == ".gltf";
@@ -4418,10 +4392,6 @@ AssetType AssetPipeline::GetAssetTypeFromExtension(const std::string& ext)
         {".anim", AssetType::Animation},
         {".animation", AssetType::Animation},
         {".rvxanim", AssetType::Animation},
-        {".wav", AssetType::Audio},
-        {".mp3", AssetType::Audio},
-        {".ogg", AssetType::Audio},
-        {".flac", AssetType::Audio},
         {".rvxparticle", AssetType::Effect},
         {".ttf", AssetType::Font},
         {".otf", AssetType::Font},
@@ -6103,93 +6073,4 @@ ImportResult EnvironmentImporter::Import(const fs::path& sourcePath,
     result.outputPaths.push_back(outputPath.string());
     return result;
 }
-
-// ============================================================================
-// AudioImporter
-// ============================================================================
-
-ImportResult AudioImporter::Import(const fs::path& sourcePath,
-                                    const fs::path& outputPath,
-                                    const void* options)
-{
-    ImportResult result;
-    const AudioCookOptions importOptions = options
-        ? *static_cast<const AudioCookOptions*>(options)
-        : AudioCookOptions{};
-    if (importOptions.forceMono && importOptions.forceStereo)
-    {
-        result.error = "Audio cook cannot force mono and stereo simultaneously";
-        return result;
-    }
-    std::string artifactSourcePath = sourcePath.generic_string();
-    if (!importOptions.artifactSourcePath.empty())
-    {
-        if (!IsCanonicalRelativePath(importOptions.artifactSourcePath))
-        {
-            result.error = "Audio artifact source path is not canonical";
-            return result;
-        }
-        artifactSourcePath = importOptions.artifactSourcePath;
-    }
-
-    Resource::AudioLoadOptions loadOptions;
-    loadOptions.targetFormat = Resource::AudioFormat::S16;
-    loadOptions.targetSampleRate = importOptions.targetSampleRate;
-    loadOptions.forceMono = importOptions.forceMono;
-    loadOptions.forceStereo = importOptions.forceStereo;
-    loadOptions.enableStreaming = false;
-    loadOptions.streamingThreshold = std::numeric_limits<size_t>::max();
-    Resource::AudioLoader loader;
-    Resource::AudioResource* loaded = loader.LoadWithOptions(
-        fs::absolute(sourcePath).string(), loadOptions);
-    if (!loaded || loader.WasLastLoadFallback() ||
-        loader.GetLastLoadStatus() != Resource::AudioLoadStatus::Loaded)
-    {
-        result.error = loader.GetLastLoadError().empty()
-            ? "Audio decode failed"
-            : loader.GetLastLoadError();
-        return result;
-    }
-    std::unique_ptr<Resource::AudioResource> audio(loaded);
-    const Resource::AudioMetadata& metadata = audio->GetMetadata();
-    if (metadata.format != Resource::AudioFormat::S16 ||
-        audio->GetData().size() % sizeof(int16) != 0)
-    {
-        result.error = "Audio decoder did not produce canonical PCM16 data";
-        return result;
-    }
-
-    Resource::CookedAudioArtifact artifact;
-    artifact.sourcePath = artifactSourcePath;
-    artifact.sampleRate = metadata.sampleRate;
-    artifact.channels = metadata.channels;
-    artifact.frameCount = metadata.totalFrames;
-    artifact.looping = importOptions.looping;
-    artifact.loopStartFrame = importOptions.loopStartFrame;
-    artifact.loopEndFrame = importOptions.looping
-        ? (importOptions.loopEndFrame == 0
-               ? metadata.totalFrames
-               : importOptions.loopEndFrame)
-        : 0;
-    artifact.pcm16.resize(audio->GetData().size() / sizeof(int16));
-    for (size_t index = 0; index < artifact.pcm16.size(); ++index)
-    {
-        std::memcpy(&artifact.pcm16[index],
-                    audio->GetData().data() + index * sizeof(int16),
-                    sizeof(int16));
-    }
-
-    std::vector<uint8> bytes;
-    if (!Resource::SerializeCookedAudioArtifact(
-            artifact, bytes, result.error) ||
-        !WriteCookedBinaryArtifact(outputPath, bytes, result.error))
-    {
-        return result;
-    }
-
-    result.success = true;
-    result.outputPaths.push_back(outputPath.string());
-    return result;
-}
-
 } // namespace RVX::Tools

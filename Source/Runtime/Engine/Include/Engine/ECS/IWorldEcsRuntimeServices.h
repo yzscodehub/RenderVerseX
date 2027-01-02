@@ -72,16 +72,6 @@ namespace RVX
         uint64 animationRootMotionGapCount = 0;
         bool resourceAnimationEvaluatorAvailable = false;
         uint32 resourceAnimationPlaybackSideTableEntryCount = 0;
-        bool audioBridgeAvailable = false;
-        uint32 audioPlaybackSideTableEntryCount = 0;
-        uint32 activeAudioPlaybackCount = 0;
-        uint32 outstandingAudioPlaybackCount = 0;
-        uint32 pendingAudioBridgeCleanupCount = 0;
-        bool scriptBridgeAvailable = false;
-        uint32 scriptInstanceSideTableEntryCount = 0;
-        uint32 activeScriptInstanceCount = 0;
-        uint32 outstandingScriptInstanceCount = 0;
-        uint32 pendingScriptBridgeCleanupCount = 0;
         /** @brief Feature bridges are per-World consumers of Engine-global gateway owners. */
         bool particleBridgeAvailable = false;
         uint32 particleBindingSideTableEntryCount = 0;
@@ -99,18 +89,9 @@ namespace RVX
         uint64 waterBridgeStructuralContinuityLossCount = 0;
         uint64 waterBridgeCleanupContinuityLossCount = 0;
         uint64 waterBridgeAuthoritativeReconcileCount = 0;
-        bool terrainBridgeAvailable = false;
-        uint32 terrainBindingSideTableEntryCount = 0;
-        uint32 terrainOutstandingRuntimeCount = 0;
-        uint32 terrainPublishedSnapshotCount = 0;
-        uint32 pendingTerrainBridgeCleanupCount = 0;
-        uint64 terrainBridgeStructuralContinuityLossCount = 0;
-        uint64 terrainBridgeCleanupContinuityLossCount = 0;
-        uint64 terrainBridgeAuthoritativeReconcileCount = 0;
         bool featureSnapshotStoreAvailable = false;
         uint32 particleFeatureSnapshotCount = 0;
         uint32 waterFeatureSnapshotCount = 0;
-        uint32 terrainFeatureSnapshotCount = 0;
         uint32 featureSnapshotInstanceCount = 0;
 
         uint32 trackedModelRequestCount = 0;

@@ -213,8 +213,6 @@ target_sources(RVX_RenderSurface PRIVATE
     Private/Passes/DepthPrepass.cpp
     Private/Passes/TransparentPass.cpp
     Private/Passes/SkyboxPass.cpp
-    Private/Passes/TerrainPass.cpp
-    Private/Passes/UIPass.cpp
     Private/Decal/DecalRenderer.cpp
     Private/Sky/AtmosphericScattering.cpp
     Private/Debug/DebugRenderer.cpp

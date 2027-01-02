@@ -179,13 +179,13 @@ namespace
     bool ParseAssetType(const std::string& value, CookAssetType& outType)
     {
         static constexpr std::pair<const char*, CookAssetType> Types[] = {
-            { "Unknown", CookAssetType::Unknown }, { "Texture", CookAssetType::Texture },
-            { "Mesh", CookAssetType::Mesh }, { "Material", CookAssetType::Material },
-            { "Shader", CookAssetType::Shader }, { "Animation", CookAssetType::Animation },
-            { "Audio", CookAssetType::Audio }, { "Font", CookAssetType::Font },
-            { "Prefab", CookAssetType::Prefab }, { "Scene", CookAssetType::Scene },
-            { "Script", CookAssetType::Script }, { "Model", CookAssetType::Model },
-            { "Environment", CookAssetType::Environment }, { "Effect", CookAssetType::Effect },
+            {"Unknown", CookAssetType::Unknown}, {"Texture", CookAssetType::Texture},
+            {"Mesh", CookAssetType::Mesh},       {"Material", CookAssetType::Material},
+            {"Shader", CookAssetType::Shader},   {"Animation", CookAssetType::Animation},
+            {"Font", CookAssetType::Font},       {"Prefab", CookAssetType::Prefab},
+            {"Scene", CookAssetType::Scene},     {"Script", CookAssetType::Script},
+            {"Model", CookAssetType::Model},     {"Environment", CookAssetType::Environment},
+            {"Effect", CookAssetType::Effect},
         };
         for (const auto& [name, type] : Types)
         {
@@ -574,7 +574,6 @@ const char* GetCookAssetTypeName(const CookAssetType type)
         case CookAssetType::Material: return "Material";
         case CookAssetType::Shader: return "Shader";
         case CookAssetType::Animation: return "Animation";
-        case CookAssetType::Audio: return "Audio";
         case CookAssetType::Font: return "Font";
         case CookAssetType::Prefab: return "Prefab";
         case CookAssetType::Scene: return "Scene";

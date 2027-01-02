@@ -5,8 +5,6 @@
 #include "Render/RenderSubsystem.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Window/WindowSubsystem.h"
-#include "Scene/ECS/AudioFragments.h"
-#include "Scene/ECS/ScriptFragments.h"
 #include "World/World.h"
 
 #include <gtest/gtest.h>
@@ -255,22 +253,11 @@ TEST_F(EngineWorldLifecycleValidation, WorldReportsGatewayComposition)
     EXPECT_TRUE(diagnostics.available);
     EXPECT_TRUE(diagnostics.initialized);
     EXPECT_EQ(diagnostics.sceneRuntimeId, world->GetSceneEcsRuntime().GetSceneRuntimeId().GetValue());
-    EXPECT_FALSE(diagnostics.audioBridgeAvailable);
-    EXPECT_EQ(diagnostics.audioPlaybackSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activeAudioPlaybackCount, 0u);
-    EXPECT_EQ(diagnostics.outstandingAudioPlaybackCount, 0u);
-    EXPECT_EQ(diagnostics.pendingAudioBridgeCleanupCount, 0u);
-    EXPECT_FALSE(diagnostics.scriptBridgeAvailable);
-    EXPECT_EQ(diagnostics.scriptInstanceSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activeScriptInstanceCount, 0u);
-    EXPECT_EQ(diagnostics.outstandingScriptInstanceCount, 0u);
-    EXPECT_EQ(diagnostics.pendingScriptBridgeCleanupCount, 0u);
 
     auto& scene = world->GetSceneEcsRuntime();
     const auto entity = scene.CreateEntity();
     ASSERT_TRUE(entity.IsValid());
-    EXPECT_FALSE(scene.AddFragment<SceneECS::AudioEmitter>(entity));
-    EXPECT_FALSE(scene.AddFragment<SceneECS::ScriptBehaviour>(entity));
+    EXPECT_FALSE(scene.AddFragment<SceneECS::TerrainRuntimeTag>(entity));
 }
 
 TEST_F(EngineWorldLifecycleValidation, TickWithoutRenderPreservesRemovalProgress)

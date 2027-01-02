@@ -1,7 +1,6 @@
 #include "Resource/ResourceManager.h"
 #include "ModelTextureStreamingService.h"
 #include "Resource/Loader/AnimationLoader.h"
-#include "Resource/Loader/CookedAudioLoader.h"
 #include "Resource/Loader/CookedEnvironmentLoader.h"
 #include "Resource/Loader/CookedMaterialLoader.h"
 #include "Resource/Loader/CookedModelLoader.h"
@@ -13,7 +12,6 @@
 #include "Resource/Types/MeshResource.h"
 #include "Resource/Types/ModelResource.h"
 #include "Resource/Types/TextureResource.h"
-#include "Resource/Cooked/CookedAudioArtifact.h"
 #include "Resource/Cooked/CookedEnvironmentArtifact.h"
 #include "Resource/Cooked/CookedModelArtifact.h"
 #include "Core/Assert.h"
@@ -44,7 +42,6 @@
 
 namespace RVX::Resource
 {
-
 class AssetResidencyLeaseControl final
 {
 public:
@@ -661,8 +658,6 @@ namespace
             return file.gcount() == static_cast<std::streamsize>(observed.size()) &&
                 observed == magic;
         };
-        if (startsWithMagic(RVX_AUDIO_ARTIFACT_MAGIC))
-            return ResourceType::Audio;
         if (startsWithMagic(RVX_ENVIRONMENT_ARTIFACT_MAGIC) ||
             startsWithMagic(RVX_ENVIRONMENT_ARTIFACT_V3_MAGIC))
             return ResourceType::Environment;
@@ -1051,7 +1046,6 @@ ResourceManagerDependencies CreateRuntimeResourceManagerDependencies()
     add(std::make_unique<ShaderLoader>());
     add(std::make_unique<CookedModelLoader>());
     add(std::make_unique<AnimationLoader>());
-    add(std::make_unique<CookedAudioLoader>());
     add(std::make_unique<CookedEnvironmentLoader>());
     return dependencies;
 }
@@ -5202,10 +5196,6 @@ ResourceType ResourceManager::GetTypeFromExtension(const std::string& extension)
     if (ext == ".anim" || ext == ".animation" || ext == ".rvxanim")
         return ResourceType::Animation;
 
-    // Audio
-    if (ext == ".wav" || ext == ".mp3" || ext == ".ogg")
-        return ResourceType::Audio;
-
     // Scene
     if (ext == ".scene")
         return ResourceType::Scene;
@@ -5285,5 +5275,4 @@ bool IResourceLoader::CapturePreparationState(
     outError = {};
     return true;
 }
-
 } // namespace RVX::Resource

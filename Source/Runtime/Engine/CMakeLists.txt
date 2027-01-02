@@ -54,11 +54,8 @@ target_link_libraries(RVX_Engine PUBLIC
 )
 
 target_link_libraries(RVX_Engine PRIVATE
-    RVX::Audio
     RVX::Particle
     RVX::PhysicsSceneAdapters
-    RVX::Scripting
-    RVX::Terrain
     RVX::Water
 )
 

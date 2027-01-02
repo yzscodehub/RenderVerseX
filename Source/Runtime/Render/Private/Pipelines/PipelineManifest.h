@@ -59,8 +59,6 @@ namespace RVX
         uint64 vignettePixelShaderHash = 0;
         uint64 skyboxVertexShaderHash = 0;
         uint64 skyboxPixelShaderHash = 0;
-        uint64 uiVertexShaderHash = 0;
-        uint64 uiPixelShaderHash = 0;
         uint32 renderTargetFormat = 0;
         uint32 postProcessIntermediateFormat = 0;
         uint32 toneMappingOutputFormat = 0;
@@ -90,7 +88,6 @@ namespace RVX
         uint64 fxaaPipelineHash = 0;
         uint64 taaResolvePipelineHash = 0;
         uint64 vignettePipelineHash = 0;
-        uint64 uiPipelineHash = 0;
     };
 
     [[nodiscard]] bool ReadPipelineManifest(

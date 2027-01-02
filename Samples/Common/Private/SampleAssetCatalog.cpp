@@ -345,7 +345,6 @@ namespace RVX
             if (text == "Material") { output = CookAssetType::Material; return true; }
             if (text == "Shader") { output = CookAssetType::Shader; return true; }
             if (text == "Animation") { output = CookAssetType::Animation; return true; }
-            if (text == "Audio") { output = CookAssetType::Audio; return true; }
             if (text == "Font") { output = CookAssetType::Font; return true; }
             if (text == "Prefab") { output = CookAssetType::Prefab; return true; }
             if (text == "Scene") { output = CookAssetType::Scene; return true; }

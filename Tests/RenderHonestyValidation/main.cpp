@@ -38,9 +38,6 @@
 #include "RHI/RHI.h"
 #include "Geometry/Asset/Mesh.h"
 #include "ShaderContracts/ShaderArtifact.h"
-#include "Terrain/Heightmap.h"
-#include "Terrain/TerrainLOD.h"
-#include "Terrain/TerrainMaterial.h"
 #include "Particle/ParticleSystem.h"
 #include "Particle/ParticleSystemInstance.h"
 #include "Tools/AssetDatabase.h"
@@ -265,15 +262,6 @@ namespace
     private:
         RVX::RHIBufferUsage m_usage = RVX::RHIBufferUsage::Vertex;
         RVX::uint64 m_size = 256;
-    };
-
-    class TerrainNullMapBufferDevice final : public NullDevice
-    {
-    public:
-        RVX::RHIBufferRef CreateBuffer(const RVX::RHIBufferDesc& desc) override
-        {
-            return RVX::MakeRef<FakeBuffer>(desc.usage, desc.size);
-        }
     };
 
     class FakeAccelerationStructure final : public RVX::RHIAccelerationStructure
@@ -4690,72 +4678,6 @@ TEST_F(RenderHonestyValidationFixture, FilmGrainRequiresResourcesBeforeSupported
     EXPECT_FALSE(filmGrain.IsSupported());
     EXPECT_FALSE(filmGrain.IsEnabled());
     EXPECT_FALSE(filmGrain.GetUnsupportedReason().empty());
-}
-
-TEST_F(RenderHonestyValidationFixture, TerrainMaterialRenderDataExportDoesNotPretendGpuUpload)
-{
-    RVX::TerrainMaterial material;
-
-    EXPECT_EQ(material.AddLayer("Grass", "terrain/grass_albedo", "terrain/grass_normal", 12.0f), 0u);
-
-    std::vector<RVX::TerrainLayerRenderData> layerData;
-    material.BuildLayerRenderData(layerData);
-
-    ASSERT_EQ(layerData.size(), RVX::RVX_TERRAIN_MAX_LAYERS);
-    EXPECT_FLOAT_EQ(layerData[0].tilingAndStrength.x, 12.0f);
-    EXPECT_FALSE(material.IsGPUInitialized());
-    EXPECT_FALSE(material.IsLayerBufferDataUploaded());
-    EXPECT_NE(material.GetLayerBufferDiagnostic().find("Render-owned"), std::string::npos);
-}
-
-TEST_F(RenderHonestyValidationFixture, TerrainHeightmapGpuTextureUploadIsHonestWhenUnavailable)
-{
-    const float heights[] = {0.0f, 0.25f, 0.5f, 1.0f};
-    RVX::HeightmapDesc desc;
-    desc.width = 2;
-    desc.height = 2;
-    desc.format = RVX::HeightmapFormat::Float32;
-    desc.initialData = heights;
-
-    RVX::Heightmap heightmap;
-    ASSERT_TRUE(heightmap.Create(desc));
-
-    EXPECT_FALSE(heightmap.CreateGPUTexture());
-    EXPECT_FALSE(heightmap.IsGPUTextureDataUploaded());
-    EXPECT_NE(heightmap.GetGPUTextureDiagnostic().find("Render-owned"), std::string::npos);
-
-    EXPECT_FALSE(heightmap.GenerateNormalMap(RVX::Vec3(1.0f)));
-    EXPECT_FALSE(heightmap.IsNormalMapDataUploaded());
-    EXPECT_NE(heightmap.GetNormalMapDiagnostic().find("Render-owned"), std::string::npos);
-}
-
-TEST_F(RenderHonestyValidationFixture, TerrainLODFallbacksExposeDeterministicStatus)
-{
-    const float heights[] = {0.0f, 0.25f, 0.5f, 1.0f};
-    RVX::HeightmapDesc desc;
-    desc.width = 2;
-    desc.height = 2;
-    desc.format = RVX::HeightmapFormat::Float32;
-    desc.initialData = heights;
-
-    RVX::Heightmap heightmap;
-    ASSERT_TRUE(heightmap.Create(desc));
-
-    RVX::TerrainLODParams params;
-    params.maxLODLevels = 2;
-    params.patchSize = 4;
-
-    RVX::TerrainLOD lod;
-    ASSERT_TRUE(lod.Initialize(&heightmap, RVX::Vec3(16.0f, 4.0f, 16.0f), params));
-    EXPECT_TRUE(lod.UsesConservativeHeightBounds());
-    EXPECT_NE(lod.GetHeightBoundsDiagnostic().find("conservative fallback"), std::string::npos);
-    EXPECT_FALSE(lod.SupportsCrackPrevention());
-    EXPECT_FALSE(lod.GetCrackPreventionDiagnostic().empty());
-
-    RVX::TerrainLODSelection selection;
-    lod.SelectLOD(RVX::Vec3(0.0f, 8.0f, 0.0f), nullptr, selection);
-    ASSERT_FALSE(selection.nodes.empty());
-    EXPECT_EQ(selection.nodes.front().lodMask, RVX::RVX_TERRAIN_LOD_MASK_UNGENERATED);
 }
 
 TEST_F(RenderHonestyValidationFixture, ColorGradingRequiresResourcesBeforeSupported)

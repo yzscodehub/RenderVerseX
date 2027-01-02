@@ -11,19 +11,19 @@ namespace RVX::Resource
 
     enum class ResourceType : uint32
     {
+        // Cooked files store these values.
         Unknown = 0,
-        Mesh,
-        Texture,
-        Material,
-        Shader,
-        Skeleton,
-        Animation,
-        Audio,
-        Scene,
-        Model,
-        Prefab,
-        Script,
-        Environment,
+        Mesh = 1,
+        Texture = 2,
+        Material = 3,
+        Shader = 4,
+        Skeleton = 5,
+        Animation = 6,
+        Scene = 8,
+        Model = 9,
+        Prefab = 10,
+        Environment = 12,
+        /** First value for the types that modules register. */
         Custom = 1000,
     };
 

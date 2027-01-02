@@ -15,7 +15,6 @@
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Time/Time.h"
 #include "Runtime/Window/WindowSubsystem.h"
-#include "Terrain/ECS/TerrainEcsRuntimeGateway.h"
 #include "Water/ECS/WaterEcsRuntimeGateway.h"
 #include "World/World.h"
 
@@ -223,7 +222,6 @@ bool Engine::Initialize()
             m_particleEcsGateway = std::make_unique<Particle::ParticleEcsRuntimeGateway>(
                 resources->GetManager(), resources);
             m_waterEcsGateway = std::make_unique<Water::WaterEcsRuntimeGateway>();
-            m_terrainEcsGateway = std::make_unique<Terrain::TerrainEcsRuntimeGateway>();
         }
     }
     catch (const std::exception& exception)
@@ -434,7 +432,6 @@ void Engine::Shutdown()
     // Every World composition has completed its owner-thread drain, including feature bridge
     // side tables and frozen feature snapshots. The Engine-global gateways can now release their
     // final Resource leases while ResourceSubsystem is still initialized.
-    m_terrainEcsGateway.reset();
     m_waterEcsGateway.reset();
     m_particleEcsGateway.reset();
 
@@ -513,8 +510,7 @@ World* Engine::CreateWorld(const WorldConfig& config)
         return nullptr;
     }
     if ((config.features.particles && m_particleEcsGateway == nullptr) ||
-        (config.features.water && m_waterEcsGateway == nullptr) ||
-        (config.features.terrain && m_terrainEcsGateway == nullptr))
+        (config.features.water && m_waterEcsGateway == nullptr))
     {
         RVX_CORE_ERROR(
             "Cannot create World '{}' without its requested ECS feature runtime gateways",
@@ -557,7 +553,6 @@ World* Engine::CreateWorld(const WorldConfig& config)
         }
         options.particleGateway = config.features.particles ? m_particleEcsGateway.get() : nullptr;
         options.waterGateway = config.features.water ? m_waterEcsGateway.get() : nullptr;
-        options.terrainGateway = config.features.terrain ? m_terrainEcsGateway.get() : nullptr;
         Resource::ResourceSubsystem* resources = GetSubsystem<Resource::ResourceSubsystem>();
         entry.ecsRuntime = std::make_unique<WorldEcsRuntimeComposition>(
             entry.world->GetSceneEcsRuntime(),
@@ -1046,7 +1041,6 @@ bool Engine::DrainFailedInitialization(EngineShutdownDiagnostics& shutdown)
 
     // Failed initialization never publishes a World, so no bridge consumer can retain these
     // owners. Release them before ResourceSubsystem is deinitialized.
-    m_terrainEcsGateway.reset();
     m_waterEcsGateway.reset();
     m_particleEcsGateway.reset();
 

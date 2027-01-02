@@ -32,7 +32,6 @@ namespace
     constexpr uint32 RVX_PIPELINE_PURPOSE_RIGID_LOCAL_SHADOW_DEPTH = 0x4C525348u; // LRSH
     constexpr uint32 RVX_PIPELINE_PURPOSE_RIGID_SHADOW_DEPTH = 0x52534844u; // RSHD
     constexpr uint32 RVX_PIPELINE_PURPOSE_SHADOW_DEPTH = 0x53484457u; // SHDW
-    constexpr uint32 RVX_PIPELINE_PURPOSE_UI = 0x5549504Cu; // UIPL
     constexpr uint32 RVX_PIPELINE_PURPOSE_WEIGHTED_OIT_ACCUMULATION = 0x574F4143u; // WOAC
     constexpr uint32 RVX_PIPELINE_PURPOSE_TRANSPORT_MAIN = 0x54563350u; // TV3P
     constexpr uint32 RVX_PIPELINE_PURPOSE_TRANSPORT_SURFACE = 0x54563353u; // TV3S
@@ -120,15 +119,6 @@ namespace
             auto& extension = extensions[extensionCount++];
             extension.entries = inputs.gpuSceneObjectLayout->GetEntries();
             extension.includeResourceDataVolatility = true;
-        }
-        if (desc.pipelineLayout == inputs.uiLayout && inputs.uiSetLayout)
-        {
-            auto& extension = extensions[extensionCount++];
-            extension.entries = inputs.uiSetLayout->GetEntries();
-            extension.includePushConstants = true;
-            extension.pushConstantSize = 16;
-            extension.pushConstantStages =
-                static_cast<uint32>(RHIShaderStage::Vertex | RHIShaderStage::Pixel);
         }
         return ComputeGraphicsPipelineStateHash(
             desc, inputs.device ? inputs.device->GetBackendType() : RHIBackendType::None,
@@ -391,10 +381,6 @@ namespace
             MaterialCullMode cullMode,
             bool reverseWinding) const override;
 
-        RHIGraphicsPipelineDesc BuildUIPipelineDesc(
-            const RasterPipelineInputs& inputs,
-            RHIFormat outputFormat) const override;
-
         RHIPipelineRef GetOrCreateShadowDepthPipeline(
             const RasterPipelineInputs& inputs,
             PipelineStateStore& stateStore,
@@ -449,12 +435,6 @@ namespace
             MaterialCullMode cullMode,
             bool reverseWinding) override;
 
-        RHIPipelineRef GetOrCreateUIPipeline(
-            const RasterPipelineInputs& inputs,
-            PipelineStateStore& stateStore,
-            RasterPipelineFeedback& feedback,
-            RHIFormat outputFormat) override;
-
         RHIPipelineRef GetOrCreateWeightedBlendedOITAccumulationPipeline(
             const RasterPipelineInputs& inputs,
             PipelineStateStore& stateStore,
@@ -473,12 +453,6 @@ namespace
             MaterialCullMode cullMode,
             bool reverseWinding,
             bool weighted) override;
-
-        bool CreateUIPipelineLayout(
-            IRHIDevice& device,
-            RHIDescriptorSetLayoutRef& outSetLayout,
-            RHIPipelineLayoutRef& outLayout,
-            std::string& error) override;
 
         bool CreateSkyboxPipelineLayout(
             IRHIDevice& device,
@@ -1616,35 +1590,6 @@ RHIGraphicsPipelineDesc RasterPipelines::BuildMaskedObjectVelocityPipelineDesc(
     return pipelineDesc;
 }
 
-RHIGraphicsPipelineDesc RasterPipelines::BuildUIPipelineDesc(
-    const RasterPipelineInputs& inputs,
-    RHIFormat outputFormat) const
-{
-    RHIGraphicsPipelineDesc pipelineDesc;
-
-    pipelineDesc.vertexShader = inputs.uiVertex;
-    pipelineDesc.pixelShader = inputs.uiPixel;
-    pipelineDesc.pipelineLayout = inputs.uiLayout;
-    pipelineDesc.debugName = "UIPipeline";
-
-    pipelineDesc.inputLayout.AddElement("POSITION", RHIFormat::RG32_FLOAT, 0);
-    pipelineDesc.inputLayout.AddElement("TEXCOORD", RHIFormat::RG32_FLOAT, 0);
-    pipelineDesc.inputLayout.AddElement("COLOR", RHIFormat::RGBA32_FLOAT, 0);
-
-    pipelineDesc.rasterizerState = RHIRasterizerState::Default();
-    pipelineDesc.rasterizerState.cullMode = RHICullMode::None;
-
-    pipelineDesc.depthStencilState = RHIDepthStencilState::Disabled();
-    pipelineDesc.blendState = RHIBlendState::Default();
-    pipelineDesc.blendState.renderTargets[0] = RHIRenderTargetBlendState::AlphaBlend();
-    pipelineDesc.numRenderTargets = 1;
-    pipelineDesc.renderTargetFormats[0] = outputFormat;
-    pipelineDesc.depthStencilFormat = RHIFormat::Unknown;
-    pipelineDesc.primitiveTopology = RHIPrimitiveTopology::TriangleList;
-
-    return pipelineDesc;
-}
-
 RHIPipelineRef RasterPipelines::GetOrCreateShadowDepthPipeline(
     const RasterPipelineInputs& inputs,
     PipelineStateStore& stateStore,
@@ -1972,59 +1917,6 @@ RHIPipelineRef RasterPipelines::GetOrCreateMaskedObjectVelocityPipeline(
     return Remember(pipelineDesc, pipeline);
 }
 
-RHIPipelineRef RasterPipelines::GetOrCreateUIPipeline(
-    const RasterPipelineInputs& inputs,
-    PipelineStateStore& stateStore,
-    RasterPipelineFeedback& feedback,
-    RHIFormat outputFormat)
-{
-    RHIGraphicsPipelineDesc pipelineDesc = BuildUIPipelineDesc(inputs, outputFormat);
-    if (!pipelineDesc.vertexShader)
-    {
-        SetError(feedback, "Cannot create UI pipeline without vertex shader");
-        return {};
-    }
-    if (!pipelineDesc.pixelShader)
-    {
-        SetError(feedback, "Cannot create UI pipeline without pixel shader");
-        return {};
-    }
-    if (!pipelineDesc.pipelineLayout)
-    {
-        SetError(feedback, "Cannot create UI pipeline without pipeline layout");
-        return {};
-    }
-    if (pipelineDesc.numRenderTargets != 1 || pipelineDesc.renderTargetFormats[0] == RHIFormat::Unknown)
-    {
-        SetError(feedback, "Cannot create UI pipeline with invalid render target format");
-        return {};
-    }
-
-    const uint64 stateHash = ComputePipelineStateHash(inputs, pipelineDesc,
-                                                      MaterialPipelineVariant::Transparent,
-                                                      RVX_PIPELINE_PURPOSE_UI);
-    feedback.stateHash = stateHash;
-
-    const RHIPipelineRef* const cached = stateStore.Find(stateHash);
-    if (cached != nullptr)
-    {
-        feedback.cacheHit = true;
-        return Remember(pipelineDesc, *cached);
-    }
-
-    feedback.cacheMiss = true;
-    RHIPipelineRef pipeline = inputs.device->CreateGraphicsPipeline(pipelineDesc);
-    if (!pipeline)
-    {
-        SetError(feedback, "Backend failed to create UI pipeline");
-        return {};
-    }
-
-    feedback.created = true;
-    stateStore.Store(stateHash, pipeline);
-    return Remember(pipelineDesc, pipeline);
-}
-
 RHIPipelineRef RasterPipelines::GetOrCreateWeightedBlendedOITAccumulationPipeline(
     const RasterPipelineInputs& inputs,
     PipelineStateStore& stateStore,
@@ -2145,46 +2037,6 @@ RHIPipelineRef RasterPipelines::GetOrCreateTransparentTemporalRasterPipeline(
     return Remember(desc, pipeline);
 }
 
-bool RasterPipelines::CreateUIPipelineLayout(
-    IRHIDevice& device,
-    RHIDescriptorSetLayoutRef& outSetLayout,
-    RHIPipelineLayoutRef& outLayout,
-    std::string& error)
-{
-    RHIDescriptorSetLayoutDesc setLayoutDesc;
-    setLayoutDesc.debugName = "UITextureSetLayout";
-    setLayoutDesc.AddBinding(
-        0,
-        RHIBindingType::SampledTexture,
-        RHIShaderStage::Pixel);
-    setLayoutDesc.AddBinding(
-        1,
-        RHIBindingType::Sampler,
-        RHIShaderStage::Pixel);
-
-    outSetLayout = device.CreateDescriptorSetLayout(setLayoutDesc);
-    if (!outSetLayout)
-    {
-        error = "Failed to create UI texture descriptor set layout";
-        return false;
-    }
-
-    RHIPipelineLayoutDesc layoutDesc;
-    layoutDesc.debugName = "UIPipelineLayout";
-    layoutDesc.setLayouts.push_back(outSetLayout.Get());
-    layoutDesc.pushConstantSize = 16;
-    layoutDesc.pushConstantStages = RHIShaderStage::Vertex | RHIShaderStage::Pixel;
-
-    outLayout = device.CreatePipelineLayout(layoutDesc);
-    if (!outLayout)
-    {
-        error = "Failed to create UI pipeline layout";
-        return false;
-    }
-
-    return true;
-}
-
 bool RasterPipelines::CreateSkyboxPipelineLayout(
     IRHIDevice& device,
     RHIDescriptorSetLayoutRef& outSetLayout,
@@ -2272,7 +2124,6 @@ bool RasterPipelines::CreateGPUSceneRasterPipelineLayout(
 
     return true;
 }
-
 } // namespace
 
 bool RasterPipelineBinding::RetainForSubmission(RenderGraphPassContext& context) const

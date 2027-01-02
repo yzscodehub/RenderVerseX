@@ -50,9 +50,6 @@ namespace RVX
         RHIPipelineLayout* skyboxLayout = nullptr;
         RHIShader* skyboxVertex = nullptr;
         RHIShader* skyboxPixel = nullptr;
-        RHIPipelineLayout* uiLayout = nullptr;
-        RHIShader* uiVertex = nullptr;
-        RHIShader* uiPixel = nullptr;
         RHIShader* rigidObjectVelocityVertex = nullptr;
         RHIShader* objectVelocityVertex = nullptr;
         RHIShader* objectVelocityPixel = nullptr;
@@ -61,7 +58,6 @@ namespace RVX
         RHIShader* maskedObjectVelocityPixel = nullptr;
         RHIShader* weightedOITAccumulationPixel = nullptr;
         const RHIDescriptorSetLayout* skyboxSetLayout = nullptr;
-        const RHIDescriptorSetLayout* uiSetLayout = nullptr;
         RHIFormat weightedAccumulationFormat = RHIFormat::Unknown;
         RHIFormat weightedRevealageFormat = RHIFormat::Unknown;
         // The direct transport PS reads a longer material constant block.
@@ -374,10 +370,6 @@ namespace RVX
             MaterialCullMode cullMode,
             bool reverseWinding) const = 0;
 
-        [[nodiscard]] virtual RHIGraphicsPipelineDesc BuildUIPipelineDesc(
-            const RasterPipelineInputs& inputs,
-            RHIFormat outputFormat) const = 0;
-
         [[nodiscard]] virtual RHIPipelineRef GetOrCreateShadowDepthPipeline(
             const RasterPipelineInputs& inputs,
             PipelineStateStore& stateStore,
@@ -432,12 +424,6 @@ namespace RVX
             MaterialCullMode cullMode,
             bool reverseWinding) = 0;
 
-        [[nodiscard]] virtual RHIPipelineRef GetOrCreateUIPipeline(
-            const RasterPipelineInputs& inputs,
-            PipelineStateStore& stateStore,
-            RasterPipelineFeedback& feedback,
-            RHIFormat outputFormat) = 0;
-
         [[nodiscard]] virtual RHIPipelineRef GetOrCreateWeightedBlendedOITAccumulationPipeline(
             const RasterPipelineInputs& inputs,
             PipelineStateStore& stateStore,
@@ -456,12 +442,6 @@ namespace RVX
             MaterialCullMode cullMode,
             bool reverseWinding,
             bool weighted) = 0;
-
-        [[nodiscard]] virtual bool CreateUIPipelineLayout(
-            IRHIDevice& device,
-            RHIDescriptorSetLayoutRef& outSetLayout,
-            RHIPipelineLayoutRef& outLayout,
-            std::string& error) = 0;
 
         [[nodiscard]] virtual bool CreateSkyboxPipelineLayout(
             IRHIDevice& device,

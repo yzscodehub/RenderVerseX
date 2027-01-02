@@ -37,7 +37,6 @@ target_sources(RVX_ResourceRuntime PRIVATE
     Private/ModelTextureStreamingService.cpp
     Private/DefaultResources.cpp
     Private/Cooked/CookedAnimationArtifact.cpp
-    Private/Cooked/CookedAudioArtifact.cpp
     Private/Cooked/CookedEnvironmentArtifact.cpp
     Private/Cooked/CookedMaterialArtifact.cpp
     Private/Cooked/CookedModelArtifact.cpp
@@ -56,7 +55,6 @@ target_sources(RVX_ResourceRuntime PRIVATE
     Private/Types/MaterialResource.cpp
     Private/Types/MaterialInstanceResource.cpp
     Private/Types/ModelResource.cpp
-    Private/Types/AudioResource.cpp
     Private/Types/AnimationResource.cpp
     Private/Types/EnvironmentResource.cpp
 
@@ -68,7 +66,6 @@ target_sources(RVX_ResourceRuntime PRIVATE
     Private/Loader/CookedMaterialLoader.cpp
     Private/Loader/CookedModelLoader.cpp
     Private/Loader/AnimationLoader.cpp
-    Private/Loader/CookedAudioLoader.cpp
     Private/Loader/CookedEnvironmentLoader.cpp
 )
 

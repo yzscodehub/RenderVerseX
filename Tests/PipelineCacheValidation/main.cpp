@@ -4333,46 +4333,6 @@ TEST_F(PipelineCacheValidationFixture, MissingSkyboxShaderFailsWithVisibleError)
                   temp.Path() / "PostProcess" / "FXAA.hlsl");
     fs::copy_file(sourceDir / "PostProcess" / "Vignette.hlsl",
                   temp.Path() / "PostProcess" / "Vignette.hlsl");
-    fs::copy_file(sourceDir / "UI.hlsl", temp.Path() / "UI.hlsl");
-
-    FakeDevice device;
-    RVX::Tests::DeterministicShaderProgramProvider provider(temp.Path());
-    PipelineCacheForValidation cache(provider);
-
-    EXPECT_FALSE(cache.Initialize(&device, temp.Path().string()));
-    EXPECT_NE(cache.GetLastError().find("not found"), std::string::npos);
-}
-
-TEST_F(PipelineCacheValidationFixture, MissingUIShaderFailsWithVisibleError)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path sourceDir = FindShaderDirectory();
-    TempDirectory temp("rvx_pipeline_missing_ui_shader");
-    fs::copy_file(sourceDir / "DefaultLit.hlsl", temp.Path() / "DefaultLit.hlsl");
-    fs::copy_file(sourceDir / "DepthOnly.hlsl", temp.Path() / "DepthOnly.hlsl");
-    fs::copy(sourceDir / "Include", temp.Path() / "Include", fs::copy_options::recursive);
-    fs::create_directories(temp.Path() / "PostProcess");
-    fs::copy_file(sourceDir / "PostProcess" / "ToneMapping.hlsl",
-                  temp.Path() / "PostProcess" / "ToneMapping.hlsl");
-    fs::copy_file(sourceDir / "PostProcess" / "Bloom.hlsl",
-                  temp.Path() / "PostProcess" / "Bloom.hlsl");
-    fs::copy_file(sourceDir / "PostProcess" / "CameraVelocity.hlsl",
-                  temp.Path() / "PostProcess" / "CameraVelocity.hlsl");
-    fs::copy_file(sourceDir / "ObjectVelocity.hlsl", temp.Path() / "ObjectVelocity.hlsl");
-    fs::copy_file(sourceDir / "PostProcess" / "ColorGrading.hlsl",
-                  temp.Path() / "PostProcess" / "ColorGrading.hlsl");
-    fs::copy_file(sourceDir / "PostProcess" / "ChromaticAberration.hlsl",
-                  temp.Path() / "PostProcess" / "ChromaticAberration.hlsl");
-    fs::copy_file(sourceDir / "PostProcess" / "FilmGrain.hlsl",
-                  temp.Path() / "PostProcess" / "FilmGrain.hlsl");
-    fs::copy_file(sourceDir / "PostProcess" / "FXAA.hlsl",
-                  temp.Path() / "PostProcess" / "FXAA.hlsl");
-    fs::copy_file(sourceDir / "PostProcess" / "Vignette.hlsl",
-                  temp.Path() / "PostProcess" / "Vignette.hlsl");
 
     FakeDevice device;
     RVX::Tests::DeterministicShaderProgramProvider provider(temp.Path());
@@ -4600,15 +4560,12 @@ TEST_F(PipelineCacheValidationFixture, ReflectionBuildsDefaultLitLayouts)
     const auto defaultPipelineLayout = findPipelineLayout("DefaultLitPipelineLayout");
     const auto postProcessPipelineLayout = findPipelineLayout("PostProcessPipelineLayout");
     const auto taaPipelineLayout = findPipelineLayout("TAAPipelineLayout");
-    const auto uiPipelineLayout = findPipelineLayout("UIPipelineLayout");
     ASSERT_NE(defaultPipelineLayout, device.capturedPipelineLayoutDescs.end());
     ASSERT_NE(postProcessPipelineLayout, device.capturedPipelineLayoutDescs.end());
     ASSERT_NE(taaPipelineLayout, device.capturedPipelineLayoutDescs.end());
-    ASSERT_NE(uiPipelineLayout, device.capturedPipelineLayoutDescs.end());
     EXPECT_EQ(defaultPipelineLayout->setLayouts.size(), 3u);
     EXPECT_EQ(postProcessPipelineLayout->setLayouts.size(), 1u);
     EXPECT_EQ(taaPipelineLayout->setLayouts.size(), 1u);
-    EXPECT_EQ(uiPipelineLayout->setLayouts.size(), 1u);
 
     const auto frameLayoutIt = findSetLayout("DefaultFrameSetLayout");
     const auto objectLayoutIt = findSetLayout("DefaultObjectSetLayout");
@@ -4617,7 +4574,6 @@ TEST_F(PipelineCacheValidationFixture, ReflectionBuildsDefaultLitLayouts)
     const auto exposurePostProcessLayoutIt =
         findSetLayout("ExposurePostProcessSetLayout");
     const auto taaLayoutIt = findSetLayout("TAASetLayout");
-    const auto uiLayoutIt = findSetLayout("UITextureSetLayout");
     const auto skyboxLayoutIt = findSetLayout("SkyboxSetLayout");
     ASSERT_NE(frameLayoutIt, device.capturedSetLayouts.end());
     ASSERT_NE(objectLayoutIt, device.capturedSetLayouts.end());
@@ -4625,7 +4581,6 @@ TEST_F(PipelineCacheValidationFixture, ReflectionBuildsDefaultLitLayouts)
     ASSERT_NE(postProcessLayoutIt, device.capturedSetLayouts.end());
     ASSERT_NE(exposurePostProcessLayoutIt, device.capturedSetLayouts.end());
     ASSERT_NE(taaLayoutIt, device.capturedSetLayouts.end());
-    ASSERT_NE(uiLayoutIt, device.capturedSetLayouts.end());
     ASSERT_NE(skyboxLayoutIt, device.capturedSetLayouts.end());
 
     const auto& frameLayout = *frameLayoutIt;
@@ -4634,7 +4589,6 @@ TEST_F(PipelineCacheValidationFixture, ReflectionBuildsDefaultLitLayouts)
     const auto& postProcessLayout = *postProcessLayoutIt;
     const auto& exposurePostProcessLayout = *exposurePostProcessLayoutIt;
     const auto& taaLayout = *taaLayoutIt;
-    const auto& uiLayout = *uiLayoutIt;
     const auto& skyboxLayout = *skyboxLayoutIt;
 
     const auto* frame = FindBinding(frameLayout, 0);
@@ -4924,18 +4878,6 @@ TEST_F(PipelineCacheValidationFixture, ReflectionBuildsDefaultLitLayouts)
               RVX::RHIFormat::RGBA16_FLOAT);
     EXPECT_EQ(taaResolvePipelineIt->renderTargetFormats[2],
               RVX::RHIFormat::R32_FLOAT);
-
-    ASSERT_EQ(uiLayout.entries.size(), static_cast<size_t>(2));
-    const auto* uiTexture = FindBinding(uiLayout, 0);
-    ASSERT_NE(uiTexture, nullptr);
-    EXPECT_EQ(uiTexture->type, RVX::RHIBindingType::SampledTexture);
-    EXPECT_TRUE(RVX::HasFlag(uiTexture->visibility, RVX::RHIShaderStage::Pixel));
-    const auto* uiSampler = FindBinding(uiLayout, 1);
-    ASSERT_NE(uiSampler, nullptr);
-    EXPECT_EQ(uiSampler->type, RVX::RHIBindingType::Sampler);
-    EXPECT_TRUE(RVX::HasFlag(uiSampler->visibility, RVX::RHIShaderStage::Pixel));
-    EXPECT_NE(cache.GetUITextureSetLayout(), nullptr);
-    EXPECT_NE(cache.GetUILayout(), nullptr);
 
     ASSERT_EQ(skyboxLayout.entries.size(), static_cast<size_t>(4));
     const auto* skyboxConstants = FindBinding(skyboxLayout, 0);
@@ -7663,8 +7605,7 @@ TEST_F(PipelineCacheValidationFixture, LightManagerTracksRequestedLocalShadowsSe
     EXPECT_EQ(lights.GetLocalShadowRequestCount(), 0u);
 }
 
-TEST_F(PipelineCacheValidationFixture,
-       LightManagerReportsSameFrameLocalLightAdmissionAndOverflow)
+TEST_F(PipelineCacheValidationFixture, LightManagerReportsSameFrameLocalLightAdmissionAndOverflow)
 {
     RVX::LightManager lights;
     for (RVX::uint32 i = 0; i < RVX::LightManager::MaxPointLights + 2; ++i)
@@ -7673,8 +7614,7 @@ TEST_F(PipelineCacheValidationFixture,
     }
     for (RVX::uint32 i = 0; i < RVX::LightManager::MaxSpotLights + 3; ++i)
     {
-        lights.AddSpotLight({}, {0.0f, -1.0f, 0.0f}, {},
-                            1.0f, 10.0f, 0.1f, 0.2f);
+        lights.AddSpotLight({}, {0.0f, -1.0f, 0.0f}, {}, 1.0f, 10.0f, 0.1f, 0.2f);
     }
 
     EXPECT_EQ(RVX::LightManager::MaxPointLights + 2,
@@ -7903,7 +7843,6 @@ TEST_F(PipelineCacheValidationFixture, PipelineStateHashesAreStableAndVariantAwa
     EXPECT_NE(firstCache.GetStats().fxaaPipelineHash, 0u);
     EXPECT_NE(firstCache.GetStats().taaResolvePipelineHash, 0u);
     EXPECT_NE(firstCache.GetStats().skyboxPipelineHash, 0u);
-    EXPECT_NE(firstCache.GetStats().uiPipelineHash, 0u);
     EXPECT_NE(firstCache.GetStats().toneMappingPipelineHash, firstCache.GetStats().bloomPipelineHash);
     EXPECT_NE(firstCache.GetStats().gtaoSurfacePipelineHash, firstCache.GetStats().bloomPipelineHash);
     EXPECT_NE(firstCache.GetStats().gtaoSurfacePipelineHash, firstCache.GetStats().gtaoHorizonPipelineHash);
@@ -7921,12 +7860,11 @@ TEST_F(PipelineCacheValidationFixture, PipelineStateHashesAreStableAndVariantAwa
     EXPECT_NE(firstCache.GetStats().filmGrainPipelineHash, firstCache.GetStats().bloomPipelineHash);
     EXPECT_NE(firstCache.GetStats().fxaaPipelineHash, firstCache.GetStats().bloomPipelineHash);
     EXPECT_NE(firstCache.GetStats().skyboxPipelineHash, firstCache.GetStats().toneMappingPipelineHash);
-    EXPECT_NE(firstCache.GetStats().uiPipelineHash, firstCache.GetStats().bloomPipelineHash);
     // GTAO is a five-stage family (surface, horizon, two bilateral passes,
     // temporal resolve), GFX14 adds visible and qualification outline
     // pipelines, and GFX19 adds the four-stage SSR family.
-    EXPECT_EQ(firstCache.GetStats().pipelineCreateCount, 29u);
-    EXPECT_EQ(firstCache.GetStats().pipelineCacheMissCount, 29u);
+    EXPECT_EQ(firstCache.GetStats().pipelineCreateCount, 28u);
+    EXPECT_EQ(firstCache.GetStats().pipelineCacheMissCount, 28u);
 }
 
 TEST_F(PipelineCacheValidationFixture,
@@ -8245,23 +8183,21 @@ TEST_F(PipelineCacheValidationFixture, RenderTargetFormatChangesPipelineHash)
 
     EXPECT_NE(firstCache.GetPipelineStateHashForVariant(RVX::MaterialPipelineVariant::Opaque),
               secondCache.GetPipelineStateHashForVariant(RVX::MaterialPipelineVariant::Opaque));
-    const std::array<std::pair<std::string_view, RVX::RHIFormat>, 14>
-        globalFormatPipelines = {{
-            {"DefaultOpaquePipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"SkyboxPipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"ToneMappingPipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"BloomPipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"RayTracedReflectionCompositePipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"RayTracedReflectionDenoisePipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"VignettePipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"FilmGrainPipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"FXAAPipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"ColorGradingPipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"ChromaticAberrationPipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"UIPipeline", RVX::RHIFormat::RGBA16_FLOAT},
-            {"GTAOSurfacePipeline", RVX::RHIFormat::R32_FLOAT},
-            {"GTAOTemporalPipeline", RVX::RHIFormat::R8_UNORM},
-        }};
+    const std::array<std::pair<std::string_view, RVX::RHIFormat>, 13> globalFormatPipelines = {{
+        {"DefaultOpaquePipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"SkyboxPipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"ToneMappingPipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"BloomPipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"RayTracedReflectionCompositePipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"RayTracedReflectionDenoisePipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"VignettePipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"FilmGrainPipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"FXAAPipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"ColorGradingPipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"ChromaticAberrationPipeline", RVX::RHIFormat::RGBA16_FLOAT},
+        {"GTAOSurfacePipeline", RVX::RHIFormat::R32_FLOAT},
+        {"GTAOTemporalPipeline", RVX::RHIFormat::R8_UNORM},
+    }};
     for (const auto& [debugName, format] : globalFormatPipelines)
     {
         SCOPED_TRACE(std::string(debugName));
@@ -8322,10 +8258,6 @@ TEST_F(PipelineCacheValidationFixture, SplitRenderTargetFormatsRouteSceneBloomAn
         ASSERT_NE(pipeline, nullptr);
         EXPECT_EQ(pipeline->renderTargetFormats[0], format);
     }
-    const RVX::RHIGraphicsPipelineDesc* const uiPipeline =
-        FindCapturedGraphicsPipeline(device, "UIPipeline");
-    ASSERT_NE(uiPipeline, nullptr);
-    EXPECT_EQ(uiPipeline->renderTargetFormats[0], RVX::RHIFormat::BGRA8_UNORM);
 
     EXPECT_NE(cache.GetPipelineStateHashForVariant(RVX::MaterialPipelineVariant::Opaque), 0u);
     EXPECT_NE(cache.GetStats().skyboxPipelineHash, 0u);
@@ -8340,7 +8272,6 @@ TEST_F(PipelineCacheValidationFixture, SplitRenderTargetFormatsRouteSceneBloomAn
     EXPECT_NE(cache.GetStats().chromaticAberrationPipelineHash, 0u);
     EXPECT_NE(cache.GetStats().vignettePipelineHash, 0u);
     EXPECT_NE(cache.GetStats().fxaaPipelineHash, 0u);
-    EXPECT_NE(cache.GetStats().uiPipelineHash, 0u);
     EXPECT_NE(cache.GetStats().toneMappingPipelineHash, cache.GetStats().bloomPipelineHash);
     EXPECT_NE(cache.GetStats().gtaoSurfacePipelineHash, cache.GetStats().bloomPipelineHash);
     EXPECT_NE(cache.GetStats().gtaoSurfacePipelineHash, cache.GetStats().gtaoHorizonPipelineHash);
@@ -8348,7 +8279,6 @@ TEST_F(PipelineCacheValidationFixture, SplitRenderTargetFormatsRouteSceneBloomAn
     EXPECT_NE(cache.GetStats().chromaticAberrationPipelineHash, cache.GetStats().bloomPipelineHash);
     EXPECT_NE(cache.GetStats().vignettePipelineHash, cache.GetStats().bloomPipelineHash);
     EXPECT_NE(cache.GetStats().fxaaPipelineHash, cache.GetStats().bloomPipelineHash);
-    EXPECT_NE(cache.GetStats().uiPipelineHash, cache.GetStats().bloomPipelineHash);
 }
 
 TEST_F(PipelineCacheValidationFixture,
@@ -8457,9 +8387,8 @@ TEST_F(PipelineCacheValidationFixture, RuntimeOutputFormatRequestsCreateMatching
     ASSERT_NE(cache.GetFXAAPipeline(RVX::RHIFormat::RGBA8_UNORM), nullptr);
     ASSERT_NE(cache.GetColorGradingPipeline(RVX::RHIFormat::RGBA8_UNORM), nullptr);
     ASSERT_NE(cache.GetChromaticAberrationPipeline(RVX::RHIFormat::RGBA8_UNORM), nullptr);
-    ASSERT_NE(cache.GetUIPipeline(RVX::RHIFormat::RGBA8_UNORM), nullptr);
 
-    ASSERT_GE(device.capturedGraphicsPipelines.size(), initialPipelineCount + 9u);
+    ASSERT_GE(device.capturedGraphicsPipelines.size(), initialPipelineCount + 8u);
     EXPECT_EQ(device.capturedGraphicsPipelines[initialPipelineCount].renderTargetFormats[0],
               RVX::RHIFormat::RGBA8_UNORM);
     EXPECT_EQ(device.capturedGraphicsPipelines[initialPipelineCount + 1].renderTargetFormats[0],
@@ -8475,8 +8404,6 @@ TEST_F(PipelineCacheValidationFixture, RuntimeOutputFormatRequestsCreateMatching
     EXPECT_EQ(device.capturedGraphicsPipelines[initialPipelineCount + 6].renderTargetFormats[0],
               RVX::RHIFormat::RGBA8_UNORM);
     EXPECT_EQ(device.capturedGraphicsPipelines[initialPipelineCount + 7].renderTargetFormats[0],
-              RVX::RHIFormat::RGBA8_UNORM);
-    EXPECT_EQ(device.capturedGraphicsPipelines[initialPipelineCount + 8].renderTargetFormats[0],
               RVX::RHIFormat::RGBA8_UNORM);
 }
 
@@ -8508,9 +8435,8 @@ TEST_F(PipelineCacheValidationFixture, RuntimeRenderTargetFormatSwitchRefreshesC
     ASSERT_NE(cache.GetFXAAPipeline(RVX::RHIFormat::RGBA8_UNORM), nullptr);
     ASSERT_NE(cache.GetColorGradingPipeline(RVX::RHIFormat::RGBA8_UNORM), nullptr);
     ASSERT_NE(cache.GetChromaticAberrationPipeline(RVX::RHIFormat::RGBA8_UNORM), nullptr);
-    ASSERT_NE(cache.GetUIPipeline(RVX::RHIFormat::RGBA8_UNORM), nullptr);
 
-    ASSERT_GE(device.capturedGraphicsPipelines.size(), initialPipelineCount + 10u);
+    ASSERT_GE(device.capturedGraphicsPipelines.size(), initialPipelineCount + 9u);
     for (size_t index = initialPipelineCount; index < device.capturedGraphicsPipelines.size(); ++index)
     {
         EXPECT_EQ(device.capturedGraphicsPipelines[index].renderTargetFormats[0],
@@ -8533,7 +8459,7 @@ TEST_F(PipelineCacheValidationFixture, DefaultDepthFormatIsD32AndForwardZ)
     EXPECT_EQ(RVX::PipelineCache::GetDefaultDepthStencilFormat(), RVX::RHIFormat::D32_FLOAT);
     EXPECT_EQ(cache.GetDepthClearValue(), 1.0f);
 
-    ASSERT_GE(device.capturedGraphicsPipelines.size(), 29u);
+    ASSERT_GE(device.capturedGraphicsPipelines.size(), 28u);
     const auto& opaqueDesc = device.capturedGraphicsPipelines[0];
     const auto& transparentDesc = device.capturedGraphicsPipelines[2];
     const auto& depthOnlyDesc = device.capturedGraphicsPipelines[3];
@@ -8561,7 +8487,6 @@ TEST_F(PipelineCacheValidationFixture, DefaultDepthFormatIsD32AndForwardZ)
     const auto& fxaaDesc = device.capturedGraphicsPipelines[23];
     const auto& colorGradingDesc = device.capturedGraphicsPipelines[24];
     const auto& chromaticAberrationDesc = device.capturedGraphicsPipelines[25];
-    const auto& uiDesc = device.capturedGraphicsPipelines[26];
     const RVX::RHIGraphicsPipelineDesc* const maskedDepthOnlyDesc =
         FindCapturedGraphicsPipeline(device, "MaskedDepthOnlyPipeline");
     ASSERT_NE(maskedDepthOnlyDesc, nullptr);
@@ -8886,61 +8811,6 @@ TEST_F(PipelineCacheValidationFixture, DefaultDepthFormatIsD32AndForwardZ)
             outlineVerifierSetLayoutIt->entries[binding].visibility,
             RVX::RHIShaderStage::Pixel));
     }
-
-    ASSERT_NE(cache.GetUIPipeline(), nullptr);
-    ASSERT_NE(cache.GetUILayout(), nullptr);
-    ASSERT_NE(cache.GetUITextureSetLayout(), nullptr);
-    EXPECT_STREQ(uiDesc.debugName, "UIPipeline");
-    EXPECT_EQ(uiDesc.numRenderTargets, 1u);
-    EXPECT_EQ(uiDesc.renderTargetFormats[0], RVX::RHIFormat::RGBA8_UNORM);
-    EXPECT_EQ(uiDesc.depthStencilFormat, RVX::RHIFormat::Unknown);
-    EXPECT_FALSE(uiDesc.depthStencilState.depthTestEnable);
-    EXPECT_FALSE(uiDesc.depthStencilState.depthWriteEnable);
-    EXPECT_NE(uiDesc.vertexShader, nullptr);
-    EXPECT_NE(uiDesc.pixelShader, nullptr);
-    EXPECT_TRUE(uiDesc.blendState.renderTargets[0].blendEnable);
-    EXPECT_EQ(uiDesc.blendState.renderTargets[0].srcColorBlend, RVX::RHIBlendFactor::SrcAlpha);
-    EXPECT_EQ(uiDesc.blendState.renderTargets[0].dstColorBlend, RVX::RHIBlendFactor::InvSrcAlpha);
-    ASSERT_EQ(uiDesc.inputLayout.elements.size(), 3u);
-    EXPECT_STREQ(uiDesc.inputLayout.elements[0].semanticName, "POSITION");
-    EXPECT_EQ(uiDesc.inputLayout.elements[0].format, RVX::RHIFormat::RG32_FLOAT);
-    EXPECT_EQ(uiDesc.inputLayout.elements[0].inputSlot, 0u);
-    EXPECT_STREQ(uiDesc.inputLayout.elements[1].semanticName, "TEXCOORD");
-    EXPECT_EQ(uiDesc.inputLayout.elements[1].format, RVX::RHIFormat::RG32_FLOAT);
-    EXPECT_EQ(uiDesc.inputLayout.elements[1].inputSlot, 0u);
-    EXPECT_STREQ(uiDesc.inputLayout.elements[2].semanticName, "COLOR");
-    EXPECT_EQ(uiDesc.inputLayout.elements[2].format, RVX::RHIFormat::RGBA32_FLOAT);
-    EXPECT_EQ(uiDesc.inputLayout.elements[2].inputSlot, 0u);
-
-    auto uiSetLayoutIt = std::find_if(device.capturedSetLayouts.begin(),
-                                      device.capturedSetLayouts.end(),
-                                      [](const RVX::RHIDescriptorSetLayoutDesc& desc)
-                                      {
-                                          return desc.debugName &&
-                                                 std::string(desc.debugName) == "UITextureSetLayout";
-                                      });
-    ASSERT_NE(uiSetLayoutIt, device.capturedSetLayouts.end());
-    ASSERT_EQ(uiSetLayoutIt->entries.size(), 2u);
-    EXPECT_EQ(uiSetLayoutIt->entries[0].binding, 0u);
-    EXPECT_EQ(uiSetLayoutIt->entries[0].type, RVX::RHIBindingType::SampledTexture);
-    EXPECT_TRUE(RVX::HasFlag(uiSetLayoutIt->entries[0].visibility, RVX::RHIShaderStage::Pixel));
-    EXPECT_EQ(uiSetLayoutIt->entries[1].binding, 1u);
-    EXPECT_EQ(uiSetLayoutIt->entries[1].type, RVX::RHIBindingType::Sampler);
-    EXPECT_TRUE(RVX::HasFlag(uiSetLayoutIt->entries[1].visibility, RVX::RHIShaderStage::Pixel));
-
-    auto uiPipelineLayoutIt = std::find_if(device.capturedPipelineLayoutDescs.begin(),
-                                           device.capturedPipelineLayoutDescs.end(),
-                                           [](const RVX::RHIPipelineLayoutDesc& desc)
-                                           {
-                                               return desc.debugName &&
-                                                      std::string(desc.debugName) == "UIPipelineLayout";
-                                           });
-    ASSERT_NE(uiPipelineLayoutIt, device.capturedPipelineLayoutDescs.end());
-    ASSERT_EQ(uiPipelineLayoutIt->setLayouts.size(), 1u);
-    EXPECT_EQ(uiPipelineLayoutIt->setLayouts[0], cache.GetUITextureSetLayout());
-    EXPECT_EQ(uiPipelineLayoutIt->pushConstantSize, 16u);
-    EXPECT_TRUE(RVX::HasFlag(uiPipelineLayoutIt->pushConstantStages, RVX::RHIShaderStage::Vertex));
-    EXPECT_TRUE(RVX::HasFlag(uiPipelineLayoutIt->pushConstantStages, RVX::RHIShaderStage::Pixel));
 }
 
 TEST_F(PipelineCacheValidationFixture,
@@ -9446,9 +9316,6 @@ TEST_F(PipelineCacheValidationFixture, ManifestMissingIsColdInitAndSavesMetadata
     EXPECT_NE(manifest.find("filmGrainVertexShaderHash="), std::string::npos);
     EXPECT_NE(manifest.find("filmGrainPixelShaderHash="), std::string::npos);
     EXPECT_NE(manifest.find("filmGrainPipelineHash="), std::string::npos);
-    EXPECT_NE(manifest.find("uiVertexShaderHash="), std::string::npos);
-    EXPECT_NE(manifest.find("uiPixelShaderHash="), std::string::npos);
-    EXPECT_NE(manifest.find("uiPipelineHash="), std::string::npos);
 }
 
 TEST_F(PipelineCacheValidationFixture, ManifestReloadsAsValidForSameInputs)
@@ -9902,39 +9769,6 @@ TEST_F(PipelineCacheValidationFixture, ManifestInvalidatesWhenFXAAPipelineHashCh
     EXPECT_TRUE(cache.GetStats().manifestInvalidated);
 }
 
-TEST_F(PipelineCacheValidationFixture, ManifestInvalidatesWhenUIPipelineHashChanges)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    TempDirectory temp("rvx_pipeline_manifest_ui_stale");
-    const fs::path manifestPath = temp.Path() / RVX::PipelineCache::GetManifestFileName();
-    RVX::uint64 firstUIHash = 0;
-
-    {
-        FakeDevice device;
-        PipelineCacheForValidation cache;
-        cache.SetConfig(ConfigWithManifest(temp.Path()));
-        ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
-        firstUIHash = cache.GetStats().uiPipelineHash;
-        ASSERT_NE(firstUIHash, 0u);
-    }
-
-    const RVX::uint64 staleUIHash = firstUIHash == 1u ? 2u : 1u;
-    ReplaceManifestFieldValue(manifestPath, "uiPipelineHash", std::to_string(staleUIHash));
-
-    FakeDevice device;
-    PipelineCacheForValidation cache;
-    cache.SetConfig(ConfigWithManifest(temp.Path()));
-    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
-
-    EXPECT_TRUE(cache.GetStats().manifestLoaded);
-    EXPECT_FALSE(cache.GetStats().manifestValid);
-    EXPECT_TRUE(cache.GetStats().manifestInvalidated);
-}
-
 TEST_F(PipelineCacheValidationFixture, ManifestInvalidatesWhenSkyboxPipelineHashChanges)
 {
     if (!HasShaderFixtures())
@@ -10156,44 +9990,6 @@ TEST_F(PipelineCacheValidationFixture, ManifestInvalidatesWhenVignetteShaderChan
     EXPECT_TRUE(cache.GetStats().manifestInvalidated);
     EXPECT_NE(cache.GetStats().vignettePipelineHash, 0u);
     EXPECT_NE(cache.GetStats().vignettePipelineHash, firstVignetteHash);
-}
-
-TEST_F(PipelineCacheValidationFixture, ManifestInvalidatesWhenUIShaderChanges)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    TempDirectory temp("rvx_pipeline_manifest_ui_shader");
-    const fs::path shaderDir = CopyShaderDirectoryToTemp(temp.Path());
-    const fs::path manifestDir = temp.Path() / "Manifest";
-    RVX::Tests::DeterministicShaderProgramProvider provider(shaderDir);
-    RVX::uint64 firstUIHash = 0;
-
-    {
-        FakeDevice device;
-        PipelineCacheForValidation cache(provider);
-        cache.SetConfig(ConfigWithManifest(manifestDir));
-        ASSERT_TRUE(cache.Initialize(&device, shaderDir.string()));
-        firstUIHash = cache.GetStats().uiPipelineHash;
-        ASSERT_NE(firstUIHash, 0u);
-        EXPECT_FALSE(cache.GetStats().manifestInvalidated);
-    }
-
-    const fs::path uiShader = shaderDir / "UI.hlsl";
-    std::string source = ReadTextFile(uiShader);
-    source += "\n// PipelineCacheValidation ui hash mutation\n";
-    WriteTextFile(uiShader, source);
-
-    FakeDevice device;
-    PipelineCacheForValidation cache(provider);
-    cache.SetConfig(ConfigWithManifest(manifestDir));
-    ASSERT_TRUE(cache.Initialize(&device, shaderDir.string()));
-    EXPECT_TRUE(cache.GetStats().manifestLoaded);
-    EXPECT_TRUE(cache.GetStats().manifestInvalidated);
-    EXPECT_NE(cache.GetStats().uiPipelineHash, 0u);
-    EXPECT_NE(cache.GetStats().uiPipelineHash, firstUIHash);
 }
 
 TEST_F(PipelineCacheValidationFixture, CorruptManifestInvalidatesWithoutFailingInitialization)
@@ -10445,21 +10241,6 @@ TEST_F(PipelineCacheValidationFixture, ChromaticAberrationPipelineCreationFailur
 
     EXPECT_FALSE(cache.Initialize(&device, FindShaderDirectory().string()));
     EXPECT_NE(cache.GetLastError().find("ChromaticAberration pipeline"), std::string::npos);
-}
-
-TEST_F(PipelineCacheValidationFixture, UIPipelineCreationFailureIsVisible)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    FakeDevice device;
-    device.failGraphicsPipelineDebugName = "UIPipeline";
-    PipelineCacheForValidation cache;
-
-    EXPECT_FALSE(cache.Initialize(&device, FindShaderDirectory().string()));
-    EXPECT_NE(cache.GetLastError().find("UI pipeline"), std::string::npos);
 }
 
 namespace

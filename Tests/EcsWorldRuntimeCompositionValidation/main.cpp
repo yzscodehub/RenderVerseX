@@ -7,10 +7,8 @@
 #include "Resource/ResourceSubsystem.h"
 #include "Resource/Types/EnvironmentResource.h"
 #include "Resource/Types/TextureResource.h"
-#include "Scene/ECS/AudioFragments.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
-#include "../../Source/Runtime/Terrain/Include/Terrain/ECS/TerrainEcsBridge.h"
 #include "../../Source/Runtime/Water/Include/Water/ECS/WaterEcsBridge.h"
 
 #include <gtest/gtest.h>
@@ -509,58 +507,6 @@ namespace
         Water::WaterEcsConfig m_config;
     };
 
-    class TerrainFeatureGateway final : public Terrain::ITerrainEcsGateway
-    {
-    public:
-        [[nodiscard]] Terrain::TerrainEcsRuntimeHandle Create(
-            const Terrain::TerrainEcsRuntimeRequest&) override
-        {
-            m_alive = true;
-            return Terrain::TerrainEcsRuntimeHandle::Create(0, 1);
-        }
-
-        [[nodiscard]] bool Update(Terrain::TerrainEcsRuntimeHandle handle,
-                                  const Terrain::TerrainEcsRuntimeRequest&) override
-        {
-            return IsAlive(handle);
-        }
-
-        [[nodiscard]] bool CaptureSnapshot(
-            Terrain::TerrainEcsRuntimeHandle handle,
-            Terrain::TerrainEcsRuntimeSnapshot& outSnapshot) const override
-        {
-            if (!IsAlive(handle))
-            {
-                return false;
-            }
-            outSnapshot.item.patchSize = 8;
-            outSnapshot.item.maxLODLevels = 1;
-            outSnapshot.item.renderGpuPathAvailable = true;
-            outSnapshot.item.cpuDataAvailable = true;
-            outSnapshot.payloadRevision = 1;
-            return true;
-        }
-
-        [[nodiscard]] Terrain::TerrainEcsReleaseResult Release(
-            Terrain::TerrainEcsRuntimeHandle handle) override
-        {
-            if (!IsAlive(handle))
-            {
-                return Terrain::TerrainEcsReleaseResult::AlreadyAbsent;
-            }
-            m_alive = false;
-            return Terrain::TerrainEcsReleaseResult::Released;
-        }
-
-        [[nodiscard]] bool IsAlive(Terrain::TerrainEcsRuntimeHandle handle) const override
-        {
-            return m_alive && handle == Terrain::TerrainEcsRuntimeHandle::Create(0, 1);
-        }
-
-    private:
-        bool m_alive = false;
-    };
-
     void ExpectStandaloneCleanupDefault(SceneECS::SceneEcsRuntime& runtime)
     {
         const auto entity = runtime.CreateEntity();
@@ -803,7 +749,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02BatchAndCommandResolveConsumersAtE
     ExpectStandaloneCleanupDefault(runtime);
 }
 
-TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocksWorldBinding)
+TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedFeatureBlocksWorldBinding)
 {
     using namespace SceneECS;
     for (const bool published : {false, true})
@@ -811,7 +757,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocks
         SCOPED_TRACE(published);
         SceneEcsRuntime runtime;
         const auto entity = runtime.CreateEntity();
-        ASSERT_TRUE(runtime.AddFragment<AudioEmitter>(entity));
+        ASSERT_TRUE(runtime.AddFragment<ParticleRuntimeTag>(entity));
         ASSERT_EQ(runtime.RequestDestroy(entity, ToCleanupDomainMask(CleanupDomain::None)),
                   DestroyRequestResult::Accepted);
         if (published)
@@ -827,7 +773,8 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocks
         ASSERT_NE(lifecycle, nullptr);
         EXPECT_EQ(lifecycle->phase, published ? EntityLifecyclePhase::CleanupRequired :
                                                EntityLifecyclePhase::PendingDestroy);
-        EXPECT_EQ(lifecycle->requiredCleanupDomains, ToCleanupDomainMask(CleanupDomain::Audio));
+        EXPECT_EQ(lifecycle->requiredCleanupDomains,
+                  ToCleanupDomainMask(CleanupDomain::ParticleFeature) | ToCleanupDomainMask(CleanupDomain::Render));
         EXPECT_EQ(lifecycle->acknowledgedCleanupDomains, 0u);
 
         // The original standalone owner can finish its exact outstanding obligation.
@@ -835,7 +782,8 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocks
         {
             ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), 1u);
         }
-        ASSERT_TRUE(runtime.AcknowledgeCleanup(entity, ToCleanupDomainMask(CleanupDomain::Audio)));
+        ASSERT_TRUE(runtime.AcknowledgeCleanup(
+            entity, ToCleanupDomainMask(CleanupDomain::ParticleFeature) | ToCleanupDomainMask(CleanupDomain::Render)));
         if (!initialized)
         {
             ASSERT_TRUE(composition.Initialize());
@@ -859,13 +807,13 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableConsumersRejectDirectDe
     auto spawn = runtime.BeginSpawnTransaction();
     const auto first = spawn.Create();
     const auto second = spawn.Create();
-    ASSERT_TRUE(spawn.Add<AudioEmitter>(second));
+    ASSERT_TRUE(spawn.Add<WaterRuntimeTag>(second));
 
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
     WorldEcsRuntimeComposition composition(runtime, pipeline);
     ASSERT_TRUE(composition.Initialize());
-    EXPECT_FALSE(runtime.AddFragment<AudioEmitter>(entity));
+    EXPECT_FALSE(runtime.AddFragment<WaterRuntimeTag>(entity));
     ASSERT_TRUE(runtime.SubmitCommandBuffer(std::move(commands)).IsQueued());
     ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
     EXPECT_TRUE(deferred.IsRejected());
@@ -874,7 +822,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableConsumersRejectDirectDe
     EXPECT_FALSE(result.GetEntity(first).IsValid());
     EXPECT_FALSE(result.GetEntity(second).IsValid());
     EXPECT_EQ(runtime.GetDiagnosticsSnapshot().entityCount, 1u);
-    EXPECT_FALSE(runtime.GetRegistry().Has<AudioEmitter>(entity));
+    EXPECT_FALSE(runtime.GetRegistry().Has<WaterRuntimeTag>(entity));
     EXPECT_FALSE(runtime.GetRegistry().Has<ParticleRuntimeTag>(entity));
     EXPECT_TRUE(runtime.GetRegistry().IsEnabled(entity));
     const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
@@ -894,19 +842,19 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableExistingDisabledOwnerRe
     using namespace SceneECS;
     SceneEcsRuntime runtime;
     const auto entity = runtime.CreateEntity();
-    ASSERT_TRUE(runtime.AddFragment<AudioEmitter>(entity));
+    ASSERT_TRUE(runtime.AddFragment<ParticleRuntimeTag>(entity));
     ASSERT_TRUE(runtime.SetActive(entity, false));
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
     WorldEcsRuntimeComposition composition(runtime, pipeline);
     const bool initialized = composition.Initialize();
     EXPECT_FALSE(initialized);
-    EXPECT_TRUE(runtime.GetRegistry().Has<AudioEmitter>(entity));
+    EXPECT_TRUE(runtime.GetRegistry().Has<ParticleRuntimeTag>(entity));
     EXPECT_FALSE(runtime.GetRegistry().IsEnabled(entity));
     const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
     ASSERT_NE(lifecycle, nullptr);
     EXPECT_EQ(lifecycle->phase, EntityLifecyclePhase::Alive);
-    ASSERT_TRUE(runtime.RemoveFragment<AudioEmitter>(entity));
+    ASSERT_TRUE(runtime.RemoveFragment<ParticleRuntimeTag>(entity));
     if (!initialized)
     {
         EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
@@ -1013,20 +961,9 @@ TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPh
     EXPECT_EQ(diagnostics.animationRootMotionGapCount, 0u);
     EXPECT_FALSE(diagnostics.resourceAnimationEvaluatorAvailable);
     EXPECT_EQ(diagnostics.resourceAnimationPlaybackSideTableEntryCount, 0u);
-    EXPECT_FALSE(diagnostics.audioBridgeAvailable);
-    EXPECT_EQ(diagnostics.audioPlaybackSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activeAudioPlaybackCount, 0u);
-    EXPECT_EQ(diagnostics.outstandingAudioPlaybackCount, 0u);
-    EXPECT_EQ(diagnostics.pendingAudioBridgeCleanupCount, 0u);
-    EXPECT_FALSE(diagnostics.scriptBridgeAvailable);
-    EXPECT_EQ(diagnostics.scriptInstanceSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activeScriptInstanceCount, 0u);
-    EXPECT_EQ(diagnostics.outstandingScriptInstanceCount, 0u);
-    EXPECT_EQ(diagnostics.pendingScriptBridgeCleanupCount, 0u);
     EXPECT_TRUE(diagnostics.featureSnapshotStoreAvailable);
     EXPECT_EQ(diagnostics.particleFeatureSnapshotCount, 0u);
     EXPECT_EQ(diagnostics.waterFeatureSnapshotCount, 0u);
-    EXPECT_EQ(diagnostics.terrainFeatureSnapshotCount, 0u);
     EXPECT_EQ(diagnostics.featureSnapshotInstanceCount, 0u);
     EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
 }
@@ -1039,21 +976,17 @@ TEST(EcsWorldRuntimeCompositionValidation,
     EcsRenderFramePipeline pipeline(transport);
     ParticleFeatureGateway particleGateway;
     WaterFeatureGateway waterGateway;
-    TerrainFeatureGateway terrainGateway;
     WorldEcsRuntimeCompositionOptions options;
     options.particleGateway = &particleGateway;
     options.waterGateway = &waterGateway;
-    options.terrainGateway = &terrainGateway;
     WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
 
     ASSERT_TRUE(composition.Initialize());
     const WorldEcsRuntimeServicesDiagnostics beforeSpawn = composition.GetRuntimeDiagnostics();
     EXPECT_TRUE(beforeSpawn.particleBridgeAvailable);
     EXPECT_TRUE(beforeSpawn.waterBridgeAvailable);
-    EXPECT_TRUE(beforeSpawn.terrainBridgeAvailable);
     EXPECT_EQ(beforeSpawn.particleBindingSideTableEntryCount, 0u);
     EXPECT_EQ(beforeSpawn.waterBindingSideTableEntryCount, 0u);
-    EXPECT_EQ(beforeSpawn.terrainBindingSideTableEntryCount, 0u);
 
     const ECS::EntityHandle featureEntity = runtime.CreateEntity();
     ASSERT_TRUE(featureEntity.IsValid());
@@ -1076,13 +1009,6 @@ TEST(EcsWorldRuntimeCompositionValidation,
     ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsConfig>(featureEntity, waterConfig));
     ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsIntent>(featureEntity));
     ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsState>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::TerrainRuntimeTag>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Terrain::TerrainEcsConfig>(
-        featureEntity,
-        {.heightmapAssetId = AssetId{20}, .materialAssetId = AssetId{21},
-         .configurationRevision = 1, .patchSize = 8, .maxLODLevels = 1}));
-    ASSERT_TRUE(runtime.AddFragment<Terrain::TerrainEcsIntent>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Terrain::TerrainEcsState>(featureEntity));
 
     ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
         << composition.GetDiagnostics().lastDiagnostic;
@@ -1093,12 +1019,8 @@ TEST(EcsWorldRuntimeCompositionValidation,
     EXPECT_EQ(active.waterBindingSideTableEntryCount, 1u);
     EXPECT_EQ(active.waterOutstandingRuntimeCount, 1u);
     EXPECT_EQ(active.waterPublishedSnapshotCount, 1u);
-    EXPECT_EQ(active.terrainBindingSideTableEntryCount, 1u);
-    EXPECT_EQ(active.terrainOutstandingRuntimeCount, 1u);
-    EXPECT_EQ(active.terrainPublishedSnapshotCount, 1u);
     EXPECT_GE(active.particleBridgeAuthoritativeReconcileCount, 1u);
     EXPECT_GE(active.waterBridgeAuthoritativeReconcileCount, 1u);
-    EXPECT_GE(active.terrainBridgeAuthoritativeReconcileCount, 1u);
 
     ASSERT_EQ(runtime.RequestDestroy(
                   featureEntity,
@@ -1113,7 +1035,6 @@ TEST(EcsWorldRuntimeCompositionValidation,
         << composition.GetDiagnostics().lastDiagnostic;
     EXPECT_FALSE(particleGateway.IsAlive(Particle::ParticleEcsRuntimeHandle::Create(0, 1)));
     EXPECT_FALSE(waterGateway.IsAlive(Water::WaterEcsRuntimeHandle::Create(0, 1)));
-    EXPECT_FALSE(terrainGateway.IsAlive(Terrain::TerrainEcsRuntimeHandle::Create(0, 1)));
 
     EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()))
         << composition.GetDiagnostics().lastDiagnostic;

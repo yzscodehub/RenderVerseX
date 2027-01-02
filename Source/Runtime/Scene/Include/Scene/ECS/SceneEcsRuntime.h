@@ -36,17 +36,11 @@ namespace RVX::SceneECS
 {
     class SceneEcsRuntime;
     class SceneSpawnTransaction;
-    struct AudioEmitter;
-    struct AudioPlaybackIntent;
-    struct AudioPlaybackState;
     struct Collider;
     struct Light;
     struct Mesh;
     struct PhysicsBodyState;
     struct RigidBody;
-    struct ScriptBehaviour;
-    struct ScriptExecutionIntent;
-    struct ScriptExecutionState;
     struct Skybox;
 }
 
@@ -192,10 +186,6 @@ namespace RVX::SceneECS
             visit.template operator()<AnimationSkeletonBinding, SkinnedMeshBinding,
                                       Animator, AnimationPoseState, RootMotionIntent>(
                 ToCleanupDomainMask(CleanupDomain::Animation));
-            visit.template operator()<AudioEmitter, AudioPlaybackIntent, AudioPlaybackState>(
-                ToCleanupDomainMask(CleanupDomain::Audio));
-            visit.template operator()<ScriptBehaviour, ScriptExecutionIntent, ScriptExecutionState>(
-                ToCleanupDomainMask(CleanupDomain::Script));
             visit.template operator()<ParticleRuntimeTag>(
                 ToCleanupDomainMask(CleanupDomain::ParticleFeature) | RVX_RENDER_DOMAIN);
             visit.template operator()<WaterRuntimeTag>(
@@ -1653,7 +1643,6 @@ namespace RVX::SceneECS
                 });
             }
         }
-
 
         template<ECS::Fragment T>
         [[nodiscard]] SceneCommandReceipt Set(ECS::EntityHandle entity, T value)

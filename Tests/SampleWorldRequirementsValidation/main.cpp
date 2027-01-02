@@ -44,7 +44,6 @@ namespace RVX
         EXPECT_TRUE(requirements.world.features.animation);
         EXPECT_TRUE(requirements.world.features.particles);
         EXPECT_TRUE(requirements.world.features.water);
-        EXPECT_TRUE(requirements.world.features.terrain);
     }
 
     TEST(SampleWorldRequirementsValidation, RenderShowcaseOptsOutOfSimulationAndKeepsCameraMotion)
@@ -58,7 +57,6 @@ namespace RVX
         EXPECT_FALSE(config.features.animation);
         EXPECT_FALSE(config.features.particles);
         EXPECT_FALSE(config.features.water);
-        EXPECT_FALSE(config.features.terrain);
         EXPECT_FLOAT_EQ(config.physics.fixedTimeStep, WorldConfig{}.physics.fixedTimeStep);
 
         auto& cameras = world.GetCameraService();

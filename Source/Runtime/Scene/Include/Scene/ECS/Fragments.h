@@ -86,18 +86,13 @@ namespace RVX::SceneECS
         None = 0,
         Physics = 1u << 0u,
         Animation = 1u << 1u,
-        Audio = 1u << 2u,
         ParticleFeature = 1u << 3u,
         WaterFeature = 1u << 4u,
         TerrainFeature = 1u << 5u,
-        Script = 1u << 6u,
         Render = 1u << 7u,
         Resources = 1u << 8u,
-        Simulation = (1u << 0u) | (1u << 1u) | (1u << 2u) |
-                     (1u << 3u) | (1u << 4u) | (1u << 5u) | (1u << 6u),
-        All = (1u << 0u) | (1u << 1u) | (1u << 2u) |
-              (1u << 3u) | (1u << 4u) | (1u << 5u) | (1u << 6u) |
-              (1u << 7u) | (1u << 8u),
+        Simulation = Physics | Animation | ParticleFeature | WaterFeature | TerrainFeature,
+        All = Simulation | Render | Resources,
     };
 
     using CleanupDomainMask = uint32;

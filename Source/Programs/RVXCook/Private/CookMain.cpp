@@ -1904,7 +1904,6 @@ namespace
             pipeline.RegisterImporter(std::make_unique<RVX::Tools::TextureImporter>());
             pipeline.RegisterImporter(std::make_unique<RVX::Tools::EnvironmentImporter>());
             pipeline.RegisterImporter(std::make_unique<RVX::Tools::ShaderImporter>());
-            pipeline.RegisterImporter(std::make_unique<RVX::Tools::AudioImporter>());
             pipeline.RegisterImporter(std::make_unique<RVX::Tools::ParticleEffectImporter>());
         }
         pipeline.RegisterImporter(std::make_unique<RVX::Tools::ModelImporter>());

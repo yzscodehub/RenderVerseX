@@ -2,11 +2,9 @@
 
 #include "ECS/Query.h"
 #include "Scene/ECS/AnimationFragments.h"
-#include "Scene/ECS/AudioFragments.h"
 #include "Scene/ECS/PhysicsFragments.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
-#include "Scene/ECS/ScriptFragments.h"
 
 #include <algorithm>
 #include <atomic>

@@ -1,6 +1,5 @@
 #include "Scene/ECS/SceneEcsRuntime.h"
 #include "Scene/ECS/AnimationFragments.h"
-#include "Scene/ECS/AudioFragments.h"
 #include "Scene/ECS/PhysicsFragments.h"
 #include "Scene/ECS/RenderFragments.h"
 
@@ -119,27 +118,26 @@ TEST(EcsCleanupValidation, DestroyBatchInfersEveryBoundSubsystemDomainForTheWhol
     SceneECS::SceneEcsRuntime runtime;
     const ECS::EntityHandle root = runtime.CreateEntity();
     const ECS::EntityHandle simulatedMember = runtime.CreateEntity();
-    const ECS::EntityHandle audibleMember = runtime.CreateEntity();
+    const ECS::EntityHandle particleMember = runtime.CreateEntity();
     ASSERT_TRUE(root.IsValid());
     ASSERT_TRUE(simulatedMember.IsValid());
-    ASSERT_TRUE(audibleMember.IsValid());
+    ASSERT_TRUE(particleMember.IsValid());
 
     ASSERT_TRUE(runtime.AddFragment<SceneECS::Mesh>(root, {}));
     ASSERT_TRUE(runtime.AddFragment<SceneECS::RigidBody>(simulatedMember, {}));
     ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(simulatedMember, {}));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AudioEmitter>(audibleMember, {}));
+    ASSERT_TRUE(runtime.AddFragment<SceneECS::ParticleRuntimeTag>(particleMember, {}));
 
-    const std::array members{root, simulatedMember, audibleMember};
+    const std::array members{root, simulatedMember, particleMember};
     ASSERT_EQ(runtime.RequestDestroyBatch(
                   members,
                   SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Resources)),
               SceneECS::DestroyRequestResult::Accepted);
     ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), members.size());
 
-    const SceneECS::CleanupDomainMask expected =
-        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Physics) |
+    const SceneECS::CleanupDomainMask expected = SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Physics) |
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
-        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Audio) |
+        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::ParticleFeature) |
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render) |
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Resources);
 
@@ -158,11 +156,11 @@ TEST(EcsCleanupValidation, DestroyBatchInfersEveryBoundSubsystemDomainForTheWhol
 
     for (const ECS::EntityHandle entity : members)
     {
-        EXPECT_TRUE(runtime.AcknowledgeCleanup(
-            entity,
-            SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Physics) |
-                SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
-                SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Audio)));
+        EXPECT_TRUE(
+            runtime.AcknowledgeCleanup(entity,
+                                       SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Physics) |
+                                           SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
+                                           SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::ParticleFeature)));
     }
     EXPECT_EQ(runtime.AdvanceRetirements(), members.size());
     EXPECT_EQ(runtime.RecycleRecyclableEntities(), members.size());
@@ -174,11 +172,11 @@ TEST(EcsCleanupValidation, DestroyAllIncludesDisabledEntitiesAndKeepsPerEntityCl
 
     SceneECS::SceneEcsRuntime runtime;
     const ECS::EntityHandle renderEntity = runtime.CreateEntity();
-    const ECS::EntityHandle audioEntity = runtime.CreateEntity();
+    const ECS::EntityHandle animatedEntity = runtime.CreateEntity();
     const ECS::EntityHandle valueOnlyEntity = runtime.CreateEntity();
     ASSERT_TRUE(runtime.AddFragment<SceneECS::Mesh>(renderEntity, {}));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AudioEmitter>(audioEntity, {}));
-    ASSERT_TRUE(runtime.SetActive(audioEntity, false));
+    ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(animatedEntity, {}));
+    ASSERT_TRUE(runtime.SetActive(animatedEntity, false));
 
     const SceneECS::DestroyAllRequestResult requested = runtime.RequestDestroyAll(
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Resources));
@@ -197,9 +195,9 @@ TEST(EcsCleanupValidation, DestroyAllIncludesDisabledEntitiesAndKeepsPerEntityCl
         {
             expected |= SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render);
         }
-        else if (record.entity == audioEntity)
+        else if (record.entity == animatedEntity)
         {
-            expected |= SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Audio);
+            expected |= SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation);
         }
         else
         {

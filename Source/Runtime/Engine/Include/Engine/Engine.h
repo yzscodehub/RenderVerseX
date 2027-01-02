@@ -37,10 +37,6 @@ namespace RVX
     {
         class WaterEcsRuntimeGateway;
     }
-    namespace Terrain
-    {
-        class TerrainEcsRuntimeGateway;
-    }
     /**
      * @brief Engine configuration
      */
@@ -184,8 +180,6 @@ namespace RVX
 
         /**
          * @brief Reuse a live World by name or create one with the default features.
-         * The default World leaves the optional Audio and Scripting ECS gateways unbound.
-         * Query their availability through GetWorldEcsRuntimeServices().
          * @param name Name of the world (default: "Main")
          * @return Pointer to the created world
          */
@@ -391,10 +385,9 @@ namespace RVX
             m_resourceAnimationEvaluator;
         // These Engine-global feature gateway owners deliberately precede World entries. Every
         // World owns only a bridge consumer, so World destruction and its exact drain proof run
-        // before the resource-owning Particle gateway or value-only Water/Terrain gateways reset.
+        // before the resource-owning Particle gateway or value-only Water gateway resets.
         std::unique_ptr<Particle::ParticleEcsRuntimeGateway> m_particleEcsGateway;
         std::unique_ptr<Water::WaterEcsRuntimeGateway> m_waterEcsGateway;
-        std::unique_ptr<Terrain::TerrainEcsRuntimeGateway> m_terrainEcsGateway;
         std::map<std::string, WorldEntry> m_worlds;
         World* m_activeWorld = nullptr;
         RenderShutdownResult m_lastRenderShutdownResult{};
@@ -418,5 +411,4 @@ namespace RVX
 
         static Engine* s_instance;
     };
-
 } // namespace RVX

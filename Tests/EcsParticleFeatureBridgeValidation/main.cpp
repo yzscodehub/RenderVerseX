@@ -1,5 +1,4 @@
 #include "Particle/ECS/ParticleEcsBridge.h"
-#include "Terrain/ECS/TerrainEcsBridge.h"
 #include "Water/ECS/WaterEcsBridge.h"
 
 #include <iostream>
@@ -58,45 +57,33 @@ namespace
         bool IsAlive(RVX::Water::WaterEcsRuntimeHandle handle) const override { return m_alive && handle == RVX::Water::WaterEcsRuntimeHandle::Create(0, 1); }
     private: bool m_alive = false;
     };
-    class TerrainGateway final : public RVX::Terrain::ITerrainEcsGateway
-    {
-    public:
-        RVX::Terrain::TerrainEcsRuntimeHandle Create(const RVX::Terrain::TerrainEcsRuntimeRequest&) override { m_alive = true; return RVX::Terrain::TerrainEcsRuntimeHandle::Create(0, 1); }
-        bool Update(RVX::Terrain::TerrainEcsRuntimeHandle handle, const RVX::Terrain::TerrainEcsRuntimeRequest&) override { return IsAlive(handle); }
-        bool CaptureSnapshot(RVX::Terrain::TerrainEcsRuntimeHandle handle, RVX::Terrain::TerrainEcsRuntimeSnapshot& out) const override { if (!IsAlive(handle)) return false; out.item.patchSize = 8; out.payloadRevision = 1; return true; }
-        RVX::Terrain::TerrainEcsReleaseResult Release(RVX::Terrain::TerrainEcsRuntimeHandle handle) override { if (!IsAlive(handle)) return RVX::Terrain::TerrainEcsReleaseResult::AlreadyAbsent; m_alive = false; return RVX::Terrain::TerrainEcsReleaseResult::Released; }
-        bool IsAlive(RVX::Terrain::TerrainEcsRuntimeHandle handle) const override { return m_alive && handle == RVX::Terrain::TerrainEcsRuntimeHandle::Create(0, 1); }
-    private: bool m_alive = false;
-    };
-
     bool RunMultiFeatureEntityRegression()
     {
         RVX::SceneECS::SceneEcsRuntime runtime(1, 1);
-        Gateway particleGateway; WaterGateway waterGateway; TerrainGateway terrainGateway;
+        Gateway particleGateway;
+        WaterGateway waterGateway;
         RVX::Particle::ParticleEcsBridge particle(runtime, particleGateway);
         RVX::Water::WaterEcsBridge water(runtime, waterGateway);
-        RVX::Terrain::TerrainEcsBridge terrain(runtime, terrainGateway);
         if (!Check(particle.RegisterProcessors() == RVX::Particle::ParticleEcsBridgeRegistrationResult::Registered &&
-                       water.RegisterProcessors() == RVX::Water::WaterEcsBridgeRegistrationResult::Registered &&
-                       terrain.RegisterProcessors() == RVX::Terrain::TerrainEcsBridgeRegistrationResult::Registered,
-                   "multi registration")) return false;
+                       water.RegisterProcessors() == RVX::Water::WaterEcsBridgeRegistrationResult::Registered,
+                   "multi registration"))
+            return false;
         const RVX::ECS::EntityHandle entity = runtime.CreateEntity();
         if (!Check(runtime.AddFragment(entity, RVX::SceneECS::ParticleRuntimeTag{}) &&
                        runtime.AddFragment(entity, RVX::SceneECS::WaterRuntimeTag{}) &&
-                       runtime.AddFragment(entity, RVX::SceneECS::TerrainRuntimeTag{}) &&
                        runtime.AddFragment(entity, RVX::Particle::ParticleEcsConfig{.systemAssetId = {101}}) &&
                        runtime.AddFragment(entity, RVX::Particle::ParticleEcsIntent{}) &&
                        runtime.AddFragment(entity, RVX::Particle::ParticleEcsState{}) &&
-                       runtime.AddFragment(entity, RVX::Water::WaterEcsConfig{.surfaceAssetId = {102}, .materialAssetId = {103}}) &&
+                       runtime.AddFragment(
+                           entity, RVX::Water::WaterEcsConfig{.surfaceAssetId = {102}, .materialAssetId = {103}}) &&
                        runtime.AddFragment(entity, RVX::Water::WaterEcsIntent{}) &&
-                       runtime.AddFragment(entity, RVX::Water::WaterEcsState{}) &&
-                       runtime.AddFragment(entity, RVX::Terrain::TerrainEcsConfig{.heightmapAssetId = {104}, .materialAssetId = {105}}) &&
-                       runtime.AddFragment(entity, RVX::Terrain::TerrainEcsIntent{}) &&
-                       runtime.AddFragment(entity, RVX::Terrain::TerrainEcsState{}),
-                   "multi setup")) return false;
+                       runtime.AddFragment(entity, RVX::Water::WaterEcsState{}),
+                   "multi setup"))
+            return false;
         if (!Check(runtime.Tick().succeeded && runtime.GetFeatureSnapshotCounts().particleCount == 1 &&
-                       runtime.GetFeatureSnapshotCounts().waterCount == 1 && runtime.GetFeatureSnapshotCounts().terrainCount == 1,
-                   "multi publication")) return false;
+                       runtime.GetFeatureSnapshotCounts().waterCount == 1,
+                   "multi publication"))
+            return false;
         if (!Check(runtime.RequestDestroy(
                        entity,
                        RVX::SceneECS::ToCleanupDomainMask(
@@ -107,12 +94,14 @@ namespace
         const RVX::SceneECS::EntityLifecycleState* lifecycle = runtime.GetRegistry().TryGet<RVX::SceneECS::EntityLifecycleState>(entity);
         const RVX::SceneECS::CleanupDomainMask features =
             RVX::SceneECS::ToCleanupDomainMask(RVX::SceneECS::CleanupDomain::ParticleFeature) |
-            RVX::SceneECS::ToCleanupDomainMask(RVX::SceneECS::CleanupDomain::WaterFeature) |
-            RVX::SceneECS::ToCleanupDomainMask(RVX::SceneECS::CleanupDomain::TerrainFeature);
+            RVX::SceneECS::ToCleanupDomainMask(RVX::SceneECS::CleanupDomain::WaterFeature);
         if (!Check(lifecycle != nullptr && (lifecycle->acknowledgedCleanupDomains & features) == features &&
-                       runtime.GetFeatureSnapshotCounts().particleCount == 0 && runtime.GetFeatureSnapshotCounts().waterCount == 0 && runtime.GetFeatureSnapshotCounts().terrainCount == 0 &&
-                       particle.GetDiagnosticsSnapshot().outstandingRuntimeCount == 0 && water.GetDiagnosticsSnapshot().outstandingRuntimeCount == 0 && terrain.GetDiagnosticsSnapshot().outstandingRuntimeCount == 0,
-                   "multi independent cleanup")) return false;
+                       runtime.GetFeatureSnapshotCounts().particleCount == 0 &&
+                       runtime.GetFeatureSnapshotCounts().waterCount == 0 &&
+                       particle.GetDiagnosticsSnapshot().outstandingRuntimeCount == 0 &&
+                       water.GetDiagnosticsSnapshot().outstandingRuntimeCount == 0,
+                   "multi independent cleanup"))
+            return false;
         if (!Check(runtime.AcknowledgeCleanup(
                        entity,
                        RVX::SceneECS::ToCleanupDomainMask(

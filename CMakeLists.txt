@@ -45,7 +45,6 @@ option(RVX_BUILD_SHIPPING_TESTS
     OFF)
 set(RVX_SHIPPING_HOST_COOK_EXECUTABLE "" CACHE FILEPATH
     "RVXCook executable produced by the separate host-tools build")
-option(RVX_BUILD_EDITOR "Build the Editor application and Editor-only validation" OFF)
 option(RVX_BUILD_SAMPLES "Build sample applications" ON)
 option(RVX_BUILD_TESTS "Build validation tests" ON)
 option(RVX_ENABLE_TSAN "Enable ThreadSanitizer instrumentation" OFF)
@@ -86,11 +85,6 @@ if(RVX_BUILD_SHIPPING_TESTS)
         message(FATAL_ERROR
             "RVX_SHIPPING_HOST_COOK_EXECUTABLE does not exist: ${RVX_SHIPPING_HOST_COOK_EXECUTABLE}")
     endif()
-endif()
-
-if(RVX_BUILD_EDITOR)
-    message(FATAL_ERROR
-        "RVX_BUILD_EDITOR is explicitly deferred in this architecture release; configure with RVX_BUILD_EDITOR=OFF")
 endif()
 
 # =============================================================================
@@ -347,7 +341,6 @@ add_subdirectory(Source/Runtime/ResourceSceneAdapters) # Resource data to pure E
 add_subdirectory(Source/Runtime/Physics)    # Physics subsystem
 add_subdirectory(Source/Runtime/PhysicsSceneAdapters) # Pure ECS to Built-in Physics composition
 add_subdirectory(Source/Runtime/AnimationSceneAdapters) # Animation runtime to Scene ECS adapters
-add_subdirectory(Source/Runtime/Audio) # Audio subsystem
 add_subdirectory(Source/Runtime/World)      # World owns the single Scene ECS runtime
 add_subdirectory(Source/Runtime/RenderExtraction) # Frozen ECS values to render contracts
 add_subdirectory(Source/Runtime/Render)       # Render module (includes RenderGraph)
@@ -361,8 +354,6 @@ else()
         REASON "Developer components are disabled for this configuration")
 endif()
 add_subdirectory(Source/Runtime/Particle) # GPU-driven particle system
-add_subdirectory(Source/Runtime/AI) # AI module (Navigation, BehaviorTree, Perception)
-add_subdirectory(Source/Runtime/Networking) # Network communication and replication
 if(RVX_BUILD_DEVELOPER)
     add_subdirectory(Source/Developer/DebugTools) # Debug tools (profiling, console, stats)
 else()
@@ -370,7 +361,6 @@ else()
         MODULE DebugTools
         REASON "Developer components are disabled for this configuration")
 endif()
-add_subdirectory(Source/Runtime/Scripting) # Lua scripting system
 if(RVX_BUILD_DEVELOPER)
     add_subdirectory(Source/Developer/AssetPipeline) # Asset pipeline and tools
 else()
@@ -388,17 +378,7 @@ else()
         MODULE RVXAnimationDerive
         REASON "Developer command-line programs are disabled for this configuration")
 endif()
-add_subdirectory(Source/Runtime/UI) # UI framework
-add_subdirectory(Source/Runtime/Terrain) # Terrain module (heightmap terrain rendering)
 add_subdirectory(Source/Runtime/Water) # Water module (water surface and effects)
-
-if(RVX_BUILD_EDITOR)
-    add_subdirectory(Editor)
-else()
-    rvx_register_disabled_module(
-        MODULE Editor
-        REASON "Editor is explicitly deferred in this architecture release")
-endif()
 
 if(RVX_BUILD_SAMPLES)
     add_subdirectory(Samples)
@@ -450,7 +430,6 @@ message(STATUS "  Developer:    ${RVX_BUILD_DEVELOPER}")
 message(STATUS "  Programs:     ${RVX_BUILD_PROGRAMS}")
 message(STATUS "  Shipping:     ${RVX_BUILD_SHIPPING_PRODUCTS}")
 message(STATUS "  ShippingTests:${RVX_BUILD_SHIPPING_TESTS}")
-message(STATUS "  Editor:       ${RVX_BUILD_EDITOR}")
 message(STATUS "  Samples:      ${RVX_BUILD_SAMPLES}")
 message(STATUS "  Tests:        ${RVX_BUILD_TESTS}")
 message(STATUS "  TSAN:         ${RVX_ENABLE_TSAN}")

@@ -10,14 +10,12 @@
 #include "AnimationSceneAdapters/ECS/AnimationEcsBridge.h"
 #include "AnimationSceneAdapters/ECS/EcsAnimationAssetService.h"
 #include "AnimationSceneAdapters/ECS/ResourceAnimationEcsEvaluator.h"
-#include "Audio/ECS/AudioEcsBridge.h"
 #include "Engine/ECS/IWorldEcsRuntimeServices.h"
 #include "Physics/PhysicsWorld.h"
 #include "PhysicsSceneAdapters/ECS/PhysicsEcsBridge.h"
 #include "ResourceSceneAdapters/ECS/EcsEnvironmentLoadCoordinator.h"
 #include "ResourceSceneAdapters/ECS/EcsSceneAssetLoadCoordinator.h"
 #include "Scene/ECS/SceneEcsRuntime.h"
-#include "Scripting/ECS/ScriptEcsBridge.h"
 
 #include <memory>
 #include <optional>
@@ -42,12 +40,6 @@ namespace RVX
     {
         class IWaterEcsGateway;
         class WaterEcsBridge;
-    }
-
-    namespace Terrain
-    {
-        class ITerrainEcsGateway;
-        class TerrainEcsBridge;
     }
 
     /** @brief Flat non-owning feature bridge diagnostics safe to expose from this assembly. */
@@ -75,16 +67,10 @@ namespace RVX
         /** Optional shared owner whose resolver must be created by animationAssetService. */
         std::shared_ptr<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>
             resourceAnimationEvaluator;
-        /** Optional gateway which must outlive this composition. */
-        Audio::IAudioEcsPlaybackGateway* audioGateway = nullptr;
-        /** Optional gateway which must outlive this composition. */
-        Scripting::IScriptEcsExecutionGateway* scriptGateway = nullptr;
         /** Optional Engine-global gateway which must outlive this composition. */
         Particle::IParticleEcsGateway* particleGateway = nullptr;
         /** Optional Engine-global gateway which must outlive this composition. */
         Water::IWaterEcsGateway* waterGateway = nullptr;
-        /** Optional Engine-global gateway which must outlive this composition. */
-        Terrain::ITerrainEcsGateway* terrainGateway = nullptr;
     };
 
     /** @brief Per-frame Scene input owned by the World clock. Render publishes separately. */
@@ -123,11 +109,8 @@ namespace RVX
         Physics::PhysicsRuntimeDiagnosticsSnapshot physics;
         PhysicsSceneAdapters::PhysicsEcsBridgeDiagnosticsSnapshot physicsBridge;
         AnimationSceneAdapters::AnimationEcsBridgeDiagnosticsSnapshot animationBridge;
-        std::optional<Audio::AudioEcsBridgeDiagnosticsSnapshot> audioBridge;
-        std::optional<Scripting::ScriptEcsBridgeDiagnosticsSnapshot> scriptBridge;
         std::optional<WorldEcsFeatureBridgeDiagnostics> particleBridge;
         std::optional<WorldEcsFeatureBridgeDiagnostics> waterBridge;
-        std::optional<WorldEcsFeatureBridgeDiagnostics> terrainBridge;
         std::optional<AnimationSceneAdapters::ResourceAnimationEcsEvaluatorDiagnosticsSnapshot>
             resourceAnimationEvaluator;
         std::optional<EcsRenderEntityRetirementDiagnostics> genericRetirement;
@@ -139,7 +122,7 @@ namespace RVX
      * @brief Non-owning pure-ECS World assembly which does not alter legacy World composition.
      *
      * The caller owns the Scene runtime, render pipeline, optional Resource subsystem, and
-     * optional Audio/Script gateways. This owner creates enabled bridge state after initializing
+     * optional gateways. This owner creates enabled bridge state after initializing
      * any required physics state, compiles all registrations as one transaction, and leaves
      * failed shutdown evidence intact for the host to continue ticking.
      */
@@ -277,11 +260,8 @@ namespace RVX
         Physics::PhysicsWorld m_physicsWorld;
         std::unique_ptr<PhysicsSceneAdapters::PhysicsEcsBridge> m_physicsBridge;
         std::unique_ptr<AnimationSceneAdapters::AnimationEcsBridge> m_animationBridge;
-        std::unique_ptr<Audio::AudioEcsBridge> m_audioBridge;
-        std::unique_ptr<Scripting::ScriptEcsBridge> m_scriptBridge;
         std::unique_ptr<Particle::ParticleEcsBridge> m_particleBridge;
         std::unique_ptr<Water::WaterEcsBridge> m_waterBridge;
-        std::unique_ptr<Terrain::TerrainEcsBridge> m_terrainBridge;
         std::unique_ptr<EcsRenderEntityRetirementCoordinator> m_genericRetirement;
         std::unique_ptr<ResourceSceneAdapters::EcsSceneAssetLoadCoordinator> m_modelCoordinator;
         std::unique_ptr<ResourceSceneAdapters::EcsEnvironmentLoadCoordinator>

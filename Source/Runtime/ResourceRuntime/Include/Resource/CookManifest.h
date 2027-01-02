@@ -31,7 +31,6 @@ namespace RVX::Resource
         Material = 3,
         Shader = 4,
         Animation = 5,
-        Audio = 6,
         Font = 7,
         Prefab = 8,
         Scene = 9,

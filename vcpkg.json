@@ -1,13 +1,7 @@
 {
   "name": "renderversex",
   "version": "0.1.0",
-  "description": "A runtime-first cross-platform game-engine foundation with DX11, DX12, Vulkan, Metal, and OpenGL backends",
-  "overrides": [
-    {
-      "name": "lua",
-      "version": "5.4.7"
-    }
-  ],
+  "description": "Real-time renderer for Windows and DX12",
   "features": {
     "fbx": {
       "description": "Enable development-only static FBX import through ufbx",
@@ -20,7 +14,9 @@
     "spdlog",
     {
       "name": "glfw3",
-      "features": ["wayland"],
+      "features": [
+        "wayland"
+      ],
       "platform": "linux"
     },
     {
@@ -32,23 +28,19 @@
     "mikktspace",
     "tinygltf",
     "stb",
-    "asio",
     "tinyexr",
     "miniz",
-    {
-      "name": "imgui",
-      "features": ["docking-experimental", "glfw-binding", "opengl3-binding", "vulkan-binding"]
-    },
-    "imguizmo",
-    "lua",
-    "sol2",
     {
       "name": "vulkan",
       "platform": "windows | linux"
     },
     {
       "name": "vulkan-loader",
-      "features": ["wayland", "xcb", "xlib"],
+      "features": [
+        "wayland",
+        "xcb",
+        "xlib"
+      ],
       "platform": "linux"
     },
     {
@@ -91,11 +83,6 @@
       "name": "joltphysics",
       "platform": "windows | linux | osx"
     },
-    {
-      "name": "recastnavigation",
-      "platform": "windows | linux | osx"
-    },
-    "miniaudio",
     "nlohmann-json"
   ]
 }

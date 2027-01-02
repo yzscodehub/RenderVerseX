@@ -21,12 +21,6 @@ bool AddSourceResourceDependencies(
     }
 
     if (!dependencies.loaderCatalog.Add(
-            std::make_unique<AssetImport::SourceAudioLoader>(),
-            outError))
-    {
-        return false;
-    }
-    if (!dependencies.loaderCatalog.Add(
             std::make_unique<AssetImport::SourceEnvironmentLoader>(),
             outError))
     {

@@ -2963,16 +2963,10 @@ namespace RVX
             stream << "    \"resourceAnimationPlaybackSideTableEntryCount\": "
                    << ecs.resourceAnimationPlaybackSideTableEntryCount
                    << ",\n";
-            stream << "    \"audioPlaybackSideTableEntryCount\": "
-                   << ecs.audioPlaybackSideTableEntryCount << ",\n";
-            stream << "    \"scriptInstanceSideTableEntryCount\": "
-                   << ecs.scriptInstanceSideTableEntryCount << ",\n";
             stream << "    \"particleFeatureSnapshotCount\": "
                    << ecs.particleFeatureSnapshotCount << ",\n";
             stream << "    \"waterFeatureSnapshotCount\": "
                    << ecs.waterFeatureSnapshotCount << ",\n";
-            stream << "    \"terrainFeatureSnapshotCount\": "
-                   << ecs.terrainFeatureSnapshotCount << ",\n";
             stream << "    \"trackedModelRequestCount\": "
                    << ecs.trackedModelRequestCount << ",\n";
             stream << "    \"trackedEnvironmentRequestCount\": "

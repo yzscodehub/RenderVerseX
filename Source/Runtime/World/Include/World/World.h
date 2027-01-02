@@ -20,7 +20,6 @@ namespace RVX
         bool animation = true;
         bool particles = true;
         bool water = true;
-        bool terrain = true;
 
         [[nodiscard]] bool operator==(const WorldFeatureConfig&) const = default;
     };

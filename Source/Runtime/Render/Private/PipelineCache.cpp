@@ -38,11 +38,8 @@
 
 namespace RVX
 {
-
-
 namespace
 {
-
     constexpr uint64 RVX_MAX_DRAW_CONSTANTS_PER_FRAME = 8192;
     constexpr uint64 RVX_PIPELINE_HASH_OFFSET_BASIS = 0xcbf29ce484222325ull;
     constexpr uint64 RVX_PIPELINE_HASH_PRIME = 0x100000001b3ull;
@@ -58,7 +55,6 @@ namespace
     constexpr uint32 RVX_PIPELINE_PURPOSE_GBUFFER_GPU_SCENE = 0x47424753u; // GBGS
     constexpr uint32 RVX_PIPELINE_PURPOSE_GBUFFER_GPU_SCENE_INSTANCED = 0x47425349u; // GBSI
 
-
     [[nodiscard]] bool IsValidSurfaceCullMode(MaterialCullMode cullMode) noexcept
     {
         return cullMode == MaterialCullMode::Back ||
@@ -72,13 +68,6 @@ namespace
                backend == RHIBackendType::Vulkan ||
                backend == RHIBackendType::Metal;
     }
-
-
-
-
-
-
-
 
     void HashBytes(uint64& hash, const void* data, size_t size)
     {
@@ -122,13 +111,10 @@ namespace
         HashValue(hash, bits);
     }
 
-
     std::filesystem::path GetManifestPath(const std::filesystem::path& directory)
     {
         return directory / PipelineCache::GetManifestFileName();
     }
-
-
 } // namespace
 
 bool GPUSceneRasterBindingSnapshot::IsReadyForBinding() const
@@ -555,15 +541,6 @@ bool PipelineCache::Initialize(IRHIDevice* device, const std::string& shaderDir)
         return false;
     }
 
-    if (!CreateUIPipelineLayout())
-    {
-        if (m_lastError.empty())
-        {
-            SetLastError("Failed to create UI pipeline layout");
-        }
-        return false;
-    }
-
     if (!CreateSkyboxPipelineLayout())
     {
         if (m_lastError.empty())
@@ -772,7 +749,6 @@ void PipelineCache::Shutdown()
     m_rigidObjectVelocityPipeline.Reset();
     m_maskedObjectVelocityPipeline.Reset();
     m_rigidMaskedObjectVelocityPipeline.Reset();
-    m_uiPipeline.Reset();
     m_pipelineStateStore.Clear();
     m_toneBloom->Reset();
     m_rayTracingPipelines->Reset();
@@ -780,8 +756,6 @@ void PipelineCache::Shutdown()
     m_frameBindings->Reset();
     if (m_objectBindings) m_objectBindings->Shutdown();
     m_objectBindings.reset();
-    m_uiPipelineLayout.Reset();
-    m_uiTextureSetLayout.Reset();
     m_skyboxPipelineLayout.Reset();
     m_skyboxSetLayout.Reset();
     m_gpuSceneRasterPipelineLayout.Reset();
@@ -840,8 +814,6 @@ void PipelineCache::Shutdown()
     m_taaResolvePixelShader.Reset();
     m_vignetteVertexShader.Reset();
     m_vignettePixelShader.Reset();
-    m_uiVertexShader.Reset();
-    m_uiPixelShader.Reset();
     m_vsCompileResult.reset();
     m_rigidVsCompileResult.reset();
     m_gpuDrivenVsCompileResult.reset();
@@ -895,8 +867,6 @@ void PipelineCache::Shutdown()
     m_taaResolvePsCompileResult.reset();
     m_vignetteVsCompileResult.reset();
     m_vignettePsCompileResult.reset();
-    m_uiVsCompileResult.reset();
-    m_uiPsCompileResult.reset();
     m_objectVelocityPipeline.Reset();
     m_rigidObjectVelocityPipeline.Reset();
     m_maskedObjectVelocityPipeline.Reset();
@@ -980,7 +950,6 @@ bool PipelineCache::CompileShaders()
     std::string taaShaderPath = m_shaderDir + "/PostProcess/TAA.hlsl";
     std::string exposureShaderPath = m_shaderDir + "/PostProcess/Exposure.hlsl";
     std::string vignetteShaderPath = m_shaderDir + "/PostProcess/Vignette.hlsl";
-    std::string uiShaderPath = m_shaderDir + "/UI.hlsl";
     std::string skyboxShaderPath = m_shaderDir + "/Skybox.hlsl";
 
     RVX_CORE_INFO("PipelineCache: Compiling shaders...");
@@ -2165,51 +2134,6 @@ bool PipelineCache::CompileShaders()
     m_vignettePsCompileResult =
         std::make_unique<ShaderProgramMetadata>(std::move(vignettePsResult.compileResult));
 
-    RenderShaderLoadDesc uiVsDesc = vsDesc;
-    uiVsDesc.path = uiShaderPath;
-    uiVsDesc.entryPoint = "VSMain";
-    uiVsDesc.stage = RHIShaderStage::Vertex;
-    if (backend == RHIBackendType::DX11)
-    {
-        uiVsDesc.targetProfile = "vs_5_0";
-    }
-
-    auto uiVsResult = m_shaderProgramLoader->LoadFromFile(m_device, uiVsDesc);
-    if (!uiVsResult.compileResult.success)
-    {
-        SetLastError("Failed to compile UI vertex shader: " + uiVsResult.compileResult.errorMessage);
-        return false;
-    }
-    if (!uiVsResult.shader)
-    {
-        SetLastError("Failed to create UI vertex shader");
-        return false;
-    }
-    m_uiVertexShader = uiVsResult.shader;
-    m_uiVsCompileResult = std::make_unique<ShaderProgramMetadata>(std::move(uiVsResult.compileResult));
-
-    RenderShaderLoadDesc uiPsDesc = uiVsDesc;
-    uiPsDesc.entryPoint = "PSMain";
-    uiPsDesc.stage = RHIShaderStage::Pixel;
-    if (backend == RHIBackendType::DX11)
-    {
-        uiPsDesc.targetProfile = "ps_5_0";
-    }
-
-    auto uiPsResult = m_shaderProgramLoader->LoadFromFile(m_device, uiPsDesc);
-    if (!uiPsResult.compileResult.success)
-    {
-        SetLastError("Failed to compile UI pixel shader: " + uiPsResult.compileResult.errorMessage);
-        return false;
-    }
-    if (!uiPsResult.shader)
-    {
-        SetLastError("Failed to create UI pixel shader");
-        return false;
-    }
-    m_uiPixelShader = uiPsResult.shader;
-    m_uiPsCompileResult = std::make_unique<ShaderProgramMetadata>(std::move(uiPsResult.compileResult));
-
     RenderShaderLoadDesc skyboxVsDesc = vsDesc;
     skyboxVsDesc.path = skyboxShaderPath;
     skyboxVsDesc.entryPoint = "VSMain";
@@ -2449,19 +2373,6 @@ bool PipelineCache::CreateScreenSpaceOutlineVerifierPipelineLayout()
     return true;
 }
 
-bool PipelineCache::CreateUIPipelineLayout()
-{
-    std::string error;
-    if (!m_rasterPipelines->CreateUIPipelineLayout(
-            *m_device, m_uiTextureSetLayout, m_uiPipelineLayout, error))
-    {
-        SetLastError(std::move(error));
-        return false;
-    }
-    RVX_CORE_DEBUG("PipelineCache: Created UI pipeline layout");
-    return true;
-}
-
 bool PipelineCache::CreateSkyboxPipelineLayout()
 {
     std::string error;
@@ -2537,8 +2448,6 @@ void PipelineCache::ProcessPipelineManifest()
     expected.vignettePixelShaderHash = ComputeShaderHash(m_vignettePsCompileResult.get());
     expected.skyboxVertexShaderHash = ComputeShaderHash(m_skyboxVsCompileResult.get());
     expected.skyboxPixelShaderHash = ComputeShaderHash(m_skyboxPsCompileResult.get());
-    expected.uiVertexShaderHash = ComputeShaderHash(m_uiVsCompileResult.get());
-    expected.uiPixelShaderHash = ComputeShaderHash(m_uiPsCompileResult.get());
     expected.renderTargetFormat = static_cast<uint32>(m_renderTargetFormat);
     expected.postProcessIntermediateFormat = static_cast<uint32>(m_postProcessIntermediateFormat);
     expected.toneMappingOutputFormat = static_cast<uint32>(m_toneMappingOutputFormat);
@@ -2573,7 +2482,6 @@ void PipelineCache::ProcessPipelineManifest()
     expected.fxaaPipelineHash = m_stats.fxaaPipelineHash;
     expected.taaResolvePipelineHash = m_stats.taaResolvePipelineHash;
     expected.vignettePipelineHash = m_stats.vignettePipelineHash;
-    expected.uiPipelineHash = m_stats.uiPipelineHash;
 
     const std::filesystem::path manifestPath = GetManifestPath(m_config.manifestDirectory);
     std::error_code ec;
@@ -2616,7 +2524,6 @@ void PipelineCache::BeginFrame()
 
     m_frameBindings->BeginFrame();
 }
-
 
 const char* PipelineCache::GetDirectionalShadowFallbackReasonName(DirectionalShadowFallbackReason reason)
 {
@@ -2662,13 +2569,6 @@ RHIDescriptorSet* PipelineCache::GetFrameDescriptorSet()
     return m_frameBindings->GetFrameDescriptorSet().Get();
 }
 
-
-
-
-
-
-
-
 RHIDescriptorSet* PipelineCache::GetObjectDescriptorSet()
 {
     return m_objectBindings ? m_objectBindings->GetDescriptorSet() : nullptr;
@@ -2686,8 +2586,6 @@ bool PipelineCache::UpdateObjectInstanceBuffer(RHIBuffer* instanceBuffer)
 {
     return m_objectBindings && m_objectBindings->UpdateObjectInstanceBuffer(instanceBuffer);
 }
-
-
 
 bool PipelineCache::CreateObjectConstantBinding(
     const Mat4& worldMatrix,
@@ -5358,17 +5256,6 @@ RHIPipeline* PipelineCache::GetVignettePipeline(RHIFormat outputFormat)
         : nullptr;
 }
 
-RHIPipeline* PipelineCache::GetUIPipeline(RHIFormat outputFormat)
-{
-    if (outputFormat == RHIFormat::Unknown)
-    {
-        return GetUIPipeline();
-    }
-
-    return GetOrCreateUIPipeline(outputFormat).Get();
-}
-
-
 bool PipelineCache::CreateObjectConstantBuffer()
 {
     m_objectBindings = std::make_unique<ObjectConstantBindings>();
@@ -5406,20 +5293,6 @@ bool PipelineCache::BuildObjectConstants(
     return m_objectBindings && m_objectBindings->BuildObjectConstants(worldMatrix, normalMatrix, previousWorldMatrix, previousViewProjectionMatrix,
         previousWorldViewProjectionValid, receivesShadow, skinningPalettes, skinningSlice, outConstants);
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 bool PipelineCache::CreatePipeline()
 {
@@ -5653,16 +5526,6 @@ bool PipelineCache::CreatePipeline()
         if (m_lastError.empty())
         {
             SetLastError("Failed to create ChromaticAberration pipeline");
-        }
-        return false;
-    }
-
-    m_uiPipeline = GetOrCreateUIPipeline(m_toneMappingOutputFormat);
-    if (!m_uiPipeline)
-    {
-        if (m_lastError.empty())
-        {
-            SetLastError("Failed to create UI pipeline");
         }
         return false;
     }
@@ -6020,24 +5883,6 @@ RHIPipelineRef PipelineCache::GetOrCreateMaskedObjectVelocityPipeline(
     return pipeline;
 }
 
-RHIPipelineRef PipelineCache::GetOrCreateUIPipeline(RHIFormat outputFormat)
-{
-    if (!m_rasterPipelines)
-    {
-        return {};
-    }
-    RasterPipelineFeedback feedback;
-    RHIPipelineRef pipeline = m_rasterPipelines->GetOrCreateUIPipeline(
-        GetRasterPipelineInputs(), m_pipelineStateStore, feedback,
-        outputFormat);
-    if (feedback.stateHash)
-    {
-        m_stats.uiPipelineHash = *feedback.stateHash;
-    }
-    ObserveRasterPipelineFeedback(feedback, MaterialPipelineVariant::Transparent);
-    return pipeline;
-}
-
 uint64 PipelineCache::GetGraphicsShaderProgramHash(const RHIShader* shader) const
 {
     if (shader == m_vertexShader.Get())
@@ -6137,10 +5982,6 @@ uint64 PipelineCache::GetGraphicsShaderProgramHash(const RHIShader* shader) cons
         return ComputeShaderHash(m_vignetteVsCompileResult.get());
     if (shader == m_vignettePixelShader.Get())
         return ComputeShaderHash(m_vignettePsCompileResult.get());
-    if (shader == m_uiVertexShader.Get())
-        return ComputeShaderHash(m_uiVsCompileResult.get());
-    if (shader == m_uiPixelShader.Get())
-        return ComputeShaderHash(m_uiPsCompileResult.get());
     if (shader == m_skyboxVertexShader.Get())
         return ComputeShaderHash(m_skyboxVsCompileResult.get());
     if (shader == m_skyboxPixelShader.Get())
@@ -6181,9 +6022,6 @@ RasterPipelineInputs PipelineCache::GetRasterPipelineInputs() const
     inputs.skyboxLayout = m_skyboxPipelineLayout.Get();
     inputs.skyboxVertex = m_skyboxVertexShader.Get();
     inputs.skyboxPixel = m_skyboxPixelShader.Get();
-    inputs.uiLayout = m_uiPipelineLayout.Get();
-    inputs.uiVertex = m_uiVertexShader.Get();
-    inputs.uiPixel = m_uiPixelShader.Get();
     inputs.rigidObjectVelocityVertex = m_rigidObjectVelocityVertexShader.Get();
     inputs.objectVelocityVertex = m_objectVelocityVertexShader.Get();
     inputs.objectVelocityPixel = m_objectVelocityPixelShader.Get();
@@ -6192,7 +6030,6 @@ RasterPipelineInputs PipelineCache::GetRasterPipelineInputs() const
     inputs.maskedObjectVelocityPixel = m_maskedObjectVelocityPixelShader.Get();
     inputs.weightedOITAccumulationPixel = m_weightedBlendedOITAccumulationPixelShader.Get();
     inputs.skyboxSetLayout = m_skyboxSetLayout.Get();
-    inputs.uiSetLayout = m_uiTextureSetLayout.Get();
     inputs.weightedAccumulationFormat = GetWeightedBlendedOITAccumulationFormat();
     inputs.weightedRevealageFormat = GetWeightedBlendedOITRevealageFormat();
     return inputs;
@@ -6440,16 +6277,6 @@ RHIGraphicsPipelineDesc PipelineCache::BuildGPUSceneDepthOnlyPipelineDesc(
         GetRasterPipelineInputs(), cullMode, reverseWinding);
 }
 
-RHIGraphicsPipelineDesc PipelineCache::BuildUIPipelineDesc(RHIFormat outputFormat) const
-{
-    if (!m_rasterPipelines)
-    {
-        return {};
-    }
-    return m_rasterPipelines->BuildUIPipelineDesc(
-        GetRasterPipelineInputs(), outputFormat);
-}
-
 uint64 PipelineCache::StoreVariantHash(MaterialPipelineVariant variant, uint64 hash)
 {
     switch (variant)
@@ -6494,14 +6321,6 @@ uint64 PipelineCache::ComputePipelineStateHash(const RHIGraphicsPipelineDesc& de
         extension.entries = m_gpuSceneRasterObjectSetLayout->GetEntries();
         extension.includeResourceDataVolatility = true;
     }
-    if (desc.pipelineLayout == m_uiPipelineLayout.Get() && m_uiTextureSetLayout)
-    {
-        auto& extension = extensions[extensionCount++];
-        extension.entries = m_uiTextureSetLayout->GetEntries();
-        extension.includePushConstants = true;
-        extension.pushConstantSize = 16;
-        extension.pushConstantStages = static_cast<uint32>(RHIShaderStage::Vertex | RHIShaderStage::Pixel);
-    }
     if (desc.pipelineLayout == GetWeightedBlendedOITCompositeLayout() && GetWeightedBlendedOITCompositeSetLayout())
         extensions[extensionCount++].entries = GetWeightedBlendedOITCompositeSetLayout()->GetEntries();
     const GraphicsPipelineShaderIdentity shaderIdentity{
@@ -6512,9 +6331,6 @@ uint64 PipelineCache::ComputePipelineStateHash(const RHIGraphicsPipelineDesc& de
         variant, purposeSalt, shaderIdentity,
         std::span<const GraphicsPipelineLayoutHashExtension>(extensions.data(), extensionCount));
 }
-
-
-
 
 bool PipelineCache::UpdateObjectConstants(const Mat4& worldMatrix, const Mat4& normalMatrix)
 {

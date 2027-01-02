@@ -313,32 +313,12 @@ rvx_add_gtest(
     SOURCES EcsAnimationAssetServiceValidation/main.cpp
     LIBS
         RVX::AnimationSceneAdapters
-        RVX::Audio
         RVX::Engine
         RVX::PhysicsSceneAdapters
         RVX::ResourceSceneAdapters
-        RVX::Scripting
     INCLUDES
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private/ECS
     TAGS subsystem.resource subsystem.scene subsystem.ecs subsystem.animation
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME EcsAudioValidation
-    LANE unit
-    SOURCES EcsAudioValidation/main.cpp
-    LIBS RVX::Audio
-    TAGS subsystem.scene subsystem.ecs subsystem.audio
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME EcsScriptingValidation
-    LANE unit
-    SOURCES EcsScriptingValidation/main.cpp
-    LIBS RVX::Scripting
-    TAGS subsystem.scripting subsystem.scene subsystem.ecs
     TIMEOUT 30
 )
 
@@ -550,14 +530,6 @@ if(TARGET RVX::DebugTools)
         TIMEOUT 30
     )
 endif()
-
-rvx_add_gtest(
-    NAME BehaviorTreeValidation
-    LANE unit
-    SOURCES BehaviorTreeValidation/main.cpp
-    LIBS RVX::AI
-    TIMEOUT 30
-)
 
 rvx_add_gtest(
     NAME CoreDebugConfigValidation
@@ -1345,37 +1317,6 @@ rvx_add_gtest(
     INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
     TAGS subsystem.render subsystem.reflection suite.contract
     TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME UIValidation
-    LANE unit
-    SOURCES UIValidation/main.cpp
-    LIBS
-        RVX::Core
-        RVX::RHI
-        RVX::RenderSurface
-        RVX::UI
-    TIMEOUT 120
-)
-
-rvx_add_gtest(
-    NAME UIRenderPacketValidation
-    LANE unit
-    SOURCES UIRenderPacketValidation/main.cpp
-    LIBS RVX::RenderContracts
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME AudioResourceValidation
-    LANE unit
-    SOURCES AudioResourceValidation/main.cpp
-    LIBS
-        RVX::AssetImport
-        RVX::Core
-        RVX::ResourceRuntime
-    TIMEOUT 120
 )
 
 rvx_add_gtest(

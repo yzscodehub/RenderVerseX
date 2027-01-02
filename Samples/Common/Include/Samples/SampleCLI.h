@@ -1855,11 +1855,8 @@ namespace RVX
         uint32 physicsBodySideTableEntryCount = 0;
         uint32 animationBindingSideTableEntryCount = 0;
         uint32 resourceAnimationPlaybackSideTableEntryCount = 0;
-        uint32 audioPlaybackSideTableEntryCount = 0;
-        uint32 scriptInstanceSideTableEntryCount = 0;
         uint32 particleFeatureSnapshotCount = 0;
         uint32 waterFeatureSnapshotCount = 0;
-        uint32 terrainFeatureSnapshotCount = 0;
         uint32 trackedModelRequestCount = 0;
         uint32 trackedEnvironmentRequestCount = 0;
         uint32 trackedAnimationRequestCount = 0;
