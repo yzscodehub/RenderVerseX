@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RenderVerseX · 客厅实测</title>
+<style>
+:root{color-scheme:dark;--ink:#faf7eb;--weak:#b6b6ac;--frame:#373936;--tint:#ffc073;--bg:#141614;--panel:#20221f}
+*{box-sizing:border-box}body{font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;color:var(--ink);background:var(--bg);margin:0;font-size:14px;line-height:1.55}a{color:inherit;text-decoration:none}button,select,input{font:inherit;color:inherit}button,select{cursor:pointer}button{background:transparent;border:none}button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--tint);outline-offset:4px}
+main{max-width:1650px;margin:auto;padding:0 clamp(18px,4.2vw,72px) 42px}.mast,.brand,nav,.tune,.caption,.signal,.dataHead,.dataRow,.keys,.byline,.run,.options{display:flex;align-items:center}
+.mast{justify-content:space-between;min-height:74px;border-bottom:1px solid var(--frame);gap:12px}.brand{gap:13px;letter-spacing:.2px;font-weight:600;font-size:18px}.brand svg{width:29px;stroke:var(--tint)}.brand small{border-left:1px solid #50524c;padding-left:13px;color:var(--weak);font-weight:400;font-size:13px}
+nav{gap:clamp(20px,2.7vw,44px);align-self:stretch}nav a{display:flex;align-items:center;color:var(--weak);font-weight:500;white-space:nowrap;border-bottom:2px solid transparent;margin-bottom:-1px}nav a.current,nav a:hover{color:var(--ink);border-color:var(--tint)}
+.intro{display:flex;align-items:end;justify-content:space-between;gap:20px;margin:28px 0 25px}.eyebrow,.tag,.caps,.dataHead,.badge,.meta,.num,.counter{font:12px/1.5 Consolas,monospace;font-variant-numeric:tabular-nums}.eyebrow{color:var(--tint);font-weight:600;letter-spacing:1.7px}.eyebrow b{font-weight:400;color:#85887b;margin:0 10px}
+h1{font-size:clamp(26px,2.2vw,37px);line-height:1.35;letter-spacing:-.02em;margin:6px 0 0;font-weight:600}.intro p{margin:0 0 4px;color:var(--weak);text-align:right}.intro p strong{display:block;font-size:15px;color:var(--ink);font-weight:500}.shell{border:1px solid var(--frame);background:#191b18}
+.tune{justify-content:space-between;flex-wrap:wrap;gap:12px;padding:14px 16px;border-bottom:1px solid var(--frame)}.options{gap:10px;flex-wrap:wrap}.tabs{display:inline-flex;align-items:center;background:#101210;border:1px solid var(--frame);border-radius:6px;padding:3px;gap:3px}.tabs button{border-radius:4px;min-height:30px;white-space:nowrap;padding:4px 13px;font-size:13px;color:var(--weak);transition:background .15s}.tabs button[aria-pressed=true]{background:#464940;color:#fff}.tabs button:hover,select:hover,.small:hover{color:var(--tint)}.tune label,.caption label{display:flex;align-items:center;gap:8px;color:var(--weak);font-size:13px}
+select,.small{background:var(--panel);border:1px solid #474a44;padding:7px 11px;border-radius:5px;color:var(--ink);font-size:13px;min-height:36px}.small{display:inline-flex;justify-content:center;align-items:center;gap:7px}.small svg{width:16px;stroke:currentColor;fill:none;stroke-width:1.6}.small[aria-pressed=true]{color:var(--tint);border-color:#936d42}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) clamp(277px,23vw,335px)}.imagearea{min-width:0;background:#101110;border-right:1px solid var(--frame);align-self:stretch;display:flex;flex-direction:column;justify-content:center}
+.compare{position:relative;--bar:50%;user-select:none;isolation:isolate;background:#0c0d0c;overflow:hidden;aspect-ratio:16/9}.compare img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0;pointer-events:none;display:block;transform:scale(var(--zoom,1));transform-origin:var(--cx,50%) var(--cy,50%)}.compare .aLayer{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--bar)) 0 0)}
+.compare .line{pointer-events:none;position:absolute;inset:0 auto 0 var(--bar);width:2px;transform:translateX(-1px);background:#fffcf1;box-shadow:0 0 6px #1117}.grip{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:40px;height:40px;display:grid;place-items:center;border:2px solid #fefbf1;background:#1619129e;border-radius:50%}.grip svg{width:23px;fill:none;stroke:white;stroke-width:2}
+#divider{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:ew-resize;touch-action:pan-y}#divider:focus-visible+.line .grip{border-color:var(--tint);background:#181811}.badge{position:absolute;top:15px;background:#0e100ebf;color:#fffcf1;font-family:inherit;letter-spacing:.12px;font-size:12px;line-height:1.6;padding:5px 10px;border:1px solid #ffffff45;border-radius:4px;pointer-events:none}.badge.left{left:15px}.badge.right{right:15px}.badge b,.dataHead b{color:var(--tint);margin-right:6px;font-family:Consolas,monospace}.caption{min-height:52px;padding:8px 16px;gap:16px;justify-content:space-between;border-top:1px solid var(--frame);font-size:12px;color:var(--weak)}.caption a:hover{color:var(--tint)}.caption span{white-space:nowrap}.caption .options{gap:13px}
+.timeline{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-top:1px solid var(--frame)}.timeline>span{color:var(--weak);font-size:12px}.ticks{display:flex;gap:6px}.ticks button{padding:6px 11px;color:var(--weak);font:14px Consolas,monospace;min-height:33px;border-radius:4px;border:1px solid #3a3c36}.ticks button[aria-pressed=true]{background:var(--tint);color:#271b0f;border-color:var(--tint)}.ticks button:not([aria-pressed=true]):hover{border-color:var(--tint);color:var(--tint)}.counter{margin-left:auto;color:#c4c5bb}
+aside{padding:21px 21px 15px;min-width:0;display:flex;flex-direction:column;gap:19px}.choose{display:grid;grid-template-columns:minmax(0,1fr) 32px;gap:9px 8px}.choose label{display:flex;align-items:center;gap:10px}.choose b{font:600 14px Consolas,monospace;color:var(--tint)}.choose select{width:100%;min-width:0;font-size:14px}.choose #swap{grid-column:2;grid-row:1/3;align-self:center;padding:7px 4px}
+.stats{border-top:1px solid var(--frame);padding-top:19px}h2{font-size:15px;font-weight:500;line-height:1.5;margin:0}.dataHead,.dataRow{gap:4px;justify-content:space-between;display:grid;grid-template-columns:1.35fr 1fr 1fr}.dataHead{padding:14px 0 5px;font-size:12px;font-family:inherit;color:var(--weak)}.dataHead b{text-align:right;margin:0 1px}.dataRow{padding:11px 0;border-top:1px solid #353732;font-size:13px;color:#dbded1}.num{color:#fcfaf0;text-align:right;font-size:15px}.better{color:#ffca88}.meta{font-family:inherit;margin:10px 0 0;color:var(--weak);line-height:1.7}aside .bottom{margin-top:auto;border-top:1px solid var(--frame);padding-top:15px}#warning{color:#ff9e85;font-size:13px}#warning:empty{display:none}
+.notes{display:grid;grid-template-columns:1fr 1fr;gap:40px;margin-top:25px;padding:0 2px}.notes p{max-width:78ch;margin:6px 0 0;color:var(--weak);font-size:13px;line-height:1.75}.notes strong{font-weight:500;color:#ffca88}.byline{justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;margin-top:22px;border-top:1px solid var(--frame);padding:15px 0;color:#adb1a5}.byline a{color:var(--tint)}.byline a:hover{text-decoration:underline}
+@media(max-width:1150px){.grid{grid-template-columns:minmax(0,1fr) 266px}aside{padding:14px;gap:12px}.dataRow{padding:8px 0}.stats{padding-top:12px}.counter{display:none}.intro{margin-top:22px}.caption{gap:7px}.caption .options{gap:8px}}
+@media(max-width:960px){main{padding:0 18px 18px}.grid{display:block}.imagearea{border:0}aside{border-top:1px solid var(--frame);display:grid;grid-template-columns:1fr 1fr;gap:16px 26px}aside .choose{align-self:start}.stats{border:0;padding:0;grid-column:2;grid-row:1/3}.bottom{grid-column:1;grid-row:2}.brand small{display:none}.tune{padding:10px 12px}.notes{gap:20px}.meta{margin-top:5px}}
+@media(max-width:640px){main{padding:0 12px 18px}.mast{min-height:58px}.brand{font-size:13px;gap:7px}.brand svg{width:22px}nav{gap:16px;font-size:12px}.intro{margin:19px 3px 15px;display:block}.intro p{font-size:12px;margin:5px 0 0;text-align:left}.intro p strong{display:none}.eyebrow{font-size:11px}.tune{gap:7px}.options{gap:8px}.tabs button{padding:4px 9px}.tune label{gap:5px}select{padding:6px 7px}.tune>.options{justify-content:space-between;width:100%}.grip{width:33px;height:33px}.badge{font-size:11px;padding:3px 6px;top:9px}.badge.left{left:8px}.badge.right{right:8px}.caption,.timeline{padding:9px 10px;gap:6px;min-height:0}.caption .hint{display:none}.ticks{gap:4px}.ticks button{min-width:36px;padding:4px 7px;font-size:13px}.timeline>span{display:none}aside{display:flex;gap:13px}.choose{width:100%;display:flex;align-items:center;gap:6px}.choose label{flex:1;min-width:0;gap:4px}.choose select{font-size:12px;padding:4px}.choose #swap{order:0}.choose #swap svg{transform:rotate(90deg)}.dataHead{padding-top:5px}.num{font-size:14px}.bottom{margin-top:0!important;padding-top:12px!important}.notes{display:block;margin:17px 3px}.notes article+article{margin-top:16px}.byline{margin-top:12px}.meta{font-size:12px}}
+@media(max-width:355px){.brand svg{display:none}nav{gap:10px}.ticks button{min-width:30px;padding:4px}.tune{padding:8px}.tune>.options{flex-wrap:wrap}.caption .options{gap:5px}}
+</style>
+</head>
+<body>
+<main>
+<header class="mast">
+ <div class="brand"><svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke-width="2"><path d="M3 8l13-6 13 6v16l-13 6-13-6zM3 8l13 7 13-7M16 15v15M9 5l13 7v7l-6 3-6-3v-7"/></svg>RenderVerseX <small>客厅画质实测</small></div>
+ <nav><a id="reflection" href="RoomSpecular.html">混合反射</a><a id="reset" href="RoomRecovery.html">切镜与显露</a></nav>
+</header>
+<div class="intro">
+ <div><div class="eyebrow">P1.2 <b>/</b> AUTHORED LIVING ROOM</div><h1 id="title"></h1></div>
+ <p><strong>2560 × 1440　·　High</strong>RTX 4070 Ti　/　EV100 1　/　实验路径</p>
+</div>
+<section class="shell" aria-label="同一帧的画面对照">
+ <div class="tune">
+  <div class="options">
+   <div id="backends" class="tabs" aria-label="渲染后端"><button data-api="dx">DX12</button><button data-api="vk">Vulkan</button></div>
+   <label>种子<select id="seed"><option>2603</option><option>2617</option></select></label>
+  </div>
+  <div class="options">
+   <label>机位<select id="pose"></select></label>
+   <label>查看<select id="focus"></select></label>
+  </div>
+ </div>
+ <div class="grid">
+  <div class="imagearea">
+   <div class="compare" id="compare">
+    <img id="right" alt="右侧对照">
+    <div class="aLayer"><img id="left" alt="左侧对照"></div>
+    <div class="badge left"><b>A</b><span id="la"></span></div><div class="badge right"><b>B</b><span id="lb"></span></div>
+    <input id="divider" aria-label="左侧画面占比" type="range" min="0" max="100" value="50" step="0.2">
+    <div class="line"><div class="grip"><svg viewBox="0 0 24 24"><path d="M8 6l-6 6 6 6m8-12 6 6-6 6"/></svg></div></div>
+   </div>
+   <div class="timeline"><span>采样帧</span><div class="ticks" id="ticks" aria-label="采样帧"></div><div class="counter" id="counter"></div></div>
+   <div class="caption"><span class="hint">拖动分隔线，或用方向键微调</span><button class="small" id="center">居中</button><div class="options"><a id="fullA" target="_blank" rel="noopener">A 原图 ↗</a><a id="fullB" target="_blank" rel="noopener">B 原图 ↗</a></div></div>
+   <span id="warning" role="alert"></span>
+  </div>
+  <aside>
+   <div class="choose">
+    <label><b>A</b><select id="a" aria-label="左侧版本"></select></label>
+    <button class="small" id="swap" title="交换左右" aria-label="交换左右"><svg viewBox="0 0 22 22"><path d="M7 19V3m0 0L3 7m4-4 4 4m4-4v16m-4-4 4 4 4-4"/></svg></button>
+    <label><b>B</b><select id="b" aria-label="右侧版本"></select></label>
+   </div>
+   <div class="stats"><h2 id="metricName"></h2><div class="dataHead"><span id="unit"></span><b>A</b><b>B</b></div><div id="rows" aria-live="polite"></div><p class="meta" id="hint"></p></div>
+   <div class="bottom"><h2 id="context"></h2><p class="meta" id="detail"></p></div>
+  </aside>
+ </div>
+</section>
+<div class="notes"><article><h2>怎么看这组画面</h2><p id="read"></p></article><article><h2>结论的适用范围</h2><p id="limits"></p></article></div>
+<footer class="byline"><span>The Grey and White Room · Wig42 · CC BY 3.0 · 本地实机采集</span><div class="options"><a href="../Tests/RenderQuality/PathReference/Specular/publish.py">报告生成脚本 ↗</a><a href="../Docs/build-truth.md#render-evidence">证据格式 ↗</a></div></footer>
+</main>
+<script>
+"use strict";
+const study="__STUDY__", bank=__DATA__, base="../build/Reference/__ARCHIVE__/images/";
+const reset=study==="reset", q=id=>document.getElementById(id);
+q(study).classList.add("current");q(study).setAttribute("aria-current","page");
+q("title").textContent=reset?"切镜后，画面多久能稳定？":"窗光映在地板上";
+document.title=q("title").textContent+" · RenderVerseX";
+const labels={raw:"16 样本原始",smooth:"16 样本滤波",fast:"4–8 样本自适应",base:"恢复关闭",on:"恢复开启",warm:"暖参考"};
+const poses=reset?{cut:"切换机位",object:"平移桌子"}:{move:"巡游",fixed:"固定主视角",hold:"终点静止"};
+const targets={all:["完整画面",.5,.5,1],right:["右窗高光",.65,.85,3.6],left:["左窗高光",.46,.85,3.6],window:["窗框",.436,.46,4.6],mirror:["镜子边缘",.35,.39,3.7],ceiling:["天花",.46,.115,3.7],sofa:["沙发",.84,.735,3.55],table:["桌脚",.495,.80,3]};
+let api="dx", tick=reset?118:120, selection=reset?["base","on"]:["raw","fast"], revision=0;
+const val=k=>q(k).value;
+const fill=(id,list,current)=>{q(id).replaceChildren(...Object.entries(list).map(([k,v])=>new Option(v,k)));q(id).value=current};
+fill("pose",poses,reset?"cut":"move");
+fill("focus",Object.fromEntries(Object.entries(targets).map(([k,v])=>[k,v[0]])),"all");
+q("read").textContent=reset?"先看天花和沙发，再放大窗框。第 118 帧发生切镜或移桌，后面的按钮对应真实采样帧。暖参考把事件提前到第 6 帧，让同一机位的历史先积累。":"把查看区域切换为右窗高光，按帧观察地板颗粒是否随机跳动。切到 16 样本滤波可以单看降噪效果。第 360 帧采用另一个巡游终点，只提供两个预算档。";
+q("limits").textContent=reset?"暖图仍有实时采样噪声。这里只重建供合成的漫反射，切镜首帧地板上的镜面颗粒仍然可见。显示端 TAA 会在额外滤波退出后保留一段时间的差异。":"客厅只验证了一组受控环境与相机。自适应减少清漆补追工作，同时增加了部分运动终点的误差。默认样例仍保留原路径。";
+function drag(){q("compare").style.setProperty("--bar",q("divider").value+"%")}
+function zoom(){
+ const [name,x,y,z]=targets[val("focus")],e=q("compare");
+ e.style.setProperty("--zoom",z);
+ for(const [v,key] of [[x,"--cx"],[y,"--cy"]]){
+   const o=z===1?.5:Math.min(1,Math.max(0,(v*z-.5)/(z-1)));
+   e.style.setProperty(key,(100*o)+"%");
+ }
+}
+function drawStats(entry){
+ const modes=selection.map(k=>entry.modes[k]),late=tick===360,fixed=val("pose")==="fixed";
+ const rows=q("rows");rows.replaceChildren();
+ function add(label,key,scale=1,suffix="",prefer=false){
+   const tr=document.createElement("div");tr.className="dataRow";
+   const heading=document.createElement("span");heading.textContent=label;tr.append(heading);
+   const values=modes.map(x=>x[key]===undefined?null:x[key]/scale);
+   for(const n of values){
+     const cell=document.createElement("span");cell.className="num";
+     cell.textContent=n===null?"—":n.toFixed(2)+suffix;
+     if(prefer&&n!==null&&values.every(v=>v!==null)&&n===Math.min(...values)&&values[0]!==values[1])cell.classList.add("better");
+     tr.append(cell);
+   }
+   rows.append(tr)
+ }
+ if(reset){
+   q("metricName").textContent="与暖图的亮度差";q("unit").textContent="显示色阶";
+   add("平均绝对差","mae",1,"",true);add("P95","p95",1,"",true);add("窗边误差","window",1,"",true);add("窗边对比度","contrast",1,"×");
+   q("hint").textContent="前两项对天花、墙面和沙发等权平均。窗边强梯度以暖图为 1。暖参考本身用横线表示。";
+   q("context").textContent=entry.stages?("恢复开启时执行 "+entry.stages+" 次滤波"):"额外滤波已退出";
+   q("detail").textContent="对照组与恢复组的辐照度历史和深度逐字节相同。两组最终画面的逐通道平均差为 "+entry.delta.mean.toFixed(2)+" 个色阶。";
+ }else{
+   q("metricName").textContent=fixed?"与 CPU 参考的亮度差":late?"留出机位 · 地板":"巡游 · 高光稳定性";
+   q("unit").textContent="显示色阶";
+   if(fixed){add("左窗高光","left",1,"",true);add("右窗高光","right",1,"",true);add("地板木纹","wood",1,"",true)}
+   else if(late){add("双种子噪声","flicker",1,"",true);add("终点差","endpoint",1,"",true);add("一致梯度","edge")}
+   else{add("左窗闪烁","left",1,"",true);add("右窗闪烁","right",1,"",true);add("右窗终点差","endpoint",1,"",true)}
+   add("补追射线","rays",1e6,"M",true);
+   q("hint").textContent=fixed?"固定视角采用当前种子的显示亮度平均绝对误差。补追射线按当前帧统计，M 表示百万。":(late?"前 3 项按另一个终点的双种子和静止对照计算。":"闪烁为第 118–120 帧的双种子噪声指标。终点差比较移动到达和提前静止。")+" 射线为当前帧百万条数。";
+   q("context").textContent="镜面与漫反射分开积累";
+   q("detail").textContent="本帧 B 组约 "+(100*modes[1].reused/modes[1].active).toFixed(1)+"% 的补追像素复用了历史。静止与运动结果分别记录。";
+ }
+}
+async function update(){
+ const id=++revision,pose=val("pose"),seed=val("seed"),data=bank[api];
+ const ticks=Object.keys(data).filter(k=>k.startsWith(pose+"-")&&k.endsWith("-"+seed)).map(k=>+k.split("-")[1]).sort((a,b)=>a-b);
+ if(!ticks.includes(tick))tick=ticks.includes(120)?120:ticks[0];
+ const entry=data[pose+"-"+tick+"-"+seed];
+ const keys=Object.keys(entry.modes);
+ for(let i=0;i<2;i++)if(!keys.includes(selection[i]))selection[i]=keys.find(k=>k!==selection[1-i]);
+ q("ticks").replaceChildren(...ticks.map(n=>{
+  const el=document.createElement("button");el.textContent=n;el.setAttribute("aria-pressed",tick===n);
+  el.onclick=()=>{tick=n;update()};return el;
+ }));
+ q("counter").textContent=reset?"触发后 +"+(tick-118)+" 帧":"FRAME "+String(tick).padStart(3,"0");
+ document.querySelectorAll("[data-api]").forEach(el=>el.setAttribute("aria-pressed",el.dataset.api===api));
+ const names=Object.fromEntries(keys.map(k=>[k,labels[k]]));
+ ["a","b"].forEach((k,i)=>{fill(k,names,selection[i]);q("l"+k).textContent=labels[selection[i]]});
+ const urls=selection.map(k=>base+entry.modes[k].image);
+ q("warning").textContent="";q("compare").setAttribute("aria-busy","true");
+ try{
+  const pics=await Promise.all(urls.map(async u=>{const img=new Image();img.src=u;await img.decode();return img}));
+  if(id!==revision)return;
+  if(pics.some(i=>i.naturalWidth!==2560||i.naturalHeight!==1440))throw new Error();
+  ["left","right"].forEach((k,i)=>{q(k).src=urls[i];q(k).alt=poses[pose]+" · "+tick+" · "+labels[selection[i]];q(i?"fullB":"fullA").href=urls[i]});
+  drawStats(entry);zoom();drag();
+ }catch(e){
+  if(id===revision){q("warning").textContent="无法读取原始采集。请检查本地 build/Reference 中的图像归档。";["left","right"].forEach(k=>q(k).removeAttribute("src"));q("rows").replaceChildren()}
+ }finally{if(id===revision)q("compare").setAttribute("aria-busy","false")}
+}
+q("divider").oninput=drag;q("center").onclick=()=>{q("divider").value=50;drag()};
+q("swap").onclick=()=>{selection.reverse();update()};
+q("focus").onchange=zoom;q("seed").onchange=update;q("pose").onchange=update;
+for(const button of document.querySelectorAll("[data-api]"))button.onclick=()=>{api=button.dataset.api;update()};
+["a","b"].forEach((id,i)=>q(id).onchange=()=>{const next=val(id);if(next===selection[1-i])selection.reverse();else selection[i]=next;update()});
+update();
+</script>
+</body>
+</html>

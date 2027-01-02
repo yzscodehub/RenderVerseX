@@ -1,0 +1,8 @@
+#pragma once
+
+namespace RVX::ShowcaseDefinitions
+{
+    inline constexpr auto Bistro = R"rvx(@RVX_BISTRO_DEFINITION@)rvx";
+    inline constexpr auto LivingRoom = R"rvx(@RVX_LIVING_ROOM_DEFINITION@)rvx";
+    inline constexpr auto Northline = R"rvx(@RVX_NORTHLINE_DEFINITION@)rvx";
+}

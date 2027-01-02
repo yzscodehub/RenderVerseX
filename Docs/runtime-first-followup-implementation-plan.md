@@ -6,13 +6,6 @@
 
 本计划从已经完成的架构收敛、诊断 JSON、Resource package mount table、JobSystem async 门禁之后继续推进。
 
-## Driver Rules
-
-- Driver 负责提交边界、baseline、集成冲突和最终验收。
-- Subagent 只处理明确写集，不回退他人改动。
-- 每个可提交单元先跑相关专项验证，再跑 `Scripts/run_architecture_baseline.ps1`。
-- Editor 继续暂缓，只保留 boundary/smoke/fallback，不作为 Runtime 正确性的唯一入口。
-
 ## Remaining Phases
 
 ### Phase 8A - Serialization Honesty
@@ -25,8 +18,6 @@ Status: implemented in driver.
 
 ### Phase 8B - Physics Honesty
 
-Owner: Physics subagent.
-
 - Inspect `Physics/Private/Query/RaycastQuery.cpp`.
 - Inspect `Physics/Private/Collider.cpp`.
 - Replace fake-success stub behavior with explicit unsupported/failure diagnostics or a minimal real implementation.
@@ -35,8 +26,6 @@ Owner: Physics subagent.
 
 ### Phase 8C - Audio Honesty
 
-Owner: Audio subagent.
-
 - Inspect `Resource/Private/Types/AudioResource.cpp`.
 - Inspect audio streaming placeholders under `Audio/Private`.
 - Make unsupported streaming/fallback paths explicit.
@@ -44,8 +33,6 @@ Owner: Audio subagent.
 - Run `AudioSpatialValidation`.
 
 ### Phase 8D - Terrain Honesty
-
-Owner: Terrain subagent.
 
 - Inspect `Terrain/Private/Heightmap.cpp`.
 - Inspect `Terrain/Private/TerrainMaterial.cpp`.
@@ -67,8 +54,6 @@ Owner: driver.
 - Add or update honesty tests for any production path that can otherwise fake success.
 
 ### Phase 9 - Showcase Runtime Entry Points
-
-Owner: driver plus optional subagents.
 
 - Keep `Samples/Basic` as low-level examples.
 - Keep `Samples/Showcase` as Runtime showcase and visual regression entry.

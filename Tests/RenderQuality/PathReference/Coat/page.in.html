@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>窗光落在地板上 · RenderVerseX</title>
+<style>
+:root{color-scheme:dark;--warm:#ffc28a;--line:#44554b;--soft:#becac3;--paper:#fbf6e9;--mint:#a8e2cd;--bg:#101713;--mono:Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;color:var(--paper);background:var(--bg);font:15px/1.65 'Microsoft YaHei UI',sans-serif}
+main{width:min(94%,1512px);margin:auto}h1,h2,p,figure{margin:0}h1,h2{font-family:'Source Han Serif SC',SimSun,serif;line-height:1.25}h1{font-size:clamp(30px,3.6vw,52px);margin:6px 0}h2{font-size:26px}
+header,nav,.tools,.intro,figcaption,.group,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header,footer{padding:18px 0}header{border-bottom:1px solid var(--line)}nav,a,footer,figcaption{font-size:13px}
+.brand{font:bold 21px var(--mono);letter-spacing:-.07em;display:flex;align-items:center;gap:12px}
+.brand:before{content:"";width:26px;height:24px;background:linear-gradient(135deg,var(--warm) 46%,transparent 46%,transparent 54%,var(--mint) 54%)}
+a{color:inherit;text-decoration-color:#87958b;text-underline-offset:.3em}a:hover{color:var(--warm)}p,footer{color:var(--soft)}
+.intro{padding:26px 0;align-items:flex-end}.kicker{font:600 12px var(--mono);letter-spacing:.13em;color:var(--warm)}
+.tools{margin-bottom:14px}.group{gap:4px;justify-content:flex-start}button,select{background:none;border:1px solid transparent;color:var(--soft);font:inherit;font-size:14px;padding:6px 12px;cursor:pointer;border-radius:3px}
+button:hover{background:#25382c}button[aria-pressed=true]{background:var(--paper);color:#15251d}select{background:var(--bg);border-color:var(--line);color:var(--paper)}
+:focus-visible,.stage:focus-within{outline:2px solid var(--warm);outline-offset:3px}
+.stage{position:relative;aspect-ratio:16/7;overflow:hidden;background:black;--split:46%}
+.stage img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 100%}
+#before{clip-path:inset(0 calc(100% - var(--split)) 0 0)}.stage input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:ew-resize;touch-action:pan-y}
+.handle{position:absolute;left:var(--split);top:0;bottom:0;width:2px;background:white;box-shadow:0 0 8px #0006}
+.handle:after{content:"↔";position:absolute;top:50%;width:40px;text-align:center;font:23px/40px var(--mono);border-radius:50%;transform:translate(-50%,-50%);background:white;color:#15251d}
+.tag{position:absolute;top:15px;left:15px;background:#101713ee;padding:5px 11px;font-size:13px;border-left:3px solid var(--mint)}
+.tag.new{right:15px;left:auto;border-color:var(--warm)}
+figcaption{padding:10px 0 18px;color:var(--soft)}.stats{display:grid;grid-template-columns:1fr 1.55fr;gap:5%;padding:20px 0 25px;border-block:1px solid var(--line)}
+.stats p{font-size:14px;margin-top:10px}table{width:100%;border-collapse:collapse;text-align:right;font:16px/1.6 var(--mono)}
+th{font:14px 'Microsoft YaHei UI',sans-serif;color:var(--soft)}td,th{padding:6px 5px;border-bottom:1px solid var(--line)}td:first-child,th:first-child{text-align:left}td:nth-child(3){color:var(--warm)}
+[hidden]{display:none!important}@media(max-width:930px){.stats{grid-template-columns:1fr;gap:10px}.stage{aspect-ratio:16/9}}
+@media(max-width:610px){.stage{aspect-ratio:16/9}.intro{padding:18px 0}.intro p{font-size:14px}.tools{gap:4px}button,select{font-size:13px;padding:5px 7px}.tag{font-size:11px;inset:6px auto auto 6px;padding:3px 6px}.tag.new{right:6px}.handle:after{font:19px/28px var(--mono);width:28px}table{font-size:12px}td,th{padding:5px 2px}th{font-size:12px}figcaption{gap:7px}.group{gap:2px}nav a,figcaption a,footer{font-size:12px}}
+</style>
+<main><header><div class="brand">RenderVerseX</div><nav><a href="../Tests/RenderQuality/PathReference/run.py">离线参考脚本</a><a href="../Docs/build-truth.md#render-evidence">证据格式</a></nav></header>
+<div class="intro"><div><div class="kicker">P1.1　/　CLEARCOAT</div><h1>窗光落在地板上</h1><p>两边都开启光追镜面。拖动分隔线，观察桌脚两侧的窗光和左下方的木纹。</p></div>
+<div class="group" id="api"><button value="dx12">DX12</button><button value="vulkan">Vulkan</button></div></div>
+<div class="tools"><div class="group" id="modes"><button value="100">原版</button><button value="46">左右对照</button><button value="0">新清漆</button><button id="fit" aria-pressed="false">完整画幅</button></div>
+<label>种子　<select id="seed"><option>2603</option><option>2617</option></select></label></div>
+<figure><div class="stage" id="stage">
+<img id="after" alt="按视角积分的清漆反射"><img id="before" alt="预过滤的清漆反射">
+<span class="tag" id="oldTag">原版光追</span><span class="tag new" id="newTag">可选清漆</span>
+<div class="handle"></div><input id="slider" type="range" min="0" max="100" value="46" aria-label="调整左右图像比例"></div>
+<figcaption><a id="oldLink">原版 2K PNG ↗</a><span>Hero · 第 120 帧 · EV100 1</span><a id="newLink">新清漆 2K PNG ↗</a></figcaption></figure>
+<section class="stats"><div><h2>两片反光，一处普通木纹</h2>
+<p>表格列出区域平均显示亮度，范围为 0–255。最后一列是对 CPU 局部 1,024 样本图像逐像素计算的平均绝对误差，按原版到新清漆排列。</p>
+<p>这是固定镜头的可选着色器，常规 SSR 和默认程序未切换。玻璃仍有偏差。<a id="proof">查看原始记录 ↗</a></p></div>
+<div><table aria-live="polite"><thead><tr><th>区域</th><th>原版</th><th>新清漆</th><th>参考</th><th>绝对误差</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<footer><span>The Grey &amp; White Room · Wig42 · glTF 改编 ErfanMo77 · CC BY 3.0</span><a href="../Tests/RenderQuality/PathReference/Coat/show.py">报告生成脚本 ↗</a></footer>
+</main>
+<script id="results" type="application/json">{{RESULTS}}</script>
+<script>
+const q=id=>document.getElementById(id),results=JSON.parse(q("results").textContent);
+let api="dx12";
+function move(){
+ const n=Number(q('slider').value);
+ q("stage").style.setProperty("--split",n+"%");
+ q('oldTag').hidden=n<23;q('newTag').hidden=n>77;
+ document.querySelector('.handle').hidden=n===100||n===0;
+ for(const b of q("modes").querySelectorAll("button[value]"))b.setAttribute("aria-pressed",String(Number(b.value)===n));
+}
+function draw(){
+ const pair=results[api][q("seed").value];
+ for(const b of q("api").children)b.setAttribute('aria-pressed',String(b.value===api));
+ q("before").src=q("oldLink").href=pair.stock.url;
+ q("after").src=q("newLink").href=pair.candidate.url;
+ q("proof").href="../build/Reference/coat-verify-"+api+"/result.json";
+ q("rows").replaceChildren();
+ for(const [k,label] of Object.entries({leftGloss:"左窗",rightGloss:"右窗",wood:"木纹",sofa:"沙发",glass:"器皿"})){
+  const a=pair.stock.metrics[k],b=pair.candidate.metrics[k],row=q("rows").insertRow();
+  for(const value of [label,a.mean.toFixed(1),b.mean.toFixed(1),a.target.toFixed(1),a.mae.toFixed(1)+" → "+b.mae.toFixed(1)])row.insertCell().textContent=value;
+ }
+ move();
+}
+q("api").onclick=e=>{if(e.target.value){api=e.target.value;draw()}};
+q("seed").onchange=draw;
+q("slider").oninput=move;
+q("modes").onclick=e=>{
+ if(e.target.id==="fit"){
+  const full=e.target.getAttribute("aria-pressed")!=="true";
+  e.target.setAttribute("aria-pressed",String(full));
+  q("stage").style.aspectRatio=full?"16/9":"";
+ }else if(e.target.value){q("slider").value=e.target.value;move()}
+};
+draw();
+</script></html>

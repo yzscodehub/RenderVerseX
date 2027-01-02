@@ -1,0 +1,157 @@
+{
+  "schema": "RVX.ShowcaseCatalog",
+  "schemaVersion": 1,
+  "scenes": [
+    {
+      "id": "bistro-showcase",
+      "title": "Bistro at Dusk",
+      "description": "A Paris corner at dusk. Compare the storefront, dining room and terrace under one continuous light rig.",
+      "group": "showcase",
+      "package": "BistroCooked",
+      "pipeline": "deferred",
+      "views": ["hero", "street", "overview", "interior"],
+      "preview": "RealScene/Previews/bistro-showcase.png"
+    },
+    {
+      "id": "authored-living-room",
+      "title": "Grey & White Room",
+      "description": "The original interior and camera. Cinematic mode uses ray-traced indirect light and reflections.",
+      "group": "showcase",
+      "package": "AuthoredLivingRoomCooked",
+      "pipeline": "deferred",
+      "views": ["hero"],
+      "preview": "RealScene/Previews/authored-living-room.png"
+    },
+    {
+      "id": "roadside-station",
+      "title": "Northline Automotive",
+      "description": "A Porsche under warm key and cool edge lighting. Inspect the paint or walk into the bay and switch on the inspection lights.",
+      "group": "showcase",
+      "package": "RoadsideStationCooked",
+      "pipeline": "deferred",
+      "views": ["hero", "bay", "detail", "play", "walkthrough"],
+      "preview": "RealScene/Previews/roadside-station.png"
+    },
+    {
+      "id": "rainfall-gorge",
+      "title": "Rainfall Gorge",
+      "description": "Follow a rain-fed creek past wet rocks, shallow water, forest and a small cascade.",
+      "group": "showcase",
+      "package": "RainfallGorgeCooked",
+      "pipeline": "deferred",
+      "views": ["hero", "shore", "forest", "cascade", "vista", "walkthrough"],
+      "preview": "RealScene/Previews/rainfall-gorge.png"
+    },
+    {
+      "id": "northline-clearcoat",
+      "sample": "roadside-station",
+      "title": "Northline Clearcoat",
+      "description": "Inspect the clearcoat and paint highlights on the Porsche under the inspection lights.",
+      "group": "lab",
+      "views": ["detail"]
+    },
+    {
+      "id": "bistro-glass",
+      "sample": "bistro-showcase",
+      "title": "Bistro Glass",
+      "description": "Check the storefront glass, overlapping transparent layers and reflections from the street.",
+      "group": "lab",
+      "views": ["street"]
+    },
+    {
+      "id": "bistro-lighting",
+      "sample": "bistro-showcase",
+      "title": "Bistro Lighting",
+      "description": "Inspect the balance between the dining room lights and the exterior at dusk.",
+      "group": "lab",
+      "views": ["interior"]
+    },
+    {
+      "id": "room-gi",
+      "sample": "authored-living-room",
+      "title": "Reflection & GI",
+      "description": "Inspect ray-traced indirect light and reflections from the original room camera at EV 1, seed 2603.",
+      "group": "lab",
+      "views": ["hero"]
+    },
+    {
+      "id": "gorge-shore",
+      "sample": "rainfall-gorge",
+      "title": "Gorge Shoreline",
+      "description": "Inspect the water surface and its contact with wet rocks along the shore.",
+      "group": "lab",
+      "views": ["shore"]
+    },
+    {
+      "id": "gorge-cascade",
+      "sample": "rainfall-gorge",
+      "title": "Gorge Cascade",
+      "description": "Inspect the cascade and the surrounding vegetation from the fixed creek camera.",
+      "group": "lab",
+      "views": ["cascade"]
+    },
+    {
+      "id": "benchmark-bistro-showcase",
+      "sample": "bistro-showcase",
+      "title": "Bistro at Dusk",
+      "description": "Compare DX12 routes at the Bistro hero view. Realtime High, 2560 x 1440. Warm up for 60 frames, then measure 300.",
+      "group": "benchmark",
+      "views": ["hero"]
+    },
+    {
+      "id": "benchmark-authored-living-room",
+      "sample": "authored-living-room",
+      "title": "Grey & White Room",
+      "description": "Compare DX12 routes at the room hero view. Realtime High, 2560 x 1440. Warm up for 60 frames, then measure 300.",
+      "group": "benchmark",
+      "views": ["hero"]
+    },
+    {
+      "id": "benchmark-roadside-station",
+      "sample": "roadside-station",
+      "title": "Northline Automotive",
+      "description": "Compare DX12 routes at the Northline hero view. Realtime High, 2560 x 1440. Warm up for 60 frames, then measure 300.",
+      "group": "benchmark",
+      "views": ["hero"]
+    },
+    {
+      "id": "benchmark-rainfall-gorge",
+      "sample": "rainfall-gorge",
+      "title": "Rainfall Gorge",
+      "description": "Measure 300 Direct frames after a 60-frame warmup at 2560 x 1440 using the Realtime hero view.",
+      "group": "benchmark",
+      "views": ["hero"]
+    },
+    {
+      "id": "render-quality-lab",
+      "title": "Render Quality Lab",
+      "description": "The cooked graphics qualification scene.",
+      "group": "validation",
+      "package": "RenderQualityLabCooked",
+      "pipeline": "deferred",
+      "views": ["hero"]
+    },
+    {
+      "id": "scene-lifecycle",
+      "title": "Scene Lifecycle",
+      "description": "Exercise the development scene lifecycle fixture.",
+      "group": "validation",
+      "pipeline": "forward-plus",
+      "views": ["hero"]
+    },
+    {
+      "id": "physics-sandbox",
+      "title": "Physics Sandbox",
+      "description": "Observe rigid bodies, a moving platform and collision probes in the built-in physics world.",
+      "group": "validation",
+      "views": ["hero"]
+    },
+    {
+      "id": "animation-character",
+      "title": "Character Animation",
+      "description": "Inspect skeletal animation and skinning on the character fixture.",
+      "group": "validation",
+      "views": ["hero"]
+    }
+  ]
+}

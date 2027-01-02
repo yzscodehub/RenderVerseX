@@ -1,9 +1,11 @@
+#include "Physics/Shapes/CollisionShape.h"
 #include "PhysicsSceneAdapters/ECS/PhysicsEcsBridge.h"
 #include "Scene/ECS/AnimationFragments.h"
 
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <vector>
 
 namespace
 {
@@ -121,6 +123,172 @@ namespace
         EXPECT_EQ(actual.sequenceRejected, expected.sequenceRejected);
     }
 } // namespace
+
+TEST(EcsPhysicsValidation, RepairBudgetOnlyChargesOverlappingBodyPairs)
+{
+    // An unrelated dynamic body is mask-compatible, but cannot consume
+    // the sole pair slot ahead of the two boxes that actually penetrate.
+    for (bool distantFirst : {true, false})
+    {
+        SCOPED_TRACE(distantFirst);
+        uint32 enters = 0;
+        Physics::PhysicsWorld world;
+        Physics::PhysicsWorldConfig config;
+        config.backend = Physics::PhysicsBackendType::BuiltIn;
+        config.gravity = Vec3(0.0f);
+        config.maxBodyPairs = 1;
+        ASSERT_TRUE(world.Initialize(config));
+        world.SetOnCollisionEnter([&](const Physics::CollisionEvent&) { ++enters; });
+        const auto box = [&](float x, Physics::BodyType type)
+        {
+            Physics::RigidBodyDesc desc;
+            desc.type = type;
+            desc.position = {x, 0.0f, 0.0f};
+            const auto body = world.CreateBody(desc);
+            EXPECT_TRUE(body.IsValid());
+            world.AddShape(body, std::make_shared<Physics::BoxShape>(Vec3(0.5f)));
+            return body;
+        };
+        if (distantFirst)
+        {
+            box(-20.0f, Physics::BodyType::Dynamic);
+        }
+        const auto moving = box(0.0f, Physics::BodyType::Dynamic);
+        const auto fixed = box(0.75f, Physics::BodyType::Static);
+        if (!distantFirst)
+        {
+            box(-20.0f, Physics::BodyType::Dynamic);
+        }
+
+        world.StepFixed(config.fixedTimeStep);
+        EXPECT_FLOAT_EQ(world.GetBodyPosition(moving).x, -0.25f);
+        EXPECT_FLOAT_EQ(world.GetBodyPosition(fixed).x, 0.75f);
+        const auto counters = world.GetRuntimeDiagnosticsSnapshot();
+        EXPECT_EQ(counters.scannedSolverPairs, 3u);
+        EXPECT_EQ(counters.admittedSolverPairs, 1u);
+        EXPECT_EQ(counters.submittedContactConstraints, 1u);
+        EXPECT_FALSE(counters.solverPairLimitHit);
+        EXPECT_FALSE(counters.contactLimitHit);
+        EXPECT_EQ(enters, 1u);
+        world.StepFixed(config.fixedTimeStep);
+        EXPECT_EQ(enters, 1u);
+        EXPECT_FLOAT_EQ(world.GetBodyPosition(moving).x, -0.25f);
+    }
+}
+
+TEST(EcsPhysicsValidation, RepairBudgetPreservesFilteringTriggersAndConstraintLimit)
+{
+    enum class Case : uint8 { Filtered, Trigger, NoConstraints, NoPairs };
+    for (const auto sample : {Case::Filtered, Case::Trigger, Case::NoConstraints, Case::NoPairs})
+    {
+        SCOPED_TRACE(static_cast<int>(sample));
+        uint32 collisions = 0;
+        uint32 triggers = 0;
+        Physics::PhysicsWorld world;
+        Physics::PhysicsWorldConfig config;
+        config.backend = Physics::PhysicsBackendType::BuiltIn;
+        config.gravity = Vec3(0.0f);
+        config.maxBodyPairs = sample == Case::NoPairs ? 0u : 1u;
+        config.maxContactConstraints = sample == Case::NoConstraints ? 0u : 1u;
+        ASSERT_TRUE(world.Initialize(config));
+        world.SetOnCollisionEnter([&](const Physics::CollisionEvent&) { ++collisions; });
+        world.SetOnTriggerEnter([&](const Physics::CollisionEvent&) { ++triggers; });
+        Physics::RigidBodyDesc desc;
+        desc.type = Physics::BodyType::Dynamic;
+        const auto moving = world.CreateBody(desc);
+        ASSERT_TRUE(moving.IsValid());
+        world.AddShape(moving, std::make_shared<Physics::BoxShape>(Vec3(0.5f)));
+        desc.type = Physics::BodyType::Static;
+        desc.position.x = 0.75f;
+        desc.isTrigger = sample == Case::Trigger;
+        if (sample == Case::Filtered)
+        {
+            desc.collisionMask = 0u;
+        }
+        const auto fixed = world.CreateBody(desc);
+        ASSERT_TRUE(fixed.IsValid());
+        world.AddShape(fixed, std::make_shared<Physics::BoxShape>(Vec3(0.5f)));
+        world.StepFixed(config.fixedTimeStep);
+        EXPECT_FLOAT_EQ(world.GetBodyPosition(moving).x, 0.0f);
+        const auto counters = world.GetRuntimeDiagnosticsSnapshot();
+        EXPECT_EQ(counters.solverPairLimitHit, sample == Case::NoPairs);
+        EXPECT_EQ(counters.eventPairLimitHit, sample == Case::NoPairs);
+        EXPECT_EQ(counters.contactLimitHit, sample == Case::NoConstraints);
+        EXPECT_EQ(counters.submittedContactConstraints, 0u);
+        EXPECT_EQ(collisions, sample == Case::NoConstraints ? 1u : 0u);
+        EXPECT_EQ(triggers, sample == Case::Trigger ? 1u : 0u);
+    }
+}
+
+TEST(EcsPhysicsValidation, RepairBudgetReportsDenseTruncationAndResetsEachStep)
+{
+    Physics::PhysicsWorld world;
+    Physics::PhysicsWorldConfig config;
+    config.backend = Physics::PhysicsBackendType::BuiltIn;
+    config.gravity = Vec3(0.0f);
+    config.maxBodyPairs = 1;
+    ASSERT_TRUE(world.Initialize(config));
+    Physics::RigidBodyDesc desc;
+    desc.isTrigger = true;
+    std::vector<Physics::BodyHandle> bodies;
+    for (int i = 0; i < 3; ++i)
+    {
+        const auto body = world.CreateBody(desc);
+        bodies.push_back(body);
+        ASSERT_TRUE(body.IsValid());
+        world.AddShape(body, std::make_shared<Physics::BoxShape>(Vec3(0.5f)));
+    }
+    world.StepFixed(config.fixedTimeStep);
+    const auto full = world.GetRuntimeDiagnosticsSnapshot();
+    EXPECT_EQ(full.admittedSolverPairs, 1u);
+    EXPECT_EQ(full.submittedContactConstraints, 0u);
+    EXPECT_TRUE(full.solverPairLimitHit);
+    EXPECT_TRUE(full.eventPairLimitHit);
+    world.SetBodyPosition(bodies[1], Vec3(10.0f, 0.0f, 0.0f));
+    world.SetBodyPosition(bodies[2], Vec3(20.0f, 0.0f, 0.0f));
+    world.StepFixed(config.fixedTimeStep);
+    const auto empty = world.GetRuntimeDiagnosticsSnapshot();
+    EXPECT_EQ(empty.admittedSolverPairs, 0u);
+    EXPECT_EQ(empty.scannedSolverPairs, 3u);
+    EXPECT_FALSE(empty.solverPairLimitHit);
+    EXPECT_FALSE(empty.eventPairLimitHit);
+}
+
+TEST(EcsPhysicsValidation, RepairBudgetExhaustionDoesNotSynthesizeExit)
+{
+    uint32 enters = 0;
+    uint32 exits = 0;
+    Physics::PhysicsWorld world;
+    Physics::PhysicsWorldConfig config;
+    config.backend = Physics::PhysicsBackendType::BuiltIn;
+    config.gravity = Vec3(0.0f);
+    config.maxBodyPairs = 1;
+    ASSERT_TRUE(world.Initialize(config));
+    world.SetOnTriggerEnter([&](const Physics::CollisionEvent&) { ++enters; });
+    world.SetOnTriggerExit([&](const Physics::CollisionEvent&) { ++exits; });
+    Physics::RigidBodyDesc desc;
+    desc.isTrigger = true;
+    std::vector<Physics::BodyHandle> bodies;
+    for (float x : {-16.0f, 0.0f, 0.25f})
+    {
+        desc.position.x = x;
+        const auto body = world.CreateBody(desc);
+        ASSERT_TRUE(body.IsValid());
+        world.AddShape(body, std::make_shared<Physics::BoxShape>());
+        bodies.push_back(body);
+    }
+    world.StepFixed(config.fixedTimeStep);
+    ASSERT_EQ(enters, 1u);
+    world.SetBodyPosition(bodies[0], Vec3(-0.25f, 0.0f, 0.0f));
+    world.StepFixed(config.fixedTimeStep);
+    EXPECT_TRUE(world.GetRuntimeDiagnosticsSnapshot().eventPairLimitHit);
+    EXPECT_EQ(exits, 0u);
+    EXPECT_EQ(enters, 1u);
+    world.SetBodyPosition(bodies[2], Vec3(16.0f, 0.0f, 0.0f));
+    world.StepFixed(config.fixedTimeStep);
+    EXPECT_EQ(exits, 1u);
+    EXPECT_EQ(enters, 2u);
+}
 
 TEST(EcsPhysicsValidation, DynamicGravityWritesBackWorldPoseInFixedSequence)
 {
@@ -776,6 +944,53 @@ TEST(EcsPhysicsValidation, RootMotionFailedApplyPreservesExactRetryAcrossFixedSt
     EXPECT_EQ(diagnostics.bindings.front().lastConsumedRootMotionFixedStep, 5u);
     EXPECT_EQ(diagnostics.rootMotionAppliedCount, 2u);
     EXPECT_EQ(diagnostics.rootMotionGapCount, 0u);
+}
+
+TEST(EcsPhysicsValidation, RepairStepInterruptedGapCannotCaptureTheRetrySlot)
+{
+    for (const uint64 invalidSequence : {1u, 3u})
+    {
+        SCOPED_TRACE(invalidSequence);
+        SceneECS::SceneEcsRuntime runtime;
+        Physics::PhysicsWorld world;
+        InitializeBuiltInWorld(world);
+        PhysicsSceneAdapters::PhysicsEcsBridge bridge(runtime, world);
+        ASSERT_EQ(bridge.RegisterProcessors(),
+                  PhysicsSceneAdapters::PhysicsEcsBridgeRegistrationResult::Registered);
+        const auto entity = AddBody(runtime, SceneECS::RigidBodyMotionType::Kinematic,
+                                    MakeTransform(0.0f, 0.0f, 0.0f));
+        ASSERT_TRUE(TickFixed(runtime).succeeded);
+        const auto body = bridge.FindBody(runtime.GetSceneRuntimeId(), entity);
+        ASSERT_TRUE(body.IsValid());
+        ASSERT_TRUE(SetRootMotionIntent(runtime, entity, MakeRootMotionIntent(runtime, entity, body, 1, 2)));
+        ASSERT_TRUE(TickFixed(runtime).succeeded);
+        ASSERT_EQ(bridge.GetDiagnosticsSnapshot().rootMotionAppliedCount, 1u);
+
+        ASSERT_TRUE(runtime.RegisterProcessor({
+            .name = "interrupt-root-motion-publication",
+            .phase = ECS::ProcessorPhase::RootMotion,
+            .stepMode = ECS::ProcessorStepMode::Fixed,
+            .runWithContext = [](ECS::ProcessorExecutionContext& ctx)
+            {
+                if (ctx.fixedStepSequence == 3)
+                {
+                    ctx.ReportFailure("interrupt before physics");
+                }
+            },
+        }));
+        ASSERT_TRUE(SetRootMotionIntent(
+            runtime, entity, MakeRootMotionIntent(runtime, entity, body, invalidSequence, 3)));
+        const auto failed = TickFixed(runtime);
+        ASSERT_FALSE(failed.succeeded);
+        bridge.RetainUnadvancedFixedStep(failed.lastFixedStepSequence);
+        ASSERT_TRUE(SetRootMotionIntent(runtime, entity, MakeRootMotionIntent(runtime, entity, body, 2, 4)));
+        ASSERT_TRUE(TickFixed(runtime).succeeded);
+        const auto diagnostics = bridge.GetDiagnosticsSnapshot();
+        ASSERT_EQ(diagnostics.bindings.size(), 1u);
+        EXPECT_EQ(diagnostics.rootMotionAppliedCount, 2u);
+        EXPECT_EQ(diagnostics.bindings.front().lastConsumedRootMotionSequence, 2u);
+        EXPECT_FLOAT_EQ(world.GetBodyPosition(body).x, 2.0f);
+    }
 }
 
 TEST(EcsPhysicsValidation, RootMotionPreClaimFailureRetainsExactRetryAcrossFixedSteps)

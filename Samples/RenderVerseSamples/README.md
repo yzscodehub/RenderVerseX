@@ -1,36 +1,88 @@
 # RenderVerseSamples
 
-`RenderVerseSamples` is the product-facing sample host for RenderVerseX. One
-executable owns the common Engine/World/frame/capture/report lifecycle, while
-each sample id maps to an independent scene controller.
+Open `RVXShowcaseLauncher` to explore the four real scenes. The launcher
+starts the cooked host for gallery, lab and benchmark runs. The development
+host `RenderVerseSamples` keeps regression fixtures available to existing
+automation. Both hosts use the same engine, world, capture and reporting
+lifecycle. Each sample ID selects an independent scene controller.
 
 Samples create scene meaning and set backend-neutral engine policy. They do not
 record RHI commands, construct backend objects, schedule private RenderGraph
 passes, or maintain separate Direct and GPU-driven scene paths.
 
-## Commands
+## Real scenes
 
-```text
-RenderVerseSamples --list
-RenderVerseSamples --sample model-viewer --model DamagedHelmet.glb
-RenderVerseSamples --sample pbr-materials
-RenderVerseSamples --sample asset-gallery
-RenderVerseSamples --sample lighting-shadows
-RenderVerseSamples --sample render-pipeline
-RenderVerseSamples --sample gpu-driven
-RenderVerseSamples --sample gpu-driven --render-path direct
+Use [the cooked scene guide](REAL_SCENE_SHOWCASES.md) to stage and capture
+the four presentations. Launch `RVXShowcaseLauncher` or start
+`RenderVerseSamplesCooked` with `--showcase-profile realtime` or
+`--showcase-profile cinematic`. Both use the `hero` bookmark by default.
+
+On Windows, fixed-length runs, screenshots and benchmarks initially appear
+behind other applications. The [background presentation checks](../../Tests/RenderQuality/WindowsBackground/verify.py)
+exercise native swap chains and framebuffer readback. Interactive starts keep
+the usual foreground behavior.
+
+The [streaming preview](../../Tests/RenderQuality/GorgeGeometry/LiveClusters/preview.py) cooks fresh
+page files and runs an isolated DX12 Gorge comparison. The [room capture script](Tools/CaptureRoomLayeredSSR.ps1)
+records the opt-in layered GI and SSR comparison.
+When the room uses diffuse-only GI with SSR or layered
+beauty output, a present local atlas now supplies indoor specular occlusion.
+The full incident-lit reflection path and non-beauty diagnostics keep their
+previous routing.
+
+| Sample | Subject | Other views |
+|---|---|---|
+| `bistro-showcase` | Paris cafe at dusk, lit terrace and dining room | `street`, `overview`, `interior` |
+| `authored-living-room` | Grey & White Room, original camera and environment | Optional Deferred `--room-gi` |
+| `roadside-station` | Northline inspection bay, vehicle paint and local shadows | `bay`, `detail`, `play`, `walkthrough` |
+| `rainfall-gorge` | Forest stream, wet banks and a small cascade | `shore`, `forest`, `cascade`, `vista`, `walkthrough` |
+
+### Separate point-light GI history
+
+The fixed 2K room experiment can accumulate the environment and point-light
+bounce independently. Use the
+[layered GI shader package](Tools/CookRoomGILayers.ps1)
+with the cooked host. A regular shader package alone cannot run this mode.
+The extra programs are loaded only on request.
+
+- Add `--room-gi-layers` to a fixed `--room-gi-lights` capture with explicit
+  `--room-gi-view history` or `--room-gi-view beauty`. The experiment uses
+  Deferred High Direct, the static Hero camera, EV100 1, and DX12 or Vulkan.
+- The point signal rejects history at a light jump. A proven stationary
+  environment may retain its independent history. Check both identities in
+  the capture report.
+- In a layered `beauty` capture, add `--room-gi-ssr` for screen-space
+  reflections. The trace must execute on the presented GI frame.
+  A jump still commits the point-light result while rejecting its old samples.
+  The history diagnostic and benchmark remain separate.
+- `--room-gi-samples` accepts 1, 2 or 4 only on this layered path. The
+  default remains 4. The static timing recipe selects both lights and the
+  history view with a 180-interval benchmark and no capture or validation.
+
+## Scene comparisons
+
+Run scene tests, screenshots, and draw-submission comparisons at 2K
+(2560×1440, 16:9) by default. The hosts accept explicit `--width` and
+`--height` for size-specific tests. Use the declared extent when replaying
+an existing fixed-size reference or smoke fixture.
+
+```powershell
+pwsh -NoProfile -File Samples/RenderVerseSamples/Tools/CompareDrawSubmission.ps1 -RunId bistro-geometry-01
+pwsh -NoProfile -File Samples/RenderVerseSamples/Tools/CompareDrawSubmission.ps1 -RunId northline-geometry-01 -Scenes roadside-station
 ```
 
-Graphics API selection is a host/automation concern, not a scene concern:
+The first command compares Direct and GPU-driven submissions using
+the Bistro hero shot in Deferred High. Choose `-Pipeline forward-plus`
+to compare submissions within Forward+. An image mismatch stops the
+timed comparison for that scene. See the [scene guide](REAL_SCENE_SHOWCASES.md)
+for prerequisites and the complete execution checks.
 
-```text
-RenderVerseSamples --sample pbr-materials --backend dx12
-RenderVerseSamples --sample pbr-materials --backend vulkan
-```
+## Internal regression fixtures
 
-No sample controller branches on DX12, Vulkan, Metal, DX11, or OpenGL.
-
-## Current samples
+`RenderVerseSamples --list` enumerates stable development IDs. Automation
+uses these fixtures for controlled workloads and negative cases. For example,
+the parameter grid checks known metallic and roughness combinations, while
+the fixed instance set isolates culling and indirect command generation.
 
 | Id | Purpose | Asset behavior |
 |---|---|---|
@@ -42,6 +94,8 @@ No sample controller branches on DX12, Vulkan, Metal, DX11, or OpenGL.
 | `render-pipeline` | Engine-owned shadow, scene, sky, bloom, and tone-mapping Pass chain | Fixed pipeline fixture |
 | `rendering-stress` | Deterministic retained-scene/GPU-scene stress with fixed object churn profile | `r7-triangle` plus PR workload (`1k` objects, dirty `10`, churn `100`) |
 | `gpu-driven` | Direct/GPU-driven parity over identical scene semantics | Select with `--render-path` |
+| `particle-fire` | Cooked CPU billboard fire: HDR flipbook, additive blend, distortion, reactive mask, and one bounded light hint | Fixed package-only `.rvxvfx` |
+| `particle-smoke` | Cooked CPU billboard smoke: premultiplied blend, required soft depth, and reactive mask | Fixed package-only `.rvxvfx` |
 
 `asset-gallery` intentionally does not offer in-process model switching yet.
 Per-run selection remains deterministic until scene destruction and Resource
@@ -67,6 +121,10 @@ instead of consuming a material-parameter axis for implementation provenance.
   catalog/root pair.
 - Smoke runs accept only redistributable catalog assets with complete license
   and source metadata.
+- Particle VFX scenarios accept only the runner-admitted Effect catalog id; at
+  runtime they read the staged `.rvxvfx` package and its same-directory cooked
+  atlas. They do not import, compile, or read authoring `.rvxparticle`/`.tga`
+  inputs.
 
 Catalog paths are normalized and required to stay under the selected asset
 root. Missing entries, traversal, duplicate ids, incomplete provenance, and
@@ -93,13 +151,12 @@ Direct success requires a Direct execution report and no indirect submission.
 DX12/Vulkan parity gates render the same `gpu-driven` scene twice and require
 zero differing pixels. Metal registers the same gates when built on Apple.
 
-## Legacy targets
+The GFX17 fire/smoke 640×360 DX12/Vulkan Forward+/Deferred matrix is a
+functional gate: it proves a presentation-aligned particle packet, atlas,
+upload, draw, and effect-specific receipt. 1280×720 visual-quality/ROI
+qualification is intentionally reserved for GFX24.
 
-`Samples/Basic` contains low-level contract and diagnostic executables. Many
-targets share an implementation and are not product-level visual examples.
-
-`Samples/Showcase` contains legacy validation/report harnesses retained during
-incremental migration. Target names there must not be treated as evidence that
-the corresponding feature has a complete visual sample. New product-facing
-work belongs in an independent controller under `Scenes/` and is registered in
-`RegisterSamples.cpp`.
+All product-facing samples are independent controllers under `Scenes/` and are
+registered in `RegisterSamples.cpp`. Low-level backend and contract coverage
+belongs in `Tests`; removed `Samples/Basic` and `Samples/Showcase` layouts must
+not be restored.

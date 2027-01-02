@@ -1,0 +1,12 @@
+SPDX-License-Identifier: CC0-1.0
+
+The model assets identified by the accompanying acquisition/catalog records
+were published by Poly Haven under CC0 1.0 Universal.
+
+Provider license: https://polyhaven.com/license
+Legal code: https://creativecommons.org/publicdomain/zero/1.0/legalcode
+Powered by Poly Haven: https://polyhaven.com/
+
+CC0 does not require attribution for these downloaded assets. RenderVerseX
+retains each original author, asset page and file checksum for provenance.
+This notice does not relicense the separately sourced Porsche model.

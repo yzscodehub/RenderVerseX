@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
 #include <type_traits>
 #include <vector>
@@ -220,7 +221,8 @@ namespace
     RenderObject MakePublishedRenderObject(
         uint64 objectId,
         RenderResourceHandle mesh,
-        float32 x)
+        float32 x,
+        uint32 drawCount = 1)
     {
         RenderObject object;
         object.entityId = objectId;
@@ -231,7 +233,7 @@ namespace
         object.previousWorldMatrix = object.worldMatrix;
         object.normalMatrix = Mat4Identity();
         object.bounds = AABB({x - 1.0F, -1.0F, -1.0F}, {x + 1.0F, 1.0F, 1.0F});
-        object.meshBatches.push_back(MeshBatch{
+        const MeshBatch firstBatch{
             objectId,
             mesh,
             {},
@@ -240,8 +242,33 @@ namespace
             MeshUploadIndexType::UInt32,
             {0, 3, 0, MeshUploadPrimitiveTopology::Triangles},
             RenderMaterialMode::Opaque,
-            RenderBatchFlags::CastsShadow});
+            RenderBatchFlags::CastsShadow};
+        for (uint32 index = 0; index < drawCount; ++index)
+        {
+            MeshBatch batch = firstBatch;
+            batch.submeshIndex = index;
+            batch.geometry.indexOffset = index * 3U;
+            object.meshBatches.push_back(batch);
+        }
         return object;
+    }
+
+    void ExpectPublishedDrawRows(const GPUSceneUpdate& update, uint32 expected)
+    {
+        const auto& stats = update.GetStats();
+        EXPECT_EQ(stats.publishedDrawCount, expected);
+        EXPECT_EQ(stats.publishedMaterialBindingCount, expected);
+        const auto& mirror = update.GetCommittedMirrorForTesting();
+        const auto countLive = [](const auto& rows)
+        {
+            return std::count_if(rows.begin(), rows.end(), [](const auto& row)
+            {
+                return HasGPUSceneRowFlag(row.header.flags, GPUSceneRowFlags::Live);
+            });
+        };
+        EXPECT_EQ(countLive(mirror.draws), expected);
+        EXPECT_EQ(countLive(mirror.materials), expected);
+        EXPECT_EQ(countLive(mirror.geometries), expected);
     }
 } // namespace
 
@@ -1156,6 +1183,112 @@ TEST(GPUSceneValidation,
     EXPECT_EQ(noOp.mutationTotals.updateCount, 1U);
 }
 
+TEST(GPUSceneValidation, IncrementalDrawRowsFollowOnlySuccessfulMixedCommits)
+{
+    PublicationRegistryFixture resources;
+    const auto mesh = resources.AddReadyMesh({516});
+    GPUSceneUpdate update;
+    RenderScene first;
+    first.AddObject(MakePublishedRenderObject(1, mesh, 1.0F, 2));
+    first.AddObject(MakePublishedRenderObject(2, mesh, 2.0F, 3));
+    first.AddObject(MakePublishedRenderObject(3, mesh, 3.0F, 2));
+    const auto initial = update.Publish(first, resources.registry);
+    ASSERT_TRUE(initial.complete);
+    ExpectPublishedDrawRows(update, 7);
+
+    RenderScene next;
+    next.AddObject(MakePublishedRenderObject(1, mesh, 1.0F, 4));
+    next.AddObject(MakePublishedRenderObject(3, mesh, 3.0F, 2));
+    next.AddObject(MakePublishedRenderObject(4, mesh, 4.0F, 3));
+    const uint64 changed[] = {1, 4};
+    const uint64 removed[] = {2, 99};
+    const auto publish = [&]()
+    {
+        return update.PublishIncremental(next, changed, removed, resources.registry);
+    };
+    update.SetThrowOnPublishForTesting(true);
+    EXPECT_EQ(publish().failureReason, GPUScenePublicationFailureReason::AllocationFailed);
+    update.SetThrowOnPublishForTesting(false);
+    ExpectPublishedDrawRows(update, 7);
+    update.SetDatabasePrepareAllocationFailureCountdownForTesting(0);
+    const auto failed = publish();
+    update.SetDatabasePrepareAllocationFailureCountdownForTesting(-1);
+    ASSERT_EQ(failed.failureReason, GPUScenePublicationFailureReason::AllocationFailed);
+    EXPECT_EQ(failed.attemptedDrawCount, 9U);
+    EXPECT_EQ(failed.candidateDrawCount, 7U);
+    EXPECT_EQ(failed.committedVersion, initial.committedVersion);
+    EXPECT_EQ(failed.mutationTotals.incrementalPublicationCount, 0U);
+    ExpectPublishedDrawRows(update, 7);
+
+    const auto retry = publish();
+    ASSERT_TRUE(retry.complete);
+    EXPECT_EQ(retry.addCount, 1U);
+    EXPECT_EQ(retry.updateCount, 1U);
+    EXPECT_EQ(retry.removeCount, 1U);
+    EXPECT_EQ(retry.candidateMaterialBindingCount, 7U);
+    ExpectPublishedDrawRows(update, 9);
+    const auto noOp = publish();
+    EXPECT_EQ(noOp.noOpCount, 2U);
+    EXPECT_EQ(noOp.committedVersion, retry.committedVersion);
+    ExpectPublishedDrawRows(update, 9);
+    const auto empty = update.PublishIncremental(next, {}, {}, resources.registry);
+    EXPECT_TRUE(empty.complete);
+    EXPECT_EQ(empty.candidateDrawCount, 0U);
+    ExpectPublishedDrawRows(update, 9);
+
+    RenderScene smaller;
+    smaller.AddObject(MakePublishedRenderObject(1, mesh, 1.0F));
+    smaller.AddObject(MakePublishedRenderObject(3, mesh, 3.0F, 2));
+    // The missing changed object retires its old rows just like an explicit removal.
+    const auto shrunk = update.PublishIncremental(smaller, changed, {}, resources.registry);
+    ASSERT_TRUE(shrunk.complete);
+    EXPECT_EQ(shrunk.removeCount, 1U);
+    EXPECT_EQ(shrunk.updateCount, 1U);
+    ExpectPublishedDrawRows(update, 3);
+    update.Clear();
+    ExpectPublishedDrawRows(update, 0);
+    ASSERT_TRUE(update.Publish(first, resources.registry).complete);
+    ExpectPublishedDrawRows(update, 7);
+}
+
+TEST(GPUSceneValidation, IncrementalDrawRowsSeparateRevalidationFromCommittedExclusion)
+{
+    PublicationRegistryFixture resources;
+    const auto retained = resources.AddReadyMesh({517});
+    const auto evicted = resources.AddReadyMesh({518});
+    GPUSceneUpdate update;
+    RenderScene first;
+    first.AddObject(MakePublishedRenderObject(1, retained, 1.0F, 2));
+    first.AddObject(MakePublishedRenderObject(2, evicted, 2.0F, 3));
+    ASSERT_TRUE(update.Publish(first, resources.registry).complete);
+    const auto replacement = resources.ReleaseAndReuseReadyMesh(evicted, {519});
+    ASSERT_EQ(replacement.slot, evicted.slot);
+    ASSERT_NE(replacement.generation, evicted.generation);
+    EXPECT_EQ(update.Revalidate(resources.registry).failureReason,
+              GPUScenePublicationFailureReason::ResourceUnavailable);
+    ExpectPublishedDrawRows(update, 5);
+
+    RenderScene stale;
+    stale.AddObject(MakePublishedRenderObject(1, retained, 1.0F, 2));
+    stale.AddObject(MakePublishedRenderObject(2, evicted, 2.0F, 4));
+    const uint64 changed[] = {2};
+    const auto partial = update.PublishIncremental(stale, changed, {}, resources.registry);
+    EXPECT_FALSE(partial.complete);
+    EXPECT_EQ(partial.excludedDrawCount, 4U);
+    EXPECT_EQ(partial.removeCount, 1U);
+    ExpectPublishedDrawRows(update, 2);
+    EXPECT_FALSE(update.Revalidate(resources.registry).complete);
+    ExpectPublishedDrawRows(update, 2);
+
+    RenderScene recovered;
+    recovered.AddObject(MakePublishedRenderObject(1, retained, 1.0F, 2));
+    recovered.AddObject(MakePublishedRenderObject(2, replacement, 2.0F, 4));
+    ASSERT_TRUE(update.PublishIncremental(recovered, changed, {}, resources.registry).complete);
+    ExpectPublishedDrawRows(update, 6);
+    ASSERT_EQ(update.Publish(stale, resources.registry).removeCount, 1U);
+    ExpectPublishedDrawRows(update, 2);
+}
+
 TEST(GPUSceneValidation, PublishedReceivesShadowPrimitiveFlagSurvivesCommitMirror)
 {
     PublicationRegistryFixture resources;
@@ -1213,6 +1346,29 @@ TEST(GPUSceneValidation, AcceptedDrawLookupRequiresOneLiveContiguousGenerationCh
     EXPECT_EQ(resolved->draw.generation,
               update.GetCommittedMirrorForTesting().draws[resolved->draw.slot]
                   .header.generation);
+
+    // MaterialSystem freezes these fields after the resource-neutral
+    // MeshBatch packet is built. The GPUScene lookup must preserve that
+    // authority instead of comparing conservative legacy defaults.
+    RenderDrawPacket frozenMaterialPacket = packet;
+    frozenMaterialPacket.pipelineKey.cullMode = MaterialCullMode::NoCull;
+    frozenMaterialPacket.pipelineKey.shadowPolicy =
+        MaterialShadowPolicy::Receive;
+    frozenMaterialPacket.pipelineKey.blendMode = MaterialBlendMode::Opaque;
+    frozenMaterialPacket.pipelineKey.shadingModel =
+        MaterialShadingModel::StandardLit;
+    frozenMaterialPacket.pipelineKey.surfacePathEligibility =
+        SurfacePathEligibility::DeferredOpaque;
+    frozenMaterialPacket.pipelineKey.requiresUV1 = true;
+    frozenMaterialPacket.pipelineKey.reverseWinding = true;
+    EXPECT_TRUE(update.ResolveAcceptedDraw(
+        scene, candidate, frozenMaterialPacket).has_value());
+
+    RenderDrawPacket wrongTopologyPacket = frozenMaterialPacket;
+    wrongTopologyPacket.pipelineKey.topology =
+        MeshUploadPrimitiveTopology::Lines;
+    EXPECT_FALSE(update.ResolveAcceptedDraw(
+        scene, candidate, wrongTopologyPacket).has_value());
 
     RenderDrawPacket outOfRangePacket = packet;
     outOfRangePacket.submeshIndex = 9;
@@ -1326,8 +1482,38 @@ TEST(GPUSceneValidation, ChangedDrawCountUpdatesOneObjectWhileAcceptedOrderRemai
         update.Publish(changedDrawCount, resources.registry);
     EXPECT_EQ(changed.updateCount, 1U);
     EXPECT_EQ(changed.noOpCount, 1U);
+    EXPECT_TRUE(changed.HasCompleteSceneParity());
+    EXPECT_TRUE(changed.HasRenderClassificationParity(2, 3, 3));
+    EXPECT_FALSE(changed.HasRenderClassificationParity(2, 2, 3));
+    EXPECT_FALSE(changed.HasRenderClassificationParity(2, 3, 2));
+    EXPECT_EQ(changed.attemptedObjectCount, 2U);
+    EXPECT_EQ(changed.attemptedDrawCount, 3U);
+    EXPECT_EQ(changed.attemptedMaterialBindingCount, 3U);
     EXPECT_EQ(changed.publishedObjectCount, 2U);
     EXPECT_EQ(changed.publishedDrawCount, 3U);
+    EXPECT_EQ(changed.publishedMaterialBindingCount, 3U);
+    EXPECT_EQ(changed.excludedMaterialBindingCount, 0U);
+    const GPUSceneCommittedMirror& changedMirror =
+        update.GetCommittedMirrorForTesting();
+    // Row zero is the typed sentinel. Material rows are bindings, so two
+    // submeshes sharing one material still publish two independent live rows.
+    // The backing vectors may also retain generation-checked tombstones.
+    const auto liveRows = [](const auto& rows)
+    {
+        return std::count_if(
+            rows.begin(), rows.end(), [](const auto& row)
+            {
+                return HasGPUSceneRowFlag(
+                    row.header.flags, GPUSceneRowFlags::Live);
+            });
+    };
+    EXPECT_EQ(changedMirror.primitives.size(), 3U);
+    EXPECT_EQ(liveRows(changedMirror.draws), 3);
+    EXPECT_EQ(liveRows(changedMirror.materials), 3);
+    EXPECT_EQ(liveRows(changedMirror.geometries), 3);
+    EXPECT_GE(changedMirror.draws.size(), 4U);
+    EXPECT_GE(changedMirror.materials.size(), 4U);
+    EXPECT_GE(changedMirror.geometries.size(), 4U);
     EXPECT_GT(changed.committedVersion, initial.committedVersion);
 
     RenderScene reordered;

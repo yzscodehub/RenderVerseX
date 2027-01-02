@@ -303,6 +303,9 @@ namespace RVX
      */
     [[nodiscard]] SampleAssessmentContract
         MakeDefaultSampleAssessmentContract();
+    /** @brief Physics-free Worlds must prove the runtime stayed disabled. */
+    [[nodiscard]] SampleAssessmentContract
+        MakeDefaultSampleAssessmentContract(bool physicsRequested);
 
     enum class AssessmentBlockGrade : uint8
     {

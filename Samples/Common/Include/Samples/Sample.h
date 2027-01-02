@@ -4,6 +4,7 @@
 
 #include "Core/Types.h"
 #include "Samples/FrameworkAssessment.h"
+#include "Samples/SampleFeatureReporter.h"
 #include "Samples/SampleInfo.h"
 #include "Samples/SampleWorldRequirements.h"
 
@@ -13,7 +14,6 @@
 namespace RVX
 {
     struct SampleContext;
-    class SampleFeatureReporter;
     struct SampleRenderDiagnostics;
 
     enum class SampleReadinessState : uint8
@@ -55,6 +55,25 @@ namespace RVX
         }
     };
 
+    /**
+     * @brief Opt in when a showcase owns its motion and uses no built-in simulation bridges.
+     *
+     * Scene transforms, cameras, resource adoption and render publication remain active.
+     * Nature publishes its own landscape, vegetation and river snapshots.
+     */
+    [[nodiscard]] inline SampleWorldRequirements MakeRenderShowcaseWorldRequirements()
+    {
+        SampleWorldRequirements requirements;
+        requirements.world.features = {
+            .physics = false,
+            .animation = false,
+            .particles = false,
+            .water = false,
+            .terrain = false
+        };
+        return requirements;
+    }
+
     /** @brief One independently testable scene hosted by SampleRunner. */
     class ISample
     {
@@ -72,9 +91,27 @@ namespace RVX
         [[nodiscard]] virtual SampleAssessmentContract
             GetAssessmentContract() const
         {
-            return MakeDefaultSampleAssessmentContract();
+            return MakeDefaultSampleAssessmentContract(GetWorldRequirements().world.features.physics);
         }
         virtual bool Setup(SampleContext& context, std::string& outError) = 0;
+        /** The scene owns the camera pose, including initialization and epoch reset. */
+        [[nodiscard]] virtual bool ControlsCameraPose() const noexcept { return false; }
+        /**
+         * @brief Reset scenario-local deterministic state after host pre-roll.
+         *
+         * The host invokes this exactly once after readiness has been reached
+         * and the shared effect clock has been reset, immediately before the
+         * first deterministic Sample tick. Asset and pipeline pre-roll may
+         * call Update(), so scenarios with local timelines must restart them
+         * here instead of allowing pre-roll work to leak into qualification.
+         */
+        virtual bool BeginDeterministicEpoch(SampleContext& context,
+                                             std::string& outError)
+        {
+            static_cast<void>(context);
+            static_cast<void>(outError);
+            return true;
+        }
         virtual void Update(SampleContext& context, float deltaTime) = 0;
         virtual void OnInput(SampleContext& context) = 0;
         virtual void OnViewportResize(SampleContext& context,

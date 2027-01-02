@@ -1,0 +1,57 @@
+{
+  "Source/Developer/AssetImport/Include/AssetImport/HDRTextureLoader.h": [
+    "Face"
+  ],
+  "Source/Runtime/Animation/Include/Animation/Blend/Blend2D.h": [
+    "Blend2DType"
+  ],
+  "Source/Runtime/Animation/Include/Animation/State/AnimationState.h": [
+    "StateMotionType"
+  ],
+  "Source/Runtime/Animation/Include/Animation/State/StateTransition.h": [
+    "TransitionBlendMode",
+    "TransitionInterrupt",
+    "Type",
+    "Comparison"
+  ],
+  "Source/Runtime/Core/Include/Core/Job/JobSystem.h": [
+    "JobPriority",
+    "JobCompletionDispatch"
+  ],
+  "Source/Runtime/Core/Include/Core/Math/Frustum.h": [
+    "IntersectionResult"
+  ],
+  "Source/Runtime/Core/Include/Core/Subsystem/ISubsystem.h": [
+    "SubsystemLifetime",
+    "TickPhase"
+  ],
+  "Source/Runtime/Geometry/Include/Geometry/Asset/Material.h": [
+    "MaterialWorkflow",
+    "WrapMode",
+    "FilterMode",
+    "AlphaMode"
+  ],
+  "Source/Runtime/Geometry/Include/Geometry/Asset/Mesh.h": [
+    "IndexType",
+    "PrimitiveType"
+  ],
+  "Source/Runtime/Geometry/Include/Geometry/Asset/VertexAttribute.h": [
+    "AttributeType"
+  ],
+  "Source/Runtime/HAL/Include/HAL/Input/InputEvents.h": [
+    "InputEventType"
+  ],
+  "Source/Runtime/HAL/Include/HAL/Window/WindowEvents.h": [
+    "WindowEventType"
+  ],
+  "Source/Runtime/Physics/Include/Physics/Physics.h": [
+    "ShapeTypes",
+    "ConstraintTypes"
+  ],
+  "Source/Runtime/Render/Include/Render/Graph/RenderGraph.h": [
+    "RenderGraphPassType"
+  ],
+  "Source/Runtime/RHI/Include/RHI/RHIHeap.h": [
+    "RHIHeapType"
+  ]
+}

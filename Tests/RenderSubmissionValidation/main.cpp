@@ -1,11 +1,14 @@
 #include "Core/Log.h"
 #include "Render/Context/FrameSynchronizer.h"
+#include "RenderContracts/RenderWorkBudget.h"
+#include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderSubmissionTracker.h"
 #include "RHI/RHICapabilities.h"
 #include "RHI/RHICommandContext.h"
 #include "RHI/RHIDevice.h"
 #include "RHI/RHIQueueTopology.h"
+#include "Runtime/RenderResourceStatusTable.h"
 
 #include <gtest/gtest.h>
 
@@ -114,7 +117,11 @@ namespace RVX::Tests
             {
             }
 
-            uint64 GetCompletedValue() const override { return m_completedValue; }
+            uint64 GetCompletedValue() const override
+            {
+                ++queryCount;
+                return m_completedValue;
+            }
             void Signal(uint64 value) override { Complete(value); }
             void SignalOnQueue(uint64 value, RHICommandQueueType) override { Complete(value); }
             void Wait(uint64 value, uint64 = UINT64_MAX) override
@@ -134,6 +141,7 @@ namespace RVX::Tests
                 m_nextValue = std::max(m_nextValue, value + 1);
             }
 
+            mutable uint32 queryCount = 0;
             uint32 waitCount = 0;
             uint64 waitedValue = 0;
 
@@ -880,6 +888,123 @@ namespace RVX::Tests
         EXPECT_EQ(queue.GetDiagnostics().entryCount, 0u);
     }
 
+    TEST(RenderSubmissionValidation, ReplacementTransfersOneChargeAcrossAllObjectsAndDomains)
+    {
+        FakeDevice device(MakeCapabilities(
+            RHIQueueCompletionMode::NativeTimeline,
+            {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy}, 3));
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        RenderResourceStatusTable table(1024);
+        RenderResourceRegistry registry;
+        ASSERT_TRUE(registry.Initialize(&table, &queue));
+        RenderWorkBudget budget({.device = 160});
+        const RenderResourceHandle handle{1, 1};
+        using State = RenderResourcePublicState;
+        using Writer = RenderStatusWriter;
+        using Operation = RenderResourceContentOperation;
+        auto transition = [&](State before, State after, Writer writer)
+        {
+            return table.CompareExchange(handle, {1, before}, {1, after}, writer);
+        };
+        auto addPayload = [&](uint64 bytes)
+        {
+            auto lease = std::make_shared<RenderWorkLease>();
+            return budget.TryAcquire(RenderWorkClass::Texture, {.resident = bytes}, *lease) ==
+                       RenderBudgetResult::Accepted &&
+                   registry.SetPendingDeviceLease(handle, std::move(lease)) &&
+                   registry.AddPendingMaterialSampler(handle, RHISamplerRef(new RHISampler())) &&
+                   registry.AddPendingMaterialSampler(handle, RHISamplerRef(new RHISampler()));
+        };
+
+        ASSERT_TRUE(table.CompareExchange({1, 0}, {0, State::Released}, {1, State::Reserved}, Writer::Update));
+        ASSERT_TRUE(transition(State::Reserved, State::UploadQueued, Writer::Update));
+        ASSERT_TRUE(transition(State::UploadQueued, State::Uploading, Writer::Render));
+        ASSERT_TRUE(registry.BeginPending(handle, RenderResourceKind::Material, {}, Operation::Create, 1));
+        ASSERT_TRUE(addPayload(64));
+        ASSERT_TRUE(registry.Commit(handle));
+        ASSERT_TRUE(transition(State::Uploading, State::GPUReady, Writer::Render));
+        FakeCommandContext graphics(RHICommandQueueType::Graphics);
+        FakeCommandContext copy(RHICommandQueueType::Copy);
+        GPUCompletionToken draw, upload;
+        ASSERT_TRUE(InsertGPUCompletionPoint(draw, tracker.Submit(&graphics)));
+        ASSERT_TRUE(registry.MergeLastUse(handle, draw));
+        ASSERT_TRUE(transition(State::GPUReady, State::ReplacementQueued, Writer::Update));
+        ASSERT_TRUE(transition(State::ReplacementQueued, State::Replacing, Writer::Render));
+        ASSERT_TRUE(registry.BeginPending(handle, RenderResourceKind::Material, {}, Operation::Replace, 2));
+        ASSERT_TRUE(addPayload(96));
+        ASSERT_TRUE(InsertGPUCompletionPoint(upload, tracker.Submit(&copy)));
+        ASSERT_TRUE(registry.SetPendingCompletion(handle, upload));
+        EXPECT_EQ(registry.GetCommittedDeviceBytes(handle), 64u);
+        EXPECT_EQ(budget.GetSnapshot().used.resident, 160u);
+
+        // A lower ceiling cannot block a same-cost resident-to-retiring move.
+        budget.SetLimits({.device = 96});
+        ASSERT_TRUE(registry.Commit(handle));
+        EXPECT_EQ(registry.GetCommittedDeviceBytes(handle), 96u);
+        EXPECT_EQ(registry.GetCommittedSourceRevision(handle), 2u);
+        EXPECT_EQ(queue.GetDiagnostics().entryCount, 2u);
+        const auto both = budget.GetSnapshot();
+        EXPECT_EQ(both.used.resident, 96u);
+        EXPECT_EQ(both.used.retiring, 64u);
+        EXPECT_EQ(both.peakDevice, 160u);
+        EXPECT_EQ(both.activeLeases, 2u);
+        device.GetFence(2)->Complete(upload.points[0].value);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Pending);
+        EXPECT_EQ(budget.GetSnapshot().used, both.used);
+        device.GetFence(0)->Complete(draw.points[0].value);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_EQ(budget.GetSnapshot().used, (RenderWorkBytes{.resident = 96}));
+        EXPECT_EQ(budget.GetSnapshot().activeLeases, 1u);
+
+        ASSERT_TRUE(registry.Release(handle));
+        EXPECT_EQ(registry.GetCommittedDeviceBytes(handle), 0u);
+        EXPECT_EQ(budget.GetSnapshot().used, (RenderWorkBytes{.retiring = 96}));
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_EQ(budget.GetSnapshot().used, RenderWorkBytes{});
+        EXPECT_EQ(budget.GetSnapshot().activeLeases, 0u);
+        registry.Shutdown();
+    }
+
+    TEST(RenderSubmissionValidation, SharedChargeWaitsForLastEntryEvenWithDifferentTokens)
+    {
+        FakeDevice device(MakeCapabilities(
+            RHIQueueCompletionMode::NativeTimeline,
+            {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy}, 3));
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        FakeCommandContext graphics(RHICommandQueueType::Graphics);
+        FakeCommandContext copy(RHICommandQueueType::Copy);
+        GPUCompletionToken a, b;
+        ASSERT_TRUE(InsertGPUCompletionPoint(a, tracker.Submit(&graphics)));
+        ASSERT_TRUE(InsertGPUCompletionPoint(b, tracker.Submit(&copy)));
+        RenderWorkBudget budget;
+        auto lease = std::make_shared<RenderWorkLease>();
+        ASSERT_EQ(budget.TryAcquire(RenderWorkClass::Geometry, {.retiring = 96}, *lease),
+                  RenderBudgetResult::Accepted);
+        const auto first = std::make_shared<RetirementProbeState>();
+        const auto second = std::make_shared<RetirementProbeState>();
+        ASSERT_TRUE(queue.Enqueue({a, MakeRetirementProbe(first), 64, lease}));
+        ASSERT_TRUE(queue.Enqueue({b, MakeRetirementProbe(second), 32, std::move(lease)}));
+        device.GetFence(0)->Complete(a.points[0].value);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Pending);
+        EXPECT_TRUE(first->destroyed);
+        EXPECT_FALSE(second->destroyed);
+        EXPECT_EQ(queue.GetDiagnostics().estimatedBytes, 32u);
+        EXPECT_EQ(budget.GetSnapshot().used.retiring, 96u);
+        tracker.MarkDeviceLost();
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Lost);
+        EXPECT_EQ(budget.GetSnapshot().activeLeases, 1u);
+        EXPECT_EQ(queue.ForceDeviceLostTeardown(), GPUCompletionStatus::Lost);
+        EXPECT_TRUE(second->destroyed);
+        EXPECT_EQ(budget.GetSnapshot().activeLeases, 0u);
+        EXPECT_EQ(budget.GetSnapshot().used, RenderWorkBytes{});
+    }
+
     TEST(RenderSubmissionValidation, RetirementHonorsSameDomainMaximum)
     {
         RHICapabilities capabilities = MakeCapabilities(
@@ -913,6 +1038,121 @@ namespace RVX::Tests
         EXPECT_TRUE(state->destroyed);
     }
 
+    TEST(RenderSubmissionValidation, LargeRetirementPollPreservesReleaseOrderAcrossPendingAndLostEntries)
+    {
+        class OrderedProbe final : public RefCounted
+        {
+        public:
+            OrderedProbe(std::vector<uint32>& order, uint32 index)
+                : m_order(order), m_index(index) {}
+            ~OrderedProbe() override { m_order.push_back(m_index); }
+
+        private:
+            std::vector<uint32>& m_order;
+            uint32 m_index;
+        };
+
+        constexpr uint32 prefix = 2048;
+        constexpr uint32 count = 4096;
+        std::vector<uint32> released;
+        released.reserve(count + 1);
+        FakeDevice device(MakeCapabilities(
+            RHIQueueCompletionMode::NativeTimeline,
+            {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy}, 3));
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        FakeCommandContext graphics(RHICommandQueueType::Graphics);
+        FakeCommandContext compute(RHICommandQueueType::Compute);
+        FakeCommandContext copy(RHICommandQueueType::Copy);
+        GPUCompletionToken ready;
+        GPUCompletionToken pending;
+        GPUCompletionToken lost;
+        ASSERT_TRUE(InsertGPUCompletionPoint(ready, tracker.Submit(&graphics)));
+        ASSERT_TRUE(InsertGPUCompletionPoint(pending, tracker.Submit(&compute)));
+        ASSERT_TRUE(InsertGPUCompletionPoint(lost, tracker.Submit(&copy)));
+
+        std::vector<uint32> expected;
+        for (uint32 i = 0; i < prefix; ++i)
+        {
+            ASSERT_TRUE(queue.Enqueue({ready, Ref<RefCounted>(new OrderedProbe(released, i)), 1}));
+            expected.push_back(i);
+        }
+        std::vector<RenderRetirementEntry> batch;
+        batch.push_back({lost, Ref<RefCounted>(new OrderedProbe(released, count)), 8});
+        for (uint32 i = prefix; i < count; ++i)
+        {
+            const bool completed = i % 2 == 0;
+            batch.push_back({completed ? ready : pending,
+                             Ref<RefCounted>(new OrderedProbe(released, i)), 1});
+            if (completed)
+            {
+                expected.push_back(i);
+            }
+        }
+        ASSERT_TRUE(queue.EnqueueBatch(std::move(batch)));
+        EXPECT_TRUE(released.empty());
+        device.GetFence(0)->Complete(ready.points[0].value);
+        device.GetFence(2)->SetCompletedValue(UINT64_MAX);
+        const uint32 graphicsQueries = device.GetFence(0)->queryCount;
+        const uint32 computeQueries = device.GetFence(1)->queryCount;
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Lost);
+        EXPECT_EQ(device.GetFence(0)->queryCount - graphicsQueries, expected.size());
+        EXPECT_EQ(device.GetFence(1)->queryCount - computeQueries, count - expected.size());
+        EXPECT_EQ(released, expected);
+        const auto mixed = queue.GetDiagnostics();
+        EXPECT_EQ(mixed.entryCount, count - expected.size() + 1);
+        EXPECT_EQ(mixed.estimatedBytes, count - expected.size() + 8);
+        EXPECT_EQ(mixed.oldestPendingCompletionValues[1], pending.points[0].value);
+        EXPECT_EQ(mixed.oldestPendingCompletionValues[2], lost.points[0].value);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Lost);
+        EXPECT_EQ(released, expected);
+
+        device.GetFence(1)->Complete(pending.points[0].value);
+        for (uint32 i = prefix + 1; i < count; i += 2)
+        {
+            expected.push_back(i);
+        }
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Lost);
+        EXPECT_EQ(released, expected);
+        EXPECT_EQ(queue.GetDiagnostics().entryCount, 1u);
+        EXPECT_EQ(queue.ForceDeviceLostTeardown(), GPUCompletionStatus::Lost);
+        expected.push_back(count);
+        EXPECT_EQ(released, expected);
+        EXPECT_EQ(queue.GetDiagnostics().entryCount, 0u);
+    }
+
+    TEST(RenderSubmissionValidation, RejectedRetirementBatchDoesNotAppendItsValidPrefix)
+    {
+        FakeDevice device(MakeCapabilities(
+            RHIQueueCompletionMode::NativeTimeline,
+            {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy}, 3));
+        RenderSubmissionTracker tracker;
+        ASSERT_TRUE(tracker.Initialize(&device));
+        RenderRetirementQueue queue;
+        ASSERT_TRUE(queue.Initialize(&tracker));
+        FakeCommandContext graphics(RHICommandQueueType::Graphics);
+        GPUCompletionToken token;
+        ASSERT_TRUE(InsertGPUCompletionPoint(token, tracker.Submit(&graphics)));
+        const auto retained = std::make_shared<RetirementProbeState>();
+        ASSERT_TRUE(queue.Enqueue({token, MakeRetirementProbe(retained), 64}));
+        const auto rejected = std::make_shared<RetirementProbeState>();
+        std::vector<RenderRetirementEntry> batch;
+        batch.push_back({token, MakeRetirementProbe(rejected), 128});
+        GPUCompletionToken invalid = token;
+        invalid.points[0].value = 0;
+        batch.push_back({invalid, MakeRetirementProbe(std::make_shared<RetirementProbeState>()), 256});
+        EXPECT_FALSE(queue.EnqueueBatch(std::move(batch)));
+        EXPECT_TRUE(rejected->destroyed);
+        EXPECT_FALSE(retained->destroyed);
+        EXPECT_EQ(queue.GetDiagnostics().entryCount, 1u);
+        EXPECT_EQ(queue.GetDiagnostics().estimatedBytes, 64u);
+        device.GetFence(0)->Complete(token.points[0].value);
+        EXPECT_EQ(queue.Poll(), GPUCompletionStatus::Completed);
+        EXPECT_TRUE(retained->destroyed);
+    }
+
     TEST(RenderSubmissionValidation, ZeroPointRetirementReleasesOnRenderThread)
     {
         RenderSubmissionTracker uninitializedTracker;
@@ -928,7 +1168,21 @@ namespace RVX::Tests
         ASSERT_TRUE(queue.Initialize(&tracker));
 
         const auto state = std::make_shared<RetirementProbeState>();
-        ASSERT_TRUE(queue.Enqueue({{}, MakeRetirementProbe(state), 16}));
+        RenderWorkBudget budget;
+        auto lease = std::make_shared<RenderWorkLease>();
+        ASSERT_EQ(budget.TryAcquire(RenderWorkClass::Geometry, {.retiring = 16}, *lease),
+                  RenderBudgetResult::Accepted);
+        GPUCompletionToken invalid;
+        invalid.count = 1;
+        RenderRetirementEntry entry{invalid, MakeRetirementProbe(state), 16, std::move(lease)};
+        EXPECT_FALSE(queue.Enqueue(std::move(entry)));
+        EXPECT_TRUE(entry.object);
+        EXPECT_TRUE(entry.deviceLease);
+        EXPECT_EQ(budget.GetSnapshot().used.retiring, 16u);
+        entry.completion = {};
+        ASSERT_TRUE(queue.Enqueue(std::move(entry)));
+        EXPECT_FALSE(entry.deviceLease);
+        EXPECT_EQ(budget.GetSnapshot().activeLeases, 0u);
         EXPECT_TRUE(state->destroyed);
         EXPECT_EQ(state->destructionThread, std::this_thread::get_id());
         EXPECT_EQ(queue.GetDiagnostics().entryCount, 0u);

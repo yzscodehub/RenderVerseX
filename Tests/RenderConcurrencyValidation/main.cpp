@@ -111,6 +111,7 @@ namespace
     static_assert(static_cast<uint8>(RenderUploadEnqueueCode::StaleGeneration) == 4);
     static_assert(static_cast<uint8>(RenderUploadEnqueueCode::Cancelled) == 5);
     static_assert(static_cast<uint8>(RenderUploadEnqueueCode::ShuttingDown) == 6);
+    static_assert(static_cast<uint8>(RenderUploadEnqueueCode::PayloadTooLarge) == 7);
 
     static_assert(std::is_same_v<
                   std::underlying_type_t<RenderReleaseCode>, uint8>);
@@ -242,7 +243,8 @@ namespace
         RenderResourceHandle handle,
         AssetId assetId,
         uint64 sequence,
-        uint64 byteCount = 36)
+        uint64 byteCount = 36,
+        uint64 replacementRevision = 0)
     {
         MeshUploadPayload payload;
         payload.createInfo.vertexCount = byteCount / 12U;
@@ -256,6 +258,11 @@ namespace
         info.assetId = assetId;
         info.handle = handle;
         info.kind = RenderResourceKind::Mesh;
+        if (replacementRevision != 0)
+        {
+            info.operation = RenderResourceContentOperation::Replace;
+            info.sourceRevision = replacementRevision;
+        }
         info.payload = std::move(payload);
         info.declaredPayloadBytes = byteCount;
         const ResourceUploadRequestCreateResult result =
@@ -452,6 +459,89 @@ namespace
             MakePacked(0, RenderResourcePublicState::Released),
             MakePacked(1, RenderResourcePublicState::Reserved),
             RenderStatusWriter::Update));
+    }
+
+    TEST(RenderConcurrencyValidation, AvailabilityReadsOnlyTheExactLiveGeneration)
+    {
+        RenderResourceGateway gateway(RenderTransportConfig{});
+        auto& table = gateway.GetStatusTable();
+        const RenderResourceHandle handle{1, 7};
+        using State = RenderResourcePublicState;
+        EXPECT_FALSE(table.CanUseCommitted({}));
+        EXPECT_FALSE(table.CanUseCommitted({table.GetCapacity(), 7}));
+        for (const State state : {State::Released, State::Reserved, State::UploadQueued,
+                                  State::Uploading, State::GPUReady, State::Failed,
+                                  State::Evicting, State::ReplacementQueued, State::Replacing})
+        {
+            SCOPED_TRACE(static_cast<int>(state));
+            RenderResourceStatusTableTestAccess::Store(table, 1, MakePacked(7, state));
+            const auto complete = gateway.QueryResourceStatus(handle);
+            ASSERT_EQ(complete.code, RenderResourceStatusCode::Current);
+            const bool expected = complete.state == State::GPUReady;
+            EXPECT_EQ(expected, table.CanUseCommitted(handle));
+            EXPECT_EQ(expected, gateway.IsAvailableForRendering(handle));
+            EXPECT_FALSE(table.CanUseCommitted({1, 6}));
+            EXPECT_FALSE(gateway.IsAvailableForRendering({1, 8}));
+        }
+        RenderResourceStatusTableTestAccess::Store(
+            table, 1, MakePacked(7, State::GPUReady, RenderResourceFailureCode::UploadSubmissionFailed));
+        EXPECT_TRUE(gateway.IsAvailableForRendering(handle));
+        RenderResourceStatusTableTestAccess::Store(
+            table, 1, MakePacked(7, State::GPUReady, static_cast<RenderResourceFailureCode>(0xffff)));
+        EXPECT_FALSE(gateway.IsAvailableForRendering(handle));
+        RenderResourceStatusTableTestAccess::Store(table, 1, MakePacked(7, State::GPUReady), 1u << 8);
+        EXPECT_FALSE(table.CanUseCommitted(handle));
+        EXPECT_FALSE(gateway.IsAvailableForRendering(handle));
+    }
+
+    TEST(RenderConcurrencyValidation, AvailabilityAcquiresPublishedWritesBeforeJoin)
+    {
+        using State = RenderResourcePublicState;
+        RenderResourceStatusTable table(RVX_TEST_CAPACITY);
+        const RenderResourceHandle handle{1, 1};
+        const auto uploading = AdvanceToState(table, State::Uploading);
+        ASSERT_FALSE(table.CanUseCommitted(handle));
+        std::atomic<uint32> payload{0};
+        std::jthread writer([&]
+        {
+            payload.store(42, std::memory_order_relaxed);
+            EXPECT_TRUE(table.CompareExchange(
+                handle, uploading, MakePacked(1, State::GPUReady), RenderStatusWriter::Render));
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!table.CanUseCommitted(handle))
+        {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(payload.load(std::memory_order_relaxed), 42u);
+    }
+
+    TEST(RenderConcurrencyValidation, ConcurrentGenerationAndStateCannotBeMixedByAvailability)
+    {
+        RenderResourceStatusTable table(RVX_TEST_CAPACITY);
+        // This handle is never simultaneously current and available. Sampling
+        // the two fields at different instants could falsely authorize it.
+        const RenderResourceHandle handle{1, 7};
+        std::atomic<bool> start{false};
+        std::thread writer([&]
+        {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (uint32 i = 0; i < 20000; ++i)
+            {
+                RenderResourceStatusTableTestAccess::Store(
+                    table, 1, MakePacked(7, RenderResourcePublicState::Evicting));
+                RenderResourceStatusTableTestAccess::Store(
+                    table, 1, MakePacked(8, RenderResourcePublicState::GPUReady));
+            }
+        });
+        start.store(true, std::memory_order_release);
+        bool observedReady = false;
+        for (uint32 i = 0; i < 20000; ++i)
+            observedReady |= table.CanUseCommitted(handle);
+        writer.join();
+        EXPECT_FALSE(observedReady);
     }
 
     TEST(RenderConcurrencyValidation, FirstReservationUsesGenerationOne)
@@ -1120,6 +1210,46 @@ namespace
         EXPECT_EQ(current.pendingCount, 0U);
         EXPECT_EQ(current.oldestPendingGeneration, 0U);
         EXPECT_EQ(current.highWaterMark, 1U);
+    }
+
+    TEST(RenderConcurrencyValidation,
+         OversizedUploadIsTerminalWithoutWakeOrRevisionPublication)
+    {
+        RenderTransportConfig config;
+        config.uploadRequestCapacity = 1;
+        config.uploadByteCapacity = 36;
+        std::atomic<uint32> wakes = 0;
+        RenderResourceGateway gateway(config, &CountWake, &wakes);
+        const AssetId asset{1081};
+        const auto handle = gateway.ReserveResource(asset, RenderResourceKind::Mesh).handle;
+        const auto other = gateway.ReserveResource(AssetId{1082}, RenderResourceKind::Mesh).handle;
+        ASSERT_TRUE(handle.IsValid() && other.IsValid());
+        ASSERT_FALSE(gateway.PeekUpload());
+        const auto first = MakeMeshUploadRequest(other, AssetId{1082}, 1);
+        ASSERT_EQ(gateway.TryEnqueueUpload(first).code, RenderUploadEnqueueCode::Accepted);
+        // An impossible request is terminal even while count pressure also applies.
+        EXPECT_EQ(gateway.TryEnqueueUpload(MakeMeshUploadRequest(handle, asset, 2, 48)).code,
+                  RenderUploadEnqueueCode::PayloadTooLarge);
+        EXPECT_EQ(gateway.QueryResourceStatus(handle).state, RenderResourcePublicState::Reserved);
+        EXPECT_EQ(gateway.PeekUpload(), first);
+        EXPECT_EQ(gateway.PeekUpload(), first);
+        EXPECT_EQ(gateway.GetRetainedUploadCount(), 1U);
+        EXPECT_EQ(gateway.GetRetainedUploadBytes(), 36U);
+        EXPECT_EQ(gateway.TryDequeueUpload(), first);
+        EXPECT_FALSE(gateway.PeekUpload());
+
+        RenderResourceStatusTableTestAccess::Store(
+            gateway.GetStatusTable(), handle.slot,
+            MakePacked(handle.generation, RenderResourcePublicState::GPUReady));
+        EXPECT_EQ(gateway.TryEnqueueUpload(MakeMeshUploadRequest(handle, asset, 3, 48, 9)).code,
+                  RenderUploadEnqueueCode::PayloadTooLarge);
+        EXPECT_EQ(gateway.QueryResourceStatus(handle).pendingSourceRevision, 0U);
+        EXPECT_EQ(gateway.GetRetainedUploadBytes(), 0U);
+        EXPECT_EQ(wakes.load(), 1U);
+        EXPECT_EQ(gateway.TryEnqueueUpload(MakeMeshUploadRequest(handle, asset, 4, 36, 9)).code,
+                  RenderUploadEnqueueCode::Accepted);
+        EXPECT_EQ(gateway.QueryResourceStatus(handle).pendingSourceRevision, 9U);
+        EXPECT_EQ(wakes.load(), 2U);
     }
 
     TEST(RenderConcurrencyValidation,

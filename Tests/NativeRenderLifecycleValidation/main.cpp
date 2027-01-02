@@ -4,6 +4,8 @@
  */
 
 #include "Common/GpuTestUtils.h"
+#include "EngineDevelopmentComposition/EngineDevelopmentComposition.h"
+#include "HAL/Window/IWindow.h"
 #include "Render/RenderSubsystem.h"
 #include "RenderContracts/RenderFramePacketV5.h"
 #include "RenderContracts/RenderSceneUpdate.h"
@@ -20,9 +22,17 @@
 #include "Apple/GLFWMetalLayerBridge.h"
 #endif
 
+#if defined(_WIN32)
+#include <windows.h>
+#ifdef CreateWindow
+#undef CreateWindow
+#endif
+#endif
+
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -35,6 +45,9 @@ namespace RVX
 namespace
 {
     using namespace std::chrono_literals;
+    using HAL::NativeSurfaceDesc;
+    using HAL::NativeSurfacePlatform;
+    using HAL::NativeSurfaceUpdateKind;
 
     [[nodiscard]] constexpr RHIBackendType RequiredBackend() noexcept
     {
@@ -47,6 +60,46 @@ namespace
 #else
 #error NativeRenderLifecycleValidation requires a platform backend definition
 #endif
+    }
+
+    [[nodiscard]] constexpr const char* BackendIdentifier(
+        RHIBackendType backend) noexcept
+    {
+        switch (backend)
+        {
+            case RHIBackendType::DX11: return "DX11";
+            case RHIBackendType::DX12: return "DX12";
+            case RHIBackendType::Vulkan: return "Vulkan";
+            case RHIBackendType::Metal: return "Metal";
+            case RHIBackendType::OpenGL: return "OpenGL";
+            case RHIBackendType::Auto: return "Auto";
+            default: return "None";
+        }
+    }
+
+    [[nodiscard]] bool IsSoftwareAdapterName(std::string adapterName)
+    {
+        for (char& character : adapterName)
+        {
+            character = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(character)));
+        }
+        constexpr const char* softwareTokens[] = {
+            "software",
+            "warp",
+            "swiftshader",
+            "lavapipe",
+            "llvmpipe",
+            "microsoft basic",
+        };
+        for (const char* token : softwareTokens)
+        {
+            if (adapterName.find(token) != std::string::npos)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] std::string ReadEnvironmentVariable(const char* name)
@@ -125,8 +178,6 @@ namespace
             surface.width = static_cast<uint32>(width);
             surface.height = static_cast<uint32>(height);
             surface.contentScale = 1.0f;
-            surface.preferredFormat = RHIFormat::BGRA8_UNORM;
-            surface.vsync = false;
             surface.generation = generation;
             surface.backendWindow =
                 reinterpret_cast<uintptr_t>(m_window);
@@ -207,8 +258,7 @@ namespace
 
     [[nodiscard]] NativeFrameSet MakePacket(
         uint64 sequence,
-        uint32 width,
-        uint32 height)
+        const NativeSurfaceDesc& surface)
     {
         RenderSceneMutationAccumulator accumulator;
         accumulator.Begin(0, true);
@@ -218,9 +268,26 @@ namespace
         RenderFrameHeaderV5 header;
         header.sequence = sequence;
         header.requiredSceneRevision = sequence;
+        header.worldRevision = 1;
+        header.temporalEpoch = 1;
+        header.viewFamilyId = 1;
+        header.surfaceGeneration = surface.generation;
+        header.configurationRevision = 1;
+        header.formatRevision = 1;
+        header.simulationTick = sequence - 1;
+        header.deterministicSeed =
+            (0x85ebca6bU ^ static_cast<uint32>(sequence)) | 1U;
+        header.outputWidth = surface.width;
+        header.outputHeight = surface.height;
         RenderViewSnapshot view;
-        view.viewportWidth = width;
-        view.viewportHeight = height;
+        view.identity = {
+            .sceneRuntimeId = 1,
+            .cameraEntityPacked = 1,
+            .subViewIndex = 0,
+        };
+        view.cameraCutRevision = 1;
+        view.viewportWidth = surface.width;
+        view.viewportHeight = surface.height;
         RenderExtractionDiagnostics extraction;
         extraction.complete = true;
         NativeFrameSet result;
@@ -290,7 +357,8 @@ namespace
         const RenderShutdownResult& shutdown,
         uint64 mainThreadIdentityHash,
         uint64 startupDurationMs,
-        uint64 shutdownDurationMs)
+        uint64 shutdownDurationMs,
+        bool softwareAdapterAllowed)
     {
         const std::string reportPath =
             ReadEnvironmentVariable("RVX_NATIVE_LIFECYCLE_REPORT");
@@ -314,10 +382,22 @@ namespace
         }
         stream << "{\n"
                << "  \"schema\": \"RVX.M1.NativeRenderLifecycle\",\n"
-               << "  \"schemaVersion\": 1,\n"
+               << "  \"schemaVersion\": 2,\n"
                << "  \"status\": \"passed\",\n"
-               << "  \"requiredBackend\": \""
+               << "  \"requestedBackend\": \""
                << JsonEscape(RVX_NATIVE_REQUIRED_BACKEND) << "\",\n"
+               << "  \"actualBackend\": \""
+               << JsonEscape(BackendIdentifier(diagnostics.backend)) << "\",\n"
+               << "  \"backendFallback\": "
+               << (diagnostics.backend != RequiredBackend() ? "true" : "false")
+               << ",\n"
+               << "  \"softwareAdapterAllowed\": "
+               << (softwareAdapterAllowed ? "true" : "false") << ",\n"
+               << "  \"softwareAdapter\": "
+               << (IsSoftwareAdapterName(diagnostics.adapterName)
+                       ? "true"
+                       : "false")
+               << ",\n"
                << "  \"adapterName\": \""
                << JsonEscape(diagnostics.adapterName) << "\",\n"
                << "  \"driverVersion\": \""
@@ -340,6 +420,88 @@ namespace
         return stream.good();
     }
 
+#if defined(_WIN32)
+    namespace
+    {
+        struct WindowOrder
+        {
+            HWND anchor = nullptr;
+            HWND background = nullptr;
+            bool sawAnchor = false;
+            bool sawBackground = false;
+
+            static BOOL CALLBACK Observe(HWND handle, LPARAM parameter)
+            {
+                auto& state = *reinterpret_cast<WindowOrder*>(parameter);
+                if (handle == state.anchor)
+                    state.sawAnchor = true;
+                if (handle == state.background)
+                {
+                    state.sawBackground = true;
+                    return FALSE;
+                }
+                return TRUE;
+            }
+        };
+    }
+
+    TEST(NativeRenderLifecycleValidation, BackgroundWindowStaysBelowOtherWindows)
+    {
+        // Only observe our own two HWNDs. The user may switch applications
+        // during the test. Never activate or restore any foreground window.
+        struct Marker
+        {
+            HWND handle = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                L"STATIC", L"RVX order marker", WS_POPUP, 0, 0, 16, 16,
+                nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+            ~Marker() { if (handle) ::DestroyWindow(handle); }
+        } marker;
+        ASSERT_NE(marker.handle, nullptr);
+        ASSERT_TRUE(::SetWindowPos(marker.handle, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_NOOWNERZORDER));
+        for (bool decorated : {false, true})
+        {
+            HAL::WindowDesc desc;
+            desc.title = "RenderVerseX background surface validation";
+            desc.width = 160;
+            desc.height = 96;
+            desc.decorated = decorated;
+            desc.focusOnShow = false;
+            auto window = HAL::CreateWindow(desc);
+            ASSERT_TRUE(window);
+            HWND handle = static_cast<HWND>(window->GetNativeHandle());
+            ASSERT_TRUE(::IsWindow(handle));
+            const auto verify = [&]()
+            {
+                EXPECT_TRUE(::IsWindowVisible(handle));
+                EXPECT_FALSE(::IsIconic(handle));
+                EXPECT_EQ(::GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_TOPMOST, 0);
+                EXPECT_NE(::GetForegroundWindow(), handle);
+                EXPECT_NE(::GetFocus(), handle);
+                EXPECT_NE(::GetActiveWindow(), handle);
+                WindowOrder order{marker.handle, handle};
+                ::EnumWindows(WindowOrder::Observe, reinterpret_cast<LPARAM>(&order));
+                EXPECT_TRUE(order.sawBackground);
+                EXPECT_TRUE(order.sawAnchor);
+            };
+            verify();
+            window->PollEvents();
+            verify();
+            uint32 width = 0, height = 0;
+            window->GetFramebufferSize(width, height);
+            ASSERT_GT(width, 0u);
+            ASSERT_GT(height, 0u);
+            ASSERT_TRUE(window->RequestResize(216, 128));
+            window->PollEvents();
+            uint32 resizedWidth = 0, resizedHeight = 0;
+            window->GetFramebufferSize(resizedWidth, resizedHeight);
+            EXPECT_GT(resizedWidth, width);
+            EXPECT_GT(resizedHeight, height);
+            verify();
+        }
+    }
+#endif
+
     TEST(NativeRenderLifecycleValidation,
          RequiredBackendPresentsResizesAndStops)
     {
@@ -354,10 +516,11 @@ namespace
         HiddenNativeWindow window;
         ASSERT_TRUE(window.Initialize(initialWidth, initialHeight));
         const NativeSurfaceDesc initialSurface = window.Capture(1);
-        ASSERT_TRUE(initialSurface.IsValidFor(RequiredBackend()));
+        ASSERT_TRUE(IsNativeSurfaceValidFor(initialSurface, RequiredBackend()));
 
         RenderRuntimeConfig config;
         config.backendType = RequiredBackend();
+        config.swapChain.vsync = false;
         config.enableValidation = false;
         config.enableGPUValidation = false;
         config.allowSoftwareAdapter =
@@ -365,7 +528,10 @@ namespace
                 "RVX_NATIVE_ALLOW_SOFTWARE_ADAPTER");
 
         RenderSubsystem render;
-        render.Configure(config, initialSurface);
+        render.Configure(
+            config,
+            initialSurface,
+            CreateDevelopmentShaderProgramProviderFactory());
         const auto startupBegin = std::chrono::steady_clock::now();
         ASSERT_NO_THROW(render.Initialize());
         const uint64 startupDurationMs = static_cast<uint64>(
@@ -375,7 +541,7 @@ namespace
         ASSERT_TRUE(render.IsReady());
 
         NativeFrameSet firstPacket =
-            MakePacket(1, initialSurface.width, initialSurface.height);
+            MakePacket(1, initialSurface);
         ASSERT_TRUE(firstPacket.IsComplete());
         ASSERT_EQ(render.TryPublishFrameSet(
                       std::move(firstPacket.sceneUpdate),
@@ -386,6 +552,38 @@ namespace
                        .lastPresentedFrameSequence >= 1U;
         }));
 
+#if defined(RVX_NATIVE_BACKEND_DX12)
+        // Opt-in desktop exercise. The host pauses publication while iconic.
+        // A hidden flip-model window need not return DXGI_STATUS_OCCLUDED.
+        if (IsEnabledEnvironmentFlag("RVX_NATIVE_TEST_MINIMIZE"))
+        {
+            const auto hwnd = reinterpret_cast<HWND>(initialSurface.nativeWindow);
+            // The raw GLFW fixture bypasses HAL. Park it before its first
+            // show so the restore animation cannot cover another application.
+            RECT saved{};
+            ASSERT_TRUE(::GetWindowRect(hwnd, &saved));
+            const int left = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+            constexpr UINT background = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+            ASSERT_TRUE(::SetWindowPos(hwnd, HWND_BOTTOM, left - (saved.right - saved.left) - 64,
+                                       saved.top, 0, 0, background));
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            ASSERT_TRUE(WaitUntil(window, [&]() { return IsIconic(hwnd) != FALSE; }, 5s));
+            EXPECT_EQ(render.GetDiagnosticsSnapshot().lastPresentedFrameSequence, 1U);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ASSERT_TRUE(WaitUntil(window, [&]() {
+                return !IsIconic(hwnd) && IsWindowVisible(hwnd);
+            }, 5s));
+            RECT restored{};
+            ASSERT_TRUE(::GetWindowRect(hwnd, &restored));
+            EXPECT_LE(restored.right, left);
+            EXPECT_NE(::GetForegroundWindow(), hwnd);
+            ASSERT_TRUE(::SetWindowPos(hwnd, HWND_BOTTOM, saved.left, saved.top, 0, 0, background));
+            EXPECT_NE(::GetForegroundWindow(), hwnd);
+            EXPECT_NE(::GetFocus(), hwnd);
+            EXPECT_EQ(render.GetDiagnosticsSnapshot().lastPresentedFrameSequence, 1U);
+            RecordProperty("desktopMinimizeRestore", "observed");
+        }
+#endif
         window.Resize(resizedWidth, resizedHeight);
         NativeSurfaceDesc resizedSurface;
         ASSERT_TRUE(WaitUntil(window, [&]() {
@@ -395,8 +593,8 @@ namespace
                    (resizedSurface.width != initialSurface.width ||
                     resizedSurface.height != initialSurface.height);
         }));
-        ASSERT_TRUE(resizedSurface.IsValidFor(RequiredBackend()));
-        ASSERT_EQ(ClassifyNativeSurfaceUpdate(initialSurface, resizedSurface),
+        ASSERT_TRUE(IsNativeSurfaceValidFor(resizedSurface, RequiredBackend()));
+        ASSERT_EQ(HAL::ClassifyNativeSurfaceUpdate(initialSurface, resizedSurface),
                   NativeSurfaceUpdateKind::Resize);
         const RenderResizeResult resize =
             render.RequestResize(resizedSurface);
@@ -407,7 +605,7 @@ namespace
         }));
 
         NativeFrameSet secondPacket =
-            MakePacket(2, resizedSurface.width, resizedSurface.height);
+            MakePacket(2, resizedSurface);
         ASSERT_TRUE(secondPacket.IsComplete());
         ASSERT_EQ(render.TryPublishFrameSet(
                       std::move(secondPacket.sceneUpdate),
@@ -444,7 +642,8 @@ namespace
                                   shutdown,
                                   mainThreadIdentityHash,
                                   startupDurationMs,
-                                  shutdownDurationMs));
+                                  shutdownDurationMs,
+                                  config.allowSoftwareAdapter));
     }
 } // namespace
 } // namespace RVX

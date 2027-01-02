@@ -1271,6 +1271,11 @@ namespace RVX
 
     SampleAssessmentContract MakeDefaultSampleAssessmentContract()
     {
+        return MakeDefaultSampleAssessmentContract(true);
+    }
+
+    SampleAssessmentContract MakeDefaultSampleAssessmentContract(bool physicsRequested)
+    {
         SampleAssessmentContract contract;
         contract.code = AssessmentCode("SAMPLE.FRAMEWORK");
         contract.revision = "2";
@@ -1349,6 +1354,17 @@ namespace RVX
             {AssessmentCode("RESOURCE.SHUTDOWN_CLEAN"), "boolean",
              "Whether Resource shutdown retired CPU and completion-owned work."},
         };
+        if (!physicsRequested)
+        {
+            contract.revision += "+physics-disabled";
+            std::erase_if(contract.metrics, [](const AssessmentMetric& metric)
+            {
+                return metric.code.GetValue() == "PHYSICS.BODY_COUNT" ||
+                       metric.code.GetValue() == "PHYSICS.FIXED_STEPS";
+            });
+            contract.metrics.push_back({AssessmentCode("WORLD.PHYSICS_DISABLED"), "boolean",
+                                        "The initialized World has no physics runtime or bodies."});
+        }
         return contract;
     }
 

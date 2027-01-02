@@ -201,3 +201,77 @@ TEST(EcsCommandTransactionValidation, LinkedReceiptsPublishRelationshipFragments
     ASSERT_NE(link, nullptr);
     EXPECT_EQ(link->parent, parent.GetEntity());
 }
+
+TEST(EcsCommandTransactionValidation, InterleavedCreatesResolveEarlierAndPreviouslyCommittedReceipts)
+{
+    RVX::ECS::Registry registry;
+    auto previous = registry.BeginTransaction();
+    const auto root = previous.Create();
+    ASSERT_TRUE(previous.Commit().IsApplied());
+    const auto originalRoot = root.GetEntity();
+
+    auto transaction = registry.BeginTransaction();
+    const auto first = transaction.Create();
+    const auto health = transaction.Add<Health>(first, {.value = 11});
+    const auto second = transaction.Create();
+    const auto toRoot = transaction.AddLinked<ParentLink, &ParentLink::parent>(second, root);
+    const auto third = transaction.Create();
+    const auto toFirst = transaction.AddLinked<ParentLink, &ParentLink::parent>(third, first);
+    const auto toSecond = transaction.AddLinked<ParentLink, &ParentLink::parent>(first, second);
+    EXPECT_FALSE(first.IsResolved());
+    EXPECT_FALSE(second.IsResolved());
+    EXPECT_FALSE(third.IsResolved());
+
+    ASSERT_TRUE(transaction.Commit().IsApplied());
+    EXPECT_TRUE(health.IsApplied());
+    EXPECT_TRUE(toRoot.IsApplied());
+    EXPECT_TRUE(toFirst.IsApplied());
+    EXPECT_TRUE(toSecond.IsApplied());
+    EXPECT_EQ(root.GetEntity(), originalRoot);
+    ASSERT_NE(registry.TryGet<Health>(first.GetEntity()), nullptr);
+    EXPECT_EQ(registry.TryGet<Health>(first.GetEntity())->value, 11);
+    ASSERT_NE(registry.TryGet<ParentLink>(first.GetEntity()), nullptr);
+    ASSERT_NE(registry.TryGet<ParentLink>(second.GetEntity()), nullptr);
+    ASSERT_NE(registry.TryGet<ParentLink>(third.GetEntity()), nullptr);
+    EXPECT_EQ(registry.TryGet<ParentLink>(first.GetEntity())->parent, second.GetEntity());
+    EXPECT_EQ(registry.TryGet<ParentLink>(second.GetEntity())->parent, originalRoot);
+    EXPECT_EQ(registry.TryGet<ParentLink>(third.GetEntity())->parent, first.GetEntity());
+}
+
+TEST(EcsCommandTransactionValidation, ForeignPendingAndAbortedReceiptsCannotAliasLocalCreates)
+{
+    RVX::ECS::Registry registry;
+    auto owner = registry.BeginTransaction();
+    const auto foreign = owner.Create();
+
+    auto transaction = registry.BeginTransaction();
+    const auto first = transaction.Create();
+    const auto add = transaction.Add<Health>(first, {.value = 12});
+    const auto second = transaction.Create();
+    const auto link = transaction.AddLinked<ParentLink, &ParentLink::parent>(second, foreign);
+    const auto tail = transaction.Create();
+    ASSERT_TRUE(link.IsQueued());
+    EXPECT_EQ(transaction.Commit().GetError(), RVX::ECS::CommandError::InvalidTarget);
+    EXPECT_EQ(link.GetError(), RVX::ECS::CommandError::InvalidTarget);
+    EXPECT_EQ(add.GetError(), RVX::ECS::CommandError::TransactionAborted);
+    for (const auto& receipt : {first, second, tail})
+    {
+        EXPECT_TRUE(receipt.IsRejected());
+        EXPECT_FALSE(receipt.IsResolved());
+        EXPECT_EQ(receipt.GetError(), RVX::ECS::CommandError::TransactionAborted);
+    }
+    EXPECT_EQ(registry.GetEntityCount(), 0u);
+    ASSERT_TRUE(foreign.IsQueued());
+    ASSERT_TRUE(owner.Commit().IsApplied());
+    ASSERT_TRUE(foreign.IsResolved());
+
+    auto retry = registry.BeginTransaction();
+    const auto replacement = retry.Create();
+    const auto stale = retry.Add<Damage>(first, {.value = 7});
+    ASSERT_TRUE(stale.IsQueued());
+    EXPECT_EQ(retry.Commit().GetError(), RVX::ECS::CommandError::InvalidTarget);
+    EXPECT_EQ(stale.GetError(), RVX::ECS::CommandError::InvalidTarget);
+    EXPECT_FALSE(replacement.IsResolved());
+    EXPECT_EQ(registry.GetEntityCount(), 1u);
+    EXPECT_FALSE(registry.Has<Damage>(foreign.GetEntity()));
+}

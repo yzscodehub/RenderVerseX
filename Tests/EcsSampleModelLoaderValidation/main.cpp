@@ -1,10 +1,14 @@
+#include "AnimationSceneAdapters/ECS/EcsAnimationAssetService.h"
 #include "Core/Log.h"
+#include "Engine/ECS/IWorldEcsRuntimeServices.h"
+#include "ResourceSceneAdapters/ECS/EcsEnvironmentLoadCoordinator.h"
 #include "Samples/SampleModelLoader.h"
 
 #include <gtest/gtest.h>
 
 #include <limits>
 #include <map>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -35,7 +39,7 @@ namespace
         return identity;
     }
 
-    class RecordingWorldServices final : public IWorldEcsRuntimeServices
+    class RecordingWorldServices : public IWorldEcsRuntimeServices
     {
     public:
         [[nodiscard]] ResourceSceneAdapters::EcsModelAssetLoadRef RequestModel(
@@ -76,12 +80,27 @@ namespace
         [[nodiscard]] std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStatus>
         GetModelStatus(ResourceSceneAdapters::EcsModelAssetLoadRef request) const override
         {
+            ++statusQueries;
             const auto status = m_statuses.find(request.handle);
             return request.IsValid() && status != m_statuses.end() &&
                            status->second.sceneRuntimeId == request.sceneRuntimeId
                        ? std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStatus>(
                              status->second)
                        : std::nullopt;
+        }
+
+        mutable uint32 statusQueries = 0;
+        mutable uint32 stateQueries = 0;
+
+        [[nodiscard]] std::optional<ResourceSceneAdapters::EcsSceneAssetLoadStateSnapshot>
+        GetModelState(ResourceSceneAdapters::EcsModelAssetLoadRef request) const override
+        {
+            ++stateQueries;
+            const auto status = m_statuses.find(request.handle);
+            if (!request.IsValid() || status == m_statuses.end() ||
+                status->second.sceneRuntimeId != request.sceneRuntimeId)
+                return std::nullopt;
+            return ResourceSceneAdapters::EcsSceneAssetLoadStateSnapshot::FromStatus(status->second);
         }
 
         [[nodiscard]] ResourceSceneAdapters::EcsEnvironmentLoadRef RequestEnvironment(
@@ -173,6 +192,21 @@ namespace
         bool m_cancelResult = true;
     };
 
+    class GroupedWorldServices final : public RecordingWorldServices
+    {
+    public:
+        [[nodiscard]] bool GroupModelActivation(
+            std::span<const ResourceSceneAdapters::EcsModelAssetLoadRef> requests,
+            std::string& outError) override
+        {
+            outError.clear();
+            group.assign(requests.begin(), requests.end());
+            return true;
+        }
+
+        std::vector<ResourceSceneAdapters::EcsModelAssetLoadRef> group;
+    };
+
     SceneECS::LocalTransform MakeTranslation(float32 x)
     {
         SceneECS::LocalTransform transform;
@@ -195,6 +229,146 @@ namespace
         return model;
     }
 } // namespace
+
+TEST(EcsSampleModelLoaderValidation, GroupForwardsCatalogRequestsInDeclaredOrderWithoutReplacingLiveHandles)
+{
+    SceneECS::SceneEcsRuntime scene;
+    GroupedWorldServices services;
+    SampleAssetRegistry registry({
+        {.id = "a", .kind = SampleAssetKind::Model, .resolvedPath = "a.ecsmodel"},
+        {.id = "b", .kind = SampleAssetKind::Model, .resolvedPath = "b.ecsmodel"},
+    });
+    SampleModelLoader loader(services, scene, registry);
+    const std::vector<std::string> ids{"b", "a"};
+    std::vector<LoadedSampleModel> models;
+    std::string error;
+    EXPECT_FALSE(loader.RequestGroupByAssetId(std::span(ids).first(1), models, error));
+    EXPECT_TRUE(services.GetRequests().empty());
+    ASSERT_TRUE(loader.RequestGroupByAssetId(ids, models, error)) << error;
+    ASSERT_EQ(services.group.size(), 2u);
+    ASSERT_EQ(models.size(), 2u);
+    EXPECT_EQ(models[0].resourcePath, "b.ecsmodel");
+    EXPECT_EQ(models[1].resourcePath, "a.ecsmodel");
+    for (size_t i = 0; i < models.size(); ++i)
+    {
+        EXPECT_EQ(services.group[i], models[i].request);
+        EXPECT_EQ(models[i].request.sceneRuntimeId, scene.GetSceneRuntimeId());
+    }
+    EXPECT_FALSE(loader.RequestGroupByAssetId(ids, models, error));
+    EXPECT_EQ(services.GetRequests().size(), 2u);
+    for (auto& model : models)
+        EXPECT_TRUE(loader.Cancel(model));
+}
+
+TEST(EcsSampleModelLoaderValidation, RejectedGroupCancelsOnlyAcquiredRequestsAndRetainsUncancelledHandles)
+{
+    SceneECS::SceneEcsRuntime scene;
+    RecordingWorldServices services;
+    SampleAssetRegistry registry({
+        {.id = "a", .kind = SampleAssetKind::Model, .resolvedPath = "a.ecsmodel"},
+        {.id = "b", .kind = SampleAssetKind::Model, .resolvedPath = "b.ecsmodel"},
+    });
+    SampleModelLoader loader(services, scene, registry);
+    std::vector<LoadedSampleModel> models;
+    std::string error;
+    const std::vector<std::string> incomplete{"a", "missing"};
+    EXPECT_FALSE(loader.RequestGroupByAssetId(incomplete, models, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_TRUE(models.empty());
+    EXPECT_EQ(services.GetRequests().size(), 1u);
+    const std::vector<std::string> valid{"a", "b"};
+    EXPECT_FALSE(loader.RequestGroupByAssetId(valid, models, error));
+    EXPECT_NE(error.find("does not support"), std::string::npos);
+    EXPECT_TRUE(models.empty());
+    services.SetCancelResult(false);
+    EXPECT_FALSE(loader.RequestGroupByAssetId(incomplete, models, error));
+    ASSERT_EQ(models.size(), 1u);
+    EXPECT_TRUE(models.front().request.IsValid());
+    services.SetCancelResult(true);
+    EXPECT_TRUE(loader.Cancel(models.front()));
+}
+
+TEST(EcsSampleModelLoaderValidation, ResidentPollSkipsCopiesOnlyForTheExactUnchangedRequest)
+{
+    using State = ResourceSceneAdapters::EcsSceneAssetLoadState;
+    SceneECS::SceneEcsRuntime scene;
+    RecordingWorldServices services;
+    SampleModelLoader models(services, scene);
+    std::string error;
+    LoadedSampleModel model;
+    ASSERT_TRUE(models.Request("resident.ecsmodel", model, error)) << error;
+    auto status = model.status;
+    status.state = State::FullyResident;
+    status.request.state = Resource::ResourceLoadState::Ready;
+    status.request.requestId =
+        Resource::ResourceLoadOperationOwner::Create(status.assetKey).GetRequestId();
+    ASSERT_TRUE(status.request.requestId.IsValid());
+    status.request.subscriberCount = 1;
+    status.modelMetadata.sourceModelAssetId = {.value = 27};
+    status.entityMappings.resize(1024);
+    services.SetStatus(model.request, status);
+    models.PollReadiness(model);
+    ASSERT_TRUE(model.IsFullyResident());
+    const auto* mappings = model.status.entityMappings.data();
+    const auto reads = services.statusQueries;
+    for (int frame = 0; frame < 5; ++frame)
+        models.PollReadiness(model);
+    EXPECT_EQ(services.stateQueries, 5u);
+    EXPECT_EQ(services.statusQueries, reads);
+    EXPECT_EQ(model.status.entityMappings.data(), mappings);
+
+    status.request.subscriberCount = 2;
+    services.SetStatus(model.request, status);
+    models.PollReadiness(model);
+    EXPECT_EQ(services.statusQueries, reads + 1);
+    EXPECT_EQ(model.status.request.subscriberCount, 2u);
+    status.diagnostic = "changed after residency";
+    services.SetStatus(model.request, status);
+    models.PollReadiness(model);
+    EXPECT_EQ(model.status.diagnostic, status.diagnostic);
+    status.diagnostic.clear();
+    services.SetStatus(model.request, status);
+    models.PollReadiness(model);
+    EXPECT_TRUE(model.status.diagnostic.empty());
+    status.request.cancellationRequested = true;
+    services.SetStatus(model.request, status);
+    models.PollReadiness(model);
+    EXPECT_TRUE(model.status.request.cancellationRequested);
+    status.request.cancellationRequested = false;
+    services.SetStatus(model.request, status);
+    models.PollReadiness(model);
+    ASSERT_FALSE(model.status.request.cancellationRequested);
+
+    // Another generation can share the same underlying resource operation.
+    const auto old = model.request;
+    services.Retire(old);
+    const auto replacement = services.RequestModel(
+        {.path = "resident.ecsmodel", .expectedSceneRuntimeId = scene.GetSceneRuntimeId()}, error);
+    ASSERT_EQ(old.handle.GetIndex(), replacement.handle.GetIndex());
+    ASSERT_NE(old.handle, replacement.handle);
+    status.entityMappings.resize(1);
+    services.SetStatus(replacement, status);
+    LoadedSampleModel stale = model;
+    model.request = replacement;
+    models.PollReadiness(model);
+    EXPECT_EQ(model.status.entityMappings.size(), 1u);
+    models.PollReadiness(stale);
+    EXPECT_EQ(stale.status.state, State::Failed);
+    EXPECT_EQ(stale.status.request.error.code, Resource::ResourceLoadErrorCode::InvalidRequest);
+
+    const auto legacy = services.IWorldEcsRuntimeServices::GetModelState(replacement);
+    ASSERT_TRUE(legacy);
+    EXPECT_FALSE(legacy->canReuseResidentStatus);
+    ASSERT_TRUE(services.CancelModel(replacement));
+    models.PollReadiness(model);
+    EXPECT_EQ(model.status.state, State::Retiring);
+    status.state = State::DeviceLost;
+    status.diagnostic = "lost";
+    services.SetStatus(replacement, status);
+    models.PollReadiness(model);
+    EXPECT_EQ(model.status.state, State::DeviceLost);
+    EXPECT_EQ(model.status.diagnostic, "lost");
+}
 
 TEST(EcsSampleModelLoaderValidation,
      CatalogIdentityStatusAdditionalInstanceAndCancellationStayValueOnly)
@@ -270,6 +444,64 @@ TEST(EcsSampleModelLoaderValidation,
     LoadedSampleModel retry;
     ASSERT_TRUE(models.RequestAdditionalInstance(source, retry, error)) << error;
     EXPECT_EQ(services.GetRequests().size(), 3u);
+}
+
+TEST(EcsSampleModelLoaderValidation,
+     PackageOnlyCatalogModelsRejectSourcePathsAndNonCookedIdentitiesBeforeIO)
+{
+    SceneECS::SceneEcsRuntime scene;
+    RecordingWorldServices services;
+    const Resource::ResourceContentIdentity cookedIdentity = MakeIdentity();
+
+    SampleAssetRegistry sourcePathRegistry({
+        {.id = "package-only-model",
+         .kind = SampleAssetKind::Model,
+         .resolvedPath = "models/source.gltf",
+         .contentIdentity = cookedIdentity,
+         .packageOnly = true},
+    });
+    SampleModelLoader sourcePathLoader(services, scene, sourcePathRegistry);
+    LoadedSampleModel rejectedSourcePath;
+    std::string error;
+    EXPECT_FALSE(sourcePathLoader.RequestByAssetId(
+        "package-only-model", rejectedSourcePath, error));
+    EXPECT_NE(error.find("CookedArtifact .rva"), std::string::npos);
+    EXPECT_TRUE(services.GetRequests().empty());
+
+    Resource::ResourceContentIdentity sourceIdentity = cookedIdentity;
+    sourceIdentity.domain = Resource::ResourceContentIdentityDomain::Source;
+    SampleAssetRegistry sourceIdentityRegistry({
+        {.id = "package-only-model",
+         .kind = SampleAssetKind::Model,
+         .resolvedPath = "cooked/models/model.rva",
+         .contentIdentity = sourceIdentity,
+         .packageOnly = true},
+    });
+    SampleModelLoader sourceIdentityLoader(
+        services, scene, sourceIdentityRegistry);
+    LoadedSampleModel rejectedSourceIdentity;
+    error.clear();
+    EXPECT_FALSE(sourceIdentityLoader.RequestByAssetId(
+        "package-only-model", rejectedSourceIdentity, error));
+    EXPECT_NE(error.find("CookedArtifact .rva"), std::string::npos);
+    EXPECT_TRUE(services.GetRequests().empty());
+
+    SampleAssetRegistry cookedRegistry({
+        {.id = "package-only-model",
+         .kind = SampleAssetKind::Model,
+         .resolvedPath = "cooked/models/model.rva",
+         .contentIdentity = cookedIdentity,
+         .packageOnly = true},
+    });
+    SampleModelLoader cookedLoader(services, scene, cookedRegistry);
+    LoadedSampleModel accepted;
+    error.clear();
+    ASSERT_TRUE(cookedLoader.RequestByAssetId(
+        "package-only-model", accepted, error)) << error;
+    ASSERT_EQ(services.GetRequests().size(), 1u);
+    EXPECT_EQ(services.GetRequests().front().path, "cooked/models/model.rva");
+    EXPECT_EQ(services.GetRequests().front().resourceOptions.expectedContentIdentity,
+              cookedIdentity);
 }
 
 TEST(EcsSampleModelLoaderValidation,

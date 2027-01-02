@@ -1,5 +1,6 @@
 #include "EcsRenderEntityRetirementCoordinator.h"
 
+#include "ResourceSceneAdapters/ECS/PreparedModelBatch.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
 
@@ -73,7 +74,8 @@ namespace
             Entry* entry = Find(token);
             if (entry == nullptr ||
                 (entry->state != EcsSceneAssetRetirementProofState::Presented &&
-                 entry->state != EcsSceneAssetRetirementProofState::NeverPublished))
+                 entry->state != EcsSceneAssetRetirementProofState::NeverPublished &&
+                 entry->state != EcsSceneAssetRetirementProofState::BackendDrained))
             {
                 return false;
             }
@@ -106,6 +108,13 @@ namespace
             ASSERT_EQ(m_entries.size(), 1u);
             m_entries.front().state = state;
         }
+        bool HasConfirmedDeviceLostTeardown() const noexcept override
+        {
+            return m_deviceLostTeardownConfirmed;
+        }
+
+        void ConfirmDeviceLostTeardown() noexcept { m_deviceLostTeardownConfirmed = true; }
+
         void RejectNextProofAcknowledgement() noexcept
         {
             m_rejectNextProofAcknowledgement = true;
@@ -160,6 +169,7 @@ namespace
         uint32 m_beginCallCount = 0;
         uint32 m_proofAcknowledgementCallCount = 0;
         bool m_rejectNextProofAcknowledgement = false;
+        bool m_deviceLostTeardownConfirmed = false;
         bool m_sceneAcknowledgedBeforeProofAcknowledgement = false;
     };
 
@@ -241,8 +251,20 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     SceneEcsRuntime runtime;
     FakeProofGateway gateway(runtime);
     EcsRenderEntityRetirementCoordinator coordinator(runtime, gateway);
-    const ECS::EntityHandle entity = CreateDirectRenderable(runtime);
-    ASSERT_TRUE(runtime.AddFragment<ECS::Tag<SpecializedRenderRetirement>>(entity));
+    PreparedModelBatch batch;
+    batch.sourceModelAssetId = {.value = 9001};
+    PreparedModelNode root;
+    root.temporaryNodeId = 1;
+    root.sourceNodeIdentity = {.value = 1};
+    root.hasMesh = true;
+    root.mesh = {.meshAssetId = {.value = 111}, .submeshCount = 1};
+    root.materialSlots.count = 1;
+    root.materialSlots.values[0].materialAssetId = {.value = 211};
+    batch.nodes.push_back(root);
+    const auto adopted = AdoptPreparedModelBatch(runtime, batch, runtime.GetSceneRuntimeId());
+    ASSERT_TRUE(adopted.IsApplied());
+    const auto entity = adopted.rootEntity;
+    ASSERT_TRUE(runtime.GetRegistry().HasTag<SpecializedRenderRetirement>(entity));
     RequestRenderRetirement(runtime, entity);
 
     TickSuccessfully(runtime);
@@ -379,6 +401,34 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     EXPECT_EQ(coordinator.GetDiagnostics().deviceLostCount, 1u);
     EXPECT_EQ(gateway.GetProofAcknowledgementCallCount(), 0u);
     EXPECT_TRUE(runtime.GetRegistry().IsAlive(entity));
+}
+
+TEST(EcsRenderEntityRetirementCoordinatorValidation,
+     DeviceLostCleanupResumesThePreviouslyAdmittedToken)
+{
+    SceneEcsRuntime runtime;
+    FakeProofGateway gateway(runtime);
+    EcsRenderEntityRetirementCoordinator coordinator(runtime, gateway);
+    const ECS::EntityHandle entity = CreateDirectRenderable(runtime);
+    RequestRenderRetirement(runtime, entity);
+    TickSuccessfully(runtime);
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::DeviceLost);
+    TickSuccessfully(runtime);
+    ASSERT_EQ(gateway.GetBeginCallCount(), 1u);
+
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::BackendDrained);
+    TickSuccessfully(runtime);
+    EXPECT_TRUE(coordinator.HasOutstandingRetirements());
+    EXPECT_TRUE(runtime.GetRegistry().IsAlive(entity));
+    EXPECT_EQ(gateway.GetProofAcknowledgementCallCount(), 0u);
+
+    gateway.ConfirmDeviceLostTeardown();
+    TickSuccessfully(runtime);
+    TickSuccessfully(runtime);
+    EXPECT_FALSE(coordinator.HasOutstandingRetirements());
+    EXPECT_FALSE(runtime.GetRegistry().IsAlive(entity));
+    EXPECT_EQ(gateway.GetBeginCallCount(), 1u);
+    EXPECT_EQ(gateway.GetProofAcknowledgementCallCount(), 1u);
 }
 
 TEST(EcsRenderEntityRetirementCoordinatorValidation,
