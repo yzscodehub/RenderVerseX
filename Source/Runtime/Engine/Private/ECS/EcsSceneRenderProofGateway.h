@@ -44,7 +44,11 @@ namespace RVX
         : public ResourceSceneAdapters::IEcsSceneAssetRetirementProofGateway
     {
     public:
-        explicit EcsSceneRenderProofGateway(EcsFrameExtractor& extractor) noexcept;
+        /** Objects beyond the history are never confirmed, so a model with more parts never finishes loading. */
+        static constexpr size_t DefaultMaxMemberHistory = 128u * 1024u;
+
+        explicit EcsSceneRenderProofGateway(EcsFrameExtractor& extractor,
+                                            size_t maxMemberHistory = DefaultMaxMemberHistory) noexcept;
         ~EcsSceneRenderProofGateway() override;
 
         EcsSceneRenderProofGateway(const EcsSceneRenderProofGateway&) = delete;
@@ -199,6 +203,7 @@ namespace RVX
             const RenderedMember& member) const;
 
         EcsFrameExtractor& m_extractor;
+        const size_t m_maxMemberHistory;
         std::optional<Candidate> m_pendingCandidate;
         // Scratch indices contain exactly the inspected values, while ordered
         // member records retain their original publication and receipt order.

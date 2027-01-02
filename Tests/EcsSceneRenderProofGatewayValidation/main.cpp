@@ -985,6 +985,29 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EXPECT_TRUE(gateway.HasOutstandingProofs());
 }
 
+TEST(EcsSceneRenderProofGatewayValidation, ModelWithManyPartsIsConfirmed)
+{
+    Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
+    const ECS::SceneRuntimeId runtime{438};
+    constexpr uint32 partCount = 10000;
+    constexpr uint32 firstPart = 100;
+    EcsFrameExtractor extractor;
+    EcsSceneRenderProofGateway gateway(extractor);
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
+        MakeOutput(runtime, 1, 77, true, firstPart, 0, 51, 4, false, 0, 31, 3, partCount), 1,
+        EcsFramePublicationDisposition::Accepted,
+        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+
+    std::vector<EcsSceneAssetRenderableVisibilityVersion> versions;
+    for (uint32 part = 0; part < partCount; ++part)
+    {
+        versions.push_back({.entity = ECS::EntityHandle::Create(firstPart + part, 3),
+                            .entityVisibilityWriteVersion = 77});
+    }
+    EXPECT_TRUE(gateway.BuildMinimumResidentPresentationReceipt(
+        runtime, versions.front().entity, versions).has_value());
+}
+
 TEST(EcsSceneRenderProofGatewayValidation,
      LostBoundedHistoryRejectsAbsentRetirementInsteadOfCallingItNeverPublished)
 {
@@ -995,7 +1018,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const uint32 missingHistoryEntityIndex =
         firstEntityIndex + historyCapacity;
     EcsFrameExtractor extractor;
-    EcsSceneRenderProofGateway gateway(extractor);
+    EcsSceneRenderProofGateway gateway(extractor, historyCapacity);
 
     for (uint64 sequence = 1;
          sequence <= historyCapacity + 1U;
