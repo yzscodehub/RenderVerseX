@@ -2,9 +2,9 @@
 
 /**
  * @file AnimationFragments.h
- * @brief Data-only animation and root-motion fragments owned by the Scene ECS.
+ * @brief Data-only animation fragments owned by the Scene ECS.
  *
- * Animation runtime objects, decoded clips, pose evaluators, and physics bodies
+ * Animation runtime objects, decoded clips and pose evaluators
  * deliberately stay outside these fragments.  The AnimationSceneAdapters ECS
  * bridge owns those transient concerns and publishes only these value states.
  */
@@ -18,7 +18,7 @@ namespace RVX::SceneECS
     /** @brief Selects the explicit Scene clock used to evaluate an animator. */
     enum class AnimationEvaluationMode : uint8
     {
-        VariablePrePhysics = 0,
+        Variable = 0,
         Fixed,
     };
 
@@ -29,8 +29,6 @@ namespace RVX::SceneECS
         Active,
         InvalidConfiguration,
         EvaluatorRejected,
-        InvalidPhysicsBinding,
-        RootMotionSequenceRejected,
         PendingDestroy,
     };
 
@@ -78,10 +76,9 @@ namespace RVX::SceneECS
     /** @brief Data-only runtime controls consumed by the ECS animation bridge. */
     struct Animator
     {
-        AnimationEvaluationMode evaluationMode = AnimationEvaluationMode::VariablePrePhysics;
+        AnimationEvaluationMode evaluationMode = AnimationEvaluationMode::Variable;
         float playbackRate = 1.0f;
         bool playing = true;
-        bool rootMotionEnabled = false;
     };
 
     /** @brief Published pose metadata; palette matrices live in the bridge side table. */
@@ -95,33 +92,8 @@ namespace RVX::SceneECS
         uint32 paletteBoneCount = 0;
     };
 
-    /**
-     * @brief Value root-motion message consumed by the Scene-to-Physics stage.
-     *
-     * sourcePoseSequence identifies the exact committed Animation pose that
-     * produced this delta. rootMotionSequence is the independent contiguous
-     * root-motion stream consumed by Physics for baseline, replay, and gap
-     * validation. physicsBodyHandlePacked is the exact packed generation-safe
-     * physics body handle supplied by PhysicsSceneAdapters. Scene intentionally
-     * does not include Physics headers or retain a physics-world pointer.
-     */
-    struct RootMotionIntent
-    {
-        uint64 sceneRuntimeIdValue = 0;
-        ECS::EntityHandle targetEntity = ECS::EntityHandle::Invalid();
-        uint64 physicsBodyHandlePacked = 0;
-        uint64 sourcePoseSequence = 0;
-        uint64 rootMotionSequence = 0;
-        uint64 fixedStepSequence = 0;
-        Vec3 translationDelta{0.0f};
-        Quat rotationDelta{1.0f, 0.0f, 0.0f, 0.0f};
-        bool pending = false;
-        bool sequenceRejected = false;
-    };
-
     static_assert(ECS::Fragment<AnimationSkeletonBinding>);
     static_assert(ECS::Fragment<SkinnedMeshBinding>);
     static_assert(ECS::Fragment<Animator>);
     static_assert(ECS::Fragment<AnimationPoseState>);
-    static_assert(ECS::Fragment<RootMotionIntent>);
 } // namespace RVX::SceneECS

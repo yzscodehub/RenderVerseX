@@ -224,11 +224,9 @@ namespace
     class FakeDevice final : public IRHIDevice
     {
     public:
-        explicit FakeDevice(bool compatibility = false)
+        explicit FakeDevice(bool singleQueue = false)
         {
-            m_backendType = compatibility
-                ? RHIBackendType::DX11
-                : RHIBackendType::DX12;
+            m_backendType = singleQueue ? RHIBackendType::Vulkan : RHIBackendType::DX12;
             m_capabilities.backendType = m_backendType;
             m_capabilities.adapterName = "GPUSceneUploadFake";
             m_capabilities.driverVersion = "1";
@@ -237,25 +235,21 @@ namespace
             m_capabilities.supportsDynamicDescriptorOffsets = true;
             m_capabilities.maxDescriptorSets = 4;
             m_capabilities.supportsExplicitResourceBarriers = true;
-            m_capabilities.supportsDefaultQueueFenceSignal = !compatibility;
-            m_capabilities.supportsExplicitQueueFenceSignal = !compatibility;
-            m_capabilities.supportsQueueFenceWait = !compatibility;
-            m_capabilities.supportsMultiQueueBatchSubmit = !compatibility;
-            m_capabilities.supportsQueueSubmissionPlan = !compatibility;
-            m_capabilities.emulatesQueueFences = compatibility;
-            m_capabilities.supportsAsyncCompute = !compatibility;
+            m_capabilities.supportsDefaultQueueFenceSignal = true;
+            m_capabilities.supportsExplicitQueueFenceSignal = true;
+            m_capabilities.supportsQueueFenceWait = true;
+            m_capabilities.supportsMultiQueueBatchSubmit = true;
+            m_capabilities.supportsQueueSubmissionPlan = true;
+            m_capabilities.supportsAsyncCompute = !singleQueue;
             m_capabilities.dx12.resourceBindingTier = 2;
-            m_capabilities.queueTopology.completionMode = compatibility
-                ? RHIQueueCompletionMode::CompatibilityWaitIdle
-                : RHIQueueCompletionMode::NativeTimeline;
-            m_capabilities.queueTopology.logicalQueueDomains = compatibility
-                ? std::array<GPUQueueDomain, 3>{GPUQueueDomain::Graphics,
-                                                  GPUQueueDomain::Graphics,
-                                                  GPUQueueDomain::Graphics}
-                : std::array<GPUQueueDomain, 3>{GPUQueueDomain::Graphics,
-                                                  GPUQueueDomain::Compute,
-                                                  GPUQueueDomain::Copy};
-            m_capabilities.queueTopology.activeDomainCount = compatibility ? 1 : 3;
+            m_capabilities.vulkan.apiVersion = 1;
+            m_capabilities.queueTopology.completionMode = RHIQueueCompletionMode::NativeTimeline;
+            m_capabilities.queueTopology.logicalQueueDomains = singleQueue
+                ? std::array<GPUQueueDomain, 3>{GPUQueueDomain::Graphics, GPUQueueDomain::Graphics,
+                                                GPUQueueDomain::Graphics}
+                : std::array<GPUQueueDomain, 3>{GPUQueueDomain::Graphics, GPUQueueDomain::Compute,
+                                                GPUQueueDomain::Copy};
+            m_capabilities.queueTopology.activeDomainCount = singleQueue ? 1 : 3;
         }
 
         RHIBufferRef CreateBuffer(const RHIBufferDesc& desc) override
@@ -2599,11 +2593,11 @@ namespace
 
     TEST(GPUSceneUploadValidation, UnissuedOrInactiveCompletionTokensDoNotAdvanceResidency)
     {
-        FakeDevice compatibilityDevice(true);
-        RenderSubmissionTracker compatibilityTracker;
-        ASSERT_TRUE(compatibilityTracker.Initialize(&compatibilityDevice));
+        FakeDevice singleQueueDevice(true);
+        RenderSubmissionTracker singleQueueTracker;
+        ASSERT_TRUE(singleQueueTracker.Initialize(&singleQueueDevice));
         GPUSceneUploader inactiveUploader;
-        ASSERT_TRUE(inactiveUploader.Initialize(&compatibilityDevice, &compatibilityTracker));
+        ASSERT_TRUE(inactiveUploader.Initialize(&singleQueueDevice, &singleQueueTracker));
         GPUSceneDatabase inactiveDatabase;
         GPUSceneTransaction inactiveAdd;
         inactiveAdd.Add(MakeObject(1, 1.0F));
@@ -2611,7 +2605,7 @@ namespace
         inactiveUploader.Observe(inactiveDatabase.GetCommittedMirror(),
                                  inactiveDatabase.GetLastChangeSet());
         FakeCommandContext context;
-        RecordAndExecute(inactiveUploader, compatibilityDevice, context);
+        RecordAndExecute(inactiveUploader, singleQueueDevice, context);
         GPUCompletionToken inactiveToken;
         ASSERT_TRUE(InsertGPUCompletionPoint(
             inactiveToken, {GPUQueueDomain::Compute, 1}));
@@ -2795,28 +2789,12 @@ namespace
         EXPECT_GE(uploader.PollSafeReclaimVersion(), database.GetCommittedVersion());
     }
 
-    TEST(GPUSceneUploadValidation, CompatibilityWaitIdleAndDeviceLostDoNotPermitUnsafeReuse)
+    TEST(GPUSceneUploadValidation, DeviceLostDoesNotPermitUnsafeReuse)
     {
-        FakeDevice compatibilityDevice(true);
-        RenderSubmissionTracker compatibilityTracker;
-        ASSERT_TRUE(compatibilityTracker.Initialize(&compatibilityDevice));
-        GPUSceneUploader compatibilityUploader;
-        ASSERT_TRUE(compatibilityUploader.Initialize(&compatibilityDevice, &compatibilityTracker));
         GPUSceneDatabase database;
         GPUSceneTransaction add;
         add.Add(MakeObject(1, 1.0F));
         ASSERT_TRUE(database.Commit(add).Succeeded());
-        compatibilityUploader.Observe(database.GetCommittedMirror(), database.GetLastChangeSet());
-        FakeCommandContext context;
-        RecordAndExecute(compatibilityUploader, compatibilityDevice, context);
-        const GPUCompletionPoint point = compatibilityTracker.Submit(&context);
-        GPUCompletionToken token;
-        ASSERT_TRUE(InsertGPUCompletionPoint(token, point));
-        compatibilityUploader.NotifySubmission(token);
-        EXPECT_EQ(compatibilityUploader.PollSafeReclaimVersion(), 0U);
-        EXPECT_EQ(compatibilityTracker.Wait(token), GPUCompletionStatus::CompatibilityWaitIdle);
-        EXPECT_GT(compatibilityUploader.PollSafeReclaimVersion(), 0U);
-
         FakeDevice device;
         RenderSubmissionTracker tracker;
         ASSERT_TRUE(tracker.Initialize(&device));

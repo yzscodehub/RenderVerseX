@@ -300,10 +300,6 @@ namespace RVX
         {
             return m_captureRequest;
         }
-        [[nodiscard]] const RenderFeatureSnapshot& GetFeatures() const
-        {
-            return m_features;
-        }
         /** Physical presentation advances even if the frame cannot supply history. */
         [[nodiscard]] uint64 GetLastRenderedFrameSequence() const noexcept
         {
@@ -419,7 +415,6 @@ namespace RVX
             const RenderEnvironmentSnapshot& environment,
             const RenderFrameSettings& settings,
             const RenderFrameCaptureRequest& captureRequest,
-            const RenderFeatureSnapshot& features,
             const RenderSceneDatabase& retainedScene,
             const RenderSceneDatabaseChanges& receiptChanges,
             const RenderResourceRegistry& registry,
@@ -489,7 +484,6 @@ namespace RVX
         RenderEnvironmentSnapshot m_environment{};
         RenderFrameSettings m_settings{};
         RenderFrameCaptureRequest m_captureRequest{};
-        RenderFeatureSnapshot m_features{};
         std::vector<RenderResourceHandle> m_referencedResources;
         std::unordered_map<RenderResourceHandle,
                            uint32,

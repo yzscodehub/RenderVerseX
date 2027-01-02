@@ -78,34 +78,21 @@ for prerequisites and the complete execution checks.
 ## Internal regression fixtures
 
 `RenderVerseSamples --list` enumerates stable development IDs. Automation
-uses these fixtures for controlled workloads and negative cases. For example,
-the parameter grid checks known metallic and roughness combinations, while
-the fixed instance set isolates culling and indirect command generation.
+uses these fixtures for controlled workloads and negative cases. Materials, lights,
+glass and large scenes live in [Samples/Scenes](../Scenes/README.md).
 
 | Id | Purpose | Asset behavior |
 |---|---|---|
 | `model-rendering` | Minimal production model-to-scene rendering | Compatible catalog override |
 | `model-viewer` | User model loading, bounds framing, orbit inspection, optional HDR/EXR environment | Catalog asset or `--model` |
-| `pbr-materials` | 5x5x5 metallic/roughness/base-color parameter cube under texture IBL | PBR model plus required environment |
 | `asset-gallery` | Static multi-model catalog gallery through the production resource path | Three hermetic defaults; `--asset`/`--model` focuses one item |
-| `lighting-shadows` | Directional light and engine-owned cascaded shadow sampling | Fixed caster/receiver fixture |
 | `render-pipeline` | Engine-owned shadow, scene, sky, bloom, and tone-mapping Pass chain | Fixed pipeline fixture |
 | `rendering-stress` | Deterministic retained-scene/GPU-scene stress with fixed object churn profile | `r7-triangle` plus PR workload (`1k` objects, dirty `10`, churn `100`) |
-| `gpu-driven` | Direct/GPU-driven parity over identical scene semantics | Select with `--render-path` |
-| `particle-fire` | Cooked CPU billboard fire: HDR flipbook, additive blend, distortion, reactive mask, and one bounded light hint | Fixed package-only `.rvxvfx` |
-| `particle-smoke` | Cooked CPU billboard smoke: premultiplied blend, required soft depth, and reactive mask | Fixed package-only `.rvxvfx` |
 
 `asset-gallery` intentionally does not offer in-process model switching yet.
 Per-run selection remains deterministic until scene destruction and Resource
 unloading are qualified together; the report marks `RuntimeAssetSwitching` as
 unsupported rather than hiding the limitation.
-
-`pbr-materials` uses a true 5x5x5 validation layout: X varies metallic, Y
-varies perceptual roughness, and Z selects five fixed base-color families. The
-default factor cube and the optional `pbr-material-texture-cube` asset preserve
-identical scene semantics while exercising factor-driven and texture-driven
-metallic/roughness input in separate runs. Automation compares their captures
-instead of consuming a material-parameter axis for implementation provenance.
 
 ## Asset contract
 
@@ -119,10 +106,6 @@ instead of consuming a material-parameter axis for implementation provenance.
   catalog/root pair.
 - Smoke runs accept only redistributable catalog assets with complete license
   and source metadata.
-- Particle VFX scenarios accept only the runner-admitted Effect catalog id; at
-  runtime they read the staged `.rvxvfx` package and its same-directory cooked
-  atlas. They do not import, compile, or read authoring `.rvxparticle`/`.tga`
-  inputs.
 
 Catalog paths are normalized and required to stay under the selected asset
 root. Missing entries, traversal, duplicate ids, incomplete provenance, and
@@ -133,7 +116,7 @@ missing files fail closed.
 Finite automation can use bounded warm-up:
 
 ```text
-RenderVerseSamples --sample pbr-materials --backend dx12 --smoke \
+RenderVerseSamples --sample model-viewer --backend dx12 --smoke \
   --frames 1 --wait-ready --ready-timeout-ms 30000 \
   --ready-max-frames 64 --screenshot actual.ppm --report report.json
 ```
@@ -147,12 +130,7 @@ Reports distinguish requested policy from realized execution. GPU-driven
 success requires a recorded GPU culling graph pass and an indirect submission;
 Direct success requires a Direct execution report and no indirect submission.
 DX12/Vulkan parity gates render the same `gpu-driven` scene twice and require
-zero differing pixels. Metal registers the same gates when built on Apple.
-
-The GFX17 fire/smoke 640×360 DX12/Vulkan Forward+/Deferred matrix is a
-functional gate: it proves a presentation-aligned particle packet, atlas,
-upload, draw, and effect-specific receipt. 1280×720 visual-quality/ROI
-qualification is intentionally reserved for GFX24.
+zero differing pixels.
 
 All product-facing samples are independent controllers under `Scenes/` and are
 registered in `RegisterSamples.cpp`. Low-level backend and contract coverage

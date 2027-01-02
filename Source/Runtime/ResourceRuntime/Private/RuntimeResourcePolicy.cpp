@@ -174,8 +174,7 @@ namespace RVX::Resource
         bool IsCookedArtifactExtension(const std::string& path)
         {
             const std::string extension = GetExtensionLower(path);
-            return extension == ".rva" || extension == ".rvxanim" ||
-                extension == ".rvxvfx";
+            return extension == ".rva" || extension == ".rvxanim";
         }
 
         ResourcePathResolution Deny(ResourcePathResolution resolution,

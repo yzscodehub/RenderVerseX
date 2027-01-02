@@ -59,11 +59,8 @@ std::vector<RHIBackendType> GetAvailableBackends()
 {
     std::vector<RHIBackendType> backends;
 
-#if defined(__APPLE__)
-    backends.push_back(RHIBackendType::Metal);
-#elif defined(_WIN32)
+#if defined(_WIN32)
     backends.push_back(RHIBackendType::DX12);
-    backends.push_back(RHIBackendType::DX11);
     backends.push_back(RHIBackendType::Vulkan);
 #else
     backends.push_back(RHIBackendType::Vulkan);

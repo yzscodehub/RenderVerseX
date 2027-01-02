@@ -16,12 +16,6 @@
 
 namespace RVX::HAL
 {
-    enum class WindowGraphicsApi : uint8
-    {
-        None = 0,
-        OpenGL
-    };
-
     /**
      * @brief Window creation descriptor
      */
@@ -32,7 +26,6 @@ namespace RVX::HAL
         const char* title = "RenderVerseX";
         bool resizable = true;
         bool fullscreen = false;
-        WindowGraphicsApi graphicsApi = WindowGraphicsApi::None;
         bool decorated = true;
         // On Windows, a non-focusing windowed surface first appears behind
         // other applications. Interactive windows retain the platform default.
@@ -82,9 +75,6 @@ namespace RVX::HAL
 
         /// Capture non-owning rendering handles on the main/update thread.
         virtual WindowRenderSurfaceHandles CaptureRenderSurfaceHandles() = 0;
-
-        /// Release a graphics context that was made current during window creation.
-        virtual void ReleaseGraphicsContextFromCurrentThread() = 0;
     };
 
     /**
@@ -93,14 +83,12 @@ namespace RVX::HAL
      * @return Unique pointer to the created window
      */
     std::unique_ptr<IWindow> CreateWindow(const WindowDesc& desc);
-
 } // namespace RVX::HAL
 
 // Backward compatibility - expose in RVX namespace
 namespace RVX
 {
     using WindowDesc = HAL::WindowDesc;
-    using WindowGraphicsApi = HAL::WindowGraphicsApi;
     using Window = HAL::IWindow;
     using HAL::CreateWindow;
 }

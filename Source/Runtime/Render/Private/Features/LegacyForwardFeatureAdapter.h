@@ -141,7 +141,7 @@ namespace RVX
     /**
      * @brief Records ForwardStandard special surfaces after reflection resolve.
      *
-     * Sky, transmission, water, particles, and transparent work consume the
+     * Sky, transmission, and transparent work consume the
      * typed ReflectionOutputs boundary. They deliberately do not receive the
      * opaque-only AO field.
      */

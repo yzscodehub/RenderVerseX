@@ -93,8 +93,6 @@ namespace
             return RVX::RHIBackendType::DX12;
         if (value == "Vulkan")
             return RVX::RHIBackendType::Vulkan;
-        if (value == "Metal")
-            return RVX::RHIBackendType::Metal;
         return std::nullopt;
     }
 
@@ -149,9 +147,6 @@ namespace
         {
             case RVX::RHIBackendType::DX12: return "DX12";
             case RVX::RHIBackendType::Vulkan: return "Vulkan";
-            case RVX::RHIBackendType::Metal: return "Metal";
-            case RVX::RHIBackendType::DX11: return "DX11";
-            case RVX::RHIBackendType::OpenGL: return "OpenGL";
             default: return "None";
         }
     }
@@ -194,7 +189,7 @@ namespace
                 const auto backend = ParseBackend(value);
                 if (!backend.has_value())
                 {
-                    error = "--backend must be DX12, Vulkan, or Metal";
+                    error = "--backend must be DX12 or Vulkan";
                     return false;
                 }
                 options.backend = *backend;
@@ -491,7 +486,6 @@ namespace
                engine.GetLastShutdownDiagnostics().available &&
                engine.GetLastShutdownDiagnostics().clean;
     }
-
 } // namespace
 
 #include "WorldDraw.h"
@@ -555,7 +549,6 @@ namespace
         windowConfig.height = options.height;
         windowConfig.resizable = false;
         windowConfig.focusOnShow = false;
-        windowConfig.graphicsApi = RVX::WindowGraphicsApi::None;
         window->SetConfig(windowConfig);
         auto* resources =
             engine.AddSubsystem<RVX::Resource::ResourceSubsystem>();

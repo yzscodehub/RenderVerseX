@@ -13,7 +13,7 @@
 
 namespace RVX
 {
-    /** Resolved union of executable Water/Particle/Transmission depth demand. */
+    /** Resolved union of executable depth demand. */
     struct SceneDepthSnapshotDemand
     {
         bool valid = false;
@@ -26,14 +26,8 @@ namespace RVX
      * @brief Resolve whether one shared copy is needed without admitting an
      *        unavailable required consumer or copying for skipped optional work.
      */
-    [[nodiscard]] SceneDepthSnapshotDemand ResolveSceneDepthSnapshotDemand(
-        bool waterDepthRequired,
-        bool waterExecutable,
-        bool particleDepthRequested,
-        bool particleDepthRequired,
-        bool particleExecutable,
-        bool transmissionRequired,
-        bool transmissionExecutable);
+    [[nodiscard]] SceneDepthSnapshotDemand ResolveSceneDepthSnapshotDemand(bool transmissionRequired,
+                                                                           bool transmissionExecutable);
 
     [[nodiscard]] bool HasThinTransmissionDraws(
         const RenderPassRecordContext& context) noexcept;
@@ -45,8 +39,8 @@ namespace RVX
         std::string& outFailure);
 
     /**
-     * @brief Creates the one full-resolution D32 copy shared by Water and
-     *        Particle for the current special-surface composition.
+     * @brief Creates the one full-resolution D32 copy shared by glass and
+     *        modules.
      *
      * The caller owns blackboard publication because the selected Forward or
      * Deferred feature is the semantic producer. This helper only owns the

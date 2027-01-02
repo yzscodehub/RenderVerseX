@@ -12,7 +12,7 @@ def main(host: Path, manifest: Path) -> None:
     catalog = json.loads(manifest.read_bytes())
     station = next(sample for sample in catalog["samples"] if sample["id"] == "roadside-station")
     bistro = next(sample for sample in catalog["samples"] if sample["id"] == "bistro-showcase")
-    core = {"render-quality-lab", "model-viewer", "pbr-materials"}
+    core = {"render-quality-lab", "model-viewer"}
     showcases = {"roadside-station", "authored-living-room", "bistro-showcase", "rainfall-gorge"}
     retired = {"service-bay", "workshop-showcase", "courtyard-showcase"}
     if any(sample["id"] in retired for sample in catalog["samples"]):

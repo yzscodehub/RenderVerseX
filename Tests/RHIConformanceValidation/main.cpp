@@ -43,18 +43,7 @@ namespace RVX::Tests
             };
             capabilities.queueTopology.activeDomainCount = 1;
 
-            if (backend == RHIBackendType::DX11 ||
-                backend == RHIBackendType::OpenGL)
-            {
-                capabilities.queueTopology.completionMode =
-                    RHIQueueCompletionMode::CompatibilityWaitIdle;
-                capabilities.emulatesQueueFences = true;
-            }
-            else
-            {
-                capabilities.queueTopology.completionMode =
-                    RHIQueueCompletionMode::NativeTimeline;
-            }
+            capabilities.queueTopology.completionMode = RHIQueueCompletionMode::NativeTimeline;
 
             if (backend == RHIBackendType::DX12)
             {
@@ -70,11 +59,6 @@ namespace RVX::Tests
             else if (backend == RHIBackendType::Vulkan)
             {
                 capabilities.vulkan.apiVersion = 1;
-            }
-            else if (backend == RHIBackendType::OpenGL)
-            {
-                capabilities.opengl.majorVersion = 4;
-                capabilities.opengl.minorVersion = 5;
             }
 
             return capabilities;
@@ -477,21 +461,6 @@ namespace RVX::Tests
             BuildRHIConformanceReport(tier1);
         EXPECT_TRUE(report.validationPassed);
         EXPECT_EQ(report.outcome, RHIConformanceOutcome::Failed);
-
-        RHIConformanceReportDesc compatibility =
-            MakeCompleteReportDesc(RHIBackendType::OpenGL);
-        RHIConformanceCaseResult* compatibilityResource =
-            FindResult(compatibility.caseResults,
-                       RHIConformanceCaseId::ResourceAndViews);
-        ASSERT_NE(compatibilityResource, nullptr);
-        *compatibilityResource = MakeUnsupportedResult(
-            RHIConformanceCaseId::ResourceAndViews,
-            RHIConformanceReasonCode::RequiredCaseUnsupported);
-
-        report = BuildRHIConformanceReport(compatibility);
-        EXPECT_TRUE(report.validationPassed);
-        EXPECT_EQ(report.outcome,
-                  RHIConformanceOutcome::Unsupported);
     }
 
     TEST(RHIConformanceValidation,

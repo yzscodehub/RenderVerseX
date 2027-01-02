@@ -115,7 +115,6 @@ namespace RVX
         virtual void InjectRenderResourceGateway() = 0;
         [[nodiscard]] virtual bool IsWindowInitialized() const noexcept = 0;
         [[nodiscard]] virtual HAL::NativeSurfaceDesc CaptureRenderSurface() = 0;
-        virtual void ReleaseGraphicsContextFromUpdateThread() = 0;
         virtual void ConfigureRender(const RenderRuntimeConfig& config,
                                      const HAL::NativeSurfaceDesc& surface) = 0;
         [[nodiscard]] virtual bool IsRenderReady() const noexcept = 0;

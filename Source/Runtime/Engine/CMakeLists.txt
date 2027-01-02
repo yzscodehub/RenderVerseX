@@ -12,12 +12,13 @@ add_library(RVX_Engine STATIC)
 
 target_sources(RVX_Engine PRIVATE
     Private/Engine.cpp
-    Private/EngineResourceComposition.cpp
     Private/ECS/EcsRenderFramePipeline.cpp
     Private/ECS/EcsRenderEntityRetirementCoordinator.cpp
     Private/ECS/EcsSceneRenderProofGateway.cpp
     Private/ECS/EcsRenderRuntimeComposition.cpp
     Private/ECS/WorldEcsRuntimeComposition.cpp
+    Private/Modules/ModuleHost.cpp
+    Private/Modules/WorldModules.cpp
 )
 
 target_include_directories(RVX_Engine PUBLIC
@@ -37,8 +38,8 @@ target_link_libraries(RVX_Engine PUBLIC
     RVX_RuntimeServices
 
     # World & Scene
-    RVX::Physics
     RVX_World
+    RVX::ModuleApi
 
     # Rendering
     RVX::Render
@@ -54,12 +55,6 @@ target_link_libraries(RVX_Engine PUBLIC
 )
 
 target_link_libraries(RVX_Engine PRIVATE
-    RVX::Audio
-    RVX::Particle
-    RVX::PhysicsSceneAdapters
-    RVX::Scripting
-    RVX::Terrain
-    RVX::Water
 )
 
 add_library(RVX::Engine ALIAS RVX_Engine)

@@ -174,7 +174,7 @@ rvx_add_validation_test(
     TIMEOUT 30
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
 )
-foreach(_rvx_tool rvx lint)
+foreach(_rvx_tool rvx lint modules)
     rvx_add_validation_test(
         LANE unit
         NAME "DeveloperTool_${_rvx_tool}"
@@ -186,7 +186,7 @@ foreach(_rvx_tool rvx lint)
     )
 endforeach()
 set(RVX_VISUAL_GOLDEN_REPORT_SELFTEST_IMAGE
-    "${CMAKE_CURRENT_SOURCE_DIR}/Golden/ModelViewer/R7_DX11_320x180.ppm")
+    "${CMAKE_CURRENT_SOURCE_DIR}/Golden/ModelViewer/R11_GPUDriven_DX12_320x180.ppm")
 if(EXISTS "${RVX_VISUAL_GOLDEN_REPORT_SELFTEST_IMAGE}")
     rvx_add_validation_test(
         LANE unit
@@ -199,17 +199,6 @@ if(EXISTS "${RVX_VISUAL_GOLDEN_REPORT_SELFTEST_IMAGE}")
             --max-different-pixels 0
         BUILD_TARGETS VisualGoldenValidation
         TAGS subsystem.validation suite.visual-golden
-        TIMEOUT 30
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    )
-endif()
-if(TARGET SampleReportContentValidation)
-    rvx_add_validation_test(
-        LANE unit
-        NAME SampleReportContentValidationSelfTest
-        COMMAND $<TARGET_FILE:SampleReportContentValidation> --self-test
-        BUILD_TARGETS SampleReportContentValidation
-        TAGS subsystem.validation suite.sample-report
         TIMEOUT 30
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
@@ -292,15 +281,6 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME EcsPhysicsValidation
-    LANE unit
-    SOURCES EcsPhysicsValidation/main.cpp
-    LIBS RVX::PhysicsSceneAdapters
-    TAGS subsystem.scene subsystem.ecs subsystem.physics
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
     NAME EcsAnimationValidation
     LANE unit
     SOURCES EcsAnimationValidation/main.cpp
@@ -324,11 +304,8 @@ rvx_add_gtest(
     SOURCES EcsAnimationAssetServiceValidation/main.cpp
     LIBS
         RVX::AnimationSceneAdapters
-        RVX::Audio
         RVX::Engine
-        RVX::PhysicsSceneAdapters
         RVX::ResourceSceneAdapters
-        RVX::Scripting
     INCLUDES
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private/ECS
     TAGS subsystem.resource subsystem.scene subsystem.ecs subsystem.animation
@@ -336,29 +313,13 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME EcsAudioValidation
+    NAME GorgeTerrainLodValidation
     LANE unit
-    SOURCES EcsAudioValidation/main.cpp
-    LIBS RVX::Audio
-    TAGS subsystem.scene subsystem.ecs subsystem.audio
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME EcsScriptingValidation
-    LANE unit
-    SOURCES EcsScriptingValidation/main.cpp
-    LIBS RVX::Scripting
-    TAGS subsystem.scripting subsystem.scene subsystem.ecs
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME NatureValidation
-    LANE unit
-    SOURCES NatureValidation/main.cpp
-    LIBS RVX::Nature
-    TAGS subsystem.scene subsystem.ecs
+    SOURCES GorgeTerrainLodValidation/main.cpp
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/GorgeTerrainLod.cpp
+    LIBS RVX::Core
+    INCLUDES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
+    TAGS subsystem.scene
     TIMEOUT 30
 )
 
@@ -433,15 +394,6 @@ rvx_add_gtest(
     SOURCES EcsFrameExtractionValidation/main.cpp
     LIBS RVX::RenderExtraction
     TAGS subsystem.render subsystem.scene subsystem.ecs
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME EcsFeatureSnapshotValidation
-    LANE unit
-    SOURCES EcsFeatureSnapshotValidation/main.cpp
-    LIBS RVX::RenderExtraction
-    TAGS subsystem.render subsystem.scene subsystem.ecs suite.feature
     TIMEOUT 30
 )
 
@@ -561,14 +513,6 @@ if(TARGET RVX::DebugTools)
         TIMEOUT 30
     )
 endif()
-
-rvx_add_gtest(
-    NAME BehaviorTreeValidation
-    LANE unit
-    SOURCES BehaviorTreeValidation/main.cpp
-    LIBS RVX::AI
-    TIMEOUT 30
-)
 
 rvx_add_gtest(
     NAME CoreDebugConfigValidation
@@ -750,16 +694,6 @@ rvx_add_gtest(
     TIMEOUT 30
 )
 
-if(APPLE AND RVX_ENABLE_METAL)
-    rvx_add_gtest(
-        NAME MetalFrameSlotsValidation
-        LANE unit
-        SOURCES NativeRenderLifecycleValidation/MetalFrameSlots.cpp
-        INCLUDES ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI_Metal/Private
-        TIMEOUT 30
-    )
-endif()
-
 rvx_add_gtest(
     NAME RHIContractValidation
     LANE unit
@@ -839,17 +773,6 @@ if(TARGET RVX_SampleCommon)
         LIBS RVX::SampleCommon
         TIMEOUT 30
     )
-    if(Python3_FOUND)
-        rvx_add_validation_test(
-            NAME Gfx25CandidateRunIsolationSelfTest
-            LANE unit
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Scripts/test_gfx25_candidate_runs.py
-            BUILD_TARGETS SampleCLIValidation
-            TAGS product.samples trait.contract
-            TIMEOUT 30
-            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        )
-    endif()
 endif()
 
 if(TARGET RVX_SampleCommon)
@@ -909,39 +832,13 @@ if(TARGET RVX_SampleCommon)
             RVX_EXTERNAL_CATALOG_ROOT_CMAKE_PATH)
         rvx_add_gtest(
             NAME ExternalAssetCatalogValidation
-            LANE qualification
+            LANE integration
             SOURCES ExternalAssetCatalogValidation/main.cpp
             LIBS RVX::SampleCommon
             DEFINES
                 RVX_EXTERNAL_TEST_ASSET_ROOT="${RVX_EXTERNAL_CATALOG_ROOT_CMAKE_PATH}"
             TAGS product.samples trait.external-assets suite.assets
             TIMEOUT 120
-        )
-    endif()
-
-    # GFX17 receipt predicates are ordinary deterministic unit coverage. The
-    # native qualification suite owns the sole suite.gfx17-vfx label.
-    rvx_add_gtest(
-        NAME ParticleVfxSampleValidation
-        LANE unit
-        SOURCES ParticleVfxSampleValidation/main.cpp
-        LIBS RVX::SampleCommon
-        TAGS product.samples subsystem.particle suite.particle-vfx
-        TIMEOUT 30
-    )
-    # GFX18 receipt predicates and immutable sample metadata are ordinary
-    # deterministic unit coverage.  The native qualification matrix owns the
-    # sole GFX18 water qualification tag, so this target deliberately carries only
-    # a distinct, non-qualification tag.
-    if(TARGET RVX_Gfx18SampleScenarios)
-        rvx_add_gtest(
-            NAME WaterSurfaceSampleValidation
-            LANE unit
-            SOURCES WaterSurfaceSampleValidation/main.cpp
-            LIBS RVX::Gfx18SampleScenarios RVX::SampleCommon RVX::ResourceRuntime
-            INCLUDES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-            TAGS product.samples subsystem.water suite.water-sample
-            TIMEOUT 30
         )
     endif()
 endif()
@@ -977,15 +874,6 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME TranslucencyFramePlanValidation
-    LANE unit
-    SOURCES TranslucencyFramePlanValidation/main.cpp
-    LIBS RVX::RenderFoundation
-    TAGS subsystem.render subsystem.translucency suite.contract
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
     NAME RayTracingSceneLifecycleValidation
     LANE unit
     SOURCES RayTracingSceneLifecycleValidation/main.cpp
@@ -996,32 +884,29 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME ParticleRenderValidation
+    NAME ParticleModuleValidation
     LANE unit
-    SOURCES ParticleRenderValidation/main.cpp
-    LIBS RVX::RenderParticles
-    TAGS subsystem.render subsystem.particle
-    TIMEOUT 30
+    SOURCES ParticleModuleValidation/main.cpp
+    LIBS
+        RVX::Particle
+        RVX::Render
+    INCLUDES
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Particle/Private
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
+    TAGS subsystem.particle subsystem.render
 )
 
 rvx_add_gtest(
-    NAME WaterValidation
+    NAME WaterModuleValidation
     LANE unit
-    SOURCES WaterValidation/main.cpp
-    LIBS RVX::Water
-    DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-    TAGS subsystem.water subsystem.scene suite.water
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME WaterRenderValidation
-    LANE unit
-    SOURCES WaterRenderValidation/main.cpp
-    LIBS RVX::RenderWater
-    DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-    TAGS subsystem.render subsystem.water suite.water
-    TIMEOUT 30
+    SOURCES WaterModuleValidation/main.cpp
+            WaterModuleValidation/River.cpp
+    LIBS
+        RVX::Render
+        RVX::Water
+    INCLUDES
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Water/Private
+    TAGS subsystem.water
 )
 
 rvx_add_gtest(
@@ -1376,37 +1261,6 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME UIValidation
-    LANE unit
-    SOURCES UIValidation/main.cpp
-    LIBS
-        RVX::Core
-        RVX::RHI
-        RVX::RenderSurface
-        RVX::UI
-    TIMEOUT 120
-)
-
-rvx_add_gtest(
-    NAME UIRenderPacketValidation
-    LANE unit
-    SOURCES UIRenderPacketValidation/main.cpp
-    LIBS RVX::RenderContracts
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME AudioResourceValidation
-    LANE unit
-    SOURCES AudioResourceValidation/main.cpp
-    LIBS
-        RVX::AssetImport
-        RVX::Core
-        RVX::ResourceRuntime
-    TIMEOUT 120
-)
-
-rvx_add_gtest(
     NAME ResourceDiagnosticsViewValidation
     LANE unit
     SOURCES ResourceDiagnosticsViewValidation/main.cpp
@@ -1556,15 +1410,6 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME CookedParticleEffectArtifactValidation
-    LANE unit
-    SOURCES CookedParticleEffectArtifactValidation/main.cpp
-    LIBS RVX::Core RVX::ResourceRuntime
-    TAGS subsystem.particle subsystem.resource suite.cook trait.artifact
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
     NAME CookedMaterialLoaderValidation
     LANE unit
     SOURCES CookedMaterialLoaderValidation/main.cpp
@@ -1612,46 +1457,7 @@ rvx_add_gtest(
     TIMEOUT 120
 )
 
-if(RVX_ENABLE_GFX24_QUALIFICATION)
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-
-    # This target has no generated binary: it owns the immutable Python
-    # contract inputs so suite builds fail if any validator source is absent.
-    add_custom_target(RenderQualityMetricsValidation
-        DEPENDS
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_bundle.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_performance.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_series.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/render_quality_golden.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/render_quality_performance_baseline.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/run_render_quality_performance_calibration.ps1"
-            "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py"
-    )
-    rvx_register_module_target(
-        TARGET RenderQualityMetricsValidation
-        MODULE Tests
-        INFRASTRUCTURE
-    )
-
-    # Keep the cross-backend evidence comparator independently discoverable in
-    # the Unit lane. It validates only hermetic fixture evidence; native
-    # raster capture remains owned by the required GFX24 suites.
-    add_custom_target(RenderQualityCrossBackendValidation
-        DEPENDS
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_bundle.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_series.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/compare_render_quality_backends.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_cross_backend.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py"
-            "${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Policies/cross-backend-visual-policy-v1.json"
-            "${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Manifests/renderverse-samples.json"
-    )
-    rvx_register_module_target(
-        TARGET RenderQualityCrossBackendValidation
-        MODULE Tests
-        INFRASTRUCTURE
-    )
-
+if(TARGET RVX_Gfx24SampleScenarios)
     rvx_add_gtest(
         NAME RenderQualityLabSampleValidation
         LANE unit
@@ -1662,8 +1468,8 @@ if(RVX_ENABLE_GFX24_QUALIFICATION)
             RVX::SampleScenarioContracts
             RVX::Engine
         INCLUDES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-        TAGS product.samples subsystem.render trait.contract suite.gfx24-qualification
-        SUITE gfx24-qualification
+        TAGS product.samples subsystem.render trait.contract suite.render-quality
+        SUITE render-quality
         TIMEOUT 30
     )
     # The Scenario target deliberately keeps its public module include roots
@@ -1675,80 +1481,11 @@ if(RVX_ENABLE_GFX24_QUALIFICATION)
         RVX_Core
         RVX_ECS
         RVX_Geometry
-        Particle
-        RVX_Physics
+        RVX_ModuleApi
         RVX_RenderContracts
         RVX_ResourceRuntime
         RVX_ResourceSceneAdapters
         RVX_Scene
-        RVX_Water
         RVX_World
-    )
-
-    # Discover every Python case instead of one subprocess-heavy CTest.
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py")
-    execute_process(
-        COMMAND ${Python3_EXECUTABLE}
-            "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py"
-            --list-tests
-        RESULT_VARIABLE _rvx_quality_discovery_result
-        OUTPUT_VARIABLE _rvx_quality_test_inventory
-        ERROR_VARIABLE _rvx_quality_discovery_error
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        TIMEOUT 20)
-    if(NOT "${_rvx_quality_discovery_result}" STREQUAL "0")
-        message(FATAL_ERROR "Render quality unit discovery failed: ${_rvx_quality_discovery_error}")
-    endif()
-    string(JSON _rvx_quality_test_count LENGTH "${_rvx_quality_test_inventory}")
-    if(_rvx_quality_test_count LESS 1)
-        message(FATAL_ERROR "Render quality unit discovery returned zero tests")
-    endif()
-    math(EXPR _rvx_quality_last_test "${_rvx_quality_test_count} - 1")
-    foreach(_rvx_quality_test_index RANGE 0 ${_rvx_quality_last_test})
-        string(JSON _rvx_quality_test GET "${_rvx_quality_test_inventory}" ${_rvx_quality_test_index})
-        if(NOT _rvx_quality_test MATCHES "^[A-Za-z0-9_.]+$")
-            message(FATAL_ERROR "Invalid discovered Python test: ${_rvx_quality_test}")
-        endif()
-        rvx_add_validation_test(
-        LANE unit
-        NAME RenderQualityMetricsValidationSelfTest.${_rvx_quality_test}
-        COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py
-            -v ${_rvx_quality_test}
-        BUILD_TARGETS RenderQualityMetricsValidation
-        REQUIRED_FILES
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_bundle.py
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_performance.py
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_series.py
-            ${CMAKE_SOURCE_DIR}/Scripts/render_quality_golden.py
-            ${CMAKE_SOURCE_DIR}/Scripts/render_quality_performance_baseline.py
-            ${CMAKE_SOURCE_DIR}/Scripts/run_render_quality_performance_calibration.ps1
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py
-        TAGS subsystem.render trait.contract suite.gfx24-qualification
-        SUITE gfx24-qualification
-        TIMEOUT 60
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    )
-    endforeach()
-
-    rvx_add_validation_test(
-        LANE unit
-        NAME RenderQualityCrossBackendValidationSelfTest
-        COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_cross_backend.py
-            -v
-        BUILD_TARGETS RenderQualityCrossBackendValidation
-        REQUIRED_FILES
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_bundle.py
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_series.py
-            ${CMAKE_SOURCE_DIR}/Scripts/compare_render_quality_backends.py
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_cross_backend.py
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py
-            ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Policies/cross-backend-visual-policy-v1.json
-            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Manifests/renderverse-samples.json
-        TAGS subsystem.render trait.contract suite.cross-backend
-        TIMEOUT 60
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     )
 endif()

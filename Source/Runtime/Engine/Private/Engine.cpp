@@ -7,16 +7,14 @@
 
 #include "ECS/EcsRenderRuntimeComposition.h"
 #include "ECS/WorldEcsRuntimeComposition.h"
+#include "Modules/ModuleHost.h"
 #include "Core/Job/JobSystem.h"
 #include "Core/Log.h"
-#include "Particle/ECS/ParticleEcsRuntimeGateway.h"
 #include "Render/RenderSubsystem.h"
 #include "RenderContracts/RenderFrameValidation.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Time/Time.h"
 #include "Runtime/Window/WindowSubsystem.h"
-#include "Terrain/ECS/TerrainEcsRuntimeGateway.h"
-#include "Water/ECS/WaterEcsRuntimeGateway.h"
 #include "World/World.h"
 
 #include <algorithm>
@@ -41,13 +39,11 @@ namespace
                code == RenderShutdownCode::AlreadyStopped;
     }
 
-    [[nodiscard]] uint32 ComputeRequestedFixedSteps(
-        float64 accumulator,
-        float64 fixedDeltaSeconds,
-        uint32 maxSubSteps) noexcept
+    [[nodiscard]] uint32 ComputeRequestedFixedSteps(float64 accumulator, float64 fixedDeltaSeconds,
+                                                    uint32 maxSteps) noexcept
     {
-        if (!std::isfinite(accumulator) || !std::isfinite(fixedDeltaSeconds) ||
-            fixedDeltaSeconds <= 0.0 || maxSubSteps == 0)
+        if (!std::isfinite(accumulator) || !std::isfinite(fixedDeltaSeconds) || fixedDeltaSeconds <= 0.0 ||
+            maxSteps == 0)
         {
             return 0;
         }
@@ -60,8 +56,7 @@ namespace
 
         const float64 bounded = std::min(
             available,
-            std::min(static_cast<float64>(maxSubSteps),
-                     static_cast<float64>(std::numeric_limits<uint32>::max())));
+            std::min(static_cast<float64>(maxSteps), static_cast<float64>(std::numeric_limits<uint32>::max())));
         return static_cast<uint32>(bounded);
     }
 
@@ -77,7 +72,7 @@ namespace
 } // namespace
 
 Engine::Engine(EngineRuntimeDependencies dependencies)
-    : m_runtimeDependencies(std::move(dependencies))
+    : m_runtimeDependencies(std::move(dependencies)), m_modules(std::make_unique<ModuleHost>())
 {
     if (s_instance == nullptr)
     {
@@ -172,6 +167,14 @@ bool Engine::Initialize()
         return fail("invalid-render-frame-settings");
     }
 
+    // A missing module is a mistake in the application. Say so before anything starts.
+    std::string moduleError;
+    if (!m_modules->Register(moduleError))
+    {
+        RVX_CORE_ERROR("{}", moduleError);
+        return fail("module-registration-failed");
+    }
+
     const char* stage = "runtime-initialization-failed";
     try
     {
@@ -212,18 +215,11 @@ bool Engine::Initialize()
                     m_ecsAnimationAssetService->CreateResolver());
         }
 
-        if (resources == nullptr || !resources->GetManager().IsInitialized())
+        stage = "module-start-failed";
+        if (!m_modules->Start(moduleError))
         {
-            RVX_CORE_WARN(
-                "ECS feature runtime gateways are unavailable because ResourceSubsystem is not active; World creation will fail closed.");
-        }
-        else
-        {
-            stage = "feature-gateway-construction-failed";
-            m_particleEcsGateway = std::make_unique<Particle::ParticleEcsRuntimeGateway>(
-                resources->GetManager(), resources);
-            m_waterEcsGateway = std::make_unique<Water::WaterEcsRuntimeGateway>();
-            m_terrainEcsGateway = std::make_unique<Terrain::TerrainEcsRuntimeGateway>();
+            RVX_CORE_ERROR("{}", moduleError);
+            return fail(stage);
         }
     }
     catch (const std::exception& exception)
@@ -393,32 +389,18 @@ void Engine::Shutdown()
     }
     if (!deviceLostBeforeWorldDrain && !m_worlds.empty() && m_ecsRenderComposition)
     {
-        if (const auto* render = GetSubsystem<RenderSubsystem>())
+        // Removing a World needs scene updates to reach Render. Without a surface or
+        // a device there are none, so stop Render and let that retire the rest.
+        const bool deviceLost = m_ecsRenderComposition->IsRenderDeviceLost();
+        if (deviceLost || m_ecsRenderComposition->IsPresentationSurfaceUnavailable())
         {
-            const auto diagnostics = render->GetDiagnosticsSnapshot();
-            const bool presentationWasRejected =
-                diagnostics.lastUnpresentedFrameSequence >
-                diagnostics.lastPresentedFrameSequence;
-            // A failed diagnostic graph may never reach submission. Only the
-            // normal StopRender and confirmed backend drain below can then
-            // retire pending ECS proofs. No Present is synthesized.
-            const bool diagnosticGraphRejected =
-                m_config.renderRuntime.graphicsOnlyForPassDiagnostics &&
-                diagnostics.HasUnsubmittedGraphFailure();
-            const bool deviceLost = m_ecsRenderComposition->IsRenderDeviceLost();
-            if (deviceLost || presentationWasRejected || diagnosticGraphRejected ||
-                m_ecsRenderComposition->IsPresentationSurfaceUnavailable())
+            const bool drained = deviceLost ? m_ecsRenderComposition->TryDrainDeviceLostRender()
+                                            : m_ecsRenderComposition->TryDrainUnavailablePresentation();
+            if (drained)
             {
-                const bool drained = deviceLost
-                    ? m_ecsRenderComposition->TryDrainDeviceLostRender()
-                    : m_ecsRenderComposition->TryDrainUnavailablePresentation();
-                if (drained)
-                {
-                    ShutdownWorlds();
-                }
-                shutdown.render =
-                    m_ecsRenderComposition->GetStats().lastShutdownResult;
+                ShutdownWorlds();
             }
+            shutdown.render = m_ecsRenderComposition->GetStats().lastShutdownResult;
         }
     }
     shutdown.worldCountAfterShutdown = m_worlds.size();
@@ -445,12 +427,9 @@ void Engine::Shutdown()
     }
     shutdown.render = m_lastRenderShutdownResult;
 
-    // Every World composition has completed its owner-thread drain, including feature bridge
-    // side tables and frozen feature snapshots. The Engine-global gateways can now release their
-    // final Resource leases while ResourceSubsystem is still initialized.
-    m_terrainEcsGateway.reset();
-    m_waterEcsGateway.reset();
-    m_particleEcsGateway.reset();
+    // Every World composition has completed its owner-thread drain. The modules can now
+    // release their last resources while ResourceSubsystem is still initialized.
+    m_modules->Stop();
 
     // All World drains completed above. Release evaluator-owned immutable leases before the
     // request service cancels its remaining scene-qualified subscriptions, while Resource is
@@ -481,6 +460,16 @@ void Engine::Shutdown()
     m_lastShutdownDiagnostics = std::move(shutdown);
     RVX_CORE_INFO("=== RenderVerseX Engine Shutdown Complete ===");
 }
+
+void Engine::AddModule(std::unique_ptr<IModule> module)
+{
+    if (!m_modules->Add(std::move(module)))
+    {
+        RVX_CORE_ERROR("Add modules before the engine is initialized");
+    }
+}
+
+const ModuleServices& Engine::GetModuleServices() const { return m_modules->GetServices(); }
 
 World* Engine::CreateWorld(const std::string& name)
 {
@@ -526,16 +515,6 @@ World* Engine::CreateWorld(const WorldConfig& config)
             config.name);
         return nullptr;
     }
-    if ((config.features.particles && m_particleEcsGateway == nullptr) ||
-        (config.features.water && m_waterEcsGateway == nullptr) ||
-        (config.features.terrain && m_terrainEcsGateway == nullptr))
-    {
-        RVX_CORE_ERROR(
-            "Cannot create World '{}' without its requested ECS feature runtime gateways",
-            config.name);
-        return nullptr;
-    }
-
     const auto existing = m_worlds.find(config.name);
     if (existing != m_worlds.end())
     {
@@ -561,17 +540,13 @@ World* Engine::CreateWorld(const WorldConfig& config)
         entry.world = std::make_unique<World>(config);
 
         WorldEcsRuntimeCompositionOptions options;
-        options.physicsConfig = config.physics;
-        options.enablePhysics = config.features.physics;
         options.enableAnimation = config.features.animation;
         if (options.enableAnimation)
         {
             options.animationAssetService = m_ecsAnimationAssetService;
             options.resourceAnimationEvaluator = m_resourceAnimationEvaluator;
         }
-        options.particleGateway = config.features.particles ? m_particleEcsGateway.get() : nullptr;
-        options.waterGateway = config.features.water ? m_waterEcsGateway.get() : nullptr;
-        options.terrainGateway = config.features.terrain ? m_terrainEcsGateway.get() : nullptr;
+        options.modules = m_modules.get();
         Resource::ResourceSubsystem* resources = GetSubsystem<Resource::ResourceSubsystem>();
         entry.ecsRuntime = std::make_unique<WorldEcsRuntimeComposition>(
             entry.world->GetSceneEcsRuntime(),
@@ -580,7 +555,8 @@ World* Engine::CreateWorld(const WorldConfig& config)
             std::move(options));
         if (!entry.ecsRuntime->Initialize())
         {
-            RVX_CORE_ERROR("Failed to initialize ECS composition for World '{}'", config.name);
+            RVX_CORE_ERROR("Failed to initialize ECS composition for World '{}': {}", config.name,
+                           entry.ecsRuntime->GetDiagnostics().lastDiagnostic);
             return nullptr;
         }
 
@@ -688,27 +664,25 @@ void Engine::TickWorlds(float deltaTime)
             m_effectSimulationTick == std::numeric_limits<uint64>::max() ?
                 std::numeric_limits<uint64>::max() :
                 m_effectSimulationTick + 1;
-        const Physics::PhysicsWorldConfig& physics = entry.world->GetConfig().physics;
-        request.sceneTick.fixedDeltaSeconds = physics.fixedTimeStep;
+        request.sceneTick.fixedDeltaSeconds = m_config.fixedStepSeconds;
 
-        if (std::isfinite(deltaTime) && deltaTime >= 0.0f &&
-            std::isfinite(physics.fixedTimeStep) && physics.fixedTimeStep > 0.0f)
+        if (std::isfinite(deltaTime) && deltaTime >= 0.0f && std::isfinite(m_config.fixedStepSeconds) &&
+            m_config.fixedStepSeconds > 0.0f)
         {
             entry.fixedTimeAccumulatorSeconds += static_cast<float64>(deltaTime);
-            const uint32 requested = ComputeRequestedFixedSteps(
-                entry.fixedTimeAccumulatorSeconds,
-                static_cast<float64>(physics.fixedTimeStep),
-                physics.maxSubSteps);
+            const uint32 requested = ComputeRequestedFixedSteps(entry.fixedTimeAccumulatorSeconds,
+                                                                static_cast<float64>(m_config.fixedStepSeconds),
+                                                                m_config.maxFixedStepsPerFrame);
             request.sceneTick.fixedStepCount = requested;
         }
 
         const WorldEcsRuntimeCompositionTickResult result = entry.ecsRuntime->Tick(request);
         // Keep unadvanced time for a new step sequence. A post-simulation
-        // failure must not cause physics or its input commands to run twice.
-        if (result.fixedStepsConsumed != 0 && physics.fixedTimeStep > 0.0f)
+        // failure must not cause the simulation or its input commands to run twice.
+        if (result.fixedStepsConsumed != 0 && m_config.fixedStepSeconds > 0.0f)
         {
-            const float64 executedSeconds = static_cast<float64>(result.fixedStepsConsumed) *
-                                            static_cast<float64>(physics.fixedTimeStep);
+            const float64 executedSeconds =
+                static_cast<float64>(result.fixedStepsConsumed) * static_cast<float64>(m_config.fixedStepSeconds);
             entry.fixedTimeAccumulatorSeconds = std::max(
                 0.0,
                 entry.fixedTimeAccumulatorSeconds - executedSeconds);
@@ -752,8 +726,7 @@ void Engine::FinalizeDestroyRequestedWorlds(float deltaTime)
     }
 
     WorldEcsRuntimeCompositionTickRequest request;
-    const Physics::PhysicsWorldConfig& physics = active->world->GetConfig().physics;
-    request.sceneTick.fixedDeltaSeconds = physics.fixedTimeStep;
+    request.sceneTick.fixedDeltaSeconds = m_config.fixedStepSeconds;
     if (!active->ecsRuntime->PrepareForShutdown(request))
     {
         RVX_CORE_DEBUG("ECS World shutdown drain pending: {}",
@@ -908,10 +881,14 @@ bool Engine::InitializeSubsystems()
             *window,
             std::move(m_runtimeDependencies.shaderPrograms),
             [this]() { return m_subsystems.DeinitializeSubsystem<RenderSubsystem>(); });
+        RenderRuntimeConfig renderConfig = m_config.renderRuntime;
+        for (const ModuleHost::Entry& entry : m_modules->GetModules())
+        {
+            const std::vector<RenderFeatureFactory>& features = entry.registry.GetRenderFeatures();
+            renderConfig.features.insert(renderConfig.features.end(), features.begin(), features.end());
+        }
         m_ecsRenderComposition = std::make_unique<EcsRenderRuntimeComposition>(
-            m_config.renderRuntime,
-            m_config.initialRenderFrameSettings,
-            std::move(services));
+            renderConfig, m_config.initialRenderFrameSettings, std::move(services));
         if (!m_ecsRenderComposition->PrepareBeforeSubsystemInitialization())
         {
             RVX_CORE_ERROR("Failed to prepare ECS Render composition");
@@ -1060,9 +1037,7 @@ bool Engine::DrainFailedInitialization(EngineShutdownDiagnostics& shutdown)
 
     // Failed initialization never publishes a World, so no bridge consumer can retain these
     // owners. Release them before ResourceSubsystem is deinitialized.
-    m_terrainEcsGateway.reset();
-    m_waterEcsGateway.reset();
-    m_particleEcsGateway.reset();
+    m_modules->Stop();
 
     // An unconfigured prepared owner has no Render state or proof to drain.
     m_ecsRenderComposition.reset();

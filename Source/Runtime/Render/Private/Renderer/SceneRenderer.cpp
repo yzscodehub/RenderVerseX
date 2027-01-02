@@ -19,7 +19,6 @@
 #include "Lighting/StaticLocalShadowCache.h"
 #include "ShaderContracts/ShaderProgramProvider.h"
 #include "Context/RenderContextInternal.h"
-#include "Diagnostics/FrameFeatureUploads.h"
 #include "GPUScene/GPUSceneUpdate.h"
 #include "GPUScene/GPUSceneUploader.h"
 #include "Features/DefaultRenderComposition.h"
@@ -66,6 +65,7 @@
 #include "Render/PostProcess/Vignette.h"
 #include "Render/RayTracing/RayTracingScene.h"
 #include "Render/Reflection/ReflectionFramePlan.h"
+#include "Renderer/Wind.h"
 #include "Renderer/RenderPassRegistry.h"
 #include "Renderer/SceneDrawPreparation.h"
 #include "Renderer/SceneRendererEvidence.h"
@@ -132,7 +132,7 @@ bool SceneRenderer::SetupDefaultRenderFeatures()
         ? RenderContextInternalAccess::GetSubmissionTracker(*m_renderContext)
         : nullptr;
     dependencies.shaderProgramProvider = m_shaderProgramProvider.get();
-    dependencies.featureSnapshot = m_featureSnapshot.get();
+    dependencies.moduleFeatures = m_moduleFeatures;
     dependencies.shadowConfig = m_shadowPassConfig;
     dependencies.reverseZ = m_pipelineCache != nullptr &&
         m_pipelineCache->GetConfig().reverseZ;
@@ -292,11 +292,8 @@ namespace
     {
         switch (backend)
         {
-            case RHIBackendType::DX11: return "dx11";
             case RHIBackendType::DX12: return "dx12";
             case RHIBackendType::Vulkan: return "vulkan";
-            case RHIBackendType::Metal: return "metal";
-            case RHIBackendType::OpenGL: return "opengl";
             case RHIBackendType::None: break;
         }
         return "invalid";
@@ -452,19 +449,6 @@ namespace
         }
     }
 
-    [[nodiscard]] const std::shared_ptr<const RenderFeatureChannelRegistry>&
-    GetBuiltinRenderFeatureChannelRegistry()
-    {
-        static const auto registry =
-            std::make_shared<const RenderFeatureChannelRegistry>(
-                CreateBuiltinRenderFeatureChannelRegistry());
-        return registry;
-    }
-
-
-
-
-
     void PopulateSubmissionMeasurement(RenderPolicyDiagnostics& diagnostics)
     {
         RenderPolicyMeasurement& measurement = diagnostics.measurement;
@@ -556,8 +540,6 @@ namespace
             settings.enabled;
         return settings;
     }
-
-
 }
 
 bool SceneRendererExternalTargetDesc::IsValid() const
@@ -633,11 +615,8 @@ bool SceneRenderer::SupportsHDRSceneColor() const
 
     switch (device->GetBackendType())
     {
-        case RHIBackendType::DX11:
         case RHIBackendType::DX12:
         case RHIBackendType::Vulkan:
-        case RHIBackendType::Metal:
-        case RHIBackendType::OpenGL:
             return true;
         case RHIBackendType::Auto:
         case RHIBackendType::None:
@@ -1571,7 +1550,6 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
         diagnostics.transparentPreflightFailed = transparentStats.preflightFailed;
         diagnostics.transparentExecutionFailed = transparentStats.executionFailed;
     }
-    diagnostics.featureExtractionStats = m_featureExtractionStats;
     diagnostics.pointLightCount = m_localLightingStats.pointLightCount;
     diagnostics.spotLightCount = m_localLightingStats.spotLightCount;
     diagnostics.lightConstantsBufferReady = m_localLightingStats.lightConstantsBufferReady;
@@ -1758,7 +1736,7 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
         rasterInput, std::move(diagnostics.gpuDrivenCullingStats));
     diagnostics.gpuDrivenCullingStats = std::move(raster.culling);
     diagnostics.instancing = raster.instancing;
-    diagnostics.vegetationVelocityDraws = raster.vegetationVelocityDraws;
+    diagnostics.windVelocityDraws = raster.windVelocityDraws;
     diagnostics.hzbRequested =
         m_preparedSceneDraws->visibility.diagnostics.occlusionRequested ||
         diagnostics.gpuDrivenCullingStats.occlusionRequestedButUnavailable;
@@ -1954,10 +1932,6 @@ void SceneRenderer::PrepareFrameApplyResources(
     {
         FindCompositionPass<TransparentPass>()->SetResourceRegistry(&registry);
     }
-    if (FindCompositionPass<ParticleFeaturePass>())
-    {
-        FindCompositionPass<ParticleFeaturePass>()->SetResourceRegistry(&registry);
-    }
     if (FindCompositionPass<SkyboxPass>())
     {
         FindCompositionPass<SkyboxPass>()->SetResourceRegistry(&registry);
@@ -1999,6 +1973,7 @@ RenderFrameApplyResult SceneRenderer::ApplyFrameV5(
         // reach RHI binding. Preserve the accepted scene's request separately
         // so diagnostics can still distinguish it from no IBL request.
         m_environmentIBLRequested = environmentIBLRequested;
+        m_channels = frame.GetChannels();
         m_reflectionFrameOwner->CaptureProbeSnapshots(scene);
     }
     return FinalizeFrameApply(frame, std::move(result), registry);
@@ -2293,100 +2268,19 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         frameSettings.rayTracing.gpuTimingAdjustmentFrameCount;
     ApplyRayTracingBudgetSettings(rayTracingBudget);
 
-    m_featureSnapshot = std::make_shared<const RenderFeatureSnapshot>(
-        m_renderScene.GetFeatures());
-    const RenderFeatureSnapshotMetadata featureMetadata =
-        m_featureSnapshot->GetMetadata();
-    m_viewData.currentVegetationWind = Vec4(0.0f);
-    m_viewData.previousVegetationWind = Vec4(0.0f);
-    m_viewData.natureAttributeFlags = 0;
-    if (featureMetadata.complete && m_featureSnapshot->landscape.size() == 1 &&
-        m_featureSnapshot->landscape.front().ValidateChannel() == RenderFeatureChannelValidationCode::Valid &&
-        m_featureSnapshot->landscape.front().IsStructurallyValid())
-    {
-        m_viewData.natureAttributeFlags |= ViewData::RVX_LANDSCAPE_ATTRIBUTES;
-    }
-    // The first Nature implementation is one wind field over a Direct scene.
-    if (featureMetadata.complete && m_featureSnapshot->vegetation.size() == 1 &&
-        frameSettings.gpuCulling.mode == RenderGPUDrivenMode::ForceDisabled &&
-        frameSettings.instancingMode == RenderInstancingMode::Disabled)
-    {
-        const VegetationRenderSnapshotItem& vegetation = m_featureSnapshot->vegetation.front();
-        const double time = m_renderScene.GetViewFamily().effectTime.simulationSeconds;
-        if (vegetation.ValidateChannel() == RenderFeatureChannelValidationCode::Valid &&
-            vegetation.IsStructurallyValid() && vegetation.density > 0.0f &&
-            std::isfinite(time))
-        {
-            m_viewData.natureAttributeFlags |= ViewData::RVX_FOLIAGE_ATTRIBUTES;
-            const double magnitude = std::hypot(
-                static_cast<double>(vegetation.wind.x), static_cast<double>(vegetation.wind.z));
-            if (magnitude > 0.0)
-            {
-                const double displacementScale =
-                    RVX_NATURE_MAX_WIND_OFFSET_METERS / std::max(1.0, magnitude);
-                constexpr double RVX_WIND_ANGULAR_FREQUENCY = 1.8;
-                constexpr double RVX_WIND_PERIOD = 6.283185307179586 / RVX_WIND_ANGULAR_FREQUENCY;
-                const float phase = static_cast<float>(
-                    std::fmod(time, RVX_WIND_PERIOD) * RVX_WIND_ANGULAR_FREQUENCY);
-                m_viewData.currentVegetationWind = Vec4(
-                    static_cast<float>(vegetation.wind.x * displacementScale),
-                    static_cast<float>(vegetation.wind.z * displacementScale), phase, 1.0f);
-            }
-        }
-    }
+    m_viewData.modulesMayDraw = m_channels.GetChannelCount() != 0;
+    m_viewData.currentWind =
+        EvaluateWind(frameSettings.wind, m_renderScene.GetViewFamily().effectTime.simulationSeconds);
     const bool previousWindAvailable = !result.temporalHistoryReset &&
         m_activeViewHistoryAvailability.has_value() &&
         m_activeViewHistoryAvailability->available &&
         presentedStateMatchesView;
-    m_viewData.previousVegetationWind = previousWindAvailable
-        ? m_presentedTemporalPresentationState->vegetationWind
-        : m_viewData.currentVegetationWind;
+    m_viewData.previousWind =
+        previousWindAvailable ? m_presentedTemporalPresentationState->wind : m_viewData.currentWind;
     if (m_pendingTemporalPresentationState)
     {
-        m_pendingTemporalPresentationState->vegetationWind = m_viewData.currentVegetationWind;
+        m_pendingTemporalPresentationState->wind = m_viewData.currentWind;
     }
-    m_featureExtractionStats = {};
-    m_featureExtractionStats.attempted = true;
-    m_featureExtractionStats.usedProviderPath = true;
-    m_featureExtractionStats.requiresLegacyFallback = false;
-    m_featureExtractionStats.snapshotSchemaVersion =
-        featureMetadata.schemaVersion;
-    m_featureExtractionStats.snapshotSequence = featureMetadata.sequence;
-    m_featureExtractionStats.snapshotComplete = featureMetadata.complete;
-    m_featureExtractionStats.providerCount = featureMetadata.providerCount;
-    m_featureExtractionStats.skippedProviderCount =
-        featureMetadata.skippedProviderCount;
-    m_featureExtractionStats.particleItemCount =
-        featureMetadata.particleItemCount;
-    m_featureExtractionStats.waterItemCount =
-        featureMetadata.waterItemCount;
-    m_featureExtractionStats.terrainItemCount =
-        featureMetadata.terrainItemCount;
-    for (const ParticleRenderSnapshotItem& item :
-         m_featureSnapshot->particles.items)
-    {
-        if (item.payloadStatus ==
-            ParticleRenderSnapshotPayloadStatus::MetadataOnly)
-        {
-            ++m_featureExtractionStats.particleMetadataOnlyCount;
-        }
-        if (item.IsCpuPacketReady())
-        {
-            ++m_featureExtractionStats.particleCpuPacketReadyCount;
-        }
-        if (item.sortingSupported)
-        {
-            ++m_featureExtractionStats.particleSortingSupportedCount;
-        }
-    }
-      if (FindCompositionPass<ParticleFeaturePass>())
-      {
-          FindCompositionPass<ParticleFeaturePass>()->SetSnapshot(&m_featureSnapshot->particles);
-      }
-      if (FindCompositionPass<WaterFeaturePass>())
-      {
-          FindCompositionPass<WaterFeaturePass>()->SetSnapshot(&m_featureSnapshot->water);
-      }
 
     const RenderEnvironmentSnapshot& environment =
         m_renderScene.GetEnvironment();
@@ -2802,43 +2696,11 @@ bool SceneRenderer::CollectRenderQualityPerformanceTelemetry(
                 cumulativeUploadBytes))
             return false;
 
-        // Particle and water uploads are not monotonic mutation totals. We
-        // retain them separately and fold them into the exact-frame delta in
-        // the session.  A stale stats record would otherwise attribute a later
-        // frame's VFX upload to this presented receipt.
-        const ParticleFeaturePassStats& particleStats =
-            GetParticleFeaturePassStats();
-        const WaterFeaturePassStats& waterStats = GetWaterFeaturePassStats();
-        const auto& header = m_renderScene.GetAcceptedHeader();
-        const RenderFrameIdentity accepted = m_renderScene.HasAcceptedFrame()
-            ? RenderFrameIdentity{header.sequence, header.requiredSceneRevision,
-                                  header.surfaceGeneration, header.configurationRevision}
-            : RenderFrameIdentity{};
-        if (!Detail::HasExactFeatureUploadEvidence(
-                frameIdentity, accepted, m_renderScene.GetFeatures(), particleStats, waterStats))
-        {
-            RVX_RENDER_WARN("Performance telemetry rejected feature upload identities for frame {} "
-                            "(accepted {}, particle {}, water {}, snapshot {})",
-                            frameIdentity.frameSequence, accepted.frameSequence,
-                            particleStats.recordFrameIdentity.frameSequence,
-                            waterStats.recordFrameIdentity.frameSequence,
-                            m_renderScene.GetFeatures().metadata.sequence);
-            return false;
-        }
-        uint64 frameTrackedUploadBytes = 0;
-        if (!TryAccumulatePerformanceBytes(
-                frameTrackedUploadBytes, particleStats.uploadBytes) ||
-            !TryAccumulatePerformanceBytes(
-                frameTrackedUploadBytes, waterStats.uploadBytes))
-        {
-            return false;
-        }
-
         outTelemetry.frameIdentity = frameIdentity;
         outTelemetry.trackedUploadCoverageMask =
             RVX_RENDER_QUALITY_PERFORMANCE_REQUIRED_UPLOAD_COVERAGE;
         outTelemetry.cumulativeTrackedUploadBytes = cumulativeUploadBytes;
-        outTelemetry.frameTrackedUploadBytes = frameTrackedUploadBytes;
+        outTelemetry.frameTrackedUploadBytes = 0;
         outTelemetry.cumulativeTrackedUploadBytesAvailable = true;
         // These are deliberately tracked estimated footprint domains, not a
         // full GPU memory report. Imported temporal history is an explicit
@@ -2991,9 +2853,8 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
     {
         const GPUCompletionStatus status =
             tracker.Query(*m_exposureProbeCompletion);
-        if ((status == GPUCompletionStatus::Completed ||
-             status == GPUCompletionStatus::CompatibilityWaitIdle) &&
-            m_exposureProbePresented && (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline()))
+        if (status == GPUCompletionStatus::Completed && m_exposureProbePresented &&
+            (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline()))
         {
             const RenderViewHistoryIdentity identity =
                 *m_exposureProbeHistoryIdentity;
@@ -5142,9 +5003,7 @@ void SceneRenderer::BuildMaterialDrawLists()
     input.cameraForward = m_viewData.cameraForward;
     input.visibility.enableDistanceCulling = config.enableDistanceCulling;
     input.visibility.maxDrawDistance = config.maxDrawDistance;
-    input.vegetationWindBoundsPadding = m_viewData.HasVegetationWind()
-        ? RVX_NATURE_MAX_WIND_OFFSET_METERS : 0.0f;
-    input.natureAttributeFlags = m_viewData.natureAttributeFlags;
+    input.windBoundsPadding = m_viewData.HasWind() ? RVX_MAX_WIND_OFFSET_METERS : 0.0f;
     input.occlusionRequested =
         (m_gpuDrivenFrameOwner->m_depthGPUCulling && m_gpuDrivenFrameOwner->m_depthGPUCulling->WasOcclusionRequested()) ||
         (m_gpuDrivenFrameOwner->m_opaqueGPUCulling && m_gpuDrivenFrameOwner->m_opaqueGPUCulling->WasOcclusionRequested());
@@ -5158,7 +5017,6 @@ void SceneRenderer::BuildMaterialDrawLists()
     m_viewData.meshPassPreparation = nullptr;
 }
 
-
 void SceneRenderer::ClearPreparedDrawState() noexcept
 {
     m_preparedSceneDraws = m_sceneDrawPreparation->BeginNextFrame();
@@ -5166,9 +5024,6 @@ void SceneRenderer::ClearPreparedDrawState() noexcept
     m_viewData.renderDrawPlan = nullptr;
     m_viewData.meshPassPreparation = nullptr;
 }
-
-
-
 
 void SceneRenderer::InvalidateRenderFramePlan()
 {
@@ -5281,17 +5136,9 @@ void SceneRenderer::CompileRenderFramePlan()
             FindCompositionPass<TransparentPass>()->GetStatus().requestedEnabled &&
             FindCompositionPass<TransparentPass>()->GetStatus().supported &&
             FindCompositionPass<TransparentPass>()->GetStatus().enabled;
-        const bool particleSnapshotMayExecute =
-            FindCompositionPass<ParticleFeaturePass>() != nullptr &&
-            FindCompositionPass<ParticleFeaturePass>()->GetStatus().requestedEnabled &&
-            FindCompositionPass<ParticleFeaturePass>()->GetStatus().supported &&
-            FindCompositionPass<ParticleFeaturePass>()->GetStatus().enabled;
-        const SceneColorFormatPolicy formatPolicy =
-            ResolveSceneColorFormatPolicy(backBufferFormat,
-                                          postProcessActive ||
-                                              deferredRecipeRequested ||
-                                              transparentSnapshotMayExecute ||
-                                              particleSnapshotMayExecute);
+        const SceneColorFormatPolicy formatPolicy = ResolveSceneColorFormatPolicy(
+            backBufferFormat,
+            postProcessActive || deferredRecipeRequested || transparentSnapshotMayExecute || m_viewData.modulesMayDraw);
         const ScopedRenderSetupMeasurement probe("Policy.ProbeOpaquePipelines");
         opaqueGPUPipelineReady = FramePolicyCompiler::ProbeOpaquePipelines(
             m_preparedSceneDraws->GetMeshPassPreparation().opaque.groups,
@@ -5522,18 +5369,6 @@ const ObjectVelocityPassStats& SceneRenderer::GetObjectVelocityStats() const
     }
     return FindCompositionPass<ObjectVelocityPass>() ? FindCompositionPass<ObjectVelocityPass>()->GetStats() : emptyStats;
 }
-
-  const ParticleFeaturePassStats& SceneRenderer::GetParticleFeaturePassStats() const
-{
-    static const ParticleFeaturePassStats emptyStats;
-    return FindCompositionPass<ParticleFeaturePass>() ? FindCompositionPass<ParticleFeaturePass>()->GetStats() : emptyStats;
-  }
-
-  const WaterFeaturePassStats& SceneRenderer::GetWaterFeaturePassStats() const
-  {
-      static const WaterFeaturePassStats emptyStats;
-      return FindCompositionPass<WaterFeaturePass>() ? FindCompositionPass<WaterFeaturePass>()->GetStats() : emptyStats;
-  }
 
 RHIAccelerationStructure* SceneRenderer::GetRayTracingTopLevelAS() const
 {
@@ -7281,11 +7116,9 @@ bool SceneRenderer::PrepareLightingFramePlan(std::string& outDiagnostic)
 {
     LightingFrameInput input{m_renderScene, m_viewData, m_shadowPassConfig};
     input.resources = m_renderResourceRegistry;
-    input.particles = FindCompositionPass<ParticleFeaturePass>();
     input.environmentIBLRequested = m_environmentIBLRequested;
     return m_lightingFrameOwner->PrepareLighting(input, outDiagnostic);
 }
-
 
 bool SceneRenderer::PrepareLocalShadowPlans(std::string& outDiagnostic)
 {
@@ -7293,14 +7126,12 @@ bool SceneRenderer::PrepareLocalShadowPlans(std::string& outDiagnostic)
         m_renderScene.GetSettings().shadows.localStudy == RenderLocalShadowStudy::FullCapacity);
 }
 
-
 bool SceneRenderer::PrepareReflectionFramePlan(std::string& outDiagnostic)
 {
     ReflectionFrameInput input{m_renderScene, m_viewData,
         m_lightingFrameOwner->GetLightingPlan(), m_pipelineCache.get()};
     return m_reflectionFrameOwner->Prepare(input, outDiagnostic);
 }
-
 
 void SceneRenderer::PreparePassesForFrame()
 {
@@ -8152,18 +7983,9 @@ void SceneRenderer::BuildRenderGraph()
         !m_preparedSceneDraws->transparentDrawItems.empty() &&
         transparentPassStatus.requestedEnabled &&
         transparentPassStatus.supported && transparentPassStatus.enabled;
-    const ParticleVfxRequirements particleVfxRequirements =
-        FindCompositionPass<ParticleFeaturePass>() != nullptr
-            ? FindCompositionPass<ParticleFeaturePass>()->GetVfxRequirements()
-            : ParticleVfxRequirements{};
-    const bool particleSnapshotMayExecute =
-        FindCompositionPass<ParticleFeaturePass>() != nullptr &&
-        FindCompositionPass<ParticleFeaturePass>()->GetStatus().requestedEnabled &&
-        FindCompositionPass<ParticleFeaturePass>()->GetStatus().supported &&
-        FindCompositionPass<ParticleFeaturePass>()->GetStatus().enabled;
-    const bool requiresHDRSceneColor = postProcessActive ||
-        deferredRecipeRequested || transparentSnapshotMayExecute ||
-        particleSnapshotMayExecute;
+    const bool modulesMayDraw = m_viewData.modulesMayDraw;
+    const bool requiresHDRSceneColor =
+        postProcessActive || deferredRecipeRequested || transparentSnapshotMayExecute || modulesMayDraw;
     m_sceneColorFormatPolicy = ResolveSceneColorFormatPolicy(
         backBufferFormat, requiresHDRSceneColor);
     if (m_sceneColorFormatPolicy.toneMappingOutputColorSpace !=
@@ -8269,10 +8091,8 @@ void SceneRenderer::BuildRenderGraph()
     m_postProcessStats.frameInputTemporalHistoryAvailable =
         !m_viewData.resetTemporalHistory && m_viewData.previousViewProjectionValid != 0;
 
-    if ((effectivePostProcessSettings.antiAliasingMode ==
-             RenderAntiAliasingMode::TAA ||
-         transparentSnapshotMayExecute ||
-         particleSnapshotMayExecute) &&
+    if ((effectivePostProcessSettings.antiAliasingMode == RenderAntiAliasingMode::TAA ||
+         transparentSnapshotMayExecute || modulesMayDraw) &&
         m_viewData.viewportWidth > 0 && m_viewData.viewportHeight > 0)
     {
         RHITextureDesc reactiveMaskDesc = RHITextureDesc::RenderTarget(
@@ -8296,9 +8116,7 @@ void SceneRenderer::BuildRenderGraph()
             *m_renderGraph, m_viewData.reactiveMaskTarget);
     }
 
-    if (backBufferTarget.IsValid() &&
-        (postProcessActive || transparentSnapshotMayExecute ||
-         particleSnapshotMayExecute))
+    if (backBufferTarget.IsValid() && (postProcessActive || transparentSnapshotMayExecute || modulesMayDraw))
     {
         if (backBufferDesc)
         {
@@ -8866,52 +8684,35 @@ void SceneRenderer::BuildRenderGraph()
                 m_viewData.viewportWidth, m_viewData.viewportHeight},
             m_sceneColorFormatPolicy.toneMappingOutputFormat,
             RHISampleCount::Count1};
-    postProcessRecordContext.frameInputs.depth = m_viewData.depthTarget;
-    postProcessRecordContext.frameInputs.velocity = m_viewData.velocityTarget;
-    postProcessRecordContext.frameInputs.reactiveMask =
-        m_viewData.reactiveMaskTarget;
-    postProcessRecordContext.frameInputs.exposureState =
-        m_viewData.exposureState;
-    postProcessRecordContext.frameInputs.exposureStateContentHash =
-        exposureFrameInput.contentHash;
-    postProcessRecordContext.frameInputs.outputFormat =
-        m_sceneColorFormatPolicy.toneMappingOutputFormat;
-    postProcessRecordContext.frameInputs.frameIndex = m_viewData.frameNumber;
-    postProcessRecordContext.frameInputs.fixedDeltaSeconds =
-        m_renderScene.GetViewFamily().effectTime.fixedDeltaSeconds;
-    postProcessRecordContext.frameInputs.jitterOffset =
-        m_viewData.currentTemporalJitter.pixelOffset;
-    postProcessRecordContext.frameInputs.currentViewProjection =
-        m_viewData.jitteredViewProjectionMatrix;
-    postProcessRecordContext.frameInputs.previousViewProjection =
-        m_viewData.previousJitteredViewProjectionMatrix;
-    postProcessRecordContext.frameInputs.currentViewProjectionValid = true;
-    postProcessRecordContext.frameInputs.previousViewProjectionValid =
-        m_viewData.previousViewProjectionValid != 0;
-    postProcessRecordContext.frameInputs.resetTemporalHistory =
-        effectiveTemporalHistory.reset;
+    PostProcessFrameInputs& postInputs = postProcessRecordContext.frameInputs;
+    postInputs.depth = m_viewData.depthTarget;
+    postInputs.velocity = m_viewData.velocityTarget;
+    postInputs.reactiveMask = m_viewData.reactiveMaskTarget;
+    postInputs.exposureState = m_viewData.exposureState;
+    postInputs.exposureStateContentHash = exposureFrameInput.contentHash;
+    postInputs.outputFormat = m_sceneColorFormatPolicy.toneMappingOutputFormat;
+    postInputs.frameIndex = m_viewData.frameNumber;
+    postInputs.fixedDeltaSeconds = m_renderScene.GetViewFamily().effectTime.fixedDeltaSeconds;
+    postInputs.jitterOffset = m_viewData.currentTemporalJitter.pixelOffset;
+    postInputs.deviceDepthProjection = m_viewData.GetDeviceDepthProjection();
+    postInputs.currentViewProjection = m_viewData.jitteredViewProjectionMatrix;
+    postInputs.previousViewProjection = m_viewData.previousJitteredViewProjectionMatrix;
+    postInputs.currentViewProjectionValid = true;
+    postInputs.previousViewProjectionValid = m_viewData.previousViewProjectionValid != 0;
+    postInputs.resetTemporalHistory = effectiveTemporalHistory.reset;
     if (m_activeViewHistoryCandidate.has_value() &&
         m_activeViewHistoryAvailability.has_value())
     {
-        postProcessRecordContext.frameInputs.historyIdentity =
-            *m_activeViewHistoryCandidate;
-        postProcessRecordContext.frameInputs.historyResetReasons =
-            effectiveTemporalHistory.resetReasons;
-        postProcessRecordContext.frameInputs.historyAvailable =
-            effectiveTemporalHistory.available;
+        postInputs.historyIdentity = *m_activeViewHistoryCandidate;
+        postInputs.historyResetReasons = effectiveTemporalHistory.resetReasons;
+        postInputs.historyAvailable = effectiveTemporalHistory.available;
         // The ordinary reactive and disocclusion tests remain mandatory for
         // animated geometry, changes of view, partial source snapshots and
         // effects whose time-dependent coverage is independent of ECS writes.
-        const auto& features = *m_featureSnapshot;
-        postProcessRecordContext.frameInputs.stationaryRasterCoverage =
-            effectiveTemporalHistory.available && !effectiveTemporalHistory.reset &&
-            m_preparedSceneDraws->reusedStaticPreparation &&
-            m_viewData.previousViewProjectionValid != 0 &&
+        postInputs.stationaryRasterCoverage = effectiveTemporalHistory.available && !effectiveTemporalHistory.reset &&
+            m_preparedSceneDraws->reusedStaticPreparation && m_viewData.previousViewProjectionValid != 0 &&
             m_viewData.viewProjectionMatrix == m_viewData.previousViewProjectionMatrix &&
-            !m_renderScene.GetSettings().rayTracing.enabled && features.metadata.complete &&
-            features.metadata.skippedProviderCount == 0 &&
-            features.particles.items.empty() && features.water.items.empty() &&
-            features.terrain.items.empty() && features.vegetation.empty() && features.rivers.empty() &&
+            !m_renderScene.GetSettings().rayTracing.enabled && !m_viewData.modulesMayDraw && !m_viewData.HasWind() &&
             std::none_of(m_preparedSceneDraws->classification.entries.begin(),
                          m_preparedSceneDraws->classification.entries.end(),
                          [](const auto& item) { return item.skinned; });
@@ -8959,9 +8760,8 @@ void SceneRenderer::BuildRenderGraph()
     featureContext.pipeline = m_renderScene.GetSettings().pipelineRequest;
     featureContext.viewFamily =
         std::make_shared<const RenderViewFamilySnapshot>(acceptedViewFamily);
-    featureContext.snapshotInputs = RenderFeatureSnapshotView(
-        m_featureSnapshot,
-        GetBuiltinRenderFeatureChannelRegistry());
+    featureContext.view = std::make_shared<const ViewData>(m_viewData);
+    featureContext.channels = m_channels;
     if (featureDevice != nullptr)
     {
         const RHICapabilities& capabilities =
@@ -9126,8 +8926,6 @@ void SceneRenderer::BuildRenderGraph()
             captureInputs.viewIdentity = featureContext.viewIdentity;
             captureInputs.nearPlane = acceptedView.nearPlane;
             captureInputs.farPlane = acceptedView.farPlane;
-            captureInputs.originBottomLeft = featureDevice != nullptr &&
-                featureDevice->GetBackendType() == RHIBackendType::OpenGL;
             captureInputs.reverseZ = reverseZ;
             captureInputs.perspectiveProjection = true;
             captureInputs.sources = {{
@@ -9345,5 +9143,4 @@ void SceneRenderer::SetupDefaultPostProcess()
             GetPostProcessStack());
     }
 }
-
 } // namespace RVX

@@ -41,8 +41,6 @@ namespace RVX
         RenderViewIdentity viewIdentity{};
         float32 nearPlane = 0.0f;
         float32 farPlane = 0.0f;
-        /** Frozen source-row convention for the graph backend. */
-        bool originBottomLeft = false;
         /** Frozen device-depth convention for the accepted perspective view. */
         bool reverseZ = false;
         /** Qualification captures deliberately reject non-perspective depth. */
@@ -65,11 +63,6 @@ namespace RVX
             float32 farPlane,
             bool reverseZ,
             uint8* destination) noexcept;
-
-        [[nodiscard]] static uint32 SourceRowForCanonicalTopLeft(
-            uint32 canonicalTopLeftRow,
-            uint32 height,
-            bool originBottomLeft) noexcept;
     };
 
     /**
@@ -142,7 +135,6 @@ namespace RVX
         uint64 m_nextBundleId = 0;
         float32 m_recordingNearPlane = 0.0f;
         float32 m_recordingFarPlane = 0.0f;
-        bool m_recordingOriginBottomLeft = false;
         bool m_recordingReverseZ = false;
         bool m_armRequested = false;
         bool m_copyExecutionFailed = false;

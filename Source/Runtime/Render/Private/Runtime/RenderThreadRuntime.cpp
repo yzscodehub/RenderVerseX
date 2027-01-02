@@ -33,11 +33,8 @@ namespace
         {
             case RHIBackendType::None:
             case RHIBackendType::Auto:
-            case RHIBackendType::DX11:
             case RHIBackendType::DX12:
             case RHIBackendType::Vulkan:
-            case RHIBackendType::Metal:
-            case RHIBackendType::OpenGL:
                 return true;
         }
         return false;
@@ -1638,6 +1635,9 @@ namespace
             {
                 m_consumer->PollCompletion();
                 m_consumer->RetireCompleted();
+                m_gpuCompletedSceneRevision.store(
+                    m_consumer->ResolveGpuCompletedSceneRevision(m_renderSceneDatabase.GetRevision()),
+                    std::memory_order_release);
                 {
                     std::lock_guard lock(m_stateMutex);
                     m_consumer->PopulateCompletionDiagnostics(
@@ -2258,6 +2258,9 @@ namespace
 
             m_consumer->PollCompletion();
             m_consumer->RetireCompleted();
+            m_gpuCompletedSceneRevision.store(
+                m_consumer->ResolveGpuCompletedSceneRevision(m_renderSceneDatabase.GetRevision()),
+                std::memory_order_release);
             uint64 terminalViewSequence = 0;
             {
                 std::lock_guard lock(m_stateMutex);
@@ -2864,6 +2867,7 @@ namespace
             m_lastSubmittedFrameSequence.load(std::memory_order_acquire);
         snapshot.lastPresentedFrameSequence =
             m_lastPresentedFrameSequence.load(std::memory_order_acquire);
+        snapshot.gpuCompletedSceneRevision = m_gpuCompletedSceneRevision.load(std::memory_order_acquire);
         snapshot.resizeAcceptedCount =
             m_resizeAcceptedCount.load(std::memory_order_relaxed);
         snapshot.resizeCoalescedCount =

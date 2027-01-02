@@ -297,8 +297,7 @@ namespace
     [[nodiscard]] bool IsCompletionSatisfied(
         GPUCompletionStatus status) noexcept
     {
-        return status == GPUCompletionStatus::Completed ||
-               status == GPUCompletionStatus::CompatibilityWaitIdle;
+        return status == GPUCompletionStatus::Completed;
     }
 } // namespace
 
@@ -6267,5 +6266,4 @@ void MeshletRenderer::Render(RHICommandContext& ctx,
     // 2. Generate indirect draw commands
     // 3. Execute mesh shader or indirect draws
 }
-
 } // namespace RVX

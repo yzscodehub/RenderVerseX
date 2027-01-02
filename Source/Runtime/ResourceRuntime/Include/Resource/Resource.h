@@ -18,7 +18,6 @@
  * - Models: .rva Model Artifact V3 plus contained mesh/material products
  * - Materials: .rvmat CookedMaterial Artifact V2
  * - Textures: .rva cooked texture products
- * - Audio: cooked audio products
  *
  * Source formats (glTF, FBX, PNG, WAV and similar) belong to Developer
  * import/cook composition and are never a Runtime loading fallback.
@@ -34,7 +33,6 @@
  * auto model = resourceSys.Load<ModelResource>("models/player.rva");
  * auto material = resourceSys.Load<MaterialResource>("materials/player.rvmat");
  * auto texture = resourceSys.Load<TextureResource>("textures/diffuse.rva");
- * auto audio = resourceSys.Load<AudioResource>("audio/music.rva");
  * 
  * // Or use ResourceManager directly
  * resourceSubsystem.Load<MeshResource>("models/enemy.rva");
@@ -65,13 +63,11 @@
 #include "Resource/Types/TextureResource.h"
 #include "Resource/Types/MaterialResource.h"
 #include "Resource/Types/MaterialInstanceResource.h"
-#include "Resource/Types/AudioResource.h"
 #include "Resource/Types/AnimationResource.h"
 #include "Resource/Types/EnvironmentResource.h"
 
 // Loaders
 #include "Resource/Loader/AnimationLoader.h"
-#include "Resource/Loader/CookedAudioLoader.h"
 #include "Resource/Loader/CookedEnvironmentLoader.h"
 #include "Resource/Loader/CookedMaterialLoader.h"
 #include "Resource/Loader/CookedModelLoader.h"

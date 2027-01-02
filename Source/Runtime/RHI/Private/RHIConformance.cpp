@@ -50,11 +50,8 @@ namespace RVX
         {
             switch (backend)
             {
-                case RHIBackendType::DX11:
                 case RHIBackendType::DX12:
                 case RHIBackendType::Vulkan:
-                case RHIBackendType::Metal:
-                case RHIBackendType::OpenGL:
                     return true;
                 case RHIBackendType::None:
                 case RHIBackendType::Auto:
@@ -65,9 +62,7 @@ namespace RVX
 
         constexpr bool IsTier1Backend(RHIBackendType backend)
         {
-            return backend == RHIBackendType::DX12 ||
-                   backend == RHIBackendType::Vulkan ||
-                   backend == RHIBackendType::Metal;
+            return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan;
         }
 
         size_t GetCaseIndex(RHIConformanceCaseId id)

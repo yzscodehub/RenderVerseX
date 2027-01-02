@@ -16,10 +16,7 @@ namespace RVX
     inline constexpr uint32 RVX_SHADER_ARTIFACT_VERSION = 2;
     inline constexpr uint32 RVX_SHADER_ARTIFACT_ENDIAN_MARKER =
         0x01020304u;
-    // OpenGL cooked artifacts embed the translated GLSL source. The GLSL
-    // Material V2 expands the OpenGL binding map and changes Metal's direct
-    // resource indices/compact sampler preamble. Older backend-final code
-    // must be rejected and recooked.
+    // Raise this when compiled shaders change their layout. Older files are rejected and must be cooked again.
     inline constexpr uint64 RVX_SHADER_COMPILER_ABI_VERSION = 17;
 
     struct ShaderArtifactSection
@@ -57,7 +54,7 @@ namespace RVX
     {
         ShaderProgramRequest request;
         std::string targetProfile;
-        /** @brief Backend-final entry point; differs for translated Metal code. */
+        /** @brief Entry point in the compiled code. */
         std::string runtimeEntryPoint;
         uint64 compilerAbi = RVX_SHADER_COMPILER_ABI_VERSION;
         uint64 permutationHash = 0;

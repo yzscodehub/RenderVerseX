@@ -43,7 +43,6 @@
 // ============================================================================
 // Collision Detection
 // ============================================================================
-#include "Geometry/Collision/Collision.h"
 
 // ============================================================================
 // Curves
@@ -82,5 +81,4 @@ namespace RVX
     // Constants
     using Geometry::EPSILON;
     using Geometry::PI;
-
 } // namespace RVX

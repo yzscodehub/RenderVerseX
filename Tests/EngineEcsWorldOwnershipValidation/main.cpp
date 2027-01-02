@@ -386,16 +386,8 @@ TEST(EngineEcsWorldOwnershipValidation, R07ConsumedResourceDependenciesRequireFr
 
 TEST(EngineEcsWorldOwnershipValidation, EveryRuntimeFeatureParticipatesInWorldReuse)
 {
-    const WorldFeatureConfig defaults{};
-    EXPECT_EQ(defaults, (WorldFeatureConfig{true, true, true, true, true}));
-    for (auto feature : {&WorldFeatureConfig::physics, &WorldFeatureConfig::animation,
-                         &WorldFeatureConfig::particles, &WorldFeatureConfig::water,
-                         &WorldFeatureConfig::terrain})
-    {
-        WorldFeatureConfig custom = defaults;
-        custom.*feature = false;
-        EXPECT_NE(custom, defaults);
-    }
+    EXPECT_EQ(WorldFeatureConfig{}, WorldFeatureConfig{.animation = true});
+    EXPECT_NE(WorldFeatureConfig{}, WorldFeatureConfig{.animation = false});
 }
 
 TEST(EngineEcsWorldOwnershipValidation,
@@ -426,7 +418,7 @@ TEST(EngineEcsWorldOwnershipValidation,
     EXPECT_EQ(engine.GetWorld(worldConfig.name), nullptr);
     EXPECT_EQ(engine.GetWorldEcsRuntimeServices(nullptr), nullptr);
 
-    worldConfig.features = {false, false, false, false, false};
+    worldConfig.features = {.animation = false};
     EXPECT_EQ(engine.CreateWorld(worldConfig), nullptr);
     EXPECT_EQ(engine.GetWorld(worldConfig.name), nullptr);
 

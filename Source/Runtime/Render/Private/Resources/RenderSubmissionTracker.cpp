@@ -22,11 +22,8 @@ namespace RVX
         {
             switch (backendType)
             {
-                case RHIBackendType::DX11:
                 case RHIBackendType::DX12:
                 case RHIBackendType::Vulkan:
-                case RHIBackendType::Metal:
-                case RHIBackendType::OpenGL:
                     return true;
                 case RHIBackendType::None:
                 case RHIBackendType::Auto:
@@ -35,11 +32,7 @@ namespace RVX
             }
         }
 
-        bool IsCompletionSatisfied(GPUCompletionStatus status)
-        {
-            return status == GPUCompletionStatus::Completed ||
-                   status == GPUCompletionStatus::CompatibilityWaitIdle;
-        }
+        bool IsCompletionSatisfied(GPUCompletionStatus status) { return status == GPUCompletionStatus::Completed; }
 
         bool IsValidCompletionToken(const GPUCompletionToken& token)
         {
@@ -227,13 +220,6 @@ namespace RVX
             return {};
         }
 
-        if (m_topology.completionMode == RHIQueueCompletionMode::CompatibilityWaitIdle)
-        {
-            m_device->SubmitCommandContext(context, nullptr);
-            ++state->lastSubmittedValue;
-            return {domain, state->lastSubmittedValue};
-        }
-
         if (m_topology.completionMode != RHIQueueCompletionMode::NativeTimeline || !state->fence)
         {
             state->lost = true;
@@ -295,13 +281,6 @@ namespace RVX
             return {};
         }
 
-        if (m_topology.completionMode ==
-            RHIQueueCompletionMode::CompatibilityWaitIdle)
-        {
-            m_device->SubmitCommandContexts(contexts, nullptr);
-            ++state->lastSubmittedValue;
-            return {terminalDomain, state->lastSubmittedValue};
-        }
         if (m_topology.completionMode != RHIQueueCompletionMode::NativeTimeline ||
             !m_device->GetCapabilities().supportsMultiQueueBatchSubmit ||
             !state->fence)
@@ -387,10 +366,6 @@ namespace RVX
             return GPUCompletionStatus::Lost;
         }
 
-        if (m_topology.completionMode == RHIQueueCompletionMode::CompatibilityWaitIdle)
-        {
-            return QueryCompatibilityPoint(point);
-        }
         if (m_topology.completionMode != RHIQueueCompletionMode::NativeTimeline || !state->fence)
         {
             return GPUCompletionStatus::Lost;
@@ -415,7 +390,6 @@ namespace RVX
             return GPUCompletionStatus::Lost;
         }
 
-        bool usedCompatibility = false;
         bool hasPending = false;
         for (uint8 i = 0; i < token.count; ++i)
         {
@@ -428,16 +402,13 @@ namespace RVX
             {
                 hasPending = true;
             }
-            usedCompatibility |= status == GPUCompletionStatus::CompatibilityWaitIdle;
         }
 
         if (hasPending)
         {
             return GPUCompletionStatus::Pending;
         }
-        return usedCompatibility
-            ? GPUCompletionStatus::CompatibilityWaitIdle
-            : GPUCompletionStatus::Completed;
+        return GPUCompletionStatus::Completed;
     }
 
     GPUCompletionStatus RenderSubmissionTracker::Wait(GPUCompletionPoint point)
@@ -452,25 +423,6 @@ namespace RVX
         if (!state)
         {
             return GPUCompletionStatus::Lost;
-        }
-
-        if (m_topology.completionMode == RHIQueueCompletionMode::CompatibilityWaitIdle)
-        {
-            m_device->WaitIdle();
-            if (m_device->QueryRuntimeStatus() !=
-                RHIDeviceRuntimeStatus::Ready)
-            {
-                MarkDeviceLost();
-                return GPUCompletionStatus::Lost;
-            }
-            for (DomainState& domainState : m_domains)
-            {
-                if (domainState.active && !domainState.lost)
-                {
-                    domainState.lastCompletedValue = domainState.lastSubmittedValue;
-                }
-            }
-            return QueryCompatibilityPoint(point);
         }
 
         if (!state->fence)
@@ -496,7 +448,6 @@ namespace RVX
             return initialStatus;
         }
 
-        bool usedCompatibility = false;
         for (uint8 i = 0; i < token.count; ++i)
         {
             const GPUCompletionStatus status = Wait(token.points[i]);
@@ -504,12 +455,9 @@ namespace RVX
             {
                 return status;
             }
-            usedCompatibility |= status == GPUCompletionStatus::CompatibilityWaitIdle;
         }
 
-        return usedCompatibility
-            ? GPUCompletionStatus::CompatibilityWaitIdle
-            : GPUCompletionStatus::Completed;
+        return GPUCompletionStatus::Completed;
     }
 
     uint64 RenderSubmissionTracker::GetLastSubmittedValue(GPUQueueDomain domain) const
@@ -585,18 +533,4 @@ namespace RVX
         const DomainState& state = m_domains[DomainIndex(domain)];
         return state.active ? &state : nullptr;
     }
-
-    GPUCompletionStatus RenderSubmissionTracker::QueryCompatibilityPoint(
-        GPUCompletionPoint point) const
-    {
-        const DomainState* state = GetDomainState(point.domain);
-        if (!state || state->lost)
-        {
-            return GPUCompletionStatus::Lost;
-        }
-        return state->lastCompletedValue >= point.value
-            ? GPUCompletionStatus::CompatibilityWaitIdle
-            : GPUCompletionStatus::Pending;
-    }
-
 } // namespace RVX

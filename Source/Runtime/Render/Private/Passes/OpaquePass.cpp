@@ -1154,9 +1154,9 @@ std::shared_ptr<OpaquePass::VirtualGeometryDraw> OpaquePass::PrepareVirtualGeome
             continue;
 
         const auto* mesh = m_resourceRegistry->ResolveMesh(handle);
-        if (!mesh || !mesh->virtualGeometry || mesh->HasVegetationWindWeights(0) ||
-            mesh->submeshes.size() != 1 || mesh->createInfo.indexCount != packet.arguments.indexCount ||
-            !packet.arguments.indexCount || packet.arguments.indexCount % 3u)
+        if (!mesh || !mesh->virtualGeometry || mesh->BendsInWind(0) || mesh->submeshes.size() != 1 ||
+            mesh->createInfo.indexCount != packet.arguments.indexCount || !packet.arguments.indexCount ||
+            packet.arguments.indexCount % 3u)
             continue;
         const auto* object = ResolveUniqueObject(scene, packet.objectId, packet.primitiveData);
         if (!object || object->mesh != handle || !object->meshContentRevision ||

@@ -164,10 +164,9 @@ namespace
             }
             if (!m_ready || m_device == nullptr ||
                 (m_device->GetBackendType() != RHIBackendType::DX12 &&
-                 m_device->GetBackendType() != RHIBackendType::Vulkan &&
-                 m_device->GetBackendType() != RHIBackendType::Metal))
+                 m_device->GetBackendType() != RHIBackendType::Vulkan))
             {
-                ReportError("Deferred lighting is only implemented for DX12, Vulkan, and Metal");
+                ReportError("Deferred lighting is only implemented for DX12 and Vulkan");
                 return false;
             }
             if (!m_device->GetCapabilities().supportsComputePipeline)

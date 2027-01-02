@@ -83,7 +83,7 @@ namespace RVX::SceneGIAdaptive
             key.environment = {sky->GetTexture()->GetResourceInstanceId(), resourceRevision,
                                sky->GetFormat(), sky->GetSubresourceRange()};
             // Plan identity includes the frame sequence. Compare the actual
-            // ordered light values, including admitted particle lights.
+            // ordered light values, including admitted lights.
             key.lights.reserve(1u + plan->GetLocalLights().size());
             if (const auto* sun = plan->GetPrimaryDirectionalLight()) key.lights.push_back({*sun});
             for (const auto& light : plan->GetLocalLights()) key.lights.push_back({light});

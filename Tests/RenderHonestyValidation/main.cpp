@@ -7,7 +7,6 @@
 #include "Render/Debug/GPUProfiler.h"
 #include "Render/SwapChainManager.h"
 #include "Render/Material/MaterialBinder.h"
-#include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/RayTracedShadowPass.h"
 #include "Render/Passes/SkyboxPass.h"
 #include "Render/PostProcess/Bloom.h"
@@ -38,11 +37,6 @@
 #include "RHI/RHI.h"
 #include "Geometry/Asset/Mesh.h"
 #include "ShaderContracts/ShaderArtifact.h"
-#include "Terrain/Heightmap.h"
-#include "Terrain/TerrainLOD.h"
-#include "Terrain/TerrainMaterial.h"
-#include "Particle/ParticleSystem.h"
-#include "Particle/ParticleSystemInstance.h"
 #include "Tools/AssetDatabase.h"
 #include "Tools/AssetPipeline.h"
 
@@ -267,15 +261,6 @@ namespace
         RVX::uint64 m_size = 256;
     };
 
-    class TerrainNullMapBufferDevice final : public NullDevice
-    {
-    public:
-        RVX::RHIBufferRef CreateBuffer(const RVX::RHIBufferDesc& desc) override
-        {
-            return RVX::MakeRef<FakeBuffer>(desc.usage, desc.size);
-        }
-    };
-
     class FakeAccelerationStructure final : public RVX::RHIAccelerationStructure
     {
     public:
@@ -416,32 +401,6 @@ namespace
         fs::path dir = fs::temp_directory_path() / (std::string(name) + "_" + std::to_string(ticks));
         fs::create_directories(dir);
         return dir;
-    }
-
-    fs::path FindRepoRoot()
-    {
-        fs::path cursor = fs::current_path();
-        for (uint32_t i = 0; i < 8; ++i)
-        {
-            if (fs::exists(cursor / "Source" / "Runtime" / "Render" / "Include" /
-                           "Render" / "Renderer" / "SceneRenderer.h"))
-            {
-                return cursor;
-            }
-
-            if (!cursor.has_parent_path() || cursor == cursor.parent_path())
-                break;
-
-            cursor = cursor.parent_path();
-        }
-
-        return {};
-    }
-
-    std::string ReadTextFile(const fs::path& path)
-    {
-        std::ifstream stream(path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
     }
 
     void WriteTextFile(const fs::path& path, const std::string& text)
@@ -968,7 +927,7 @@ TEST_F(RenderHonestyValidationFixture, RepairSurfaceReadyDeviceAloneCannotCommit
     class Device final : public NullDevice
     {
     public:
-        RHIBackendType GetBackendType() const override { return RHIBackendType::DX11; }
+        RHIBackendType GetBackendType() const override { return RHIBackendType::DX12; }
     };
     class Chain final : public RHISwapChain
     {
@@ -3861,10 +3820,7 @@ TEST_F(RenderHonestyValidationFixture, ResourceManagerLoadsCookedShaderArtifactB
     EXPECT_EQ(shaderResource->GetReflectionResourceCount(), 3u);
     EXPECT_EQ(shaderResource->GetMetadata().sourcePath, "Shaders/Fullscreen.ps.hlsl");
     EXPECT_EQ(shaderResource->GetBytecode(), bytecode);
-    EXPECT_TRUE(shaderResource->GetGLSLSource().empty());
-    EXPECT_TRUE(shaderResource->GetMSLSource().empty());
     EXPECT_TRUE(shaderResource->HasBytecode());
-    EXPECT_FALSE(shaderResource->HasTranslatedSource());
 
     manager.Shutdown();
     fs::remove_all(dir);
@@ -4718,172 +4674,6 @@ TEST_F(RenderHonestyValidationFixture, FilmGrainRequiresResourcesBeforeSupported
     EXPECT_FALSE(filmGrain.GetUnsupportedReason().empty());
 }
 
-TEST_F(RenderHonestyValidationFixture, TerrainMaterialRenderDataExportDoesNotPretendGpuUpload)
-{
-    RVX::TerrainMaterial material;
-
-    EXPECT_EQ(material.AddLayer("Grass", "terrain/grass_albedo", "terrain/grass_normal", 12.0f), 0u);
-
-    std::vector<RVX::TerrainLayerRenderData> layerData;
-    material.BuildLayerRenderData(layerData);
-
-    ASSERT_EQ(layerData.size(), RVX::RVX_TERRAIN_MAX_LAYERS);
-    EXPECT_FLOAT_EQ(layerData[0].tilingAndStrength.x, 12.0f);
-    EXPECT_FALSE(material.IsGPUInitialized());
-    EXPECT_FALSE(material.IsLayerBufferDataUploaded());
-    EXPECT_NE(material.GetLayerBufferDiagnostic().find("Render-owned"), std::string::npos);
-}
-
-TEST_F(RenderHonestyValidationFixture, TerrainHeightmapGpuTextureUploadIsHonestWhenUnavailable)
-{
-    const float heights[] = {0.0f, 0.25f, 0.5f, 1.0f};
-    RVX::HeightmapDesc desc;
-    desc.width = 2;
-    desc.height = 2;
-    desc.format = RVX::HeightmapFormat::Float32;
-    desc.initialData = heights;
-
-    RVX::Heightmap heightmap;
-    ASSERT_TRUE(heightmap.Create(desc));
-
-    EXPECT_FALSE(heightmap.CreateGPUTexture());
-    EXPECT_FALSE(heightmap.IsGPUTextureDataUploaded());
-    EXPECT_NE(heightmap.GetGPUTextureDiagnostic().find("Render-owned"), std::string::npos);
-
-    EXPECT_FALSE(heightmap.GenerateNormalMap(RVX::Vec3(1.0f)));
-    EXPECT_FALSE(heightmap.IsNormalMapDataUploaded());
-    EXPECT_NE(heightmap.GetNormalMapDiagnostic().find("Render-owned"), std::string::npos);
-}
-
-TEST_F(RenderHonestyValidationFixture, TerrainLODFallbacksExposeDeterministicStatus)
-{
-    const float heights[] = {0.0f, 0.25f, 0.5f, 1.0f};
-    RVX::HeightmapDesc desc;
-    desc.width = 2;
-    desc.height = 2;
-    desc.format = RVX::HeightmapFormat::Float32;
-    desc.initialData = heights;
-
-    RVX::Heightmap heightmap;
-    ASSERT_TRUE(heightmap.Create(desc));
-
-    RVX::TerrainLODParams params;
-    params.maxLODLevels = 2;
-    params.patchSize = 4;
-
-    RVX::TerrainLOD lod;
-    ASSERT_TRUE(lod.Initialize(&heightmap, RVX::Vec3(16.0f, 4.0f, 16.0f), params));
-    EXPECT_TRUE(lod.UsesConservativeHeightBounds());
-    EXPECT_NE(lod.GetHeightBoundsDiagnostic().find("conservative fallback"), std::string::npos);
-    EXPECT_FALSE(lod.SupportsCrackPrevention());
-    EXPECT_FALSE(lod.GetCrackPreventionDiagnostic().empty());
-
-    RVX::TerrainLODSelection selection;
-    lod.SelectLOD(RVX::Vec3(0.0f, 8.0f, 0.0f), nullptr, selection);
-    ASSERT_FALSE(selection.nodes.empty());
-    EXPECT_EQ(selection.nodes.front().lodMask, RVX::RVX_TERRAIN_LOD_MASK_UNGENERATED);
-}
-
-TEST_F(RenderHonestyValidationFixture, TerrainPlaceholderPathsExposeHonestDiagnostics)
-{
-    const fs::path repoRoot = FindRepoRoot();
-    ASSERT_FALSE(repoRoot.empty());
-
-    const fs::path terrainRoot = repoRoot / "Source" / "Runtime" / "Terrain";
-    const std::string heightmapHeader =
-        ReadTextFile(terrainRoot / "Private" / "Terrain" / "Heightmap.h");
-    const std::string heightmapSource =
-        ReadTextFile(terrainRoot / "Private" / "Heightmap.cpp");
-    const std::string materialHeader =
-        ReadTextFile(terrainRoot / "Private" / "Terrain" / "TerrainMaterial.h");
-    const std::string materialSource =
-        ReadTextFile(terrainRoot / "Private" / "TerrainMaterial.cpp");
-    const std::string lodHeader =
-        ReadTextFile(terrainRoot / "Private" / "Terrain" / "TerrainLOD.h");
-    const std::string lodSource =
-        ReadTextFile(terrainRoot / "Private" / "TerrainLOD.cpp");
-
-    EXPECT_EQ(heightmapSource.find("This is a simplified placeholder"), std::string::npos);
-    EXPECT_EQ(heightmapSource.find("Render/GPUUploadService.h"), std::string::npos);
-    EXPECT_NE(heightmapHeader.find("IsGPUTextureDataUploaded"), std::string::npos);
-    EXPECT_NE(heightmapHeader.find("GetGPUTextureDiagnostic"), std::string::npos);
-    EXPECT_NE(heightmapSource.find("Render-owned"), std::string::npos);
-
-    EXPECT_EQ(materialSource.find("This is a simplified placeholder"), std::string::npos);
-    EXPECT_NE(materialHeader.find("IsLayerBufferDataUploaded"), std::string::npos);
-    EXPECT_EQ(materialHeader.find("RHIBuffer"), std::string::npos);
-    EXPECT_EQ(materialSource.find("m_layerBuffer->"), std::string::npos);
-    EXPECT_NE(materialSource.find("BuildLayerRenderData"), std::string::npos);
-
-    EXPECT_EQ(lodSource.find("TODO: Calculate neighbor LOD mask"), std::string::npos);
-    EXPECT_EQ(lodSource.find("Render/GPUUploadService.h"), std::string::npos);
-    EXPECT_NE(lodHeader.find("SupportsCrackPrevention"), std::string::npos);
-    EXPECT_NE(lodHeader.find("UsesConservativeHeightBounds"), std::string::npos);
-    EXPECT_NE(lodSource.find("Conservative fallback"), std::string::npos);
-    EXPECT_EQ(lodSource.find("UploadMappedTerrainBuffer"), std::string::npos);
-    EXPECT_NE(lodSource.find("Render-owned"), std::string::npos);
-}
-
-TEST_F(RenderHonestyValidationFixture,
-       SceneRendererLegacyCollectionAndV4FramePathsAreRemoved)
-{
-    const fs::path repoRoot = FindRepoRoot();
-    ASSERT_FALSE(repoRoot.empty());
-
-    const std::string header =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "Render" / "Include" /
-                     "Render" / "Renderer" / "SceneRenderer.h");
-    const std::string source =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "Render" / "Private" /
-                     "Renderer" / "SceneRenderer.cpp");
-    const std::string runtimeSource =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "Render" / "Private" / "Runtime" /
-                     "RenderThreadRuntime.cpp");
-    const std::string renderContractsCMake =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "RenderContracts" / "CMakeLists.txt");
-    const std::string renderFrameValidation =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "RenderContracts" / "Include" /
-                     "RenderContracts" / "RenderFrameValidation.h");
-    const std::string renderExtractionCMake =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "RenderExtraction" / "CMakeLists.txt");
-
-    EXPECT_EQ(std::string::npos, header.find("SetLegacyCollectionFallbackEnabled"));
-    EXPECT_EQ(std::string::npos, header.find("IsLegacyCollectionFallbackEnabled"));
-    EXPECT_EQ(std::string::npos, header.find("m_legacyCollectionFallbackEnabled"));
-    EXPECT_EQ(std::string::npos, source.find("m_renderScene.CollectFromWorld(world)"));
-    EXPECT_EQ(std::string::npos, source.find("SceneRenderCollectionPath::LegacyFallback"));
-    EXPECT_EQ(std::string::npos, source.find("RenderFeatureSceneBridge"));
-    EXPECT_EQ(std::string::npos, header.find("ApplyFramePacket("));
-    EXPECT_EQ(std::string::npos, source.find("ApplyFramePacket("));
-    EXPECT_NE(std::string::npos,
-              source.find("m_renderScene.ApplyFrameV5(frame, scene, registry)"));
-    EXPECT_NE(std::string::npos,
-              runtimeSource.find("m_consumer->ConsumeFrameV5("));
-    EXPECT_EQ(std::string::npos,
-              runtimeSource.find("BuildCompatibilityFrame"));
-    EXPECT_EQ(std::string::npos,
-              runtimeSource.find("RenderSceneTransportMode"));
-    EXPECT_EQ(std::string::npos,
-              renderContractsCMake.find("Private/RenderFramePacket.cpp"));
-    EXPECT_NE(std::string::npos,
-              renderFrameValidation.find(
-                  "#include \"RenderContracts/RenderFrameTypes.h\""));
-    EXPECT_EQ(std::string::npos,
-              renderFrameValidation.find(
-                  "#include \"RenderContracts/RenderFramePacket.h\""));
-    EXPECT_EQ(std::string::npos,
-              renderExtractionCMake.find("Private/RenderFramePacketBuilder.cpp"));
-    EXPECT_FALSE(fs::exists(repoRoot / "Source" / "Runtime" / "RenderContracts" / "Include" /
-                            "RenderContracts" / "RenderFramePacket.h"));
-    EXPECT_FALSE(fs::exists(repoRoot / "Source" / "Runtime" / "RenderContracts" / "Private" /
-                            "RenderFramePacket.cpp"));
-    EXPECT_FALSE(fs::exists(repoRoot / "Source" / "Runtime" / "RenderExtraction" / "Include" /
-                            "RenderExtraction" / "RenderFramePacketBuilder.h"));
-    EXPECT_FALSE(fs::exists(repoRoot / "Source" / "Runtime" / "RenderExtraction" / "Private" /
-                            "RenderFramePacketBuilder.cpp"));
-    EXPECT_NE(std::string::npos, source.find("m_viewData.SetupFromSnapshot("));
-}
-
 TEST_F(RenderHonestyValidationFixture, ColorGradingRequiresResourcesBeforeSupported)
 {
     RVX::PostProcessSettings settings;
@@ -5062,55 +4852,6 @@ TEST_F(RenderHonestyValidationFixture, SkyAndAtmosphereDoNotReportReadyWithoutPi
     EXPECT_LT(transmittance.x, 1.0f);
     EXPECT_LT(transmittance.y, 1.0f);
     EXPECT_LT(transmittance.z, 1.0f);
-}
-
-TEST_F(RenderHonestyValidationFixture, ParticleRenderingAndSimulationExposeDisconnectedState)
-{
-    auto system = RVX::Particle::ParticleSystem::Create("honesty-particles");
-    RVX::Particle::ParticleSystemInstance instance(system);
-    instance.Play();
-    instance.Simulate(0.016f);
-
-    // GFX16 connects its CPU billboard path through the runtime/ECS
-    // composition.  A directly constructed instance has no simulator and
-    // must remain fail-closed instead of advancing a fictitious simulation.
-    EXPECT_FALSE(instance.IsSimulationSupported());
-    EXPECT_FALSE(instance.GetSimulationUnsupportedReason().empty());
-    EXPECT_EQ(instance.GetSimulationTime(), 0.0f);
-
-    RVX::ParticleRenderSnapshot snapshot;
-    snapshot.BeginBuild(1);
-    RVX::ParticleRenderSnapshotItem item;
-    item.instanceId = 1;
-    item.systemId = 1;
-    item.systemName = "honesty-particles";
-    item.header = {
-        .channelId = RVX::RenderFeatureChannelId::Particle,
-        .schemaVersion = RVX::ParticleRenderFeatureChannelDescriptor::SchemaVersion,
-        .captureSequence = 1u,
-        .configurationRevision = 1u,
-        .source = {
-            .sceneRuntimeId = 0x484F4E45535459ull,
-            .entitySlot = 1u,
-            .entityGeneration = 1u,
-        },
-    };
-    item.payloadStatus = RVX::ParticleRenderSnapshotPayloadStatus::MetadataOnly;
-    item.aliveParticleCount = 4;
-    item.maxParticleCount = 4;
-    snapshot.items.push_back(item);
-    snapshot.MarkComplete();
-    ASSERT_TRUE(snapshot.metadata.complete);
-
-    RVX::ParticleFeaturePass pass;
-    pass.SetSnapshot(&snapshot);
-    RVX::RenderPassStatus status = pass.GetStatus();
-    EXPECT_TRUE(status.requestedEnabled);
-    EXPECT_FALSE(status.supported);
-    EXPECT_FALSE(status.enabled);
-    EXPECT_FALSE(status.unsupportedReason.empty());
-    EXPECT_NE(status.unsupportedReason.find("metadata-only"), std::string::npos);
-    EXPECT_FALSE(pass.IsEnabled());
 }
 
 TEST_F(RenderHonestyValidationFixture, RenderGraphCompileDiagnosticsExposeInvalidHandles)

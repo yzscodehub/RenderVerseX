@@ -18,3 +18,4 @@
 | [0012](0012-simpler-gates.md) | 简化检查规则 | 已接受 |
 | [0013](0013-experiments-in-branches.md) | 实验放在单独的分支 | 已接受 |
 | [0014](0014-scene-files.md) | 测试场景用数据文件描述 | 已接受 |
+| [0015](0015-module-interface.md) | 可选模块通过统一接口加入 | 已接受 |

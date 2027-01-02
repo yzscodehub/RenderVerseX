@@ -26,13 +26,6 @@ namespace RVX
                 modelCount, outSlots);
         }
 
-        static bool GetDeterministicParticleInstanceKeys(
-            uint64& outFireKey,
-            uint64& outSmokeKey) noexcept
-        {
-            return RenderQualityLabSample::GetDeterministicParticleInstanceKeys(
-                outFireKey, outSmokeKey);
-        }
     };
 } // namespace RVX
 
@@ -42,24 +35,12 @@ namespace
         "transparent-materials-v1",
         "water-surface-reference-fixture-v1",
         "particle-vfx-ground-caster-v1"};
-    constexpr std::array<std::string_view, 7> ExpectedRequiredAssets{
-        "post-processing-interior-v1",
-        "pbr-reference-environment-cooked-v1",
-        "transparent-materials-v1",
-        "water-surface-reference-fixture-v1",
-        "particle-vfx-ground-caster-v1",
-        "particle-fire-v1",
-        "particle-smoke-v1"};
-    constexpr std::array<std::string_view, 2> ExpectedEffects{
-        "particle-fire-v1",
-        "particle-smoke-v1"};
-    constexpr std::array<std::string_view, 6> ExpectedCapabilities{
-        "RENDER.CAPABILITY.POST_PROCESS_TONE_MAPPING",
-        "RENDER.CAPABILITY.TEMPORAL_AA",
-        "RENDER.CAPABILITY.DIRECTIONAL_CSM",
-        "RENDER.CAPABILITY.SORTED_TRANSLUCENCY",
-        "RENDER.CAPABILITY.CPU_PARTICLE_BILLBOARD",
-        "RENDER.CAPABILITY.GERSTNER_WATER_SURFACE"};
+    constexpr std::array<std::string_view, 5> ExpectedRequiredAssets{
+        "post-processing-interior-v1", "pbr-reference-environment-cooked-v1", "transparent-materials-v1",
+        "water-surface-reference-fixture-v1", "particle-vfx-ground-caster-v1"};
+    constexpr std::array<std::string_view, 4> ExpectedCapabilities{
+        "RENDER.CAPABILITY.POST_PROCESS_TONE_MAPPING", "RENDER.CAPABILITY.TEMPORAL_AA",
+        "RENDER.CAPABILITY.DIRECTIONAL_CSM", "RENDER.CAPABILITY.SORTED_TRANSLUCENCY"};
 }
 
 TEST(RenderQualityLabSampleValidation, TemporalTranslucencyRequiresExactExecutedChain)
@@ -120,19 +101,12 @@ TEST(RenderQualityLabSampleValidation,
     EXPECT_EQ(info.defaultAssetId, "post-processing-interior-v1");
     EXPECT_EQ(info.defaultEnvironmentId,
               "pbr-reference-environment-cooked-v1");
-    EXPECT_EQ(info.defaultEffectAssetId, "particle-fire-v1");
     EXPECT_EQ(info.assetPolicy, RVX::SampleAssetPolicy::Fixed);
     EXPECT_EQ(info.environmentPolicy, RVX::SampleEnvironmentPolicy::Required);
     EXPECT_TRUE(info.supportsRenderPathSelection);
     EXPECT_EQ(info.defaultRenderPath, RVX::SampleRenderPath::Auto);
     EXPECT_TRUE(info.deterministicQualification);
-    EXPECT_EQ(info.visualContractId, "render-quality-lab-v3");
-
-    ASSERT_EQ(info.requiredEffectAssetIds.size(), ExpectedEffects.size());
-    for (std::size_t index = 0; index < ExpectedEffects.size(); ++index)
-    {
-        EXPECT_EQ(info.requiredEffectAssetIds[index], ExpectedEffects[index]);
-    }
+    EXPECT_EQ(info.visualContractId, "render-quality-lab-v4");
 
     ASSERT_EQ(info.additionalDefaultAssetIds.size(),
               ExpectedAdditionalModels.size());
@@ -204,19 +178,6 @@ TEST(RenderQualityLabSampleValidation,
         RVX::RenderQualityLabSampleValidationAccess::BuildDeterministicModelSlots(
             5u, first));
     EXPECT_TRUE(first.empty());
-}
-
-TEST(RenderQualityLabSampleValidation,
-     FireAndSmokeUseDistinctNonzeroDeterministicInstanceKeys)
-{
-    RVX::uint64 fireKey = 0;
-    RVX::uint64 smokeKey = 0;
-    EXPECT_TRUE(
-        RVX::RenderQualityLabSampleValidationAccess::GetDeterministicParticleInstanceKeys(
-            fireKey, smokeKey));
-    EXPECT_NE(fireKey, 0u);
-    EXPECT_NE(smokeKey, 0u);
-    EXPECT_NE(fireKey, smokeKey);
 }
 
 TEST(RenderQualityLabSampleValidation,

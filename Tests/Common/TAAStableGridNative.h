@@ -210,7 +210,8 @@ inline void RunTAAStableGridReference(RHIBackendType backend)
                         p[0] = 0.10f + 0.02f * sx;
                         p[1] = 0.08f + 0.025f * sy;
                         p[2] = 0.20f;
-                        p[3] = 1.0f;
+                        // The alpha channel of the history counts its frames.
+                        p[3] = i == 1 ? 255.0f : 1.0f;
                         if (i == 1 && test.reactive)
                             p[0] = p[1] = p[2] = 8.0f;
                         // Opaque history was authored at scale 1, current at 2.

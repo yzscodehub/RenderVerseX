@@ -23,11 +23,11 @@ def write_fixture(root: Path, *, unregistered: bool = False, unregistered_alias:
     for directory in ("Core", "Child", "Editor"):
         (root / directory).mkdir()
     (root / "module.json").write_text(json.dumps({
-        "schema": "RVX.ModuleBoundaryManifest", "schemaVersion": 2,
+        "schemaVersion": 3,
         "modules": [
-            {"id": "Core", "path": "Core", "deferred": False},
-            {"id": "Child", "path": "Child", "deferred": False},
-            {"id": "Editor", "path": "Editor", "deferred": True},
+            {"id": "Core", "path": "Core"},
+            {"id": "Child", "path": "Child"},
+            {"id": "Editor", "path": "Editor"},
         ],
     }), encoding="utf-8")
     (root / "Core/CMakeLists.txt").write_text(
@@ -72,7 +72,7 @@ def write_fixture(root: Path, *, unregistered: bool = False, unregistered_alias:
         # finalized inventory must preserve this CMP0079-wrapped link.
         f"target_link_libraries(RVX_Child INTERFACE {link})\n"
         + include_line
-        + "rvx_register_disabled_module(MODULE Editor REASON \"deferred fixture\")\n"
+        + "rvx_register_disabled_module(MODULE Editor REASON \"disabled fixture\")\n"
         + "rvx_finalize_module_inventory(MANIFEST \"${CMAKE_SOURCE_DIR}/module.json\" "
         + "OUTPUT \"${CMAKE_BINARY_DIR}/Architecture/RVXModuleInventory-$<CONFIG>.json\")\n",
         encoding="utf-8",
@@ -106,7 +106,7 @@ class ModuleInventoryCMakeTests(unittest.TestCase):
                 "RVX::Core" in value
                 for value in (*child["linkLibraries"], *child["interfaceLinkLibraries"])
             ))
-            self.assertEqual(data["disabledModules"], [{"module": "Editor", "reason": "deferred fixture"}])
+            self.assertEqual(data["disabledModules"], [{"module": "Editor", "reason": "disabled fixture"}])
 
     def test_unregistered_target_fails_at_configure_time(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -164,15 +164,15 @@ class ModuleInventoryCMakeTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Particles", result.stdout + result.stderr)
 
-    def test_infrastructure_target_does_not_satisfy_non_deferred_module(self) -> None:
+    def test_infrastructure_target_does_not_satisfy_module(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             write_fixture(root, core_infrastructure=True)
             result = configure(root)
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             output = result.stdout + result.stderr
-            self.assertIn("Non-deferred module 'Core' has neither a registered", output)
-            self.assertIn("disabled reason", output)
+            self.assertIn("Module 'Core' has neither a registered", output)
+            self.assertIn("nor an explicit disabled", output)
 
     def test_in_source_build_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -8,7 +8,6 @@
 #include "Core/MathTypes.h"
 #include "Core/Diagnostics/SkinningPaletteHash.h"
 #include "Core/Types.h"
-#include "RenderContracts/FeatureRenderSnapshot.h"
 #include "RenderContracts/RenderAmbientOcclusion.h"
 #include "RenderContracts/RenderExposure.h"
 #include "RenderContracts/RenderIdentity.h"
@@ -1323,6 +1322,15 @@ namespace RVX
         }
     }
 
+    /** @brief Sways the plants. Their meshes say in the second UV set how far each vertex bends. */
+    struct RenderWindSettings
+    {
+        /** Along x and z, of any length but zero. */
+        Vec2 direction{1.0f, 0.0f};
+        /** From 0, still, to 1, where the tips move 12 centimeters to each side. */
+        float32 strength = 0.0f;
+    };
+
     struct RenderFrameSettings
     {
         /** Renderer recipe/profile remains independent of draw submission policy. */
@@ -1333,6 +1341,7 @@ namespace RVX
         RenderPostProcessSettings postProcess;
         RenderShadowSettings shadows;
         RenderVolumetricLightingSettings volumetricLighting;
+        RenderWindSettings wind;
         RenderGPUCullingSettings gpuCulling;
         RenderRayTracingSettings rayTracing;
         RenderTemporalSettings temporal;

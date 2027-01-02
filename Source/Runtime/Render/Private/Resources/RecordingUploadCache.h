@@ -53,8 +53,7 @@ namespace RVX
                 const auto status = m_tracker->Query(entry.completion);
                 if (status == GPUCompletionStatus::Lost)
                     entry.state = State::Unusable;
-                else if (status == GPUCompletionStatus::Completed ||
-                         status == GPUCompletionStatus::CompatibilityWaitIdle)
+                else if (status == GPUCompletionStatus::Completed)
                     entry.state = State::Free;
             }
         }

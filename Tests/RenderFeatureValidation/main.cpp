@@ -955,30 +955,6 @@ namespace
         return context;
     }
 
-    [[nodiscard]] RenderFeatureSnapshot MakeCompleteFeatureSnapshot(
-        uint64 sequence = 1)
-    {
-        RenderFeatureSnapshot snapshot;
-        snapshot.BeginBuild(sequence);
-        snapshot.MarkComplete();
-        return snapshot;
-    }
-
-    [[nodiscard]] RenderFeatureSnapshotView MakeSnapshotInputs(
-        RenderFeatureSnapshot snapshot,
-        RenderFeatureProducerEndpointId producer =
-            RenderFeatureProducerEndpointId::SceneFeatureSnapshotStore,
-        RenderFeatureConsumerEndpointId consumer =
-            RenderFeatureConsumerEndpointId::RenderSceneDatabase)
-    {
-        return RenderFeatureSnapshotView(
-            std::make_shared<const RenderFeatureSnapshot>(std::move(snapshot)),
-            std::make_shared<const RenderFeatureChannelRegistry>(
-                CreateBuiltinRenderFeatureChannelRegistry()),
-            producer,
-            consumer);
-    }
-
     [[nodiscard]] std::shared_ptr<const LightingFramePlan>
     MakeValidLightingPlan();
 
@@ -2825,7 +2801,7 @@ namespace
             };
         addPostReflectionSentinel("OpaqueSceneColorPyramidBase");
         addPostReflectionSentinel("OpaqueSceneColorPyramidMip1");
-        addPostReflectionSentinel("WaterFeaturePass");
+        addPostReflectionSentinel("Module");
         // Translucency is now a later, recipe-neutral feature rather than
         // part of either special-surface adapter.
         addPostReflectionSentinel("TransparentPass");
@@ -2845,14 +2821,14 @@ namespace
             findName("OpaqueSceneColorPyramidBase");
         const auto opaqueSceneColorPyramidMip1 =
             findName("OpaqueSceneColorPyramidMip1");
-        const auto water = findName("WaterFeaturePass");
+        const auto module = findName("Module");
         const auto transparent = findName("TransparentPass");
         ASSERT_NE(rayTracedReflection, names.end());
         ASSERT_NE(spatialDenoise, names.end());
         ASSERT_NE(composite, names.end());
         ASSERT_NE(opaqueSceneColorPyramidBase, names.end());
         ASSERT_NE(opaqueSceneColorPyramidMip1, names.end());
-        ASSERT_NE(water, names.end());
+        ASSERT_NE(module, names.end());
         ASSERT_NE(transparent, names.end());
         EXPECT_EQ(findName("HiZScreenSpaceReflection"), names.end());
         const auto indexOf = [&names](const auto& iterator)
@@ -2864,7 +2840,7 @@ namespace
         EXPECT_LT(indexOf(composite), indexOf(opaqueSceneColorPyramidBase));
         EXPECT_LT(indexOf(opaqueSceneColorPyramidBase),
                   indexOf(opaqueSceneColorPyramidMip1));
-        EXPECT_LT(indexOf(composite), indexOf(water));
+        EXPECT_LT(indexOf(composite), indexOf(module));
         EXPECT_LT(indexOf(composite), indexOf(transparent));
 
         VolumetricLightingFeatureAdapter consumer(nullptr);
@@ -2994,26 +2970,6 @@ namespace
     }
 
     TEST(RenderFeatureValidation,
-         RegistryRequiresTypedSnapshotChannelAndExactSchema)
-    {
-        RenderFeatureRegistry invalidRegistry;
-        RenderFeatureDescriptor invalid = MakeDescriptor(1, "invalid-snapshot");
-        invalid.snapshotChannel = RenderFeatureChannelId::Particle;
-        invalid.snapshotChannelSchemaVersion =
-            RVX_PARTICLE_RENDER_SNAPSHOT_SCHEMA_VERSION + 1;
-        EXPECT_EQ(invalidRegistry.Register(MakeFeature(std::move(invalid))),
-                  RenderFeatureRegistryCode::InvalidSnapshotChannel);
-
-        RenderFeatureRegistry validRegistry;
-        RenderFeatureDescriptor valid = MakeDescriptor(2, "particle-snapshot");
-        valid.snapshotChannel = RenderFeatureChannelId::Particle;
-        valid.snapshotChannelSchemaVersion =
-            RVX_PARTICLE_RENDER_SNAPSHOT_SCHEMA_VERSION;
-        EXPECT_EQ(validRegistry.Register(MakeFeature(std::move(valid))),
-                  RenderFeatureRegistryCode::Success);
-    }
-
-    TEST(RenderFeatureValidation,
          RegistryRejectsUnfrozenOrInconsistentFrameContext)
     {
         RenderFeatureRegistry registry;
@@ -3110,126 +3066,6 @@ namespace
         EXPECT_EQ(rawFeature->GetLastContext().recordingViewOrdinal, 2U);
         EXPECT_EQ(rawFeature->GetLastContext().viewIdentity.role,
                   ViewRole::Reflection);
-    }
-
-    TEST(RenderFeatureValidation,
-         RegistryFailsClosedForRequiredSnapshotChannelBindings)
-    {
-        const auto makeRegistry = []()
-        {
-            RenderFeatureRegistry registry;
-            RenderFeatureDescriptor descriptor =
-                MakeDescriptor(1, "particle-feature");
-            descriptor.snapshotChannel = RenderFeatureChannelId::Particle;
-            descriptor.snapshotChannelSchemaVersion =
-                RVX_PARTICLE_RENDER_SNAPSHOT_SCHEMA_VERSION;
-            auto feature = MakeFeature(std::move(descriptor));
-            FakeRenderFeature* const rawFeature = feature.get();
-            EXPECT_EQ(registry.Register(std::move(feature)),
-                      RenderFeatureRegistryCode::Success);
-            EXPECT_EQ(registry.DeclareImplementedRecipe(
-                          RenderPipelineRecipe::ForwardStandard),
-                      RenderFeatureRegistryCode::Success);
-            EXPECT_EQ(registry.Seal(), RenderFeatureRegistryCode::Success);
-            return std::pair{std::move(registry), rawFeature};
-        };
-        const auto expectRequiredFailure = [&makeRegistry](
-                                               RenderFeatureContext context,
-                                               const char* diagnostic)
-        {
-            auto [registry, rawFeature] = makeRegistry();
-            const RenderFeatureFramePrepareResult result =
-                registry.PrepareFrame(std::move(context));
-            EXPECT_EQ(result.code,
-                      RenderFeatureRegistryCode::RequiredFeatureUnavailable);
-            EXPECT_EQ(result.diagnostic, diagnostic);
-            EXPECT_EQ(rawFeature->GetPrepareCount(), 0U);
-        };
-
-        expectRequiredFailure(
-            MakeValidContext(),
-            "Required render feature snapshot input is missing");
-
-        RenderFeatureSnapshot mismatchedChannel = MakeCompleteFeatureSnapshot();
-        ParticleRenderSnapshotItem item;
-        item.header.channelId = RenderFeatureChannelId::Water;
-        item.header.schemaVersion = RVX_PARTICLE_RENDER_SNAPSHOT_SCHEMA_VERSION;
-        item.header.captureSequence = 1;
-        item.header.configurationRevision = 4;
-        item.header.source = RenderFeatureSourceIdentity{5, 0, 1};
-        mismatchedChannel.particles.items.push_back(std::move(item));
-        RenderFeatureContext mismatchedChannelContext = MakeValidContext();
-        mismatchedChannelContext.snapshotInputs =
-            MakeSnapshotInputs(std::move(mismatchedChannel));
-        expectRequiredFailure(
-            std::move(mismatchedChannelContext),
-            "Render feature snapshot item channel identity is invalid");
-
-        RenderFeatureSnapshot mismatchedSchema = MakeCompleteFeatureSnapshot();
-        ++mismatchedSchema.particles.metadata.schemaVersion;
-        RenderFeatureContext mismatchedSchemaContext = MakeValidContext();
-        mismatchedSchemaContext.snapshotInputs =
-            MakeSnapshotInputs(std::move(mismatchedSchema));
-        expectRequiredFailure(
-            std::move(mismatchedSchemaContext),
-            "Render feature snapshot channel schema mismatches its descriptor");
-
-        RenderFeatureSnapshot duplicateSource = MakeCompleteFeatureSnapshot();
-        ParticleRenderSnapshotItem firstProducer;
-        firstProducer.header.captureSequence = 7;
-        firstProducer.header.configurationRevision = 8;
-        firstProducer.header.source = RenderFeatureSourceIdentity{5, 0, 1};
-        ParticleRenderSnapshotItem secondProducer = firstProducer;
-        secondProducer.header.captureSequence = 9;
-        duplicateSource.particles.items.push_back(std::move(firstProducer));
-        duplicateSource.particles.items.push_back(std::move(secondProducer));
-        RenderFeatureContext duplicateSourceContext = MakeValidContext();
-        duplicateSourceContext.snapshotInputs = MakeSnapshotInputs(
-            std::move(duplicateSource));
-        expectRequiredFailure(
-            std::move(duplicateSourceContext),
-            "Render feature snapshot channel contains duplicate producer source");
-
-        RenderFeatureContext staleGenerationContext = MakeValidContext();
-        staleGenerationContext.snapshotInputs =
-            MakeSnapshotInputs(MakeCompleteFeatureSnapshot(2));
-        expectRequiredFailure(
-            std::move(staleGenerationContext),
-            "Render feature snapshot generation is stale");
-
-        RenderFeatureContext mismatchedRouteContext = MakeValidContext();
-        mismatchedRouteContext.snapshotInputs = MakeSnapshotInputs(
-            MakeCompleteFeatureSnapshot(),
-            RenderFeatureProducerEndpointId::SceneFeatureSnapshotStore,
-            static_cast<RenderFeatureConsumerEndpointId>(99));
-        expectRequiredFailure(
-            std::move(mismatchedRouteContext),
-            "Render feature snapshot channel route mismatches composition");
-
-        auto [validRegistry, validRawFeature] = makeRegistry();
-        RenderFeatureContext validContext = MakeValidContext();
-        RenderFeatureSnapshot producerClockSnapshot =
-            MakeCompleteFeatureSnapshot();
-        ParticleRenderSnapshotItem producerClockItem;
-        producerClockItem.header.channelId = RenderFeatureChannelId::Particle;
-        producerClockItem.header.schemaVersion =
-            RVX_PARTICLE_RENDER_SNAPSHOT_SCHEMA_VERSION;
-        // These are deliberately producer clocks, not the Render frame
-        // identity (frame sequence 1/configuration revision 4).
-        producerClockItem.header.captureSequence = 97;
-        producerClockItem.header.configurationRevision = 311;
-        producerClockItem.header.source = RenderFeatureSourceIdentity{5, 0, 1};
-        producerClockSnapshot.particles.items.push_back(
-            std::move(producerClockItem));
-        validContext.snapshotInputs = MakeSnapshotInputs(
-            std::move(producerClockSnapshot));
-        EXPECT_TRUE(validRegistry.PrepareFrame(validContext).Succeeded());
-        EXPECT_EQ(validRawFeature->GetPrepareCount(), 1U);
-        EXPECT_NE(validRawFeature->GetLastContext().snapshotInputs.GetSnapshot(),
-                  nullptr);
-        EXPECT_NE(
-            validRawFeature->GetLastContext().snapshotInputs.GetChannelRegistry(),
-            nullptr);
     }
 
     TEST(RenderFeatureValidation,
@@ -3979,53 +3815,15 @@ namespace
                   RenderGraphBlackboardCode::InvalidSemanticContract);
     }
 
-    TEST(RenderFeatureValidation,
-         SceneDepthSnapshotDemandRejectsUnavailableRequiredConsumersAndSkipsOptionalCopies)
+    TEST(RenderFeatureValidation, TransmissionRequiresSharedDepth)
     {
-        struct Case
-        {
-            bool waterRequired;
-            bool waterExecutable;
-            bool particleRequested;
-            bool particleRequired;
-            bool particleExecutable;
-            bool valid;
-            bool requested;
-            bool required;
-        };
-        constexpr std::array cases{
-            Case{false, false, false, false, false, true, false, false},
-            Case{true, false, false, false, false, false, false, false},
-            Case{false, false, true, true, false, false, false, false},
-            Case{false, false, true, false, false, true, false, false},
-            Case{false, false, true, false, true, true, true, false},
-            Case{true, true, true, true, true, true, true, true}};
-
-        for (const Case& value : cases)
-        {
-            const SceneDepthSnapshotDemand demand =
-                ResolveSceneDepthSnapshotDemand(
-                    value.waterRequired,
-                    value.waterExecutable,
-                    value.particleRequested,
-                    value.particleRequired,
-                    value.particleExecutable, false, false);
-            EXPECT_EQ(demand.valid, value.valid);
-            EXPECT_EQ(demand.requested, value.requested);
-            EXPECT_EQ(demand.required, value.required);
-            EXPECT_EQ(demand.failureReason.empty(), value.valid);
-        }
-    }
-
-    TEST(RenderFeatureValidation, TransmissionRequiresSharedDepthWithoutWaterOrParticles)
-    {
-        const auto required = ResolveSceneDepthSnapshotDemand(
-            false, false, false, false, false, true, true);
+        const auto required = ResolveSceneDepthSnapshotDemand(true, true);
         EXPECT_TRUE(required.valid);
         EXPECT_TRUE(required.requested);
         EXPECT_TRUE(required.required);
-        EXPECT_FALSE(ResolveSceneDepthSnapshotDemand(
-            false, false, false, false, false, true, false).valid);
+        EXPECT_FALSE(ResolveSceneDepthSnapshotDemand(true, false).valid);
+        EXPECT_FALSE(ResolveSceneDepthSnapshotDemand(false, false).requested);
+        EXPECT_TRUE(ResolveSceneDepthSnapshotDemand(false, false).valid);
         RenderPassRecordContext context;
         std::vector<RenderDrawItem> items(1);
         context.transparentDrawItems = &items;
@@ -4148,8 +3946,7 @@ namespace
                   RenderGraphBlackboardCode::StaleGraphResource);
     }
 
-    TEST(RenderFeatureValidation,
-         SceneDepthSnapshotExecutesOneCopyForWaterAndParticleReads)
+    TEST(RenderFeatureValidation, SceneDepthSnapshotExecutesOneCopyForTwoReaders)
     {
         struct ConsumerPassData
         {
@@ -4202,51 +3999,30 @@ namespace
         ASSERT_NE(nullptr, snapshot.receipt);
         EXPECT_FALSE(snapshot.receipt->copied.load(std::memory_order_acquire));
 
-        WaterSurfaceRecordInput waterInput;
-        waterInput.depthSnapshot = recordInput;
-        ParticleVfxRecordInput particleInput;
-        particleInput.softDepthRequested = true;
-        particleInput.softDepthRequired = true;
-        particleInput.softDepthSnapshot = recordInput;
-        EXPECT_EQ(waterInput.depthSnapshot.texture.index,
-                  particleInput.softDepthSnapshot.texture.index);
-        EXPECT_EQ(waterInput.depthSnapshot.texture.graphIdentity,
-                  particleInput.softDepthSnapshot.texture.graphIdentity);
-        EXPECT_EQ(waterInput.depthSnapshot.texture.recordingGeneration,
-                  particleInput.softDepthSnapshot.texture.recordingGeneration);
-        EXPECT_EQ(waterInput.depthSnapshot.receipt,
-                  particleInput.softDepthSnapshot.receipt);
-
         const RHITextureDesc proofDescription = RHITextureDesc::RenderTarget(
             1, 1, RHIFormat::R8_UNORM);
-        const RGTextureHandle waterProof = graph.CreateTexture(proofDescription);
-        const RGTextureHandle particleProof = graph.CreateTexture(proofDescription);
-        ASSERT_TRUE(waterProof.IsValid());
-        ASSERT_TRUE(particleProof.IsValid());
+        const RGTextureHandle firstProof = graph.CreateTexture(proofDescription);
+        const RGTextureHandle secondProof = graph.CreateTexture(proofDescription);
+        ASSERT_TRUE(firstProof.IsValid());
+        ASSERT_TRUE(secondProof.IsValid());
         ASSERT_TRUE(builder.AddPass<ConsumerPassData>(
-            "WaterDepthConsumerRead",
-            RenderGraphPassType::Graphics,
-            [depth = waterInput.depthSnapshot.texture, waterProof](
-                RenderGraphBuilder& graphBuilder, ConsumerPassData& data)
+            "FirstDepthRead", RenderGraphPassType::Graphics,
+            [depth = recordInput.texture, firstProof](RenderGraphBuilder& graphBuilder, ConsumerPassData& data)
             {
                 data.depth = graphBuilder.Read(
                     depth, RHIResourceState::ShaderResource);
-                data.proof = graphBuilder.Write(
-                    waterProof, RHIResourceState::RenderTarget);
+                data.proof = graphBuilder.Write(firstProof, RHIResourceState::RenderTarget);
                 graphBuilder.SetExportState(
                     data.proof, RHIResourceState::ShaderResource);
             },
             [](const ConsumerPassData&, RHICommandContext&) {}));
         ASSERT_TRUE(builder.AddPass<ConsumerPassData>(
-            "ParticleDepthConsumerRead",
-            RenderGraphPassType::Graphics,
-            [depth = particleInput.softDepthSnapshot.texture, particleProof](
-                RenderGraphBuilder& graphBuilder, ConsumerPassData& data)
+            "SecondDepthRead", RenderGraphPassType::Graphics,
+            [depth = recordInput.texture, secondProof](RenderGraphBuilder& graphBuilder, ConsumerPassData& data)
             {
                 data.depth = graphBuilder.Read(
                     depth, RHIResourceState::ShaderResource);
-                data.proof = graphBuilder.Write(
-                    particleProof, RHIResourceState::RenderTarget);
+                data.proof = graphBuilder.Write(secondProof, RHIResourceState::RenderTarget);
                 graphBuilder.SetExportState(
                     data.proof, RHIResourceState::ShaderResource);
             },
@@ -4258,15 +4034,13 @@ namespace
                   1);
         const auto snapshotCopy = std::find(
             names.begin(), names.end(), "SceneDepthSnapshotCopy");
-        const auto waterRead = std::find(
-            names.begin(), names.end(), "WaterDepthConsumerRead");
-        const auto particleRead = std::find(
-            names.begin(), names.end(), "ParticleDepthConsumerRead");
+        const auto firstRead = std::find(names.begin(), names.end(), "FirstDepthRead");
+        const auto secondRead = std::find(names.begin(), names.end(), "SecondDepthRead");
         ASSERT_NE(snapshotCopy, names.end());
-        ASSERT_NE(waterRead, names.end());
-        ASSERT_NE(particleRead, names.end());
-        EXPECT_LT(snapshotCopy, waterRead);
-        EXPECT_LT(waterRead, particleRead);
+        ASSERT_NE(firstRead, names.end());
+        ASSERT_NE(secondRead, names.end());
+        EXPECT_LT(snapshotCopy, firstRead);
+        EXPECT_LT(firstRead, secondRead);
 
         RenderGraphValidationAccess::Compile(graph);
         ASSERT_TRUE(graph.GetCompileStats().compileValid);
@@ -4732,7 +4506,6 @@ namespace
                   inputs.exposureState.index);
         EXPECT_EQ(outputs->exposureState.graphIdentity,
                   inputs.exposureState.graphIdentity);
-        EXPECT_FALSE(outputs->distortionVectors.IsValid());
     }
 
     TEST(RenderFeatureValidation,

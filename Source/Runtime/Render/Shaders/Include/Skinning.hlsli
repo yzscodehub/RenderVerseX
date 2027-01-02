@@ -14,15 +14,8 @@
 
 #if !defined(RVX_GPU_SCENE_RASTER)
 
-#if defined(RVX_DX11_FLATTENED_REGISTER_SPACES)
-// GetDX11FlattenedRegisterBase('t', 1) == 32. Reflection restores these
-// physical SM5 slots to the logical set-1 bindings after compilation.
-StructuredBuffer<float4x4> CurrentSkinningPalette : register(t34);
-StructuredBuffer<float4x4> PreviousSkinningPalette : register(t35);
-#else
 StructuredBuffer<float4x4> CurrentSkinningPalette : register(t2, space1);
 StructuredBuffer<float4x4> PreviousSkinningPalette : register(t3, space1);
-#endif
 
 bool RVXHasSkinningPalette()
 {

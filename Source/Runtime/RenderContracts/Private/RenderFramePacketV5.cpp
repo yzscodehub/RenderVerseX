@@ -9,11 +9,8 @@ namespace RVX
 {
 
 std::unique_ptr<const RenderFramePacketV5> RenderFramePacketV5::Create(
-    RenderFrameHeaderV5 header,
-    RenderViewSnapshot view,
-    RenderFrameSettings settings,
-    RenderFrameCaptureRequest captureRequest,
-    RenderExtractionDiagnostics diagnostics)
+    RenderFrameHeaderV5 header, RenderViewSnapshot view, RenderFrameSettings settings,
+    RenderFrameCaptureRequest captureRequest, RenderExtractionDiagnostics diagnostics, RenderChannelSet channels)
 {
     const bool validHeader =
         header.schemaId == RVX_RENDER_FRAME_PACKET_V5_SCHEMA_ID &&
@@ -81,28 +78,21 @@ std::unique_ptr<const RenderFramePacketV5> RenderFramePacketV5::Create(
     if (!historyIdentity.IsValid())
         return {};
 
-    return std::unique_ptr<const RenderFramePacketV5>(
-        new RenderFramePacketV5(std::move(header),
-                                std::move(viewFamily),
-                                std::move(historyIdentity),
-                                std::move(settings),
-                                std::move(captureRequest),
-                                std::move(diagnostics)));
+    return std::unique_ptr<const RenderFramePacketV5>(new RenderFramePacketV5(
+        header, std::move(viewFamily), historyIdentity, settings, captureRequest, diagnostics, std::move(channels)));
 }
 
-RenderFramePacketV5::RenderFramePacketV5(
-    RenderFrameHeaderV5 header,
-    RenderViewFamilySnapshot viewFamily,
-    RenderViewHistoryIdentity historyIdentity,
-    RenderFrameSettings settings,
-    RenderFrameCaptureRequest captureRequest,
-    RenderExtractionDiagnostics diagnostics)
-    : m_header(std::move(header))
-    , m_viewFamily(std::move(viewFamily))
-    , m_historyIdentity(std::move(historyIdentity))
-    , m_settings(std::move(settings))
-    , m_captureRequest(std::move(captureRequest))
-    , m_diagnostics(std::move(diagnostics))
+RenderFramePacketV5::RenderFramePacketV5(RenderFrameHeaderV5 header, RenderViewFamilySnapshot viewFamily,
+                                         RenderViewHistoryIdentity historyIdentity, RenderFrameSettings settings,
+                                         RenderFrameCaptureRequest captureRequest,
+                                         RenderExtractionDiagnostics diagnostics, RenderChannelSet channels)
+    : m_header(header),
+      m_viewFamily(std::move(viewFamily)),
+      m_historyIdentity(historyIdentity),
+      m_settings(settings),
+      m_captureRequest(captureRequest),
+      m_diagnostics(diagnostics),
+      m_channels(std::move(channels))
 {
 }
 

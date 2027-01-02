@@ -309,7 +309,7 @@ namespace
         uint64 m_next = 1;
     };
 
-    RHICapabilities MakeCapabilities(bool compatibility = false)
+    RHICapabilities MakeCapabilities()
     {
         RHICapabilities capabilities;
         capabilities.backendType = RHIBackendType::DX12;
@@ -322,25 +322,9 @@ namespace
         capabilities.supportsExplicitResourceBarriers = true;
         capabilities.supportsDefaultQueueFenceSignal = true;
         capabilities.supportsExplicitQueueFenceSignal = true;
-        capabilities.supportsMultiQueueBatchSubmit = !compatibility;
+        capabilities.supportsMultiQueueBatchSubmit = true;
         capabilities.supportsAsyncCompute = true;
         capabilities.dx12.resourceBindingTier = 2;
-        if (compatibility)
-        {
-            capabilities.backendType = RHIBackendType::DX11;
-            capabilities.supportsDefaultQueueFenceSignal = false;
-            capabilities.supportsExplicitQueueFenceSignal = false;
-            capabilities.emulatesQueueFences = true;
-            capabilities.supportsAsyncCompute = false;
-            capabilities.queueTopology.completionMode =
-                RHIQueueCompletionMode::CompatibilityWaitIdle;
-            capabilities.queueTopology.logicalQueueDomains = {
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics};
-            capabilities.queueTopology.activeDomainCount = 1;
-            return capabilities;
-        }
         capabilities.queueTopology.completionMode =
             RHIQueueCompletionMode::NativeTimeline;
         capabilities.queueTopology.logicalQueueDomains = {
@@ -354,10 +338,7 @@ namespace
     class FakeDevice final : public IRHIDevice
     {
     public:
-        explicit FakeDevice(bool compatibility = false)
-            : capabilities(MakeCapabilities(compatibility))
-        {
-        }
+        FakeDevice() : capabilities(MakeCapabilities()) {}
 
         RHIBufferRef CreateBuffer(const RHIBufferDesc& desc) override
         {
@@ -1506,8 +1487,9 @@ namespace
     TEST_F(RenderResourceRuntimeFixture,
          LegacyImmediateCommitFailureDoesNotPublishBuffer)
     {
-        device.capabilities.backendType = RHIBackendType::DX11;
         ASSERT_TRUE(processor.InitializeLegacy(&device, &tracker));
+        // Without a command context the data is written into the buffer directly.
+        device.failContextCreation = true;
 
         const std::array<uint32, 4> source = {1U, 2U, 3U, 4U};
         GPUUploadBufferDesc desc;
@@ -2929,52 +2911,6 @@ namespace
         EXPECT_FALSE(weak.expired());
         updateOwner.reset();
         EXPECT_TRUE(weak.expired());
-    }
-
-    TEST(RenderResourceRuntimeValidation, CompatibilityUploadWaitsIdleAndRecordsMode)
-    {
-        RenderTransportConfig config;
-        config.statusSlotCapacity = 1024;
-        RenderResourceGateway gateway(config);
-        FakeDevice device(true);
-        RenderSubmissionTracker tracker;
-        RenderRetirementQueue retirement;
-        RenderResourceRegistry registry;
-        RenderUploadProcessor processor;
-        ASSERT_TRUE(tracker.Initialize(&device));
-        ASSERT_TRUE(retirement.Initialize(&tracker));
-        ASSERT_TRUE(registry.Initialize(&gateway.GetStatusTable(),
-                                        &retirement));
-        ASSERT_TRUE(processor.Initialize(&device,
-                                         &gateway.GetStatusTable(),
-                                         &registry,
-                                         &tracker));
-
-        const AssetId asset{17};
-        const RenderResourceReserveResult reserved =
-            gateway.ReserveResource(asset, RenderResourceKind::Mesh);
-        ASSERT_EQ(reserved.code, RenderResourceReserveCode::Reserved);
-        ResourceUploadRequestCreateResult created =
-            ResourceUploadRequest::Create(
-                MakeMeshInfo(asset, reserved.handle));
-        ASSERT_EQ(created.code, ResourceUploadRequestCreateCode::Created);
-        ASSERT_EQ(gateway.TryEnqueueUpload(created.request).code,
-                  RenderUploadEnqueueCode::Accepted);
-        ASSERT_EQ(processor.ProcessUpload(gateway.TryDequeueUpload()),
-                  RenderUploadProcessCode::Accepted);
-
-        EXPECT_EQ(processor.PollCompletion(),
-                  GPUCompletionStatus::CompatibilityWaitIdle);
-        EXPECT_EQ(device.waitIdleCount, 1U);
-        EXPECT_EQ(processor.GetStats().compatibilityWaits, 1U);
-        EXPECT_EQ(gateway.QueryResourceStatus(reserved.handle).state,
-                  RenderResourcePublicState::GPUReady);
-        EXPECT_NE(registry.ResolveMesh(reserved.handle), nullptr);
-
-        processor.Shutdown();
-        registry.Shutdown();
-        static_cast<void>(retirement.ForceDeviceLostTeardown());
-        tracker.Shutdown();
     }
 
     TEST(RenderResourceRuntimeValidation,

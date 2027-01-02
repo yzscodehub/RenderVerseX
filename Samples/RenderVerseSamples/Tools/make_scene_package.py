@@ -25,7 +25,7 @@ import tempfile
 # package, the selected build tree, or an operator-supplied scripts directory.
 REPO = next(p for p in Path(__file__).resolve().parents
             if (p / "Scripts/check_shipping_dynamic_dependencies.py").is_file()
-            and (p / "Docs/module-boundaries.json").is_file())
+            and (p / "cmake/modules.json").is_file())
 sys.path.insert(0, str(REPO / "Scripts"))
 try:
     import check_shipping_dynamic_dependencies as pe
@@ -440,8 +440,7 @@ def assets(root, scene):
             registration["schema"] == "RVX.SampleManifest" and registration["schemaVersion"] == 1,
             "unsupported scene catalog or sample manifest")
     ids = [row["id"] for row in registration["samples"]]
-    require(len(ids) == len(set(ids)) and {scene, "render-quality-lab", "model-viewer",
-            "pbr-materials"} <= set(ids), "missing or duplicate registered sample")
+    require(len(ids) == len(set(ids)) and {scene, "render-quality-lab", "model-viewer"} <= set(ids), "missing or duplicate registered sample")
     expected = registration["samples"][ids.index(scene)]["cookedAssetIds"]
     require(expected == SCENE_ASSETS[scene], "unregistered asset set or order for " + scene)
     entries = {entry["id"]: entry for entry in catalog["assets"]}

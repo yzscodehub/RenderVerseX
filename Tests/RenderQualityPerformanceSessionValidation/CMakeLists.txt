@@ -5,7 +5,7 @@ rvx_add_gtest(
     LANE unit
     SOURCES main.cpp
     LIBS RVX::RenderFoundation
-    TAGS subsystem.render trait.contract suite.gfx24-qualification
-    SUITE gfx24-qualification
+    TAGS subsystem.render trait.contract suite.render-quality
+    SUITE render-quality
     TIMEOUT 30
 )

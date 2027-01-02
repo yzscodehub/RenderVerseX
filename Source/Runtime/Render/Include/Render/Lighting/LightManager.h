@@ -133,8 +133,7 @@ namespace RVX
         float intensity = 1.0f;
         /** First Texture2DArray page for this point light, or -1 if unshadowed. */
         int32 shadowMapIndex = -1;
-        // Scalar tail mirrors the HLSL SSBO contract. A vec3 at byte 36 is
-        // not representable by GLSL std430 on the OpenGL compatibility path.
+        // Three scalars, as in the HLSL structure. A vec3 cannot start at byte 36 in std430.
         float32 padding0 = 0.0f;
         float32 padding1 = 0.0f;
         float32 padding2 = 0.0f;
@@ -424,5 +423,4 @@ namespace RVX
         RHIBufferRef m_pointLightsBuffer;
         RHIBufferRef m_spotLightsBuffer;
     };
-
 } // namespace RVX

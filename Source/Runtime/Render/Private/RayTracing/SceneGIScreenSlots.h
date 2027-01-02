@@ -56,24 +56,21 @@ namespace RVX::SceneGIScreen
         inline bool Stationary(const RenderObject& object, const RayTracingTLASStructuralRecord& record,
                                const RenderMeshResourceData& mesh, const ViewData& view, uint32 textures)
         {
+            const MeshSurfaceMarks marks = mesh.GetSurfaceMarks(record.submeshIndex);
             // Rigid BLAS admission alone says nothing about transform motion.
             if ((record.geometryClassification != RayTracingGeometryClassification::Rigid &&
                  record.geometryClassification != RayTracingGeometryClassification::Static) ||
                 !object.drawable || !object.previousWorldMatrixValid || object.HasSkinningData() ||
                 object.meshContentRevision != record.meshContentRevision ||
-                object.previousWorldMatrix != object.worldMatrix ||
-                mesh.HasVegetationWindWeights(record.submeshIndex))
+                object.previousWorldMatrix != object.worldMatrix || marks.bends || marks.foliage ||
+                (marks.ground && (textures & 7u) == 7u))
                 return false;
             for (int c = 0; c < 4; ++c)
                 for (int r = 0; r < 4; ++r)
                     if (!std::isfinite(object.worldMatrix[c][r]))
                         return false;
-            // The upload-time wind classifier covers a subset of UV1 index
-            // formats. Raster landscape mixing also depends on a UV1 marker.
-            const bool landscape = (view.natureAttributeFlags & ViewData::RVX_LANDSCAPE_ATTRIBUTES) &&
-                                   (textures & 7u) == 7u;
-            if (landscape || view.HasVegetationWind() ||
-                (view.natureAttributeFlags & ViewData::RVX_FOLIAGE_ATTRIBUTES))
+            // The marks are only found in meshes with some of the index formats.
+            if (view.HasWind())
                 for (const auto& buffer : mesh.buffers)
                     if (buffer.semantic == RenderMeshBufferSemantic::UV1)
                         return false;

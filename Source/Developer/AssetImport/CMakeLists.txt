@@ -2,7 +2,6 @@
 # AssetImport - development-only source importer adapters
 # =============================================================================
 add_library(RVX_AssetImport STATIC
-    Private/AudioLoader.cpp
     Private/EnvironmentLoader.cpp
     Private/GLTFImporter.cpp
     Private/HDRImageBasedLighting.cpp
@@ -22,10 +21,6 @@ target_link_libraries(RVX_AssetImport PUBLIC
     RVX::Core
     RVX::Geometry
     RVX::ResourceRuntime
-)
-
-target_link_libraries(RVX_AssetImport PRIVATE
-    RVX::AudioCodec
 )
 
 # Source format parsers are development-only dependencies of AssetImport.

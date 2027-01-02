@@ -247,14 +247,6 @@ namespace RVX
                                });
         }
 
-        std::string ReadSource(std::string_view file)
-        {
-            const std::filesystem::path path =
-                std::filesystem::path(RVX_SOURCE_DIR) / file;
-            std::ifstream stream(path, std::ios::binary);
-            return {std::istreambuf_iterator<char>(stream),
-                    std::istreambuf_iterator<char>()};
-        }
     } // namespace
 
     TEST(AssetStreamingSampleValidation, DeclaresTheHermeticAssetSet)
@@ -324,46 +316,6 @@ namespace RVX
                                  "RESOURCE.CAPABILITY.DIAGNOSTICS"));
         EXPECT_TRUE(ContainsCode(contract.capabilities,
                                  "RESOURCE.CAPABILITY.TEXTURE_PUBLICATION"));
-    }
-
-    TEST(AssetStreamingSampleValidation, UsesOnlySampleFacingAsyncServices)
-    {
-        const std::string source = ReadSource(
-            "Samples/RenderVerseSamples/Scenes/AssetStreamingSample.cpp");
-        ASSERT_FALSE(source.empty());
-        EXPECT_EQ(source.find("WaitForLoad"), std::string::npos);
-        EXPECT_EQ(source.find("LoadSync"), std::string::npos);
-        EXPECT_EQ(source.find("RenderGraph"), std::string::npos);
-        EXPECT_EQ(source.find("RHIBackendType"), std::string::npos);
-        EXPECT_NE(source.find("context.models.RequestByAssetId("),
-                  std::string::npos);
-        EXPECT_NE(source.find("CancelForRetirement"), std::string::npos);
-        EXPECT_NE(source.find("m_duplicateCancellationRequested"),
-                  std::string::npos);
-        EXPECT_NE(source.find("QueryRetirementStatus"), std::string::npos);
-        EXPECT_EQ(source.find("Cancel(m_duplicateSubscriber)"),
-                  std::string::npos);
-        EXPECT_NE(source.find("rvx-intentional-unknown-asset"),
-                  std::string::npos);
-        EXPECT_NE(source.find("QueueThreeModelsAndDuplicateSubscriber"),
-                  std::string::npos);
-        EXPECT_NE(source.find("PresentReloadedRevision"),
-                  std::string::npos);
-        EXPECT_NE(source.find("AppendScenarioAction"), std::string::npos);
-        EXPECT_NE(source.find("DescriptorRevisionEvidence="),
-                  std::string::npos);
-        EXPECT_NE(source.find("ObservePrimaryTextureReceipts"),
-                  std::string::npos);
-        EXPECT_NE(source.find("fallbackDescriptorContentKey"),
-                  std::string::npos);
-        EXPECT_NE(source.find("preCoordinatorRejection"),
-                  std::string::npos);
-        EXPECT_NE(source.find("minimumPresentationSequence"),
-                  std::string::npos);
-        EXPECT_NE(source.find("IsActionCompletionGateSatisfied"),
-                  std::string::npos);
-        EXPECT_NE(source.find("IsRequestedRenderPathExecuted"),
-                  std::string::npos);
     }
 
     TEST(AssetStreamingSampleValidation,

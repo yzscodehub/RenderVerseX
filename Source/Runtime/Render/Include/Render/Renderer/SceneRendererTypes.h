@@ -23,8 +23,6 @@
 #include "Render/Policy/RenderPolicyDiagnostics.h"
 #include "Render/Passes/CameraVelocityPass.h"
 #include "Render/Passes/ObjectVelocityPass.h"
-#include "Render/Passes/ParticleFeaturePass.h"
-#include "Render/Passes/WaterFeaturePass.h"
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
@@ -42,7 +40,6 @@
 #include "Render/Qualification/RenderGraphPassTimingOwner.h"
 #include "Render/Qualification/RenderQualityPerformanceSession.h"
 #include "Render/Visibility/RenderVisibility.h"
-#include "RenderContracts/FeatureRenderSnapshot.h"
 #include "RenderContracts/RenderProxy.h"
 #include "RenderContracts/RenderSceneUpdate.h"
 #include "RHI/RHICapabilities.h"
@@ -76,8 +73,6 @@ namespace RVX
     class IShaderProgramProvider;
     class DepthPrepass;
     class OpaquePass;
-    class ParticleFeaturePass;
-    class WaterFeaturePass;
     class DefaultRenderComposition;
     class ReflectionFramePlan;
     class LocalShadowFramePlan;
@@ -126,26 +121,6 @@ namespace RVX
         uint64 lastFallbackOwnerId = 0;
         std::string lastFallbackReason;
         bool lastFallbackSuppressed = false;
-    };
-
-    struct SceneFeatureExtractionStats
-    {
-        bool attempted = false;
-        bool usedProviderPath = false;
-        bool requiresLegacyFallback = false;
-        uint32 snapshotSchemaVersion = RVX_RENDER_FEATURE_SNAPSHOT_SCHEMA_VERSION;
-        uint64 snapshotSequence = 0;
-        bool snapshotComplete = false;
-        size_t providerCount = 0;
-        size_t skippedProviderCount = 0;
-        size_t particleItemCount = 0;
-        size_t particleMetadataOnlyCount = 0;
-        size_t particleCpuPacketReadyCount = 0;
-        size_t particleSortingSupportedCount = 0;
-        size_t waterItemCount = 0;
-        size_t terrainItemCount = 0;
-        uint64 fallbackOwnerId = 0;
-        std::string fallbackReason;
     };
 
     struct SceneRenderPassChainStats
@@ -440,7 +415,6 @@ namespace RVX
         bool transparentNoWork = false;
         bool transparentPreflightFailed = false;
         bool transparentExecutionFailed = false;
-        SceneFeatureExtractionStats featureExtractionStats;
         uint32 pointLightCount = 0;
         uint32 spotLightCount = 0;
         bool lightConstantsBufferReady = false;
@@ -559,7 +533,7 @@ namespace RVX
 
         std::vector<std::string> graphDiagnostics;
         bool stationaryRasterCoverage = false;
-        uint32 vegetationVelocityDraws = 0;
+        uint32 windVelocityDraws = 0;
     };
 
     /**

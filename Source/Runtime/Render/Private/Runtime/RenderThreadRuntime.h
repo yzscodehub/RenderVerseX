@@ -186,6 +186,16 @@ namespace RenderRuntimeDetail
         virtual void PollCompletion() = 0;
         virtual void RetireCompleted() = 0;
         /**
+         * @brief Newest scene revision, up to the applied one, that no unfinished GPU work predates.
+         *
+         * Called on the render thread after completion polling. A consumer without GPU work
+         * has nothing to wait for.
+         */
+        [[nodiscard]] virtual uint64 ResolveGpuCompletedSceneRevision(uint64 appliedRevision)
+        {
+            return appliedRevision;
+        }
+        /**
          * @brief Return whether owner-thread completion polling remains necessary.
          *
          * The default deliberately reports no pending work so existing test and
@@ -634,6 +644,7 @@ namespace RenderRuntimeDetail
         std::atomic<uint64> m_lastAppliedFrameSequence = 0;
         std::atomic<uint64> m_lastSubmittedFrameSequence = 0;
         std::atomic<uint64> m_lastPresentedFrameSequence = 0;
+        std::atomic<uint64> m_gpuCompletedSceneRevision = 0;
         std::atomic<uint64> m_frameReplacementCount = 0;
         std::atomic<uint64> m_surfaceIncompatibleFrameDropCount = 0;
         std::atomic<uint64> m_invalidFrameCount = 0;

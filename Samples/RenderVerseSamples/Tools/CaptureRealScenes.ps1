@@ -1242,7 +1242,7 @@ try {
                 $velocity = @($receipt.features | Where-Object { $_.graphPassNames -ccontains 'ObjectVelocityPass' })
                 if ($velocity.Count -ne 1 -or !$velocity[0].selected -or !$velocity[0].readiness.executed -or
                     $velocity[0].executedGraphPassCount -ne $velocity[0].graphPassCount -or
-                    $report.renderDiagnostics.vegetationVelocityDraws -le 0) {
+                    $report.renderDiagnostics.windVelocityDraws -le 0) {
                     throw "No confirmed wind-enabled masked object velocity draws: $id"
                 }
             }

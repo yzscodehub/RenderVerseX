@@ -8,16 +8,10 @@
 #include <wrl/client.h>
 #include <dxcapi.h>
 #include <d3d12shader.h>
-#include <d3dcompiler.h>
 // Use spirv-reflect subdirectory to avoid include path issues
 #include <spirv-reflect/spirv_reflect.h>
-#define HAS_SPIRV_REFLECT 1
 #elif defined(__linux__)
 #include <spirv-reflect/spirv_reflect.h>
-#define HAS_SPIRV_REFLECT 1
-#else
-// macOS: spirv-reflect not available via vcpkg, skip SPIR-V reflection
-#define HAS_SPIRV_REFLECT 0
 #endif
 
 #include <algorithm>
@@ -105,7 +99,6 @@ namespace RVX
             return normalized;
         }
 
-#if HAS_SPIRV_REFLECT
         SpvReflectShaderStageFlagBits ToSpirvReflectStage(
             RHIShaderStage stage)
         {
@@ -199,7 +192,6 @@ namespace RVX
                 default: return RHIFormat::Unknown;
             }
         }
-#endif // HAS_SPIRV_REFLECT
 
 #if defined(_WIN32)
         bool IsD3DBufferDimension(D3D_SRV_DIMENSION dimension)
@@ -473,7 +465,6 @@ namespace RVX
 #endif
     }
 
-#if HAS_SPIRV_REFLECT
     static ShaderReflection ReflectSpirv(
         const std::vector<uint8>& bytecode,
         RHIShaderStage stage,
@@ -640,71 +631,8 @@ namespace RVX
         spvReflectDestroyShaderModule(&module);
         return reflection;
     }
-#else
-    // macOS stub - SPIR-V reflection not available
-    static ShaderReflection ReflectSpirv(
-        const std::vector<uint8>& /* bytecode */,
-        RHIShaderStage /* stage */,
-        const char* /* entryPoint */)
-    {
-        // On macOS, shader reflection happens at MSL compilation time via SPIRV-Cross
-        return ShaderReflection{};
-    }
-#endif // HAS_SPIRV_REFLECT
 
 #if defined(_WIN32)
-    static ShaderReflection ReflectDxbc(const std::vector<uint8>& bytecode)
-    {
-        ShaderReflection reflection;
-        if (bytecode.empty())
-            return reflection;
-
-        using Microsoft::WRL::ComPtr;
-        ComPtr<ID3D12ShaderReflection> shaderReflection;
-        if (FAILED(D3DReflect(bytecode.data(), bytecode.size(), IID_PPV_ARGS(&shaderReflection))))
-        {
-            return reflection;
-        }
-
-        D3D12_SHADER_DESC shaderDesc{};
-        if (FAILED(shaderReflection->GetDesc(&shaderDesc)))
-        {
-            return reflection;
-        }
-        reflection.valid = true;
-
-        for (UINT i = 0; i < shaderDesc.BoundResources; ++i)
-        {
-            D3D12_SHADER_INPUT_BIND_DESC bindDesc{};
-            shaderReflection->GetResourceBindingDesc(i, &bindDesc);
-
-            ShaderReflection::ResourceBinding res{};
-            res.name = bindDesc.Name ? bindDesc.Name : "";
-            res.binding = bindDesc.BindPoint;
-            res.set = bindDesc.Space;
-            res.count = bindDesc.BindCount;
-
-            if (!TryGetD3DBindingType(bindDesc, res.type))
-            {
-                reflection.valid = false;
-                RVX_CORE_WARN(
-                    "DXBC reflection found unsupported resource type {} for '{}'",
-                    static_cast<uint32>(bindDesc.Type),
-                    res.name);
-                continue;
-            }
-
-            reflection.resources.push_back(std::move(res));
-        }
-
-        AppendD3DSignature(
-            shaderReflection.Get(),
-            shaderDesc,
-            reflection);
-
-        return reflection;
-    }
-
     static ShaderReflection ReflectDxil(const std::vector<uint8>& bytecode,
                                         RHIShaderStage stage,
                                         const char* entryPoint)
@@ -740,7 +668,7 @@ namespace RVX
         if (FAILED(container->FindFirstPartKind(DXC_PART_DXIL, &dxilIndex)))
         {
             RVX_CORE_WARN("DXIL reflection did not find a DXIL container part");
-            return ReflectDxbc(bytecode);
+            return reflection;
         }
 
         if (IsRayTracingStage(stage))
@@ -751,7 +679,7 @@ namespace RVX
         ComPtr<ID3D12ShaderReflection> shaderReflection;
         if (FAILED(container->GetPartReflection(dxilIndex, IID_PPV_ARGS(&shaderReflection))))
         {
-            return ReflectDxbc(bytecode);
+            return reflection;
         }
 
         D3D12_SHADER_DESC shaderDesc{};
@@ -814,15 +742,8 @@ namespace RVX
 #else
                 return {};
 #endif
-            case RHIBackendType::DX11:
-#if defined(_WIN32)
-                return ReflectDxbc(bytecode);
-#else
-                return {};
-#endif
             default:
                 return {};
         }
     }
-
 } // namespace RVX

@@ -465,11 +465,8 @@ TEST(ShaderProgramCatalogValidation,
     ASSERT_GE(entries.size(), 80u);
 
     const std::array backends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
     std::map<RVX::RHIBackendType, size_t> backendCounts;
     std::set<std::string> outputIdentities;
@@ -551,11 +548,8 @@ TEST(ShaderProgramCatalogValidation,
         RVX::RHIShaderStage::Pixel, "PSResolve");
     ASSERT_NE(resolve, taaEntries.end());
     const std::array expectedBackends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
     for (const RVX::RHIBackendType backend : expectedBackends)
     {
@@ -632,102 +626,6 @@ TEST(ShaderProgramCatalogValidation,
 }
 
 TEST(ShaderProgramCatalogValidation,
-     ParticleBillboardProgramsAreCookedForEveryRasterBackend)
-{
-    std::vector<RVX::Tools::ShaderProgramCatalogEntry> entries;
-    std::string error;
-    ASSERT_TRUE(RVX::Tools::LoadShaderProgramCatalog(
-        RepositoryCatalogPath(), entries, error)) << error;
-
-    const fs::path sourcePath =
-        RepositoryShaderRoot() / "Particle" / "ParticleBillboard.hlsl";
-    ASSERT_TRUE(fs::is_regular_file(sourcePath)) << sourcePath;
-    const std::string source = ReadText(sourcePath);
-    EXPECT_NE(source.find("../Include/FullscreenTriangle.hlsli"),
-              std::string::npos);
-    EXPECT_NE(source.find("gAuxiliaryTexture.Load"), std::string::npos)
-        << "D32 soft depth must use an exact integer texel fetch";
-    EXPECT_EQ(source.find("gAuxiliaryTexture.SampleLevel"),
-              std::string::npos)
-        << "D32 soft depth must not linearly filter across discontinuities";
-
-    const std::array expectedBackends = {
-        RVX::RHIBackendType::DX11,
-        RVX::RHIBackendType::DX12,
-        RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
-    };
-
-    const auto findProgram = [&entries](RVX::RHIShaderStage stage,
-                                        std::string_view entryPoint)
-        -> const RVX::Tools::ShaderProgramCatalogEntry*
-    {
-        const auto it = std::find_if(
-            entries.begin(), entries.end(),
-            [stage, entryPoint](const RVX::Tools::ShaderProgramCatalogEntry& entry)
-            {
-                return entry.logicalAssetId == "Particle/ParticleBillboard.hlsl" &&
-                       entry.stage == stage && entry.entryPoint == entryPoint;
-            });
-        return it == entries.end() ? nullptr : &*it;
-    };
-
-    for (const auto [stage, entryPoint] : {
-             std::pair{RVX::RHIShaderStage::Vertex, std::string_view{"VSMain"}},
-             std::pair{RVX::RHIShaderStage::Pixel, std::string_view{"PSMain"}},
-             std::pair{RVX::RHIShaderStage::Pixel,
-                       std::string_view{"PSWeightedBlendedOIT"}},
-             std::pair{RVX::RHIShaderStage::Vertex,
-                       std::string_view{"DistortionVS"}},
-             std::pair{RVX::RHIShaderStage::Pixel,
-                       std::string_view{"PSDistortionMain"}},
-             std::pair{RVX::RHIShaderStage::Vertex,
-                       std::string_view{"DistortionCompositeVS"}},
-             std::pair{RVX::RHIShaderStage::Pixel,
-                       std::string_view{"DistortionCompositePS"}}})
-    {
-        const RVX::Tools::ShaderProgramCatalogEntry* program =
-            findProgram(stage, entryPoint);
-        ASSERT_NE(program, nullptr) << entryPoint;
-        const auto clipYDefine = std::find_if(
-            program->defines.begin(), program->defines.end(),
-            [](const RVX::ShaderMacro& define)
-            {
-                return define.name == "RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y" &&
-                       define.value == "$backend.clipY";
-            });
-        ASSERT_NE(clipYDefine, program->defines.end())
-            << entryPoint
-            << " includes the shared fullscreen helper and therefore needs the backend clip-Y permutation";
-
-        for (const RVX::RHIBackendType backend : expectedBackends)
-        {
-            EXPECT_NE(std::find(program->backends.begin(), program->backends.end(), backend),
-                      program->backends.end())
-                << entryPoint;
-
-            RVX::ShaderProgramRequest request;
-            ASSERT_TRUE(RVX::Tools::ResolveShaderProgramCatalogEntry(
-                *program, backend, request, error)) << error;
-            EXPECT_EQ(request.logicalAssetId, "Particle/ParticleBillboard.hlsl");
-            EXPECT_EQ(request.stage, stage);
-            EXPECT_EQ(request.entryPoint, entryPoint);
-            EXPECT_EQ(request.backend, backend);
-            const auto resolvedClipYDefine = std::find_if(
-                request.defines.begin(), request.defines.end(),
-                [](const RVX::ShaderMacro& define)
-                {
-                    return define.name == "RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y";
-                });
-            ASSERT_NE(resolvedClipYDefine, request.defines.end()) << entryPoint;
-            EXPECT_TRUE(resolvedClipYDefine->value == "0" ||
-                        resolvedClipYDefine->value == "1");
-        }
-    }
-}
-
-TEST(ShaderProgramCatalogValidation,
      WeightedBlendedOITProgramsAreCookedForEveryRasterBackend)
 {
     std::vector<RVX::Tools::ShaderProgramCatalogEntry> entries;
@@ -745,20 +643,14 @@ TEST(ShaderProgramCatalogValidation,
     constexpr std::array expectedPrograms = {
         ExpectedProgram{"DefaultLit.hlsl", RVX::RHIShaderStage::Pixel,
                         "PSWeightedBlendedOIT", false},
-        ExpectedProgram{"Particle/ParticleBillboard.hlsl",
-                        RVX::RHIShaderStage::Pixel,
-                        "PSWeightedBlendedOIT", true},
         ExpectedProgram{"Translucency/WeightedBlendedOITComposite.hlsl",
                         RVX::RHIShaderStage::Vertex, "VSMain", true},
         ExpectedProgram{"Translucency/WeightedBlendedOITComposite.hlsl",
                         RVX::RHIShaderStage::Pixel, "PSMain", true},
     };
     constexpr std::array expectedBackends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
 
     for (const ExpectedProgram& expected : expectedPrograms)
@@ -800,8 +692,6 @@ TEST(ShaderProgramCatalogValidation,
         shaderRoot / "Translucency" / "WeightedBlendedOIT.hlsli");
     const std::string defaultLitSource =
         ReadText(shaderRoot / "DefaultLit.hlsl");
-    const std::string particleSource =
-        ReadText(shaderRoot / "Particle" / "ParticleBillboard.hlsl");
     const std::string compositeSource = ReadText(
         shaderRoot / "Translucency" /
         "WeightedBlendedOITComposite.hlsl");
@@ -814,8 +704,6 @@ TEST(ShaderProgramCatalogValidation,
     EXPECT_NE(sharedSource.find("RVXCanonicalizeWeightedBlendedOITDepth"),
               std::string::npos);
     EXPECT_NE(defaultLitSource.find("!eligibleShadingModel || !eligibleBlendMode"),
-              std::string::npos);
-    EXPECT_NE(particleSource.find("if (input.BlendMode > 1u)"),
               std::string::npos);
     EXPECT_EQ(compositeSource.find("SourceSceneHDR"), std::string::npos);
     EXPECT_NE(compositeSource.find("OITAccumulation.Load"),
@@ -836,11 +724,8 @@ TEST(ShaderProgramCatalogValidation,
         RepositoryCatalogPath(), entries, error)) << error;
 
     constexpr std::array expectedBackends = {
-        RVX::RHIBackendType::DX11,
         RVX::RHIBackendType::DX12,
         RVX::RHIBackendType::Vulkan,
-        RVX::RHIBackendType::Metal,
-        RVX::RHIBackendType::OpenGL,
     };
     for (const auto [stage, entryPoint] : {
              std::pair{RVX::RHIShaderStage::Vertex,

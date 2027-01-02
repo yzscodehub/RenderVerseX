@@ -1,0 +1,27 @@
+{
+  "title": "Wind",
+  "shows": "A meadow in a strong breeze from the left. All grass leans to the right and swings, neighbors a little later than each other. Roots stay in place, shadows follow the blades, and nothing trails behind them on the white wall, though thin moving blades get a little softer. The stones do not move.",
+  "camera": {"position": [0.6, 1.15, 5.2], "target": [0, 0.55, 0], "fov": 46, "far": 120},
+  "environment": {"hdr": "../RenderVerseSamples/Assets/environments/kloofendal-48d-partly-cloudy-pure-sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr", "maxBrightness": 20},
+  "settings": {"ev100": 0.6, "shadowDistance": 24, "wind": {"direction": [1, 0.25], "strength": 1}},
+  "lights": [
+    {"type": "sun", "direction": [-0.55, -0.62, -0.5], "lux": 9, "color": "#ffe6c4"}
+  ],
+  "materials": {
+    "earth": {"color": "#57492f", "roughness": 0.95},
+    "grass": {"color": "#56792c", "roughness": 0.6},
+    "dryGrass": {"color": "#9a8c46", "roughness": 0.65},
+    "stone": {"color": "#8a857c", "roughness": 0.85},
+    "wall": {"color": "#e6e1d6", "roughness": 0.8}
+  },
+  "objects": [
+    {"shape": "box", "material": "earth", "position": [0, -0.1, 0], "scale": [60, 0.2, 60]},
+    {"shape": "box", "material": "wall", "position": [1.9, 0.8, -1.5], "scale": [2.6, 1.6, 0.12]},
+    {"shape": "sphere", "material": "stone", "position": [-1.7, 0.12, 1.4], "scale": [0.8, 0.5, 0.6]},
+    {"shape": "sphere", "material": "stone", "position": [0.9, 0.08, 2.3], "scale": [0.5, 0.32, 0.42]},
+    {"shape": "grass", "material": ["grass", "grass", "grass", "dryGrass"], "position": [0, 0, -0.6], "scale": [0.62, 0.5, 0.62], "onGround": true,
+     "repeat": {"count": [26, 1, 15], "step": [0.36, 1, 0.42]}, "jitter": {"seed": 3, "position": [0.16, 0, 0.18], "yaw": 180, "scale": 0.25, "height": 0.5}},
+    {"shape": "grass", "material": "dryGrass", "position": [1.9, 0, -1.15], "scale": [0.7, 1.05, 0.7], "onGround": true,
+     "repeat": {"count": [6, 1, 1], "step": [0.42, 1, 1]}, "jitter": {"seed": 8, "position": [0.1, 0, 0.1], "yaw": 180, "scale": 0.15, "height": 0.3}}
+  ]
+}

@@ -121,18 +121,15 @@ namespace
     }
 
     /**
-     * Policies use the public RHI spelling (DX12/Vulkan/Metal), while the
+     * Policies use the public RHI spelling (DX12/Vulkan), while the
      * Render session uses lower-case machine identifiers. Normalize only this
      * stable enum vocabulary at the host boundary; arbitrary strings fail.
      */
     [[nodiscard]] std::string_view GetCanonicalBackendName(
         const std::string& value) noexcept
     {
-        if (value == "dx11" || value == "DX11") return "DX11";
         if (value == "dx12" || value == "DX12") return "DX12";
         if (value == "vulkan" || value == "Vulkan") return "Vulkan";
-        if (value == "metal" || value == "Metal") return "Metal";
-        if (value == "opengl" || value == "OpenGL") return "OpenGL";
         return {};
     }
 

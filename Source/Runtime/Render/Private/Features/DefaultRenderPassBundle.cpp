@@ -1,20 +1,16 @@
 #include "Features/DefaultRenderPassBundle.h"
-#include "Nature/RiverRenderer.h"
 
 #include "Render/Passes/CameraVelocityPass.h"
 #include "Render/Passes/DeferredLightingPass.h"
 #include "Render/Passes/DepthPrepass.h"
 #include "Render/Passes/ObjectVelocityPass.h"
 #include "Render/Passes/OpaquePass.h"
-#include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
 #include "Render/Passes/RayTracedShadowPass.h"
 #include "Render/Passes/SkyboxPass.h"
 #include "Render/Passes/TransparentPass.h"
-#include "Render/Passes/WaterFeaturePass.h"
-#include "RenderContracts/FeatureRenderSnapshot.h"
 #include "Renderer/RenderPassRegistry.h"
 
 #include <algorithm>
@@ -36,7 +32,6 @@ DefaultRenderPassBundle::DefaultRenderPassBundle(
     DefaultRenderPassBundle&& other) noexcept
     : m_registry(std::move(other.m_registry))
     , m_deferredLighting(std::move(other.m_deferredLighting))
-    , m_river(std::move(other.m_river))
 {
 }
 DefaultRenderPassBundle& DefaultRenderPassBundle::operator=(
@@ -47,7 +42,6 @@ DefaultRenderPassBundle& DefaultRenderPassBundle::operator=(
         Clear();
         m_registry = std::move(other.m_registry);
         m_deferredLighting = std::move(other.m_deferredLighting);
-        m_river = std::move(other.m_river);
     }
     return *this;
 }
@@ -122,7 +116,6 @@ bool DefaultRenderPassBundle::RemovePass(const char* name)
 
 void DefaultRenderPassBundle::Clear() noexcept
 {
-    m_river.reset();
     m_deferredLighting.reset();
     if (m_registry != nullptr)
     {
@@ -140,8 +133,6 @@ std::unique_ptr<DefaultRenderPassBundle> CreateDefaultRenderPassBundle(
     const DefaultRenderPassBundleDependencies& dependencies)
 {
     auto bundle = std::make_unique<DefaultRenderPassBundle>();
-    bundle->m_river = std::make_unique<RiverRenderer>(
-        dependencies.device, dependencies.shaderProgramProvider, dependencies.pipelineCache, dependencies.reverseZ);
 
     auto depthPrepass = std::make_unique<DepthPrepass>();
     depthPrepass->SetResources(dependencies.pipelineCache);
@@ -224,17 +215,6 @@ std::unique_ptr<DefaultRenderPassBundle> CreateDefaultRenderPassBundle(
     skyboxPass->SetResourceRegistry(dependencies.resourceRegistry);
     bundle->AddPass(std::move(skyboxPass), dependencies.device);
 
-    auto waterFeaturePass = std::make_unique<WaterFeaturePass>();
-    if (dependencies.featureSnapshot != nullptr)
-    {
-        waterFeaturePass->SetSnapshot(&dependencies.featureSnapshot->water);
-    }
-    waterFeaturePass->SetShaderProgramProvider(
-        dependencies.shaderProgramProvider);
-    waterFeaturePass->SetPipelineCache(dependencies.pipelineCache);
-    waterFeaturePass->SetReverseZ(dependencies.reverseZ);
-    bundle->AddPass(std::move(waterFeaturePass), dependencies.device);
-
     auto transparentPass = std::make_unique<TransparentPass>();
     transparentPass->SetResources(
         dependencies.pipelineCache,
@@ -243,19 +223,6 @@ std::unique_ptr<DefaultRenderPassBundle> CreateDefaultRenderPassBundle(
         dependencies.clusteredLighting);
     transparentPass->SetResourceRegistry(dependencies.resourceRegistry);
     bundle->AddPass(std::move(transparentPass), dependencies.device);
-
-    auto particleFeaturePass = std::make_unique<ParticleFeaturePass>();
-    if (dependencies.featureSnapshot != nullptr)
-    {
-        particleFeaturePass->SetSnapshot(
-            &dependencies.featureSnapshot->particles);
-    }
-    particleFeaturePass->SetShaderProgramProvider(
-        dependencies.shaderProgramProvider);
-    particleFeaturePass->SetPipelineCache(dependencies.pipelineCache);
-    particleFeaturePass->SetResourceRegistry(dependencies.resourceRegistry);
-    particleFeaturePass->SetReverseZ(dependencies.reverseZ);
-    bundle->AddPass(std::move(particleFeaturePass), dependencies.device);
 
     bundle->m_deferredLighting =
         std::make_unique<DeferredLightingPass>();

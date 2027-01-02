@@ -33,14 +33,7 @@ namespace
     }
 } // namespace
 
-SceneDepthSnapshotDemand ResolveSceneDepthSnapshotDemand(
-    bool waterDepthRequired,
-    bool waterExecutable,
-    bool particleDepthRequested,
-    bool particleDepthRequired,
-    bool particleExecutable,
-    bool transmissionRequired,
-    bool transmissionExecutable)
+SceneDepthSnapshotDemand ResolveSceneDepthSnapshotDemand(bool transmissionRequired, bool transmissionExecutable)
 {
     SceneDepthSnapshotDemand result;
     if (transmissionRequired && !transmissionExecutable)
@@ -48,30 +41,8 @@ SceneDepthSnapshotDemand ResolveSceneDepthSnapshotDemand(
         result.failureReason = "ThinTransmission requires an executable sampled-depth consumer";
         return result;
     }
-    if (waterDepthRequired && !waterExecutable)
-    {
-        result.failureReason =
-            "Water requires an executable sampled-depth consumer";
-        return result;
-    }
-    if (particleDepthRequired && !particleDepthRequested)
-    {
-        result.failureReason =
-            "Required particle soft depth was not requested";
-        return result;
-    }
-    if (particleDepthRequired && !particleExecutable)
-    {
-        result.failureReason =
-            "Particle soft depth requires an executable consumer";
-        return result;
-    }
-
     result.valid = true;
-    result.requested = (waterDepthRequired && waterExecutable) ||
-        (particleDepthRequested && particleExecutable) || transmissionRequired;
-    result.required = waterDepthRequired ||
-        (particleDepthRequired && particleExecutable) || transmissionRequired;
+    result.requested = result.required = transmissionRequired;
     return result;
 }
 
@@ -170,7 +141,7 @@ bool BuildSceneDepthSnapshot(
                     destination, RHIResourceState::CopyDest);
                 // Blackboard publication is semantic only. Preserve this
                 // destination for consumers that are absent in a given frame;
-                // actual Water/Particle sampling still registers explicit reads.
+                // actual sampling still registers explicit reads.
                 graphBuilder.SetExportState(
                     data.destination, RHIResourceState::ShaderResource);
                 data.receipt = receipt;

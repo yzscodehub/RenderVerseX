@@ -29,8 +29,8 @@ namespace RVX
     };
 
     /**
-     * @brief Completion fact for the immutable D32 snapshot shared by water
-     *        and particle soft-depth consumers.
+     * @brief Completion fact for the immutable D32 snapshot shared by the
+     *        surfaces that read the scene depth.
      *
      * The typed SceneDepthSnapshot carries the graph/frame/view provenance;
      * this receipt is intentionally limited to the copy command's execution

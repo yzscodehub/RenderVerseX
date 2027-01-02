@@ -2,7 +2,7 @@
 
 /**
  * @file RenderThreadPlatform.h
- * @brief Narrow platform policy and autorelease scopes for the render thread.
+ * @brief Name, priority and core preference of the render thread.
  */
 
 #include "Core/Types.h"
@@ -134,19 +134,5 @@ namespace RVX
     public:
         RenderThreadPlatformBootstrap() noexcept;
         ~RenderThreadPlatformBootstrap() noexcept;
-
-    private:
-        void* m_state = nullptr;
-    };
-
-    /** @brief Owns per-pump platform state such as an Apple autorelease pool. */
-    class RenderThreadPlatformIterationScope final : public NonMovable
-    {
-    public:
-        RenderThreadPlatformIterationScope() noexcept;
-        ~RenderThreadPlatformIterationScope() noexcept;
-
-    private:
-        void* m_state = nullptr;
     };
 } // namespace RVX

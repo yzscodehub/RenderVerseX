@@ -1,12 +1,12 @@
 #include "Common/GpuTestUtils.h"
+#include "Common/MarkerModule.h"
 #include "Core/Job/JobSystem.h"
 #include "Engine/Engine.h"
 #include "EngineDevelopmentComposition/EngineDevelopmentComposition.h"
+#include "MarkerRenderFeature.h"
 #include "Render/RenderSubsystem.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Window/WindowSubsystem.h"
-#include "Scene/ECS/AudioFragments.h"
-#include "Scene/ECS/ScriptFragments.h"
 #include "World/World.h"
 
 #include <gtest/gtest.h>
@@ -25,8 +25,6 @@ using namespace std::chrono_literals;
 constexpr auto RVX_REQUIRED_BACKEND = RHIBackendType::DX12;
 #elif defined(RVX_NATIVE_BACKEND_VULKAN)
 constexpr auto RVX_REQUIRED_BACKEND = RHIBackendType::Vulkan;
-#elif defined(RVX_NATIVE_BACKEND_METAL)
-constexpr auto RVX_REQUIRED_BACKEND = RHIBackendType::Metal;
 #else
 #error EngineWorldLifecycleValidation requires a native backend
 #endif
@@ -62,6 +60,8 @@ protected:
     void SetUp() override
     {
         EngineConfig config;
+        // A step that is exactly representable, so that no rounding hides an error.
+        config.fixedStepSeconds = 1.0f / 64.0f;
         config.windowWidth = 160;
         config.windowHeight = 96;
         config.jobWorkerCount = 1;
@@ -76,6 +76,7 @@ protected:
         config.initialRenderFrameSettings.shadows.enabled = false;
         config.initialRenderFrameSettings.rayTracing.enabled = false;
         m_engine.SetConfig(config);
+        AddModules();
 
         auto* window = m_engine.AddSubsystem<WindowSubsystem>();
         ASSERT_NE(window, nullptr);
@@ -91,6 +92,8 @@ protected:
         ASSERT_NE(m_render, nullptr);
         ASSERT_TRUE(m_engine.Initialize());
     }
+
+    virtual void AddModules() {}
 
     template<typename Predicate>
     bool TickUntil(Predicate done)
@@ -163,6 +166,87 @@ protected:
     }
 };
 
+class EngineModuleValidation : public EngineWorldLifecycleValidation
+{
+protected:
+    void AddModules() override
+    {
+        m_engine.AddModule(std::make_unique<RVX::Test::MarkerModule>(&RVX::Test::CreateMarkerRenderFeature));
+    }
+
+    /** One finished frame. */
+    RenderFrameCaptureResult TakePicture()
+    {
+        const EngineConfig& config = m_engine.GetConfig();
+        RenderFrameCaptureRequest request;
+        request.requestId = ++m_requestId;
+        request.kind = RenderFrameCaptureKind::Color;
+        request.width = config.windowWidth;
+        request.height = config.windowHeight;
+        EXPECT_TRUE(m_engine.RequestRenderFrameCapture(request));
+        RenderFrameCaptureResult picture;
+        EXPECT_TRUE(TickUntil(
+            [&]
+            {
+                picture = m_render->GetDiagnosticsSnapshot().lastCapture;
+                return picture.requestId == m_requestId && picture.IsComplete();
+            }))
+            << picture.message;
+        return picture;
+    }
+
+    /** How much more red than blue a pixel is. The position goes from 0 to 1. */
+    static int GetRedness(const RenderFrameCaptureResult& picture, float32 x, float32 y)
+    {
+        const auto column = static_cast<size_t>(x * static_cast<float32>(picture.width - 1));
+        const auto row = static_cast<size_t>(y * static_cast<float32>(picture.height - 1));
+        const uint8* pixel = picture.bytes.data() + row * picture.rowPitch + column * picture.bytesPerPixel;
+        const bool redFirst = picture.format == RHIFormat::RGBA8_UNORM || picture.format == RHIFormat::RGBA8_UNORM_SRGB;
+        return redFirst ? pixel[0] - pixel[2] : pixel[2] - pixel[0];
+    }
+
+private:
+    uint64 m_requestId = 0;
+};
+
+// The renderer, the scene and the engine know nothing about markers, not even their name.
+TEST_F(EngineModuleValidation, AModuleDrawsItsOwnObjects)
+{
+    ASSERT_NO_FATAL_FAILURE(CreateAndPresent("WithMarkers"));
+    SceneECS::SceneEcsRuntime& scene = m_engine.GetActiveWorld()->GetSceneEcsRuntime();
+    const RenderFrameCaptureResult empty = TakePicture();
+    ASSERT_TRUE(empty.IsComplete());
+    EXPECT_LT(GetRedness(empty, 0.5f, 0.5f), 40);
+
+    SceneECS::RuntimeEntityDesc box;
+    box.localTransform.translation = Vec3(0.0f, 0.0f, -4.0f);
+    const ECS::EntityHandle entity = scene.CreateEntity(box);
+    ASSERT_TRUE(scene.AddFragment<RVX::Test::Marker>(entity, {.color = Vec4(1.0f, 0.0f, 0.0f, 1.0f)}));
+    const RenderFrameCaptureResult drawn = TakePicture();
+    ASSERT_TRUE(drawn.IsComplete());
+    EXPECT_GT(GetRedness(drawn, 0.5f, 0.5f), 80);
+    EXPECT_LT(GetRedness(drawn, 0.05f, 0.05f), 40);
+
+    RenderFrameSettings settings = m_engine.GetRenderFrameSettings();
+    settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+    ASSERT_TRUE(m_engine.SetRenderFrameSettings(settings));
+    const RenderFrameCaptureResult deferred = TakePicture();
+    ASSERT_TRUE(deferred.IsComplete());
+    EXPECT_GT(GetRedness(deferred, 0.5f, 0.5f), 80);
+    EXPECT_EQ(m_render->GetDiagnosticsSnapshot().frameFeatures.executionReceipt.resolvedRecipe,
+              RenderPipelineRecipe::DeferredQuality);
+
+    const auto* counter = m_engine.GetModuleServices().Find<RVX::Test::IMarkerCounter>();
+    ASSERT_NE(counter, nullptr);
+    EXPECT_EQ(counter->GetMarkerCount(), 1u);
+    ASSERT_EQ(scene.RequestDestroy(entity), SceneECS::DestroyRequestResult::Accepted);
+    ASSERT_TRUE(TickUntil([&] { return !scene.GetRegistry().IsAlive(entity); }));
+    EXPECT_EQ(counter->GetMarkerCount(), 0u);
+    const RenderFrameCaptureResult gone = TakePicture();
+    ASSERT_TRUE(gone.IsComplete());
+    EXPECT_LT(GetRedness(gone, 0.5f, 0.5f), 40);
+}
+
 // Use an exactly representable step. Zero-delta recovery distinguishes
 // previously consumed simulation time from a newly requested substep.
 TEST_F(EngineWorldLifecycleValidation, RepairStepRetainsOnlyUnadvancedTime)
@@ -172,26 +256,21 @@ TEST_F(EngineWorldLifecycleValidation, RepairStepRetainsOnlyUnadvancedTime)
     {
         const char* name;
         ECS::ProcessorPhase fault;
-        bool physics;
         uint32 requested;
         uint32 failAt;
         uint32 consumed;
     };
     constexpr Case cases[] = {
-        {"Before", ECS::ProcessorPhase::BeforeFixedStep, true, 1, 1, 0},
-        {"Second", ECS::ProcessorPhase::BeforeFixedStep, true, 3, 2, 1},
-        {"Writeback", ECS::ProcessorPhase::PhysicsToScene, true, 1, 1, 1},
-        {"Late", ECS::ProcessorPhase::EndFixedStep, true, 3, 2, 2},
-        {"OffBefore", ECS::ProcessorPhase::BeforeFixedStep, false, 1, 1, 0},
-        {"OffAfter", ECS::ProcessorPhase::PhysicsToScene, false, 1, 1, 1},
+        {"Before", ECS::ProcessorPhase::BeforeFixedStep, 1, 1, 0},
+        {"Second", ECS::ProcessorPhase::BeforeFixedStep, 3, 2, 1},
+        {"AfterSimulation", ECS::ProcessorPhase::FixedTransformResolve, 1, 1, 1},
+        {"Late", ECS::ProcessorPhase::EndFixedStep, 3, 2, 2},
     };
     for (const auto& sample : cases)
     {
         SCOPED_TRACE(sample.name);
         WorldConfig config;
         config.name = sample.name;
-        config.physics.fixedTimeStep = dt;
-        config.features.physics = sample.physics;
         config.features.animation = false;
         World* const world = m_engine.CreateWorld(config);
         ASSERT_NE(world, nullptr);
@@ -224,7 +303,6 @@ TEST_F(EngineWorldLifecycleValidation, RepairStepRetainsOnlyUnadvancedTime)
         EXPECT_EQ(failed.lastRequestedFixedStepCount, sample.requested);
         EXPECT_EQ(failed.lastExecutedFixedStepCount, sample.consumed);
         EXPECT_EQ(failed.sceneFixedStepSequence, sample.failAt);
-        EXPECT_EQ(failed.physicsFixedStepSequence, sample.physics ? sample.consumed : 0u);
 
         m_engine.TickWithoutRender(0.0f);
         const auto retry = services->GetRuntimeDiagnostics();
@@ -233,7 +311,6 @@ TEST_F(EngineWorldLifecycleValidation, RepairStepRetainsOnlyUnadvancedTime)
         EXPECT_EQ(retry.lastRequestedFixedStepCount, remaining);
         EXPECT_EQ(retry.lastExecutedFixedStepCount, remaining);
         EXPECT_EQ(retry.sceneFixedStepSequence, sample.failAt + remaining);
-        EXPECT_EQ(retry.physicsFixedStepSequence, sample.physics ? sample.requested : 0u);
 
         m_engine.TickWithoutRender(0.0f);
         EXPECT_EQ(services->GetRuntimeDiagnostics().lastRequestedFixedStepCount, 0u);
@@ -255,22 +332,6 @@ TEST_F(EngineWorldLifecycleValidation, WorldReportsGatewayComposition)
     EXPECT_TRUE(diagnostics.available);
     EXPECT_TRUE(diagnostics.initialized);
     EXPECT_EQ(diagnostics.sceneRuntimeId, world->GetSceneEcsRuntime().GetSceneRuntimeId().GetValue());
-    EXPECT_FALSE(diagnostics.audioBridgeAvailable);
-    EXPECT_EQ(diagnostics.audioPlaybackSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activeAudioPlaybackCount, 0u);
-    EXPECT_EQ(diagnostics.outstandingAudioPlaybackCount, 0u);
-    EXPECT_EQ(diagnostics.pendingAudioBridgeCleanupCount, 0u);
-    EXPECT_FALSE(diagnostics.scriptBridgeAvailable);
-    EXPECT_EQ(diagnostics.scriptInstanceSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activeScriptInstanceCount, 0u);
-    EXPECT_EQ(diagnostics.outstandingScriptInstanceCount, 0u);
-    EXPECT_EQ(diagnostics.pendingScriptBridgeCleanupCount, 0u);
-
-    auto& scene = world->GetSceneEcsRuntime();
-    const auto entity = scene.CreateEntity();
-    ASSERT_TRUE(entity.IsValid());
-    EXPECT_FALSE(scene.AddFragment<SceneECS::AudioEmitter>(entity));
-    EXPECT_FALSE(scene.AddFragment<SceneECS::ScriptBehaviour>(entity));
 }
 
 TEST_F(EngineWorldLifecycleValidation, TickWithoutRenderPreservesRemovalProgress)

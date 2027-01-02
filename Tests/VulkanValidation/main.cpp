@@ -15,6 +15,7 @@
 #include "Common/SceneGISurfaceCacheNative.h"
 #include "Common/SceneGITransportNative.h"
 #include "Common/SceneMaterialTablesNative.h"
+#include "Common/BufferRangeNative.h"
 #include "Common/SolidVolumeNative.h"
 #include "Common/SurfaceTransportNative.h"
 #include "Core/Core.h"
@@ -3462,6 +3463,19 @@ TEST(VulkanValidation, NativeSceneGITransportSelectionAndShadows)
     EXPECT_EQ(validation.errorCount, 0u);
     EXPECT_EQ(validation.warningCount, 0u);
     EXPECT_EQ(validation.corruptionCount, 0u);
+}
+
+TEST(VulkanValidation, AShaderSeesOnlyTheBoundPartOfABuffer)
+{
+    RHIDeviceDesc desc;
+    desc.enableDebugLayer = true;
+    auto device = RVX::Test::CreateNativeValidationDevice(RHIBackendType::Vulkan, desc);
+    RVX_GTEST_REQUIRE_GPU_DEVICE(device, RHIBackendType::Vulkan);
+    RVX::Test::ValidateBufferRangesNative(*device);
+    device->WaitIdle();
+    const auto validation = device->GetNativeValidationDiagnostics();
+    ASSERT_TRUE(validation.available && validation.enabled && validation.readComplete);
+    EXPECT_EQ(validation.errorCount, 0u);
 }
 
 TEST(VulkanValidation, NativeSolidVolumeUsesMeasuredExits)

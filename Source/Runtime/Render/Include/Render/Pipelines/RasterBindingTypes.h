@@ -97,15 +97,15 @@ namespace RVX
         // xy shifts raster UV to stable scene color. z maps uploaded clip Y
         // back to semantic clip Y when projecting a refracted world point.
         Vec4 opaqueSceneColorUVTransform{0.0f};
-        Vec4 currentVegetationWind{0.0f};
-        Vec4 previousVegetationWind{0.0f};
-        Mat4 previousVegetationViewProjection = Mat4Identity();
+        Vec4 currentWind{0.0f};
+        Vec4 previousWind{0.0f};
+        Mat4 previousWindViewProjection = Mat4Identity();
         Vec4 froxelDepthRange{0.0f};
     };
 
     // DepthOnly and ObjectVelocity address this tail of the shared view buffer.
-    static_assert(offsetof(ViewConstants, currentVegetationWind) == 528u);
-    static_assert(offsetof(ViewConstants, previousVegetationViewProjection) == 560u);
+    static_assert(offsetof(ViewConstants, currentWind) == 528u);
+    static_assert(offsetof(ViewConstants, previousWindViewProjection) == 560u);
 
     enum class DirectionalShadowFallbackReason : uint8
     {

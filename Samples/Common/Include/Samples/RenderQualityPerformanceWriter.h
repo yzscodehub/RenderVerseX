@@ -22,9 +22,7 @@ namespace RVX
         3;
     inline constexpr uint32
         RVX_RENDER_QUALITY_PERFORMANCE_TELEMETRY_COVERAGE_SCHEMA_VERSION = 2;
-    inline constexpr uint32
-        RVX_RENDER_QUALITY_PERFORMANCE_REQUIRED_TRACKED_UPLOAD_COVERAGE =
-            (1U << 0U) | (1U << 1U) | (1U << 2U);
+    inline constexpr uint32 RVX_RENDER_QUALITY_PERFORMANCE_REQUIRED_TRACKED_UPLOAD_COVERAGE = 1u;
     inline constexpr uint32
         RVX_RENDER_QUALITY_PERFORMANCE_REQUIRED_TRACKED_FOOTPRINT_COVERAGE =
             (1U << 0U) | (1U << 1U) | (1U << 2U) | (1U << 3U);
@@ -61,11 +59,10 @@ namespace RVX
     /**
      * @brief Machine-readable scope for bounded GFX24 telemetry.
      *
-     * Upload values cover only completion-qualified mutations plus particle
-     * and water frame uploads. Footprint values are estimates from the
-     * transient pool, imported Persistent and History resources, and the
-     * resource registry; they
-     * are not allocator- or driver-wide GPU-memory counters.
+     * Upload values cover only completion-qualified mutations. Footprint
+     * values are estimates from the transient pool, imported Persistent and
+     * History resources, and the resource registry; they are not allocator- or
+     * driver-wide GPU-memory counters.
      */
     struct RenderQualityPerformanceTelemetryCoverage
     {

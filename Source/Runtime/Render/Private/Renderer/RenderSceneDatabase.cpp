@@ -33,12 +33,6 @@ namespace
             MixFloat(hash, *value);
     }
 
-    void MixVec2(uint64& hash, const Vec2& value)
-    {
-        MixFloat(hash, value.x);
-        MixFloat(hash, value.y);
-    }
-
     void MixVec3(uint64& hash, const Vec3& value)
     {
         MixFloat(hash, value.x);
@@ -63,38 +57,10 @@ namespace
         }
     }
 
-    void MixAABB(uint64& hash, const AABB& value)
-    {
-        MixVec3(hash, value.GetMin());
-        MixVec3(hash, value.GetMax());
-    }
-
-    void MixString(uint64& hash, const std::string& value)
-    {
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(value.size()));
-        Diagnostics::MixContentHashString(hash, value);
-    }
-
     void MixResourceHandle(uint64& hash, RenderResourceHandle value)
     {
         Diagnostics::MixContentHashValue(hash, value.slot);
         Diagnostics::MixContentHashValue(hash, value.generation);
-    }
-
-    void MixFeatureHeader(uint64& hash,
-                          const RenderFeatureChannelHeader& header)
-    {
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(header.channelId));
-        Diagnostics::MixContentHashValue(hash, header.schemaVersion);
-        Diagnostics::MixContentHashValue(hash, header.captureSequence);
-        Diagnostics::MixContentHashValue(hash, header.configurationRevision);
-        Diagnostics::MixContentHashValue(hash,
-                                         header.source.sceneRuntimeId);
-        Diagnostics::MixContentHashValue(hash, header.source.entitySlot);
-        Diagnostics::MixContentHashValue(hash,
-                                         header.source.entityGeneration);
     }
 
     void MixSceneObjectSource(
@@ -129,14 +95,8 @@ namespace
         Light,
         Decal,
         Probe,
-        Particle,
-        Water,
-        Terrain,
         Sky,
         Environment,
-        Landscape,
-        Vegetation,
-        River,
     };
 
     struct MutationDigestTuple
@@ -148,9 +108,8 @@ namespace
         uint64 payloadDigest = 0;
     };
 
-    static_assert(
-        RVX_RENDER_SCENE_UPDATE_SCHEMA_VERSION == 5,
-        "Audit the complete mutation payload digest when the Scene update schema changes");
+    static_assert(RVX_RENDER_SCENE_UPDATE_SCHEMA_VERSION == 6,
+                  "Audit the complete mutation payload digest when the Scene update schema changes");
 
     uint64 ComputeMutationPayloadDigest(
         const RenderPrimitiveSnapshot& state)
@@ -275,183 +234,6 @@ namespace
         return hash;
     }
 
-    uint64 ComputeMutationPayloadDigest(
-        const ParticleRenderSnapshotItem& state)
-    {
-        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
-        MixFeatureHeader(hash, state.header);
-        Diagnostics::MixContentHashValue(hash, state.instanceId);
-        Diagnostics::MixContentHashValue(hash, state.systemId);
-        Diagnostics::MixContentHashValue(hash, state.systemAssetId.value);
-        MixString(hash, state.systemName);
-        MixMatrix(hash, state.worldMatrix);
-        MixAABB(hash, state.worldBounds);
-        MixVec3(hash, state.position);
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(state.renderMode));
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(state.blendMode));
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(state.simulationBackend));
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(state.payloadStatus));
-        Diagnostics::MixContentHashValue(hash, state.aliveParticleCount);
-        Diagnostics::MixContentHashValue(hash, state.maxParticleCount);
-        Diagnostics::MixContentHashValue(hash, state.lodLevel);
-        MixFloat(hash, state.normalizedTime);
-        Diagnostics::MixContentHashValue(hash, state.visible ? 1U : 0U);
-        Diagnostics::MixContentHashValue(
-            hash, state.simulationSupported ? 1U : 0U);
-        Diagnostics::MixContentHashValue(
-            hash, state.sortingSupported ? 1U : 0U);
-        Diagnostics::MixContentHashValue(
-            hash, state.softParticlesEnabled ? 1U : 0U);
-        MixFloat(hash, state.softParticleFadeDistance);
-        const bool hasCpuPacket = state.payloadStatus ==
-            ParticleRenderSnapshotPayloadStatus::CpuPacketReady;
-        Diagnostics::MixContentHashValue(hash, hasCpuPacket ? 1U : 0U);
-        if (hasCpuPacket)
-        {
-            // The immutable packet's producer-sealed content hash is the
-            // transfer identity. Rehashing every particle here would turn
-            // each Scene boundary into another O(N) validation pass.
-            Diagnostics::MixContentHashValue(hash,
-                                             state.cpuPacket.schemaVersion);
-            Diagnostics::MixContentHashValue(hash,
-                                             state.cpuPacket.simulationTick);
-            Diagnostics::MixContentHashValue(hash,
-                                             state.cpuPacket.deterministicSeed);
-            Diagnostics::MixContentHashValue(
-                hash, state.cpuPacket.deterministicInstanceKey);
-            Diagnostics::MixContentHashValue(
-                hash, state.cpuPacket.effectiveSimulationSeed);
-            Diagnostics::MixContentHashValue(
-                hash, static_cast<uint64>(state.cpuPacket.particles.size()));
-            Diagnostics::MixContentHashValue(hash,
-                                             state.cpuPacket.contentHash);
-        }
-        MixString(hash, state.unsupportedReason);
-        MixString(hash, state.renderPayloadReason);
-        MixString(hash, state.sortingReason);
-        return hash;
-    }
-
-    uint64 ComputeMutationPayloadDigest(const WaterRenderSnapshotItem& state)
-    {
-        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
-        MixFeatureHeader(hash, state.header);
-        Diagnostics::MixContentHashValue(hash, state.componentId);
-        Diagnostics::MixContentHashValue(hash, state.surfaceAssetId.value);
-        Diagnostics::MixContentHashValue(hash, state.materialAssetId.value);
-        MixVec3(hash, state.worldPosition);
-        MixAABB(hash, state.worldBounds);
-        MixVec2(hash, state.size);
-        MixFloat(hash, state.depth);
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(state.surfaceType));
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(state.simulationType));
-        Diagnostics::MixContentHashValue(
-            hash, static_cast<uint64>(state.payloadStatus));
-        Diagnostics::MixContentHashValue(
-            hash, state.gerstnerWaves.contentHash);
-        Diagnostics::MixContentHashValue(
-            hash, state.gerstnerWaves.waveCount);
-        MixVec3(hash, state.shallowColor);
-        MixVec3(hash, state.deepColor);
-        MixVec3(hash, state.foamColor);
-        MixVec3(hash, state.absorptionCoefficient);
-        MixFloat(hash, state.transparency);
-        MixFloat(hash, state.reflectionStrength);
-        MixFloat(hash, state.refractionStrength);
-        MixFloat(hash, state.roughness);
-        MixFloat(hash, state.normalScale);
-        MixFloat(hash, state.foamIntensity);
-        MixFloat(hash, state.foamCrestThreshold);
-        Diagnostics::MixContentHashValue(
-            hash, state.reflectionEnabled ? 1U : 0U);
-        Diagnostics::MixContentHashValue(
-            hash, state.refractionEnabled ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash, state.foamEnabled ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash, state.contentHash);
-        return hash;
-    }
-
-    uint64 ComputeMutationPayloadDigest(
-        const TerrainRenderSnapshotItem& state)
-    {
-        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
-        MixFeatureHeader(hash, state.header);
-        Diagnostics::MixContentHashValue(hash, state.componentId);
-        Diagnostics::MixContentHashValue(hash, state.heightmapAssetId.value);
-        Diagnostics::MixContentHashValue(hash, state.materialAssetId.value);
-        MixVec3(hash, state.worldPosition);
-        MixAABB(hash, state.worldBounds);
-        MixVec3(hash, state.size);
-        MixFloat(hash, state.lodBias);
-        Diagnostics::MixContentHashValue(hash, state.patchSize);
-        Diagnostics::MixContentHashValue(hash, state.maxLODLevels);
-        Diagnostics::MixContentHashValue(hash, state.castsShadow ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash,
-                                         state.receivesShadow ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash,
-                                         state.collisionEnabled ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash,
-                                         state.hasHeightmap ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash,
-                                         state.heightmapValid ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash, state.hasMaterial ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash,
-                                         state.gpuInitialized ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash,
-                                         state.cpuDataAvailable ? 1U : 0U);
-        Diagnostics::MixContentHashValue(
-            hash, state.renderGpuPathAvailable ? 1U : 0U);
-        MixString(hash, state.renderPathReason);
-        MixString(hash, state.heightmapDiagnostic);
-        MixString(hash, state.materialDiagnostic);
-        MixString(hash, state.lodDiagnostic);
-        return hash;
-    }
-
-    uint64 ComputeMutationPayloadDigest(const LandscapeRenderSnapshotItem& state)
-    {
-        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
-        MixFeatureHeader(hash, state.header);
-        Diagnostics::MixContentHashValue(hash, state.componentId);
-        Diagnostics::MixContentHashValue(hash, state.seed);
-        MixAABB(hash, state.worldBounds);
-        return hash;
-    }
-
-    uint64 ComputeMutationPayloadDigest(const VegetationRenderSnapshotItem& state)
-    {
-        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
-        MixFeatureHeader(hash, state.header);
-        Diagnostics::MixContentHashValue(hash, state.componentId);
-        Diagnostics::MixContentHashValue(hash, state.seed);
-        MixFloat(hash, state.density);
-        MixVec3(hash, state.wind);
-        return hash;
-    }
-
-    uint64 ComputeMutationPayloadDigest(const RiverRenderSnapshotItem& state)
-    {
-        uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
-        MixFeatureHeader(hash, state.header);
-        Diagnostics::MixContentHashValue(hash, state.componentId);
-        MixFloat(hash, state.speed);
-        MixVec3(hash, state.tint);
-        Diagnostics::MixContentHashValue(hash, state.cinematic ? 1U : 0U);
-        Diagnostics::MixContentHashValue(hash, state.centerline.size());
-        for (const RiverRenderPoint& point : state.centerline)
-        {
-            MixVec3(hash, point.position);
-            MixFloat(hash, point.halfWidth);
-        }
-        return hash;
-    }
-
     uint64 ComputeMutationPayloadDigest(const RenderSkySnapshot& state)
     {
         uint64 hash = Diagnostics::RVX_DIAGNOSTICS_FNV1A64_OFFSET_BASIS;
@@ -507,12 +289,6 @@ namespace
         AccumulateOperationSummary(target.lights, source.lights);
         AccumulateOperationSummary(target.decals, source.decals);
         AccumulateOperationSummary(target.probes, source.probes);
-        AccumulateOperationSummary(target.particles, source.particles);
-        AccumulateOperationSummary(target.water, source.water);
-        AccumulateOperationSummary(target.terrain, source.terrain);
-        AccumulateOperationSummary(target.landscape, source.landscape);
-        AccumulateOperationSummary(target.vegetation, source.vegetation);
-        AccumulateOperationSummary(target.rivers, source.rivers);
         AccumulateOperationSummary(target.sky, source.sky);
         AccumulateOperationSummary(target.environment, source.environment);
     }
@@ -787,133 +563,6 @@ namespace
         }
     }
 
-    template<typename Mutation, typename State, typename FeatureGenerations>
-    bool ValidateFeatureGenerationSafeMutations(
-        const std::vector<Mutation>& mutations,
-        const std::unordered_map<uint64, State>& current,
-        const FeatureGenerations& acceptedSources,
-        uint64 Mutation::* idMember,
-        RenderFeatureChannelId expectedChannel,
-        bool fullReset)
-    {
-        if (mutations.empty())
-            return true;
-
-        using SourceSlot = typename FeatureGenerations::key_type;
-        struct PendingUpsert
-        {
-            uint64 renderId = 0;
-            RenderFeatureSourceIdentity source{};
-            uint64 captureSequence = 0;
-        };
-
-        NewRenderIdClaims claims;
-        std::unordered_set<uint64> removals;
-        std::map<SourceSlot, PendingUpsert> upsertsBySource;
-        removals.reserve(mutations.size());
-        for (const Mutation& mutation : mutations)
-        {
-            const uint64 renderId = mutation.*idMember;
-            if (renderId == 0)
-                return false;
-
-            if (mutation.operation == RenderSceneMutationOperation::Remove)
-            {
-                const auto retained = current.find(renderId);
-                if (fullReset || retained == current.end() ||
-                    retained->second.ValidateChannel() !=
-                        RenderFeatureChannelValidationCode::Valid ||
-                    !removals.insert(renderId).second)
-                {
-                    return false;
-                }
-                continue;
-            }
-
-            if (mutation.state.ValidateChannel() !=
-                    RenderFeatureChannelValidationCode::Valid ||
-                mutation.state.header.channelId != expectedChannel)
-            {
-                return false;
-            }
-            const RenderFeatureSourceIdentity& source =
-                mutation.state.header.source;
-            const auto retainedById = current.find(renderId);
-            if (retainedById != current.end() &&
-                retainedById->second.header.source != source)
-            {
-                return false;
-            }
-            if (retainedById == current.end() && !acceptedSources.empty() &&
-                !claims.Insert(renderId))
-            {
-                return false;
-            }
-            const SourceSlot slot{source.sceneRuntimeId, source.entitySlot};
-            const auto [upsert, inserted] = upsertsBySource.emplace(
-                slot,
-                PendingUpsert{renderId,
-                              source,
-                              mutation.state.header.captureSequence});
-            if (!inserted && upsert->second.renderId != renderId)
-                return false;
-        }
-
-        for (const auto& [slot, pending] : upsertsBySource)
-        {
-            const auto accepted = acceptedSources.find(slot);
-            if (accepted == acceptedSources.end())
-                continue;
-
-            const auto& acceptedSource = accepted->second;
-            const auto retained = current.find(acceptedSource.renderId);
-            const bool hasCurrent = retained != current.end();
-            if (hasCurrent &&
-                (retained->second.header.source.sceneRuntimeId != slot.first ||
-                 retained->second.header.source.entitySlot != slot.second ||
-                 retained->second.header.source.entityGeneration !=
-                     acceptedSource.entityGeneration))
-            {
-                return false;
-            }
-
-            if (pending.source.entityGeneration <
-                acceptedSource.entityGeneration)
-            {
-                return false;
-            }
-
-            const bool sameGeneration =
-                acceptedSource.entityGeneration ==
-                pending.source.entityGeneration;
-            if (sameGeneration &&
-                pending.captureSequence <= acceptedSource.captureSequence &&
-                !(fullReset && hasCurrent &&
-                  pending.captureSequence == acceptedSource.captureSequence &&
-                  acceptedSource.renderId == pending.renderId))
-            {
-                return false;
-            }
-
-            if (acceptedSource.renderId == pending.renderId && sameGeneration)
-            {
-                if (!hasCurrent)
-                    return false;
-                continue;
-            }
-            if (sameGeneration)
-                return false;
-
-            if (pending.renderId == acceptedSource.renderId)
-                return false;
-
-            if (hasCurrent && !fullReset &&
-                !removals.contains(acceptedSource.renderId))
-                return false;
-        }
-        return !claims.ConflictsWith(acceptedSources);
-    }
-
     template<typename State>
     void ApplySingleton(const std::optional<RenderSingletonMutation<State>>& mutation,
                         std::optional<State>& value)
@@ -1018,56 +667,6 @@ namespace
         return plan;
     }
 
-    template<typename Mutation, typename FeatureGenerations>
-    IncrementalMapPlan<FeatureGenerations> PrepareFeatureGenerationPlan(
-        const std::vector<Mutation>& mutations,
-        const FeatureGenerations& current,
-        uint64 Mutation::* idMember)
-    {
-        IncrementalMapPlan<FeatureGenerations> plan;
-        plan.finalSize = current.size();
-        for (const Mutation& mutation : mutations)
-        {
-            if (mutation.operation == RenderSceneMutationOperation::Remove)
-                continue;
-
-            const RenderFeatureSourceIdentity& source =
-                mutation.state.header.source;
-            const typename FeatureGenerations::key_type slot{
-                source.sceneRuntimeId, source.entitySlot};
-            typename FeatureGenerations::mapped_type accepted;
-            accepted.entityGeneration = source.entityGeneration;
-            accepted.renderId = mutation.*idMember;
-            accepted.captureSequence = mutation.state.header.captureSequence;
-            if (!current.contains(slot))
-                ++plan.finalSize;
-            plan.upserts.insert_or_assign(slot, accepted);
-        }
-        return plan;
-    }
-
-    template<typename Mutation, typename FeatureGenerations>
-    void AdvanceAcceptedFeatureSources(
-        const std::vector<Mutation>& mutations,
-        FeatureGenerations& generations,
-        uint64 Mutation::* idMember)
-    {
-        for (const Mutation& mutation : mutations)
-        {
-            if (mutation.operation == RenderSceneMutationOperation::Remove)
-                continue;
-            const RenderFeatureSourceIdentity& source =
-                mutation.state.header.source;
-            const typename FeatureGenerations::key_type slot{
-                source.sceneRuntimeId, source.entitySlot};
-            typename FeatureGenerations::mapped_type accepted;
-            accepted.entityGeneration = source.entityGeneration;
-            accepted.renderId = mutation.*idMember;
-            accepted.captureSequence = mutation.state.header.captureSequence;
-            generations.insert_or_assign(slot, accepted);
-        }
-    }
-
     template<typename Map>
     void ReserveIncrementalTarget(Map& target,
                                   const IncrementalMapPlan<Map>& plan)
@@ -1106,106 +705,6 @@ namespace
         }
         return std::optional<std::optional<State>>{
             std::in_place, mutation->state};
-    }
-
-    bool EqualMatrix(const Mat4& left, const Mat4& right)
-    {
-        for (uint32 column = 0; column < 4; ++column)
-        {
-            for (uint32 row = 0; row < 4; ++row)
-            {
-                if (left[column][row] != right[column][row])
-                    return false;
-            }
-        }
-        return true;
-    }
-
-    bool EqualPrimitive(const RenderPrimitiveSnapshot& left,
-                        const RenderPrimitiveSnapshot& right)
-    {
-        if (left.objectId != right.objectId || left.source != right.source ||
-            left.mesh != right.mesh ||
-            left.material != right.material ||
-            left.fallbackMesh != right.fallbackMesh ||
-            left.fallbackMaterial != right.fallbackMaterial ||
-            !EqualMatrix(left.worldTransform, right.worldTransform) ||
-            !EqualMatrix(left.previousWorldTransform, right.previousWorldTransform) ||
-            left.boundsMin != right.boundsMin || left.boundsMax != right.boundsMax ||
-            left.flags != right.flags || left.layerMask != right.layerMask ||
-            left.sortKey != right.sortKey ||
-            left.submeshes.size() != right.submeshes.size() ||
-            left.skinMatrices.size() != right.skinMatrices.size() ||
-            left.hasSkinningPaletteProvider !=
-                right.hasSkinningPaletteProvider ||
-            left.skinningPalette.providerComponentId !=
-                right.skinningPalette.providerComponentId ||
-            left.skinningPalette.sourceModelResourceId !=
-                right.skinningPalette.sourceModelResourceId ||
-            left.skinningPalette.poseSequence !=
-                right.skinningPalette.poseSequence ||
-            left.skinningPalette.paletteHash !=
-                right.skinningPalette.paletteHash ||
-            left.skinningPalette.paletteCount !=
-                right.skinningPalette.paletteCount)
-        {
-            return false;
-        }
-        for (size_t index = 0; index < left.submeshes.size(); ++index)
-        {
-            const auto& a = left.submeshes[index];
-            const auto& b = right.submeshes[index];
-            if (a.submeshIndex != b.submeshIndex || a.material != b.material ||
-                a.materialMode != b.materialMode)
-                return false;
-        }
-        for (size_t index = 0; index < left.skinMatrices.size(); ++index)
-        {
-            if (!EqualMatrix(left.skinMatrices[index], right.skinMatrices[index]))
-                return false;
-        }
-        return true;
-    }
-
-    bool EqualLight(const RenderLightSnapshot& left,
-                    const RenderLightSnapshot& right)
-    {
-        return left.lightId == right.lightId && left.source == right.source &&
-               left.type == right.type &&
-               left.position == right.position && left.direction == right.direction &&
-               left.color == right.color && left.intensity == right.intensity &&
-               left.intensityUnit == right.intensityUnit &&
-               left.colorTemperatureKelvin == right.colorTemperatureKelvin &&
-               left.range == right.range &&
-               left.innerConeRadians == right.innerConeRadians &&
-               left.outerConeRadians == right.outerConeRadians &&
-               left.shadowResource == right.shadowResource &&
-               left.layerMask == right.layerMask &&
-               left.castsShadows == right.castsShadows;
-    }
-
-    bool EqualSky(const RenderSkySnapshot& left, const RenderSkySnapshot& right)
-    {
-        return left.mode == right.mode && left.skyTexture == right.skyTexture &&
-               left.tint == right.tint && left.sunDirection == right.sunDirection &&
-               left.sunColor == right.sunColor &&
-               left.zenithColor == right.zenithColor &&
-               left.horizonColor == right.horizonColor &&
-               left.groundColor == right.groundColor &&
-               left.intensity == right.intensity &&
-               left.rotationRadians == right.rotationRadians &&
-               left.blurLevel == right.blurLevel &&
-               left.scatteringIntensity == right.scatteringIntensity;
-    }
-
-    bool EqualEnvironment(const RenderEnvironmentSnapshot& left,
-                          const RenderEnvironmentSnapshot& right)
-    {
-        return left.irradianceTexture == right.irradianceTexture &&
-               left.prefilteredTexture == right.prefilteredTexture &&
-               left.brdfLutTexture == right.brdfLutTexture &&
-               left.localIrradianceTexture == right.localIrradianceTexture &&
-               left.intensity == right.intensity;
     }
 } // namespace
 
@@ -1282,18 +781,6 @@ RenderSceneDatabase::BuildChangeJournalEntry(
                           &RenderDecalMutation::decalId);
         AppendMutationIds(batch.probes, entry.probes,
                           &RenderProbeMutation::probeId);
-        AppendMutationIds(batch.particles, entry.particles,
-                          &RenderParticleMutation::instanceId);
-        AppendMutationIds(batch.water, entry.water,
-                          &RenderWaterMutation::componentId);
-        AppendMutationIds(batch.terrain, entry.terrain,
-                          &RenderTerrainMutation::componentId);
-        AppendMutationIds(batch.landscape, entry.landscape,
-                          &RenderLandscapeMutation::componentId);
-        AppendMutationIds(batch.vegetation, entry.vegetation,
-                          &RenderVegetationMutation::componentId);
-        AppendMutationIds(batch.rivers, entry.rivers,
-                          &RenderRiverMutation::componentId);
     }
     AppendMutationEvidence(batch.primitives,
                            entry.mutationSummary.primitives,
@@ -1315,36 +802,6 @@ RenderSceneDatabase::BuildChangeJournalEntry(
                            MutationDigestKind::Probe,
                            &RenderProbeMutation::probeId,
                            digestTuples);
-    AppendMutationEvidence(batch.particles,
-                           entry.mutationSummary.particles,
-                           MutationDigestKind::Particle,
-                           &RenderParticleMutation::instanceId,
-                           digestTuples);
-    AppendMutationEvidence(batch.water,
-                           entry.mutationSummary.water,
-                           MutationDigestKind::Water,
-                           &RenderWaterMutation::componentId,
-                           digestTuples);
-    AppendMutationEvidence(batch.terrain,
-                           entry.mutationSummary.terrain,
-                           MutationDigestKind::Terrain,
-                           &RenderTerrainMutation::componentId,
-                           digestTuples);
-    AppendMutationEvidence(batch.landscape,
-                           entry.mutationSummary.landscape,
-                           MutationDigestKind::Landscape,
-                           &RenderLandscapeMutation::componentId,
-                           digestTuples);
-    AppendMutationEvidence(batch.vegetation,
-                           entry.mutationSummary.vegetation,
-                           MutationDigestKind::Vegetation,
-                           &RenderVegetationMutation::componentId,
-                           digestTuples);
-    AppendMutationEvidence(batch.rivers,
-                           entry.mutationSummary.rivers,
-                           MutationDigestKind::River,
-                           &RenderRiverMutation::componentId,
-                           digestTuples);
     AppendSingletonEvidence(batch.sky,
                             entry.mutationSummary.sky,
                             MutationDigestKind::Sky,
@@ -1360,11 +817,7 @@ RenderSceneDatabase::BuildChangeJournalEntry(
 
 size_t RenderSceneDatabase::ChangeJournalEntry::IdStorageBytes() const noexcept
 {
-    return sizeof(uint64) * (
-        primitives.capacity() + lights.capacity() + decals.capacity() +
-        probes.capacity() + particles.capacity() + water.capacity() +
-        terrain.capacity() + landscape.capacity() + vegetation.capacity() +
-        rivers.capacity());
+    return sizeof(uint64) * (primitives.capacity() + lights.capacity() + decals.capacity() + probes.capacity());
 }
 
 void RenderSceneDatabase::PopOldestChange() noexcept
@@ -1452,48 +905,6 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
             m_probes,
             m_probeGenerations,
             &RenderProbeMutation::probeId,
-            batch.fullReset) ||
-        !ValidateFeatureGenerationSafeMutations(
-            batch.particles,
-            m_particles,
-            m_particleGenerations,
-            &RenderParticleMutation::instanceId,
-            RenderFeatureChannelId::Particle,
-            batch.fullReset) ||
-        !ValidateFeatureGenerationSafeMutations(
-            batch.water,
-            m_water,
-            m_waterGenerations,
-            &RenderWaterMutation::componentId,
-            RenderFeatureChannelId::Water,
-            batch.fullReset) ||
-        !ValidateFeatureGenerationSafeMutations(
-            batch.terrain,
-            m_terrain,
-            m_terrainGenerations,
-            &RenderTerrainMutation::componentId,
-            RenderFeatureChannelId::Terrain,
-            batch.fullReset) ||
-        !ValidateFeatureGenerationSafeMutations(
-            batch.landscape,
-            m_landscape,
-            m_landscapeGenerations,
-            &RenderLandscapeMutation::componentId,
-            RenderFeatureChannelId::Landscape,
-            batch.fullReset) ||
-        !ValidateFeatureGenerationSafeMutations(
-            batch.vegetation,
-            m_vegetation,
-            m_vegetationGenerations,
-            &RenderVegetationMutation::componentId,
-            RenderFeatureChannelId::Vegetation,
-            batch.fullReset) ||
-        !ValidateFeatureGenerationSafeMutations(
-            batch.rivers,
-            m_rivers,
-            m_riversGenerations,
-            &RenderRiverMutation::componentId,
-            RenderFeatureChannelId::River,
             batch.fullReset))
     {
         result.code = RenderSceneUpdateApplyCode::InvalidMutation;
@@ -1516,20 +927,6 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
             batch.decals, m_decals, &RenderDecalMutation::decalId);
         auto probes = PrepareIncrementalValuePlan(
             batch.probes, m_probes, &RenderProbeMutation::probeId);
-        auto particles = PrepareIncrementalValuePlan(
-            batch.particles,
-            m_particles,
-            &RenderParticleMutation::instanceId);
-        auto water = PrepareIncrementalValuePlan(
-            batch.water, m_water, &RenderWaterMutation::componentId);
-        auto terrain = PrepareIncrementalValuePlan(
-            batch.terrain, m_terrain, &RenderTerrainMutation::componentId);
-        auto landscape = PrepareIncrementalValuePlan(
-            batch.landscape, m_landscape, &RenderLandscapeMutation::componentId);
-        auto vegetation = PrepareIncrementalValuePlan(
-            batch.vegetation, m_vegetation, &RenderVegetationMutation::componentId);
-        auto rivers = PrepareIncrementalValuePlan(
-            batch.rivers, m_rivers, &RenderRiverMutation::componentId);
         auto primitiveGenerations = PrepareSceneObjectGenerationPlan(
             batch.primitives,
             m_primitiveGenerations,
@@ -1546,30 +943,6 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
             batch.probes,
             m_probeGenerations,
             &RenderProbeMutation::probeId);
-        auto particleGenerations = PrepareFeatureGenerationPlan(
-            batch.particles,
-            m_particleGenerations,
-            &RenderParticleMutation::instanceId);
-        auto waterGenerations = PrepareFeatureGenerationPlan(
-            batch.water,
-            m_waterGenerations,
-            &RenderWaterMutation::componentId);
-        auto terrainGenerations = PrepareFeatureGenerationPlan(
-            batch.terrain,
-            m_terrainGenerations,
-            &RenderTerrainMutation::componentId);
-        auto landscapeGenerations = PrepareFeatureGenerationPlan(
-            batch.landscape,
-            m_landscapeGenerations,
-            &RenderLandscapeMutation::componentId);
-        auto vegetationGenerations = PrepareFeatureGenerationPlan(
-            batch.vegetation,
-            m_vegetationGenerations,
-            &RenderVegetationMutation::componentId);
-        auto riversGenerations = PrepareFeatureGenerationPlan(
-            batch.rivers,
-            m_riversGenerations,
-            &RenderRiverMutation::componentId);
         auto sky = PrepareIncrementalSingleton(batch.sky);
         auto environment = PrepareIncrementalSingleton(batch.environment);
 
@@ -1581,22 +954,10 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
         ReserveIncrementalTarget(m_lights, lights);
         ReserveIncrementalTarget(m_decals, decals);
         ReserveIncrementalTarget(m_probes, probes);
-        ReserveIncrementalTarget(m_particles, particles);
-        ReserveIncrementalTarget(m_water, water);
-        ReserveIncrementalTarget(m_terrain, terrain);
-        ReserveIncrementalTarget(m_landscape, landscape);
-        ReserveIncrementalTarget(m_vegetation, vegetation);
-        ReserveIncrementalTarget(m_rivers, rivers);
         ReserveIncrementalTarget(m_primitiveGenerations, primitiveGenerations);
         ReserveIncrementalTarget(m_lightGenerations, lightGenerations);
         ReserveIncrementalTarget(m_decalGenerations, decalGenerations);
         ReserveIncrementalTarget(m_probeGenerations, probeGenerations);
-        ReserveIncrementalTarget(m_particleGenerations, particleGenerations);
-        ReserveIncrementalTarget(m_waterGenerations, waterGenerations);
-        ReserveIncrementalTarget(m_terrainGenerations, terrainGenerations);
-        ReserveIncrementalTarget(m_landscapeGenerations, landscapeGenerations);
-        ReserveIncrementalTarget(m_vegetationGenerations, vegetationGenerations);
-        ReserveIncrementalTarget(m_riversGenerations, riversGenerations);
         AppendChangeJournalEntry(batch);
 
         CommitIncrementalPlan(m_primitives, primitives);
@@ -1604,22 +965,10 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
         CommitIncrementalPlan(m_lights, lights);
         CommitIncrementalPlan(m_decals, decals);
         CommitIncrementalPlan(m_probes, probes);
-        CommitIncrementalPlan(m_particles, particles);
-        CommitIncrementalPlan(m_water, water);
-        CommitIncrementalPlan(m_terrain, terrain);
-        CommitIncrementalPlan(m_landscape, landscape);
-        CommitIncrementalPlan(m_vegetation, vegetation);
-        CommitIncrementalPlan(m_rivers, rivers);
         CommitIncrementalPlan(m_primitiveGenerations, primitiveGenerations);
         CommitIncrementalPlan(m_lightGenerations, lightGenerations);
         CommitIncrementalPlan(m_decalGenerations, decalGenerations);
         CommitIncrementalPlan(m_probeGenerations, probeGenerations);
-        CommitIncrementalPlan(m_particleGenerations, particleGenerations);
-        CommitIncrementalPlan(m_waterGenerations, waterGenerations);
-        CommitIncrementalPlan(m_terrainGenerations, terrainGenerations);
-        CommitIncrementalPlan(m_landscapeGenerations, landscapeGenerations);
-        CommitIncrementalPlan(m_vegetationGenerations, vegetationGenerations);
-        CommitIncrementalPlan(m_riversGenerations, riversGenerations);
         if (sky.has_value())
             m_sky = std::move(*sky);
         if (environment.has_value())
@@ -1643,18 +992,6 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
     auto lightGenerations = m_lightGenerations;
     auto decalGenerations = m_decalGenerations;
     auto probeGenerations = m_probeGenerations;
-    auto particleGenerations = m_particleGenerations;
-    auto waterGenerations = m_waterGenerations;
-    auto terrainGenerations = m_terrainGenerations;
-    auto landscapeGenerations = m_landscapeGenerations;
-    auto vegetationGenerations = m_vegetationGenerations;
-    auto riversGenerations = m_riversGenerations;
-    auto particles = batch.fullReset ? decltype(m_particles){} : m_particles;
-    auto water = batch.fullReset ? decltype(m_water){} : m_water;
-    auto terrain = batch.fullReset ? decltype(m_terrain){} : m_terrain;
-    auto landscape = batch.fullReset ? decltype(m_landscape){} : m_landscape;
-    auto vegetation = batch.fullReset ? decltype(m_vegetation){} : m_vegetation;
-    auto rivers = batch.fullReset ? decltype(m_rivers){} : m_rivers;
     auto sky = batch.fullReset ? decltype(m_sky){} : m_sky;
     auto environment = batch.fullReset ? decltype(m_environment){} : m_environment;
 
@@ -1682,30 +1019,6 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
     AdvanceAcceptedSceneObjectSources(batch.probes,
                                       probeGenerations,
                                       &RenderProbeMutation::probeId);
-    ApplyMutations(batch.particles, particles, &RenderParticleMutation::instanceId);
-    ApplyMutations(batch.water, water, &RenderWaterMutation::componentId);
-    ApplyMutations(batch.terrain, terrain, &RenderTerrainMutation::componentId);
-    ApplyMutations(batch.landscape, landscape, &RenderLandscapeMutation::componentId);
-    ApplyMutations(batch.vegetation, vegetation, &RenderVegetationMutation::componentId);
-    ApplyMutations(batch.rivers, rivers, &RenderRiverMutation::componentId);
-    AdvanceAcceptedFeatureSources(batch.particles,
-                                  particleGenerations,
-                                  &RenderParticleMutation::instanceId);
-    AdvanceAcceptedFeatureSources(batch.water,
-                                  waterGenerations,
-                                  &RenderWaterMutation::componentId);
-    AdvanceAcceptedFeatureSources(batch.terrain,
-                                  terrainGenerations,
-                                  &RenderTerrainMutation::componentId);
-    AdvanceAcceptedFeatureSources(batch.landscape,
-                                  landscapeGenerations,
-                                  &RenderLandscapeMutation::componentId);
-    AdvanceAcceptedFeatureSources(batch.vegetation,
-                                  vegetationGenerations,
-                                  &RenderVegetationMutation::componentId);
-    AdvanceAcceptedFeatureSources(batch.rivers,
-                                  riversGenerations,
-                                  &RenderRiverMutation::componentId);
     ApplySingleton(batch.sky, sky);
     ApplySingleton(batch.environment, environment);
 
@@ -1722,18 +1035,6 @@ RenderSceneUpdateApplyResult RenderSceneDatabase::Apply(
     m_lightGenerations.swap(lightGenerations);
     m_decalGenerations.swap(decalGenerations);
     m_probeGenerations.swap(probeGenerations);
-    m_particles.swap(particles);
-    m_particleGenerations.swap(particleGenerations);
-    m_water.swap(water);
-    m_terrain.swap(terrain);
-    m_landscape.swap(landscape);
-    m_vegetation.swap(vegetation);
-    m_rivers.swap(rivers);
-    m_waterGenerations.swap(waterGenerations);
-    m_terrainGenerations.swap(terrainGenerations);
-    m_landscapeGenerations.swap(landscapeGenerations);
-    m_vegetationGenerations.swap(vegetationGenerations);
-    m_riversGenerations.swap(riversGenerations);
     m_sky.swap(sky);
     m_environment.swap(environment);
     m_revision = batch.targetSceneRevision;
@@ -1756,18 +1057,6 @@ void RenderSceneDatabase::Clear()
     m_lightGenerations.clear();
     m_decalGenerations.clear();
     m_probeGenerations.clear();
-    m_particles.clear();
-    m_particleGenerations.clear();
-    m_water.clear();
-    m_terrain.clear();
-    m_landscape.clear();
-    m_vegetation.clear();
-    m_rivers.clear();
-    m_waterGenerations.clear();
-    m_terrainGenerations.clear();
-    m_landscapeGenerations.clear();
-    m_vegetationGenerations.clear();
-    m_riversGenerations.clear();
     m_sky.reset();
     m_environment.reset();
     m_changeHistory.clear();
@@ -1823,12 +1112,6 @@ RenderSceneDatabaseChanges RenderSceneDatabase::CollectChangesSince(
         AppendIds(batch.lights, result.lights);
         AppendIds(batch.decals, result.decals);
         AppendIds(batch.probes, result.probes);
-        AppendIds(batch.particles, result.particles);
-        AppendIds(batch.water, result.water);
-        AppendIds(batch.terrain, result.terrain);
-        AppendIds(batch.landscape, result.landscape);
-        AppendIds(batch.vegetation, result.vegetation);
-        AppendIds(batch.rivers, result.rivers);
         result.skyChanged = result.skyChanged || batch.skyChanged;
         result.environmentChanged = result.environmentChanged ||
                                     batch.environmentChanged;
@@ -1842,12 +1125,6 @@ RenderSceneDatabaseChanges RenderSceneDatabase::CollectChangesSince(
     SortUnique(result.lights);
     SortUnique(result.decals);
     SortUnique(result.probes);
-    SortUnique(result.particles);
-    SortUnique(result.water);
-    SortUnique(result.terrain);
-    SortUnique(result.landscape);
-    SortUnique(result.vegetation);
-    SortUnique(result.rivers);
     result.canonicalMutationDigest = rangeDigest;
     result.available = true;
     return result;

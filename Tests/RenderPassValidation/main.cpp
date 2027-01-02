@@ -86,7 +86,6 @@
 #include "Render/Passes/MeshPassProcessor.h"
 #include "Render/Passes/ObjectVelocityPass.h"
 #include "Render/Passes/OpaquePass.h"
-#include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/RenderPassClearValues.h"
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
@@ -95,7 +94,6 @@
 #include "Render/Passes/ShadowPass.h"
 #include "Render/Passes/SkyboxPass.h"
 #include "Render/Passes/TransparentPass.h"
-#include "Render/Passes/WaterFeaturePass.h"
 #include "Render/PostProcess/Bloom.h"
 #include "Render/PostProcess/ChromaticAberration.h"
 #include "Render/PostProcess/ColorGrading.h"
@@ -123,7 +121,6 @@
 #include "Render/SwapChainManager.h"
 #include "Context/RenderFrameTimingHistory.h"
 #include "Context/RenderFrameTimingOwner.h"
-#include "Diagnostics/FrameFeatureUploads.h"
 #include "Lighting/StaticLocalShadowCache.h"
 #include "Renderer/RenderPassRegistry.h"
 #include "Resources/RenderResourceRegistry.h"
@@ -604,22 +601,7 @@ namespace RVX
                 renderer.m_lightingFrameOwner->GetLightingPlan()->IsValid();
         }
 
-        static ParticleFeaturePass* InstallParticleFeatureForStagingTesting(
-            SceneRenderer& renderer)
-        {
-            DefaultRenderPassBundle& bundle = GetPassBundleForTesting(renderer);
-            if (bundle.FindPass<ParticleFeaturePass>() != nullptr)
-            {
-                return nullptr;
-            }
-
-            auto pass = std::make_unique<ParticleFeaturePass>();
-            ParticleFeaturePass* const installed = pass.get();
-            bundle.AddPass(std::move(pass), nullptr);
-            return bundle.FindPass<ParticleFeaturePass>() == installed
-                ? installed
-                : nullptr;
-        }
+        static void MarkModuleDraws(SceneRenderer& renderer) { renderer.m_viewData.modulesMayDraw = true; }
 
         static bool PrepareLightingForAcceptedFrameForTesting(
             SceneRenderer& renderer)
@@ -987,32 +969,6 @@ namespace RVX
             renderer.m_evidence->m_completedMutationEvidence.completion.available = true;
             renderer.m_evidence->m_completedMutationEvidence.completion.completedFrameSequence =
                 frameIdentity.frameSequence;
-
-            DefaultRenderPassBundle& bundle = GetPassBundleForTesting(renderer);
-            ParticleFeaturePass* particle =
-                bundle.FindPass<ParticleFeaturePass>();
-            if (particle == nullptr)
-            {
-                auto pass = std::make_unique<ParticleFeaturePass>();
-                particle = pass.get();
-                bundle.AddPass(std::move(pass), nullptr);
-            }
-            WaterFeaturePass* water = bundle.FindPass<WaterFeaturePass>();
-            if (water == nullptr)
-            {
-                auto pass = std::make_unique<WaterFeaturePass>();
-                water = pass.get();
-                bundle.AddPass(std::move(pass), nullptr);
-            }
-            if (particle == nullptr || water == nullptr)
-                return false;
-
-            ParticleFeaturePassStats particleStats;
-            particleStats.recordFrameIdentity = frameIdentity;
-            particle->PublishExecutionStats(particleStats);
-            WaterFeaturePassStats waterStats;
-            waterStats.recordFrameIdentity = frameIdentity;
-            water->PublishExecutionStats(waterStats);
             return true;
         }
 
@@ -1905,7 +1861,6 @@ namespace
         std::vector<uint8> m_shaderGroupIsHitGroup;
     };
 
-
     class FakeShaderTable final : public RHIShaderTable
     {
     public:
@@ -2656,15 +2611,7 @@ namespace
         {
             m_capabilities.queueTopology.completionMode =
                 RHIQueueCompletionMode::NativeTimeline;
-#if defined(__APPLE__)
-            m_capabilities.backendType = RHIBackendType::Metal;
-            m_capabilities.supportsAsyncCompute = false;
-            m_capabilities.queueTopology.logicalQueueDomains = {
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics};
-            m_capabilities.queueTopology.activeDomainCount = 1;
-#elif defined(_WIN32)
+#if defined(_WIN32)
             m_capabilities.backendType = RHIBackendType::DX12;
             m_capabilities.supportsAsyncCompute = true;
             m_capabilities.queueTopology.logicalQueueDomains = {
@@ -2725,7 +2672,6 @@ namespace
             m_capabilities.formatCapabilities[static_cast<size_t>(RHIFormat::R16_FLOAT)].colorAttachmentBlend = true;
         }
 
-
         void SetComputePipelineSupported(bool supported)
         {
             m_capabilities.supportsComputePipeline = supported;
@@ -2747,21 +2693,6 @@ namespace
                 });
             return it != m_fences.end()
                 ? static_cast<FakeFence*>(it->Get()) : nullptr;
-        }
-
-        void EnableCompatibilityWaitIdleCompletion()
-        {
-            m_capabilities.backendType = RHIBackendType::DX11;
-            m_capabilities.queueTopology.completionMode =
-                RHIQueueCompletionMode::CompatibilityWaitIdle;
-            m_capabilities.queueTopology.logicalQueueDomains = {
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics,
-                GPUQueueDomain::Graphics};
-            m_capabilities.queueTopology.activeDomainCount = 1;
-            m_capabilities.emulatesQueueFences = true;
-            m_capabilities.supportsQueueFenceWait = false;
-            m_capabilities.supportsAsyncCompute = false;
         }
 
         bool bufferMapSucceeds = true;
@@ -3186,7 +3117,6 @@ namespace
         uint64 recordedFrameNumber = 0;
         uint64 recordedFrameSequence = 0;
     };
-
 
     PostProcessPassDescriptor MakeRecordingPostProcessDescriptor(const std::string& name,
                                                                   int32 order)
@@ -4253,49 +4183,6 @@ namespace
         return context;
     }
 
-    [[nodiscard]] TranslucencyFramePlanBuildResult
-    BuildTestMeshTranslucencyPlan(
-        const RenderPassRecordContext& context,
-        const std::vector<RenderDrawItem>& transparentDrawItems,
-        const WeightedBlendedOITCapabilityReadiness& weightedBlendedReadiness,
-        TranslucencyCapabilityRequirement requirement =
-            TranslucencyCapabilityRequirement::Optional)
-    {
-        TranslucencyFramePlanRequest request;
-        request.frameIdentity = context.featureFrameIdentity;
-        request.viewIdentity = context.featureViewIdentity;
-        request.profileHash =
-            0x4d45534854524e53ULL ^ context.identity.frameSequence;
-        request.meshSourceIdentityHash =
-            BuildTransparentDrawSourceIdentityHash(transparentDrawItems);
-        // This focused mesh fixture intentionally has no particle batches, but
-        // the immutable frame-plan contract still requires an identity for its
-        // empty particle inventory.
-        request.particleSourceIdentityHash =
-            0x5041525449434c45ULL ^ context.identity.recordEpoch;
-        request.weightedBlendedRequirement = requirement;
-        request.weightedBlendedReadiness = weightedBlendedReadiness;
-        request.meshCandidates.reserve(transparentDrawItems.size());
-        for (uint32 sourceOrdinal = 0;
-             sourceOrdinal < static_cast<uint32>(transparentDrawItems.size());
-             ++sourceOrdinal)
-        {
-            const RenderDrawItem& item = transparentDrawItems[sourceOrdinal];
-            request.meshCandidates.push_back({
-                .sourceOrdinal = sourceOrdinal,
-                .sourceIdentityHash = BuildTransparentDrawItemIdentityHash(item),
-                .shadingModel = item.packet.pipelineKey.shadingModel,
-                .blendMode = item.packet.pipelineKey.blendMode,
-                .surfacePathEligibility =
-                    item.packet.pipelineKey.surfacePathEligibility,
-                .materialPolicyValid =
-                    item.packet.pipelineKey.materialPolicyValid,
-            });
-        }
-
-        return TranslucencyFramePlanBuilder{}.Build(request);
-    }
-
     RenderPassRecordContext MakeSkyboxRecordContext(
         RenderGraph& graph,
         ViewData view,
@@ -5060,7 +4947,6 @@ namespace
         ASSERT_NE(fakePipeline, nullptr);
         EXPECT_EQ(fakePipeline->debugName, expectedName);
     }
-
 
     void ExpectCommandBefore(const RecordingCommandContext& ctx, const std::string& before, const std::string& after)
     {
@@ -10898,14 +10784,11 @@ TEST_F(RenderPassValidationFixture, RayTracedShadowPassScopesSubmissionAndReleas
     EXPECT_FALSE(successor.results->rayTracedShadowStats.historyConfigChanged);
     pass.ReleaseUnsubmittedFrame(successor.identity);
 
-    // Compatibility-only backends report a satisfied completion as
-    // CompatibilityWaitIdle after FrameSynchronizer has waited.  The shadow
-    // timing readback must be consumed just like a native completed fence.
-    FakeDevice compatibilityDevice;
-    compatibilityDevice.EnableCompatibilityWaitIdleCompletion();
-    RenderSubmissionTracker compatibilityTracker;
-    ASSERT_TRUE(compatibilityTracker.Initialize(&compatibilityDevice));
-    pass.SetSubmissionTracker(&compatibilityTracker);
+    FakeDevice timingDevice;
+    timingDevice.SetFenceAutoComplete(false);
+    RenderSubmissionTracker timingTracker;
+    ASSERT_TRUE(timingTracker.Initialize(&timingDevice));
+    pass.SetSubmissionTracker(&timingTracker);
 
     RenderGraph timingGraph;
     RenderGraphValidationAccess::SetDevice(timingGraph, &device);
@@ -10918,12 +10801,10 @@ TEST_F(RenderPassValidationFixture, RayTracedShadowPassScopesSubmissionAndReleas
     RenderGraphValidationAccess::Execute(timingGraph, timingCommands);
     ASSERT_EQ(1u, timingCommands.dispatchRaysCount);
     GPUCompletionToken timingCompletion;
-    ASSERT_TRUE(InsertGPUCompletionPoint(
-        timingCompletion, compatibilityTracker.Submit(&timingCommands)));
+    ASSERT_TRUE(InsertGPUCompletionPoint(timingCompletion, timingTracker.Submit(&timingCommands)));
     pass.NotifySubmission(timing.identity, timingCompletion);
     EXPECT_FALSE(pass.GetStats().gpuTimingResultAvailable);
-    EXPECT_EQ(compatibilityTracker.Wait(timingCompletion),
-              GPUCompletionStatus::CompatibilityWaitIdle);
+    EXPECT_EQ(timingTracker.Wait(timingCompletion), GPUCompletionStatus::Completed);
 
     // The policy path must poll even if the pass is disabled and is therefore
     // absent from the graph registry for this frame.
@@ -10932,7 +10813,7 @@ TEST_F(RenderPassValidationFixture, RayTracedShadowPassScopesSubmissionAndReleas
     EXPECT_TRUE(pass.GetStats().gpuTimingResultAvailable);
     EXPECT_EQ(pass.GetStats().gpuTimingElapsedTicks, 0u);
     pass.SetSubmissionTracker(nullptr);
-    compatibilityTracker.Shutdown();
+    timingTracker.Shutdown();
 
     // The first legacy recording rejects before reserving history.  Its
     // pending legacy record must still block a second legacy Add, and no-id
@@ -11971,9 +11852,9 @@ TEST(ShadowCasterVisibilityValidation, SidePlanesKeepBoundaryWindMirroredAndUnbo
     world[3] = Vec4(1.12f, 0.0f, 100.0f, 1.0f);
     const auto outside = BuildBounds(mesh.Transformed(world), mesh, world, view);
     ASSERT_TRUE(sides.Excludes(outside));
-    view.currentVegetationWind = Vec4(0.12f, 0.0f, 1.0f, 1.0f);
+    view.currentWind = Vec4(0.12f, 0.0f, 1.0f, 1.0f);
     EXPECT_FALSE(sides.Excludes(BuildBounds(mesh.Transformed(world), mesh, world, view)));
-    view.currentVegetationWind = Vec4(0.0f);
+    view.currentWind = Vec4(0.0f);
 
     // A mirrored, nonuniform transform extends farther than the supplied
     // scene bounds. The actual mesh still touches the left side of the page.
@@ -12058,70 +11939,6 @@ TEST(FrameFeatureUploadValidation, OnlyAnOutstandingUnsubmittedGraphFailureCanEn
     state.lastFailure.runtime.code = RenderRuntimeCode::RenderGraphValidationFailed;
     state.lastSubmittedFrameSequence = 11;
     EXPECT_FALSE(state.HasUnsubmittedGraphFailure());
-}
-
-TEST(FrameFeatureUploadValidation, RequiresCompleteAcceptedInventoriesForAbsentChannels)
-{
-    const RenderFrameIdentity frame{140, 19, 2, 3};
-    RenderFeatureSnapshot features;
-    features.BeginBuild(135);
-    features.MarkComplete();
-    features.AdvanceNatureFrameSequence(frame.frameSequence);
-    ParticleFeaturePassStats particles;
-    WaterFeaturePassStats water;
-    const auto valid = [&]()
-    {
-        return Detail::HasExactFeatureUploadEvidence(frame, frame, features, particles, water);
-    };
-    EXPECT_TRUE(valid());
-    EXPECT_FALSE(Detail::HasExactFeatureUploadEvidence(frame, {}, features, particles, water));
-    features.metadata.complete = false;
-    EXPECT_FALSE(valid());
-    features.metadata.complete = true;
-    features.metadata.skippedProviderCount = 1;
-    EXPECT_FALSE(valid());
-    features.metadata.skippedProviderCount = 0;
-    features.water.metadata.sequence = 134;
-    EXPECT_FALSE(valid());
-    features.water.metadata.sequence = 135;
-    features.particles.metadata.totalAliveParticles = 1;
-    EXPECT_FALSE(valid());
-    features.particles.metadata.totalAliveParticles = 0;
-    features.particles.items.emplace_back();
-    EXPECT_FALSE(valid());
-    features.particles.items.clear();
-    features.water.items.emplace_back();
-    EXPECT_FALSE(valid());
-}
-
-TEST(FrameFeatureUploadValidation, ScheduledOrStaleWorkCannotBeCountedAsAnEmptyChannel)
-{
-    const RenderFrameIdentity frame{93, 14, 2, 3};
-    RenderFeatureSnapshot features;
-    features.BeginBuild(frame.frameSequence);
-    features.MarkComplete();
-    ParticleFeaturePassStats particles;
-    WaterFeaturePassStats water;
-    const auto valid = [&]()
-    {
-        return Detail::HasExactFeatureUploadEvidence(frame, frame, features, particles, water);
-    };
-    water.graphPassScheduled = true;
-    EXPECT_FALSE(valid());
-    water.recordFrameIdentity = frame;
-    EXPECT_TRUE(valid());
-    particles.uploadBytes = 1;
-    EXPECT_FALSE(valid());
-    particles.uploadBytes = 0;
-    particles.recordEpoch = 5;
-    EXPECT_FALSE(valid());
-    particles.recordFrameIdentity = frame;
-    EXPECT_TRUE(valid());
-    water.recordFrameIdentity.surfaceGeneration++;
-    EXPECT_FALSE(valid());
-    water.recordFrameIdentity = frame;
-    particles.recordFrameIdentity.frameSequence--;
-    EXPECT_FALSE(valid());
 }
 
 TEST_F(RenderPassValidationFixture, ShadowPipelineBatchSeparatesVariantsAndRetriesUnretainedSelections)
@@ -12349,11 +12166,10 @@ TEST_F(RenderPassValidationFixture, ShadowCasterPreflightReusesOnlyExactFrozenWo
     record(742, true, 1); // Rebuild the cascade even when the world bounds match.
     view.cameraPosition.x = view.inverseViewMatrix[3].x = 0.0f;
     record(743, true, 0);
-    view.currentVegetationWind = Vec4(250.0f, 0.0f, 0.0f, 1.0f);
-    view.natureAttributeFlags = ViewData::RVX_FOLIAGE_ATTRIBUTES;
+    view.currentWind = Vec4(250.0f, 0.0f, 0.0f, 1.0f);
     record(744, false, 1);
     record(745, true, 1);
-    view.natureAttributeFlags |= ViewData::RVX_LANDSCAPE_ATTRIBUTES;
+    view.previousWind = Vec4(250.0f, 0.0f, 0.0f, 1.0f);
     record(746, false, 1);
     item.packet.pipelineKey.reverseWinding = false;
     record(747, false, 1);
@@ -12362,7 +12178,7 @@ TEST_F(RenderPassValidationFixture, ShadowCasterPreflightReusesOnlyExactFrozenWo
     unrelated.SetMaterialData(std::make_shared<Material>());
     ASSERT_TRUE(gpuResources.UploadImmediate(&unrelated));
     record(748, false, 1);
-    view.currentVegetationWind = Vec4(0.0f);
+    view.currentWind = view.previousWind = Vec4(0.0f);
     record(749, false, 0);
     auto& exposed = scene.GetMutableObject(0);
     exposed.worldMatrix[3].x = 0.0f;
@@ -16116,8 +15932,7 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_TRUE(stats.sceneColorStagingUsed);
 }
 
-TEST_F(RenderPassValidationFixture,
-       ForwardParticleWithoutPostProcessOrTransparencyUsesHdrSceneColor)
+TEST_F(RenderPassValidationFixture, AModuleWithoutPostProcessOrTransparencyUsesHdrSceneColor)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
 
@@ -16163,77 +15978,8 @@ TEST_F(RenderPassValidationFixture,
     externalTarget.depthFinalState = RHIResourceState::DepthRead;
     renderer.SetExternalRenderTarget(externalTarget);
 
-    ParticleCpuPacket packet;
-    packet.simulationTick = 1u;
-    packet.deterministicSeed = 0x713u;
-    packet.deterministicInstanceKey = 0x713000001ULL;
-    packet.effectiveSimulationSeed =
-        packet.deterministicSeed ^ static_cast<uint32>(
-            packet.deterministicInstanceKey);
-    packet.fixedDeltaSeconds = 1.0f / 60.0f;
-    packet.particles.push_back({
-        .stableParticleId = 0u,
-        .position = {0.0f, 0.0f, -2.0f},
-        .lifetime = 1.0f,
-        .velocity = {0.0f, 0.0f, 0.0f},
-        .age = 0.25f,
-        .color = {1.0f, 0.5f, 0.25f, 0.75f},
-        .size = {1.0f, 1.0f},
-        .rotation = 0.0f,
-    });
-    packet.contentHash = packet.ComputeContentHash();
-
-    ParticleRenderSnapshotItem item;
-    item.systemId = 1u;
-    item.instanceId = 1u;
-    item.header = {
-        .channelId = RenderFeatureChannelId::Particle,
-        .schemaVersion =
-            ParticleRenderFeatureChannelDescriptor::SchemaVersion,
-        .captureSequence = 713u,
-        .configurationRevision = 1u,
-        .source = {
-            .sceneRuntimeId = 1u,
-            .entitySlot = 1u,
-            .entityGeneration = 1u,
-        },
-    };
-    item.renderMode = ParticleRenderSnapshotMode::Billboard;
-    item.blendMode = ParticleRenderSnapshotBlendMode::Premultiplied;
-    item.simulationBackend =
-        ParticleRenderSnapshotSimulationBackend::CPU;
-    item.payloadStatus =
-        ParticleRenderSnapshotPayloadStatus::CpuPacketReady;
-    item.aliveParticleCount = 1u;
-    item.maxParticleCount = 1u;
-    item.visible = true;
-    item.simulationSupported = true;
-    item.sortingSupported = true;
-    item.cpuPacket = std::move(packet);
-
-    ParticleRenderSnapshot snapshot;
-    snapshot.BeginBuild(713u);
-    snapshot.items.push_back(std::move(item));
-    snapshot.MarkComplete();
-
-    ParticleFeaturePass* const particlePass =
-        SceneRendererTestAccess::InstallParticleFeatureForStagingTesting(
-            renderer);
-    ASSERT_NE(nullptr, particlePass);
-    particlePass->SetSnapshot(&snapshot);
-    const RenderPassStatus particleStatus = particlePass->GetStatus();
-    ASSERT_TRUE(particleStatus.requestedEnabled);
-    ASSERT_TRUE(particleStatus.supported)
-        << particleStatus.unsupportedReason;
-    ASSERT_TRUE(particleStatus.enabled);
-    ASSERT_TRUE(
-        SceneRendererTestAccess::PrepareLightingForAcceptedFrameForTesting(
-            renderer));
-    const RenderPassStatus preparedParticleStatus = particlePass->GetStatus();
-    ASSERT_TRUE(preparedParticleStatus.requestedEnabled);
-    ASSERT_TRUE(preparedParticleStatus.supported)
-        << preparedParticleStatus.unsupportedReason;
-    ASSERT_TRUE(preparedParticleStatus.enabled);
+    ASSERT_TRUE(SceneRendererTestAccess::PrepareLightingForAcceptedFrameForTesting(renderer));
+    SceneRendererTestAccess::MarkModuleDraws(renderer);
     renderer.BuildRenderGraphForTesting();
 
     const SceneRenderPostProcessStats& stats = renderer.GetPostProcessStats();
@@ -16251,7 +15997,6 @@ TEST_F(RenderPassValidationFixture,
     ASSERT_NE(graphColorDesc, nullptr);
     EXPECT_EQ(graphColorDesc->format, RHIFormat::RGBA16_FLOAT);
     EXPECT_NE(graphColorDesc->format, colorTarget->GetFormat());
-
 }
 
 TEST(SceneRendererDeferredPresentationValidation,
@@ -18266,43 +18011,6 @@ TEST_F(RenderPassValidationFixture, PostProcessRuntimeResourcesReportSupportedWh
     EXPECT_EQ(stats.enabledEffectCount, 2u);
     EXPECT_EQ(stats.graphPassCount, 0u);
     EXPECT_EQ(stats.transientIntermediateCount, 0u);
-}
-
-TEST(RenderPostProcessStackValidation, SceneRendererWiresLDREffectsWithoutFlippingRuntimeDefaults)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path sceneRendererPath = shaderDir.parent_path() /
-        "Private" / "Renderer" / "SceneRenderer.cpp";
-    const std::string source = ReadTextFile(sceneRendererPath);
-    const std::string compositionSource = ReadTextFile(
-        shaderDir.parent_path() / "Private" / "Features" /
-        "DefaultRenderComposition.cpp");
-
-    EXPECT_NE(source.find("settings.enableColorGrading = false;"), std::string::npos);
-    EXPECT_NE(source.find("settings.enableChromaticAberration = false;"), std::string::npos);
-    EXPECT_NE(source.find("settings.antiAliasingMode = RenderAntiAliasingMode::None;"), std::string::npos);
-    EXPECT_NE(source.find("settings.enableVignette = false;"), std::string::npos);
-    EXPECT_NE(compositionSource.find("m_postProcessStack->AddEffect<ColorGradingPass>();"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("colorGrading->SetResources(pipelineCache, resourceViewCache);"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("m_postProcessStack->AddEffect<ChromaticAberrationPass>();"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("chromaticAberration->SetResources(pipelineCache, resourceViewCache);"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("m_postProcessStack->AddEffect<VignettePass>();"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("vignette->SetResources(pipelineCache, resourceViewCache);"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("m_postProcessStack->AddEffect<FXAAPass>();"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("fxaa->SetResources(pipelineCache, resourceViewCache);"),
-              std::string::npos);
 }
 
 TEST(RenderPostProcessStackValidation, EvaluateEffectsReportsRequestedButUnsupportedResources)
@@ -20948,12 +20656,15 @@ TEST(RenderWindMetadataValidation, OnlyReferencedWeightedVerticesQualifyCommitte
     EXPECT_FALSE(sides.Excludes(ShadowCasterVisibility::BuildBounds(
         staleBox, mesh->uploadedPositionBounds, Mat4Identity(), ViewData{})));
     EXPECT_FALSE(registry.ResolveMesh({1, 2}));
-    EXPECT_FALSE(mesh->HasVegetationWindWeights(0));
-    EXPECT_TRUE(mesh->HasVegetationWindWeights(1));
-    EXPECT_TRUE(mesh->HasVegetationWindWeights(2));
-    EXPECT_TRUE(mesh->HasVegetationWindWeights(3));
+    EXPECT_FALSE(mesh->BendsInWind(0));
+    EXPECT_TRUE(mesh->BendsInWind(1));
+    EXPECT_TRUE(mesh->BendsInWind(2));
+    EXPECT_TRUE(mesh->BendsInWind(3));
+    EXPECT_TRUE(mesh->GetSurfaceMarks(0).foliage);
+    EXPECT_FALSE(mesh->GetSurfaceMarks(0).ground);
+    EXPECT_FALSE(mesh->GetSurfaceMarks(6).foliage) << "A broken index leaves no marks";
     for (uint32 part = 4; part <= payload.submeshes.size(); ++part)
-        EXPECT_FALSE(mesh->HasVegetationWindWeights(part)) << part;
+        EXPECT_FALSE(mesh->BendsInWind(part)) << part;
 
     const auto replace = [&](uint64 revision)
     {
@@ -20966,11 +20677,11 @@ TEST(RenderWindMetadataValidation, OnlyReferencedWeightedVerticesQualifyCommitte
     ASSERT_TRUE(registry.SetPendingMeshMetadata(handle, payload));
     ASSERT_TRUE(registry.SetPendingMeshMetadata(handle, payload.createInfo, payload.submeshes));
     EXPECT_EQ(registry.ResolveMesh(handle), mesh);
-    EXPECT_TRUE(mesh->HasVegetationWindWeights(1));
+    EXPECT_TRUE(mesh->BendsInWind(1));
     ASSERT_TRUE(registry.Commit(handle));
     ASSERT_TRUE(transition(State::Replacing, State::GPUReady, Writer::Render));
     ASSERT_NE(registry.ResolveMesh(handle), nullptr);
-    EXPECT_FALSE(registry.ResolveMesh(handle)->HasVegetationWindWeights(1));
+    EXPECT_FALSE(registry.ResolveMesh(handle)->BendsInWind(1));
     EXPECT_FALSE(registry.ResolveMesh(handle)->uploadedPositionBounds.IsValid());
 
     payload.submeshes.clear();
@@ -20982,8 +20693,8 @@ TEST(RenderWindMetadataValidation, OnlyReferencedWeightedVerticesQualifyCommitte
     ASSERT_TRUE(registry.Commit(handle));
     ASSERT_TRUE(transition(State::Replacing, State::GPUReady, Writer::Render));
     ASSERT_NE(registry.ResolveMesh(handle), nullptr);
-    EXPECT_TRUE(registry.ResolveMesh(handle)->HasVegetationWindWeights(0));
-    EXPECT_FALSE(registry.ResolveMesh(handle)->HasVegetationWindWeights(1));
+    EXPECT_TRUE(registry.ResolveMesh(handle)->BendsInWind(0));
+    EXPECT_FALSE(registry.ResolveMesh(handle)->BendsInWind(1));
 
     ASSERT_TRUE(replace(3));
     payload.uv1Range.stride = sizeof(float);
@@ -20993,7 +20704,7 @@ TEST(RenderWindMetadataValidation, OnlyReferencedWeightedVerticesQualifyCommitte
     ASSERT_TRUE(registry.Commit(handle));
     ASSERT_TRUE(transition(State::Replacing, State::GPUReady, Writer::Render));
     ASSERT_NE(registry.ResolveMesh(handle), nullptr);
-    EXPECT_FALSE(registry.ResolveMesh(handle)->HasVegetationWindWeights(0));
+    EXPECT_FALSE(registry.ResolveMesh(handle)->BendsInWind(0));
     EXPECT_FALSE(registry.ResolveMesh(handle)->uploadedPositionBounds.IsValid());
 }
 
@@ -21072,9 +20783,8 @@ TEST_F(RenderPassValidationFixture, ObjectVelocityCountsOnlyDrawnWeightedRigidSu
         context.view.previousViewProjectionMatrix = Mat4Identity();
         context.view.previousViewProjectionValid = 1;
         context.view.resetTemporalHistory = false;
-        context.view.natureAttributeFlags = ViewData::RVX_FOLIAGE_ATTRIBUTES;
-        context.view.currentVegetationWind = currentWind;
-        context.view.previousVegetationWind = previousWind;
+        context.view.currentWind = currentWind;
+        context.view.previousWind = previousWind;
         context.identity.graph = &graph;
         context.identity.graphIdentity = graph.GetGraphIdentity();
         context.identity.graphRecordingGeneration = graph.GetRecordingGeneration();
@@ -21094,7 +20804,7 @@ TEST_F(RenderPassValidationFixture, ObjectVelocityCountsOnlyDrawnWeightedRigidSu
         pass.AddToGraph(graph, context);
         RenderGraphValidationAccess::Compile(graph);
         ASSERT_TRUE(graph.GetCompileStats().compileValid);
-        EXPECT_EQ(context.results->objectVelocityStats.vegetationVelocityDraws, 0u);
+        EXPECT_EQ(context.results->objectVelocityStats.windVelocityDraws, 0u);
         EXPECT_FALSE(device.failNextVelocityMaterialCommit);
         ASSERT_FALSE(owners.empty());
         const size_t materialCount = 1u + *std::max_element(owners.begin(), owners.end());
@@ -21116,7 +20826,7 @@ TEST_F(RenderPassValidationFixture, ObjectVelocityCountsOnlyDrawnWeightedRigidSu
         RenderGraphValidationAccess::Execute(graph, commands);
         pass.PublishRecordResults(context.results, context.identity);
         EXPECT_EQ(commands.drawIndexedCount, 2u + expectedWindDraws);
-        EXPECT_EQ(pass.GetStats().vegetationVelocityDraws, expectedWindDraws);
+        EXPECT_EQ(pass.GetStats().windVelocityDraws, expectedWindDraws);
         EXPECT_EQ(pass.GetStats().skippedStaticRigidCount, 4u - expectedWindDraws - rejectFirst);
         EXPECT_EQ(pass.GetStats().skippedMaterialBindingCount, rejectFirst ? 1u : 0u);
         std::vector<RHIDescriptorSet*> materialSets;
@@ -21922,11 +21632,7 @@ TEST_F(RenderPassValidationFixture, ToneMappingPixelProbeAddsOnePreToneCopyPass)
     ASSERT_NE(probeBuffer, device.createdBufferDescs.end());
     EXPECT_EQ(probeBuffer->memoryType, RHIMemoryType::Readback);
     EXPECT_EQ(probeBuffer->usage, RHIBufferUsage::CopyDst);
-    const uint64 expectedRowPitch =
-        device.GetBackendType() == RHIBackendType::DX12 ||
-                device.GetBackendType() == RHIBackendType::Metal
-            ? 256u
-            : 8u;
+    const uint64 expectedRowPitch = device.GetBackendType() == RHIBackendType::DX12 ? 256u : 8u;
     EXPECT_EQ(probeBuffer->size, expectedRowPitch);
 }
 
@@ -22049,7 +21755,7 @@ TEST_F(RenderPassValidationFixture,
     pass.SetEnabled(true);
     ASSERT_TRUE(pass.IsSupported()) << pass.GetUnsupportedReason();
 
-    // DX12/Vulkan/Metal descriptor sets and pipelines currently carry only
+    // Descriptor sets and pipelines currently carry only
     // raw layout identities. Pin probes let this runtime test prove both graph
     // recording and submission retirement keep those layout owners alive.
     ASSERT_EQ(3u, pipelineCache.m_materialLayout.GetSetLayouts().size());
@@ -27474,11 +27180,11 @@ TEST(SceneRendererDiagnosticsValidation, VegetationVelocityEvidenceRequiresTheEx
     auto& motion = results.objectVelocityStats;
     motion.velocityRecorded = true;
     motion.previousViewProjectionAvailable = true;
-    motion.vegetationVelocityDraws = 7;
+    motion.windVelocityDraws = 7;
     motion.velocityTargetResourceIndex = input.velocityTarget.index;
     motion.velocityTargetGraphIdentity = input.velocityTarget.graphIdentity;
     motion.velocityTargetRecordingGeneration = input.velocityTarget.recordingGeneration;
-    const auto observed = [&] { return RasterFrameDiagnostics::Project(input, {}).vegetationVelocityDraws; };
+    const auto observed = [&] { return RasterFrameDiagnostics::Project(input, {}).windVelocityDraws; };
     EXPECT_EQ(7u, observed());
     ++input.velocityTarget.graphIdentity;
     EXPECT_EQ(0u, observed());
@@ -33471,34 +33177,15 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     context.sceneDepthSnapshot.transmissionMipCount = guard.mipCount;
     context.sceneDepthSnapshot.transmissionReceipt = guard.receipt;
 
-    const WeightedBlendedOITCapabilityReadiness enabledReadiness{
-        .requested = true,
-        .compiled = true,
-        .hardwareSupported = true,
-        .independentBlendSupported = true,
-        .accumulationFormatBlendSupported = true,
-        .revealageFormatBlendSupported = true,
-        .implementationSupported = true,
-        .pipelineReady = true,
-        .inputsReady = true,
-    };
-    const TranslucencyFramePlanBuildResult planResult =
-        BuildTestMeshTranslucencyPlan(
-            context, transparentItems, enabledReadiness,
-            TranslucencyCapabilityRequirement::Required);
-    ASSERT_TRUE(planResult.Succeeded()) << planResult.diagnostic;
-    ASSERT_EQ(WeightedBlendedOITCapabilityResolution::Enabled,
-              planResult.plan.GetWeightedBlendedResolution());
 
     const RGTextureHandle sceneColor = graphView.colorTarget;
 
     TransparentPass pass;
     ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
     const size_t firstStagedBuffer = device.createdBufferDescs.size();
-    auto prepared = pass.PrepareTranslucencyRecording(planResult.plan, context);
+    auto prepared = pass.PrepareTranslucencyRecording(context);
     ASSERT_TRUE(prepared.IsPrepared());
     const TransparentStagedRecordingStats preparedStats = prepared.GetStats();
-    EXPECT_EQ(planResult.plan.GetIdentityHash(), prepared.GetPlanIdentityHash());
     const auto& workload = context.results->transparentStats;
     EXPECT_TRUE(workload.requested);
     EXPECT_FALSE(workload.noWork);
@@ -33842,32 +33529,13 @@ TEST_F(RenderPassValidationFixture,
         graph, graphView, recordScene, transparentItems, 2204u, 2204u);
     AttachDefaultTestLighting(context);
 
-    const WeightedBlendedOITCapabilityReadiness enabledReadiness{
-        .requested = true,
-        .compiled = true,
-        .hardwareSupported = true,
-        .independentBlendSupported = true,
-        .accumulationFormatBlendSupported = true,
-        .revealageFormatBlendSupported = true,
-        .implementationSupported = true,
-        .pipelineReady = true,
-        .inputsReady = true,
-    };
-    const TranslucencyFramePlanBuildResult planResult =
-        BuildTestMeshTranslucencyPlan(
-            context,
-            transparentItems,
-            enabledReadiness,
-            TranslucencyCapabilityRequirement::Required);
-    ASSERT_TRUE(planResult.Succeeded()) << planResult.diagnostic;
 
     TransparentPass pass;
     ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
     const size_t descriptorCountBefore = device.createdDescriptorSetDescs.size();
     std::vector<std::shared_ptr<FakeDescriptorSetLifetimeState>> snapshotLifetimes;
     {
-        auto prepared =
-            pass.PrepareTranslucencyRecording(planResult.plan, context);
+        auto prepared = pass.PrepareTranslucencyRecording(context);
         ASSERT_TRUE(prepared.IsPrepared());
         EXPECT_EQ(prepared.GetStats().plannedMeshDrawCount, 3u);
 
@@ -33916,7 +33584,7 @@ TEST_F(RenderPassValidationFixture,
     }
 }
 
-TEST_F(RenderPassValidationFixture, TransparentPassDrawsBlendedMeshesWithoutWeightedBlending)
+TEST_F(RenderPassValidationFixture, TransparentPassDrawsBlendedMeshes)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
 
@@ -33944,29 +33612,12 @@ TEST_F(RenderPassValidationFixture, TransparentPassDrawsBlendedMeshesWithoutWeig
         graph, graphView, scene, transparentItems, 2202u, 2202u);
     AttachDefaultTestLighting(context);
 
-    const WeightedBlendedOITCapabilityReadiness unavailableReadiness{
-        .requested = true,
-        .compiled = true,
-        .hardwareSupported = false,
-        .independentBlendSupported = false,
-        .accumulationFormatBlendSupported = false,
-        .revealageFormatBlendSupported = false,
-        .implementationSupported = true,
-        .pipelineReady = false,
-        .inputsReady = true,
-    };
-    const TranslucencyFramePlanBuildResult planResult =
-        BuildTestMeshTranslucencyPlan(context, transparentItems,
-                                      unavailableReadiness);
-    ASSERT_TRUE(planResult.Succeeded()) << planResult.diagnostic;
-    ASSERT_EQ(WeightedBlendedOITCapabilityResolution::OptionalSortedFallback,
-              planResult.plan.GetWeightedBlendedResolution());
     ASSERT_EQ(TranslucencyRoute::SortedRefraction,
-              planResult.plan.GetEntries().front().route);
+              ResolveTranslucencyRoute(transparentItems.front().packet.pipelineKey));
 
     TransparentPass pass;
     ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
-    auto prepared = pass.PrepareTranslucencyRecording(planResult.plan, context);
+    auto prepared = pass.PrepareTranslucencyRecording(context);
     ASSERT_TRUE(prepared.IsPrepared());
     EXPECT_TRUE(pass.RecordDirect(
         graph, prepared, context.view.colorTarget, context.view.reactiveMaskTarget));
@@ -34006,11 +33657,9 @@ TEST_F(RenderPassValidationFixture,
     const std::vector<RenderDrawItem> empty;
     auto context = MakeTransparentRecordContext(graph, view, scene, empty, 2204u, 2204u);
     AttachDefaultTestLighting(context);
-    const auto plan = BuildTestMeshTranslucencyPlan(context, empty, {});
-    ASSERT_TRUE(plan.Succeeded()) << plan.diagnostic;
     TransparentPass pass;
     ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
-    auto prepared = pass.PrepareTranslucencyRecording(plan.plan, context);
+    auto prepared = pass.PrepareTranslucencyRecording(context);
     ASSERT_TRUE(prepared.IsPrepared());
     EXPECT_TRUE(prepared.GetStats().noWork);
     const auto& workload = context.results->transparentStats;
@@ -34024,8 +33673,7 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_EQ(BuildTransparentDrawOrderHash(empty), workload.transparentOrderHash);
 }
 
-TEST_F(RenderPassValidationFixture,
-       TransparentPassStagedRecordingRejectsStalePlansAndRequiredUnavailableOIT)
+TEST_F(RenderPassValidationFixture, TransparentPassStagedRecordingRejectsAnotherFrame)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
 
@@ -34052,130 +33700,19 @@ TEST_F(RenderPassValidationFixture,
         graph, graphView, scene, transparentItems, 2203u, 2203u);
     AttachDefaultTestLighting(context);
 
-    const WeightedBlendedOITCapabilityReadiness enabledReadiness{
-        .requested = true,
-        .compiled = true,
-        .hardwareSupported = true,
-        .independentBlendSupported = true,
-        .accumulationFormatBlendSupported = true,
-        .revealageFormatBlendSupported = true,
-        .implementationSupported = true,
-        .pipelineReady = true,
-        .inputsReady = true,
-    };
-    const TranslucencyFramePlanBuildResult planResult =
-        BuildTestMeshTranslucencyPlan(context, transparentItems, enabledReadiness);
-    ASSERT_TRUE(planResult.Succeeded()) << planResult.diagnostic;
 
     TransparentPass pass;
     ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
     RenderPassRecordContext staleContext = context;
-    ++staleContext.featureFrameIdentity.configurationRevision;
+    ++staleContext.identity.recordEpoch;
     context.results->transparentStats.candidateDrawItemCount = 17u;
-    auto stalePrepared = pass.PrepareTranslucencyRecording(
-        planResult.plan, staleContext);
+    auto stalePrepared = pass.PrepareTranslucencyRecording(staleContext);
     EXPECT_FALSE(stalePrepared.IsPrepared());
     EXPECT_EQ(17u, context.results->transparentStats.candidateDrawItemCount);
     EXPECT_EQ(0u, context.results->transparentStats.preparedDrawItemCount);
     const TransparentStagedRecordingStats staleStats = stalePrepared.GetStats();
-    EXPECT_EQ(planResult.plan.GetIdentityHash(), staleStats.planIdentityHash);
     EXPECT_EQ(1u, staleStats.preparationCount);
     EXPECT_TRUE(staleStats.preparationFailed);
-
-    const WeightedBlendedOITCapabilityReadiness unavailableReadiness{
-        .requested = true,
-        .compiled = true,
-        .hardwareSupported = false,
-        .independentBlendSupported = false,
-        .accumulationFormatBlendSupported = false,
-        .revealageFormatBlendSupported = false,
-        .implementationSupported = true,
-        .pipelineReady = false,
-        .inputsReady = true,
-    };
-    const TranslucencyFramePlanBuildResult requiredUnavailable =
-        BuildTestMeshTranslucencyPlan(
-            context,
-            transparentItems,
-            unavailableReadiness,
-            TranslucencyCapabilityRequirement::Required);
-    EXPECT_FALSE(requiredUnavailable.Succeeded());
-    EXPECT_EQ(TranslucencyFramePlanCode::RequiredCapabilityUnavailable,
-              requiredUnavailable.code);
-}
-
-TEST(RenderPassStatusValidation, ParticleFeaturePassStaysDisabledWithoutSnapshotItems)
-{
-    ParticleRenderSnapshot snapshot;
-    snapshot.BeginBuild(3);
-    snapshot.MarkComplete();
-
-    ParticleFeaturePass pass;
-    pass.SetSnapshot(&snapshot);
-
-    const ParticleFeaturePassStats& stats = pass.GetStats();
-    EXPECT_FALSE(stats.requested);
-    EXPECT_FALSE(stats.supported);
-    EXPECT_FALSE(stats.enabled);
-    EXPECT_EQ(stats.itemCount, 0u);
-
-    const RenderPassStatus status = pass.GetStatus();
-    EXPECT_EQ("ParticleFeaturePass", status.name);
-    EXPECT_FALSE(status.requestedEnabled);
-    EXPECT_TRUE(status.supported);
-    EXPECT_FALSE(status.enabled);
-    EXPECT_TRUE(status.unsupportedReason.empty());
-}
-
-TEST(RenderPassStatusValidation, ParticleFeaturePassReportsMetadataOnlySnapshotsUnsupported)
-{
-    ParticleRenderSnapshot snapshot;
-    snapshot.BeginBuild(7);
-
-    ParticleRenderSnapshotItem item;
-    item.instanceId = 42;
-    item.systemId = 11;
-    item.systemName = "CPU metadata-only particles";
-    item.header = {
-        .channelId = RenderFeatureChannelId::Particle,
-        .schemaVersion = ParticleRenderFeatureChannelDescriptor::SchemaVersion,
-        .captureSequence = 7u,
-        .configurationRevision = 1u,
-        .source = {
-            .sceneRuntimeId = 0x5041525449434C45ull,
-            .entitySlot = 42u,
-            .entityGeneration = 1u,
-        },
-    };
-    item.aliveParticleCount = 12;
-    item.maxParticleCount = 64;
-    item.payloadStatus = ParticleRenderSnapshotPayloadStatus::MetadataOnly;
-    item.sortingSupported = false;
-    snapshot.items.push_back(item);
-    snapshot.metadata.totalAliveParticles = 12;
-    snapshot.MarkComplete();
-
-    ParticleFeaturePass pass;
-    pass.SetSnapshot(&snapshot);
-
-    const ParticleFeaturePassStats& stats = pass.GetStats();
-    EXPECT_TRUE(stats.requested);
-    EXPECT_FALSE(stats.supported);
-    EXPECT_FALSE(stats.enabled);
-    EXPECT_EQ(stats.itemCount, 1u);
-    EXPECT_EQ(stats.metadataOnlyItemCount, 1u);
-    EXPECT_EQ(stats.cpuPacketReadyItemCount, 0u);
-    EXPECT_EQ(stats.sortingSupportedItemCount, 0u);
-    EXPECT_EQ(stats.totalAliveParticles, 12u);
-    EXPECT_NE(stats.unsupportedReason.find("metadata-only"), std::string::npos);
-    EXPECT_NE(stats.unsupportedReason.find("Render-owned"), std::string::npos);
-
-    const RenderPassStatus status = pass.GetStatus();
-    EXPECT_EQ("ParticleFeaturePass", status.name);
-    EXPECT_TRUE(status.requestedEnabled);
-    EXPECT_FALSE(status.supported);
-    EXPECT_FALSE(status.enabled);
-    EXPECT_EQ(status.unsupportedReason, stats.unsupportedReason);
 }
 
 TEST_F(RenderPassValidationFixture, RayTracingSceneManagerReportsStructuredFallbackCodes)
@@ -34512,24 +34049,13 @@ TEST(SceneRendererDiagnosticsValidation, ToolDiagnosticsSnapshotCarriesRHICapabi
     const SceneRendererToolDiagnosticsSnapshot& toolSnapshot = renderer.GetToolDiagnosticsSnapshot();
     const RHIBackendType expectedBackend = device.GetBackendType();
     const std::string expectedBackendName = ToString(expectedBackend);
-    const bool expectedCollapsedGraphicsTopology =
-        expectedBackend == RHIBackendType::Metal;
-    const std::string expectedQueueText = expectedCollapsedGraphicsTopology
-        ? "queueCompletionMode=NativeTimeline, "
-          "logicalQueueDomains=[Graphics,Graphics,Graphics], activeDomainCount=1"
-        : "queueCompletionMode=NativeTimeline, "
-          "logicalQueueDomains=[Graphics,Compute,Copy], activeDomainCount=3";
-    const std::string expectedQueueJson = expectedCollapsedGraphicsTopology
-        ? "\"queueTopology\": {\n"
-          "      \"completionMode\": \"NativeTimeline\",\n"
-          "      \"logicalQueueDomains\": [\"Graphics\", \"Graphics\", \"Graphics\"],\n"
-          "      \"activeDomainCount\": 1\n"
-          "    }"
-        : "\"queueTopology\": {\n"
-          "      \"completionMode\": \"NativeTimeline\",\n"
-          "      \"logicalQueueDomains\": [\"Graphics\", \"Compute\", \"Copy\"],\n"
-          "      \"activeDomainCount\": 3\n"
-          "    }";
+    const std::string expectedQueueText = "queueCompletionMode=NativeTimeline, "
+                                          "logicalQueueDomains=[Graphics,Compute,Copy], activeDomainCount=3";
+    const std::string expectedQueueJson = "\"queueTopology\": {\n"
+                                          "      \"completionMode\": \"NativeTimeline\",\n"
+                                          "      \"logicalQueueDomains\": [\"Graphics\", \"Compute\", \"Copy\"],\n"
+                                          "      \"activeDomainCount\": 3\n"
+                                          "    }";
     ASSERT_TRUE(toolSnapshot.rhiCapabilityReportAvailable);
     EXPECT_EQ(toolSnapshot.rhiCapabilityReport.schemaVersion, RVX_RHI_CAPABILITY_REPORT_SCHEMA_VERSION);
     EXPECT_EQ(toolSnapshot.rhiCapabilityReport.backendType, expectedBackend);
@@ -36013,177 +35539,6 @@ TEST(RenderPostProcessStackValidation, RenderVisualQualityPresetAppliesExplicitE
     EXPECT_FALSE(settings.enableMotionBlur);
 }
 
-TEST(RenderPostProcessStackValidation, SceneRendererFrameDiagnosticsExposePostProcessEffectPlans)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string typesHeader =
-        ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
-    const std::string sceneRendererSource =
-        ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-
-    EXPECT_NE(typesHeader.find("std::vector<PostProcessEffectExecutionPlan> postProcessEffectPlans;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("bool postProcessFallbackCopyApplied = false;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("uint32 scheduledPostProcessEffectCount = 0;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("RenderVisualQualityPreset requestedVisualQualityPreset = RenderVisualQualityPreset::Medium;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("bool postProcessDepthInputAvailable = false;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("bool postProcessVelocityInputAvailable = false;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.postProcessEffectPlans = m_postProcessStats.stackStats.effectPlans;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.postProcessFallbackCopyApplied = m_postProcessStats.stackStats.fallbackCopyApplied;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.scheduledPostProcessEffectCount = m_postProcessStats.stackStats.scheduledEffectCount;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.requestedVisualQualityPreset = m_postProcessStats.stackStats.requestedQualityPreset;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.postProcessDepthInputAvailable = m_postProcessStats.frameInputDepthAvailable;"),
-              std::string::npos);
-}
-
-TEST(RenderPostProcessStackValidation, SceneRendererFrameDiagnosticsExposeRayTracingSceneStats)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string typesHeader =
-        ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
-    const std::string sceneRendererSource =
-        ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-
-    EXPECT_NE(typesHeader.find("RayTracingSceneManagerStats rayTracingSceneStats;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("diagnostics.rayTracingSceneStats = m_rayTracingFrameOwner->GetStats();"),
-              std::string::npos);
-}
-
-TEST(RenderPostProcessStackValidation, SceneRendererFrameDiagnosticsExposeGPUResourceStats)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string typesHeader =
-        ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
-    const std::string sceneRendererSource =
-        ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-
-    EXPECT_NE(typesHeader.find("RenderResourceRegistryStats gpuResourceStats;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("diagnostics.gpuResourceStats = m_renderResourceRegistry->GetStats();"),
-              std::string::npos);
-}
-
-TEST(RenderPostProcessStackValidation, SceneRendererFrameDiagnosticsExposeFeatureExtractionStats)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string sceneRendererHeader =
-        ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRenderer.h");
-    const std::string typesHeader = ReadTextFile(
-        renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
-    const std::string sceneRendererSource =
-        ReadSourceText(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-    const std::string defaultForwardCompositionSource =
-        ReadTextFile(renderRoot / "Private" / "Features" /
-                     "DefaultForwardComposition.cpp");
-    const std::string defaultPassBundleSource =
-        ReadTextFile(renderRoot / "Private" / "Features" /
-                     "DefaultRenderPassBundle.cpp");
-    const std::string artifactSource =
-        ReadTextFile(renderRoot / "Private" / "Diagnostics" / "RenderToolArtifacts.cpp");
-    const std::string renderCMake = ReadTextFile(renderRoot / "CMakeLists.txt");
-
-    EXPECT_NE(typesHeader.find("struct SceneFeatureExtractionStats"), std::string::npos);
-    EXPECT_NE(typesHeader.find("size_t particleMetadataOnlyCount = 0;"), std::string::npos);
-    EXPECT_NE(typesHeader.find("size_t particleCpuPacketReadyCount = 0;"), std::string::npos);
-    EXPECT_NE(typesHeader.find("size_t particleSortingSupportedCount = 0;"), std::string::npos);
-    EXPECT_NE(sceneRendererHeader.find(
-                  "std::shared_ptr<const RenderFeatureSnapshot> m_featureSnapshot"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererHeader.find(
-                  "std::unique_ptr<DefaultRenderComposition> m_defaultRenderComposition"),
-              std::string::npos);
-    EXPECT_EQ(sceneRendererHeader.find("ParticleFeaturePass* m_particleFeaturePass"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererHeader.find("const ParticleFeaturePassStats& GetParticleFeaturePassStats() const;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererHeader.find("SceneFeatureExtractionStats m_featureExtractionStats;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("SceneFeatureExtractionStats featureExtractionStats;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "m_featureSnapshot = std::make_shared<const RenderFeatureSnapshot>("),
-              std::string::npos);
-    // GFX02 owns the legacy ForwardStandard pass composition outside
-    // SceneRenderer. Feature extraction and frame diagnostics remain the
-    // renderer's responsibility, while construction/wiring of the particle
-    // pass belongs to the composition root.
-    EXPECT_NE(defaultPassBundleSource.find("std::make_unique<ParticleFeaturePass>()"),
-              std::string::npos);
-    EXPECT_NE(defaultForwardCompositionSource.find(
-                  "CreateDefaultRenderPassBundle(dependencies)"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "FindCompositionPass<ParticleFeaturePass>()->SetSnapshot"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "FindCompositionPass<ParticleFeaturePass>()->GetStats()"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("m_featureSnapshot->GetMetadata()"), std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "featureContext.snapshotInputs = RenderFeatureSnapshotView("),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "m_featureSnapshot,\n        GetBuiltinRenderFeatureChannelRegistry()"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("ParticleRenderSnapshotPayloadStatus::MetadataOnly"), std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("if (item.IsCpuPacketReady())"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("diagnostics.featureExtractionStats = m_featureExtractionStats;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("m_featureExtractionStats.usedProviderPath = true;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("m_featureExtractionStats.requiresLegacyFallback = false;"),
-              std::string::npos);
-    EXPECT_NE(artifactSource.find("FeatureExtraction: attempted="), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"featureExtraction\\\": {"), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"particleItemCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"particleMetadataOnlyCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"particleCpuPacketReadyCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"particleSortingSupportedCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"waterItemCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"terrainItemCount\\\": "), std::string::npos);
-    EXPECT_NE(renderCMake.find("Private/Passes/ParticleFeaturePass.cpp"), std::string::npos);
-}
-
 TEST(RenderPostProcessStackValidation, TypedPlannerOrdersByStageOrderAndStableId)
 {
     PostProcessStack stack;
@@ -36212,35 +35567,6 @@ TEST(RenderPostProcessStackValidation, TypedPlannerOrdersByStageOrderAndStableId
     EXPECT_EQ(plan.enabledToneMappingEffectCount, 1u);
     EXPECT_EQ(plan.scheduledToneMappingEffectCount, 0u);
     EXPECT_EQ(plan.graphPassCount, 0u);
-}
-
-TEST(RenderPostProcessStackValidation,
-     SceneRendererStagesCopyableHdrForDirectTransparentRendering)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string sceneRendererSource = ReadSourceText(
-        renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-    EXPECT_NE(sceneRendererSource.find(
-                  "const bool transparentSnapshotMayExecute ="),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "const bool requiresHDRSceneColor = postProcessActive ||"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "deferredRecipeRequested || transparentSnapshotMayExecute"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "RHITextureUsage::ShaderResource | RHITextureUsage::CopySrc"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "RenderAntiAliasingMode::TAA ||\n         transparentSnapshotMayExecute"),
-              std::string::npos);
 }
 
 TEST(RenderPostProcessStackValidation, TypedPlannerRejectsZeroOrTwoToneMapsBeforeGraphMutation)
@@ -38113,46 +37439,8 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_FALSE(externalResource->aliased);
 }
 
-TEST_F(RenderPassValidationFixture,
-       RenderOwnedParticleAndWaterBuffersArePersistentAndNeverAliased)
+TEST_F(RenderPassValidationFixture, PersistentBuffersAreNeverAliased)
 {
-    const fs::path shaderDirectory = FindShaderDirectory();
-    ASSERT_FALSE(shaderDirectory.empty());
-    const fs::path renderRoot = shaderDirectory.parent_path();
-    const std::string particleSource = ReadTextFile(
-        renderRoot / "Private" / "Passes" / "ParticleFeaturePass.cpp");
-    const std::string waterSource = ReadTextFile(
-        renderRoot / "Private" / "Passes" / "WaterFeaturePass.cpp");
-    const auto expectPersistentImport = [](const std::string& source,
-                                           const char* diagnosticName)
-    {
-        const size_t namePosition = source.find(diagnosticName);
-        ASSERT_NE(namePosition, std::string::npos);
-        const size_t importEnd = source.find(");", namePosition);
-        ASSERT_NE(importEnd, std::string::npos);
-        EXPECT_NE(source.substr(namePosition, importEnd - namePosition)
-                      .find("RGImportedResourceClass::Persistent"),
-                  std::string::npos);
-    };
-    expectPersistentImport(particleSource, "ParticleFeatureConstants");
-    expectPersistentImport(particleSource, "ParticleFeatureInstances");
-    expectPersistentImport(waterSource, "WaterFeatureConstants");
-    expectPersistentImport(waterSource, "WaterFeatureGridVertices");
-    expectPersistentImport(waterSource, "WaterFeatureGridIndices");
-
-    const size_t particleTextureImport = particleSource.find(
-        "binding.graphTexture = builder.ImportTexture(");
-    ASSERT_NE(particleTextureImport, std::string::npos);
-    const size_t particleTextureImportEnd = particleSource.find(
-        ");", particleTextureImport);
-    ASSERT_NE(particleTextureImportEnd, std::string::npos);
-    EXPECT_EQ(
-        particleSource.substr(
-            particleTextureImport,
-            particleTextureImportEnd - particleTextureImport)
-            .find("RGImportedResourceClass"),
-        std::string::npos);
-
     RenderGraph graph;
     RenderGraphValidationAccess::SetDevice(graph, &device);
     RenderGraphValidationAccess::SetMemoryAliasingEnabled(graph, true);
@@ -38164,12 +37452,8 @@ TEST_F(RenderPassValidationFixture,
         RHIBufferUsage::Structured | RHIBufferUsage::ShaderResource |
         RHIBufferUsage::UnorderedAccess;
     bufferDesc.memoryType = RHIMemoryType::Upload;
-    const std::array<const char*, 5> persistentNames = {
-        "ParticleFeatureConstants",
-        "ParticleFeatureInstances",
-        "WaterFeatureConstants",
-        "WaterFeatureGridVertices",
-        "WaterFeatureGridIndices"};
+    const std::array<const char*, 5> persistentNames = {"Constants", "Instances", "MoreConstants", "Vertices",
+                                                        "Indices"};
     std::array<RHIBufferRef, 5> buffers{};
     std::array<RGBufferHandle, 5> handles{};
     for (uint32 index = 0; index < persistentNames.size(); ++index)
@@ -38187,38 +37471,33 @@ TEST_F(RenderPassValidationFixture,
         16, 16, RHIFormat::RGBA8_UNORM);
     textureDesc.usage =
         RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource;
-    const RHITextureRef particleTexture = device.CreateTexture(textureDesc);
-    ASSERT_TRUE(particleTexture);
-    const RGTextureHandle particleTextureHandle = graph.ImportTexture(
-        RHITextureRef(particleTexture), RHIResourceState::ShaderResource);
-    ASSERT_TRUE(particleTextureHandle.IsValid());
+    const RHITextureRef texture = device.CreateTexture(textureDesc);
+    ASSERT_TRUE(texture);
+    const RGTextureHandle textureHandle = graph.ImportTexture(RHITextureRef(texture), RHIResourceState::ShaderResource);
+    ASSERT_TRUE(textureHandle.IsValid());
 
     struct RenderOwnedBufferClassificationData
     {
         std::array<RGBufferHandle, 5> buffers{};
-        RGTextureHandle particleTexture{};
+        RGTextureHandle texture{};
     };
     graph.AddPass<RenderOwnedBufferClassificationData>(
-        "RenderOwnedBufferClassificationUse",
-        RenderGraphPassType::Graphics,
-        [handles, particleTextureHandle](RenderGraphBuilder& builder,
-                                         RenderOwnedBufferClassificationData& data)
+        "RenderOwnedBufferClassificationUse", RenderGraphPassType::Graphics,
+        [handles, textureHandle](RenderGraphBuilder& builder, RenderOwnedBufferClassificationData& data)
         {
             for (uint32 index = 0; index < handles.size(); ++index)
             {
                 data.buffers[index] = builder.Write(
                     handles[index], RHIResourceState::UnorderedAccess);
             }
-            data.particleTexture = builder.Write(
-                particleTextureHandle, RHIResourceState::RenderTarget);
+            data.texture = builder.Write(textureHandle, RHIResourceState::RenderTarget);
         },
         [](const RenderOwnedBufferClassificationData&, RHICommandContext&) {});
     for (const RGBufferHandle handle : handles)
     {
         graph.SetExportState(handle, RHIResourceState::ShaderResource);
     }
-    graph.SetExportState(
-        particleTextureHandle, RHIResourceState::ShaderResource);
+    graph.SetExportState(textureHandle, RHIResourceState::ShaderResource);
     RenderGraphValidationAccess::Compile(graph);
     ASSERT_TRUE(graph.GetCompileStats().compileValid);
 
@@ -38242,14 +37521,13 @@ TEST_F(RenderPassValidationFixture,
         EXPECT_FALSE(it->aliased);
     }
 
-    const auto particleTextureIt = std::find_if(
-        diagnostics.resources.begin(), diagnostics.resources.end(),
-        [particleTextureHandle](const RenderGraph::ResourceDiagnostic& resource)
-        {
-            return resource.type ==
-                       RenderGraph::DiagnosticResourceType::Texture &&
-                   resource.index == particleTextureHandle.index;
-        });
+    const auto particleTextureIt =
+        std::find_if(diagnostics.resources.begin(), diagnostics.resources.end(),
+                     [textureHandle](const RenderGraph::ResourceDiagnostic& resource)
+                     {
+                         return resource.type == RenderGraph::DiagnosticResourceType::Texture &&
+                             resource.index == textureHandle.index;
+                     });
     ASSERT_NE(particleTextureIt, diagnostics.resources.end());
     EXPECT_EQ(particleTextureIt->importedResourceClass,
               RGImportedResourceClass::External);
@@ -39168,34 +38446,34 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_TRUE(stats.historyConsumed);
     EXPECT_NE(stats.exposureStateContentHash, 0u);
     ASSERT_TRUE(taa.CommitHistoryAfterPresent(secondIdentity));
-    const auto checkDomain = [&](uint64 sequence, bool linear, bool expectHistory, bool commit)
+    // Depth may arrive as device depth or as linear depth. The history is linear in
+    // both cases, so a change between them keeps it.
+    for (uint64 sequence = 3; sequence < 7; ++sequence)
     {
+        const bool linear = sequence % 2 != 0;
+        SCOPED_TRACE(linear ? "linear depth" : "device depth");
         RenderGraph frameGraph;
         const auto identity = makeIdentity(sequence);
-        addFrame(frameGraph, identity, sequence,
-            sequence % 2 ? Vec2(0.25f, 0.125f) : Vec2(-0.25f, -0.125f), true, linear);
+        addFrame(frameGraph, identity, sequence, linear ? Vec2(0.25f, 0.125f) : Vec2(-0.25f, -0.125f), true, linear);
         RenderGraphValidationAccess::Compile(frameGraph);
         ASSERT_TRUE(frameGraph.GetCompileStats().compileValid);
         RecordingCommandContext commands;
         RenderGraphValidationAccess::Execute(frameGraph, commands);
         ASSERT_TRUE(taa.GetLastResolveStats().executed);
-        EXPECT_EQ(taa.GetLastResolveStats().historySampled, expectHistory);
-        EXPECT_EQ(taa.GetLastResolveStats().historyAvailableBefore, expectHistory);
-        EXPECT_EQ(taa.GetLastResolveStats().historyAvailableBefore,
-                  taa.GetLastResolveStats().historySampled);
-        if (!expectHistory)
-            EXPECT_TRUE(HasRenderHistoryResetReason(taa.GetLastResolveStats().historyResetReasons,
-                RenderHistoryResetReason::FormatChanged));
-        if (commit)
-            EXPECT_TRUE(taa.CommitHistoryAfterPresent(identity));
-        else
-            taa.AbandonPendingHistory();
-    };
-    checkDomain(3, true, false, false);
-    checkDomain(4, false, true, true);
-    checkDomain(5, true, false, true);
-    checkDomain(6, true, true, true);
-    checkDomain(7, false, false, true);
+        EXPECT_TRUE(taa.GetLastResolveStats().historyAvailableBefore);
+        EXPECT_TRUE(taa.GetLastResolveStats().historySampled);
+        const auto name = std::find_if(
+            device.createdBufferDescs.rbegin(), device.createdBufferDescs.rend(), [](const RHIBufferDesc& desc)
+            { return desc.debugName != nullptr && std::string_view(desc.debugName) == "TAAResolvePassConstants"; });
+        ASSERT_NE(name, device.createdBufferDescs.rend());
+        const size_t index = static_cast<size_t>(device.createdBufferDescs.rend() - name) - 1;
+        // The second value of the resolve policy asks the shader to convert device depth.
+        float32 convert = -1.0f;
+        std::memcpy(&convert, device.createdBuffers[index]->GetStorage().data() + 17 * sizeof(float32),
+                    sizeof(convert));
+        EXPECT_FLOAT_EQ(convert, linear ? 0.0f : 1.0f);
+        EXPECT_TRUE(taa.CommitHistoryAfterPresent(identity));
+    }
 }
 
 TEST_F(RenderPassValidationFixture,
@@ -39979,7 +39257,6 @@ namespace
 TEST(GroundTruthAmbientOcclusionValidation,
      PendingHistoryCannotCommitBeforeExactSubmission)
 {
-
     GroundTruthAmbientOcclusion gtao;
     const RenderViewHistoryIdentity identity = MakeGTAOHistoryIdentity(43);
     ASSERT_TRUE(identity.IsValid());
@@ -40679,7 +39956,7 @@ TEST_F(RenderPassValidationFixture, StaticLocalShadowCacheUsesProductionCasterAn
         recordView.cameraForward = Vec3(0.0f, 0.0f, -1.0f);
         recordView.instancingMode = RenderInstancingMode::Disabled;
         if (vegetationWind)
-            recordView.currentVegetationWind = Vec4(1.0f, 0.0f, 0.0f, 1.0f);
+            recordView.currentWind = Vec4(1.0f, 0.0f, 0.0f, 1.0f);
         const std::vector<RenderDrawItem> opaque, masked{caster};
         auto context = MakeMainSceneRecordContext(graph, recordView, scene, opaque, masked,
             compiled.plan, preparation, report, sequence);
@@ -40903,7 +40180,7 @@ TEST_F(RenderPassValidationFixture, StaticLocalShadowCacheUsesProductionCasterAn
     ASSERT_NE(buffers.uvBuffer, buffers.uv1Buffer);
     const auto* weighted = registry.ResolveMesh(scene.GetObject(0).mesh);
     ASSERT_NE(weighted, nullptr);
-    ASSERT_TRUE(weighted->HasVegetationWindWeights(0));
+    ASSERT_TRUE(weighted->BendsInWind(0));
     ASSERT_NO_FATAL_FAILURE(record(0x19D5u, 1.0f, AtlasUse::DrawWithoutRetention));
     ASSERT_NO_FATAL_FAILURE(record(0x19D6u, 1.0f, AtlasUse::DrawWithoutRetention, 0, true));
 
@@ -40924,7 +40201,7 @@ TEST_F(RenderPassValidationFixture, StaticLocalShadowCacheUsesProductionCasterAn
     const auto* synthesized = registry.ResolveMesh(scene.GetObject(0).mesh);
     ASSERT_NE(synthesized, nullptr);
     ASSERT_FALSE(synthesized->createInfo.hasAuthoredUV0);
-    ASSERT_FALSE(synthesized->HasVegetationWindWeights(0));
+    ASSERT_FALSE(synthesized->BendsInWind(0));
     ASSERT_NO_FATAL_FAILURE(record(0x19D7u, 1.0f, AtlasUse::DrawWithoutRetention));
     ASSERT_NO_FATAL_FAILURE(record(0x19D8u, 1.0f, AtlasUse::DrawWithoutRetention));
 

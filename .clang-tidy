@@ -1,5 +1,6 @@
 # Applied to changed lines only, by `python Tools/rvx.py lint --tidy`.
 # Only checks that point at likely bugs or wasted work. Style is clang-format's job.
+# EnumCastOutOfRange is off: it reports every combination of two flags.
 Checks: >
   -*,
   bugprone-*,
@@ -9,6 +10,7 @@ Checks: >
   -bugprone-unchecked-optional-access,
   -bugprone-implicit-widening-of-multiplication-result,
   clang-analyzer-*,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
   performance-*,
   -performance-avoid-endl,
   -performance-enum-size,

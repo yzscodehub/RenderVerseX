@@ -395,37 +395,8 @@ namespace RVX
                     result.reflection);
             shaderDesc.shaderInterface = &shaderInterface;
 
-            if (shader.loadDesc.backend == RHIBackendType::OpenGL)
-            {
-                if (result.glslSource.empty())
-                {
-                    reloadInfo.success = false;
-                    reloadInfo.errorMessage = "OpenGL shader reload failed: no GLSL source generated";
-                }
-                else
-                {
-                    shaderDesc.bytecode = result.glslSource.data();
-                    shaderDesc.bytecodeSize = result.glslSource.size();
-                }
-            }
-            else if (shader.loadDesc.backend == RHIBackendType::Metal)
-            {
-                if (result.mslSource.empty())
-                {
-                    reloadInfo.success = false;
-                    reloadInfo.errorMessage = "Metal shader reload failed: no MSL source generated";
-                }
-                else
-                {
-                    shaderDesc.bytecode = result.mslSource.data();
-                    shaderDesc.bytecodeSize = result.mslSource.size();
-                }
-            }
-            else
-            {
-                shaderDesc.bytecode = result.bytecode.data();
-                shaderDesc.bytecodeSize = result.bytecode.size();
-            }
+            shaderDesc.bytecode = result.bytecode.data();
+            shaderDesc.bytecodeSize = result.bytecode.size();
 
             if (!reloadInfo.success)
             {

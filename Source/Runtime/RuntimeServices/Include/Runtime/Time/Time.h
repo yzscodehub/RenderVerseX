@@ -88,12 +88,12 @@ namespace RVX
 
     /**
      * @brief Scoped timer for profiling
-     * 
+     *
      * Usage:
      * @code
      * {
-     *     ScopedTimer timer("UpdatePhysics");
-     *     UpdatePhysics();
+     *     ScopedTimer timer("Animate");
+     *     Animate();
      * } // Prints elapsed time when going out of scope
      * @endcode
      */

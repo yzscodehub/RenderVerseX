@@ -288,7 +288,8 @@ namespace
         return bounds;
     }
 
-    void ClassifyVegetationWind(const MeshUploadPayload& payload, RenderMeshResourceData& mesh)
+    /** Finds the marks in the vertices that each submesh uses. A submesh with a broken index has none. */
+    void FindSurfaceMarks(const MeshUploadPayload& payload, RenderMeshResourceData& mesh)
     {
         const auto& info = payload.createInfo;
         const auto bytes = GetUploadPayloadBytes(payload);
@@ -301,46 +302,48 @@ namespace
             !IsExactStream(payload.indexRange, info.indexCount, sizeof(uint32), bytes.size()))
             return;
 
-        const auto hasWeights = [&](const MeshUploadSubmesh& part)
+        const auto findMarks = [&](const MeshUploadSubmesh& part) -> MeshSurfaceMarks
         {
-            if (part.topology != MeshUploadPrimitiveTopology::Triangles ||
-                part.indexCount == 0 || part.indexCount % 3 != 0 ||
-                static_cast<uint64>(part.indexOffset) + part.indexCount > info.indexCount)
-                return false;
+            if (part.topology != MeshUploadPrimitiveTopology::Triangles || part.indexCount == 0 ||
+                part.indexCount % 3 != 0 || static_cast<uint64>(part.indexOffset) + part.indexCount > info.indexCount)
+                return {};
 
-            bool weighted = false;
+            MeshSurfaceMarks marks;
             for (uint64 i = 0; i < part.indexCount; ++i)
             {
                 uint32 rawIndex = 0;
-                std::memcpy(&rawIndex, bytes.data() + payload.indexRange.offset +
-                                (part.indexOffset + i) * sizeof(uint32), sizeof(rawIndex));
+                std::memcpy(&rawIndex,
+                            bytes.data() + payload.indexRange.offset + (part.indexOffset + i) * sizeof(uint32),
+                            sizeof(rawIndex));
                 const int64 vertex = static_cast<int64>(rawIndex) + part.baseVertex;
                 if (vertex < 0 || static_cast<uint64>(vertex) >= info.vertexCount)
-                    return false;
+                    return {};
                 Vec2 uv;
-                std::memcpy(&uv, bytes.data() + payload.uv1Range.offset +
-                                static_cast<uint64>(vertex) * sizeof(Vec2), sizeof(uv));
+                std::memcpy(&uv, bytes.data() + payload.uv1Range.offset + static_cast<uint64>(vertex) * sizeof(Vec2),
+                            sizeof(uv));
                 if (!std::isfinite(uv.x) || !std::isfinite(uv.y))
-                    return false;
-                // Match NatureWind.hlsli's exact marker and saturate(weight).
-                // Continue through the range so a bad later index cannot qualify it.
-                weighted |= uv.x == -32768.0f && uv.y > 0.0f;
+                    return {};
+                // The same tests as in Wind.hlsli. Go through the whole range,
+                // so that a bad index further on is still found.
+                marks.foliage |= std::abs(uv.x + 32768.0f) < 0.125f;
+                marks.bends |= uv.x == -32768.0f && uv.y > 0.0f;
+                marks.ground |= std::abs(uv.x + 16384.0f) < 0.125f;
             }
-            return weighted;
+            return marks;
         };
         if (mesh.submeshes.empty())
         {
-            if (info.indexCount <= std::numeric_limits<uint32>::max() &&
-                hasWeights({0, static_cast<uint32>(info.indexCount), 0, info.topology}))
-                mesh.vegetationWindSubmeshes.push_back(1);
+            if (info.indexCount <= std::numeric_limits<uint32>::max())
+                mesh.surfaceMarks = {findMarks({0, static_cast<uint32>(info.indexCount), 0, info.topology})};
             return;
         }
         for (size_t index = 0; index < mesh.submeshes.size(); ++index)
         {
-            if (hasWeights(mesh.submeshes[index]))
+            const MeshSurfaceMarks marks = findMarks(mesh.submeshes[index]);
+            if (marks.foliage || marks.ground)
             {
-                mesh.vegetationWindSubmeshes.resize(index + 1);
-                mesh.vegetationWindSubmeshes[index] = 1;
+                mesh.surfaceMarks.resize(index + 1);
+                mesh.surfaceMarks[index] = marks;
             }
         }
     }
@@ -621,11 +624,11 @@ namespace
         mesh->submeshes = submeshes;
         mesh->cookedRasterOrderKey = payload ? payload->cookedRasterOrderKey : 0;
         mesh->uploadedPositionBounds = payload ? MeasurePositionBounds(*payload) : AABB{};
-        mesh->vegetationWindSubmeshes.clear();
+        mesh->surfaceMarks.clear();
         mesh->m_solidBoxes.clear();
         if (payload)
         {
-            ClassifyVegetationWind(*payload, *mesh);
+            FindSurfaceMarks(*payload, *mesh);
             if (submeshes.empty() && createInfo.indexCount == 36)
             {
                 if (const auto bounds = ProveSolidBox(*payload, {0, 36, 0, createInfo.topology}))

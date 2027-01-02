@@ -50,7 +50,7 @@ class ShowcaseCatalogTests(unittest.TestCase):
         self.assertTrue(all(e["id"] == "benchmark-" + e["sample"] and e["views"] == ["hero"]
                             for e in benchmarks))
         self.assertEqual({e["id"] for e in entries if e["group"] == "validation"},
-                         {"render-quality-lab", "scene-lifecycle", "physics-sandbox", "animation-character"})
+                         {"render-quality-lab", "scene-lifecycle"})
         for entry in entries:
             registered = self.samples[entry["sample"]]
             self.assertEqual(entry["pipeline"], registered["defaultRecipe"])
@@ -71,10 +71,10 @@ class ShowcaseCatalogTests(unittest.TestCase):
         self.manifest["samples"].reverse()
         self.assertEqual(before, tool.encode_catalog(self.catalog, self.manifest))
         self.assertEqual([v["id"] for v in json.loads(before)["scenes"]], list(self.entries))
-        self.samples["physics-sandbox"]["defaultQualityProfile"] = "medium"
+        self.samples["scene-lifecycle"]["defaultQualityProfile"] = "medium"
         changed = {v["id"]: v for v in self.resolve()}
-        self.assertEqual("medium", changed["physics-sandbox"]["defaultQualityProfile"])
-        self.assertNotIn("defaultQualityProfile", self.entries["physics-sandbox"])
+        self.assertEqual("medium", changed["scene-lifecycle"]["defaultQualityProfile"])
+        self.assertNotIn("defaultQualityProfile", self.entries["scene-lifecycle"])
 
     def test_default_camera_order_and_selected_subset(self):
         self.entries["bistro-showcase"].pop("views")
@@ -89,10 +89,10 @@ class ShowcaseCatalogTests(unittest.TestCase):
                 ("bistro-showcase", "package", "OtherCooked"),
                 ("benchmark-rainfall-gorge", "preview", "RealScene/Previews/bistro-showcase.png"),
                 ("rainfall-gorge", "preview", "../unverified.png"),
-                ("bistro-lighting", "sample", "lighting-shadows"),
+                ("bistro-lighting", "sample", "model-viewer"),
                 ("bistro-glass", "views", ["overview"]),
                 ("room-gi", "sample", "bistro-showcase"),
-                ("benchmark-bistro-showcase", "sample", "gpu-driven"),
+                ("benchmark-bistro-showcase", "sample", "rendering-stress"),
                 ("benchmark-roadside-station", "views", ["detail"]),
                 ("gorge-shore", "views", ["walkthrough"]),
                 ("bistro-glass", "views", ["street", "interior"]),
@@ -115,11 +115,11 @@ class ShowcaseCatalogTests(unittest.TestCase):
             self.resolve()
 
     def test_missing_duplicate_or_shadowed_ids(self):
-        self.catalog["scenes"].append(self.entries["physics-sandbox"])
+        self.catalog["scenes"].append(self.entries["scene-lifecycle"])
         with self.assertRaisesRegex(ValueError, "Duplicate scenes"):
             self.resolve()
         self.catalog["scenes"].pop()
-        self.manifest["samples"].append(self.samples["physics-sandbox"])
+        self.manifest["samples"].append(self.samples["scene-lifecycle"])
         with self.assertRaisesRegex(ValueError, "Duplicate samples"):
             self.resolve()
         self.manifest["samples"].pop()
@@ -147,7 +147,7 @@ class ShowcaseCatalogTests(unittest.TestCase):
     def test_cannot_override_registered_defaults_or_expose_developer_entries(self):
         for key, value in (("pipeline", "deferred"), ("defaultQualityProfile", "high"),
                            ("quality", "low"), ("group", "showcase")):
-            entry = self.entries["physics-sandbox"]
+            entry = self.entries["scene-lifecycle"]
             original = entry.copy()
             with self.subTest(key=key), self.assertRaises(ValueError):
                 entry[key] = value
@@ -155,7 +155,7 @@ class ShowcaseCatalogTests(unittest.TestCase):
             entry.clear()
             entry.update(original)
         for key, value in (("defaultRecipe", "unknown"), ("defaultQualityProfile", "default")):
-            sample = self.samples["animation-character"]
+            sample = self.samples["scene-lifecycle"]
             original = sample[key]
             with self.subTest(key=key), self.assertRaises(ValueError):
                 sample[key] = value

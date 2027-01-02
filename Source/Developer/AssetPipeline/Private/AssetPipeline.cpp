@@ -5,17 +5,14 @@
 
 #include "Tools/AssetPipeline.h"
 #include "CookPublication.h"
-#include "AssetImport/AudioLoader.h"
 #include "Core/Diagnostics/ContentHash.h"
 #include "Core/Hash/SHA256.h"
 #include "Core/Log.h"
 #include "Resource/CookManifest.h"
 #include "Resource/Cooked/CookedAnimationArtifact.h"
-#include "Resource/Cooked/CookedAudioArtifact.h"
 #include "Resource/Cooked/CookedEnvironmentArtifact.h"
 #include "Resource/Cooked/CookedMaterialArtifact.h"
 #include "Resource/Cooked/CookedModelArtifact.h"
-#include "Resource/Cooked/CookedParticleEffectArtifact.h"
 #include "AssetImport/GLTFImporter.h"
 #if defined(RVX_ENABLE_FBX)
 #include "AssetImport/FBXImporter.h"
@@ -137,27 +134,29 @@ namespace
         RHIBackendType backend,
         RHIShaderStage stage)
     {
-        const bool legacy = backend == RHIBackendType::DX11;
         switch (stage)
         {
-            case RHIShaderStage::Vertex: return legacy ? "vs_5_0" : "vs_6_0";
-            case RHIShaderStage::Pixel: return legacy ? "ps_5_0" : "ps_6_0";
-            case RHIShaderStage::Compute: return legacy ? "cs_5_0" : "cs_6_0";
-            case RHIShaderStage::Geometry: return legacy ? "gs_5_0" : "gs_6_0";
-            case RHIShaderStage::Hull: return legacy ? "hs_5_0" : "hs_6_0";
-            case RHIShaderStage::Domain: return legacy ? "ds_5_0" : "ds_6_0";
-            case RHIShaderStage::RayGeneration:
-            case RHIShaderStage::Miss:
-            case RHIShaderStage::ClosestHit:
-            case RHIShaderStage::AnyHit:
-            case RHIShaderStage::Intersection:
-            case RHIShaderStage::Callable:
-                return backend == RHIBackendType::DX12 ||
-                       backend == RHIBackendType::Vulkan
-                    ? "lib_6_3"
-                    : nullptr;
-            default:
-                return nullptr;
+        case RHIShaderStage::Vertex:
+            return "vs_6_0";
+        case RHIShaderStage::Pixel:
+            return "ps_6_0";
+        case RHIShaderStage::Compute:
+            return "cs_6_0";
+        case RHIShaderStage::Geometry:
+            return "gs_6_0";
+        case RHIShaderStage::Hull:
+            return "hs_6_0";
+        case RHIShaderStage::Domain:
+            return "ds_6_0";
+        case RHIShaderStage::RayGeneration:
+        case RHIShaderStage::Miss:
+        case RHIShaderStage::ClosestHit:
+        case RHIShaderStage::AnyHit:
+        case RHIShaderStage::Intersection:
+        case RHIShaderStage::Callable:
+            return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan ? "lib_6_3" : nullptr;
+        default:
+            return nullptr;
         }
     }
 
@@ -171,9 +170,7 @@ namespace
             case AssetType::Material:  return "Material";
             case AssetType::Shader:    return "Shader";
             case AssetType::Animation: return "Animation";
-            case AssetType::Audio:     return "Audio";
             case AssetType::Environment: return "Environment";
-            case AssetType::Effect:    return "Effect";
             case AssetType::Font:      return "Font";
             case AssetType::Prefab:    return "Prefab";
             case AssetType::Scene:     return "Scene";
@@ -425,25 +422,6 @@ namespace
         outHash = hasher.FinalizeDigest();
         outError.clear();
         return true;
-    }
-
-    std::vector<uint8> SelectShaderRuntimeCode(
-        RHIBackendType backend,
-        const ShaderCompileResult& compileResult)
-    {
-        if (backend == RHIBackendType::OpenGL)
-        {
-            return std::vector<uint8>(
-                compileResult.glslSource.begin(),
-                compileResult.glslSource.end());
-        }
-        if (backend == RHIBackendType::Metal)
-        {
-            return std::vector<uint8>(
-                compileResult.mslSource.begin(),
-                compileResult.mslSource.end());
-        }
-        return compileResult.bytecode;
     }
 
     uint64 HashShaderProgramContent(
@@ -1698,13 +1676,8 @@ namespace
         artifact.request.backend = importOptions.targetBackend;
         artifact.request.defines = importOptions.defines;
         artifact.targetProfile = importOptions.targetProfile;
-        artifact.runtimeEntryPoint =
-            importOptions.targetBackend == RHIBackendType::Metal &&
-                !compileResult.mslEntryPoint.empty()
-            ? compileResult.mslEntryPoint
-            : importOptions.entryPoint;
-        artifact.code = SelectShaderRuntimeCode(
-            importOptions.targetBackend, compileResult);
+        artifact.runtimeEntryPoint = importOptions.entryPoint;
+        artifact.code = compileResult.bytecode;
         artifact.reflection = compileResult.reflection;
         artifact.contentHash = HashShaderProgramContent(
             compileResult, artifact.code);
@@ -2596,25 +2569,6 @@ namespace
                 AppendCanonicalBool(settings, "environment.applyGamma", resolved.applyGamma);
                 if (resolved.localIrradiance)
                     settings += "environment.localIrradiance=" + *resolved.localIrradiance + '\n';
-                break;
-            }
-            case AssetType::Audio:
-            {
-                const AudioCookOptions resolved = options
-                    ? *static_cast<const AudioCookOptions*>(options)
-                    : AudioCookOptions{};
-                AppendCanonicalInteger(settings, "audio.targetSampleRate", resolved.targetSampleRate);
-                AppendCanonicalBool(settings, "audio.forceMono", resolved.forceMono);
-                AppendCanonicalBool(settings, "audio.forceStereo", resolved.forceStereo);
-                AppendCanonicalBool(settings, "audio.looping", resolved.looping);
-                AppendCanonicalUInt64(settings, "audio.loopStartFrame", resolved.loopStartFrame);
-                AppendCanonicalUInt64(settings, "audio.loopEndFrame", resolved.loopEndFrame);
-                break;
-            }
-            case AssetType::Effect:
-            {
-                settings += "effect.schema=RVX_PARTICLE_EFFECT_AUTHORING_V1\n";
-                settings += "effect.runtime=cpu-billboard-only\n";
                 break;
             }
             default:
@@ -4066,29 +4020,7 @@ CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
 
     try
     {
-        std::vector<fs::path> filesToImport =
-            CollectImportableFiles(pipeline, canonicalSourceRoot, recursive);
-        // Effects bind an already cooked sidecar product (for example a
-        // flipbook .rva). Keep the lexical order within each phase, but make
-        // the dependency contract explicit: every non-Effect product cooks
-        // before every Effect. This deliberately is not a general asset DAG.
-        std::vector<fs::path> nonEffectFiles;
-        std::vector<fs::path> effectFiles;
-        nonEffectFiles.reserve(filesToImport.size());
-        effectFiles.reserve(filesToImport.size());
-        for (const fs::path& filePath : filesToImport)
-        {
-            const IAssetImporter* const importer =
-                pipeline.GetImporter(filePath.extension().string());
-            const AssetType type = importer
-                ? importer->GetAssetType()
-                : AssetPipeline::GetAssetTypeFromExtension(ToLower(filePath.extension().string()));
-            (type == AssetType::Effect ? effectFiles : nonEffectFiles).push_back(filePath);
-        }
-        filesToImport.clear();
-        filesToImport.reserve(nonEffectFiles.size() + effectFiles.size());
-        filesToImport.insert(filesToImport.end(), nonEffectFiles.begin(), nonEffectFiles.end());
-        filesToImport.insert(filesToImport.end(), effectFiles.begin(), effectFiles.end());
+        const std::vector<fs::path> filesToImport = CollectImportableFiles(pipeline, canonicalSourceRoot, recursive);
         size_t processed = 0;
         for (const fs::path& filePath : filesToImport)
         {
@@ -4111,13 +4043,10 @@ CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
             else
             {
                 entry.sourcePath = relativePath.generic_string();
-                const std::string outputExtension = assetType == AssetType::Effect
-                    ? ".rvxvfx"
-                    : ".rva";
                 fs::path outPath = publication.stagingOutputRoot / relativePath;
-                outPath.replace_extension(outputExtension);
+                outPath.replace_extension(".rva");
                 fs::path relativeOutputPath = relativePath;
-                relativeOutputPath.replace_extension(outputExtension);
+                relativeOutputPath.replace_extension(".rva");
                 entry.outputPath = ToGenericPathString(relativeOutputPath);
                 if (!IsCanonicalRelativePath(entry.outputPath))
                 {
@@ -4142,7 +4071,6 @@ CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
                         std::optional<ModelImportOptions> canonicalModelOptions;
                         std::optional<ShaderImportOptions> canonicalShaderOptions;
                         std::optional<EnvironmentImportOptions> canonicalEnvironmentOptions;
-                        std::optional<AudioCookOptions> canonicalAudioOptions;
                         const void* importOptions = requestedImportOptions;
                         if (assetType == AssetType::Model)
                         {
@@ -4171,15 +4099,6 @@ CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
                                 relativePath.generic_string();
                             canonicalEnvironmentOptions->sourceRoot = canonicalSourceRoot;
                             importOptions = &*canonicalEnvironmentOptions;
-                        }
-                        else if (assetType == AssetType::Audio)
-                        {
-                            canonicalAudioOptions = requestedImportOptions
-                                ? *static_cast<const AudioCookOptions*>(requestedImportOptions)
-                                : AudioCookOptions{};
-                            canonicalAudioOptions->artifactSourcePath =
-                                relativePath.generic_string();
-                            importOptions = &*canonicalAudioOptions;
                         }
                         const bool isExternalGltf =
                             ToLower(filePath.extension().string()) == ".gltf";
@@ -4410,7 +4329,6 @@ AssetType AssetPipeline::GetAssetTypeFromExtension(const std::string& ext)
         {".glb", AssetType::Model},
         {".dae", AssetType::Mesh},
         {".hlsl", AssetType::Shader},
-        {".glsl", AssetType::Shader},
         {".shader", AssetType::Shader},
         {".mat", AssetType::Material},
         {".material", AssetType::Material},
@@ -4418,11 +4336,6 @@ AssetType AssetPipeline::GetAssetTypeFromExtension(const std::string& ext)
         {".anim", AssetType::Animation},
         {".animation", AssetType::Animation},
         {".rvxanim", AssetType::Animation},
-        {".wav", AssetType::Audio},
-        {".mp3", AssetType::Audio},
-        {".ogg", AssetType::Audio},
-        {".flac", AssetType::Audio},
-        {".rvxparticle", AssetType::Effect},
         {".ttf", AssetType::Font},
         {".otf", AssetType::Font},
     };
@@ -5965,9 +5878,7 @@ ImportResult ShaderImporter::Import(const fs::path& sourcePath,
         return result;
     }
 
-    if (compileResult.bytecode.empty() &&
-        compileResult.glslSource.empty() &&
-        compileResult.mslSource.empty())
+    if (compileResult.bytecode.empty())
     {
         result.error = "Shader compilation succeeded without bytecode or translated source";
         return result;
@@ -6103,93 +6014,4 @@ ImportResult EnvironmentImporter::Import(const fs::path& sourcePath,
     result.outputPaths.push_back(outputPath.string());
     return result;
 }
-
-// ============================================================================
-// AudioImporter
-// ============================================================================
-
-ImportResult AudioImporter::Import(const fs::path& sourcePath,
-                                    const fs::path& outputPath,
-                                    const void* options)
-{
-    ImportResult result;
-    const AudioCookOptions importOptions = options
-        ? *static_cast<const AudioCookOptions*>(options)
-        : AudioCookOptions{};
-    if (importOptions.forceMono && importOptions.forceStereo)
-    {
-        result.error = "Audio cook cannot force mono and stereo simultaneously";
-        return result;
-    }
-    std::string artifactSourcePath = sourcePath.generic_string();
-    if (!importOptions.artifactSourcePath.empty())
-    {
-        if (!IsCanonicalRelativePath(importOptions.artifactSourcePath))
-        {
-            result.error = "Audio artifact source path is not canonical";
-            return result;
-        }
-        artifactSourcePath = importOptions.artifactSourcePath;
-    }
-
-    Resource::AudioLoadOptions loadOptions;
-    loadOptions.targetFormat = Resource::AudioFormat::S16;
-    loadOptions.targetSampleRate = importOptions.targetSampleRate;
-    loadOptions.forceMono = importOptions.forceMono;
-    loadOptions.forceStereo = importOptions.forceStereo;
-    loadOptions.enableStreaming = false;
-    loadOptions.streamingThreshold = std::numeric_limits<size_t>::max();
-    Resource::AudioLoader loader;
-    Resource::AudioResource* loaded = loader.LoadWithOptions(
-        fs::absolute(sourcePath).string(), loadOptions);
-    if (!loaded || loader.WasLastLoadFallback() ||
-        loader.GetLastLoadStatus() != Resource::AudioLoadStatus::Loaded)
-    {
-        result.error = loader.GetLastLoadError().empty()
-            ? "Audio decode failed"
-            : loader.GetLastLoadError();
-        return result;
-    }
-    std::unique_ptr<Resource::AudioResource> audio(loaded);
-    const Resource::AudioMetadata& metadata = audio->GetMetadata();
-    if (metadata.format != Resource::AudioFormat::S16 ||
-        audio->GetData().size() % sizeof(int16) != 0)
-    {
-        result.error = "Audio decoder did not produce canonical PCM16 data";
-        return result;
-    }
-
-    Resource::CookedAudioArtifact artifact;
-    artifact.sourcePath = artifactSourcePath;
-    artifact.sampleRate = metadata.sampleRate;
-    artifact.channels = metadata.channels;
-    artifact.frameCount = metadata.totalFrames;
-    artifact.looping = importOptions.looping;
-    artifact.loopStartFrame = importOptions.loopStartFrame;
-    artifact.loopEndFrame = importOptions.looping
-        ? (importOptions.loopEndFrame == 0
-               ? metadata.totalFrames
-               : importOptions.loopEndFrame)
-        : 0;
-    artifact.pcm16.resize(audio->GetData().size() / sizeof(int16));
-    for (size_t index = 0; index < artifact.pcm16.size(); ++index)
-    {
-        std::memcpy(&artifact.pcm16[index],
-                    audio->GetData().data() + index * sizeof(int16),
-                    sizeof(int16));
-    }
-
-    std::vector<uint8> bytes;
-    if (!Resource::SerializeCookedAudioArtifact(
-            artifact, bytes, result.error) ||
-        !WriteCookedBinaryArtifact(outputPath, bytes, result.error))
-    {
-        return result;
-    }
-
-    result.success = true;
-    result.outputPaths.push_back(outputPath.string());
-    return result;
-}
-
 } // namespace RVX::Tools

@@ -320,13 +320,11 @@ namespace
         QueryRetirementProof(
             RVX::ResourceSceneAdapters::EcsSceneAssetRetirementToken token) const override
         {
-            return {.state = m_presented ?
-                             RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Presented :
-                             RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending,
-                    .request = token.IsValid() ? m_request :
-                        RVX::ResourceSceneAdapters::EcsSceneAssetRetirementRequest{},
-                    .appliedRenderSceneRevision = m_presented ? 7u : 0u,
-                    .presentedFrameSequence = m_presented ? 11u : 0u};
+            return {.state = m_presented ? RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Completed
+                                         : RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending,
+                    .request =
+                        token.IsValid() ? m_request : RVX::ResourceSceneAdapters::EcsSceneAssetRetirementRequest{},
+                    .appliedRenderSceneRevision = m_presented ? 7u : 0u};
         }
 
         [[nodiscard]] bool AcknowledgeRetirementProof(

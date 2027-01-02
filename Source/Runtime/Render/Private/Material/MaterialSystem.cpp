@@ -27,7 +27,6 @@
 
 namespace RVX
 {
-
 namespace
 {
     constexpr uint64 RVX_CONSTANT_BUFFER_ALIGNMENT = 256;
@@ -148,31 +147,6 @@ namespace
                 return binding.slot == slot;
             });
         return iterator == bindings.end() ? nullptr : &*iterator;
-    }
-
-    [[nodiscard]] MaterialUploadTextureSlot GetDX11SamplerAliasSource(
-        MaterialUploadTextureSlot extensionSlot) noexcept
-    {
-        switch (extensionSlot)
-        {
-            case MaterialUploadTextureSlot::Specular:
-            case MaterialUploadTextureSlot::Clearcoat:
-            case MaterialUploadTextureSlot::ClearcoatRoughness:
-                return MaterialUploadTextureSlot::MetallicRoughness;
-            case MaterialUploadTextureSlot::SpecularColor:
-                return MaterialUploadTextureSlot::BaseColor;
-            case MaterialUploadTextureSlot::ClearcoatNormal:
-                return MaterialUploadTextureSlot::Normal;
-            default:
-                return MaterialUploadTextureSlot::BaseColor;
-        }
-    }
-
-    [[nodiscard]] bool IsDX11AliasedExtensionSampler(
-        MaterialUploadTextureSlot slot) noexcept
-    {
-        return slot >= MaterialUploadTextureSlot::Specular &&
-            slot <= MaterialUploadTextureSlot::ClearcoatNormal;
     }
 
     void EncodeNormalMapFormats(MaterialGPUConstants& constants,
@@ -860,13 +834,6 @@ bool MaterialSystem::ResolveSurfacePipelinePolicy(
     const RenderMaterialResourceData* materialData =
         m_resourceRegistry->ResolveMaterial(material);
     if (materialData == nullptr || !materialData->metadataValid)
-    {
-        return false;
-    }
-    std::string compactSamplerPolicyError;
-    if (!ValidateCompactMaterialSamplerPolicies(
-            materialData->textureBindings,
-            compactSamplerPolicyError))
     {
         return false;
     }
@@ -1776,24 +1743,16 @@ bool MaterialSystem::CreateSnapshotResources(
     descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
                                    MaterialUploadTextureSlot::Thickness),
                                textures.thicknessSampler);
-    if (!UsesCompactMaterialSamplerABI())
-    {
-        descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                       MaterialUploadTextureSlot::Specular),
-                                   textures.specularSampler);
-        descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                       MaterialUploadTextureSlot::SpecularColor),
-                                   textures.specularColorSampler);
-        descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                       MaterialUploadTextureSlot::Clearcoat),
-                                   textures.clearcoatSampler);
-        descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                       MaterialUploadTextureSlot::ClearcoatRoughness),
-                                   textures.clearcoatRoughnessSampler);
-        descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                       MaterialUploadTextureSlot::ClearcoatNormal),
-                                   textures.clearcoatNormalSampler);
-    }
+    descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::Specular),
+                               textures.specularSampler);
+    descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::SpecularColor),
+                               textures.specularColorSampler);
+    descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::Clearcoat),
+                               textures.clearcoatSampler);
+    descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::ClearcoatRoughness),
+                               textures.clearcoatRoughnessSampler);
+    descriptorDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::ClearcoatNormal),
+                               textures.clearcoatNormalSampler);
     descriptorDesc.BindBuffer(RVX_MATERIAL_DESCRIPTOR_PARAMETER_TABLE_BINDING,
                               textures.materialParameterTable);
     descriptorSet = m_device->CreateDescriptorSet(descriptorDesc);
@@ -1862,15 +1821,6 @@ bool MaterialSystem::BuildMaterialBindingSnapshot(
         ? viewCache : m_resourceViewCache;
     const ResolvedMaterialTextures textures =
         ResolveMaterialTextures(material, resolvedViewCache, options);
-    if (textures.compactSamplerPolicyUnsupported)
-    {
-        MaterialBindingResult result;
-        result.status = MaterialBindingStatus::Error;
-        result.material = material;
-        result.message = textures.compactSamplerPolicyMessage;
-        SetLastBindingResult(std::move(result));
-        return false;
-    }
     if (!textures.baseColor || !textures.normal || !textures.metallicRoughness ||
         !textures.occlusion || !textures.emissive ||
         !textures.toonRamp || !textures.transmission || !textures.thickness ||
@@ -2052,14 +2002,6 @@ MaterialBindingResult MaterialSystem::PrepareResolvedMaterialBinding(
     const ResolvedMaterialTextures& textures,
     std::string materialName)
 {
-    if (textures.compactSamplerPolicyUnsupported)
-    {
-        MaterialBindingResult result;
-        result.status = MaterialBindingStatus::Error;
-        result.materialName = std::move(materialName);
-        result.message = textures.compactSamplerPolicyMessage;
-        return SetLastBindingResult(std::move(result));
-    }
     source.textureFlags = textures.textureFlags;
     const auto constants = EncodeDirectConstants(staticDescriptor, source, textures.textureBindings,
                                                 material.slot, textures.normal, textures.clearcoatNormal);
@@ -2506,101 +2448,6 @@ bool MaterialSystem::CreateDefaultResources()
     return true;
 }
 
-bool MaterialSystem::UsesCompactMaterialSamplerABI() const noexcept
-{
-    return m_device != nullptr &&
-        (m_device->GetBackendType() == RHIBackendType::DX11 ||
-         m_device->GetBackendType() == RHIBackendType::Metal);
-}
-
-bool MaterialSystem::ValidateCompactMaterialSamplerPolicies(
-    std::span<const MaterialUploadTextureBinding> bindings,
-    std::string& outError) const
-{
-    outError.clear();
-    if (!UsesCompactMaterialSamplerABI())
-    {
-        return true;
-    }
-
-    const MaterialUploadTextureBinding defaultPolicy{};
-    for (const MaterialUploadTextureBinding& extensionBinding : bindings)
-    {
-        if (!IsDX11AliasedExtensionSampler(extensionBinding.slot))
-        {
-            continue;
-        }
-        if (extensionBinding.isDefaultFallback)
-        {
-            continue;
-        }
-        const MaterialUploadTextureSlot primarySlot =
-            GetDX11SamplerAliasSource(extensionBinding.slot);
-        const MaterialUploadTextureBinding* primaryBinding =
-            FindMaterialTextureBinding(bindings, primarySlot);
-        const MaterialUploadTextureBinding& requiredPolicy =
-            primaryBinding != nullptr && !primaryBinding->isDefaultFallback
-            ? *primaryBinding
-            : defaultPolicy;
-        if (!HasSameSamplerPolicy(extensionBinding, requiredPolicy))
-        {
-            outError = "Compact material sampler alias policy mismatch: extension slot " +
-                std::to_string(static_cast<uint32>(extensionBinding.slot)) +
-                " must match primary slot " +
-                std::to_string(static_cast<uint32>(primarySlot));
-            return false;
-        }
-    }
-    return true;
-}
-
-bool MaterialSystem::ValidateResolvedCompactMaterialSamplerPolicies(
-    std::span<const MaterialBindingTextureEntry> entries,
-    std::string& outError) const
-{
-    outError.clear();
-    if (!UsesCompactMaterialSamplerABI())
-    {
-        return true;
-    }
-
-    const MaterialBindingSamplerPolicy defaultPolicy{};
-    const auto findEntry = [&entries](MaterialUploadTextureSlot slot)
-        -> const MaterialBindingTextureEntry*
-    {
-        const auto iterator = std::find_if(
-            entries.begin(), entries.end(),
-            [slot](const MaterialBindingTextureEntry& entry)
-            {
-                return entry.slot == slot;
-            });
-        return iterator == entries.end() ? nullptr : &*iterator;
-    };
-    for (const MaterialBindingTextureEntry& extensionEntry : entries)
-    {
-        if (!IsDX11AliasedExtensionSampler(extensionEntry.slot) ||
-            extensionEntry.fallbackUsed)
-        {
-            continue;
-        }
-        const MaterialBindingTextureEntry* primaryEntry = findEntry(
-            GetDX11SamplerAliasSource(extensionEntry.slot));
-        const MaterialBindingSamplerPolicy& requiredPolicy =
-            primaryEntry != nullptr && !primaryEntry->fallbackUsed
-            ? primaryEntry->sampler
-            : defaultPolicy;
-        if (!(extensionEntry.sampler == requiredPolicy))
-        {
-            outError = "Compact material sampler alias policy mismatch after "
-                "resource resolution: extension slot " +
-                std::to_string(static_cast<uint32>(extensionEntry.slot)) +
-                " does not match its resolved primary sampler";
-            return false;
-        }
-    }
-    return true;
-}
-
 MaterialSystem::ResolvedMaterialTextures MaterialSystem::ResolveMaterialTextures(
     RenderResourceHandle material,
     ResourceViewCache* viewCache,
@@ -2796,12 +2643,6 @@ MaterialSystem::ResolvedMaterialTextures MaterialSystem::ResolveMaterialTextures
             {
                 return lhs.slot < rhs.slot;
             });
-        if (!ValidateResolvedCompactMaterialSamplerPolicies(
-                textures.textureEntries,
-                textures.compactSamplerPolicyMessage))
-        {
-            textures.compactSamplerPolicyUnsupported = true;
-        }
     }
 
     return textures;
@@ -3028,24 +2869,16 @@ RHIDescriptorSetRef MaterialSystem::CreateMaterialDescriptorSet(
     descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
                                 MaterialUploadTextureSlot::Transmission),
                             textures.transmissionSampler);
-    if (!UsesCompactMaterialSamplerABI())
-    {
-        descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                    MaterialUploadTextureSlot::Specular),
-                                textures.specularSampler);
-        descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                    MaterialUploadTextureSlot::SpecularColor),
-                                textures.specularColorSampler);
-        descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                    MaterialUploadTextureSlot::Clearcoat),
-                                textures.clearcoatSampler);
-        descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                    MaterialUploadTextureSlot::ClearcoatRoughness),
-                                textures.clearcoatRoughnessSampler);
-        descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
-                                    MaterialUploadTextureSlot::ClearcoatNormal),
-                                textures.clearcoatNormalSampler);
-    }
+    descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::Specular),
+                            textures.specularSampler);
+    descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::SpecularColor),
+                            textures.specularColorSampler);
+    descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::Clearcoat),
+                            textures.clearcoatSampler);
+    descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::ClearcoatRoughness),
+                            textures.clearcoatRoughnessSampler);
+    descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(MaterialUploadTextureSlot::ClearcoatNormal),
+                            textures.clearcoatNormalSampler);
     descSetDesc.BindSampler(GetMaterialSamplerDescriptorBinding(
                                 MaterialUploadTextureSlot::Thickness),
                             textures.thicknessSampler);
@@ -3082,5 +2915,4 @@ uint64 MaterialSystem::AllocateMaterialConstantSlot()
     m_currentMaterialConstantOffset = offset;
     return offset;
 }
-
 } // namespace RVX

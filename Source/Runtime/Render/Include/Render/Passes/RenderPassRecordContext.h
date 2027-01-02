@@ -162,7 +162,7 @@ namespace RVX
         uint64 velocityTargetGraphIdentity = 0;
         uint64 velocityTargetRecordingGeneration = 0;
         RHIFormat outputFormat = RHIFormat::Unknown;
-        uint32 vegetationVelocityDraws = 0;
+        uint32 windVelocityDraws = 0;
 
         [[nodiscard]] bool MatchesVelocityTarget(
             const RGTextureHandle& handle,
@@ -715,8 +715,8 @@ namespace RVX
     /**
      * @brief Immutable graph-owned D32 surface shared by special surfaces.
      *
-     * This value is produced after opaque Terrain/Sky work and before Water.
-     * It is late-bound graph state rather than ViewData, so Water and Particle
+     * This value is produced after the opaque objects and the sky. It is
+     * late-bound graph state rather than ViewData, so the surfaces that read it
      * must borrow this exact texture and execution receipt instead of creating
      * their own copies.
      */
@@ -759,103 +759,6 @@ namespace RVX
                    HasCurrentGraphProvenance(texture, expected) &&
                    extent == expectedExtent && format == RHIFormat::D32_FLOAT &&
                    sampleCount == RHISampleCount::Count1 && receipt != nullptr;
-        }
-    };
-
-    /**
-     * Graph-owned inputs consumed exclusively by WaterFeaturePass.
-     *
-     * Water samples immutable graph-owned surfaces instead of the active HDR/depth
-     * attachments. This keeps refraction/thickness legal on explicit APIs and
-     * makes accidental sampled/render-target aliasing structurally impossible.
-     * The exact committed exposure-state handle is frozen alongside the HDR
-     * snapshot: the snapshot is already pre-exposed, while authored water
-     * radiance must enter that same domain exactly once.
-     */
-    struct WaterSurfaceRecordInput
-    {
-        RenderPassRecordIdentity identity{};
-        OpaqueSceneColorPyramidRecordInput sceneColorPyramid{};
-        SceneDepthSnapshotRecordInput depthSnapshot{};
-        /** Exact committed producer state that authored sceneColorPyramid. */
-        RGBufferHandle exposureState{};
-        /** Semantic identity of the frozen committed exposure state. */
-        uint64 exposureStateContentHash = 0;
-
-        [[nodiscard]] bool IsEmpty() const noexcept
-        {
-            return !identity.IsValid() && sceneColorPyramid.IsEmpty() &&
-                   depthSnapshot.IsEmpty() && !exposureState.IsValid() &&
-                   exposureStateContentHash == 0;
-        }
-
-        [[nodiscard]] bool IsCompatibleWith(
-            const RenderPassRecordIdentity& expected,
-            RenderOutputExtent expectedExtent) const noexcept
-        {
-            return identity == expected &&
-                   sceneColorPyramid.IsCompatibleWith(expected) &&
-                   depthSnapshot.IsCompatibleWith(expected, expectedExtent) &&
-                   exposureState.IsValid() &&
-                   HasCurrentGraphProvenance(exposureState, expected) &&
-                   exposureStateContentHash != 0;
-        }
-    };
-
-    /**
-     * Graph-owned inputs reserved for the particle VFX chain.
-     *
-     * The color destination is deliberately distinct from the particle color
-     * attachment: DistortionComposite samples the latter and writes the
-     * former, so graph recording can reject accidental HDR read/write aliasing.
-     * The committed exposure state is frozen with the authored particle
-     * packets: fire/smoke radiance enters the HDR producer domain once, while
-     * scene/depth/froxel graph inputs already retain their own domains.
-     */
-    struct ParticleVfxRecordInput
-    {
-        RenderPassRecordIdentity identity{};
-        SceneDepthSnapshotRecordInput softDepthSnapshot{};
-        RGTextureHandle distortionVectors{};
-        RGTextureHandle compositedSceneColor{};
-        /** Exact committed producer state for this particle frame. */
-        RGBufferHandle exposureState{};
-        /** Semantic identity paired with the frozen committed state. */
-        uint64 exposureStateContentHash = 0;
-        bool softDepthRequested = false;
-        bool softDepthRequired = false;
-        bool reactiveMaskRequested = false;
-        bool distortionRequested = false;
-
-        [[nodiscard]] bool IsEmpty() const noexcept
-        {
-            return !identity.IsValid() && softDepthSnapshot.IsEmpty() &&
-                   !distortionVectors.IsValid() && !compositedSceneColor.IsValid() &&
-                   !exposureState.IsValid() && exposureStateContentHash == 0 &&
-                   !softDepthRequested && !softDepthRequired &&
-                   !reactiveMaskRequested && !distortionRequested;
-        }
-
-        [[nodiscard]] bool IsCompatibleWith(
-            const RenderPassRecordIdentity& expected,
-            RenderOutputExtent expectedExtent) const noexcept
-        {
-            if (softDepthRequired && !softDepthRequested)
-            {
-                return false;
-            }
-            const bool softDepthCompatible = !softDepthRequested
-                ? softDepthSnapshot.IsEmpty()
-                : softDepthSnapshot.IsEmpty()
-                ? !softDepthRequired
-                : softDepthSnapshot.IsCompatibleWith(expected, expectedExtent);
-            const bool distortionCompatible = !distortionRequested ||
-                (HasCurrentGraphProvenance(distortionVectors, expected) &&
-                 HasCurrentGraphProvenance(compositedSceneColor, expected));
-            return identity == expected && softDepthCompatible &&
-                   distortionCompatible && exposureState.IsValid() &&
-                   HasCurrentGraphProvenance(exposureState, expected) &&
-                   exposureStateContentHash != 0;
         }
     };
 
@@ -2251,18 +2154,14 @@ namespace RVX
         RayTracingSceneRecordInput rayTracingScene{};
         /** Screen-space AO selected by the typed lighting dependency edge. */
         AmbientOcclusionRecordInput ambientOcclusion{};
-        /** Shared froxel field selected before water/mesh/particle translucency. */
+        /** Shared froxel field selected before translucency. */
         VolumetricLightingRecordInput volumetricLighting{};
         /** Final HDR surface resolved after the frozen frame snapshot. */
         RenderPassLateBoundHdrAttachment lateBoundHdrAttachment{};
         /** Late opaque HDR pyramid for refraction, late-bound after the frame snapshot. */
         OpaqueSceneColorPyramidRecordInput opaqueSceneColorPyramid{};
-        /** Single D32 snapshot shared by Water and Particle for this graph view. */
+        /** Single D32 snapshot shared by glass and modules for this graph view. */
         SceneDepthSnapshotRecordInput sceneDepthSnapshot{};
-        /** Opaque HDR plus copied D32 inputs late-bound for deterministic water. */
-        WaterSurfaceRecordInput waterSurface{};
-        /** Graph-owned soft-depth/distortion chain late-bound by composition. */
-        ParticleVfxRecordInput particleVfx{};
         /** Explicit value identity for the route's immutable material table. */
         OpaqueMaterialTableExecutionIdentity opaqueMaterialTable{};
         /** Sealed reflection plan requires materialized receiver MRT outputs. */

@@ -107,11 +107,10 @@ ViewConstants FrameBindingResources::BuildViewConstantsSnapshot(const ViewData& 
     constants.opaqueSceneColorUVTransform.z = RasterClipYSign(backend);
     constants.cameraPosition = view.cameraPosition;
     constants.time = view.time;
-    constants.currentVegetationWind = view.currentVegetationWind;
-    constants.currentVegetationWind.w += static_cast<float>(view.natureAttributeFlags);
-    constants.previousVegetationWind = view.previousVegetationWind;
-    constants.previousVegetationViewProjection = ApplyBackendClipConvention(
-        view.previousJitteredViewProjectionMatrix, backend);
+    constants.currentWind = view.currentWind;
+    constants.previousWind = view.previousWind;
+    constants.previousWindViewProjection =
+        ApplyBackendClipConvention(view.previousJitteredViewProjectionMatrix, backend);
     constants.froxelDepthRange = Vec4(std::max(view.nearPlane, 0.001f),
                                      view.froxelFarDepthMeters, 0.0f, 0.0f);
     constants.lightDirection = NormalizeOr(view.directionalLightDirection, Vec3(0.5f, -0.8f, 0.3f));
@@ -710,7 +709,7 @@ bool FrameBindingResources::EnsureFrameAmbientOcclusionFallbackResources()
         m_device->CreateCommandContext(RHICommandQueueType::Graphics);
     if (uploadContext)
     {
-        // D3D12 (and Metal) require texture-buffer rows to use a 256-byte
+        // D3D12 requires texture-buffer rows to use a 256-byte
         // pitch. Keep the portable RHI upload valid on every backend instead
         // of relying on the one-byte logical extent being tightly packed.
         constexpr uint32 NeutralVisibilityRowPitch = 256;

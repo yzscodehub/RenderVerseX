@@ -56,7 +56,18 @@ namespace RVX::ResourceSceneAdapters
         uint32 flags = 0;
         int32 sourceSkinIndex = -1;
         AssetId animationAssetId{};
+        uint32 animationClipOrdinal = 0;
+        bool animationPlaying = true;
         uint32 boneCount = 0;
+    };
+
+    /** @brief What the skinned nodes of a model do right after loading. */
+    struct ModelAnimationStart
+    {
+        /** Name of the clip. Empty selects the first clip by name. */
+        std::string clip;
+        /** False holds the first pose until the owner sets Animator::playing. */
+        bool playing = true;
     };
 
     /** @brief Root-owned generic asset-instance identity for future residency and retirement processors. */
@@ -150,6 +161,7 @@ namespace RVX::ResourceSceneAdapters
         InvalidOptionalPayloadPrerequisite,
         TooManyMaterialSlots,
         UnsupportedSourceMeshLayout,
+        UnknownAnimationClip,
     };
 
     /** @brief Result of a read-only ModelResource to PreparedModelBatch conversion. */
@@ -171,7 +183,8 @@ namespace RVX::ResourceSceneAdapters
          *
          * The caller must hold the Resource publication/owner-thread guarantee while this method runs.
          */
-        [[nodiscard]] static PreparedModelBatchBuildReceipt Build(const Resource::ModelResource& model);
+        [[nodiscard]] static PreparedModelBatchBuildReceipt Build(const Resource::ModelResource& model,
+                                                                  const ModelAnimationStart& animation = {});
     };
 
     enum class PreparedModelAdoptionError : uint8

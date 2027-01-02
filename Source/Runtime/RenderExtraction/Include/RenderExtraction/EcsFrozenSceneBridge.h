@@ -177,75 +177,6 @@ namespace RVX
         uint64 visibilityWriteVersion = 0;
     };
 
-    /** @brief Particle value with a stable ECS-derived RenderScene identity. */
-    struct EcsFrozenSceneParticleValue
-    {
-        uint64 id = 0;
-        /** @brief Outer ECS provenance mirrored by state.header.source. */
-        RenderSceneObjectSourceIdentity source;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        uint64 payloadRevision = 0;
-        ParticleRenderSnapshotItem state;
-    };
-
-    /** @brief Water value with a stable ECS-derived RenderScene identity. */
-    struct EcsFrozenSceneWaterValue
-    {
-        uint64 id = 0;
-        /** @brief Outer ECS provenance mirrored by state.header.source. */
-        RenderSceneObjectSourceIdentity source;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        uint64 payloadRevision = 0;
-        WaterRenderSnapshotItem state;
-    };
-
-    /** @brief Terrain value with a stable ECS-derived RenderScene identity. */
-    struct EcsFrozenSceneTerrainValue
-    {
-        uint64 id = 0;
-        /** @brief Outer ECS provenance mirrored by state.header.source. */
-        RenderSceneObjectSourceIdentity source;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        uint64 payloadRevision = 0;
-        TerrainRenderSnapshotItem state;
-    };
-
-    /** @brief Full owned output of one non-incremental frozen ECS extraction. */
-    /** @brief Landscape value with a stable ECS-derived RenderScene identity. */
-    struct EcsFrozenSceneLandscapeValue
-    {
-        uint64 id = 0;
-        /** @brief Outer ECS provenance mirrored by state.header.source. */
-        RenderSceneObjectSourceIdentity source;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        uint64 payloadRevision = 0;
-        LandscapeRenderSnapshotItem state;
-    };
-
-    /** @brief Full owned output of one non-incremental frozen ECS extraction. */
-    /** @brief Vegetation value with a stable ECS-derived RenderScene identity. */
-    struct EcsFrozenSceneVegetationValue
-    {
-        uint64 id = 0;
-        /** @brief Outer ECS provenance mirrored by state.header.source. */
-        RenderSceneObjectSourceIdentity source;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        uint64 payloadRevision = 0;
-        VegetationRenderSnapshotItem state;
-    };
-
-    /** @brief Full owned output of one non-incremental frozen ECS extraction. */
-    /** @brief River value with a stable ECS-derived RenderScene identity. */
-    struct EcsFrozenSceneRiverValue
-    {
-        uint64 id = 0;
-        /** @brief Outer ECS provenance mirrored by state.header.source. */
-        RenderSceneObjectSourceIdentity source;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        uint64 payloadRevision = 0;
-        RiverRenderSnapshotItem state;
-    };
-
     /** @brief Full owned output of one non-incremental frozen ECS extraction. */
     struct EcsFrozenSceneBridgeOutput
     {
@@ -256,12 +187,7 @@ namespace RVX
         std::vector<EcsFrozenSceneCameraValue> cameras;
         std::vector<EcsFrozenSceneSkyboxValue> skyboxes;
         std::vector<EcsFrozenSceneReflectionProbeValue> reflectionProbes;
-        std::vector<EcsFrozenSceneParticleValue> particles;
-        std::vector<EcsFrozenSceneWaterValue> water;
-        std::vector<EcsFrozenSceneTerrainValue> terrain;
-        std::vector<EcsFrozenSceneLandscapeValue> landscape;
-        std::vector<EcsFrozenSceneVegetationValue> vegetation;
-        std::vector<EcsFrozenSceneRiverValue> rivers;
+        RenderChannelSet channels;
         std::optional<uint64> selectedCameraId;
         ECS::SceneRuntimeId sceneRuntimeId;
         uint64 snapshotRevision = 0;
@@ -279,12 +205,6 @@ namespace RVX
         uint32 cameraCount = 0;
         uint32 skyboxCount = 0;
         uint32 reflectionProbeCount = 0;
-        uint32 particleCount = 0;
-        uint32 waterCount = 0;
-        uint32 terrainCount = 0;
-        uint32 landscapeCount = 0;
-        uint32 vegetationCount = 0;
-        uint32 riversCount = 0;
     };
 
     /** @brief Test seam for collision verification; production uses DeriveRenderId. */

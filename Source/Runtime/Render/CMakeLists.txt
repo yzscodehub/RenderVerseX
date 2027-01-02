@@ -33,23 +33,9 @@ target_sources(RVX_RenderRuntimeCore PRIVATE
     Private/Resources/RenderUploadProcessor.cpp
 )
 
-if(APPLE)
-    target_sources(RVX_RenderRuntimeCore PRIVATE
-        Private/Runtime/RenderThreadPlatformApple.mm
-    )
-    set_source_files_properties(
-        Private/Runtime/RenderThreadPlatformApple.mm
-        PROPERTIES COMPILE_OPTIONS "-fno-objc-arc"
-    )
-    find_library(RVX_FOUNDATION_FRAMEWORK Foundation REQUIRED)
-    target_link_libraries(RVX_RenderRuntimeCore PRIVATE
-        ${RVX_FOUNDATION_FRAMEWORK}
-    )
-else()
-    target_sources(RVX_RenderRuntimeCore PRIVATE
-        Private/Runtime/RenderThreadPlatform.cpp
-    )
-endif()
+target_sources(RVX_RenderRuntimeCore PRIVATE
+    Private/Runtime/RenderThreadPlatform.cpp
+)
 
 target_include_directories(RVX_RenderRuntimeCore PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>
@@ -176,7 +162,6 @@ target_sources(RVX_RenderFoundation PRIVATE
     Private/Lighting/LocalShadowFramePlan.cpp
     Private/Lighting/LocalShadowAtlas.cpp
     Private/Reflection/ReflectionFramePlan.cpp
-    Private/Translucency/TranslucencyFramePlan.cpp
     Private/GPUDriven/GPUCulling.cpp
 )
 
@@ -213,8 +198,6 @@ target_sources(RVX_RenderSurface PRIVATE
     Private/Passes/DepthPrepass.cpp
     Private/Passes/TransparentPass.cpp
     Private/Passes/SkyboxPass.cpp
-    Private/Passes/TerrainPass.cpp
-    Private/Passes/UIPass.cpp
     Private/Decal/DecalRenderer.cpp
     Private/Sky/AtmosphericScattering.cpp
     Private/Debug/DebugRenderer.cpp
@@ -286,33 +269,6 @@ target_link_libraries(RVX_RenderPostProcess PUBLIC
 )
 add_library(RVX::RenderPostProcess ALIAS RVX_RenderPostProcess)
 
-add_library(RVX_RenderParticles STATIC)
-target_sources(RVX_RenderParticles PRIVATE
-    Private/Particles/ParticleBillboardDrawPlan.cpp
-    Private/Passes/ParticleFeaturePass.cpp
-)
-rvx_configure_render_component(RVX_RenderParticles)
-target_link_libraries(RVX_RenderParticles PUBLIC
-    RVX::RenderFoundation
-    RVX::RenderGraph
-)
-add_library(RVX::RenderParticles ALIAS RVX_RenderParticles)
-
-add_library(RVX_RenderWater STATIC)
-target_sources(RVX_RenderWater PRIVATE
-    Private/Passes/WaterFeaturePass.cpp
-)
-rvx_configure_render_component(RVX_RenderWater)
-target_link_libraries(RVX_RenderWater PUBLIC
-    RVX::RenderFoundation
-    RVX::RenderGraph
-)
-add_library(RVX::RenderWater ALIAS RVX_RenderWater)
-
-add_library(RVX_RenderNature STATIC Private/Nature/RiverRenderer.cpp)
-rvx_configure_render_component(RVX_RenderNature)
-target_link_libraries(RVX_RenderNature PUBLIC RVX::RenderFoundation RVX::RenderGraph)
-add_library(RVX::RenderNature ALIAS RVX_RenderNature)
 
 add_library(RVX_RenderRayTracing STATIC)
 target_sources(RVX_RenderRayTracing PRIVATE
@@ -367,6 +323,8 @@ target_sources(RVX_RenderComposition PRIVATE
     Private/Features/SceneDepthSnapshotBuilder.cpp
     Private/Features/ReflectionFeatureAdapter.cpp
     Private/Features/TranslucencyFeatureAdapter.cpp
+    Private/Features/SceneInputs.cpp
+    Private/Features/TransparentDrawQueue.cpp
     Private/Features/VolumetricLightingFeatureAdapter.cpp
     Private/Features/PostProcessPipelineFeatureAdapter.cpp
     Private/Features/RenderFeatureRegistry.cpp
@@ -381,9 +339,6 @@ target_link_libraries(RVX_RenderComposition PUBLIC
     RVX::RenderLighting
     RVX::RenderAnimationDeform
     RVX::RenderPostProcess
-    RVX::RenderParticles
-    RVX::RenderWater
-    RVX::RenderNature
     RVX::RenderRayTracing
 )
 add_library(RVX::RenderComposition ALIAS RVX_RenderComposition)
@@ -436,21 +391,6 @@ rvx_register_module_target(
     TARGET RVX_RenderPostProcess
     MODULE Render
     ALIASES RVX::RenderPostProcess
-)
-rvx_register_module_target(
-    TARGET RVX_RenderParticles
-    MODULE Render
-    ALIASES RVX::RenderParticles
-)
-rvx_register_module_target(
-    TARGET RVX_RenderNature
-    MODULE Render
-    ALIASES RVX::RenderNature
-)
-rvx_register_module_target(
-    TARGET RVX_RenderWater
-    MODULE Render
-    ALIASES RVX::RenderWater
 )
 rvx_register_module_target(
     TARGET RVX_RenderRayTracing

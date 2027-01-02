@@ -18,8 +18,7 @@ namespace
     constexpr size_t RVX_ECS_RENDER_PROOF_MAX_PRESENTATION_CANDIDATES = 64;
     constexpr char DeviceLostDiagnostic[] =
         "Render reported device loss before ECS proof completion.";
-    constexpr char ReappearanceDiagnostic[] =
-        "A retired Render identity reappeared before a presented frame proved removal.";
+    constexpr char ReappearanceDiagnostic[] = "A retired Render identity reappeared before the GPU finished with it.";
 
     [[nodiscard]] bool SameIdentity(
         const EcsSceneRenderProofGateway::RenderedMember& lhs,
@@ -41,16 +40,8 @@ namespace
     [[nodiscard]] bool IsRenderableMemberType(
         EcsRenderSceneRetainedMemberType type) noexcept
     {
-        return type == EcsRenderSceneRetainedMemberType::Mesh ||
-               type == EcsRenderSceneRetainedMemberType::Light ||
-               type == EcsRenderSceneRetainedMemberType::Skybox ||
-               type == EcsRenderSceneRetainedMemberType::Probe ||
-               type == EcsRenderSceneRetainedMemberType::Particle ||
-               type == EcsRenderSceneRetainedMemberType::Water ||
-               type == EcsRenderSceneRetainedMemberType::Terrain ||
-               type == EcsRenderSceneRetainedMemberType::Landscape ||
-               type == EcsRenderSceneRetainedMemberType::Vegetation ||
-               type == EcsRenderSceneRetainedMemberType::River;
+        return type == EcsRenderSceneRetainedMemberType::Mesh || type == EcsRenderSceneRetainedMemberType::Light ||
+            type == EcsRenderSceneRetainedMemberType::Skybox || type == EcsRenderSceneRetainedMemberType::Probe;
     }
 
     [[nodiscard]] bool IsKnownDisposition(
@@ -214,12 +205,8 @@ try
     candidate.acceptedFrameSequenceAtObserve =
         m_extractor.GetAcceptedFrameSequence();
     candidate.fullReset = !frameOnly && extraction.sceneUpdate->fullReset;
-    candidate.members.reserve(source.primitiveTemporalValues.size() +
-                              source.lightValues.size() + source.skyboxes.size() +
-                              source.reflectionProbes.size() +
-                              source.particles.size() + source.water.size() +
-                              source.terrain.size() + source.landscape.size() +
-                              source.vegetation.size() + source.rivers.size());
+    candidate.members.reserve(source.primitiveTemporalValues.size() + source.lightValues.size() +
+                              source.skyboxes.size() + source.reflectionProbes.size());
 
     m_primitiveIds.clear();
     m_temporalIds.clear();
@@ -323,115 +310,6 @@ try
         candidate.members.push_back({source.sceneRuntimeId, probe.sourceEntity,
                                      EcsRenderSceneRetainedMemberType::Probe, 0});
     }
-    for (const EcsFrozenSceneParticleValue& particle : source.particles)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             particle.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Particle,
-             0});
-        if (particle.id == 0 || !particle.sourceEntity.IsValid() ||
-            particle.id != expectedId || particle.state.instanceId != particle.id ||
-            particle.state.systemId != particle.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              particle.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Particle,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneWaterValue& water : source.water)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             water.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Water,
-             0});
-        if (water.id == 0 || !water.sourceEntity.IsValid() ||
-            water.id != expectedId || water.state.componentId != water.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              water.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Water,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneTerrainValue& terrain : source.terrain)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             terrain.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Terrain,
-             0});
-        if (terrain.id == 0 || !terrain.sourceEntity.IsValid() ||
-            terrain.id != expectedId || terrain.state.componentId != terrain.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              terrain.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Terrain,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneLandscapeValue& landscape : source.landscape)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             landscape.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Landscape,
-             0});
-        if (landscape.id == 0 || !landscape.sourceEntity.IsValid() ||
-            landscape.id != expectedId || landscape.state.componentId != landscape.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              landscape.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Landscape,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneVegetationValue& vegetation : source.vegetation)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             vegetation.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Vegetation,
-             0});
-        if (vegetation.id == 0 || !vegetation.sourceEntity.IsValid() ||
-            vegetation.id != expectedId || vegetation.state.componentId != vegetation.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              vegetation.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Vegetation,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneRiverValue& rivers : source.rivers)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             rivers.sourceEntity,
-             SceneECS::FrozenSceneObjectType::River,
-             0});
-        if (rivers.id == 0 || !rivers.sourceEntity.IsValid() ||
-            rivers.id != expectedId || rivers.state.componentId != rivers.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              rivers.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::River,
-                              0};
-        candidate.members.push_back(member);
-    }
 
     m_observedMemberIndex.clear();
     m_observedMemberIndex.reserve(candidate.members.size());
@@ -455,9 +333,7 @@ try
     m_incompleteEntityHistory.reserve(knownCapacity);
     m_presentedCandidates.reserve(RVX_ECS_RENDER_PROOF_MAX_PRESENTATION_CANDIDATES + 1);
     m_currentReliableMembers.reserve(candidate.members.size());
-    const size_t possibleRemovals = m_unpresentedRemovals.size() + m_currentReliableMembers.size();
-    m_unpresentedRemovals.reserve(possibleRemovals);
-    m_removalEvidence.reserve(std::min(m_maxMemberHistory, m_removalEvidence.size() + possibleRemovals));
+    m_removalEvidence.reserve(std::min(m_maxMemberHistory, m_removalEvidence.size() + m_currentReliableMembers.size()));
     for (RetirementEntry& entry : m_retirements)
     {
         if (entry.token.IsValid())
@@ -482,9 +358,9 @@ bool EcsSceneRenderProofGateway::IsProgressMonotonic(
         return progress.deviceLost;
     }
     return progress.deviceLost ||
-           (progress.appliedRenderSceneRevision >=
-                m_progress.appliedRenderSceneRevision &&
-            progress.presentedFrameSequence >= m_progress.presentedFrameSequence);
+        (progress.appliedRenderSceneRevision >= m_progress.appliedRenderSceneRevision &&
+         progress.presentedFrameSequence >= m_progress.presentedFrameSequence &&
+         progress.gpuCompletedSceneRevision >= m_progress.gpuCompletedSceneRevision);
 }
 
 void EcsSceneRenderProofGateway::ApplyProgress(
@@ -509,7 +385,7 @@ void EcsSceneRenderProofGateway::ApplyProgress(
     for (RetirementEntry& entry : m_retirements)
     {
         if (!entry.token.IsValid() ||
-            entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Presented ||
+            entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Completed ||
             entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::NeverPublished ||
             entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Failed)
         {
@@ -536,20 +412,14 @@ bool EcsSceneRenderProofGateway::ObservePublicationProgress(
     return true;
 }
 
-void EcsSceneRenderProofGateway::UpdateMembershipHistory(
-    const Candidate& candidate,
-    std::span<const MemberIdentity> observedIdentities,
-    bool frameAccepted) noexcept
+void EcsSceneRenderProofGateway::UpdateMembershipHistory(const Candidate& candidate,
+                                                         std::span<const MemberIdentity> observedIdentities) noexcept
 {
     // Reappearance begins a new lifetime for removal proof, even if the
     // entity generation and member type have not changed.
     std::erase_if(m_removalEvidence, [observedIdentities](const RemovalEvidence& prior)
     {
         return ContainsIdentity(observedIdentities, prior.member);
-    });
-    std::erase_if(m_unpresentedRemovals, [observedIdentities](const RenderedMember& prior)
-    {
-        return ContainsIdentity(observedIdentities, prior);
     });
     const size_t existingHistorySize = m_knownMemberIndex.size();
     bool omittedTypes = false;
@@ -577,7 +447,7 @@ void EcsSceneRenderProofGateway::UpdateMembershipHistory(
     }
     if (omittedTypes)
     {
-        // An already known Mesh cannot stand in for a later Water (or other
+        // An already known Mesh cannot stand in for a later Light (or other
         // type) on the same entity. Record this permanently, even after that
         // type disappears. Wholly unknown entities fail admission separately.
         m_incompleteEntityHistory.resize(m_knownMemberIndex.size(), 0);
@@ -591,47 +461,14 @@ void EcsSceneRenderProofGateway::UpdateMembershipHistory(
         }
     }
 
-    const auto recordRemoval = [this, &candidate](const RenderedMember& member)
-    {
-        AddOrReplaceEvidence(m_removalEvidence,
-                             {.member = member,
-                              .renderSceneRevision = candidate.renderSceneRevision,
-                              .carryingFrameSequence = candidate.frameSequence},
-                             m_maxMemberHistory, m_historyContinuityLost);
-    };
-
     for (const RenderedMember& previous : m_currentReliableMembers)
     {
-        if (ContainsIdentity(observedIdentities, previous))
+        if (!ContainsIdentity(observedIdentities, previous))
         {
-            continue;
+            AddOrReplaceEvidence(m_removalEvidence,
+                                 {.member = previous, .renderSceneRevision = candidate.renderSceneRevision},
+                                 m_maxMemberHistory, m_historyContinuityLost);
         }
-        if (frameAccepted)
-        {
-            recordRemoval(previous);
-            std::erase_if(m_unpresentedRemovals,
-                          [&previous](const RenderedMember& current)
-                          { return SameIdentity(current, previous); });
-        }
-        else
-        {
-            AddUnique(m_unpresentedRemovals, previous);
-        }
-    }
-
-    if (frameAccepted)
-    {
-        // A scene-only acceptance forces the extractor's next candidate to a
-        // full reset. Its accepted frame is the first valid presentation of
-        // every removal which was applied scene-only in the meantime.
-        for (const RenderedMember& removed : m_unpresentedRemovals)
-        {
-            if (!ContainsIdentity(observedIdentities, removed))
-            {
-                recordRemoval(removed);
-            }
-        }
-        m_unpresentedRemovals.clear();
     }
 }
 
@@ -643,14 +480,13 @@ void EcsSceneRenderProofGateway::RecordReliableCandidate(
     // A frame-only acceptance with the exact previous membership cannot add
     // history or remove a member. Always carry fresh visibility versions and
     // presentation identity, and handle pending removal evidence normally.
-    const bool unchanged = frameAccepted && m_hasTrustedReliableSnapshot &&
-        !m_historyContinuityLost && m_currentReliableRuntime == candidate.sceneRuntimeId &&
-        candidate.renderSceneRevision == candidate.acceptedSceneRevisionAtObserve &&
-        m_removalEvidence.empty() && m_unpresentedRemovals.empty() &&
-        std::equal(candidate.members.begin(), candidate.members.end(),
-                   m_currentReliableMembers.begin(), m_currentReliableMembers.end(), SameIdentity);
+    const bool unchanged = frameAccepted && m_hasTrustedReliableSnapshot && !m_historyContinuityLost &&
+        m_currentReliableRuntime == candidate.sceneRuntimeId &&
+        candidate.renderSceneRevision == candidate.acceptedSceneRevisionAtObserve && m_removalEvidence.empty() &&
+        std::equal(candidate.members.begin(), candidate.members.end(), m_currentReliableMembers.begin(),
+                   m_currentReliableMembers.end(), SameIdentity);
     if (!unchanged)
-        UpdateMembershipHistory(candidate, observedIdentities, frameAccepted);
+        UpdateMembershipHistory(candidate, observedIdentities);
 
     // The current reliable state can advance without a presented frame.
     // Keep it independent of bounded presentation history, and finish all
@@ -685,11 +521,9 @@ bool EcsSceneRenderProofGateway::ResolveObservedCandidate(
     if (!m_pendingCandidate.has_value() || !retirementResolution.resolvedCandidate ||
         !retirementResolution.candidateIdentity.IsValid() ||
         retirementResolution.candidateIdentity != m_pendingCandidate->identity ||
-        retirementResolution.disposition != disposition ||
-        !IsKnownDisposition(disposition) || !IsProgressMonotonic(progress) ||
-        retirementResolution.bindingCount > retirementResolution.bindings.size() ||
-        (disposition != EcsFramePublicationDisposition::Accepted &&
-         retirementResolution.bindingCount != 0))
+        retirementResolution.disposition != disposition || !IsKnownDisposition(disposition) ||
+        !IsProgressMonotonic(progress) || retirementResolution.bindingCount > retirementResolution.bindings.size() ||
+        (disposition == EcsFramePublicationDisposition::NotAccepted && retirementResolution.bindingCount != 0))
     {
         return false;
     }
@@ -740,12 +574,9 @@ bool EcsSceneRenderProofGateway::ResolveObservedCandidate(
     {
         const EcsRenderSceneRetirementBinding& binding =
             retirementResolution.bindings[index];
-        if (!binding.IsValid() || binding.minimumFrameSequence != candidate.frameSequence ||
-            binding.targetSceneRevision > candidate.renderSceneRevision ||
-            std::any_of(retirementResolution.bindings.begin(),
-                        retirementResolution.bindings.begin() + index,
-                        [&binding](const auto& previous)
-                        { return previous.correlation == binding.correlation; }))
+        if (!binding.IsValid() || binding.targetSceneRevision > candidate.renderSceneRevision ||
+            std::any_of(retirementResolution.bindings.begin(), retirementResolution.bindings.begin() + index,
+                        [&binding](const auto& previous) { return previous.correlation == binding.correlation; }))
         {
             return false;
         }
@@ -789,10 +620,7 @@ bool EcsSceneRenderProofGateway::ResolveObservedCandidate(
             found->awaitingExtractorBarrier = false;
             found->appliedRenderSceneRevision = std::max(
                 found->appliedRenderSceneRevision, binding.targetSceneRevision);
-            found->requiredPresentedFrameSequence = std::max(
-                found->requiredPresentedFrameSequence, binding.minimumFrameSequence);
-            found->state =
-                ResourceSceneAdapters::EcsSceneAssetRetirementProofState::AppliedNotPresented;
+            found->state = ResourceSceneAdapters::EcsSceneAssetRetirementProofState::AwaitingGpu;
         }
     }
 
@@ -840,14 +668,12 @@ void EcsSceneRenderProofGateway::ConfirmBackendDrained(bool deviceLost) noexcept
     m_deviceLostTeardownConfirmed = deviceLost;
     for (RetirementEntry& entry : m_retirements)
     {
-        if (entry.token.IsValid() &&
-            entry.state != EcsSceneAssetRetirementProofState::Presented &&
+        if (entry.token.IsValid() && entry.state != EcsSceneAssetRetirementProofState::Completed &&
             entry.state != EcsSceneAssetRetirementProofState::NeverPublished &&
             (!deviceLost || entry.state != EcsSceneAssetRetirementProofState::Failed))
         {
             entry.state = EcsSceneAssetRetirementProofState::BackendDrained;
             entry.appliedRenderSceneRevision = 0;
-            entry.requiredPresentedFrameSequence = 0;
             entry.diagnostic.clear();
         }
     }
@@ -861,7 +687,7 @@ void EcsSceneRenderProofGateway::RefreshRetirementEntries() noexcept
     for (RetirementEntry& entry : m_retirements)
     {
         if (!entry.token.IsValid() ||
-            entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Presented ||
+            entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Completed ||
             entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::NeverPublished ||
             entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Failed ||
             entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::DeviceLost)
@@ -875,49 +701,17 @@ void EcsSceneRenderProofGateway::RefreshRetirementEntries() noexcept
             continue;
         }
 
-        bool waitingForRemoval = false;
-        for (const RenderedMember& pending : entry.awaitingUnpresentedRemovals)
-        {
-            if (HasIdentity(m_currentReliableMembers, pending))
-            {
-                entry.state = ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Failed;
-                entry.diagnostic = ReappearanceDiagnostic;
-                waitingForRemoval = false;
-                break;
-            }
-            const std::optional<RemovalEvidence> evidence = FindRemovalEvidence(pending);
-            if (!evidence.has_value())
-            {
-                waitingForRemoval = true;
-                continue;
-            }
-            entry.appliedRenderSceneRevision = std::max(
-                entry.appliedRenderSceneRevision, evidence->renderSceneRevision);
-            entry.requiredPresentedFrameSequence = std::max(
-                entry.requiredPresentedFrameSequence, evidence->carryingFrameSequence);
-        }
-        if (entry.state == ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Failed)
-        {
-            continue;
-        }
-        if (waitingForRemoval)
-        {
-            entry.state = ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending;
-            continue;
-        }
-        entry.awaitingUnpresentedRemovals.clear();
         if (entry.awaitingExtractorBarrier)
         {
             entry.state = ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending;
             continue;
         }
-        if (entry.appliedRenderSceneRevision == 0 ||
-            entry.requiredPresentedFrameSequence == 0)
+        if (entry.appliedRenderSceneRevision == 0)
         {
             entry.state = ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending;
             continue;
         }
-        // A bound barrier proves an accepted removal, not its presentation.
+        // A bound barrier proves an accepted removal, not that the GPU is done.
         // An unbound barrier above must continue waiting for the extractor.
         const auto requestedMember = [&entry](const RenderedMember& member)
         {
@@ -930,22 +724,9 @@ void EcsSceneRenderProofGateway::RefreshRetirementEntries() noexcept
             entry.diagnostic = ReappearanceDiagnostic;
             continue;
         }
-        entry.state = EcsSceneAssetRetirementProofState::AppliedNotPresented;
-        if (m_progress.appliedRenderSceneRevision < entry.appliedRenderSceneRevision ||
-            m_progress.presentedFrameSequence < entry.requiredPresentedFrameSequence)
-            continue;
-        for (const Candidate& candidate : m_presentedCandidates)
-        {
-            if (candidate.presentationObserved &&
-                candidate.renderSceneRevision >= entry.appliedRenderSceneRevision &&
-                candidate.frameSequence >= entry.requiredPresentedFrameSequence &&
-                std::none_of(candidate.members.begin(), candidate.members.end(), requestedMember))
-            {
-                entry.requiredPresentedFrameSequence = candidate.frameSequence;
-                entry.state = EcsSceneAssetRetirementProofState::Presented;
-                break;
-            }
-        }
+        entry.state = m_progress.gpuCompletedSceneRevision < entry.appliedRenderSceneRevision
+            ? EcsSceneAssetRetirementProofState::AwaitingGpu
+            : EcsSceneAssetRetirementProofState::Completed;
     }
 }
 
@@ -1148,10 +929,8 @@ EcsSceneRenderProofGateway::BeginRetirement(
     entry->correlation = {};
     entry->state = EcsSceneAssetRetirementProofState::Pending;
     entry->appliedRenderSceneRevision = 0;
-    entry->requiredPresentedFrameSequence = 0;
     entry->awaitingExtractorBarrier = false;
     entry->barrierMembers.clear();
-    entry->awaitingUnpresentedRemovals.clear();
     entry->diagnostic.clear();
     if (m_backendDrained)
     {
@@ -1193,16 +972,9 @@ EcsSceneRenderProofGateway::BeginRetirement(
             }
         }
     }
-    // A member type may have been removed scene-only after the bounded
-    // history filled. Its entity may still be covered by another known type.
-    for (const RenderedMember& member : m_unpresentedRemovals)
-    {
-        if (member.sceneRuntimeId == request.sceneRuntimeId && RequestContains(request, member.entity))
-            AddUnique(entry->awaitingUnpresentedRemovals, member);
-    }
     for (const RenderedMember& member : historical)
     {
-        if (HasIdentity(current, member) || HasIdentity(entry->awaitingUnpresentedRemovals, member))
+        if (HasIdentity(current, member))
         {
             continue;
         }
@@ -1211,9 +983,6 @@ EcsSceneRenderProofGateway::BeginRetirement(
         {
             entry->appliedRenderSceneRevision = std::max(
                 entry->appliedRenderSceneRevision, evidence->renderSceneRevision);
-            entry->requiredPresentedFrameSequence = std::max(
-                entry->requiredPresentedFrameSequence,
-                evidence->carryingFrameSequence);
             continue;
         }
         entry->token = {};
@@ -1330,9 +1099,6 @@ EcsSceneRenderProofGateway::QueryRetirementProof(
             .appliedRenderSceneRevision = entry->state ==
                                                   EcsSceneAssetRetirementProofState::NeverPublished
                                               ? 0u : entry->appliedRenderSceneRevision,
-            .presentedFrameSequence = entry->state ==
-                                               EcsSceneAssetRetirementProofState::NeverPublished
-                                           ? 0u : entry->requiredPresentedFrameSequence,
             .diagnostic = entry->diagnostic};
 }
 
@@ -1341,7 +1107,7 @@ bool EcsSceneRenderProofGateway::AcknowledgeRetirementProof(
 {
     RetirementEntry* entry = Resolve(token);
     if (entry == nullptr ||
-        (entry->state != ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Presented &&
+        (entry->state != ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Completed &&
          entry->state != ResourceSceneAdapters::EcsSceneAssetRetirementProofState::NeverPublished &&
          entry->state != ResourceSceneAdapters::EcsSceneAssetRetirementProofState::BackendDrained))
     {
@@ -1360,10 +1126,8 @@ bool EcsSceneRenderProofGateway::AcknowledgeRetirementProof(
     entry->correlation = {};
     entry->state = ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending;
     entry->appliedRenderSceneRevision = 0;
-    entry->requiredPresentedFrameSequence = 0;
     entry->awaitingExtractorBarrier = false;
     entry->barrierMembers.clear();
-    entry->awaitingUnpresentedRemovals.clear();
     entry->diagnostic.clear();
     return true;
 }

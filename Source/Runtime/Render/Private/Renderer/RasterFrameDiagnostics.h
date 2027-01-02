@@ -28,7 +28,7 @@ namespace RVX
     {
         SceneGPUDrivenCullingStats culling{};
         RenderInstancingDiagnostics instancing{};
-        uint32 vegetationVelocityDraws = 0;
+        uint32 windVelocityDraws = 0;
     };
 
     class RasterFrameDiagnostics final

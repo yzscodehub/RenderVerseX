@@ -21,7 +21,7 @@
 ## 模块
 
 - 公开头文件放 `Include/<模块>/`，其余放 `Private/`。只公开别的模块真正要用的内容。
-- 依赖方向由 [module-boundaries.json](Docs/module-boundaries.json) 规定，并由脚本检查。
+- 依赖按层规定，例外写在 [modules.json](cmake/modules.json)，由 `python Tools/modules.py` 检查。
 - 新增可选模块前先看[模块扩展](Docs/architecture/modules.md)。
 
 ## 规模

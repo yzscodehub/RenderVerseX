@@ -30,7 +30,7 @@ namespace RVX
      */
     enum class TickPhase
     {
-        PreUpdate,   ///< Before main update (input, physics prep)
+        PreUpdate,   ///< Before main update (input)
         Update,      ///< Main update
         PostUpdate,  ///< After main update (finalization)
         PreRender,   ///< Before rendering

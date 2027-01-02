@@ -2,20 +2,8 @@
 
 #include "Core/Log.h"
 
-#if RVX_ENABLE_DX11
-#include "DX11/DX11Device.h"
-#endif
-
 #if RVX_ENABLE_DX12
 #include "DX12/DX12Device.h"
-#endif
-
-#if RVX_ENABLE_METAL
-#include "Metal/MetalDevice.h"
-#endif
-
-#if RVX_ENABLE_OPENGL
-#include "OpenGL/OpenGLDevice.h"
 #endif
 
 #if RVX_ENABLE_VULKAN
@@ -32,11 +20,6 @@ namespace RVX
 
         switch (backend)
         {
-#if RVX_ENABLE_DX11
-            case RHIBackendType::DX11:
-                return CreateDX11Device(desc);
-#endif
-
 #if RVX_ENABLE_DX12
             case RHIBackendType::DX12:
                 return CreateDX12Device(desc);
@@ -47,16 +30,6 @@ namespace RVX
                 return CreateVulkanDevice(desc);
 #endif
 
-#if RVX_ENABLE_METAL
-            case RHIBackendType::Metal:
-                return CreateMetalDevice(desc);
-#endif
-
-#if RVX_ENABLE_OPENGL
-            case RHIBackendType::OpenGL:
-                return CreateOpenGLDevice(desc);
-#endif
-
             default:
                 RVX_RHI_ERROR(
                     "Unsupported or disabled backend: {}",
@@ -64,5 +37,4 @@ namespace RVX
                 return nullptr;
         }
     }
-
 } // namespace RVX

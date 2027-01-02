@@ -38,7 +38,7 @@ namespace RVX
         /**
          * @brief Render-runtime-local storage for an immutable diagnostics snapshot.
          *
-         * Apple libc++ does not yet provide C++20 atomic shared_ptr support. Keep
+         * Some standard libraries have no C++20 atomic shared_ptr yet. Keep
          * the publication contract identical and use a mutex only on standard
          * libraries that do not advertise the specialization.
          */

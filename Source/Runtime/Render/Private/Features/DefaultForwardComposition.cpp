@@ -18,6 +18,7 @@
 #include "Render/Passes/OpaquePass.h"
 
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,15 @@ bool DefaultRenderComposition::InitializeDefaultFeatures(
     ConfigureDiffuseGI(dependencies.device, dependencies.pipelineCache,
         dependencies.rayTracingScene, dependencies.resourceRegistry,
         dependencies.resourceViewCache, dependencies.submissionTracker);
+    if (dependencies.device != nullptr && dependencies.shaderProgramProvider != nullptr &&
+        dependencies.pipelineCache != nullptr)
+    {
+        m_moduleFeatures = dependencies.moduleFeatures;
+        m_moduleFeatureServices.emplace(RenderFeatureServices{.device = *dependencies.device,
+                                                              .shaderPrograms = *dependencies.shaderProgramProvider,
+                                                              .pipelineCache = *dependencies.pipelineCache,
+                                                              .reverseZ = dependencies.reverseZ});
+    }
     if (!EnsureDefaultFeatures(dependencies.pipelineCache))
     {
         return false;
@@ -148,40 +158,39 @@ bool DefaultRenderComposition::EnsureDefaultFeatures(PipelineCache* pipelineCach
         return true;
     };
 
-    if (!registerFeature(
-            std::make_unique<LegacyForwardFeatureAdapter>(&passBundle),
-            "ForwardStandard") ||
+    // Features that do not depend on each other run in the order of registration. Between the
+    // opaque objects and translucency, a module can still cover what it draws with glass.
+    const auto registerModuleFeatures = [&]
+    {
+        for (uint32 i = 0; i < m_moduleFeatures.size(); ++i)
+        {
+            RenderFeatureServices services = *m_moduleFeatureServices;
+            services.id = {BuiltinRenderFeatureIds::FirstOfModules + i};
+            std::unique_ptr<IRenderFeature> feature = m_moduleFeatures[i](services);
+            const std::string name = feature != nullptr ? feature->Describe().name : "a module";
+            if (!registerFeature(std::move(feature), name.c_str()))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!registerFeature(std::make_unique<LegacyForwardFeatureAdapter>(&passBundle), "ForwardStandard") ||
+        !registerFeature(std::make_unique<AmbientOcclusionFeatureAdapter>(pipelineCache), "AmbientOcclusion") ||
+        !registerFeature(std::make_unique<ForwardLightingFeatureAdapter>(&passBundle), "ForwardLighting") ||
+        !registerFeature(std::make_unique<DiffuseGIFeatureAdapter>(GetDiffuseGI(), GetDiffuseGIHistory()),
+                         "DiffuseGI") ||
+        !registerFeature(std::make_unique<ReflectionFeatureAdapter>(&passBundle, pipelineCache, GetCoatReflections()),
+                         "ReflectionResolve") ||
+        !registerFeature(std::make_unique<VolumetricLightingFeatureAdapter>(pipelineCache), "VolumetricLighting") ||
         !registerFeature(
-            std::make_unique<AmbientOcclusionFeatureAdapter>(
-                pipelineCache),
-            "AmbientOcclusion") ||
-        !registerFeature(
-            std::make_unique<ForwardLightingFeatureAdapter>(&passBundle),
-            "ForwardLighting") ||
-        !registerFeature(
-            std::make_unique<DiffuseGIFeatureAdapter>(
-                GetDiffuseGI(), GetDiffuseGIHistory()),
-            "DiffuseGI") ||
-        !registerFeature(
-            std::make_unique<ReflectionFeatureAdapter>(
-                &passBundle, pipelineCache, GetCoatReflections()),
-            "ReflectionResolve") ||
-        !registerFeature(
-            std::make_unique<VolumetricLightingFeatureAdapter>(
-                pipelineCache),
-            "VolumetricLighting") ||
-        !registerFeature(
-            std::make_unique<ForwardSpecialFeatureAdapter>(
-                &passBundle, pipelineCache,
-                GetOpaqueSceneColorHistory()),
+            std::make_unique<ForwardSpecialFeatureAdapter>(&passBundle, pipelineCache, GetOpaqueSceneColorHistory()),
             "ForwardSpecial") ||
+        !registerModuleFeatures() ||
+        !registerFeature(std::make_unique<TranslucencyFeatureAdapter>(&passBundle, pipelineCache), "Translucency") ||
         !registerFeature(
-            std::make_unique<TranslucencyFeatureAdapter>(
-                &passBundle, pipelineCache),
-            "Translucency") ||
-        !registerFeature(
-            std::make_unique<PostProcessPipelineFeatureAdapter>(
-                GetPostProcessStack(), GetOpaqueSceneColorHistory()),
+            std::make_unique<PostProcessPipelineFeatureAdapter>(GetPostProcessStack(), GetOpaqueSceneColorHistory()),
             "PostProcessPipeline"))
     {
         ResetFeatures();

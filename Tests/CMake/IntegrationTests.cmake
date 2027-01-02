@@ -61,9 +61,9 @@ if(TARGET RVXSampleCookedCatalogWriter AND TARGET RVXCook)
     )
 endif()
 rvx_add_gtest(
-    NAME CookedEnvironmentAudioArtifactValidation
+    NAME CookedEnvironmentArtifactValidation
     LANE integration
-    SOURCES CookedEnvironmentAudioArtifactValidation/main.cpp
+    SOURCES CookedEnvironmentArtifactValidation/main.cpp
     LIBS RVX::Core RVX::ResourceRuntime RVX::AssetPipeline
     TAGS subsystem.resource suite.cook
     TIMEOUT 120
@@ -128,13 +128,26 @@ rvx_add_gtest(
         RVX::AssetImport
         RVX::Engine
         RVX::AnimationSceneAdapters
-        RVX::Audio
-        RVX::PhysicsSceneAdapters
         RVX::ResourceSceneAdapters
-        RVX::Scripting
     INCLUDES
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private/ECS
     TAGS subsystem.engine subsystem.world subsystem.render subsystem.resource subsystem.scene subsystem.ecs
+    TIMEOUT 30
+)
+
+rvx_add_gtest(
+    NAME ModuleInterfaceValidation
+    LANE integration
+    SOURCES ModuleInterfaceValidation/main.cpp
+    LIBS
+        RVX::Engine
+        RVX::EngineDevelopmentComposition
+        RVX::ModuleApi
+    INCLUDES
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private/ECS
+    TAGS subsystem.engine subsystem.world subsystem.scene subsystem.ecs
     TIMEOUT 30
 )
 
@@ -215,7 +228,7 @@ if(TARGET RenderVerseSamples)
     rvx_add_validation_test(
         LANE integration
         NAME RenderVerseSamplesUnknownEnvironmentFailsClosed
-        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample pbr-materials --environment definitely-unknown --backend auto --frames 1
+        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample model-viewer --environment definitely-unknown --backend auto --frames 1
         BUILD_TARGETS RenderVerseSamples
         TAGS product.samples subsystem.resource suite.cli
         TIMEOUT 30
@@ -225,7 +238,7 @@ if(TARGET RenderVerseSamples)
     rvx_add_validation_test(
         LANE integration
         NAME RenderVerseSamplesEnvironmentKindMismatchFailsClosed
-        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample pbr-materials --environment pbr-material-grid --backend auto --frames 1
+        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample model-viewer --environment pbr-material-grid --backend auto --frames 1
         BUILD_TARGETS RenderVerseSamples
         TAGS product.samples subsystem.resource suite.cli
         TIMEOUT 30
@@ -245,7 +258,7 @@ if(TARGET RenderVerseSamples)
     rvx_add_validation_test(
         LANE integration
         NAME RenderVerseSamplesMissingEnvironmentFileFailsClosed
-        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample pbr-materials --environment-file "${CMAKE_CURRENT_BINARY_DIR}/DefinitelyMissing/environment.exr" --backend auto --frames 1
+        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample model-viewer --environment-file "${CMAKE_CURRENT_BINARY_DIR}/DefinitelyMissing/environment.exr" --backend auto --frames 1
         BUILD_TARGETS RenderVerseSamples
         TAGS product.samples subsystem.resource suite.cli
         TIMEOUT 30
@@ -286,7 +299,6 @@ rvx_add_gtest(
         RVX::ShaderContracts
         RVX::AssetPipeline
         RVX::RHI
-        RVX::Terrain
         Particle
     INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -294,7 +306,6 @@ rvx_add_gtest(
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Include
         ${CMAKE_SOURCE_DIR}/Source/Runtime/ResourceRuntime/Include
         ${CMAKE_SOURCE_DIR}/Source/Developer/ShaderCompiler/Include
-        ${CMAKE_SOURCE_DIR}/Source/Runtime/Terrain/Private
         ${CMAKE_SOURCE_DIR}/Source/Developer/AssetPipeline/Private
         ${CMAKE_SOURCE_DIR}/Source/Developer/AssetPipeline/Include
         ${CMAKE_SOURCE_DIR}/Source/Runtime/RHI/Include
@@ -305,6 +316,7 @@ rvx_add_gtest(
     NAME RenderSceneValidation
     LANE integration
     SOURCES RenderSceneValidation/main.cpp
+            RenderSceneValidation/Wind.cpp
     LIBS
         RVX::Core
         RVX::RuntimeServices
@@ -356,25 +368,6 @@ rvx_add_gtest(
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Scene/Include
     TIMEOUT 120
 )
-
-if(TARGET RVX::Editor)
-    rvx_add_gtest(
-        NAME EditorContextValidation
-        LANE integration
-        SOURCES EditorContextValidation/main.cpp
-        LIBS
-            RVX::Core
-            RVX::Editor
-            RVX::ResourceSceneAdapters
-            RVX::Scene
-            RVX::RHI_BackendFactory
-            ${RVX_ALL_BACKENDS}
-        INCLUDES
-            ${CMAKE_SOURCE_DIR}/Editor/Include
-        TAGS product.editor
-        TIMEOUT 120
-    )
-endif()
 
 rvx_add_gtest(
     NAME AppModeBoundaryValidation
@@ -445,54 +438,6 @@ endif()
 
 if(TARGET RVX_SampleCommon)
 rvx_add_gtest(
-    NAME PhysicsSandboxSampleValidation
-    LANE integration
-    SOURCES
-        PhysicsSandboxSampleValidation/main.cpp
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/PhysicsSandboxSample.cpp
-    LIBS
-        RVX::Core
-        RVX::Physics
-        RVX::RenderContracts
-        RVX::ResourceRuntime
-        RVX::ResourceSceneAdapters
-        RVX::SampleCommon
-        RVX::Scene
-        RVX::World
-    INCLUDES
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-    TAGS product.samples subsystem.physics
-    TIMEOUT 30
-)
-endif()
-
-if(TARGET RVX_SampleCommon)
-rvx_add_gtest(
-    NAME AnimationCharacterSampleValidation
-    LANE integration
-    SOURCES
-        AnimationCharacterSampleValidation/main.cpp
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/AnimationCharacterSample.cpp
-    LIBS
-        RVX::Animation
-        RVX::AnimationSceneAdapters
-        RVX::Core
-        RVX::Physics
-        RVX::RenderContracts
-        RVX::ResourceRuntime
-        RVX::ResourceSceneAdapters
-        RVX::SampleCommon
-        RVX::Scene
-        RVX::World
-    INCLUDES
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-    TAGS product.samples subsystem.animation subsystem.physics
-    TIMEOUT 60
-)
-endif()
-
-if(TARGET RVX_SampleCommon)
-rvx_add_gtest(
     NAME AssetStreamingSampleValidation
     LANE integration
     SOURCES
@@ -510,29 +455,6 @@ rvx_add_gtest(
         ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
     DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     TAGS product.samples subsystem.resource
-    TIMEOUT 30
-)
-endif()
-
-if(TARGET RVX_SampleCommon)
-rvx_add_gtest(
-    NAME InteriorRenderingSampleValidation
-    LANE integration
-    SOURCES
-        InteriorRenderingSampleValidation/main.cpp
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/InteriorRenderingSample.cpp
-    LIBS
-        RVX::Core
-        RVX::RenderContracts
-        RVX::ResourceRuntime
-        RVX::ResourceSceneAdapters
-        RVX::SampleCommon
-        RVX::Scene
-        RVX::World
-    INCLUDES
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-    DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-    TAGS product.samples subsystem.render
     TIMEOUT 30
 )
 endif()
@@ -565,18 +487,6 @@ if(TARGET RVXCook)
     target_compile_definitions(RenderHonestyValidation PRIVATE
         RVX_COOK_EXECUTABLE_PATH="$<TARGET_FILE:RVXCook>")
 
-    rvx_add_gtest(
-        NAME ParticleEffectCookPipelineValidation
-        LANE integration
-        SOURCES ParticleEffectCookPipelineValidation/main.cpp
-        LIBS RVX::AssetPipeline RVX::Core RVX::Particle RVX::ResourceRuntime
-        DEFINES
-            RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-            RVX_COOK_EXECUTABLE_PATH="$<TARGET_FILE:RVXCook>"
-        TAGS product.tools subsystem.particle subsystem.resource suite.cook
-        TIMEOUT 120
-    )
-    add_dependencies(ParticleEffectCookPipelineValidation RVXCook)
 endif()
 
 if(RVX_ENABLE_FBX AND TARGET RVXCook)
@@ -595,8 +505,4 @@ if(RVX_ENABLE_FBX AND TARGET RVXCook)
 endif()
 if(MSVC)
     target_compile_options(RenderPassValidation PRIVATE /bigobj)
-endif()
-if(TARGET RVX::Editor)
-    target_compile_options(EditorContextValidation PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 endif()

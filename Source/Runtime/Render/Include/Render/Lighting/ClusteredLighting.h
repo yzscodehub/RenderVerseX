@@ -29,8 +29,8 @@ namespace RVX
     /**
      * @brief Device-NDC depth interval represented by the frame projection.
      *
-     * RenderVerseX's normal desktop projections use ZeroToOne for DX12,
-     * Vulkan, Metal, and the canonical OpenGL projection path.  The explicit
+     * RenderVerseX's normal desktop projections use ZeroToOne for DX12
+     * and Vulkan. The explicit
      * value remains part of the clustering input so tests and future imported
      * views cannot silently reinterpret a [-1, 1] projection as [0, 1].
      */
@@ -356,5 +356,4 @@ namespace RVX
         Statistics m_stats;
         bool m_debugVisualize = false;
     };
-
 } // namespace RVX

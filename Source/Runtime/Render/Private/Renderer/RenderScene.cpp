@@ -587,7 +587,6 @@ void RenderScene::Clear()
     m_environment = {};
     m_settings = {};
     m_captureRequest = {};
-    m_features.Clear();
     m_referencedResources.clear();
     m_referenceCounts.clear();
     m_referenceIndices.clear();
@@ -707,7 +706,6 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         m_fullGPUSceneMutation = false;
         SettleUnchangedObjects({});
         m_acceptedHeader = frameHeader;
-        m_features.AdvanceNatureFrameSequence(frameHeader.sequence);
         m_viewFamily = frame.GetViewFamily();
         m_view = frame.GetView();
         m_settings = frame.GetSettings();
@@ -755,21 +753,6 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         CopySortedSceneValues(scene.GetPrimitives());
     std::vector<RenderLightSnapshot> lights =
         CopySortedSceneValues(scene.GetLights());
-    RenderFeatureSnapshot features;
-    features.BeginBuild(frameHeader.sequence);
-    features.particles.items = CopySortedSceneValues(scene.GetParticles());
-    features.water.items = CopySortedSceneValues(scene.GetWater());
-    features.terrain.items = CopySortedSceneValues(scene.GetTerrain());
-    features.landscape = CopySortedSceneValues(scene.GetLandscape());
-    features.vegetation = CopySortedSceneValues(scene.GetVegetation());
-    features.rivers = CopySortedSceneValues(scene.GetRiver());
-    features.metadata.providerCount = features.particles.items.size() +
-                                      features.water.items.size() +
-                                      features.terrain.items.size() +
-                                      features.landscape.size() +
-                                      features.vegetation.size() +
-                                      features.rivers.size();
-    features.MarkComplete();
 
     return ApplyFrameState(
         frameHeader,
@@ -780,7 +763,6 @@ RenderFrameApplyResult RenderScene::ApplyFrameV5(
         scene.GetEnvironment().value_or(RenderEnvironmentSnapshot{}),
         frame.GetSettings(),
         frame.GetCaptureRequest(),
-        features,
         scene,
         receiptChanges,
         registry,
@@ -796,7 +778,6 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     const RenderEnvironmentSnapshot& inputEnvironment,
     const RenderFrameSettings& settings,
     const RenderFrameCaptureRequest& captureRequest,
-    const RenderFeatureSnapshot& features,
     const RenderSceneDatabase& retainedScene,
     const RenderSceneDatabaseChanges& receiptChanges,
     const RenderResourceRegistry& registry,
@@ -1155,7 +1136,6 @@ RenderFrameApplyResult RenderScene::ApplyFrameState(
     m_environment = std::move(environment);
     m_settings = settings;
     m_captureRequest = captureRequest;
-    m_features = features;
     m_hasAcceptedFrame = true;
     m_temporalHistoryReset = resetHistory;
     m_acceptedSceneMutated = true;
@@ -1315,31 +1295,6 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
         lightCandidates.push_back(std::move(candidate));
     }
 
-    std::optional<RenderFeatureSnapshot> changedFeatures;
-    if (!changes.particles.empty() || !changes.water.empty() ||
-        !changes.terrain.empty() || !changes.landscape.empty() ||
-        !changes.vegetation.empty() || !changes.rivers.empty())
-    {
-        RenderFeatureSnapshot features;
-        features.BeginBuild(header.sequence);
-        features.particles.items =
-            CopySortedSceneValues(retainedScene.GetParticles());
-        features.water.items = CopySortedSceneValues(retainedScene.GetWater());
-        features.terrain.items =
-            CopySortedSceneValues(retainedScene.GetTerrain());
-        features.landscape = CopySortedSceneValues(retainedScene.GetLandscape());
-        features.vegetation = CopySortedSceneValues(retainedScene.GetVegetation());
-        features.rivers = CopySortedSceneValues(retainedScene.GetRiver());
-        features.metadata.providerCount = features.particles.items.size() +
-                                          features.water.items.size() +
-                                          features.terrain.items.size() +
-                                          features.landscape.size() +
-                                          features.vegetation.size() +
-                                          features.rivers.size();
-        features.MarkComplete();
-        changedFeatures = std::move(features);
-    }
-
     std::optional<RenderSkySnapshot> changedSky;
     std::vector<RenderResourceHandle> changedSkyReferences;
     if (changes.skyChanged)
@@ -1464,10 +1419,6 @@ RenderFrameApplyResult RenderScene::ApplyIncrementalFrameState(
         }
     }
 
-    if (changedFeatures.has_value())
-        m_features = std::move(*changedFeatures);
-    else
-        m_features.AdvanceNatureFrameSequence(header.sequence);
     if (changedSky.has_value())
     {
         RemoveReferences(m_skyReferences);

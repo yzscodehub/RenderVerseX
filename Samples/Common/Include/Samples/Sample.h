@@ -3,13 +3,16 @@
 /** @file Sample.h @brief Backend-neutral sample scene lifecycle contract. */
 
 #include "Core/Types.h"
+#include "ModuleApi/IModule.h"
 #include "Samples/FrameworkAssessment.h"
 #include "Samples/SampleFeatureReporter.h"
 #include "Samples/SampleInfo.h"
 #include "Samples/SampleWorldRequirements.h"
 
+#include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace RVX
 {
@@ -59,18 +62,12 @@ namespace RVX
      * @brief Opt in when a showcase owns its motion and uses no built-in simulation bridges.
      *
      * Scene transforms, cameras, resource adoption and render publication remain active.
-     * Nature publishes its own landscape, vegetation and river snapshots.
+     * Modules of the sample bring their own, see ISample::CreateModules.
      */
     [[nodiscard]] inline SampleWorldRequirements MakeRenderShowcaseWorldRequirements()
     {
         SampleWorldRequirements requirements;
-        requirements.world.features = {
-            .physics = false,
-            .animation = false,
-            .particles = false,
-            .water = false,
-            .terrain = false
-        };
+        requirements.world.features = {.animation = false};
         return requirements;
     }
 
@@ -87,11 +84,13 @@ namespace RVX
         {
             return {};
         }
+        /** @brief Optional modules that the sample needs. The host adds them before the Engine starts. */
+        [[nodiscard]] virtual std::vector<std::unique_ptr<IModule>> CreateModules() const { return {}; }
         /** @brief Declare the framework contracts exercised by this sample. */
         [[nodiscard]] virtual SampleAssessmentContract
             GetAssessmentContract() const
         {
-            return MakeDefaultSampleAssessmentContract(GetWorldRequirements().world.features.physics);
+            return MakeDefaultSampleAssessmentContract();
         }
         virtual bool Setup(SampleContext& context, std::string& outError) = 0;
         /** The scene owns the camera pose, including initialization and epoch reset. */

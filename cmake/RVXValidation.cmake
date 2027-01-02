@@ -12,7 +12,6 @@ set(RVX_VALIDATION_LANES
     unit
     integration
     native
-    qualification
     shipping
 )
 

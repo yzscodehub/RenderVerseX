@@ -2,11 +2,8 @@
 
 #include "ECS/Query.h"
 #include "Scene/ECS/AnimationFragments.h"
-#include "Scene/ECS/AudioFragments.h"
-#include "Scene/ECS/PhysicsFragments.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
-#include "Scene/ECS/ScriptFragments.h"
 
 #include <algorithm>
 #include <atomic>
@@ -67,7 +64,6 @@ SceneEcsRuntime::SceneEcsRuntime(uint32 cleanupRecordCapacity,
     , m_spatialIndex(m_registry)
     , m_commandSubmissionState(
           std::make_shared<Detail::SceneCommandSubmissionState>(m_registry.GetSceneRuntimeId()))
-    , m_featureSnapshotStore(m_registry.GetSceneRuntimeId())
     , m_skinningSnapshotStore(m_registry.GetSceneRuntimeId())
     , m_cleanupRecordCapacity(std::max(cleanupRecordCapacity, 1u))
 {
@@ -110,13 +106,8 @@ CleanupDomainMask SceneEcsRuntime::InferRequiredCleanupDomains(
             domains |= required;
         }
     });
-    if (m_featureSnapshotStore.ContainsNature(entity))
-    {
-        // Hold the source handle until the Render coordinator confirms removal.
-        domains |= ToCleanupDomainMask(CleanupDomain::Render);
-    }
 
-    return domains;
+    return domains | m_fragmentOwners.FindDomains(m_registry, entity);
 }
 
 std::optional<CleanupDomainMask> SceneEcsRuntime::ResolveDestroyCleanupDomains(
@@ -133,7 +124,8 @@ std::optional<CleanupDomainMask> SceneEcsRuntime::ResolveDestroyCleanupDomains(
     // Ask every registered consumer even if inference no longer sees it.
     const CleanupDomainMask domains = InferRequiredCleanupDomains(entity, m_cleanupConsumers);
     if (m_cleanupConsumerScopeId != 0 &&
-        (domains != m_cleanupConsumers || m_registry.HasTag<SpecializedRenderRetirement>(entity)))
+        ((domains & ~RVX_MODULE_CLEANUP_DOMAINS) != m_cleanupConsumers ||
+         m_registry.HasTag<SpecializedRenderRetirement>(entity)))
     {
         return std::nullopt;
     }
@@ -493,6 +485,7 @@ bool SceneEcsRuntime::RemoveProcessorRegistrationScope(
             m_cleanupConsumerScopeId = 0;
             m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
         }
+        m_fragmentOwners.RemoveScope(scope.m_scopeId);
         m_processorRegistrationScopes.erase(scope.m_scopeId);
         scope.m_sceneRuntimeId = {};
         scope.m_scopeId = 0;
@@ -586,6 +579,7 @@ void SceneEcsRuntime::ClearProcessors()
     m_activeProcessorRegistrationScope.reset();
     m_cleanupConsumerScopeId = 0;
     m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
+    m_fragmentOwners.Clear();
     for (ECS::ProcessorScheduler& scheduler : m_variableSchedulers)
     {
         scheduler.Clear();
@@ -701,45 +695,22 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
                       ECS::ProcessorStepMode::Fixed,
                       request.fixedDeltaSeconds,
                       m_frameSequence,
-                      fixedStepSequence) ||
-            !runPhase(ECS::ProcessorPhase::RootMotion,
-                      ECS::ProcessorStepMode::Fixed,
-                      request.fixedDeltaSeconds,
-                      m_frameSequence,
                       fixedStepSequence))
         {
             return result;
         }
 
-        // Root motion and kinematic intent are expressed in Scene fragments.
-        // Resolve them before handing transforms to physics so fixed consumers
-        // never see the previous substep's world pose.
-        result.prePhysicsFixedTransforms =
-            m_transformHierarchy.ResolveSimulationTransformsForTick(true);
-        if (!runPhase(ECS::ProcessorPhase::SceneToPhysics,
-                      ECS::ProcessorStepMode::Fixed,
-                      request.fixedDeltaSeconds,
-                      m_frameSequence,
-                      fixedStepSequence) ||
-            !runPhase(ECS::ProcessorPhase::PhysicsSimulation,
-                      ECS::ProcessorStepMode::Fixed,
-                      request.fixedDeltaSeconds,
-                      m_frameSequence,
-                      fixedStepSequence))
+        // Resolve transforms first, so the simulation never sees the world pose
+        // of the previous step.
+        result.beforeSimulationTransforms = m_transformHierarchy.ResolveSimulationTransformsForTick(true);
+        if (!runPhase(ECS::ProcessorPhase::FixedSimulation, ECS::ProcessorStepMode::Fixed, request.fixedDeltaSeconds,
+                      m_frameSequence, fixedStepSequence))
         {
             return result;
         }
         ++result.fixedSimulationPhasesCompleted;
-        if (!runPhase(ECS::ProcessorPhase::PhysicsToScene,
-                      ECS::ProcessorStepMode::Fixed,
-                      request.fixedDeltaSeconds,
-                      m_frameSequence,
-                      fixedStepSequence))
-        {
-            return result;
-        }
 
-        // Transform resolve belongs to this fixed phase, after physics writes and
+        // Transform resolve belongs to this fixed phase, after the simulation has written and
         // before processors that consume the resolved fixed simulation state.
         result.fixedTransforms =
             m_transformHierarchy.ResolveSimulationTransformsForTick(true);
@@ -871,17 +842,13 @@ std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentation
     }
     try
     {
-        for (const ECS::EntityHandle entity : m_pendingDestroyEntities)
-        {
-            static_cast<void>(m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity}));
-        }
         auto pending = m_sceneSnapshotBuilder.BuildPending(m_registry, allowReturn);
         auto& frozen = pending.snapshot;
-        if (!m_featureSnapshotStore.FreezeInto(frozen) ||
-            !m_skinningSnapshotStore.FreezeInto(frozen))
+        if (!m_skinningSnapshotStore.FreezeInto(frozen))
         {
             return {};
         }
+        frozen.channels = m_renderChannels.Freeze();
         const bool reusedMeshes = pending.reusedMeshes;
         auto published = std::move(pending).Publish();
         if (reusedMeshes)
@@ -893,138 +860,6 @@ std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentation
     {
         return {};
     }
-}
-
-bool SceneEcsRuntime::PublishParticleFeatureSnapshot(
-    ECS::EntityHandle entity,
-    ParticleRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    return IsOwnerThread() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::Feature &&
-           m_featureSnapshotStore.PublishParticle(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::PublishWaterFeatureSnapshot(
-    ECS::EntityHandle entity,
-    WaterRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    return IsOwnerThread() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::Feature &&
-           m_featureSnapshotStore.PublishWater(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::PublishTerrainFeatureSnapshot(
-    ECS::EntityHandle entity,
-    TerrainRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    return IsOwnerThread() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::Feature &&
-           m_featureSnapshotStore.PublishTerrain(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::CanAttachNatureFeaturePublisher(SceneEntityRef source) const
-{
-    if (!IsProcessorRegistrationSafe() || source.sceneRuntimeId != GetSceneRuntimeId() ||
-        m_registry.TryGet<NatureRuntimeTag>(source.entity) == nullptr)
-    {
-        return false;
-    }
-    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(source.entity);
-    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
-           !m_featureSnapshotStore.ContainsNature(source.entity);
-}
-
-bool SceneEcsRuntime::PublishLandscapeFeatureSnapshot(
-    ECS::EntityHandle entity,
-    LandscapeRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
-        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
-    {
-        return false;
-    }
-    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
-    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
-           m_featureSnapshotStore.PublishLandscape(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::PublishVegetationFeatureSnapshot(
-    ECS::EntityHandle entity,
-    VegetationRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
-        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
-    {
-        return false;
-    }
-    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
-    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
-           m_featureSnapshotStore.PublishVegetation(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::PublishRiverFeatureSnapshot(
-    ECS::EntityHandle entity,
-    RiverRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
-        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
-    {
-        return false;
-    }
-    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
-    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
-           m_featureSnapshotStore.PublishRiver(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::RemoveFeatureSnapshots(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.Remove(
-               SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
-}
-
-bool SceneEcsRuntime::RemoveParticleFeatureSnapshot(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.RemoveParticle(
-               SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
-}
-
-bool SceneEcsRuntime::RemoveWaterFeatureSnapshot(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.RemoveWater(
-               SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
-}
-
-bool SceneEcsRuntime::RemoveNatureFeatureSnapshots(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity});
-}
-
-bool SceneEcsRuntime::RemoveTerrainFeatureSnapshot(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.RemoveTerrain(
-               SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
 }
 
 bool SceneEcsRuntime::PublishSkinningPaletteSnapshot(
@@ -2401,9 +2236,6 @@ uint32 SceneEcsRuntime::PublishPendingDestroyCleanup(CleanupReason reason)
             continue;
         }
 
-        // Feature work can request deferred destruction after the freeze.
-        // Remove those values before the following presentation boundary.
-        static_cast<void>(m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity}));
         if (requiresAcknowledgement)
         {
             m_cleanupRequiredEntities.push_back(entity);

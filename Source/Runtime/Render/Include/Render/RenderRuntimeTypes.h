@@ -8,6 +8,7 @@
 #include "Core/Diagnostics/Trace.h"
 #include "Render/Features/RenderFeatureTypes.h"
 #include "Render/RenderTransportTypes.h"
+#include "RenderContracts/RenderFeatureFactory.h"
 #include "RenderContracts/RenderIdentity.h"
 #include "RenderContracts/RenderWorkBudget.h"
 #include "RHI/RHIPresentation.h"
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace RVX
 {
@@ -314,6 +316,8 @@ namespace RVX
         uint64 performanceCoreBudgetNanoseconds = 0;
         /** Optional shared occupancy limits. No live service or RHI references cross this boundary. */
         std::optional<RenderWorkBudgetLimits> workBudget{};
+        /** Features besides the built-in ones. The engine adds those of its modules. */
+        std::vector<RenderFeatureFactory> features{};
 
         [[nodiscard]] bool RequestsPerformanceCores() const noexcept
         {

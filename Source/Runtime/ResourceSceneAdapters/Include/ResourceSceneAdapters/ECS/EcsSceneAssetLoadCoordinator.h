@@ -81,6 +81,7 @@ namespace RVX::ResourceSceneAdapters
          * runtime's identity at request time.
          */
         ECS::SceneRuntimeId expectedSceneRuntimeId;
+        ModelAnimationStart animation;
     };
 
     /** @brief Exact per-renderable Visibility write captured by render extraction. */
@@ -239,8 +240,10 @@ namespace RVX::ResourceSceneAdapters
     enum class EcsSceneAssetRetirementProofState : uint8
     {
         Pending = 0,
-        AppliedNotPresented,
-        Presented,
+        /** @brief Removed from the RenderScene. The GPU may still use it. */
+        AwaitingGpu,
+        /** @brief Removed, and the GPU has finished all work from before the removal. */
+        Completed,
         /**
          * @brief Explicit safe evidence that none of the requested identities
          * ever entered the trusted RenderScene baseline. Both revision fields
@@ -301,7 +304,6 @@ namespace RVX::ResourceSceneAdapters
             EcsSceneAssetRetirementProofState::Pending;
         EcsSceneAssetRetirementRequest request;
         uint64 appliedRenderSceneRevision = 0;
-        uint64 presentedFrameSequence = 0;
         std::string diagnostic;
     };
 

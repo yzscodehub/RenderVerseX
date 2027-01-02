@@ -55,8 +55,7 @@ bool OpaqueSceneColorHistory::Record(RenderFeatureGraphBuilder& builder,
     // candidate. Referencing the latter would introduce a graph cycle.
     inputs.exposureState = context.view.exposureState;
     inputs.exposureStateContentHash = context.view.exposureStateContentHash;
-    const Mat4& p = context.view.projectionMatrix;
-    inputs.deviceDepthProjection = Vec4(p[2][2], p[3][2], p[2][3], p[3][3]);
+    inputs.deviceDepthProjection = context.view.GetDeviceDepthProjection();
     RenderViewHistoryIdentity compatible = m_committedIdentity;
     const bool consecutive = compatible.IsValid() &&
         compatible.previousFrame.frameSequence + 1 == inputs.historyIdentity.previousFrame.frameSequence;

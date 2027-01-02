@@ -16,24 +16,12 @@ target_link_libraries(RVX_RHI_BackendFactory PUBLIC
     RVX::RHI
 )
 
-if(RVX_ENABLE_DX11)
-    target_link_libraries(RVX_RHI_BackendFactory PRIVATE RVX::RHI_DX11)
-endif()
-
 if(RVX_ENABLE_DX12)
     target_link_libraries(RVX_RHI_BackendFactory PRIVATE RVX::RHI_DX12)
 endif()
 
 if(RVX_ENABLE_VULKAN)
     target_link_libraries(RVX_RHI_BackendFactory PRIVATE RVX::RHI_Vulkan)
-endif()
-
-if(RVX_ENABLE_METAL)
-    target_link_libraries(RVX_RHI_BackendFactory PRIVATE RVX::RHI_Metal)
-endif()
-
-if(RVX_ENABLE_OPENGL)
-    target_link_libraries(RVX_RHI_BackendFactory PRIVATE RVX::RHI_OpenGL)
 endif()
 
 add_library(RVX::RHI_BackendFactory ALIAS RVX_RHI_BackendFactory)

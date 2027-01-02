@@ -5,7 +5,6 @@
 #include "Scenes/AuthoredLivingRoomSample.h"
 #include "Scenes/BistroShowcaseSample.h"
 #include "Scenes/ModelViewerSample.h"
-#include "Scenes/PBRMaterialsSample.h"
 #include "Scenes/RainfallGorgeSample.h"
 #include "Scenes/RenderQualityLabSample.h"
 #include "Scenes/RoadsideStationSample.h"
@@ -30,17 +29,6 @@ namespace RVX
             info.defaultEnvironmentId = "pbr-reference-environment-cooked-v1";
             info.requiredCookedAssetIds = {
                 info.defaultAssetId, info.defaultEnvironmentId};
-        }
-
-        template <>
-        void ConfigureCookedSampleInfo<PBRMaterialsSample>(SampleInfo& info)
-        {
-            info.defaultAssetId = "pbr-material-grid-cooked-v1";
-            info.assetPolicy = SampleAssetPolicy::Fixed;
-            info.defaultEnvironmentId = "pbr-reference-environment-cooked-v1";
-            info.requiredCookedAssetIds = {
-                info.defaultAssetId,
-                info.defaultEnvironmentId};
         }
 
         template <typename SampleType>
@@ -88,8 +76,6 @@ namespace RVX
                RegisterCookedSample<RainfallGorgeSample>(manifest, registry, outError, true) &&
                RegisterCookedSample<RoadsideStationSample>(manifest, registry, outError, true) &&
                RegisterCookedSample<ModelViewerSample>(
-                   manifest, registry, outError) &&
-               RegisterCookedSample<PBRMaterialsSample>(
                    manifest, registry, outError) &&
                registry.ValidateManifestSelection(manifest, outError);
     }

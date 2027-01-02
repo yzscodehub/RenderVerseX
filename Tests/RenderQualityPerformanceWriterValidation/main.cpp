@@ -146,8 +146,7 @@ TEST(RenderQualityPerformanceWriterValidation,
               json.find("\"qualificationWidth\": 2560"));
     EXPECT_NE(std::string::npos,
               json.find("\"qualificationHeight\": 1440"));
-    EXPECT_NE(std::string::npos,
-              json.find("\"trackedUploadCoverageMask\": 7"));
+    EXPECT_NE(std::string::npos, json.find("\"trackedUploadCoverageMask\": 1"));
     EXPECT_NE(std::string::npos,
               json.find("\"trackedEstimatedFootprint\""));
     EXPECT_NE(std::string::npos,

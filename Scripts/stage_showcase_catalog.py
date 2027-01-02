@@ -11,7 +11,7 @@ SHOWCASE_PACKAGES = {
     "roadside-station": "RoadsideStationCooked",
     "rainfall-gorge": "RainfallGorgeCooked",
 }
-VALIDATION_SAMPLES = {"render-quality-lab", "scene-lifecycle", "physics-sandbox", "animation-character"}
+VALIDATION_SAMPLES = {"render-quality-lab", "scene-lifecycle"}
 LAB_ROUTES = {
     "northline-clearcoat": ("roadside-station", "detail"),
     "bistro-glass": ("bistro-showcase", "street"),

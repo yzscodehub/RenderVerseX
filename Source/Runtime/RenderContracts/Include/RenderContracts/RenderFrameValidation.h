@@ -257,6 +257,12 @@ namespace RVX
                    RVX_RENDER_VOLUMETRIC_MAX_TEMPORAL_BLEND;
     }
 
+    [[nodiscard]] inline bool IsValidRenderWindSettings(const RenderWindSettings& wind) noexcept
+    {
+        return std::isfinite(wind.direction.x) && std::isfinite(wind.direction.y) &&
+            (wind.direction.x != 0.0f || wind.direction.y != 0.0f) && wind.strength >= 0.0f && wind.strength <= 1.0f;
+    }
+
     /** @brief Validate all cross-thread render settings invariants. */
     [[nodiscard]] inline bool IsValidRenderFrameSettings(
         const RenderFrameSettings& settings) noexcept
@@ -299,37 +305,26 @@ namespace RVX
             return false;
         }
         if (!IsValidRenderPipelineRequest(settings.pipelineRequest) ||
-            !IsValidRenderAntiAliasingMode(
-                settings.postProcess.antiAliasingMode) ||
-            !std::isfinite(settings.renderScale) ||
-            settings.renderScale <= 0.0f ||
-            !std::isfinite(settings.postProcess.bloomThreshold) ||
-            settings.postProcess.bloomThreshold < 0.0f ||
-            !std::isfinite(settings.postProcess.bloomIntensity) ||
-            settings.postProcess.bloomIntensity < 0.0f ||
-            !std::isfinite(settings.postProcess.bloomRadius) ||
-            settings.postProcess.bloomRadius < 0.0f ||
+            !IsValidRenderAntiAliasingMode(settings.postProcess.antiAliasingMode) ||
+            !std::isfinite(settings.renderScale) || settings.renderScale <= 0.0f ||
+            !std::isfinite(settings.postProcess.bloomThreshold) || settings.postProcess.bloomThreshold < 0.0f ||
+            !std::isfinite(settings.postProcess.bloomIntensity) || settings.postProcess.bloomIntensity < 0.0f ||
+            !std::isfinite(settings.postProcess.bloomRadius) || settings.postProcess.bloomRadius < 0.0f ||
             !std::isfinite(settings.postProcess.colorGradingContrast) ||
             settings.postProcess.colorGradingContrast < 0.0f ||
             !std::isfinite(settings.postProcess.colorGradingSaturation) ||
             settings.postProcess.colorGradingSaturation < 0.0f ||
             !std::isfinite(settings.postProcess.colorGradingBrightness) ||
-            !std::isfinite(
-                settings.postProcess.toonOutlineDepthThreshold) ||
+            !std::isfinite(settings.postProcess.toonOutlineDepthThreshold) ||
             settings.postProcess.toonOutlineDepthThreshold <= 0.0f ||
-            !std::isfinite(
-                settings.postProcess.toonOutlineNormalThreshold) ||
+            !std::isfinite(settings.postProcess.toonOutlineNormalThreshold) ||
             settings.postProcess.toonOutlineNormalThreshold <= 0.0f ||
             settings.postProcess.toonOutlineNormalThreshold > 2.0f ||
-            !IsValidRenderExposureSettings(
-                settings.postProcess.exposureSettings) ||
-            !IsValidRenderAmbientOcclusionSettings(
-                settings.postProcess.ambientOcclusion) ||
-            !IsValidRenderVolumetricLightingSettings(
-                settings.volumetricLighting) ||
-            !std::isfinite(settings.postProcess.gamma) ||
-            settings.postProcess.gamma <= 0.0f ||
-            !std::isfinite(settings.shadows.maxDistance))
+            !IsValidRenderExposureSettings(settings.postProcess.exposureSettings) ||
+            !IsValidRenderAmbientOcclusionSettings(settings.postProcess.ambientOcclusion) ||
+            !IsValidRenderVolumetricLightingSettings(settings.volumetricLighting) ||
+            !IsValidRenderWindSettings(settings.wind) || !std::isfinite(settings.postProcess.gamma) ||
+            settings.postProcess.gamma <= 0.0f || !std::isfinite(settings.shadows.maxDistance))
         {
             return false;
         }

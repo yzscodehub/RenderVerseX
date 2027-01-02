@@ -2,7 +2,7 @@
 
 /**
  * @file TranslucencyFeatureAdapter.h
- * @brief Recipe-neutral translucency composition after Sky and Water.
+ * @brief Recipe-neutral translucency composition after the sky.
  */
 
 #include "Render/Features/IRenderFeature.h"
@@ -16,24 +16,12 @@ namespace RVX
 {
     class DefaultRenderPassBundle;
     class PipelineCache;
-    struct ParticleBillboardDrawPlan;
-    class TranslucencyFramePlan;
 
     struct TranslucencyFeaturePassChainStats
     {
         uint64 frameSequence = 0;
-        uint64 planIdentity = 0;
-        uint32 weightedMeshCount = 0;
-        uint32 weightedParticleBatchCount = 0;
-        uint32 weightedParticleItemCount = 0;
         uint32 sortedEntryCount = 0;
         uint32 additiveEntryCount = 0;
-        bool weightedBlendedRequested = false;
-        bool weightedBlendedRequired = false;
-        bool weightedBlendedEnabled = false;
-        bool weightedBlendedFallbackUsed = false;
-        bool accumulationClearRegistered = false;
-        bool compositeRegistered = false;
         size_t registeredPassCount = 0;
         size_t graphPassCount = 0;
         size_t skippedDisabledPassCount = 0;
@@ -43,15 +31,7 @@ namespace RVX
         std::vector<std::string> unsupportedPassNames{};
     };
 
-    /**
-     * @brief Owns all mesh/particle translucency ordering for every raster
-     *        recipe.
-     *
-     * GFX22 initially preserves the established pass implementations behind
-     * a real typed feature boundary. Weighted accumulation, its single
-     * composite, sorted refraction, and direct additive work are registered
-     * only from this owner.
-     */
+    /** @brief Draws transparent meshes and the transparent draws of modules in one order, for every raster recipe. */
     class TranslucencyFeatureAdapter final : public IRenderFeature
     {
     public:
@@ -86,17 +66,14 @@ namespace RVX
             const RenderFeatureContext& context) const noexcept;
         [[nodiscard]] bool HasValidLightingPlan(
             const RenderFeatureContext& context) const noexcept;
-        [[nodiscard]] bool BuildFramePlan(
-            const RenderFeatureContext& context,
-            std::string& outDiagnostic);
+        /** Returns the problem, empty if every mesh can be drawn. */
+        [[nodiscard]] std::string CountDraws();
         void SetCompositionFailure(std::string diagnostic);
 
         DefaultRenderPassBundle* m_passBundle = nullptr;
         PipelineCache* m_pipelineCache = nullptr;
         RenderPassRecordContext m_recordContext{};
         RenderFeatureContext m_preparedContext{};
-        std::shared_ptr<const ParticleBillboardDrawPlan> m_particleDrawPlan{};
-        std::shared_ptr<const TranslucencyFramePlan> m_framePlan{};
         TranslucencyFeaturePassChainStats m_lastPassChainStats{};
         mutable RenderFeatureExecutionReceipt m_lastReceipt{};
         RenderFeatureReadiness m_readiness{};

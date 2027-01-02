@@ -5,7 +5,6 @@
  * @brief Value-configured owner for one pure Scene ECS runtime.
  */
 
-#include "Physics/PhysicsWorld.h"
 #include "Scene/ECS/SceneEcsRuntime.h"
 #include "World/ECS/WorldEcsCameraService.h"
 
@@ -16,25 +15,17 @@ namespace RVX
     /** @brief Per-World built-in processors selected at creation. */
     struct WorldFeatureConfig
     {
-        bool physics = true;
         bool animation = true;
-        bool particles = true;
-        bool water = true;
-        bool terrain = true;
 
         [[nodiscard]] bool operator==(const WorldFeatureConfig&) const = default;
     };
 
     /**
      * @brief Immutable creation contract for one ECS World.
-     *
-     * Physics settings are data consumed by Engine's per-World ECS composition;
-     * World itself never constructs or owns a PhysicsWorld.
      */
     struct WorldConfig
     {
         std::string name = "World";
-        Physics::PhysicsWorldConfig physics{};
         WorldFeatureConfig features{};
     };
 

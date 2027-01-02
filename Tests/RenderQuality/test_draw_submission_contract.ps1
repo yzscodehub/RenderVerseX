@@ -196,7 +196,7 @@ foreach ($name in @('bistro-showcase','roadside-station','authored-living-room')
 }
 Assert-Rejected { Get-DrawScene rainfall-gorge pr } 'unsupported'
 if ((Get-DrawScene rendering-stress nightly).view -cne 'benchmark-nightly' -or
-    (Get-DrawScene gpu-driven pr).view -cne 'benchmark' -or (Get-DrawScene pbr-materials pr).quality -cne 'high') {
+    (Get-DrawScene rendering-stress pr).quality -cne 'low') {
     throw 'Explicit synthetic comparisons must retain their camera and quality settings.'
 }
 

@@ -9,10 +9,11 @@
 #include "ECS/ProcessorScheduler.h"
 #include "ECS/Registry.h"
 #include "Scene/ECS/AnimationFragments.h"
+#include "Scene/ECS/FragmentOwners.h"
 #include "Scene/ECS/FrozenSceneSnapshot.h"
 #include "Scene/ECS/Fragments.h"
 #include "Scene/ECS/RetirementFragments.h"
-#include "Scene/ECS/SceneFeatureSnapshotStore.h"
+#include "Scene/ECS/SceneRenderChannels.h"
 #include "Scene/ECS/SceneSkinningSnapshotStore.h"
 #include "Scene/ECS/SceneSpatialIndex.h"
 #include "Scene/ECS/TransformHierarchy.h"
@@ -36,17 +37,8 @@ namespace RVX::SceneECS
 {
     class SceneEcsRuntime;
     class SceneSpawnTransaction;
-    struct AudioEmitter;
-    struct AudioPlaybackIntent;
-    struct AudioPlaybackState;
-    struct Collider;
     struct Light;
     struct Mesh;
-    struct PhysicsBodyState;
-    struct RigidBody;
-    struct ScriptBehaviour;
-    struct ScriptExecutionIntent;
-    struct ScriptExecutionState;
     struct Skybox;
 }
 
@@ -182,26 +174,12 @@ namespace RVX::SceneECS
     namespace Detail
     {
         // One list for fragment admission, pre-existing owners and retirement.
-        // Feature bridges and Render independently retire each frozen feature.
         template<typename Visitor>
         constexpr void VisitCleanupFragments(Visitor&& visit)
         {
             constexpr auto RVX_RENDER_DOMAIN = ToCleanupDomainMask(CleanupDomain::Render);
-            visit.template operator()<RigidBody, Collider, PhysicsBodyState>(
-                ToCleanupDomainMask(CleanupDomain::Physics));
-            visit.template operator()<AnimationSkeletonBinding, SkinnedMeshBinding,
-                                      Animator, AnimationPoseState, RootMotionIntent>(
+            visit.template operator()<AnimationSkeletonBinding, SkinnedMeshBinding, Animator, AnimationPoseState>(
                 ToCleanupDomainMask(CleanupDomain::Animation));
-            visit.template operator()<AudioEmitter, AudioPlaybackIntent, AudioPlaybackState>(
-                ToCleanupDomainMask(CleanupDomain::Audio));
-            visit.template operator()<ScriptBehaviour, ScriptExecutionIntent, ScriptExecutionState>(
-                ToCleanupDomainMask(CleanupDomain::Script));
-            visit.template operator()<ParticleRuntimeTag>(
-                ToCleanupDomainMask(CleanupDomain::ParticleFeature) | RVX_RENDER_DOMAIN);
-            visit.template operator()<WaterRuntimeTag>(
-                ToCleanupDomainMask(CleanupDomain::WaterFeature) | RVX_RENDER_DOMAIN);
-            visit.template operator()<TerrainRuntimeTag>(
-                ToCleanupDomainMask(CleanupDomain::TerrainFeature) | RVX_RENDER_DOMAIN);
             visit.template operator()<Mesh, Light, Skybox>(RVX_RENDER_DOMAIN);
         }
 
@@ -694,9 +672,9 @@ namespace RVX::SceneECS
         uint32 fixedStepsExecuted = 0;
         std::array<SceneCommandBarrierExecution, RVX_SCENE_COMMAND_BARRIER_COUNT> commandBarriers{};
         TransformResolveStats beginSimulationTransforms;
-        /** @brief Resolve after root motion and before SceneToPhysics. */
-        TransformResolveStats prePhysicsFixedTransforms;
-        /** @brief Resolve after PhysicsToScene and before FixedTransformResolve processors. */
+        /** @brief Resolve before FixedSimulation, so that it never sees the pose of the previous step. */
+        TransformResolveStats beforeSimulationTransforms;
+        /** @brief Resolve after FixedSimulation and before FixedTransformResolve processors. */
         TransformResolveStats fixedTransforms;
         TransformResolveStats presentationTransforms;
         uint32 synchronizedRenderTransformCount = 0;
@@ -922,6 +900,12 @@ namespace RVX::SceneECS
          */
         [[nodiscard]] bool RemoveProcessorRegistrationScope(
             ProcessorRegistrationScope& scope);
+        /** @brief Name the owner of fragments until the open scope is removed. Returns its domain, 0 on failure. */
+        [[nodiscard]] CleanupDomainMask RegisterFragmentOwner(std::string name, std::vector<OwnedFragment> fragments);
+        /** @brief Entities that wait until the owner of the domain has released them. */
+        [[nodiscard]] std::vector<ECS::EntityHandle> GetEntitiesToRelease(CleanupDomainMask domain) const;
+        /** @brief Names of the fragment owners that entities wait for, empty if there are none. */
+        [[nodiscard]] std::string GetAwaitedFragmentOwners() const;
         /** @brief Check that the caller is the Scene owner and no tick or processor is executing. */
         [[nodiscard]] bool IsProcessorRegistrationSafe() const;
         /**
@@ -961,48 +945,8 @@ namespace RVX::SceneECS
         {
             return m_latestFrozenSnapshot;
         }
-        /** @brief Publish a complete Particle value only from the Feature processor phase. */
-        [[nodiscard]] bool PublishParticleFeatureSnapshot(
-            ECS::EntityHandle entity,
-            ParticleRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        /** @brief Publish a complete Water value only from the Feature processor phase. */
-        [[nodiscard]] bool PublishWaterFeatureSnapshot(
-            ECS::EntityHandle entity,
-            WaterRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        /** @brief Publish a complete Terrain value only from the Feature processor phase. */
-        [[nodiscard]] bool PublishTerrainFeatureSnapshot(
-            ECS::EntityHandle entity,
-            TerrainRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        /** @brief Check whether a live Nature source can start its publication. */
-        [[nodiscard]] bool CanAttachNatureFeaturePublisher(SceneEntityRef source) const;
-        [[nodiscard]] bool PublishLandscapeFeatureSnapshot(
-            ECS::EntityHandle entity,
-            LandscapeRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        [[nodiscard]] bool PublishVegetationFeatureSnapshot(
-            ECS::EntityHandle entity,
-            VegetationRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        [[nodiscard]] bool PublishRiverFeatureSnapshot(
-            ECS::EntityHandle entity,
-            RiverRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        /** @brief Remove every feature value for an exact entity during cleanup. */
-        [[nodiscard]] bool RemoveFeatureSnapshots(ECS::EntityHandle entity);
-        /** @brief Remove only the particle value for an exact entity during cleanup. */
-        [[nodiscard]] bool RemoveParticleFeatureSnapshot(ECS::EntityHandle entity);
-        /** @brief Remove only the water value for an exact entity during cleanup. */
-        [[nodiscard]] bool RemoveWaterFeatureSnapshot(ECS::EntityHandle entity);
-        /** @brief Remove only the terrain value for an exact entity during cleanup. */
-        [[nodiscard]] bool RemoveTerrainFeatureSnapshot(ECS::EntityHandle entity);
-        [[nodiscard]] bool RemoveNatureFeatureSnapshots(ECS::EntityHandle entity);
-        [[nodiscard]] SceneFeatureSnapshotStoreCounts GetFeatureSnapshotCounts() const
-        {
-            return m_featureSnapshotStore.GetCounts();
-        }
+        /** @brief Where modules hand their values to the renderer. */
+        [[nodiscard]] SceneRenderChannels& GetRenderChannels() { return m_renderChannels; }
         /** @brief Publish one complete skinning palette only from the Feature processor phase. */
         [[nodiscard]] bool PublishSkinningPaletteSnapshot(
             ECS::EntityHandle meshEntity,
@@ -1031,7 +975,7 @@ namespace RVX::SceneECS
         [[nodiscard]] bool SetLocalTransform(ECS::EntityHandle entity,
                                              const LocalTransform& transform);
         /**
-         * @brief Write a physics-authoritative world pose through hierarchy-local state.
+         * @brief Write an authoritative world pose through hierarchy-local state.
          *
          * This intentionally exposes only a value operation; callers cannot
          * obtain a mutable Registry or TransformHierarchy from the runtime.
@@ -1067,6 +1011,11 @@ namespace RVX::SceneECS
             }
             else
             {
+                if constexpr (ModuleFragment<T>)
+                {
+                    if (!m_fragmentOwners.Accepts(typeid(T)))
+                        return false;
+                }
                 const EntityLifecycleState* lifecycle =
                     m_registry.TryGet<EntityLifecycleState>(entity);
                 return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
@@ -1270,6 +1219,7 @@ namespace RVX::SceneECS
         std::optional<uint64> m_activeProcessorRegistrationScope;
         uint64 m_cleanupConsumerScopeId = 0;
         CleanupDomainMask m_cleanupConsumers = ToCleanupDomainMask(CleanupDomain::All);
+        FragmentOwners m_fragmentOwners;
         uint64 m_nextProcessorRegistrationScopeId = 1;
         std::vector<ECS::ProcessorConflict> m_processorConflicts;
         std::string m_processorCompileError;
@@ -1278,7 +1228,7 @@ namespace RVX::SceneECS
         std::shared_ptr<Detail::SceneCommandSubmissionState> m_commandSubmissionState;
         SceneSnapshotBuilder m_sceneSnapshotBuilder;
         uint64 m_frozenMeshProjectionReuses = 0;
-        SceneFeatureSnapshotStore m_featureSnapshotStore;
+        SceneRenderChannels m_renderChannels{m_registry};
         SceneSkinningSnapshotStore m_skinningSnapshotStore;
         std::shared_ptr<const FrozenSceneSnapshot> m_latestFrozenSnapshot;
         std::optional<ECS::ProcessorPhase> m_executingProcessorPhase;
@@ -1375,6 +1325,11 @@ namespace RVX::SceneECS
             }
             else
             {
+                if constexpr (ModuleFragment<T>)
+                {
+                    if (!m_runtime->m_fragmentOwners.Accepts(typeid(T)))
+                        return RejectRecording(ECS::CommandError::OperationRejected);
+                }
                 try
                 {
                     m_fragmentRecorders.emplace_back(
@@ -1653,7 +1608,6 @@ namespace RVX::SceneECS
                 });
             }
         }
-
 
         template<ECS::Fragment T>
         [[nodiscard]] SceneCommandReceipt Set(ECS::EntityHandle entity, T value)

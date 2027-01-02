@@ -10,14 +10,11 @@
 #include "AnimationSceneAdapters/ECS/AnimationEcsBridge.h"
 #include "AnimationSceneAdapters/ECS/EcsAnimationAssetService.h"
 #include "AnimationSceneAdapters/ECS/ResourceAnimationEcsEvaluator.h"
-#include "Audio/ECS/AudioEcsBridge.h"
+#include "../Modules/WorldModules.h"
 #include "Engine/ECS/IWorldEcsRuntimeServices.h"
-#include "Physics/PhysicsWorld.h"
-#include "PhysicsSceneAdapters/ECS/PhysicsEcsBridge.h"
 #include "ResourceSceneAdapters/ECS/EcsEnvironmentLoadCoordinator.h"
 #include "ResourceSceneAdapters/ECS/EcsSceneAssetLoadCoordinator.h"
 #include "Scene/ECS/SceneEcsRuntime.h"
-#include "Scripting/ECS/ScriptEcsBridge.h"
 
 #include <memory>
 #include <optional>
@@ -32,41 +29,9 @@ namespace RVX::Resource
 
 namespace RVX
 {
-    namespace Particle
-    {
-        class IParticleEcsGateway;
-        class ParticleEcsBridge;
-    }
-
-    namespace Water
-    {
-        class IWaterEcsGateway;
-        class WaterEcsBridge;
-    }
-
-    namespace Terrain
-    {
-        class ITerrainEcsGateway;
-        class TerrainEcsBridge;
-    }
-
-    /** @brief Flat non-owning feature bridge diagnostics safe to expose from this assembly. */
-    struct WorldEcsFeatureBridgeDiagnostics
-    {
-        uint32 bindingCount = 0;
-        uint32 outstandingRuntimeCount = 0;
-        uint32 publishedSnapshotCount = 0;
-        uint32 pendingCleanupCount = 0;
-        uint64 structuralContinuityLossCount = 0;
-        uint64 cleanupContinuityLossCount = 0;
-        uint64 authoritativeReconcileCount = 0;
-    };
-
     /** @brief Construction-only dependencies for one isolated ECS World runtime. */
     struct WorldEcsRuntimeCompositionOptions
     {
-        Physics::PhysicsWorldConfig physicsConfig{};
-        bool enablePhysics = true;
         bool enableAnimation = true;
         AnimationSceneAdapters::AnimationEcsPoseEvaluator animationEvaluator{};
         /** Optional shared owner whose callback is injected into AnimationEcsBridge. */
@@ -75,16 +40,8 @@ namespace RVX
         /** Optional shared owner whose resolver must be created by animationAssetService. */
         std::shared_ptr<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>
             resourceAnimationEvaluator;
-        /** Optional gateway which must outlive this composition. */
-        Audio::IAudioEcsPlaybackGateway* audioGateway = nullptr;
-        /** Optional gateway which must outlive this composition. */
-        Scripting::IScriptEcsExecutionGateway* scriptGateway = nullptr;
-        /** Optional Engine-global gateway which must outlive this composition. */
-        Particle::IParticleEcsGateway* particleGateway = nullptr;
-        /** Optional Engine-global gateway which must outlive this composition. */
-        Water::IWaterEcsGateway* waterGateway = nullptr;
-        /** Optional Engine-global gateway which must outlive this composition. */
-        Terrain::ITerrainEcsGateway* terrainGateway = nullptr;
+        /** The modules of the engine, already started. They must outlive this composition. */
+        const ModuleHost* modules = nullptr;
     };
 
     /** @brief Per-frame Scene input owned by the World clock. Render publishes separately. */
@@ -114,20 +71,12 @@ namespace RVX
         bool shutdownBegun = false;
         bool shutdownComplete = false;
         bool processorsCleared = false;
-        bool physicsInitialized = false;
         uint32 trackedModelRequestCount = 0;
         uint32 trackedEnvironmentRequestCount = 0;
         std::optional<AnimationSceneAdapters::EcsAnimationAssetServiceSceneDiagnosticsSnapshot>
             animationAssetService;
         SceneECS::SceneEcsDiagnosticsSnapshot scene;
-        Physics::PhysicsRuntimeDiagnosticsSnapshot physics;
-        PhysicsSceneAdapters::PhysicsEcsBridgeDiagnosticsSnapshot physicsBridge;
         AnimationSceneAdapters::AnimationEcsBridgeDiagnosticsSnapshot animationBridge;
-        std::optional<Audio::AudioEcsBridgeDiagnosticsSnapshot> audioBridge;
-        std::optional<Scripting::ScriptEcsBridgeDiagnosticsSnapshot> scriptBridge;
-        std::optional<WorldEcsFeatureBridgeDiagnostics> particleBridge;
-        std::optional<WorldEcsFeatureBridgeDiagnostics> waterBridge;
-        std::optional<WorldEcsFeatureBridgeDiagnostics> terrainBridge;
         std::optional<AnimationSceneAdapters::ResourceAnimationEcsEvaluatorDiagnosticsSnapshot>
             resourceAnimationEvaluator;
         std::optional<EcsRenderEntityRetirementDiagnostics> genericRetirement;
@@ -138,10 +87,9 @@ namespace RVX
     /**
      * @brief Non-owning pure-ECS World assembly which does not alter legacy World composition.
      *
-     * The caller owns the Scene runtime, render pipeline, optional Resource subsystem, and
-     * optional Audio/Script gateways. This owner creates enabled bridge state after initializing
-     * any required physics state, compiles all registrations as one transaction, and leaves
-     * failed shutdown evidence intact for the host to continue ticking.
+     * The caller owns the Scene runtime, render pipeline, and optional Resource subsystem.
+     * This owner creates enabled bridge state, compiles all registrations as one transaction,
+     * and leaves failed shutdown evidence intact for the host to continue ticking.
      */
     class WorldEcsRuntimeComposition final : public IWorldEcsRuntimeServices
     {
@@ -201,10 +149,6 @@ namespace RVX
             AnimationSceneAdapters::EcsAnimationAssetLoadRef request,
             SceneECS::SceneEntityRef targetEntity,
             uint32 animationClipOrdinal = 0) override;
-        [[nodiscard]] WorldEcsAnimationPhysicsBindingResult
-        BindAnimationRootMotionPhysics(
-            SceneECS::SceneEntityRef targetEntity) override;
-
         [[nodiscard]] WorldEcsRuntimeServicesDiagnostics
         GetRuntimeDiagnostics() const override;
 
@@ -230,15 +174,6 @@ namespace RVX
         [[nodiscard]] bool NeedsRenderPublicationDuringShutdown() const noexcept;
         [[nodiscard]] WorldEcsRuntimeCompositionDiagnostics GetDiagnostics() const;
 
-        [[nodiscard]] Physics::PhysicsWorld& GetPhysicsWorld() noexcept { return m_physicsWorld; }
-        [[nodiscard]] const Physics::PhysicsWorld& GetPhysicsWorld() const noexcept
-        {
-            return m_physicsWorld;
-        }
-        [[nodiscard]] PhysicsSceneAdapters::PhysicsEcsBridge* GetPhysicsBridge() noexcept
-        {
-            return m_physicsBridge.get();
-        }
         [[nodiscard]] AnimationSceneAdapters::AnimationEcsBridge* GetAnimationBridge() noexcept
         {
             return m_animationBridge.get();
@@ -273,15 +208,8 @@ namespace RVX
         Resource::ResourceSubsystem* m_resources = nullptr;
         WorldEcsRuntimeCompositionOptions m_options;
 
-        // PhysicsWorld precedes all bridges so it outlives PhysicsEcsBridge destruction.
-        Physics::PhysicsWorld m_physicsWorld;
-        std::unique_ptr<PhysicsSceneAdapters::PhysicsEcsBridge> m_physicsBridge;
         std::unique_ptr<AnimationSceneAdapters::AnimationEcsBridge> m_animationBridge;
-        std::unique_ptr<Audio::AudioEcsBridge> m_audioBridge;
-        std::unique_ptr<Scripting::ScriptEcsBridge> m_scriptBridge;
-        std::unique_ptr<Particle::ParticleEcsBridge> m_particleBridge;
-        std::unique_ptr<Water::WaterEcsBridge> m_waterBridge;
-        std::unique_ptr<Terrain::TerrainEcsBridge> m_terrainBridge;
+        WorldModules m_worldModules;
         std::unique_ptr<EcsRenderEntityRetirementCoordinator> m_genericRetirement;
         std::unique_ptr<ResourceSceneAdapters::EcsSceneAssetLoadCoordinator> m_modelCoordinator;
         std::unique_ptr<ResourceSceneAdapters::EcsEnvironmentLoadCoordinator>

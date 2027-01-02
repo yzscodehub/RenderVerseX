@@ -3,6 +3,7 @@
  * @brief Recording-isolated transparent geometry pass implementation.
  */
 
+#include "Features/TransparentDrawQueue.h"
 #include "Render/Passes/TransparentPass.h"
 #include "Render/Animation/RenderDeformationFrameResources.h"
 
@@ -170,6 +171,7 @@ namespace RVX
             PipelineCache* pipelineCache = nullptr;
             MaterialSystem* materialSystem = nullptr;
             RasterObjectBindingSnapshot bindings{};
+            std::shared_ptr<TransparentDrawQueue> featureDraws;
             RGTextureHandle colorHandle{};
             RGTextureHandle depthHandle{};
             RGTextureHandle opaqueSceneColorPyramidReadHandle{};
@@ -209,7 +211,6 @@ namespace RVX
             bool stagedRecording = false;
             uint64 captureRequestId = 0;
             bool publishLightingEvidence = true;
-            uint64 translucencyPlanIdentityHash = 0;
             // The staged state owns this prepared payload. Keep the reverse
             // execution lookup non-owning so the prepared recording cannot
             // form a self-cycle that retains per-frame material descriptors.
@@ -1921,6 +1922,16 @@ namespace RVX
                     continue;
                 }
 
+                const RenderDrawItem& item = data.frameSnapshot->transparentDrawItems[draw.sourceOrdinal];
+                if (data.featureDraws && data.featureDraws->HasDrawBehind(item))
+                {
+                    ctx.EndRenderPass();
+                    data.featureDraws->DrawBehind(item, context);
+                    ctx.BeginRenderPass(renderPassDesc);
+                    ctx.SetViewport(viewport);
+                    ctx.SetScissor(scissor);
+                    currentPipeline = nullptr;
+                }
                 RHIPipeline* pipeline = draw.pipeline.Get();
                 if (pipeline != currentPipeline)
                 {
@@ -1986,6 +1997,8 @@ namespace RVX
                 }
             }
             ctx.EndRenderPass();
+            if (data.featureDraws)
+                data.featureDraws->DrawRest(context);
             const bool succeeded = !executionFailed &&
                 (data.stagedRecording
                      ? executedStageDrawCount == data.draws.size()
@@ -2037,16 +2050,6 @@ namespace RVX
         }
         std::lock_guard lock(m_state->mutex);
         return m_state->stats.prepared && !m_state->stats.preparationFailed;
-    }
-
-    uint64 TransparentPass::PreparedTranslucencyRecording::GetPlanIdentityHash() const noexcept
-    {
-        if (m_state == nullptr)
-        {
-            return 0;
-        }
-        std::lock_guard lock(m_state->mutex);
-        return m_state->stats.planIdentityHash;
     }
 
     TransparentStagedRecordingStats
@@ -2115,7 +2118,7 @@ namespace RVX
             std::lock_guard lock(state->mutex);
             state->stats.prepared = false;
             state->stats.preparationFailed = true;
-            // Only a validated plan may write to the supplied results owner.
+            // Only the owner of this recording may write its results.
             if (OwnsMeshResults(state->prepared))
             {
                 auto& stats = state->prepared.results->transparentStats;
@@ -2124,42 +2127,12 @@ namespace RVX
             }
         }
 
-        [[nodiscard]] bool HasExactStagedPlanInventory(
-            const TranslucencyFramePlan& plan,
-            const RenderPassRecordContext& context,
-            const std::vector<RenderDrawItem>& drawItems) noexcept
+        [[nodiscard]] bool CanDrawAll(const std::vector<RenderDrawItem>& drawItems) noexcept
         {
-            if (!plan.IsExecutable() || plan.HasRequiredCapabilityFailure() ||
-                plan.GetIdentityHash() == 0 ||
-                plan.GetFrameIdentity() != context.featureFrameIdentity ||
-                plan.GetViewIdentity() != context.featureViewIdentity ||
-                context.identity.frameSequence !=
-                    plan.GetFrameIdentity().frameSequence ||
-                !IsTransparentDrawListStrictlyOrdered(drawItems) ||
-                plan.GetMeshSourceIdentityHash() == 0 ||
-                plan.GetMeshSourceIdentityHash() !=
-                    BuildTransparentDrawSourceIdentityHash(drawItems) ||
-                plan.GetSummary().meshCandidateCount != drawItems.size())
-            {
-                return false;
-            }
-
-            for (uint32 sourceOrdinal = 0;
-                 sourceOrdinal < static_cast<uint32>(drawItems.size());
-                 ++sourceOrdinal)
-            {
-                const TranslucencyPlanEntry* const entry = plan.FindEntry(
-                    TranslucencySourceKind::Mesh, sourceOrdinal);
-                if (entry == nullptr || entry->sourceOrdinal != sourceOrdinal || entry->sourceIdentityHash == 0 ||
-                    entry->sourceIdentityHash != BuildTransparentDrawItemIdentityHash(drawItems[sourceOrdinal]) ||
-                    entry->firstItem != 0 || entry->itemCount != 1 || entry->route == TranslucencyRoute::Unsupported ||
-                    (entry->route != TranslucencyRoute::SortedRefraction &&
-                     entry->route != TranslucencyRoute::DirectAdditive))
-                {
-                    return false;
-                }
-            }
-            return true;
+            return IsTransparentDrawListStrictlyOrdered(drawItems) &&
+                std::ranges::none_of(
+                       drawItems, [](const RenderDrawItem& item)
+                       { return ResolveTranslucencyRoute(item.packet.pipelineKey) == TranslucencyRoute::Unsupported; });
         }
 
         [[nodiscard]] bool PrepareStagedSkinningPalettes(
@@ -2218,14 +2191,11 @@ namespace RVX
 
     } // namespace
 
-    TransparentPass::PreparedTranslucencyRecording
-    TransparentPass::PrepareTranslucencyRecording(
-        const TranslucencyFramePlan& plan,
+    TransparentPass::PreparedTranslucencyRecording TransparentPass::PrepareTranslucencyRecording(
         const RenderPassRecordContext& context)
     {
         auto state = std::make_shared<TransparentStagedRecordingState>();
         state->viewIdentity = context.featureViewIdentity;
-        state->stats.planIdentityHash = plan.GetIdentityHash();
         state->stats.preparationCount = 1;
 
         const bool sourceContextValid = !context.legacyAdapter &&
@@ -2238,12 +2208,9 @@ namespace RVX
             context.results->identity == context.identity;
         const bool suppliedSnapshotCompatible = context.frameSnapshot == nullptr ||
             context.frameSnapshot->identity == context.identity;
-        if (!sourceContextValid || !suppliedResultsCompatible ||
-            !suppliedSnapshotCompatible || !m_enabled ||
-            m_pipelineCache == nullptr || m_materialSystem == nullptr ||
-            m_resourceRegistry == nullptr ||
-            !HasExactStagedPlanInventory(
-                plan, context, context.frameSnapshot->transparentDrawItems))
+        if (!sourceContextValid || !suppliedResultsCompatible || !suppliedSnapshotCompatible || !m_enabled ||
+            m_pipelineCache == nullptr || m_materialSystem == nullptr || m_resourceRegistry == nullptr ||
+            !CanDrawAll(context.frameSnapshot->transparentDrawItems))
         {
             FailStagedPreparation(state);
             return PreparedTranslucencyRecording(std::move(state));
@@ -2277,7 +2244,6 @@ namespace RVX
         if (context.renderScene &&
             context.renderScene->GetAcceptedHeader().sequence == execution.identity.frameSequence)
             prepared.captureRequestId = context.renderScene->GetCaptureRequest().requestId;
-        prepared.translucencyPlanIdentityHash = plan.GetIdentityHash();
         prepared.stagedState = state;
 
         BeginMeshAccounting(prepared);
@@ -2315,12 +2281,8 @@ namespace RVX
         {
             const RenderDrawItem& item =
                 context.frameSnapshot->transparentDrawItems[sourceOrdinal];
-            const TranslucencyPlanEntry* const entry = plan.FindEntry(
-                TranslucencySourceKind::Mesh, sourceOrdinal);
-            const auto result = entry
-                ? PrepareDrawRecord(prepared, materialSnapshots, item, entry->route,
-                                    sourceOrdinal, &staged)
-                : DrawPreparationResult::SkippedResource;
+            const TranslucencyRoute route = ResolveTranslucencyRoute(item.packet.pipelineKey);
+            const auto result = PrepareDrawRecord(prepared, materialSnapshots, item, route, sourceOrdinal, &staged);
             if (result != DrawPreparationResult::Prepared)
             {
                 if (result == DrawPreparationResult::SkippedMaterial)
@@ -2332,7 +2294,7 @@ namespace RVX
             }
 
             ++state->stats.plannedMeshDrawCount;
-            switch (entry->route)
+            switch (route)
             {
                 case TranslucencyRoute::SortedRefraction:
                     ++state->stats.sortedRefractionDrawCount;
@@ -2353,11 +2315,9 @@ namespace RVX
         return PreparedTranslucencyRecording(std::move(state));
     }
 
-    bool TransparentPass::RecordDirect(
-        RenderGraph& graph,
-        PreparedTranslucencyRecording& prepared,
-        RGTextureHandle sceneHDR,
-        RGTextureHandle reactiveMask)
+    bool TransparentPass::RecordDirect(RenderGraph& graph, PreparedTranslucencyRecording& prepared,
+                                       RGTextureHandle sceneHDR, RGTextureHandle reactiveMask,
+                                       std::shared_ptr<TransparentDrawQueue> featureDraws)
     {
         const std::shared_ptr<TransparentStagedRecordingState>& state =
             prepared.m_state;
@@ -2381,6 +2341,7 @@ namespace RVX
             static_cast<GraphPassMetadata&>(passData) = state->prepared;
             passData.draws = state->prepared.draws;
             passData.publishLightingEvidence = true;
+            passData.featureDraws = std::move(featureDraws);
             drawCount = static_cast<uint32>(passData.draws.size());
         }
         if (drawCount == 0)
@@ -2396,9 +2357,10 @@ namespace RVX
                 data.execution.view.colorTarget = sceneHDR;
                 data.execution.view.reactiveMaskTarget = reactiveMask;
                 if (!PrepareRecording(data, builder))
-                {
                     data.draws.clear();
-                }
+                else if (data.featureDraws)
+                    data.featureDraws->Setup(builder, data.colorViewHandle, data.depthViewHandle,
+                                             data.reactiveMaskHandle, data.reactiveMaskViewHandle);
             },
             [state](const GraphPassData& data, RenderGraphPassContext& context)
             {

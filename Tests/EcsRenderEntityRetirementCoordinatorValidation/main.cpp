@@ -73,7 +73,7 @@ namespace
         {
             Entry* entry = Find(token);
             if (entry == nullptr ||
-                (entry->state != EcsSceneAssetRetirementProofState::Presented &&
+                (entry->state != EcsSceneAssetRetirementProofState::Completed &&
                  entry->state != EcsSceneAssetRetirementProofState::NeverPublished &&
                  entry->state != EcsSceneAssetRetirementProofState::BackendDrained))
             {
@@ -213,7 +213,7 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     ASSERT_EQ(gateway.GetRequests().front().members.size(), 1u);
     EXPECT_EQ(gateway.GetRequests().front().members.front(), entity);
 
-    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Presented);
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Completed);
     TickSuccessfully(runtime);
     EXPECT_TRUE(coordinator.HasOutstandingRetirements());
     TickSuccessfully(runtime);
@@ -329,7 +329,7 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     gateway.SetBeginMode(FakeProofGateway::BeginMode::Accept);
     TickSuccessfully(runtime);
     EXPECT_EQ(gateway.GetBeginCallCount(), 2u);
-    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Presented);
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Completed);
     TickSuccessfully(runtime);
     TickSuccessfully(runtime);
 
@@ -352,7 +352,7 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     EXPECT_TRUE(coordinator.HasOutstandingRetirements());
     EXPECT_EQ(coordinator.GetDiagnostics().retirementQueryFailureCount, 1u);
 
-    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Presented);
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Completed);
     TickSuccessfully(runtime);
     TickSuccessfully(runtime);
     EXPECT_FALSE(coordinator.HasOutstandingRetirements());
@@ -369,7 +369,7 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     RequestRenderRetirement(runtime, entity);
 
     TickSuccessfully(runtime);
-    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Presented);
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Completed);
     TickSuccessfully(runtime);
     gateway.RejectNextProofAcknowledgement();
     TickSuccessfully(runtime);
@@ -467,7 +467,7 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
     EXPECT_FALSE(coordinator.PrepareForShutdown());
     EXPECT_TRUE(coordinator.GetDiagnostics().shutdownRequested);
 
-    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Presented);
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Completed);
     TickSuccessfully(runtime);
     TickSuccessfully(runtime);
     EXPECT_TRUE(coordinator.PrepareForShutdown());
@@ -488,7 +488,7 @@ TEST(EcsRenderEntityRetirementCoordinatorValidation,
         EXPECT_TRUE(coordinator.HasOutstandingRetirements());
     }
 
-    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Presented);
+    gateway.SetOnlyProofState(EcsSceneAssetRetirementProofState::Completed);
     TickSuccessfully(runtime);
     TickSuccessfully(runtime);
 

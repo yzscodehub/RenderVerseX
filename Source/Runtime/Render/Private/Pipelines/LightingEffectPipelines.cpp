@@ -398,7 +398,7 @@ namespace
             // One closed descriptor ABI is deliberately shared by injection,
             // integration, temporal resolve, and HDR composite.  Stage-specific
             // inputs are bound at stable slots; a stage never reinterprets an SRV as
-            // a UAV.  This keeps DX12/Vulkan/Metal reflection and graph lifetime
+            // a UAV.  This keeps DX12/Vulkan reflection and graph lifetime
             // rules identical for the complete primitive.
             RHIDescriptorSetLayoutDesc setLayoutDesc;
             setLayoutDesc.debugName = "FroxelVolumetricLightingSetLayout";

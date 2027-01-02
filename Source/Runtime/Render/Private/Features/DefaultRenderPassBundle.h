@@ -3,10 +3,12 @@
 #include "Render/Passes/IRenderPass.h"
 #include "Render/Passes/ShadowPass.h"
 #include "Renderer/RenderPassRegistry.h"
+#include "RenderContracts/RenderFeatureFactory.h"
 
 #include <cstddef>
 #include <memory>
 #include <type_traits>
+#include <vector>
 
 namespace RVX
 {
@@ -19,11 +21,9 @@ namespace RVX
     class MaterialSystem;
     class PipelineCache;
     class RayTracingSceneManager;
-    class RiverRenderer;
     class RenderResourceRegistry;
     class RenderSubmissionTracker;
     class ResourceViewCache;
-    struct RenderFeatureSnapshot;
 
     /**
      * @brief Construction-only dependencies for the built-in raster pass set.
@@ -44,8 +44,9 @@ namespace RVX
         RayTracingSceneManager* rayTracingScene = nullptr;
         RenderSubmissionTracker* submissionTracker = nullptr;
         IShaderProgramProvider* shaderProgramProvider = nullptr;
-        const RenderFeatureSnapshot* featureSnapshot = nullptr;
         ShadowPassConfig shadowConfig{};
+        /** Features of modules. They draw after the opaque objects and before the transparent ones. */
+        std::vector<RenderFeatureFactory> moduleFeatures{};
         bool reverseZ = false;
     };
 
@@ -101,7 +102,6 @@ namespace RVX
         [[nodiscard]] bool RemovePass(const char* name);
         void Clear() noexcept;
         [[nodiscard]] size_t GetPassCount() const noexcept;
-        [[nodiscard]] RiverRenderer* GetRiverRenderer() noexcept { return m_river.get(); }
 
     private:
         friend class DefaultRenderComposition;
@@ -118,7 +118,6 @@ namespace RVX
 
         std::unique_ptr<RenderPassRegistry> m_registry;
         std::unique_ptr<DeferredLightingPass> m_deferredLighting;
-        std::unique_ptr<RiverRenderer> m_river;
     };
 
     /** Construct the complete built-in pass set in its sole ownership site. */

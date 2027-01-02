@@ -21,7 +21,6 @@ namespace RVX
     {
         None = 0,
         NativeTimeline,
-        CompatibilityWaitIdle,
     };
 
     /** @brief One comparable point on exactly one physical queue-domain timeline. */
@@ -52,8 +51,7 @@ namespace RVX
 
     constexpr bool IsDeclaredQueueCompletionMode(RHIQueueCompletionMode mode)
     {
-        return mode == RHIQueueCompletionMode::NativeTimeline ||
-               mode == RHIQueueCompletionMode::CompatibilityWaitIdle;
+        return mode == RHIQueueCompletionMode::NativeTimeline;
     }
 
     constexpr bool TryGetGPUQueueDomain(const RHIQueueTopology& topology,
@@ -72,5 +70,4 @@ namespace RVX
 
     const char* GetGPUQueueDomainName(GPUQueueDomain domain);
     const char* GetRHIQueueCompletionModeName(RHIQueueCompletionMode mode);
-
 } // namespace RVX

@@ -17,9 +17,7 @@
 #include "Samples/SampleAssetCatalog.h"
 #include "Samples/SampleFeatureReporter.h"
 #include "Samples/SampleInfo.h"
-#include "Samples/SampleParticleVfxDiagnostics.h"
 #include "Samples/SampleRenderQualityDiagnostics.h"
-#include "Samples/SampleWaterSurfaceDiagnostics.h"
 
 #include <array>
 #include <cmath>
@@ -166,7 +164,7 @@ namespace RVX
         const RenderExecutionReceipt& receipt, uint64 expectedPresentedFrame) noexcept;
 
     /** @brief Current JSON schema version written by sample report producers. */
-    inline constexpr uint32 RVX_SAMPLE_REPORT_SCHEMA_VERSION = 36;
+    inline constexpr uint32 RVX_SAMPLE_REPORT_SCHEMA_VERSION = 37;
     /** Optional room study diagnostics use the current visual-contract report. */
     inline constexpr uint32 RVX_SAMPLE_REPORT_ROOM_GI_SSR_SCHEMA_VERSION = 36;
     inline constexpr uint32
@@ -188,10 +186,6 @@ namespace RVX
         RVX_SAMPLE_REPORT_PRE_TRANSLUCENCY_EXECUTION_SCHEMA_VERSION = 27;
     inline constexpr uint32
         RVX_SAMPLE_REPORT_PRE_COOKED_ONLY_ADMISSION_SCHEMA_VERSION = 28;
-    inline constexpr uint32
-        RVX_SAMPLE_REPORT_PRE_PARTICLE_VFX_EXECUTION_SCHEMA_VERSION = 29;
-    inline constexpr uint32
-        RVX_SAMPLE_REPORT_PRE_WATER_SURFACE_EXECUTION_SCHEMA_VERSION = 30;
     inline constexpr uint32
         RVX_SAMPLE_REPORT_PRE_RUNTIME_ONLY_COMPOSITION_SCHEMA_VERSION = 31;
     inline constexpr uint32
@@ -1173,72 +1167,6 @@ namespace RVX
         }
     };
 
-    /**
-     * @brief Presentation-bound proof that the translucent feature completed
-     *        one weighted-blended OIT transaction.
-     *
-     * The projection deliberately contains only stable receipt facts. Sample
-     * scenarios cannot infer it from quality policy, material authoring, or
-     * graph scheduling: a presented, current renderer receipt must prove the
-     * clear, at least one mesh/particle accumulation contributor, and the
-     * composite in that exact order.
-     */
-    struct SampleWeightedBlendedOITExecutionDiagnostics
-    {
-        bool available = false;
-        uint32 executionReceiptSchemaVersion = 0;
-        bool executionReceiptStructurallyValid = false;
-        bool executionReceiptAvailable = false;
-        bool executionReceiptGraphComposed = false;
-        bool executionReceiptExecutionSucceeded = false;
-        bool executionReceiptPresented = false;
-        bool executionReceiptSucceeded = false;
-        uint64 frameFeatureSequence = 0;
-        uint64 receiptFrameSequence = 0;
-        uint64 lastPresentedFrameSequence = 0;
-        bool presentedFrameAligned = false;
-        bool mainView = false;
-
-        bool featureFound = false;
-        bool featureSelected = false;
-        bool featureRequired = false;
-        bool featureExecuted = false;
-        bool featureFallbackUsed = false;
-        bool allFeatureGraphPassesExecuted = false;
-        uint32 featureGraphPassCount = 0;
-        uint32 featureExecutedGraphPassCount = 0;
-        uint32 clearGraphPassCount = 0;
-        uint32 meshWeightedGraphPassCount = 0;
-        uint32 particleWeightedGraphPassCount = 0;
-        uint32 compositeGraphPassCount = 0;
-        bool passOrderValid = false;
-        std::string diagnostic;
-
-        [[nodiscard]] bool HasQualifiedExecution() const noexcept
-        {
-            const bool presentedMainView =
-                presentedFrameAligned && frameFeatureSequence != 0 &&
-                frameFeatureSequence == receiptFrameSequence &&
-                receiptFrameSequence == lastPresentedFrameSequence && mainView;
-            const uint32 weightedContributorCount =
-                meshWeightedGraphPassCount + particleWeightedGraphPassCount;
-            return available &&
-                   IsCurrentRenderExecutionReceiptSchema(
-                       executionReceiptSchemaVersion) &&
-                   executionReceiptStructurallyValid &&
-                   executionReceiptAvailable && executionReceiptGraphComposed &&
-                   executionReceiptExecutionSucceeded &&
-                   executionReceiptPresented && executionReceiptSucceeded &&
-                   presentedMainView && featureFound && featureSelected &&
-                   featureRequired && featureExecuted && !featureFallbackUsed &&
-                   featureGraphPassCount != 0 &&
-                   featureExecutedGraphPassCount == featureGraphPassCount &&
-                   allFeatureGraphPassesExecuted && clearGraphPassCount == 1 &&
-                   weightedContributorCount != 0 && compositeGraphPassCount == 1 &&
-                   passOrderValid && diagnostic.empty();
-        }
-    };
-
     struct SampleGeometryPageActivity
     {
         uint64 assetId = 0;
@@ -1359,13 +1287,6 @@ namespace RVX
         SampleToonLightingExecutionDiagnostics toonLightingActualExecution{};
         /** Exact, main-view execution projection for HDR Toon outlines. */
         SampleToonOutlineExecutionDiagnostics toonOutlineActualExecution{};
-        /** Exact, main-view execution projection for GFX17 CPU billboard VFX. */
-        SampleParticleVfxExecutionDiagnostics particleVfxActualExecution{};
-        /** Exact, main-view execution projection for GFX18 Gerstner water. */
-        SampleWaterSurfaceExecutionDiagnostics waterSurfaceActualExecution{};
-        /** Exact main-view receipt projection for GFX22 weighted-blended OIT. */
-        SampleWeightedBlendedOITExecutionDiagnostics
-            weightedBlendedOITActualExecution{};
         /** Renderer-owned GFX15 sorted-translucency receipt facts. */
         uint32 transparentAlphaBlendDrawCount = 0;
         uint32 transparentPremultipliedDrawCount = 0;
@@ -1630,7 +1551,7 @@ namespace RVX
         uint64 localIrradianceExecutedFrame = 0;
         uint64 localIrradiancePresentedFrame = 0;
         DeferredDirectInstancingDiagnostics deferredInstancing{};
-        uint32 vegetationVelocityDraws = 0;
+        uint32 windVelocityDraws = 0;
     };
 
     /** @brief One resolved asset and its provenance in a sample report. */
@@ -1852,14 +1773,8 @@ namespace RVX
         uint64 rejectedCommandBufferCount = 0;
         uint64 localTransformWriteVersion = 0;
         uint64 renderWorldTransformWriteVersion = 0;
-        uint32 physicsBodySideTableEntryCount = 0;
         uint32 animationBindingSideTableEntryCount = 0;
         uint32 resourceAnimationPlaybackSideTableEntryCount = 0;
-        uint32 audioPlaybackSideTableEntryCount = 0;
-        uint32 scriptInstanceSideTableEntryCount = 0;
-        uint32 particleFeatureSnapshotCount = 0;
-        uint32 waterFeatureSnapshotCount = 0;
-        uint32 terrainFeatureSnapshotCount = 0;
         uint32 trackedModelRequestCount = 0;
         uint32 trackedEnvironmentRequestCount = 0;
         uint32 trackedAnimationRequestCount = 0;
@@ -1891,11 +1806,6 @@ namespace RVX
         std::string requestedRenderPath = "auto";
         /** Completion-qualified path executed by the reported presented frame. */
         std::string actualRenderPath = "unavailable";
-        /** Live PhysicsWorld backend receipt, or unavailable without a subsystem. */
-        std::string requestedPhysicsBackend = "unavailable";
-        std::string actualPhysicsBackend = "unavailable";
-        bool physicsBackendFallbackActive = false;
-        bool physicsDiagnosticsAvailable = false;
         bool diagnostics = false;
         std::filesystem::path screenshotPath;
         std::string assetId;
@@ -2015,12 +1925,6 @@ namespace RVX
             const RenderDiagnosticsSnapshot& renderDiagnostics);
     [[nodiscard]] SampleToonOutlineExecutionDiagnostics
         ProjectSampleToonOutlineExecutionDiagnostics(
-            const RenderDiagnosticsSnapshot& renderDiagnostics);
-    [[nodiscard]] SampleParticleVfxExecutionDiagnostics
-        ProjectSampleParticleVfxExecutionDiagnostics(
-            const RenderDiagnosticsSnapshot& renderDiagnostics);
-    [[nodiscard]] SampleWaterSurfaceExecutionDiagnostics
-        ProjectSampleWaterSurfaceExecutionDiagnostics(
             const RenderDiagnosticsSnapshot& renderDiagnostics);
 
     /** Terminal state of the exact presented Toon-outline qualification target. */

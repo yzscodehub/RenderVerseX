@@ -151,10 +151,7 @@ namespace
         RHIBackendType backend,
         uint32 width) noexcept
     {
-        const uint32 alignment = backend == RHIBackendType::DX12 ||
-                                      backend == RHIBackendType::Metal
-                                  ? 256U
-                                  : 1U;
+        const uint32 alignment = backend == RHIBackendType::DX12 ? 256U : 1U;
         const uint64 aligned =
             (static_cast<uint64>(width) + alignment - 1U) &
             ~static_cast<uint64>(alignment - 1U);
@@ -202,8 +199,7 @@ namespace
     [[nodiscard]] bool IsCompletionSatisfied(
         GPUCompletionStatus status) noexcept
     {
-        return status == GPUCompletionStatus::Completed ||
-               status == GPUCompletionStatus::CompatibilityWaitIdle;
+        return status == GPUCompletionStatus::Completed;
     }
 
     [[nodiscard]] uint32 CalculateMipCount(uint32 width, uint32 height) noexcept

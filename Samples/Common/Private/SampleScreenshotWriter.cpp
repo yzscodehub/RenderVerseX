@@ -67,11 +67,7 @@ namespace RVX
         stream << "P6\n" << capture.width << " " << capture.height << "\n255\n";
         for (uint32 y = 0; y < capture.height; ++y)
         {
-            const uint32 sourceY = capture.originBottomLeft
-                                       ? capture.height - 1u - y
-                                       : y;
-            const uint8* row = capture.bytes.data() +
-                               static_cast<uint64>(sourceY) * capture.rowPitch;
+            const uint8* row = capture.bytes.data() + static_cast<uint64>(y) * capture.rowPitch;
             for (uint32 x = 0; x < capture.width; ++x)
             {
                 const uint8* pixel = row +

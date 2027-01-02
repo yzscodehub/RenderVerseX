@@ -21,6 +21,7 @@ namespace RVX::ResourceSceneAdapters
         Resource::ResourceLoadHandle<Resource::ModelResource> request;
         Resource::ResourceHandle<Resource::ModelResource> model;
         Resource::AssetResidencyLease residencyLease;
+        ModelAnimationStart animation;
         PreparedModelBatch batch;
         std::vector<ECS::EntityHandle> meshMembers;
         std::vector<PreparedModelNodeId> preparedMeshNodeIds;
@@ -183,6 +184,7 @@ namespace RVX::ResourceSceneAdapters
 
         auto entry = std::make_unique<Entry>();
         entry->request = std::move(request);
+        entry->animation = std::move(desc.animation);
         entry->status.request = entry->request.GetSnapshot();
         entry->status.assetKey = entry->status.request.assetKey;
         entry->status.sceneRuntimeId = desc.expectedSceneRuntimeId.IsValid() ?
@@ -1001,23 +1003,16 @@ namespace RVX::ResourceSceneAdapters
                      proof.diagnostic.empty() ? "Render retirement proof failed." : proof.diagnostic);
                 return false;
             }
-            const bool withoutPresentation =
-                proof.state == EcsSceneAssetRetirementProofState::NeverPublished ||
+            const bool withoutRemoval = proof.state == EcsSceneAssetRetirementProofState::NeverPublished ||
                 proof.state == EcsSceneAssetRetirementProofState::BackendDrained;
-            if (proof.state != EcsSceneAssetRetirementProofState::Presented &&
-                !withoutPresentation)
+            if (proof.state != EcsSceneAssetRetirementProofState::Completed && !withoutRemoval)
             {
                 return true;
             }
-            if ((!withoutPresentation &&
-                 (proof.appliedRenderSceneRevision == 0 ||
-                  proof.presentedFrameSequence == 0)) ||
-                (withoutPresentation &&
-                 (proof.appliedRenderSceneRevision != 0 ||
-                  proof.presentedFrameSequence != 0)))
+            if (withoutRemoval != (proof.appliedRenderSceneRevision == 0))
             {
                 Fail(entry, EcsSceneAssetLoadState::FailedRetained,
-                     "Render retirement evidence carried an invalid presentation revision/frame pair.");
+                     "Render retirement evidence does not match its scene revision.");
                 return false;
             }
 
@@ -1184,11 +1179,13 @@ namespace RVX::ResourceSceneAdapters
                     }
                     {
                         PreparedModelBatchBuildReceipt built =
-                            PreparedModelBatchBuilder::Build(*entry.model);
+                            PreparedModelBatchBuilder::Build(*entry.model, entry.animation);
                         if (!built.IsPrepared())
                         {
                             Fail(entry, EcsSceneAssetLoadState::Failed,
-                                 "Published ModelResource did not satisfy ECS batch prerequisites.");
+                                 built.error == PreparedModelBuildError::UnknownAnimationClip
+                                     ? "The model has no animation named '" + entry.animation.clip + "'."
+                                     : "Published ModelResource did not satisfy ECS batch prerequisites.");
                             return false;
                         }
                         entry.batch = std::move(built.batch);

@@ -202,7 +202,7 @@ RasterFrameProjection RasterFrameDiagnostics::Project(
     if (motion.velocityRecorded && motion.previousViewProjectionAvailable &&
         motion.MatchesVelocityTarget(input.velocityTarget, input.identity))
     {
-        out.vegetationVelocityDraws = motion.vegetationVelocityDraws;
+        out.windVelocityDraws = motion.windVelocityDraws;
     }
 
     AccumulateDirect(out, results.depthStats);

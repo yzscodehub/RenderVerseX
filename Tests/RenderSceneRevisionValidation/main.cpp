@@ -59,24 +59,15 @@ namespace
         return accumulator.Build(revision);
     }
 
-    RVX::ParticleRenderSnapshotItem MakeParticle(
-        RVX::uint64 renderId,
-        RVX::uint64 sceneRuntimeId,
-        RVX::uint32 entitySlot,
-        RVX::uint32 entityGeneration,
-        RVX::uint64 captureSequence)
+    RVX::RenderLightSnapshot MakeLight(RVX::uint64 renderId, const RVX::RenderSceneObjectSourceIdentity& source,
+                                       RVX::float32 intensity = 1.0f)
     {
-        RVX::ParticleRenderSnapshotItem particle;
-        particle.instanceId = renderId;
-        particle.systemId = renderId;
-        particle.header.captureSequence = captureSequence;
-        particle.header.configurationRevision = 1;
-        particle.header.source = {
-            .sceneRuntimeId = sceneRuntimeId,
-            .entitySlot = entitySlot,
-            .entityGeneration = entityGeneration,
-        };
-        return particle;
+        RVX::RenderLightSnapshot light;
+        light.lightId = renderId;
+        light.source = source;
+        light.intensity = intensity;
+        light.intensityUnit = RVX::RenderLightIntensityUnit::Lux;
+        return light;
     }
 
     void CompleteFrameIdentity(RVX::RenderFrameHeaderV5& header,
@@ -111,67 +102,6 @@ TEST(RenderSceneRevisionValidation, FullResetCreatesPersistentDatabase)
     ASSERT_TRUE(result.IsApplied());
     EXPECT_EQ(database.GetRevision(), 1U);
     ASSERT_NE(database.FindPrimitive(11), nullptr);
-}
-
-TEST(RenderSceneRevisionValidation, NatureMutationsAreValidatedAndRetained)
-{
-    using namespace RVX;
-    RenderSceneDatabase database;
-    RenderSceneMutationAccumulator reset;
-    reset.Begin(0, true);
-    const RenderFeatureSourceIdentity source{.sceneRuntimeId = 23, .entitySlot = 4,
-                                             .entityGeneration = 1};
-    LandscapeRenderSnapshotItem landscape;
-    landscape.componentId = 81;
-    landscape.worldBounds = AABB({-10.0f, 0.0f, -10.0f}, {10.0f, 4.0f, 10.0f});
-    VegetationRenderSnapshotItem vegetation;
-    vegetation.componentId = 82;
-    RiverRenderSnapshotItem river;
-    river.componentId = 83;
-    river.centerline = {{{-5.0f, 0.0f, 0.0f}, 2.0f},
-                        {{5.0f, 0.0f, 0.0f}, 1.0f}};
-    for (auto* header : {&landscape.header, &vegetation.header, &river.header})
-    {
-        header->source = source;
-        header->captureSequence = 1;
-        header->configurationRevision = 1;
-    }
-    ASSERT_TRUE(reset.UpsertLandscape(landscape, true));
-    ASSERT_TRUE(reset.UpsertVegetation(vegetation, true));
-    ASSERT_TRUE(reset.UpsertRiver(river, true));
-    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
-    EXPECT_TRUE(database.GetLandscape().contains(81));
-    EXPECT_TRUE(database.GetVegetation().contains(82));
-    EXPECT_TRUE(database.GetRiver().contains(83));
-
-    RenderSceneMutationAccumulator invalid;
-    invalid.Begin(1);
-    RiverRenderSnapshotItem stale = river;
-    stale.speed = 2.0f;
-    ASSERT_TRUE(invalid.RemoveLandscape(81));
-    ASSERT_TRUE(invalid.UpsertRiver(stale));
-    EXPECT_EQ(database.Apply(invalid.Build(2)).code, RenderSceneUpdateApplyCode::InvalidMutation);
-    EXPECT_TRUE(database.GetLandscape().contains(81));
-    EXPECT_FLOAT_EQ(database.GetRiver().at(83).speed, 1.0f);
-
-    RenderSceneMutationAccumulator update;
-    update.Begin(1);
-    river.header.captureSequence = 2;
-    river.header.configurationRevision = 2;
-    river.speed = 2.0f;
-    ASSERT_TRUE(update.UpsertRiver(river));
-    ASSERT_TRUE(database.Apply(update.Build(2)).IsApplied());
-    EXPECT_FLOAT_EQ(database.GetRiver().at(83).speed, 2.0f);
-
-    RenderSceneMutationAccumulator remove;
-    remove.Begin(2);
-    ASSERT_TRUE(remove.RemoveLandscape(81));
-    ASSERT_TRUE(remove.RemoveVegetation(82));
-    ASSERT_TRUE(remove.RemoveRiver(83));
-    ASSERT_TRUE(database.Apply(remove.Build(3)).IsApplied());
-    EXPECT_TRUE(database.GetLandscape().empty());
-    EXPECT_TRUE(database.GetVegetation().empty());
-    EXPECT_TRUE(database.GetRiver().empty());
 }
 
 TEST(RenderSceneRevisionValidation,
@@ -467,15 +397,11 @@ TEST(RenderSceneRevisionValidation,
     ASSERT_TRUE(firstOrder.UpsertPrimitive(MakePrimitive(9), true));
     ASSERT_TRUE(firstOrder.UpsertPrimitive(MakePrimitive(3), true));
     ASSERT_TRUE(firstOrder.UpsertLight(light, true));
-    ASSERT_TRUE(firstOrder.UpsertParticle(
-        MakeParticle(41, 7, 3, 0, 1), true));
     firstOrder.UpsertSky({});
 
     RVX::RenderSceneMutationAccumulator reverseOrder;
     reverseOrder.Begin(0, true);
     reverseOrder.UpsertSky({});
-    ASSERT_TRUE(reverseOrder.UpsertParticle(
-        MakeParticle(41, 7, 3, 0, 1), true));
     ASSERT_TRUE(reverseOrder.UpsertLight(light, true));
     ASSERT_TRUE(reverseOrder.UpsertPrimitive(MakePrimitive(3), true));
     ASSERT_TRUE(reverseOrder.UpsertPrimitive(MakePrimitive(9), true));
@@ -495,7 +421,6 @@ TEST(RenderSceneRevisionValidation,
     EXPECT_EQ(2U, firstChanges.mutationSummary.primitives.upsertCount);
     EXPECT_EQ(0U, firstChanges.mutationSummary.primitives.removeCount);
     EXPECT_EQ(1U, firstChanges.mutationSummary.lights.upsertCount);
-    EXPECT_EQ(1U, firstChanges.mutationSummary.particles.upsertCount);
     EXPECT_EQ(1U, firstChanges.mutationSummary.sky.upsertCount);
     EXPECT_NE(0U, firstChanges.canonicalMutationDigest);
     EXPECT_EQ(firstChanges.canonicalMutationDigest,
@@ -520,8 +445,6 @@ TEST(RenderSceneRevisionValidation,
     ASSERT_TRUE(changedPayload.UpsertPrimitive(MakePrimitive(9, 99), true));
     ASSERT_TRUE(changedPayload.UpsertPrimitive(MakePrimitive(3), true));
     ASSERT_TRUE(changedPayload.UpsertLight(light, true));
-    ASSERT_TRUE(changedPayload.UpsertParticle(
-        MakeParticle(41, 7, 3, 0, 1), true));
     changedPayload.UpsertSky({});
     RVX::RenderSceneDatabase payloadDatabase;
     ASSERT_TRUE(payloadDatabase.Apply(changedPayload.Build(1)).IsApplied());
@@ -531,16 +454,13 @@ TEST(RenderSceneRevisionValidation,
     EXPECT_NE(firstChanges.canonicalMutationDigest,
               payloadChanges.canonicalMutationDigest);
 
-    RVX::ParticleRenderSnapshotItem provenance =
-        MakeParticle(41, 7, 3, 0, 1);
-    provenance.header.configurationRevision = 2;
+    RVX::RenderLightSnapshot provenance = light;
+    provenance.source = MakeSource(2, 18);
     RVX::RenderSceneMutationAccumulator changedProvenance;
     changedProvenance.Begin(0, true);
     ASSERT_TRUE(changedProvenance.UpsertPrimitive(MakePrimitive(9), true));
     ASSERT_TRUE(changedProvenance.UpsertPrimitive(MakePrimitive(3), true));
-    ASSERT_TRUE(changedProvenance.UpsertLight(light, true));
-    ASSERT_TRUE(changedProvenance.UpsertParticle(
-        std::move(provenance), true));
+    ASSERT_TRUE(changedProvenance.UpsertLight(provenance, true));
     changedProvenance.UpsertSky({});
     RVX::RenderSceneDatabase provenanceDatabase;
     ASSERT_TRUE(
@@ -592,12 +512,6 @@ TEST(RenderSceneRevisionValidation, ExposesAuthoritativeSceneAndV5FrameState)
     light.intensityUnit = RVX::RenderLightIntensityUnit::Lux;
     ASSERT_TRUE(reset.UpsertLight(light, true));
 
-    RVX::ParticleRenderSnapshotItem particle;
-    particle = MakeParticle(31, 5, 9, 0, 1);
-    particle.systemAssetId = {.value = 8};
-    particle.aliveParticleCount = 8;
-    ASSERT_TRUE(reset.UpsertParticle(particle, true));
-
     RVX::RenderSkySnapshot sky;
     sky.mode = RVX::RenderSkyMode::Procedural;
     sky.intensity = 1.5f;
@@ -639,8 +553,6 @@ TEST(RenderSceneRevisionValidation, ExposesAuthoritativeSceneAndV5FrameState)
     EXPECT_NE(database.FindPrimitive(22), nullptr);
     ASSERT_EQ(database.GetLights().size(), 1U);
     EXPECT_NE(database.FindLight(7), nullptr);
-    ASSERT_EQ(database.GetParticles().size(), 1U);
-    EXPECT_TRUE(database.GetParticles().contains(31));
     ASSERT_TRUE(database.GetSky().has_value());
     EXPECT_EQ(database.GetSky()->mode, RVX::RenderSkyMode::Procedural);
     ASSERT_TRUE(database.GetEnvironment().has_value());
@@ -771,159 +683,6 @@ TEST(RenderSceneRevisionValidation,
     EXPECT_EQ(database.FindPrimitive(opaqueRenderId), nullptr);
 }
 
-TEST(RenderSceneRevisionValidation,
-     ParticleGenerationRestartsCaptureSequenceButRejectsStaleSources)
-{
-    constexpr RVX::uint64 oldRenderId = 0xF123456789ABCDEFull;
-    constexpr RVX::uint64 replacementRenderId = 0x0000000100000001ull;
-    constexpr RVX::uint64 nextRenderId = 0xABCDEF0102030405ull;
-
-    RVX::RenderSceneMutationAccumulator reset;
-    reset.Begin(0, true);
-    ASSERT_TRUE(reset.UpsertParticle(
-        MakeParticle(oldRenderId, 77, 4, 0, 1), true));
-    RVX::RenderSceneDatabase database;
-    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
-
-    RVX::RenderSceneMutationAccumulator staleCapture;
-    staleCapture.Begin(1);
-    ASSERT_TRUE(staleCapture.UpsertParticle(
-        MakeParticle(oldRenderId, 77, 4, 0, 1)));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              database.Apply(staleCapture.Build(2)).code);
-
-    RVX::RenderSceneMutationAccumulator sameGeneration;
-    sameGeneration.Begin(1);
-    ASSERT_TRUE(sameGeneration.RemoveParticle(oldRenderId));
-    ASSERT_TRUE(sameGeneration.UpsertParticle(
-        MakeParticle(replacementRenderId, 77, 4, 0, 2), true));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              database.Apply(sameGeneration.Build(2)).code);
-
-    RVX::RenderSceneMutationAccumulator missingRemoval;
-    missingRemoval.Begin(1);
-    ASSERT_TRUE(missingRemoval.UpsertParticle(
-        MakeParticle(replacementRenderId, 77, 4, 1, 2), true));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              database.Apply(missingRemoval.Build(2)).code);
-
-    RVX::RenderSceneMutationAccumulator replace;
-    replace.Begin(1);
-    ASSERT_TRUE(replace.RemoveParticle(oldRenderId));
-    ASSERT_TRUE(replace.UpsertParticle(
-        MakeParticle(replacementRenderId, 77, 4, 1, 1), true));
-    ASSERT_TRUE(database.Apply(replace.Build(2)).IsApplied());
-    EXPECT_FALSE(database.GetParticles().contains(oldRenderId));
-    EXPECT_TRUE(database.GetParticles().contains(replacementRenderId));
-
-    RVX::RenderSceneMutationAccumulator staleGeneration;
-    staleGeneration.Begin(2);
-    ASSERT_TRUE(staleGeneration.UpsertParticle(
-        MakeParticle(oldRenderId, 77, 4, 0, 2), true));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              database.Apply(staleGeneration.Build(3)).code);
-
-    RVX::RenderSceneMutationAccumulator staleReplacementCapture;
-    staleReplacementCapture.Begin(2);
-    ASSERT_TRUE(staleReplacementCapture.UpsertParticle(
-        MakeParticle(replacementRenderId, 77, 4, 1, 1), true));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              database.Apply(staleReplacementCapture.Build(3)).code);
-
-    RVX::RenderSceneMutationAccumulator remove;
-    remove.Begin(2);
-    ASSERT_TRUE(remove.RemoveParticle(replacementRenderId));
-    ASSERT_TRUE(database.Apply(remove.Build(3)).IsApplied());
-
-    RVX::RenderSceneMutationAccumulator resurrect;
-    resurrect.Begin(3);
-    ASSERT_TRUE(resurrect.UpsertParticle(
-        MakeParticle(replacementRenderId, 77, 4, 1, 3), true));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              database.Apply(resurrect.Build(4)).code);
-
-    RVX::RenderSceneMutationAccumulator nextGeneration;
-    nextGeneration.Begin(3);
-    ASSERT_TRUE(nextGeneration.UpsertParticle(
-        MakeParticle(nextRenderId, 77, 4, 2, 4), true));
-    ASSERT_TRUE(database.Apply(nextGeneration.Build(4)).IsApplied());
-    EXPECT_TRUE(database.GetParticles().contains(nextRenderId));
-}
-
-TEST(RenderSceneRevisionValidation,
-     ParticleGenerationReplacementCannotReuseOpaqueRenderId)
-{
-    constexpr RVX::uint64 opaqueRenderId = 0xBEE7000100000001ull;
-
-    RVX::RenderSceneDatabase database;
-    RVX::RenderSceneMutationAccumulator first;
-    first.Begin(0, true);
-    ASSERT_TRUE(first.UpsertParticle(
-        MakeParticle(opaqueRenderId, 85, 7, 0, 1), true));
-    ASSERT_TRUE(database.Apply(first.Build(1)).IsApplied());
-
-    RVX::RenderSceneMutationAccumulator remove;
-    remove.Begin(1);
-    ASSERT_TRUE(remove.RemoveParticle(opaqueRenderId));
-    ASSERT_TRUE(database.Apply(remove.Build(2)).IsApplied());
-
-    RVX::RenderSceneMutationAccumulator reusedId;
-    reusedId.Begin(2);
-    ASSERT_TRUE(reusedId.UpsertParticle(
-        MakeParticle(opaqueRenderId, 85, 7, 1, 1), true));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              database.Apply(reusedId.Build(3)).code);
-    EXPECT_EQ(database.GetRevision(), 2U);
-    EXPECT_FALSE(database.GetParticles().contains(opaqueRenderId));
-}
-
-TEST(RenderSceneRevisionValidation,
-     FeatureRenderIdRetainsExclusiveSourceOwnershipAcrossRemoval)
-{
-    constexpr RVX::uint64 sharedRenderId = 0x9A5E000100000001ull;
-
-    RVX::RenderSceneDatabase database;
-    RVX::RenderSceneMutationAccumulator first;
-    first.Begin(0, true);
-    ASSERT_TRUE(first.UpsertParticle(
-        MakeParticle(sharedRenderId, 71, 3, 0, 1), true));
-    ASSERT_TRUE(database.Apply(first.Build(1)).IsApplied());
-
-    RVX::RenderSceneMutationAccumulator remove;
-    remove.Begin(1);
-    ASSERT_TRUE(remove.RemoveParticle(sharedRenderId));
-    ASSERT_TRUE(database.Apply(remove.Build(2)).IsApplied());
-    EXPECT_FALSE(database.GetParticles().contains(sharedRenderId));
-
-    RVX::RenderSceneMutationAccumulator historicalCollision;
-    historicalCollision.Begin(2);
-    ASSERT_TRUE(historicalCollision.UpsertParticle(
-        MakeParticle(sharedRenderId, 72, 9, 0, 1), true));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              database.Apply(historicalCollision.Build(3)).code);
-    EXPECT_EQ(database.GetRevision(), 2U);
-
-    RVX::RenderSceneDatabase currentOwnerDatabase;
-    RVX::RenderSceneMutationAccumulator currentOwner;
-    currentOwner.Begin(0, true);
-    ASSERT_TRUE(currentOwner.UpsertParticle(
-        MakeParticle(sharedRenderId, 71, 3, 0, 1), true));
-    ASSERT_TRUE(currentOwnerDatabase.Apply(currentOwner.Build(1)).IsApplied());
-
-    RVX::RenderSceneMutationAccumulator currentCollision;
-    currentCollision.Begin(1);
-    ASSERT_TRUE(currentCollision.UpsertParticle(
-        MakeParticle(sharedRenderId, 72, 9, 0, 1), true));
-    EXPECT_EQ(RVX::RenderSceneUpdateApplyCode::InvalidMutation,
-              currentOwnerDatabase.Apply(currentCollision.Build(2)).code);
-    EXPECT_EQ(currentOwnerDatabase.GetRevision(), 1U);
-    ASSERT_NE(currentOwnerDatabase.GetParticles().find(sharedRenderId),
-              currentOwnerDatabase.GetParticles().end());
-    EXPECT_EQ(currentOwnerDatabase.GetParticles().at(sharedRenderId)
-                  .header.source.sceneRuntimeId,
-              71U);
-}
-
 TEST(RenderSceneRevisionValidation, ASourceSlotCannotAcceptTwoIdsInOneBatch)
 {
     using namespace RVX;
@@ -936,26 +695,14 @@ TEST(RenderSceneRevisionValidation, ASourceSlotCannotAcceptTwoIdsInOneBatch)
     ASSERT_TRUE(objects.IsStructurallyValid());
     EXPECT_EQ(database.Apply(objects).code, RenderSceneUpdateApplyCode::InvalidMutation);
 
-    pending.Begin(0, true);
-    ASSERT_TRUE(pending.UpsertParticle(MakeParticle(41, 7, 9, 1, 4)));
-    ASSERT_TRUE(pending.UpsertParticle(MakeParticle(42, 7, 9, 1, 5)));
-    const auto particles = pending.Build(1);
-    ASSERT_TRUE(particles.IsStructurallyValid());
-    EXPECT_EQ(database.Apply(particles).code, RenderSceneUpdateApplyCode::InvalidMutation);
-
     // The accumulator coalesces by ID. Submit conflicting owners directly to
     // exercise the structural check even on an initially empty database.
     auto duplicateId = objects;
     duplicateId.primitives[1].objectId = 41;
     duplicateId.primitives[1].state = MakePrimitive(41, MakeSource(8, 3));
     EXPECT_EQ(database.Apply(duplicateId).code, RenderSceneUpdateApplyCode::InvalidMutation);
-    duplicateId = particles;
-    duplicateId.particles[1].instanceId = 41;
-    duplicateId.particles[1].state = MakeParticle(41, 8, 3, 1, 5);
-    EXPECT_EQ(database.Apply(duplicateId).code, RenderSceneUpdateApplyCode::InvalidMutation);
     EXPECT_EQ(database.GetRevision(), 0U);
     EXPECT_TRUE(database.GetPrimitives().empty());
-    EXPECT_TRUE(database.GetParticles().empty());
 }
 
 TEST(RenderSceneRevisionValidation, TombstonesSurviveFullResetAndRejectCrossSlotClaims)
@@ -965,7 +712,6 @@ TEST(RenderSceneRevisionValidation, TombstonesSurviveFullResetAndRejectCrossSlot
     RenderSceneMutationAccumulator batch;
     batch.Begin(0, true);
     ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(101, MakeSource(7, 1, 3))));
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(201, 7, 1, 3, 5)));
     ASSERT_TRUE(database.Apply(batch.Build(1)).IsApplied());
     ASSERT_TRUE(database.Apply(MakeFullReset(2)).IsApplied());
 
@@ -976,21 +722,18 @@ TEST(RenderSceneRevisionValidation, TombstonesSurviveFullResetAndRejectCrossSlot
     EXPECT_EQ(database.Apply(batch.Build(3)).code, RenderSceneUpdateApplyCode::InvalidMutation);
 
     batch.Begin(0, true);
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(202, 7, 1, 4, 1)));
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(201, 8, 1, 0, 1)));
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(102, MakeSource(7, 1, 4))));
+    ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(101, MakeSource(8, 1, 0))));
     EXPECT_EQ(database.Apply(batch.Build(3)).code, RenderSceneUpdateApplyCode::InvalidMutation);
     EXPECT_EQ(database.GetRevision(), 2U);
     EXPECT_NE(database.FindPrimitive(11), nullptr);
-    EXPECT_TRUE(database.GetParticles().empty());
 
     batch.Begin(2);
     ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(102, MakeSource(7, 1, 4)), true));
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(202, 7, 1, 4, 1), true));
     ASSERT_TRUE(database.Apply(batch.Build(3)).IsApplied());
     database.Clear();
     batch.Begin(0, true);
     ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(102, MakeSource(8, 1, 0))));
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(202, 8, 1, 0, 1)));
     EXPECT_TRUE(database.Apply(batch.Build(1)).IsApplied());
 }
 
@@ -1003,24 +746,24 @@ TEST(RenderSceneRevisionValidation, RejectedMixedReplacementKeepsPriorGeneration
     for (uint32 slot = 1; slot <= 32; ++slot)
     {
         ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(100 + slot, MakeSource(5, slot, 2))));
-        ASSERT_TRUE(batch.UpsertParticle(MakeParticle(200 + slot, 5, slot, 2, 8)));
+        ASSERT_TRUE(batch.UpsertLight(MakeLight(200 + slot, MakeSource(5, slot, 2))));
     }
     ASSERT_TRUE(database.Apply(batch.Build(1)).IsApplied());
     batch.Begin(1);
-    ASSERT_TRUE(batch.RemoveParticle(232));
+    ASSERT_TRUE(batch.RemoveLight(232));
     ASSERT_TRUE(database.Apply(batch.Build(2)).IsApplied());
 
     batch.Begin(2);
     for (uint32 slot = 1; slot < 32; ++slot)
     {
         ASSERT_TRUE(batch.RemovePrimitive(100 + slot));
-        ASSERT_TRUE(batch.RemoveParticle(200 + slot));
+        ASSERT_TRUE(batch.RemoveLight(200 + slot));
         ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(300 + slot, MakeSource(5, slot, 3)), true));
-        ASSERT_TRUE(batch.UpsertParticle(MakeParticle(400 + slot, 5, slot, 3, 1), true));
+        ASSERT_TRUE(batch.UpsertLight(MakeLight(400 + slot, MakeSource(5, slot, 3)), true));
     }
     ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(132, MakeSource(5, 32, 2), 99)));
     const auto valid = batch.Build(3);
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(232, 5, 33, 3, 9), true));
+    ASSERT_TRUE(batch.UpsertLight(MakeLight(232, MakeSource(5, 33, 3)), true));
     const auto invalid = batch.Build(3);
     ASSERT_TRUE(invalid.IsStructurallyValid());
     EXPECT_EQ(database.Apply(invalid).code, RenderSceneUpdateApplyCode::InvalidMutation);
@@ -1029,21 +772,22 @@ TEST(RenderSceneRevisionValidation, RejectedMixedReplacementKeepsPriorGeneration
     ASSERT_NE(database.FindPrimitive(132), nullptr);
     EXPECT_EQ(database.FindPrimitive(132)->sortKey, 0U);
     EXPECT_EQ(database.GetPrimitiveRevision(132), 1U);
-    EXPECT_TRUE(database.GetParticles().contains(201));
-    EXPECT_FALSE(database.GetParticles().contains(401));
+    EXPECT_NE(database.FindLight(201), nullptr);
+    EXPECT_EQ(database.FindLight(401), nullptr);
 
     ASSERT_TRUE(database.Apply(valid).IsApplied());
     EXPECT_EQ(database.GetPrimitiveCount(), 32U);
-    EXPECT_EQ(database.GetParticles().size(), 31U);
+    EXPECT_EQ(database.GetLightCount(), 31U);
     EXPECT_EQ(database.GetPrimitiveRevision(132), 3U);
-    EXPECT_FALSE(database.GetParticles().contains(201));
-    EXPECT_EQ(database.GetParticles().at(401).header.captureSequence, 1U);
+    EXPECT_EQ(database.FindLight(201), nullptr);
+    ASSERT_NE(database.FindLight(401), nullptr);
+    EXPECT_EQ(database.FindLight(401)->source.entityGeneration, 3U);
     EXPECT_EQ(database.FindPrimitive(101), nullptr);
     ASSERT_NE(database.FindPrimitive(301), nullptr);
     EXPECT_EQ(database.FindPrimitive(301)->source.entityGeneration, 3U);
 }
 
-TEST(RenderSceneRevisionValidation, SourceOwnershipIsScopedByChannelAndScene)
+TEST(RenderSceneRevisionValidation, SourceOwnershipIsScopedByTypeAndScene)
 {
     using namespace RVX;
     RenderSceneDatabase database;
@@ -1051,30 +795,25 @@ TEST(RenderSceneRevisionValidation, SourceOwnershipIsScopedByChannelAndScene)
     batch.Begin(0, true);
     ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(41, MakeSource(7, 6, 1))));
     ASSERT_TRUE(batch.UpsertPrimitive(MakePrimitive(42, MakeSource(8, 6, 1))));
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(41, 7, 6, 2, 9)));
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(42, 8, 6, 0, 1)));
-    VegetationRenderSnapshotItem vegetation;
-    vegetation.componentId = 41;
-    vegetation.header.source = {.sceneRuntimeId = 8, .entitySlot = 6, .entityGeneration = 4};
-    vegetation.header.configurationRevision = 1;
-    vegetation.header.captureSequence = 1;
-    ASSERT_TRUE(batch.UpsertVegetation(vegetation));
+    ASSERT_TRUE(batch.UpsertLight(MakeLight(41, MakeSource(7, 6, 2))));
+    ASSERT_TRUE(batch.UpsertLight(MakeLight(42, MakeSource(8, 6, 0))));
+    RenderDecalSnapshot decal;
+    decal.decalId = 41;
+    decal.source = MakeSource(8, 6, 4);
+    ASSERT_TRUE(batch.UpsertDecal(decal));
     ASSERT_TRUE(database.Apply(batch.Build(1)).IsApplied());
-    // Replaying the same live generation/sequence is legal only on reset.
     ASSERT_TRUE(database.Apply(batch.Build(2)).IsApplied());
 
     batch.Begin(2);
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(41, 7, 6, 2, 10)));
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(42, 8, 6, 0, 2)));
-    vegetation.header.captureSequence = 2;
-    ASSERT_TRUE(batch.UpsertVegetation(vegetation));
+    ASSERT_TRUE(batch.UpsertLight(MakeLight(41, MakeSource(7, 6, 2), 2.0f)));
+    ASSERT_TRUE(batch.UpsertLight(MakeLight(42, MakeSource(8, 6, 0), 3.0f)));
     ASSERT_TRUE(database.Apply(batch.Build(3)).IsApplied());
     batch.Begin(3);
-    ASSERT_TRUE(batch.UpsertParticle(MakeParticle(41, 7, 6, 3, 11)));
+    ASSERT_TRUE(batch.UpsertLight(MakeLight(41, MakeSource(7, 6, 3), 4.0f)));
     EXPECT_EQ(database.Apply(batch.Build(4)).code, RenderSceneUpdateApplyCode::InvalidMutation);
-    EXPECT_EQ(database.GetParticles().at(41).header.captureSequence, 10U);
-    EXPECT_EQ(database.GetParticles().at(42).header.captureSequence, 2U);
-    EXPECT_EQ(database.GetVegetation().at(41).header.source.entityGeneration, 4U);
+    EXPECT_FLOAT_EQ(database.FindLight(41)->intensity, 2.0f);
+    EXPECT_FLOAT_EQ(database.FindLight(42)->intensity, 3.0f);
+    EXPECT_EQ(database.FindDecal(41)->source.entityGeneration, 4U);
 }
 
 TEST(RenderSceneRevisionValidation, DecalAndProbeMutationsArePersistentAndGenerationSafe)

@@ -200,16 +200,16 @@ function(rvx_register_disabled_module)
         "${RVX_DISABLED_MODULE}|${RVX_DISABLED_REASON}")
 endfunction()
 
-function(_rvx_module_read_manifest manifest_path output_json output_ids output_paths output_deferred)
+function(_rvx_module_read_manifest manifest_path output_json output_ids output_paths)
     if(NOT EXISTS "${manifest_path}")
         message(FATAL_ERROR "Module manifest does not exist: ${manifest_path}")
     endif()
     file(READ "${manifest_path}" manifest_json)
     string(JSON schema_version ERROR_VARIABLE schema_error
         GET "${manifest_json}" schemaVersion)
-    if(schema_error OR NOT schema_version EQUAL 2)
+    if(schema_error OR NOT schema_version EQUAL 3)
         message(FATAL_ERROR
-            "Module manifest must declare schemaVersion 2: ${schema_error}")
+            "Module manifest must declare schemaVersion 3: ${schema_error}")
     endif()
     string(JSON module_count ERROR_VARIABLE modules_error
         LENGTH "${manifest_json}" modules)
@@ -221,21 +221,17 @@ function(_rvx_module_read_manifest manifest_path output_json output_ids output_p
 
     set(module_ids "")
     set(module_paths "")
-    set(module_deferred "")
     math(EXPR last_module "${module_count} - 1")
     foreach(index RANGE 0 ${last_module})
         string(JSON module_id GET "${manifest_json}" modules ${index} id)
         string(JSON module_path GET "${manifest_json}" modules ${index} path)
-        string(JSON is_deferred GET "${manifest_json}" modules ${index} deferred)
         list(APPEND module_ids "${module_id}")
         list(APPEND module_paths "${module_path}")
-        list(APPEND module_deferred "${is_deferred}")
     endforeach()
 
     set("${output_json}" "${manifest_json}" PARENT_SCOPE)
     set("${output_ids}" "${module_ids}" PARENT_SCOPE)
     set("${output_paths}" "${module_paths}" PARENT_SCOPE)
-    set("${output_deferred}" "${module_deferred}" PARENT_SCOPE)
 endfunction()
 
 function(rvx_finalize_module_inventory)
@@ -270,7 +266,6 @@ function(rvx_finalize_module_inventory)
         manifest_json
         module_ids
         module_paths
-        module_deferred
     )
     get_property(registered_targets GLOBAL PROPERTY RVX_MODULE_REGISTERED_TARGETS)
     get_property(registered_aliases GLOBAL PROPERTY RVX_MODULE_REGISTERED_ALIASES)
@@ -430,21 +425,11 @@ function(rvx_finalize_module_inventory)
         math(EXPR last_module "${module_count} - 1")
         foreach(index RANGE 0 ${last_module})
             list(GET module_ids ${index} module_id)
-            list(GET module_deferred ${index} is_deferred)
             list(FIND active_modules "${module_id}" active_index)
             list(FIND disabled_modules "${module_id}" disabled_index)
-            if(is_deferred)
-                if(NOT active_index EQUAL -1)
-                    message(FATAL_ERROR
-                        "Deferred module '${module_id}' unexpectedly has active targets")
-                endif()
-                if(disabled_index EQUAL -1)
-                    message(FATAL_ERROR
-                        "Deferred module '${module_id}' requires an explicit disabled reason")
-                endif()
-            elseif(active_index EQUAL -1 AND disabled_index EQUAL -1)
+            if(active_index EQUAL -1 AND disabled_index EQUAL -1)
                 message(FATAL_ERROR
-                    "Non-deferred module '${module_id}' has neither a registered "
+                    "Module '${module_id}' has neither a registered "
                     "target nor an explicit disabled reason")
             endif()
         endforeach()

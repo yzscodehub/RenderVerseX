@@ -159,7 +159,7 @@ SetWorldPoseResult TransformHierarchy::SetWorldPose(ECS::EntityHandle entity,
     }
 
     // Convert from a current resolved hierarchy state. This makes a
-    // teleport in the same substep use the parent pose seen by physics rather
+    // teleport in the same substep use the parent pose seen by the simulation rather
     // than a stale local-space approximation.
     ResolveSimulationTransforms();
     const SimulationWorldTransform* currentWorld =

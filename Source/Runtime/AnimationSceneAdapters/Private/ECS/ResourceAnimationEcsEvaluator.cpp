@@ -2,7 +2,6 @@
 
 #include "Animation/Core/Interpolation.h"
 #include "Animation/Runtime/AnimationEvaluator.h"
-#include "Animation/Runtime/RootMotion.h"
 #include "Animation/Runtime/SkeletonPose.h"
 
 #include <algorithm>
@@ -78,7 +77,7 @@ namespace
     {
         switch (mode)
         {
-        case SceneECS::AnimationEvaluationMode::VariablePrePhysics:
+        case SceneECS::AnimationEvaluationMode::Variable:
         case SceneECS::AnimationEvaluationMode::Fixed:
             return true;
         }
@@ -183,55 +182,6 @@ namespace
 
         return clip.ValidateAgainstSkeleton(*skeleton).empty();
     }
-
-    [[nodiscard]] bool HasQualifiedRootMotion(const Animation::AnimationClip& clip,
-                                              const Animation::Skeleton& skeleton)
-    {
-        if (!clip.hasRootMotion || clip.defaultWrapMode != Animation::WrapMode::Loop ||
-            clip.duration <= 0 || clip.rootMotionBoneName.empty() ||
-            skeleton.FindBoneIndex(clip.rootMotionBoneName) < 0)
-        {
-            return false;
-        }
-
-        return std::any_of(
-            clip.transformTracks.begin(), clip.transformTracks.end(),
-            [&clip](const Animation::TransformTrack& track)
-            {
-                return track.targetType == Animation::TrackTargetType::Bone &&
-                       track.targetName == clip.rootMotionBoneName && !track.IsEmpty();
-            });
-    }
-
-    [[nodiscard]] std::optional<Animation::RootMotionDelta> EvaluateRootMotion(
-        const Animation::AnimationClip& clip,
-        Animation::Skeleton::ConstPtr skeleton,
-        Animation::TimeUs previousTimeUs,
-        Animation::TimeUs currentTimeUs)
-    {
-        if (!skeleton || previousTimeUs < 0 || currentTimeUs < previousTimeUs ||
-            !HasQualifiedRootMotion(clip, *skeleton))
-        {
-            return std::nullopt;
-        }
-
-        Animation::RootMotionExtractor extractor(std::move(skeleton));
-        Animation::RootMotionConfig config;
-        config.translationMode = Animation::RootMotionTranslationMode::XYZ;
-        config.rotationMode = Animation::RootMotionRotationMode::Full;
-        config.rootBoneName = clip.rootMotionBoneName;
-        config.zeroRootBone = true;
-        extractor.SetConfig(config);
-
-        const Animation::RootMotionDelta delta = extractor.ExtractLoopingDelta(
-            clip, previousTimeUs, currentTimeUs);
-        if (!delta.valid || !IsFinite(delta.deltaTranslation) || !IsFinite(delta.deltaRotation))
-        {
-            return std::nullopt;
-        }
-        return delta;
-    }
-
 } // namespace
 
 struct ResourceAnimationEcsEvaluator::State
@@ -411,8 +361,7 @@ std::optional<AnimationEcsEvaluatedPose> ResourceAnimationEcsEvaluator::Evaluate
     {
         return reject();
     }
-    if (sameSource && request.animator.evaluationMode ==
-                          SceneECS::AnimationEvaluationMode::VariablePrePhysics &&
+    if (sameSource && request.animator.evaluationMode == SceneECS::AnimationEvaluationMode::Variable &&
         previousState.lastVariableFrameSequence != 0 &&
         request.frameSequence <= previousState.lastVariableFrameSequence)
     {
@@ -430,37 +379,12 @@ std::optional<AnimationEcsEvaluatedPose> ResourceAnimationEcsEvaluator::Evaluate
     }
 
     AnimationEcsEvaluatedPose result;
-    if (request.animator.rootMotionEnabled)
-    {
-        const std::optional<Animation::RootMotionDelta> rootMotion = EvaluateRootMotion(
-            *clip, resource->GetSkeleton(), previousTimeUs, currentTimeUs);
-        if (!rootMotion.has_value())
-        {
-            return reject();
-        }
-
-        Animation::RootMotionExtractor rootRemoval(resource->GetSkeleton());
-        if (!rootRemoval.RemoveRootMotionFromPose(*clip, pose, true))
-        {
-            return reject();
-        }
-        result.rootMotionTranslation = rootMotion->deltaTranslation;
-        result.rootMotionRotation = rootMotion->deltaRotation;
-        // Zero delegates transport sequencing to AnimationEcsBridge's
-        // contiguous root-motion publication stream. Pose revisions may also
-        // advance for paused palette repair and therefore are not a valid
-        // root-motion sequence source.
-        result.rootMotionSequence = 0;
-    }
 
     pose.ComputeSkinningMatrices();
     result.skinningPalette = pose.GetSkinningMatrices();
     if (result.skinningPalette.size() != request.skeleton.boneCount ||
-        !std::all_of(
-            result.skinningPalette.begin(), result.skinningPalette.end(),
-            [](const Mat4& matrix) { return IsFinite(matrix); }) ||
-        (request.animator.rootMotionEnabled &&
-         (!IsFinite(result.rootMotionTranslation) || !IsFinite(result.rootMotionRotation))))
+        !std::all_of(result.skinningPalette.begin(), result.skinningPalette.end(),
+                     [](const Mat4& matrix) { return IsFinite(matrix); }))
     {
         return reject();
     }
@@ -483,8 +407,7 @@ std::optional<AnimationEcsEvaluatedPose> ResourceAnimationEcsEvaluator::Evaluate
     {
         nextState.lastFixedStepSequence = request.fixedStepSequence;
     }
-    else if (request.animator.evaluationMode ==
-             SceneECS::AnimationEvaluationMode::VariablePrePhysics)
+    else if (request.animator.evaluationMode == SceneECS::AnimationEvaluationMode::Variable)
     {
         nextState.lastVariableFrameSequence = request.frameSequence;
     }

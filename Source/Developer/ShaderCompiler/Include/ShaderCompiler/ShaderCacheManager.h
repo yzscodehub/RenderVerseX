@@ -22,10 +22,6 @@ namespace RVX
         uint64 timestamp = 0;
 
         // Backend-specific data
-        std::string mslSource;         // Metal
-        std::string mslEntryPoint;
-        std::string glslSource;        // OpenGL
-        uint32 glslVersion = 450;
 
         // Metadata
         RHIBackendType backend = RHIBackendType::None;
@@ -158,5 +154,4 @@ namespace RVX
         mutable std::mutex m_statsMutex;
         Statistics m_stats;
     };
-
 } // namespace RVX

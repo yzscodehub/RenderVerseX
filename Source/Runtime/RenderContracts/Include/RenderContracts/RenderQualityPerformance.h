@@ -346,27 +346,17 @@ namespace RVX
      *
      * This is not a claim about every upload submitted by the process.  The
      * performance run has exact accounting only for the completion-qualified
-     * mutation streams plus the particle and water frame uploads needed by the
-     * RenderQualityLab scene.  A writer must preserve this mask with every
+     * mutation streams, uploads of modules are not part of it.  A writer must preserve this mask with every
      * sample instead of labelling the value as total GPU upload traffic.
      */
     enum class RenderQualityPerformanceTrackedUploadCoverage : uint32
     {
         None = 0,
         CompletionQualifiedMutationStreams = 1U << 0U,
-        ParticleFrameUpload = 1U << 1U,
-        WaterFrameUpload = 1U << 2U,
     };
 
     inline constexpr uint32 RVX_RENDER_QUALITY_PERFORMANCE_REQUIRED_UPLOAD_COVERAGE =
-        static_cast<uint32>(
-            RenderQualityPerformanceTrackedUploadCoverage::
-                CompletionQualifiedMutationStreams) |
-        static_cast<uint32>(
-            RenderQualityPerformanceTrackedUploadCoverage::
-                ParticleFrameUpload) |
-        static_cast<uint32>(
-            RenderQualityPerformanceTrackedUploadCoverage::WaterFrameUpload);
+        static_cast<uint32>(RenderQualityPerformanceTrackedUploadCoverage::CompletionQualifiedMutationStreams);
 
     /**
      * @brief The deliberately bounded estimated footprint sources in GFX24.
@@ -469,7 +459,7 @@ namespace RVX
      *
      * cumulativeTrackedUploadBytes is a monotonic total from the declared
      * completion-qualified mutation streams. frameTrackedUploadBytes contains
-     * the separately recorded particle and water uploads for this exact frame.
+     * the uploads that are recorded separately for this exact frame.
      * The session combines the safe cumulative delta with the frame value
      * before the slot becomes completion-owned.
      */

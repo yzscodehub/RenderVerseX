@@ -1,17 +1,13 @@
 #include "WorldEcsRuntimeComposition.h"
 
 #include "Core/Log.h"
-#include "../../Source/Runtime/Particle/Include/Particle/ECS/ParticleEcsBridge.h"
 #include "AssetImport/EnvironmentLoader.h"
 #include "Resource/PreparedResourceBundle.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Resource/Types/EnvironmentResource.h"
 #include "Resource/Types/TextureResource.h"
-#include "Scene/ECS/AudioFragments.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
-#include "../../Source/Runtime/Terrain/Include/Terrain/ECS/TerrainEcsBridge.h"
-#include "../../Source/Runtime/Water/Include/Water/ECS/WaterEcsBridge.h"
 
 #include <gtest/gtest.h>
 
@@ -53,6 +49,7 @@ namespace
             receipt.completedProgress = {
                 .appliedRenderSceneRevision = candidate.targetRenderSceneRevision,
                 .presentedFrameSequence = presentsFrames ? candidate.frameSequence : 0,
+                .gpuCompletedSceneRevision = presentsFrames ? candidate.targetRenderSceneRevision : 0,
             };
             return receipt;
         }
@@ -368,198 +365,6 @@ namespace
         Resource::ResourceSubsystem m_resources;
     };
 
-    class ParticleFeatureGateway final : public Particle::IParticleEcsGateway
-    {
-    public:
-        [[nodiscard]] Particle::ParticleEcsRuntimeHandle Create(
-            const Particle::ParticleEcsRuntimeRequest& request) override
-        {
-            m_alive = true;
-            m_maxParticleCount = request.config.maxParticleCount;
-            m_simulationTicks.push_back(request.simulationTick);
-            return Particle::ParticleEcsRuntimeHandle::Create(0, 1);
-        }
-
-        [[nodiscard]] bool Update(Particle::ParticleEcsRuntimeHandle handle,
-                                  const Particle::ParticleEcsRuntimeRequest& request) override
-        {
-            m_simulationTicks.push_back(request.simulationTick);
-            return IsAlive(handle);
-        }
-
-        [[nodiscard]] bool CaptureSnapshot(
-            Particle::ParticleEcsRuntimeHandle handle,
-            Particle::ParticleEcsRuntimeSnapshot& outSnapshot) const override
-        {
-            if (!IsAlive(handle))
-            {
-                return false;
-            }
-            outSnapshot.item.instanceId = handle.GetPackedValue();
-            outSnapshot.item.systemId = 17;
-            outSnapshot.item.systemAssetId = AssetId{17};
-            outSnapshot.item.maxParticleCount = m_maxParticleCount;
-            outSnapshot.item.simulationSupported = true;
-            outSnapshot.payloadRevision = 1;
-            return true;
-        }
-
-        [[nodiscard]] Particle::ParticleEcsReleaseResult Release(
-            Particle::ParticleEcsRuntimeHandle handle) override
-        {
-            if (!IsAlive(handle))
-            {
-                return Particle::ParticleEcsReleaseResult::AlreadyAbsent;
-            }
-            m_alive = false;
-            return Particle::ParticleEcsReleaseResult::Released;
-        }
-
-        [[nodiscard]] bool IsAlive(Particle::ParticleEcsRuntimeHandle handle) const override
-        {
-            return m_alive && handle == Particle::ParticleEcsRuntimeHandle::Create(0, 1);
-        }
-
-        [[nodiscard]] const std::vector<uint64>& GetSimulationTicks() const
-        {
-            return m_simulationTicks;
-        }
-
-    private:
-        bool m_alive = false;
-        uint32 m_maxParticleCount = 0;
-        std::vector<uint64> m_simulationTicks;
-    };
-
-    class WaterFeatureGateway final : public Water::IWaterEcsGateway
-    {
-    public:
-        [[nodiscard]] Water::WaterEcsRuntimeHandle Create(
-            const Water::WaterEcsRuntimeRequest& request) override
-        {
-            m_config = request.config;
-            m_alive = true;
-            return Water::WaterEcsRuntimeHandle::Create(0, 1);
-        }
-
-        [[nodiscard]] bool Update(Water::WaterEcsRuntimeHandle handle,
-                                  const Water::WaterEcsRuntimeRequest&) override
-        {
-            return IsAlive(handle);
-        }
-
-        [[nodiscard]] bool CaptureSnapshot(
-            Water::WaterEcsRuntimeHandle handle,
-            Water::WaterEcsRuntimeSnapshot& outSnapshot) const override
-        {
-            if (!IsAlive(handle))
-            {
-                return false;
-            }
-            WaterRenderSnapshotItem item;
-            item.payloadStatus = WaterRenderSnapshotPayloadStatus::Ready;
-            item.componentId = handle.GetPackedValue();
-            item.surfaceAssetId = m_config.surfaceAssetId;
-            item.materialAssetId = m_config.materialAssetId;
-            item.worldBounds = AABB({-1.8f, -1.3f, -1.8f}, {1.8f, 0.3f, 1.8f});
-            item.size = m_config.size;
-            item.depth = m_config.depth;
-            item.surfaceType = m_config.surfaceType;
-            item.simulationType = m_config.simulationType;
-            item.gerstnerWaves = m_config.gerstnerWaves;
-            item.shallowColor = m_config.shallowColor;
-            item.deepColor = m_config.deepColor;
-            item.foamColor = m_config.foamColor;
-            item.absorptionCoefficient = m_config.absorptionCoefficient;
-            item.transparency = m_config.transparency;
-            item.reflectionStrength = m_config.reflectionStrength;
-            item.refractionStrength = m_config.refractionStrength;
-            item.roughness = m_config.roughness;
-            item.normalScale = m_config.normalScale;
-            item.foamIntensity = m_config.foamIntensity;
-            item.foamCrestThreshold = m_config.foamCrestThreshold;
-            item.reflectionEnabled = m_config.reflectionEnabled;
-            item.refractionEnabled = m_config.refractionEnabled;
-            item.foamEnabled = m_config.foamEnabled;
-            item.contentHash = item.ComputeContentHash();
-            outSnapshot.item = item;
-            outSnapshot.payloadRevision = m_config.configurationRevision;
-            return item.IsStructurallyValid();
-        }
-
-        [[nodiscard]] Water::WaterEcsReleaseResult Release(
-            Water::WaterEcsRuntimeHandle handle) override
-        {
-            if (!IsAlive(handle))
-            {
-                return Water::WaterEcsReleaseResult::AlreadyAbsent;
-            }
-            m_alive = false;
-            return Water::WaterEcsReleaseResult::Released;
-        }
-
-        [[nodiscard]] bool IsAlive(Water::WaterEcsRuntimeHandle handle) const override
-        {
-            return m_alive && handle == Water::WaterEcsRuntimeHandle::Create(0, 1);
-        }
-
-    private:
-        bool m_alive = false;
-        Water::WaterEcsConfig m_config;
-    };
-
-    class TerrainFeatureGateway final : public Terrain::ITerrainEcsGateway
-    {
-    public:
-        [[nodiscard]] Terrain::TerrainEcsRuntimeHandle Create(
-            const Terrain::TerrainEcsRuntimeRequest&) override
-        {
-            m_alive = true;
-            return Terrain::TerrainEcsRuntimeHandle::Create(0, 1);
-        }
-
-        [[nodiscard]] bool Update(Terrain::TerrainEcsRuntimeHandle handle,
-                                  const Terrain::TerrainEcsRuntimeRequest&) override
-        {
-            return IsAlive(handle);
-        }
-
-        [[nodiscard]] bool CaptureSnapshot(
-            Terrain::TerrainEcsRuntimeHandle handle,
-            Terrain::TerrainEcsRuntimeSnapshot& outSnapshot) const override
-        {
-            if (!IsAlive(handle))
-            {
-                return false;
-            }
-            outSnapshot.item.patchSize = 8;
-            outSnapshot.item.maxLODLevels = 1;
-            outSnapshot.item.renderGpuPathAvailable = true;
-            outSnapshot.item.cpuDataAvailable = true;
-            outSnapshot.payloadRevision = 1;
-            return true;
-        }
-
-        [[nodiscard]] Terrain::TerrainEcsReleaseResult Release(
-            Terrain::TerrainEcsRuntimeHandle handle) override
-        {
-            if (!IsAlive(handle))
-            {
-                return Terrain::TerrainEcsReleaseResult::AlreadyAbsent;
-            }
-            m_alive = false;
-            return Terrain::TerrainEcsReleaseResult::Released;
-        }
-
-        [[nodiscard]] bool IsAlive(Terrain::TerrainEcsRuntimeHandle handle) const override
-        {
-            return m_alive && handle == Terrain::TerrainEcsRuntimeHandle::Create(0, 1);
-        }
-
-    private:
-        bool m_alive = false;
-    };
-
     void ExpectStandaloneCleanupDefault(SceneECS::SceneEcsRuntime& runtime)
     {
         const auto entity = runtime.CreateEntity();
@@ -577,9 +382,8 @@ TEST(EcsWorldRuntimeCompositionValidation, InitializationRollsBackEveryRegistere
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
     uint32 callerProcessorRuns = 0;
-    const std::string duplicate = "PhysicsEcsBridge." +
-                                  std::to_string(runtime.GetSceneRuntimeId().GetValue()) +
-                                  ".BeginSimulationReconcile";
+    const std::string duplicate =
+        "AnimationEcsBridge." + std::to_string(runtime.GetSceneRuntimeId().GetValue()) + ".BeginSimulationReconcile";
     ASSERT_TRUE(runtime.RegisterProcessor({
         .name = duplicate,
         .phase = ECS::ProcessorPhase::BeginSimulation,
@@ -589,7 +393,6 @@ TEST(EcsWorldRuntimeCompositionValidation, InitializationRollsBackEveryRegistere
 
     WorldEcsRuntimeComposition composition(runtime, pipeline);
     EXPECT_FALSE(composition.Initialize());
-    EXPECT_FALSE(composition.GetPhysicsWorld().IsInitialized());
     EXPECT_TRUE(runtime.Tick().succeeded);
     EXPECT_EQ(callerProcessorRuns, 1u);
     EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
@@ -619,7 +422,7 @@ TEST(EcsWorldRuntimeCompositionValidation, ShutdownUnregistersOnlyCompositionPro
     ExpectStandaloneCleanupDefault(runtime);
 }
 
-TEST(EcsWorldRuntimeCompositionValidation, RepairStepFailureAfterPhysicsRetainsItsClockAdvance)
+TEST(EcsWorldRuntimeCompositionValidation, FailureAfterTheSimulationPhaseKeepsTheTimeThatHasPassed)
 {
     SceneECS::SceneEcsRuntime runtime;
     AdvancingTransport transport;
@@ -629,23 +432,18 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepFailureAfterPhysicsRetainsI
     auto scope = runtime.BeginProcessorRegistrationScope();
     ASSERT_TRUE(scope.has_value());
     ASSERT_TRUE(runtime.RegisterProcessor({
-        .name = "reject-after-simulation-in-same-phase",
-        .phase = ECS::ProcessorPhase::PhysicsSimulation,
-        .groupOrder = 100,
+        .name = "reject-after-simulation",
+        .phase = ECS::ProcessorPhase::FixedTransformResolve,
         .stepMode = ECS::ProcessorStepMode::Fixed,
-        .runWithContext = [](ECS::ProcessorExecutionContext& ctx)
-        {
-            ctx.ReportFailure("after the bridge ran");
-        },
+        .runWithContext = [](ECS::ProcessorExecutionContext& ctx) { ctx.ReportFailure("after the simulation"); },
     }));
     ASSERT_TRUE(runtime.CompileProcessors());
     ASSERT_TRUE(runtime.CloseProcessorRegistrationScope(*scope));
     const auto failed = composition.Tick(TickRequest());
     EXPECT_FALSE(failed.succeeded);
     EXPECT_EQ(failed.scene.fixedStepsCompleted, 0u);
-    EXPECT_EQ(failed.scene.fixedSimulationPhasesCompleted, 0u);
+    EXPECT_EQ(failed.scene.fixedSimulationPhasesCompleted, 1u);
     EXPECT_EQ(failed.fixedStepsConsumed, 1u);
-    EXPECT_EQ(composition.GetRuntimeDiagnostics().physicsFixedStepSequence, 1u);
     EXPECT_EQ(composition.GetRuntimeDiagnostics().lastExecutedFixedStepCount, 1u);
     ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
     ASSERT_TRUE(composition.PrepareForShutdown(TickRequest()));
@@ -660,14 +458,11 @@ TEST(EcsWorldRuntimeCompositionValidation, DisabledFeaturesKeepFixedStepsAndRend
     auto evaluator = std::make_shared<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>(
         [](uint64) { return std::shared_ptr<const Resource::AnimationResource>{}; });
     WorldEcsRuntimeCompositionOptions options;
-    options.enablePhysics = false;
     options.enableAnimation = false;
     options.resourceAnimationEvaluator = evaluator;
     WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, std::move(options));
     ASSERT_TRUE(composition.Initialize());
-    EXPECT_EQ(composition.GetPhysicsBridge(), nullptr);
     EXPECT_EQ(composition.GetAnimationBridge(), nullptr);
-    EXPECT_FALSE(composition.GetRuntimeDiagnostics().physicsInitialized);
     EXPECT_FALSE(composition.GetRuntimeDiagnostics().resourceAnimationEvaluatorAvailable);
 
     ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
@@ -764,7 +559,6 @@ TEST(EcsWorldRuntimeCompositionValidation, R02BatchAndCommandResolveConsumersAtE
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
     WorldEcsRuntimeCompositionOptions options;
-    options.enablePhysics = false;
     options.enableAnimation = false;
     WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
     ASSERT_TRUE(composition.Initialize());
@@ -802,7 +596,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02BatchAndCommandResolveConsumersAtE
     ExpectStandaloneCleanupDefault(runtime);
 }
 
-TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocksWorldBinding)
+TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedFeatureBlocksWorldBinding)
 {
     using namespace SceneECS;
     for (const bool published : {false, true})
@@ -810,7 +604,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocks
         SCOPED_TRACE(published);
         SceneEcsRuntime runtime;
         const auto entity = runtime.CreateEntity();
-        ASSERT_TRUE(runtime.AddFragment<AudioEmitter>(entity));
+        ASSERT_TRUE(runtime.AddFragment<Animator>(entity));
         ASSERT_EQ(runtime.RequestDestroy(entity, ToCleanupDomainMask(CleanupDomain::None)),
                   DestroyRequestResult::Accepted);
         if (published)
@@ -819,14 +613,14 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocks
         }
         AdvancingTransport transport;
         EcsRenderFramePipeline pipeline(transport);
-        WorldEcsRuntimeComposition composition(runtime, pipeline);
+        WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, {.enableAnimation = false});
         const bool initialized = composition.Initialize();
         EXPECT_FALSE(initialized);
         const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
         ASSERT_NE(lifecycle, nullptr);
         EXPECT_EQ(lifecycle->phase, published ? EntityLifecyclePhase::CleanupRequired :
                                                EntityLifecyclePhase::PendingDestroy);
-        EXPECT_EQ(lifecycle->requiredCleanupDomains, ToCleanupDomainMask(CleanupDomain::Audio));
+        EXPECT_EQ(lifecycle->requiredCleanupDomains, ToCleanupDomainMask(CleanupDomain::Animation));
         EXPECT_EQ(lifecycle->acknowledgedCleanupDomains, 0u);
 
         // The original standalone owner can finish its exact outstanding obligation.
@@ -834,7 +628,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedAudioBlocks
         {
             ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), 1u);
         }
-        ASSERT_TRUE(runtime.AcknowledgeCleanup(entity, ToCleanupDomainMask(CleanupDomain::Audio)));
+        ASSERT_TRUE(runtime.AcknowledgeCleanup(entity, ToCleanupDomainMask(CleanupDomain::Animation)));
         if (!initialized)
         {
             ASSERT_TRUE(composition.Initialize());
@@ -854,17 +648,17 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableConsumersRejectDirectDe
     SceneEcsRuntime runtime;
     const auto entity = runtime.CreateEntity();
     auto commands = runtime.CreateCommandBuffer();
-    const auto deferred = commands.Add<ParticleRuntimeTag>(entity);
+    const auto deferred = commands.Add<Animator>(entity);
     auto spawn = runtime.BeginSpawnTransaction();
     const auto first = spawn.Create();
     const auto second = spawn.Create();
-    ASSERT_TRUE(spawn.Add<AudioEmitter>(second));
+    ASSERT_TRUE(spawn.Add<SkinnedMeshBinding>(second));
 
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
-    WorldEcsRuntimeComposition composition(runtime, pipeline);
+    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, {.enableAnimation = false});
     ASSERT_TRUE(composition.Initialize());
-    EXPECT_FALSE(runtime.AddFragment<AudioEmitter>(entity));
+    EXPECT_FALSE(runtime.AddFragment<SkinnedMeshBinding>(entity));
     ASSERT_TRUE(runtime.SubmitCommandBuffer(std::move(commands)).IsQueued());
     ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
     EXPECT_TRUE(deferred.IsRejected());
@@ -873,8 +667,8 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableConsumersRejectDirectDe
     EXPECT_FALSE(result.GetEntity(first).IsValid());
     EXPECT_FALSE(result.GetEntity(second).IsValid());
     EXPECT_EQ(runtime.GetDiagnosticsSnapshot().entityCount, 1u);
-    EXPECT_FALSE(runtime.GetRegistry().Has<AudioEmitter>(entity));
-    EXPECT_FALSE(runtime.GetRegistry().Has<ParticleRuntimeTag>(entity));
+    EXPECT_FALSE(runtime.GetRegistry().Has<SkinnedMeshBinding>(entity));
+    EXPECT_FALSE(runtime.GetRegistry().Has<Animator>(entity));
     EXPECT_TRUE(runtime.GetRegistry().IsEnabled(entity));
     const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
     ASSERT_NE(lifecycle, nullptr);
@@ -893,19 +687,19 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableExistingDisabledOwnerRe
     using namespace SceneECS;
     SceneEcsRuntime runtime;
     const auto entity = runtime.CreateEntity();
-    ASSERT_TRUE(runtime.AddFragment<AudioEmitter>(entity));
+    ASSERT_TRUE(runtime.AddFragment<Animator>(entity));
     ASSERT_TRUE(runtime.SetActive(entity, false));
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
-    WorldEcsRuntimeComposition composition(runtime, pipeline);
+    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, {.enableAnimation = false});
     const bool initialized = composition.Initialize();
     EXPECT_FALSE(initialized);
-    EXPECT_TRUE(runtime.GetRegistry().Has<AudioEmitter>(entity));
+    EXPECT_TRUE(runtime.GetRegistry().Has<Animator>(entity));
     EXPECT_FALSE(runtime.GetRegistry().IsEnabled(entity));
     const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
     ASSERT_NE(lifecycle, nullptr);
     EXPECT_EQ(lifecycle->phase, EntityLifecyclePhase::Alive);
-    ASSERT_TRUE(runtime.RemoveFragment<AudioEmitter>(entity));
+    ASSERT_TRUE(runtime.RemoveFragment<Animator>(entity));
     if (!initialized)
     {
         EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
@@ -918,47 +712,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableExistingDisabledOwnerRe
     EXPECT_TRUE(composition.IsShutdownComplete()) << composition.GetDiagnostics().lastDiagnostic;
 }
 
-TEST(EcsWorldRuntimeCompositionValidation, R02RemovedTagStillRequiresItsLiveBridge)
-{
-    using namespace SceneECS;
-    SceneEcsRuntime runtime;
-    AdvancingTransport transport;
-    EcsRenderFramePipeline pipeline(transport);
-    ParticleFeatureGateway gateway;
-    WorldEcsRuntimeCompositionOptions options;
-    options.particleGateway = &gateway;
-    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
-    ASSERT_TRUE(composition.Initialize());
-    const auto camera = AddCamera(runtime);
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-    PublishLatest(runtime, pipeline, 1);
-    const auto entity = runtime.CreateEntity();
-    ASSERT_TRUE(runtime.AddFragment<ParticleRuntimeTag>(entity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsConfig>(
-        entity, {.systemAssetId = AssetId{17}, .configurationRevision = 1, .maxParticleCount = 16}));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsIntent>(entity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsState>(entity));
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-    ASSERT_EQ(composition.GetRuntimeDiagnostics().particleBindingSideTableEntryCount, 1u);
-    ASSERT_TRUE(runtime.RemoveFragment<ParticleRuntimeTag>(entity));
-    ASSERT_EQ(runtime.RequestDestroy(entity), DestroyRequestResult::Accepted);
-    const auto* state = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
-    ASSERT_NE(state, nullptr);
-    EXPECT_NE(state->requiredCleanupDomains & ToCleanupDomainMask(CleanupDomain::ParticleFeature), 0u);
-    EXPECT_NE(state->requiredCleanupDomains & ToCleanupDomainMask(CleanupDomain::Render), 0u);
-    for (uint32 tick = 0; tick < 10 && runtime.GetRegistry().IsAlive(entity); ++tick)
-    {
-        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-    }
-    EXPECT_FALSE(runtime.GetRegistry().IsAlive(entity));
-    EXPECT_EQ(composition.GetRuntimeDiagnostics().particleBindingSideTableEntryCount, 0u);
-    EXPECT_FALSE(gateway.IsAlive(Particle::ParticleEcsRuntimeHandle::Create(0, 1)));
-    ASSERT_EQ(runtime.RequestDestroy(camera, ToCleanupDomainMask(CleanupDomain::None)),
-              DestroyRequestResult::Accepted);
-    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
-}
-
-TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPhasesAsOneRuntime)
+TEST(EcsWorldRuntimeCompositionValidation, RegistersTheAnimationPhasesAndReportsThem)
 {
     SceneECS::SceneEcsRuntime runtime;
     AdvancingTransport transport;
@@ -966,11 +720,7 @@ TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPh
     WorldEcsRuntimeComposition composition(runtime, pipeline);
 
     ASSERT_TRUE(composition.Initialize());
-    EXPECT_EQ(composition.GetPhysicsWorld().GetActiveBackendType(),
-              Physics::PhysicsBackendType::BuiltIn);
-    ASSERT_NE(composition.GetPhysicsBridge(), nullptr);
     ASSERT_NE(composition.GetAnimationBridge(), nullptr);
-    EXPECT_TRUE(composition.GetPhysicsBridge()->IsRegistered());
     EXPECT_TRUE(composition.GetAnimationBridge()->IsRegistered());
     EXPECT_TRUE(composition.Tick(TickRequest()).succeeded);
 
@@ -980,234 +730,42 @@ TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPh
     EXPECT_EQ(diagnostics.sceneRuntimeId, runtime.GetSceneRuntimeId().GetValue());
     EXPECT_EQ(diagnostics.sceneFrameSequence, 1u);
     EXPECT_EQ(diagnostics.sceneFixedStepSequence, 1u);
-    EXPECT_EQ(diagnostics.physicsFixedStepSequence, 1u);
     EXPECT_EQ(diagnostics.requestedFixedStepCount, 1u);
     EXPECT_EQ(diagnostics.executedFixedStepCount, 1u);
-    EXPECT_TRUE(diagnostics.physicsInitialized);
-    EXPECT_EQ(diagnostics.requestedPhysicsBackend, Physics::PhysicsBackendType::BuiltIn);
-    EXPECT_EQ(diagnostics.activePhysicsBackend, Physics::PhysicsBackendType::BuiltIn);
-    EXPECT_FALSE(diagnostics.physicsBackendFallbackActive);
-    EXPECT_EQ(diagnostics.physicsBridgeBindingSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activePhysicsBodyCount, 0u);
-    EXPECT_EQ(diagnostics.pendingPhysicsBridgeCleanupCount, 0u);
-    EXPECT_EQ(diagnostics.staticPhysicsBodyCount, 0u);
-    EXPECT_EQ(diagnostics.dynamicPhysicsBodyCount, 0u);
-    EXPECT_EQ(diagnostics.kinematicPhysicsBodyCount, 0u);
-    EXPECT_EQ(diagnostics.physicsColliderCount, 0u);
-    EXPECT_EQ(diagnostics.physicsBridgeStructuralContinuityLossCount, 0u);
-    EXPECT_EQ(diagnostics.physicsBridgeCleanupContinuityLossCount, 0u);
-    EXPECT_EQ(diagnostics.physicsBridgeAuthoritativeReconcileCount, 1u);
-    EXPECT_EQ(diagnostics.physicsRootMotionAppliedCount, 0u);
-    EXPECT_EQ(diagnostics.physicsRootMotionRejectedCount, 0u);
-    EXPECT_EQ(diagnostics.physicsRootMotionReplayCount, 0u);
-    EXPECT_EQ(diagnostics.physicsRootMotionGapCount, 0u);
     EXPECT_TRUE(diagnostics.animationBridgeAvailable);
     EXPECT_EQ(diagnostics.animationBindingSideTableEntryCount, 0u);
     EXPECT_EQ(diagnostics.activeAnimationBindingCount, 0u);
     EXPECT_EQ(diagnostics.pendingAnimationBridgeCleanupCount, 0u);
     EXPECT_EQ(diagnostics.animationFixedEvaluationCount, 0u);
     EXPECT_EQ(diagnostics.animationRejectedEvaluationCount, 0u);
-    EXPECT_EQ(diagnostics.animationRootMotionPublicationCount, 0u);
-    EXPECT_EQ(diagnostics.animationRootMotionReplayCount, 0u);
-    EXPECT_EQ(diagnostics.animationRootMotionGapCount, 0u);
     EXPECT_FALSE(diagnostics.resourceAnimationEvaluatorAvailable);
     EXPECT_EQ(diagnostics.resourceAnimationPlaybackSideTableEntryCount, 0u);
-    EXPECT_FALSE(diagnostics.audioBridgeAvailable);
-    EXPECT_EQ(diagnostics.audioPlaybackSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activeAudioPlaybackCount, 0u);
-    EXPECT_EQ(diagnostics.outstandingAudioPlaybackCount, 0u);
-    EXPECT_EQ(diagnostics.pendingAudioBridgeCleanupCount, 0u);
-    EXPECT_FALSE(diagnostics.scriptBridgeAvailable);
-    EXPECT_EQ(diagnostics.scriptInstanceSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activeScriptInstanceCount, 0u);
-    EXPECT_EQ(diagnostics.outstandingScriptInstanceCount, 0u);
-    EXPECT_EQ(diagnostics.pendingScriptBridgeCleanupCount, 0u);
-    EXPECT_TRUE(diagnostics.featureSnapshotStoreAvailable);
-    EXPECT_EQ(diagnostics.particleFeatureSnapshotCount, 0u);
-    EXPECT_EQ(diagnostics.waterFeatureSnapshotCount, 0u);
-    EXPECT_EQ(diagnostics.terrainFeatureSnapshotCount, 0u);
-    EXPECT_EQ(diagnostics.featureSnapshotInstanceCount, 0u);
     EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
-}
-
-TEST(EcsWorldRuntimeCompositionValidation,
-     FeatureGatewaysRegisterInTheSharedScopeAndDrainBeforeTheirOwnersMayReset)
-{
-    SceneECS::SceneEcsRuntime runtime;
-    AdvancingTransport transport;
-    EcsRenderFramePipeline pipeline(transport);
-    ParticleFeatureGateway particleGateway;
-    WaterFeatureGateway waterGateway;
-    TerrainFeatureGateway terrainGateway;
-    WorldEcsRuntimeCompositionOptions options;
-    options.particleGateway = &particleGateway;
-    options.waterGateway = &waterGateway;
-    options.terrainGateway = &terrainGateway;
-    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
-
-    ASSERT_TRUE(composition.Initialize());
-    const WorldEcsRuntimeServicesDiagnostics beforeSpawn = composition.GetRuntimeDiagnostics();
-    EXPECT_TRUE(beforeSpawn.particleBridgeAvailable);
-    EXPECT_TRUE(beforeSpawn.waterBridgeAvailable);
-    EXPECT_TRUE(beforeSpawn.terrainBridgeAvailable);
-    EXPECT_EQ(beforeSpawn.particleBindingSideTableEntryCount, 0u);
-    EXPECT_EQ(beforeSpawn.waterBindingSideTableEntryCount, 0u);
-    EXPECT_EQ(beforeSpawn.terrainBindingSideTableEntryCount, 0u);
-
-    const ECS::EntityHandle featureEntity = runtime.CreateEntity();
-    ASSERT_TRUE(featureEntity.IsValid());
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::ParticleRuntimeTag>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsConfig>(
-        featureEntity,
-        {.systemAssetId = AssetId{17}, .configurationRevision = 1, .maxParticleCount = 16}));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsIntent>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsState>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::WaterRuntimeTag>(featureEntity));
-    Water::WaterEcsConfig waterConfig{.surfaceAssetId = AssetId{18},
-                                       .materialAssetId = AssetId{19},
-                                       .configurationRevision = 1};
-    waterConfig.gerstnerWaves.waveCount = 1;
-    waterConfig.gerstnerWaves.waves[0] = {
-        .direction = {1.0f, 0.0f}, .amplitude = 0.3f,
-        .wavelength = 8.0f, .steepness = 0.5f,
-        .speed = 1.0f, .phaseOffsetRadians = 0.0f};
-    ASSERT_TRUE(CanonicalizeWaterGerstnerWaveSet(waterConfig.gerstnerWaves));
-    ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsConfig>(featureEntity, waterConfig));
-    ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsIntent>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsState>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::TerrainRuntimeTag>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Terrain::TerrainEcsConfig>(
-        featureEntity,
-        {.heightmapAssetId = AssetId{20}, .materialAssetId = AssetId{21},
-         .configurationRevision = 1, .patchSize = 8, .maxLODLevels = 1}));
-    ASSERT_TRUE(runtime.AddFragment<Terrain::TerrainEcsIntent>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Terrain::TerrainEcsState>(featureEntity));
-
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    const WorldEcsRuntimeServicesDiagnostics active = composition.GetRuntimeDiagnostics();
-    EXPECT_EQ(active.particleBindingSideTableEntryCount, 1u);
-    EXPECT_EQ(active.particleOutstandingRuntimeCount, 1u);
-    EXPECT_EQ(active.particlePublishedSnapshotCount, 1u);
-    EXPECT_EQ(active.waterBindingSideTableEntryCount, 1u);
-    EXPECT_EQ(active.waterOutstandingRuntimeCount, 1u);
-    EXPECT_EQ(active.waterPublishedSnapshotCount, 1u);
-    EXPECT_EQ(active.terrainBindingSideTableEntryCount, 1u);
-    EXPECT_EQ(active.terrainOutstandingRuntimeCount, 1u);
-    EXPECT_EQ(active.terrainPublishedSnapshotCount, 1u);
-    EXPECT_GE(active.particleBridgeAuthoritativeReconcileCount, 1u);
-    EXPECT_GE(active.waterBridgeAuthoritativeReconcileCount, 1u);
-    EXPECT_GE(active.terrainBridgeAuthoritativeReconcileCount, 1u);
-
-    ASSERT_EQ(runtime.RequestDestroy(
-                  featureEntity,
-                  SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
-              SceneECS::DestroyRequestResult::Accepted);
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    ASSERT_TRUE(runtime.AcknowledgeCleanup(
-        featureEntity,
-        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render)));
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    EXPECT_FALSE(particleGateway.IsAlive(Particle::ParticleEcsRuntimeHandle::Create(0, 1)));
-    EXPECT_FALSE(waterGateway.IsAlive(Water::WaterEcsRuntimeHandle::Create(0, 1)));
-    EXPECT_FALSE(terrainGateway.IsAlive(Terrain::TerrainEcsRuntimeHandle::Create(0, 1)));
-
-    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()))
-        << composition.GetDiagnostics().lastDiagnostic;
-    const WorldEcsRuntimeServicesDiagnostics drained = composition.GetRuntimeDiagnostics();
-    EXPECT_FALSE(drained.initialized);
-    EXPECT_TRUE(drained.shutdownComplete);
-}
-
-TEST(EcsWorldRuntimeCompositionValidation,
-     ParticleGatewayUsesVariableStepSequenceAcrossRestartEpoch)
-{
-    SceneECS::SceneEcsRuntime runtime;
-    AdvancingTransport transport;
-    EcsRenderFramePipeline pipeline(transport);
-    ParticleFeatureGateway particleGateway;
-    WorldEcsRuntimeCompositionOptions options;
-    options.particleGateway = &particleGateway;
-    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
-    ASSERT_TRUE(composition.Initialize());
-
-    const ECS::EntityHandle entity = runtime.CreateEntity();
-    ASSERT_TRUE(entity.IsValid());
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::ParticleRuntimeTag>(entity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsConfig>(
-        entity,
-        {.systemAssetId = AssetId{17}, .configurationRevision = 1, .maxParticleCount = 16}));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsIntent>(entity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsState>(entity));
-
-    WorldEcsRuntimeCompositionTickRequest request = TickRequest();
-    request.sceneTick.fixedStepCount = 0;
-    request.sceneTick.variableStepSequence = 73;
-    const WorldEcsRuntimeCompositionTickResult first = composition.Tick(request);
-    ASSERT_TRUE(first.succeeded) << composition.GetDiagnostics().lastDiagnostic;
-    ASSERT_TRUE(runtime.SetFragment<Particle::ParticleEcsIntent>(
-        entity,
-        {.command = Particle::ParticleEcsCommand::Restart, .sequence = 1}));
-    const WorldEcsRuntimeCompositionTickResult second = composition.Tick(request);
-    ASSERT_TRUE(second.succeeded) << composition.GetDiagnostics().lastDiagnostic;
-
-    EXPECT_NE(first.scene.frameSequence, second.scene.frameSequence);
-    ASSERT_FALSE(particleGateway.GetSimulationTicks().empty());
-    for (const uint64 tick : particleGateway.GetSimulationTicks())
-    {
-        EXPECT_EQ(tick, 73u);
-    }
-
-    ASSERT_EQ(runtime.RequestDestroy(
-                  entity,
-                  SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
-              SceneECS::DestroyRequestResult::Accepted);
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    ASSERT_TRUE(runtime.AcknowledgeCleanup(
-        entity,
-        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render)));
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()))
-        << composition.GetDiagnostics().lastDiagnostic;
 }
 
 namespace
 {
-ECS::EntityHandle CreateFixedMotionBody(SceneECS::SceneEcsRuntime& runtime)
+ECS::EntityHandle CreateFixedAnimatedEntity(SceneECS::SceneEcsRuntime& runtime)
 {
-    const ECS::EntityHandle animatedBody = runtime.CreateEntity();
-    EXPECT_TRUE(animatedBody.IsValid());
-    SceneECS::RigidBody rigidBody;
-    rigidBody.motionType = SceneECS::RigidBodyMotionType::Kinematic;
-    rigidBody.allowSleep = false;
+    const ECS::EntityHandle entity = runtime.CreateEntity();
+    EXPECT_TRUE(entity.IsValid());
     SceneECS::AnimationSkeletonBinding skeleton;
     skeleton.animationAssetValue = 42;
     skeleton.sourceSkinIndex = 0;
     skeleton.boneCount = 2;
     SceneECS::Animator animator;
     animator.evaluationMode = SceneECS::AnimationEvaluationMode::Fixed;
-    animator.rootMotionEnabled = true;
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::RigidBody>(animatedBody, rigidBody));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::Collider>(animatedBody));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::PhysicsBodyState>(animatedBody));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(animatedBody, skeleton));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::Animator>(animatedBody, animator));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(animatedBody));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::RootMotionIntent>(animatedBody));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(entity, skeleton));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::Animator>(entity, animator));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(entity));
 
-    return animatedBody;
+    return entity;
 }
 } // namespace
 
-TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcrossPhysicsRetry)
+TEST(EcsWorldRuntimeCompositionValidation, AnInterruptedStepKeepsItsPoseForTheNextAttempt)
 {
-    for (const auto phase : {ECS::ProcessorPhase::FixedAnimation,
-                             ECS::ProcessorPhase::RootMotion,
-                             ECS::ProcessorPhase::SceneToPhysics})
+    for (const auto phase : {ECS::ProcessorPhase::FixedAnimation, ECS::ProcessorPhase::FixedSimulation})
     {
         SCOPED_TRACE(static_cast<int>(phase));
         SceneECS::SceneEcsRuntime runtime;
@@ -1215,9 +773,8 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcr
         EcsRenderFramePipeline pipeline(transport);
         WorldEcsRuntimeComposition composition(runtime, pipeline);
         ASSERT_TRUE(composition.Initialize());
-        const auto body = CreateFixedMotionBody(runtime);
+        const auto body = CreateFixedAnimatedEntity(runtime);
         ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-        ASSERT_TRUE(composition.BindAnimationRootMotionPhysics(runtime.GetEntityRef(body)).IsApplied());
         auto scope = runtime.BeginProcessorRegistrationScope();
         ASSERT_TRUE(scope);
         ASSERT_TRUE(runtime.RegisterProcessor({
@@ -1226,9 +783,7 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcr
             .groupOrder = 100,
             .stepMode = ECS::ProcessorStepMode::Fixed,
             .runWithContext = [](ECS::ProcessorExecutionContext& ctx)
-            {
-                ctx.ReportFailure("interrupt the fixed substep before physics");
-            },
+            { ctx.ReportFailure("interrupt the fixed step"); },
         }));
         ASSERT_TRUE(runtime.CompileProcessors());
         ASSERT_TRUE(runtime.CloseProcessorRegistrationScope(*scope));
@@ -1242,17 +797,10 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcr
         }
         ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
         ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-        const auto recovered = composition.GetRuntimeDiagnostics();
-        EXPECT_EQ(recovered.physicsFixedStepSequence, 2u);
-        EXPECT_EQ(recovered.animationRootMotionPublicationCount, 1u);
-        EXPECT_EQ(recovered.physicsRootMotionAppliedCount, 1u);
-        EXPECT_EQ(recovered.physicsRootMotionRejectedCount, 0u);
-        EXPECT_EQ(recovered.physicsRootMotionReplayCount, 0u);
         EXPECT_EQ(composition.GetDiagnostics().animationBridge.fixedEvaluationCount, 2u);
 
         ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
         EXPECT_EQ(composition.GetDiagnostics().animationBridge.fixedEvaluationCount, 3u);
-        EXPECT_EQ(composition.GetRuntimeDiagnostics().physicsRootMotionAppliedCount, 2u);
         ASSERT_EQ(runtime.RequestDestroy(
                       body, SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
                   SceneECS::DestroyRequestResult::Accepted);
@@ -1263,92 +811,6 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcr
         }
         EXPECT_TRUE(drained) << composition.GetDiagnostics().lastDiagnostic;
     }
-}
-
-TEST(EcsWorldRuntimeCompositionValidation,
-     BindsRootMotionToTheExactEntityPhysicsBodyWithoutExposingItsHandle)
-{
-    SceneECS::SceneEcsRuntime runtime;
-    AdvancingTransport transport;
-    EcsRenderFramePipeline pipeline(transport);
-    WorldEcsRuntimeComposition composition(runtime, pipeline);
-    ASSERT_TRUE(composition.Initialize());
-
-    const ECS::EntityHandle animatedBody = runtime.CreateEntity();
-    ASSERT_TRUE(animatedBody.IsValid());
-    SceneECS::RigidBody rigidBody;
-    rigidBody.motionType = SceneECS::RigidBodyMotionType::Kinematic;
-    rigidBody.allowSleep = false;
-    SceneECS::AnimationSkeletonBinding skeleton;
-    skeleton.animationAssetValue = 42;
-    skeleton.sourceSkinIndex = 0;
-    skeleton.boneCount = 2;
-    SceneECS::Animator animator;
-    animator.evaluationMode = SceneECS::AnimationEvaluationMode::Fixed;
-    animator.rootMotionEnabled = true;
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::RigidBody>(animatedBody, rigidBody));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::Collider>(animatedBody));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::PhysicsBodyState>(animatedBody));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(animatedBody, skeleton));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(animatedBody, animator));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(animatedBody));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::RootMotionIntent>(animatedBody));
-
-    const ECS::EntityHandle animationOnly = runtime.CreateEntity();
-    ASSERT_TRUE(animationOnly.IsValid());
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(animationOnly, skeleton));
-    SceneECS::Animator animationOnlyAnimator = animator;
-    animationOnlyAnimator.rootMotionEnabled = false;
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(animationOnly, animationOnlyAnimator));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(animationOnly));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::RootMotionIntent>(animationOnly));
-
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-
-    const WorldEcsAnimationPhysicsBindingResult applied =
-        composition.BindAnimationRootMotionPhysics(runtime.GetEntityRef(animatedBody));
-    EXPECT_TRUE(applied.IsApplied()) << applied.diagnostic;
-    EXPECT_EQ(applied.code, WorldEcsAnimationPhysicsBindingCode::Applied);
-
-    const WorldEcsAnimationPhysicsBindingResult noBody =
-        composition.BindAnimationRootMotionPhysics(runtime.GetEntityRef(animationOnly));
-    EXPECT_EQ(noBody.code, WorldEcsAnimationPhysicsBindingCode::PhysicsBodyUnavailable);
-
-    // The first tick evaluated a pose before the exact physics body binding
-    // existed, so the first post-bind evaluator-owned root-motion sequence is
-    // greater than one.  Both bridges must treat the generation-safe body as
-    // the new sequence epoch and consume that intent in the same fixed step.
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-    const WorldEcsRuntimeServicesDiagnostics rootMotionDiagnostics =
-        composition.GetRuntimeDiagnostics();
-    EXPECT_EQ(rootMotionDiagnostics.animationRootMotionPublicationCount, 1u);
-    EXPECT_EQ(rootMotionDiagnostics.animationRootMotionReplayCount, 0u);
-    EXPECT_EQ(rootMotionDiagnostics.animationRootMotionGapCount, 0u);
-    EXPECT_EQ(rootMotionDiagnostics.physicsRootMotionAppliedCount, 1u);
-    EXPECT_EQ(rootMotionDiagnostics.physicsRootMotionReplayCount, 0u);
-    EXPECT_EQ(rootMotionDiagnostics.physicsRootMotionGapCount, 0u);
-
-    SceneECS::SceneEcsRuntime foreignRuntime;
-    const ECS::EntityHandle foreignEntity = foreignRuntime.CreateEntity();
-    ASSERT_TRUE(foreignEntity.IsValid());
-    EXPECT_EQ(composition.BindAnimationRootMotionPhysics(
-                  foreignRuntime.GetEntityRef(foreignEntity)).code,
-              WorldEcsAnimationPhysicsBindingCode::ForeignScene);
-
-    ASSERT_EQ(runtime.RequestDestroy(
-                  animatedBody,
-                  SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
-              SceneECS::DestroyRequestResult::Accepted);
-    EXPECT_EQ(composition.BindAnimationRootMotionPhysics(
-                  runtime.GetEntityRef(animatedBody)).code,
-              WorldEcsAnimationPhysicsBindingCode::InvalidEntity);
-
-    bool shutdownComplete = false;
-    for (uint32 attempt = 0; attempt < 8 && !shutdownComplete; ++attempt)
-    {
-        shutdownComplete = composition.PrepareForShutdown(TickRequest());
-    }
-    EXPECT_TRUE(shutdownComplete) << composition.GetDiagnostics().lastDiagnostic;
 }
 
 TEST(EcsWorldRuntimeCompositionValidation, LocalIrradiancePresentationWaitKeepsTickAliveAndConfirmsOnce)
@@ -1493,7 +955,6 @@ TEST(EcsWorldRuntimeCompositionValidation, ResourceEnvironmentPresentationIsConf
                                           shutdownDiagnostics.genericRetirement
                                               ->outstandingRetirementCount :
                                           0U)
-                                  << " physics=" << shutdownDiagnostics.physicsBridge.activeBodyCount
                                   << " animation="
                                   << shutdownDiagnostics.animationBridge.activeBindingCount
                                   << " publication="

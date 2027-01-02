@@ -138,20 +138,6 @@
       "group": "validation",
       "pipeline": "forward-plus",
       "views": ["hero"]
-    },
-    {
-      "id": "physics-sandbox",
-      "title": "Physics Sandbox",
-      "description": "Observe rigid bodies, a moving platform and collision probes in the built-in physics world.",
-      "group": "validation",
-      "views": ["hero"]
-    },
-    {
-      "id": "animation-character",
-      "title": "Character Animation",
-      "description": "Inspect skeletal animation and skinning on the character fixture.",
-      "group": "validation",
-      "views": ["hero"]
     }
   ]
 }

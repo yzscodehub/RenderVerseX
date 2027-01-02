@@ -10,8 +10,6 @@ target_sources(RVX_AssetPipeline PRIVATE
     Private/VirtualGeometryPages.cpp
     Private/AssetDatabase.cpp
     Private/AnimationRootMotionDeriver.cpp
-    Private/Importers/AudioImporter.cpp
-    Private/Importers/ParticleEffectImporter.cpp
 )
 
 target_include_directories(RVX_AssetPipeline PUBLIC
@@ -20,7 +18,6 @@ target_include_directories(RVX_AssetPipeline PUBLIC
 )
 
 target_link_libraries(RVX_AssetPipeline PUBLIC
-    RVX::Audio
     RVX::Core
     RVX::RHI
     RVX::RenderContracts

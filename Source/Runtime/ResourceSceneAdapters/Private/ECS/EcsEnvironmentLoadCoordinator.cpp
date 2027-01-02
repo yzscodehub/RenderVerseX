@@ -531,19 +531,16 @@ namespace RVX::ResourceSceneAdapters
                      proof.diagnostic.empty() ? "Render retirement proof failed." : proof.diagnostic);
                 return false;
             }
-            const bool withoutPresentation = proof.state == EcsSceneAssetRetirementProofState::NeverPublished ||
+            const bool withoutRemoval = proof.state == EcsSceneAssetRetirementProofState::NeverPublished ||
                 proof.state == EcsSceneAssetRetirementProofState::BackendDrained;
-            if (proof.state != EcsSceneAssetRetirementProofState::Presented && !withoutPresentation)
+            if (proof.state != EcsSceneAssetRetirementProofState::Completed && !withoutRemoval)
             {
                 return true;
             }
-            if ((!withoutPresentation &&
-                 (proof.appliedRenderSceneRevision == 0 || proof.presentedFrameSequence == 0)) ||
-                (withoutPresentation &&
-                 (proof.appliedRenderSceneRevision != 0 || proof.presentedFrameSequence != 0)))
+            if (withoutRemoval != (proof.appliedRenderSceneRevision == 0))
             {
                 Fail(entry, EcsEnvironmentLoadState::FailedRetained,
-                     "Render retirement evidence carried an invalid presentation revision/frame pair.");
+                     "Render retirement evidence does not match its scene revision.");
                 return false;
             }
             if (!m_runtime.AcknowledgeCleanup(

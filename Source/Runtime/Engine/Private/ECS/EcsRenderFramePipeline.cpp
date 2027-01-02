@@ -59,13 +59,13 @@ EcsSceneRenderPublicationProgress EcsRenderSubsystemFrameTransport::ResolveCompl
     // fatal frame. Observe that typed result alongside the original failure.
     // The owner must still stop and join Render before accepting drain proof.
     return {
-        .appliedRenderSceneRevision = diagnostics && diagnostics->sceneValues.available
-                                          ? diagnostics->sceneValues.appliedSceneRevision
-                                          : 0,
+        .appliedRenderSceneRevision =
+            diagnostics && diagnostics->sceneValues.available ? diagnostics->sceneValues.appliedSceneRevision : 0,
         .presentedFrameSequence = diagnostics ? diagnostics->lastPresentedFrameSequence : 0,
+        .gpuCompletedSceneRevision = diagnostics ? diagnostics->gpuCompletedSceneRevision : 0,
         .deviceLost = runtime.code == RenderRuntimeCode::DeviceLost ||
-                      (failure && (failure->runtime.code == RenderRuntimeCode::DeviceLost ||
-                                   IsDeviceLostTeardown(failure->shutdown))),
+            (failure &&
+             (failure->runtime.code == RenderRuntimeCode::DeviceLost || IsDeviceLostTeardown(failure->shutdown))),
     };
 }
 
@@ -128,9 +128,9 @@ bool EcsRenderFramePipeline::IsProgressMonotonic(
         return next.deviceLost;
     }
     return next.deviceLost ||
-           (next.appliedRenderSceneRevision >=
-                previous.appliedRenderSceneRevision &&
-            next.presentedFrameSequence >= previous.presentedFrameSequence);
+        (next.appliedRenderSceneRevision >= previous.appliedRenderSceneRevision &&
+         next.presentedFrameSequence >= previous.presentedFrameSequence &&
+         next.gpuCompletedSceneRevision >= previous.gpuCompletedSceneRevision);
 }
 
 bool EcsRenderFramePipeline::Matches(

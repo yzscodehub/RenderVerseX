@@ -94,14 +94,14 @@ namespace RVX
 
     /**
      * @brief Template container for managing subsystems
-     * 
+     *
      * This collection manages the lifecycle of subsystems:
      * - Adding/removing subsystems
      * - Initialization order based on dependencies
      * - Per-frame ticking with phase support
      * - Shutdown in reverse order
-     * 
-     * @tparam TBase Base subsystem type (EngineSubsystem or WorldSubsystem)
+     *
+     * @tparam TBase Base subsystem type (EngineSubsystem)
      */
     template<typename TBase>
     class SubsystemCollection

@@ -65,7 +65,7 @@ namespace RVX
         FixedCountIndirect = 1,
         /// GPU count-buffer commands, clamped to the planned maximum draw count.
         MultiDrawIndirectCount = 2,
-        /// Backend-private extension point; not evidence of a Metal ICB RHI object.
+        /// Backend-private extension point; no backend implements it yet.
         EncodedCommandBuffer = 3,
     };
 

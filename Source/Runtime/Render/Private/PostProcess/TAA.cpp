@@ -408,15 +408,8 @@ void TAA::RecordResolve(RenderGraph& graph,
         RecordUnsupported("TAA was offered history without a committed matching resource", &frameInputs);
         return;
     }
-    const bool storedLinearDepth = usesLinearDepth ||
-        m_purpose == TemporalResolvePurpose::OpaqueRefraction ||
-        m_purpose == TemporalResolvePurpose::DiffuseGI;
-    const bool depthDomainMatches = storedLinearDepth == m_committedLinearDepth;
-    if (m_historyValid && !depthDomainMatches)
-        m_lastResolveStats.historyResetReasons |= RenderHistoryResetReason::FormatChanged;
-    if (frameInputs.HasHistory() && m_historyValid && depthDomainMatches &&
-        !HasDistinctFiniteTemporalJitter(
-            frameInputs.jitterOffset, m_previousJitterPixels))
+    if (frameInputs.HasHistory() && m_historyValid &&
+        !HasDistinctFiniteTemporalJitter(frameInputs.jitterOffset, m_previousJitterPixels))
     {
         RecordUnsupported(
             "TAA refuses sampled history with identical or invalid temporal jitter",
@@ -425,10 +418,7 @@ void TAA::RecordResolve(RenderGraph& graph,
     }
 
     AbandonPendingHistory();
-    const bool useHistory = frameInputs.HasHistory() && m_historyValid && depthDomainMatches;
-    // The coordinator may offer a prior frame whose depth encoding changed.
-    // Report resource-qualified availability, not merely the offer; otherwise
-    // FormatChanged + historyAvailableBefore=true is a contradictory receipt.
+    const bool useHistory = frameInputs.HasHistory() && m_historyValid;
     m_lastResolveStats.historyAvailableBefore = useHistory;
     const uint32 readHistoryIndex = m_committedHistoryIndex;
     const uint32 writeHistoryIndex = 1u - readHistoryIndex;
@@ -484,7 +474,6 @@ void TAA::RecordResolve(RenderGraph& graph,
         RGTextureViewHandle historyDepthWriteView;
         RHIFormat outputFormat = RHIFormat::Unknown;
         bool useHistory = false;
-        bool linearDepth = false;
         Vec2 currentJitterPixels = Vec2(0.0f);
         Vec2 previousJitterPixels = Vec2(0.0f);
         Vec4 depthProjection = Vec4(0.0f);
@@ -557,14 +546,11 @@ void TAA::RecordResolve(RenderGraph& graph,
             const RHITextureDesc* const outputTextureDesc = builder.GetTextureDesc(output);
             data.outputFormat = outputTextureDesc ? outputTextureDesc->format : RHIFormat::Unknown;
             data.useHistory = useHistory;
-            data.convertDeviceDepth = (m_purpose == TemporalResolvePurpose::OpaqueRefraction ||
-                m_purpose == TemporalResolvePurpose::DiffuseGI) &&
-                !frameInputs.temporalLinearDepth.IsValid();
-            data.linearDepth = frameInputs.temporalLinearDepth.IsValid() || data.convertDeviceDepth;
+            // Differences of device depth mean nothing far from the camera.
+            data.convertDeviceDepth = !frameInputs.temporalLinearDepth.IsValid();
             data.depthProjection = frameInputs.deviceDepthProjection;
             data.reprojection = reprojection;
-            data.stationaryRasterCoverage = useHistory && data.linearDepth &&
-                m_purpose == TemporalResolvePurpose::Presentation &&
+            data.stationaryRasterCoverage = useHistory && m_purpose == TemporalResolvePurpose::Presentation &&
                 frameInputs.currentViewProjectionValid && frameInputs.previousViewProjectionValid &&
                 frameInputs.stationaryRasterCoverage;
             data.currentJitterPixels = frameInputs.jitterOffset;
@@ -715,7 +701,6 @@ void TAA::RecordResolve(RenderGraph& graph,
             commands.EndRenderPass();
 
             m_pendingHistoryIndex = writeHistoryIndex;
-            m_pendingLinearDepth = data.linearDepth;
             m_pendingHistoryIdentity = data.historyIdentity;
             m_pendingJitterPixels = data.currentJitterPixels;
             m_hasPendingHistory = true;
@@ -749,7 +734,6 @@ bool TAA::CommitHistoryAfterPresent(
         return false;
 
     m_committedHistoryIndex = m_pendingHistoryIndex;
-    m_committedLinearDepth = m_pendingLinearDepth;
     m_previousJitterPixels = m_pendingJitterPixels;
     // Only a successfully presented candidate proves that the graph work was
     // submitted and that every persistent history ended in its exported SRV
@@ -781,8 +765,6 @@ void TAA::AbandonPendingHistory() noexcept
 
 void TAA::ResetHistory()
 {
-    m_committedLinearDepth = false;
-    m_pendingLinearDepth = false;
     m_historyValid = false;
     m_committedHistoryIndex = 0;
     m_previousJitterPixels = Vec2(0.0f);

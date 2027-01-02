@@ -30,7 +30,6 @@ namespace RVX
     class SampleAnimationLoader;
     class SampleEnvironmentLoader;
     class SampleModelLoader;
-    class SampleParticleEffectLoader;
     class World;
 
     /** @brief One legacy host-resolved model input; contains no loader policy. */
@@ -124,8 +123,8 @@ namespace RVX
      * @brief Return the only loader path admitted for a registry entry.
      *
      * Runtime-only entries never fall back to their physical evidence path.
-     * This is deliberately shared by model, environment, animation, and
-     * particle-effect loaders so a new catalog type cannot bypass the policy.
+     * This is deliberately shared by model, environment, and animation loaders
+     * so a new catalog type cannot bypass the policy.
      */
     [[nodiscard]] inline bool TryGetSampleAssetResourcePath(
         const SampleAssetRegistryEntry& entry,
@@ -248,10 +247,6 @@ namespace RVX
         std::string viewBookmarkId;
         /** @brief Required animation catalog ids in deterministic request order. */
         std::vector<std::string> animationAssetIds;
-        /** @brief Required cooked effect catalog ids in deterministic request order. */
-        std::vector<std::string> effectAssetIds;
-        /** @brief Primary cooked effect id for an effect-focused VFX scenario. */
-        std::string effectAssetId;
 
         // Compatibility-only path fields. New catalog-backed sample scenes must
         // use the ids above with RequestByAssetId().
@@ -312,8 +307,6 @@ namespace RVX
         SampleModelLoader& models;
         SampleEnvironmentLoader& environments;
         SampleAnimationLoader& animations;
-        /** Cooked-only CPU billboard effect admission for VFX scenarios. */
-        SampleParticleEffectLoader& particleEffects;
         /** Host-owned scope for direct procedural sample entities only. */
         SampleSceneLifetimeScope& sceneLifetime;
         const SampleSceneOptions& options;

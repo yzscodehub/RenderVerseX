@@ -27,8 +27,6 @@
 #include "Render/Policy/RenderPolicyDiagnostics.h"
 #include "Render/Passes/CameraVelocityPass.h"
 #include "Render/Passes/ObjectVelocityPass.h"
-#include "Render/Passes/ParticleFeaturePass.h"
-#include "Render/Passes/WaterFeaturePass.h"
 #include "Render/Passes/RayTracedReflectionCompositePass.h"
 #include "Render/Passes/RayTracedReflectionDenoisePass.h"
 #include "Render/Passes/RayTracedReflectionPass.h"
@@ -46,7 +44,8 @@
 #include "Render/Qualification/RenderGraphPassTimingOwner.h"
 #include "Render/Qualification/RenderQualityPerformanceSession.h"
 #include "Render/Visibility/RenderVisibility.h"
-#include "RenderContracts/FeatureRenderSnapshot.h"
+#include "RenderContracts/RenderChannel.h"
+#include "RenderContracts/RenderFeatureFactory.h"
 #include "RenderContracts/RenderProxy.h"
 #include "RenderContracts/RenderSceneUpdate.h"
 #include "RHI/RHICapabilities.h"
@@ -130,6 +129,9 @@ namespace RVX
         {
             m_executionBuildIdentity = std::move(identity);
         }
+
+        /** @brief Features of modules. Call it before Initialize. */
+        void SetModuleFeatures(std::vector<RenderFeatureFactory> features) { m_moduleFeatures = std::move(features); }
 
         /**
          * @brief Shutdown and release resources
@@ -521,15 +523,6 @@ namespace RVX
         /// Get scene collection path statistics.
         const SceneRenderCollectionStats& GetCollectionStats() const { return m_collectionStats; }
 
-        /// Get render-facing feature extraction statistics.
-        const SceneFeatureExtractionStats& GetFeatureExtractionStats() const { return m_featureExtractionStats; }
-
-        /// Get the most recent render-facing feature snapshot.
-        const RenderFeatureSnapshot& GetFeatureSnapshot() const
-        {
-            return *m_featureSnapshot;
-        }
-
         /// Get render pass chain statistics from the last RenderGraph build.
         const SceneRenderPassChainStats& GetPassChainStats() const { return m_passChainStats; }
 
@@ -678,10 +671,6 @@ namespace RVX
         /// Get runtime object velocity pass statistics.
         const ObjectVelocityPassStats& GetObjectVelocityStats() const;
 
-          /// Get runtime particle feature pass statistics.
-          const ParticleFeaturePassStats& GetParticleFeaturePassStats() const;
-          /// Get runtime deterministic water feature pass statistics.
-          const WaterFeaturePassStats& GetWaterFeaturePassStats() const;
 
         /// Get the current frame top-level acceleration structure, if prepared.
         RHIAccelerationStructure* GetRayTracingTopLevelAS() const;
@@ -939,7 +928,7 @@ namespace RVX
             RenderViewHistoryIdentity historyIdentity{};
             RenderTemporalJitter jitter{};
             Mat4 jitteredViewProjection = Mat4Identity();
-            Vec4 vegetationWind{0.0f};
+            Vec4 wind{0.0f};
         };
         std::optional<PendingTemporalPresentationState>
             m_pendingTemporalPresentationState;
@@ -1009,12 +998,10 @@ namespace RVX
         bool m_reflectionProbeSubmissionAccepted = false;
         bool m_reflectionProbePresented = false;
         bool m_reflectionProbeAbandoned = false;
-        /** @brief One immutable feature snapshot shared by every view in the frame. */
-        std::shared_ptr<const RenderFeatureSnapshot> m_featureSnapshot =
-            std::make_shared<const RenderFeatureSnapshot>();
+        std::vector<RenderFeatureFactory> m_moduleFeatures;
+        RenderChannelSet m_channels;
         RenderProxySnapshot m_proxySnapshot;
         SceneRenderCollectionStats m_collectionStats;
-        SceneFeatureExtractionStats m_featureExtractionStats;
         SceneRenderPassChainStats m_passChainStats;
         SceneRenderPostProcessStats m_postProcessStats;
         SceneRendererExternalTargetDesc m_externalRenderTarget;

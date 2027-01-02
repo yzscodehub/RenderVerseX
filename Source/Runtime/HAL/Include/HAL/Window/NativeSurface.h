@@ -19,8 +19,6 @@ namespace RVX::HAL
         Win32,
         X11,
         Wayland,
-        Cocoa,
-        UIKit,
         GLFW
     };
 
@@ -36,7 +34,6 @@ namespace RVX::HAL
         NativeSurfacePlatform platform = NativeSurfacePlatform::None;
         uintptr_t nativeWindow = 0;
         uintptr_t nativeDisplay = 0;
-        uintptr_t nativeLayer = 0;
         uintptr_t backendWindow = 0;
         uint32 width = 0;
         uint32 height = 0;
@@ -68,7 +65,6 @@ namespace RVX::HAL
         return left.platform == right.platform &&
                left.nativeWindow == right.nativeWindow &&
                left.nativeDisplay == right.nativeDisplay &&
-               left.nativeLayer == right.nativeLayer &&
                left.backendWindow == right.backendWindow;
     }
 
@@ -103,5 +99,4 @@ namespace RVX::HAL
         return update.contentScale != current.contentScale
             ? NativeSurfaceUpdateKind::MetadataOnly : NativeSurfaceUpdateKind::Replace;
     }
-
 } // namespace RVX::HAL

@@ -70,31 +70,39 @@ Reconstruction PSReconstruct(VSOutput input)
     float2 phase = nativeGrid ? offset : source - (float2(pixel) + 0.5) + offset;
     CurrentColorNeighborhood n = SampleCurrentColorNeighborhood(pixel, size, phase);
     float3 current = SanitizeColor(n.center.rgb);
-    float depth = CurrentDepth.Load(int3(pixel, 0));
+    FollowedSurface surface = FollowSurface(int2(pixel), int2(size));
+    float depth = surface.depth;
     float reactive = saturate(n.reactiveMaximum * max(ResolveParams.y, 0.0));
     float3 result = current;
+    float count = 1.0;
     float4 decision = float4(0.0, 1.0, -1.0, -1.0); // reset or spatial control
     if (ResolveParams.w > 0.5)
     {
         // No resolution change is permitted within one history epoch. Pixel
         // jitter belongs to the source grid. Motion and history sampling use UV.
-        float2 motionNdc = Velocity.Load(int3(pixel, 0));
+        float2 motionNdc = surface.velocity;
         float2 motion = float2(0.5 * motionNdc.x, -0.5 * motionNdc.y) - (offset - prior) * RenderSize.zw;
         float2 prevUV = uv - motion * FeedbackParams.z;
         bool inside = all(prevUV >= 0.0) && all(prevUV <= 1.0);
-        float previousDepth = HistoryDepth.SampleLevel(LinearClampSampler, saturate(prevUV), 0.0);
-        float tolerance = max(0.0005, max(abs(depth), abs(previousDepth)) * max(ResolveParams.x, 0.0));
-        bool matched = abs(depth - previousDepth) <= tolerance;
+        float4 previousDepths = LoadHistoryDepths(saturate(prevUV), int2(DepthProjection.xy));
+        bool matched = ContainsDepth(previousDepths, depth) ||
+            NeighborhoodMatches(int2(pixel), int2(size), surface.velocity, previousDepths);
         RVXExposureState exposure = ExposureState[0];
         float rescale = RVXExposureStateIsValid(exposure)
             ? RVXExposurePreExposure(exposure) / RVXExposurePreviousPreExposure(exposure) : 1.0;
-        float3 old = SanitizeColor(HistoryColor.SampleLevel(LinearClampSampler, saturate(prevUV), 0.0).rgb);
+        float4 oldSample = HistoryColor.SampleLevel(LinearClampSampler, saturate(prevUV), 0.0);
+        float3 old = SanitizeColor(oldSample.rgb);
         float3 history = SanitizeColor(YCoCgToRGB(clamp(RGBToYCoCg(old * rescale),
                                                        n.minimumYCoCg, n.maximumYCoCg)));
         float rejection = saturate(length(motion) * max(FeedbackParams.w, 0.0));
         float weight = lerp(saturate(FeedbackParams.y), saturate(FeedbackParams.x), rejection);
         weight *= 1.0 - reactive;
         weight *= (inside && matched && IsFiniteColor(history)) ? 1.0 : 0.0;
+        if (weight > 0.0)
+        {
+            count = clamp(oldSample.a, 1.0, 255.0) + 1.0;
+            weight = min(weight, 1.0 - 1.0 / count);
+        }
         result = lerp(current, history, weight);
         float reason = !inside ? 2.0 : !matched ? 3.0 : reactive >= 1.0 ? 4.0 : 0.0;
         decision = float4(weight, reason, HistoryColor.Load(int3(dst, 0)).r, HistoryDepth.Load(int3(dst, 0)));
@@ -106,7 +114,7 @@ Reconstruction PSReconstruct(VSOutput input)
     float3 upper = min( limit, max(n.maximumRGB - candidate, 0.0));
     Reconstruction output;
     output.color = float4(SanitizeColor(candidate + clamp(detail, lower, upper)), n.center.a);
-    output.candidate = float4(candidate, n.center.a);
+    output.candidate = float4(candidate, count);
     output.depth = depth;
     output.decision = decision;
     return output;

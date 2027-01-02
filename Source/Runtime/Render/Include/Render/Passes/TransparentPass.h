@@ -10,7 +10,7 @@
 
 #include "Render/Passes/IRenderPass.h"
 #include "Render/Renderer/RenderDrawItem.h"
-#include "Render/Translucency/TranslucencyFramePlan.h"
+#include "Render/Translucency/TranslucencyRoute.h"
 #include "RenderContracts/TransparentTemporalHistory.h"
 
 #include <atomic>
@@ -18,6 +18,7 @@
 
 namespace RVX
 {
+    class TransparentDrawQueue;
     class RenderResourceRegistry;
     class ClusteredLighting;
     class LightManager;
@@ -58,7 +59,6 @@ namespace RVX
         bool directPassRecorded = false;
         bool directExecuted = false;
         bool executionFailed = false;
-        uint64 planIdentityHash = 0;
         uint32 preparationCount = 0;
         uint32 plannedMeshDrawCount = 0;
         uint32 sortedRefractionDrawCount = 0;
@@ -84,9 +84,8 @@ namespace RVX
         /**
          * @brief Opaque, single-preparation token for staged mesh recording.
          *
-         * A token is bound to one TranslucencyFramePlan, RenderPassRecordContext,
-         * frame/view identity, and graph identity. It may record its weighted
-         * and direct routes exactly once each.
+         * A token is bound to one RenderPassRecordContext, frame/view identity,
+         * and graph identity. It may record its draws exactly once.
          */
         class PreparedTranslucencyRecording final
         {
@@ -94,7 +93,6 @@ namespace RVX
             PreparedTranslucencyRecording() = default;
 
             [[nodiscard]] bool IsPrepared() const noexcept;
-            [[nodiscard]] uint64 GetPlanIdentityHash() const noexcept;
             [[nodiscard]] TransparentStagedRecordingStats GetStats() const;
 
         private:
@@ -126,30 +124,25 @@ namespace RVX
                         const RenderPassRecordContext& context) override;
 
         /**
-         * @brief Prepares every mesh plan entry exactly once without graph writes.
+         * @brief Prepares every transparent mesh exactly once without graph writes.
          *
          * Preparation resolves material snapshots, mesh buffers, object bindings,
          * and the route-specific pipeline. It validates the complete frozen draw
          * inventory before returning a token; any stale, duplicate, missing, or
          * unsupported entry produces an invalid token.
          */
-        [[nodiscard]] PreparedTranslucencyRecording
-        PrepareTranslucencyRecording(
-            const TranslucencyFramePlan& plan,
+        [[nodiscard]] PreparedTranslucencyRecording PrepareTranslucencyRecording(
             const RenderPassRecordContext& context);
 
         /**
          * @brief Draws all transparent meshes back to front, glass included.
          *
-         * Particles that use weighted blending must already be composited into
-         * `sceneHDR`. The method keeps the order of the prepared list and may be
+         * The method keeps the order of the prepared list and may be
          * called once per recording.
          */
-        [[nodiscard]] bool RecordDirect(
-            RenderGraph& graph,
-            PreparedTranslucencyRecording& prepared,
-            RGTextureHandle sceneHDR,
-            RGTextureHandle reactiveMask);
+        [[nodiscard]] bool RecordDirect(RenderGraph& graph, PreparedTranslucencyRecording& prepared,
+                                        RGTextureHandle sceneHDR, RGTextureHandle reactiveMask,
+                                        std::shared_ptr<TransparentDrawQueue> featureDraws = {});
 
         /** Records the sealed draws once, without altering color-route receipts.
          * Raw flags retain the unadmitted marker until material/LOD and overlap

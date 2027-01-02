@@ -27,7 +27,6 @@
 #include "Samples/SampleHostComposition.h"
 #include "Samples/SampleLifetimeQualification.h"
 #include "Samples/SampleModelLoader.h"
-#include "Samples/SampleParticleEffectLoader.h"
 #include "Samples/SampleRegistry.h"
 #include "Samples/SampleRenderPathPolicy.h"
 #include "Samples/SampleRenderQualityDiagnostics.h"
@@ -62,7 +61,7 @@
 
 #ifdef _WIN32
 #include <Windows.h>
-#elif defined(__linux__) || defined(__APPLE__)
+#elif defined(__linux__)
 #include <sys/utsname.h>
 #endif
 
@@ -206,7 +205,7 @@ namespace
         return "Windows-" + std::to_string(version.major) + "." +
                std::to_string(version.minor) + "." +
                std::to_string(version.build);
-#elif defined(__linux__) || defined(__APPLE__)
+#elif defined(__linux__)
         struct utsname version{};
         if (uname(&version) != 0 || version.sysname[0] == '\0' ||
             version.release[0] == '\0')
@@ -909,21 +908,6 @@ namespace
             return HasRequiredGPUCullingQualificationMatch(diagnostics);
         }
 
-        [[nodiscard]] const char* GetPhysicsBackendName(
-            Physics::PhysicsBackendType backend)
-        {
-            switch (backend)
-            {
-                case Physics::PhysicsBackendType::Auto:
-                    return "auto";
-                case Physics::PhysicsBackendType::BuiltIn:
-                    return "built-in";
-                case Physics::PhysicsBackendType::Jolt:
-                    return "jolt";
-            }
-            return "unavailable";
-        }
-
         [[nodiscard]] SampleEcsRuntimeDiagnostics MakeEcsRuntimeDiagnostics(
             const SceneECS::SceneEcsDiagnosticsSnapshot& scene,
             const WorldEcsRuntimeServicesDiagnostics& services)
@@ -952,21 +936,10 @@ namespace
             result.localTransformWriteVersion = scene.localTransformWriteVersion;
             result.renderWorldTransformWriteVersion =
                 scene.renderWorldTransformWriteVersion;
-            result.physicsBodySideTableEntryCount =
-                services.physicsBridgeBindingSideTableEntryCount;
             result.animationBindingSideTableEntryCount =
                 services.animationBindingSideTableEntryCount;
             result.resourceAnimationPlaybackSideTableEntryCount =
                 services.resourceAnimationPlaybackSideTableEntryCount;
-            result.audioPlaybackSideTableEntryCount =
-                services.audioPlaybackSideTableEntryCount;
-            result.scriptInstanceSideTableEntryCount =
-                services.scriptInstanceSideTableEntryCount;
-            result.particleFeatureSnapshotCount =
-                services.particleFeatureSnapshotCount;
-            result.waterFeatureSnapshotCount = services.waterFeatureSnapshotCount;
-            result.terrainFeatureSnapshotCount =
-                services.terrainFeatureSnapshotCount;
             result.trackedModelRequestCount = services.trackedModelRequestCount;
             result.trackedEnvironmentRequestCount =
                 services.trackedEnvironmentRequestCount;
@@ -1594,7 +1567,6 @@ namespace
 
         bool RecordRuntimeAssessmentSnapshot(
             FrameworkAssessmentSession& session,
-            bool physicsRequested,
             const AssessmentCheckpoint& checkpoint,
             const SceneECS::SceneEcsRuntime* scene,
             const Resource::IResourceDiagnosticsView* resourceDiagnostics,
@@ -1703,66 +1675,6 @@ namespace
                 AppendUnavailableResourceDiagnosticsMetrics(
                     snapshot,
                     "Resource subsystem diagnostics view is unavailable.");
-            }
-
-            if (!physicsRequested)
-            {
-                // Omitted physics must be observed in a live World. A
-                // missing diagnostics service cannot satisfy the contract.
-                const auto observed = runtimeServices != nullptr
-                    ? runtimeServices->GetRuntimeDiagnostics()
-                    : WorldEcsRuntimeServicesDiagnostics{};
-                constexpr const char* Description =
-                    "The initialized World has no physics runtime or bodies.";
-                if (observed.available && observed.initialized && !observed.physicsInitialized &&
-                    observed.activePhysicsBodyCount == 0 && observed.physicsFixedStepSequence == 0)
-                {
-                    snapshot.metrics.push_back(MakeAssessmentMetric(
-                        "WORLD.PHYSICS_DISABLED", "boolean", Description, true));
-                }
-                else
-                {
-                    snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                        "WORLD.PHYSICS_DISABLED", "boolean", Description,
-                        "No live World diagnostic confirms the requested physics-free configuration."));
-                }
-            }
-            else if (runtimeServices != nullptr)
-            {
-                const WorldEcsRuntimeServicesDiagnostics diagnostics =
-                    runtimeServices->GetRuntimeDiagnostics();
-                if (diagnostics.available && diagnostics.physicsInitialized)
-                {
-                    snapshot.metrics.push_back(MakeAssessmentMetric(
-                        "PHYSICS.BODY_COUNT", "count", "Physics body count.",
-                        static_cast<uint64>(diagnostics.activePhysicsBodyCount)));
-                    snapshot.metrics.push_back(MakeAssessmentMetric(
-                        "PHYSICS.FIXED_STEPS", "count",
-                        "Completed fixed physics steps.",
-                        diagnostics.executedFixedStepCount));
-                }
-                else
-                {
-                    constexpr const char* Reason =
-                        "The ECS Physics runtime is unavailable.";
-                    snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                        "PHYSICS.BODY_COUNT", "count", "Physics body count.",
-                        Reason));
-                    snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                        "PHYSICS.FIXED_STEPS", "count",
-                        "Completed fixed physics steps.", Reason));
-                }
-            }
-            else
-            {
-                constexpr const char* Reason =
-                    "The ECS World runtime service is unavailable.";
-                snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                    "PHYSICS.BODY_COUNT", "count", "Physics body count.",
-                    Reason));
-                snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                    "PHYSICS.FIXED_STEPS", "count",
-                    "Completed fixed physics steps.", Reason));
             }
 
             if (renderDiagnostics != nullptr)
@@ -2039,8 +1951,6 @@ namespace
         {
 #if defined(_WIN32)
             constexpr const char* Platform = "windows";
-#elif defined(__APPLE__)
-            constexpr const char* Platform = "apple";
 #elif defined(__linux__)
             constexpr const char* Platform = "linux";
 #else
@@ -2357,7 +2267,6 @@ namespace
             std::vector<ResolvedSampleAsset> additionalModels;
             ResolvedSampleAsset environment;
             std::vector<ResolvedSampleAsset> animations;
-            std::vector<ResolvedSampleAsset> effects;
         };
 
         struct AssetContentVerificationSummary
@@ -2606,10 +2515,6 @@ namespace
             {
                 append(animation);
             }
-            for (const ResolvedSampleAsset& effect : assets.effects)
-            {
-                append(effect);
-            }
             return SampleAssetRegistry(std::move(entries));
         }
 
@@ -2664,22 +2569,11 @@ namespace
                        : std::nullopt;
         }
 
-        std::optional<Resource::ResourceContentVerificationReceipt>
-        GetEffectContentVerificationReceipt(
-            const SampleParticleEffectLoader& effects,
-            const ResolvedSampleAsset& asset)
-        {
-            return asset.selected && asset.entry.kind == SampleAssetKind::Effect
-                ? effects.GetContentVerificationReceipt(asset.entry.resolvedPath)
-                : std::nullopt;
-        }
-
         AssetContentVerificationSummary BuildAssetContentVerificationSummary(
             const ResolvedSampleAssets& assets,
             const SampleModelLoader& models,
             const SampleEnvironmentLoader& environments,
             const SampleAnimationLoader& animations,
-            const SampleParticleEffectLoader& effects,
             FrameworkAssessmentSession& assessmentSession)
         {
             struct AssetEvidence
@@ -2692,9 +2586,7 @@ namespace
             };
 
             std::map<std::pair<std::string, std::string>, AssetEvidence> evidence;
-            const auto append = [&evidence, &models, &environments, &animations,
-                                 &effects](
-                                    const ResolvedSampleAsset& asset)
+            const auto append = [&evidence, &models, &environments, &animations](const ResolvedSampleAsset& asset)
             {
                 if (!asset.selected)
                 {
@@ -2737,17 +2629,6 @@ namespace
                         value.hasReceipt = true;
                     }
                 }
-                else if (asset.entry.kind == SampleAssetKind::Effect)
-                {
-                    const std::optional<Resource::ResourceContentVerificationReceipt>
-                        receipt = GetEffectContentVerificationReceipt(
-                            effects, asset);
-                    if (receipt.has_value())
-                    {
-                        value.receipt = *receipt;
-                        value.hasReceipt = true;
-                    }
-                }
 
                 // Catalog ids are the portable logical identity. An explicit
                 // path intentionally has no id and cannot enter assetSet.
@@ -2763,10 +2644,6 @@ namespace
             for (const ResolvedSampleAsset& animation : assets.animations)
             {
                 append(animation);
-            }
-            for (const ResolvedSampleAsset& effect : assets.effects)
-            {
-                append(effect);
             }
 
             AssetContentVerificationSummary result;
@@ -2835,26 +2712,8 @@ namespace
             const std::string selectedEnvironmentId =
                 options.environmentId.empty() ? info.defaultEnvironmentId
                                               : options.environmentId;
-            const std::vector<std::string>& declaredEffectIds =
-                info.requiredEffectAssetIds;
-            std::vector<std::string> selectedEffectIds = declaredEffectIds;
-            if (selectedEffectIds.empty() && !info.defaultEffectAssetId.empty())
-            {
-                selectedEffectIds.push_back(info.defaultEffectAssetId);
-            }
-            if (!declaredEffectIds.empty() &&
-                (info.defaultEffectAssetId.empty() ||
-                 selectedEffectIds.front() != info.defaultEffectAssetId))
-            {
-                outError = "Sample multi-effect declaration must retain its first effect as defaultEffectAssetId: " +
-                    info.id;
-                return false;
-            }
             sceneOptions.assetId = selectedModelId;
             sceneOptions.environmentAssetId = selectedEnvironmentId;
-            sceneOptions.effectAssetId = selectedEffectIds.empty()
-                ? std::string{}
-                : selectedEffectIds.front();
             sceneOptions.width = options.common.width;
             sceneOptions.height = options.common.height;
             sceneOptions.quality = options.common.quality;
@@ -2960,11 +2819,9 @@ namespace
                 outError = "Sample requires an environment asset: " + info.id;
                 return false;
             }
-            if (selectedModelId.empty() && options.modelPath.empty() &&
-                selectedEffectIds.empty())
+            if (selectedModelId.empty() && options.modelPath.empty())
             {
-                outError = "Sample has no default model or effect asset and --asset was not provided: " +
-                           info.id;
+                outError = "Sample has no default model and --asset was not provided: " + info.id;
                 return false;
             }
             if (info.assetPolicy == SampleAssetPolicy::Fixed &&
@@ -2990,16 +2847,13 @@ namespace
                                                 !selectedEnvironmentId.empty();
             const bool animationsUseCatalog =
                 !info.requiredAnimationAssetIds.empty();
-            const bool effectsUseCatalog = !selectedEffectIds.empty();
             const bool cookedAdmissionUsesCatalog =
                 !info.requiredCookedAssetIds.empty();
 
             std::filesystem::path catalogPath = options.catalogPath;
             std::filesystem::path assetRoot = options.assetRoot;
             SampleAssetCatalog catalog;
-            if (modelUsesCatalog || environmentUsesCatalog ||
-                animationsUseCatalog || effectsUseCatalog ||
-                cookedAdmissionUsesCatalog)
+            if (modelUsesCatalog || environmentUsesCatalog || animationsUseCatalog || cookedAdmissionUsesCatalog)
             {
                 if (catalogPath.empty() && assetRoot.empty())
                 {
@@ -3174,33 +3028,6 @@ namespace
                 resolvedAssets.animations.push_back(std::move(animation));
             }
 
-            for (const std::string& selectedEffectId : selectedEffectIds)
-            {
-                if (selectedEffectId.empty() ||
-                    std::find(sceneOptions.effectAssetIds.begin(),
-                              sceneOptions.effectAssetIds.end(),
-                              selectedEffectId) !=
-                        sceneOptions.effectAssetIds.end())
-                {
-                    outError = "Sample declares an invalid or duplicate effect asset id: " +
-                        selectedEffectId;
-                    return false;
-                }
-                ResolvedSampleAsset effect;
-                if (!ResolveCatalogAsset(catalog,
-                                         selectedEffectId,
-                                         SampleAssetKind::Effect,
-                                         "effect",
-                                         options.common.smoke,
-                                         effect,
-                                         outError))
-                {
-                    return false;
-                }
-                sceneOptions.effectAssetIds.push_back(effect.entry.id);
-                resolvedAssets.effects.push_back(std::move(effect));
-            }
-
             std::vector<std::string> admittedCookedIds;
             admittedCookedIds.reserve(info.requiredCookedAssetIds.size());
             for (const std::string& cookedId : info.requiredCookedAssetIds)
@@ -3253,20 +3080,6 @@ namespace
                     if (animationIt != resolvedAssets.animations.end())
                     {
                         selectedAsset = &*animationIt;
-                    }
-                }
-                if (!selectedAsset)
-                {
-                    const auto effectIt = std::find_if(
-                        resolvedAssets.effects.begin(),
-                        resolvedAssets.effects.end(),
-                        [&cookedId](const ResolvedSampleAsset& asset)
-                        {
-                            return asset.entry.id == cookedId;
-                        });
-                    if (effectIt != resolvedAssets.effects.end())
-                    {
-                        selectedAsset = &*effectIt;
                     }
                 }
                 if (!selectedAsset)
@@ -3737,125 +3550,6 @@ namespace
             return result;
         }
 
-        [[nodiscard]] SampleWeightedBlendedOITExecutionDiagnostics
-            MakeSampleWeightedBlendedOITExecutionDiagnostics(
-                const RenderDiagnosticsSnapshot& renderDiagnostics)
-        {
-            constexpr std::string_view ClearPassName =
-                "WeightedBlendedOITClear";
-            constexpr std::string_view MeshWeightedPassName =
-                "TransparentWeightedBlendedOIT";
-            constexpr std::string_view ParticleWeightedPassName =
-                "ParticleWeightedBlendedOIT";
-            constexpr std::string_view CompositePassName =
-                "WeightedBlendedOITComposite";
-
-            SampleWeightedBlendedOITExecutionDiagnostics result;
-            const RenderFrameFeatureDiagnostics& frameFeatures =
-                renderDiagnostics.frameFeatures;
-            const RenderExecutionReceipt& receipt =
-                frameFeatures.executionReceipt;
-
-            result.available = frameFeatures.available && receipt.available;
-            result.executionReceiptSchemaVersion = receipt.schemaVersion;
-            result.executionReceiptStructurallyValid =
-                receipt.IsStructurallyValid();
-            result.executionReceiptAvailable = receipt.available;
-            result.executionReceiptGraphComposed = receipt.graphComposed;
-            result.executionReceiptExecutionSucceeded =
-                receipt.executionSucceeded;
-            result.executionReceiptPresented = receipt.presented;
-            result.executionReceiptSucceeded = receipt.succeeded;
-            result.frameFeatureSequence = frameFeatures.frameSequence;
-            result.receiptFrameSequence = receipt.frameIdentity.frameSequence;
-            result.lastPresentedFrameSequence =
-                renderDiagnostics.lastPresentedFrameSequence;
-            result.presentedFrameAligned =
-                result.frameFeatureSequence != 0 &&
-                result.frameFeatureSequence == result.receiptFrameSequence &&
-                result.receiptFrameSequence ==
-                    result.lastPresentedFrameSequence;
-            result.mainView = receipt.viewIdentity.role == ViewRole::Main &&
-                receipt.viewIdentity.subViewIndex == 0;
-
-            const auto feature = std::find_if(
-                receipt.features.begin(), receipt.features.end(),
-                [](const RenderFeatureExecutionReceipt& candidate)
-                {
-                    return candidate.featureId ==
-                        BuiltinRenderFeatureIds::Translucency;
-                });
-            if (feature == receipt.features.end())
-            {
-                result.diagnostic = receipt.diagnostic.empty()
-                    ? "Presented render receipt does not contain the translucent feature"
-                    : receipt.diagnostic;
-                return result;
-            }
-
-            result.featureFound = true;
-            result.featureSelected = feature->selected;
-            result.featureRequired =
-                feature->requirement == RenderFeatureRequirement::Required;
-            result.featureExecuted = feature->readiness.executed;
-            result.featureFallbackUsed = feature->fallbackUsed;
-            result.featureGraphPassCount = feature->graphPassCount;
-            result.featureExecutedGraphPassCount =
-                feature->executedGraphPassCount;
-            result.allFeatureGraphPassesExecuted =
-                result.featureGraphPassCount != 0 &&
-                result.featureExecutedGraphPassCount ==
-                    result.featureGraphPassCount;
-            result.diagnostic = feature->diagnostic;
-
-            uint32 clearIndex = std::numeric_limits<uint32>::max();
-            uint32 firstWeightedIndex = std::numeric_limits<uint32>::max();
-            uint32 lastWeightedIndex = 0;
-            uint32 compositeIndex = std::numeric_limits<uint32>::max();
-            for (uint32 index = 0;
-                 index < static_cast<uint32>(feature->graphPassNames.size());
-                 ++index)
-            {
-                const std::string& passName = feature->graphPassNames[index];
-                if (passName == ClearPassName)
-                {
-                    ++result.clearGraphPassCount;
-                    clearIndex = index;
-                }
-                else if (passName == MeshWeightedPassName)
-                {
-                    ++result.meshWeightedGraphPassCount;
-                    firstWeightedIndex = std::min(firstWeightedIndex, index);
-                    lastWeightedIndex = std::max(lastWeightedIndex, index);
-                }
-                else if (passName == ParticleWeightedPassName)
-                {
-                    ++result.particleWeightedGraphPassCount;
-                    firstWeightedIndex = std::min(firstWeightedIndex, index);
-                    lastWeightedIndex = std::max(lastWeightedIndex, index);
-                }
-                else if (passName == CompositePassName)
-                {
-                    ++result.compositeGraphPassCount;
-                    compositeIndex = index;
-                }
-            }
-
-            result.passOrderValid = result.clearGraphPassCount == 1 &&
-                result.meshWeightedGraphPassCount +
-                        result.particleWeightedGraphPassCount !=
-                    0 &&
-                result.compositeGraphPassCount == 1 &&
-                clearIndex < firstWeightedIndex &&
-                lastWeightedIndex < compositeIndex;
-            if (result.diagnostic.empty() && !result.passOrderValid)
-            {
-                result.diagnostic =
-                    "Translucent feature did not record clear, weighted accumulation, and composite in the required order";
-            }
-            return result;
-        }
-
         SampleRenderDiagnostics MakeSampleRenderDiagnostics(
             const RenderDiagnosticsSnapshot& renderDiagnostics,
             const Engine& engine,
@@ -3899,7 +3593,7 @@ namespace
                 diagnostics.frameSequence == renderDiagnostics.lastPresentedFrameSequence &&
                 receipt.viewIdentity.role == ViewRole::Main && receipt.viewIdentity.subViewIndex == 0)
             {
-                result.vegetationVelocityDraws = diagnostics.vegetationVelocityDraws;
+                result.windVelocityDraws = diagnostics.windVelocityDraws;
             }
             result.presentedSSRTrace.frameSequence = reflection.frameSequence;
             result.presentedSSRTrace.presented = reflection.available && receipt.presented &&
@@ -4143,15 +3837,6 @@ namespace
                     renderDiagnostics);
             result.toonOutlineActualExecution =
                 ProjectSampleToonOutlineExecutionDiagnostics(
-                    renderDiagnostics);
-            result.particleVfxActualExecution =
-                ProjectSampleParticleVfxExecutionDiagnostics(
-                    renderDiagnostics);
-            result.waterSurfaceActualExecution =
-                ProjectSampleWaterSurfaceExecutionDiagnostics(
-                    renderDiagnostics);
-            result.weightedBlendedOITActualExecution =
-                MakeSampleWeightedBlendedOITExecutionDiagnostics(
                     renderDiagnostics);
             result.transparentAlphaBlendDrawCount =
                 diagnostics.transparent.alphaBlendDrawCount;
@@ -7689,10 +7374,6 @@ namespace
         windowConfig.focusOnShow = options.ShouldFocusWindowOnShow();
         windowConfig.resizable = options.common.frames == 0 &&
                                  !options.HasLifetimeQualification();
-        windowConfig.graphicsApi =
-            options.common.backend == RHIBackendType::OpenGL
-                ? WindowGraphicsApi::OpenGL
-                : WindowGraphicsApi::None;
         window->SetConfig(windowConfig);
 
         auto* resourceSubsystem =
@@ -7724,6 +7405,10 @@ namespace
         auto* input = engine.AddSubsystem<InputSubsystem>();
         auto* render = engine.AddSubsystem<RenderSubsystem>();
 
+        for (std::unique_ptr<IModule>& module : sample->CreateModules())
+        {
+            engine.AddModule(std::move(module));
+        }
         if (!engine.Initialize() || !engine.IsInitialized())
         {
             RVX_CORE_ERROR("Failed to initialize sample engine host");
@@ -8106,9 +7791,6 @@ namespace
                 *runtimeServices,
                 scene->GetSceneRuntimeId(),
                 assetRegistry);
-            SampleParticleEffectLoader particleEffects(
-                *resourceSubsystem,
-                assetRegistry);
             SampleSceneLifetimeScope sceneLifetime(*scene);
             const SceneECS::SceneEcsDiagnosticsSnapshot engineBaselineScene =
                 scene->GetDiagnosticsSnapshot();
@@ -8130,7 +7812,6 @@ namespace
                 models,
                 environments,
                 animations,
-                particleEffects,
                 sceneLifetime,
                 sceneOptions,
                 assessmentSession.GetChannel(),
@@ -8328,16 +8009,9 @@ namespace
 
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::EngineBaseline));
-            static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::EngineBaseline,
-                scene,
-                &resourceDiagnosticsView,
-                runtimeServices,
-                &diagnostics,
-                &engine,
-                1,
-                requireGpuTiming));
+            static_cast<void>(RecordRuntimeAssessmentSnapshot(assessmentSession, AssessmentCheckpoints::EngineBaseline,
+                                                              scene, &resourceDiagnosticsView, runtimeServices,
+                                                              &diagnostics, &engine, 1, requireGpuTiming));
 
             Diagnostics::TraceSpan setupSpan = Diagnostics::BeginTraceSpan(
                 startupTraceContext,
@@ -8409,16 +8083,9 @@ namespace
             diagnostics = render->GetDiagnosticsSnapshot();
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::ScenarioSetup));
-            static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::ScenarioSetup,
-                scene,
-                &resourceDiagnosticsView,
-                runtimeServices,
-                &diagnostics,
-                &engine,
-                1,
-                requireGpuTiming));
+            static_cast<void>(RecordRuntimeAssessmentSnapshot(assessmentSession, AssessmentCheckpoints::ScenarioSetup,
+                                                              scene, &resourceDiagnosticsView, runtimeServices,
+                                                              &diagnostics, &engine, 1, requireGpuTiming));
 
             RuntimeFrameDriver frameDriver(engine, *render);
 
@@ -9445,15 +9112,8 @@ namespace
                             static_cast<void>(assessmentSession.RecordCheckpoint(
                                 AssessmentCheckpoints::ScenarioStable));
                             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                                assessmentSession, worldRequirements.world.features.physics,
-                                AssessmentCheckpoints::ScenarioStable,
-                                scene,
-                                &resourceDiagnosticsView,
-                                runtimeServices,
-                                &diagnostics,
-                                &engine,
-                                1,
-                                requireGpuTiming));
+                                assessmentSession, AssessmentCheckpoints::ScenarioStable, scene,
+                                &resourceDiagnosticsView, runtimeServices, &diagnostics, &engine, 1, requireGpuTiming));
                             assessmentStableRecorded = true;
                         }
 
@@ -11098,15 +10758,8 @@ namespace
                         static_cast<void>(assessmentSession.RecordCheckpoint(
                             AssessmentCheckpoints::ScenarioStable));
                         static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                            assessmentSession, worldRequirements.world.features.physics,
-                            AssessmentCheckpoints::ScenarioStable,
-                            scene,
-                            &resourceDiagnosticsView,
-                            runtimeServices,
-                            &diagnostics,
-                            &engine,
-                            1,
-                            requireGpuTiming));
+                            assessmentSession, AssessmentCheckpoints::ScenarioStable, scene, &resourceDiagnosticsView,
+                            runtimeServices, &diagnostics, &engine, 1, requireGpuTiming));
                         assessmentStableRecorded = true;
                     }
 
@@ -12208,37 +11861,14 @@ namespace
                     models,
                     environments,
                     animations,
-                    particleEffects,
                     assessmentSession);
             const auto primaryModelContentReceipt =
                 GetModelContentVerificationReceipt(models, resolvedAssets.model);
-            // Preserve the long-standing Model primary-asset contract, but do
-            // not manufacture a Model identity for effect-only scenarios.
-            // A mixed scenario keeps its selected Model as primary; otherwise
-            // the explicitly selected effect becomes the report's primary
-            // asset and is backed by its own owner-thread verification receipt.
+            // The selected model is the primary asset of the report.
             const ResolvedSampleAsset* primaryAsset =
                 resolvedAssets.model.selected ? &resolvedAssets.model : nullptr;
             std::optional<Resource::ResourceContentVerificationReceipt>
                 primaryAssetContentReceipt = primaryModelContentReceipt;
-            if (primaryAsset == nullptr && !sceneOptions.effectAssetId.empty())
-            {
-                const auto selectedEffect = std::find_if(
-                    resolvedAssets.effects.begin(),
-                    resolvedAssets.effects.end(),
-                    [&sceneOptions](const ResolvedSampleAsset& asset)
-                    {
-                        return asset.selected &&
-                               asset.entry.id == sceneOptions.effectAssetId;
-                    });
-                if (selectedEffect != resolvedAssets.effects.end())
-                {
-                    primaryAsset = &*selectedEffect;
-                    primaryAssetContentReceipt =
-                        GetEffectContentVerificationReceipt(
-                            particleEffects, *selectedEffect);
-                }
-            }
             const SceneECS::SceneEcsDiagnosticsSnapshot reportSceneDiagnostics =
                 scene->GetDiagnosticsSnapshot();
             const WorldEcsRuntimeServicesDiagnostics reportServiceDiagnostics =
@@ -12472,18 +12102,6 @@ namespace
             }
             report.ecsDiagnostics = MakeEcsRuntimeDiagnostics(
                 reportSceneDiagnostics, reportServiceDiagnostics);
-            report.physicsDiagnosticsAvailable =
-                reportServiceDiagnostics.available &&
-                reportServiceDiagnostics.physicsInitialized;
-            if (report.physicsDiagnosticsAvailable)
-            {
-                report.requestedPhysicsBackend = GetPhysicsBackendName(
-                    reportServiceDiagnostics.requestedPhysicsBackend);
-                report.actualPhysicsBackend = GetPhysicsBackendName(
-                    reportServiceDiagnostics.activePhysicsBackend);
-                report.physicsBackendFallbackActive =
-                    reportServiceDiagnostics.physicsBackendFallbackActive;
-            }
             report.diagnostics = options.common.diagnostics;
             report.screenshotPath = options.common.screenshotPath;
             if (primaryAsset != nullptr)
@@ -12550,12 +12168,6 @@ namespace
                     GetAnimationContentVerificationReceipt(
                         animations, animation)));
             }
-            for (const ResolvedSampleAsset& effect : resolvedAssets.effects)
-            {
-                report.assets.push_back(MakeReportAsset(
-                    "effect", effect,
-                    GetEffectContentVerificationReceipt(particleEffects, effect)));
-            }
             report.renderDiagnostics = sampleRenderDiagnostics;
             report.roomPointBounce = options.roomPointBounce;
             report.includeRoomGISsrDiagnostics = options.roomGISsr ||
@@ -12595,16 +12207,9 @@ namespace
 
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownBefore));
-            static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::TeardownBefore,
-                scene,
-                &resourceDiagnosticsView,
-                runtimeServices,
-                &diagnostics,
-                &engine,
-                1,
-                requireGpuTiming));
+            static_cast<void>(RecordRuntimeAssessmentSnapshot(assessmentSession, AssessmentCheckpoints::TeardownBefore,
+                                                              scene, &resourceDiagnosticsView, runtimeServices,
+                                                              &diagnostics, &engine, 1, requireGpuTiming));
 
             // Samples release their exact request refs before the Engine starts
             // the World-owned shutdown protocol.  The presentation camera stays
@@ -12745,15 +12350,8 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownSceneComplete));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::TeardownSceneComplete,
-                scene,
-                &resourceDiagnosticsView,
-                runtimeServices,
-                &diagnostics,
-                &engine,
-                1,
-                requireGpuTiming));
+                assessmentSession, AssessmentCheckpoints::TeardownSceneComplete, scene, &resourceDiagnosticsView,
+                runtimeServices, &diagnostics, &engine, 1, requireGpuTiming));
             if (!scopeDrained || !requestsDrained)
             {
                 succeeded = false;
@@ -12858,15 +12456,8 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownRenderDrained));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::TeardownRenderDrained,
-                nullptr,
-                &resourceDiagnosticsView,
-                nullptr,
-                &diagnostics,
-                &engine,
-                worldDestroyed ? 0 : 1,
-                requireGpuTiming));
+                assessmentSession, AssessmentCheckpoints::TeardownRenderDrained, nullptr, &resourceDiagnosticsView,
+                nullptr, &diagnostics, &engine, worldDestroyed ? 0 : 1, requireGpuTiming));
             if (diagnostics.lastPresentedFrameSequence == 0)
             {
                 static_cast<void>(assessmentSession.RecordFinding(

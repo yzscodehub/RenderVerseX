@@ -20,10 +20,8 @@ namespace RVX::ECS
         Gameplay,
         BeforeFixedStep,
         FixedAnimation,
-        RootMotion,
-        SceneToPhysics,
-        PhysicsSimulation,
-        PhysicsToScene,
+        /** Modules that simulate read the scene, advance and write back here. */
+        FixedSimulation,
         FixedTransformResolve,
         EndFixedStep,
         PostSimulation,

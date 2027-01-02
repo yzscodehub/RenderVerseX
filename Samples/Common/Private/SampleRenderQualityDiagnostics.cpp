@@ -6,8 +6,6 @@
 #include "Samples/SampleRenderQualityDiagnostics.h"
 
 #include "Samples/SampleCLI.h"
-#include "Samples/SampleParticleVfxDiagnostics.h"
-#include "Samples/SampleWaterSurfaceDiagnostics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -161,15 +159,16 @@ namespace RVX
         {
             return false;
         }
-        return std::any_of(receipt.features.begin(), receipt.features.end(), [](const auto& feature)
-        {
-            return feature.selected && feature.readiness.IsReadyToExecute() &&
-                   feature.readiness.executed && !feature.fallbackUsed &&
-                   feature.graphPassCount != 0 &&
-                   feature.executedGraphPassCount == feature.graphPassCount &&
-                   feature.graphPassNames.size() == feature.graphPassCount &&
-                   std::count(feature.graphPassNames.begin(), feature.graphPassNames.end(), "RiverSurface") == 1;
-        });
+        return std::any_of(receipt.features.begin(), receipt.features.end(),
+                           [](const auto& feature)
+                           {
+                               return feature.selected && feature.readiness.IsReadyToExecute() &&
+                                   feature.readiness.executed && !feature.fallbackUsed && feature.graphPassCount != 0 &&
+                                   feature.executedGraphPassCount == feature.graphPassCount &&
+                                   feature.graphPassNames.size() == feature.graphPassCount &&
+                                   std::count(feature.graphPassNames.begin(), feature.graphPassNames.end(), "River") ==
+                                   1;
+                           });
     }
 
     bool IsSampleRenderQualityFrameAvailable(
@@ -237,15 +236,6 @@ namespace RVX
                diagnostics.transparentFallbackCount == 0;
     }
 
-    bool HasSampleMixedWeightedBlendedOITExecution(
-        const SampleRenderDiagnostics& diagnostics) noexcept
-    {
-        const auto& execution = diagnostics.weightedBlendedOITActualExecution;
-        return execution.HasQualifiedExecution() &&
-               execution.meshWeightedGraphPassCount >= 1u &&
-               execution.particleWeightedGraphPassCount >= 1u;
-    }
-
     bool HasSampleRenderQualityCompositionExecution(
         const SampleRenderDiagnostics& diagnostics) noexcept
     {
@@ -254,16 +244,10 @@ namespace RVX
             return false;
         }
 
-        return diagnostics.postProcessActualExecution
-                   .HasQualifiedPresentation() &&
-               diagnostics.postProcessActualExecution
-                   .IsTemporalAAQualificationReady() &&
-               HasSampleRenderQualityDirectionalShadowExecution(diagnostics) &&
-               HasSampleRenderQualityTranslucencyExecution(diagnostics) &&
-               GetSampleParticleVfxExecutionDiagnostics(diagnostics)
-                   .HasFireAndSmokeExecution() &&
-               GetSampleWaterSurfaceExecutionDiagnostics(diagnostics)
-                   .HasWaterExecution();
+        return diagnostics.postProcessActualExecution.HasQualifiedPresentation() &&
+            diagnostics.postProcessActualExecution.IsTemporalAAQualificationReady() &&
+            HasSampleRenderQualityDirectionalShadowExecution(diagnostics) &&
+            HasSampleRenderQualityTranslucencyExecution(diagnostics);
     }
 
     bool HasSampleRenderQualityPresentedScene(

@@ -9,7 +9,6 @@
 
 namespace RVX
 {
-
 void WindowSubsystem::Initialize()
 {
     RVX_CORE_INFO("WindowSubsystem initializing...");
@@ -20,7 +19,6 @@ void WindowSubsystem::Initialize()
     desc.title = m_config.title;
     desc.resizable = m_config.resizable;
     desc.fullscreen = m_config.fullscreen;
-    desc.graphicsApi = m_config.graphicsApi;
     desc.decorated = m_config.decorated;
     desc.focusOnShow = m_config.focusOnShow;
     desc.publishFramebufferResizeEvents = false;
@@ -152,27 +150,15 @@ HAL::NativeSurfaceDesc WindowSubsystem::ReadNativeRenderSurface() const
         m_window->CaptureRenderSurfaceHandles();
 #if defined(_WIN32)
     surface.platform = HAL::NativeSurfacePlatform::Win32;
-#elif defined(__APPLE__)
-    surface.platform = HAL::NativeSurfacePlatform::Cocoa;
 #else
     surface.platform = HAL::NativeSurfacePlatform::GLFW;
 #endif
     surface.nativeWindow = handles.nativeWindow;
     surface.nativeDisplay = handles.nativeDisplay;
-    surface.nativeLayer = handles.nativeLayer;
     surface.backendWindow = handles.backendWindow;
     surface.width = handles.width;
     surface.height = handles.height;
     surface.contentScale = handles.contentScale;
     return surface;
 }
-
-void WindowSubsystem::ReleaseGraphicsContextFromCurrentThread()
-{
-    if (m_window)
-    {
-        m_window->ReleaseGraphicsContextFromCurrentThread();
-    }
-}
-
 } // namespace RVX

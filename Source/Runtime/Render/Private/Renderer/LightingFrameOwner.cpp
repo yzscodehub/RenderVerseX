@@ -3,7 +3,6 @@
 #include "Lighting/DirectionalShadowRange.h"
 #include "Render/Lighting/ClusteredLighting.h"
 #include "Render/Lighting/LightManager.h"
-#include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/RenderPassRecordContext.h"
 #include "Render/Passes/ShadowPass.h"
 #include "Render/PipelineCache.h"
@@ -80,7 +79,6 @@ namespace
         return MixGPUCullingQualificationIdentity(
             hash, static_cast<uint64>(config.overflowPolicy));
     }
-
 } // namespace
 
 bool LightingFrameOwner::PrepareLighting(
@@ -163,50 +161,8 @@ bool LightingFrameOwner::PrepareLighting(
         request.lightCandidates.push_back(std::move(candidate));
     }
 
-    // Particle systems contribute at most one value-owned, unshadowed point
-    // light each. This happens before LightingFramePlan is sealed so every
-    // raster path consumes the same admitted set; particle draw submission
-    // never reaches back into LightManager.
-    std::vector<ParticleRenderLightHint> particleLightHints;
-    if (input.particles != nullptr)
-    {
-        std::string particleLightDiagnostic;
-        if (!input.particles->CollectLightingHints(
-                particleLightHints, particleLightDiagnostic))
-        {
-            input.particles->SetLightingHintAdmissionStats(0u, 0u, 0u);
-            outDiagnostic = particleLightDiagnostic.empty()
-                ? "Particle light hint validation failed"
-                : std::move(particleLightDiagnostic);
-            return false;
-        }
-        if (particleLightHints.size() > std::numeric_limits<uint32>::max())
-        {
-            input.particles->SetLightingHintAdmissionStats(0u, 0u, 0u);
-            outDiagnostic = "Particle light hint count exceeds uint32 diagnostics";
-            return false;
-        }
-        request.lightCandidates.reserve(request.lightCandidates.size() +
-                                        particleLightHints.size());
-        for (const ParticleRenderLightHint& hint : particleLightHints)
-        {
-            LightingLightCandidate candidate;
-            candidate.lightId = hint.stableLightId;
-            candidate.type = RenderLightType::Point;
-            candidate.priority = 0u;
-            candidate.position = hint.position;
-            candidate.color = hint.color;
-            candidate.normalizedIntensity = hint.intensityCandela;
-            candidate.range = hint.rangeMeters;
-            candidate.layerMask = input.view.cullingMask;
-            candidate.castsShadows = false;
-            request.lightCandidates.push_back(std::move(candidate));
-        }
-    }
-
     // The candidate order and capacity selection are data, not insertion
-    // order. In particular this gives particle hints stable admission when a
-    // declared local-light truncation policy is enabled in a future recipe.
+    // order.
     std::sort(request.lightCandidates.begin(), request.lightCandidates.end(),
               [](const LightingLightCandidate& left,
                  const LightingLightCandidate& right)
@@ -218,15 +174,7 @@ bool LightingFrameOwner::PrepareLighting(
         if (request.lightCandidates[index - 1].lightId ==
             request.lightCandidates[index].lightId)
         {
-            if (input.particles != nullptr)
-            {
-                const uint32 requested = static_cast<uint32>(
-                    particleLightHints.size());
-                input.particles->SetLightingHintAdmissionStats(
-                    requested, 0u, requested);
-            }
-            outDiagnostic =
-                "Lighting frame plan rejects duplicate authored or particle stable light identities";
+            outDiagnostic = "Lighting frame plan rejects duplicate stable light identities";
             return false;
         }
     }
@@ -336,38 +284,10 @@ bool LightingFrameOwner::PrepareLighting(
     LightingFramePlanBuildResult result = builder.Build(request);
     if (!result.Succeeded() || !result.plan.IsValid())
     {
-        if (input.particles != nullptr)
-        {
-            const uint32 requested = static_cast<uint32>(particleLightHints.size());
-            // A failed plan publishes no local-light set, so none of the
-            // packet hints may be reported as admitted.
-            input.particles->SetLightingHintAdmissionStats(
-                requested, 0u, requested);
-        }
         outDiagnostic = result.diagnostic.empty()
             ? GetLightingFramePlanCodeName(result.code)
             : std::move(result.diagnostic);
         return false;
-    }
-
-    if (input.particles != nullptr)
-    {
-        uint32 admitted = 0u;
-        const std::vector<LightingLightCandidate>& localLights =
-            result.plan.GetLocalLights();
-        for (const ParticleRenderLightHint& hint : particleLightHints)
-        {
-            const bool wasAdmitted = std::any_of(
-                localLights.begin(), localLights.end(),
-                [&hint](const LightingLightCandidate& candidate)
-                {
-                    return candidate.lightId == hint.stableLightId;
-                });
-            admitted += wasAdmitted ? 1u : 0u;
-        }
-        const uint32 requested = static_cast<uint32>(particleLightHints.size());
-        input.particles->SetLightingHintAdmissionStats(
-            requested, admitted, requested - admitted);
     }
 
     m_lightingFramePlan =
@@ -605,8 +525,7 @@ void LightingFrameOwner::UploadLighting(
                 IsValidRenderTemporalJitter(view.currentTemporalJitter) &&
                 view.currentTemporalJitter.extent ==
                     RenderOutputExtent{view.viewportWidth, view.viewportHeight};
-            // Core camera extraction is canonical [0, 1] NDC for DX12,
-            // Vulkan, Metal, and the engine's OpenGL compatibility projection.
+            // Core camera extraction is canonical [0, 1] NDC.
             clusteredView.ndcDepthRange = ClusterNdcDepthRange::ZeroToOne;
             clusteredView.reverseZ = runtime.pipelines &&
                 runtime.pipelines->IsReverseZ();

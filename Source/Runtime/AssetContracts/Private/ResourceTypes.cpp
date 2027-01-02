@@ -15,11 +15,9 @@ const char* GetResourceTypeName(ResourceType type)
         case ResourceType::Shader: return "Shader";
         case ResourceType::Skeleton: return "Skeleton";
         case ResourceType::Animation: return "Animation";
-        case ResourceType::Audio: return "Audio";
         case ResourceType::Scene: return "Scene";
         case ResourceType::Model: return "Model";
         case ResourceType::Prefab: return "Prefab";
-        case ResourceType::Script: return "Script";
         case ResourceType::Environment: return "Environment";
         case ResourceType::Custom: return "Custom";
         default: return "Custom";

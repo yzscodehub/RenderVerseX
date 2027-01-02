@@ -22,11 +22,7 @@ namespace
         return (value + alignment - 1U) & ~(alignment - 1U);
     }
 
-    bool IsCompletionSatisfied(GPUCompletionStatus status)
-    {
-        return status == GPUCompletionStatus::Completed ||
-               status == GPUCompletionStatus::CompatibilityWaitIdle;
-    }
+    bool IsCompletionSatisfied(GPUCompletionStatus status) { return status == GPUCompletionStatus::Completed; }
 
     bool IsRequestHeaderValid(const ResourceUploadRequest& request)
     {
@@ -329,12 +325,6 @@ namespace
             const void* data,
             uint64 dataSize)
         {
-            if (device->GetBackendType() == RHIBackendType::DX11)
-            {
-                GPUUploadBufferResult result;
-                result.failureReason = GPUUploadFailureReason::Unsupported;
-                return result;
-            }
             RHICommandContextRef context = GetOrCreateBatchCommandContext();
             if (!context)
             {
@@ -442,8 +432,6 @@ namespace
         {
             const bool compressed =
                 IsCompressedFormat(desc.textureDesc.format);
-            const bool tightRows =
-                compressed && device->GetBackendType() == RHIBackendType::OpenGL;
             const TextureFormatUploadBlock block =
                 GetTextureFormatUploadBlock(desc.textureDesc.format);
             if ((desc.textureDesc.dimension !=
@@ -479,13 +467,10 @@ namespace
                         (height + block.height - 1U) / block.height;
                     const uint64 sourceRowPitch =
                         static_cast<uint64>(rowBlocks) * block.bytes;
-                    const uint64 uploadRowPitch =
-                        tightRows ? sourceRowPitch
-                                  : AlignUp(sourceRowPitch, 256);
+                    const uint64 uploadRowPitch = AlignUp(sourceRowPitch, 256);
                     const uint64 sourceBytes = sourceRowPitch * rows;
                     const uint64 uploadBytes = uploadRowPitch * rows;
-                    const uint64 uploadOffset =
-                        tightRows ? uploadSize : AlignUp(uploadSize, 512);
+                    const uint64 uploadOffset = AlignUp(uploadSize, 512);
                     if (sourceBytes >
                             std::numeric_limits<uint64>::max() - sourceSize ||
                         uploadBytes >
@@ -1370,13 +1355,6 @@ namespace
         const GPUCompletionToken completion = m_registry->GetLastUse(handle);
         GPUCompletionStatus completionStatus =
             m_submissionTracker->Query(completion);
-        if (completionStatus == GPUCompletionStatus::Pending &&
-            m_submissionTracker->GetTopology().completionMode ==
-                RHIQueueCompletionMode::CompatibilityWaitIdle)
-        {
-            completionStatus = m_submissionTracker->Wait(completion);
-            ++m_stats.compatibilityWaits;
-        }
         if (completionStatus == GPUCompletionStatus::Pending)
         {
             m_pendingReleases.push_back(PendingRelease{handle, completion});
@@ -1405,14 +1383,6 @@ namespace
         {
             GPUCompletionStatus status =
                 m_submissionTracker->Query(m_inFlight[index].completion);
-            if (status == GPUCompletionStatus::Pending &&
-                m_submissionTracker->GetTopology().completionMode ==
-                    RHIQueueCompletionMode::CompatibilityWaitIdle)
-            {
-                status = m_submissionTracker->Wait(
-                    m_inFlight[index].completion);
-                ++m_stats.compatibilityWaits;
-            }
             if (status == GPUCompletionStatus::Pending)
             {
                 aggregate = GPUCompletionStatus::Pending;
@@ -1422,11 +1392,6 @@ namespace
             if (status == GPUCompletionStatus::Lost)
             {
                 aggregate = GPUCompletionStatus::Lost;
-            }
-            else if (status == GPUCompletionStatus::CompatibilityWaitIdle &&
-                     aggregate == GPUCompletionStatus::Completed)
-            {
-                aggregate = status;
             }
             CompleteInFlight(index, status);
             if (HasRetirementFailure())
@@ -1680,18 +1645,11 @@ namespace
                 return false;
             }
 
-            const bool requiresTightRows =
-                compressed &&
-                device.GetBackendType() == RHIBackendType::OpenGL;
-            if (!requiresTightRows &&
-                destinationTightRowPitch >
-                    std::numeric_limits<uint64>::max() - 255U)
+            if (destinationTightRowPitch > std::numeric_limits<uint64>::max() - 255U)
             {
                 return false;
             }
-            const uint64 uploadRowPitch =
-                requiresTightRows ? destinationTightRowPitch
-                                  : AlignUp(destinationTightRowPitch, 256U);
+            const uint64 uploadRowPitch = AlignUp(destinationTightRowPitch, 256U);
             if (uploadRowPitch > std::numeric_limits<uint32>::max() ||
                 uploadRowPitch >
                     std::numeric_limits<uint64>::max() / rowCount)

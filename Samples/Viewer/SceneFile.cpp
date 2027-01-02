@@ -2,6 +2,7 @@
 
 #include "Core/Hash/SHA256.h"
 #include "Geometry/Asset/Mesh.h"
+#include "RenderContracts/RenderFrameValidation.h"
 
 #include <nlohmann/json.hpp>
 
@@ -65,6 +66,13 @@ namespace
         if (!node.is_string())
             Fail(where, "expected text");
         return node.get<std::string>();
+    }
+
+    [[nodiscard]] Vec2 ReadVec2(const Json& node, const std::string& where)
+    {
+        if (!node.is_array() || node.size() != 2)
+            Fail(where, "expected two numbers");
+        return {ReadNumber(node[0], where), ReadNumber(node[1], where)};
     }
 
     [[nodiscard]] Vec3 ReadVec3(const Json& node, const std::string& where)
@@ -198,12 +206,12 @@ namespace
 
                 const Quat turn = QuatFromEuler(
                     Vec3(radians(objectRotation.x), radians(objectRotation.y), radians(objectRotation.z)));
-                m_nodes.push_back({{"mesh",
-                                    GetMesh(ReadText(Pick(shapes, seed, index, 7), where + ".shape"),
-                                            GetMaterial(material, where + ".material"), where)},
-                                   {"translation", ToJson(objectPosition)},
-                                   {"rotation", Json::array({turn.x, turn.y, turn.z, turn.w})},
-                                   {"scale", ToJson(objectScale)}});
+                const std::string shape = ReadText(Pick(shapes, seed, index, 7), where + ".shape");
+                m_nodes.push_back(
+                    {{"mesh", GetMesh(shape, GetMaterial(material, shape == "grass", where + ".material"), where)},
+                     {"translation", ToJson(objectPosition)},
+                     {"rotation", Json::array({turn.x, turn.y, turn.z, turn.w})},
+                     {"scale", ToJson(objectScale)}});
             }
         }
 
@@ -293,10 +301,12 @@ namespace
             return m_namedMaterials[name];
         }
 
-        [[nodiscard]] size_t GetMaterial(const Json& source, const std::string& where)
+        /** Plants are drawn with a cutout material that shows both sides of a leaf. */
+        [[nodiscard]] size_t GetMaterial(const Json& source, bool plant, const std::string& where)
         {
             const Json material = Resolve(source, where);
-            const auto known = m_materialIndices.find(material.dump());
+            const std::string key = (plant ? "plant " : "") + material.dump();
+            const auto known = m_materialIndices.find(key);
             if (known != m_materialIndices.end())
                 return known->second;
 
@@ -311,8 +321,11 @@ namespace
                              {"metallicFactor", ReadNumber(material, "metallic", 0.0f, where)},
                              {"roughnessFactor", ReadNumber(material, "roughness", 0.5f, where)}}},
                            {"emissiveFactor", ToJson(ReadColor(material, "emissive", Vec3(0.0f), where))},
-                           {"alphaMode", alpha < 1.0f ? "BLEND" : "OPAQUE"},
-                           {"doubleSided", ReadBool(material, "doubleSided", false, where)}};
+                           {"alphaMode",
+                            plant              ? "MASK"
+                                : alpha < 1.0f ? "BLEND"
+                                               : "OPAQUE"},
+                           {"doubleSided", plant || ReadBool(material, "doubleSided", false, where)}};
             const auto extend = [&](const char* extension, const char* field, const char* name)
             {
                 if (!material.contains(name))
@@ -337,7 +350,7 @@ namespace
 
             const size_t index = m_materialIndices.size();
             m_gltf["materials"].push_back(std::move(result));
-            m_materialIndices.emplace(material.dump(), index);
+            m_materialIndices.emplace(key, index);
             return index;
         }
 
@@ -349,13 +362,13 @@ namespace
                 return known->second;
             const Shape& geometry = GetShape(shape, where);
             const size_t index = m_meshIndices.size();
+            Json attributes = {
+                {"POSITION", geometry.position}, {"NORMAL", geometry.normal}, {"TEXCOORD_0", geometry.uv}};
+            if (geometry.marks)
+                attributes["TEXCOORD_1"] = *geometry.marks;
             m_gltf["meshes"].push_back(
                 {{"primitives",
-                  Json::array(
-                      {{{"attributes",
-                         {{"POSITION", geometry.position}, {"NORMAL", geometry.normal}, {"TEXCOORD_0", geometry.uv}}},
-                        {"indices", geometry.index},
-                        {"material", material}}})}});
+                  Json::array({{{"attributes", attributes}, {"indices", geometry.index}, {"material", material}}})}});
             m_meshIndices.emplace(key, index);
             return index;
         }
@@ -366,7 +379,60 @@ namespace
             size_t normal = 0;
             size_t uv = 0;
             size_t index = 0;
+            /** Second UV set, see Wind.hlsli. */
+            std::optional<size_t> marks;
         };
+
+        /** Curved blades that grow from one spot. Each bends in the wind from its root to its tip. */
+        [[nodiscard]] static Mesh::Ptr CreateGrass()
+        {
+            constexpr uint32 Blades = 18;
+            constexpr uint32 Steps = 6;
+            std::vector<Vec3> positions;
+            std::vector<Vec3> normals;
+            std::vector<Vec2> uvs;
+            std::vector<Vec2> marks;
+            std::vector<uint32> indices;
+            for (uint32 blade = 0; blade < Blades; ++blade)
+            {
+                const auto random = [blade](uint64 channel) { return Random(7, blade, channel); };
+                const float32 angle = (static_cast<float32>(blade) + random(0)) / Blades * 2.0f * glm::pi<float32>();
+                const Vec3 out(std::cos(angle), 0.0f, std::sin(angle));
+                const Vec3 side(-out.z, 0.0f, out.x);
+                const float32 height = 0.55f + 0.45f * random(1);
+                const float32 lean = 0.12f + 0.28f * random(2);
+                const Vec3 root = out * (0.06f * random(3)) - Vec3(0.0f, 0.5f, 0.0f);
+                const auto first = static_cast<uint32>(positions.size());
+                for (uint32 step = 0; step <= Steps; ++step)
+                {
+                    const float32 t = static_cast<float32>(step) / Steps;
+                    const Vec3 middle = root + out * (lean * t * t) + Vec3(0.0f, height * t * (1.0f - 0.15f * t), 0.0f);
+                    const Vec3 along = out * (2.0f * lean * t) + Vec3(0.0f, height * (1.0f - 0.3f * t), 0.0f);
+                    const Vec3 normal = normalize(cross(side, along));
+                    const float32 halfWidth = 0.016f * (1.0f - t * t) + 0.0015f;
+                    for (const float32 edge : {-1.0f, 1.0f})
+                    {
+                        positions.push_back(middle + side * (edge * halfWidth));
+                        normals.push_back(normal);
+                        uvs.push_back(Vec2(edge * 0.5f + 0.5f, 1.0f - t));
+                        marks.push_back(Vec2(-32768.0f, t));
+                    }
+                    if (step < Steps)
+                    {
+                        const uint32 corner = first + step * 2;
+                        for (const uint32 offset : {0u, 1u, 2u, 2u, 1u, 3u})
+                            indices.push_back(corner + offset);
+                    }
+                }
+            }
+            auto mesh = std::make_shared<Mesh>();
+            mesh->SetPositions(positions);
+            mesh->SetNormals(normals);
+            mesh->SetUVs(uvs);
+            mesh->SetUVs(marks, VertexBufferNames::UV1);
+            mesh->SetIndices(indices);
+            return mesh;
+        }
 
         /** Every shape fits a unit cube around the origin. */
         [[nodiscard]] const Shape& GetShape(const std::string& name, const std::string& where)
@@ -383,8 +449,10 @@ namespace
                 mesh = MeshFactory::CreateCylinder(48, 1.0f);
             else if (name == "plane")
                 mesh = MeshFactory::CreatePlane(1.0f, 1.0f);
+            else if (name == "grass")
+                mesh = CreateGrass();
             else
-                Fail(where + ".shape", "expected sphere, box, cylinder or plane, not '" + name + "'");
+                Fail(where + ".shape", "expected sphere, box, cylinder, plane or grass, not '" + name + "'");
 
             const size_t vertexCount = mesh->GetVertexCount();
             const auto* positions =
@@ -424,6 +492,8 @@ namespace
             shape.normal = AddAccessor(normals, vertexCount * 12, vertexCount, "VEC3", 5126);
             shape.uv = AddAccessor(uvs, vertexCount * 8, vertexCount, "VEC2", 5126);
             shape.index = AddAccessor(indices.data(), indices.size() * 4, indices.size(), "SCALAR", 5125);
+            if (const auto* marks = mesh->GetAttribute(VertexBufferNames::UV1))
+                shape.marks = AddAccessor(marks->GetData(), vertexCount * 8, vertexCount, "VEC2", 5126);
             return m_shapes.emplace(name, shape).first->second;
         }
 
@@ -488,6 +558,153 @@ namespace
         return result;
     }
 
+    [[nodiscard]] SceneWater ReadWater(const Json& node, const std::string& where)
+    {
+        CheckNames(node, where,
+                   {"position", "size", "depth", "shallowColor", "deepColor", "foamColor", "absorption", "roughness",
+                    "ripples", "reflection", "refraction", "foam", "foamHeight", "waves"});
+        SceneWater result;
+        Water::WaterSurface& water = result.surface;
+        result.position = ReadVec3(node, "position", result.position, where);
+        if (node.contains("size"))
+            water.size = ReadVec2(node["size"], where + ".size");
+        water.depth = ReadNumber(node, "depth", water.depth, where);
+        water.shallowColor = ReadColor(node, "shallowColor", water.shallowColor, where);
+        water.deepColor = ReadColor(node, "deepColor", water.deepColor, where);
+        water.foamColor = ReadColor(node, "foamColor", water.foamColor, where);
+        water.absorption = ReadVec3(node, "absorption", water.absorption, where);
+        water.roughness = ReadNumber(node, "roughness", water.roughness, where);
+        water.rippleStrength = ReadNumber(node, "ripples", water.rippleStrength, where);
+        water.reflection = ReadNumber(node, "reflection", water.reflection, where);
+        water.refraction = ReadNumber(node, "refraction", water.refraction, where);
+        water.foam = ReadNumber(node, "foam", water.foam, where);
+        water.foamHeight = ReadNumber(node, "foamHeight", water.foamHeight, where);
+        const Json waves = node.value("waves", Json::array());
+        if (waves.size() > Water::MaxWaves)
+            Fail(where + ".waves", "more than " + std::to_string(Water::MaxWaves) + " waves");
+        for (const Json& wave : waves)
+        {
+            const std::string waveWhere = where + ".waves[" + std::to_string(water.waveCount) + "]";
+            CheckNames(wave, waveWhere, {"direction", "amplitude", "length", "steepness", "speed", "phase"});
+            Water::Wave& target = water.waves[water.waveCount++];
+            if (wave.contains("direction"))
+                target.direction = ReadVec2(wave["direction"], waveWhere + ".direction");
+            target.amplitude = ReadNumber(wave, "amplitude", target.amplitude, waveWhere);
+            target.length = ReadNumber(wave, "length", target.length, waveWhere);
+            target.steepness = ReadNumber(wave, "steepness", target.steepness, waveWhere);
+            target.speed = ReadNumber(wave, "speed", target.speed, waveWhere);
+            target.phase = radians(ReadNumber(wave, "phase", 0.0f, waveWhere));
+        }
+        if (const std::string problem = Water::FindProblem(water); !problem.empty())
+            Fail(where, problem);
+        return result;
+    }
+
+    [[nodiscard]] SceneRiver ReadRiver(const Json& node, const std::string& where)
+    {
+        CheckNames(node, where, {"position", "yaw", "points", "speed", "color"});
+        SceneRiver result;
+        result.position = ReadVec3(node, "position", result.position, where);
+        result.yaw = ReadNumber(node, "yaw", result.yaw, where);
+        result.river.speed = ReadNumber(node, "speed", result.river.speed, where);
+        result.river.color = ReadColor(node, "color", result.river.color, where);
+        const Json points = node.value("points", Json::array());
+        if (points.size() > Water::MaxRiverPoints)
+            Fail(where + ".points", "more than " + std::to_string(Water::MaxRiverPoints) + " points");
+        for (const Json& point : points)
+        {
+            const std::string pointWhere = where + ".points[" + std::to_string(result.river.pointCount) + "]";
+            if (!point.is_array() || point.size() != 4)
+                Fail(pointWhere, "expected x, y, z and half of the width");
+            const auto value = [&](size_t index) { return ReadNumber(point[index], pointWhere); };
+            result.river.points[result.river.pointCount++] = {.position = Vec3(value(0), value(1), value(2)),
+                                                              .halfWidth = value(3)};
+        }
+        if (const std::string problem = Water::FindProblem(result.river); !problem.empty())
+            Fail(where, problem);
+        return result;
+    }
+
+    [[nodiscard]] SceneParticles ReadParticles(const Json& node, const std::string& where)
+    {
+        CheckNames(node, where, {"position",   "rotation",       "maxParticles",   "rate",         "lifetime",
+                                 "spawnSize",  "velocity",       "velocitySpread", "acceleration", "drag",
+                                 "turbulence", "turbulenceSize", "stretch",        "spin",         "sizeSpread",
+                                 "stages",     "detail",         "softness",       "warmup",       "seed"});
+        SceneParticles result;
+        Particle::ParticleEmitter& emitter = result.emitter;
+        result.position = ReadVec3(node, "position", result.position, where);
+        const Vec3 degrees = ReadVec3(node, "rotation", Vec3(0.0f), where);
+        result.rotation = QuatFromEuler(Vec3(radians(degrees.x), radians(degrees.y), radians(degrees.z)));
+        emitter.maxParticles = static_cast<uint32>(ReadNumber(node, "maxParticles", 256.0f, where));
+        emitter.rate = ReadNumber(node, "rate", emitter.rate, where);
+        if (node.contains("lifetime"))
+            emitter.lifetime = ReadVec2(node["lifetime"], where + ".lifetime");
+        emitter.spawnSize = ReadVec3(node, "spawnSize", emitter.spawnSize, where);
+        emitter.velocity = ReadVec3(node, "velocity", emitter.velocity, where);
+        emitter.velocitySpread = ReadVec3(node, "velocitySpread", emitter.velocitySpread, where);
+        emitter.acceleration = ReadVec3(node, "acceleration", emitter.acceleration, where);
+        emitter.drag = ReadNumber(node, "drag", emitter.drag, where);
+        emitter.turbulence = ReadNumber(node, "turbulence", emitter.turbulence, where);
+        emitter.turbulenceSize = ReadNumber(node, "turbulenceSize", emitter.turbulenceSize, where);
+        emitter.stretch = ReadNumber(node, "stretch", emitter.stretch, where);
+        emitter.spin = radians(ReadNumber(node, "spin", 30.0f, where));
+        emitter.sizeSpread = ReadNumber(node, "sizeSpread", emitter.sizeSpread, where);
+        emitter.detail = ReadNumber(node, "detail", emitter.detail, where);
+        emitter.softness = ReadNumber(node, "softness", emitter.softness, where);
+        emitter.warmup = ReadNumber(node, "warmup", emitter.warmup, where);
+        emitter.seed = static_cast<uint32>(ReadNumber(node, "seed", 1.0f, where));
+        const Json stages = node.value("stages", Json::array());
+        if (stages.empty() || stages.size() > Particle::MaxStages)
+            Fail(where + ".stages", "expected 1 to " + std::to_string(Particle::MaxStages) + " stages");
+        emitter.stageCount = 0;
+        for (const Json& stage : stages)
+        {
+            const std::string stageWhere = where + ".stages[" + std::to_string(emitter.stageCount) + "]";
+            CheckNames(stage, stageWhere, {"time", "size", "opacity", "color", "emission"});
+            Particle::ParticleStage& target = emitter.stages[emitter.stageCount++];
+            target.time = ReadNumber(stage, "time", target.time, stageWhere);
+            target.size = ReadNumber(stage, "size", target.size, stageWhere);
+            target.opacity = ReadNumber(stage, "opacity", target.opacity, stageWhere);
+            target.color = ReadColor(stage, "color", target.color, stageWhere);
+            target.emission = ReadVec3(stage, "emission", target.emission, stageWhere);
+        }
+        if (const std::string problem = Particle::FindProblem(emitter); !problem.empty())
+            Fail(where, problem);
+        return result;
+    }
+
+    /** A model is a file name, or an object that also says where it stands and what it does. */
+    [[nodiscard]] SceneModel ReadModel(const Json& node, const std::filesystem::path& folder, const std::string& where)
+    {
+        SceneModel result;
+        if (node.is_object())
+        {
+            CheckNames(node, where, {"file", "position", "rotation", "scale", "animation", "moveTo"});
+            result.position = ReadVec3(node, "position", result.position, where);
+            const Vec3 degrees = ReadVec3(node, "rotation", Vec3(0.0f), where);
+            result.rotation = QuatFromEuler(Vec3(radians(degrees.x), radians(degrees.y), radians(degrees.z)));
+            result.scale = Vec3(ReadNumber(node, "scale", 1.0f, where));
+            if (node.contains("animation"))
+                result.animation = ReadText(node["animation"], where + ".animation");
+            if (node.contains("moveTo"))
+            {
+                const Json& move = node["moveTo"];
+                CheckNames(move, where + ".moveTo", {"position", "frames"});
+                result.endPosition = ReadVec3(move, "position", result.position, where + ".moveTo");
+                const float32 frames = ReadNumber(move, "frames", 0.0f, where + ".moveTo");
+                if (frames < 1.0f)
+                    Fail(where + ".moveTo.frames", "expected at least one frame");
+                result.moveFrames = static_cast<uint32>(frames);
+            }
+        }
+        const Json& name = node.is_object() ? node.value("file", Json()) : node;
+        result.file = (folder / ReadText(name, where)).lexically_normal();
+        if (!std::filesystem::is_regular_file(result.file))
+            Fail(where, "file not found: " + result.file.string());
+        return result;
+    }
+
     void ReadEnvironment(const Json& node, const std::filesystem::path& folder, SceneFile& scene)
     {
         const std::string where = "environment";
@@ -525,7 +742,7 @@ namespace
         const std::string where = "settings";
         CheckNames(node, where,
                    {"ev100", "antialiasing", "bloom", "ambientOcclusion", "reflections", "shadowDistance", "contrast",
-                    "saturation"});
+                    "saturation", "wind"});
         scene.postProcess.exposureSettings.manualEV100 = ReadNumber(node, "ev100", 0.0f, where);
         scene.postProcess.enableBloom = node.contains("bloom");
         scene.postProcess.bloomIntensity = ReadNumber(node, "bloom", 0.0f, where);
@@ -534,6 +751,17 @@ namespace
         scene.postProcess.colorGradingContrast = ReadNumber(node, "contrast", 1.0f, where);
         scene.postProcess.colorGradingSaturation = ReadNumber(node, "saturation", 1.0f, where);
         scene.shadows.maxDistance = ReadNumber(node, "shadowDistance", 60.0f, where);
+        if (node.contains("wind"))
+        {
+            const Json& wind = node["wind"];
+            const std::string windWhere = where + ".wind";
+            CheckNames(wind, windWhere, {"direction", "strength"});
+            if (wind.contains("direction"))
+                scene.wind.direction = ReadVec2(wind["direction"], windWhere + ".direction");
+            scene.wind.strength = ReadNumber(wind, "strength", 0.5f, windWhere);
+            if (!IsValidRenderWindSettings(scene.wind))
+                Fail(windWhere, "needs a direction and a strength from 0 to 1");
+        }
         const std::string antialiasing =
             node.contains("antialiasing") ? ReadText(node["antialiasing"], where + ".antialiasing") : "taa";
         if (antialiasing == "taa")
@@ -552,7 +780,7 @@ namespace
     {
         CheckNames(root, "scene",
                    {"title", "shows", "camera", "environment", "settings", "materials", "objects", "models", "lights",
-                    "captureFrame"});
+                    "water", "rivers", "particles", "captureFrame"});
         scene.title = ReadText(root.value("title", Json(file.stem().string())), "title");
 
         if (root.contains("camera"))
@@ -585,6 +813,19 @@ namespace
         for (size_t index = 0; index < lights.size(); ++index)
             scene.lights.push_back(ReadLight(lights[index], "lights[" + std::to_string(index) + "]"));
 
+        const Json rivers = root.value("rivers", Json::array());
+        for (size_t index = 0; index < rivers.size(); ++index)
+        {
+            scene.rivers.push_back(ReadRiver(rivers[index], "rivers[" + std::to_string(index) + "]"));
+        }
+        const Json water = root.value("water", Json::array());
+        for (size_t index = 0; index < water.size(); ++index)
+            scene.water.push_back(ReadWater(water[index], "water[" + std::to_string(index) + "]"));
+
+        const Json particles = root.value("particles", Json::array());
+        for (size_t index = 0; index < particles.size(); ++index)
+            scene.particles.push_back(ReadParticles(particles[index], "particles[" + std::to_string(index) + "]"));
+
         const Json materials = root.value("materials", Json::object());
         const Json objects = root.value("objects", Json::array());
         if (!objects.empty())
@@ -593,15 +834,12 @@ namespace
             for (size_t index = 0; index < objects.size(); ++index)
                 writer.AddObject(objects[index], "objects[" + std::to_string(index) + "]");
             scene.objectCount = writer.GetObjectCount();
-            scene.models.push_back(writer.Write(cacheFolder, file.stem().string()));
+            scene.models.push_back({.file = writer.Write(cacheFolder, file.stem().string())});
         }
-        for (const Json& model : root.value("models", Json::array()))
-        {
-            const auto path = (file.parent_path() / ReadText(model, "models")).lexically_normal();
-            if (!std::filesystem::is_regular_file(path))
-                Fail("models", "file not found: " + path.string());
-            scene.models.push_back(path);
-        }
+        const Json models = root.value("models", Json::array());
+        for (size_t index = 0; index < models.size(); ++index)
+            scene.models.push_back(
+                ReadModel(models[index], file.parent_path(), "models[" + std::to_string(index) + "]"));
         if (scene.models.empty())
             Fail("scene", "needs objects or models");
     }

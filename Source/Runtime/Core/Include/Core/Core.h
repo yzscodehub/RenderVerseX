@@ -25,7 +25,6 @@
 // Subsystem Framework
 #include "Core/Subsystem/ISubsystem.h"
 #include "Core/Subsystem/EngineSubsystem.h"
-#include "Core/Subsystem/WorldSubsystem.h"
 #include "Core/Subsystem/SubsystemCollection.h"
 
 // Job System

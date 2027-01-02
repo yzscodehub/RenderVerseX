@@ -31,7 +31,6 @@ namespace RVX::HAL
         void* GetNativeHandle() const override;
         void* GetInternalHandle() const override { return m_window; }
         WindowRenderSurfaceHandles CaptureRenderSurfaceHandles() override;
-        void ReleaseGraphicsContextFromCurrentThread() override;
 
         /// Get the underlying GLFW window handle
         GLFWwindow* GetGLFWWindow() const { return m_window; }
@@ -44,5 +43,4 @@ namespace RVX::HAL
         GLFWwindow* m_window = nullptr;
         WindowDesc m_desc;
     };
-
 } // namespace RVX::HAL

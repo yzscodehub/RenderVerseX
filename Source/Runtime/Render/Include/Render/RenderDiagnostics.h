@@ -21,8 +21,6 @@
 #include "Render/PostProcess/DisplayCapture.h"
 #include "Render/VirtualGeometry/VirtualGeometryEvidence.h"
 #include "Render/VirtualGeometry/VirtualGeometrySurfaces.h"
-#include "RenderContracts/ParticleRenderSnapshot.h"
-#include "RenderContracts/WaterRenderSnapshot.h"
 #include "RenderContracts/RenderIdentity.h"
 #include "RenderContracts/RenderFrameTypes.h"
 #include "RenderContracts/RenderQualityPerformance.h"
@@ -172,21 +170,13 @@ namespace RVX
         RenderSceneMutationOperationSummary lights{};
         RenderSceneMutationOperationSummary decals{};
         RenderSceneMutationOperationSummary probes{};
-        RenderSceneMutationOperationSummary particles{};
-        RenderSceneMutationOperationSummary water{};
-        RenderSceneMutationOperationSummary terrain{};
-        RenderSceneMutationOperationSummary landscape{};
-        RenderSceneMutationOperationSummary vegetation{};
-        RenderSceneMutationOperationSummary rivers{};
         RenderSceneMutationOperationSummary sky{};
         RenderSceneMutationOperationSummary environment{};
 
         [[nodiscard]] bool Empty() const noexcept
         {
-            return primitives.Empty() && lights.Empty() && decals.Empty() &&
-                   probes.Empty() && particles.Empty() && water.Empty() &&
-                   terrain.Empty() && landscape.Empty() && vegetation.Empty() &&
-                   rivers.Empty() && sky.Empty() && environment.Empty();
+            return primitives.Empty() && lights.Empty() && decals.Empty() && probes.Empty() && sky.Empty() &&
+                environment.Empty();
         }
     };
 
@@ -654,7 +644,6 @@ namespace RVX
         uint32 rowPitch = 0;
         uint32 bytesPerPixel = 0;
         RHIFormat format = RHIFormat::Unknown;
-        bool originBottomLeft = false;
         std::vector<uint8> bytes{};
         RenderFramePixelProbeResult pixelProbe{};
         std::string message{};
@@ -1214,120 +1203,6 @@ namespace RVX
         GPUSceneCullingQualificationDiagnostics gpuSceneOpaqueQualification{};
     };
 
-    /** Public, value-only proof for one submitted particle billboard batch. */
-    struct RenderParticleBatchReceipt
-    {
-        ParticleRenderSnapshotBlendMode blendMode =
-            ParticleRenderSnapshotBlendMode::AlphaBlend;
-        uint64 effectDescriptorHash = 0;
-        AssetId textureAssetId{};
-        RenderResourceHandle texture{};
-        uint32 textureResourceGeneration = 0;
-        uint64 textureContentRevision = 0;
-        uint32 instanceCount = 0;
-        bool textureResolved = false;
-    };
-
-    struct RenderParticleFeatureDiagnostics
-    {
-        bool requested = false;
-        bool supported = false;
-        bool enabled = false;
-        bool graphPassScheduled = false;
-        bool drawSubmitted = false;
-        bool uploadPublished = false;
-        uint32 itemCount = 0;
-        uint32 cpuPacketReadyItemCount = 0;
-        uint32 totalAliveParticles = 0;
-        uint32 drawCallCount = 0;
-        uint32 instanceCount = 0;
-        uint32 fallbackCount = 0;
-        uint32 waitIdleCallCount = 0;
-        uint32 frameSlot = RVX_INVALID_INDEX;
-        uint64 uploadBytes = 0;
-        uint64 resourceCreationCount = 0;
-        uint64 pipelineCreationCount = 0;
-        bool softDepthRequested = false;
-        bool softDepthRequired = false;
-        bool softDepthSnapshotReady = false;
-        bool softDepthLinearizationReady = false;
-        bool softDepthEnabled = false;
-        bool softDepthOptionalFallback = false;
-        bool flipbookRequested = false;
-        bool flipbookValidated = false;
-        bool reactiveMaskRequested = false;
-        bool reactiveMaskWriteEnabled = false;
-        uint32 reactiveMaskWriteDrawCount = 0;
-        bool distortionRequested = false;
-        bool distortionPassScheduled = false;
-        bool distortionPassExecuted = false;
-        bool distortionCompositeExecuted = false;
-        uint32 lightHintRequestedCount = 0;
-        uint32 lightHintAdmittedCount = 0;
-        uint32 lightHintDroppedCount = 0;
-        RenderFrameIdentity recordFrameIdentity{};
-        uint64 recordGraphIdentity = 0;
-        uint64 recordGraphGeneration = 0;
-        uint64 recordEpoch = 0;
-        uint64 executionReceiptFrameSequence = 0;
-        uint64 presentedFrameSequence = 0;
-        bool recordIdentityMatchesExecutionReceipt = false;
-        std::vector<RenderParticleBatchReceipt> batchReceipts{};
-        bool batchReceiptsOverflow = false;
-        std::string reason{};
-    };
-
-    /** Public, value-only proof for one deterministic Gerstner surface draw. */
-    struct RenderWaterSurfaceReceipt
-    {
-        uint64 componentId = 0;
-        uint64 contentHash = 0;
-        uint64 waveContentHash = 0;
-        uint32 waveCount = 0;
-    };
-
-    /** Execution-only diagnostics for graph-owned deterministic water. */
-    struct RenderWaterFeatureDiagnostics
-    {
-        bool requested = false;
-        bool supported = false;
-        bool enabled = false;
-        bool graphPassScheduled = false;
-        bool drawSubmitted = false;
-        bool uploadPublished = false;
-        bool opaqueSceneColorPyramidReady = false;
-        bool depthSnapshotReady = false;
-        bool depthLinearizationReady = false;
-        bool layeredNormalsEvaluated = false;
-        bool fresnelEvaluated = false;
-        bool thicknessEvaluated = false;
-        bool beerLambertEvaluated = false;
-        bool foamEvaluated = false;
-        bool reactiveMaskWriteEnabled = false;
-        uint32 itemCount = 0;
-        uint32 drawCallCount = 0;
-        uint32 waveCount = 0;
-        uint32 fallbackCount = 0;
-        uint32 waitIdleCallCount = 0;
-        uint32 frameSlot = RVX_INVALID_INDEX;
-        uint32 reactiveMaskWriteDrawCount = 0;
-        uint64 uploadBytes = 0;
-        uint64 resourceCreationCount = 0;
-        uint64 pipelineCreationCount = 0;
-        uint64 gridVertexCount = 0;
-        uint64 gridIndexCount = 0;
-        RenderFrameIdentity recordFrameIdentity{};
-        uint64 recordGraphIdentity = 0;
-        uint64 recordGraphGeneration = 0;
-        uint64 recordEpoch = 0;
-        uint64 executionReceiptFrameSequence = 0;
-        uint64 presentedFrameSequence = 0;
-        bool recordIdentityMatchesExecutionReceipt = false;
-        std::vector<RenderWaterSurfaceReceipt> surfaceReceipts{};
-        bool surfaceReceiptsOverflow = false;
-        std::string reason{};
-    };
-
     struct RenderMaterialFeatureDiagnostics
     {
         bool ready = false;
@@ -1601,8 +1476,6 @@ namespace RVX
         GPUSceneDiagnostics gpuScene{};
         RenderMutationEvidenceDiagnostics mutationEvidence{};
         RenderPolicyFrameSummary policy{};
-        RenderParticleFeatureDiagnostics particles{};
-        RenderWaterFeatureDiagnostics water{};
         RenderMaterialFeatureDiagnostics material{};
         RenderSkinningPaletteDiagnostics skinning{};
         RenderInstancingDiagnostics instancing{};
@@ -1617,7 +1490,7 @@ namespace RVX
         std::vector<std::string> fallbackReasons{};
         std::vector<std::string> unsupportedFeatures{};
         bool stationaryRasterCoverage = false;
-        uint32 vegetationVelocityDraws = 0;
+        uint32 windVelocityDraws = 0;
     };
 
     /**
@@ -1690,6 +1563,8 @@ namespace RVX
         uint64 lastSubmittedFrameSequence = 0;
         uint64 lastPresentedFrameSequence = 0;
         uint64 lastUnpresentedFrameSequence = 0;
+        /** Newest scene revision whose earlier GPU work has finished. Does not depend on presentation. */
+        uint64 gpuCompletedSceneRevision = 0;
         RenderFrameTransportDiagnostics frameTransport{};
         RenderUploadTransportDiagnostics uploadTransport{};
         RenderReleaseTransportDiagnostics releaseTransport{};

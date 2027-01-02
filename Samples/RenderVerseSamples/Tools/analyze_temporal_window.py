@@ -151,7 +151,7 @@ def validate_launch(launch, study, result, report, stem, *, sampling_flags=None,
         expected["--render-budget-mib"] = budget
     if "sceneGI" in study:
         require(study.get("renderPath") in ("direct", "gpu-driven"), "Missing SceneGI submission path")
-        unsigned(report["schemaVersion"], "SceneGI report schema", 36, 36)
+        unsigned(report["schemaVersion"], "SceneGI report schema", 37, 37)
         ready, runtime = report["readiness"], report["runtimeComposition"]
         flags(ready, True, "waitRequested", "ready")
         flags(runtime, True, "runtimeOnlyComposition", "cookedShaderProvider",
@@ -1366,8 +1366,8 @@ def _read_window(root, *, walkthrough=None, sampling_arm=None, camera_cuts=False
             unsigned(row["executedObjectIdHash"], "object hash", 1)
         if row["opaqueDraws"] is not None:
             unsigned(row["opaqueDraws"], "opaqueDraws")
-        if "vegetationVelocityDraws" in row:
-            unsigned(row["vegetationVelocityDraws"], "vegetationVelocityDraws")
+        if "windVelocityDraws" in row:
+            unsigned(row["windVelocityDraws"], "windVelocityDraws")
         jitter(row["jitterX"])
         jitter(row["jitterY"])
         require(row["image"] == name, f"Unexpected image name at tick {tick}")

@@ -6,6 +6,7 @@
  */
 
 #include "Render/Features/RenderFeatureTypes.h"
+#include "Render/Features/TransparentDraw.h"
 #include "Render/Graph/RenderGraph.h"
 #include "Render/Graph/RenderGraphExecutionReceipt.h"
 #include "Render/Lighting/VolumetricLightingFramePlan.h"
@@ -19,6 +20,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace RVX
 {
@@ -163,8 +165,6 @@ namespace RVX
         Metadata velocityMetadata{};
         RGTextureHandle reactiveMask{};
         Metadata reactiveMaskMetadata{};
-        RGTextureHandle distortionVectors{};
-        Metadata distortionVectorsMetadata{};
         RGBufferHandle exposureState{};
         ExposureStateMetadata exposureStateMetadata{};
         // Deferred opaque geometry. GBuffer1 carries octahedral normal plus
@@ -182,8 +182,7 @@ namespace RVX
     };
 
     /**
-     * @brief Late opaque HDR refraction pyramid shared by Water and
-     *        ThinTransmission.
+     * @brief Late opaque HDR refraction pyramid of ThinTransmission.
      *
      * One RGBA16F graph texture owns every mip. The logical source extent is
      * retained independently because High begins at half resolution while
@@ -213,7 +212,7 @@ namespace RVX
 
     /**
      * @brief Full-resolution sampled D32 surface produced once by the selected
-     *        special-surface composition and borrowed by Water/Particle.
+     *        special-surface composition and borrowed by its consumers.
      *
      * The blackboard captures semantic provenance and the copy receipt. It
      * does not replace the concrete RenderGraph Read edge each consumer must
@@ -717,8 +716,8 @@ namespace RVX
     };
 
     /**
-     * @brief Scene-linear surface after Sky/Water but before mesh or particle
-     *        translucency consumes it.
+     * @brief Scene-linear surface after the sky but before translucency
+     *        consumes it.
      *
      * This boundary deliberately excludes OIT accumulation resources. Those
      * resources are private to the recipe-neutral Translucency feature and
@@ -808,8 +807,6 @@ namespace RVX
         SceneTextures::Metadata reactiveMaskMetadata{};
         /** Late opaque HDR pyramid retained for refraction-aware consumers. */
         OpaqueSceneColorPyramid opaqueSceneColorPyramid{};
-        RGTextureHandle distortionVectors{};
-        SceneTextures::Metadata distortionVectorsMetadata{};
         /** Committed prior-presented state used by all HDR producers. */
         RGBufferHandle exposureState{};
         SceneTextures::ExposureStateMetadata exposureStateMetadata{};
@@ -900,6 +897,18 @@ namespace RVX
             const noexcept
         {
             return m_provenance;
+        }
+
+        /** @brief A later feature of this frame reads SceneDepthSnapshot. */
+        void RequestSceneDepthSnapshot() noexcept { m_sceneDepthSnapshotRequested = true; }
+        [[nodiscard]] bool IsSceneDepthSnapshotRequested() const noexcept { return m_sceneDepthSnapshotRequested; }
+
+        /** @brief Draw something among the transparent objects of this frame. */
+        void SubmitTransparentDraw(TransparentDraw draw) { m_transparentDraws.push_back(std::move(draw)); }
+        [[nodiscard]] size_t GetTransparentDrawCount() const noexcept { return m_transparentDraws.size(); }
+        [[nodiscard]] std::vector<TransparentDraw> TakeTransparentDraws()
+        {
+            return std::exchange(m_transparentDraws, {});
         }
 
         template<typename Entry>
@@ -1169,7 +1178,6 @@ namespace RVX
                            entry.roughnessMetallic, provenance) &&
                        HandleMatchesGraph(entry.velocity, provenance) &&
                        HandleMatchesGraph(entry.reactiveMask, provenance) &&
-                       HandleMatchesGraph(entry.distortionVectors, provenance) &&
                        HandleMatchesGraph(entry.exposureState, provenance) &&
                        HandleMatchesGraph(entry.gBuffer0, provenance) &&
                        HandleMatchesGraph(entry.gBuffer1, provenance) &&
@@ -1274,7 +1282,6 @@ namespace RVX
                        HandleMatchesGraph(entry.reactiveMask, provenance) &&
                        HandleMatchesGraph(
                            entry.opaqueSceneColorPyramid.texture, provenance) &&
-                       HandleMatchesGraph(entry.distortionVectors, provenance) &&
                        HandleMatchesGraph(entry.exposureState, provenance);
             }
             else if constexpr (std::is_same_v<Entry, AmbientOcclusionOutputs>)
@@ -1530,45 +1537,25 @@ namespace RVX
             const TranslucencyOutputs& outputs,
             const RenderGraphBlackboardProvenance& provenance) noexcept
         {
-            return HasMatchingFrameViewProvenance(
-                       outputs.frameIdentity, outputs.viewIdentity,
-                       provenance) &&
-                   outputs.hdrSceneColor.IsValid() &&
-                   MetadataMatches(outputs.hdrSceneColorMetadata,
-                                   SceneTextures::HDRSceneColorContract) &&
-                   HasValidOpaqueSceneColorPyramid(
-                       outputs.opaqueSceneColorPyramid, provenance) &&
-                   outputs.opaqueSceneColorPyramid.texture.index !=
-                       outputs.hdrSceneColor.index &&
-                   outputs.colorDomain ==
-                       PostProcessColorDomain::SceneLinearHDR &&
-                   outputs.transfer == PostProcessTransfer::None &&
-                   outputs.exposureState.IsValid() &&
-                   outputs.exposureStateMetadata.IsValid() &&
-                   OptionalMetadataMatches(
-                       outputs.deviceDepth, outputs.deviceDepthMetadata,
-                       SceneTextures::DeviceDepthContract) &&
-                   OptionalMetadataMatches(
+            return HasMatchingFrameViewProvenance(outputs.frameIdentity, outputs.viewIdentity, provenance) &&
+                outputs.hdrSceneColor.IsValid() &&
+                MetadataMatches(outputs.hdrSceneColorMetadata, SceneTextures::HDRSceneColorContract) &&
+                HasValidOpaqueSceneColorPyramid(outputs.opaqueSceneColorPyramid, provenance) &&
+                outputs.opaqueSceneColorPyramid.texture.index != outputs.hdrSceneColor.index &&
+                outputs.colorDomain == PostProcessColorDomain::SceneLinearHDR &&
+                outputs.transfer == PostProcessTransfer::None && outputs.exposureState.IsValid() &&
+                outputs.exposureStateMetadata.IsValid() &&
+                OptionalMetadataMatches(outputs.deviceDepth, outputs.deviceDepthMetadata,
+                                        SceneTextures::DeviceDepthContract) &&
+                OptionalMetadataMatches(
                        outputs.worldNormal, outputs.worldNormalMetadata,
-                       SceneTextures::FormatContract{
-                           RHIFormat::RGBA8_UNORM,
-                           RHISampleCount::Count1}) &&
-                   HasValidTranslucencyOutlineInputs(outputs) &&
-                   OptionalMetadataMatches(
-                       outputs.velocity, outputs.velocityMetadata,
-                       SceneTextures::VelocityContract) &&
-                   OptionalMetadataMatches(outputs.temporalLinearDepth,
-                       outputs.temporalLinearDepthMetadata,
-                       SceneTextures::FormatContract{RHIFormat::R32_FLOAT, RHISampleCount::Count1}) &&
-                   OptionalMetadataMatches(
-                       outputs.reactiveMask, outputs.reactiveMaskMetadata,
-                       SceneTextures::ReactiveMaskContract) &&
-                    OptionalMetadataMatches(
-                        outputs.distortionVectors,
-                        outputs.distortionVectorsMetadata,
-                        SceneTextures::FormatContract{
-                            RHIFormat::RG16_FLOAT,
-                            RHISampleCount::Count1});
+                       SceneTextures::FormatContract{RHIFormat::RGBA8_UNORM, RHISampleCount::Count1}) &&
+                HasValidTranslucencyOutlineInputs(outputs) &&
+                OptionalMetadataMatches(outputs.velocity, outputs.velocityMetadata, SceneTextures::VelocityContract) &&
+                OptionalMetadataMatches(outputs.temporalLinearDepth, outputs.temporalLinearDepthMetadata,
+                                        SceneTextures::FormatContract{RHIFormat::R32_FLOAT, RHISampleCount::Count1}) &&
+                OptionalMetadataMatches(outputs.reactiveMask, outputs.reactiveMaskMetadata,
+                                        SceneTextures::ReactiveMaskContract);
         }
 
         [[nodiscard]] static bool HasValidLocalShadowOutputs(
@@ -1957,6 +1944,8 @@ namespace RVX
         }
 
         RenderGraphBlackboardProvenance m_provenance{};
+        bool m_sceneDepthSnapshotRequested = false;
+        std::vector<TransparentDraw> m_transparentDraws;
         Entries m_entries{};
         std::array<RenderFeatureId,
                    static_cast<size_t>(RenderBlackboardResourceId::Count)>

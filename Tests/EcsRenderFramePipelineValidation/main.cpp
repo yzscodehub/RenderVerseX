@@ -641,15 +641,14 @@ TEST(EcsRenderFramePipelineValidation,
     EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
               EcsSceneAssetRetirementProofState::Pending);
 
-    transport.nextProgress = {.appliedRenderSceneRevision = 2,
-                              .presentedFrameSequence = 2};
+    transport.nextProgress = {
+        .appliedRenderSceneRevision = 2, .presentedFrameSequence = 2, .gpuCompletedSceneRevision = 2};
     ASSERT_EQ(pipeline.Publish(MakeSnapshot(runtime, 2, 0, false), Input(resolver, 2)).code,
               EcsRenderFramePipelineCode::Published);
     const EcsSceneAssetRetirementProof proof =
         gateway.QueryRetirementProof(begin.token);
-    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::Presented);
+    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_EQ(proof.appliedRenderSceneRevision, 2U);
-    EXPECT_EQ(proof.presentedFrameSequence, 2U);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(begin.token));
 }
 

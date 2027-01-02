@@ -25,7 +25,6 @@ namespace RVX
         const char* title = "RenderVerseX";
         bool resizable = true;
         bool fullscreen = false;
-        WindowGraphicsApi graphicsApi = WindowGraphicsApi::None;
         bool decorated = true;
         bool focusOnShow = true;
     };
@@ -93,9 +92,6 @@ namespace RVX
             return m_renderSurface.generation;
         }
 
-        /// Release an OpenGL context from the main/update thread before Render claims it.
-        void ReleaseGraphicsContextFromCurrentThread();
-
     private:
         friend struct WindowSubsystemTestAccess;
 
@@ -105,5 +101,4 @@ namespace RVX
         std::unique_ptr<HAL::IWindow> m_window;
         HAL::NativeSurfaceDesc m_renderSurface{};
     };
-
 } // namespace RVX

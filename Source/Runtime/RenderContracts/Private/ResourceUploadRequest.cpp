@@ -414,7 +414,7 @@ namespace
             for (uint64 i = 0; i < mesh.vertexCount; ++i)
             {
                 const auto uv = ReadUploadValue<WindUV>(payload, *range, i);
-                // NatureWind.hlsli tests the marker exactly and saturates the weight.
+                // Wind.hlsli tests the marker exactly and saturates the weight.
                 if (!IsFinite(uv[0]) || !IsFinite(uv[1]) || (uv[0] == -32768.0f && uv[1] > 0.0f))
                     return Code::InvalidPayload;
             }

@@ -400,16 +400,7 @@ namespace RVX::Tests
             };
             capabilities.queueTopology.activeDomainCount = 1;
 
-            if (backend == RHIBackendType::DX11 || backend == RHIBackendType::OpenGL)
-            {
-                capabilities.queueTopology.completionMode =
-                    RHIQueueCompletionMode::CompatibilityWaitIdle;
-                capabilities.emulatesQueueFences = true;
-            }
-            else
-            {
-                capabilities.queueTopology.completionMode = RHIQueueCompletionMode::NativeTimeline;
-            }
+            capabilities.queueTopology.completionMode = RHIQueueCompletionMode::NativeTimeline;
 
             if (backend == RHIBackendType::DX12)
             {
@@ -425,11 +416,6 @@ namespace RVX::Tests
             else if (backend == RHIBackendType::Vulkan)
             {
                 capabilities.vulkan.apiVersion = 1;
-            }
-            else if (backend == RHIBackendType::OpenGL)
-            {
-                capabilities.opengl.majorVersion = 4;
-                capabilities.opengl.minorVersion = 5;
             }
 
             return capabilities;
@@ -505,7 +491,6 @@ namespace RVX::Tests
             surface.platform = platform;
             surface.nativeWindow = 0x1000;
             surface.nativeDisplay = 0x2000;
-            surface.nativeLayer = 0x3000;
             surface.backendWindow = 0x4000;
             surface.width = 1280;
             surface.height = 720;
@@ -872,14 +857,10 @@ namespace RVX::Tests
 
     TEST(RHIContractValidation, NativeSurfaceRequiresBackendSpecificHandles)
     {
-        EXPECT_TRUE(IsNativeSurfaceValidFor(MakeSurface(NativeSurfacePlatform::Win32), RHIBackendType::DX11));
         EXPECT_TRUE(IsNativeSurfaceValidFor(MakeSurface(NativeSurfacePlatform::Win32), RHIBackendType::DX12));
         EXPECT_TRUE(IsNativeSurfaceValidFor(MakeSurface(NativeSurfacePlatform::Win32), RHIBackendType::Vulkan));
         EXPECT_TRUE(IsNativeSurfaceValidFor(MakeSurface(NativeSurfacePlatform::X11), RHIBackendType::Vulkan));
         EXPECT_TRUE(IsNativeSurfaceValidFor(MakeSurface(NativeSurfacePlatform::Wayland), RHIBackendType::Vulkan));
-        EXPECT_TRUE(IsNativeSurfaceValidFor(MakeSurface(NativeSurfacePlatform::Cocoa), RHIBackendType::Metal));
-        EXPECT_TRUE(IsNativeSurfaceValidFor(MakeSurface(NativeSurfacePlatform::UIKit), RHIBackendType::Metal));
-        EXPECT_TRUE(IsNativeSurfaceValidFor(MakeSurface(NativeSurfacePlatform::GLFW), RHIBackendType::OpenGL));
 
         NativeSurfaceDesc surface = MakeSurface(NativeSurfacePlatform::Win32);
         surface.nativeWindow = 0;
@@ -888,14 +869,6 @@ namespace RVX::Tests
         surface = MakeSurface(NativeSurfacePlatform::X11);
         surface.backendWindow = 0;
         EXPECT_FALSE(IsNativeSurfaceValidFor(surface, RHIBackendType::Vulkan));
-
-        surface = MakeSurface(NativeSurfacePlatform::Cocoa);
-        surface.nativeLayer = 0;
-        EXPECT_FALSE(IsNativeSurfaceValidFor(surface, RHIBackendType::Metal));
-
-        surface = MakeSurface(NativeSurfacePlatform::GLFW);
-        surface.backendWindow = 0;
-        EXPECT_FALSE(IsNativeSurfaceValidFor(surface, RHIBackendType::OpenGL));
     }
 
     TEST(RHIContractValidation, DescriptorSetsRequireCompleteImmutableSnapshots)
@@ -1167,9 +1140,6 @@ namespace RVX::Tests
         expectReplacement(update);
         update = current;
         update.nativeDisplay = 0x5000;
-        expectReplacement(update);
-        update = current;
-        update.nativeLayer = 0x5000;
         expectReplacement(update);
         update = current;
         update.backendWindow = 0x5000;
@@ -1457,7 +1427,7 @@ namespace RVX::Tests
         small.AddBinding(10, RHIBindingType::SampledTexture, RHIShaderStage::Pixel, 256);
         for (uint32 binding : {266u, 394u, 522u, 650u})
             small.AddBinding(binding, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Pixel, 128);
-        for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan, RHIBackendType::DX11})
+        for (auto backend : {RHIBackendType::DX12, RHIBackendType::Vulkan})
         {
             const auto caps = MakeValidCapabilities(backend);
             EXPECT_TRUE(ValidateRHIDescriptorSetLayoutCapabilities(small, caps));
@@ -1600,7 +1570,7 @@ namespace RVX::Tests
         EXPECT_FALSE(result);
         EXPECT_NE(result.message.find("both explicit and emulated"), std::string::npos);
 
-        capabilities = MakeValidCapabilities(RHIBackendType::DX11);
+        capabilities = MakeValidCapabilities(RHIBackendType::Vulkan);
         capabilities.supportsExplicitResourceBarriers = false;
         capabilities.supportsSplitBarrier = true;
 
@@ -1609,7 +1579,7 @@ namespace RVX::Tests
         EXPECT_FALSE(result);
         EXPECT_NE(result.message.find("split barriers"), std::string::npos);
 
-        capabilities = MakeValidCapabilities(RHIBackendType::DX11);
+        capabilities = MakeValidCapabilities(RHIBackendType::Vulkan);
         capabilities.supportsExplicitResourceBarriers = false;
         capabilities.supportsExplicitAliasingBarriers = true;
 
@@ -1630,7 +1600,7 @@ namespace RVX::Tests
         EXPECT_FALSE(result);
         EXPECT_NE(result.message.find("queue fence waits"), std::string::npos);
 
-        capabilities = MakeValidCapabilities(RHIBackendType::DX11);
+        capabilities = MakeValidCapabilities(RHIBackendType::Vulkan);
         capabilities.supportsExplicitQueueFenceSignal = true;
         capabilities.supportsQueueFenceWait = true;
         capabilities.emulatesQueueFences = true;
@@ -1644,8 +1614,7 @@ namespace RVX::Tests
         capabilities.supportsQueueSubmissionPlan = true;
         EXPECT_TRUE(ValidateRHICapabilities(capabilities));
 
-        capabilities.queueTopology.completionMode =
-            RHIQueueCompletionMode::CompatibilityWaitIdle;
+        capabilities.queueTopology.completionMode = RHIQueueCompletionMode::None;
         result = ValidateRHICapabilities(capabilities);
         EXPECT_FALSE(result);
         EXPECT_NE(result.message.find("queue submission plans"), std::string::npos);
@@ -1693,14 +1662,6 @@ namespace RVX::Tests
 
         EXPECT_FALSE(result);
         EXPECT_NE(result.message.find("apiVersion"), std::string::npos);
-
-        RHICapabilities opengl = MakeValidCapabilities(RHIBackendType::OpenGL);
-        opengl.opengl.majorVersion = 0;
-
-        result = ValidateRHICapabilities(opengl);
-
-        EXPECT_FALSE(result);
-        EXPECT_NE(result.message.find("majorVersion"), std::string::npos);
     }
 
     TEST(RHIContractValidation, CapabilityReportClassifiesCoreBackendContracts)
@@ -1814,15 +1775,13 @@ namespace RVX::Tests
 
     TEST(RHIContractValidation, CapabilityReportSurfacesEmulationAndValidationFailures)
     {
-        RHICapabilities capabilities = MakeValidCapabilities(RHIBackendType::DX11);
+        RHICapabilities capabilities = MakeValidCapabilities(RHIBackendType::Vulkan);
         capabilities.supportsExplicitResourceBarriers = false;
         capabilities.emulatesResourceBarriers = true;
-        capabilities.supportsDefaultQueueFenceSignal = true;
-        capabilities.emulatesQueueFences = true;
 
         RHICapabilityReport report = BuildRHICapabilityReport(capabilities);
         EXPECT_TRUE(report.validationPassed) << report.validationMessage;
-        EXPECT_GE(report.emulatedCount, 2u);
+        EXPECT_GE(report.emulatedCount, 1u);
 
         const RHICapabilityReportEntry* barriers =
             FindReportEntry(report, RHICapabilityFeature::ExplicitResourceBarriers);
@@ -1892,11 +1851,9 @@ namespace RVX::Tests
 
     TEST(RHIContractValidation, CapabilityReportTextExportIsStableForTools)
     {
-        RHICapabilities capabilities = MakeValidCapabilities(RHIBackendType::OpenGL);
+        RHICapabilities capabilities = MakeValidCapabilities(RHIBackendType::Vulkan);
         capabilities.supportsExplicitResourceBarriers = false;
         capabilities.emulatesResourceBarriers = true;
-        capabilities.supportsDefaultQueueFenceSignal = false;
-        capabilities.emulatesQueueFences = true;
 
         const FakeRHIDevice device(capabilities);
         const std::string text = device.ExportCapabilityReportText();
@@ -1905,27 +1862,25 @@ namespace RVX::Tests
         EXPECT_NE(text.find("Schema: 7"), std::string::npos);
         EXPECT_NE(text.find("IndependentColorAttachmentBlend: Supported"),
                   std::string::npos);
-        EXPECT_NE(text.find("Backend: OpenGL"), std::string::npos);
-        EXPECT_NE(text.find("Adapter: OpenGL Test Adapter"), std::string::npos);
+        EXPECT_NE(text.find("Backend: Vulkan"), std::string::npos);
+        EXPECT_NE(text.find("Adapter: Vulkan Test Adapter"), std::string::npos);
         EXPECT_NE(text.find("DriverVersion: TestDriver.1"), std::string::npos);
         EXPECT_NE(text.find("Validation: Passed"), std::string::npos);
-        EXPECT_NE(text.find("QueueCompletionMode: CompatibilityWaitIdle"), std::string::npos);
+        EXPECT_NE(text.find("QueueCompletionMode: NativeTimeline"), std::string::npos);
         EXPECT_NE(text.find("QueueDomains: Graphics=Graphics, Compute=Graphics, Copy=Graphics, Active=1"),
                   std::string::npos);
         EXPECT_NE(text.find("RenderGraphBaseline: Passed"), std::string::npos);
         EXPECT_NE(text.find("RenderGraphBaselineMissing: none"), std::string::npos);
         EXPECT_NE(text.find("ExplicitResourceBarriers: Emulated"), std::string::npos);
-        EXPECT_NE(text.find("QueueSynchronization: Emulated"), std::string::npos);
+        EXPECT_NE(text.find("QueueSynchronization: Supported"), std::string::npos);
         EXPECT_NE(text.find("Summary: supported="), std::string::npos);
     }
 
     TEST(RHIContractValidation, CapabilityReportJsonExportIsStableForTools)
     {
-        RHICapabilities capabilities = MakeValidCapabilities(RHIBackendType::OpenGL);
+        RHICapabilities capabilities = MakeValidCapabilities(RHIBackendType::Vulkan);
         capabilities.supportsExplicitResourceBarriers = false;
         capabilities.emulatesResourceBarriers = true;
-        capabilities.supportsDefaultQueueFenceSignal = false;
-        capabilities.emulatesQueueFences = true;
 
         const FakeRHIDevice device(capabilities);
         const std::string json = device.ExportCapabilityReportJson();
@@ -1942,11 +1897,11 @@ namespace RVX::Tests
         EXPECT_NE(json.find("\"contentType\": \"application/json\""), std::string::npos);
         EXPECT_NE(json.find("\"contentHash\": \"\""), std::string::npos);
         EXPECT_NE(json.find("\"relativePath\": \"\""), std::string::npos);
-        EXPECT_NE(json.find("\"backend\": \"OpenGL\""), std::string::npos);
-        EXPECT_NE(json.find("\"adapterName\": \"OpenGL Test Adapter\""), std::string::npos);
+        EXPECT_NE(json.find("\"backend\": \"Vulkan\""), std::string::npos);
+        EXPECT_NE(json.find("\"adapterName\": \"Vulkan Test Adapter\""), std::string::npos);
         EXPECT_NE(json.find("\"driverVersion\": \"TestDriver.1\""), std::string::npos);
         EXPECT_NE(json.find("\"validationPassed\": true"), std::string::npos);
-        EXPECT_NE(json.find("\"completionMode\": \"CompatibilityWaitIdle\""), std::string::npos);
+        EXPECT_NE(json.find("\"completionMode\": \"NativeTimeline\""), std::string::npos);
         EXPECT_NE(json.find("\"logicalQueueDomains\": [\"Graphics\", \"Graphics\", \"Graphics\"]"),
                   std::string::npos);
         EXPECT_NE(json.find("\"renderGraphBaseline\": {"), std::string::npos);
@@ -2067,5 +2022,4 @@ namespace RVX::Tests
         plan.batches[0].queueType = static_cast<RHICommandQueueType>(0xFF);
         EXPECT_FALSE(ValidateRHIQueueSubmissionPlan(plan));
     }
-
 } // namespace RVX::Tests

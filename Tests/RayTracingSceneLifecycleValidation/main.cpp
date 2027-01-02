@@ -526,14 +526,37 @@ namespace
             ASSERT_NO_FATAL_FAILURE(Commit(h));
         }
 
-        void MeshStreams(RenderResourceHandle mesh, bool includeUV1)
+        void MeshStreams(RenderResourceHandle mesh, bool includeUV1, float32 mark = 0.0f)
         {
             using Stream = RenderMeshBufferSemantic;
             ASSERT_NO_FATAL_FAILURE(Begin(mesh, RenderResourceKind::Mesh, {}));
             MeshUploadCreateInfo info;
             info.vertexCount = info.indexCount = 3;
             info.hasTangentBasis = true;
-            ASSERT_TRUE(registry.SetPendingMeshMetadata(mesh, info, {}));
+            if (mark == 0.0f)
+            {
+                ASSERT_TRUE(registry.SetPendingMeshMetadata(mesh, info, {}));
+            }
+            else
+            {
+                const std::array<Vec3, 3> positions{};
+                const std::array<Vec2, 3> marks{Vec2(mark, 0.0f), Vec2(mark, 0.0f), Vec2(mark, 0.0f)};
+                const std::array<uint32, 3> indices{0, 1, 2};
+                MeshUploadPayload payload;
+                payload.createInfo = info;
+                const auto append = [&payload](const auto& values) -> UploadByteRange
+                {
+                    const auto bytes = std::as_bytes(std::span(values));
+                    const auto* first = reinterpret_cast<const uint8*>(bytes.data());
+                    const UploadByteRange range{payload.bytes.size(), bytes.size(), sizeof(values[0])};
+                    payload.bytes.insert(payload.bytes.end(), first, first + bytes.size());
+                    return range;
+                };
+                payload.positionRange = append(positions);
+                payload.uv1Range = append(marks);
+                payload.indexRange = append(indices);
+                ASSERT_TRUE(registry.SetPendingMeshMetadata(mesh, payload));
+            }
             for (auto stream : {Stream::Position, Stream::Index, Stream::Normal,
                                 Stream::Tangent, Stream::UV, Stream::UV1})
             {
@@ -847,10 +870,10 @@ namespace
             }
         };
 
-        void PrepareScreen(ScreenInputs& input)
+        void PrepareScreen(ScreenInputs& input, float32 mark = 0.0f)
         {
             const RenderResourceHandle mesh{1,1}, mat{3,1};
-            ASSERT_NO_FATAL_FAILURE(MeshStreams(mesh, true));
+            ASSERT_NO_FATAL_FAILURE(MeshStreams(mesh, true, mark));
             ASSERT_NO_FATAL_FAILURE(Publish(mat, {}));
             const auto plan = Plan(mesh, mat, RenderMaterialMode::Opaque);
             ASSERT_EQ(plan.instances.size(), 1u);
@@ -1529,16 +1552,16 @@ namespace
         ASSERT_TRUE(BuildScreen(input)) << error;
         EXPECT_EQ(input.slots[3].eligible, 0u);
         input.masked.clear();
-        input.context.view.currentVegetationWind.w = 1.0f;
+        input.context.view.currentWind.w = 1.0f;
         ASSERT_TRUE(BuildScreen(input)) << error;
         EXPECT_EQ(input.slots[3].eligible, 0u);
-        input.context.view.currentVegetationWind.w = 0.0f;
+        input.context.view.currentWind.w = 0.0f;
         input.opaque.clear();
         ASSERT_TRUE(BuildScreen(input)) << error;
         EXPECT_EQ(input.slots[0].slot, 0u);
     }
 
-    TEST_F(SceneGIMaterialValidation, ScreenSlotDistinguishesOrdinaryMapsFromLandscapeAndExtraLayers)
+    TEST_F(SceneGIMaterialValidation, ScreenSlotDistinguishesOrdinaryMapsFromExtraLayers)
     {
         ScreenInputs input;
         ASSERT_NO_FATAL_FAILURE(PrepareScreen(input));
@@ -1550,10 +1573,6 @@ namespace
         r.materialFlags = m.flags;
         ASSERT_TRUE(BuildScreen(input)) << error;
         EXPECT_EQ(input.slots[3].eligible, 1u);
-        input.context.view.natureAttributeFlags = ViewData::RVX_LANDSCAPE_ATTRIBUTES;
-        ASSERT_TRUE(BuildScreen(input)) << error;
-        EXPECT_EQ(input.slots[3].eligible, 0u);
-        input.context.view.natureAttributeFlags = 0;
         m.clearcoatAndTransmission.x = 0.1f;
         ASSERT_TRUE(BuildScreen(input)) << error;
         EXPECT_EQ(input.slots[3].eligible, 0u);
@@ -1564,6 +1583,21 @@ namespace
         records[0].transport.header[1] = 0;
         m.flags |= static_cast<uint32>(Flag::DoubleSided);
         r.materialFlags = m.flags;
+        ASSERT_TRUE(BuildScreen(input)) << error;
+        EXPECT_EQ(input.slots[3].eligible, 0u);
+    }
+
+    TEST_F(SceneGIMaterialValidation, ScreenSlotRejectsGroundThatMixesItsMaps)
+    {
+        ScreenInputs input;
+        ASSERT_NO_FATAL_FAILURE(PrepareScreen(input, -16384.0f));
+        ASSERT_TRUE(BuildScreen(input)) << error;
+        EXPECT_EQ(input.slots[3].eligible, 1u);
+        auto& m = materials.front();
+        m.sourceTextureFlags = records[0].sourceFlags = 31u;
+        m.flags |= static_cast<uint32>(Flag::HasBaseColorTexture | Flag::HasNormalTexture |
+                                       Flag::HasMetallicRoughnessTexture | Flag::HasEmissiveTexture);
+        input.topology.records.front().materialFlags = m.flags;
         ASSERT_TRUE(BuildScreen(input)) << error;
         EXPECT_EQ(input.slots[3].eligible, 0u);
     }

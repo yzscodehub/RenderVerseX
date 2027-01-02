@@ -24,10 +24,10 @@ namespace RVX
 
     /**
      * @brief Event channel for isolating event domains
-     * 
+     *
      * Channels allow different parts of the engine to have isolated
-     * event buses. For example, UI events can be on a separate channel
-     * from gameplay events.
+     * event buses. For example, window events can be on a separate
+     * channel from render events.
      */
     enum class EventChannel : uint32_t
     {
@@ -38,10 +38,6 @@ namespace RVX
         Render = 4,         ///< Render events (device lost, swap chain)
         World = 5,          ///< World/scene events (load, unload)
         Entity = 6,         ///< Entity events (create, destroy, modify)
-        Physics = 7,        ///< Physics events (collision, trigger)
-        Audio = 8,          ///< Audio events (play, stop)
-        UI = 9,             ///< UI events (click, hover, focus)
-        Network = 10,       ///< Network events (connect, disconnect)
         Resource = 11,      ///< Resource events (load, unload, hot-reload)
         Debug = 12,         ///< Debug/profiling events
         
@@ -298,5 +294,4 @@ namespace RVX
         uint64_t resourceId = 0;
         const char* path = nullptr;
     };
-
 } // namespace RVX

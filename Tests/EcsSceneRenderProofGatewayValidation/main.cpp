@@ -18,10 +18,8 @@ struct Resolver
     std::unordered_map<uint64, RenderResourceHandle> handles;
 };
 
-constexpr uint8 FEATURE_PARTICLE = 1U << 0U;
-constexpr uint8 FEATURE_WATER = 1U << 1U;
-constexpr uint8 FEATURE_TERRAIN = 1U << 2U;
-constexpr uint8 FEATURE_PROBE = 1U << 3U;
+constexpr uint8 FEATURE_LIGHT = 1U << 0U;
+constexpr uint8 FEATURE_PROBE = 1U << 1U;
 
 [[nodiscard]] RenderResourceHandle ResolveAsset(
     void* context, AssetId id, RenderResourceKind) noexcept
@@ -48,58 +46,6 @@ constexpr uint8 FEATURE_PROBE = 1U << 3U;
                                      uint32 slot = 0)
 {
     return MakeFrozenSceneObjectId(runtime, entity, type, slot);
-}
-
-[[nodiscard]] RenderFeatureSourceIdentity FeatureSource(
-    ECS::SceneRuntimeId runtime,
-    ECS::EntityHandle entity)
-{
-    return {
-        .sceneRuntimeId = runtime.GetValue(),
-        .entitySlot = entity.GetIndex(),
-        .entityGeneration = entity.GetGeneration(),
-    };
-}
-
-[[nodiscard]] WaterRenderSnapshotItem MakeReadyWaterSnapshot()
-{
-    WaterRenderSnapshotItem item;
-    item.payloadStatus = WaterRenderSnapshotPayloadStatus::Ready;
-    // The bridge replaces this transport identity with the generation-qualified
-    // RenderScene object id. A non-zero value is nevertheless required while
-    // validating the sealed producer packet.
-    item.componentId = 1;
-    item.surfaceAssetId = {.value = 101};
-    item.materialAssetId = {.value = 201};
-    item.worldBounds = AABB({-5.8f, -4.8f, -5.8f}, {5.8f, 0.8f, 5.8f});
-    item.size = {10.0f, 10.0f};
-    item.depth = 4.0f;
-    item.gerstnerWaves.waveCount = 1;
-    item.gerstnerWaves.waves[0] = {
-        .direction = {1.0f, 0.0f},
-        .amplitude = 0.5f,
-        .wavelength = 8.0f,
-        .steepness = 0.4f,
-        .speed = 1.0f,
-        .phaseOffsetRadians = 0.0f,
-    };
-    EXPECT_TRUE(CanonicalizeWaterGerstnerWaveSet(item.gerstnerWaves));
-    item.shallowColor = {0.02f, 0.24f, 0.30f};
-    item.deepColor = {0.005f, 0.04f, 0.10f};
-    item.foamColor = {0.92f, 0.96f, 1.0f};
-    item.absorptionCoefficient = {0.15f, 0.06f, 0.02f};
-    item.transparency = 0.72f;
-    item.reflectionStrength = 0.65f;
-    item.refractionStrength = 0.08f;
-    item.roughness = 0.08f;
-    item.normalScale = 1.0f;
-    item.foamIntensity = 1.0f;
-    item.foamCrestThreshold = 0.62f;
-    item.reflectionEnabled = true;
-    item.refractionEnabled = true;
-    item.foamEnabled = true;
-    item.contentHash = item.ComputeContentHash();
-    return item;
 }
 
 [[nodiscard]] EcsFrozenSceneBridgeOutput MakeOutput(
@@ -162,45 +108,14 @@ constexpr uint8 FEATURE_PROBE = 1U << 3U;
 
     const ECS::EntityHandle featureEntity = ECS::EntityHandle::Create(
         featureEntityIndex, featureEntityGeneration);
-    // These fixtures re-emit an unchanged feature payload while the enclosing
-    // Scene snapshot revision advances. Preserve the feature's own capture and
-    // configuration revisions so the extraction delta remains a removal-only
-    // update when a sibling feature disappears.
-    constexpr uint64 featureCaptureSequence = 1;
-    constexpr uint64 featureConfigurationRevision = 1;
-    if ((featureMask & FEATURE_PARTICLE) != 0)
+    if ((featureMask & FEATURE_LIGHT) != 0)
     {
-        FrozenSceneParticle particle;
-        particle.id = Id(runtime, featureEntity, FrozenSceneObjectType::Particle);
-        particle.sourceEntity = featureEntity;
-        particle.payloadRevision = featureConfigurationRevision;
-        particle.state.header.captureSequence = featureCaptureSequence;
-        particle.state.header.configurationRevision = particle.payloadRevision;
-        particle.state.header.source = FeatureSource(runtime, featureEntity);
-        snapshot.particles.push_back(std::move(particle));
-    }
-    if ((featureMask & FEATURE_WATER) != 0)
-    {
-        FrozenSceneWater water;
-        water.id = Id(runtime, featureEntity, FrozenSceneObjectType::Water);
-        water.sourceEntity = featureEntity;
-        water.payloadRevision = featureConfigurationRevision;
-        water.state = MakeReadyWaterSnapshot();
-        water.state.header.captureSequence = featureCaptureSequence;
-        water.state.header.configurationRevision = water.payloadRevision;
-        water.state.header.source = FeatureSource(runtime, featureEntity);
-        snapshot.water.push_back(std::move(water));
-    }
-    if ((featureMask & FEATURE_TERRAIN) != 0)
-    {
-        FrozenSceneTerrain terrain;
-        terrain.id = Id(runtime, featureEntity, FrozenSceneObjectType::Terrain);
-        terrain.sourceEntity = featureEntity;
-        terrain.payloadRevision = featureConfigurationRevision;
-        terrain.state.header.captureSequence = featureCaptureSequence;
-        terrain.state.header.configurationRevision = terrain.payloadRevision;
-        terrain.state.header.source = FeatureSource(runtime, featureEntity);
-        snapshot.terrain.push_back(std::move(terrain));
+        FrozenSceneLight light;
+        light.id = Id(runtime, featureEntity, FrozenSceneObjectType::Light);
+        light.sourceEntity = featureEntity;
+        light.source.intensityUnit = LightIntensityUnit::Lux;
+        light.visibility.visible = true;
+        snapshot.lights.push_back(light);
     }
     if ((featureMask & FEATURE_PROBE) != 0)
     {
@@ -280,6 +195,15 @@ constexpr uint8 FEATURE_PROBE = 1U << 3U;
 {
     return {{.entity = entity, .entityVisibilityWriteVersion = version}};
 }
+
+/** In these tests the scene revision and the frame that carries it advance together. */
+[[nodiscard]] EcsSceneRenderPublicationProgress Progress(uint64 applied, uint64 presented, bool deviceLost = false)
+{
+    return {.appliedRenderSceneRevision = applied,
+            .presentedFrameSequence = presented,
+            .gpuCompletedSceneRevision = std::min(applied, presented),
+            .deviceLost = deviceLost};
+}
 } // namespace
 
 TEST(EcsSceneRenderProofGatewayValidation,
@@ -296,14 +220,8 @@ TEST(EcsSceneRenderProofGatewayValidation,
     ASSERT_FALSE(gateway.BuildMinimumResidentPresentationReceipt(
                      runtime, meshEntity, firstVersions)
                      .has_value());
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        first,
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, first, 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     const auto receipt = gateway.BuildMinimumResidentPresentationReceipt(
         runtime, meshEntity, firstVersions);
@@ -318,14 +236,9 @@ TEST(EcsSceneRenderProofGatewayValidation,
 
     EcsFrozenSceneBridgeOutput second = MakeOutput(runtime, 2, 88);
     second.renderProxies.primitives.front().worldMatrix[3].x += 1.0f;
-    static_cast<void>(ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        second,
-        2,
-        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, second, 2,
+                                        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
+                                        Progress(2, 2)));
     const auto sceneOnlyVersions = Versions(meshEntity, 88);
     EXPECT_FALSE(gateway.BuildMinimumResidentPresentationReceipt(
                      runtime, meshEntity, sceneOnlyVersions)
@@ -361,23 +274,16 @@ TEST(EcsSceneRenderProofGatewayValidation,
     unresolvedFabrication.candidateIdentity = candidate.candidateIdentity;
     unresolvedFabrication.disposition = EcsFramePublicationDisposition::Accepted;
     unresolvedFabrication.resolvedCandidate = true;
-    EXPECT_FALSE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted,
-        unresolvedFabrication,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    EXPECT_FALSE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, unresolvedFabrication,
+                                                  Progress(1, 1)));
 
     const EcsRenderSceneRetirementResolution accepted =
         extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     EcsRenderSceneRetirementResolution fabricated = accepted;
     fabricated.candidateIdentity = foreign.candidateIdentity;
-    EXPECT_FALSE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted,
-        fabricated,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
-    EXPECT_TRUE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted,
-        accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    EXPECT_FALSE(
+        gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, fabricated, Progress(1, 1)));
+    EXPECT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, accepted, Progress(1, 1)));
 
     const EcsFrozenSceneBridgeOutput rejectedSource = MakeOutput(runtime, 2, 8);
     EcsFrameExtractionResult rejected =
@@ -388,18 +294,12 @@ TEST(EcsSceneRenderProofGatewayValidation,
         extractor.ResolveLastPublication(EcsFramePublicationDisposition::NotAccepted);
     EcsRenderSceneRetirementResolution mutatedDisposition = notAccepted;
     mutatedDisposition.disposition = EcsFramePublicationDisposition::Accepted;
-    EXPECT_FALSE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted,
-        notAccepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
-    EXPECT_FALSE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted,
-        mutatedDisposition,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
-    EXPECT_TRUE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::NotAccepted,
-        notAccepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
+    EXPECT_FALSE(
+        gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, notAccepted, Progress(2, 2)));
+    EXPECT_FALSE(
+        gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, mutatedDisposition, Progress(2, 2)));
+    EXPECT_TRUE(
+        gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::NotAccepted, notAccepted, Progress(2, 2)));
 }
 
 TEST(EcsSceneRenderProofGatewayValidation,
@@ -409,16 +309,14 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const ECS::SceneRuntimeId runtime{407};
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    const auto source = MakeOutput(runtime, 1, 77, true, 11,
-                                   FEATURE_PARTICLE | FEATURE_WATER, 11, 3,
-                                   false, 0, 31, 3, 2);
+    const auto source = MakeOutput(runtime, 1, 77, true, 11, FEATURE_LIGHT | FEATURE_PROBE, 11, 3, false, 0, 31, 3, 2);
     auto extraction = extractor.Extract(Input(resolver, 1), source);
     ASSERT_TRUE(extraction.IsComplete());
     ASSERT_EQ(source.primitiveTemporalValues.size(), 2u);
-    ASSERT_EQ(source.water.size(), 1u);
-    ASSERT_EQ(source.particles.size(), 1u);
-    EXPECT_EQ(source.primitiveTemporalValues[0].sourceEntity, source.water[0].sourceEntity);
-    EXPECT_EQ(source.particles[0].sourceEntity, source.water[0].sourceEntity);
+    ASSERT_EQ(source.reflectionProbes.size(), 1u);
+    ASSERT_EQ(source.lightValues.size(), 1u);
+    EXPECT_EQ(source.primitiveTemporalValues[0].sourceEntity, source.reflectionProbes[0].sourceEntity);
+    EXPECT_EQ(source.lightValues[0].sourceEntity, source.reflectionProbes[0].sourceEntity);
 
     auto repeatedProxy = source;
     repeatedProxy.renderProxies.primitives[1].id = repeatedProxy.renderProxies.primitives[0].id;
@@ -450,18 +348,16 @@ TEST(EcsSceneRenderProofGatewayValidation,
     ++wrongGeneration.primitiveTemporalValues[0].source.entityGeneration;
     EXPECT_FALSE(gateway.ObserveExtractionCandidate(wrongGeneration, extraction));
 
-    auto repeatedWater = source;
-    repeatedWater.water.push_back(source.water.front());
-    EXPECT_FALSE(gateway.ObserveExtractionCandidate(repeatedWater, extraction));
+    auto repeatedProbe = source;
+    repeatedProbe.reflectionProbes.push_back(source.reflectionProbes.front());
+    EXPECT_FALSE(gateway.ObserveExtractionCandidate(repeatedProbe, extraction));
 
     // All invalid inputs leave the exact pending extraction available for a
-    // valid source. Mesh, Particle and Water may share the same entity.
+    // valid source. Mesh, Light and Probe may share the same entity.
     ASSERT_TRUE(gateway.ObserveExtractionCandidate(source, extraction));
     const auto resolution = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    ASSERT_TRUE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted, resolution,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
-    const auto entity = source.water.front().sourceEntity;
+    ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, resolution, Progress(1, 1)));
+    const auto entity = source.reflectionProbes.front().sourceEntity;
     EXPECT_TRUE(gateway.BuildMinimumResidentPresentationReceipt(
         runtime, entity, Versions(entity, 77)).has_value());
 }
@@ -475,22 +371,17 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const ECS::EntityHandle replacement = ECS::EntityHandle::Create(11, 4);
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, 1, 7), 1, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 7), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
     const auto next = MakeOutput(runtime, 2, 8, true, 11, 0, 51, 4,
                                  false, 0, 31, 3, 1, 4);
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        next, 2, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, next, 2, EcsFramePublicationDisposition::Accepted,
+                                        Progress(2, 1)));
     const auto retirement = gateway.BeginRetirement(RetirementRequest(runtime, original));
     ASSERT_TRUE(retirement.IsAccepted());
-    EXPECT_EQ(gateway.QueryRetirementProof(retirement.token).state,
-              EcsSceneAssetRetirementProofState::AppliedNotPresented);
-    EXPECT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
-    EXPECT_EQ(gateway.QueryRetirementProof(retirement.token).state,
-              EcsSceneAssetRetirementProofState::Presented);
+    EXPECT_EQ(gateway.QueryRetirementProof(retirement.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
+    EXPECT_TRUE(gateway.ObservePublicationProgress(Progress(2, 2)));
+    EXPECT_EQ(gateway.QueryRetirementProof(retirement.token).state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(retirement.token));
     EXPECT_TRUE(gateway.BuildMinimumResidentPresentationReceipt(
         runtime, replacement, Versions(replacement, 8)).has_value());
@@ -509,8 +400,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const auto source = MakeOutput(runtime, 1, 77, true, 11, 0, 51, 4,
                                    false, 0, 31, 3, 2);
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, source, 1,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     auto next = source;
     next.snapshotRevision = next.renderProxies.metadata.sequence = 2;
@@ -526,8 +416,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EXPECT_FALSE(gateway.ObserveExtractionCandidate(malformed, second));
     ASSERT_TRUE(gateway.ObserveExtractionCandidate(next, second));
     const auto accepted = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 2}));
+    ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, accepted, Progress(1, 2)));
     const auto receipt = gateway.BuildMinimumResidentPresentationReceipt(runtime, mesh, Versions(mesh, 88));
     ASSERT_TRUE(receipt.has_value());
     EXPECT_EQ(receipt->carryingPresentedFrameSequence, 2u);
@@ -537,8 +426,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
     next.primitiveTemporalValues.front().visibilityWriteVersion = 99;
     std::reverse(next.primitiveTemporalValues.begin(), next.primitiveTemporalValues.end());
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, next, 3,
-        EcsFramePublicationDisposition::NotAccepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 2}));
+                                        EcsFramePublicationDisposition::NotAccepted, Progress(1, 2)));
     EXPECT_FALSE(gateway.BuildMinimumResidentPresentationReceipt(runtime, mesh, Versions(mesh, 99)));
     EXPECT_TRUE(gateway.BuildMinimumResidentPresentationReceipt(runtime, mesh, Versions(mesh, 88)));
 }
@@ -558,9 +446,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
     ASSERT_TRUE(first.IsComplete());
     ASSERT_TRUE(gateway.ObserveExtractionCandidate(source, first));
     const auto accepted = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    ASSERT_TRUE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted, accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, accepted, Progress(1, 1)));
 
     auto next = source;
     next.snapshotRevision = 2;
@@ -571,53 +457,40 @@ TEST(EcsSceneRenderProofGatewayValidation,
     ASSERT_TRUE(second.IsFrameOnly());
     ASSERT_TRUE(gateway.ObserveExtractionCandidate(next, second));
     const auto acceptedFrame = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    ASSERT_TRUE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted, acceptedFrame,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 2}));
+    ASSERT_TRUE(
+        gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, acceptedFrame, Progress(1, 2)));
     const auto last = ECS::EntityHandle::Create(11 + meshCount - 1, 3);
     const auto receipt = gateway.BuildMinimumResidentPresentationReceipt(runtime, last, Versions(last, 77));
     ASSERT_TRUE(receipt.has_value());
     EXPECT_EQ(receipt->carryingPresentedFrameSequence, 2u);
 }
 
-TEST(EcsSceneRenderProofGatewayValidation,
-     RetirementWaitsForCompletedPresentationAndAcknowledgementInvalidatesToken)
+TEST(EcsSceneRenderProofGatewayValidation, RetirementWaitsForTheGpuAndNotForTheScreen)
 {
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
     const ECS::SceneRuntimeId runtime{411};
     const ECS::EntityHandle meshEntity = ECS::EntityHandle::Create(11, 3);
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 1, 7),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 7), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     const EcsSceneAssetRetirementBeginReceipt begin =
         gateway.BeginRetirement(RetirementRequest(runtime, meshEntity));
     ASSERT_TRUE(begin.IsAccepted());
-    const EcsRenderSceneRetirementResolution resolution = ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(runtime, 2, 0, false),
-        2,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1});
+    const EcsRenderSceneRetirementResolution resolution =
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                          EcsFramePublicationDisposition::Accepted, Progress(2, 1));
     ASSERT_EQ(resolution.bindingCount, 1U);
 
     EcsSceneAssetRetirementProof proof = gateway.QueryRetirementProof(begin.token);
-    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::AppliedNotPresented);
+    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::AwaitingGpu);
     EXPECT_EQ(proof.appliedRenderSceneRevision, 2U);
-    EXPECT_EQ(proof.presentedFrameSequence, 2U);
+    // Frame 2 never reaches the screen, for example because the window is minimized.
     ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
+        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1, .gpuCompletedSceneRevision = 2}));
     proof = gateway.QueryRetirementProof(begin.token);
-    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::Presented);
+    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_EQ(proof.request.sceneRuntimeId, runtime);
     EXPECT_EQ(proof.request.rootEntity, meshEntity);
     ASSERT_EQ(proof.request.members.size(), 1U);
@@ -627,8 +500,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
               EcsSceneAssetRetirementProofState::Failed);
 }
 
-TEST(EcsSceneRenderProofGatewayValidation,
-     NeverPublishedAndSceneOnlyRemovalAreExplicitlySafeWithoutFabricatedFrames)
+TEST(EcsSceneRenderProofGatewayValidation, NeverPublishedAndSceneOnlyRemovalNeedNoFrame)
 {
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
     const ECS::SceneRuntimeId runtime{421};
@@ -636,14 +508,8 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const ECS::EntityHandle absent = ECS::EntityHandle::Create(99, 5);
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 1, 7),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 7), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     const EcsSceneAssetRetirementBeginReceipt never =
         gateway.BeginRetirement(RetirementRequest(runtime, absent));
@@ -652,34 +518,19 @@ TEST(EcsSceneRenderProofGatewayValidation,
         gateway.QueryRetirementProof(never.token);
     EXPECT_EQ(neverProof.state, EcsSceneAssetRetirementProofState::NeverPublished);
     EXPECT_EQ(neverProof.appliedRenderSceneRevision, 0U);
-    EXPECT_EQ(neverProof.presentedFrameSequence, 0U);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(never.token));
 
     const EcsSceneAssetRetirementBeginReceipt begin =
         gateway.BeginRetirement(RetirementRequest(runtime, meshEntity));
     ASSERT_TRUE(begin.IsAccepted());
-    const EcsRenderSceneRetirementResolution sceneOnly = ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(runtime, 2, 0, false),
-        2,
-        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1});
-    EXPECT_EQ(sceneOnly.bindingCount, 0U);
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Pending);
-
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(ECS::SceneRuntimeId{462}, 1, 0, false),
-                                        3,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 3,
-                                         .presentedFrameSequence = 3}));
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Presented);
+    const EcsRenderSceneRetirementResolution sceneOnly =
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                          EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame, Progress(2, 1));
+    EXPECT_EQ(sceneOnly.bindingCount, 1U);
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
+    ASSERT_TRUE(gateway.ObservePublicationProgress(
+        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1, .gpuCompletedSceneRevision = 2}));
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Completed);
 }
 
 TEST(EcsSceneRenderProofGatewayValidation,
@@ -691,38 +542,29 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const auto replacement = ECS::EntityHandle::Create(11, 4);
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, 1, 7), 1, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, 2, 0, false), 2,
-        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 7), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                                        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
+                                        Progress(2, 1)));
 
     // Register after the scene-only removal. The current member set is
-    // empty, but the prior presentation still requires a carrying frame.
+    // empty, but the GPU may still draw the frame from before.
     const auto retirement = gateway.BeginRetirement(RetirementRequest(runtime, original));
     ASSERT_TRUE(retirement.IsAccepted());
-    EXPECT_EQ(EcsSceneAssetRetirementProofState::Pending,
-              gateway.QueryRetirementProof(retirement.token).state);
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, 3, 8), 3, EcsFramePublicationDisposition::NotAccepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1}));
-    EXPECT_EQ(EcsSceneAssetRetirementProofState::Pending,
-              gateway.QueryRetirementProof(retirement.token).state);
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::AwaitingGpu, gateway.QueryRetirementProof(retirement.token).state);
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 3, 8), 3,
+                                        EcsFramePublicationDisposition::NotAccepted, Progress(2, 1)));
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::AwaitingGpu, gateway.QueryRetirementProof(retirement.token).state);
     const auto next = MakeOutput(runtime, 4, 9, true, 11, 0, 51, 4,
                                  false, 0, 31, 3, 1, 4);
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        next, 4, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 1}));
-    EXPECT_EQ(EcsSceneAssetRetirementProofState::AppliedNotPresented,
-              gateway.QueryRetirementProof(retirement.token).state);
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, next, 4, EcsFramePublicationDisposition::Accepted,
+                                        Progress(3, 1)));
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::AwaitingGpu, gateway.QueryRetirementProof(retirement.token).state);
     EXPECT_FALSE(gateway.BuildMinimumResidentPresentationReceipt(
         runtime, replacement, Versions(replacement, 9)));
-    ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 4}));
-    EXPECT_EQ(EcsSceneAssetRetirementProofState::Presented,
-              gateway.QueryRetirementProof(retirement.token).state);
+    ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(3, 4)));
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::Completed, gateway.QueryRetirementProof(retirement.token).state);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(retirement.token));
     const auto earlier = gateway.BuildMinimumResidentPresentationReceipt(
         runtime, original, Versions(original, 7));
@@ -744,42 +586,24 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const ECS::EntityHandle meshEntity = ECS::EntityHandle::Create(11, 3);
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 1, 7),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 7), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     const EcsSceneAssetRetirementBeginReceipt begin =
         gateway.BeginRetirement(RetirementRequest(runtime, meshEntity));
     ASSERT_TRUE(begin.IsAccepted());
 
-    const EcsRenderSceneRetirementResolution sceneOnly = ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(runtime, 2, 0, false),
-        2,
-        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1});
-    EXPECT_TRUE(sceneOnly.Empty());
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Pending);
+    const EcsRenderSceneRetirementResolution sceneOnly =
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                          EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame, Progress(2, 1));
+    EXPECT_EQ(sceneOnly.bindingCount, 1U);
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
 
-    const EcsRenderSceneRetirementResolution reintroduced = ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(runtime, 3, 8),
-        3,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3});
+    const EcsRenderSceneRetirementResolution reintroduced =
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 3, 8), 3,
+                          EcsFramePublicationDisposition::Accepted, Progress(3, 3));
     EXPECT_TRUE(reintroduced.Empty());
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Pending);
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Failed);
 }
 
 TEST(EcsSceneRenderProofGatewayValidation,
@@ -793,14 +617,12 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsSceneRenderProofGateway gateway(extractor);
     auto source = MakeOutput(runtime, 1, 77, true, 11, 0, 51, 4, true, 71);
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, source, 1,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 0}));
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 0)));
     source = MakeOutput(runtime, 2, 88, true, 11, 0, 51, 4, true, 72);
     source.renderProxies.primitives.front().worldMatrix[3].x += 1.0f;
     source.skyboxes.front().exposure += 0.1f;
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, source, 2,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
+                                        EcsFramePublicationDisposition::Accepted, Progress(2, 2)));
     EXPECT_FALSE(gateway.BuildMinimumResidentPresentationReceipt(runtime, mesh, Versions(mesh, 77)));
     EXPECT_TRUE(gateway.BuildMinimumResidentPresentationReceipt(runtime, mesh, Versions(mesh, 88)));
     EXPECT_TRUE(gateway.BuildEnvironmentPresentationReceipt(runtime, sky, 72));
@@ -809,12 +631,10 @@ TEST(EcsSceneRenderProofGatewayValidation,
     // has been observed presented, even though frame 2 was presented.
     source = MakeOutput(runtime, 3, 99, true, 11, 0, 51, 4, true, 71);
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, source, 3,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 2}));
+                                        EcsFramePublicationDisposition::Accepted, Progress(3, 2)));
     EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(runtime, sky, 71));
     EXPECT_FALSE(gateway.BuildMinimumResidentPresentationReceipt(runtime, mesh, Versions(mesh, 99)));
-    ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3}));
+    ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(3, 3)));
     const auto current = gateway.BuildEnvironmentPresentationReceipt(runtime, sky, 71);
     ASSERT_TRUE(current);
     EXPECT_EQ(3u, current->carryingPresentedFrameSequence);
@@ -835,24 +655,20 @@ TEST(EcsSceneRenderProofGatewayValidation, EnvironmentAddedAfterLongHistoryStill
     {
         static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, sequence, 7), sequence,
                                             EcsFramePublicationDisposition::Accepted,
-                                            {.appliedRenderSceneRevision = extractor.GetAcceptedSceneRevision() + 1,
-                                             .presentedFrameSequence = sequence - 1}));
+                                            Progress(extractor.GetAcceptedSceneRevision() + 1, sequence - 1)));
     }
     constexpr uint64 SkyFrame = HistoryFrames + 1;
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
                                         MakeOutput(runtime, SkyFrame, 7, true, 11, 0, 51, 4, true, 71), SkyFrame,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = HistoryFrames}));
+                                        EcsFramePublicationDisposition::Accepted, Progress(2, HistoryFrames)));
     EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(runtime, sky, 71));
-    ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = extractor.GetAcceptedSceneRevision(), .presentedFrameSequence = SkyFrame}));
+    ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(extractor.GetAcceptedSceneRevision(), SkyFrame)));
     const auto receipt = gateway.BuildEnvironmentPresentationReceipt(runtime, sky, 71);
     ASSERT_TRUE(receipt);
     EXPECT_EQ(SkyFrame, receipt->carryingPresentedFrameSequence);
 }
 
-TEST(EcsSceneRenderProofGatewayValidation,
-     ReappearingIdentityRequiresFreshPresentationAfterSecondSceneOnlyRemoval)
+TEST(EcsSceneRenderProofGatewayValidation, SecondRemovalOfAnIdentityNeedsItsOwnProof)
 {
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
     const ECS::SceneRuntimeId runtime{430};
@@ -862,33 +678,27 @@ TEST(EcsSceneRenderProofGatewayValidation,
     for (uint64 sequence = 1; sequence <= 3; ++sequence)
     {
         static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-            MakeOutput(runtime, sequence, 7, sequence != 2), sequence,
-            EcsFramePublicationDisposition::Accepted,
-            {.appliedRenderSceneRevision = sequence, .presentedFrameSequence = sequence}));
+                                            MakeOutput(runtime, sequence, 7, sequence != 2), sequence,
+                                            EcsFramePublicationDisposition::Accepted, Progress(sequence, sequence)));
     }
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, 4, 0, false), 4,
-        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
-        {.appliedRenderSceneRevision = 4, .presentedFrameSequence = 3}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 4, 0, false), 4,
+                                        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
+                                        Progress(4, 3)));
     const auto begin = gateway.BeginRetirement(RetirementRequest(runtime, mesh));
     ASSERT_TRUE(begin.IsAccepted());
-    EXPECT_EQ(EcsSceneAssetRetirementProofState::Pending, gateway.QueryRetirementProof(begin.token).state);
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::AwaitingGpu, gateway.QueryRetirementProof(begin.token).state);
     EXPECT_FALSE(gateway.AcknowledgeRetirementProof(begin.token));
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, 5, 0, false), 5, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 5, .presentedFrameSequence = 3}));
-    EXPECT_EQ(EcsSceneAssetRetirementProofState::AppliedNotPresented,
-              gateway.QueryRetirementProof(begin.token).state);
-    ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 5, .presentedFrameSequence = 5}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 5, 0, false), 5,
+                                        EcsFramePublicationDisposition::Accepted, Progress(5, 3)));
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::AwaitingGpu, gateway.QueryRetirementProof(begin.token).state);
+    ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(5, 5)));
     const auto proof = gateway.QueryRetirementProof(begin.token);
-    EXPECT_EQ(EcsSceneAssetRetirementProofState::Presented, proof.state);
-    EXPECT_EQ(5u, proof.presentedFrameSequence);
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::Completed, proof.state);
+    EXPECT_EQ(4u, proof.appliedRenderSceneRevision);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(begin.token));
 }
 
-TEST(EcsSceneRenderProofGatewayValidation,
-     BoundRemovalNeedsAnObservedCarryingFrameWithoutTheRetiredEntity)
+TEST(EcsSceneRenderProofGatewayValidation, RemovalCompletesOnlyIfTheRetiredEntityStaysAway)
 {
     for (bool reappears : {false, true})
     {
@@ -898,24 +708,20 @@ TEST(EcsSceneRenderProofGatewayValidation,
         const auto mesh = ECS::EntityHandle::Create(11, 3);
         EcsFrameExtractor extractor;
         EcsSceneRenderProofGateway gateway(extractor);
-        static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-            MakeOutput(runtime, 1, 7), 1, EcsFramePublicationDisposition::Accepted,
-            {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+        static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 7), 1,
+                                            EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
         const auto begin = gateway.BeginRetirement(RetirementRequest(runtime, mesh));
         ASSERT_TRUE(begin.IsAccepted());
-        const auto removal = ExtractAndResolve(extractor, gateway, resolver,
-            MakeOutput(runtime, 2, 0, false), 2, EcsFramePublicationDisposition::Accepted,
-            {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1});
+        const auto removal = ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                                               EcsFramePublicationDisposition::Accepted, Progress(2, 1));
         ASSERT_EQ(1u, removal.bindingCount);
-        ASSERT_EQ(EcsSceneAssetRetirementProofState::AppliedNotPresented,
-                  gateway.QueryRetirementProof(begin.token).state);
+        ASSERT_EQ(EcsSceneAssetRetirementProofState::AwaitingGpu, gateway.QueryRetirementProof(begin.token).state);
 
         // Frame 2 was replaced. Frame 3 is either a new entity or the exact
         // previously retired generation, and only frame 3 was presented.
         static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-            MakeOutput(runtime, 3, 8, true, reappears ? 11u : 12u),
-            3, EcsFramePublicationDisposition::Accepted,
-            {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3}));
+                                            MakeOutput(runtime, 3, 8, true, reappears ? 11u : 12u), 3,
+                                            EcsFramePublicationDisposition::Accepted, Progress(3, 3)));
         const auto proof = gateway.QueryRetirementProof(begin.token);
         if (reappears)
         {
@@ -928,8 +734,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
         }
         else
         {
-            EXPECT_EQ(EcsSceneAssetRetirementProofState::Presented, proof.state);
-            EXPECT_EQ(3u, proof.presentedFrameSequence);
+            EXPECT_EQ(EcsSceneAssetRetirementProofState::Completed, proof.state);
             EXPECT_EQ(2u, proof.appliedRenderSceneRevision);
         }
         EXPECT_TRUE(gateway.AcknowledgeRetirementProof(begin.token));
@@ -944,28 +749,21 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const auto mesh = ECS::EntityHandle::Create(11, 3);
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    static_cast<void>(ExtractAndResolve(
-        extractor, gateway, resolver, MakeOutput(runtime, 1, 7),
-        1, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 7), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
     const auto failed = gateway.BeginRetirement(RetirementRequest(runtime, mesh));
     ASSERT_TRUE(failed.IsAccepted());
-    static_cast<void>(ExtractAndResolve(
-        extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false),
-        2, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1}));
-    static_cast<void>(ExtractAndResolve(
-        extractor, gateway, resolver, MakeOutput(runtime, 3, 8, true, 11u),
-        3, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                                        EcsFramePublicationDisposition::Accepted, Progress(2, 1)));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 3, 8, true, 11u), 3,
+                                        EcsFramePublicationDisposition::Accepted, Progress(3, 3)));
     ASSERT_EQ(EcsSceneAssetRetirementProofState::Failed,
               gateway.QueryRetirementProof(failed.token).state);
 
     gateway.ConfirmBackendDrained(true);
     EXPECT_FALSE(gateway.HasConfirmedDeviceLostTeardown());
 
-    ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3, .deviceLost = true}));
+    ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(3, 3, true)));
     gateway.ConfirmBackendDrained(true);
     EXPECT_TRUE(gateway.HasConfirmedDeviceLostTeardown());
     EXPECT_EQ(EcsSceneAssetRetirementProofState::Failed,
@@ -978,7 +776,6 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const auto proof = gateway.QueryRetirementProof(late.token);
     EXPECT_EQ(EcsSceneAssetRetirementProofState::BackendDrained, proof.state);
     EXPECT_EQ(proof.appliedRenderSceneRevision, 0u);
-    EXPECT_EQ(proof.presentedFrameSequence, 0u);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(late.token));
     EXPECT_TRUE(gateway.HasOutstandingProofs());
 }
@@ -993,7 +790,7 @@ TEST(EcsSceneRenderProofGatewayValidation, ModelWithManyPartsIsConfirmed)
     EcsSceneRenderProofGateway gateway(extractor);
     static_cast<void>(ExtractAndResolve(
         extractor, gateway, resolver, MakeOutput(runtime, 1, 77, true, firstPart, 0, 51, 4, false, 0, 31, 3, partCount),
-        1, EcsFramePublicationDisposition::Accepted, {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+        1, EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     std::vector<EcsSceneAssetRenderableVisibilityVersion> versions;
     for (uint32 part = 0; part < partCount; ++part)
@@ -1022,62 +819,42 @@ TEST(EcsSceneRenderProofGatewayValidation,
          ++sequence)
     {
         static_cast<void>(ExtractAndResolve(
-            extractor,
-            gateway,
-            resolver,
-            MakeOutput(runtime,
-                       sequence,
-                       sequence,
-                       true,
-                       firstEntityIndex + static_cast<uint32>(sequence - 1U)),
-            sequence,
-            EcsFramePublicationDisposition::Accepted,
-            {.appliedRenderSceneRevision = sequence,
-             .presentedFrameSequence = sequence}));
+            extractor, gateway, resolver,
+            MakeOutput(runtime, sequence, sequence, true, firstEntityIndex + static_cast<uint32>(sequence - 1U)),
+            sequence, EcsFramePublicationDisposition::Accepted, Progress(sequence, sequence)));
     }
 
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, historyCapacity + 2U, 0, false),
-        historyCapacity + 2U,
-        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
-        {.appliedRenderSceneRevision = historyCapacity + 2U,
-         .presentedFrameSequence = historyCapacity + 1U}));
+                                        MakeOutput(runtime, historyCapacity + 2U, 0, false), historyCapacity + 2U,
+                                        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
+                                        Progress(historyCapacity + 2U, historyCapacity + 1U)));
     auto mixed = RetirementRequest(runtime, ECS::EntityHandle::Create(firstEntityIndex, 3));
     mixed.members.push_back(ECS::EntityHandle::Create(missingHistoryEntityIndex, 3));
     EXPECT_EQ(EcsSceneAssetRetirementBeginCode::FailedRetained, gateway.BeginRetirement(mixed).code);
     EXPECT_FALSE(gateway.HasOutstandingProofs());
 
-    // The first entity's Mesh is in the full history, but a later Water
+    // The first entity's Mesh is in the full history, but a later Probe
     // attachment on its exact generation cannot be admitted to that history.
     // Its previous Mesh removal must not authorize release of both types.
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, historyCapacity + 3U, 0, false, 11, FEATURE_WATER, firstEntityIndex, 3),
-        historyCapacity + 3U, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = historyCapacity + 3U,
-         .presentedFrameSequence = historyCapacity + 3U}));
-    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, historyCapacity + 4U, 0, false),
-        historyCapacity + 4U, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = historyCapacity + 4U,
-         .presentedFrameSequence = historyCapacity + 3U}));
+    static_cast<void>(
+        ExtractAndResolve(extractor, gateway, resolver,
+                          MakeOutput(runtime, historyCapacity + 3U, 0, false, 11, FEATURE_PROBE, firstEntityIndex, 3),
+                          historyCapacity + 3U, EcsFramePublicationDisposition::Accepted,
+                          Progress(historyCapacity + 3U, historyCapacity + 3U)));
+    static_cast<void>(ExtractAndResolve(
+        extractor, gateway, resolver, MakeOutput(runtime, historyCapacity + 4U, 0, false), historyCapacity + 4U,
+        EcsFramePublicationDisposition::Accepted, Progress(historyCapacity + 4U, historyCapacity + 3U)));
     const auto incomplete = RetirementRequest(runtime, ECS::EntityHandle::Create(firstEntityIndex, 3));
     EXPECT_EQ(EcsSceneAssetRetirementBeginCode::FailedRetained, gateway.BeginRetirement(incomplete).code);
     const auto complete = gateway.BeginRetirement(
         RetirementRequest(runtime, ECS::EntityHandle::Create(firstEntityIndex + 1U, 3)));
     ASSERT_TRUE(complete.IsAccepted());
-    EXPECT_EQ(EcsSceneAssetRetirementProofState::Presented,
-              gateway.QueryRetirementProof(complete.token).state);
+    EXPECT_EQ(EcsSceneAssetRetirementProofState::Completed, gateway.QueryRetirementProof(complete.token).state);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(complete.token));
 
-    static_cast<void>(ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(ECS::SceneRuntimeId{437}, 1, 0, false),
-        historyCapacity + 5U,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = historyCapacity + 5U,
-         .presentedFrameSequence = historyCapacity + 5U}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(ECS::SceneRuntimeId{437}, 1, 0, false),
+                                        historyCapacity + 5U, EcsFramePublicationDisposition::Accepted,
+                                        Progress(historyCapacity + 5U, historyCapacity + 5U)));
     EXPECT_EQ(EcsSceneAssetRetirementBeginCode::FailedRetained, gateway.BeginRetirement(incomplete).code);
 
     const EcsSceneAssetRetirementBeginReceipt begin = gateway.BeginRetirement(
@@ -1095,34 +872,20 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const ECS::EntityHandle meshEntity = ECS::EntityHandle::Create(11, 3);
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(firstRuntime, 1, 9),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(secondRuntime, 1, 13),
-                                        2,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 2,
-                                         .presentedFrameSequence = 2}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(firstRuntime, 1, 9), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(secondRuntime, 1, 13), 2,
+                                        EcsFramePublicationDisposition::Accepted, Progress(2, 2)));
 
     const EcsSceneAssetRetirementBeginReceipt late =
         gateway.BeginRetirement(RetirementRequest(firstRuntime, meshEntity));
     ASSERT_TRUE(late.IsAccepted());
     const EcsSceneAssetRetirementProof proof = gateway.QueryRetirementProof(late.token);
-    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::Presented);
+    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_EQ(proof.appliedRenderSceneRevision, 2U);
-    EXPECT_EQ(proof.presentedFrameSequence, 2U);
 }
 
-TEST(EcsSceneRenderProofGatewayValidation,
-     ProbeOnlyRetirementRequiresExactOwnershipAndPresentedRemoval)
+TEST(EcsSceneRenderProofGatewayValidation, ProbeOnlyRetirementRequiresExactOwnership)
 {
     Resolver resolver;
     const ECS::SceneRuntimeId runtime{442};
@@ -1145,21 +908,17 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EXPECT_FALSE(gateway.ObserveExtractionCandidate(malformed, extraction));
     ASSERT_TRUE(gateway.ObserveExtractionCandidate(source, extraction));
     const auto accepted = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, accepted, Progress(1, 1)));
 
     const auto begin = gateway.BeginRetirement(RetirementRequest(runtime, entity));
     ASSERT_TRUE(begin.IsAccepted());
     EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Pending);
-    const auto removed = ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false),
-        2, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1});
+    const auto removed = ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                                           EcsFramePublicationDisposition::Accepted, Progress(2, 1));
     ASSERT_EQ(removed.bindingCount, 1u);
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::AppliedNotPresented);
-    ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Presented);
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
+    ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(2, 2)));
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(begin.token));
 }
 
@@ -1180,92 +939,67 @@ TEST(EcsSceneRenderProofGatewayValidation,
         ASSERT_TRUE(gateway.ObserveExtractionCandidate(source, extraction));
         const auto accepted = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
         ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, accepted,
-            {.appliedRenderSceneRevision = 1, .presentedFrameSequence = sequence}));
+                                                     Progress(1, sequence)));
     }
     const auto begin = gateway.BeginRetirement(RetirementRequest(runtime, entity));
     ASSERT_TRUE(begin.IsAccepted());
-    const auto partial = ExtractAndResolve(extractor, gateway, resolver,
-        MakeOutput(runtime, 3, 0, false, 11, FEATURE_PROBE, 11, 3), 3,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 3});
+    const auto partial =
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 3, 0, false, 11, FEATURE_PROBE, 11, 3), 3,
+                          EcsFramePublicationDisposition::Accepted, Progress(2, 3));
     EXPECT_EQ(partial.bindingCount, 0u);
     EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Pending);
-    const auto removed = ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 4, 0, false),
-        4, EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 4});
+    const auto removed = ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 4, 0, false), 4,
+                                           EcsFramePublicationDisposition::Accepted, Progress(3, 4));
     ASSERT_EQ(removed.bindingCount, 1u);
-    EXPECT_EQ(removed.bindings[0].minimumFrameSequence, 4u);
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Presented);
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(begin.token));
 }
 
-TEST(EcsSceneRenderProofGatewayValidation,
-     FeatureRetirementCapturesEveryTypeOnOneEntityAndWaitsForPresentation)
+TEST(EcsSceneRenderProofGatewayValidation, FeatureRetirementCapturesEveryTypeOnOneEntity)
 {
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
     const ECS::SceneRuntimeId runtime{441};
     const ECS::EntityHandle featureEntity = ECS::EntityHandle::Create(51, 4);
-    constexpr uint8 allFeatures = FEATURE_PARTICLE | FEATURE_WATER | FEATURE_TERRAIN;
+    constexpr uint8 allFeatures = FEATURE_LIGHT | FEATURE_PROBE;
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
 
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 1, 0, false, 11,
-                                                   allFeatures),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 0, false, 11, allFeatures),
+                                        1, EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     const EcsSceneAssetRetirementBeginReceipt begin =
         gateway.BeginRetirement(RetirementRequest(runtime, featureEntity));
     ASSERT_TRUE(begin.IsAccepted());
 
-    EcsFrameExtractionResult partiallyRemoved = extractor.Extract(
-        Input(resolver, 2),
-        MakeOutput(runtime, 2, 0, false, 11, FEATURE_WATER));
+    EcsFrameExtractionResult partiallyRemoved =
+        extractor.Extract(Input(resolver, 2), MakeOutput(runtime, 2, 0, false, 11, FEATURE_PROBE));
     ASSERT_TRUE(partiallyRemoved.IsComplete());
-    ASSERT_EQ(partiallyRemoved.sceneUpdate->particles.size(), 1U);
-    EXPECT_EQ(partiallyRemoved.sceneUpdate->particles.front().operation,
-              RenderSceneMutationOperation::Remove);
-    ASSERT_EQ(partiallyRemoved.sceneUpdate->terrain.size(), 1U);
-    EXPECT_EQ(partiallyRemoved.sceneUpdate->terrain.front().operation,
-              RenderSceneMutationOperation::Remove);
-    EXPECT_TRUE(partiallyRemoved.sceneUpdate->water.empty());
-    ASSERT_TRUE(gateway.ObserveExtractionCandidate(
-        MakeOutput(runtime, 2, 0, false, 11, FEATURE_WATER), partiallyRemoved));
+    ASSERT_EQ(partiallyRemoved.sceneUpdate->lights.size(), 1U);
+    EXPECT_EQ(partiallyRemoved.sceneUpdate->lights.front().operation, RenderSceneMutationOperation::Remove);
+    EXPECT_TRUE(partiallyRemoved.sceneUpdate->probes.empty());
+    ASSERT_TRUE(
+        gateway.ObserveExtractionCandidate(MakeOutput(runtime, 2, 0, false, 11, FEATURE_PROBE), partiallyRemoved));
     const EcsRenderSceneRetirementResolution partialResolution =
         extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     EXPECT_TRUE(partialResolution.Empty());
-    ASSERT_TRUE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted,
-        partialResolution,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
+    ASSERT_TRUE(
+        gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, partialResolution, Progress(2, 2)));
     EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
               EcsSceneAssetRetirementProofState::Pending);
 
     const EcsFrozenSceneBridgeOutput removed = MakeOutput(runtime, 3, 0, false);
     EcsFrameExtractionResult finalRemoval = extractor.Extract(Input(resolver, 3), removed);
     ASSERT_TRUE(finalRemoval.IsComplete());
-    ASSERT_EQ(finalRemoval.sceneUpdate->water.size(), 1U);
-    EXPECT_EQ(finalRemoval.sceneUpdate->water.front().operation,
-              RenderSceneMutationOperation::Remove);
+    ASSERT_EQ(finalRemoval.sceneUpdate->probes.size(), 1U);
+    EXPECT_EQ(finalRemoval.sceneUpdate->probes.front().operation, RenderSceneMutationOperation::Remove);
     ASSERT_TRUE(gateway.ObserveExtractionCandidate(removed, finalRemoval));
     const EcsRenderSceneRetirementResolution resolution =
         extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     ASSERT_EQ(resolution.bindingCount, 1U);
-    ASSERT_TRUE(gateway.ResolveObservedCandidate(
-        EcsFramePublicationDisposition::Accepted,
-        resolution,
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 2}));
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::AppliedNotPresented);
-    ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3}));
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Presented);
+    ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, resolution, Progress(3, 2)));
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
+    ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(3, 3)));
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Completed);
 }
 
 TEST(EcsSceneRenderProofGatewayValidation,
@@ -1277,22 +1011,15 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
 
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 1, 0, false, 11,
-                                                   FEATURE_PARTICLE),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
+                                        MakeOutput(runtime, 1, 0, false, 11, FEATURE_LIGHT), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
-    EcsRenderSceneRetirementBarrier waterOnlyBarrier;
-    waterOnlyBarrier.correlation = {.value = 991};
-    waterOnlyBarrier.sceneRuntimeId = runtime;
-    waterOnlyBarrier.members = {{.entity = featureEntity,
-                                 .type = EcsRenderSceneRetainedMemberType::Water}};
-    EXPECT_EQ(extractor.SubmitRetirementBarrier(std::move(waterOnlyBarrier)).code,
+    EcsRenderSceneRetirementBarrier probeOnlyBarrier;
+    probeOnlyBarrier.correlation = {.value = 991};
+    probeOnlyBarrier.sceneRuntimeId = runtime;
+    probeOnlyBarrier.members = {{.entity = featureEntity, .type = EcsRenderSceneRetainedMemberType::Probe}};
+    EXPECT_EQ(extractor.SubmitRetirementBarrier(std::move(probeOnlyBarrier)).code,
               EcsRenderSceneRetirementBarrierSubmitCode::NeverPublishedIdentity);
 
     const EcsSceneAssetRetirementBeginReceipt staleGeneration = gateway.BeginRetirement(
@@ -1304,29 +1031,17 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const EcsSceneAssetRetirementBeginReceipt begin =
         gateway.BeginRetirement(RetirementRequest(runtime, featureEntity));
     ASSERT_TRUE(begin.IsAccepted());
-    const EcsRenderSceneRetirementResolution sceneOnly = ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(runtime, 2, 0, false),
-        2,
-        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1});
-    EXPECT_TRUE(sceneOnly.Empty());
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Pending);
+    const EcsRenderSceneRetirementResolution sceneOnly =
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                          EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame, Progress(2, 1));
+    EXPECT_EQ(sceneOnly.bindingCount, 1U);
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
 
-    const EcsRenderSceneRetirementResolution reintroduced = ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(runtime, 3, 0, false, 11, FEATURE_PARTICLE),
-        3,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 3, .presentedFrameSequence = 3});
+    const EcsRenderSceneRetirementResolution reintroduced =
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 3, 0, false, 11, FEATURE_LIGHT), 3,
+                          EcsFramePublicationDisposition::Accepted, Progress(3, 3));
     EXPECT_TRUE(reintroduced.Empty());
-    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Pending);
+    EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Failed);
 }
 
 TEST(EcsSceneRenderProofGatewayValidation,
@@ -1339,36 +1054,23 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
 
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(firstRuntime, 1, 0, false, 11,
-                                                   FEATURE_TERRAIN),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
+                                        MakeOutput(firstRuntime, 1, 0, false, 11, FEATURE_LIGHT), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
     const EcsSceneAssetRetirementBeginReceipt begin =
         gateway.BeginRetirement(RetirementRequest(firstRuntime, featureEntity));
     ASSERT_TRUE(begin.IsAccepted());
 
-    const EcsRenderSceneRetirementResolution reset = ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(secondRuntime, 1, 0, false),
-        2,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2});
+    const EcsRenderSceneRetirementResolution reset =
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(secondRuntime, 1, 0, false), 2,
+                          EcsFramePublicationDisposition::Accepted, Progress(2, 2));
     ASSERT_EQ(reset.bindingCount, 1U);
     const EcsSceneAssetRetirementProof proof = gateway.QueryRetirementProof(begin.token);
-    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::Presented);
+    EXPECT_EQ(proof.state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_EQ(proof.appliedRenderSceneRevision, 2U);
-    EXPECT_EQ(proof.presentedFrameSequence, 2U);
 }
 
-TEST(EcsSceneRenderProofGatewayValidation,
-     EqualSkyboxReplacementInBothDirectionsRequiresPresentedRetirementProof)
+TEST(EcsSceneRenderProofGatewayValidation, EqualSkyboxReplacementInBothDirectionsNeedsAProof)
 {
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
     const ECS::SceneRuntimeId runtime{467};
@@ -1379,8 +1081,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
         return MakeOutput(runtime, revision, 0, false, 11, 0, 51, 4, true, 71, index);
     };
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, source(1, 31), 1,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     for (uint64 sequence : {2u, 3u})
     {
@@ -1400,16 +1101,12 @@ TEST(EcsSceneRenderProofGatewayValidation,
         const auto result = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
         ASSERT_EQ(result.bindingCount, 1U);
         EXPECT_EQ(result.bindings[0].targetSceneRevision, sequence);
-        EXPECT_EQ(result.bindings[0].minimumFrameSequence, sequence);
         ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, result,
-            {.appliedRenderSceneRevision = sequence, .presentedFrameSequence = sequence - 1}));
-        EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-                  EcsSceneAssetRetirementProofState::AppliedNotPresented);
+                                                     Progress(sequence, sequence - 1)));
+        EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
         EXPECT_FALSE(gateway.AcknowledgeRetirementProof(begin.token));
-        ASSERT_TRUE(gateway.ObservePublicationProgress(
-            {.appliedRenderSceneRevision = sequence, .presentedFrameSequence = sequence}));
-        EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state,
-                  EcsSceneAssetRetirementProofState::Presented);
+        ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(sequence, sequence)));
+        EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Completed);
         EXPECT_TRUE(gateway.AcknowledgeRetirementProof(begin.token));
     }
 }
@@ -1423,21 +1120,14 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
 
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 1, 0, false, 11, 0,
-                                                   51, 4, true, 71),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 0}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
+                                        MakeOutput(runtime, 1, 0, false, 11, 0, 51, 4, true, 71), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 0)));
     EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(
                      runtime, skyboxEntity, 71)
                      .has_value());
 
-    ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    ASSERT_TRUE(gateway.ObservePublicationProgress(Progress(1, 1)));
     const auto receipt = gateway.BuildEnvironmentPresentationReceipt(
         runtime, skyboxEntity, 71);
     ASSERT_TRUE(receipt.has_value());
@@ -1458,14 +1148,9 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsFrozenSceneBridgeOutput sceneOnlyOutput =
         MakeOutput(runtime, 2, 0, false, 11, 0, 51, 4, true, 72);
     sceneOnlyOutput.skyboxes.front().exposure += 0.1f;
-    const EcsRenderSceneRetirementResolution sceneOnly = ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        sceneOnlyOutput,
-        2,
-        EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 1});
+    const EcsRenderSceneRetirementResolution sceneOnly =
+        ExtractAndResolve(extractor, gateway, resolver, sceneOnlyOutput, 2,
+                          EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame, Progress(2, 1));
     EXPECT_TRUE(sceneOnly.Empty());
     EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(
                      runtime, skyboxEntity, 71)
@@ -1474,14 +1159,8 @@ TEST(EcsSceneRenderProofGatewayValidation,
                      runtime, skyboxEntity, 72)
                      .has_value());
 
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 3, 0, false),
-                                        3,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 3,
-                                         .presentedFrameSequence = 3}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 3, 0, false), 3,
+                                        EcsFramePublicationDisposition::Accepted, Progress(3, 3)));
     EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(
                      runtime, skyboxEntity, 71)
                      .has_value());
@@ -1496,15 +1175,9 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
 
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 1, 0, false, 11, 0,
-                                                   51, 4, true, 0),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
+                                        MakeOutput(runtime, 1, 0, false, 11, 0, 51, 4, true, 0), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
     const auto receipt = gateway.BuildEnvironmentPresentationReceipt(
         runtime, skyboxEntity, 0);
@@ -1522,24 +1195,12 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
 
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 1, 0, false, 11, 0,
-                                                   51, 4, true, 73),
-                                        1,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 1,
-                                         .presentedFrameSequence = 1}));
-    static_cast<void>(ExtractAndResolve(extractor,
-                                        gateway,
-                                        resolver,
-                                        MakeOutput(runtime, 2, 0, false, 11, 0,
-                                                   51, 4, true, 73),
-                                        2,
-                                        EcsFramePublicationDisposition::Accepted,
-                                        {.appliedRenderSceneRevision = 2,
-                                         .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
+                                        MakeOutput(runtime, 1, 0, false, 11, 0, 51, 4, true, 73), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
+                                        MakeOutput(runtime, 2, 0, false, 11, 0, 51, 4, true, 73), 2,
+                                        EcsFramePublicationDisposition::Accepted, Progress(2, 1)));
 
     const auto receipt = gateway.BuildEnvironmentPresentationReceipt(
         runtime, skyboxEntity, 73);
@@ -1569,23 +1230,15 @@ TEST(EcsSceneRenderProofGatewayValidation,
          ++sequence)
     {
         static_cast<void>(ExtractAndResolve(
-            extractor,
-            gateway,
-            resolver,
-            MakeOutput(runtime, sequence, 0, false, 11, 0, 51, 4, true, sequence),
-            sequence,
-            EcsFramePublicationDisposition::Accepted,
-            {.appliedRenderSceneRevision = sequence,
-             .presentedFrameSequence = sequence}));
+            extractor, gateway, resolver, MakeOutput(runtime, sequence, 0, false, 11, 0, 51, 4, true, sequence),
+            sequence, EcsFramePublicationDisposition::Accepted, Progress(sequence, sequence)));
     }
     // The presented frame that carries the current version is still retained.
     EXPECT_TRUE(gateway.BuildEnvironmentPresentationReceipt(runtime, skyboxEntity, presentationHistoryCapacity + 1U)
                     .has_value());
     EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(runtime, skyboxEntity, 1U).has_value());
     ASSERT_TRUE(gateway.ObservePublicationProgress(
-        {.appliedRenderSceneRevision = presentationHistoryCapacity + 1U,
-         .presentedFrameSequence = presentationHistoryCapacity + 1U,
-         .deviceLost = true}));
+        Progress(presentationHistoryCapacity + 1U, presentationHistoryCapacity + 1U, true)));
     EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(
                      runtime,
                      skyboxEntity,
@@ -1603,29 +1256,16 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsSceneRenderProofGateway gateway(extractor);
     EXPECT_FALSE(gateway.HasOutstandingProofs());
 
-    static_cast<void>(ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(runtime, 1, 31),
-        1,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 1, 31), 1,
+                                        EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
     const EcsSceneAssetRetirementBeginReceipt begin =
         gateway.BeginRetirement(RetirementRequest(runtime, meshEntity));
     ASSERT_TRUE(begin.IsAccepted());
     EXPECT_TRUE(gateway.HasOutstandingProofs());
 
-    static_cast<void>(ExtractAndResolve(
-        extractor,
-        gateway,
-        resolver,
-        MakeOutput(runtime, 2, 0, false),
-        2,
-        EcsFramePublicationDisposition::Accepted,
-        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = 2}));
-    ASSERT_EQ(gateway.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Presented);
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 2, 0, false), 2,
+                                        EcsFramePublicationDisposition::Accepted, Progress(2, 2)));
+    ASSERT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_TRUE(gateway.HasOutstandingProofs());
     EXPECT_TRUE(gateway.AcknowledgeRetirementProof(begin.token));
     EXPECT_FALSE(gateway.HasOutstandingProofs());

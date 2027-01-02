@@ -64,12 +64,9 @@ namespace
         return resource;
     }
 
-    AnimationEcsEvaluationRequest MakeRequest(ECS::SceneRuntimeId sceneRuntimeId,
-                                              ECS::EntityHandle entity,
-                                              SceneECS::AnimationEvaluationMode mode,
-                                              uint64 sequence,
-                                              double deltaSeconds = 0.0,
-                                              bool rootMotion = false)
+    AnimationEcsEvaluationRequest MakeRequest(ECS::SceneRuntimeId sceneRuntimeId, ECS::EntityHandle entity,
+                                              SceneECS::AnimationEvaluationMode mode, uint64 sequence,
+                                              double deltaSeconds = 0.0)
     {
         AnimationEcsEvaluationRequest request;
         request.sceneRuntimeId = sceneRuntimeId;
@@ -79,7 +76,6 @@ namespace
         request.skeleton.boneCount = 1;
         request.animator.evaluationMode = mode;
         request.animator.playbackRate = 1.0f;
-        request.animator.rootMotionEnabled = rootMotion;
         request.deltaSeconds = deltaSeconds;
         request.nextPoseSequence = sequence;
         if (mode == SceneECS::AnimationEvaluationMode::Fixed)
@@ -112,8 +108,8 @@ TEST(EcsResourceAnimationEvaluatorValidation, RejectsMissingAndStaleResourceBind
             return candidateScene == sceneRuntimeId && candidateEntity == liveEntity;
         });
 
-    AnimationEcsEvaluationRequest request = MakeRequest(
-        sceneRuntimeId, liveEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics, 1, 0.25);
+    AnimationEcsEvaluationRequest request =
+        MakeRequest(sceneRuntimeId, liveEntity, SceneECS::AnimationEvaluationMode::Variable, 1, 0.25);
     ASSERT_TRUE(evaluator.Evaluate(request).has_value());
 
     request.skeleton.animationAssetValue = AnimationAssetValue + 1;
@@ -141,12 +137,14 @@ TEST(EcsResourceAnimationEvaluatorValidation, AdvancesVariableAndFixedClocksExac
     ResourceAnimationEcsEvaluator evaluator(
         [resource](uint64) { return resource; });
 
-    ASSERT_TRUE(evaluator.Evaluate(MakeRequest(
-        sceneRuntimeId, variableEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        1, 0.125)).has_value());
-    ASSERT_TRUE(evaluator.Evaluate(MakeRequest(
-        sceneRuntimeId, variableEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        2, 0.125)).has_value());
+    ASSERT_TRUE(evaluator
+                    .Evaluate(MakeRequest(sceneRuntimeId, variableEntity, SceneECS::AnimationEvaluationMode::Variable,
+                                          1, 0.125))
+                    .has_value());
+    ASSERT_TRUE(evaluator
+                    .Evaluate(MakeRequest(sceneRuntimeId, variableEntity, SceneECS::AnimationEvaluationMode::Variable,
+                                          2, 0.125))
+                    .has_value());
     const auto variable = evaluator.GetPlaybackSnapshot(sceneRuntimeId, variableEntity);
     ASSERT_TRUE(variable.has_value());
     EXPECT_EQ(variable->unwrappedTimeUs, 250'000);
@@ -165,26 +163,6 @@ TEST(EcsResourceAnimationEvaluatorValidation, AdvancesVariableAndFixedClocksExac
     EXPECT_EQ(fixed->lastFixedStepSequence, 2u);
 }
 
-TEST(EcsResourceAnimationEvaluatorValidation, EvaluatesLoopingRootMotionAndRemovesItFromPalette)
-{
-    const ECS::SceneRuntimeId sceneRuntimeId(301);
-    const ECS::EntityHandle entity = ECS::EntityHandle::Create(3, 1);
-    const std::shared_ptr<const Resource::AnimationResource> resource = MakeResource(true);
-    ResourceAnimationEcsEvaluator evaluator(
-        [resource](uint64) { return resource; });
-
-    const auto result = evaluator.Evaluate(MakeRequest(
-        sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        1, 1.25, true));
-    ASSERT_TRUE(result.has_value());
-    ASSERT_EQ(result->skinningPalette.size(), 1u);
-    EXPECT_NEAR(result->rootMotionTranslation.z, 1.25f, 0.0001f);
-    EXPECT_FLOAT_EQ(result->rootMotionTranslation.x, 0.0f);
-    EXPECT_FLOAT_EQ(result->rootMotionTranslation.y, 0.0f);
-    EXPECT_NEAR(result->skinningPalette.front()[3][2], 0.0f, 0.0001f);
-    EXPECT_EQ(result->rootMotionSequence, 0u);
-}
-
 TEST(EcsResourceAnimationEvaluatorValidation,
      FixedEvaluationAllowsBridgeBackpressureGapButStillRejectsReplay)
 {
@@ -194,15 +172,15 @@ TEST(EcsResourceAnimationEvaluatorValidation,
     ResourceAnimationEcsEvaluator evaluator(
         [resource](uint64) { return resource; });
 
-    ASSERT_TRUE(evaluator.Evaluate(MakeRequest(
-        sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Fixed,
-        1, 0.0, true)).has_value());
-    ASSERT_TRUE(evaluator.Evaluate(MakeRequest(
-        sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Fixed,
-        3, 0.0, true)).has_value());
-    EXPECT_FALSE(evaluator.Evaluate(MakeRequest(
-        sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Fixed,
-        3, 0.0, true)).has_value());
+    ASSERT_TRUE(
+        evaluator.Evaluate(MakeRequest(sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Fixed, 1, 0.0))
+            .has_value());
+    ASSERT_TRUE(
+        evaluator.Evaluate(MakeRequest(sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Fixed, 3, 0.0))
+            .has_value());
+    EXPECT_FALSE(
+        evaluator.Evaluate(MakeRequest(sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Fixed, 3, 0.0))
+            .has_value());
 
     const auto playback = evaluator.GetPlaybackSnapshot(sceneRuntimeId, entity);
     ASSERT_TRUE(playback.has_value());
@@ -221,9 +199,8 @@ TEST(EcsResourceAnimationEvaluatorValidation,
     ResourceAnimationEcsEvaluator evaluator(
         [resource](uint64) { return resource; });
 
-    AnimationEcsEvaluationRequest initializer = MakeRequest(
-        sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Fixed,
-        1, 0.0, true);
+    AnimationEcsEvaluationRequest initializer =
+        MakeRequest(sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Fixed, 1, 0.0);
     initializer.animator.playing = false;
     initializer.frameSequence = 1;
     initializer.fixedStepSequence = 0;
@@ -231,10 +208,6 @@ TEST(EcsResourceAnimationEvaluatorValidation,
     const auto baseline = evaluator.Evaluate(initializer);
     ASSERT_TRUE(baseline.has_value());
     ASSERT_EQ(baseline->skinningPalette.size(), 1u);
-    EXPECT_FLOAT_EQ(baseline->rootMotionTranslation.x, 0.0f);
-    EXPECT_FLOAT_EQ(baseline->rootMotionTranslation.y, 0.0f);
-    EXPECT_FLOAT_EQ(baseline->rootMotionTranslation.z, 0.0f);
-    EXPECT_EQ(baseline->rootMotionSequence, 0u);
 
     const auto initializedPlayback = evaluator.GetPlaybackSnapshot(sceneRuntimeId, entity);
     ASSERT_TRUE(initializedPlayback.has_value());
@@ -250,10 +223,6 @@ TEST(EcsResourceAnimationEvaluatorValidation,
 
     const auto firstFixedStep = evaluator.Evaluate(fixedPlaying);
     ASSERT_TRUE(firstFixedStep.has_value());
-    EXPECT_NEAR(firstFixedStep->rootMotionTranslation.z,
-                static_cast<float>(Animation::Fixed60HzStepDeltaUs(1)) /
-                    static_cast<float>(Animation::kMicrosecondsPerSecond),
-                0.0001f);
 
     const auto playedBack = evaluator.GetPlaybackSnapshot(sceneRuntimeId, entity);
     ASSERT_TRUE(playedBack.has_value());
@@ -276,8 +245,8 @@ TEST(EcsResourceAnimationEvaluatorValidation, FailureDoesNotAdvancePlaybackState
     ResourceAnimationEcsEvaluator evaluator(
         [resource](uint64) { return resource; });
 
-    AnimationEcsEvaluationRequest request = MakeRequest(
-        sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::VariablePrePhysics, 1, 0.3);
+    AnimationEcsEvaluationRequest request =
+        MakeRequest(sceneRuntimeId, entity, SceneECS::AnimationEvaluationMode::Variable, 1, 0.3);
     ASSERT_TRUE(evaluator.Evaluate(request).has_value());
     const auto accepted = evaluator.GetPlaybackSnapshot(sceneRuntimeId, entity);
     ASSERT_TRUE(accepted.has_value());
@@ -307,12 +276,14 @@ TEST(EcsResourceAnimationEvaluatorValidation, RebindsGenerationsAndDrainsOnShutd
     ResourceAnimationEcsEvaluator evaluator(
         [resource](uint64) { return resource; });
 
-    ASSERT_TRUE(evaluator.Evaluate(MakeRequest(
-        sceneRuntimeId, staleEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        1, 0.1)).has_value());
-    ASSERT_TRUE(evaluator.Evaluate(MakeRequest(
-        sceneRuntimeId, reboundEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        1, 0.2)).has_value());
+    ASSERT_TRUE(
+        evaluator
+            .Evaluate(MakeRequest(sceneRuntimeId, staleEntity, SceneECS::AnimationEvaluationMode::Variable, 1, 0.1))
+            .has_value());
+    ASSERT_TRUE(
+        evaluator
+            .Evaluate(MakeRequest(sceneRuntimeId, reboundEntity, SceneECS::AnimationEvaluationMode::Variable, 1, 0.2))
+            .has_value());
     EXPECT_FALSE(evaluator.GetPlaybackSnapshot(sceneRuntimeId, staleEntity).has_value());
     const auto rebound = evaluator.GetPlaybackSnapshot(sceneRuntimeId, reboundEntity);
     ASSERT_TRUE(rebound.has_value());
@@ -324,14 +295,14 @@ TEST(EcsResourceAnimationEvaluatorValidation, RebindsGenerationsAndDrainsOnShutd
 
     const AnimationSceneAdapters::AnimationEcsPoseEvaluator callback =
         evaluator.CreatePoseEvaluator();
-    ASSERT_TRUE(callback(MakeRequest(
-        sceneRuntimeId, reboundEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        1, 0.2)).has_value());
+    ASSERT_TRUE(
+        callback(MakeRequest(sceneRuntimeId, reboundEntity, SceneECS::AnimationEvaluationMode::Variable, 1, 0.2))
+            .has_value());
     evaluator.Shutdown();
     EXPECT_TRUE(evaluator.IsShutdown());
-    EXPECT_FALSE(callback(MakeRequest(
-        sceneRuntimeId, reboundEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        2, 0.2)).has_value());
+    EXPECT_FALSE(
+        callback(MakeRequest(sceneRuntimeId, reboundEntity, SceneECS::AnimationEvaluationMode::Variable, 2, 0.2))
+            .has_value());
     EXPECT_EQ(evaluator.GetDiagnosticsSnapshot().activePlaybackCount, 0u);
 }
 
@@ -344,12 +315,12 @@ TEST(EcsResourceAnimationEvaluatorValidation, SceneScopedDiagnosticsExcludeOther
     const std::shared_ptr<const Resource::AnimationResource> resource = MakeResource();
     ResourceAnimationEcsEvaluator evaluator([resource](uint64) { return resource; });
 
-    ASSERT_TRUE(evaluator.Evaluate(MakeRequest(
-        firstScene, firstEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        1, 0.1)).has_value());
-    ASSERT_TRUE(evaluator.Evaluate(MakeRequest(
-        secondScene, secondEntity, SceneECS::AnimationEvaluationMode::VariablePrePhysics,
-        1, 0.1)).has_value());
+    ASSERT_TRUE(
+        evaluator.Evaluate(MakeRequest(firstScene, firstEntity, SceneECS::AnimationEvaluationMode::Variable, 1, 0.1))
+            .has_value());
+    ASSERT_TRUE(
+        evaluator.Evaluate(MakeRequest(secondScene, secondEntity, SceneECS::AnimationEvaluationMode::Variable, 1, 0.1))
+            .has_value());
     EXPECT_EQ(evaluator.GetDiagnosticsSnapshot().activePlaybackCount, 2u);
     EXPECT_EQ(evaluator.GetSceneDiagnosticsSnapshot(firstScene).activePlaybackCount, 1u);
     EXPECT_EQ(evaluator.GetSceneDiagnosticsSnapshot(secondScene).activePlaybackCount, 1u);
@@ -372,7 +343,6 @@ TEST(EcsResourceAnimationEvaluatorValidation, BridgeFragmentRemovalDrainsEvaluat
     AnimationSceneAdapters::AnimationEcsBridge bridge(
         runtime,
         evaluator.CreatePoseEvaluator(),
-        {},
         evaluator.CreateCleanupCallback());
     ASSERT_EQ(bridge.RegisterProcessors(),
               AnimationSceneAdapters::AnimationEcsBridgeRegistrationResult::Registered);
@@ -384,7 +354,7 @@ TEST(EcsResourceAnimationEvaluatorValidation, BridgeFragmentRemovalDrainsEvaluat
     skeleton.animationClipOrdinal = 0;
     skeleton.boneCount = 1;
     SceneECS::Animator animator;
-    animator.evaluationMode = SceneECS::AnimationEvaluationMode::VariablePrePhysics;
+    animator.evaluationMode = SceneECS::AnimationEvaluationMode::Variable;
     ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(entity, skeleton));
     ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(entity, animator));
     ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(entity));

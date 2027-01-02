@@ -19,27 +19,29 @@ namespace
         RHIBackendType backend,
         RHIShaderStage stage) noexcept
     {
-        const bool legacy = backend == RHIBackendType::DX11;
         switch (stage)
         {
-            case RHIShaderStage::Vertex: return legacy ? "vs_5_0" : "vs_6_0";
-            case RHIShaderStage::Pixel: return legacy ? "ps_5_0" : "ps_6_0";
-            case RHIShaderStage::Compute: return legacy ? "cs_5_0" : "cs_6_0";
-            case RHIShaderStage::Geometry: return legacy ? "gs_5_0" : "gs_6_0";
-            case RHIShaderStage::Hull: return legacy ? "hs_5_0" : "hs_6_0";
-            case RHIShaderStage::Domain: return legacy ? "ds_5_0" : "ds_6_0";
-            case RHIShaderStage::RayGeneration:
-            case RHIShaderStage::Miss:
-            case RHIShaderStage::ClosestHit:
-            case RHIShaderStage::AnyHit:
-            case RHIShaderStage::Intersection:
-            case RHIShaderStage::Callable:
-                return backend == RHIBackendType::DX12 ||
-                       backend == RHIBackendType::Vulkan
-                    ? "lib_6_3"
-                    : nullptr;
-            default:
-                return nullptr;
+        case RHIShaderStage::Vertex:
+            return "vs_6_0";
+        case RHIShaderStage::Pixel:
+            return "ps_6_0";
+        case RHIShaderStage::Compute:
+            return "cs_6_0";
+        case RHIShaderStage::Geometry:
+            return "gs_6_0";
+        case RHIShaderStage::Hull:
+            return "hs_6_0";
+        case RHIShaderStage::Domain:
+            return "ds_6_0";
+        case RHIShaderStage::RayGeneration:
+        case RHIShaderStage::Miss:
+        case RHIShaderStage::ClosestHit:
+        case RHIShaderStage::AnyHit:
+        case RHIShaderStage::Intersection:
+        case RHIShaderStage::Callable:
+            return backend == RHIBackendType::DX12 || backend == RHIBackendType::Vulkan ? "lib_6_3" : nullptr;
+        default:
+            return nullptr;
         }
     }
 
@@ -95,16 +97,6 @@ namespace
         for (const uint8 byte : result.bytecode)
         {
             hash ^= byte;
-            hash *= prime;
-        }
-        for (const char byte : result.glslSource)
-        {
-            hash ^= static_cast<uint8>(byte);
-            hash *= prime;
-        }
-        for (const char byte : result.mslSource)
-        {
-            hash ^= static_cast<uint8>(byte);
             hash *= prime;
         }
         return hash;
@@ -214,8 +206,7 @@ ShaderProgramProviderFactory CreateDevelopmentShaderProgramProviderFactory(
 
 ResourceManagerDependencies CreateDevelopmentResourceManagerDependencies()
 {
-    ResourceManagerDependencies dependencies =
-        CreateEngineResourceManagerDependencies();
+    ResourceManagerDependencies dependencies = Resource::CreateRuntimeResourceManagerDependencies();
     std::string error;
     const bool added = ResourceSource::AddSourceResourceDependencies(
         dependencies, error);

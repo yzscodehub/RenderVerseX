@@ -10,6 +10,7 @@
  * a convenient post-process shortcut.
  */
 
+#include "Core/MathTypes.h"
 #include "Core/Types.h"
 
 #include <algorithm>

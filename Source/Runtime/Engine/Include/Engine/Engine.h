@@ -26,21 +26,12 @@ namespace RVX
 {
     // Forward declarations
     class EcsRenderRuntimeComposition;
+    class IModule;
+    class ModuleHost;
+    class ModuleServices;
     class WorldEcsRuntimeComposition;
     class World;
     struct WorldConfig;
-    namespace Particle
-    {
-        class ParticleEcsRuntimeGateway;
-    }
-    namespace Water
-    {
-        class WaterEcsRuntimeGateway;
-    }
-    namespace Terrain
-    {
-        class TerrainEcsRuntimeGateway;
-    }
     /**
      * @brief Engine configuration
      */
@@ -57,6 +48,10 @@ namespace RVX
         RenderFrameSettings initialRenderFrameSettings{};
         /** @brief Non-zero deterministic base seed frozen into effect frames. */
         uint32 effectDeterministicSeed = 1;
+        /** @brief Length of one fixed step. All modules and all Worlds share it. */
+        float32 fixedStepSeconds = 1.0f / 60.0f;
+        /** @brief Fixed steps in one frame. The rest of the time waits for the next frame. */
+        uint32 maxFixedStepsPerFrame = 4;
         Resource::ResourceManagerConfig resourceManager{};
     };
 
@@ -179,13 +174,25 @@ namespace RVX
         }
 
         // =====================================================================
+        // Modules
+        // =====================================================================
+
+        /**
+         * @brief Add an optional module. Call it before Initialize.
+         *
+         * Initialize fails if a module that it needs is missing. The order of the calls
+         * does not matter, the modules start in the order of their dependencies.
+         */
+        void AddModule(std::unique_ptr<IModule> module);
+        /** @brief Services of the modules, available between Initialize and Shutdown. */
+        [[nodiscard]] const ModuleServices& GetModuleServices() const;
+
+        // =====================================================================
         // World Management
         // =====================================================================
 
         /**
          * @brief Reuse a live World by name or create one with the default features.
-         * The default World leaves the optional Audio and Scripting ECS gateways unbound.
-         * Query their availability through GetWorldEcsRuntimeServices().
          * @param name Name of the world (default: "Main")
          * @return Pointer to the created world
          */
@@ -389,12 +396,8 @@ namespace RVX
             m_ecsAnimationAssetService;
         std::shared_ptr<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>
             m_resourceAnimationEvaluator;
-        // These Engine-global feature gateway owners deliberately precede World entries. Every
-        // World owns only a bridge consumer, so World destruction and its exact drain proof run
-        // before the resource-owning Particle gateway or value-only Water/Terrain gateways reset.
-        std::unique_ptr<Particle::ParticleEcsRuntimeGateway> m_particleEcsGateway;
-        std::unique_ptr<Water::WaterEcsRuntimeGateway> m_waterEcsGateway;
-        std::unique_ptr<Terrain::TerrainEcsRuntimeGateway> m_terrainEcsGateway;
+        // Worlds hold parts of the modules, so the modules go after them.
+        std::unique_ptr<ModuleHost> m_modules;
         std::map<std::string, WorldEntry> m_worlds;
         World* m_activeWorld = nullptr;
         RenderShutdownResult m_lastRenderShutdownResult{};
@@ -418,5 +421,4 @@ namespace RVX
 
         static Engine* s_instance;
     };
-
 } // namespace RVX

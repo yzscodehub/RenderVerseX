@@ -659,7 +659,7 @@ namespace RVX
             record.enablePointLightDiffuseGI = true;
             EXPECT_FALSE(prepare().implementationSupported);
             record.enablePointLightDiffuseGI = false;
-            context.backend = RHIBackendType::DX11;
+            context.backend = RHIBackendType::None;
             EXPECT_FALSE(prepare().hardwareSupported);
             context.backend = RHIBackendType::Vulkan;
             EXPECT_TRUE(prepare().hardwareSupported);

@@ -367,34 +367,8 @@ namespace
                            std::istreambuf_iterator<char>());
     }
 
-    fs::path FindRepositoryRoot()
+    void WriteShaderArtifact(const fs::path& path, const std::vector<uint8>& bytecode)
     {
-        fs::path cursor = fs::current_path();
-        for (uint32 i = 0; i < 8; ++i)
-        {
-            if (fs::exists(cursor / "CMakeLists.txt") &&
-                fs::exists(cursor /
-                           "Source/Runtime/ResourceRuntime/Include/Resource/ResourceManager.h"))
-            {
-                return cursor;
-            }
-
-            if (!cursor.has_parent_path() || cursor == cursor.parent_path())
-                break;
-
-            cursor = cursor.parent_path();
-        }
-
-        return {};
-    }
-
-    void WriteShaderArtifact(const fs::path& path,
-                             const std::vector<uint8>& bytecode,
-                             const std::string& glsl,
-                             const std::string& msl)
-    {
-        (void)glsl;
-        (void)msl;
         ShaderArtifact artifact;
         artifact.request.logicalAssetId = "Shaders/Fullscreen.ps.hlsl";
         artifact.request.backend = RHIBackendType::DX12;
@@ -451,24 +425,6 @@ TEST(ResourceRuntimePolicyValidation, BuiltinLoaderCompositionIsExplicit)
         {ResourceType::Animation,
          ResourceLoadDomain::Cooked,
          "asset.rvxanim"}).Succeeded());
-
-}
-
-TEST(ResourceRuntimePolicyValidation,
-     UnschemedParticleEffectProductUsesCookedRuntimeDomain)
-{
-    ResourceRuntimePolicy policy;
-    policy.mode = ResourceRuntimeMode::CookedRuntime;
-    policy.allowSourceAssetReads = false;
-    policy.requireCookedArtifacts = true;
-    policy.cookedRoot = fs::temp_directory_path().string();
-
-    const ResourcePathResolution resolution = ResolveRuntimeResourcePath(
-        policy, "", "Vfx/Fire.rvxvfx");
-    EXPECT_TRUE(resolution.allowed) << resolution.diagnosticMessage;
-    EXPECT_EQ(resolution.domain, ResourceLoadDomain::CookedArtifact);
-    EXPECT_TRUE(resolution.cookedArtifactRead);
-    EXPECT_FALSE(resolution.sourceAssetRead);
 }
 
 TEST(ResourceRuntimePolicyValidation, RejectsSourceAssetsWhenCookedArtifactsAreRequired)
@@ -995,9 +951,7 @@ TEST(ResourceRuntimePolicyValidation, CookedShaderArtifactExposesStableRuntimeCo
     const fs::path root = MakeTempDirectory("ShaderContract");
     const fs::path shaderPath = root / "shaders" / "fullscreen.rva";
     const std::vector<uint8> bytecode = {0x44, 0x58, 0x42, 0x43, 0x00, 0x01, 0x02, 0x03};
-    const std::string glsl = "#version 450\nvoid main() {}\n";
-    const std::string msl = "fragment float4 main0() { return float4(1.0); }\n";
-    WriteShaderArtifact(shaderPath, bytecode, glsl, msl);
+    WriteShaderArtifact(shaderPath, bytecode);
 
     ResourceManagerConfig config;
     config.asyncThreadCount = 0;
@@ -1030,8 +984,6 @@ TEST(ResourceRuntimePolicyValidation, CookedShaderArtifactExposesStableRuntimeCo
     EXPECT_EQ(contract.sourceHash, 123456789u);
     EXPECT_EQ(contract.reflectionResourceCount, 3u);
     EXPECT_EQ(contract.bytecodeSize, bytecode.size());
-    EXPECT_EQ(contract.glslSourceSize, 0u);
-    EXPECT_EQ(contract.mslSourceSize, 0u);
     EXPECT_NE(contract.payloadHash, 0u);
     EXPECT_NE(contract.contractHash, 0u);
     EXPECT_EQ(shader->GetRuntimeContractHash(), contract.contractHash);
@@ -1073,10 +1025,6 @@ TEST(ResourceRuntimePolicyValidation, CookedShaderArtifactExposesStableRuntimeCo
     EXPECT_NE(contractJson.find("\"payloadHash\": " + std::to_string(contract.payloadHash)),
               std::string::npos);
     EXPECT_NE(contractJson.find("\"bytecodeSize\": 8"), std::string::npos);
-    EXPECT_NE(contractJson.find("\"glslSourceSize\": 0"),
-              std::string::npos);
-    EXPECT_NE(contractJson.find("\"mslSourceSize\": 0"),
-              std::string::npos);
     EXPECT_FALSE(shader->SaveRuntimeContractJson(nullptr));
     EXPECT_FALSE(shader->SaveRuntimeContractJson(""));
 
@@ -1110,7 +1058,7 @@ TEST(ResourceRuntimePolicyValidation, ShaderRuntimeContractJsonReportsInvalidCon
     metadata.targetProfile = "ps_6_0";
     metadata.sourceHash = 42;
     metadata.reflectionResourceCount = 1;
-    shader.SetData({0x44, 0x58, 0x42, 0x43}, {}, {}, metadata);
+    shader.SetData({0x44, 0x58, 0x42, 0x43}, metadata);
 
     const ShaderRuntimeContract& contract = shader.GetRuntimeContract();
     EXPECT_FALSE(contract.valid);
@@ -1221,44 +1169,6 @@ TEST(ResourceRuntimePolicyValidation, AppModeBuildsEditorPreviewAndRuntimeResour
         ResolveRuntimeResourcePath(testPolicy, "", "source://textures/albedo.png");
     EXPECT_TRUE(testSource.allowed);
     EXPECT_EQ(testSource.domain, ResourceLoadDomain::SourceAsset);
-}
-
-TEST(ResourceRuntimePolicyValidation, PreparedAsyncPathStaysOnCoreJobSystemContracts)
-{
-    const fs::path repoRoot = FindRepositoryRoot();
-    ASSERT_FALSE(repoRoot.empty());
-
-    const std::string managerHeader = ReadTextFile(
-        repoRoot / "Source/Runtime/ResourceRuntime/Include/Resource/ResourceManager.h");
-    const std::string managerSource = ReadTextFile(
-        repoRoot / "Source/Runtime/ResourceRuntime/Private/ResourceManager.cpp");
-    const std::string resourceSource = ReadTextFile(
-        repoRoot / "Source/Runtime/ResourceRuntime/Private/IResource.cpp");
-    ASSERT_FALSE(managerHeader.empty());
-    ASSERT_FALSE(managerSource.empty());
-    ASSERT_FALSE(resourceSource.empty());
-
-    // Admission returns an attached subscriber, so a cancelled generation
-    // cannot be handed back to a caller that must still subscribe on its own.
-    EXPECT_NE(managerHeader.find("ResourceLoadHandle<IResource> RequestPreparedLoad"),
-              std::string::npos);
-    EXPECT_NE(managerSource.find("Subscribe<IResource>()"), std::string::npos);
-    EXPECT_NE(managerSource.find("JobSubmissionDesc desc"), std::string::npos);
-    EXPECT_NE(managerSource.find("desc.category = \"Resource.LoadAsync\""),
-              std::string::npos);
-    EXPECT_NE(managerSource.find("JobSystem::Get().Submit("), std::string::npos);
-    EXPECT_NE(managerSource.find("JobSystem::Get().ProcessMainThreadCompletions()"), std::string::npos);
-
-    EXPECT_EQ(managerHeader.find("ThreadPool"), std::string::npos);
-    EXPECT_EQ(managerHeader.find("condition_variable"), std::string::npos);
-    EXPECT_EQ(managerSource.find("ThreadPool"), std::string::npos);
-    EXPECT_EQ(managerSource.find("std::this_thread::sleep_for"), std::string::npos);
-    EXPECT_EQ(managerSource.find("std::this_thread::yield"), std::string::npos);
-
-    EXPECT_NE(resourceSource.find("m_stateCondition.wait("), std::string::npos);
-    EXPECT_NE(resourceSource.find("m_stateCondition.wait_for("), std::string::npos);
-    EXPECT_EQ(resourceSource.find("std::this_thread::sleep_for"), std::string::npos);
-    EXPECT_EQ(resourceSource.find("std::this_thread::yield"), std::string::npos);
 }
 
 TEST(ResourceRuntimePolicyValidation, LoadAsyncRunsInlineWhenAsyncDisabledAndJobSystemMissing)

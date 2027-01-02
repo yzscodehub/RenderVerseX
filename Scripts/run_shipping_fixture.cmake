@@ -28,8 +28,8 @@ if(NOT IS_DIRECTORY "${_source_root}" OR
    NOT EXISTS "${_source_root}/CMakeLists.txt")
     message(FATAL_ERROR "RVX_SOURCE_ROOT is not a repository root: ${_source_root}")
 endif()
-if(NOT RVX_BACKEND MATCHES "^(DX11|DX12|Vulkan|Metal|OpenGL)$")
-    message(FATAL_ERROR "RVX_BACKEND must be DX11, DX12, Vulkan, Metal, or OpenGL")
+if(NOT RVX_BACKEND MATCHES "^(DX12|Vulkan)$")
+    message(FATAL_ERROR "RVX_BACKEND must be DX12 or Vulkan")
 endif()
 string(LENGTH "${RVX_COMMIT}" _commit_length)
 if(NOT RVX_COMMIT MATCHES "^[0-9A-Fa-f]+$" OR

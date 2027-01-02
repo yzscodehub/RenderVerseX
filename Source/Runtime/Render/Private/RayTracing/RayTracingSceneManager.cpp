@@ -44,8 +44,7 @@ namespace
 
     [[nodiscard]] bool IsCompletionSatisfied(GPUCompletionStatus status) noexcept
     {
-        return status == GPUCompletionStatus::Completed ||
-               status == GPUCompletionStatus::CompatibilityWaitIdle;
+        return status == GPUCompletionStatus::Completed;
     }
 
     bool TryMultiplyUint64(uint64 lhs, uint64 rhs, uint64& result)
@@ -1880,5 +1879,4 @@ void RayTracingSceneManager::SetFallback(RayTracingSceneFallbackCode code, const
     m_stats.fallbackCode = code;
     m_stats.fallbackReason = reason ? reason : "unknown ray tracing scene fallback";
 }
-
 } // namespace RVX

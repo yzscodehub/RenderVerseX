@@ -19,6 +19,7 @@
 #include "Resources/RenderSubmissionTracker.h"
 #include "Resources/RenderUploadAdmission.h"
 #include "Resources/RenderUploadProcessor.h"
+#include "Resources/SceneRevisionTracker.h"
 #include "Runtime/DedicatedRenderExecutor.h"
 #include "Runtime/RenderThreadPlatform.h"
 #include "Runtime/RenderThreadRuntime.h"
@@ -35,7 +36,6 @@
 
 namespace RVX
 {
-
 namespace
 {
     class ClearPresentFrameConsumer final : public IRenderFrameConsumer,
@@ -186,6 +186,7 @@ namespace
                 std::move(shaderProgramProvider));
             m_sceneRenderer->SetExecutionBuildIdentity(
                 config.executionBuildIdentity);
+            m_sceneRenderer->SetModuleFeatures(config.features);
             m_sceneRenderer->Initialize(m_context.get(),
                                         &m_resourceRegistry,
                                         &m_retirementQueue,
@@ -683,34 +684,28 @@ namespace
             static_cast<void>(m_retirementQueue.Poll());
         }
 
+        [[nodiscard]] uint64 ResolveGpuCompletedSceneRevision(uint64 appliedRevision) override
+        {
+            const auto* const submissions =
+                m_context ? RenderContextInternalAccess::GetSubmissionTracker(*m_context) : nullptr;
+            return submissions ? m_sceneRevisions.Update(appliedRevision, *submissions)
+                               : m_sceneRevisions.GetCompleted();
+        }
+
         [[nodiscard]] bool HasPendingCompletionWork() const noexcept override
         {
-            return m_uploadProcessor.HasPendingCompletionWork() ||
-                   (m_workBudget && m_sceneRenderer && m_sceneRenderer->HasPendingGPUSceneBudgetCompletion()) ||
-                   m_retirementQueue.GetDiagnostics().entryCount != 0U ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingGPUSceneCullingQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingDirectOpaqueRasterReadbackQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer->HasPendingQualificationCaptureCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingRenderQualityPerformanceCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingExposureQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingAmbientOcclusionQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingToonOutlineQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingHiZReflectionQualificationCompletion());
+            return m_uploadProcessor.HasPendingCompletionWork() || m_sceneRevisions.HasPending() ||
+                m_retirementQueue.GetDiagnostics().entryCount != 0U ||
+                (m_sceneRenderer != nullptr &&
+                 ((m_workBudget && m_sceneRenderer->HasPendingGPUSceneBudgetCompletion()) ||
+                  m_sceneRenderer->HasPendingGPUSceneCullingQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingDirectOpaqueRasterReadbackQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingQualificationCaptureCompletion() ||
+                  m_sceneRenderer->HasPendingRenderQualityPerformanceCompletion() ||
+                  m_sceneRenderer->HasPendingExposureQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingAmbientOcclusionQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingToonOutlineQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingHiZReflectionQualificationCompletion()));
         }
 
         void PopulateDiagnostics(
@@ -877,7 +872,7 @@ namespace
                 frame.clusteredLightingActiveClusters;
             features.textureIBLEnabled = ibl.textureIBLEnabled;
             features.stationaryRasterCoverage = frame.stationaryRasterCoverage;
-            features.vegetationVelocityDraws = frame.vegetationVelocityDraws;
+            features.windVelocityDraws = frame.windVelocityDraws;
             features.environmentIBL.requested = ibl.requested;
             features.environmentIBL.enabled = ibl.textureIBLEnabled;
             features.environmentIBL.prefilteredMipLevels =
@@ -1155,146 +1150,6 @@ namespace
             features.gpuScene = m_sceneRenderer->GetGPUSceneDiagnostics();
             outDiagnostics.mutationEvidence = features.mutationEvidence;
 
-            const ParticleFeaturePassStats& particles =
-                m_sceneRenderer->GetParticleFeaturePassStats();
-            features.particles.requested = particles.requested;
-            features.particles.supported = particles.supported;
-            features.particles.enabled = particles.enabled;
-            features.particles.graphPassScheduled =
-                particles.graphPassScheduled;
-            features.particles.drawSubmitted = particles.drawSubmitted;
-            features.particles.uploadPublished = particles.uploadPublished;
-            features.particles.itemCount = particles.itemCount;
-            features.particles.cpuPacketReadyItemCount =
-                particles.cpuPacketReadyItemCount;
-            features.particles.totalAliveParticles =
-                particles.totalAliveParticles;
-            features.particles.drawCallCount = particles.drawCallCount;
-            features.particles.instanceCount = particles.instanceCount;
-            features.particles.fallbackCount = particles.fallbackCount;
-            features.particles.waitIdleCallCount = particles.waitIdleCallCount;
-            features.particles.frameSlot = particles.frameSlot;
-            features.particles.uploadBytes = particles.uploadBytes;
-            features.particles.resourceCreationCount =
-                particles.resourceCreationCount;
-            features.particles.pipelineCreationCount =
-                particles.pipelineCreationCount;
-            features.particles.softDepthRequested = particles.softDepthRequested;
-            features.particles.softDepthRequired = particles.softDepthRequired;
-            features.particles.softDepthSnapshotReady =
-                particles.softDepthSnapshotReady;
-            features.particles.softDepthLinearizationReady =
-                particles.softDepthLinearizationReady;
-            features.particles.softDepthEnabled = particles.softDepthEnabled;
-            features.particles.softDepthOptionalFallback =
-                particles.softDepthOptionalFallback;
-            features.particles.flipbookRequested = particles.flipbookRequested;
-            features.particles.flipbookValidated = particles.flipbookValidated;
-            features.particles.reactiveMaskRequested =
-                particles.reactiveMaskRequested;
-            features.particles.reactiveMaskWriteEnabled =
-                particles.reactiveMaskWriteEnabled;
-            features.particles.reactiveMaskWriteDrawCount =
-                particles.reactiveMaskWriteDrawCount;
-            features.particles.distortionRequested = particles.distortionRequested;
-            features.particles.distortionPassScheduled =
-                particles.distortionPassScheduled;
-            features.particles.distortionPassExecuted =
-                particles.distortionPassExecuted;
-            features.particles.distortionCompositeExecuted =
-                particles.distortionCompositeExecuted;
-            features.particles.lightHintRequestedCount =
-                particles.lightHintRequestedCount;
-            features.particles.lightHintAdmittedCount =
-                particles.lightHintAdmittedCount;
-            features.particles.lightHintDroppedCount =
-                particles.lightHintDroppedCount;
-            features.particles.recordFrameIdentity =
-                particles.recordFrameIdentity;
-            features.particles.recordGraphIdentity = particles.recordGraphIdentity;
-            features.particles.recordGraphGeneration =
-                particles.recordGraphGeneration;
-            features.particles.recordEpoch = particles.recordEpoch;
-            features.particles.executionReceiptFrameSequence =
-                features.executionReceipt.frameIdentity.frameSequence;
-            features.particles.presentedFrameSequence = features.frameSequence;
-            features.particles.recordIdentityMatchesExecutionReceipt =
-                particles.recordFrameIdentity.IsValid() &&
-                particles.recordFrameIdentity == features.executionReceipt.frameIdentity;
-            features.particles.batchReceipts.reserve(
-                particles.batchReceipts.size());
-            for (const ParticleFeatureBatchReceipt& batch :
-                 particles.batchReceipts)
-            {
-                features.particles.batchReceipts.push_back(
-                    RenderParticleBatchReceipt{
-                        .blendMode = batch.blendMode,
-                        .effectDescriptorHash = batch.effectDescriptorHash,
-                        .textureAssetId = batch.textureAssetId,
-                        .texture = batch.texture,
-                        .textureResourceGeneration = batch.textureResourceGeneration,
-                        .textureContentRevision = batch.textureContentRevision,
-                        .instanceCount = batch.instanceCount,
-                        .textureResolved = batch.textureResolved,
-                    });
-            }
-            features.particles.batchReceiptsOverflow =
-                particles.batchReceiptsOverflow;
-            features.particles.reason = particles.unsupportedReason;
-
-            const WaterFeaturePassStats& water =
-                m_sceneRenderer->GetWaterFeaturePassStats();
-            features.water.requested = water.requested;
-            features.water.supported = water.supported;
-            features.water.enabled = water.enabled;
-            features.water.graphPassScheduled = water.graphPassScheduled;
-            features.water.drawSubmitted = water.drawSubmitted;
-            features.water.uploadPublished = water.uploadPublished;
-            features.water.opaqueSceneColorPyramidReady =
-                water.opaqueSceneColorPyramidReady;
-            features.water.depthSnapshotReady = water.depthSnapshotReady;
-            features.water.depthLinearizationReady = water.depthLinearizationReady;
-            features.water.layeredNormalsEvaluated = water.layeredNormalsEvaluated;
-            features.water.fresnelEvaluated = water.fresnelEvaluated;
-            features.water.thicknessEvaluated = water.thicknessEvaluated;
-            features.water.beerLambertEvaluated = water.beerLambertEvaluated;
-            features.water.foamEvaluated = water.foamEvaluated;
-            features.water.reactiveMaskWriteEnabled = water.reactiveMaskWriteEnabled;
-            features.water.itemCount = water.itemCount;
-            features.water.drawCallCount = water.drawCallCount;
-            features.water.waveCount = water.waveCount;
-            features.water.fallbackCount = water.fallbackCount;
-            features.water.waitIdleCallCount = water.waitIdleCallCount;
-            features.water.frameSlot = water.frameSlot;
-            features.water.reactiveMaskWriteDrawCount =
-                water.reactiveMaskWriteDrawCount;
-            features.water.uploadBytes = water.uploadBytes;
-            features.water.resourceCreationCount = water.resourceCreationCount;
-            features.water.pipelineCreationCount = water.pipelineCreationCount;
-            features.water.gridVertexCount = water.gridVertexCount;
-            features.water.gridIndexCount = water.gridIndexCount;
-            features.water.recordFrameIdentity = water.recordFrameIdentity;
-            features.water.recordGraphIdentity = water.recordGraphIdentity;
-            features.water.recordGraphGeneration = water.recordGraphGeneration;
-            features.water.recordEpoch = water.recordEpoch;
-            features.water.executionReceiptFrameSequence =
-                features.executionReceipt.frameIdentity.frameSequence;
-            features.water.presentedFrameSequence = features.frameSequence;
-            features.water.recordIdentityMatchesExecutionReceipt =
-                water.recordFrameIdentity.IsValid() &&
-                water.recordFrameIdentity == features.executionReceipt.frameIdentity;
-            features.water.surfaceReceipts.reserve(water.surfaceReceipts.size());
-            for (const WaterFeatureSurfaceReceipt& receipt : water.surfaceReceipts)
-            {
-                features.water.surfaceReceipts.push_back(RenderWaterSurfaceReceipt{
-                    .componentId = receipt.componentId,
-                    .contentHash = receipt.contentHash,
-                    .waveContentHash = receipt.waveContentHash,
-                    .waveCount = receipt.waveCount,
-                });
-            }
-            features.water.surfaceReceiptsOverflow = water.surfaceReceiptsOverflow;
-            features.water.reason = water.unsupportedReason;
 
             if (MaterialSystem* materials =
                     m_sceneRenderer->GetMaterialSystem())
@@ -2481,11 +2336,7 @@ namespace
             const uint64 tightPitch =
                 static_cast<uint64>(request.width) *
                 capture.bytesPerPixel;
-            const uint64 alignment =
-                backend == RHIBackendType::DX12 ||
-                        backend == RHIBackendType::Metal
-                    ? 256U
-                    : 1U;
+            const uint64 alignment = backend == RHIBackendType::DX12 ? 256U : 1U;
             const uint64 rowPitch =
                 (tightPitch + alignment - 1U) & ~(alignment - 1U);
             if (rowPitch > std::numeric_limits<uint32>::max() ||
@@ -2500,8 +2351,6 @@ namespace
             }
 
             capture.rowPitch = static_cast<uint32>(rowPitch);
-            capture.originBottomLeft =
-                backend == RHIBackendType::OpenGL;
             readback.byteSize = rowPitch * request.height;
 
             RHIBufferDesc bufferDesc;
@@ -2668,11 +2517,7 @@ namespace
                 return;
             }
 
-            const uint32 sourceY = m_lastCaptureResult.originBottomLeft
-                                       ? m_lastCaptureResult.height - 1U - probe.y
-                                       : probe.y;
-            const uint64 byteOffset =
-                static_cast<uint64>(sourceY) * m_lastCaptureResult.rowPitch +
+            const uint64 byteOffset = static_cast<uint64>(probe.y) * m_lastCaptureResult.rowPitch +
                 static_cast<uint64>(probe.x) * m_lastCaptureResult.bytesPerPixel;
             if (byteOffset > m_lastCaptureResult.bytes.size() ||
                 m_lastCaptureResult.bytes.size() - byteOffset < 4U)
@@ -2702,6 +2547,7 @@ namespace
         uint64 m_deferredUploads = 0;
         std::unique_ptr<SceneRenderer> m_sceneRenderer;
         RenderRetirementQueue m_retirementQueue;
+        SceneRevisionTracker m_sceneRevisions;
         RenderResourceRegistry m_resourceRegistry;
         RenderUploadProcessor m_uploadProcessor;
         RenderFrameCaptureResult m_lastCaptureResult{};
@@ -3036,5 +2882,4 @@ bool RenderSubsystem::IsReady() const
 {
     return m_runtime != nullptr && m_runtime->IsReady();
 }
-
 } // namespace RVX

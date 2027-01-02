@@ -11,7 +11,7 @@ Set `VCPKG_ROOT` first.
 - Full check before every commit: `python Tools/rvx.py check`
 - Parts of it: `python Tools/rvx.py build`, `test`, `capture [id]`, `lint [--fix] [--tidy]`
 - One test: `ctest --preset win_x64_release_unit -R <name> --output-on-failure`
-- Checks without a build: `python Scripts/check_engine_capability_contract.py`
+- Module dependencies, without a build: `python Tools/modules.py`
 
 ## Boundaries
 

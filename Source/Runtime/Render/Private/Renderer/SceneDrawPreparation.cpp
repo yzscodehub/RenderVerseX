@@ -76,11 +76,8 @@ namespace
         return std::isfinite(determinant) && determinant < 0.0f;
     }
 
-    void ResolveDrawPacketPreparationBindings(
-        RenderDrawPacket& packet,
-        const RenderResourceRegistry* registry,
-        const MaterialSystem* materialSystem,
-        uint32 natureFlags)
+    void ResolveDrawPacketPreparationBindings(RenderDrawPacket& packet, const RenderResourceRegistry* registry,
+                                              const MaterialSystem* materialSystem)
     {
         const MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
             registry, packet.geometryKey.mesh);
@@ -173,21 +170,21 @@ namespace
                     ? SurfacePathEligibility::ForwardTranslucency
                     : SurfacePathEligibility::ForwardSpecialOpaque;
         }
-        // The landscape atlas needs channel-relative elevation even on
-        // opaque packets. Foliage needs the stream when the wind is still.
-        const bool natureStream =
-            (packet.materialKey.materialMode == RenderMaterialMode::Masked &&
-             (natureFlags & ViewData::RVX_FOLIAGE_ATTRIBUTES) != 0u) ||
-            (packet.materialKey.materialMode == RenderMaterialMode::Opaque &&
-             (natureFlags & ViewData::RVX_LANDSCAPE_ATTRIBUTES) != 0u);
-        if (natureStream && !packet.pipelineKey.skinned && buffers.HasTextureCoordinateSet(1))
+        // The marks of a mesh live in the second UV set, whether its material reads that set or not.
+        if (!packet.pipelineKey.skinned && buffers.HasTextureCoordinateSet(1))
         {
-            packet.pipelineKey.requiresUV1 = true;
+            const RenderMeshResourceData* mesh = registry->ResolveMesh(packet.geometryKey.mesh);
+            const MeshSurfaceMarks marks =
+                mesh != nullptr ? mesh->GetSurfaceMarks(packet.geometryKey.submeshIndex) : MeshSurfaceMarks{};
+            if ((packet.materialKey.materialMode == RenderMaterialMode::Masked && marks.foliage) ||
+                (packet.materialKey.materialMode == RenderMaterialMode::Opaque && marks.ground))
+            {
+                packet.pipelineKey.requiresUV1 = true;
+            }
         }
     }
 
-    [[nodiscard]] AABB PadVegetationWindBounds(
-        const AABB& bounds, float32 padding) noexcept
+    [[nodiscard]] AABB PadWindBounds(const AABB& bounds, float32 padding) noexcept
     {
         if (padding <= 0.0f || !bounds.IsValid())
             return bounds;
@@ -202,39 +199,27 @@ namespace
         : public IRenderDrawClassificationBindingResolver
     {
     public:
-        RenderDrawClassificationBindingResolver(
-            const RenderResourceRegistry* registry,
-            const MaterialSystem* materialSystem,
-            uint32 natureFlags) noexcept
-            : m_registry(registry),
-              m_materialSystem(materialSystem),
-              m_natureFlags(natureFlags)
+        RenderDrawClassificationBindingResolver(const RenderResourceRegistry* registry,
+                                                const MaterialSystem* materialSystem) noexcept
+            : m_registry(registry), m_materialSystem(materialSystem)
         {
         }
 
         void Resolve(RenderDrawPacket& packet) const override
         {
-            ResolveDrawPacketPreparationBindings(
-                packet, m_registry, m_materialSystem, m_natureFlags);
+            ResolveDrawPacketPreparationBindings(packet, m_registry, m_materialSystem);
         }
 
     private:
         const RenderResourceRegistry* m_registry = nullptr;
         const MaterialSystem* m_materialSystem = nullptr;
-        uint32 m_natureFlags = 0;
     };
 
-    MeshPassProcessorInput MakeMeshPassProcessorInput(
-        RenderDrawPacket packet,
-        const RenderResourceRegistry* registry,
-        const MaterialSystem* materialSystem,
-        uint32 sourceOrdinal,
-        float32 viewDepth,
-        uint32 classificationIndex,
-        uint32 natureFlags)
+    MeshPassProcessorInput MakeMeshPassProcessorInput(RenderDrawPacket packet, const RenderResourceRegistry* registry,
+                                                      const MaterialSystem* materialSystem, uint32 sourceOrdinal,
+                                                      float32 viewDepth, uint32 classificationIndex)
     {
-        ResolveDrawPacketPreparationBindings(
-            packet, registry, materialSystem, natureFlags);
+        ResolveDrawPacketPreparationBindings(packet, registry, materialSystem);
         const MeshGPUBuffers buffers = ResolveRenderMeshBuffers(
             registry, packet.geometryKey.mesh);
         const bool geometryReady = buffers.IsValid() &&
@@ -260,6 +245,14 @@ namespace
             packet.materialKey.material,
             registry != nullptr &&
                 registry->ResolveMaterial(packet.materialKey.material) != nullptr);
+        if (packet.materialKey.materialMode == RenderMaterialMode::Masked && packet.pipelineKey.requiresUV1)
+        {
+            // Only the shaders of direct draws bend the plants. Depth and color must agree.
+            const RenderMeshResourceData* mesh =
+                registry != nullptr ? registry->ResolveMesh(packet.geometryKey.mesh) : nullptr;
+            input.availability.specialMaterial =
+                mesh != nullptr && mesh->GetSurfaceMarks(packet.geometryKey.submeshIndex).bends;
+        }
         input.sourceOrdinal = sourceOrdinal;
         input.viewDepth = viewDepth;
         input.classificationIndex = classificationIndex;
@@ -629,16 +622,27 @@ std::shared_ptr<const PreparedSceneDraws> SceneDrawPreparation::Prepare(
     const auto& header = input.scene.GetAcceptedHeader();
     const auto& receipt = input.scene.GetPendingPresentedSceneReceipt();
     const auto& view = input.scene.GetView();
-    const StaticKey key{
-        &input.scene, input.resources, input.materials,
-        receipt.databaseInstanceId, receipt.appliedSceneRevision,
-        input.resources ? input.resources->GetContentRevision() : 0,
-        header.surfaceGeneration, header.temporalEpoch, header.configurationRevision,
-        view.cameraCutRevision, view.identity, view.viewProjectionMatrix,
-        input.cameraPosition, input.cameraForward, view.cameraPosition, view.cullingMask,
-        input.natureAttributeFlags, input.vegetationWindBoundsPadding, input.visibility.maxDrawDistance,
-        input.visibility.enableDistanceCulling, input.occlusionRequested,
-        input.materials && input.materials->IsInitialized()};
+    const StaticKey key{&input.scene,
+                        input.resources,
+                        input.materials,
+                        receipt.databaseInstanceId,
+                        receipt.appliedSceneRevision,
+                        input.resources ? input.resources->GetContentRevision() : 0,
+                        header.surfaceGeneration,
+                        header.temporalEpoch,
+                        header.configurationRevision,
+                        view.cameraCutRevision,
+                        view.identity,
+                        view.viewProjectionMatrix,
+                        input.cameraPosition,
+                        input.cameraForward,
+                        view.cameraPosition,
+                        view.cullingMask,
+                        input.windBoundsPadding,
+                        input.visibility.maxDrawDistance,
+                        input.visibility.enableDistanceCulling,
+                        input.occlusionRequested,
+                        input.materials && input.materials->IsInitialized()};
     const auto& references = input.scene.GetReferencedResources();
     const bool validSource = input.resources && input.scene.HasAcceptedFrame() &&
         receipt.IsStructurallyValid() && receipt.completedPresentedFrameSequence == header.sequence;
@@ -800,8 +804,7 @@ void SceneDrawPreparation::Build(
     // Direct/Transparent/legacy consumers receive the CPU-final list. GPU
     // candidates deliberately start from the coarser visible+drawable list so
     // the GPU lane never inherits a CPU frustum pre-elimination.
-    const RenderDrawClassificationBindingResolver bindingResolver{
-        input.resources, input.materials, input.natureAttributeFlags};
+    const RenderDrawClassificationBindingResolver bindingResolver{input.resources, input.materials};
     if (frozen)
     {
         state.classification = frozen->classification;
@@ -830,8 +833,7 @@ void SceneDrawPreparation::Build(
         candidate.objectVisible = object.visible;
         candidate.drawable = object.drawable;
         candidate.layerMask = object.layerMask;
-        candidate.worldBounds = PadVegetationWindBounds(
-            object.bounds, input.vegetationWindBoundsPadding);
+        candidate.worldBounds = PadWindBounds(object.bounds, input.windBoundsPadding);
         (void)state.candidates.Add(candidate);
     }
 
@@ -978,14 +980,9 @@ void SceneDrawPreparation::PrepareMeshPassPackets(
     {
         for (const RenderDrawItem& item : drawItems)
         {
-            MeshPassProcessorInput packetInput = MakeMeshPassProcessorInput(
-                item.packet,
-                input.resources,
-                input.materials,
-                materialSourceOrdinal++,
-                item.viewSpaceDepth,
-                item.classificationIndex,
-                input.natureAttributeFlags);
+            MeshPassProcessorInput packetInput =
+                MakeMeshPassProcessorInput(item.packet, input.resources, input.materials, materialSourceOrdinal++,
+                                           item.viewSpaceDepth, item.classificationIndex);
             meshPasses.depth.Record(depthProcessor.Process(packetInput));
             meshPasses.opaque.Record(opaqueProcessor.Process(packetInput));
         }
@@ -1049,14 +1046,9 @@ void SceneDrawPreparation::PrepareMeshPassPackets(
          ++sourceOrdinal)
     {
         const RenderDrawItem& item = state.transparentDrawItems[sourceOrdinal];
-        const MeshPassProcessorInput packetInput = MakeMeshPassProcessorInput(
-            item.packet,
-            input.resources,
-            input.materials,
-            sourceOrdinal,
-            item.viewSpaceDepth,
-            item.classificationIndex,
-            false);
+        const MeshPassProcessorInput packetInput =
+            MakeMeshPassProcessorInput(item.packet, input.resources, input.materials, sourceOrdinal,
+                                       item.viewSpaceDepth, item.classificationIndex);
         meshPasses.transparent.Record(
             transparentProcessor.Process(packetInput));
     }
@@ -1083,14 +1075,8 @@ void SceneDrawPreparation::PrepareMeshPassPackets(
                     const RenderDrawPacket packet = BuildShadowPacket(
                         input.scene, object, batch);
                     const MeshPassProcessorInput packetInput =
-                        MakeMeshPassProcessorInput(
-                            packet,
-                            input.resources,
-                            input.materials,
-                            shadowSourceOrdinal++,
-                            0.0f,
-                            shadowClassification.Find(packet).classificationIndex,
-                            input.natureAttributeFlags);
+                        MakeMeshPassProcessorInput(packet, input.resources, input.materials, shadowSourceOrdinal++,
+                                                   0.0f, shadowClassification.Find(packet).classificationIndex);
                     meshPasses.shadow.Record(
                         shadowProcessor.Process(packetInput));
                 }
@@ -1104,14 +1090,9 @@ void SceneDrawPreparation::PrepareMeshPassPackets(
                 object, objectIndex, 0, nullptr);
             const RenderDrawPacket packet = BuildShadowPacket(
                 input.scene, object, batch);
-            const MeshPassProcessorInput packetInput = MakeMeshPassProcessorInput(
-                packet,
-                input.resources,
-                input.materials,
-                shadowSourceOrdinal++,
-                0.0f,
-                shadowClassification.Find(packet).classificationIndex,
-                input.natureAttributeFlags);
+            const MeshPassProcessorInput packetInput =
+                MakeMeshPassProcessorInput(packet, input.resources, input.materials, shadowSourceOrdinal++, 0.0f,
+                                           shadowClassification.Find(packet).classificationIndex);
             meshPasses.shadow.Record(shadowProcessor.Process(packetInput));
         }
     }
@@ -1164,8 +1145,7 @@ void SceneDrawPreparation::PrepareMeshPassPackets(
                 object.layerMask, input.scene.GetView().cullingMask);
             candidate.drawable = object.drawable;
             candidate.layerMask = object.layerMask;
-            candidate.worldBounds = PadVegetationWindBounds(
-                object.bounds, input.vegetationWindBoundsPadding);
+            candidate.worldBounds = PadWindBounds(object.bounds, input.windBoundsPadding);
             (void)state.candidates.Add(candidate);
         }
     };

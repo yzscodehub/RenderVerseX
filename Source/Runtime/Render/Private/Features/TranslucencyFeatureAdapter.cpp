@@ -1,17 +1,14 @@
+#include "Features/TransparentDrawQueue.h"
 #include "Features/TranslucencyFeatureAdapter.h"
 
 #include "Features/DefaultRenderPassBundle.h"
 
 #include "Render/PipelineCache.h"
-#include "Render/Passes/ParticleFeaturePass.h"
 #include "Render/Passes/TransparentPass.h"
-#include "Render/Particles/ParticleBillboardDrawPlan.h"
 #include "Render/Renderer/RenderDrawItem.h"
-#include "Render/Translucency/TranslucencyFramePlan.h"
+#include "Render/Translucency/TranslucencyRoute.h"
 #include "RHI/RHIRenderPass.h"
 
-#include <algorithm>
-#include <atomic>
 #include <memory>
 #include <utility>
 
@@ -19,486 +16,10 @@ namespace RVX
 {
 namespace
 {
-    struct WeightedBlendedOITExecutionReceipt
-    {
-        std::atomic_bool cleared{false};
-        std::atomic_bool composited{false};
-    };
-
-    struct WeightedBlendedOITClearPassData
-    {
-        RGTextureHandle accumulation{};
-        RGTextureHandle revealage{};
-        RGTextureViewHandle accumulationView{};
-        RGTextureViewHandle revealageView{};
-        WeightedBlendedOITScissor scissor{};
-        std::shared_ptr<WeightedBlendedOITExecutionReceipt> receipt{};
-        bool valid = false;
-    };
-
-    struct WeightedBlendedOITCompositePassData
-    {
-        RGTextureHandle accumulation{};
-        RGTextureHandle revealage{};
-        /** The existing HDR attachment is loaded and blended in place. */
-        RGTextureHandle sceneHDR{};
-        RGTextureHandle reactiveMask{};
-        RGTextureViewHandle accumulationView{};
-        RGTextureViewHandle revealageView{};
-        RGTextureViewHandle sceneHDRView{};
-        RGTextureViewHandle reactiveMaskView{};
-        WeightedBlendedOITScissor scissor{};
-        PipelineCache* pipelineCache = nullptr;
-        std::shared_ptr<WeightedBlendedOITExecutionReceipt> receipt{};
-        bool valid = false;
-    };
-
-    [[nodiscard]] RHITextureViewDesc MakeOITTextureViewDesc(
-        RHIFormat format,
-        RHITextureViewType type,
-        const char* debugName)
-    {
-        RHITextureViewDesc desc;
-        desc.format = format;
-        desc.dimension = RHITextureDimension::Texture2D;
-        desc.subresourceRange = RHISubresourceRange::All();
-        desc.type = type;
-        desc.debugName = debugName;
-        return desc;
-    }
-
-    [[nodiscard]] bool RegisterWeightedBlendedOITClear(
-        RenderFeatureGraphBuilder& builder,
-        RGTextureHandle accumulation,
-        RGTextureHandle revealage,
-        WeightedBlendedOITScissor scissor,
-        const std::shared_ptr<WeightedBlendedOITExecutionReceipt>& receipt)
-    {
-        return builder.AddPass<WeightedBlendedOITClearPassData>(
-            "WeightedBlendedOITClear",
-            RenderGraphPassType::Graphics,
-            [accumulation, revealage, scissor, receipt](
-                RenderGraphBuilder& graphBuilder,
-                WeightedBlendedOITClearPassData& data)
-            {
-                data.accumulation = accumulation;
-                data.revealage = revealage;
-                data.scissor = scissor;
-                data.receipt = receipt;
-                const RHITextureDesc* const accumulationDesc =
-                    graphBuilder.GetTextureDesc(accumulation);
-                const RHITextureDesc* const revealageDesc =
-                    graphBuilder.GetTextureDesc(revealage);
-                if (accumulationDesc == nullptr || revealageDesc == nullptr ||
-                    accumulationDesc->format != RHIFormat::RGBA16_FLOAT ||
-                    revealageDesc->format != RHIFormat::R16_FLOAT ||
-                    !data.scissor.IsValidFor(RenderOutputExtent{
-                        accumulationDesc->width, accumulationDesc->height}) ||
-                    revealageDesc->width != accumulationDesc->width ||
-                    revealageDesc->height != accumulationDesc->height ||
-                    accumulationDesc->sampleCount != RHISampleCount::Count1 ||
-                    revealageDesc->sampleCount != RHISampleCount::Count1)
-                {
-                    return;
-                }
-                data.accumulationView = graphBuilder.CreateTextureView(
-                    accumulation,
-                    MakeOITTextureViewDesc(
-                        RHIFormat::RGBA16_FLOAT,
-                        RHITextureViewType::RenderTarget,
-                        "WeightedBlendedOITAccumulationClearRTV"));
-                data.revealageView = graphBuilder.CreateTextureView(
-                    revealage,
-                    MakeOITTextureViewDesc(
-                        RHIFormat::R16_FLOAT,
-                        RHITextureViewType::RenderTarget,
-                        "WeightedBlendedOITRevealageClearRTV"));
-                data.accumulationView = graphBuilder.Write(
-                    data.accumulationView,
-                    MakeRGAccessDesc(
-                        RHIResourceState::RenderTarget,
-                        RHIShaderStage::Pixel));
-                data.revealageView = graphBuilder.Write(
-                    data.revealageView,
-                    MakeRGAccessDesc(
-                        RHIResourceState::RenderTarget,
-                        RHIShaderStage::Pixel));
-                data.valid = data.accumulationView.IsValid() &&
-                    data.revealageView.IsValid();
-            },
-            [](const WeightedBlendedOITClearPassData& data,
-               RenderGraphPassContext& context)
-            {
-                RHITextureView* const accumulationView =
-                    context.GetTextureView(data.accumulationView);
-                RHITextureView* const revealageView =
-                    context.GetTextureView(data.revealageView);
-                if (!data.valid || accumulationView == nullptr ||
-                    revealageView == nullptr || data.receipt == nullptr)
-                {
-                    context.MarkExecutionFailed(
-                        "WeightedBlendedOIT clear could not realize its exact accumulation targets");
-                    return;
-                }
-                RHIRenderPassDesc renderPass;
-                renderPass.AddColorAttachment(
-                    accumulationView,
-                    RHILoadOp::Clear,
-                    RHIStoreOp::Store,
-                    RHIClearColor{0.0f, 0.0f, 0.0f, 0.0f});
-                renderPass.AddColorAttachment(
-                    revealageView,
-                    RHILoadOp::Clear,
-                    RHIStoreOp::Store,
-                    RHIClearColor{1.0f, 1.0f, 1.0f, 1.0f});
-                renderPass.SetRenderArea(
-                    data.scissor.x,
-                    data.scissor.y,
-                    data.scissor.width,
-                    data.scissor.height);
-                context.Commands().BeginRenderPass(renderPass);
-                context.Commands().EndRenderPass();
-                data.receipt->cleared.store(
-                    true, std::memory_order_release);
-            });
-    }
-
-    [[nodiscard]] bool RegisterWeightedBlendedOITComposite(
-        RenderFeatureGraphBuilder& builder,
-        PipelineCache& pipelineCache,
-        RGTextureHandle sceneHDR,
-        RGTextureHandle accumulation,
-        RGTextureHandle revealage,
-        RGTextureHandle reactiveMask,
-        WeightedBlendedOITScissor scissor,
-        const std::shared_ptr<WeightedBlendedOITExecutionReceipt>& receipt)
-    {
-        return builder.AddPass<WeightedBlendedOITCompositePassData>(
-            "WeightedBlendedOITComposite",
-            RenderGraphPassType::Graphics,
-            [&pipelineCache,
-             sceneHDR,
-             accumulation,
-             revealage,
-             reactiveMask,
-             scissor,
-             receipt](RenderGraphBuilder& graphBuilder,
-                       WeightedBlendedOITCompositePassData& data)
-            {
-                data.accumulation = graphBuilder.Read(
-                    accumulation,
-                    MakeRGAccessDesc(
-                        RHIResourceState::ShaderResource,
-                        RHIShaderStage::Pixel));
-                data.revealage = graphBuilder.Read(
-                    revealage,
-                    MakeRGAccessDesc(
-                        RHIResourceState::ShaderResource,
-                        RHIShaderStage::Pixel));
-                data.sceneHDR = sceneHDR;
-                data.reactiveMask = reactiveMask;
-                data.scissor = scissor;
-                data.pipelineCache = &pipelineCache;
-                data.receipt = receipt;
-
-                const RHITextureDesc* const accumulationDesc =
-                    graphBuilder.GetTextureDesc(accumulation);
-                const RHITextureDesc* const revealageDesc =
-                    graphBuilder.GetTextureDesc(revealage);
-                const RHITextureDesc* const sceneHDRDesc =
-                    graphBuilder.GetTextureDesc(sceneHDR);
-                const RHITextureDesc* const reactiveDesc =
-                    graphBuilder.GetTextureDesc(reactiveMask);
-                if (accumulationDesc == nullptr || revealageDesc == nullptr ||
-                    sceneHDRDesc == nullptr || reactiveDesc == nullptr ||
-                    accumulationDesc->format != RHIFormat::RGBA16_FLOAT ||
-                    revealageDesc->format != RHIFormat::R16_FLOAT ||
-                    sceneHDRDesc->format != RHIFormat::RGBA16_FLOAT ||
-                    reactiveDesc->format != RHIFormat::R8_UNORM ||
-                    !data.scissor.IsValidFor(RenderOutputExtent{
-                        sceneHDRDesc->width, sceneHDRDesc->height}) ||
-                    accumulationDesc->width != sceneHDRDesc->width ||
-                    accumulationDesc->height != sceneHDRDesc->height ||
-                    revealageDesc->width != sceneHDRDesc->width ||
-                    revealageDesc->height != sceneHDRDesc->height ||
-                    reactiveDesc->width != sceneHDRDesc->width ||
-                    reactiveDesc->height != sceneHDRDesc->height ||
-                    !HasFlag(sceneHDRDesc->usage,
-                             RHITextureUsage::RenderTarget))
-                {
-                    return;
-                }
-
-                data.accumulationView = graphBuilder.CreateTextureView(
-                    data.accumulation,
-                    MakeOITTextureViewDesc(
-                        RHIFormat::RGBA16_FLOAT,
-                        RHITextureViewType::ShaderResource,
-                        "WeightedBlendedOITAccumulationSRV"));
-                data.revealageView = graphBuilder.CreateTextureView(
-                    data.revealage,
-                    MakeOITTextureViewDesc(
-                        RHIFormat::R16_FLOAT,
-                        RHITextureViewType::ShaderResource,
-                        "WeightedBlendedOITRevealageSRV"));
-                data.sceneHDRView = graphBuilder.CreateTextureView(
-                    data.sceneHDR,
-                    MakeOITTextureViewDesc(
-                        RHIFormat::RGBA16_FLOAT,
-                        RHITextureViewType::RenderTarget,
-                        "WeightedBlendedOITInPlaceHDRRTV"));
-                data.reactiveMaskView = graphBuilder.CreateTextureView(
-                    data.reactiveMask,
-                    MakeOITTextureViewDesc(
-                        RHIFormat::R8_UNORM,
-                        RHITextureViewType::RenderTarget,
-                        "WeightedBlendedOITCompositeReactiveRTV"));
-                data.accumulationView = graphBuilder.Read(
-                    data.accumulationView,
-                    MakeRGAccessDesc(
-                        RHIResourceState::ShaderResource,
-                        RHIShaderStage::Pixel));
-                data.revealageView = graphBuilder.Read(
-                    data.revealageView,
-                    MakeRGAccessDesc(
-                        RHIResourceState::ShaderResource,
-                        RHIShaderStage::Pixel));
-                data.sceneHDRView = graphBuilder.ReadWrite(
-                    data.sceneHDRView,
-                    MakeRGAccessDesc(
-                        RHIResourceState::RenderTarget,
-                        RHIShaderStage::Pixel,
-                        RHIDiscardIntent::Preserve));
-                data.reactiveMaskView = graphBuilder.ReadWrite(
-                    data.reactiveMaskView,
-                    MakeRGAccessDesc(
-                        RHIResourceState::RenderTarget,
-                        RHIShaderStage::Pixel,
-                        RHIDiscardIntent::Preserve));
-                data.valid = data.accumulation.IsValid() &&
-                    data.revealage.IsValid() &&
-                    data.accumulationView.IsValid() &&
-                    data.revealageView.IsValid() &&
-                    data.sceneHDRView.IsValid() &&
-                    data.reactiveMaskView.IsValid();
-            },
-            [](const WeightedBlendedOITCompositePassData& data,
-               RenderGraphPassContext& context)
-            {
-                if (!data.valid || data.pipelineCache == nullptr ||
-                    data.receipt == nullptr ||
-                    !data.receipt->cleared.load(
-                        std::memory_order_acquire))
-                {
-                    context.MarkExecutionFailed(
-                        "WeightedBlendedOIT composite did not observe its exact clear/graph contract");
-                    return;
-                }
-                RHITexture* const sceneHDR = context.GetTexture(data.sceneHDR);
-                RHITextureView* const accumulationView =
-                    context.GetTextureView(data.accumulationView);
-                RHITextureView* const revealageView =
-                    context.GetTextureView(data.revealageView);
-                RHITextureView* const sceneHDRView =
-                    context.GetTextureView(data.sceneHDRView);
-                RHITextureView* const reactiveView =
-                    context.GetTextureView(data.reactiveMaskView);
-                RHIPipeline* const pipeline =
-                    data.pipelineCache->GetWeightedBlendedOITCompositePipeline();
-                RHIDescriptorSetLayout* const setLayout =
-                    data.pipelineCache->GetWeightedBlendedOITCompositeSetLayout();
-                IRHIDevice* const device = data.pipelineCache->GetDevice();
-                if (sceneHDR == nullptr || accumulationView == nullptr ||
-                    revealageView == nullptr || sceneHDRView == nullptr ||
-                    reactiveView == nullptr || pipeline == nullptr ||
-                    setLayout == nullptr || device == nullptr)
-                {
-                    context.MarkExecutionFailed(
-                        "WeightedBlendedOIT composite resources or pipeline are unavailable");
-                    return;
-                }
-
-                RHIDescriptorSetDesc descriptorDesc;
-                descriptorDesc.layout = setLayout;
-                descriptorDesc.debugName =
-                    "WeightedBlendedOITCompositeDescriptorSet";
-                descriptorDesc.BindTexture(0, accumulationView);
-                descriptorDesc.BindTexture(1, revealageView);
-                RHIDescriptorSetRef descriptorSet =
-                    device->CreateDescriptorSet(descriptorDesc);
-                if (!descriptorSet ||
-                    !context.RetainSubmissionResource(descriptorSet))
-                {
-                    context.MarkExecutionFailed(
-                        "WeightedBlendedOIT composite descriptor ownership failed");
-                    return;
-                }
-
-                RHIRenderPassDesc renderPass;
-                renderPass.AddColorAttachment(
-                    sceneHDRView, RHILoadOp::Load, RHIStoreOp::Store);
-                renderPass.AddColorAttachment(
-                    reactiveView, RHILoadOp::Load, RHIStoreOp::Store);
-                renderPass.SetRenderArea(
-                    data.scissor.x,
-                    data.scissor.y,
-                    data.scissor.width,
-                    data.scissor.height);
-                RHICommandContext& commands = context.Commands();
-                commands.BeginRenderPass(renderPass);
-                commands.SetPipeline(pipeline);
-                commands.SetDescriptorSet(0, descriptorSet.Get());
-                RHIViewport viewport;
-                viewport.width = static_cast<float32>(sceneHDR->GetWidth());
-                viewport.height = static_cast<float32>(sceneHDR->GetHeight());
-                viewport.minDepth = 0.0f;
-                viewport.maxDepth = 1.0f;
-                commands.SetViewport(viewport);
-                RHIRect scissorRect;
-                scissorRect.x = static_cast<int32>(data.scissor.x);
-                scissorRect.y = static_cast<int32>(data.scissor.y);
-                scissorRect.width = data.scissor.width;
-                scissorRect.height = data.scissor.height;
-                commands.SetScissor(scissorRect);
-                commands.Draw(3, 1, 0, 0);
-                commands.EndRenderPass();
-                data.receipt->composited.store(
-                    true, std::memory_order_release);
-            });
-    }
-
-    [[nodiscard]] const ParticleFeaturePass* FindParticleFeaturePass(
-        const DefaultRenderPassBundle& bundle) noexcept
-    {
-        return bundle.FindPass<ParticleFeaturePass>();
-    }
-
-    [[nodiscard]] ParticleFeaturePass* FindParticleFeaturePass(
-        DefaultRenderPassBundle& bundle) noexcept
-    {
-        return bundle.FindPass<ParticleFeaturePass>();
-    }
-
     [[nodiscard]] TransparentPass* FindTransparentPass(
         DefaultRenderPassBundle& bundle) noexcept
     {
         return bundle.FindPass<TransparentPass>();
-    }
-
-    [[nodiscard]] bool BuildParticleVfxRecordInput(
-        RenderFeatureGraphBuilder& builder,
-        const RenderPassRecordContext& context,
-        const DefaultRenderPassBundle& bundle,
-        RenderOutputExtent extent,
-        ParticleVfxRecordInput& outInput,
-        std::string& outFailure)
-    {
-        outInput = {};
-        const ParticleFeaturePass* const particle =
-            FindParticleFeaturePass(bundle);
-        if (particle == nullptr)
-        {
-            return true;
-        }
-
-        const ParticleVfxRequirements requirements =
-            particle->GetVfxRequirements();
-        if (!requirements.requested)
-        {
-            return true;
-        }
-        if (!requirements.exposureStateRequired)
-        {
-            outFailure =
-                "Particle VFX exposure contract was not required for an active particle snapshot";
-            return false;
-        }
-        if (!context.view.exposureState.IsValid())
-        {
-            outFailure =
-                "Particle VFX requires a committed exposure-state handle in the current graph view";
-            return false;
-        }
-        if (!HasCurrentGraphProvenance(
-                context.view.exposureState, context.identity))
-        {
-            outFailure =
-                "Particle VFX exposure-state handle belongs to a stale graph recording";
-            return false;
-        }
-        if (context.view.exposureStateContentHash == 0)
-        {
-            outFailure =
-                "Particle VFX committed exposure state is missing its semantic content hash";
-            return false;
-        }
-
-        outInput.identity = context.identity;
-        outInput.exposureState = context.view.exposureState;
-        outInput.exposureStateContentHash = context.view.exposureStateContentHash;
-        outInput.softDepthRequested = requirements.softDepthRequested;
-        outInput.softDepthRequired = requirements.softDepthRequired;
-        outInput.reactiveMaskRequested = requirements.reactiveMaskRequested;
-        outInput.distortionRequested = requirements.distortionRequested;
-
-        if (requirements.softDepthRequested)
-        {
-            const RHITextureDesc* const depthSnapshotDesc =
-                builder.GetGraph().GetTextureDesc(
-                    context.sceneDepthSnapshot.texture);
-            const bool validSnapshot =
-                context.sceneDepthSnapshot.IsCompatibleWith(
-                    context.identity, extent) &&
-                depthSnapshotDesc != nullptr &&
-                depthSnapshotDesc->format == RHIFormat::D32_FLOAT &&
-                depthSnapshotDesc->width == extent.width &&
-                depthSnapshotDesc->height == extent.height &&
-                depthSnapshotDesc->sampleCount == RHISampleCount::Count1 &&
-                HasFlag(depthSnapshotDesc->usage,
-                        RHITextureUsage::ShaderResource);
-            if (!validSnapshot)
-            {
-                if (requirements.softDepthRequired)
-                {
-                    outFailure =
-                        "Particle required soft depth needs the current SceneDepthSnapshot D32 surface at the exact view extent";
-                    return false;
-                }
-            }
-            else
-            {
-                outInput.softDepthSnapshot = context.sceneDepthSnapshot;
-            }
-        }
-
-        if (requirements.distortionRequested)
-        {
-            RHITextureDesc distortionDesc = RHITextureDesc::RenderTarget(
-                extent.width, extent.height, RHIFormat::RG16_FLOAT);
-            distortionDesc.SetOptimizedClearColor(
-                RHIClearColor{0.0f, 0.0f, 0.0f, 1.0f});
-            distortionDesc.debugName = "ParticleDistortionVectors";
-            outInput.distortionVectors = builder.CreateTexture(distortionDesc);
-
-            RHITextureDesc compositeDesc = RHITextureDesc::RenderTarget(
-                extent.width, extent.height, RHIFormat::RGBA16_FLOAT);
-            compositeDesc.SetOptimizedClearColor(
-                RHIClearColor{0.0f, 0.0f, 0.0f, 1.0f});
-            compositeDesc.debugName =
-                "ParticleDistortionCompositeSceneColor";
-            outInput.compositedSceneColor =
-                builder.CreateTexture(compositeDesc);
-            if (!outInput.distortionVectors.IsValid() ||
-                !outInput.compositedSceneColor.IsValid() ||
-                outInput.compositedSceneColor.index ==
-                    context.view.colorTarget.index)
-            {
-                outFailure =
-                    "Particle distortion requires distinct RG16F and HDR graph outputs";
-                return false;
-            }
-        }
-        return true;
     }
 
     [[nodiscard]] bool HasGraphicsCapability(
@@ -530,8 +51,6 @@ void TranslucencyFeatureAdapter::SetRecordContext(
     m_recordContext = std::move(context);
     m_hasRecordContext = true;
     m_preparedContext = {};
-    m_particleDrawPlan.reset();
-    m_framePlan.reset();
     m_lastPassChainStats = {};
     m_lastReceipt = {};
     m_readiness = {};
@@ -561,7 +80,7 @@ RenderFeatureDescriptor TranslucencyFeatureAdapter::Describe() const
     descriptor.qualityTiers = RVX_ALL_RENDER_QUALITY_TIERS;
     descriptor.fallbackPolicy = RenderFeatureFallbackPolicy::None;
     descriptor.shaderPipelineFamily = "TranslucencyComposition";
-    // A frame with no transparent mesh or particle work still publishes the
+    // A frame with nothing transparent still publishes the
     // typed HDR/depth contract unchanged. The registry must distinguish that
     // legitimate data-only result from an unrecorded GPU feature.
     descriptor.allowsDataOnlyCompletion = true;
@@ -578,11 +97,8 @@ void TranslucencyFeatureAdapter::Prepare(
         HasGraphicsCapability(context.hardwareCapabilities);
     m_readiness.implementationSupported = UsesRasterTranslucency(context);
     const bool hasValidLightingPlan = HasValidLightingPlan(context);
-    std::string framePlanDiagnostic;
-    const bool framePlanReady =
-        BuildFramePlan(context, framePlanDiagnostic);
-    m_readiness.pipelineReady =
-        m_passBundle != nullptr && framePlanReady;
+    const std::string problem = CountDraws();
+    m_readiness.pipelineReady = m_passBundle != nullptr && problem.empty();
     m_readiness.inputsReady = HasMatchingRecordContext(context) &&
         hasValidLightingPlan && m_readiness.pipelineReady;
     if (!m_readiness.hardwareSupported)
@@ -601,9 +117,7 @@ void TranslucencyFeatureAdapter::Prepare(
     }
     else if (!m_readiness.pipelineReady)
     {
-        m_readiness.diagnostic = framePlanDiagnostic.empty()
-            ? "Translucency pass registry or PipelineCache is unavailable"
-            : std::move(framePlanDiagnostic);
+        m_readiness.diagnostic = problem.empty() ? "Translucency pass registry is unavailable" : problem;
     }
     else if (!HasMatchingRecordContext(context))
     {
@@ -625,23 +139,8 @@ void TranslucencyFeatureAdapter::AddPasses(
         m_lastPassChainStats;
     m_lastPassChainStats = {};
     m_lastPassChainStats.frameSequence = planStats.frameSequence;
-    m_lastPassChainStats.planIdentity = planStats.planIdentity;
-    m_lastPassChainStats.weightedMeshCount =
-        planStats.weightedMeshCount;
-    m_lastPassChainStats.weightedParticleBatchCount =
-        planStats.weightedParticleBatchCount;
-    m_lastPassChainStats.weightedParticleItemCount =
-        planStats.weightedParticleItemCount;
     m_lastPassChainStats.sortedEntryCount = planStats.sortedEntryCount;
     m_lastPassChainStats.additiveEntryCount = planStats.additiveEntryCount;
-    m_lastPassChainStats.weightedBlendedRequested =
-        planStats.weightedBlendedRequested;
-    m_lastPassChainStats.weightedBlendedRequired =
-        planStats.weightedBlendedRequired;
-    m_lastPassChainStats.weightedBlendedEnabled =
-        planStats.weightedBlendedEnabled;
-    m_lastPassChainStats.weightedBlendedFallbackUsed =
-        planStats.weightedBlendedFallbackUsed;
     m_lastReceipt = {};
     m_readiness.executed = false;
     if (!m_readiness.IsReadyToExecute())
@@ -748,92 +247,30 @@ void TranslucencyFeatureAdapter::AddPasses(
         m_passBundle->GetRegistry().GetPassStatuses();
     m_lastPassChainStats.registeredPassCount =
         m_lastPassChainStats.passStatuses.size();
-    if (m_framePlan == nullptr || m_particleDrawPlan == nullptr ||
-        !m_framePlan->IsExecutable() ||
-        m_framePlan->GetIdentityHash() != planStats.planIdentity ||
-        m_framePlan->GetFrameIdentity() != m_preparedContext.frameIdentity ||
-        m_framePlan->GetViewIdentity() != m_preparedContext.viewIdentity ||
-        m_framePlan->GetProfileHash() != m_preparedContext.profileHash)
-    {
-        SetCompositionFailure(
-            "Translucency requires the exact immutable frame plan prepared for this view");
-        return;
-    }
-
-    const TranslucencyRouteSummary& routeSummary =
-        m_framePlan->GetSummary();
+    const bool hasMeshes = !m_recordContext.frameSnapshot->transparentDrawItems.empty();
     TransparentPass* const transparentPass =
         FindTransparentPass(*m_passBundle);
-    ParticleFeaturePass* const particlePass =
-        FindParticleFeaturePass(*m_passBundle);
-    if (routeSummary.meshCandidateCount != 0 && transparentPass == nullptr)
+    if (hasMeshes && transparentPass == nullptr)
     {
-        SetCompositionFailure(
-            "Translucency frame plan contains mesh work but no TransparentPass owner");
-        return;
-    }
-    if (routeSummary.particleBatchCandidateCount != 0 &&
-        particlePass == nullptr)
-    {
-        SetCompositionFailure(
-            "Translucency frame plan contains particle work but no ParticleFeaturePass owner");
+        SetCompositionFailure("There are transparent meshes but no TransparentPass");
         return;
     }
 
     const size_t firstFeatureGraphPass =
         builder.GetGraph().GetRecordedPassCount();
-    if (routeSummary.particleBatchCandidateCount != 0)
-    {
-        std::string particleFailure;
-        if (!BuildParticleVfxRecordInput(
-                builder,
-                context,
-                *m_passBundle,
-                m_preparedContext.outputExtent,
-                context.particleVfx,
-                particleFailure))
-        {
-            SetCompositionFailure(std::move(particleFailure));
-            return;
-        }
-    }
-
     TransparentPass::PreparedTranslucencyRecording meshRecording;
-    if (routeSummary.meshCandidateCount != 0)
+    if (hasMeshes)
     {
-        meshRecording = transparentPass->PrepareTranslucencyRecording(
-            *m_framePlan, context);
-        if (!meshRecording.IsPrepared() ||
-            meshRecording.GetPlanIdentityHash() !=
-                m_framePlan->GetIdentityHash())
+        meshRecording = transparentPass->PrepareTranslucencyRecording(context);
+        if (!meshRecording.IsPrepared())
         {
-            SetCompositionFailure(
-                "TransparentPass rejected the immutable mesh translucency inventory");
+            SetCompositionFailure("TransparentPass could not prepare the transparent meshes");
             return;
         }
     }
 
-    ParticleFeaturePreparedRecordingResult particlePreparation;
-    if (routeSummary.particleBatchCandidateCount != 0)
-    {
-        particlePreparation = particlePass->PrepareTranslucencyRecording(
-            *m_framePlan, m_particleDrawPlan, context);
-        if (!particlePreparation.Succeeded() ||
-            particlePreparation.translucencyPlanIdentity !=
-                m_framePlan->GetIdentityHash() ||
-            particlePreparation.recording == nullptr)
-        {
-            SetCompositionFailure(
-                particlePreparation.diagnostic.empty()
-                    ? "ParticleFeaturePass rejected the immutable particle translucency inventory"
-                    : std::move(particlePreparation.diagnostic));
-            return;
-        }
-    }
-
-    // Keep non-mesh history interference (Water/Particle/OIT) separate from
-    // sorted mesh reactivity. Qualified single surfaces may override only the
-    // latter; they must never erase a particle or water contribution.
+    // Keep what modules write separate from the reactivity of sorted meshes.
+    // Qualified single surfaces may override only the latter.
     const bool produceTemporal = meshRecording.IsPrepared() && inputs->velocity.IsValid() &&
         !context.transparentTemporalSurface.has_value();
     RGTextureHandle meshReactive = inputs->reactiveMask;
@@ -871,142 +308,20 @@ void TranslucencyFeatureAdapter::AddPasses(
             return;
         }
     }
-    RGTextureHandle activeSceneColor = inputs->hdrSceneColor;
-    const uint32 weightedEntryCount = routeSummary.GetEntryCount(
-        TranslucencyRoute::WeightedBlended);
-    const bool weightedBlendedEnabled =
-        m_framePlan->GetWeightedBlendedResolution() ==
-        WeightedBlendedOITCapabilityResolution::Enabled;
-    if (weightedBlendedEnabled)
-    {
-        if (weightedEntryCount == 0 || m_pipelineCache == nullptr)
-        {
-            SetCompositionFailure(
-                "Enabled weighted-blended translucency has no routed work or composite pipeline owner");
-            return;
-        }
-
-        RHITextureDesc accumulationDesc = RHITextureDesc::RenderTarget(
-            m_preparedContext.outputExtent.width,
-            m_preparedContext.outputExtent.height,
-            RHIFormat::RGBA16_FLOAT);
-        accumulationDesc.SetOptimizedClearColor(
-            RHIClearColor{0.0f, 0.0f, 0.0f, 0.0f});
-        accumulationDesc.debugName = "WeightedBlendedOITAccumulation";
-        RHITextureDesc revealageDesc = RHITextureDesc::RenderTarget(
-            m_preparedContext.outputExtent.width,
-            m_preparedContext.outputExtent.height,
-            RHIFormat::R16_FLOAT);
-        revealageDesc.SetOptimizedClearColor(
-            RHIClearColor{1.0f, 1.0f, 1.0f, 1.0f});
-        revealageDesc.debugName = "WeightedBlendedOITRevealage";
-
-        const RGTextureHandle accumulation =
-            builder.CreateTexture(accumulationDesc);
-        const RGTextureHandle revealage =
-            builder.CreateTexture(revealageDesc);
-        if (!accumulation.IsValid() || !revealage.IsValid() ||
-            accumulation.index == revealage.index ||
-            accumulation.index == inputs->hdrSceneColor.index ||
-            revealage.index == inputs->hdrSceneColor.index ||
-            accumulation.index == inputs->reactiveMask.index ||
-            revealage.index == inputs->reactiveMask.index)
-        {
-            SetCompositionFailure(
-                "Weighted-blended translucency could not allocate distinct accumulation attachments");
-            return;
-        }
-
-        // No shared projected-bounds contract exists yet for mesh and particle
-        // contributors. Every WBOIT stage therefore uses the exact same full
-        // viewport fallback rather than an unsound partial scissor.
-        const WeightedBlendedOITScissor scissor =
-            ResolveWeightedBlendedOITScissor(m_preparedContext.outputExtent);
-        if (!scissor.IsValidFor(m_preparedContext.outputExtent))
-        {
-            SetCompositionFailure(
-                "Weighted-blended translucency did not resolve a valid conservative scissor policy");
-            return;
-        }
-        auto oitReceipt =
-            std::make_shared<WeightedBlendedOITExecutionReceipt>();
-        if (!RegisterWeightedBlendedOITClear(
-                builder,
-                accumulation,
-                revealage,
-                scissor,
-                oitReceipt))
-        {
-            SetCompositionFailure(
-                "Weighted-blended translucency clear registration failed");
-            return;
-        }
-        m_lastPassChainStats.accumulationClearRegistered = true;
-
-        if (particlePreparation.recording != nullptr &&
-            particlePreparation.weightedBatchCount != 0)
-        {
-            ParticleFeatureStageRecordResult particleWeighted;
-            if (!builder.AddGraphCallback(
-                    "ParticleWeightedBlendedOIT",
-                    context,
-                    [&](RenderGraph& graph)
-                    {
-                        particleWeighted =
-                            particlePass->RecordWeightedBlended(
-                                graph,
-                                particlePreparation.recording,
-                                ParticleWeightedBlendedRecordTargets{
-                                    accumulation, revealage});
-                    }) ||
-                !particleWeighted.Succeeded())
-            {
-                SetCompositionFailure(
-                    particleWeighted.diagnostic.empty()
-                        ? "ParticleFeaturePass weighted-blended recording failed"
-                        : std::move(particleWeighted.diagnostic));
-                return;
-            }
-        }
-
-        if (!RegisterWeightedBlendedOITComposite(
-                builder,
-                *m_pipelineCache,
-                inputs->hdrSceneColor,
-                accumulation,
-                revealage,
-                inputs->reactiveMask,
-                scissor,
-                oitReceipt))
-        {
-            SetCompositionFailure(
-                "Weighted-blended translucency composite registration failed");
-            return;
-        }
-        m_lastPassChainStats.compositeRegistered = true;
-        activeSceneColor = inputs->hdrSceneColor;
-    }
-    else if (weightedEntryCount != 0)
-    {
-        SetCompositionFailure(
-            "Weighted-blended routes were emitted without an enabled capability resolution");
-        return;
-    }
-
+    const RGTextureHandle activeSceneColor = inputs->hdrSceneColor;
+    std::shared_ptr<TransparentDrawQueue> featureDraws;
+    if (auto draws = blackboard.TakeTransparentDraws(); !draws.empty())
+        featureDraws = std::make_shared<TransparentDrawQueue>(std::move(draws), inputs->reactiveMask,
+                                                              m_preparedContext.outputExtent);
     if (meshRecording.IsPrepared())
     {
         bool meshDirectRecorded = false;
-        if (!builder.AddGraphCallback(
-                "TransparentSortedAndAdditive",
-                context,
-                [&](RenderGraph& graph)
-                {
-                    meshDirectRecorded = transparentPass->RecordDirect(
-                        graph,
-                        meshRecording,
-                        activeSceneColor,
-                        meshReactive);
-                }) ||
+        if (!builder.AddGraphCallback("TransparentSortedAndAdditive", context,
+                                      [&](RenderGraph& graph)
+                                      {
+                                          meshDirectRecorded = transparentPass->RecordDirect(
+                                              graph, meshRecording, activeSceneColor, meshReactive, featureDraws);
+                                      }) ||
             !meshDirectRecorded)
         {
             SetCompositionFailure(
@@ -1014,31 +329,11 @@ void TranslucencyFeatureAdapter::AddPasses(
             return;
         }
     }
-
-    if (particlePreparation.recording != nullptr)
+    if (featureDraws && !featureDraws->WasSetUp() &&
+        !AddTransparentDrawPass(builder, featureDraws, activeSceneColor, inputs->deviceDepth))
     {
-        ParticleFeatureStageRecordResult particleDirect;
-        if (!builder.AddGraphCallback(
-                "ParticleDirectTranslucency",
-                context,
-                [&](RenderGraph& graph)
-                {
-                    particleDirect = particlePass->RecordDirect(
-                        graph,
-                        particlePreparation.recording,
-                        ParticleDirectRecordTargets{
-                            activeSceneColor, inputs->reactiveMask});
-                }) ||
-            !particleDirect.Succeeded() ||
-            !particleDirect.hdrSceneColor.IsValid())
-        {
-            SetCompositionFailure(
-                particleDirect.diagnostic.empty()
-                    ? "ParticleFeaturePass direct recording failed"
-                    : std::move(particleDirect.diagnostic));
-            return;
-        }
-        activeSceneColor = particleDirect.hdrSceneColor;
+        SetCompositionFailure("The transparent draws of the features could not be recorded");
+        return;
     }
 
     if (!activeSceneColor.IsValid())
@@ -1120,14 +415,6 @@ void TranslucencyFeatureAdapter::AddPasses(
     }
     outputs.opaqueSceneColorPyramid =
         inputs->opaqueSceneColorPyramid;
-    outputs.distortionVectors = context.particleVfx.distortionVectors;
-    if (outputs.distortionVectors.IsValid())
-    {
-        outputs.distortionVectorsMetadata = SceneTextures::Metadata{
-            m_preparedContext.outputExtent,
-            RHIFormat::RG16_FLOAT,
-            RHISampleCount::Count1};
-    }
     outputs.exposureState = inputs->exposureState;
     outputs.exposureStateMetadata = inputs->exposureStateMetadata;
     outputs.colorDomain = PostProcessColorDomain::SceneLinearHDR;
@@ -1192,209 +479,35 @@ bool TranslucencyFeatureAdapter::HasValidLightingPlan(
                context.viewIdentity;
 }
 
-bool TranslucencyFeatureAdapter::BuildFramePlan(
-    const RenderFeatureContext& context,
-    std::string& outDiagnostic)
+std::string TranslucencyFeatureAdapter::CountDraws()
 {
-    m_particleDrawPlan.reset();
-    m_framePlan.reset();
-    if (m_passBundle == nullptr || !HasMatchingRecordContext(context) ||
-        m_recordContext.frameSnapshot == nullptr)
+    if (!m_hasRecordContext || m_recordContext.frameSnapshot == nullptr)
     {
-        outDiagnostic =
-            "Translucency planning requires current registry, pipeline cache, and frozen frame inputs";
-        return false;
+        return "Translucency needs the draws of the current frame";
     }
-
-    const std::vector<RenderDrawItem>& meshItems =
-        m_recordContext.frameSnapshot->transparentDrawItems;
-    if (!IsTransparentDrawListStrictlyOrdered(meshItems))
+    const std::vector<RenderDrawItem>& meshes = m_recordContext.frameSnapshot->transparentDrawItems;
+    if (!IsTransparentDrawListStrictlyOrdered(meshes))
     {
-        outDiagnostic =
-            "Translucency planning requires the canonical frozen transparent mesh order";
-        return false;
+        return "The transparent meshes are not in their order";
     }
-
-    TranslucencyFramePlanRequest request;
-    request.frameIdentity = context.frameIdentity;
-    request.viewIdentity = context.viewIdentity;
-    request.profileHash = context.profileHash;
-    request.meshSourceIdentityHash =
-        BuildTransparentDrawSourceIdentityHash(meshItems);
-    request.meshCandidates.reserve(meshItems.size());
-    for (uint32 ordinal = 0;
-         ordinal < static_cast<uint32>(meshItems.size());
-         ++ordinal)
+    m_lastPassChainStats.frameSequence = m_preparedContext.frameIdentity.frameSequence;
+    m_lastPassChainStats.sortedEntryCount = 0;
+    m_lastPassChainStats.additiveEntryCount = 0;
+    for (const RenderDrawItem& mesh : meshes)
     {
-        const RenderDrawItem& item = meshItems[ordinal];
-        const PipelineKey& policy = item.packet.pipelineKey;
-        request.meshCandidates.push_back(TranslucencyMeshCandidate{
-            ordinal,
-            BuildTransparentDrawItemIdentityHash(item),
-            policy.shadingModel,
-            policy.blendMode,
-            policy.surfacePathEligibility,
-            policy.materialPolicyValid});
-    }
-
-    ParticleFeaturePass* const particlePass =
-        FindParticleFeaturePass(*m_passBundle);
-    const bool particleRequested =
-        particlePass != nullptr && particlePass->IsRequestedEnabled();
-    auto particlePlan = std::make_shared<ParticleBillboardDrawPlan>();
-    if (particleRequested)
-    {
-        const ParticleRenderSnapshot* const particleSnapshot =
-            context.snapshotInputs.GetParticle();
-        if (particleSnapshot == nullptr)
+        switch (ResolveTranslucencyRoute(mesh.packet.pipelineKey))
         {
-            outDiagnostic =
-                "Translucency planning is missing the requested particle snapshot";
-            return false;
-        }
-        *particlePlan = BuildParticleBillboardDrawPlan(
-            *particleSnapshot, m_recordContext.view);
-        if (!particlePlan->valid)
-        {
-            outDiagnostic = particlePlan->diagnostic.empty()
-                ? "Translucency particle draw planning failed"
-                : particlePlan->diagnostic;
-            return false;
+        case TranslucencyRoute::SortedRefraction:
+            ++m_lastPassChainStats.sortedEntryCount;
+            break;
+        case TranslucencyRoute::DirectAdditive:
+            ++m_lastPassChainStats.additiveEntryCount;
+            break;
+        default:
+            return "No pass can draw the material of a transparent mesh";
         }
     }
-    else
-    {
-        particlePlan->valid = true;
-    }
-
-    request.particleSourceIdentityHash =
-        BuildParticleBillboardSourceIdentityHash(*particlePlan);
-    request.particleItemCount = particlePlan->GetInstanceCount();
-    request.particleCandidates.reserve(particlePlan->batches.size());
-    bool hasWeightedParticleCandidate = false;
-    for (uint32 ordinal = 0;
-         ordinal < static_cast<uint32>(particlePlan->batches.size());
-         ++ordinal)
-    {
-        const ParticleBillboardDrawBatch& batch =
-            particlePlan->batches[ordinal];
-        request.particleCandidates.push_back(TranslucencyParticleCandidate{
-            ordinal,
-            BuildParticleBillboardBatchIdentityHash(*particlePlan, ordinal),
-            batch.firstItem,
-            batch.itemCount,
-            batch.blendMode});
-        hasWeightedParticleCandidate |=
-            batch.blendMode == ParticleRenderSnapshotBlendMode::AlphaBlend ||
-            batch.blendMode ==
-                ParticleRenderSnapshotBlendMode::Premultiplied;
-    }
-
-    const bool highQualityRequired =
-        context.resolvedQuality == RenderQualityTier::High ||
-        context.resolvedQuality == RenderQualityTier::Ultra;
-    // Only particles use weighted blending. Meshes are sorted together with glass.
-    const bool policyRequested = hasWeightedParticleCandidate && context.resolvedQuality != RenderQualityTier::Low;
-    if (policyRequested && m_pipelineCache == nullptr)
-    {
-        outDiagnostic =
-            "Weighted-blended translucency requires the renderer PipelineCache";
-        return false;
-    }
-    request.weightedBlendedRequirement =
-        policyRequested && highQualityRequired
-            ? TranslucencyCapabilityRequirement::Required
-            : TranslucencyCapabilityRequirement::Optional;
-
-    const bool hardwareReady =
-        (context.hardwareCapabilities &
-         ToMask(RenderFeatureCapability::IndependentFloatBlend)) != 0;
-    const bool compositePipelineReady =
-        !policyRequested || !hardwareReady ||
-        m_pipelineCache->GetWeightedBlendedOITCompositePipeline() != nullptr;
-    bool particleWeightedPipelineReady = true;
-    std::string particleWeightedPipelineDiagnostic;
-    if (policyRequested && hardwareReady && hasWeightedParticleCandidate)
-    {
-        // The particle WBOIT program is not owned by PipelineCache. Prove its
-        // actual cooked-shader/pipeline path before sealing this frame plan;
-        // otherwise a Required route could appear ready until graph execution.
-        particleWeightedPipelineReady = particlePass != nullptr &&
-            particlePass->PreflightWeightedBlendedPipeline(
-                particleWeightedPipelineDiagnostic);
-        if (!particleWeightedPipelineReady &&
-            particleWeightedPipelineDiagnostic.empty())
-        {
-            particleWeightedPipelineDiagnostic =
-                "Particle weighted-blended graphics pipeline is unavailable";
-        }
-    }
-    request.weightedBlendedReadiness =
-        WeightedBlendedOITCapabilityReadiness{.requested = policyRequested,
-                                              .compiled = true,
-                                              .hardwareSupported = hardwareReady,
-                                              .independentBlendSupported = hardwareReady,
-                                              .accumulationFormatBlendSupported = hardwareReady,
-                                              .revealageFormatBlendSupported = hardwareReady,
-                                              .implementationSupported = true,
-                                              .pipelineReady = compositePipelineReady && particleWeightedPipelineReady,
-                                              .inputsReady = context.outputExtent.IsValid()};
-
-    TranslucencyFramePlanBuildResult result =
-        TranslucencyFramePlanBuilder{}.Build(request);
-    if (!result.Succeeded())
-    {
-        outDiagnostic = !particleWeightedPipelineReady &&
-                !particleWeightedPipelineDiagnostic.empty()
-            ? "Weighted-blended particle pipeline preflight failed: " +
-                particleWeightedPipelineDiagnostic
-            : result.diagnostic.empty()
-            ? GetTranslucencyFramePlanCodeName(result.code)
-            : std::move(result.diagnostic);
-        return false;
-    }
-    m_particleDrawPlan = std::move(particlePlan);
-    m_framePlan = std::make_shared<const TranslucencyFramePlan>(
-        std::move(result.plan));
-    m_lastPassChainStats.frameSequence =
-        context.frameIdentity.frameSequence;
-    m_lastPassChainStats.planIdentity = m_framePlan->GetIdentityHash();
-    const TranslucencyRouteSummary& summary = m_framePlan->GetSummary();
-    m_lastPassChainStats.weightedMeshCount = 0;
-    m_lastPassChainStats.weightedParticleBatchCount = 0;
-    for (const TranslucencyPlanEntry& entry : m_framePlan->GetEntries())
-    {
-        if (entry.route != TranslucencyRoute::WeightedBlended)
-        {
-            continue;
-        }
-        if (entry.sourceKind == TranslucencySourceKind::Mesh)
-        {
-            ++m_lastPassChainStats.weightedMeshCount;
-        }
-        else
-        {
-            ++m_lastPassChainStats.weightedParticleBatchCount;
-            m_lastPassChainStats.weightedParticleItemCount +=
-                entry.itemCount;
-        }
-    }
-    m_lastPassChainStats.sortedEntryCount =
-        summary.GetEntryCount(TranslucencyRoute::SortedRefraction);
-    m_lastPassChainStats.additiveEntryCount =
-        summary.GetEntryCount(TranslucencyRoute::DirectAdditive);
-    m_lastPassChainStats.weightedBlendedRequested =
-        m_framePlan->GetWeightedBlendedReadiness().requested;
-    m_lastPassChainStats.weightedBlendedRequired =
-        m_framePlan->GetWeightedBlendedRequirement() ==
-            TranslucencyCapabilityRequirement::Required;
-    m_lastPassChainStats.weightedBlendedEnabled =
-        m_framePlan->GetWeightedBlendedResolution() ==
-            WeightedBlendedOITCapabilityResolution::Enabled;
-    m_lastPassChainStats.weightedBlendedFallbackUsed =
-        m_framePlan->GetWeightedBlendedResolution() ==
-            WeightedBlendedOITCapabilityResolution::OptionalSortedFallback;
-    return true;
+    return {};
 }
 
 void TranslucencyFeatureAdapter::SetCompositionFailure(

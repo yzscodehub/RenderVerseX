@@ -12,19 +12,15 @@ set(RVX_SHIPPING_FIXTURE_RECEIPT
 set(RVX_SHIPPING_SMOKE_REPORT
     "${RVX_SHIPPING_FIXTURE_ROOT}/shipping-smoke.json")
 set(RVX_SHIPPING_MODULE_REQUIRED_FILES
-    "${CMAKE_SOURCE_DIR}/Docs/module-boundaries.json"
+    "${CMAKE_SOURCE_DIR}/cmake/modules.json"
     "${RVX_MODULE_INVENTORY}")
 
 rvx_add_validation_test(
     LANE shipping
     NAME Shipping.TargetClosure
     COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/Scripts/check_shipping_target_closure.py
-        --root ${CMAKE_SOURCE_DIR}
-        --manifest ${CMAKE_SOURCE_DIR}/Docs/module-boundaries.json
-        --module-inventory ${RVX_MODULE_INVENTORY}
-        --product-target RVXShippingProduct
-        --consumer-target RVXShippingConsumer
+        ${CMAKE_SOURCE_DIR}/Tools/modules.py
+        --inventory ${RVX_MODULE_INVENTORY}
     BUILD_TARGETS RVXShippingProduct RVXShippingConsumer
     TAGS product.shipping trait.closure
     SUITE required-shipping

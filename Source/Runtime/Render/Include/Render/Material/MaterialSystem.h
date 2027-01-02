@@ -33,9 +33,7 @@ namespace RVX
      * Fixed set-2 descriptor ABI shared by every DefaultLit material draw.
      *
      * Texture bindings are deliberately derived from the upload slot ordinal:
-     * slots 0..12 map to t1..13. DX12/Vulkan/OpenGL use samplers s14..26,
-     * while DX11 and Metal use the documented compact primary range s14..21
-     * and validate extension aliases before recording. The material parameter
+     * slots 0..12 map to t1..13 and samplers s14..26. The material parameter
      * table remains the final SRV at t27. Keep these
      * names at the public MaterialSystem boundary so recording paths and
      * validation cannot silently retain the legacy five-texture layout.
@@ -625,8 +623,6 @@ namespace RVX
             std::vector<MaterialUploadTextureBinding> textureBindings;
             bool usedFallback = false;
             bool normalMapDisabled = false;
-            bool compactSamplerPolicyUnsupported = false;
-            std::string compactSamplerPolicyMessage;
         };
 
         struct MaterialDescriptorKey
@@ -756,13 +752,6 @@ namespace RVX
 
         bool CreateConstantBuffer();
         bool CreateDefaultResources();
-        [[nodiscard]] bool UsesCompactMaterialSamplerABI() const noexcept;
-        [[nodiscard]] bool ValidateCompactMaterialSamplerPolicies(
-            std::span<const MaterialUploadTextureBinding> bindings,
-            std::string& outError) const;
-        [[nodiscard]] bool ValidateResolvedCompactMaterialSamplerPolicies(
-            std::span<const MaterialBindingTextureEntry> entries,
-            std::string& outError) const;
         ResolvedMaterialTextures ResolveMaterialTextures(RenderResourceHandle material,
                                                         ResourceViewCache* viewCache,
                                                         MaterialBindingOptions options) const;
@@ -848,5 +837,4 @@ namespace RVX
         // Identifies the immutable result already copied into m_lastBindingResult.
         std::weak_ptr<const MaterialBindingResult> m_lastSharedBinding;
     };
-
 } // namespace RVX

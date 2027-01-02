@@ -47,7 +47,7 @@ namespace
     {
         switch (mode)
         {
-        case SceneECS::AnimationEvaluationMode::VariablePrePhysics:
+        case SceneECS::AnimationEvaluationMode::Variable:
         case SceneECS::AnimationEvaluationMode::Fixed:
             return true;
         }
@@ -75,31 +75,19 @@ struct AnimationEcsBridge::State
         uint64 lastVariableFrameSequence = 0;
         uint64 lastFixedStepSequence = 0;
         bool reuseFixedPose = false;
-        uint64 latestRootMotionPoseSequence = 0;
-        uint64 latestRootMotionSequence = 0;
-        uint64 lastProcessedRootMotionPoseSequence = 0;
-        uint64 consumedRootMotionSequence = 0;
-        uint64 physicsBodyHandlePacked = 0;
-        Vec3 rootMotionTranslation{0.0f};
-        Quat rootMotionRotation{1.0f, 0.0f, 0.0f, 0.0f};
         std::vector<Mat4> palette;
         // A paused binding still needs one renderable baseline pose. The bit
         // is cleared atomically with the first committed side-table palette.
         bool initialPalettePending = true;
-        // The evaluator owns root-motion sequence values. A new exact Physics
-        // binding establishes its sequence epoch on the first valid publish.
-        bool rootMotionSequenceBaselinePending = false;
         bool awaitingCleanupAcknowledgement = false;
     };
 
     explicit State(SceneECS::SceneEcsRuntime& runtimeIn,
                    AnimationEcsPoseEvaluator evaluatorIn,
-                   AnimationEcsPhysicsBindingValidator physicsBindingValidatorIn,
                    AnimationEcsCleanupCallback cleanupCallbackIn)
         : runtime(&runtimeIn)
         , sceneRuntimeId(runtimeIn.GetSceneRuntimeId())
         , evaluator(std::move(evaluatorIn))
-        , physicsBindingValidator(std::move(physicsBindingValidatorIn))
         , cleanupCallback(std::move(cleanupCallbackIn))
     {
     }
@@ -246,11 +234,6 @@ struct AnimationEcsBridge::State
         if (retainCleanupEvidence)
         {
             binding.palette.clear();
-            binding.physicsBodyHandlePacked = 0;
-            binding.latestRootMotionPoseSequence = 0;
-            binding.latestRootMotionSequence = 0;
-            binding.rootMotionTranslation = Vec3(0.0f);
-            binding.rootMotionRotation = Quat(1.0f, 0.0f, 0.0f, 0.0f);
             binding.awaitingCleanupAcknowledgement = true;
             binding.status = SceneECS::AnimationBindingStatus::PendingDestroy;
             WritePoseStatus(registry, entity, binding.status);
@@ -263,11 +246,6 @@ struct AnimationEcsBridge::State
         }
 
         binding.palette.clear();
-        binding.physicsBodyHandlePacked = 0;
-        binding.latestRootMotionPoseSequence = 0;
-        binding.latestRootMotionSequence = 0;
-        binding.rootMotionTranslation = Vec3(0.0f);
-        binding.rootMotionRotation = Quat(1.0f, 0.0f, 0.0f, 0.0f);
         WritePoseStatus(registry, entity, SceneECS::AnimationBindingStatus::Unbound);
         EraseBinding(index);
         return true;
@@ -383,26 +361,8 @@ struct AnimationEcsBridge::State
         }
     }
 
-    [[nodiscard]] bool HasValidPhysicsBinding(const Binding& binding) const
-    {
-        if (binding.physicsBodyHandlePacked == 0 || !physicsBindingValidator)
-        {
-            return false;
-        }
-        try
-        {
-            return physicsBindingValidator(sceneRuntimeId, binding.entity,
-                                           binding.physicsBodyHandlePacked);
-        }
-        catch (...)
-        {
-            return false;
-        }
-    }
-
     [[nodiscard]] bool IsValidEvaluatedPose(const AnimationEcsEvaluatedPose& evaluated,
-                                             const SceneECS::AnimationSkeletonBinding& skeleton,
-                                             bool requiresRootMotion) const
+                                            const SceneECS::AnimationSkeletonBinding& skeleton) const
     {
         if (evaluated.skinningPalette.size() != skeleton.boneCount)
         {
@@ -415,17 +375,12 @@ struct AnimationEcsBridge::State
                 return false;
             }
         }
-        return !requiresRootMotion ||
-               (IsFinite(evaluated.rootMotionTranslation) && IsFinite(evaluated.rootMotionRotation));
+        return true;
     }
 
-    [[nodiscard]] bool CommitPose(ECS::Registry& registry,
-                                  Binding& binding,
-                                  AnimationEcsEvaluatedPose evaluated,
-                                  const ECS::ProcessorExecutionContext& context,
-                                  uint64 skeletonWriteVersion,
-                                  bool fixedEvaluation,
-                                  bool publishRootMotion)
+    [[nodiscard]] bool CommitPose(ECS::Registry& registry, Binding& binding, AnimationEcsEvaluatedPose evaluated,
+                                  const ECS::ProcessorExecutionContext& context, uint64 skeletonWriteVersion,
+                                  bool fixedEvaluation)
     {
         const SceneECS::AnimationPoseState* previous =
             registry.TryGet<SceneECS::AnimationPoseState>(binding.entity);
@@ -437,29 +392,11 @@ struct AnimationEcsBridge::State
 
         const uint64 poseSequence = previous->poseSequence + 1u;
         const uint64 paletteRevision = previous->paletteRevision + 1u;
-        uint64 rootMotionSequence = 0;
-        if (publishRootMotion)
-        {
-            if (evaluated.rootMotionSequence != 0)
-            {
-                rootMotionSequence = evaluated.rootMotionSequence;
-            }
-            else
-            {
-                if (binding.consumedRootMotionSequence == std::numeric_limits<uint64>::max())
-                {
-                    return false;
-                }
-                rootMotionSequence = binding.consumedRootMotionSequence + 1u;
-            }
-        }
         std::vector<Mat4> stagedPalette = std::move(evaluated.skinningPalette);
         const bool committed = registry.Write<SceneECS::AnimationPoseState>(
             binding.entity,
-            [&binding, &stagedPalette, &evaluated, poseSequence, paletteRevision,
-             rootMotionSequence, skeletonWriteVersion, publishRootMotion,
-             fixedEvaluation, &context](
-                SceneECS::AnimationPoseState& state)
+            [&binding, &stagedPalette, poseSequence, paletteRevision, skeletonWriteVersion, fixedEvaluation,
+             &context](SceneECS::AnimationPoseState& state)
             {
                 // This lambda performs only no-throw scalar writes and a
                 // vector swap.  Therefore metadata and palette publication
@@ -489,13 +426,6 @@ struct AnimationEcsBridge::State
                 else
                 {
                     binding.lastVariableFrameSequence = context.frameSequence;
-                }
-                if (publishRootMotion)
-                {
-                    binding.latestRootMotionPoseSequence = poseSequence;
-                    binding.latestRootMotionSequence = rootMotionSequence;
-                    binding.rootMotionTranslation = evaluated.rootMotionTranslation;
-                    binding.rootMotionRotation = evaluated.rootMotionRotation;
                 }
             });
         return committed;
@@ -572,7 +502,7 @@ struct AnimationEcsBridge::State
             {
                 // This pose already advanced the playback clock. Carry it
                 // through a repeated interruption without generating a new
-                // pose or root-motion record. Keep the pose's original ID.
+                // pose. Keep the pose's original ID.
                 binding.lastFixedStepSequence = context.fixedStepSequence;
                 continue;
             }
@@ -586,28 +516,9 @@ struct AnimationEcsBridge::State
             request.frameSequence = context.frameSequence;
             request.fixedStepSequence = context.fixedStepSequence;
             request.nextPoseSequence = poseState->poseSequence + 1u;
-            const bool publishRootMotion =
-                fixedEvaluation && animator->playing && animator->rootMotionEnabled;
-            if (publishRootMotion)
-            {
-                const SceneECS::RootMotionIntent* pendingIntent =
-                    registry.TryGet<SceneECS::RootMotionIntent>(entity);
-                // Scene-to-Physics owns retry of an already published value.
-                // Do not advance the evaluator or overwrite that exact intent
-                // until the consumer has cleared it.
-                if (pendingIntent != nullptr && pendingIntent->pending &&
-                    pendingIntent->sceneRuntimeIdValue == sceneRuntimeId.GetValue() &&
-                    pendingIntent->targetEntity == binding.entity &&
-                    pendingIntent->physicsBodyHandlePacked == binding.physicsBodyHandlePacked)
-                {
-                    continue;
-                }
-            }
             std::optional<AnimationEcsEvaluatedPose> evaluated = EvaluatePose(request);
-            if (!evaluated.has_value() ||
-                !IsValidEvaluatedPose(*evaluated, *skeleton, publishRootMotion) ||
-                !CommitPose(registry, binding, std::move(*evaluated), context,
-                            skeletonWriteVersion, fixedEvaluation, publishRootMotion))
+            if (!evaluated.has_value() || !IsValidEvaluatedPose(*evaluated, *skeleton) ||
+                !CommitPose(registry, binding, std::move(*evaluated), context, skeletonWriteVersion, fixedEvaluation))
             {
                 binding.status = SceneECS::AnimationBindingStatus::EvaluatorRejected;
                 WritePoseStatus(registry, entity, binding.status);
@@ -623,142 +534,6 @@ struct AnimationEcsBridge::State
             {
                 ++variableEvaluationCount;
             }
-        }
-    }
-
-    void RejectRootMotion(ECS::Registry& registry,
-                          Binding& binding,
-                          SceneECS::AnimationBindingStatus status,
-                          bool sequenceRejected,
-                          uint64 fixedStepSequence)
-    {
-        binding.status = status;
-        WritePoseStatus(registry, binding.entity, status);
-        const uint64 sceneRuntimeIdValue = sceneRuntimeId.GetValue();
-        if (registry.Has<SceneECS::RootMotionIntent>(binding.entity))
-        {
-            static_cast<void>(registry.Write<SceneECS::RootMotionIntent>(
-                binding.entity,
-                [&binding, sequenceRejected, sceneRuntimeIdValue, fixedStepSequence](
-                    SceneECS::RootMotionIntent& intent)
-                {
-                    intent.sceneRuntimeIdValue = sceneRuntimeIdValue;
-                    intent.targetEntity = binding.entity;
-                    intent.physicsBodyHandlePacked = binding.physicsBodyHandlePacked;
-                    intent.sourcePoseSequence = binding.latestRootMotionPoseSequence;
-                    intent.rootMotionSequence = binding.latestRootMotionSequence;
-                    intent.fixedStepSequence = fixedStepSequence;
-                    intent.translationDelta = Vec3(0.0f);
-                    intent.rotationDelta = Quat(1.0f, 0.0f, 0.0f, 0.0f);
-                    intent.pending = false;
-                    intent.sequenceRejected = sequenceRejected;
-                }));
-        }
-    }
-
-    void PublishRootMotion(ECS::ProcessorExecutionContext& context)
-    {
-        ECS::Registry& registry = context.registry;
-        std::vector<ECS::EntityHandle> entities;
-        try
-        {
-            entities.reserve(bindings.size());
-            for (const Binding& binding : bindings)
-            {
-                entities.push_back(binding.entity);
-            }
-        }
-        catch (...)
-        {
-            context.ReportFailure("Animation ECS root-motion stage could not stage bindings.");
-            return;
-        }
-
-        for (const ECS::EntityHandle entity : entities)
-        {
-            const uint32 index = FindBindingIndex(entity);
-            if (index == RVX_INVALID_INDEX)
-            {
-                continue;
-            }
-            Binding& binding = bindings[index];
-            const SceneECS::AnimationSkeletonBinding* skeleton = nullptr;
-            const SceneECS::Animator* animator = nullptr;
-            const SceneECS::AnimationPoseState* poseState = nullptr;
-            const SceneECS::EntityLifecycleState* lifecycle = nullptr;
-            SceneECS::AnimationBindingStatus failure;
-            if (!IsEligible(registry, entity, skeleton, animator, poseState, lifecycle, failure) ||
-                animator->evaluationMode != SceneECS::AnimationEvaluationMode::Fixed ||
-                !animator->rootMotionEnabled ||
-                binding.latestRootMotionPoseSequence == 0 ||
-                binding.latestRootMotionPoseSequence == binding.lastProcessedRootMotionPoseSequence)
-            {
-                continue;
-            }
-
-            binding.lastProcessedRootMotionPoseSequence = binding.latestRootMotionPoseSequence;
-            // The first successfully published sequence for a new exact body
-            // is the binding epoch baseline. Idempotent binds leave this false,
-            // so all later replay/gap checks remain strict.
-            if (!binding.rootMotionSequenceBaselinePending &&
-                binding.latestRootMotionSequence <= binding.consumedRootMotionSequence)
-            {
-                ++rootMotionReplayCount;
-                RejectRootMotion(registry, binding,
-                                 SceneECS::AnimationBindingStatus::RootMotionSequenceRejected,
-                                 true, context.fixedStepSequence);
-                continue;
-            }
-            if (!binding.rootMotionSequenceBaselinePending &&
-                (binding.consumedRootMotionSequence == std::numeric_limits<uint64>::max() ||
-                 binding.latestRootMotionSequence != binding.consumedRootMotionSequence + 1u))
-            {
-                ++rootMotionGapCount;
-                RejectRootMotion(registry, binding,
-                                 SceneECS::AnimationBindingStatus::RootMotionSequenceRejected,
-                                 true, context.fixedStepSequence);
-                continue;
-            }
-            if (!HasValidPhysicsBinding(binding) ||
-                !registry.Has<SceneECS::RootMotionIntent>(entity) ||
-                !registry.IsFragmentEnabled<SceneECS::RootMotionIntent>(entity))
-            {
-                RejectRootMotion(registry, binding,
-                                 SceneECS::AnimationBindingStatus::InvalidPhysicsBinding,
-                                 false, context.fixedStepSequence);
-                continue;
-            }
-
-            const uint64 sceneRuntimeIdValue = sceneRuntimeId.GetValue();
-            const uint64 fixedStepSequence = context.fixedStepSequence;
-            const bool published = registry.Write<SceneECS::RootMotionIntent>(
-                entity,
-                [&binding, sceneRuntimeIdValue, fixedStepSequence](SceneECS::RootMotionIntent& intent)
-                {
-                    intent.sceneRuntimeIdValue = sceneRuntimeIdValue;
-                    intent.targetEntity = binding.entity;
-                    intent.physicsBodyHandlePacked = binding.physicsBodyHandlePacked;
-                    intent.sourcePoseSequence = binding.latestRootMotionPoseSequence;
-                    intent.rootMotionSequence = binding.latestRootMotionSequence;
-                    intent.fixedStepSequence = fixedStepSequence;
-                    intent.translationDelta = binding.rootMotionTranslation;
-                    intent.rotationDelta = binding.rootMotionRotation;
-                    intent.pending = true;
-                    intent.sequenceRejected = false;
-                });
-            if (!published)
-            {
-                RejectRootMotion(registry, binding,
-                                 SceneECS::AnimationBindingStatus::InvalidPhysicsBinding,
-                                 false, context.fixedStepSequence);
-                continue;
-            }
-
-            binding.status = SceneECS::AnimationBindingStatus::Active;
-            binding.consumedRootMotionSequence = binding.latestRootMotionSequence;
-            binding.rootMotionSequenceBaselinePending = false;
-            WritePoseStatus(registry, entity, binding.status);
-            ++rootMotionPublicationCount;
         }
     }
 
@@ -969,7 +744,6 @@ struct AnimationEcsBridge::State
     SceneECS::SceneEcsRuntime* runtime = nullptr;
     ECS::SceneRuntimeId sceneRuntimeId;
     AnimationEcsPoseEvaluator evaluator;
-    AnimationEcsPhysicsBindingValidator physicsBindingValidator;
     AnimationEcsCleanupCallback cleanupCallback;
     ECS::StructuralJournalCursor structuralCursor;
     SceneECS::CleanupRecordCursor cleanupCursor;
@@ -982,20 +756,14 @@ struct AnimationEcsBridge::State
     uint64 variableEvaluationCount = 0;
     uint64 fixedEvaluationCount = 0;
     uint64 rejectedEvaluationCount = 0;
-    uint64 rootMotionReplayCount = 0;
-    uint64 rootMotionGapCount = 0;
-    uint64 rootMotionSupersededEpochCount = 0;
-    uint64 rootMotionPublicationCount = 0;
     bool initialReconcileComplete = false;
     bool processorsEnabled = false;
 };
 
 AnimationEcsBridge::AnimationEcsBridge(SceneECS::SceneEcsRuntime& runtime,
                                        AnimationEcsPoseEvaluator evaluator,
-                                       AnimationEcsPhysicsBindingValidator physicsBindingValidator,
                                        AnimationEcsCleanupCallback cleanupCallback)
     : m_state(std::make_shared<State>(runtime, std::move(evaluator),
-                                      std::move(physicsBindingValidator),
                                       std::move(cleanupCallback)))
 {
 }
@@ -1027,7 +795,7 @@ AnimationEcsBridgeRegistrationResult AnimationEcsBridge::RegisterProcessors()
         ECS::ProcessorDescriptor descriptor;
         descriptor.name = prefix + std::move(suffix);
         descriptor.phase = phase;
-        descriptor.group = phase == ECS::ProcessorPhase::Gameplay ? "AnimationPrePhysics" : "";
+        descriptor.group = phase == ECS::ProcessorPhase::Gameplay ? "Animation" : "";
         descriptor.groupOrder = phase == ECS::ProcessorPhase::Gameplay ? 100u : 0u;
         descriptor.stepMode = stepMode;
         descriptor.access.reads = std::move(reads);
@@ -1060,7 +828,7 @@ AnimationEcsBridgeRegistrationResult AnimationEcsBridge::RegisterProcessors()
     std::vector<ECS::ProcessorDescriptor> descriptors;
     try
     {
-        descriptors.reserve(7u);
+        descriptors.reserve(6u);
         descriptors.push_back(makeDescriptor(
             "BeginSimulationReconcile", ECS::ProcessorPhase::BeginSimulation,
             ECS::ProcessorStepMode::Variable, bindingReads, bindingWrites,
@@ -1075,13 +843,10 @@ AnimationEcsBridgeRegistrationResult AnimationEcsBridge::RegisterProcessors()
             {
                 state.Reconcile(context);
             }));
-        descriptors.push_back(makeDescriptor(
-            "AnimationPrePhysics", ECS::ProcessorPhase::Gameplay,
-            ECS::ProcessorStepMode::Variable, bindingReads, bindingWrites,
-            [](State& state, ECS::ProcessorExecutionContext& context)
-            {
-                state.Evaluate(context, false);
-            }));
+        descriptors.push_back(makeDescriptor("VariableAnimation", ECS::ProcessorPhase::Gameplay,
+                                             ECS::ProcessorStepMode::Variable, bindingReads, bindingWrites,
+                                             [](State& state, ECS::ProcessorExecutionContext& context)
+                                             { state.Evaluate(context, false); }));
         descriptors.push_back(makeDescriptor(
             "FixedAnimation", ECS::ProcessorPhase::FixedAnimation,
             ECS::ProcessorStepMode::Fixed, bindingReads, bindingWrites,
@@ -1102,20 +867,6 @@ AnimationEcsBridgeRegistrationResult AnimationEcsBridge::RegisterProcessors()
             [](State& state, ECS::ProcessorExecutionContext& context)
             {
                 state.PublishSkinningSnapshots(context);
-            }));
-        descriptors.push_back(makeDescriptor(
-            "RootMotion", ECS::ProcessorPhase::RootMotion,
-            ECS::ProcessorStepMode::Fixed,
-            {std::type_index(typeid(SceneECS::AnimationSkeletonBinding)),
-             std::type_index(typeid(SceneECS::Animator)),
-             std::type_index(typeid(SceneECS::AnimationPoseState)),
-             std::type_index(typeid(SceneECS::RootMotionIntent)),
-             std::type_index(typeid(SceneECS::EntityLifecycleState))},
-            {std::type_index(typeid(SceneECS::AnimationPoseState)),
-             std::type_index(typeid(SceneECS::RootMotionIntent))},
-            [](State& state, ECS::ProcessorExecutionContext& context)
-            {
-                state.PublishRootMotion(context);
             }));
         descriptors.push_back(makeDescriptor(
             "EndFrameCleanup", ECS::ProcessorPhase::EndFrameCleanup,
@@ -1150,112 +901,6 @@ bool AnimationEcsBridge::IsRegistered() const
 ECS::SceneRuntimeId AnimationEcsBridge::GetSceneRuntimeId() const
 {
     return m_state != nullptr ? m_state->sceneRuntimeId : ECS::SceneRuntimeId{};
-}
-
-AnimationRootMotionPhysicsBindingResult AnimationEcsBridge::BindRootMotionPhysicsBody(
-    ECS::SceneRuntimeId sceneRuntimeId,
-    ECS::EntityHandle entity,
-    uint64 physicsBodyHandlePacked)
-{
-    if (m_state == nullptr || sceneRuntimeId != m_state->sceneRuntimeId)
-    {
-        return AnimationRootMotionPhysicsBindingResult::ForeignScene;
-    }
-    const ECS::Registry& registry = m_state->runtime->GetRegistry();
-    const SceneECS::EntityLifecycleState* lifecycle =
-        entity.IsValid() ? registry.TryGet<SceneECS::EntityLifecycleState>(entity) : nullptr;
-    if (!entity.IsValid() || !registry.IsAlive(entity) || lifecycle == nullptr ||
-        lifecycle->phase != SceneECS::EntityLifecyclePhase::Alive ||
-        !registry.IsEnabled(entity))
-    {
-        return AnimationRootMotionPhysicsBindingResult::InvalidEntity;
-    }
-    if (physicsBodyHandlePacked == 0)
-    {
-        return AnimationRootMotionPhysicsBindingResult::InvalidPhysicsHandle;
-    }
-    const SceneECS::AnimationSkeletonBinding* skeleton = nullptr;
-    const SceneECS::Animator* animator = nullptr;
-    const SceneECS::AnimationPoseState* poseState = nullptr;
-    const SceneECS::EntityLifecycleState* eligibleLifecycle = nullptr;
-    SceneECS::AnimationBindingStatus eligibilityFailure;
-    if (!m_state->IsEligible(registry, entity, skeleton, animator, poseState,
-                             eligibleLifecycle, eligibilityFailure))
-    {
-        return AnimationRootMotionPhysicsBindingResult::AnimationEntityNotBound;
-    }
-    if (!m_state->physicsBindingValidator)
-    {
-        return AnimationRootMotionPhysicsBindingResult::PhysicsValidationUnavailable;
-    }
-    try
-    {
-        if (!m_state->physicsBindingValidator(sceneRuntimeId, entity, physicsBodyHandlePacked))
-        {
-            return AnimationRootMotionPhysicsBindingResult::InvalidPhysicsHandle;
-        }
-    }
-    catch (...)
-    {
-        return AnimationRootMotionPhysicsBindingResult::InvalidPhysicsHandle;
-    }
-    const uint32 index = m_state->FindBindingIndex(entity);
-    if (index == RVX_INVALID_INDEX ||
-        m_state->bindings[index].awaitingCleanupAcknowledgement)
-    {
-        return AnimationRootMotionPhysicsBindingResult::AnimationEntityNotBound;
-    }
-    State::Binding& binding = m_state->bindings[index];
-    if (binding.physicsBodyHandlePacked != physicsBodyHandlePacked)
-    {
-        const SceneECS::RootMotionIntent* pendingIntent =
-            registry.TryGet<SceneECS::RootMotionIntent>(entity);
-        if (binding.physicsBodyHandlePacked != 0 && pendingIntent != nullptr &&
-            pendingIntent->pending &&
-            pendingIntent->sceneRuntimeIdValue == sceneRuntimeId.GetValue() &&
-            pendingIntent->targetEntity == entity &&
-            pendingIntent->physicsBodyHandlePacked == binding.physicsBodyHandlePacked)
-        {
-            // The new exact body establishes a distinct source-sequence epoch.
-            // Preserve the old fragment until the next RootMotion phase replaces
-            // it, but do not let that superseded epoch backpressure B.
-            ++m_state->rootMotionSupersededEpochCount;
-        }
-        binding.physicsBodyHandlePacked = physicsBodyHandlePacked;
-        binding.rootMotionSequenceBaselinePending = true;
-    }
-    return AnimationRootMotionPhysicsBindingResult::Applied;
-}
-
-AnimationRootMotionPhysicsBindingResult AnimationEcsBridge::UnbindRootMotionPhysicsBody(
-    ECS::SceneRuntimeId sceneRuntimeId,
-    ECS::EntityHandle entity,
-    uint64 expectedPhysicsBodyHandlePacked)
-{
-    if (m_state == nullptr || sceneRuntimeId != m_state->sceneRuntimeId)
-    {
-        return AnimationRootMotionPhysicsBindingResult::ForeignScene;
-    }
-    if (!entity.IsValid() || !m_state->runtime->GetRegistry().IsAlive(entity))
-    {
-        return AnimationRootMotionPhysicsBindingResult::InvalidEntity;
-    }
-    if (expectedPhysicsBodyHandlePacked == 0)
-    {
-        return AnimationRootMotionPhysicsBindingResult::InvalidPhysicsHandle;
-    }
-    const uint32 index = m_state->FindBindingIndex(entity);
-    if (index == RVX_INVALID_INDEX)
-    {
-        return AnimationRootMotionPhysicsBindingResult::AnimationEntityNotBound;
-    }
-    if (m_state->bindings[index].physicsBodyHandlePacked != expectedPhysicsBodyHandlePacked)
-    {
-        return AnimationRootMotionPhysicsBindingResult::BindingMismatch;
-    }
-    m_state->bindings[index].physicsBodyHandlePacked = 0;
-    m_state->bindings[index].rootMotionSequenceBaselinePending = false;
-    return AnimationRootMotionPhysicsBindingResult::Applied;
 }
 
 std::optional<AnimationEcsPoseSnapshot> AnimationEcsBridge::GetPoseSnapshot(
@@ -1352,10 +997,6 @@ AnimationEcsBridgeDiagnosticsSnapshot AnimationEcsBridge::GetDiagnosticsSnapshot
     snapshot.variableEvaluationCount = m_state->variableEvaluationCount;
     snapshot.fixedEvaluationCount = m_state->fixedEvaluationCount;
     snapshot.rejectedEvaluationCount = m_state->rejectedEvaluationCount;
-    snapshot.rootMotionReplayCount = m_state->rootMotionReplayCount;
-    snapshot.rootMotionGapCount = m_state->rootMotionGapCount;
-    snapshot.rootMotionSupersededEpochCount = m_state->rootMotionSupersededEpochCount;
-    snapshot.rootMotionPublicationCount = m_state->rootMotionPublicationCount;
     snapshot.bindings.reserve(m_state->bindings.size());
     for (const State::Binding& binding : m_state->bindings)
     {
@@ -1363,9 +1004,6 @@ AnimationEcsBridgeDiagnosticsSnapshot AnimationEcsBridge::GetDiagnosticsSnapshot
             .entity = binding.entity,
             .status = binding.status,
             .poseSequence = binding.poseSequence,
-            .publishedRootMotionSequence = binding.latestRootMotionSequence,
-            .consumedRootMotionSequence = binding.consumedRootMotionSequence,
-            .physicsBodyHandlePacked = binding.physicsBodyHandlePacked,
             .awaitingCleanupAcknowledgement = binding.awaitingCleanupAcknowledgement,
         });
         if (binding.status == SceneECS::AnimationBindingStatus::Active)

@@ -17,9 +17,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
-#include <vector>
 #elif defined(__linux__)
 #include <unistd.h>
 #include <vector>
@@ -118,20 +115,6 @@ namespace
             }
             buffer.resize(buffer.size() * 2);
         }
-#elif defined(__APPLE__)
-        uint32_t size = 0;
-        _NSGetExecutablePath(nullptr, &size);
-        if (size == 0)
-        {
-            return {};
-        }
-
-        std::vector<char> buffer(size + 1, '\0');
-        if (_NSGetExecutablePath(buffer.data(), &size) != 0)
-        {
-            return {};
-        }
-        return std::filesystem::path(buffer.data());
 #elif defined(__linux__)
         std::vector<char> buffer(1024, '\0');
         for (;;)

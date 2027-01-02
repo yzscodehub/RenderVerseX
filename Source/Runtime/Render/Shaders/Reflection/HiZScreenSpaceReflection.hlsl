@@ -857,24 +857,6 @@ void RVX_ResolveScreenSpaceSample(uint2 pixel,
     confidence = saturate(hitWeightSum / guideWeightSum);
 }
 
-#if defined(RVX_DX11_FLATTENED_REGISTER_SPACES)
-float3 RVX_SampleLocalProbe(uint index, float3 direction, float lod)
-{
-    // FXC requires a literal texture-array index even inside an unrolled loop.
-    switch (index)
-    {
-        case 0u: return LocalProbes[0].SampleLevel(LinearClampSampler, direction, lod).rgb;
-        case 1u: return LocalProbes[1].SampleLevel(LinearClampSampler, direction, lod).rgb;
-        case 2u: return LocalProbes[2].SampleLevel(LinearClampSampler, direction, lod).rgb;
-        case 3u: return LocalProbes[3].SampleLevel(LinearClampSampler, direction, lod).rgb;
-        case 4u: return LocalProbes[4].SampleLevel(LinearClampSampler, direction, lod).rgb;
-        case 5u: return LocalProbes[5].SampleLevel(LinearClampSampler, direction, lod).rgb;
-        case 6u: return LocalProbes[6].SampleLevel(LinearClampSampler, direction, lod).rgb;
-        case 7u: return LocalProbes[7].SampleLevel(LinearClampSampler, direction, lod).rgb;
-        default: return 0.0;
-    }
-}
-#endif
 
 SSRResolveOutput PSResolve(FullscreenInput input)
 {
@@ -1003,12 +985,8 @@ SSRResolveOutput PSResolve(FullscreenInput input)
             const float3 probeDirection = RVX_LocalProbeDirection(
                 world, reflectionDirection, probeIndex);
             const float3 rawLocalProbeRadiance =
-#if defined(RVX_DX11_FLATTENED_REGISTER_SPACES)
-                RVX_SampleLocalProbe(probeIndex, probeDirection, lod);
-#else
                 LocalProbes[probeIndex].SampleLevel(
                     LinearClampSampler, probeDirection, lod).rgb;
-#endif
             // Every contributing cubemap sample must remain finite before
             // clamping, otherwise it is invalid qualification evidence.
             if (qualificationRadianceRoute &&

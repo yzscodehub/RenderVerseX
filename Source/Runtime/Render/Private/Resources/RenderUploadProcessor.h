@@ -49,7 +49,6 @@ namespace RVX
         uint64 completed = 0;
         uint64 failed = 0;
         uint64 cancelled = 0;
-        uint64 compatibilityWaits = 0;
         uint64 inFlightBytes = 0;
         // Submitted requests with a work budget. One unavailable descriptor
         // query makes the entire upload an estimate.

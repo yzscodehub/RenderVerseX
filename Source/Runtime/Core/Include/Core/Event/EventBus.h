@@ -84,24 +84,24 @@ namespace RVX
 
     /**
      * @brief Central event bus for publish/subscribe pattern
-     * 
+     *
      * The EventBus enables decoupled communication between modules.
      * Modules can publish events without knowing who will handle them,
      * and subscribe to events without knowing who produces them.
-     * 
+     *
      * Features:
      * - Channel isolation for event domains
      * - Priority-based handler ordering
      * - Source-based event filtering
      * - Deferred event processing
      * - Thread-safe operations
-     * 
+     *
      * Thread Safety:
      * - Subscribe/Unsubscribe are thread-safe
      * - Publish is thread-safe
      * - PublishDeferred is thread-safe
      * - ProcessDeferredEvents should be called from main thread
-     * 
+     *
      * Usage:
      * @code
      * // Basic subscription
@@ -109,22 +109,22 @@ namespace RVX
      *     [](const WindowResizeEvent& e) {
      *         LOG_INFO("Window resized to {}x{}", e.width, e.height);
      *     });
-     * 
+     *
      * // Subscribe with priority
      * auto highPriHandle = EventBus::Get().Subscribe<InputEvent>(
      *     [](const InputEvent& e) { },  // Handle first
      *     SubscriptionOptions::WithPriority(EventPriority::High));
-     * 
+     *
      * // Subscribe with filter
      * auto filteredHandle = EventBus::Get().Subscribe<EntityEvent>(
      *     [](const EntityEvent& e) { },  // Handle
      *     SubscriptionOptions::WithFilter(EventFilter::FromSource(myEntityId)));
-     * 
+     *
      * // Publish
      * EventBus::Get().Publish(WindowResizeEvent{1920, 1080});
-     * 
+     *
      * // Publish on specific channel
-     * EventBus::Get().PublishToChannel(EventChannel::UI, MyUIEvent{});
+     * EventBus::Get().PublishToChannel(EventChannel::Render, MyRenderEvent{});
      * @endcode
      */
     class EventBus
@@ -364,5 +364,4 @@ namespace RVX
         mutable std::mutex m_deferredMutex;
         std::queue<std::function<void()>> m_deferredEvents;
     };
-
 } // namespace RVX

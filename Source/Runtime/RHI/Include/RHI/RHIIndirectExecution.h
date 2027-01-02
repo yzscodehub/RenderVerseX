@@ -15,8 +15,7 @@ namespace RVX
     /**
      * @brief Standard indexed indirect command payload shared by all backends.
      *
-     * This is the single public layout source for D3D12, Vulkan, Metal, DX11,
-     * and OpenGL indexed indirect execution.
+     * This is the single public layout source for indexed indirect execution.
      */
     struct IndirectDrawIndexedCommand
     {
@@ -74,8 +73,7 @@ namespace RVX
     /**
      * @brief Typed backend-native encoded-command buffer boundary.
      *
-     * This deliberately exposes neither a Metal implementation nor an
-     * untyped native pointer. Task 13 may provide a backend object derived
+     * This deliberately does not expose an untyped native pointer. Task 13 may provide a backend object derived
      * from this contract without widening the public RHI with void* semantics.
      */
     class RHIEncodedCommandBuffer

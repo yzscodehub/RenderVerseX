@@ -9,7 +9,6 @@
 #include "Samples/Sample.h"
 #include "Samples/SampleEnvironmentLoader.h"
 #include "Samples/SampleModelLoader.h"
-#include "Samples/SampleParticleEffectLoader.h"
 #include "Scene/ECS/SceneEcsRuntime.h"
 
 #include <cstddef>
@@ -49,29 +48,6 @@ namespace RVX
     private:
         [[nodiscard]] bool PlaceModels(SampleContext& context,
                                        std::string& outError);
-        [[nodiscard]] bool CreateParticleEmitter(SampleContext& context,
-                                                 const LoadedSampleParticleEffect& effect,
-                                                 const Vec3& position,
-                                                 uint32 maxParticleCount,
-                                                 uint64 deterministicInstanceKey,
-                                                 SceneECS::SceneEntityRef& outEmitter,
-                                                 std::string& outError);
-        [[nodiscard]] bool QueueParticleEpochReset(SampleContext& context,
-                                                   const LoadedSampleParticleEffect& effect,
-                                                   SceneECS::SceneEntityRef emitter,
-                                                   uint32 maxParticleCount,
-                                                   uint64 configurationRevision,
-                                                   uint64 restartSequence,
-                                                   uint64 deterministicInstanceKey,
-                                                   std::string& outError);
-        [[nodiscard]] bool HasAppliedParticleEpoch(
-            const SampleContext& context,
-            const LoadedSampleParticleEffect& effect,
-            SceneECS::SceneEntityRef emitter,
-            uint32 maxParticleCount,
-            uint64 configurationRevision,
-            uint64 restartSequence,
-            uint64 deterministicInstanceKey) const noexcept;
         [[nodiscard]] bool HasRequiredPresentation(
             const SampleRenderDiagnostics& diagnostics) const noexcept;
 
@@ -84,41 +60,23 @@ namespace RVX
         [[nodiscard]] static bool BuildDeterministicModelSlots(
             std::size_t modelCount,
             std::vector<Vec3>& outSlots) noexcept;
-        [[nodiscard]] static bool GetDeterministicParticleInstanceKeys(
-            uint64& outFireKey,
-            uint64& outSmokeKey) noexcept;
 
         std::vector<LoadedSampleModel> m_models;
         LoadedSampleEnvironment m_environment;
-        LoadedSampleParticleEffect m_particleEffect;
-        LoadedSampleParticleEffect m_smokeEffect;
-        SceneECS::SceneEntityRef m_waterSurface{};
-        SceneECS::SceneEntityRef m_particleEmitter{};
-        SceneECS::SceneEntityRef m_smokeEmitter{};
         SampleRenderPath m_renderPath = SampleRenderPath::Auto;
         std::string m_failure;
         bool m_environmentRequested = false;
         bool m_modelsPlaced = false;
-        bool m_waterCreated = false;
-        bool m_particleEpochStarted = false;
-        bool m_particleEpochResetQueued = false;
-        bool m_particleEpochApplied = false;
-        bool m_smokeEpochResetQueued = false;
-        bool m_smokeEpochApplied = false;
+        bool m_epochStarted = false;
         bool m_directionalLightCreated = false;
         bool m_toneMappingObserved = false;
         bool m_temporalAAObserved = false;
         bool m_shadowObserved = false;
         bool m_translucencyObserved = false;
-        bool m_particleObserved = false;
-        bool m_smokeObserved = false;
-        bool m_waterObserved = false;
         bool m_toneMappingCapabilityPublished = false;
         bool m_temporalAACapabilityPublished = false;
         bool m_shadowCapabilityPublished = false;
         bool m_translucencyCapabilityPublished = false;
-        bool m_particleCapabilityPublished = false;
-        bool m_waterCapabilityPublished = false;
 
         friend class RenderQualityLabSampleValidationAccess;
     };

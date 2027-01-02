@@ -94,7 +94,7 @@ namespace
             // t7[8] fixed-capacity local probes, t15 exact pre-exposed base indirect
             // specular, t16 committed exposure state, t17 dimensionless specular
             // response, and s19 the shared linear-clamp sampler. The sparse bindings
-            // keep the descriptor ABI identical across DX12, Vulkan, and Metal.
+            // keep the descriptor ABI identical across DX12 and Vulkan.
             for (uint32 binding = 1; binding <= 6; ++binding)
             {
                 setLayoutDesc.AddBinding(binding, RHIBindingType::SampledTexture,
@@ -563,10 +563,6 @@ namespace
                 shader.entryPoint = "PSMain";
                 shader.stage = RHIShaderStage::Pixel;
                 shader.backend = m_device->GetBackendType();
-                if (shader.backend == RHIBackendType::DX11)
-                {
-                    shader.targetProfile = "ps_5_0";
-                }
 
                 auto loaded = m_loader->LoadFromFile(m_device, shader);
                 if (!loaded.compileResult.success || !loaded.shader)
@@ -631,7 +627,6 @@ namespace
                 request.entryPoint = "PSRaw";
                 request.stage = RHIShaderStage::Pixel;
                 request.backend = m_device->GetBackendType();
-                if (request.backend == RHIBackendType::DX11) request.targetProfile = "ps_5_0";
                 auto loaded = m_loader->LoadFromFile(m_device, request);
                 if (!loaded.compileResult.success || !loaded.shader)
                 {
@@ -709,8 +704,6 @@ namespace
                 shader.entryPoint = allowHistory ? "PSMain" : "PSNoHistory";
                 shader.stage = RHIShaderStage::Pixel;
                 shader.backend = m_device->GetBackendType();
-                if (m_device->GetBackendType() == RHIBackendType::DX11)
-                    shader.targetProfile = "ps_5_0";
                 auto loaded = m_loader->LoadFromFile(m_device, shader);
                 if (!loaded.compileResult.success || !loaded.shader)
                 {

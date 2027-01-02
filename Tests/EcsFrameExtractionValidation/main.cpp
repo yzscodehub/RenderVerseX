@@ -53,17 +53,6 @@ struct TestAssetResolver
     return MakeFrozenSceneObjectId(runtimeId, entity, type, slot);
 }
 
-[[nodiscard]] RenderFeatureSourceIdentity MakeFeatureSource(
-    ECS::SceneRuntimeId sceneRuntimeId,
-    ECS::EntityHandle entity)
-{
-    return {
-        .sceneRuntimeId = sceneRuntimeId.GetValue(),
-        .entitySlot = entity.GetIndex(),
-        .entityGeneration = entity.GetGeneration(),
-    };
-}
-
 [[nodiscard]] FrozenSceneMesh MakeMesh(
     ECS::SceneRuntimeId runtimeId,
     uint32 entityIndex,
@@ -193,77 +182,6 @@ void AddReflectionProbe(FrozenSceneSnapshot& snapshot,
     probe.transformSourceRevision = 9;
     probe.visibilityWriteVersion = 10;
     snapshot.reflectionProbes.push_back(std::move(probe));
-}
-
-void AddTypedFeatureSources(FrozenSceneSnapshot& snapshot)
-{
-    const ECS::EntityHandle particleEntity = ECS::EntityHandle::Create(41, 0);
-    FrozenSceneParticle particle;
-    particle.id = MakeId(snapshot.sceneRuntimeId,
-                         particleEntity,
-                         FrozenSceneObjectType::Particle);
-    particle.sourceEntity = particleEntity;
-    particle.payloadRevision = 11;
-    particle.state.header.captureSequence = 1;
-    particle.state.header.configurationRevision = particle.payloadRevision;
-    particle.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, particleEntity);
-    snapshot.particles.push_back(std::move(particle));
-
-    const ECS::EntityHandle waterEntity = ECS::EntityHandle::Create(42, 0);
-    FrozenSceneWater water;
-    water.id = MakeId(snapshot.sceneRuntimeId,
-                      waterEntity,
-                      FrozenSceneObjectType::Water);
-    water.sourceEntity = waterEntity;
-    water.payloadRevision = 12;
-    water.state.payloadStatus = WaterRenderSnapshotPayloadStatus::Ready;
-    water.state.componentId = 4201;
-    water.state.surfaceAssetId = {.value = 421};
-    water.state.materialAssetId = {.value = 422};
-    water.state.worldBounds = AABB({-5.8f, -4.5f, -10.8f}, {5.8f, 0.5f, 10.8f});
-    water.state.size = {10.0f, 20.0f};
-    water.state.depth = 4.0f;
-    water.state.gerstnerWaves.waveCount = 1;
-    water.state.gerstnerWaves.waves[0] = {
-        .direction = {1.0f, 0.0f}, .amplitude = 0.5f,
-        .wavelength = 8.0f, .steepness = 0.5f,
-        .speed = 1.0f, .phaseOffsetRadians = 0.0f,
-    };
-    static_cast<void>(CanonicalizeWaterGerstnerWaveSet(water.state.gerstnerWaves));
-    water.state.shallowColor = {0.02f, 0.24f, 0.30f};
-    water.state.deepColor = {0.005f, 0.04f, 0.10f};
-    water.state.foamColor = {0.92f, 0.96f, 1.0f};
-    water.state.absorptionCoefficient = {0.15f, 0.06f, 0.02f};
-    water.state.transparency = 0.72f;
-    water.state.reflectionStrength = 0.65f;
-    water.state.refractionStrength = 0.08f;
-    water.state.roughness = 0.08f;
-    water.state.normalScale = 1.0f;
-    water.state.foamIntensity = 1.0f;
-    water.state.foamCrestThreshold = 0.62f;
-    water.state.reflectionEnabled = true;
-    water.state.refractionEnabled = true;
-    water.state.foamEnabled = true;
-    water.state.contentHash = water.state.ComputeContentHash();
-    water.state.header.captureSequence = 1;
-    water.state.header.configurationRevision = water.payloadRevision;
-    water.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, waterEntity);
-    snapshot.water.push_back(std::move(water));
-
-    const ECS::EntityHandle terrainEntity = ECS::EntityHandle::Create(43, 0);
-    FrozenSceneTerrain terrain;
-    terrain.id = MakeId(snapshot.sceneRuntimeId,
-                        terrainEntity,
-                        FrozenSceneObjectType::Terrain);
-    terrain.sourceEntity = terrainEntity;
-    terrain.payloadRevision = 13;
-    terrain.state.header.captureSequence = 1;
-    terrain.state.header.configurationRevision = terrain.payloadRevision;
-    terrain.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, terrainEntity);
-    snapshot.terrain.push_back(std::move(terrain));
 }
 
 [[nodiscard]] EcsFrozenSceneBridgeOutput MakeBridgeOutput(
@@ -629,7 +547,6 @@ TEST(EcsFrameExtractionValidation,
     const auto resolution = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     ASSERT_EQ(resolution.bindingCount, 1U);
     EXPECT_EQ(resolution.bindings[0].correlation.value, 815U);
-    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 4U);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -909,7 +826,6 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_EQ(resolution.bindingCount, 1u);
     EXPECT_EQ(resolution.bindings[0].correlation.value, 7001u);
     EXPECT_EQ(resolution.bindings[0].targetSceneRevision, 2u);
-    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 2u);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -1146,7 +1062,9 @@ TEST(EcsFrameExtractionValidation,
         extractor.ResolveLastPublication(
             EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
     EXPECT_TRUE(sceneOnly);
-    EXPECT_TRUE(sceneOnly.Empty());
+    ASSERT_EQ(sceneOnly.bindingCount, 1U);
+    EXPECT_EQ(sceneOnly.bindings[0].correlation.value, 701U);
+    EXPECT_EQ(sceneOnly.bindings[0].targetSceneRevision, 2U);
     EXPECT_EQ(extractor.GetAcceptedSceneRevision(), 2U);
     EXPECT_EQ(extractor.GetAcceptedFrameSequence(), 1U);
 
@@ -1166,58 +1084,8 @@ TEST(EcsFrameExtractionValidation,
     const EcsRenderSceneRetirementResolution recovered =
         extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     ASSERT_TRUE(recovered);
-    ASSERT_EQ(recovered.bindingCount, 1U);
-    EXPECT_EQ(recovered.bindings[0].correlation.value, 701U);
-    EXPECT_EQ(recovered.bindings[0].targetSceneRevision, 2U);
-    EXPECT_EQ(recovered.bindings[0].minimumFrameSequence, 3U);
+    EXPECT_TRUE(recovered.Empty());
     EXPECT_EQ(extractor.GetAcceptedFrameSequence(), 3U);
-}
-
-TEST(EcsFrameExtractionValidation,
-     SceneOnlyRemovalReappearingBeforePresentationRearmsTheExactBarrier)
-{
-    TestAssetResolver resolver = MakeResolver();
-    EcsFrameExtractor extractor;
-    const ECS::SceneRuntimeId runtime{126};
-    const EcsRenderSceneRetirementMember meshMember{
-        ECS::EntityHandle::Create(11, 1),
-        EcsRenderSceneRetainedMemberType::Mesh};
-
-    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 1),
-                                  MakeBridgeOutput(runtime, 1))
-                    .IsComplete());
-    ASSERT_TRUE(extractor.ResolveLastPublication(
-        EcsFramePublicationDisposition::Accepted));
-    ASSERT_TRUE(extractor.SubmitRetirementBarrier(
-                    MakeBarrier(runtime, 706, {meshMember}))
-                    .IsAccepted());
-
-    EcsFrozenSceneBridgeOutput removed = MakeBridgeOutput(runtime, 2);
-    RemoveMesh(removed, 101);
-    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 2), removed).IsComplete());
-    const EcsRenderSceneRetirementResolution sceneOnly =
-        extractor.ResolveLastPublication(
-            EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
-    ASSERT_TRUE(sceneOnly.resolvedCandidate);
-    EXPECT_TRUE(sceneOnly.Empty());
-
-    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 3),
-                                  MakeBridgeOutput(runtime, 3))
-                    .IsComplete());
-    const EcsRenderSceneRetirementResolution reintroduced =
-        extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    EXPECT_TRUE(reintroduced.resolvedCandidate);
-    EXPECT_TRUE(reintroduced.Empty());
-
-    EcsFrozenSceneBridgeOutput removedAgain = MakeBridgeOutput(runtime, 4);
-    RemoveMesh(removedAgain, 101);
-    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 4), removedAgain).IsComplete());
-    const EcsRenderSceneRetirementResolution released =
-        extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    ASSERT_EQ(released.bindingCount, 1U);
-    EXPECT_EQ(released.bindings[0].correlation.value, 706U);
-    EXPECT_EQ(released.bindings[0].targetSceneRevision, 4U);
-    EXPECT_EQ(released.bindings[0].minimumFrameSequence, 4U);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -1301,7 +1169,6 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_EQ(resolution.bindingCount, 1U);
     EXPECT_EQ(resolution.bindings[0].correlation.value, 711U);
     EXPECT_EQ(resolution.bindings[0].targetSceneRevision, 2U);
-    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 2U);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -1345,11 +1212,9 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_EQ(result.bindingCount, 1U);
     EXPECT_EQ(result.bindings[0].correlation.value, 712U);
     EXPECT_EQ(result.bindings[0].targetSceneRevision, 3U);
-    EXPECT_EQ(result.bindings[0].minimumFrameSequence, 5U);
 }
 
-TEST(EcsFrameExtractionValidation,
-     SceneOnlySkyboxReplacementRearmsOnReappearanceAndWaitsForAcceptedFrame)
+TEST(EcsFrameExtractionValidation, SceneOnlySkyboxReplacementReleasesItsBarrierWithoutAFrame)
 {
     TestAssetResolver resolver = MakeResolver();
     EcsFrameExtractor extractor;
@@ -1366,34 +1231,22 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_TRUE(extractor.SubmitRetirementBarrier(MakeBarrier(
         runtime, 713, {{first, EcsRenderSceneRetainedMemberType::Skybox}})).IsAccepted());
 
-    for (uint64 sequence : {2u, 4u})
-    {
-        const auto replacement = extract(sequence, second);
-        ASSERT_TRUE(replacement.IsComplete());
-        ASSERT_NE(replacement.sceneUpdate, nullptr);
-        EXPECT_FALSE(replacement.sceneUpdate->fullReset);
-        const auto sceneOnly = extractor.ResolveLastPublication(
-            EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
-        ASSERT_TRUE(sceneOnly.resolvedCandidate);
-        EXPECT_TRUE(sceneOnly.Empty());
+    const auto replacement = extract(2, second);
+    ASSERT_TRUE(replacement.IsComplete());
+    ASSERT_NE(replacement.sceneUpdate, nullptr);
+    EXPECT_FALSE(replacement.sceneUpdate->fullReset);
+    const auto sceneOnly =
+        extractor.ResolveLastPublication(EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
+    ASSERT_EQ(sceneOnly.bindingCount, 1U);
+    EXPECT_EQ(sceneOnly.bindings[0].correlation.value, 713U);
+    EXPECT_EQ(sceneOnly.bindings[0].targetSceneRevision, 2U);
 
-        const bool reappears = sequence == 2;
-        const auto reset = extract(sequence + 1, reappears ? first : second);
-        ASSERT_TRUE(reset.IsComplete());
-        ASSERT_NE(reset.sceneUpdate, nullptr);
-        EXPECT_TRUE(reset.sceneUpdate->fullReset);
-        const auto result = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-        if (reappears)
-        {
-            EXPECT_TRUE(result.Empty());
-            continue;
-        }
-        ASSERT_EQ(result.bindingCount, 1U);
-        EXPECT_EQ(result.bindings[0].correlation.value, 713U);
-        EXPECT_EQ(result.bindings[0].targetSceneRevision, 4U);
-        EXPECT_EQ(result.bindings[0].minimumFrameSequence, 5U);
-    }
-    ASSERT_TRUE(extract(6, second).IsFrameOnly());
+    const auto reset = extract(3, second);
+    ASSERT_TRUE(reset.IsComplete());
+    ASSERT_NE(reset.sceneUpdate, nullptr);
+    EXPECT_TRUE(reset.sceneUpdate->fullReset);
+    EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted).Empty());
+    ASSERT_TRUE(extract(4, second).IsFrameOnly());
     EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted).Empty());
 }
 
@@ -1457,7 +1310,6 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_EQ(resolution.bindingCount, 1U);
     EXPECT_EQ(resolution.bindings[0].correlation.value, 721U);
     EXPECT_EQ(resolution.bindings[0].targetSceneRevision, 2U);
-    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 2U);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -1550,36 +1402,3 @@ TEST(EcsFrameExtractionValidation, NumericPoisoningFailsClosedForEveryEcsSourceK
                      .IsComplete());
 }
 
-TEST(EcsFrameExtractionValidation,
-     RejectsFeatureChannelHeadersThatDisagreeWithTheirOuterFrozenSource)
-{
-    TestAssetResolver resolver = MakeResolver();
-    const ECS::SceneRuntimeId runtime{181};
-    const auto expectInvalid = [&](const auto& mutate)
-    {
-        FrozenSceneSnapshot snapshot = MakeSnapshot(runtime, 1);
-        AddTypedFeatureSources(snapshot);
-        EcsFrozenSceneBridgeOutput output;
-        ASSERT_TRUE(EcsFrozenSceneBridge{}.Build(snapshot, output));
-        mutate(output);
-
-        EcsFrameExtractor extractor;
-        const EcsFrameExtractionResult result =
-            extractor.Extract(MakeInput(resolver, 1), output);
-        EXPECT_EQ(result.code, EcsFrameExtractionResultCode::InvalidBridgeOutput);
-        EXPECT_EQ(result.frameV5, nullptr);
-    };
-
-    expectInvalid([](EcsFrozenSceneBridgeOutput& output)
-    {
-        output.particles.front().state.header.source.entitySlot++;
-    });
-    expectInvalid([](EcsFrozenSceneBridgeOutput& output)
-    {
-        output.water.front().state.header.schemaVersion++;
-    });
-    expectInvalid([](EcsFrozenSceneBridgeOutput& output)
-    {
-        output.terrain.front().payloadRevision++;
-    });
-}

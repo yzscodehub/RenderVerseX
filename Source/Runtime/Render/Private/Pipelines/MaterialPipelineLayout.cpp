@@ -39,79 +39,6 @@ namespace
         return expected == RHIBindingType::DynamicUniformBuffer &&
                actual == RHIBindingType::UniformBuffer;
     }
-
-    void BuildDefaultLitContractLayouts(
-        std::vector<RHIDescriptorSetLayoutDesc>& outLayouts,
-        bool useDX11CompactMaterialSamplers)
-    {
-        outLayouts.clear();
-        outLayouts.resize(3);
-
-        auto& frameLayout = outLayouts[0];
-        frameLayout.debugName = "DefaultFrameSetLayout";
-        frameLayout.AddBinding(0, RHIBindingType::UniformBuffer, RHIShaderStage::Vertex | RHIShaderStage::Pixel);
-        frameLayout.AddBinding(1, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(2, RHIBindingType::Sampler, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(3, RHIBindingType::UniformBuffer, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(4, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(5, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(6, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(7, RHIBindingType::UniformBuffer, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(8, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(9, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(10, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(11, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(12, RHIBindingType::SampledTexture, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(13, RHIBindingType::Sampler, RHIShaderStage::Pixel);
-        frameLayout.AddBinding(MaterialPipelineLayout::DefaultLitExposureStateBinding,
-                               RHIBindingType::ShaderResourceBuffer,
-                               RHIShaderStage::Pixel);
-        frameLayout.AddBinding(MaterialPipelineLayout::DefaultLitAmbientOcclusionBinding,
-                               RHIBindingType::SampledTexture,
-                               RHIShaderStage::Pixel);
-        frameLayout.AddBinding(MaterialPipelineLayout::DefaultLitOpaqueSceneColorPyramidBinding,
-                               RHIBindingType::SampledTexture,
-                               RHIShaderStage::Pixel);
-        frameLayout.AddBinding(MaterialPipelineLayout::DefaultLitLocalShadowAtlasBinding,
-                               RHIBindingType::SampledTexture,
-                               RHIShaderStage::Pixel);
-        frameLayout.AddBinding(
-            MaterialPipelineLayout::DefaultLitFroxelVolumetricLightingBinding,
-            RHIBindingType::SampledTexture,
-            RHIShaderStage::Pixel);
-        frameLayout.AddBinding(
-            MaterialPipelineLayout::DefaultLitTransmissionDepthPyramidBinding,
-            RHIBindingType::SampledTexture,
-            RHIShaderStage::Pixel);
-
-        auto& objectLayout = outLayouts[1];
-        objectLayout.debugName = "DefaultObjectSetLayout";
-        objectLayout.AddDynamicBinding(0, RHIBindingType::UniformBuffer, RHIShaderStage::Vertex);
-        objectLayout.AddBinding(1, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Vertex);
-        objectLayout.AddBinding(2, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Vertex);
-        objectLayout.AddBinding(3, RHIBindingType::ShaderResourceBuffer, RHIShaderStage::Vertex);
-
-        auto& materialLayout = outLayouts[2];
-        materialLayout.debugName = "DefaultMaterialSetLayout";
-        materialLayout.AddDynamicBinding(0, RHIBindingType::UniformBuffer, RHIShaderStage::Pixel);
-        for (uint32 slot = 0; slot < RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT; ++slot)
-        {
-            materialLayout.AddBinding(1 + slot, RHIBindingType::SampledTexture,
-                                      RHIShaderStage::Pixel);
-        }
-        const uint32 materialSamplerSlotCount =
-            useDX11CompactMaterialSamplers ? 8u
-                                           : RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT;
-        for (uint32 slot = 0; slot < materialSamplerSlotCount; ++slot)
-        {
-            materialLayout.AddBinding(1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT + slot,
-                                      RHIBindingType::Sampler,
-                                      RHIShaderStage::Pixel);
-        }
-        materialLayout.AddBinding(1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT * 2,
-                                  RHIBindingType::ShaderResourceBuffer,
-                                  RHIShaderStage::Pixel);
-    }
 }
 
 bool MaterialPipelineLayout::Initialize(
@@ -170,15 +97,6 @@ bool MaterialPipelineLayout::BuildReflectedDefaultLitLayouts(
     {
         error = "Shader compile results are missing";
         return false;
-    }
-
-    if (backend == RHIBackendType::DX11)
-    {
-        // DX11 shader reflection does not reliably preserve HLSL register spaces.
-        // DefaultLit has a stable public set0/set1/set2 contract, so keep that
-        // contract explicit instead of trusting a lossy reflection remap.
-        BuildDefaultLitContractLayouts(outLayouts, true);
-        return ValidateDefaultLitLayouts(backend, outLayouts, error);
     }
 
     if (vertex->reflection.resources.empty() &&
@@ -259,14 +177,8 @@ bool MaterialPipelineLayout::BuildReflectedDefaultLitLayouts(
         ensureBinding(outLayouts[2], binding, RHIBindingType::SampledTexture,
                       RHIShaderStage::Pixel);
     }
-    const uint32 materialSamplerSlotCount =
-        (backend == RHIBackendType::DX11 || backend == RHIBackendType::Metal)
-            ? 8u
-            : RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT;
     for (uint32 binding = 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT;
-         binding < 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT +
-                 materialSamplerSlotCount;
-         ++binding)
+         binding < 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT; ++binding)
     {
         ensureBinding(outLayouts[2], binding, RHIBindingType::Sampler,
                       RHIShaderStage::Pixel);
@@ -417,14 +329,8 @@ bool MaterialPipelineLayout::ValidateDefaultLitLayouts(
             return false;
     }
 
-    const uint32 materialSamplerSlotCount =
-        (backend == RHIBackendType::DX11 || backend == RHIBackendType::Metal)
-            ? 8u
-            : RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT;
     for (uint32 binding = 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT;
-         binding < 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT +
-                 materialSamplerSlotCount;
-         ++binding)
+         binding < 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT; ++binding)
     {
         if (!requireBinding(2, binding, RHIBindingType::Sampler))
             return false;
@@ -433,26 +339,6 @@ bool MaterialPipelineLayout::ValidateDefaultLitLayouts(
     if (!requireBinding(2, 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT * 2,
                         RHIBindingType::ShaderResourceBuffer))
         return false;
-
-    const bool compactMaterialSamplers = backend == RHIBackendType::DX11 || backend == RHIBackendType::Metal;
-    if (compactMaterialSamplers)
-    {
-        for (const RHIBindingLayoutEntry& entry : layouts[2].entries)
-        {
-            if (entry.type != RHIBindingType::Sampler)
-            {
-                continue;
-            }
-            if (entry.binding < 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT ||
-                entry.binding >= 1 + RVX_MATERIAL_GPU_TEXTURE_SLOT_COUNT +
-                    materialSamplerSlotCount)
-            {
-                error = "Compact material sampler ABI contains an unsupported set 2 sampler binding " +
-                    std::to_string(entry.binding);
-                return false;
-            }
-        }
-    }
 
     return true;
 }

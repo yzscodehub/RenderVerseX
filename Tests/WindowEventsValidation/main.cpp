@@ -1,6 +1,5 @@
 #include "Core/Log.h"
 #include "Runtime/Window/WindowSubsystem.h"
-#include "UI/UI.h"
 
 #include <gtest/gtest.h>
 
@@ -46,7 +45,6 @@ namespace RVX
             void* GetNativeHandle() const override { return nullptr; }
             void* GetInternalHandle() const override { return nullptr; }
             HAL::WindowRenderSurfaceHandles CaptureRenderSurfaceHandles() override { return observed; }
-            void ReleaseGraphicsContextFromCurrentThread() override {}
 
             HAL::WindowRenderSurfaceHandles observed{
                 .nativeWindow = 1, .backendWindow = 1, .width = 320, .height = 200
@@ -150,7 +148,7 @@ namespace RVX
         EXPECT_GT(notifiedHeight, initialHeight);
     }
 
-    TEST_F(WindowEventsValidation, ContentScaleNotificationUpdatesUiLayoutAndHitTesting)
+    TEST_F(WindowEventsValidation, ContentScaleChangeIsPublishedOnce)
     {
         WindowSubsystem window;
         auto scripted = std::make_unique<ScriptedWindow>();
@@ -159,58 +157,23 @@ namespace RVX
         window.Tick(0.0f);
         const auto initial = window.CaptureRenderSurface();
 
-        UI::UIContext ui;
-        ASSERT_TRUE(ui.Initialize({.width = initial.width, .height = initial.height}));
-        uint32 clicks = 0;
-        auto button = UI::Button::Create("Scale");
-        button->SetSize(40.0f, 30.0f);
-        button->SetOnClick([&](const UI::UIEvent&) { ++clicks; });
-        ui.GetCanvas().AddWidget(button);
-        UI::UIFrameDesc frame;
-        frame.width = initial.width;
-        frame.height = initial.height;
-        frame.deltaTime = 0.5f;
-        frame.scaleFactor = initial.contentScale;
-        frame.input.mousePosition = Vec2(60.0f, 20.0f);
-        const auto click = [&] {
-            for (bool pressed : {true, false})
-            {
-                frame.input.SetMouseButtonDown(UI::UIMouseButton::Left, pressed);
-                ASSERT_TRUE(ui.BeginFrame(frame));
-                ui.EndFrame();
-            }
-        };
-        click();
-        EXPECT_EQ(clicks, 0u);
-        const float initialHeight = ui.GetTheme().metrics.controlHeight;
-
-        // A host owning both modules routes only its own surface to its
-        // UI context. The UI module itself remains independent of the HAL.
         uint32 notifications = 0;
         const auto binding = EventBus::Get().SubscribeScoped<HAL::WindowContentScaleChangedEvent>(
             [&](const HAL::WindowContentScaleChangedEvent& event) {
-                if (event.backendWindow != initial.backendWindow)
-                    return;
                 ++notifications;
+                EXPECT_EQ(event.backendWindow, initial.backendWindow);
                 EXPECT_EQ(event.generation, window.GetRenderSurfaceGeneration());
+                EXPECT_FLOAT_EQ(event.contentScale, 2.0f);
                 EXPECT_FLOAT_EQ(event.contentScale, window.GetDpiScale());
-                frame.scaleFactor = event.contentScale;
             });
         native.observed.contentScale = 2.0f;
         window.Tick(0.0f);
         window.Tick(0.0f);
-        ASSERT_EQ(notifications, 1u);
-        click();
-        EXPECT_EQ(clicks, 1u);
-        EXPECT_EQ(ui.GetWidth(), initial.width);
-        EXPECT_EQ(ui.GetHeight(), initial.height);
-        EXPECT_FLOAT_EQ(ui.GetInputScaleFactor(), 2.0f);
-        EXPECT_FLOAT_EQ(ui.GetTheme().metrics.controlHeight, initialHeight * 2.0f);
+        EXPECT_EQ(notifications, 1u);
         native.observed.width += 16;
         native.observed.contentScale = 1.5f;
         window.Tick(0.0f);
         EXPECT_EQ(notifications, 1u); // The size event carries the combined change.
-        ui.Shutdown();
     }
 
     TEST_F(WindowEventsValidation, ScaleAndBindingCommitWithoutSpuriousResize)

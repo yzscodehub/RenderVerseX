@@ -23,7 +23,6 @@ namespace RVX
         Animation,
         VFX,
         Environment,
-        Physics,
         Systems,
         Qualification
     };
@@ -99,7 +98,6 @@ namespace RVX
             case SampleDomain::Animation: return "animation";
             case SampleDomain::VFX: return "vfx";
             case SampleDomain::Environment: return "environment";
-            case SampleDomain::Physics: return "physics";
             case SampleDomain::Systems: return "systems";
             case SampleDomain::Qualification: return "qualification";
             default: return "invalid";
@@ -343,12 +341,6 @@ namespace RVX
             SampleWorkloadScale::PullRequest;
         /** Catalog animation assets required in addition to the primary model. */
         std::vector<std::string> requiredAnimationAssetIds;
-        /**
-         * Cooked particle effects admitted in deterministic scenario order.
-         * Empty preserves the legacy single `defaultEffectAssetId` contract;
-         * non-empty is the complete runtime effect set, not a hint.
-         */
-        std::vector<std::string> requiredEffectAssetIds;
         /** Catalog assets whose CookManifest admission must pass before setup. */
         std::vector<std::string> requiredCookedAssetIds;
         /** Product-facing classification; the machine manifest is authoritative. */
@@ -359,8 +351,6 @@ namespace RVX
         std::string visualContractId;
         /** Whether captures must use the deterministic qualification timeline. */
         bool deterministicQualification = false;
-        /** Cooked-only primary effect asset used by an effect-focused VFX scenario. */
-        std::string defaultEffectAssetId;
         /** Per-object deformation data is required in all raster consumers. */
         bool requiresPerObjectBindings = false;
     };

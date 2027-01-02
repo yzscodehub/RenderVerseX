@@ -57,19 +57,11 @@ namespace RVX
         std::vector<uint64> lights;
         std::vector<uint64> decals;
         std::vector<uint64> probes;
-        std::vector<uint64> particles;
-        std::vector<uint64> water;
-        std::vector<uint64> terrain;
-        std::vector<uint64> landscape;
-        std::vector<uint64> vegetation;
-        std::vector<uint64> rivers;
 
         [[nodiscard]] bool Empty() const noexcept
         {
-            return !fullReset && !skyChanged && !environmentChanged &&
-                   primitives.empty() && lights.empty() && decals.empty() &&
-                   probes.empty() && particles.empty() && water.empty() &&
-                   terrain.empty() && landscape.empty() && vegetation.empty() && rivers.empty();
+            return !fullReset && !skyChanged && !environmentChanged && primitives.empty() && lights.empty() &&
+                decals.empty() && probes.empty();
         }
     };
 
@@ -140,15 +132,6 @@ namespace RVX
         [[nodiscard]] const auto& GetLights() const noexcept { return m_lights; }
         [[nodiscard]] const auto& GetDecals() const noexcept { return m_decals; }
         [[nodiscard]] const auto& GetProbes() const noexcept { return m_probes; }
-        [[nodiscard]] const auto& GetParticles() const noexcept
-        {
-            return m_particles;
-        }
-        [[nodiscard]] const auto& GetWater() const noexcept { return m_water; }
-        [[nodiscard]] const auto& GetTerrain() const noexcept { return m_terrain; }
-        [[nodiscard]] const auto& GetLandscape() const noexcept { return m_landscape; }
-        [[nodiscard]] const auto& GetVegetation() const noexcept { return m_vegetation; }
-        [[nodiscard]] const auto& GetRiver() const noexcept { return m_rivers; }
         [[nodiscard]] const std::optional<RenderSkySnapshot>& GetSky() const noexcept
         {
             return m_sky;
@@ -160,12 +143,6 @@ namespace RVX
         }
 
     private:
-        struct AcceptedFeatureSource
-        {
-            uint32 entityGeneration = 0;
-            uint64 renderId = 0;
-            uint64 captureSequence = 0;
-        };
         struct AcceptedSceneObjectSource
         {
             uint32 entityGeneration = 0;
@@ -174,9 +151,6 @@ namespace RVX
         using SceneObjectSourceSlot = std::pair<uint64, uint32>;
         using SceneObjectGenerationMap =
             std::map<SceneObjectSourceSlot, AcceptedSceneObjectSource>;
-        using FeatureSourceSlot = std::pair<uint64, uint32>;
-        using FeatureGenerationMap =
-            std::map<FeatureSourceSlot, AcceptedFeatureSource>;
 
         struct ChangeJournalEntry
         {
@@ -191,12 +165,6 @@ namespace RVX
             std::vector<uint64> lights;
             std::vector<uint64> decals;
             std::vector<uint64> probes;
-            std::vector<uint64> particles;
-            std::vector<uint64> water;
-            std::vector<uint64> terrain;
-            std::vector<uint64> landscape;
-            std::vector<uint64> vegetation;
-            std::vector<uint64> rivers;
 
             [[nodiscard]] size_t IdStorageBytes() const noexcept;
         };
@@ -218,18 +186,6 @@ namespace RVX
         SceneObjectGenerationMap m_lightGenerations;
         SceneObjectGenerationMap m_decalGenerations;
         SceneObjectGenerationMap m_probeGenerations;
-        std::unordered_map<uint64, ParticleRenderSnapshotItem> m_particles;
-        FeatureGenerationMap m_particleGenerations;
-        std::unordered_map<uint64, WaterRenderSnapshotItem> m_water;
-        std::unordered_map<uint64, TerrainRenderSnapshotItem> m_terrain;
-        std::unordered_map<uint64, LandscapeRenderSnapshotItem> m_landscape;
-        std::unordered_map<uint64, VegetationRenderSnapshotItem> m_vegetation;
-        std::unordered_map<uint64, RiverRenderSnapshotItem> m_rivers;
-        FeatureGenerationMap m_waterGenerations;
-        FeatureGenerationMap m_terrainGenerations;
-        FeatureGenerationMap m_landscapeGenerations;
-        FeatureGenerationMap m_vegetationGenerations;
-        FeatureGenerationMap m_riversGenerations;
         std::optional<RenderSkySnapshot> m_sky;
         std::optional<RenderEnvironmentSnapshot> m_environment;
         std::deque<ChangeJournalEntry> m_changeHistory;

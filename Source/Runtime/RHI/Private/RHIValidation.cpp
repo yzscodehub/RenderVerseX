@@ -17,11 +17,8 @@ namespace RVX
         {
             switch (backendType)
             {
-                case RHIBackendType::DX11:
                 case RHIBackendType::DX12:
                 case RHIBackendType::Vulkan:
-                case RHIBackendType::Metal:
-                case RHIBackendType::OpenGL:
                     return true;
                 case RHIBackendType::None:
                 case RHIBackendType::Auto:
@@ -299,7 +296,6 @@ namespace RVX
         switch (mode)
         {
             case RHIQueueCompletionMode::NativeTimeline: return "NativeTimeline";
-            case RHIQueueCompletionMode::CompatibilityWaitIdle: return "CompatibilityWaitIdle";
             case RHIQueueCompletionMode::None:
             default: return "Unknown";
         }
@@ -574,30 +570,7 @@ namespace RVX
                 fail("native queue timelines cannot use emulated queue fences");
             }
         }
-        else if (topology.completionMode == RHIQueueCompletionMode::CompatibilityWaitIdle)
-        {
-            if (topology.activeDomainCount != 1 ||
-                topology.logicalQueueDomains[0] != GPUQueueDomain::Graphics ||
-                topology.logicalQueueDomains[1] != GPUQueueDomain::Graphics ||
-                topology.logicalQueueDomains[2] != GPUQueueDomain::Graphics)
-            {
-                fail("compatibility completion requires one collapsed Graphics domain");
-            }
-            if (!capabilities.emulatesQueueFences)
-            {
-                fail("compatibility completion must declare emulated queue fences");
-            }
-            if (capabilities.supportsQueueFenceWait)
-            {
-                fail("compatibility completion cannot advertise native queue fence waits");
-            }
-        }
 
-        const bool collapsedGraphicsTopology =
-            topology.activeDomainCount == 1 &&
-            topology.logicalQueueDomains[0] == GPUQueueDomain::Graphics &&
-            topology.logicalQueueDomains[1] == GPUQueueDomain::Graphics &&
-            topology.logicalQueueDomains[2] == GPUQueueDomain::Graphics;
         const bool distinctDX12Topology =
             topology.activeDomainCount == 3 &&
             topology.logicalQueueDomains[0] == GPUQueueDomain::Graphics &&
@@ -616,21 +589,6 @@ namespace RVX
                 if (topology.completionMode != RHIQueueCompletionMode::NativeTimeline)
                 {
                     fail("Vulkan queue topology must publish native timeline completion");
-                }
-                break;
-            case RHIBackendType::Metal:
-                if (topology.completionMode != RHIQueueCompletionMode::NativeTimeline ||
-                    !collapsedGraphicsTopology)
-                {
-                    fail("Metal queue topology must publish its single native Graphics domain");
-                }
-                break;
-            case RHIBackendType::DX11:
-            case RHIBackendType::OpenGL:
-                if (topology.completionMode != RHIQueueCompletionMode::CompatibilityWaitIdle ||
-                    !collapsedGraphicsTopology)
-                {
-                    fail("compatibility backend queue topology must publish one WaitIdle Graphics domain");
                 }
                 break;
             case RHIBackendType::None:
@@ -694,12 +652,6 @@ namespace RVX
             capabilities.vulkan.apiVersion == 0)
         {
             fail("Vulkan capabilities must report apiVersion");
-        }
-
-        if (capabilities.backendType == RHIBackendType::OpenGL &&
-            capabilities.opengl.majorVersion == 0)
-        {
-            fail("OpenGL capabilities must report majorVersion");
         }
 
         result.message = issues.str();
@@ -1064,5 +1016,4 @@ namespace RVX
         ss << "}\n";
         return ss.str();
     }
-
 } // namespace RVX

@@ -101,7 +101,6 @@ namespace RVX
         uint64 fxaaPipelineHash = 0;
         uint64 taaResolvePipelineHash = 0;
         uint64 vignettePipelineHash = 0;
-        uint64 uiPipelineHash = 0;
         uint32 pipelineCreateCount = 0;
         uint32 pipelineCacheHitCount = 0;
         uint32 pipelineCacheMissCount = 0;
@@ -211,7 +210,7 @@ namespace RVX
         {
             return RHIFormat::R8_UNORM;
         }
-        /** Exact independent blend ABI shared by mesh and particle contributors. */
+        /** Exact independent blend ABI shared by all contributors. */
         static RHIBlendState BuildWeightedBlendedOITAccumulationBlendState();
         float GetDepthClearValue() const { return GetDepthClearValue(m_config.reverseZ); }
 
@@ -387,7 +386,7 @@ namespace RVX
          * @brief Return the deferred opaque-lighting compute pipeline.
          *
          * The pipeline is created lazily so compatibility-path startup never
-         * requests a compute pipeline.  DX12, Vulkan, and Metal callers must
+         * requests a compute pipeline.  Callers must
          * treat a null result as a required deferred-recipe failure.
          */
         [[nodiscard]] IDeferredLightingPipelineProvider* GetDeferredLightingPipelines() noexcept
@@ -440,7 +439,7 @@ namespace RVX
         static constexpr uint32 DefaultLitLocalShadowAtlasBinding = MaterialPipelineLayout::DefaultLitLocalShadowAtlasBinding;
         /**
          * Immutable froxel-scattering/transmittance Texture3D SRV.  The
-         * texture is sampled by transparent, water, and particle raster work
+         * texture is sampled by transparent raster work
          * through the existing frame-set linear-clamp sampler at s13.
          */
         static constexpr uint32 DefaultLitFroxelVolumetricLightingBinding = MaterialPipelineLayout::DefaultLitFroxelVolumetricLightingBinding;
@@ -708,8 +707,6 @@ namespace RVX
         /**
          * @brief Get the RHI-backed UI overlay pipeline
          */
-        RHIPipeline* GetUIPipeline() const { return m_uiPipeline.Get(); }
-        RHIPipeline* GetUIPipeline(RHIFormat outputFormat);
 
         /**
          * @brief Get the ray-traced directional shadow pipeline, when supported by the backend.
@@ -782,8 +779,6 @@ namespace RVX
         /**
          * @brief Get the runtime UI overlay pipeline layout
          */
-        RHIPipelineLayout* GetUILayout() const { return m_uiPipelineLayout.Get(); }
-        RHIDescriptorSetLayout* GetUITextureSetLayout() const { return m_uiTextureSetLayout.Get(); }
 
         /**
          * @brief Get the ray-traced reflection denoise fullscreen pipeline layout
@@ -829,6 +824,7 @@ namespace RVX
 
         /** @brief Strong neutral cubemap used when no admitted reflection source exists. */
         RHITextureRef GetFallbackEnvironmentIBLCubemapTexture() const;
+        RHITextureView* GetFallbackEnvironmentIBLCubemapView() const;
 
         /** @brief Descriptor layout for screen HDR/depth/normal/material outline inputs. */
         RHIDescriptorSetLayout* GetScreenSpaceOutlineSetLayout() const;
@@ -1232,7 +1228,6 @@ namespace RVX
         bool CreateSSRPipelineLayout();
         bool CreateScreenSpaceOutlinePipelineLayout();
         bool CreateScreenSpaceOutlineVerifierPipelineLayout();
-        bool CreateUIPipelineLayout();
         bool CreateSkyboxPipelineLayout();
         bool CreatePipeline();
         enum class TransportPixel : uint8 { Main, Surface, Translucency, Count };
@@ -1344,7 +1339,6 @@ namespace RVX
                 DefaultLitDirectVertexInputMode::Skinned,
             MaterialCullMode cullMode = MaterialCullMode::Back,
             bool reverseWinding = false);
-        RHIPipelineRef GetOrCreateUIPipeline(RHIFormat outputFormat);
         bool CreateExposurePostProcessPipelineLayout();
         RHIGraphicsPipelineDesc BuildDefaultLitPipelineDesc(const char* debugName,
                                                             const RHIDepthStencilState& depthStencilState,
@@ -1418,7 +1412,6 @@ namespace RVX
             DefaultLitDirectVertexInputMode inputMode,
             MaterialCullMode cullMode,
             bool reverseWinding) const;
-        RHIGraphicsPipelineDesc BuildUIPipelineDesc(RHIFormat outputFormat) const;
         bool CreateObjectConstantBuffer();
         bool EnsureObjectInstanceFallbackBuffer();
         bool EnsureObjectSkinningPaletteFallbackBuffers();
@@ -1531,8 +1524,6 @@ namespace RVX
         RHIShaderRef m_taaResolvePixelShader;
         RHIShaderRef m_vignetteVertexShader;
         RHIShaderRef m_vignettePixelShader;
-        RHIShaderRef m_uiVertexShader;
-        RHIShaderRef m_uiPixelShader;
         std::unique_ptr<ShaderProgramMetadata> m_vsCompileResult;
         std::unique_ptr<ShaderProgramMetadata> m_rigidVsCompileResult;
         std::unique_ptr<ShaderProgramMetadata> m_gpuDrivenVsCompileResult;
@@ -1593,15 +1584,11 @@ namespace RVX
         std::unique_ptr<ShaderProgramMetadata> m_taaResolvePsCompileResult;
         std::unique_ptr<ShaderProgramMetadata> m_vignetteVsCompileResult;
         std::unique_ptr<ShaderProgramMetadata> m_vignettePsCompileResult;
-        std::unique_ptr<ShaderProgramMetadata> m_uiVsCompileResult;
-        std::unique_ptr<ShaderProgramMetadata> m_uiPsCompileResult;
 
         // Descriptor set layouts and pipeline layout
         MaterialPipelineLayout m_materialLayout;
         RHIDescriptorSetLayoutRef m_gpuSceneRasterObjectSetLayout;
         RHIPipelineLayoutRef m_gpuSceneRasterPipelineLayout;
-        RHIDescriptorSetLayoutRef m_uiTextureSetLayout;
-        RHIPipelineLayoutRef m_uiPipelineLayout;
         RHIDescriptorSetLayoutRef m_skyboxSetLayout;
         RHIPipelineLayoutRef m_skyboxPipelineLayout;
 
@@ -1628,7 +1615,6 @@ namespace RVX
         RHIPipelineRef m_rigidObjectVelocityPipeline;
         RHIPipelineRef m_maskedObjectVelocityPipeline;
         RHIPipelineRef m_rigidMaskedObjectVelocityPipeline;
-        RHIPipelineRef m_uiPipeline;
         PipelineStateStore m_pipelineStateStore;
         std::unique_ptr<IToneBloomPipelines> m_toneBloom;
         std::unique_ptr<IPostProcessPipelines> m_postProcessPipelines;
@@ -1645,5 +1631,4 @@ namespace RVX
         RHIFormat m_postProcessIntermediateFormat = RHIFormat::RGBA8_UNORM;
         RHIFormat m_toneMappingOutputFormat = RHIFormat::RGBA8_UNORM;
     };
-
 } // namespace RVX

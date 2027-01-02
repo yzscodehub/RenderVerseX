@@ -66,6 +66,7 @@ namespace RVX
         uint32 m_bufferCount = 3;
         bool m_vsync = true;
         bool m_tearingSupported = false;
+        bool m_occluded = false;
 
         uint32 m_currentBackBufferIndex = 0;
 

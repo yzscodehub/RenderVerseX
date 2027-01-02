@@ -517,14 +517,12 @@ namespace
             RVX::ResourceSceneAdapters::EcsSceneAssetRetirementToken token) const override
         {
             return {
-                .state = m_presented ?
-                             RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Presented :
-                             RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending,
-                .request = token.IsValid() && token.value <= m_requests.size() ?
-                    m_requests[token.value - 1] :
-                    RVX::ResourceSceneAdapters::EcsSceneAssetRetirementRequest{},
+                .state = m_presented ? RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Completed
+                                     : RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending,
+                .request = token.IsValid() && token.value <= m_requests.size()
+                    ? m_requests[token.value - 1]
+                    : RVX::ResourceSceneAdapters::EcsSceneAssetRetirementRequest{},
                 .appliedRenderSceneRevision = m_presented ? 1u : 0u,
-                .presentedFrameSequence = m_presented ? 1u : 0u,
             };
         }
 
@@ -576,12 +574,11 @@ namespace
         QueryRetirementProof(RVX::ResourceSceneAdapters::EcsSceneAssetRetirementToken) const override
         {
             return {
-                .state = m_acceptSubsequentRetirement ?
-                             RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Presented :
-                             RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending,
+                .state = m_acceptSubsequentRetirement
+                    ? RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Completed
+                    : RVX::ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending,
                 .request = m_request,
                 .appliedRenderSceneRevision = m_acceptSubsequentRetirement ? 1u : 0u,
-                .presentedFrameSequence = m_acceptSubsequentRetirement ? 1u : 0u,
             };
         }
 

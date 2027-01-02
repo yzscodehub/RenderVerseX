@@ -7,7 +7,7 @@ param(
     [ValidateSet('Debug', 'Release', 'RelWithDebInfo')][string]$Configuration = 'Release',
     [ValidateSet('dx12', 'vulkan')][string]$Backend = 'dx12',
     [ValidateSet('bistro-showcase', 'roadside-station', 'authored-living-room', 'rainfall-gorge',
-        'gpu-driven', 'pbr-materials', 'rendering-stress')]
+        'rendering-stress')]
     [string[]]$Scenes = @('bistro-showcase'),
     [ValidateSet('deferred', 'forward-plus')][string]$Pipeline = 'deferred',
     [ValidateSet('pr', 'nightly', 'qualification')][string]$StressScale = 'pr',
@@ -60,8 +60,6 @@ function Get-DrawScene([string]$Name, [string]$Scale) {
         'roadside-station' { return @{ package='RoadsideStationCooked'; view='hero'; tick=120; quality='high'; spots=2 } }
         'authored-living-room' { return @{ package='AuthoredLivingRoomCooked'; view='hero'; tick=120; quality='high'; spots=0 } }
         'rainfall-gorge' { throw 'Rainfall Gorge requires per-object wind deformation. GPU-Driven comparison is unsupported.' }
-        'gpu-driven' { return @{ package=$null; view='benchmark'; tick=120; quality='low' } }
-        'pbr-materials' { return @{ package=$null; view='hero'; tick=120; quality='high' } }
         'rendering-stress' { return @{ package=$null; view="benchmark-$Scale"; tick=600; quality='low' } }
         default { throw "Unknown comparison scene: $Name" }
     }

@@ -688,7 +688,7 @@ namespace
         const char* argv[] = {
             "BasicRHI",
             "--backend",
-            "dx11",
+            "vulkan",
             "--smoke",
             "--frames",
             "1",
@@ -720,7 +720,7 @@ namespace
             &error))
             << error;
 
-        EXPECT_EQ(options.backend, RVX::RHIBackendType::DX11);
+        EXPECT_EQ(options.backend, RVX::RHIBackendType::Vulkan);
         EXPECT_TRUE(options.smoke);
         EXPECT_EQ(options.frames, 1u);
         EXPECT_EQ(options.screenshotPath, "actual.ppm");
@@ -739,8 +739,7 @@ namespace
 
     TEST(SampleCLIValidation, SceneCaptureDefaultsToQHD)
     {
-        const char* argv[] = {"RenderVerseSamples", "--sample", "pbr-materials",
-                              "--screenshot", "scene.ppm"};
+        const char* argv[] = {"RenderVerseSamples", "--sample", "stylized-materials", "--screenshot", "scene.ppm"};
         RVX::SampleRunnerCLIOptions options;
         std::string error;
         ASSERT_TRUE(RVX::ParseSampleRunnerCLI(
@@ -1347,8 +1346,7 @@ namespace
         EXPECT_FALSE(capture.HasMatchingCompletedPixelProbe());
     }
 
-    TEST(SampleCLIValidation,
-         ScreenshotWriterNormalizesBottomLeftCaptureRowsToTopDownPpm)
+    TEST(SampleCLIValidation, ScreenshotWriterKeepsTheOrderOfRowsAndColors)
     {
         RVX::RenderFrameCaptureResult capture;
         capture.code = RVX::RenderFrameCaptureResultCode::Completed;
@@ -1359,15 +1357,12 @@ namespace
         capture.rowPitch = 8;
         capture.bytesPerPixel = 4;
         capture.format = RVX::RHIFormat::RGBA8_UNORM;
-        capture.originBottomLeft = true;
         capture.bytes = {
             0, 0, 255, 255, 0, 255, 0, 255,
             255, 0, 0, 255, 255, 255, 255, 255,
         };
 
-        const std::filesystem::path output =
-            std::filesystem::path(::testing::TempDir()) /
-            "rvx-screenshot-bottom-left-normalization.ppm";
+        const std::filesystem::path output = std::filesystem::path(::testing::TempDir()) / "rvx-screenshot-rows.ppm";
         std::error_code removeError;
         std::filesystem::remove(output, removeError);
 
@@ -1388,10 +1383,10 @@ namespace
             expected.push_back(static_cast<char>(g));
             expected.push_back(static_cast<char>(b));
         };
-        appendPixel(255, 0, 0);
-        appendPixel(255, 255, 255);
         appendPixel(0, 0, 255);
         appendPixel(0, 255, 0);
+        appendPixel(255, 0, 0);
+        appendPixel(255, 255, 255);
         EXPECT_EQ(actual, expected);
 
         stream.close();
@@ -1470,8 +1465,7 @@ namespace
         std::ostringstream currentStream;
         RVX::WriteSampleReportJson(currentStream, current);
         const std::string currentJson = currentStream.str();
-        EXPECT_NE(currentJson.find("\"schemaVersion\": 36"),
-                  std::string::npos);
+        EXPECT_NE(currentJson.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(currentJson.find("\"halfResolutionTrace\": true"),
                   std::string::npos);
         EXPECT_NE(currentJson.find("\"guidedUpscaleScheduled\": true"),
@@ -1547,11 +1541,7 @@ namespace
         std::ostringstream stream;
         RVX::WriteSampleReportJson(stream, report);
         const std::string json = stream.str();
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
-        EXPECT_NE(json.find("\"waterSurfaceActualExecution\": {"),
-                  std::string::npos);
-        EXPECT_NE(json.find("\"qualifiedWater\": false"),
-                  std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"validationRunId\": \"" +
                             std::string(32, '1') + "\""),
                   std::string::npos);
@@ -2116,10 +2106,14 @@ namespace
             args.insert(args.end(), extra.begin(), extra.end());
             EXPECT_FALSE(parse(args));
         }
-        for (const auto& [key, value] : std::vector<std::pair<std::string_view, const char*>>{
-                 {"--room-gi-lights", "invalid"}, {"--backend", "dx11"}, {"--room-gi-view", "beauty"},
-                 {"--pipeline", "forward-plus"}, {"--width", "1920"}, {"--room-exposure-ev100", "2"},
-                 {"--sample", "bistro-showcase"}, {"--render-path", "gpu-driven"}})
+        for (const auto& [key, value] :
+             std::vector<std::pair<std::string_view, const char*>>{{"--room-gi-lights", "invalid"},
+                                                                   {"--room-gi-view", "beauty"},
+                                                                   {"--pipeline", "forward-plus"},
+                                                                   {"--width", "1920"},
+                                                                   {"--room-exposure-ev100", "2"},
+                                                                   {"--sample", "bistro-showcase"},
+                                                                   {"--render-path", "gpu-driven"}})
         {
             auto args = recipe;
             const auto it = std::find(args.begin(), args.end(), key);
@@ -2673,9 +2667,8 @@ namespace
             RVX::SampleRunnerCLIOptions options;
             EXPECT_FALSE(parse(invalid, options)) << value;
         }
-        for (const auto& change : {std::pair{2, "pbr-materials"}, std::pair{4, "forward-plus"},
-                                   std::pair{6, "low"}, std::pair{8, "dx11"}, std::pair{10, "auto"},
-                                   std::pair{12, "other"}})
+        for (const auto& change : {std::pair{2, "stylized-materials"}, std::pair{4, "forward-plus"},
+                                   std::pair{6, "low"}, std::pair{10, "auto"}, std::pair{12, "other"}})
         {
             auto invalid = common;
             invalid[change.first] = change.second;
@@ -4982,7 +4975,7 @@ namespace
         ASSERT_FALSE(receipt.features.empty());
         EXPECT_FALSE(RVX::HasSamplePresentedRiver(receipt, Frame));
         auto& feature = receipt.features.front();
-        feature.graphPassNames = {"RiverSurface", "DepthPrepass"};
+        feature.graphPassNames = {"River", "DepthPrepass"};
         EXPECT_TRUE(RVX::HasSamplePresentedRiver(receipt, Frame));
         EXPECT_FALSE(RVX::HasSamplePresentedRiver(receipt, Frame + 1));
         feature.executedGraphPassCount = 1;
@@ -5057,7 +5050,7 @@ namespace
         EXPECT_FALSE(parse("authored-living-room", "deferred", "beauty", false, true, noGI));
         EXPECT_FALSE(parse("authored-living-room", "deferred", "raw", true, true, wrongView));
         EXPECT_FALSE(parse("authored-living-room", "forward-plus", "beauty", true, true, wrongPipeline));
-        EXPECT_FALSE(parse("post-processing", "deferred", "beauty", true, true, wrongScene));
+        EXPECT_FALSE(parse("model-viewer", "deferred", "beauty", true, true, wrongScene));
     }
 
     TEST(SampleCLIValidation, RoomGISsrReportFieldsRequireExplicitIntentAndCurrentSchema)
@@ -5930,10 +5923,13 @@ namespace
     {
         const char* argv[] = {
             "RenderVerseSamples",
-            "--sample", "water-surface",
-            "--backend", "dx12",
+            "--sample",
+            "stylized-materials",
+            "--backend",
+            "dx12",
             "--runtime-only-composition",
-            "--cooked-shader-root", "Artifacts/Shaders/DX12",
+            "--cooked-shader-root",
+            "Artifacts/Shaders/DX12",
         };
 
         RVX::SampleRunnerCLIOptions options;
@@ -5980,7 +5976,7 @@ namespace
         report.runtimeComposition.sourceShaderFallbackEnabled = false;
         report.runtimeComposition.cookedResourcePolicy = true;
         report.runtimeComposition.cookedShaderRoot = "Artifacts/Shaders/DX12";
-        report.runtimeComposition.cookedResourceRoot = "Assets/Samples/cooked/water";
+        report.runtimeComposition.cookedResourceRoot = "Assets/Samples/cooked/room";
         report.runtimeComposition.shaderProgramProvider = "CookedShaderArtifactV2";
 
         std::ostringstream stream;
@@ -6233,15 +6229,10 @@ namespace
         report.renderPath = "gpu-driven";
         report.requestedRenderPath = "gpu-driven";
         report.actualRenderPath = "gpu-driven";
-        report.requestedPhysicsBackend = "auto";
-        report.actualPhysicsBackend = "built-in";
-        report.physicsBackendFallbackActive = false;
-        report.physicsDiagnosticsAvailable = true;
         report.ecsDiagnostics.available = true;
         report.ecsDiagnostics.sceneRuntimeId = 71;
         report.ecsDiagnostics.sceneSnapshotRevision = 19;
         report.ecsDiagnostics.entityCount = 4;
-        report.ecsDiagnostics.physicsBodySideTableEntryCount = 2;
         report.ecsDiagnostics.legacyFallbackCount = 0;
         report.enabledFeatures = {"RHI", "RenderGraph"};
         report.unsupportedFeatures = {"ScreenshotCapture"};
@@ -6409,7 +6400,7 @@ namespace
         const std::string json = stream.str();
 
         EXPECT_NE(json.find("\"schemaId\": \"RVX.SampleReport\""), std::string::npos);
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"sampleName\": \"BasicRHI\""), std::string::npos);
         EXPECT_NE(json.find("\"category\": \"sample\""), std::string::npos);
         EXPECT_NE(json.find("\"requestedBackend\": \"dx12\""), std::string::npos);
@@ -6463,21 +6454,11 @@ namespace
                   std::string::npos);
         EXPECT_NE(json.find("\"capturedTier\": \"IndirectGrouped\""),
                   std::string::npos);
-        EXPECT_NE(json.find("\"requestedPhysicsBackend\": \"auto\""),
-                  std::string::npos);
-        EXPECT_NE(json.find("\"actualPhysicsBackend\": \"built-in\""),
-                  std::string::npos);
-        EXPECT_NE(json.find("\"physicsBackendFallbackActive\": false"),
-                  std::string::npos);
-        EXPECT_NE(json.find("\"physicsDiagnosticsAvailable\": true"),
-                  std::string::npos);
         EXPECT_NE(json.find("\"ecsDiagnostics\": {"), std::string::npos);
         EXPECT_NE(json.find("\"sceneRuntimeId\": 71"), std::string::npos);
         EXPECT_NE(json.find("\"sceneSnapshotRevision\": 19"),
                   std::string::npos);
         EXPECT_NE(json.find("\"entityCount\": 4"), std::string::npos);
-        EXPECT_NE(json.find("\"physicsBodySideTableEntryCount\": 2"),
-                  std::string::npos);
         EXPECT_NE(json.find("\"legacyFallbackCount\": 0"),
                   std::string::npos);
         EXPECT_NE(json.find("\"enabledFeatures\": [\"RHI\", \"RenderGraph\"]"),
@@ -6647,7 +6628,7 @@ namespace
         desc.enabledFeatures = {"BackendSelection"};
 
         RVX::SampleRunContext context;
-        context.resolvedBackend = RVX::RHIBackendType::DX11;
+        context.resolvedBackend = RVX::RHIBackendType::Vulkan;
         context.frameCount = 2;
         context.options.width = 320;
         context.options.height = 180;
@@ -6657,7 +6638,7 @@ namespace
         const RVX::SampleReport report = RVX::BuildSampleReport(desc, context);
         EXPECT_EQ(report.sampleName, "BackendInfoSample");
         EXPECT_EQ(report.category, "basic");
-        EXPECT_EQ(report.backend, RVX::RHIBackendType::DX11);
+        EXPECT_EQ(report.backend, RVX::RHIBackendType::Vulkan);
         EXPECT_EQ(report.frameCount, 2u);
         EXPECT_EQ(report.width, 320u);
         EXPECT_EQ(report.height, 180u);
@@ -6665,10 +6646,6 @@ namespace
         EXPECT_EQ(report.renderPath, "auto");
         EXPECT_EQ(report.requestedRenderPath, "auto");
         EXPECT_EQ(report.actualRenderPath, "unavailable");
-        EXPECT_EQ(report.requestedPhysicsBackend, "unavailable");
-        EXPECT_EQ(report.actualPhysicsBackend, "unavailable");
-        EXPECT_FALSE(report.physicsDiagnosticsAvailable);
-        EXPECT_FALSE(report.physicsBackendFallbackActive);
         EXPECT_EQ(report.scenario.contractRevision, 0u);
         EXPECT_EQ(report.scenario.phase, "not-applicable");
         EXPECT_TRUE(report.pass);
@@ -6708,7 +6685,7 @@ namespace
         RVX::WriteSampleReportJson(stream, report);
         const std::string json = stream.str();
 
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"contractRevision\": 7"), std::string::npos);
         EXPECT_NE(json.find("\"phase\": \"complete\""),
                   std::string::npos);
@@ -7199,7 +7176,7 @@ namespace
         RVX::WriteSampleReportJson(stream, report);
         const std::string json = stream.str();
 
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"packageContentId\""), std::string::npos);
         EXPECT_NE(json.find(asset.packageContentId.digest), std::string::npos);
         EXPECT_NE(json.find("\"cook\": {\"required\": true, \"accepted\": true, \"packageOnly\": true, \"actualLoadDomain\": \"CookedArtifact\", \"code\": \"accepted\""),
@@ -7282,7 +7259,7 @@ namespace
         std::ostringstream stream;
         RVX::WriteSampleReportJson(stream, report);
         const std::string json = stream.str();
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"presentedMaterialBindingsAvailable\": true"),
                   std::string::npos);
         EXPECT_NE(json.find("\"materialSlot\":17"), std::string::npos);

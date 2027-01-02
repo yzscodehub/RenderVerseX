@@ -8,7 +8,7 @@
 
 ```text
 应用              样例、启动器、测试：决定装配哪些模块
-可选模块          粒子、水、植被，以后的物理、音频等
+可选模块          粒子、水，以后的物理、音频等
 Engine            主循环、模块装配、场景到渲染的数据提取
 RenderPipeline    编排一帧，选择渲染路径
 RenderFeatures    阴影、AO、反射、GI、后处理，彼此不依赖
@@ -34,7 +34,7 @@ Core  Geometry  HAL
 | Scene | 场景运行时、变换、空间索引、相机 | Scene、World |
 | Resource | 资源加载、缓存、流送、释放 | ResourceRuntime、AssetContracts、ResourceSceneAdapters |
 | Animation | 骨骼动画 | Animation、AnimationSceneAdapters |
-| Effects | 粒子、水、植被和河流 | Particle、Water、Nature |
+| Effects | 粒子、水和河流 | Particle、Water |
 | RHI、RHI_DX12、RHI_Vulkan | 图形接口和后端 | 同名模块、RHI_BackendFactory |
 | Shader | 着色器程序的接口和加载 | ShaderContracts、ShaderRuntime |
 | RenderContracts | 场景和渲染之间的数据格式 | 同名模块 |
@@ -44,12 +44,12 @@ Core  Geometry  HAL
 
 ## 和现有代码的差距
 
-以提交 `9bbb6245` 为准。
+以第 4 步完成时为准，2027-01-02。
 
 | 方面 | 现状 |
 | --- | --- |
-| 模块数量 | 清单里有 47 个，目标约 24 个 |
-| Render | 约 22 万行，公开 148 个头文件，引擎、工具和样例直接用到 8 个 |
-| `SceneRenderer.cpp` | 9349 行，混合了帧接收、构图、提交、历史和诊断 |
-| 场景适配 | 动画、物理、资源各有单独的适配模块，音频、粒子、水等写在自己内部，两种做法并存 |
-| 可选模块 | 核心代码里直接写着物理、音频、脚本的名字 |
+| 模块数量 | 清单里有 35 个，目标约 24 个 |
+| Render | 约 21 万行，公开 146 个头文件，引擎、可选模块和样例直接用到 15 个 |
+| `SceneRenderer.cpp` | 9146 行，混合了帧接收、构图、提交、历史和诊断 |
+| 场景适配 | 动画和资源各有单独的适配模块，目标是并入 Animation 和 Resource |
+| 样例 | 展示场景还用旧的样例框架，约 6 万行，6.4 换成场景文件后删除 |
