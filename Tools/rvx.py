@@ -4,6 +4,7 @@
     python Tools/rvx.py build               build the Release validation targets
     python Tools/rvx.py test                run the four CTest lanes
     python Tools/rvx.py capture             render every fixed frame in captures.json
+    python Tools/rvx.py lint                check format, size and commit subjects of changed code
     python Tools/rvx.py check               all of the above, compared with the baseline
     python Tools/rvx.py baseline            accept the latest results as the baseline
 
@@ -21,6 +22,8 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+
+import lint
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/rvx"
@@ -287,15 +290,19 @@ def accept_baseline(allow_failures: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("build", "test", "capture", "check", "baseline"))
+    parser.add_argument("command", choices=("build", "test", "capture", "lint", "check", "baseline"))
     parser.add_argument("names", nargs="*", help="build targets or capture ids")
     parser.add_argument("--config", choices=("release", "debug"), default="release")
     parser.add_argument("--known-failures", action="store_true",
                         help="let 'baseline' accept results that contain failures")
+    parser.add_argument("--fix", action="store_true", help="let 'lint' format the changed lines")
+    parser.add_argument("--tidy", action="store_true", help="let 'lint' also run clang-tidy, takes a minute or two")
     options = parser.parse_args()
     targets = ["RVXValidationAll", "RenderVerseSamplesCooked", "RVXCook"]
     if options.command == "baseline":
         return accept_baseline(options.known_failures)
+    if options.command == "lint":
+        return lint.run(fix=options.fix, tidy=options.tidy)
     if options.command == "build":
         return 0 if build(options.config, options.names or targets) else 1
     if options.command == "test":
@@ -303,7 +310,7 @@ def main() -> int:
     elif options.command == "capture":
         results = save(options.config, captures=capture(options.config, options.names))
     else:
-        if not build(options.config, targets):
+        if lint.run() or not build(options.config, targets):
             return 1
         # Captures come first: they fill the shader cache, and some tests time out without it.
         captures = capture(options.config, [])

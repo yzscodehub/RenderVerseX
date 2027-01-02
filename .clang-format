@@ -1,0 +1,37 @@
+# Applied to changed lines only, by `python Tools/rvx.py lint`.
+# The tool replaces NamespaceIndentation with the style each file already uses.
+BasedOnStyle: Microsoft
+Language: Cpp
+Standard: c++20
+ColumnLimit: 120
+AccessModifierOffset: -4
+AlignAfterOpenBracket: Align
+AlignOperands: DontAlign
+AllowShortFunctionsOnASingleLine: All
+AllowShortLambdasOnASingleLine: All
+AllowShortEnumsOnASingleLine: false
+AlwaysBreakTemplateDeclarations: Yes
+BraceWrapping:
+  AfterCaseLabel: true
+  AfterClass: true
+  AfterControlStatement: Always
+  AfterEnum: true
+  AfterExternBlock: true
+  AfterFunction: true
+  AfterNamespace: true
+  AfterStruct: true
+  AfterUnion: true
+  BeforeCatch: true
+  BeforeElse: true
+  BeforeLambdaBody: true
+  BeforeWhile: true
+BreakBeforeBraces: Custom
+BreakConstructorInitializers: BeforeColon
+FixNamespaceComments: true
+IncludeBlocks: Preserve
+NamespaceIndentation: All
+PackConstructorInitializers: NextLine
+PointerAlignment: Left
+SortIncludes: Never
+SpaceAfterTemplateKeyword: false
+SpacesBeforeTrailingComments: 1

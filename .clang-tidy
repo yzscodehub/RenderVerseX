@@ -1,0 +1,17 @@
+# Applied to changed lines only, by `python Tools/rvx.py lint --tidy`.
+# Only checks that point at likely bugs or wasted work. Style is clang-format's job.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-exception-escape,
+  -bugprone-unchecked-optional-access,
+  -bugprone-implicit-widening-of-multiplication-result,
+  clang-analyzer-*,
+  performance-*,
+  -performance-avoid-endl,
+  -performance-enum-size,
+  -performance-inefficient-string-concatenation,
+  modernize-use-override
+HeaderFilterRegex: ''

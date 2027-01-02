@@ -26,7 +26,7 @@
 
 ## 规模
 
-新文件不超过 1500 行，新函数不超过 150 行。已经超过的旧代码只能变小，不能继续增长。
+新文件不超过 1500 行，新函数不超过 150 行。已经超过的旧文件只能变小，修错时最多增加 20 行，新功能写到新文件里。
 
 ## 测试
 
@@ -37,7 +37,8 @@
 ## 提交
 
 - 日常开发都在 `develop` 分支，一个提交只做一个功能点。实验除外，见“测试”一节。
-- 提交前运行 `python Tools/rvx.py check`。它会编译、测试、渲染固定帧，并和基线对比。
+- 提交前运行 `python Tools/rvx.py check`。它会检查格式、编译、测试、渲染固定帧，并和基线对比。
+- 格式只约束改动的行，用 `python Tools/rvx.py lint --fix` 自动修正。开 PR 前再运行 `lint --tidy`，用 clang-tidy 查可能的错误。
 - 画面有意改变时，在提交说明里写明原因，再用 `python Tools/rvx.py baseline` 更新基线。
 - 路线图上每完成一步，就用一个 PR 合进 `master`，然后继续在 `develop` 上开发。
 - 提交信息写成 `type(scope): subject`，例如 `fix(render): keep depth state after clears`。
