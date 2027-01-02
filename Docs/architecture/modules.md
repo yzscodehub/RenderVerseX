@@ -13,7 +13,7 @@
 | 问题 | 建议 | 代价 |
 | --- | --- | --- |
 | 模块怎样加入 | 编译时链接，应用里一行代码装配 | 不能在运行时加载插件 |
-| 能画在哪里 | 只有四个固定位置 | 以后有新需求时，要在渲染器里增加位置 |
+| 怎样画 | 沿用渲染器已有的 `IRenderFeature`，或者往已有的绘制列表里提交 | 模块要声明自己读写哪些渲染资源 |
 | 粒子和玻璃怎样排序 | 按发射器整体的距离，和玻璃一起从远到近 | 玻璃插在一团烟中间时仍然不准 |
 | 动画算不算模块 | 不算，它属于核心 | 不需要角色的应用也带着它 |
 
@@ -41,23 +41,23 @@ engine.AddModule(std::make_unique<WaterModule>());
 engine.Initialize();      // 缺少必需的模块时失败，并说明缺什么
 ```
 
-模块最多有三部分，用不到的不写：
+模块分两部分，都在主线程。渲染部分不另设接口，用渲染器已有的 `IRenderFeature`：
 
-| 部分 | 生命周期 | 所在线程 | 做什么 |
-| --- | --- | --- | --- |
-| `IEngineModule` | 和 Engine 相同 | 主线程 | 声明自己需要什么、提供什么 |
-| `IWorldModule` | 每个 World 一个 | 主线程 | 处理器，片段对应的运行时对象 |
-| `IRenderModule` | 和渲染器相同 | 渲染线程 | 把数据画出来 |
+| 部分 | 生命周期 | 做什么 |
+| --- | --- | --- |
+| `IModule` | 和 Engine 相同 | 声明自己需要什么、提供什么 |
+| `IWorldModule` | 每个 World 一个 | 处理器，片段对应的运行时对象。不需要就不写 |
 
 ```cpp
-class IEngineModule
+class IModule
 {
 public:
-    virtual ~IEngineModule() = default;
-    virtual ModuleInfo GetInfo() const = 0;                    // 名字，依赖的模块
-    virtual void Register(ModuleRegistry& registry) = 0;       // 启动时调用一次
+    virtual ~IModule() = default;
+    virtual ModuleInfo GetInfo() const = 0;                // 名字，必需和可选的模块
+    virtual void Register(ModuleRegistry& registry) = 0;   // 只登记自己有什么，不查找别人
+    virtual bool Start(ModuleServices& services) { return true; }   // 全部登记完之后，按依赖顺序
+    virtual void Stop() {}                                          // 按启动的相反顺序
     virtual std::unique_ptr<IWorldModule> CreateWorldModule(WorldModuleContext& world) { return nullptr; }
-    virtual std::unique_ptr<IRenderModule> CreateRenderModule() { return nullptr; }
 };
 
 class IWorldModule
@@ -65,45 +65,51 @@ class IWorldModule
 public:
     virtual ~IWorldModule() = default;
     virtual void RegisterProcessors(ProcessorRegistrar& processors) = 0;
-    virtual bool Release(ECS::EntityHandle entity) = 0;        // 实体要销毁了。收尾完成才返回 true
+    /** 这些实体要销毁了。收尾完成的逐个确认，没确认的下一帧再问。 */
+    virtual void Release(std::span<const ECS::EntityHandle> entities, ReleaseReceipt& receipt) = 0;
 };
 ```
 
-`Register` 里能登记四种东西，其他事情引擎不需要知道：
+`Register` 里能登记五种东西，其他事情引擎不需要知道：
 
 | 登记 | 例子 |
 | --- | --- |
 | `registry.Own<ParticleEmitter, ParticleState>()` | 这些片段归我，销毁前问我 |
 | `registry.AddRenderChannel<ParticleRenderItem>()` | 我有这种数据要交给渲染 |
+| `registry.AddRenderFeature(...)` | 我自己的渲染步骤，在渲染线程创建 |
 | `registry.AddLoader(...)` | 新的资源类型 |
-| `registry.Provide<ISceneRaycast>(...)` | 给其他模块用的服务。对方用 `Find` 取，可能没有 |
+| `registry.Provide<ISceneRaycast>(...)` | 给其他模块用的服务。对方在 `Start` 里取，没有就返回空 |
+
+处理器只能按阶段排序，不能写其他模块的处理器名字，否则两个模块又绑在一起了。
 
 ## 数据怎样到渲染
 
 ```text
-IWorldModule  ──Publish(实体, 值)──▶  通用通道  ──▶  RenderScene  ──▶  IRenderModule
+IWorldModule  ──Publish(实体, 值)──▶  通用通道  ──▶  RenderScene  ──▶  IRenderFeature
    主线程                          引擎只搬运，不看内容                     渲染线程
 ```
 
-通道里的类型必须能复制、能比较、不含指针，编译时检查。引擎按实体保存，没变化的不重复发送，
-实体销毁时自动移除。增删、比较、版本号和校验只写一份，代替现在每个模块一套的代码。
+- 通道里是能复制的值。河流中心线、植被实例这类长度不定的数据，放进只读的共享数据块，通道只传引用。
+- 有没有变化看 ECS 已有的写入版本号，不逐个比较内容。没变的不重复发送。
+- 实体销毁时自动移除。增删、版本和校验只写一份，代替现在每个模块一套的代码。
 
-## 画在哪一步
+## 怎样画
 
-模块不能随意插队，只能从固定的几个位置里选：
+两种方式，按需要选，也可以都用：
 
-| 位置 | 方式 | 谁用 |
+| 方式 | 适合 | 谁用 |
 | --- | --- | --- |
-| 深度、阴影、不透明 | 在渲染器已有的 Pass 里提交绘制 | 植被、地表 |
-| 不透明之后 | 添加自己的 Pass，能读场景颜色和深度 | 水 |
-| 透明 | 把每个绘制连同距离交给统一的列表，由渲染器从远到近排序 | 粒子 |
-| 调试 | 添加自己的 Pass，画在最后 | 物理画线 |
+| 往已有的列表提交绘制：深度、阴影、不透明、透明 | 普通几何体，以及要和其他物体一起排序的 | 植被、地表、粒子 |
+| 写一个 `IRenderFeature`，声明读写哪些资源 | 需要自己的 Pass | 水、河流、调试画线 |
 
-透明绘制统一排序，就解决了现在粒子和玻璃先后顺序不对的问题。
+先后顺序由声明的读写关系决定，不靠优先级数字。透明列表由渲染器从远到近统一排序，
+这就解决了现在粒子和玻璃先后顺序不对的问题。
+
+`IRenderFeature` 已有注册、依赖检查、硬件要求和退化方案，水和粒子现在却绕开它，直接写在公共代码里。
 
 ## 核心要改的地方
 
-1. **销毁。** 引擎给每个登记了片段的模块分配一个标识，取代 `CleanupDomain` 枚举。
+1. **销毁。** 引擎给每个登记了片段的模块分配一个标识，取代 `CleanupDomain` 枚举，并记录谁还没确认。
    添加没人负责的片段当场报错，而不是销毁时一直等。
 2. **阶段。** 固定步长内的阶段改叫步前、步中、步后。`ProcessorPhase` 里不再出现模块的名字。
 3. **时钟。** 固定步长和每帧最多几步成为引擎配置，所有模块共用。
@@ -115,7 +121,8 @@ IWorldModule  ──Publish(实体, 值)──▶  通用通道  ──▶  Rend
 测试里放一个最小模块，它注册一个片段、一个处理器、一种渲染数据和一个服务，画一个纯色方块。检查：
 
 - 核心目录里搜不到它的名字；
-- 不装配它，其他一切照常；
+- 一个可选模块都不装配，核心仍能编译、测试仍能通过；
+- 启动按依赖顺序，停止按相反顺序，缺少必需的模块时说明缺什么；
 - World 销毁时等它收尾，收尾之前实体不回收；
 - 两个 World 各有一份，互不影响。
 
@@ -125,9 +132,9 @@ IWorldModule  ──Publish(实体, 值)──▶  通用通道  ──▶  Rend
 
 1. 固定步长和阶段改名，画面和行为不变。
 2. 模块接口、片段归属、公共的运行时对象表，加上最小模块。
-3. 通用渲染通道，加上最小模块的绘制。
-4. 水接入，验证“不透明之后”。
-5. 粒子接入，验证透明排序。
+3. 通用渲染通道，允许模块登记 `IRenderFeature`，加上最小模块的绘制。
+4. 水接入，改写成 `IRenderFeature`，验证自己的 Pass。
+5. 粒子接入，验证透明列表的排序。
 6. 植被、地表和河流接入，删除旧的固定通道，包括已经没人用的地形通道。
 
 第 1–3 步属于 4.6，第 4–6 步属于 4.8。
